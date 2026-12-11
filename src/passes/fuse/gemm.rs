@@ -82,8 +82,13 @@ impl Pass for FuseHorizontalDotPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, modified, mut removed) =
-            fuse_gemm_single_traversal(module, true, false, false)?;
+        let (created, modified, mut removed) = fuse_gemm_single_traversal(
+            module,
+            GemmFusionOptions {
+                do_horiz: true,
+                ..GemmFusionOptions::default()
+            },
+        )?;
         if created > 0 || modified > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
             removed += dce_res.ops_removed;
@@ -111,7 +116,13 @@ impl Pass for FuseDequantMatmulPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, _, mut removed) = fuse_gemm_single_traversal(module, false, true, false)?;
+        let (created, _, mut removed) = fuse_gemm_single_traversal(
+            module,
+            GemmFusionOptions {
+                do_deq: true,
+                ..GemmFusionOptions::default()
+            },
+        )?;
         if created > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
             removed += dce_res.ops_removed;
@@ -139,7 +150,13 @@ impl Pass for FuseMatmulEpiloguePass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, _, mut removed) = fuse_gemm_single_traversal(module, false, false, true)?;
+        let (created, _, mut removed) = fuse_gemm_single_traversal(
+            module,
+            GemmFusionOptions {
+                do_epi: true,
+                ..GemmFusionOptions::default()
+            },
+        )?;
         if created > 0 || removed > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
             removed += dce_res.ops_removed;
@@ -154,14 +171,19 @@ impl Pass for FuseMatmulEpiloguePass {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct GemmFusionOptions {
+    pub do_horiz: bool,
+    pub do_deq: bool,
+    pub do_epi: bool,
+}
+
 /// Executes horizontal dot collection, quantized dequant+GEMM fusion, and top-down GEMM epilogue
 /// fusion (`bias`, `bias_relu`, `bias_tanh`, `bias_scale`, `bias_silu`, `bias_gelu`, and chained
 /// `*_residual`) in a **single forward traversal** per block.
 pub(crate) fn fuse_gemm_single_traversal(
     module: &mut Module,
-    do_horiz: bool,
-    do_deq: bool,
-    do_epi: bool,
+    opts: GemmFusionOptions,
 ) -> Result<(usize, usize, usize)> {
     let mut created = 0usize;
     let mut modified = 0usize;
@@ -178,26 +200,30 @@ pub(crate) fn fuse_gemm_single_traversal(
             };
 
             // 1. Collect horizontal constant-weight 2D dot_general candidates during the walk.
-            if do_horiz && let Some(cand_entry) = try_collect_horizontal_candidate(module, &op) {
+            if opts.do_horiz
+                && let Some(cand_entry) = try_collect_horizontal_candidate(module, &op)
+            {
                 let (key, cand) = cand_entry;
                 groups.entry(key).or_default().push(cand);
             }
 
             // 2. Top-down GEMM epilogue fusion (`bias`, activations, and chained `*_residual`).
-            if do_epi {
+            if opts.do_epi {
                 let (epi_c, epi_r) = try_fuse_epilogue_at_op(module, block_id, op_id, &op);
                 created += epi_c;
                 removed += epi_r;
             }
 
             // 3. On-the-fly weight dequantization (`uniform_dequantize` -> `fused_qmatmul`).
-            if do_deq && let Some(cur_op) = module.ops.get(op_id).cloned() {
+            if opts.do_deq
+                && let Some(cur_op) = module.ops.get(op_id).cloned()
+            {
                 created += try_fuse_dequant_at_op(module, op_id, &cur_op);
             }
         }
 
         // Emit horizontal concat for any `(lhs, m, k)` group with >= 2 live dot_general candidates.
-        if do_horiz {
+        if opts.do_horiz {
             for ((lhs_val, m, k), cands) in groups {
                 let live_cands: Vec<DotCandidate> = cands
                     .into_iter()

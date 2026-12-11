@@ -44,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LetScalar`, `SetScalar`, `If`, `Call`, `LoopKernel.is_private`), semantic
   `try_lower_to_loop_ir`, unified multi-target emitter `src/codegen/targets/loop_emit.rs`, and
   compiled LoopIR C99/Rust parity tests.
+- Added `[workspace.lints]` across workspace crates, N-D `stablehlo.pad` parity across `eval`,
+  C99, and Rust codegen, C-header <-> `castforge-capi` symbol drift check, structural WGSL
+  checks, and deterministic mutation fuzzing for MLIR/ONNX/GGUF/SafeTensors parsers.
 
 ### Changed
 - Dropped MSVC / Windows support; CI and release packaging target Linux and macOS.
@@ -58,6 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replaced the line-oriented MLIR parser with a span-tracked lexer (`parser/lexer.rs`) and
   recursive-descent parser (`parser/mod.rs`), and replaced string-based `translate_c_loop_expr`
   across C99, Rust, WGSL, and GPU codegen with `loop_emit`.
+- Consolidated multi-boolean fusion traversal signatures into `NormFusionOptions` /
+  `GemmFusionOptions` and removed pure 1-line wrapper duplicates (`compute_ieee_crc32`,
+  `rolling_hash_windows_u64`, `validate_multi_serde_group_size`) in `castforge-serving`.
 
 ### Fixed
 - Fixed IR purity/terminator modeling (`Operation::is_terminator`, `Module::is_op_pure`),

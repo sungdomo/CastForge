@@ -21,8 +21,13 @@ impl Pass for FuseLayerNormPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, modified) =
-            fuse_norm_single_traversal(module, false, false, true, false, false, 0);
+        let (created, modified) = fuse_norm_single_traversal(
+            module,
+            NormFusionOptions {
+                do_ln: true,
+                ..NormFusionOptions::default()
+            },
+        );
         let mut removed = 0usize;
         if created > 0 || modified > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
@@ -238,8 +243,15 @@ impl Pass for FuseSoftmaxPass {
         let do_ce = k == "cross_entropy" || k == "ce" || k == "linear_cross_entropy";
         let do_sm = !do_ce;
 
-        let (created, modified) =
-            fuse_norm_single_traversal(module, false, false, false, do_sm, do_ce, self.chunk_size);
+        let (created, modified) = fuse_norm_single_traversal(
+            module,
+            NormFusionOptions {
+                do_sm,
+                do_ce,
+                ce_chunk_size: self.chunk_size,
+                ..NormFusionOptions::default()
+            },
+        );
         let mut removed = 0usize;
         if created > 0 || modified > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;

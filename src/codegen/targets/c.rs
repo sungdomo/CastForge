@@ -1967,24 +1967,54 @@ fn emit_c_hlo_op(
             padding_value,
             edge_padding_low,
             interior_padding,
+            result,
             ..
         } => {
             let x = value_ident(module, operand, names, counter);
             let pv = value_ident(module, padding_value, names, counter);
             let x_len = tensor_len(module, operand);
-            let low0 = (*edge_padding_low.first().unwrap_or(&0)).max(0) as usize;
-            let ip0 = (*interior_padding.first().unwrap_or(&0)).max(0) as usize;
-            let step = ip0 + 1;
+            let raw_in = module.values[operand]
+                .ty
+                .as_tensor()
+                .map(tensor_shape_dims)
+                .unwrap_or_else(|| vec![x_len]);
+            let raw_out = module.values[result]
+                .ty
+                .as_tensor()
+                .map(tensor_shape_dims)
+                .unwrap_or_else(|| vec![res_len]);
+            let (in_dims, out_dims) = if !raw_in.is_empty() && raw_in.len() == raw_out.len() {
+                (raw_in, raw_out)
+            } else {
+                (vec![x_len.max(1)], vec![res_len.max(1)])
+            };
+            let in_strides = compute_strides(&in_dims);
+            let out_strides = compute_strides(&out_dims);
             writeln!(
                 out,
                 "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {pv}[0];"
             )?;
-            writeln!(
-                out,
-                "    for (int k = 0; k < {x_len}; ++k) \
-                 if ({low0} + k * {step} < {res_len}) \
-                 {res_name}[{low0} + k * {step}] = {x}[k];"
-            )?;
+            writeln!(out, "    for (int k = 0; k < {x_len}; ++k) {{")?;
+            let mut conds = Vec::with_capacity(in_dims.len());
+            let mut offs = Vec::with_capacity(in_dims.len());
+            for (d, &in_d) in in_dims.iter().enumerate() {
+                let in_s = in_strides[d].max(1);
+                let out_s = out_strides[d].max(1);
+                let out_d = out_dims[d];
+                let lo = edge_padding_low.get(d).copied().unwrap_or(0);
+                let step = interior_padding.get(d).copied().unwrap_or(0).max(0) + 1;
+                writeln!(
+                    out,
+                    "        int pad_c{d} = {lo} + ((k / {in_s}) % {}) * {step};",
+                    in_d.max(1)
+                )?;
+                conds.push(format!("pad_c{d} >= 0 && pad_c{d} < {out_d}"));
+                offs.push(format!("pad_c{d} * {out_s}"));
+            }
+            let cond_s = conds.join(" && ");
+            let off_s = offs.join(" + ");
+            writeln!(out, "        if ({cond_s}) {res_name}[{off_s}] = {x}[k];")?;
+            writeln!(out, "    }}")?;
         }
         StableHloOp::DynamicUpdateSlice {
             operand,

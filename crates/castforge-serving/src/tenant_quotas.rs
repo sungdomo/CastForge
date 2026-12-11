@@ -142,16 +142,6 @@ impl TenantQuotaManager {
     }
 }
 
-/// Validates that a multi-output serde tuple (`role` in `"src"`, `"dst"`, `"layout"`) has exact
-/// arity `expected`.
-pub fn validate_multi_serde_group_size<T>(
-    group: &[T],
-    expected: usize,
-    role: &str,
-) -> ServingResult<()> {
-    super::mutable_loads::validate_multi_serde_group_arity(group.len(), expected, role)
-}
-
 /// Checks whether a `map.iter.opaque` kernel contains an accumulating `map.call_opaque`
 /// operation (`concat`, `matmul`, `batch_matmul`, `conv`, or `conv_transpose`).
 pub(super) fn kernel_contains_accumulating_call(module: &Module, kernel_id: OpId) -> bool {

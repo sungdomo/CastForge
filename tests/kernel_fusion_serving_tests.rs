@@ -1418,7 +1418,7 @@ fn test_inject_nan_check_instrumentation_with_stride_sampling_and_host_transfer(
 
 #[test]
 fn test_tenant_quota_manager_allowlist_vs_default_semantics_and_multi_serde_arity() {
-    use castforge::passes::{TenantQuotaManager, validate_multi_serde_group_size};
+    use castforge::passes::{TenantQuotaManager, validate_multi_serde_group_arity};
 
     let mut qm = TenantQuotaManager::new("l2_quotas");
     assert_eq!(qm.name(), "l2_quotas");
@@ -1449,9 +1449,8 @@ fn test_tenant_quota_manager_allowlist_vs_default_semantics_and_multi_serde_arit
     assert_eq!(qm.get_limit_bytes("tenant_a"), 1_048_576);
     assert_eq!(qm.list_quotas().len(), 2);
 
-    validate_multi_serde_group_size(&[Some(1u8), None], 2, "src").expect("arity 2 matches");
-    let err = validate_multi_serde_group_size(&[Some(1u8)], 2, "dst")
-        .expect_err("arity mismatch must error");
+    validate_multi_serde_group_arity(2, 2, "src").expect("arity 2 matches");
+    let err = validate_multi_serde_group_arity(1, 2, "dst").expect_err("arity mismatch must error");
     assert!(
         err.to_string()
             .contains("MultiSerde dst group length 1 does not match expected 2")

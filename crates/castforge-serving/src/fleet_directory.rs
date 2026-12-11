@@ -278,11 +278,6 @@ pub const RAW_BLOCK_SLOT_MAGIC: &[u8; 8] = b"LMCBLK01";
 /// 8-byte ASCII magic header (`LMCIDX01`) for raw-block metadata checkpoint containers.
 pub const RAW_BLOCK_META_MAGIC: &[u8; 8] = b"LMCIDX01";
 
-/// Computes the standard IEEE 802.3 CRC-32 checksum over `data` (polynomial `0xEDB88320`).
-pub fn compute_ieee_crc32(data: &[u8]) -> u32 {
-    super::device_graphs::compute_crc32_ieee(data)
-}
-
 /// Encodes a 24-byte raw-block slot header (`LMCBLK01`, `slot_identity`, `payload_len` in
 /// little-endian byte order) padded with zeros to `header_bytes`.
 ///
@@ -345,7 +340,7 @@ pub fn encode_raw_block_meta_checkpoint(
     };
     let total_len = block_align.checked_add(payload_padded)?;
     let mut buf = vec![0u8; total_len];
-    let crc32 = compute_ieee_crc32(payload);
+    let crc32 = super::device_graphs::compute_crc32_ieee(payload);
     buf[0..8].copy_from_slice(RAW_BLOCK_META_MAGIC);
     buf[8..12].copy_from_slice(&version.to_le_bytes());
     buf[12..16].copy_from_slice(&0u32.to_le_bytes());
@@ -391,7 +386,7 @@ pub fn select_latest_valid_meta_checkpoint(
             continue;
         }
         let payload = &raw[block_align..end];
-        if compute_ieee_crc32(payload) != crc32 {
+        if super::device_graphs::compute_crc32_ieee(payload) != crc32 {
             continue;
         }
         let header = RawBlockMetaCheckpointHeader {

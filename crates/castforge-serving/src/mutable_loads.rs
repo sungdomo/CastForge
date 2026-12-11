@@ -21,14 +21,6 @@ pub const BLEND_INDEX_TABLE_GROWTH: usize = 16;
 /// Minimum power-of-two slot count (`1024`) for the occupancy filter.
 pub const BLEND_INDEX_MIN_TABLE_SIZE: usize = 1 << 10;
 
-/// Computes sliding-window 64-bit polynomial rolling hashes across `tokens` for window size
-/// `window_k` in $O(n)$ time using natural $\bmod 2^{64}$ arithmetic:
-/// $$H([x_0, \dots, x_{k-1}]) = \sum_{i=0}^{k-1} x_i \cdot \text{base}^{k - 1 - i} \pmod{2^{64}}$$
-#[must_use]
-pub fn rolling_hash_windows_u64(tokens: &[u64], window_k: usize, base: u64) -> Vec<u64> {
-    super::cacheblend::rolling_poly_hash_windows(tokens, window_k, base)
-}
-
 /// Computes non-overlapping chunk polynomial hashes of length `tokens.len() / window_k`.
 #[must_use]
 pub fn chunk_hash_windows_u64(tokens: &[u64], window_k: usize, base: u64) -> Vec<u64> {
@@ -282,7 +274,8 @@ impl BlendContentFingerprintIndex {
         if tokens.len() < self.chunk_size {
             return Vec::new();
         }
-        let rolling = rolling_hash_windows_u64(tokens, self.chunk_size, BLEND_POLY_BASE);
+        let rolling =
+            super::cacheblend::rolling_poly_hash_windows(tokens, self.chunk_size, BLEND_POLY_BASE);
         let mut matches = Vec::new();
         let mut seen: IndexSet<[u8; 32]> = IndexSet::new();
 

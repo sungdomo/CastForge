@@ -2022,26 +2022,51 @@ fn emit_rust_hlo_op(
             ..
         } => {
             let in_len = tensor_len(module, operand);
-            let low0 = (*edge_padding_low.first().unwrap_or(&0)).max(0) as usize;
-            let ip0 = (*interior_padding.first().unwrap_or(&0)).max(0) as usize;
-            let step = ip0 + 1;
+            let raw_in = module.values[operand]
+                .ty
+                .as_tensor()
+                .map(tensor_shape_dims)
+                .unwrap_or_else(|| vec![in_len]);
+            let raw_out = module.values[res_val]
+                .ty
+                .as_tensor()
+                .map(tensor_shape_dims)
+                .unwrap_or_else(|| vec![res_len]);
+            let (in_dims, out_dims) = if !raw_in.is_empty() && raw_in.len() == raw_out.len() {
+                (raw_in, raw_out)
+            } else {
+                (vec![in_len.max(1)], vec![res_len.max(1)])
+            };
+            let in_strides = compute_strides(&in_dims);
+            let out_strides = compute_strides(&out_dims);
             let pv = r_idx(module, plan, padding_value, "0", names, counter);
             let dst_i = r_idx(module, plan, res_val, "i", names, counter);
             let src = r_idx(module, plan, operand, "k", names, counter);
-            let dst_k = r_idx(
-                module,
-                plan,
-                res_val,
-                &format!("{low0} + k * {step}"),
-                names,
-                counter,
-            );
+            let dst_k = r_idx(module, plan, res_val, "pad_dst", names, counter);
             writeln!(out, "    for i in 0..{res_len} {{ {dst_i} = {pv}; }}")?;
             writeln!(out, "    for k in 0..{in_len} {{")?;
-            writeln!(
-                out,
-                "        if {low0} + k * {step} < {res_len} {{ {dst_k} = {src}; }}"
-            )?;
+            let mut conds = Vec::with_capacity(in_dims.len());
+            let mut offs = Vec::with_capacity(in_dims.len());
+            for (d, &in_d) in in_dims.iter().enumerate() {
+                let in_s = in_strides[d].max(1);
+                let out_s = out_strides[d].max(1);
+                let out_d = out_dims[d];
+                let lo = edge_padding_low.get(d).copied().unwrap_or(0);
+                let step = interior_padding.get(d).copied().unwrap_or(0).max(0) + 1;
+                writeln!(
+                    out,
+                    "        let dc_{d} = {lo}_isize + (((k / {in_s}) % {}) as isize) * {step};",
+                    in_d.max(1)
+                )?;
+                conds.push(format!("dc_{d} >= 0 && (dc_{d} as usize) < {out_d}"));
+                offs.push(format!("(dc_{d} as usize) * {out_s}"));
+            }
+            let cond_s = conds.join(" && ");
+            let off_s = offs.join(" + ");
+            writeln!(out, "        if {cond_s} {{")?;
+            writeln!(out, "            let pad_dst = {off_s};")?;
+            writeln!(out, "            {dst_k} = {src};")?;
+            writeln!(out, "        }}")?;
             writeln!(out, "    }}")?;
         }
         StableHloOp::Concatenate {

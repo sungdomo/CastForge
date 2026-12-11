@@ -529,48 +529,43 @@ fn eval_stablehlo_op(
             interior_padding,
             ..
         } => {
+            let _ = edge_padding_high;
             let x = get_v(operand);
             let pad_v = get_v(padding_value).first().copied().unwrap_or(0.0);
-            let in_dims = module.values[operand]
+            let raw_in = module.values[operand]
                 .ty
                 .as_tensor()
                 .map(tensor_shape_dims)
                 .unwrap_or_else(|| vec![x.len()]);
-            let out_dims = module.values[res_val]
+            let raw_out = module.values[res_val]
                 .ty
                 .as_tensor()
                 .map(tensor_shape_dims)
                 .unwrap_or_else(|| vec![res_len]);
-            let mut out_v = vec![pad_v; res_len];
-            if in_dims.len() == 2 && out_dims.len() == 2 {
-                let (in_r, in_c) = (in_dims[0], in_dims[1]);
-                let out_c = out_dims[1];
-                let lo0 = edge_padding_low.first().copied().unwrap_or(0) as isize;
-                let lo1 = edge_padding_low.get(1).copied().unwrap_or(0) as isize;
-                let ip0 = interior_padding.first().copied().unwrap_or(0).max(0) as isize + 1;
-                let ip1 = interior_padding.get(1).copied().unwrap_or(0).max(0) as isize + 1;
-                for r in 0..in_r {
-                    for c in 0..in_c {
-                        let dr = lo0 + (r as isize) * ip0;
-                        let dc = lo1 + (c as isize) * ip1;
-                        if dr >= 0
-                            && (dr as usize) < out_dims[0]
-                            && dc >= 0
-                            && (dc as usize) < out_c
-                        {
-                            out_v[(dr as usize) * out_c + (dc as usize)] = x[r * in_c + c];
-                        }
-                    }
-                }
+            let (in_dims, out_dims) = if !raw_in.is_empty() && raw_in.len() == raw_out.len() {
+                (raw_in, raw_out)
             } else {
-                let _ = edge_padding_high;
-                let lo0 = edge_padding_low.first().copied().unwrap_or(0).max(0) as usize;
-                let ip0 = interior_padding.first().copied().unwrap_or(0).max(0) as usize + 1;
-                for (i, &val) in x.iter().enumerate() {
-                    let dst_i = lo0 + i * ip0;
-                    if dst_i < out_v.len() {
-                        out_v[dst_i] = val;
+                (vec![x.len().max(1)], vec![res_len.max(1)])
+            };
+            let in_strides = compute_strides(&in_dims);
+            let out_strides = compute_strides(&out_dims);
+            let mut out_v = vec![pad_v; res_len];
+            for (in_idx, &val) in x.iter().enumerate() {
+                let mut out_idx = 0usize;
+                let mut in_bounds = true;
+                for (d, &in_d) in in_dims.iter().enumerate() {
+                    let coord = (in_idx / in_strides[d].max(1)) % in_d.max(1);
+                    let lo = edge_padding_low.get(d).copied().unwrap_or(0) as isize;
+                    let step = interior_padding.get(d).copied().unwrap_or(0).max(0) as isize + 1;
+                    let dc = lo + (coord as isize) * step;
+                    if dc < 0 || (dc as usize) >= out_dims[d] {
+                        in_bounds = false;
+                        break;
                     }
+                    out_idx += (dc as usize) * out_strides[d];
+                }
+                if in_bounds && out_idx < out_v.len() {
+                    out_v[out_idx] = val;
                 }
             }
             out_v

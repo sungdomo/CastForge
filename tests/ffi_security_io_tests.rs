@@ -395,3 +395,67 @@ module @profiler_test {
     assert!(rust_src.contains("// [profile:region(id=0, label=\"stablehlo.add\")]"));
     assert!(rust_src.contains("std::hint::black_box(\"stablehlo.add\")"));
 }
+
+#[test]
+fn test_c_header_matches_capi_exports() {
+    use std::path::Path;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let capi_src = std::fs::read_to_string(root.join("crates/castforge-capi/src/lib.rs"))
+        .expect("read castforge-capi lib.rs");
+    let header_src = std::fs::read_to_string(root.join("include/castforge.h"))
+        .expect("read include/castforge.h");
+
+    let mut capi_exports: Vec<String> = Vec::new();
+    for line in capi_src.lines() {
+        if let Some(idx) = line.find("extern \"C\" fn ") {
+            let after = &line[idx + "extern \"C\" fn ".len()..];
+            if let Some(paren) = after.find('(') {
+                let sym = after[..paren].trim();
+                if sym.starts_with("castforge_") {
+                    capi_exports.push(sym.to_string());
+                }
+            }
+        }
+    }
+    capi_exports.sort();
+    capi_exports.dedup();
+    assert!(
+        !capi_exports.is_empty(),
+        "no C ABI exports parsed from lib.rs"
+    );
+
+    let mut header_decls: Vec<String> = Vec::new();
+    for line in header_src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+            continue;
+        }
+        if let Some(paren) = trimmed.find('(') {
+            let prefix = &trimmed[..paren];
+            if let Some(sym) = prefix
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .rfind(|s| !s.is_empty())
+                && sym.starts_with("castforge_")
+            {
+                header_decls.push(sym.to_string());
+            }
+        }
+    }
+    header_decls.sort();
+    header_decls.dedup();
+
+    assert_eq!(
+        capi_exports, header_decls,
+        "include/castforge.h declarations drifted from crates/castforge-capi/src/lib.rs"
+    );
+
+    let expected_abi = format!(
+        "#define CASTFORGE_ABI_VERSION {}U",
+        castforge::ffi::castforge_abi_version()
+    );
+    assert!(
+        header_src.contains(&expected_abi),
+        "include/castforge.h missing matching `{expected_abi}`"
+    );
+}

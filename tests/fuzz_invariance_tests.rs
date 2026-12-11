@@ -392,3 +392,108 @@ fn test_live_multi_shape_dag_numerical_and_roundtrip_invariance() {
         );
     }
 }
+
+fn mutate_bytes(seed_bytes: &[u8], rng: &mut Rng, iter: usize) -> Vec<u8> {
+    if seed_bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut out = seed_bytes.to_vec();
+    match iter % 5 {
+        0 => {
+            // Truncate to a pseudo-random prefix
+            let cut = rng.gen_range(out.len().max(1));
+            out.truncate(cut);
+        }
+        1 => {
+            // Flip 1..4 bytes
+            let flips = 1 + rng.gen_range(4);
+            for _ in 0..flips {
+                let idx = rng.gen_range(out.len());
+                out[idx] ^= (rng.next_u64() & 0xff) as u8;
+            }
+        }
+        2 => {
+            // Duplicate a small slice to create deeply nested / repeated tokens
+            let start = rng.gen_range(out.len());
+            let end = (start + 1 + rng.gen_range(8)).min(out.len());
+            let frag = out[start..end].to_vec();
+            let reps = 2 + rng.gen_range(8);
+            for _ in 0..reps {
+                let pos = rng.gen_range(out.len().max(1));
+                out.splice(pos..pos, frag.iter().copied());
+            }
+        }
+        3 => {
+            // Splice pathological delimiter/size tokens
+            let needles: [&[u8]; 4] = [
+                b"tensor<999999999999xf32>",
+                b"{{{{}}}}",
+                b"\xff\xff\xff\xff",
+                b"\x00\x00",
+            ];
+            let frag = needles[rng.gen_range(needles.len())];
+            let pos = rng.gen_range(out.len().max(1));
+            out.splice(pos..pos, frag.iter().copied());
+        }
+        _ => {
+            // Corrupt first 8 bytes (magic/header lengths)
+            let span = out.len().min(8);
+            for item in out.iter_mut().take(span) {
+                if rng.gen_range(2) == 0 {
+                    *item = (rng.next_u64() & 0xff) as u8;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn test_importers_and_parsers_mutation_fuzz_no_panic() {
+    use castforge::ir::{import_gguf_bytes, import_onnx_json, import_safetensors_bytes};
+
+    let mlir_seed = concat!(
+        "module @fuzz_seed {\n",
+        "  func.func @main(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+        "    %c = stablehlo.constant dense<1.0> : tensor<2x2xf32>\n",
+        "    %y = stablehlo.add %x, %c : tensor<2x2xf32>\n",
+        "    func.return %y : tensor<2x2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let onnx_seed = r#"{
+  "name": "seed",
+  "inputs": [{"name": "x", "shape": [2, 2], "dtype": "f32"}],
+  "nodes": [{"op_type": "Relu", "inputs": ["x"], "outputs": ["y"], "output_shape": [2, 2]}],
+  "outputs": [{"name": "y", "shape": [2, 2], "dtype": "f32"}]
+}"#;
+
+    let mut gguf_seed = Vec::new();
+    gguf_seed.extend_from_slice(b"GGUF");
+    gguf_seed.extend_from_slice(&3u32.to_le_bytes());
+    gguf_seed.extend_from_slice(&0u64.to_le_bytes());
+    gguf_seed.extend_from_slice(&0u64.to_le_bytes());
+
+    let st_header = br#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
+    let mut st_seed = Vec::new();
+    st_seed.extend_from_slice(&(st_header.len() as u64).to_le_bytes());
+    st_seed.extend_from_slice(st_header);
+    st_seed.extend_from_slice(&[0u8; 8]);
+
+    let mut rng = Rng::new(0x5eed_cafe_1234_u64);
+    for i in 0..128usize {
+        let mlir_mut =
+            String::from_utf8_lossy(&mutate_bytes(mlir_seed.as_bytes(), &mut rng, i)).into_owned();
+        let _ = parse_mlir(&mlir_mut);
+
+        let onnx_mut =
+            String::from_utf8_lossy(&mutate_bytes(onnx_seed.as_bytes(), &mut rng, i)).into_owned();
+        let _ = import_onnx_json(&onnx_mut);
+
+        let gguf_mut = mutate_bytes(&gguf_seed, &mut rng, i);
+        let _ = import_gguf_bytes(&gguf_mut);
+
+        let st_mut = mutate_bytes(&st_seed, &mut rng, i);
+        let _ = import_safetensors_bytes(&st_mut);
+    }
+}

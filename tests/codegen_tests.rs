@@ -752,9 +752,64 @@ fn verify_loop_ir_compiled_parity(
     let c_src = emit_c_from_loop_ir(&loop_mod).expect("emit c from loop_ir");
     let rs_src = emit_rust_from_loop_ir(&loop_mod).expect("emit rust from loop_ir");
     let wgsl_src = emit_wgsl_from_loop_ir(&loop_mod).expect("emit wgsl from loop_ir");
-    assert!(wgsl_src.contains("fn "), "missing WGSL function for {tag}");
     let ltag = format!("loop_{tag}");
+    assert_valid_wgsl_structure(&wgsl_src, &ltag);
+    let direct_wgsl = generate_code(&module, CodegenTarget::Wgsl).expect("emit direct wgsl");
+    assert_valid_wgsl_structure(&direct_wgsl, tag);
     compile_and_verify_c_rust_sources(&ltag, expected, &c_src, &rs_src, inputs, out_len, tol);
+}
+
+fn assert_valid_wgsl_structure(wgsl: &str, tag: &str) {
+    assert!(wgsl.contains("fn "), "missing WGSL fn in {tag}");
+    let mut brace_depth = 0isize;
+    let mut paren_depth = 0isize;
+    let mut seen_bindings = std::collections::BTreeSet::new();
+
+    for line in wgsl.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        for ch in code.chars() {
+            match ch {
+                '{' => brace_depth += 1,
+                '}' => {
+                    brace_depth -= 1;
+                    assert!(brace_depth >= 0, "unbalanced '}}' in WGSL {tag}");
+                }
+                '(' => paren_depth += 1,
+                ')' => {
+                    paren_depth -= 1;
+                    assert!(paren_depth >= 0, "unbalanced ')' in WGSL {tag}");
+                }
+                _ => {}
+            }
+        }
+        for bad in [
+            "float ", "expf(", "fmaxf(", "fminf(", "sqrtf(", "tanhf(", "restrict", "0.0f",
+        ] {
+            assert!(
+                !code.contains(bad),
+                "C token `{bad}` leaked into WGSL {tag}: {line}"
+            );
+        }
+        if let Some(g_idx) = code.find("@group(")
+            && let Some(b_idx) = code.find("@binding(")
+        {
+            let g_part = &code[g_idx + 7..];
+            let b_part = &code[b_idx + 9..];
+            if let (Some(g_end), Some(b_end)) = (g_part.find(')'), b_part.find(')'))
+                && let (Ok(g), Ok(b)) = (
+                    g_part[..g_end].trim().parse::<u32>(),
+                    b_part[..b_end].trim().parse::<u32>(),
+                )
+            {
+                assert!(
+                    seen_bindings.insert((g, b)),
+                    "duplicate @group({g}) @binding({b}) in WGSL {tag}"
+                );
+            }
+        }
+    }
+    assert_eq!(brace_depth, 0, "unclosed '{{' in WGSL {tag}");
+    assert_eq!(paren_depth, 0, "unclosed '(' in WGSL {tag}");
 }
 
 #[test]
@@ -1205,6 +1260,13 @@ module @epic3_attn {
     );
     let tbl = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
     let idx = vec![3.0, 0.0];
+    verify_compiled_c_and_rust_parity(
+        "e3_shape_ops",
+        shape_ops_mlir,
+        &[tbl.clone(), idx.clone()],
+        8,
+        1e-4,
+    );
     verify_loop_ir_compiled_parity("e3_shape_ops", shape_ops_mlir, &[tbl, idx], 8, 1e-4);
 
     // 4. Helper call + transpose + broadcast compiled C99 & Rust parity

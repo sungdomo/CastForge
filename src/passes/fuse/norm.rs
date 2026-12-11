@@ -71,14 +71,19 @@ impl Pass for FuseNormPass {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct NormFusionOptions {
+    pub do_rms: bool,
+    pub do_res_rms: bool,
+    pub do_ln: bool,
+    pub do_sm: bool,
+    pub do_ce: bool,
+    pub ce_chunk_size: i64,
+}
+
 pub(super) fn fuse_norm_single_traversal(
     module: &mut Module,
-    do_rms: bool,
-    do_res_rms: bool,
-    do_ln: bool,
-    do_sm: bool,
-    do_ce: bool,
-    ce_chunk_size: i64,
+    opts: NormFusionOptions,
 ) -> (usize, usize) {
     let mut created = 0usize;
     let mut modified = 0usize;
@@ -92,7 +97,7 @@ pub(super) fn fuse_norm_single_traversal(
                 continue;
             };
 
-            if do_res_rms
+            if opts.do_res_rms
                 && let Some(StableHloOp::Composite { name, inputs, .. }) = StableHloOp::from_op(&op)
                 && name == "castforge.fused_rmsnorm"
                 && !inputs.is_empty()
@@ -121,7 +126,7 @@ pub(super) fn fuse_norm_single_traversal(
                 continue;
             }
 
-            if do_rms
+            if opts.do_rms
                 && let Some(StableHloOp::Multiply { lhs, rhs, .. }) = StableHloOp::from_op(&op)
             {
                 if try_upgrade_unscaled_rmsnorm(module, op_id, lhs, rhs)
@@ -139,7 +144,7 @@ pub(super) fn fuse_norm_single_traversal(
                         x_val,
                         Some(weight_val),
                         eps_f64,
-                        do_res_rms,
+                        opts.do_res_rms,
                     );
                     modified += m_res;
                     created += c_res;
@@ -149,7 +154,12 @@ pub(super) fn fuse_norm_single_traversal(
                     .or_else(|| match_x_and_rsqrt(module, rhs, lhs))
                 {
                     let (m_res, c_res) = rewrite_rmsnorm_or_residual(
-                        module, op_id, x_val, None, eps_f64, do_res_rms,
+                        module,
+                        op_id,
+                        x_val,
+                        None,
+                        eps_f64,
+                        opts.do_res_rms,
                     );
                     modified += m_res;
                     created += c_res;
@@ -157,7 +167,7 @@ pub(super) fn fuse_norm_single_traversal(
                 }
             }
 
-            if do_ln {
+            if opts.do_ln {
                 if let Some(StableHloOp::Add { lhs, rhs, .. }) = StableHloOp::from_op(&op) {
                     if try_upgrade_layernorm_beta(module, op_id, lhs, rhs)
                         || try_upgrade_layernorm_beta(module, op_id, rhs, lhs)
@@ -201,7 +211,7 @@ pub(super) fn fuse_norm_single_traversal(
                 }
             }
 
-            if do_sm {
+            if opts.do_sm {
                 if try_fuse_softmax_at_op(module, op_id, &op) {
                     created += 1;
                     continue;
@@ -236,7 +246,7 @@ pub(super) fn fuse_norm_single_traversal(
                 }
             }
 
-            if do_ce {
+            if opts.do_ce {
                 let is_ce_target = op.is_op("stablehlo", "dot_general")
                     || (op.is_op("stablehlo", "composite")
                         && op
@@ -245,7 +255,7 @@ pub(super) fn fuse_norm_single_traversal(
                             .and_then(|a| a.as_str())
                             .is_some_and(|n| n.contains("log_softmax") || n.contains("matmul")));
                 if is_ce_target && let Some(op_mut) = module.ops.get_mut(op_id) {
-                    let chunk_val = ce_chunk_size.max(64);
+                    let chunk_val = opts.ce_chunk_size.max(64);
                     let mut ch = false;
                     ch |= op_mut.attributes.insert(
                         "castforge.fused_linear_cross_entropy".to_string(),
@@ -433,8 +443,14 @@ impl Pass for FuseResidualNormPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, modified) =
-            fuse_norm_single_traversal(module, true, true, false, false, false, 0);
+        let (created, modified) = fuse_norm_single_traversal(
+            module,
+            NormFusionOptions {
+                do_rms: true,
+                do_res_rms: true,
+                ..NormFusionOptions::default()
+            },
+        );
         let mut removed = 0usize;
         if created > 0 || modified > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
@@ -463,8 +479,13 @@ impl Pass for FuseRmsNormPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, modified) =
-            fuse_norm_single_traversal(module, true, false, false, false, false, 0);
+        let (created, modified) = fuse_norm_single_traversal(
+            module,
+            NormFusionOptions {
+                do_rms: true,
+                ..NormFusionOptions::default()
+            },
+        );
         let mut removed = 0usize;
         if created > 0 || modified > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;

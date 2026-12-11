@@ -22,7 +22,7 @@ use castforge::passes::{
     annotate_squeeze_unsqueeze_reshapes, build_orthonormal_hadamard, chunk_hash_windows_u64,
     classify_blend_read_groups, coalesce_exhaustive_gathers_to_split,
     coalesce_partitioning_slices_to_split, coalesce_unbundle_consumers_to_parallel,
-    collect_alloc_uses_in_block, compute_cb_group_rope_geometry, compute_ieee_crc32,
+    collect_alloc_uses_in_block, compute_cb_group_rope_geometry, compute_crc32_ieee,
     decode_coordinator_checkpoint_envelope, decode_raw_block_slot_header,
     elide_redundant_mutable_buffer_ops, encode_coordinator_checkpoint_envelope,
     encode_raw_block_meta_checkpoint, encode_raw_block_slot_header, encode_wide_column_row_key,
@@ -36,7 +36,7 @@ use castforge::passes::{
     plan_l1_prefetch_retention, plan_multi_tier_prefetch_load, predicate_assert_dependencies,
     recognize_composite_activations, recover_contiguous_or_dim0_padded_view,
     relax_non_aliasing_mutable_chain_sequences, resolve_l1_memory_affinity,
-    rolling_hash_windows_u64, seal_l2_kv_frame, select_latest_valid_meta_checkpoint,
+    rolling_poly_hash_windows, seal_l2_kv_frame, select_latest_valid_meta_checkpoint,
     sink_broadcast_through_reduction, sink_split_through_reshape,
     sink_transpose_through_elementwise_and_broadcast, slice_block_ids_per_group,
     solve_lloyd_max_gaussian, swim_reshape_through_slice, unique_blend_token_coverage,
@@ -1014,7 +1014,7 @@ fn test_fdp_raw_block_slot_manager_and_double_buffered_meta_checkpoint() {
         RawBlockMetaCheckpointHeader {
             seq: 11,
             payload_len: payload_v2.len() as u64,
-            crc32: compute_ieee_crc32(payload_v2),
+            crc32: compute_crc32_ieee(payload_v2),
             container_offset: 65536,
         }
     );
@@ -2164,7 +2164,7 @@ fn test_predicate_assert_dependencies_stops_at_first_chain_consumer() {
 #[test]
 fn test_blend_content_fingerprint_index_and_rolling_hash_windows() {
     let seq = [10u64, 20, 30, 40, 50, 60, 70, 80];
-    let rolling = rolling_hash_windows_u64(&seq, 4, BLEND_POLY_BASE);
+    let rolling = rolling_poly_hash_windows(&seq, 4, BLEND_POLY_BASE);
     let chunked = chunk_hash_windows_u64(&seq, 4, BLEND_POLY_BASE);
     assert_eq!(rolling.len(), 5);
     assert_eq!(chunked.len(), 2);
