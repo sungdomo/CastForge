@@ -31,9 +31,9 @@ pub use config::{
     format_rust_f32, format_wgsl_f32, generate_code, generate_code_with_config,
 };
 pub(crate) use config::{
-    LoopExprTarget, create_secure_temp_dir, matmul_dims_ex, run_command_with_timeout,
-    sanitize_comment, sanitize_ident, sanitize_label, tensor_len, tensor_shape_dims,
-    translate_c_loop_expr, value_ident,
+    LoopExprTarget, STACK_ARENA_MAX_ELEMS, compute_strides, conv2d_params, create_secure_temp_dir,
+    matmul_dims_ex, run_command_with_timeout, sanitize_comment, sanitize_ident, sanitize_label,
+    scatter_update_kind, tensor_len, tensor_shape_dims, translate_c_loop_expr, value_ident,
 };
 pub use cost_model::{
     BottleneckKind, GemmLoopOrder, HardwareRoofline, ModuleCostReport, OpCostProfile, SimdIsa,

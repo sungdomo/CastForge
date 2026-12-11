@@ -570,3 +570,451 @@ fn test_iterative_cli_ir_codegen_audit_fixes() {
         verify_module_numerics(&onnx_orig, &onnx_reimp, 1e-5).expect("verify onnx roundtrip");
     assert!(rep_onnx.passed);
 }
+
+fn format_c_array_literal(vals: &[f32]) -> String {
+    vals.iter()
+        .map(|v| format!("{v:.8}f"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_rust_array_literal(vals: &[f32]) -> String {
+    vals.iter()
+        .map(|v| format!("{v:.8}_f32"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn verify_compiled_c_and_rust_parity(
+    tag: &str,
+    mlir: &str,
+    inputs: &[Vec<f32>],
+    out_len: usize,
+    tol: f32,
+) {
+    use std::process::Command;
+
+    let module = parse_mlir(mlir).expect("parse parity mlir");
+    let expected = &evaluate_module(&module, inputs).expect("eval parity mlir")[0];
+    assert_eq!(expected.len(), out_len);
+
+    let c_src = generate_code(&module, CodegenTarget::C).expect("emit c parity");
+    let rs_src = generate_code(&module, CodegenTarget::Rust).expect("emit rust parity");
+    let pid = std::process::id();
+
+    if Command::new("cc").arg("--version").output().is_ok() {
+        let mut decls = String::new();
+        let mut args = Vec::new();
+        for (idx, inp) in inputs.iter().enumerate() {
+            decls.push_str(&format!(
+                "  float in_{idx}[{}] = {{{}}};\n",
+                inp.len(),
+                format_c_array_literal(inp)
+            ));
+            args.push(format!("in_{idx}"));
+        }
+        args.push("out".to_string());
+        let harness = format!(
+            "#include <stdio.h>\n{c_src}\n\
+             int main(void) {{\n\
+             {decls}\
+               float out[{out_len}] = {{0}};\n\
+               forward({});\n\
+               for (int idx_p = 0; idx_p < {out_len}; ++idx_p) {{\n\
+                 printf(\"%.6f\\n\", out[idx_p]);\n\
+               }}\n\
+               return 0;\n\
+             }}\n",
+            args.join(", ")
+        );
+        let c_file = std::env::temp_dir().join(format!("cf_p6_{pid}_{tag}.c"));
+        let bin_file = std::env::temp_dir().join(format!("cf_p6_{pid}_{tag}_c.out"));
+        std::fs::write(&c_file, harness).expect("write c harness");
+        let comp = Command::new("cc")
+            .args([
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Werror",
+                "-o",
+                bin_file.to_str().expect("c bin utf8"),
+                c_file.to_str().expect("c file utf8"),
+                "-lm",
+            ])
+            .output()
+            .expect("compile c");
+        let _ = std::fs::remove_file(&c_file);
+        assert!(
+            comp.status.success(),
+            "cc failed for {tag}: {}\n{c_src}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = Command::new(&bin_file).output().expect("run c binary");
+        let _ = std::fs::remove_file(&bin_file);
+        assert!(run.status.success(), "c runtime failure for {tag}");
+        let got: Vec<f32> = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("parse c output float"))
+            .collect();
+        assert_eq!(got.len(), out_len, "C output len mismatch for {tag}");
+        for (i, (a, b)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= tol,
+                "C parity mismatch at {tag}[{i}]: {a} vs {b}"
+            );
+        }
+    }
+
+    if Command::new("rustc").arg("--version").output().is_ok() {
+        let mut decls = String::new();
+        let mut args = Vec::new();
+        for (idx, inp) in inputs.iter().enumerate() {
+            decls.push_str(&format!(
+                "    let in_{idx}: [f32; {}] = [{}];\n",
+                inp.len(),
+                format_rust_array_literal(inp)
+            ));
+            args.push(format!("&in_{idx}"));
+        }
+        let harness = format!(
+            "{rs_src}\n\
+             fn main() {{\n\
+             {decls}\
+                 let out = forward({});\n\
+                 for v in out.iter() {{\n\
+                     println!(\"{{:.6}}\", v);\n\
+                 }}\n\
+             }}\n",
+            args.join(", ")
+        );
+        let rs_file = std::env::temp_dir().join(format!("cf_p6_{pid}_{tag}.rs"));
+        let bin_file = std::env::temp_dir().join(format!("cf_p6_{pid}_{tag}_rs.out"));
+        std::fs::write(&rs_file, harness).expect("write rs harness");
+        let comp = Command::new("rustc")
+            .args([
+                "--edition",
+                "2021",
+                "-D",
+                "warnings",
+                "-o",
+                bin_file.to_str().expect("rs bin utf8"),
+                rs_file.to_str().expect("rs file utf8"),
+            ])
+            .output()
+            .expect("compile rust");
+        let _ = std::fs::remove_file(&rs_file);
+        assert!(
+            comp.status.success(),
+            "rustc failed for {tag}: {}\n{rs_src}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = Command::new(&bin_file).output().expect("run rust binary");
+        let _ = std::fs::remove_file(&bin_file);
+        assert!(run.status.success(), "rust runtime failure for {tag}");
+        let got: Vec<f32> = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("parse rust output float"))
+            .collect();
+        assert_eq!(got.len(), out_len, "Rust output len mismatch for {tag}");
+        for (i, (a, b)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= tol,
+                "Rust parity mismatch at {tag}[{i}]: {a} vs {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_phase6_ssa_identifier_collision_safety() {
+    let mlir = concat!(
+        "module @colliding_ssa {\n",
+        "  func.func @forward(",
+        "%i: tensor<2x2xf32>, ",
+        "%v_i: tensor<2x2xf32>, ",
+        "%m: tensor<2x2xf32>, ",
+        "%acc: tensor<2x2xf32>, ",
+        "%x: tensor<1x2x2x1xf32>",
+        ") -> tensor<2x2xf32> {\n",
+        "    %dot = stablehlo.dot_general %i, %v_i ",
+        ": (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>\n",
+        "    %sum = stablehlo.add %dot, %m : tensor<2x2xf32>\n",
+        "    %im = stablehlo.composite %x ",
+        "{name = \"castforge.im2col\", kh = 2 : i64, kw = 2 : i64, ",
+        "stride_h = 1 : i64, stride_w = 1 : i64, pad_h = 0 : i64, ",
+        "pad_w = 0 : i64, oh = 1 : i64, ow = 1 : i64} ",
+        ": (tensor<1x2x2x1xf32>) -> tensor<1x4xf32>\n",
+        "    %im_sum = stablehlo.reduce %im, %acc ",
+        "{dimensions = [1], reducer = \"stablehlo.add\"} ",
+        ": (tensor<1x4xf32>, tensor<2x2xf32>) -> tensor<1xf32>\n",
+        "    %k = stablehlo.constant dense<0.5> : tensor<2x2xf32>\n",
+        "    %zero = stablehlo.constant dense<0.0> : tensor<2x2xf32>\n",
+        "    %col = stablehlo.add %sum, %acc : tensor<2x2xf32>\n",
+        "    %b_im = stablehlo.broadcast_in_dim %im_sum, dims = [0] ",
+        ": (tensor<1xf32>) -> tensor<2x2xf32>\n",
+        "    %with_k = stablehlo.add %k, %zero : tensor<2x2xf32>\n",
+        "    %col_k = stablehlo.add %col, %with_k : tensor<2x2xf32>\n",
+        "    %out = stablehlo.add %col_k, %b_im : tensor<2x2xf32>\n",
+        "    func.return %out : tensor<2x2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let inputs = vec![
+        vec![1.0, 2.0, 3.0, 4.0],
+        vec![0.5, -1.0, 1.5, 2.0],
+        vec![0.1, 0.2, 0.3, 0.4],
+        vec![1.0, 0.0, 0.0, 1.0],
+        vec![2.0, -0.5, 1.0, 3.0],
+    ];
+    verify_compiled_c_and_rust_parity("ssa_collision", mlir, &inputs, 4, 1e-4);
+}
+
+#[test]
+fn test_phase6_heap_arena_fallback_and_per_op_config_isolation() {
+    use std::process::Command;
+
+    // 1. Small workspace preserves stack allocation without <stdlib.h>
+    let small_mlir = r#"
+module @small_ws {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %a = stablehlo.exponential %x : tensor<4xf32>
+    %b = stablehlo.tanh %a : tensor<4xf32>
+    func.return %b : tensor<4xf32>
+  }
+}
+"#;
+    let small_mod = parse_mlir(small_mlir).expect("parse small_ws");
+    let small_c = generate_code(&small_mod, CodegenTarget::C).expect("small c");
+    assert!(!small_c.contains("#include <stdlib.h>"));
+    assert!(small_c.contains("float arena["));
+
+    // 2. Large workspace (> 65_536 f32 elements) uses heap calloc/free in C and vec! in Rust
+    let large_mlir = r#"
+module @large_ws {
+  func.func @forward(%x: tensor<300x300xf32>) -> tensor<300xf32> {
+    %c0 = stablehlo.constant dense<0.0> : tensor<f32>
+    %a = stablehlo.tanh %x : tensor<300x300xf32>
+    %b = stablehlo.add %a, %x : tensor<300x300xf32>
+    %r = stablehlo.reduce %b, %c0 {dimensions = [1], reducer = "stablehlo.add"}
+      : (tensor<300x300xf32>, tensor<f32>) -> tensor<300xf32>
+    func.return %r : tensor<300xf32>
+  }
+}
+"#;
+    let large_mod = parse_mlir(large_mlir).expect("parse large_ws");
+    let large_c = generate_code(&large_mod, CodegenTarget::C).expect("large c");
+    let large_rs = generate_code(&large_mod, CodegenTarget::Rust).expect("large rs");
+    assert!(large_c.contains("#include <stdlib.h>"));
+    assert!(large_c.contains("(float*)calloc("));
+    assert!(large_c.contains("free(arena);"));
+    assert!(large_rs.contains("vec![0.0_f32;"));
+
+    let large_in = vec![vec![0.25_f32; 90_000]];
+    let large_expected = &evaluate_module(&large_mod, &large_in).expect("eval large")[0];
+    let pid = std::process::id();
+    if Command::new("cc").arg("--version").output().is_ok() {
+        let harness = format!(
+            "#include <stdio.h>\n{large_c}\n\
+             int main(void) {{\n\
+               float* x = (float*)calloc(90000, sizeof(float));\n\
+               for (int idx_i = 0; idx_i < 90000; ++idx_i) x[idx_i] = 0.25f;\n\
+               float out[300] = {{0}};\n\
+               forward(x, out);\n\
+               printf(\"%.5f %.5f\\n\", out[0], out[299]);\n\
+               free(x);\n\
+               return 0;\n\
+             }}\n"
+        );
+        let c_file = std::env::temp_dir().join(format!("cf_p6_{pid}_large.c"));
+        let bin_file = std::env::temp_dir().join(format!("cf_p6_{pid}_large_c.out"));
+        std::fs::write(&c_file, harness).expect("write large c");
+        let comp = Command::new("cc")
+            .args([
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Werror",
+                "-o",
+                bin_file.to_str().expect("bin"),
+                c_file.to_str().expect("c"),
+                "-lm",
+            ])
+            .output()
+            .expect("cc large");
+        let _ = std::fs::remove_file(&c_file);
+        assert!(
+            comp.status.success(),
+            "large cc failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = Command::new(&bin_file).output().expect("run large c");
+        let _ = std::fs::remove_file(&bin_file);
+        assert!(run.status.success());
+        let nums: Vec<f32> = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("float"))
+            .collect();
+        assert!((nums[0] - large_expected[0]).abs() < 1e-3);
+        assert!((nums[1] - large_expected[299]).abs() < 1e-3);
+    }
+    if Command::new("rustc").arg("--version").output().is_ok() {
+        let harness = format!(
+            "{large_rs}\n\
+             fn main() {{\n\
+                 let x = vec![0.25_f32; 90000];\n\
+                 let arr: &[f32; 90000] = x.as_slice().try_into().expect(\"len\");\n\
+                 let out = forward(arr);\n\
+                 println!(\"{{:.5}} {{:.5}}\", out[0], out[299]);\n\
+             }}\n"
+        );
+        let rs_file = std::env::temp_dir().join(format!("cf_p6_{pid}_large.rs"));
+        let bin_file = std::env::temp_dir().join(format!("cf_p6_{pid}_large_rs.out"));
+        std::fs::write(&rs_file, harness).expect("write large rs");
+        let comp = Command::new("rustc")
+            .args([
+                "--edition",
+                "2021",
+                "-D",
+                "warnings",
+                "-o",
+                bin_file.to_str().expect("bin"),
+                rs_file.to_str().expect("rs"),
+            ])
+            .output()
+            .expect("rustc large");
+        let _ = std::fs::remove_file(&rs_file);
+        assert!(
+            comp.status.success(),
+            "large rustc failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = Command::new(&bin_file).output().expect("run large rs");
+        let _ = std::fs::remove_file(&bin_file);
+        assert!(run.status.success());
+        let nums: Vec<f32> = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("float"))
+            .collect();
+        assert!((nums[0] - large_expected[0]).abs() < 1e-3);
+        assert!((nums[1] - large_expected[299]).abs() < 1e-3);
+    }
+
+    // 3. Per-op schedule isolation: loop_split_k on first dot_general must not leak to second
+    let iso_mlir = concat!(
+        "module @per_op_iso {\n",
+        "  func.func @forward(%a: tensor<2x4xf32>, %b: tensor<4x2xf32>) -> tensor<2x2xf32> {\n",
+        "    %d0 = stablehlo.dot_general %a, %b {loop_split_k = 2 : i64} ",
+        ": (tensor<2x4xf32>, tensor<4x2xf32>) -> tensor<2x2xf32>\n",
+        "    %d1 = stablehlo.dot_general %d0, %a ",
+        ": (tensor<2x2xf32>, tensor<2x4xf32>) -> tensor<2x4xf32>\n",
+        "    %c0 = stablehlo.constant dense<0.0> : tensor<f32>\n",
+        "    %r = stablehlo.reduce %d1, %c0 {dimensions = [1], reducer = \"stablehlo.add\"} ",
+        ": (tensor<2x4xf32>, tensor<f32>) -> tensor<2xf32>\n",
+        "    %out = stablehlo.broadcast_in_dim %r, dims = [0] ",
+        ": (tensor<2xf32>) -> tensor<2x2xf32>\n",
+        "    func.return %out : tensor<2x2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let iso_mod = parse_mlir(iso_mlir).expect("parse iso_mlir");
+    let iso_c = generate_code(&iso_mod, CodegenTarget::C).expect("iso c");
+    let iso_rs = generate_code(&iso_mod, CodegenTarget::Rust).expect("iso rs");
+    assert_eq!(iso_c.matches("loop:split_k").count(), 1);
+    assert_eq!(iso_rs.matches("loop:split_k").count(), 1);
+}
+
+#[test]
+fn test_phase6_nd_reduce_scatter_conv_dot_reverse_compiled_parity() {
+    // 1. 3D middle-axis reduce [2, 3, 2] over dimensions = [1]
+    let nd_reduce_mlir = r#"
+module @nd_reduce_mod {
+  func.func @forward(%x: tensor<2x3x2xf32>) -> tensor<2x2xf32> {
+    %c0 = stablehlo.constant dense<0.0> : tensor<f32>
+    %r = stablehlo.reduce %x, %c0 {dimensions = [1], reducer = "stablehlo.add"}
+      : (tensor<2x3x2xf32>, tensor<f32>) -> tensor<2x2xf32>
+    func.return %r : tensor<2x2xf32>
+  }
+}
+"#;
+    let nd_in = vec![(1..=12).map(|v| v as f32).collect::<Vec<_>>()];
+    verify_compiled_c_and_rust_parity("nd_reduce", nd_reduce_mlir, &nd_in, 4, 1e-5);
+
+    // 2. Scatter with add update_computation
+    let scatter_add_mlir = r#"
+module @scatter_add_mod {
+  func.func @forward(%idx: tensor<2xf32>, %upd: tensor<2x2xf32>) -> tensor<3x2xf32> {
+    %tbl = stablehlo.constant dense<[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]> : tensor<3x2xf32>
+    %res = "stablehlo.scatter"(%tbl, %idx, %upd) {update_computation = "add"}
+      : (tensor<3x2xf32>, tensor<2xf32>, tensor<2x2xf32>) -> tensor<3x2xf32>
+    func.return %res : tensor<3x2xf32>
+  }
+}
+"#;
+    verify_compiled_c_and_rust_parity(
+        "scatter_add",
+        scatter_add_mlir,
+        &[vec![0.0, 2.0], vec![10.0, 20.0, 30.0, 40.0]],
+        6,
+        1e-5,
+    );
+
+    // 3. 4D Convolution with stride, padding, dilation, and feature_group_count = 2
+    let conv_attr_mlir = concat!(
+        "module @conv_attr_mod {\n",
+        "  func.func @forward(",
+        "%x: tensor<1x3x3x2xf32>, %w: tensor<2x2x1x2xf32>",
+        ") -> tensor<1x2x2x2xf32> {\n",
+        "    %y = \"stablehlo.convolution\"(%x, %w) {",
+        "window_strides = array<i64: 1, 1>, ",
+        "padding = array<i64: 1, 1, 1, 1>, ",
+        "rhs_dilation = array<i64: 2, 2>, ",
+        "feature_group_count = 2 : i64",
+        "} : (tensor<1x3x3x2xf32>, tensor<2x2x1x2xf32>) -> tensor<1x2x2x2xf32>\n",
+        "    func.return %y : tensor<1x2x2x2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let conv_x: Vec<f32> = (1..=18).map(|v| v as f32 * 0.25).collect();
+    let conv_w = vec![1.0, -1.0, 0.5, 2.0, -0.5, 1.5, 0.25, -0.75];
+    verify_compiled_c_and_rust_parity("conv4d_attr", conv_attr_mlir, &[conv_x, conv_w], 8, 1e-4);
+
+    // 4. 2D DotGeneral with lhs_contracting_dimensions = [0] + 2D reverse over axis 1
+    let dot_rev_mlir = concat!(
+        "module @dot_rev_mod {\n",
+        "  func.func @forward(",
+        "%a: tensor<3x2xf32>, %b: tensor<3x2xf32>",
+        ") -> tensor<2x2xf32> {\n",
+        "    %d = stablehlo.dot_general %a, %b {",
+        "lhs_contracting_dimensions = array<i64: 0>, ",
+        "rhs_contracting_dimensions = array<i64: 0>",
+        "} : (tensor<3x2xf32>, tensor<3x2xf32>) -> tensor<2x2xf32>\n",
+        "    %rev = \"stablehlo.reverse\"(%d) {dimensions = array<i64: 1>} ",
+        ": (tensor<2x2xf32>) -> tensor<2x2xf32>\n",
+        "    func.return %rev : tensor<2x2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let a = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let b = vec![0.5, 1.0, -1.0, 2.0, 1.5, -0.5];
+    verify_compiled_c_and_rust_parity("dot_lhs0_rev", dot_rev_mlir, &[a, b], 4, 1e-5);
+
+    // 5. Batched 3D DotGeneral [2, 3, 2] x [2, 3, 4] contracting axis 1
+    let bdot_mlir = concat!(
+        "module @bdot_mod {\n",
+        "  func.func @forward(",
+        "%a: tensor<2x3x2xf32>, %b: tensor<2x3x4xf32>",
+        ") -> tensor<2x2x4xf32> {\n",
+        "    %d = stablehlo.dot_general %a, %b {",
+        "lhs_batching_dimensions = array<i64: 0>, ",
+        "rhs_batching_dimensions = array<i64: 0>, ",
+        "lhs_contracting_dimensions = array<i64: 1>, ",
+        "rhs_contracting_dimensions = array<i64: 1>",
+        "} : (tensor<2x3x2xf32>, tensor<2x3x4xf32>) -> tensor<2x2x4xf32>\n",
+        "    func.return %d : tensor<2x2x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let ba: Vec<f32> = (1..=12).map(|v| v as f32 * 0.25).collect();
+    let bb: Vec<f32> = (1..=24).map(|v| (v as f32 - 12.0) * 0.1).collect();
+    verify_compiled_c_and_rust_parity("bdot_lhs_cfirst", bdot_mlir, &[ba, bb], 16, 1e-4);
+}

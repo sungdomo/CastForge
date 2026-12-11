@@ -1,7 +1,7 @@
 //! Code generation target configuration ([`CodegenTarget`], [`SimdIsa`], [`TargetConfig`]).
 
 use super::*;
-use crate::ir::{Dim, Module, TensorType, ValueId};
+use crate::ir::{Attribute, Dim, Module, Operation, TensorType, ValueId};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -172,6 +172,8 @@ impl crate::ir::Translator for MemoryPlanTranslator {
     }
 }
 
+pub(crate) const STACK_ARENA_MAX_ELEMS: usize = 65_536;
+
 pub(crate) fn is_codegen_reserved_word(s: &str) -> bool {
     matches!(
         s,
@@ -180,6 +182,79 @@ pub(crate) fn is_codegen_reserved_word(s: &str) -> bool {
             | "output_0"
             | "idx"
             | "gid"
+            | "i"
+            | "j"
+            | "k"
+            | "m"
+            | "n"
+            | "o"
+            | "r"
+            | "c"
+            | "b"
+            | "s"
+            | "w"
+            | "d"
+            | "e"
+            | "h"
+            | "q"
+            | "v"
+            | "y"
+            | "g"
+            | "batch"
+            | "row"
+            | "col"
+            | "acc"
+            | "acc0"
+            | "acc_parts"
+            | "total"
+            | "m0"
+            | "n0"
+            | "k0"
+            | "k_start"
+            | "k_end"
+            | "k_base"
+            | "m_min"
+            | "m_max"
+            | "kd"
+            | "qi"
+            | "kj"
+            | "o_acc"
+            | "m_prev"
+            | "m_new"
+            | "l_prev"
+            | "lse"
+            | "alpha"
+            | "beta"
+            | "max_v"
+            | "mean"
+            | "var_s"
+            | "sum"
+            | "sq"
+            | "inv"
+            | "val"
+            | "act"
+            | "gate"
+            | "g_act"
+            | "gelu_g"
+            | "up"
+            | "gv"
+            | "xv"
+            | "qval"
+            | "rot"
+            | "a_val"
+            | "w_val"
+            | "out"
+            | "oy"
+            | "ox"
+            | "co"
+            | "ky"
+            | "kx"
+            | "iy"
+            | "ix"
+            | "ci"
+            | "ih"
+            | "iw"
+            | "valid"
             | "for"
             | "while"
             | "if"
@@ -720,12 +795,11 @@ pub(crate) fn value_ident(
         *counter += 1;
         format!("v_{counter}")
     };
-    let ident = if names.values().any(|existing| existing == &base) {
+    let mut ident = base.clone();
+    while names.values().any(|existing| existing == &ident) {
         *counter += 1;
-        format!("{base}_{counter}")
-    } else {
-        base
-    };
+        ident = format!("{base}_{counter}");
+    }
     names.insert(val_id, ident.clone());
     ident
 }
@@ -747,6 +821,117 @@ pub(crate) fn tensor_shape_dims(t: &TensorType) -> Vec<usize> {
             _ => 1,
         })
         .collect()
+}
+
+pub(crate) fn compute_strides(dims: &[usize]) -> Vec<usize> {
+    let mut strides = vec![1usize; dims.len()];
+    for d in (0..dims.len().saturating_sub(1)).rev() {
+        strides[d] = strides[d + 1] * dims[d + 1].max(1);
+    }
+    strides
+}
+
+pub(crate) fn conv2d_params(op: &Operation) -> (usize, usize, isize, isize, usize, usize, usize) {
+    let (sh, sw) = if let Some(arr) = op
+        .attributes
+        .get("window_strides")
+        .and_then(|a| a.as_int_slice())
+    {
+        let h = arr.first().copied().unwrap_or(1).max(1) as usize;
+        let w = arr.get(1).copied().unwrap_or(h as i64).max(1) as usize;
+        (h, w)
+    } else {
+        let h = match op.attributes.get("stride_h") {
+            Some(Attribute::Int(v)) => (*v).max(1) as usize,
+            _ => 1,
+        };
+        let w = match op.attributes.get("stride_w") {
+            Some(Attribute::Int(v)) => (*v).max(1) as usize,
+            _ => h,
+        };
+        (h, w)
+    };
+    let (ph, pw) = if let Some(arr) = op.attributes.get("padding").and_then(|a| a.as_int_slice()) {
+        if arr.len() >= 4 {
+            (arr[0].max(0) as isize, arr[2].max(0) as isize)
+        } else if arr.len() >= 2 {
+            (arr[0].max(0) as isize, arr[1].max(0) as isize)
+        } else if let Some(&v) = arr.first() {
+            let p = v.max(0) as isize;
+            (p, p)
+        } else {
+            (0, 0)
+        }
+    } else {
+        let h = match op.attributes.get("pad_h") {
+            Some(Attribute::Int(v)) => (*v).max(0) as isize,
+            _ => 0,
+        };
+        let w = match op.attributes.get("pad_w") {
+            Some(Attribute::Int(v)) => (*v).max(0) as isize,
+            _ => h,
+        };
+        (h, w)
+    };
+    let (dh, dw) = if let Some(arr) = op
+        .attributes
+        .get("rhs_dilation")
+        .and_then(|a| a.as_int_slice())
+    {
+        let h = arr.first().copied().unwrap_or(1).max(1) as usize;
+        let w = arr.get(1).copied().unwrap_or(h as i64).max(1) as usize;
+        (h, w)
+    } else {
+        let h = match op.attributes.get("dilation_h") {
+            Some(Attribute::Int(v)) => (*v).max(1) as usize,
+            _ => 1,
+        };
+        let w = match op.attributes.get("dilation_w") {
+            Some(Attribute::Int(v)) => (*v).max(1) as usize,
+            _ => h,
+        };
+        (h, w)
+    };
+    let groups = match op.attributes.get("feature_group_count") {
+        Some(Attribute::Int(v)) => (*v).max(1) as usize,
+        _ => 1,
+    };
+    (sh, sw, ph, pw, dh, dw, groups)
+}
+
+pub(crate) fn scatter_update_kind(module: &Module, op: &Operation) -> &'static str {
+    let classify = |s: &str| -> Option<&'static str> {
+        let lower = s.to_ascii_lowercase();
+        if lower.contains("add") {
+            Some("add")
+        } else if lower.contains("maximum") || lower.contains("max") {
+            Some("max")
+        } else if lower.contains("minimum") || lower.contains("min") {
+            Some("min")
+        } else if lower.contains("multiply") || lower.contains("mul") {
+            Some("mul")
+        } else {
+            None
+        }
+    };
+    if let Some(s) = op
+        .attributes
+        .get("update_computation")
+        .and_then(|a| a.as_str())
+        && let Some(kind) = classify(s)
+    {
+        return kind;
+    }
+    for &reg_id in &op.regions {
+        for &blk_id in &module.regions[reg_id].blocks {
+            for &sub_id in &module.blocks[blk_id].ops {
+                if let Some(kind) = classify(&module.ops[sub_id].name.name) {
+                    return kind;
+                }
+            }
+        }
+    }
+    "assign"
 }
 
 pub(crate) fn matmul_dims_ex(

@@ -11,7 +11,6 @@ use std::collections::HashMap;
 
 /// Lowers a tensor-level CastForge [`Module`] into a progressive [`LoopModule`].
 pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModule {
-    let mod_config = base_config.with_module_attributes(module);
     let mem_plan = build_memory_plan(module);
     let mod_name = module
         .name
@@ -21,6 +20,7 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
 
     for fn_op_id in module.functions() {
         let fn_op = &module.ops[fn_op_id];
+        let fn_config = base_config.with_op_attributes(fn_op);
         let fn_name = sanitize_ident(
             fn_op
                 .attributes
@@ -73,9 +73,9 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
                             lower: 0,
                             upper: r_len,
                             step: 1,
-                            parallel: mod_config.parallel,
-                            vectorized: mod_config.vectorize,
-                            unroll: mod_config.unroll_factor,
+                            parallel: fn_config.parallel,
+                            vectorized: fn_config.vectorize,
+                            unroll: fn_config.unroll_factor,
                             body: vec![LoopStmt::Assign {
                                 dst: out_buf.clone(),
                                 index: "idx".to_string(),
@@ -99,7 +99,7 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
                 .as_tensor()
                 .map(tensor_shape_dims)
                 .unwrap_or_else(|| vec![len]);
-            let cfg = mod_config.with_op_attributes(op);
+            let cfg = fn_config.with_op_attributes(op);
 
             if let Some(alloc) = mem_plan.allocation_for(res_val) {
                 if let (Some(slot), Some(off)) = (alloc.arena_slot, alloc.arena_offset) {

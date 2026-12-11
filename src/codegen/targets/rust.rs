@@ -6,9 +6,10 @@ use super::rust_composites::{
     emit_rust_layernorm, emit_rust_qmatmul, emit_rust_residual_rmsnorm,
 };
 use crate::codegen::{
-    GemmLoopOrder, MemoryPlan, SimdIsa, TargetConfig, build_function_memory_plan,
-    build_memory_plan, format_rust_f32, matmul_dims_ex, sanitize_ident, tensor_len,
-    tensor_shape_dims, value_ident,
+    GemmLoopOrder, MemoryPlan, STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig,
+    build_function_memory_plan, build_memory_plan, compute_strides, conv2d_params, format_rust_f32,
+    matmul_dims_ex, sanitize_ident, scatter_update_kind, tensor_len, tensor_shape_dims,
+    value_ident,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -100,7 +101,7 @@ pub fn emit_rust_module_with_config(module: &Module, base_cfg: &TargetConfig) ->
     }
 
     for fn_op_id in module.functions() {
-        emit_rust_func(module, fn_op_id, config, &mut out)?;
+        emit_rust_func(module, fn_op_id, base_cfg, &mut out)?;
     }
 
     Ok(out)
@@ -155,6 +156,8 @@ fn emit_rust_func(
     let plan = build_function_memory_plan(module, fn_op_id);
     let plan = &plan;
     let fn_op = &module.ops[fn_op_id];
+    let fn_cfg = config.with_op_attributes(fn_op);
+    let config = &fn_cfg;
     let fn_name = sanitize_ident(
         fn_op
             .attributes
@@ -197,7 +200,13 @@ fn emit_rust_func(
     )?;
 
     let arena_elems = plan.arena_f32_len();
-    if arena_elems > 0 {
+    if arena_elems > STACK_ARENA_MAX_ELEMS {
+        writeln!(
+            out,
+            "    let mut arena = vec![0.0_f32; {arena_elems}]; // {} B heap activation workspace",
+            plan.arena_workspace_bytes
+        )?;
+    } else if arena_elems > 0 {
         writeln!(
             out,
             "    let mut arena = [0.0_f32; {arena_elems}]; // {} B shared activation workspace",
@@ -560,10 +569,15 @@ fn emit_rust_hlo_op(
                  .clamp(0, {}) as usize;",
                 (num_rows as isize) - 1
             )?;
-            writeln!(
-                out,
-                "        for c in 0..{row_width} {{ {dst_rc} = {upd_e}; }}"
-            )?;
+            let kind = scatter_update_kind(module, op);
+            let upd_stmt = match kind {
+                "add" => format!("{dst_rc} += {upd_e};"),
+                "mul" => format!("{dst_rc} *= {upd_e};"),
+                "max" => format!("{dst_rc} = {dst_rc}.max({upd_e});"),
+                "min" => format!("{dst_rc} = {dst_rc}.min({upd_e});"),
+                _ => format!("{dst_rc} = {upd_e};"),
+            };
+            writeln!(out, "        for c in 0..{row_width} {{ {upd_stmt} }}")?;
             writeln!(out, "    }}")?;
         }
         StableHloOp::Transpose {
@@ -703,11 +717,60 @@ fn emit_rust_hlo_op(
             let in_len = tensor_len(module, inputs[0]);
             let inner = (in_len / res_len.max(1)).max(1);
             let init0 = r_idx(module, plan, init_values[0], "0", names, counter);
-            let src_idx = if in_dims.len() == 2 && dimensions.as_slice() == [0] {
-                format!("k * {res_len} + o")
-            } else {
-                format!("o * {inner} + k")
-            };
+            let reduce_dim0 = in_dims.len() == 2 && dimensions.as_slice() == [0];
+            let is_trailing = !dimensions.is_empty()
+                && in_dims.len() >= dimensions.len()
+                && dimensions
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &d)| d as usize == in_dims.len() - dimensions.len() + i);
+            let (outer_k, src_idx) =
+                if dimensions.is_empty() || in_dims.len() < 2 || reduce_dim0 || is_trailing {
+                    let idx_s = if reduce_dim0 {
+                        format!("k * {res_len} + o")
+                    } else {
+                        format!("o * {inner} + k")
+                    };
+                    (inner, idx_s)
+                } else {
+                    let kept_axes: Vec<usize> = (0..in_dims.len())
+                        .filter(|d| !dimensions.contains(&(*d as i64)))
+                        .collect();
+                    let red_axes: Vec<usize> = (0..in_dims.len())
+                        .filter(|d| dimensions.contains(&(*d as i64)))
+                        .collect();
+                    let in_strides = compute_strides(&in_dims);
+                    let kept_dims: Vec<usize> = kept_axes.iter().map(|&d| in_dims[d]).collect();
+                    let out_strides = compute_strides(&kept_dims);
+                    let red_dims: Vec<usize> = red_axes.iter().map(|&d| in_dims[d]).collect();
+                    let red_strides = compute_strides(&red_dims);
+                    let red_total: usize = red_dims.iter().product::<usize>().max(1);
+                    let mut terms = Vec::new();
+                    for (pos, &ax) in kept_axes.iter().enumerate() {
+                        let dim = in_dims[ax].max(1);
+                        if dim > 1 {
+                            terms.push(format!(
+                                "((o / {}) % {dim}) * {}",
+                                out_strides[pos], in_strides[ax]
+                            ));
+                        }
+                    }
+                    for (pos, &ax) in red_axes.iter().enumerate() {
+                        let dim = in_dims[ax].max(1);
+                        if dim > 1 {
+                            terms.push(format!(
+                                "((k / {}) % {dim}) * {}",
+                                red_strides[pos], in_strides[ax]
+                            ));
+                        }
+                    }
+                    let idx_s = if terms.is_empty() {
+                        "0".to_string()
+                    } else {
+                        terms.join(" + ")
+                    };
+                    (red_total, idx_s)
+                };
             let src = r_idx(module, plan, inputs[0], &src_idx, names, counter);
             let dst = r_idx(module, plan, res_val, "o", names, counter);
             let red_op = reducer_op.as_deref().unwrap_or("add");
@@ -722,7 +785,7 @@ fn emit_rust_hlo_op(
             };
             writeln!(out, "    for o in 0..{res_len} {{")?;
             writeln!(out, "        let mut acc = {init0};")?;
-            writeln!(out, "        for k in 0..{inner} {{")?;
+            writeln!(out, "        for k in 0..{outer_k} {{")?;
             writeln!(out, "            {red_stmt}")?;
             writeln!(out, "        }}")?;
             writeln!(out, "        {dst} = acc;")?;
@@ -761,6 +824,11 @@ fn emit_rust_hlo_op(
                 let rhs_total: usize = rhs_dims.iter().product::<usize>().max(1);
                 let m = (lhs_total / (batch_count * k).max(1)).max(1);
                 let n = (rhs_total / (batch_count * k).max(1)).max(1);
+                let lhs_contract_first = dims
+                    .lhs_contracting_dimensions
+                    .last()
+                    .copied()
+                    .is_some_and(|d| !lhs_dims.is_empty() && (d as usize) + 2 == lhs_dims.len());
                 let rhs_contract_last = dims
                     .rhs_contracting_dimensions
                     .last()
@@ -769,19 +837,17 @@ fn emit_rust_hlo_op(
                 let a_bs = m * k;
                 let b_bs = k * n;
                 let c_bs = m * n;
+                let a_idx = if lhs_contract_first {
+                    format!("batch * {a_bs} + k * {m} + m")
+                } else {
+                    format!("batch * {a_bs} + m * {k} + k")
+                };
                 let b_idx = if rhs_contract_last {
                     format!("batch * {b_bs} + n * {k} + k")
                 } else {
                     format!("batch * {b_bs} + k * {n} + n")
                 };
-                let a = r_idx(
-                    module,
-                    plan,
-                    lhs,
-                    &format!("batch * {a_bs} + m * {k} + k"),
-                    names,
-                    counter,
-                );
+                let a = r_idx(module, plan, lhs, &a_idx, names, counter);
                 let b = r_idx(module, plan, rhs, &b_idx, names, counter);
                 let dst = r_idx(
                     module,
@@ -801,6 +867,37 @@ fn emit_rust_hlo_op(
                 )?;
                 writeln!(out, "                {dst} = acc;")?;
                 writeln!(out, "            }}")?;
+                writeln!(out, "        }}")?;
+                writeln!(out, "    }}")?;
+            } else if dims.lhs_contracting_dimensions == [0] {
+                let packed = dims.rhs_contracting_dimensions == [1];
+                let k = *lhs_dims.first().unwrap_or(&1);
+                let m = *lhs_dims.get(1).unwrap_or(&1);
+                let n = if packed {
+                    *rhs_dims.first().unwrap_or(&1)
+                } else {
+                    *rhs_dims.get(1).unwrap_or(&1)
+                };
+                let b_idx = if packed {
+                    format!("n * {k} + k")
+                } else {
+                    format!("k * {n} + n")
+                };
+                let a = r_idx(module, plan, lhs, &format!("k * {m} + m"), names, counter);
+                let b = r_idx(module, plan, rhs, &b_idx, names, counter);
+                let dst = r_idx(
+                    module,
+                    plan,
+                    res_val,
+                    &format!("m * {n} + n"),
+                    names,
+                    counter,
+                );
+                writeln!(out, "    for m in 0..{m} {{")?;
+                writeln!(out, "        for n in 0..{n} {{")?;
+                writeln!(out, "            let mut acc = 0.0_f32;")?;
+                writeln!(out, "            for k in 0..{k} {{ acc += {a} * {b}; }}")?;
+                writeln!(out, "            {dst} = acc;")?;
                 writeln!(out, "        }}")?;
                 writeln!(out, "    }}")?;
             } else {
@@ -1390,11 +1487,11 @@ fn emit_rust_hlo_op(
                 let src = r_idx(module, plan, inputs[0], "i", names, counter);
                 let dst = r_idx(module, plan, res_val, "i", names, counter);
                 writeln!(out, "    for i in 0..{res_len} {{")?;
-                writeln!(out, "        let x = {src};")?;
+                writeln!(out, "        let xv = {src};")?;
                 writeln!(
                     out,
-                    "        {dst} = 0.5_f32 * x * \
-                     (1.0_f32 + (0.79788456_f32 * (x + 0.044715_f32 * x * x * x)).tanh());"
+                    "        {dst} = 0.5_f32 * xv * \
+                     (1.0_f32 + (0.79788456_f32 * (xv + 0.044715_f32 * xv * xv * xv)).tanh());"
                 )?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_geglu" && inputs.len() >= 2 {
@@ -1554,8 +1651,8 @@ fn emit_rust_hlo_op(
                 );
                 writeln!(out, "    for b in 0..{n} {{")?;
                 writeln!(out, "        for y in 0..{oh} {{")?;
-                writeln!(out, "            for x in 0..{ow} {{")?;
-                writeln!(out, "                let row = (b * {oh} + y) * {ow} + x;")?;
+                writeln!(out, "            for ox in 0..{ow} {{")?;
+                writeln!(out, "                let row = (b * {oh} + y) * {ow} + ox;")?;
                 writeln!(out, "                for r in 0..{kh} {{")?;
                 writeln!(out, "                    for s in 0..{kw} {{")?;
                 writeln!(
@@ -1564,7 +1661,7 @@ fn emit_rust_hlo_op(
                 )?;
                 writeln!(
                     out,
-                    "                        let iw = (x * {sw} + s) as isize - {pw};"
+                    "                        let iw = (ox * {sw} + s) as isize - {pw};"
                 )?;
                 writeln!(
                     out,
@@ -1984,37 +2081,25 @@ fn emit_rust_hlo_op(
                 .unwrap_or_else(|| vec![1, 1, 1, 1]);
             if in_dims.len() == 4 && w_dims.len() == 4 && out_dims.len() == 4 {
                 let (b_sz, ih, iw, ic) = (in_dims[0], in_dims[1], in_dims[2], in_dims[3]);
-                let (kh, kw, _, oc) = (w_dims[0], w_dims[1], w_dims[2], w_dims[3]);
+                let (kh, kw, w_ic, oc) = (w_dims[0], w_dims[1], w_dims[2], w_dims[3]);
                 let (_, oh, ow, _) = (out_dims[0], out_dims[1], out_dims[2], out_dims[3]);
-                let sh = match op.attributes.get("stride_h") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
+                let (sh, sw, ph, pw, dh, dw, groups) = conv2d_params(op);
+                let g = groups.min(ic.max(1)).min(oc.max(1)).max(1);
+                let ic_g = w_ic.max(1).min((ic / g).max(1));
+                let oc_g = (oc / g).max(1);
+                let src_idx = if g > 1 {
+                    format!(
+                        "((b * {ih} + iy as usize) * {iw} + ix as usize) * {ic} + grp * {ic_g} + ci"
+                    )
+                } else {
+                    format!("((b * {ih} + iy as usize) * {iw} + ix as usize) * {ic} + ci")
                 };
-                let sw = match op.attributes.get("stride_w") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => sh,
-                };
-                let ph = match op.attributes.get("pad_h") {
-                    Some(Attribute::Int(v)) => (*v).max(0) as isize,
-                    _ => 0,
-                };
-                let pw = match op.attributes.get("pad_w") {
-                    Some(Attribute::Int(v)) => (*v).max(0) as isize,
-                    _ => ph,
-                };
-                let src = r_idx(
-                    module,
-                    plan,
-                    lhs,
-                    &format!("((b * {ih} + iy as usize) * {iw} + ix as usize) * {ic} + ci"),
-                    names,
-                    counter,
-                );
+                let src = r_idx(module, plan, lhs, &src_idx, names, counter);
                 let flt = r_idx(
                     module,
                     plan,
                     rhs,
-                    &format!("((ky * {kw} + kx) * {ic} + ci) * {oc} + co"),
+                    &format!("((ky * {kw} + kx) * {w_ic} + ci) * {oc} + co"),
                     names,
                     counter,
                 );
@@ -2030,25 +2115,30 @@ fn emit_rust_hlo_op(
                 writeln!(out, "        for oy in 0..{oh} {{")?;
                 writeln!(out, "            for ox in 0..{ow} {{")?;
                 writeln!(out, "                for co in 0..{oc} {{")?;
+                if g > 1 {
+                    writeln!(out, "                    let grp = co / {oc_g};")?;
+                }
                 writeln!(out, "                    let mut acc = 0.0_f32;")?;
                 writeln!(out, "                    for ky in 0..{kh} {{")?;
                 writeln!(out, "                        for kx in 0..{kw} {{")?;
                 writeln!(
                     out,
-                    "                            let iy = (oy * {sh} + ky) as isize - {ph};"
+                    "                            let iy = (oy * {sh} + ky * {dh}) as isize - {ph};"
                 )?;
                 writeln!(
                     out,
-                    "                            let ix = (ox * {sw} + kx) as isize - {pw};"
+                    "                            let ix = (ox * {sw} + kx * {dw}) as isize - {pw};"
                 )?;
                 writeln!(
                     out,
                     "                            if iy >= 0 && (iy as usize) < {ih} \
                      && ix >= 0 && (ix as usize) < {iw} {{"
                 )?;
+                let ci_lim = if g > 1 { ic_g } else { ic };
                 writeln!(
                     out,
-                    "                                for ci in 0..{ic} {{ acc += {src} * {flt}; }}"
+                    "                                for ci in 0..{ci_lim} \
+                     {{ acc += {src} * {flt}; }}"
                 )?;
                 writeln!(out, "                            }}")?;
                 writeln!(out, "                        }}")?;
@@ -2061,21 +2151,15 @@ fn emit_rust_hlo_op(
             } else {
                 let k_len = tensor_len(module, rhs).max(1);
                 let in_len = tensor_len(module, lhs).max(1);
-                let src = r_idx(
-                    module,
-                    plan,
-                    lhs,
-                    &format!("(i + k) % {in_len}"),
-                    names,
-                    counter,
-                );
+                let src = r_idx(module, plan, lhs, "i + k", names, counter);
                 let flt = r_idx(module, plan, rhs, "k", names, counter);
                 let dst = r_idx(module, plan, res_val, "i", names, counter);
                 writeln!(out, "    for i in 0..{res_len} {{")?;
                 writeln!(out, "        let mut acc = 0.0_f32;")?;
                 writeln!(
                     out,
-                    "        for k in 0..{k_len} {{ acc += {src} * {flt}; }}"
+                    "        for k in 0..{k_len} {{ \
+                     if i + k < {in_len} {{ acc += {src} * {flt}; }} }}"
                 )?;
                 writeln!(out, "        {dst} = acc;")?;
                 writeln!(out, "    }}")?;
@@ -2094,14 +2178,40 @@ fn emit_rust_hlo_op(
         StableHloOp::Other { op_name } => match op_name.as_str() {
             "reverse" if !op.operands.is_empty() => {
                 let src_len = tensor_len(module, op.operands[0]).max(1);
-                let src = r_idx(
-                    module,
-                    plan,
-                    op.operands[0],
-                    &format!("{src_len} - 1 - (i % {src_len})"),
-                    names,
-                    counter,
-                );
+                let in_dims = module.values[op.operands[0]]
+                    .ty
+                    .as_tensor()
+                    .map(tensor_shape_dims)
+                    .unwrap_or_else(|| vec![src_len]);
+                let rev_dims: Vec<usize> = op
+                    .attributes
+                    .get("dimensions")
+                    .and_then(|a| a.as_int_slice())
+                    .map(|s| s.iter().filter_map(|&d| usize::try_from(d).ok()).collect())
+                    .unwrap_or_default();
+                let idx_expr = if in_dims.len() >= 2 && !rev_dims.is_empty() {
+                    let strides = compute_strides(&in_dims);
+                    let mut terms = Vec::with_capacity(in_dims.len());
+                    for (ax, (&dim, &st)) in in_dims.iter().zip(&strides).enumerate() {
+                        let d_len = dim.max(1);
+                        if d_len > 1 {
+                            if rev_dims.contains(&ax) {
+                                terms
+                                    .push(format!("({d_len} - 1 - ((i / {st}) % {d_len})) * {st}"));
+                            } else {
+                                terms.push(format!("((i / {st}) % {d_len}) * {st}"));
+                            }
+                        }
+                    }
+                    if terms.is_empty() {
+                        "0".to_string()
+                    } else {
+                        terms.join(" + ")
+                    }
+                } else {
+                    format!("{src_len} - 1 - (i % {src_len})")
+                };
+                let src = r_idx(module, plan, op.operands[0], &idx_expr, names, counter);
                 let dst = r_idx(module, plan, res_val, "i", names, counter);
                 writeln!(out, "    for i in 0..{res_len} {{ {dst} = {src}; }}")?;
             }

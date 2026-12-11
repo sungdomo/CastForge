@@ -1,8 +1,10 @@
 //! Reference IR interpreter (`evaluate_module`, `evaluate_function`) and numerical verification /
 //! pass bisection engine (`verify_module_numerics`, `bisect_module_snapshots`).
 
-use crate::codegen::{tensor_len, tensor_shape_dims};
-use crate::ir::{DType, Module, OpId, ValueId};
+use crate::codegen::{
+    compute_strides, conv2d_params, scatter_update_kind, tensor_len, tensor_shape_dims,
+};
+use crate::ir::{DType, Module, OpId, Operation, ValueId};
 use crate::stablehlo::StableHloOp;
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
@@ -579,6 +581,7 @@ fn eval_stablehlo_op(
                 .unwrap_or_else(|| vec![res_len, 1]);
             let num_rows = (*dst_dims.first().unwrap_or(&1)).max(1);
             let row_width = (res_len / num_rows).max(1);
+            let kind = scatter_update_kind(module, op);
             for (k, &raw_idx) in indices.iter().enumerate() {
                 let row = (raw_idx.round() as isize).clamp(0, (num_rows as isize) - 1) as usize;
                 let dst_base = row * row_width;
@@ -587,7 +590,13 @@ fn eval_stablehlo_op(
                     if let (Some(dst_elem), Some(&u_val)) =
                         (out_v.get_mut(dst_base + c), upd.get(src_base + c))
                     {
-                        *dst_elem = u_val;
+                        match kind {
+                            "add" => *dst_elem += u_val,
+                            "mul" => *dst_elem *= u_val,
+                            "max" => *dst_elem = dst_elem.max(u_val),
+                            "min" => *dst_elem = dst_elem.min(u_val),
+                            _ => *dst_elem = u_val,
+                        }
                     }
                 }
             }
@@ -921,30 +930,72 @@ fn eval_stablehlo_op(
                 .unwrap_or(0.0);
             let inner = (inp.len() / res_len.max(1)).max(1);
             let reduce_dim0 = in_dims.len() == 2 && dimensions.as_slice() == [0];
+            let is_trailing = !dimensions.is_empty()
+                && in_dims.len() >= dimensions.len()
+                && dimensions
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &d)| d as usize == in_dims.len() - dimensions.len() + i);
             let red_op = reducer_op.as_deref().unwrap_or("add");
-            (0..res_len)
-                .map(|o| {
-                    let mut acc = init;
-                    for k in 0..inner {
-                        let idx = if reduce_dim0 {
-                            k * res_len + o
-                        } else {
-                            o * inner + k
-                        };
-                        let v = *inp.get(idx).unwrap_or(&0.0);
-                        if red_op.contains("maximum") || red_op.contains("max") {
-                            acc = acc.max(v);
-                        } else if red_op.contains("minimum") || red_op.contains("min") {
-                            acc = acc.min(v);
-                        } else if red_op.contains("multiply") || red_op.contains("mul") {
-                            acc *= v;
-                        } else {
-                            acc += v;
+            let apply_red = |acc: f32, v: f32| -> f32 {
+                if red_op.contains("maximum") || red_op.contains("max") {
+                    acc.max(v)
+                } else if red_op.contains("minimum") || red_op.contains("min") {
+                    acc.min(v)
+                } else if red_op.contains("multiply") || red_op.contains("mul") {
+                    acc * v
+                } else {
+                    acc + v
+                }
+            };
+            if dimensions.is_empty() || in_dims.len() < 2 || reduce_dim0 || is_trailing {
+                (0..res_len)
+                    .map(|o| {
+                        let mut acc = init;
+                        for k in 0..inner {
+                            let idx = if reduce_dim0 {
+                                k * res_len + o
+                            } else {
+                                o * inner + k
+                            };
+                            acc = apply_red(acc, *inp.get(idx).unwrap_or(&0.0));
                         }
-                    }
-                    acc
-                })
-                .collect()
+                        acc
+                    })
+                    .collect()
+            } else {
+                let kept_axes: Vec<usize> = (0..in_dims.len())
+                    .filter(|d| !dimensions.contains(&(*d as i64)))
+                    .collect();
+                let red_axes: Vec<usize> = (0..in_dims.len())
+                    .filter(|d| dimensions.contains(&(*d as i64)))
+                    .collect();
+                let in_strides = compute_strides(&in_dims);
+                let kept_dims: Vec<usize> = kept_axes.iter().map(|&d| in_dims[d]).collect();
+                let out_strides = compute_strides(&kept_dims);
+                let red_dims: Vec<usize> = red_axes.iter().map(|&d| in_dims[d]).collect();
+                let red_strides = compute_strides(&red_dims);
+                let red_total: usize = red_dims.iter().product::<usize>().max(1);
+                (0..res_len)
+                    .map(|o| {
+                        let mut base = 0usize;
+                        for (pos, &ax) in kept_axes.iter().enumerate() {
+                            let dim = in_dims[ax].max(1);
+                            base += ((o / out_strides[pos]) % dim) * in_strides[ax];
+                        }
+                        let mut acc = init;
+                        for k in 0..red_total {
+                            let mut idx = base;
+                            for (pos, &ax) in red_axes.iter().enumerate() {
+                                let dim = in_dims[ax].max(1);
+                                idx += ((k / red_strides[pos]) % dim) * in_strides[ax];
+                            }
+                            acc = apply_red(acc, *inp.get(idx).unwrap_or(&0.0));
+                        }
+                        acc
+                    })
+                    .collect()
+            }
         }
         StableHloOp::DotGeneral {
             lhs,
@@ -967,7 +1018,7 @@ fn eval_stablehlo_op(
             eval_dot_general(module, lhs, rhs, res_val, &dims, packed, &get_v)
         }
         StableHloOp::Convolution { lhs, rhs, .. } => {
-            eval_conv_2d(module, lhs, rhs, res_len, &get_v)
+            eval_conv_2d(module, op, lhs, rhs, res_val, res_len, &get_v)
         }
         StableHloOp::Composite { name, inputs, .. } => {
             if name == "castforge.fused_add_max" && inputs.len() == 3 {
@@ -1358,15 +1409,25 @@ fn eval_stablehlo_op(
                 }
                 out
             } else if name == "castforge.im2col" && !inputs.is_empty() {
+                let in_dims = module.values[inputs[0]]
+                    .ty
+                    .as_tensor()
+                    .map(tensor_shape_dims)
+                    .unwrap_or_default();
+                let (def_h, def_w, def_c) = match in_dims.as_slice() {
+                    [_, h, w, c] => (*h, *w, *c),
+                    [h, w, c] => (*h, *w, *c),
+                    _ => (1, 1, 1),
+                };
                 let get_i = |k: &str, def: usize| -> usize {
                     match op.attributes.get(k) {
                         Some(crate::ir::Attribute::Int(v)) if *v > 0 => *v as usize,
                         _ => def,
                     }
                 };
-                let h_in = get_i("h_in", 1);
-                let w_in = get_i("w_in", 1);
-                let c_in = get_i("c_in", 1);
+                let h_in = get_i("h_in", def_h);
+                let w_in = get_i("w_in", def_w);
+                let c_in = get_i("c_in", def_c);
                 let kh = get_i("kh", 1);
                 let kw = get_i("kw", 1);
                 eval_im2col_raw(&get_v(inputs[0]), h_in, w_in, c_in, kh, kw, res_len)
@@ -1458,8 +1519,40 @@ fn eval_stablehlo_op(
             }
             "reverse" if !op.operands.is_empty() => {
                 let mut v = get_v(op.operands[0]);
-                v.reverse();
-                v
+                let in_dims = module.values[op.operands[0]]
+                    .ty
+                    .as_tensor()
+                    .map(tensor_shape_dims)
+                    .unwrap_or_else(|| vec![v.len().max(1)]);
+                let rev_dims: Vec<usize> = op
+                    .attributes
+                    .get("dimensions")
+                    .and_then(|a| a.as_int_slice())
+                    .map(|s| s.iter().filter_map(|&d| usize::try_from(d).ok()).collect())
+                    .unwrap_or_default();
+                if in_dims.len() >= 2 && !rev_dims.is_empty() {
+                    let strides = compute_strides(&in_dims);
+                    let total = v.len().max(res_len);
+                    (0..res_len)
+                        .map(|i| {
+                            let mut src_idx = 0usize;
+                            for (ax, (&dim, &st)) in in_dims.iter().zip(&strides).enumerate() {
+                                let d_len = dim.max(1);
+                                let coord = (i / st) % d_len;
+                                let src_coord = if rev_dims.contains(&ax) {
+                                    d_len - 1 - coord
+                                } else {
+                                    coord
+                                };
+                                src_idx += src_coord * st;
+                            }
+                            *v.get(src_idx % total.max(1)).unwrap_or(&0.0)
+                        })
+                        .collect()
+                } else {
+                    v.reverse();
+                    v
+                }
             }
             "all_reduce" | "all_gather" | "reduce_scatter" | "collective_permute"
                 if !op.operands.is_empty() =>
@@ -1541,7 +1634,8 @@ fn eval_dot_general(
             .as_tensor()
             .map(|t| t.rank())
             .unwrap_or(2);
-        if lhs_rank <= 2 && rhs_rank <= 2 {
+        let lhs_transposed = dims.lhs_contracting_dimensions == [0];
+        if lhs_rank <= 2 && rhs_rank <= 2 && !lhs_transposed {
             return eval_matmul_2d(module, lhs, rhs, packed_rhs_2d, get_v);
         }
     }
@@ -1580,6 +1674,11 @@ fn eval_dot_general(
     let rhs_total: usize = rhs_dims.iter().product::<usize>().max(1);
     let m = (lhs_total / (batch_count * k).max(1)).max(1);
     let n = (rhs_total / (batch_count * k).max(1)).max(1);
+    let lhs_contract_first = dims
+        .lhs_contracting_dimensions
+        .last()
+        .copied()
+        .is_some_and(|d| !lhs_dims.is_empty() && (d as usize) + 2 == lhs_dims.len());
     let rhs_contract_last = dims
         .rhs_contracting_dimensions
         .last()
@@ -1600,7 +1699,12 @@ fn eval_dot_general(
             for col in 0..n {
                 let mut acc = 0.0_f32;
                 for kk in 0..k {
-                    let a_val = *a.get(a_base + row * k + kk).unwrap_or(&0.0);
+                    let a_idx = if lhs_contract_first {
+                        a_base + kk * m + row
+                    } else {
+                        a_base + row * k + kk
+                    };
+                    let a_val = *a.get(a_idx).unwrap_or(&0.0);
                     let b_idx = if rhs_contract_last {
                         b_base + col * k + kk
                     } else {
@@ -1783,8 +1887,10 @@ fn eval_im2col_raw(
 
 fn eval_conv_2d(
     module: &Module,
+    op: &Operation,
     lhs: ValueId,
     rhs: ValueId,
+    res_val: ValueId,
     res_len: usize,
     get_v: &dyn Fn(ValueId) -> Vec<f32>,
 ) -> Vec<f32> {
@@ -1798,8 +1904,61 @@ fn eval_conv_2d(
         .as_tensor()
         .map(tensor_shape_dims)
         .unwrap_or_else(|| vec![1, 1]);
+    let out_dims = module.values[res_val]
+        .ty
+        .as_tensor()
+        .map(tensor_shape_dims)
+        .unwrap_or_else(|| vec![res_len]);
     if lhs_dims.len() == 2 && rhs_dims.len() == 2 && lhs_dims[1] == rhs_dims[0] {
         return eval_matmul_2d(module, lhs, rhs, false, get_v);
+    }
+    if lhs_dims.len() == 4 && rhs_dims.len() == 4 && out_dims.len() == 4 {
+        let (b_sz, ih, iw, ic) = (lhs_dims[0], lhs_dims[1], lhs_dims[2], lhs_dims[3]);
+        let (kh, kw, w_ic, oc) = (rhs_dims[0], rhs_dims[1], rhs_dims[2], rhs_dims[3]);
+        let (_, oh, ow, _) = (out_dims[0], out_dims[1], out_dims[2], out_dims[3]);
+        let (sh, sw, ph, pw, dh, dw, groups) = conv2d_params(op);
+        let g = groups.min(ic.max(1)).min(oc.max(1)).max(1);
+        let ic_g = w_ic.max(1).min((ic / g).max(1));
+        let oc_g = (oc / g).max(1);
+        let lhs_all = get_v(lhs);
+        let w = get_v(rhs);
+        let mut out = vec![0.0_f32; res_len];
+        for b in 0..b_sz {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    for co in 0..oc {
+                        let grp = co / oc_g;
+                        let in_c_base = grp * ic_g;
+                        let mut acc = 0.0_f32;
+                        for ky in 0..kh {
+                            let iy = (oy * sh + ky * dh) as isize - ph;
+                            if iy < 0 || (iy as usize) >= ih {
+                                continue;
+                            }
+                            for kx in 0..kw {
+                                let ix = (ox * sw + kx * dw) as isize - pw;
+                                if ix < 0 || (ix as usize) >= iw {
+                                    continue;
+                                }
+                                for ci in 0..ic_g {
+                                    let a_idx = ((b * ih + iy as usize) * iw + ix as usize) * ic
+                                        + in_c_base
+                                        + ci;
+                                    let w_idx = ((ky * kw + kx) * w_ic + ci) * oc + co;
+                                    acc += *lhs_all.get(a_idx).unwrap_or(&0.0)
+                                        * *w.get(w_idx).unwrap_or(&0.0);
+                                }
+                            }
+                        }
+                        let o_idx = ((b * oh + oy) * ow + ox) * oc + co;
+                        if let Some(dst) = out.get_mut(o_idx) {
+                            *dst = acc;
+                        }
+                    }
+                }
+            }
+        }
+        return out;
     }
     let n_batch = if lhs_dims.len() == 4 {
         lhs_dims[0].max(1)
