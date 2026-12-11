@@ -1,7 +1,7 @@
 //! Compile-time constant folding and conditional constant propagation (`fold-constants`).
 
 use crate::ir::{
-    Attribute, Dim, Module, OpId, OpName, ValueDef, ValueId, format_dense_f32_literal,
+    Attribute, DType, Dim, Module, OpId, OpName, ValueDef, ValueId, format_dense_f32_literal,
 };
 use crate::passes::{Pass, PassResult, SimplifyAlgebraicPass};
 use crate::stablehlo::StableHloOp;
@@ -105,8 +105,8 @@ pub(crate) fn try_fold_constant_op(
                     FoldConstantsPass::const_splat(module, *rhs),
                 ) {
                     let cond = match direction.as_str() {
-                        "EQ" => (a - b).abs() < 1e-7,
-                        "NE" => (a - b).abs() >= 1e-7,
+                        "EQ" => a == b,
+                        "NE" => a != b,
                         "LT" => a < b,
                         "LE" => a <= b,
                         "GT" => a > b,
@@ -227,7 +227,14 @@ pub(crate) fn try_fold_constant_op(
             .map(|v| (result, v.into_iter().map(|x| x.exp()).collect())),
         StableHloOp::Tanh { operand, result } => FoldConstantsPass::const_f32_vec(module, operand)
             .map(|v| (result, v.into_iter().map(|x| x.tanh()).collect())),
-        StableHloOp::Convert { operand, result } | StableHloOp::Reshape { operand, result } => {
+        StableHloOp::Convert { operand, result } => {
+            if module.values[operand].ty == module.values[result].ty {
+                FoldConstantsPass::const_f32_vec(module, operand).map(|v| (result, v))
+            } else {
+                None
+            }
+        }
+        StableHloOp::Reshape { operand, result } => {
             FoldConstantsPass::const_f32_vec(module, operand).map(|v| (result, v))
         }
         StableHloOp::Transpose {
@@ -264,6 +271,10 @@ pub(crate) fn try_fold_constant_op(
 
     if let Some((res_val, vals)) = folded_vec
         && let Some(tensor_ty) = module.values[res_val].ty.as_tensor().cloned()
+        && matches!(
+            tensor_ty.dtype,
+            DType::F32 | DType::F16 | DType::BF16 | DType::F64
+        )
     {
         let raw_literal = format_dense_f32_literal(&vals, &tensor_ty.shape);
         let mut attrs = IndexMap::new();

@@ -205,7 +205,14 @@ fn run_smoothquant(
             let Some(op) = module.ops.get(op_id).cloned() else {
                 continue;
             };
-            if !op.is_op("stablehlo", "constant") || op.results.is_empty() {
+            if !op.is_op("stablehlo", "constant")
+                || op.results.is_empty()
+                || op
+                    .attributes
+                    .get("castforge.quant_scheme")
+                    .and_then(|a| a.as_str())
+                    == Some("smoothquant")
+            {
                 continue;
             }
             let res_id = op.results[0];
@@ -538,13 +545,21 @@ impl Pass for QuantizeGroupwisePass {
                     };
                     scales.push(scale);
                     for &v in chunk {
-                        let eff_scale = if self.awq_salient && v.abs() >= salient_thresh {
-                            scale * 0.5
+                        let q = if self.awq_salient && v.abs() >= salient_thresh {
+                            let sal_qmin = qmin * 4.0;
+                            let sal_qmax = qmax * 4.0;
+                            let eff_scale = if group_max < 1e-12 {
+                                1.0
+                            } else {
+                                group_max / sal_qmax
+                            };
+                            let qv = (v / eff_scale).round().clamp(sal_qmin, sal_qmax);
+                            qv * eff_scale
                         } else {
-                            scale
+                            let qv = (v / scale).round().clamp(qmin, qmax);
+                            qv * scale
                         };
-                        let q = (v / eff_scale).round().clamp(qmin, qmax);
-                        deq_f32.push(q * eff_scale);
+                        deq_f32.push(q);
                     }
                 }
 
@@ -698,6 +713,7 @@ impl Pass for QuantizeFp8Pass {
                     continue;
                 };
 
+                let is_e5m2 = fmt_str == "fp8_e5m2";
                 let mut deq_f32 = Vec::with_capacity(num_elems);
                 for chunk in raw_f32.chunks(bsize) {
                     let amax = chunk.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
@@ -707,13 +723,17 @@ impl Pass for QuantizeFp8Pass {
                     } else {
                         raw_scale
                     };
-                    let step = (fp8_max / grid_steps).max(1e-6);
                     for &v in chunk {
                         let scaled = (v / scale).clamp(-fp8_max, fp8_max);
-                        let q = (scaled / step).round() * step;
+                        let q = if is_e5m2 {
+                            round_fp8_mantissa(scaled, 2, -14, fp8_max)
+                        } else {
+                            round_fp8_mantissa(scaled, 3, -6, fp8_max)
+                        };
                         deq_f32.push(q * scale);
                     }
                 }
+                let _ = grid_steps;
 
                 let ssa = module.values[res_id].ssa_name.clone();
                 let new_val = module.tensor_store.update_f32_constant(
@@ -751,4 +771,22 @@ impl Pass for QuantizeFp8Pass {
             ops_created: 0,
         })
     }
+}
+
+fn round_fp8_mantissa(val: f32, mantissa_bits: u32, min_exp: i32, max_val: f32) -> f32 {
+    if !val.is_finite() || val == 0.0 {
+        return 0.0;
+    }
+    let sign = val.signum();
+    let abs_v = val.abs().min(max_val);
+    let min_normal = 2.0_f32.powi(min_exp);
+    let q = if abs_v < min_normal {
+        let sub_step = 2.0_f32.powi(min_exp - mantissa_bits as i32);
+        (abs_v / sub_step).round() * sub_step
+    } else {
+        let exp = abs_v.log2().floor() as i32;
+        let step = 2.0_f32.powi(exp - mantissa_bits as i32);
+        (abs_v / step).round() * step
+    };
+    (sign * q).max(-max_val).min(max_val)
 }

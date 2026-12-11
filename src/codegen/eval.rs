@@ -74,9 +74,25 @@ pub fn compare_output_tensors(
         ));
     }
 
+    let (max_abs_diff, has_non_finite_mismatch, checked) =
+        compute_slice_max_abs_diff(out_before, out_after)?;
+
+    Ok(NumericVerificationReport {
+        passed: !has_non_finite_mismatch && max_abs_diff <= tolerance,
+        max_abs_diff,
+        tolerance,
+        num_outputs_checked: checked,
+    })
+}
+
+pub(crate) fn compute_slice_max_abs_diff(
+    before_outputs: &[Vec<f32>],
+    after_outputs: &[Vec<f32>],
+) -> Result<(f32, bool, usize)> {
     let mut max_abs_diff = 0.0_f32;
+    let mut has_non_finite_mismatch = false;
     let mut checked = 0usize;
-    for (a, b) in out_before.iter().zip(out_after.iter()) {
+    for (a, b) in before_outputs.iter().zip(after_outputs.iter()) {
         if a.len() != b.len() {
             return Err(anyhow!(
                 "Output tensor shape mismatch: before len={} vs after len={}",
@@ -85,20 +101,19 @@ pub fn compare_output_tensors(
             ));
         }
         for (&x, &y) in a.iter().zip(b.iter()) {
-            let diff = (x - y).abs();
-            if diff > max_abs_diff {
-                max_abs_diff = diff;
+            if x.is_nan() || y.is_nan() || ((!x.is_finite() || !y.is_finite()) && x != y) {
+                has_non_finite_mismatch = true;
+                max_abs_diff = f32::INFINITY;
+            } else if x.is_finite() && y.is_finite() {
+                let diff = (x - y).abs();
+                if diff > max_abs_diff {
+                    max_abs_diff = diff;
+                }
             }
             checked += 1;
         }
     }
-
-    Ok(NumericVerificationReport {
-        passed: max_abs_diff <= tolerance,
-        max_abs_diff,
-        tolerance,
-        num_outputs_checked: checked,
-    })
+    Ok((max_abs_diff, has_non_finite_mismatch, checked))
 }
 
 /// Numerical verification result for a single step in [`bisect_module_snapshots`].
@@ -430,7 +445,7 @@ fn eval_stablehlo_op(
         StableHloOp::Subtract { lhs, rhs, .. } => eval_bin(lhs, rhs, |a, b| a - b),
         StableHloOp::Multiply { lhs, rhs, .. } => eval_bin(lhs, rhs, |a, b| a * b),
         StableHloOp::Divide { lhs, rhs, .. } => {
-            eval_bin(lhs, rhs, |a, b| if b.abs() > 1e-12 { a / b } else { 0.0 })
+            eval_bin(lhs, rhs, |a, b| if b == 0.0 { 0.0 } else { a / b })
         }
         StableHloOp::Maximum { lhs, rhs, .. } => eval_bin(lhs, rhs, f32::max),
         StableHloOp::Minimum { lhs, rhs, .. } => eval_bin(lhs, rhs, f32::min),
@@ -462,7 +477,7 @@ fn eval_stablehlo_op(
                 .map(|i| {
                     let lo = mn.get(i).or_else(|| mn.first()).copied().unwrap_or(0.0);
                     let hi = mx.get(i).or_else(|| mx.first()).copied().unwrap_or(0.0);
-                    x.get(i).copied().unwrap_or(0.0).clamp(lo, hi)
+                    x.get(i).copied().unwrap_or(0.0).max(lo).min(hi)
                 })
                 .collect()
         }
@@ -854,8 +869,8 @@ fn eval_stablehlo_op(
                     let a = lv.get(i % l_len).copied().unwrap_or(0.0);
                     let b = rv.get(i % r_len).copied().unwrap_or(0.0);
                     let cond = match direction.as_str() {
-                        "EQ" => (a - b).abs() < 1e-7,
-                        "NE" => (a - b).abs() >= 1e-7,
+                        "EQ" => a == b,
+                        "NE" => a != b,
                         "LT" => a < b,
                         "LE" => a <= b,
                         "GT" => a > b,
@@ -1437,7 +1452,7 @@ fn eval_stablehlo_op(
                     .map(|i| {
                         let lo = mn.get(i).or_else(|| mn.first()).copied().unwrap_or(0.0);
                         let hi = mx.get(i).or_else(|| mx.first()).copied().unwrap_or(0.0);
-                        x[i].clamp(lo, hi)
+                        x[i].max(lo).min(hi)
                     })
                     .collect()
             }
@@ -1710,10 +1725,10 @@ fn eval_fused_loop_chain(
                 "subtract" => a0 - a1,
                 "multiply" => a0 * a1,
                 "divide" => {
-                    if a1.abs() > 1e-12 {
-                        a0 / a1
-                    } else {
+                    if a1 == 0.0 {
                         0.0
+                    } else {
+                        a0 / a1
                     }
                 }
                 "maximum" => a0.max(a1),
@@ -1786,6 +1801,11 @@ fn eval_conv_2d(
     if lhs_dims.len() == 2 && rhs_dims.len() == 2 && lhs_dims[1] == rhs_dims[0] {
         return eval_matmul_2d(module, lhs, rhs, false, get_v);
     }
+    let n_batch = if lhs_dims.len() == 4 {
+        lhs_dims[0].max(1)
+    } else {
+        1
+    };
     let (h_in, w_in, c_in) = match lhs_dims.as_slice() {
         [h, w, c] => (*h, *w, *c),
         [_, h, w, c] => (*h, *w, *c),
@@ -1801,18 +1821,26 @@ fn eval_conv_2d(
         }
         _ => (1, 1, c_in, 1),
     };
-    let m_patches = (res_len / c_out.max(1)).max(1);
-    let patches = eval_im2col_raw(&get_v(lhs), h_in, w_in, c_in, kh, kw, m_patches * k_total);
+    let m_patches = ((res_len / n_batch) / c_out.max(1)).max(1);
+    let lhs_all = get_v(lhs);
+    let batch_in_stride = h_in * w_in * c_in;
+    let batch_out_stride = m_patches * c_out;
     let w = get_v(rhs);
     let mut out = vec![0.0_f32; res_len];
-    for p in 0..m_patches {
-        for co in 0..c_out {
-            let mut acc = 0.0_f32;
-            for k in 0..k_total {
-                acc += patches[p * k_total + k] * w[k * c_out + co];
-            }
-            if p * c_out + co < out.len() {
-                out[p * c_out + co] = acc;
+    for b in 0..n_batch {
+        let in_start = b * batch_in_stride;
+        let in_slice = lhs_all.get(in_start..).unwrap_or(&[]);
+        let patches = eval_im2col_raw(in_slice, h_in, w_in, c_in, kh, kw, m_patches * k_total);
+        for p in 0..m_patches {
+            for co in 0..c_out {
+                let mut acc = 0.0_f32;
+                for k in 0..k_total {
+                    acc += patches[p * k_total + k] * w[k * c_out + co];
+                }
+                let out_idx = b * batch_out_stride + p * c_out + co;
+                if out_idx < out.len() {
+                    out[out_idx] = acc;
+                }
             }
         }
     }

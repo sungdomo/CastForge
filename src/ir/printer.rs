@@ -170,7 +170,10 @@ impl<'a> MlirPrinter<'a> {
             } else {
                 write!(out, "stablehlo.constant")?;
             }
-        } else if op.is_op("stablehlo", "transpose") && op.results.len() == 1 {
+        } else if op.is_op("stablehlo", "transpose")
+            && op.operands.len() == 1
+            && op.results.len() == 1
+        {
             let in_ty = &operand_types[0];
             let out_ty = &result_types[0];
             let dims = op
@@ -192,19 +195,28 @@ impl<'a> MlirPrinter<'a> {
             )?;
             self.print_extra_attrs(out, &op.attributes, &["permutation"])?;
             write!(out, " : ({in_ty}) -> {out_ty}")?;
-        } else if op.is_op("stablehlo", "reshape") && op.results.len() == 1 {
+        } else if op.is_op("stablehlo", "reshape")
+            && op.operands.len() == 1
+            && op.results.len() == 1
+        {
             let in_ty = &operand_types[0];
             let out_ty = &result_types[0];
             write!(out, "stablehlo.reshape {}", operand_names.join(", "))?;
             self.print_extra_attrs(out, &op.attributes, &[])?;
             write!(out, " : ({in_ty}) -> {out_ty}")?;
-        } else if op.is_op("stablehlo", "convert") && op.results.len() == 1 {
+        } else if op.is_op("stablehlo", "convert")
+            && op.operands.len() == 1
+            && op.results.len() == 1
+        {
             let in_ty = &operand_types[0];
             let out_ty = &result_types[0];
             write!(out, "stablehlo.convert {}", operand_names.join(", "))?;
             self.print_extra_attrs(out, &op.attributes, &[])?;
             write!(out, " : ({in_ty}) -> {out_ty}")?;
-        } else if op.is_op("stablehlo", "uniform_dequantize") && op.results.len() == 1 {
+        } else if op.is_op("stablehlo", "uniform_dequantize")
+            && op.operands.len() == 1
+            && op.results.len() == 1
+        {
             let in_ty = &operand_types[0];
             let out_ty = &result_types[0];
             write!(
@@ -255,7 +267,10 @@ impl<'a> MlirPrinter<'a> {
             )?;
             self.print_extra_attrs(out, &op.attributes, &["reducer", "dimensions"])?;
             write!(out, " : ({in0}, {in1}) -> {res0}")?;
-        } else if op.is_op("stablehlo", "broadcast_in_dim") && op.results.len() == 1 {
+        } else if op.is_op("stablehlo", "broadcast_in_dim")
+            && op.operands.len() == 1
+            && op.results.len() == 1
+        {
             let in_ty = &operand_types[0];
             let out_ty = &result_types[0];
             let dims = op
@@ -365,21 +380,6 @@ impl<'a> MlirPrinter<'a> {
             .and_then(|a| a.as_str())
             .unwrap_or("main");
 
-        let Some(&fn_reg) = op.regions.first() else {
-            return Ok(());
-        };
-        let Some(&entry_block) = self.module.regions[fn_reg].blocks.first() else {
-            return Ok(());
-        };
-        let args = &self.module.blocks[entry_block].arguments;
-
-        let mut arg_strs = Vec::with_capacity(args.len());
-        for &arg_id in args {
-            let name = self.assign_value_name(arg_id);
-            let ty = &self.module.values[arg_id].ty;
-            arg_strs.push(format!("{name}: {ty}"));
-        }
-
         let ret_str = match op.attributes.get("function_type") {
             Some(Attribute::Type(Type::Function { results, .. })) if !results.is_empty() => {
                 if results.len() == 1 {
@@ -420,15 +420,69 @@ impl<'a> MlirPrinter<'a> {
             String::new()
         };
 
+        let Some(&fn_reg) = op.regions.first() else {
+            let decl_args = match op.attributes.get("function_type") {
+                Some(Attribute::Type(Type::Function { inputs, .. })) => inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ty)| format!("%arg{i}: {ty}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => String::new(),
+            };
+            writeln!(
+                out,
+                "{pad}func.func {vis_str}@{sym_name}({decl_args}){ret_str}{fn_attrs_str}{loc_str}"
+            )?;
+            return Ok(());
+        };
+        let blocks = self.module.regions[fn_reg].blocks.clone();
+        let Some(&entry_block) = blocks.first() else {
+            writeln!(
+                out,
+                "{pad}func.func {vis_str}@{sym_name}(){ret_str}{fn_attrs_str}{loc_str} {{}}"
+            )?;
+            return Ok(());
+        };
+        let args = &self.module.blocks[entry_block].arguments;
+
+        let mut arg_strs = Vec::with_capacity(args.len());
+        for &arg_id in args {
+            let name = self.assign_value_name(arg_id);
+            let ty = &self.module.values[arg_id].ty;
+            arg_strs.push(format!("{name}: {ty}"));
+        }
+
         writeln!(
             out,
             "{pad}func.func {vis_str}@{sym_name}({}){ret_str}{fn_attrs_str}{loc_str} {{",
             arg_strs.join(", ")
         )?;
 
-        let ops = self.module.blocks[entry_block].ops.clone();
-        for child_op in ops {
-            self.print_op(out, child_op, indent + 1)?;
+        for (blk_idx, blk_id) in blocks.into_iter().enumerate() {
+            if blk_idx > 0 {
+                let blk_label = self.module.blocks[blk_id]
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| format!("bb{blk_idx}"));
+                let blk_args = self.module.blocks[blk_id].arguments.clone();
+                let mut blk_arg_strs = Vec::with_capacity(blk_args.len());
+                for arg_id in blk_args {
+                    let name = self.assign_value_name(arg_id);
+                    let ty = &self.module.values[arg_id].ty;
+                    blk_arg_strs.push(format!("{name}: {ty}"));
+                }
+                let inner_pad = "  ".repeat(indent + 1);
+                if blk_arg_strs.is_empty() {
+                    writeln!(out, "{inner_pad}^{blk_label}:")?;
+                } else {
+                    writeln!(out, "{inner_pad}^{blk_label}({}):", blk_arg_strs.join(", "))?;
+                }
+            }
+            let ops = self.module.blocks[blk_id].ops.clone();
+            for child_op in ops {
+                self.print_op(out, child_op, indent + 1)?;
+            }
         }
 
         writeln!(out, "{pad}}}")?;

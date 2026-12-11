@@ -256,18 +256,17 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                         && is_all_reduce(prod_op)
                     {
                         let res = op.results[0];
-                        let is_sum_ar = prod_op
+                        let prod_red = prod_op
                             .attributes
                             .get("reduction")
                             .and_then(|a| a.as_str())
-                            .unwrap_or("sum")
-                            == "sum"
-                            && op
-                                .attributes
-                                .get("reduction")
-                                .and_then(|a| a.as_str())
-                                .unwrap_or("sum")
-                                == "sum";
+                            .unwrap_or("sum");
+                        let cur_red = op
+                            .attributes
+                            .get("reduction")
+                            .and_then(|a| a.as_str())
+                            .unwrap_or("sum");
+                        let is_sum_ar = prod_red == "sum" && cur_red == "sum";
                         let n_devs = op
                             .attributes
                             .get("num_devices")
@@ -278,18 +277,30 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                             })
                             .unwrap_or(devices);
                         if is_sum_ar && n_devs > 1 {
-                            if let Some(op_mut) = module.ops.get_mut(op_id) {
-                                op_mut.attributes.insert(
-                                    "castforge.coalesced_ar_scale".to_string(),
-                                    Attribute::Int(n_devs),
-                                );
+                            if op
+                                .attributes
+                                .get("castforge.coalesced_ar_scale")
+                                .and_then(|a| match a {
+                                    Attribute::Int(n) => Some(*n),
+                                    _ => None,
+                                })
+                                != Some(n_devs)
+                            {
+                                if let Some(op_mut) = module.ops.get_mut(op_id) {
+                                    op_mut.attributes.insert(
+                                        "castforge.coalesced_ar_scale".to_string(),
+                                        Attribute::Int(n_devs),
+                                    );
+                                }
+                                modified += 1;
                             }
-                            modified += 1;
                             continue;
                         }
-                        module.replace_all_uses(res, src);
-                        module.remove_op(block_id, op_id);
-                        removed += 1;
+                        if prod_red == cur_red && matches!(cur_red, "min" | "max") {
+                            module.replace_all_uses(res, src);
+                            module.remove_op(block_id, op_id);
+                            removed += 1;
+                        }
                         continue;
                     }
                 }
@@ -316,6 +327,24 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                         || !is_all_reduce(&r_op)
                         || l_op.operands.is_empty()
                         || r_op.operands.is_empty()
+                    {
+                        continue;
+                    }
+                    let l_red = l_op
+                        .attributes
+                        .get("reduction")
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("sum");
+                    let r_red = r_op
+                        .attributes
+                        .get("reduction")
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("sum");
+                    if l_red != "sum"
+                        || r_red != "sum"
+                        || l_op.attributes.get("replica_groups")
+                            != r_op.attributes.get("replica_groups")
+                        || l_op.attributes.get("num_devices") != r_op.attributes.get("num_devices")
                     {
                         continue;
                     }

@@ -2,7 +2,7 @@
 
 use crate::ir::{
     Attribute, BlockId, DType, Dim, Location, Module, OpId, OpName, Operation, TensorType, Type,
-    Value, ValueDef, ValueId,
+    Value, ValueDef, ValueId, format_dense_f32_literal,
 };
 use crate::passes::{Pass, PassResult};
 use crate::stablehlo::StableHloOp;
@@ -259,6 +259,7 @@ impl Pass for RotateHadamardPass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
+        let mut created = 0usize;
         let blocks: Vec<BlockId> = module.blocks.keys().collect();
         for block_id in blocks {
             let ops = module.block_ops(block_id);
@@ -271,6 +272,11 @@ impl Pass for RotateHadamardPass {
                     || op
                         .attributes
                         .get("castforge.hadamard_rotated")
+                        .and_then(|a| a.as_bool())
+                        == Some(true)
+                    || op
+                        .attributes
+                        .get("castforge.hadamard_matrix")
                         .and_then(|a| a.as_bool())
                         == Some(true)
                 {
@@ -289,9 +295,54 @@ impl Pass for RotateHadamardPass {
                 };
                 let k = *k_dim as usize;
                 let n = *n_dim as usize;
-                if k < 2 || n == 0 {
+                if k < 2 || n == 0 || k > 512 {
                     continue;
                 };
+                let b = self.block_size.next_power_of_two().min(k).max(2);
+                if !k.is_multiple_of(b) {
+                    continue;
+                }
+
+                // Only rotate when all consumers are compatible 2D dot_general RHS uses
+                let mut consumers = Vec::new();
+                let mut all_compatible = true;
+                for &blk_op_id in &module.blocks[block_id].ops {
+                    let blk_op = &module.ops[blk_op_id];
+                    if !blk_op.operands.contains(&res_id) {
+                        continue;
+                    }
+                    let compatible = matches!(
+                        StableHloOp::from_op(blk_op),
+                        Some(StableHloOp::DotGeneral {
+                            lhs,
+                            rhs,
+                            dimension_numbers: ref dims,
+                            ..
+                        }) if rhs == res_id
+                            && blk_op.attributes.get("packed_rhs").and_then(|a| a.as_bool())
+                                != Some(true)
+                            && dims.lhs_batching_dimensions.is_empty()
+                            && dims.rhs_batching_dimensions.is_empty()
+                            && dims.rhs_contracting_dimensions == [0]
+                            && module.values[lhs]
+                                .ty
+                                .as_tensor()
+                                .and_then(|lt| lt.shape.last())
+                                .is_some_and(|d| matches!(d, Dim::Static(kd) if *kd as usize == k))
+                    );
+                    if !compatible {
+                        all_compatible = false;
+                        break;
+                    }
+                    consumers.push(blk_op_id);
+                }
+                if !all_compatible
+                    || consumers.is_empty()
+                    || module.use_count(res_id) != consumers.len()
+                {
+                    continue;
+                }
+
                 let Some(val_attr) = op.attributes.get("value").cloned() else {
                     continue;
                 };
@@ -300,31 +351,66 @@ impl Pass for RotateHadamardPass {
                     continue;
                 };
 
-                let b = self.block_size.next_power_of_two().min(k).max(2);
-                if k.is_multiple_of(b) {
-                    let norm = 1.0_f32 / (b as f32).sqrt();
-                    for col in 0..n {
-                        for k_base in (0..k).step_by(b) {
-                            let mut buf: Vec<f32> =
-                                (0..b).map(|i| w_data[(k_base + i) * n + col]).collect();
-                            let mut h = 1;
-                            while h < b {
-                                for i in (0..b).step_by(h * 2) {
-                                    for j in i..(i + h) {
-                                        let x = buf[j];
-                                        let y = buf[j + h];
-                                        buf[j] = x + y;
-                                        buf[j + h] = x - y;
-                                    }
-                                }
-                                h *= 2;
-                            }
-                            for (i, &val) in buf.iter().enumerate() {
-                                w_data[(k_base + i) * n + col] = val * norm;
-                            }
+                let norm = 1.0_f32 / (b as f32).sqrt();
+                for col in 0..n {
+                    for k_base in (0..k).step_by(b) {
+                        let mut buf: Vec<f32> =
+                            (0..b).map(|i| w_data[(k_base + i) * n + col]).collect();
+                        fwht_in_place(&mut buf);
+                        for (i, &val) in buf.iter().enumerate() {
+                            w_data[(k_base + i) * n + col] = val * norm;
                         }
                     }
                 }
+
+                let mut h_mat = vec![0.0_f32; k * k];
+                for k_base in (0..k).step_by(b) {
+                    for r in 0..b {
+                        let mut basis = vec![0.0_f32; b];
+                        basis[r] = 1.0;
+                        fwht_in_place(&mut basis);
+                        for (c, &v) in basis.iter().enumerate() {
+                            h_mat[(k_base + r) * k + (k_base + c)] = v * norm;
+                        }
+                    }
+                }
+                let h_ty = TensorType::new(
+                    vec![Dim::Static(k as i64), Dim::Static(k as i64)],
+                    t_ty.dtype.clone(),
+                );
+                let h_lit = format_dense_f32_literal(&h_mat, &h_ty.shape);
+                let mut h_attrs = IndexMap::new();
+                h_attrs.insert(
+                    "value".to_string(),
+                    Attribute::DenseElements {
+                        ty: h_ty.clone(),
+                        raw_literal: h_lit,
+                    },
+                );
+                h_attrs.insert(
+                    "castforge.hadamard_matrix".to_string(),
+                    Attribute::Bool(true),
+                );
+                let h_const_id = module.add_operation(
+                    block_id,
+                    OpName::new("stablehlo", "constant"),
+                    SmallVec::new(),
+                    vec![(Some(format!("hadamard_{b}_{modified}")), Type::Tensor(h_ty))],
+                    h_attrs,
+                    Vec::new(),
+                    true,
+                    op.location.clone(),
+                );
+                module.blocks[block_id].ops.pop();
+                let h_val = module.ops[h_const_id].results[0];
+                if let Some(pos) = module.blocks[block_id]
+                    .ops
+                    .iter()
+                    .position(|&id| id == op_id)
+                {
+                    module.blocks[block_id].ops.insert(pos + 1, h_const_id);
+                }
+                created += 1;
 
                 let ssa = module.values[res_id].ssa_name.clone();
                 let new_val = module.tensor_store.update_f32_constant(
@@ -339,17 +425,49 @@ impl Pass for RotateHadamardPass {
                     "castforge.hadamard_rotated".to_string(),
                     Attribute::Bool(true),
                 );
-                for (_, user_op) in module.ops.iter_mut() {
-                    if user_op.operands.contains(&res_id) {
-                        user_op.attributes.insert(
-                            "castforge.hadamard_rotated".to_string(),
-                            Attribute::Bool(true),
-                        );
-                        user_op.attributes.insert(
-                            "castforge.hadamard_block".to_string(),
-                            Attribute::Int(b as i64),
-                        );
+
+                for user_id in consumers {
+                    let lhs_id = module.ops[user_id].operands[0];
+                    let lhs_ty = module.values[lhs_id].ty.clone();
+                    let mut rot_attrs = IndexMap::new();
+                    rot_attrs.insert(
+                        "lhs_contracting_dimensions".to_string(),
+                        Attribute::DenseIntArray(vec![1]),
+                    );
+                    rot_attrs.insert(
+                        "rhs_contracting_dimensions".to_string(),
+                        Attribute::DenseIntArray(vec![0]),
+                    );
+                    let x_rot_id = module.add_operation(
+                        block_id,
+                        OpName::new("stablehlo", "dot_general"),
+                        SmallVec::from_slice(&[lhs_id, h_val]),
+                        vec![(Some("x_hadamard".to_string()), lhs_ty)],
+                        rot_attrs,
+                        Vec::new(),
+                        true,
+                        module.ops[user_id].location.clone(),
+                    );
+                    module.blocks[block_id].ops.pop();
+                    let x_rot_val = module.ops[x_rot_id].results[0];
+                    if let Some(pos) = module.blocks[block_id]
+                        .ops
+                        .iter()
+                        .position(|&id| id == user_id)
+                    {
+                        module.blocks[block_id].ops.insert(pos, x_rot_id);
                     }
+                    let user_op = &mut module.ops[user_id];
+                    user_op.operands[0] = x_rot_val;
+                    user_op.attributes.insert(
+                        "castforge.hadamard_rotated".to_string(),
+                        Attribute::Bool(true),
+                    );
+                    user_op.attributes.insert(
+                        "castforge.hadamard_block".to_string(),
+                        Attribute::Int(b as i64),
+                    );
+                    created += 1;
                 }
                 modified += 1;
             }
@@ -359,8 +477,24 @@ impl Pass for RotateHadamardPass {
             changed: modified > 0,
             ops_removed: 0,
             ops_modified: modified,
-            ops_created: 0,
+            ops_created: created,
         })
+    }
+}
+
+fn fwht_in_place(buf: &mut [f32]) {
+    let n = buf.len();
+    let mut h = 1;
+    while h < n {
+        for i in (0..n).step_by(h * 2) {
+            for j in i..(i + h) {
+                let x = buf[j];
+                let y = buf[j + h];
+                buf[j] = x + y;
+                buf[j + h] = x - y;
+            }
+        }
+        h *= 2;
     }
 }
 

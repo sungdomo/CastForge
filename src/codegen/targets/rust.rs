@@ -7,7 +7,8 @@ use super::rust_composites::{
 };
 use crate::codegen::{
     GemmLoopOrder, MemoryPlan, SimdIsa, TargetConfig, build_function_memory_plan,
-    build_memory_plan, matmul_dims_ex, sanitize_ident, tensor_len, tensor_shape_dims, value_ident,
+    build_memory_plan, format_rust_f32, matmul_dims_ex, sanitize_ident, tensor_len,
+    tensor_shape_dims, value_ident,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -215,7 +216,14 @@ fn emit_rust_func(
                     writeln!(out, "    out")?;
                 } else {
                     let r_name = value_ident(module, ret_val, &mut names, &mut counter);
-                    writeln!(out, "    *{r_name}")?;
+                    if matches!(
+                        module.values[ret_val].def,
+                        crate::ir::ValueDef::BlockArgument { .. }
+                    ) {
+                        writeln!(out, "    *{r_name}")?;
+                    } else {
+                        writeln!(out, "    {r_name}")?;
+                    }
                 }
             }
             continue;
@@ -267,7 +275,7 @@ fn emit_rust_func(
                 let vals = val_attr
                     .and_then(|a| module.tensor_store.resolve_f32_attr(a, res_len))
                     .unwrap_or_else(|| vec![0.0; res_len]);
-                let elems: Vec<String> = vals.iter().map(|v| format!("{v:?}_f32")).collect();
+                let elems: Vec<String> = vals.iter().map(|v| format_rust_f32(*v)).collect();
                 writeln!(
                     out,
                     "    let {res_name}: [f32; {res_len}] = [{}];",
@@ -286,11 +294,12 @@ fn emit_rust_func(
                 }) => (scale.parse::<f32>().unwrap_or(1.0), *zero_point),
                 _ => (1.0, 0),
             };
+            let sc_s = format_rust_f32(scale);
             let dst = r_idx(module, plan, res_val, "i", &mut names, &mut counter);
             writeln!(out, "    for i in 0..{res_len} {{")?;
             writeln!(
                 out,
-                "        {dst} = ({src_name}[i] as i32 - {zp}) as f32 * {scale:?}_f32;"
+                "        {dst} = ({src_name}[i] as i32 - {zp}) as f32 * {sc_s};"
             )?;
             writeln!(out, "    }}")?;
             continue;
@@ -464,7 +473,7 @@ fn emit_rust_hlo_op(
             let hi = r_idx(module, plan, max, &format!("i % {mx_len}"), names, counter);
             let dst = r_idx(module, plan, res_val, "i", names, counter);
             writeln!(out, "    for i in 0..{res_len} {{")?;
-            writeln!(out, "        {dst} = ({x}).clamp({lo}, {hi});")?;
+            writeln!(out, "        {dst} = ({x}).max({lo}).min({hi});")?;
             writeln!(out, "    }}")?;
         }
         StableHloOp::Gather {
@@ -1269,9 +1278,10 @@ fn emit_rust_hlo_op(
                 writeln!(out, "            let v = {src};")?;
                 writeln!(out, "            sq += v * v;")?;
                 writeln!(out, "        }}")?;
+                let eps_s = format_rust_f32(eps);
                 writeln!(
                     out,
-                    "        let inv = 1.0_f32 / (sq / {cols}.0_f32 + {eps:?}_f32).sqrt();"
+                    "        let inv = 1.0_f32 / (sq / {cols}.0_f32 + {eps_s}).sqrt();"
                 )?;
                 writeln!(out, "        for c in 0..{cols} {{")?;
                 if let Some(&w_id) = inputs.get(1) {
@@ -1641,12 +1651,14 @@ fn emit_rust_hlo_op(
                 let qmax = if bits == 4 { 7.0_f32 } else { 127.0_f32 };
                 let src = r_idx(module, plan, inputs[0], "i", names, counter);
                 let dst = r_idx(module, plan, res_val, "i", names, counter);
+                let sc_s = format_rust_f32(sc);
+                let qmax_s = format_rust_f32(qmax);
                 writeln!(out, "    // [quant:w{bits}a{bits}_static(scale={sc:?})]")?;
                 writeln!(out, "    for i in 0..{res_len} {{")?;
                 writeln!(
                     out,
-                    "        {dst} = (({src}) / {sc:?}_f32).round()\
-                     .clamp(-{qmax:?}_f32, {qmax:?}_f32) * {sc:?}_f32;"
+                    "        {dst} = (({src}) / {sc_s}).round()\
+                     .max(-{qmax_s}).min({qmax_s}) * {sc_s};"
                 )?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.stream_wait" && !inputs.is_empty() {

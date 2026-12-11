@@ -390,7 +390,37 @@ fn try_fold_bn_scale(
     };
     let s_op = module.ops.get(s_op_id)?.clone();
     let mut scale_src_val = scale_val;
-    if let Some(StableHloOp::BroadcastInDim { operand, .. }) = StableHloOp::from_op(&s_op) {
+    if let Some(StableHloOp::BroadcastInDim {
+        operand,
+        broadcast_dimensions,
+        ..
+    }) = StableHloOp::from_op(&s_op)
+    {
+        let sc_in_elems = module.values[operand]
+            .ty
+            .as_tensor()
+            .and_then(|t| t.num_elements())
+            .unwrap_or(1);
+        if sc_in_elems > 1 {
+            let expected_axis = if packed_rhs {
+                0i64
+            } else {
+                (w_ty.shape.len().saturating_sub(1)) as i64
+            };
+            let out_rank = module.values[linear_val]
+                .ty
+                .as_tensor()
+                .map(|t| t.shape.len() as i64)
+                .unwrap_or(2);
+            let target_axis = if packed_rhs {
+                expected_axis
+            } else {
+                out_rank - 1
+            };
+            if !broadcast_dimensions.contains(&target_axis) {
+                return None;
+            }
+        }
         scale_src_val = operand;
     }
     let ValueDef::OpResult {
@@ -408,11 +438,27 @@ fn try_fold_bn_scale(
     let sc_attr = sc_op.attributes.get("value")?.clone();
     let sc_data = module.tensor_store.resolve_f32_attr(&sc_attr, sc_elems)?;
 
+    let is_valid_channel_scale = |out_channels: usize| -> bool {
+        if sc_data.len() == 1 || sc_data.len() == out_channels {
+            return true;
+        }
+        if sc_data.len().is_multiple_of(out_channels) {
+            let first = &sc_data[..out_channels];
+            return sc_data
+                .chunks_exact(out_channels)
+                .all(|row| row.iter().zip(first).all(|(a, b)| (a - b).abs() < 1e-6));
+        }
+        false
+    };
+
     if packed_rhs && w_ty.shape.len() == 2 {
         let out_channels = match w_ty.shape.first()? {
             Dim::Static(c) if *c > 0 => *c as usize,
             _ => return None,
         };
+        if !is_valid_channel_scale(out_channels) {
+            return None;
+        }
         let k_cols = w_elems / out_channels;
         for c in 0..out_channels {
             let s = sc_data[c % sc_data.len()];
@@ -425,7 +471,7 @@ fn try_fold_bn_scale(
             Dim::Static(c) if *c > 0 => *c as usize,
             _ => return None,
         };
-        if !w_elems.is_multiple_of(out_channels) {
+        if !w_elems.is_multiple_of(out_channels) || !is_valid_channel_scale(out_channels) {
             return None;
         }
         let rows = w_elems / out_channels;
@@ -517,6 +563,9 @@ fn try_pack_weight_at_op(
     let Some(&rhs_val) = module.ops[op_id].operands.get(1) else {
         return 0;
     };
+    if module.use_count(rhs_val) != 1 {
+        return 0;
+    }
     let ValueDef::OpResult { op: w_op_id, .. } = module.values[rhs_val].def else {
         return 0;
     };

@@ -309,16 +309,59 @@ impl Pass for DecomposeCompositesPass {
                     }
                     "castforge.fused_softmax" if !inputs.is_empty() => {
                         let x = inputs[0];
+                        let (red_ty, axis, bcast_dims) = reduced_row_type(&out_ty);
+                        let neg_inf_init =
+                            insert_scalar_const_before(module, block_id, op_id, f32::NEG_INFINITY);
+                        let mut max_attrs = IndexMap::new();
+                        max_attrs.insert(
+                            "dimensions".to_string(),
+                            Attribute::DenseIntArray(vec![axis]),
+                        );
+                        max_attrs.insert(
+                            "reducer".to_string(),
+                            Attribute::String("stablehlo.maximum".to_string()),
+                        );
+                        let max_val = insert_op_before(
+                            module,
+                            block_id,
+                            op_id,
+                            OpName::new("stablehlo", "reduce"),
+                            &[x, neg_inf_init],
+                            max_attrs,
+                            red_ty.clone(),
+                        );
+                        let mut bcast_attrs = IndexMap::new();
+                        bcast_attrs.insert(
+                            "broadcast_dimensions".to_string(),
+                            Attribute::DenseIntArray(bcast_dims),
+                        );
+                        let max_bcast = insert_op_before(
+                            module,
+                            block_id,
+                            op_id,
+                            OpName::new("stablehlo", "broadcast_in_dim"),
+                            &[max_val],
+                            bcast_attrs.clone(),
+                            out_ty.clone(),
+                        );
+                        let shifted = insert_op_before(
+                            module,
+                            block_id,
+                            op_id,
+                            OpName::new("stablehlo", "subtract"),
+                            &[x, max_bcast],
+                            IndexMap::new(),
+                            out_ty.clone(),
+                        );
                         let exp_val = insert_op_before(
                             module,
                             block_id,
                             op_id,
                             OpName::new("stablehlo", "exponential"),
-                            &[x],
+                            &[shifted],
                             IndexMap::new(),
                             out_ty.clone(),
                         );
-                        let (red_ty, axis, bcast_dims) = reduced_row_type(&out_ty);
                         let zero_init = insert_scalar_const_before(module, block_id, op_id, 0.0);
                         let mut red_attrs = IndexMap::new();
                         red_attrs.insert(
@@ -338,11 +381,6 @@ impl Pass for DecomposeCompositesPass {
                             red_attrs,
                             red_ty,
                         );
-                        let mut bcast_attrs = IndexMap::new();
-                        bcast_attrs.insert(
-                            "broadcast_dimensions".to_string(),
-                            Attribute::DenseIntArray(bcast_dims),
-                        );
                         let denom_val = insert_op_before(
                             module,
                             block_id,
@@ -356,7 +394,7 @@ impl Pass for DecomposeCompositesPass {
                         op_mut.name = OpName::new("stablehlo", "divide");
                         op_mut.operands = SmallVec::from_slice(&[exp_val, denom_val]);
                         op_mut.attributes.clear();
-                        created += 4;
+                        created += 8;
                         modified += 1;
                     }
                     "castforge.fused_rope" if inputs.len() >= 3 => {
@@ -799,16 +837,59 @@ impl Pass for DecomposeCompositesPass {
                     }
                     "castforge.fused_log_softmax" if !inputs.is_empty() => {
                         let x = inputs[0];
+                        let (red_ty, axis, bcast_dims) = reduced_row_type(&out_ty);
+                        let neg_inf_init =
+                            insert_scalar_const_before(module, block_id, op_id, f32::NEG_INFINITY);
+                        let mut max_attrs = IndexMap::new();
+                        max_attrs.insert(
+                            "dimensions".to_string(),
+                            Attribute::DenseIntArray(vec![axis]),
+                        );
+                        max_attrs.insert(
+                            "reducer".to_string(),
+                            Attribute::String("stablehlo.maximum".to_string()),
+                        );
+                        let max_val = insert_op_before(
+                            module,
+                            block_id,
+                            op_id,
+                            OpName::new("stablehlo", "reduce"),
+                            &[x, neg_inf_init],
+                            max_attrs,
+                            red_ty.clone(),
+                        );
+                        let mut bcast_attrs = IndexMap::new();
+                        bcast_attrs.insert(
+                            "broadcast_dimensions".to_string(),
+                            Attribute::DenseIntArray(bcast_dims),
+                        );
+                        let max_bcast = insert_op_before(
+                            module,
+                            block_id,
+                            op_id,
+                            OpName::new("stablehlo", "broadcast_in_dim"),
+                            &[max_val],
+                            bcast_attrs.clone(),
+                            out_ty.clone(),
+                        );
+                        let shifted = insert_op_before(
+                            module,
+                            block_id,
+                            op_id,
+                            OpName::new("stablehlo", "subtract"),
+                            &[x, max_bcast],
+                            IndexMap::new(),
+                            out_ty.clone(),
+                        );
                         let exp_val = insert_op_before(
                             module,
                             block_id,
                             op_id,
                             OpName::new("stablehlo", "exponential"),
-                            &[x],
+                            &[shifted],
                             IndexMap::new(),
                             out_ty.clone(),
                         );
-                        let (red_ty, axis, bcast_dims) = reduced_row_type(&out_ty);
                         let zero_init = insert_scalar_const_before(module, block_id, op_id, 0.0);
                         let mut red_attrs = IndexMap::new();
                         red_attrs.insert(
@@ -825,7 +906,7 @@ impl Pass for DecomposeCompositesPass {
                             op_id,
                             OpName::new("stablehlo", "reduce"),
                             &[exp_val, zero_init],
-                            red_attrs.clone(),
+                            red_attrs,
                             red_ty.clone(),
                         );
                         let log_sum = insert_op_before(
@@ -836,11 +917,6 @@ impl Pass for DecomposeCompositesPass {
                             &[sum_val],
                             IndexMap::new(),
                             red_ty,
-                        );
-                        let mut bcast_attrs = IndexMap::new();
-                        bcast_attrs.insert(
-                            "broadcast_dimensions".to_string(),
-                            Attribute::DenseIntArray(bcast_dims),
                         );
                         let lse_bcast = insert_op_before(
                             module,
@@ -853,9 +929,9 @@ impl Pass for DecomposeCompositesPass {
                         );
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "subtract");
-                        op_mut.operands = SmallVec::from_slice(&[x, lse_bcast]);
+                        op_mut.operands = SmallVec::from_slice(&[shifted, lse_bcast]);
                         op_mut.attributes.clear();
-                        created += 5;
+                        created += 9;
                         modified += 1;
                     }
                     "castforge.fma" if inputs.len() >= 3 => {

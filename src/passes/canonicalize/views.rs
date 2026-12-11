@@ -114,6 +114,9 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                             ..
                         }) = StableHloOp::from_op(prod_op)
                         && perm1.len() == current_perm.len()
+                        && current_perm
+                            .iter()
+                            .all(|&idx| idx >= 0 && (idx as usize) < perm1.len())
                     {
                         let composed: Vec<i64> = current_perm
                             .iter()
@@ -505,7 +508,10 @@ fn try_sink_transpose_through_elementwise(
     let ValueDef::OpResult { op: prod_op_id, .. } = module.values[elem_val].def else {
         return false;
     };
-    if dead_ops.contains(&prod_op_id) || module.use_count(elem_val) != 1 {
+    if dead_ops.contains(&prod_op_id)
+        || module.use_count(elem_val) != 1
+        || !module.blocks[block_id].ops.contains(&prod_op_id)
+    {
         return false;
     }
     let Some(prod_op) = module.ops.get(prod_op_id).cloned() else {
@@ -522,8 +528,16 @@ fn try_sink_transpose_through_elementwise(
         | StableHloOp::Tanh { operand: x, .. }
         | StableHloOp::Rsqrt { operand: x, .. }
         | StableHloOp::Convert { operand: x, .. } => {
+            let sunk_ty = match (module.values[x].ty.as_tensor(), trans_ty.as_tensor()) {
+                (Some(in_t), Some(out_t)) => crate::ir::Type::Tensor(crate::ir::TensorType {
+                    shape: out_t.shape.clone(),
+                    dtype: in_t.dtype.clone(),
+                    encoding: out_t.encoding.clone(),
+                }),
+                _ => trans_ty,
+            };
             let tx = insert_folded_transpose_before(
-                module, block_id, op_id, x, perm, trans_ty, dead_ops, created, modified,
+                module, block_id, op_id, x, perm, sunk_ty, dead_ops, created, modified,
             );
             let op_mut = &mut module.ops[op_id];
             op_mut.name = prod_op.name;
@@ -597,6 +611,9 @@ fn insert_folded_transpose_before(
             ..
         }) = StableHloOp::from_op(prod_op)
         && perm1.len() == cur_perm.len()
+        && cur_perm
+            .iter()
+            .all(|&idx| idx >= 0 && (idx as usize) < perm1.len())
     {
         cur_perm = cur_perm.iter().map(|&idx| perm1[idx as usize]).collect();
         cur_input = base_input;
@@ -628,8 +645,8 @@ fn is_lossless_intermediate(t0: &DType, t1: &DType, t2: &DType) -> bool {
     if is_float_dtype(t0)
         && is_float_dtype(t1)
         && is_float_dtype(t2)
-        && t1.bit_width() >= t0.bit_width()
-        && t1.bit_width() >= t2.bit_width()
+        && t1.bit_width() > t0.bit_width()
+        && t1.bit_width() > t2.bit_width()
     {
         return true;
     }

@@ -617,14 +617,27 @@ impl Pass for AutodiffPass {
                             &mut created,
                         );
                     }
-                    StableHloOp::BroadcastInDim { operand, .. } => {
+                    StableHloOp::BroadcastInDim {
+                        operand,
+                        broadcast_dimensions,
+                        ..
+                    } => {
+                        let contrib = reduce_for_broadcast_dims(
+                            module,
+                            block_id,
+                            ret_op_id,
+                            operand,
+                            dy,
+                            &broadcast_dimensions,
+                            &mut created,
+                        );
                         accumulate_grad(
                             module,
                             block_id,
                             ret_op_id,
                             &mut grads,
                             operand,
-                            dy,
+                            contrib,
                             &mut created,
                         );
                     }
@@ -1165,4 +1178,90 @@ fn insert_vjp_op(
         block_ops.push(new_op_id);
     }
     val_id
+}
+
+fn reduce_for_broadcast_dims(
+    module: &mut Module,
+    block_id: BlockId,
+    before_op: OpId,
+    operand: ValueId,
+    dy: ValueId,
+    broadcast_dimensions: &[i64],
+    created: &mut usize,
+) -> ValueId {
+    let in_ty = module.values[operand].ty.clone();
+    let out_ty = module.values[dy].ty.clone();
+    let (Some(in_tens), Some(out_tens)) = (in_ty.as_tensor().cloned(), out_ty.as_tensor().cloned())
+    else {
+        return dy;
+    };
+    let in_dims = tensor_dims(&in_ty);
+    let out_dims = tensor_dims(&out_ty);
+    if in_dims == out_dims {
+        return dy;
+    }
+
+    let mut red_dims = Vec::new();
+    let mut reduced_shape = Vec::new();
+    for (ax, &od) in out_dims.iter().enumerate() {
+        let ax_i64 = ax as i64;
+        let mapped_in = broadcast_dimensions.iter().position(|&d| d == ax_i64);
+        let should_reduce = match mapped_in {
+            None => true,
+            Some(in_ax) => in_dims.get(in_ax) == Some(&1) && od > 1,
+        };
+        if should_reduce {
+            red_dims.push(ax_i64);
+        } else {
+            reduced_shape.push(Dim::Static(od));
+        }
+    }
+
+    let mut cur = dy;
+    if !red_dims.is_empty() {
+        let scalar_ty = Type::Tensor(TensorType::new(vec![], out_tens.dtype));
+        let zero_init = insert_splat_const_before(module, block_id, before_op, &scalar_ty, 0.0);
+        let mut r_attrs = IndexMap::new();
+        r_attrs.insert(
+            "reducer".to_string(),
+            Attribute::String("stablehlo.add".to_string()),
+        );
+        r_attrs.insert("dimensions".to_string(), Attribute::DenseIntArray(red_dims));
+        let red_ty = if reduced_shape == in_tens.shape {
+            in_ty.clone()
+        } else {
+            Type::Tensor(TensorType::new(
+                reduced_shape.clone(),
+                in_tens.dtype.clone(),
+            ))
+        };
+        cur = insert_vjp_op(
+            module,
+            block_id,
+            before_op,
+            OpName::new("stablehlo", "reduce"),
+            &[dy, zero_init],
+            r_attrs,
+            red_ty.clone(),
+        );
+        *created += 2;
+        if red_ty == in_ty {
+            return cur;
+        }
+    }
+
+    if reduced_shape != in_tens.shape {
+        let r_val = insert_vjp_op(
+            module,
+            block_id,
+            before_op,
+            OpName::new("stablehlo", "reshape"),
+            &[cur],
+            IndexMap::new(),
+            in_ty,
+        );
+        *created += 1;
+        return r_val;
+    }
+    cur
 }

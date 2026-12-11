@@ -1,8 +1,8 @@
 //! WebGPU WGSL Compute Shader Code Generator (`CodegenTarget::Wgsl`).
 
 use crate::codegen::{
-    LoopModule, LoopStmt, TargetConfig, build_memory_plan, matmul_dims_ex, tensor_len,
-    tensor_shape_dims, value_ident,
+    LoopExprTarget, LoopModule, LoopStmt, TargetConfig, build_memory_plan, format_wgsl_f32,
+    matmul_dims_ex, tensor_len, tensor_shape_dims, translate_c_loop_expr, value_ident,
 };
 use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -1059,6 +1059,17 @@ fn emit_wgsl_composite(
         } else {
             format!("kd * {seq_kv}u + c")
         };
+        let mask_info = inputs.get(3).map(|&mask_id| {
+            let m_name = value_ident(module, mask_id, names, counter);
+            let m_len = tensor_len(module, mask_id).max(1);
+            let m_idx = if m_len >= seq_q * seq_kv {
+                format!("r * {seq_kv}u + c")
+            } else {
+                format!("(r * {seq_kv}u + c) % {m_len}u")
+            };
+            format!("{m_name}[{m_idx}]")
+        });
+        let sc_s = format_wgsl_f32(scale);
         writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
         writeln!(out, "    for (var r = 0u; r < {seq_q}u; r = r + 1u) {{")?;
         writeln!(out, "        var o_acc: array<f32, {d_v}>;")?;
@@ -1078,7 +1089,11 @@ fn emit_wgsl_composite(
             "                acc = acc + {q}[r * {d_k}u + kd] * {k}[{k_idx}];"
         )?;
         writeln!(out, "            }}")?;
-        writeln!(out, "            let s = acc * {scale:.6};")?;
+        if let Some(m_e) = mask_info {
+            writeln!(out, "            let s = acc * {sc_s} + {m_e};")?;
+        } else {
+            writeln!(out, "            let s = acc * {sc_s};")?;
+        }
         writeln!(out, "            let m_new = max(m_prev, s);")?;
         writeln!(out, "            let alpha = exp(m_prev - m_new);")?;
         writeln!(out, "            let beta = exp(s - m_new);")?;
@@ -1122,6 +1137,22 @@ fn emit_wgsl_composite(
         } else {
             format!("k * {n}u + n")
         };
+        let sc_s = format_wgsl_f32(scale);
+        let epilogue = op
+            .attributes
+            .get("epilogue")
+            .and_then(|a| a.as_str())
+            .unwrap_or("bias");
+        let z_info = inputs.get(3).map(|&z_id| {
+            let z_name = value_ident(module, z_id, names, counter);
+            let z_len = tensor_len(module, z_id).max(1);
+            let z_idx = if z_len <= n {
+                format!("n % {z_len}u")
+            } else {
+                format!("(m * {n}u + n) % {z_len}u")
+            };
+            format!("{z_name}[{z_idx}]")
+        });
         writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
         writeln!(out, "    for (var m = 0u; m < {m}u; m = m + 1u) {{")?;
         writeln!(out, "        for (var n = 0u; n < {n}u; n = n + 1u) {{")?;
@@ -1129,7 +1160,7 @@ fn emit_wgsl_composite(
         writeln!(out, "            for (var k = 0u; k < {k}u; k = k + 1u) {{")?;
         writeln!(
             out,
-            "                let w_val = f32(i32({w_q}[{b_idx}]) - {zp}i) * {scale:.6};"
+            "                let w_val = f32(i32({w_q}[{b_idx}]) - {zp}i) * {sc_s};"
         )?;
         writeln!(
             out,
@@ -1144,10 +1175,27 @@ fn emit_wgsl_composite(
             } else {
                 format!("m * {n}u + n")
             };
-            writeln!(
-                out,
-                "            {res_name}[m * {n}u + n] = acc + {bias}[{bias_idx}];"
-            )?;
+            writeln!(out, "            let qval = acc + {bias}[{bias_idx}];")?;
+            let out_expr = match epilogue {
+                "bias_relu" | "relu" => {
+                    let floor_e = z_info.as_deref().unwrap_or("0.0");
+                    format!("max(qval, {floor_e})")
+                }
+                "bias_tanh" | "tanh" => "tanh(qval)".to_string(),
+                "bias_silu" | "silu" => "(qval / (1.0 + exp(-qval)))".to_string(),
+                "bias_gelu" | "gelu" => "(0.5 * qval * (1.0 + tanh(0.79788456 * \
+                     (qval + 0.044715 * qval * qval * qval))))"
+                    .to_string(),
+                "bias_scale" => {
+                    if let Some(z_e) = z_info.as_deref() {
+                        format!("(qval * {z_e})")
+                    } else {
+                        "qval".to_string()
+                    }
+                }
+                _ => "qval".to_string(),
+            };
+            writeln!(out, "            {res_name}[m * {n}u + n] = {out_expr};")?;
         } else {
             writeln!(out, "            {res_name}[m * {n}u + n] = acc;")?;
         }
@@ -1472,7 +1520,9 @@ fn emit_wgsl_loop_stmt(
             }
         }
         LoopStmt::Assign { dst, index, expr } => {
-            writeln!(out, "{pad}{dst}[{index}] = {expr};")?;
+            let w_index = translate_c_loop_expr(index, true, LoopExprTarget::Wgsl);
+            let w_expr = translate_c_loop_expr(expr, false, LoopExprTarget::Wgsl);
+            writeln!(out, "{pad}{dst}[{w_index}] = {w_expr};")?;
         }
     }
     Ok(())

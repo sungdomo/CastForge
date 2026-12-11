@@ -309,7 +309,7 @@ impl Attribute {
                     let val = tok.parse::<f64>().ok()?;
                     match first {
                         None => first = Some(val),
-                        Some(f) if (val - f).abs() <= f64::EPSILON => {}
+                        Some(f) if (val - f) == 0.0 => {}
                         Some(_) => return None,
                     }
                 }
@@ -538,9 +538,13 @@ impl Operation {
         self.name.dialect == dialect && self.name.name == name
     }
 
-    /// Returns true if this operation is a block/region terminator (`return` or `yield`).
+    /// Returns true if this operation is a block/region terminator (`return`, `yield`, `br`, etc.).
     pub fn is_terminator(&self) -> bool {
         matches!(self.name.name.as_str(), "return" | "yield")
+            || matches!(
+                (self.name.dialect.as_str(), self.name.name.as_str()),
+                ("cf", "br" | "cond_br") | ("scf", "condition")
+            )
     }
 
     /// Returns true if nested regions of this operation are isolated from the enclosing SSA scope.
@@ -563,6 +567,20 @@ impl Operation {
         }
         match (self.name.dialect.as_str(), self.name.name.as_str()) {
             ("func", "return") | ("func", "func") | ("func", "call") => false,
+            ("stablehlo", "composite") => {
+                let comp_name = self.attributes.get("name").and_then(|a| a.as_str());
+                !matches!(
+                    comp_name,
+                    Some(
+                        "castforge.profile_region"
+                            | "castforge.nan_guard"
+                            | "castforge.kv_cache_update"
+                            | "castforge.all_reduce"
+                            | "castforge.send"
+                            | "castforge.recv"
+                    )
+                )
+            }
             ("stablehlo", "custom_call") => {
                 // Unless marked has_side_effect = true, custom_call is pure
                 !matches!(
@@ -778,6 +796,46 @@ impl Module {
             }
         }
         counts
+    }
+
+    /// Returns `true` if `op_id` and every non-terminator operation inside its nested regions
+    /// are pure.
+    pub fn is_op_pure(&self, op_id: OpId) -> bool {
+        self.is_op_pure_depth(op_id, 0)
+    }
+
+    fn is_op_pure_depth(&self, op_id: OpId, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        let Some(op) = self.ops.get(op_id) else {
+            return false;
+        };
+        if !op.is_pure() {
+            return false;
+        }
+        for &reg_id in &op.regions {
+            let Some(reg) = self.regions.get(reg_id) else {
+                return false;
+            };
+            for &blk_id in &reg.blocks {
+                let Some(blk) = self.blocks.get(blk_id) else {
+                    return false;
+                };
+                for &child_id in &blk.ops {
+                    let Some(child) = self.ops.get(child_id) else {
+                        return false;
+                    };
+                    if child.is_terminator() {
+                        continue;
+                    }
+                    if !self.is_op_pure_depth(child_id, depth + 1) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Returns all active `OpId`s in `block`.

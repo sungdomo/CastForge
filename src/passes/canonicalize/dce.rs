@@ -209,7 +209,7 @@ fn sweep_block_reverse(
             continue;
         };
         let is_dead = !op.is_terminator()
-            && op.is_pure()
+            && module.is_op_pure(op_id)
             && !op.results.is_empty()
             && op.results.iter().all(|res| !live_values.contains(res));
         if is_dead {

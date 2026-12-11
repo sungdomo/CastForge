@@ -338,69 +338,73 @@ pub fn link_modules(base: &mut Module, other: &Module) -> Result<usize> {
         })
         .collect();
 
-    let mut linked = 0usize;
-    let mod_body = base.body_block();
-
+    let mut sym_renames: HashMap<String, String> = HashMap::new();
+    let mut fn_plans = Vec::new();
     for src_fn_id in other.functions() {
         let src_fn = &other.ops[src_fn_id];
         let orig_sym = src_fn
             .attributes
             .get("sym_name")
             .and_then(|a| a.as_str())
-            .unwrap_or("func");
-        let new_sym = if existing_syms.contains(orig_sym) {
-            format!("{orig_sym}_linked_{linked}")
+            .unwrap_or("func")
+            .to_string();
+        let new_sym = if existing_syms.contains(&orig_sym) {
+            format!("{orig_sym}_linked_{}", fn_plans.len())
         } else {
-            orig_sym.to_string()
+            orig_sym.clone()
         };
-
-        let Some(&src_reg) = src_fn.regions.first() else {
-            continue;
-        };
-        let Some(&src_blk) = other.regions[src_reg].blocks.first() else {
-            continue;
-        };
-
-        let dst_blk = base.create_block(None);
-        let mut val_map: HashMap<ValueId, ValueId> = HashMap::new();
-        for &arg_id in &other.blocks[src_blk].arguments {
-            let v = &other.values[arg_id];
-            let new_arg = base.add_block_argument(dst_blk, v.ssa_name.clone(), v.ty.clone());
-            val_map.insert(arg_id, new_arg);
+        if new_sym != orig_sym {
+            sym_renames.insert(orig_sym, new_sym.clone());
         }
+        fn_plans.push((src_fn_id, new_sym));
+    }
 
-        for &op_id in &other.blocks[src_blk].ops {
-            let op = &other.ops[op_id];
-            let mapped_operands: SmallVec<[ValueId; 4]> = op
-                .operands
-                .iter()
-                .map(|&v| val_map.get(&v).copied().unwrap_or(v))
-                .collect();
-            let res_specs: Vec<(Option<String>, Type)> = op
-                .results
-                .iter()
-                .map(|&r| {
-                    let rv = &other.values[r];
-                    (rv.ssa_name.clone(), rv.ty.clone())
-                })
-                .collect();
-            let cloned_regions = base.clone_regions_from(other, &op.regions, &mut val_map);
-            let new_op_id = base.add_operation(
-                dst_blk,
-                op.name.clone(),
-                mapped_operands,
-                res_specs,
-                op.attributes.clone(),
-                cloned_regions,
-                op.custom_syntax,
-                op.location.clone(),
+    let mut linked = 0usize;
+    let mod_body = base.body_block();
+
+    for (src_fn_id, new_sym) in fn_plans {
+        let src_fn = &other.ops[src_fn_id];
+        if src_fn.regions.is_empty() {
+            let mut attrs = src_fn.attributes.clone();
+            attrs.insert("sym_name".to_string(), Attribute::String(new_sym));
+            base.add_operation(
+                mod_body,
+                OpName::new("func", "func"),
+                SmallVec::new(),
+                Vec::new(),
+                attrs,
+                Vec::new(),
+                true,
+                src_fn.location.clone(),
             );
-            for (&old_r, &new_r) in op.results.iter().zip(base.ops[new_op_id].results.iter()) {
-                val_map.insert(old_r, new_r);
+            linked += 1;
+            continue;
+        }
+        let mut val_map: HashMap<ValueId, ValueId> = HashMap::new();
+        let cloned_regs = base.clone_regions_from(other, &src_fn.regions, &mut val_map);
+        for &reg_id in &cloned_regs {
+            if let Some(reg) = base.regions.get(reg_id) {
+                let blk_ids = reg.blocks.clone();
+                for blk_id in blk_ids {
+                    let op_ids = base.blocks[blk_id].ops.clone();
+                    for op_id in op_ids {
+                        if let Some(op_mut) = base.ops.get_mut(op_id)
+                            && op_mut.is_op("func", "call")
+                            && let Some(old_callee) = op_mut
+                                .attributes
+                                .get("callee")
+                                .and_then(|a| a.as_str())
+                                .map(str::to_string)
+                            && let Some(renamed) = sym_renames.get(&old_callee)
+                        {
+                            op_mut
+                                .attributes
+                                .insert("callee".to_string(), Attribute::String(renamed.clone()));
+                        }
+                    }
+                }
             }
         }
-
-        let dst_reg = base.create_region(vec![dst_blk]);
         let mut attrs = src_fn.attributes.clone();
         attrs.insert("sym_name".to_string(), Attribute::String(new_sym));
         base.add_operation(
@@ -409,7 +413,7 @@ pub fn link_modules(base: &mut Module, other: &Module) -> Result<usize> {
             SmallVec::new(),
             Vec::new(),
             attrs,
-            vec![dst_reg],
+            cloned_regs,
             true,
             src_fn.location.clone(),
         );
@@ -449,6 +453,21 @@ impl Pass for ComposeFunctionsPass {
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let funcs = module.functions();
         if funcs.len() < 2 {
+            return Ok(PassResult::unchanged(self.name()));
+        }
+
+        let entry_sym = if self.entry_name.trim().is_empty() {
+            "composed_main".to_string()
+        } else {
+            self.entry_name.trim().to_string()
+        };
+        if funcs.iter().any(|&fid| {
+            module.ops[fid]
+                .attributes
+                .get("sym_name")
+                .and_then(|a| a.as_str())
+                == Some(entry_sym.as_str())
+        }) {
             return Ok(PassResult::unchanged(self.name()));
         }
 
@@ -618,8 +637,12 @@ impl Pass for UnrollCallsPass {
         let mut created = 0usize;
 
         for fn_id in module.functions() {
-            let reg_id = module.ops[fn_id].regions[0];
-            let block_id = module.regions[reg_id].blocks[0];
+            let Some(&reg_id) = module.ops[fn_id].regions.first() else {
+                continue;
+            };
+            let Some(&block_id) = module.regions[reg_id].blocks.first() else {
+                continue;
+            };
             let ops = module.blocks[block_id].ops.clone();
 
             for op_id in ops {

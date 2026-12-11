@@ -421,6 +421,7 @@ fn match_add_of_dot_ignoring_uses(module: &Module, add_val: ValueId) -> Option<M
             "rhs_batching_dimensions",
             "lhs_contracting_dimensions",
             "rhs_contracting_dimensions",
+            "packed_rhs",
         ] {
             if let Some(v) = add_op.attributes.get(k) {
                 dot_attrs.insert(k.to_string(), v.clone());

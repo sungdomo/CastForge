@@ -395,3 +395,255 @@ fn test_phase0_security_dos_and_escaping_hardening() {
     st_bad.resize(8 + st_hdr.len() + 8, 0u8);
     assert!(TensorStore::from_safetensors_bytes(&st_bad).is_err());
 }
+
+#[test]
+fn test_phase1_nan_comparison_and_verification_rejections() {
+    use castforge::codegen::compare_output_tensors;
+
+    let nan_vs_finite = compare_output_tensors(&[vec![1.0, 2.0]], &[vec![1.0, f32::NAN]], 1e-4)
+        .expect("compare nan vs finite");
+    assert!(!nan_vs_finite.passed);
+    assert!(nan_vs_finite.max_abs_diff.is_infinite());
+
+    let nan_vs_nan = compare_output_tensors(&[vec![f32::NAN]], &[vec![f32::NAN]], 1e-4)
+        .expect("compare nan vs nan");
+    assert!(!nan_vs_nan.passed);
+    assert!(nan_vs_nan.max_abs_diff.is_infinite());
+
+    let inf_match = compare_output_tensors(&[vec![f32::INFINITY]], &[vec![f32::INFINITY]], 1e-4)
+        .expect("compare inf");
+    assert!(inf_match.passed);
+    assert_eq!(inf_match.max_abs_diff, 0.0);
+}
+
+#[test]
+fn test_phase1_dce_purity_multiblock_cse_and_views_correctness() {
+    // 1. DCE preserves side-effecting `stablehlo.while` and `castforge.profile_region`
+    let impure_mlir = r#"
+module @impure_dce {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %dead_prof = stablehlo.composite %x
+      {name = "castforge.profile_region", region = "r0"} : (tensor<2xf32>) -> tensor<2xf32>
+    %dead_while = stablehlo.while %x : (tensor<2xf32>) -> tensor<2xf32> {
+      ^bb0(%w: tensor<2xf32>):
+        %s = stablehlo.send %w : tensor<2xf32>
+        stablehlo.return %s : tensor<2xf32>
+    }
+    func.return %x : tensor<2xf32>
+  }
+}
+"#;
+    let mut m_impure = parse_mlir(impure_mlir).expect("parse impure mlir");
+    let reg = PassRegistry::with_builtin_passes();
+    let mut dce_pm = PassManager::from_pipeline_str(&reg, "dce").expect("dce pm");
+    dce_pm.run(&mut m_impure).expect("run dce");
+    let printed = print_mlir(&m_impure);
+    assert!(printed.contains("castforge.profile_region"));
+    assert!(printed.contains("stablehlo.while"));
+
+    // 2. Multi-block parse/print roundtrip and GVN isolation across sibling blocks
+    let multi_blk = r#"
+module @multi_blk {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    "cf.br"(%x) : (tensor<2xf32>) -> ()
+  ^bb1(%a: tensor<2xf32>):
+    %sum1 = stablehlo.add %x, %x : tensor<2xf32>
+    "cf.br"(%sum1) : (tensor<2xf32>) -> ()
+  ^bb2(%b: tensor<2xf32>):
+    %sum2 = stablehlo.add %x, %x : tensor<2xf32>
+    func.return %sum2 : tensor<2xf32>
+  }
+}
+"#;
+    let mut m_blk = parse_mlir(multi_blk).expect("parse multi_blk");
+    let roundtrip = print_mlir(&m_blk);
+    assert!(roundtrip.contains("^bb1("));
+    assert!(roundtrip.contains("^bb2("));
+    let mut cse_pm = PassManager::from_pipeline_str(&reg, "cse(gvn=true)").expect("cse pm");
+    cse_pm.run(&mut m_blk).expect("run cse gvn");
+    let m_blk_2 = parse_mlir(&print_mlir(&m_blk)).expect("reparse cse output");
+    assert_eq!(
+        m_blk_2.blocks[m_blk_2.regions[m_blk_2.ops[m_blk_2.functions()[0]].regions[0]].blocks[2]]
+            .ops
+            .len(),
+        2
+    );
+
+    // 3. `F16 -> BF16 -> F16` is NOT folded, and `transpose(convert(x))` keeps input dtype
+    let cast_views = r#"
+module @cast_views {
+  func.func @main(%x: tensor<2x2xf16>) -> tensor<2x2xf32> {
+    %bf = stablehlo.convert %x : (tensor<2x2xf16>) -> tensor<2x2xbf16>
+    %f16_2 = stablehlo.convert %bf : (tensor<2x2xbf16>) -> tensor<2x2xf16>
+    %f32 = stablehlo.convert %f16_2 : (tensor<2x2xf16>) -> tensor<2x2xf32>
+    %t = stablehlo.transpose %f32 {permutation = [1, 0]}
+      : (tensor<2x2xf32>) -> tensor<2x2xf32>
+    func.return %t : tensor<2x2xf32>
+  }
+}
+"#;
+    let mut m_views = parse_mlir(cast_views).expect("parse cast_views");
+    let mut view_pm = PassManager::from_pipeline_str(&reg, "fold-views").expect("views pm");
+    view_pm.run(&mut m_views).expect("run simplify-views");
+    let views_out = print_mlir(&m_views);
+    assert!(views_out.contains("bf16"));
+    let fn_id = m_views.functions()[0];
+    let blk_id = m_views.regions[m_views.ops[fn_id].regions[0]].blocks[0];
+    let has_f16_transpose = m_views.blocks[blk_id].ops.iter().any(|&oid| {
+        let op = &m_views.ops[oid];
+        op.is_op("stablehlo", "transpose")
+            && op
+                .results
+                .first()
+                .and_then(|&v| m_views.values[v].ty.as_tensor())
+                .is_some_and(|t| matches!(t.dtype, castforge::ir::DType::F16))
+    });
+    assert!(
+        has_f16_transpose,
+        "expected sunken transpose in F16:\n{views_out}"
+    );
+}
+
+#[test]
+fn test_phase1_pass_convergence_hadamard_and_symbol_cache() {
+    use castforge::codegen::{BackendRegistry, CompilationCache, TargetConfig, evaluate_module};
+
+    let reg = PassRegistry::with_builtin_passes();
+    let base_mlir = r#"
+module @conv_mod {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %a = stablehlo.add %x, %x : tensor<2x4xf32>
+    %w = stablehlo.constant dense<[[1.0, 2.0, 3.0, 4.0],
+                                   [0.5, -1.0, 1.5, -0.5],
+                                   [2.0, 0.0, -1.0, 1.0],
+                                   [-0.5, 1.0, 0.5, 2.0]]> : tensor<4x4xf32>
+    %mm = stablehlo.dot_general %a, %w : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    func.return %mm : tensor<2x4xf32>
+  }
+}
+"#;
+
+    // 1. Repeat-run convergence on fixed-point passes
+    for pass in [
+        "hash-ir",
+        "verify-equiv",
+        "sanitize-numerics",
+        "compose-functions",
+        "quantize(scheme=smoothquant)",
+        "coalesce-all-reduce",
+    ] {
+        let mut m = parse_mlir(base_mlir).expect("parse base");
+        let mut pm = PassManager::from_pipeline_str(&reg, pass).expect("build pass");
+        let _ = pm.run(&mut m).expect("first pass run");
+        let second = pm.run(&mut m).expect("second pass run");
+        assert!(
+            !second[0].changed,
+            "pass `{pass}` did not converge on second run"
+        );
+    }
+
+    // 2. RotateHadamardPass preserves mathematical equivalence (`x @ H @ (W @ H)^T = x @ W`)
+    let hadamard_src = r#"
+module @had_mod {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %w = stablehlo.constant dense<[[1.0, 2.0, 3.0, 4.0],
+                                   [0.5, -1.0, 1.5, -0.5],
+                                   [2.0, 0.0, -1.0, 1.0],
+                                   [-0.5, 1.0, 0.5, 2.0]]> : tensor<4x4xf32>
+    %mm = stablehlo.dot_general %x, %w : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    func.return %mm : tensor<2x4xf32>
+  }
+}
+"#;
+    let m_orig = parse_mlir(hadamard_src).expect("parse had_mod");
+    let mut m_had = m_orig.clone();
+    let mut h_pm = PassManager::from_pipeline_str(&reg, "quantize(scheme=hadamard,block_size=4)")
+        .expect("hadamard pm");
+    let h_res = h_pm.run(&mut m_had).expect("run hadamard");
+    assert!(h_res[0].changed);
+    let inp = vec![vec![1.0_f32, -2.0, 0.5, 3.0, -1.0, 0.0, 2.0, 1.5]];
+    let out_orig = evaluate_module(&m_orig, &inp).expect("eval orig");
+    let out_had = evaluate_module(&m_had, &inp).expect("eval had");
+    for (a, b) in out_orig[0].iter().zip(out_had[0].iter()) {
+        assert!((a - b).abs() < 1e-4, "mismatch {a} vs {b}");
+    }
+
+    // 3. CompilationCache::with_symbol_keying distinguishes sym_names
+    let mod_a = parse_mlir(
+        "module @m_a {\n  func.func @fn_alpha(%x: tensor<2xf32>) -> tensor<2xf32> {\n    \
+         %y = stablehlo.add %x, %x : tensor<2xf32>\n    func.return %y : tensor<2xf32>\n  }\n}\n",
+    )
+    .expect("parse mod_a");
+    let mod_b = parse_mlir(
+        "module @m_b {\n  func.func @fn_beta(%x: tensor<2xf32>) -> tensor<2xf32> {\n    \
+         %y = stablehlo.add %x, %x : tensor<2xf32>\n    func.return %y : tensor<2xf32>\n  }\n}\n",
+    )
+    .expect("parse mod_b");
+    let backend_reg = BackendRegistry::with_builtin_backends();
+    let cfg = TargetConfig::default();
+    let mut sym_cache = CompilationCache::with_symbol_keying();
+    let (code_a, hit_a) = backend_reg
+        .generate_cached("c", &mod_a, &cfg, &mut sym_cache)
+        .expect("compile mod_a");
+    let (code_b, hit_b) = backend_reg
+        .generate_cached("c", &mod_b, &cfg, &mut sym_cache)
+        .expect("compile mod_b");
+    assert!(!hit_a);
+    assert!(!hit_b);
+    assert!(code_a.contains("fn_alpha"));
+    assert!(code_b.contains("fn_beta"));
+}
+
+#[test]
+fn test_phase1_masked_attention_codegen_and_4d_conv_batch() {
+    use castforge::codegen::{CodegenTarget, evaluate_module, generate_code};
+
+    // 1. Masked `castforge.fused_attention` includes mask in C & Rust codegen
+    let masked_attn = r#"
+module @masked_attn {
+  func.func @main(
+    %q: tensor<2x2xf32>,
+    %k: tensor<2x2xf32>,
+    %v: tensor<2x2xf32>,
+    %mask: tensor<2x2xf32>
+  ) -> tensor<2x2xf32> {
+    %o = stablehlo.composite %q, %k, %v, %mask
+      {name = "castforge.fused_attention", scale = 0.5 : f32, k_transposed = true}
+      : (tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+    func.return %o : tensor<2x2xf32>
+  }
+}
+"#;
+    let m_attn = parse_mlir(masked_attn).expect("parse masked_attn");
+    let c_code = generate_code(&m_attn, CodegenTarget::C).expect("c masked attn");
+    let r_code = generate_code(&m_attn, CodegenTarget::Rust).expect("rust masked attn");
+    assert!(
+        c_code.contains("mask[r * 2 + c]"),
+        "C missing mask:\n{c_code}"
+    );
+    assert!(
+        r_code.contains("mask[r * 2 + c]"),
+        "Rust missing mask:\n{r_code}"
+    );
+
+    // 2. `eval_conv_2d` computes all batches (`b = 0..n_batch`)
+    let conv_mlir = r#"
+module @conv_4d {
+  func.func @main(%lhs: tensor<2x2x2x1xf32>, %rhs: tensor<1x1x1x1xf32>)
+      -> tensor<2x2x2x1xf32> {
+    %out = stablehlo.convolution %lhs, %rhs
+      {window_strides = [1, 1], padding = [[0, 0], [0, 0]]}
+      : (tensor<2x2x2x1xf32>, tensor<1x1x1x1xf32>) -> tensor<2x2x2x1xf32>
+    func.return %out : tensor<2x2x2x1xf32>
+  }
+}
+"#;
+    let m_conv = parse_mlir(conv_mlir).expect("parse conv_4d");
+    let lhs = vec![1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let rhs = vec![2.0_f32];
+    let conv_out = evaluate_module(&m_conv, &[lhs, rhs]).expect("eval conv_4d");
+    assert_eq!(
+        conv_out[0],
+        vec![2.0_f32, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]
+    );
+}

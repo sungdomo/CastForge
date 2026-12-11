@@ -115,7 +115,7 @@ impl CodegenBackend for WgslBackend {
     }
 
     fn description(&self) -> &'static str {
-        "WebGPU WGSL compute shaders with workgroup shared memory tiling"
+        "[experimental] WebGPU WGSL compute shaders with workgroup shared memory tiling"
     }
 
     fn emit_from_loop_ir(&self, loop_mod: &LoopModule, config: &TargetConfig) -> Result<String> {
@@ -141,7 +141,7 @@ impl CodegenBackend for CudaBackend {
     }
 
     fn description(&self) -> &'static str {
-        "NVIDIA CUDA C++ (__global__ kernels + host launch wrapper)"
+        "[experimental] NVIDIA CUDA C++ (__global__ kernels + host launch wrapper)"
     }
 
     fn emit_from_loop_ir(&self, loop_mod: &LoopModule, config: &TargetConfig) -> Result<String> {
@@ -167,7 +167,7 @@ impl CodegenBackend for MslBackend {
     }
 
     fn description(&self) -> &'static str {
-        "Apple Silicon Metal Shading Language (MSL) compute kernels"
+        "[experimental] Apple Silicon Metal Shading Language (MSL) compute kernels"
     }
 
     fn emit_from_loop_ir(&self, loop_mod: &LoopModule, _config: &TargetConfig) -> Result<String> {
@@ -193,7 +193,7 @@ impl CodegenBackend for HipBackend {
     }
 
     fn description(&self) -> &'static str {
-        "AMD ROCm HIP C++ (__global__ kernels + hipLaunchKernelGGL host wrapper)"
+        "[experimental] AMD ROCm HIP C++ (__global__ kernels + hipLaunchKernelGGL host wrapper)"
     }
 
     fn emit_from_loop_ir(&self, loop_mod: &LoopModule, config: &TargetConfig) -> Result<String> {
@@ -219,7 +219,7 @@ impl CodegenBackend for OpenClBackend {
     }
 
     fn description(&self) -> &'static str {
-        "Portable Khronos OpenCL C (__kernel compute kernels for multi-vendor GPUs/FPGAs)"
+        "[experimental] Portable Khronos OpenCL C (__kernel compute kernels)"
     }
 
     fn emit_from_loop_ir(&self, loop_mod: &LoopModule, _config: &TargetConfig) -> Result<String> {
@@ -463,8 +463,9 @@ fn hash_region_recursive(
             let Some(op) = module.ops.get(op_id) else {
                 continue;
             };
+            hash = fnv1a_u64(hash, op.name.dialect.len() as u64);
             hash = fnv1a_bytes(hash, op.name.dialect.as_bytes());
-            hash = fnv1a_bytes(hash, b".");
+            hash = fnv1a_u64(hash, op.name.name.len() as u64);
             hash = fnv1a_bytes(hash, op.name.name.as_bytes());
             hash = fnv1a_u64(hash, op.operands.len() as u64);
             for &operand in &op.operands {
@@ -477,6 +478,7 @@ fn hash_region_recursive(
                 val_map.insert(res, next_idx);
                 if let Some(v) = module.values.get(res) {
                     let ty_str = v.ty.to_string();
+                    hash = fnv1a_u64(hash, ty_str.len() as u64);
                     hash = fnv1a_bytes(hash, ty_str.as_bytes());
                 }
             }
@@ -488,9 +490,11 @@ fn hash_region_recursive(
             attr_keys.sort();
             hash = fnv1a_u64(hash, attr_keys.len() as u64);
             for k in attr_keys {
+                hash = fnv1a_u64(hash, k.len() as u64);
                 hash = fnv1a_bytes(hash, k.as_bytes());
                 if let Some(attr) = op.attributes.get(k) {
                     let attr_str = attr.to_string();
+                    hash = fnv1a_u64(hash, attr_str.len() as u64);
                     hash = fnv1a_bytes(hash, attr_str.as_bytes());
                 }
             }
@@ -548,18 +552,31 @@ pub fn compute_function_structural_hashes(module: &Module) -> Vec<(String, u64)>
 /// Incremental Subgraph & Module Compilation Cache keyed by `(structural_hash, target_config_key)`.
 ///
 /// Structurally identical modules or repeated compilations with the same target and
-/// [`TargetConfig`] short-circuit in $O(1)$ on warm cache hits.
+/// [`TargetConfig`] short-circuit in $O(1)$ on warm cache hits. Default [`CompilationCache::new()`]
+/// intentionally shares cached code across differently named structurally identical modules; use
+/// [`CompilationCache::with_symbol_keying()`] when module/function symbol names must be part of
+/// the cache key.
 #[derive(Debug, Default, Clone)]
 pub struct CompilationCache {
     entries: HashMap<(u64, String), String>,
     hits: usize,
     misses: usize,
+    preserve_symbol_names: bool,
 }
 
 impl CompilationCache {
-    /// Creates an empty [`CompilationCache`].
+    /// Creates an empty [`CompilationCache`] keyed by structural hash and target configuration.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty [`CompilationCache`] that also keys entries by module name and
+    /// `func.func` `sym_name`s so differently named kernels do not alias each other.
+    pub fn with_symbol_keying() -> Self {
+        Self {
+            preserve_symbol_names: true,
+            ..Self::default()
+        }
     }
 
     /// Number of warm compilation cache hits recorded.
@@ -607,10 +624,28 @@ impl CompilationCache {
             .get(target_name)
             .map(|b| b.name())
             .unwrap_or(target_name);
-        let key = (
-            compute_module_structural_hash(module),
-            Self::format_target_key(canonical_target, config),
-        );
+        let target_key = if self.preserve_symbol_names {
+            let mut sym_hash = fnv1a_bytes(
+                FNV_OFFSET_BASIS,
+                module.name.as_deref().unwrap_or("").as_bytes(),
+            );
+            for fn_id in module.functions() {
+                let sym = module.ops[fn_id]
+                    .attributes
+                    .get("sym_name")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or("unnamed");
+                sym_hash = fnv1a_u64(sym_hash, sym.len() as u64);
+                sym_hash = fnv1a_bytes(sym_hash, sym.as_bytes());
+            }
+            format!(
+                "{}|syms={sym_hash:016x}",
+                Self::format_target_key(canonical_target, config)
+            )
+        } else {
+            Self::format_target_key(canonical_target, config)
+        };
+        let key = (compute_module_structural_hash(module), target_key);
         if let Some(cached) = self.entries.get(&key) {
             self.hits += 1;
             return Ok((cached.clone(), true));

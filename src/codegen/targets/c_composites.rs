@@ -3,7 +3,7 @@
 
 use super::c::c_idx;
 use crate::codegen::{
-    CodegenTarget, TargetConfig, create_secure_temp_dir, generate_code_with_config,
+    CodegenTarget, TargetConfig, create_secure_temp_dir, format_c_f32, generate_code_with_config,
     lower_to_loop_ir, matmul_dims_ex, run_command_with_timeout, sanitize_ident, tensor_len,
     tensor_shape_dims, value_ident,
 };
@@ -57,6 +57,12 @@ pub(super) fn emit_c_fused_attention(
     } else {
         format!("kd * {seq_kv} + c")
     };
+    let mask_info = op.operands.get(3).map(|&mask_id| {
+        let m_ident = value_ident(module, mask_id, names, counter);
+        let m_len = tensor_len(module, mask_id).max(1);
+        (m_ident, m_len)
+    });
+    let sc_s = format_c_f32(scale);
     writeln!(
         out,
         "    /* [attention:flash_online_softmax(O(1)_workspace, d_v={d_v})] */"
@@ -71,7 +77,19 @@ pub(super) fn emit_c_fused_attention(
         out,
         "            for (int kd = 0; kd < {d_k}; ++kd) acc += {q}[r * {d_k} + kd] * {k}[{k_idx}];"
     )?;
-    writeln!(out, "            float s = acc * {scale:.6}f;")?;
+    if let Some((m_ident, m_len)) = mask_info {
+        let m_idx = if m_len >= seq_q * seq_kv {
+            format!("r * {seq_kv} + c")
+        } else {
+            format!("(r * {seq_kv} + c) % {m_len}")
+        };
+        writeln!(
+            out,
+            "            float s = acc * {sc_s} + {m_ident}[{m_idx}];"
+        )?;
+    } else {
+        writeln!(out, "            float s = acc * {sc_s};")?;
+    }
     writeln!(out, "            float m_new = fmaxf(m_prev, s);")?;
     writeln!(out, "            float alpha = expf(m_prev - m_new);")?;
     writeln!(out, "            float beta = expf(s - m_new);")?;
@@ -187,6 +205,22 @@ pub(super) fn emit_c_qmatmul(
     } else {
         format!("k * {n} + n")
     };
+    let sc_s = format_c_f32(scale);
+    let epilogue = op
+        .attributes
+        .get("epilogue")
+        .and_then(|a| a.as_str())
+        .unwrap_or("bias");
+    let z_info = inputs.get(3).map(|&z_id| {
+        let z_name = value_ident(module, z_id, names, counter);
+        let z_len = tensor_len(module, z_id).max(1);
+        let z_idx = if z_len <= n {
+            format!("n % {z_len}")
+        } else {
+            format!("(m * {n} + n) % {z_len}")
+        };
+        format!("{z_name}[{z_idx}]")
+    });
     writeln!(
         out,
         "    /* [qmatmul:on-the-fly dequant(scale={scale:.6}, zp={zp})] */"
@@ -197,7 +231,7 @@ pub(super) fn emit_c_qmatmul(
     writeln!(out, "            for (int k = 0; k < {k}; ++k) {{")?;
     writeln!(
         out,
-        "                float w_val = ((float)((int){w_q}[{b_idx}] - {zp})) * {scale:.6}f;"
+        "                float w_val = ((float)((int){w_q}[{b_idx}] - {zp})) * {sc_s};"
     )?;
     writeln!(out, "                acc += {a}[m * {k} + k] * w_val;")?;
     writeln!(out, "            }}")?;
@@ -209,10 +243,27 @@ pub(super) fn emit_c_qmatmul(
         } else {
             format!("m * {n} + n")
         };
-        writeln!(
-            out,
-            "            {res_name}[m * {n} + n] = acc + {bias}[{bias_idx}];"
-        )?;
+        writeln!(out, "            float qval = acc + {bias}[{bias_idx}];")?;
+        let out_expr = match epilogue {
+            "bias_relu" | "relu" => {
+                let floor_e = z_info.as_deref().unwrap_or("0.0f");
+                format!("fmaxf(qval, {floor_e})")
+            }
+            "bias_tanh" | "tanh" => "tanhf(qval)".to_string(),
+            "bias_silu" | "silu" => "(qval / (1.0f + expf(-qval)))".to_string(),
+            "bias_gelu" | "gelu" => "(0.5f * qval * (1.0f + tanhf(0.79788456f * \
+                 (qval + 0.044715f * qval * qval * qval))))"
+                .to_string(),
+            "bias_scale" => {
+                if let Some(z_e) = z_info.as_deref() {
+                    format!("(qval * {z_e})")
+                } else {
+                    "qval".to_string()
+                }
+            }
+            _ => "qval".to_string(),
+        };
+        writeln!(out, "            {res_name}[m * {n} + n] = {out_expr};")?;
     } else {
         writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
     }
@@ -254,9 +305,10 @@ pub(super) fn emit_c_residual_rmsnorm(
     )?;
     writeln!(out, "            sq += h * h;")?;
     writeln!(out, "        }}")?;
+    let eps_s = format_c_f32(eps);
     writeln!(
         out,
-        "        float inv = 1.0f / sqrtf(sq / {cols}.0f + {eps:.6}f);"
+        "        float inv = 1.0f / sqrtf(sq / {cols}.0f + {eps_s});"
     )?;
     if let Some(&w_id) = inputs.get(2) {
         let w = value_ident(module, w_id, names, counter);
@@ -318,9 +370,10 @@ pub(super) fn emit_c_layernorm(
         "        for (int c = 0; c < {cols}; ++c) \
          {{ float d = {x}[r * {cols} + c] - mean; var_s += d * d; }}"
     )?;
+    let eps_s = format_c_f32(eps);
     writeln!(
         out,
-        "        float inv = 1.0f / sqrtf(var_s / {cols}.0f + {eps:.6}f);"
+        "        float inv = 1.0f / sqrtf(var_s / {cols}.0f + {eps_s});"
     )?;
     let mut expr = format!("({x}[r * {cols} + c] - mean) * inv");
     if let Some(&g_id) = inputs.get(1) {

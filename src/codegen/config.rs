@@ -226,7 +226,7 @@ pub(crate) fn sanitize_ident(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() || c == '_' {
+            if c.is_ascii_alphanumeric() || c == '_' {
                 c
             } else {
                 '_'
@@ -242,6 +242,337 @@ pub(crate) fn sanitize_ident(raw: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// Formats an `f32` literal safely for C99 output (preserving small magnitudes, `NAN`, and
+/// `INFINITY`).
+pub fn format_c_f32(v: f32) -> String {
+    if v.is_nan() {
+        "NAN".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_negative() {
+            "(-INFINITY)".to_string()
+        } else {
+            "INFINITY".to_string()
+        }
+    } else if v == 0.0 {
+        if v.is_sign_negative() {
+            "(-0.0f)".to_string()
+        } else {
+            "0.0f".to_string()
+        }
+    } else {
+        format!("{v:?}f")
+    }
+}
+
+/// Formats an `f32` literal safely for Rust output (`f32::NAN`, `f32::INFINITY`,
+/// `f32::NEG_INFINITY`, or `{v:?}_f32`).
+pub fn format_rust_f32(v: f32) -> String {
+    if v.is_nan() {
+        "f32::NAN".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_negative() {
+            "f32::NEG_INFINITY".to_string()
+        } else {
+            "f32::INFINITY".to_string()
+        }
+    } else {
+        format!("{v:?}_f32")
+    }
+}
+
+/// Formats an `f32` literal safely for WGSL output.
+pub fn format_wgsl_f32(v: f32) -> String {
+    if v.is_nan() {
+        "0.0".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_negative() {
+            "-3.4028235e38".to_string()
+        } else {
+            "3.4028235e38".to_string()
+        }
+    } else {
+        format!("{v:?}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopExprTarget {
+    Rust,
+    Wgsl,
+}
+
+fn is_c_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_matching_delim(s: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if b == open_ch {
+            depth += 1;
+        } else if b == close_ch {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level_args(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut p_depth = 0usize;
+    let mut b_depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => p_depth += 1,
+            ')' => p_depth = p_depth.saturating_sub(1),
+            '[' => b_depth += 1,
+            ']' => b_depth = b_depth.saturating_sub(1),
+            ',' if p_depth == 0 && b_depth == 0 => {
+                parts.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(s[start..].trim());
+    parts
+}
+
+fn split_top_level_ternary(s: &str) -> Option<(&str, &str, &str)> {
+    let mut p_depth = 0usize;
+    let mut b_depth = 0usize;
+    let mut q_idx = None;
+    let mut q_nest = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => p_depth += 1,
+            ')' => p_depth = p_depth.saturating_sub(1),
+            '[' => b_depth += 1,
+            ']' => b_depth = b_depth.saturating_sub(1),
+            '?' if p_depth == 0 && b_depth == 0 => {
+                if q_idx.is_none() {
+                    q_idx = Some(i);
+                } else {
+                    q_nest += 1;
+                }
+            }
+            ':' if p_depth == 0 && b_depth == 0 && q_idx.is_some() => {
+                if q_nest == 0 {
+                    let qi = q_idx?;
+                    return Some((s[..qi].trim(), s[qi + 1..i].trim(), s[i + 1..].trim()));
+                }
+                q_nest = q_nest.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn take_cast_operand(s: &str) -> Option<(&str, usize)> {
+    let trimmed_start = s.len() - s.trim_start().len();
+    let rest = &s[trimmed_start..];
+    if rest.starts_with('(') {
+        let close = find_matching_delim(rest, 0, b'(', b')')?;
+        return Some((&rest[1..close], trimmed_start + close + 1));
+    }
+    let bytes = rest.as_bytes();
+    let mut end = 0usize;
+    while end < bytes.len() && is_c_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    if end < bytes.len()
+        && bytes[end] == b'['
+        && let Some(b_close) = find_matching_delim(rest, end, b'[', b']')
+    {
+        end = b_close + 1;
+    }
+    Some((&rest[..end], trimmed_start + end))
+}
+
+fn translate_c_call(fn_name: &str, args_str: &str, target: LoopExprTarget) -> Option<String> {
+    let args = split_top_level_args(args_str);
+    let tr = |idx: usize| {
+        args.get(idx)
+            .map(|a| translate_c_loop_expr(a, false, target))
+            .unwrap_or_default()
+    };
+    let s = match (target, fn_name) {
+        (LoopExprTarget::Rust, "expf") => format!("({}).exp()", tr(0)),
+        (LoopExprTarget::Rust, "tanhf") => format!("({}).tanh()", tr(0)),
+        (LoopExprTarget::Rust, "sqrtf") => format!("({}).sqrt()", tr(0)),
+        (LoopExprTarget::Rust, "fabsf") => format!("({}).abs()", tr(0)),
+        (LoopExprTarget::Rust, "logf") => format!("({}).ln()", tr(0)),
+        (LoopExprTarget::Rust, "rsqrtf") => format!("(1.0_f32 / ({}).sqrt())", tr(0)),
+        (LoopExprTarget::Rust, "fmaxf") => format!("({}).max({})", tr(0), tr(1)),
+        (LoopExprTarget::Rust, "fminf") => format!("({}).min({})", tr(0), tr(1)),
+        (LoopExprTarget::Rust, "isnan") => format!("({}).is_nan()", tr(0)),
+        (LoopExprTarget::Wgsl, "expf") => format!("exp({})", tr(0)),
+        (LoopExprTarget::Wgsl, "tanhf") => format!("tanh({})", tr(0)),
+        (LoopExprTarget::Wgsl, "sqrtf") => format!("sqrt({})", tr(0)),
+        (LoopExprTarget::Wgsl, "fabsf") => format!("abs({})", tr(0)),
+        (LoopExprTarget::Wgsl, "logf") => format!("log({})", tr(0)),
+        (LoopExprTarget::Wgsl, "rsqrtf") => format!("(1.0 / sqrt({}))", tr(0)),
+        (LoopExprTarget::Wgsl, "fmaxf") => format!("max({}, {})", tr(0), tr(1)),
+        (LoopExprTarget::Wgsl, "fminf") => format!("min({}, {})", tr(0), tr(1)),
+        (LoopExprTarget::Wgsl, "isnan") => {
+            let a = tr(0);
+            format!("({a} != {a})")
+        }
+        _ => return None,
+    };
+    Some(s)
+}
+
+/// Translates C99 scalar/indexing expressions produced by `lower_to_loop_ir` into Rust or WGSL.
+pub(crate) fn translate_c_loop_expr(expr: &str, is_index: bool, target: LoopExprTarget) -> String {
+    if let Some((cond, t_br, f_br)) = split_top_level_ternary(expr) {
+        let c = translate_c_loop_expr(cond, false, target);
+        let t = translate_c_loop_expr(t_br, is_index, target);
+        let f = translate_c_loop_expr(f_br, is_index, target);
+        return match target {
+            LoopExprTarget::Rust => format!("if {c} {{ {t} }} else {{ {f} }}"),
+            LoopExprTarget::Wgsl => format!("select({f}, {t}, {c})"),
+        };
+    }
+
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Handle C-style casts: `(float)` and `(int)`
+        if bytes[i] == b'(' {
+            if let Some(rest) = expr[i..].strip_prefix("(float)")
+                && let Some((inner, consumed)) = take_cast_operand(rest)
+            {
+                let x = translate_c_loop_expr(inner, false, target);
+                match target {
+                    LoopExprTarget::Rust => out.push_str(&format!("(({x}) as f32)")),
+                    LoopExprTarget::Wgsl => out.push_str(&format!("f32({x})")),
+                }
+                i += "(float)".len() + consumed;
+                continue;
+            }
+            if let Some(rest) = expr[i..].strip_prefix("(int)")
+                && let Some((inner, consumed)) = take_cast_operand(rest)
+            {
+                let x = translate_c_loop_expr(inner, false, target);
+                match (target, is_index) {
+                    (LoopExprTarget::Rust, true) => out.push_str(&format!("(({x}) as usize)")),
+                    (LoopExprTarget::Rust, false) => out.push_str(&format!("(({x}) as i32)")),
+                    (LoopExprTarget::Wgsl, true) => out.push_str(&format!("u32({x})")),
+                    (LoopExprTarget::Wgsl, false) => out.push_str(&format!("i32({x})")),
+                }
+                i += "(int)".len() + consumed;
+                continue;
+            }
+            if let Some(close) = find_matching_delim(expr, i, b'(', b')')
+                && split_top_level_ternary(&expr[i + 1..close]).is_some()
+            {
+                let inner = translate_c_loop_expr(&expr[i + 1..close], is_index, target);
+                out.push('(');
+                out.push_str(&inner);
+                out.push(')');
+                i = close + 1;
+                continue;
+            }
+        }
+
+        // Index subscripts use `is_index = true`.
+        if bytes[i] == b'['
+            && let Some(close) = find_matching_delim(expr, i, b'[', b']')
+        {
+            let inner = translate_c_loop_expr(&expr[i + 1..close], true, target);
+            out.push('[');
+            out.push_str(&inner);
+            out.push(']');
+            i = close + 1;
+            continue;
+        }
+
+        // C float literals ending in `f` (e.g. `0.0f`, `1e-5f`) at token boundaries.
+        let prev_is_ident = i > 0 && is_c_ident_byte(bytes[i - 1]);
+        if !prev_is_ident && bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut j = i;
+            let mut saw_float_marker = false;
+            while j < bytes.len() {
+                if bytes[j].is_ascii_digit() {
+                    j += 1;
+                } else if bytes[j] == b'.' {
+                    saw_float_marker = true;
+                    j += 1;
+                } else if (bytes[j] == b'e' || bytes[j] == b'E') && saw_float_marker {
+                    j += 1;
+                    if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+                        j += 1;
+                    }
+                } else if (bytes[j] == b'e' || bytes[j] == b'E')
+                    && j + 1 < bytes.len()
+                    && (bytes[j + 1].is_ascii_digit()
+                        || bytes[j + 1] == b'+'
+                        || bytes[j + 1] == b'-')
+                {
+                    saw_float_marker = true;
+                    j += 1;
+                    if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+                        j += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if saw_float_marker
+                && j < bytes.len()
+                && bytes[j] == b'f'
+                && !bytes.get(j + 1).is_some_and(|&b| is_c_ident_byte(b))
+            {
+                let lit = &expr[start..j];
+                out.push_str(lit);
+                if target == LoopExprTarget::Rust {
+                    out.push_str("_f32");
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+
+        // C math function calls on identifier boundaries.
+        if !prev_is_ident && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            let start = i;
+            let mut end = i;
+            while end < bytes.len() && is_c_ident_byte(bytes[end]) {
+                end += 1;
+            }
+            let ident = &expr[start..end];
+            if bytes.get(end) == Some(&b'(')
+                && let Some(close) = find_matching_delim(expr, end, b'(', b')')
+                && let Some(translated) = translate_c_call(ident, &expr[end + 1..close], target)
+            {
+                out.push_str(&translated);
+                i = close + 1;
+                continue;
+            }
+            out.push_str(ident);
+            i = end;
+            continue;
+        }
+
+        let ch = expr[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub(crate) fn sanitize_label(raw: &str) -> String {

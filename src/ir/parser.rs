@@ -1,7 +1,7 @@
 //! Zero-C++ MLIR & StableHLO text parser and [`MlirParseTranslator`] (`castforge::ir::parser`).
 
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, Location, Module, OpName, TensorType, Type, ValueId,
+    Attribute, BlockId, DType, Dim, Location, Module, OpName, RegionId, TensorType, Type, ValueId,
 };
 use indexmap::IndexMap;
 use smallvec::SmallVec;
@@ -19,6 +19,7 @@ pub enum ParseError {
 
 pub struct MlirParser {
     pub(crate) value_map: HashMap<String, ValueId>,
+    value_scopes: Vec<HashMap<String, ValueId>>,
 }
 
 /// Maximum nested region depth allowed during parsing to prevent stack overflow on crafted inputs.
@@ -34,12 +35,16 @@ impl MlirParser {
     pub fn new() -> Self {
         Self {
             value_map: HashMap::new(),
+            value_scopes: Vec::new(),
         }
     }
 
     pub fn parse_module(&mut self, input: &str) -> Result<Module, ParseError> {
         let mut module = Module::new(None);
         let mut block_stack: Vec<BlockId> = vec![module.body_block()];
+        let mut region_stack: Vec<RegionId> = vec![module.root_region];
+        self.value_map.clear();
+        self.value_scopes.clear();
 
         let mut logical_lines: Vec<(usize, String)> = Vec::new();
         for (idx, raw_line) in input.lines().enumerate() {
@@ -102,17 +107,27 @@ impl MlirParser {
                         });
                     }
                     block_stack.pop();
+                    region_stack.pop();
+                    if let Some(prev_map) = self.value_scopes.pop() {
+                        self.value_map = prev_map;
+                    }
                     let parent_blk = *block_stack.last().unwrap_or(&module.body_block());
                     if let Some(&op_id) = module.blocks[parent_blk].ops.last() {
                         let sub_blk = module.create_block(None);
                         let sub_reg = module.create_region(vec![sub_blk]);
                         module.ops[op_id].regions.push(sub_reg);
+                        self.value_scopes.push(self.value_map.clone());
                         block_stack.push(sub_blk);
+                        region_stack.push(sub_reg);
                     }
                     continue;
                 } else if after_close.is_empty() {
                     if block_stack.len() > 1 {
                         block_stack.pop();
+                        region_stack.pop();
+                        if let Some(prev_map) = self.value_scopes.pop() {
+                            self.value_map = prev_map;
+                        }
                     } else if module_brace_open {
                         module_brace_open = false;
                     } else {
@@ -146,7 +161,23 @@ impl MlirParser {
                 } else {
                     (header.to_string(), None)
                 };
-                module.blocks[current_blk].label = Some(label);
+                let cur_blk_ref = &module.blocks[current_blk];
+                let need_new_block = cur_blk_ref.label.is_some()
+                    || !cur_blk_ref.ops.is_empty()
+                    || !cur_blk_ref.arguments.is_empty();
+                let target_blk = if need_new_block {
+                    let new_blk = module.create_block(Some(label));
+                    if let Some(&cur_reg) = region_stack.last() {
+                        module.regions[cur_reg].blocks.push(new_blk);
+                    }
+                    if let Some(top) = block_stack.last_mut() {
+                        *top = new_blk;
+                    }
+                    new_blk
+                } else {
+                    module.blocks[current_blk].label = Some(label);
+                    current_blk
+                };
                 if let Some(args_inner) = args_str {
                     for arg_item in split_top_level(args_inner, ',') {
                         let arg_item = arg_item.trim();
@@ -160,7 +191,7 @@ impl MlirParser {
                             })?;
                         let ssa = val_str.trim().trim_start_matches('%').to_string();
                         let ty = parse_type(ty_str.trim(), line_no)?;
-                        let val_id = module.add_block_argument(current_blk, Some(ssa.clone()), ty);
+                        let val_id = module.add_block_argument(target_blk, Some(ssa.clone()), ty);
                         self.value_map.insert(ssa, val_id);
                     }
                 }
@@ -176,13 +207,21 @@ impl MlirParser {
                         ),
                     });
                 }
-                let fn_blk = self.parse_func_header(&mut module, line, line_no)?;
-                block_stack.push(fn_blk);
+                let outer_map = std::mem::take(&mut self.value_map);
+                if let Some((fn_reg, fn_blk)) =
+                    self.parse_func_header(&mut module, line, line_no)?
+                {
+                    self.value_scopes.push(outer_map);
+                    block_stack.push(fn_blk);
+                    region_stack.push(fn_reg);
+                } else {
+                    self.value_map = outer_map;
+                }
                 continue;
             }
 
             let current_block = *block_stack.last().unwrap_or(&module.body_block());
-            if let Some(sub_blk) =
+            if let Some((sub_reg, sub_blk)) =
                 self.parse_operation_line(&mut module, current_block, line, line_no)?
             {
                 if block_stack.len() >= MAX_REGION_NESTING_DEPTH {
@@ -193,7 +232,9 @@ impl MlirParser {
                         ),
                     });
                 }
+                self.value_scopes.push(self.value_map.clone());
                 block_stack.push(sub_blk);
+                region_stack.push(sub_reg);
             }
         }
 
@@ -213,7 +254,7 @@ impl MlirParser {
         block: BlockId,
         line: &str,
         line_no: usize,
-    ) -> Result<Option<BlockId>, ParseError> {
+    ) -> Result<Option<(RegionId, BlockId)>, ParseError> {
         let opens_region = line.trim_end().ends_with('{');
         let line_no_brace = if opens_region {
             line.trim_end().trim_end_matches('{').trim_end()
@@ -615,7 +656,7 @@ impl MlirParser {
         module: &mut Module,
         block: BlockId,
         opens_region: bool,
-    ) -> Option<BlockId> {
+    ) -> Option<(RegionId, BlockId)> {
         if !opens_region {
             return None;
         }
@@ -623,7 +664,7 @@ impl MlirParser {
         let sub_blk = module.create_block(None);
         let sub_reg = module.create_region(vec![sub_blk]);
         module.ops[op_id].regions.push(sub_reg);
-        Some(sub_blk)
+        Some((sub_reg, sub_blk))
     }
 }
 
@@ -633,8 +674,9 @@ impl MlirParser {
         module: &mut Module,
         line: &str,
         line_no: usize,
-    ) -> Result<BlockId, ParseError> {
+    ) -> Result<Option<(RegionId, BlockId)>, ParseError> {
         self.value_map.clear();
+        let has_body = line.trim_end().ends_with('{');
         let (line, fn_loc) = extract_trailing_loc(line.trim().trim_end_matches('{').trim());
         let after_kw = line.trim_start_matches("func.func").trim();
         let is_private = after_kw.starts_with("private ");
@@ -726,18 +768,28 @@ impl MlirParser {
         }
 
         let root_block = module.body_block();
+        let regions = if has_body {
+            vec![fn_region]
+        } else {
+            Vec::new()
+        };
         module.add_operation(
             root_block,
             OpName::new("func", "func"),
             SmallVec::new(),
             Vec::new(),
             attrs,
-            vec![fn_region],
+            regions,
             true,
             fn_loc,
         );
 
-        Ok(fn_block)
+        if has_body {
+            Ok(Some((fn_region, fn_block)))
+        } else {
+            module.remove_region(fn_region);
+            Ok(None)
+        }
     }
 
     pub(crate) fn parse_reduce_short_op(

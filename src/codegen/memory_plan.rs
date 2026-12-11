@@ -1,9 +1,9 @@
 //! Static liveness analysis ([`LiveInterval`]) and interval-coloring arena buffer planner
 //! ([`MemoryPlan`], [`build_memory_plan`]).
 
-use crate::ir::{Attribute, BlockId, Module, OpId, ValueDef, ValueId};
+use crate::ir::{Attribute, BlockId, Module, OpId, RegionId, ValueDef, ValueId};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Live range `[first_def, last_use]` (in block instruction indices) for an SSA tensor value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -281,14 +281,54 @@ pub fn build_function_memory_plan(module: &Module, fn_op_id: OpId) -> MemoryPlan
     build_memory_plan_from_liveness(module, &liveness)
 }
 
+fn collect_ordered_region_values(
+    module: &Module,
+    region_id: RegionId,
+    seen: &mut HashSet<ValueId>,
+    ordered: &mut Vec<ValueId>,
+) {
+    let Some(region) = module.regions.get(region_id) else {
+        return;
+    };
+    for &block_id in &region.blocks {
+        let Some(block) = module.blocks.get(block_id) else {
+            continue;
+        };
+        for &arg_id in &block.arguments {
+            if seen.insert(arg_id) {
+                ordered.push(arg_id);
+            }
+        }
+        for &op_id in &block.ops {
+            let Some(op) = module.ops.get(op_id) else {
+                continue;
+            };
+            for &res_id in &op.results {
+                if seen.insert(res_id) {
+                    ordered.push(res_id);
+                }
+            }
+            for &child_region in &op.regions {
+                collect_ordered_region_values(module, child_region, seen, ordered);
+            }
+        }
+    }
+}
+
 fn build_memory_plan_from_liveness(
     module: &Module,
     liveness: &HashMap<ValueId, LiveInterval>,
 ) -> MemoryPlan {
     let mut plan = MemoryPlan::default();
     let mut slots: Vec<ArenaSlot> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut ordered_values = Vec::new();
+    collect_ordered_region_values(module, module.root_region, &mut seen, &mut ordered_values);
 
-    for (val_id, val) in &module.values {
+    for val_id in ordered_values {
+        let Some(val) = module.values.get(val_id) else {
+            continue;
+        };
         let Some(&iv) = liveness.get(&val_id) else {
             continue;
         };
@@ -350,8 +390,12 @@ fn build_memory_plan_from_liveness(
             && let Some(&donor_id) = op.operands.get(*op_idx as usize)
             && let Some(donor_slot) = plan.allocation_for(donor_id).and_then(|a| a.arena_slot)
         {
-            let can_extend = iv.last_use <= iv.first_def
-                || !slots[donor_slot].conflicts_with(iv.first_def + 1, iv.last_use);
+            let donor_dead = liveness
+                .get(&donor_id)
+                .is_some_and(|d| d.last_use <= iv.first_def);
+            let can_extend = donor_dead
+                && (iv.last_use <= iv.first_def
+                    || !slots[donor_slot].conflicts_with(iv.first_def + 1, iv.last_use));
             if can_extend {
                 inplace_donor = Some((donor_id, donor_slot));
             }

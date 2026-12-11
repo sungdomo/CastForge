@@ -74,6 +74,7 @@ impl CsePass {
         };
         let blocks: Vec<BlockId> = reg.blocks.clone();
 
+        let multi_block = blocks.len() > 1;
         for block_id in blocks {
             let mut block_env = if self.gvn {
                 outer_env.clone()
@@ -90,7 +91,7 @@ impl CsePass {
                     continue;
                 };
 
-                if self.licm && !op.regions.is_empty() && !op.is_isolated_from_above() {
+                if self.licm && op.is_op("stablehlo", "while") && !op.regions.is_empty() {
                     let hoisted = extract_region_invariant_ops(module, &op.regions);
                     for hoisted_op_id in hoisted {
                         modified += 1;
@@ -162,7 +163,7 @@ impl CsePass {
                 }
             }
 
-            if self.gvn {
+            if self.gvn && !multi_block {
                 *outer_env = block_env;
             }
         }
@@ -182,7 +183,7 @@ impl CsePass {
         if !(self.gvn || (self.hoist_constants && op.is_op("stablehlo", "constant"))) {
             return false;
         }
-        if op.is_pure() && op.results.len() == 1 && op.regions.is_empty() {
+        if module.is_op_pure(op_id) && op.results.len() == 1 && op.regions.is_empty() {
             let res_val = op.results[0];
             let res_ty = module.values[res_val].ty.clone();
             let sig = gvn_signature(op, &res_ty, value_leader);
@@ -230,10 +231,11 @@ fn extract_region_invariant_ops(module: &mut Module, regions: &[RegionId]) -> Ve
             let Some(inner_op) = module.ops.get(inner_op_id) else {
                 continue;
             };
-            if !inner_op.is_pure()
+            if !module.is_op_pure(inner_op_id)
                 || inner_op.is_terminator()
                 || inner_op.results.is_empty()
                 || !inner_op.regions.is_empty()
+                || is_potentially_trapping_op(inner_op)
             {
                 continue;
             };
@@ -258,6 +260,14 @@ fn extract_region_invariant_ops(module: &mut Module, regions: &[RegionId]) -> Ve
         out.push(hoisted_op_id);
     }
     out
+}
+
+fn is_potentially_trapping_op(op: &Operation) -> bool {
+    op.name.dialect == "stablehlo"
+        && matches!(
+            op.name.name.as_str(),
+            "divide" | "remainder" | "log" | "sqrt" | "rsqrt"
+        )
 }
 
 fn is_commutative_binary_op(op: &Operation) -> bool {

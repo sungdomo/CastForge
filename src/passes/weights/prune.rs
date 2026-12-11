@@ -299,12 +299,26 @@ impl Pass for PruneStructuredPass {
                 }
                 let Some(StableHloOp::DotGeneral {
                     rhs,
+                    dimension_numbers: dims,
                     result: dot_res,
                     ..
                 }) = StableHloOp::from_op(op)
                 else {
                     continue;
                 };
+                if dims.rhs_contracting_dimensions != [0]
+                    || op.attributes.get("packed_rhs").and_then(|a| a.as_bool()) == Some(true)
+                    || module.use_count(rhs) != 1
+                {
+                    continue;
+                }
+                let has_non_return_user = module
+                    .ops
+                    .values()
+                    .any(|user| user.operands.contains(&dot_res) && !user.is_op("func", "return"));
+                if has_non_return_user {
+                    continue;
+                }
 
                 let ValueDef::OpResult {
                     op: weight_op_id, ..

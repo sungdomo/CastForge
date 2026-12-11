@@ -661,7 +661,7 @@ pub fn jit_execute_and_benchmark(
                 let lit = vals
                     .iter()
                     .take(len)
-                    .map(|v| format!("{v:.6}f"))
+                    .map(|v| crate::codegen::format_c_f32(*v))
                     .collect::<Vec<_>>()
                     .join(", ");
                 writeln!(full_c, "    float arg_{idx}[{len}] = {{{lit}}};")?;
@@ -751,14 +751,18 @@ pub fn jit_execute_and_benchmark(
         }
     }
 
-    let mut max_abs_diff = 0.0_f32;
-    for (&a, &b) in outputs.iter().zip(ref_out.iter()) {
-        let d = (a - b).abs();
-        if d > max_abs_diff {
-            max_abs_diff = d;
-        }
-    }
-    let numerics_verified = outputs.len() == ref_out.len() && max_abs_diff <= 1e-3;
+    let (max_abs_diff, has_non_finite) = if outputs.len() == ref_out.len() {
+        crate::codegen::eval::compute_slice_max_abs_diff(
+            std::slice::from_ref(&outputs),
+            std::slice::from_ref(&ref_out),
+        )
+        .map(|(d, nf, _)| (d, nf))
+        .unwrap_or((f32::INFINITY, true))
+    } else {
+        (f32::INFINITY, true)
+    };
+    let numerics_verified =
+        outputs.len() == ref_out.len() && !has_non_finite && max_abs_diff <= 1e-3;
 
     Ok(JitBenchmarkResult {
         target,
@@ -789,22 +793,39 @@ pub fn autotune_module_jit(
     report.baseline_latency_ns = base_ns;
 
     let k_count = top_k_empirically.clamp(1, report.candidates.len().max(1));
-    for cand in report.candidates.iter_mut().take(k_count) {
+    let mut verified_flags = vec![false; k_count];
+    for (cand, verified) in report
+        .candidates
+        .iter_mut()
+        .take(k_count)
+        .zip(verified_flags.iter_mut())
+    {
         if let Ok(bench) =
             jit_execute_and_benchmark(module, CodegenTarget::Rust, &cand.config, 3, 15)
+            && bench.numerics_verified
         {
             let measured_ns = bench.min_latency_ns.max(0.1);
             cand.estimated_latency_ns = measured_ns;
             cand.effective_gflops = flops / measured_ns;
             cand.speedup_over_baseline = base_ns / measured_ns;
+            *verified = true;
         }
     }
 
-    report.candidates[..k_count].sort_by(|a, b| {
-        a.estimated_latency_ns
-            .partial_cmp(&b.estimated_latency_ns)
-            .unwrap_or(std::cmp::Ordering::Equal)
+    let mut ranked: Vec<(bool, AutotuneCandidate)> = verified_flags
+        .into_iter()
+        .zip(report.candidates.drain(..k_count))
+        .collect();
+    ranked.sort_by(|(va, a), (vb, b)| {
+        vb.cmp(va).then_with(|| {
+            a.estimated_latency_ns
+                .partial_cmp(&b.estimated_latency_ns)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
     });
+    let mut tail = report.candidates;
+    report.candidates = ranked.into_iter().map(|(_, c)| c).collect();
+    report.candidates.append(&mut tail);
     if let Some(first) = report.candidates.first().cloned() {
         report.best = first;
     }

@@ -214,36 +214,59 @@ fn schedule_dfs(module: &Module, orig_ops: &[OpId]) -> Vec<OpId> {
     let mut visited: HashSet<OpId> = HashSet::new();
     let mut sorted: Vec<OpId> = Vec::with_capacity(orig_ops.len());
     let mut terminators: Vec<OpId> = Vec::new();
-
-    fn visit(
-        op_id: OpId,
-        module: &Module,
-        block_op_set: &HashSet<OpId>,
-        visited: &mut HashSet<OpId>,
-        sorted: &mut Vec<OpId>,
-    ) {
-        if !visited.insert(op_id) {
-            return;
-        }
-        for operand in collect_op_operands(module, op_id) {
-            if let ValueDef::OpResult { op: prod_op, .. } = module.values[operand].def
-                && block_op_set.contains(&prod_op)
-            {
-                visit(prod_op, module, block_op_set, visited, sorted);
-            }
-        }
-        sorted.push(op_id);
-    }
+    let mut prev_impure: Option<OpId> = None;
+    let mut extra_deps: HashMap<OpId, Vec<OpId>> = HashMap::new();
 
     for &op_id in orig_ops {
-        let is_term = module
-            .ops
-            .get(op_id)
-            .is_some_and(|o| o.is_op("func", "return") || o.is_op("stablehlo", "return"));
+        let is_term = module.ops.get(op_id).is_some_and(|o| o.is_terminator());
+        if !is_term && !module.is_op_pure(op_id) {
+            if let Some(prev) = prev_impure {
+                extra_deps.entry(op_id).or_default().push(prev);
+            }
+            prev_impure = Some(op_id);
+        }
+    }
+
+    let mut stack: Vec<(OpId, bool)> = Vec::new();
+    for &op_id in orig_ops {
+        let is_term = module.ops.get(op_id).is_some_and(|o| o.is_terminator());
         if is_term {
             terminators.push(op_id);
-        } else {
-            visit(op_id, module, &block_op_set, &mut visited, &mut sorted);
+            continue;
+        }
+        if visited.contains(&op_id) {
+            continue;
+        }
+        stack.push((op_id, false));
+        while let Some((cur, expanded)) = stack.pop() {
+            if expanded {
+                sorted.push(cur);
+                continue;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            stack.push((cur, true));
+            let mut deps: Vec<OpId> = collect_op_operands(module, cur)
+                .into_iter()
+                .filter_map(|operand| {
+                    if let ValueDef::OpResult { op: prod_op, .. } = module.values[operand].def
+                        && block_op_set.contains(&prod_op)
+                    {
+                        Some(prod_op)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if let Some(impure_preds) = extra_deps.get(&cur) {
+                deps.extend(impure_preds.iter().copied());
+            }
+            for dep in deps.into_iter().rev() {
+                if !visited.contains(&dep) {
+                    stack.push((dep, false));
+                }
+            }
         }
     }
     sorted.extend(terminators);

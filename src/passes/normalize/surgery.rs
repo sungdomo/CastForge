@@ -178,8 +178,12 @@ impl NormalizeIrPass {
         });
 
         for fn_id in module.functions() {
-            let reg_id = module.ops[fn_id].regions[0];
-            let blk_id = module.regions[reg_id].blocks[0];
+            let Some(&reg_id) = module.ops[fn_id].regions.first() else {
+                continue;
+            };
+            let Some(&blk_id) = module.regions[reg_id].blocks.first() else {
+                continue;
+            };
             let ops = module.blocks[blk_id].ops.clone();
             for op_id in ops {
                 if let Some((ref from_name, ref to_name)) = rename_pair
@@ -237,8 +241,12 @@ impl Pass for FreezeInputsPass {
         let Some(&fn_op_id) = module.functions().first() else {
             return Ok(PassResult::unchanged(self.name()));
         };
-        let reg_id = module.ops[fn_op_id].regions[0];
-        let block_id = module.regions[reg_id].blocks[0];
+        let Some(&reg_id) = module.ops[fn_op_id].regions.first() else {
+            return Ok(PassResult::unchanged(self.name()));
+        };
+        let Some(&block_id) = module.regions[reg_id].blocks.first() else {
+            return Ok(PassResult::unchanged(self.name()));
+        };
         let orig_args = module.blocks[block_id].arguments.clone();
         if orig_args.is_empty() {
             return Ok(PassResult::unchanged(self.name()));
@@ -371,8 +379,12 @@ impl Pass for ParameterizeConstantsPass {
         let Some(&fn_op_id) = module.functions().first() else {
             return Ok(PassResult::unchanged(self.name()));
         };
-        let reg_id = module.ops[fn_op_id].regions[0];
-        let block_id = module.regions[reg_id].blocks[0];
+        let Some(&reg_id) = module.ops[fn_op_id].regions.first() else {
+            return Ok(PassResult::unchanged(self.name()));
+        };
+        let Some(&block_id) = module.regions[reg_id].blocks.first() else {
+            return Ok(PassResult::unchanged(self.name()));
+        };
         let ops = module.blocks[block_id].ops.clone();
 
         let min_elems = self.min_elements.max(1) as i64;
@@ -453,8 +465,12 @@ impl Pass for TapIntermediatesPass {
         let Some(&fn_op_id) = module.functions().first() else {
             return Ok(PassResult::unchanged(self.name()));
         };
-        let reg_id = module.ops[fn_op_id].regions[0];
-        let block_id = module.regions[reg_id].blocks[0];
+        let Some(&reg_id) = module.ops[fn_op_id].regions.first() else {
+            return Ok(PassResult::unchanged(self.name()));
+        };
+        let Some(&block_id) = module.regions[reg_id].blocks.first() else {
+            return Ok(PassResult::unchanged(self.name()));
+        };
         let ops = module.blocks[block_id].ops.clone();
 
         let Some(&ret_op_id) = ops

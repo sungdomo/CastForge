@@ -61,7 +61,31 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
                 if let Some(&ret_val) = op.operands.first() {
                     let r_name = value_ident(module, ret_val, &mut names, &mut counter);
                     let r_len = tensor_len(module, ret_val);
-                    output = (r_name, r_len);
+                    if params.iter().any(|(p, _)| p == &r_name) {
+                        let mut out_buf = "out".to_string();
+                        let mut suffix = 0usize;
+                        while params.iter().any(|(p, _)| p == &out_buf) {
+                            suffix += 1;
+                            out_buf = format!("out_{suffix}");
+                        }
+                        body.push(LoopStmt::For {
+                            var: "idx".to_string(),
+                            lower: 0,
+                            upper: r_len,
+                            step: 1,
+                            parallel: mod_config.parallel,
+                            vectorized: mod_config.vectorize,
+                            unroll: mod_config.unroll_factor,
+                            body: vec![LoopStmt::Assign {
+                                dst: out_buf.clone(),
+                                index: "idx".to_string(),
+                                expr: format!("{r_name}[idx]"),
+                            }],
+                        });
+                        output = (out_buf, r_len);
+                    } else {
+                        output = (r_name, r_len);
+                    }
                 }
                 continue;
             }
@@ -246,7 +270,8 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
                         })
                         .unwrap_or(0);
                     if (q_sc - 1.0_f32).abs() > 1e-7 || q_zp != 0 {
-                        format!("(((float)({raw_rhs_idx} - {q_zp})) * {q_sc:.6}f)")
+                        let q_sc_s = crate::codegen::format_c_f32(q_sc);
+                        format!("(((float)(((int){raw_rhs_idx}) - {q_zp})) * {q_sc_s})")
                     } else {
                         raw_rhs_idx
                     }
@@ -399,8 +424,8 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
                         {
                             let w = value_ident(module, w_id, &mut names, &mut counter);
                             format!(
-                                "({x}[row * {cols} + col] * rsqrtf({x}[row * {cols} + col] * \
-                                 {x}[row * {cols} + col] + 1e-5f)) * {w}[col]"
+                                "({x}[row * {cols} + col] * (1.0f / sqrtf({x}[row * {cols} + col] \
+                                 * {x}[row * {cols} + col] + 1e-5f))) * {w}[col]"
                             )
                         } else {
                             format!("{x}[row * {cols} + col]")

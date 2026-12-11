@@ -264,10 +264,19 @@ impl Pass for HashIrPass {
             return Ok(PassResult::unchanged(self.name()));
         };
         let digest = format!("{:016x}", compute_structural_hash(module));
-        module.ops[fn_id].attributes.insert(
-            "castforge.structural_hash".to_string(),
-            Attribute::String(digest.clone()),
-        );
+        let mut modified = 0usize;
+        if module.ops[fn_id]
+            .attributes
+            .get("castforge.structural_hash")
+            .and_then(|a| a.as_str())
+            != Some(digest.as_str())
+        {
+            module.ops[fn_id].attributes.insert(
+                "castforge.structural_hash".to_string(),
+                Attribute::String(digest.clone()),
+            );
+            modified += 1;
+        }
         if let Some(&reg_id) = module.ops[fn_id].regions.first()
             && let Some(&blk_id) = module.regions[reg_id].blocks.first()
             && let Some(&op_id) = module.blocks[blk_id]
@@ -275,17 +284,23 @@ impl Pass for HashIrPass {
                 .iter()
                 .rev()
                 .find(|&&id| !module.ops[id].is_op("func", "return"))
+            && module.ops[op_id]
+                .attributes
+                .get("castforge.structural_hash")
+                .and_then(|a| a.as_str())
+                != Some(digest.as_str())
         {
             module.ops[op_id].attributes.insert(
                 "castforge.structural_hash".to_string(),
                 Attribute::String(digest),
             );
+            modified += 1;
         }
         Ok(PassResult {
             pass_name: self.name().to_string(),
-            changed: true,
+            changed: modified > 0,
             ops_removed: 0,
-            ops_modified: 1,
+            ops_modified: modified,
             ops_created: 0,
         })
     }
@@ -314,6 +329,7 @@ impl Pass for VerifyEquivPass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         module.verify()?;
+        let mut modified = 0usize;
         for fn_id in module.functions() {
             let fn_op = &module.ops[fn_id];
             let Some(&reg_id) = fn_op.regions.first() else {
@@ -368,28 +384,42 @@ impl Pass for VerifyEquivPass {
                     }
                 }
             }
-            module.ops[fn_id].attributes.insert(
-                "castforge.verified_tol".to_string(),
-                Attribute::Float(self.tolerance),
-            );
+            if module.ops[fn_id]
+                .attributes
+                .get("castforge.verified_tol")
+                .and_then(|a| a.as_float())
+                != Some(self.tolerance)
+            {
+                module.ops[fn_id].attributes.insert(
+                    "castforge.verified_tol".to_string(),
+                    Attribute::Float(self.tolerance),
+                );
+                modified += 1;
+            }
             if let Some(&op_id) = module.blocks[blk_id]
                 .ops
                 .iter()
                 .rev()
                 .find(|&&id| !module.ops[id].is_op("func", "return"))
+                && module.ops[op_id]
+                    .attributes
+                    .get("castforge.verified_tol")
+                    .and_then(|a| a.as_float())
+                    != Some(self.tolerance)
             {
                 module.ops[op_id].attributes.insert(
                     "castforge.verified_tol".to_string(),
                     Attribute::Float(self.tolerance),
                 );
+                modified += 1;
             }
         }
 
         Ok(PassResult {
             pass_name: self.name().to_string(),
-            changed: true,
+            changed: modified > 0,
             ops_removed: 0,
-            ops_modified: 1,
+            ops_modified: modified,
             ops_created: 0,
         })
     }
@@ -431,6 +461,9 @@ impl Pass for BisectPassesPass {
             })
             .unwrap_or(0);
         let next = (prev + 1).min(self.limit.max(1));
+        if prev == next {
+            return Ok(PassResult::unchanged(self.name()));
+        }
         module.ops[fn_op_id].attributes.insert(
             "castforge.bisect_step".to_string(),
             Attribute::Int(next as i64),
@@ -535,6 +568,16 @@ impl Pass for SanitizeNumericsPass {
                 }
 
                 let orig_res = op.results[0];
+                let already_guarded = module.blocks[block_id].ops.iter().any(|&other_id| {
+                    let o = &module.ops[other_id];
+                    o.is_op("stablehlo", "composite")
+                        && o.attributes.get("name").and_then(|a| a.as_str())
+                            == Some("castforge.nan_guard")
+                        && o.operands.contains(&orig_res)
+                });
+                if already_guarded {
+                    continue;
+                }
                 let res_ty = module.values[orig_res].ty.clone();
                 let base_ssa = module.values[orig_res]
                     .ssa_name
@@ -883,6 +926,16 @@ impl Pass for InstrumentProfilingPass {
                     .insert("castforge.profiled".to_string(), Attribute::Bool(true));
 
                 let orig_res = op.results[0];
+                let already_guarded = module.blocks[block_id].ops.iter().any(|&other_id| {
+                    let o = &module.ops[other_id];
+                    o.is_op("stablehlo", "composite")
+                        && o.attributes.get("name").and_then(|a| a.as_str())
+                            == Some("castforge.nan_guard")
+                        && o.operands.contains(&orig_res)
+                });
+                if already_guarded {
+                    continue;
+                }
                 let res_ty = module.values[orig_res].ty.clone();
                 let mut attrs = IndexMap::new();
                 attrs.insert(

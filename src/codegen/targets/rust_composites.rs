@@ -2,7 +2,8 @@
 
 use super::rust::{r_bcast_idx, r_idx};
 use crate::codegen::{
-    LoopModule, LoopStmt, MemoryPlan, matmul_dims_ex, tensor_len, tensor_shape_dims,
+    LoopExprTarget, LoopModule, LoopStmt, MemoryPlan, format_rust_f32, matmul_dims_ex, tensor_len,
+    tensor_shape_dims, translate_c_loop_expr,
 };
 use crate::ir::{Module, ValueId};
 use anyhow::Result;
@@ -74,6 +75,16 @@ pub(super) fn emit_rust_fused_attention(
         names,
         counter,
     );
+    let mask_expr = op.operands.get(3).map(|&mask_id| {
+        let m_len = tensor_len(module, mask_id).max(1);
+        let m_idx_s = if m_len >= seq_q * seq_kv {
+            format!("r * {seq_kv} + c")
+        } else {
+            format!("(r * {seq_kv} + c) % {m_len}")
+        };
+        r_idx(module, plan, mask_id, &m_idx_s, names, counter)
+    });
+    let sc_s = format_rust_f32(scale);
     writeln!(
         out,
         "    // [attention:flash_online_softmax(O(1)_workspace, d_v={d_v})]"
@@ -88,7 +99,11 @@ pub(super) fn emit_rust_fused_attention(
         out,
         "            for kd in 0..{d_k} {{ acc += {q_idx} * {k_idx}; }}"
     )?;
-    writeln!(out, "            let s = acc * {scale:?}_f32;")?;
+    if let Some(m_e) = mask_expr {
+        writeln!(out, "            let s = acc * {sc_s} + ({m_e});")?;
+    } else {
+        writeln!(out, "            let s = acc * {sc_s};")?;
+    }
     writeln!(out, "            let m_new = m_prev.max(s);")?;
     writeln!(out, "            let alpha = (m_prev - m_new).exp();")?;
     writeln!(out, "            let beta = (s - m_new).exp();")?;
@@ -211,6 +226,21 @@ pub(super) fn emit_rust_qmatmul(
     };
     let w_q = r_idx(module, plan, inputs[1], &b_idx, names, counter);
     let dst = r_idx(module, plan, res_val, "idx", names, counter);
+    let sc_s = format_rust_f32(scale);
+    let epilogue = op
+        .attributes
+        .get("epilogue")
+        .and_then(|a| a.as_str())
+        .unwrap_or("bias");
+    let z_expr = inputs.get(3).map(|&z_id| {
+        let z_len = tensor_len(module, z_id).max(1);
+        let z_idx_s = if z_len <= n {
+            format!("n % {z_len}")
+        } else {
+            format!("idx % {z_len}")
+        };
+        r_idx(module, plan, z_id, &z_idx_s, names, counter)
+    });
     writeln!(
         out,
         "    // [qmatmul:on-the-fly dequant(scale={scale:?}, zp={zp})]"
@@ -221,7 +251,7 @@ pub(super) fn emit_rust_qmatmul(
     writeln!(out, "            for k in 0..{k} {{")?;
     writeln!(
         out,
-        "                let w_val = (({w_q} as i32 - {zp}) as f32) * {scale:?}_f32;"
+        "                let w_val = (({w_q} as i32 - {zp}) as f32) * {sc_s};"
     )?;
     writeln!(out, "                acc += {a} * w_val;")?;
     writeln!(out, "            }}")?;
@@ -234,7 +264,27 @@ pub(super) fn emit_rust_qmatmul(
             "idx".to_string()
         };
         let bias = r_idx(module, plan, bias_id, &bias_idx_s, names, counter);
-        writeln!(out, "            {dst} = acc + {bias};")?;
+        writeln!(out, "            let qval = acc + {bias};")?;
+        let out_expr = match epilogue {
+            "bias_relu" | "relu" => {
+                let floor_e = z_expr.as_deref().unwrap_or("0.0_f32");
+                format!("qval.max({floor_e})")
+            }
+            "bias_tanh" | "tanh" => "qval.tanh()".to_string(),
+            "bias_silu" | "silu" => "(qval / (1.0_f32 + (-qval).exp()))".to_string(),
+            "bias_gelu" | "gelu" => "(0.5_f32 * qval * (1.0_f32 + (0.79788456_f32 * \
+                 (qval + 0.044715_f32 * qval * qval * qval)).tanh()))"
+                .to_string(),
+            "bias_scale" => {
+                if let Some(z_e) = z_expr.as_deref() {
+                    format!("(qval * ({z_e}))")
+                } else {
+                    "qval".to_string()
+                }
+            }
+            _ => "qval".to_string(),
+        };
+        writeln!(out, "            {dst} = {out_expr};")?;
     } else {
         writeln!(out, "            {dst} = acc;")?;
     }
@@ -276,9 +326,10 @@ pub(super) fn emit_rust_residual_rmsnorm(
     writeln!(out, "            let h = ({x}) + ({res_in});")?;
     writeln!(out, "            sq += h * h;")?;
     writeln!(out, "        }}")?;
+    let eps_s = format_rust_f32(eps);
     writeln!(
         out,
-        "        let inv = 1.0_f32 / (sq / {cols}.0_f32 + {eps:?}_f32).sqrt();"
+        "        let inv = 1.0_f32 / (sq / {cols}.0_f32 + {eps_s}).sqrt();"
     )?;
     writeln!(out, "        for c in 0..{cols} {{")?;
     writeln!(out, "            let h = ({x}) + ({res_in});")?;
@@ -334,9 +385,10 @@ pub(super) fn emit_rust_layernorm(
         out,
         "        for c in 0..{cols} {{ let d = ({x}) - mean; var_s += d * d; }}"
     )?;
+    let eps_s = format_rust_f32(eps);
     writeln!(
         out,
-        "        let inv = 1.0_f32 / (var_s / {cols}.0_f32 + {eps:?}_f32).sqrt();"
+        "        let inv = 1.0_f32 / (var_s / {cols}.0_f32 + {eps_s}).sqrt();"
     )?;
     writeln!(out, "        for c in 0..{cols} {{")?;
     let mut expr = format!("(({x}) - mean) * inv");
@@ -522,7 +574,9 @@ fn emit_rust_loop_stmt(
             writeln!(out, "{pad}}}")?;
         }
         LoopStmt::Assign { dst, index, expr } => {
-            writeln!(out, "{pad}{dst}[{index}] = {expr};")?;
+            let r_index = translate_c_loop_expr(index, true, LoopExprTarget::Rust);
+            let r_expr = translate_c_loop_expr(expr, false, LoopExprTarget::Rust);
+            writeln!(out, "{pad}{dst}[{r_index}] = {r_expr};")?;
         }
     }
     Ok(())

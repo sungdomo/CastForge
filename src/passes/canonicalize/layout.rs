@@ -50,8 +50,12 @@ pub(crate) fn run_convert_layout(
     let mut removed = 0usize;
 
     for fn_id in module.functions() {
-        let reg_id = module.ops[fn_id].regions[0];
-        let block_id = module.regions[reg_id].blocks[0];
+        let Some(&reg_id) = module.ops[fn_id].regions.first() else {
+            continue;
+        };
+        let Some(&block_id) = module.regions[reg_id].blocks.first() else {
+            continue;
+        };
         let ops = module.blocks[block_id].ops.clone();
 
         for op_id in ops {
@@ -137,8 +141,12 @@ pub(crate) fn run_convert_layout(
 
     if propagate {
         for fn_id in module.functions() {
-            let reg_id = module.ops[fn_id].regions[0];
-            let block_id = module.regions[reg_id].blocks[0];
+            let Some(&reg_id) = module.ops[fn_id].regions.first() else {
+                continue;
+            };
+            let Some(&block_id) = module.regions[reg_id].blocks.first() else {
+                continue;
+            };
             let ops = module.blocks[block_id].ops.clone();
             for op_id in ops {
                 let Some(op) = module.ops.get(op_id).cloned() else {

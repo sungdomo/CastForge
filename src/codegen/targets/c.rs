@@ -10,7 +10,7 @@ use super::c_composites::{
 };
 use crate::codegen::{
     GemmLoopOrder, SimdIsa, TargetConfig, build_function_memory_plan, build_memory_plan,
-    matmul_dims_ex, sanitize_ident, tensor_len, tensor_shape_dims, value_ident,
+    format_c_f32, matmul_dims_ex, sanitize_ident, tensor_len, tensor_shape_dims, value_ident,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -245,7 +245,7 @@ fn emit_c_func(
                 let vals = val_attr
                     .and_then(|a| module.tensor_store.resolve_f32_attr(a, res_len))
                     .unwrap_or_else(|| vec![0.0; res_len]);
-                let elems: Vec<String> = vals.iter().map(|v| format!("{v:.6}f")).collect();
+                let elems: Vec<String> = vals.iter().map(|v| format_c_f32(*v)).collect();
                 writeln!(
                     out,
                     "    static const float {res_name}[{res_len}] = {{ {} }};",
@@ -286,10 +286,11 @@ fn emit_c_func(
                 }) => (scale.parse::<f32>().unwrap_or(1.0), *zero_point),
                 _ => (1.0, 0),
             };
+            let sc_s = format_c_f32(scale);
             writeln!(out, "    for (int i = 0; i < {res_len}; ++i) {{")?;
             writeln!(
                 out,
-                "        {res_name}[i] = ((float)((int32_t){src_name}[i] - {zp})) * {scale:.6}f;"
+                "        {res_name}[i] = ((float)((int32_t){src_name}[i] - {zp})) * {sc_s};"
             )?;
             writeln!(out, "    }}")?;
             continue;
@@ -759,12 +760,6 @@ fn emit_c_hlo_op(
                 } else {
                     format!("k * {n} + n")
                 };
-                if config.parallel {
-                    writeln!(
-                        out,
-                        "    #pragma omp parallel for collapse(2) schedule(static)"
-                    )?;
-                }
                 if config.l2_tile_size > 0 {
                     let l2 = config.l2_tile_size;
                     let l1 = config.tile_m.max(1);
@@ -781,6 +776,12 @@ fn emit_c_hlo_op(
                     let sk = config.split_k;
                     let chunk = k.div_ceil(sk).max(1);
                     writeln!(out, "    /* [loop:split_k(splits={sk}, chunk={chunk})] */")?;
+                    if config.parallel {
+                        writeln!(
+                            out,
+                            "    #pragma omp parallel for collapse(2) schedule(static)"
+                        )?;
+                    }
                     writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                     writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
                     writeln!(out, "            float acc_parts[{sk}] = {{0}};")?;
@@ -811,6 +812,9 @@ fn emit_c_hlo_op(
                 } else if config.loop_skew {
                     let waves = (m + n).saturating_sub(1).max(1);
                     writeln!(out, "    /* [loop:skew(wavefront=\"w = m + n\")] */")?;
+                    if config.parallel {
+                        writeln!(out, "    #pragma omp parallel for schedule(static)")?;
+                    }
                     writeln!(out, "    for (int w = 0; w < {waves}; ++w) {{")?;
                     writeln!(out, "        int m_min = (w >= {n}) ? (w - {n} + 1) : 0;")?;
                     writeln!(out, "        int m_max = (w + 1 < {m}) ? (w + 1) : {m};")?;
@@ -829,6 +833,16 @@ fn emit_c_hlo_op(
                     let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
                     let (m_main, n_main) = ((m / mr) * mr, (n / nr) * nr);
                     writeln!(out, "    /* [loop:unroll_and_jam(mr={mr}, nr={nr})] */")?;
+                    if config.parallel {
+                        if n_main == n {
+                            writeln!(
+                                out,
+                                "    #pragma omp parallel for collapse(2) schedule(static)"
+                            )?;
+                        } else {
+                            writeln!(out, "    #pragma omp parallel for schedule(static)")?;
+                        }
+                    }
                     writeln!(out, "    for (int m0 = 0; m0 < {m_main}; m0 += {mr}) {{")?;
                     writeln!(
                         out,
@@ -896,6 +910,12 @@ fn emit_c_hlo_op(
                             "    /* [loop:double_buffer(stages=2, ping_pong, tile_k={tk})] */"
                         )?;
                     }
+                    if config.parallel {
+                        writeln!(
+                            out,
+                            "    #pragma omp parallel for collapse(2) schedule(static)"
+                        )?;
+                    }
                     writeln!(out, "    for (int m0 = 0; m0 < {m}; m0 += {tm}) {{")?;
                     writeln!(out, "        for (int n0 = 0; n0 < {n}; n0 += {tn}) {{")?;
                     writeln!(
@@ -933,6 +953,9 @@ fn emit_c_hlo_op(
                         out,
                         "    /* [loop:interchange(MKN)] Broadcast-A row-streaming */"
                     )?;
+                    if config.parallel {
+                        writeln!(out, "    #pragma omp parallel for schedule(static)")?;
+                    }
                     writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                     writeln!(
                         out,
@@ -952,6 +975,9 @@ fn emit_c_hlo_op(
                     writeln!(out, "    }}")?;
                 } else if config.loop_order == GemmLoopOrder::Nkm {
                     writeln!(out, "    /* [loop:interchange(NKM)] Column-stationary */")?;
+                    if config.parallel {
+                        writeln!(out, "    #pragma omp parallel for schedule(static)")?;
+                    }
                     writeln!(out, "    for (int n = 0; n < {n}; ++n) {{")?;
                     writeln!(
                         out,
@@ -969,6 +995,12 @@ fn emit_c_hlo_op(
                     let uf = config.unroll_factor;
                     let k_main = (k / uf) * uf;
                     writeln!(out, "    /* [loop:unroll(factor={uf})] */")?;
+                    if config.parallel {
+                        writeln!(
+                            out,
+                            "    #pragma omp parallel for collapse(2) schedule(static)"
+                        )?;
+                    }
                     writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                     writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
                     writeln!(out, "            float acc = 0.0f;")?;
@@ -1021,12 +1053,18 @@ fn emit_c_hlo_op(
                         }
                         SimdIsa::Scalar => {}
                     }
-                    if config.vectorize {
-                        writeln!(out, "    #pragma omp simd")?;
+                    if config.parallel {
+                        writeln!(
+                            out,
+                            "    #pragma omp parallel for collapse(2) schedule(static)"
+                        )?;
                     }
                     writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                     writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
                     writeln!(out, "            float acc = 0.0f;")?;
+                    if config.vectorize {
+                        writeln!(out, "            #pragma omp simd reduction(+:acc)")?;
+                    }
                     writeln!(
                         out,
                         "            for (int k = 0; k < {k}; ++k) \
@@ -1187,9 +1225,10 @@ fn emit_c_hlo_op(
                 writeln!(out, "            float v = {x}[r * {cols} + c];")?;
                 writeln!(out, "            sq += v * v;")?;
                 writeln!(out, "        }}")?;
+                let eps_s = format_c_f32(eps);
                 writeln!(
                     out,
-                    "        float inv = 1.0f / sqrtf(sq / {cols}.0f + {eps:.6}f);"
+                    "        float inv = 1.0f / sqrtf(sq / {cols}.0f + {eps_s});"
                 )?;
                 if let Some(&w_id) = inputs.get(1) {
                     let w = value_ident(module, w_id, names, counter);
@@ -1483,14 +1522,13 @@ fn emit_c_hlo_op(
                 };
                 let qmax = if bits == 4 { 7.0_f32 } else { 127.0_f32 };
                 let src = value_ident(module, inputs[0], names, counter);
-                writeln!(
-                    out,
-                    "    /* [quant:w{bits}a{bits}_static(scale={sc:.6})] */"
-                )?;
+                let sc_s = format_c_f32(sc);
+                let qmax_s = format_c_f32(qmax);
+                writeln!(out, "    // [quant:w{bits}a{bits}_static(scale={sc_s})]")?;
                 writeln!(out, "    for (int i = 0; i < {res_len}; ++i) {{")?;
-                writeln!(out, "        float q = roundf({src}[i] / {sc:.6}f);")?;
-                writeln!(out, "        q = fminf(fmaxf(q, -{qmax:.1}f), {qmax:.1}f);")?;
-                writeln!(out, "        {res_name}[i] = q * {sc:.6}f;")?;
+                writeln!(out, "        float q = roundf({src}[i] / {sc_s});")?;
+                writeln!(out, "        q = fminf(fmaxf(q, -{qmax_s}), {qmax_s});")?;
+                writeln!(out, "        {res_name}[i] = q * {sc_s};")?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.stream_wait" && !inputs.is_empty() {
                 let ws = match op.attributes.get("wait_stream") {
@@ -1588,8 +1626,8 @@ fn emit_c_hlo_op(
             let a = c_idx(module, lhs, res_len, &a_n, "i");
             let b = c_idx(module, rhs, res_len, &b_n, "i");
             let cmp = match direction.as_str() {
-                "EQ" => format!("fabsf({a} - {b}) < 1e-7f"),
-                "NE" => format!("fabsf({a} - {b}) >= 1e-7f"),
+                "EQ" => format!("{a} == {b}"),
+                "NE" => format!("{a} != {b}"),
                 "LT" => format!("{a} < {b}"),
                 "LE" => format!("{a} <= {b}"),
                 "GT" => format!("{a} > {b}"),

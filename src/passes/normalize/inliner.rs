@@ -31,15 +31,24 @@ impl Pass for DedupFunctionsPass {
         let mut duplicate_fn_ids: Vec<OpId> = Vec::new();
 
         for (idx, &fn_id) in funcs.iter().enumerate() {
-            let sym = module.ops[fn_id]
+            let fn_op = &module.ops[fn_id];
+            if fn_op.regions.is_empty() {
+                continue;
+            }
+            let sym = fn_op
                 .attributes
                 .get("sym_name")
                 .and_then(|a| a.as_str())
                 .unwrap_or("func")
                 .to_string();
+            let is_private = fn_op
+                .attributes
+                .get("sym_visibility")
+                .and_then(|a| a.as_str())
+                == Some("private");
             let fingerprint = fingerprint_function(module, fn_id);
             if let Some(canon_sym) = sig_to_sym.get(&fingerprint) {
-                if idx > 0 {
+                if idx > 0 && is_private {
                     redirect_map.insert(sym, canon_sym.clone());
                     duplicate_fn_ids.push(fn_id);
                 }
@@ -89,59 +98,80 @@ impl Pass for DedupFunctionsPass {
 fn fingerprint_function(module: &Module, fn_id: OpId) -> String {
     let mut fp = String::new();
     let op = &module.ops[fn_id];
-    let Some(&reg_id) = op.regions.first() else {
-        return fp;
-    };
-    let Some(&blk_id) = module.regions[reg_id].blocks.first() else {
-        return fp;
-    };
-    let block = &module.blocks[blk_id];
-
-    let mut val_slots: HashMap<ValueId, String> = HashMap::new();
-    for (i, &arg_id) in block.arguments.iter().enumerate() {
-        let ty = &module.values[arg_id].ty;
-        let _ = writeln!(fp, "arg({i}):{ty}");
-        val_slots.insert(arg_id, format!("a{i}"));
+    if let Some(fn_ty) = op.attributes.get("function_type") {
+        let _ = writeln!(fp, "fnty:{fn_ty}");
     }
-
-    for (op_idx, &child_id) in block.ops.iter().enumerate() {
-        let child = &module.ops[child_id];
-        let opnds: Vec<String> = child
-            .operands
-            .iter()
-            .map(|&v| {
-                val_slots
-                    .get(&v)
-                    .cloned()
-                    .unwrap_or_else(|| "?".to_string())
-            })
-            .collect();
-        let res_tys: Vec<String> = child
-            .results
-            .iter()
-            .enumerate()
-            .map(|(r_i, &r)| {
-                val_slots.insert(r, format!("r{op_idx}_{r_i}"));
-                module.values[r].ty.to_string()
-            })
-            .collect();
-        let mut attr_pairs: Vec<(&String, &Attribute)> = child.attributes.iter().collect();
-        attr_pairs.sort_by_key(|(k, _)| *k);
-        let attrs_str: Vec<String> = attr_pairs
-            .into_iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        let _ = writeln!(
-            fp,
-            "op({}):{}({})->[{}]{{{}}}",
-            op_idx,
-            child.name,
-            opnds.join(","),
-            res_tys.join(","),
-            attrs_str.join(",")
-        );
+    if op.regions.is_empty() {
+        return fp;
+    }
+    let mut val_slots: HashMap<ValueId, String> = HashMap::new();
+    for (r_idx, &reg_id) in op.regions.iter().enumerate() {
+        fingerprint_region(module, reg_id, r_idx, &mut val_slots, &mut fp);
     }
     fp
+}
+
+fn fingerprint_region(
+    module: &Module,
+    reg_id: crate::ir::RegionId,
+    reg_idx: usize,
+    val_slots: &mut HashMap<ValueId, String>,
+    fp: &mut String,
+) {
+    let Some(reg) = module.regions.get(reg_id) else {
+        return;
+    };
+    let _ = writeln!(fp, "region({reg_idx}):blocks={}", reg.blocks.len());
+    for (blk_idx, &blk_id) in reg.blocks.iter().enumerate() {
+        let block = &module.blocks[blk_id];
+        let _ = writeln!(fp, "blk({blk_idx})");
+        for (i, &arg_id) in block.arguments.iter().enumerate() {
+            let ty = &module.values[arg_id].ty;
+            let slot = format!("b{blk_idx}_a{i}");
+            let _ = writeln!(fp, "arg({i}):{ty}");
+            val_slots.insert(arg_id, slot);
+        }
+        for (op_idx, &child_id) in block.ops.iter().enumerate() {
+            let child = &module.ops[child_id];
+            let opnds: Vec<String> = child
+                .operands
+                .iter()
+                .map(|&v| {
+                    val_slots
+                        .get(&v)
+                        .cloned()
+                        .unwrap_or_else(|| "?".to_string())
+                })
+                .collect();
+            let res_tys: Vec<String> = child
+                .results
+                .iter()
+                .enumerate()
+                .map(|(r_i, &r)| {
+                    val_slots.insert(r, format!("b{blk_idx}_r{op_idx}_{r_i}"));
+                    module.values[r].ty.to_string()
+                })
+                .collect();
+            let mut attr_pairs: Vec<(&String, &Attribute)> = child.attributes.iter().collect();
+            attr_pairs.sort_by_key(|(k, _)| *k);
+            let attrs_str: Vec<String> = attr_pairs
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            let _ = writeln!(
+                fp,
+                "op({}):{}({})->[{}]{{{}}}",
+                op_idx,
+                child.name,
+                opnds.join(","),
+                res_tys.join(","),
+                attrs_str.join(",")
+            );
+            for (cr_idx, &child_reg) in child.regions.iter().enumerate() {
+                fingerprint_region(module, child_reg, cr_idx, val_slots, fp);
+            }
+        }
+    }
 }
 
 /// Function Call Inliner Pass (`inline-calls`).
@@ -172,18 +202,22 @@ impl Pass for InlineCallsPass {
             {
                 func_map.insert(name.clone(), fn_op_id);
                 let mut callees = HashSet::new();
-                for &reg_id in &module.ops[fn_op_id].regions {
-                    for &blk_id in &module.regions[reg_id].blocks {
+                let mut reg_stack: Vec<crate::ir::RegionId> = module.ops[fn_op_id].regions.clone();
+                while let Some(reg_id) = reg_stack.pop() {
+                    let Some(reg) = module.regions.get(reg_id) else {
+                        continue;
+                    };
+                    for &blk_id in &reg.blocks {
                         block_to_fn_name.insert(blk_id, name.clone());
                         for &op_id in &module.blocks[blk_id].ops {
-                            if module.ops[op_id].is_op("func", "call")
-                                && let Some(c) = module.ops[op_id]
-                                    .attributes
-                                    .get("callee")
-                                    .and_then(|a| a.as_str())
+                            let child_op = &module.ops[op_id];
+                            if child_op.is_op("func", "call")
+                                && let Some(c) =
+                                    child_op.attributes.get("callee").and_then(|a| a.as_str())
                             {
                                 callees.insert(c.to_string());
                             }
+                            reg_stack.extend(child_op.regions.iter().copied());
                         }
                     }
                 }
@@ -209,9 +243,13 @@ impl Pass for InlineCallsPass {
                 let Some(&callee_fn_id) = func_map.get(callee_name) else {
                     continue;
                 };
-                let callee_reg = module.ops[callee_fn_id].regions[0];
-                let callee_block = module.regions[callee_reg].blocks[0];
-                if callee_block == block_id {
+                let Some(&callee_reg) = module.ops[callee_fn_id].regions.first() else {
+                    continue;
+                };
+                let Some(&callee_block) = module.regions[callee_reg].blocks.first() else {
+                    continue;
+                };
+                if module.regions[callee_reg].blocks.len() != 1 || callee_block == block_id {
                     continue;
                 }
                 if callee_reaches_caller_or_exceeds_depth(
@@ -233,6 +271,16 @@ impl Pass for InlineCallsPass {
                 }
 
                 let callee_ops = module.blocks[callee_block].ops.clone();
+                let mut ret_count = 0usize;
+                for &src_op_id in &callee_ops {
+                    if module.ops[src_op_id].is_op("func", "return") {
+                        ret_count = module.ops[src_op_id].operands.len();
+                        break;
+                    }
+                }
+                if ret_count != call_op.results.len() {
+                    continue;
+                }
                 let mut new_op_ids = Vec::new();
                 let mut return_values = Vec::new();
 
@@ -378,8 +426,12 @@ impl Pass for ExtractSubgraphPass {
         let Some(&fn_op_id) = module.functions().first() else {
             return Ok(PassResult::unchanged(self.name()));
         };
-        let reg_id = module.ops[fn_op_id].regions[0];
-        let block_id = module.regions[reg_id].blocks[0];
+        let Some(&reg_id) = module.ops[fn_op_id].regions.first() else {
+            return Ok(PassResult::unchanged(self.name()));
+        };
+        let Some(&block_id) = module.regions[reg_id].blocks.first() else {
+            return Ok(PassResult::unchanged(self.name()));
+        };
         let ops = module.blocks[block_id].ops.clone();
 
         let compute_ops: Vec<OpId> = ops
@@ -531,8 +583,12 @@ impl Pass for ReduceIrPass {
         let Some(&fn_op_id) = module.functions().first() else {
             return Ok(PassResult::unchanged(self.name()));
         };
-        let reg_id = module.ops[fn_op_id].regions[0];
-        let block_id = module.regions[reg_id].blocks[0];
+        let Some(&reg_id) = module.ops[fn_op_id].regions.first() else {
+            return Ok(PassResult::unchanged(self.name()));
+        };
+        let Some(&block_id) = module.regions[reg_id].blocks.first() else {
+            return Ok(PassResult::unchanged(self.name()));
+        };
         let ops = module.blocks[block_id].ops.clone();
 
         let compute_ops: Vec<OpId> = ops

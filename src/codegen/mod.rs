@@ -27,12 +27,13 @@ pub use backend::{
     compute_region_structural_hash, emit_c_like_loop_stmt,
 };
 pub use config::{
-    CodegenTarget, CodegenTranslator, MemoryPlanTranslator, RooflineReportTranslator,
-    generate_code, generate_code_with_config,
+    CodegenTarget, CodegenTranslator, MemoryPlanTranslator, RooflineReportTranslator, format_c_f32,
+    format_rust_f32, format_wgsl_f32, generate_code, generate_code_with_config,
 };
 pub(crate) use config::{
-    create_secure_temp_dir, matmul_dims_ex, run_command_with_timeout, sanitize_comment,
-    sanitize_ident, sanitize_label, tensor_len, tensor_shape_dims, value_ident,
+    LoopExprTarget, create_secure_temp_dir, matmul_dims_ex, run_command_with_timeout,
+    sanitize_comment, sanitize_ident, sanitize_label, tensor_len, tensor_shape_dims,
+    translate_c_loop_expr, value_ident,
 };
 pub use cost_model::{
     BottleneckKind, GemmLoopOrder, HardwareRoofline, ModuleCostReport, OpCostProfile, SimdIsa,
