@@ -1127,7 +1127,7 @@ pub fn merge_parallel_matmuls(module: &mut Module) -> usize {
                     new_block_ops.extend_from_slice(new_ops);
                 }
                 if to_remove.contains(&op_id) {
-                    module.ops.remove(op_id);
+                    module.remove_op_unlinked(op_id);
                 } else {
                     new_block_ops.push(op_id);
                 }
@@ -1482,7 +1482,7 @@ pub fn coalesce_exhaustive_gathers_to_split(module: &mut Module) -> usize {
                     new_block_ops.push(split_id);
                 }
                 if to_remove.contains(&op_id) {
-                    module.ops.remove(op_id);
+                    module.remove_op_unlinked(op_id);
                 } else {
                     new_block_ops.push(op_id);
                 }

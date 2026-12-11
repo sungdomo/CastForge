@@ -405,7 +405,7 @@ pub fn conform_call_operands(module: &mut Module) -> Result<usize, String> {
                 if !dead_epilogues.is_empty() {
                     new_ops.retain(|id| !dead_epilogues.contains(id));
                     for dead_id in dead_epilogues {
-                        module.ops.remove(dead_id);
+                        module.remove_op_unlinked(dead_id);
                     }
                 }
                 module.blocks[blk_id].ops = new_ops;
@@ -1494,7 +1494,7 @@ pub fn apply_semantic_naming(
                 .retain(|id| !dead_fns.contains(id));
         }
         for dead_id in dead_fns {
-            module.ops.remove(dead_id);
+            module.remove_op_unlinked(dead_id);
         }
     }
 

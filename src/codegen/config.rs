@@ -18,18 +18,28 @@ pub enum CodegenTarget {
 }
 
 impl CodegenTarget {
-    /// Parses a target identifier string (`"rust"`, `"c"`, `"wgsl"`, `"cuda"`, `"msl"`, `"hip"`,
-    /// `"opencl"`).
-    pub fn parse(s: &str) -> Self {
+    /// Strictly parses a target identifier string (`"rust"`, `"c"`, `"wgsl"`, `"cuda"`, `"msl"`,
+    /// `"hip"`, `"opencl"`), returning an error on unrecognized target names.
+    pub fn try_parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "c" | "c99" => Self::C,
-            "wgsl" | "webgpu" => Self::Wgsl,
-            "cuda" | "cu" | "nvptx" => Self::Cuda,
-            "msl" | "metal" => Self::Msl,
-            "hip" | "rocm" => Self::Hip,
-            "opencl" | "cl" => Self::OpenCl,
-            _ => Self::Rust,
+            "rust" | "rs" => Ok(Self::Rust),
+            "c" | "c99" => Ok(Self::C),
+            "wgsl" | "webgpu" => Ok(Self::Wgsl),
+            "cuda" | "cu" | "nvptx" => Ok(Self::Cuda),
+            "msl" | "metal" => Ok(Self::Msl),
+            "hip" | "rocm" => Ok(Self::Hip),
+            "opencl" | "cl" => Ok(Self::OpenCl),
+            other => anyhow::bail!(
+                "Unknown codegen target `{other}` \
+                 (expected: rust, c, wgsl, cuda, msl, hip, opencl)"
+            ),
         }
+    }
+
+    /// Parses a target identifier string, falling back to `CodegenTarget::Rust` on unknown names.
+    /// Prefer [`CodegenTarget::try_parse`] when strict validation is required.
+    pub fn parse(s: &str) -> Self {
+        Self::try_parse(s).unwrap_or(Self::Rust)
     }
 
     /// Returns the canonical lowercase target name.

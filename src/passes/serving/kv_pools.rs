@@ -152,7 +152,7 @@ pub fn merge_identical_functions(module: &mut Module) -> usize {
     }
     let merged_count = dead_fn_ops.len();
     for dead_id in dead_fn_ops {
-        module.ops.remove(dead_id);
+        module.remove_op_unlinked(dead_id);
     }
     merged_count
 }

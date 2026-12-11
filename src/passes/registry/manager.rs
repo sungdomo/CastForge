@@ -2,7 +2,7 @@
 //! infrastructure (`src/ir/pass_manager.rs`).
 
 use crate::ir::{Module, Payload, Translator, TranslatorChain};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -316,9 +316,14 @@ impl PassManager {
         for _iter in 0..self.max_iterations.max(1) {
             let mut any_changed = false;
             for pass in &mut self.passes {
-                let res = pass.run(module)?;
+                let pass_name = pass.name().to_string();
+                let res = pass
+                    .run(module)
+                    .with_context(|| format!("Pass `{pass_name}` failed"))?;
                 if self.verify_after_each_pass {
-                    module.verify()?;
+                    module.verify().with_context(|| {
+                        format!("IR verification failed after pass `{pass_name}`")
+                    })?;
                 }
                 any_changed |= res.changed;
                 history.push(res);
@@ -345,9 +350,14 @@ impl PassManager {
         for _iter in 0..self.max_iterations.max(1) {
             let mut any_changed = false;
             for pass in &mut self.passes {
-                let res = pass.run(module)?;
+                let pass_name = pass.name().to_string();
+                let res = pass
+                    .run(module)
+                    .with_context(|| format!("Pass `{pass_name}` failed"))?;
                 if self.verify_after_each_pass {
-                    module.verify()?;
+                    module.verify().with_context(|| {
+                        format!("IR verification failed after pass `{pass_name}`")
+                    })?;
                 }
                 any_changed |= res.changed;
                 steps.push(PassTraceStep {
@@ -372,12 +382,17 @@ impl PassManager {
         for iter in 0..self.max_iterations.max(1) {
             let mut any_changed = false;
             for pass in &mut self.passes {
+                let pass_name = pass.name().to_string();
                 let live_ops_before = module.live_ops().len();
                 let t0 = std::time::Instant::now();
-                let res = pass.run(module)?;
+                let res = pass
+                    .run(module)
+                    .with_context(|| format!("Pass `{pass_name}` failed"))?;
                 let elapsed_us = t0.elapsed().as_micros() as u64;
                 if self.verify_after_each_pass {
-                    module.verify()?;
+                    module.verify().with_context(|| {
+                        format!("IR verification failed after pass `{pass_name}`")
+                    })?;
                 }
                 let live_ops_after = module.live_ops().len();
                 any_changed |= res.changed;
@@ -487,6 +502,10 @@ impl PassRegistry {
     where
         F: Fn(&PassOptions) -> Result<Box<dyn Pass>> + Send + Sync + 'static,
     {
+        debug_assert!(
+            !self.passes.contains_key(name),
+            "Duplicate pass registration for `{name}`"
+        );
         let resolved_desc = pass_catalog()
             .pass
             .iter()

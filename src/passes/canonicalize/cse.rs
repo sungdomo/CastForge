@@ -76,15 +76,19 @@ impl CsePass {
 
         let multi_block = blocks.len() > 1;
         for block_id in blocks {
-            let mut block_env = if self.gvn {
-                outer_env.clone()
-            } else {
-                HashMap::new()
-            };
             let ops = module.block_ops(block_id);
             let mut const_ops: Vec<OpId> = Vec::new();
             let mut non_const_ops: Vec<OpId> = Vec::with_capacity(ops.len());
-            let mut dead_ops: Vec<OpId> = Vec::new();
+            let mut gvn = GvnBlockState {
+                block_env: if self.gvn {
+                    outer_env.clone()
+                } else {
+                    HashMap::new()
+                },
+                value_leader,
+                rewrites: HashMap::new(),
+                dead_ops: Vec::new(),
+            };
 
             for op_id in ops {
                 let Some(op) = module.ops.get(op_id).cloned() else {
@@ -98,14 +102,7 @@ impl CsePass {
                         let Some(h_op) = module.ops.get(hoisted_op_id).cloned() else {
                             continue;
                         };
-                        if self.try_gvn_dedup(
-                            module,
-                            hoisted_op_id,
-                            &h_op,
-                            &mut block_env,
-                            value_leader,
-                            &mut dead_ops,
-                        ) {
+                        if self.try_gvn_dedup(module, hoisted_op_id, &h_op, &mut gvn) {
                             removed += 1;
                             continue;
                         }
@@ -122,22 +119,15 @@ impl CsePass {
                     let mut child_env = if is_isolated {
                         HashMap::new()
                     } else {
-                        block_env.clone()
+                        gvn.block_env.clone()
                     };
                     let (rem, modif) =
-                        self.process_region(module, nested_reg, &mut child_env, value_leader);
+                        self.process_region(module, nested_reg, &mut child_env, gvn.value_leader);
                     removed += rem;
                     modified += modif;
                 }
 
-                if self.try_gvn_dedup(
-                    module,
-                    op_id,
-                    &op,
-                    &mut block_env,
-                    value_leader,
-                    &mut dead_ops,
-                ) {
+                if self.try_gvn_dedup(module, op_id, &op, &mut gvn) {
                     removed += 1;
                     continue;
                 }
@@ -153,18 +143,21 @@ impl CsePass {
             new_order.extend(const_ops);
             new_order.extend(non_const_ops);
 
-            if !dead_ops.is_empty() || module.blocks[block_id].ops != new_order {
-                if dead_ops.is_empty() && module.blocks[block_id].ops != new_order {
+            if !gvn.dead_ops.is_empty() || module.blocks[block_id].ops != new_order {
+                if gvn.dead_ops.is_empty() && module.blocks[block_id].ops != new_order {
                     modified += 1;
                 }
+                if !gvn.rewrites.is_empty() {
+                    module.batch_replace_uses(&gvn.rewrites);
+                }
                 module.blocks[block_id].ops = new_order;
-                for dead_id in dead_ops {
+                for dead_id in gvn.dead_ops {
                     module.remove_op_unlinked(dead_id);
                 }
             }
 
             if self.gvn && !multi_block {
-                *outer_env = block_env;
+                *outer_env = gvn.block_env;
             }
         }
 
@@ -173,12 +166,10 @@ impl CsePass {
 
     fn try_gvn_dedup(
         &self,
-        module: &mut Module,
+        module: &Module,
         op_id: OpId,
         op: &Operation,
-        block_env: &mut HashMap<String, ValueId>,
-        value_leader: &mut HashMap<ValueId, ValueId>,
-        dead_ops: &mut Vec<OpId>,
+        gvn: &mut GvnBlockState<'_>,
     ) -> bool {
         if !(self.gvn || (self.hoist_constants && op.is_op("stablehlo", "constant"))) {
             return false;
@@ -186,20 +177,27 @@ impl CsePass {
         if module.is_op_pure(op_id) && op.results.len() == 1 && op.regions.is_empty() {
             let res_val = op.results[0];
             let res_ty = module.values[res_val].ty.clone();
-            let sig = gvn_signature(op, &res_ty, value_leader);
-            if let Some(&leader_val) = block_env.get(&sig)
+            let sig = gvn_signature(op, &res_ty, gvn.value_leader);
+            if let Some(&leader_val) = gvn.block_env.get(&sig)
                 && leader_val != res_val
             {
-                value_leader.insert(res_val, leader_val);
-                module.replace_all_uses(res_val, leader_val);
-                dead_ops.push(op_id);
+                gvn.value_leader.insert(res_val, leader_val);
+                gvn.rewrites.insert(res_val, leader_val);
+                gvn.dead_ops.push(op_id);
                 return true;
             }
-            value_leader.insert(res_val, res_val);
-            block_env.insert(sig, res_val);
+            gvn.value_leader.insert(res_val, res_val);
+            gvn.block_env.insert(sig, res_val);
         }
         false
     }
+}
+
+struct GvnBlockState<'a> {
+    block_env: HashMap<String, ValueId>,
+    value_leader: &'a mut HashMap<ValueId, ValueId>,
+    rewrites: HashMap<ValueId, ValueId>,
+    dead_ops: Vec<OpId>,
 }
 
 fn extract_region_invariant_ops(module: &mut Module, regions: &[RegionId]) -> Vec<OpId> {

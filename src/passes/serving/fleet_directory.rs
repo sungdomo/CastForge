@@ -280,18 +280,7 @@ pub const RAW_BLOCK_META_MAGIC: &[u8; 8] = b"LMCIDX01";
 
 /// Computes the standard IEEE 802.3 CRC-32 checksum over `data` (polynomial `0xEDB88320`).
 pub fn compute_ieee_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
+    super::device_graphs::compute_crc32_ieee(data)
 }
 
 /// Encodes a 24-byte raw-block slot header (`LMCBLK01`, `slot_identity`, `payload_len` in
@@ -1023,7 +1012,7 @@ pub fn sink_split_through_reshape(module: &mut Module) -> usize {
                 .ops
                 .retain(|id| !to_remove.contains(id));
             for dead_id in to_remove {
-                module.ops.remove(dead_id);
+                module.remove_op_unlinked(dead_id);
             }
         }
     }
@@ -1236,7 +1225,7 @@ pub fn sink_broadcast_through_reduction(module: &mut Module) -> usize {
                 .ops
                 .retain(|id| !to_remove.contains(id));
             for dead_id in to_remove {
-                module.ops.remove(dead_id);
+                module.remove_op_unlinked(dead_id);
             }
         }
     }
@@ -1366,7 +1355,7 @@ pub fn fold_extend_lifetimes_into_async_kernels(module: &mut Module) -> usize {
                 .ops
                 .retain(|id| !to_remove.contains(id));
             for dead_id in to_remove {
-                module.ops.remove(dead_id);
+                module.remove_op_unlinked(dead_id);
             }
         }
     }

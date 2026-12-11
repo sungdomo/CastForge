@@ -1309,10 +1309,40 @@ fn read_input_text(input: Option<&PathBuf>) -> Result<String> {
     }
 }
 
+fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{fname}.castforge_tmp.{}.{seq}",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res.with_context(|| format!("Failed to write {}", path.display()))
+}
+
 fn write_text_output(output: Option<&PathBuf>, content: &str) -> Result<()> {
     if let Some(out_path) = output {
-        fs::write(out_path, content)
-            .with_context(|| format!("Failed to write {}", out_path.display()))?;
+        atomic_write_bytes(out_path, content.as_bytes())?;
     } else {
         let mut stdout = std::io::stdout().lock();
         if let Err(err) = stdout.write_all(content.as_bytes())
@@ -1333,8 +1363,7 @@ fn verify_all_stablehlo_shapes(module: &Module) -> Result<()> {
 
 fn write_binary_output(output: Option<&PathBuf>, bytes: &[u8]) -> Result<()> {
     if let Some(out_path) = output {
-        fs::write(out_path, bytes)
-            .with_context(|| format!("Failed to write {}", out_path.display()))?;
+        atomic_write_bytes(out_path, bytes)?;
     } else {
         let mut stdout = std::io::stdout();
         if stdout.is_terminal() {
@@ -1343,8 +1372,17 @@ fn write_binary_output(output: Option<&PathBuf>, bytes: &[u8]) -> Result<()> {
                 bytes.len()
             );
         } else {
-            stdout.write_all(bytes)?;
-            stdout.flush()?;
+            if let Err(err) = stdout.write_all(bytes) {
+                if err.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(err).context("Failed to write binary output to stdout");
+                }
+                return Ok(());
+            }
+            if let Err(err) = stdout.flush()
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(err).context("Failed to flush binary output");
+            }
         }
     }
     Ok(())

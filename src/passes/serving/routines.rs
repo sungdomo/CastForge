@@ -252,7 +252,7 @@ pub fn merge_identical_kernel_stubs(module: &mut Module) -> usize {
         }
         total_merged += dead_fn_ops.len();
         for dead_id in dead_fn_ops {
-            module.ops.remove(dead_id);
+            module.remove_op_unlinked(dead_id);
         }
     }
 
@@ -1184,6 +1184,7 @@ pub fn outline_models_to_callables(module: &mut Module) -> Result<usize, String>
             new_top_level_ops.push(mef_model_id);
         }
 
+        module.ops[model_id].regions.clear();
         erased_models.insert(model_id);
     }
 
@@ -1193,7 +1194,7 @@ pub fn outline_models_to_callables(module: &mut Module) -> Result<usize, String>
         .retain(|id| !erased_models.contains(id));
     module.blocks[root_blk].ops.extend(new_top_level_ops);
     for dead_id in erased_models {
-        module.ops.remove(dead_id);
+        module.remove_op_unlinked(dead_id);
     }
 
     Ok(outlined_count)

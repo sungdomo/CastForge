@@ -354,7 +354,7 @@ pub fn remove_dead_param_declares(module: &mut Module) -> usize {
                 block_mut.ops = retained_ops;
             }
             for dead_op in dead_ops {
-                module.ops.remove(dead_op);
+                module.remove_op_unlinked(dead_op);
                 removed += 1;
             }
         }

@@ -1028,7 +1028,7 @@ pub fn fuse_sole_use_prologues(module: &mut Module) -> usize {
                 .ops
                 .retain(|id| !to_remove.contains(id));
             for dead_id in to_remove {
-                module.ops.remove(dead_id);
+                module.remove_op_unlinked(dead_id);
             }
         }
     }

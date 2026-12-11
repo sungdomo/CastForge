@@ -416,7 +416,7 @@ pub fn lower_buffer_concat_in_place(module: &mut Module, preferred_alignment: u6
                     module.blocks[blk_id].ops[pos] = cst_op;
                     module.blocks[blk_id].ops.insert(pos + 1, slice_op);
                 }
-                module.ops.remove(in_alloc_id);
+                module.remove_op_unlinked(in_alloc_id);
             }
 
             // Replace uses of `out_chain` with `in_chain` across the block and erase `concat_op`.
@@ -431,7 +431,7 @@ pub fn lower_buffer_concat_in_place(module: &mut Module, preferred_alignment: u6
                 }
             }
             module.blocks[blk_id].ops.retain(|&id| id != concat_op);
-            module.ops.remove(concat_op);
+            module.remove_op_unlinked(concat_op);
             lowered_count += 1;
         }
     }
@@ -766,7 +766,8 @@ pub fn outline_structured_kernel_bodies(module: &mut Module) -> usize {
             {
                 module.blocks[blk_id].ops[pos] = opaque_op;
             }
-            module.ops.remove(loop_op);
+            module.ops[loop_op].regions.clear();
+            module.remove_op_unlinked(loop_op);
             outlined_count += 1;
         }
     }

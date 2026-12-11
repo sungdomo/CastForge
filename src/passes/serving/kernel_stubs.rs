@@ -799,7 +799,7 @@ pub fn globalize_and_inline_model_subgraphs(
                     }
                 }
             }
-            module.ops.remove(call_op);
+            module.remove_op_unlinked(call_op);
 
             model_slot_usage += callee_slots_used;
             *inlined_counts.entry(callee_sym).or_insert(0) += 1;
@@ -855,7 +855,7 @@ pub fn globalize_and_inline_model_subgraphs(
                 for b_id in all_blks {
                     module.blocks[b_id].ops.retain(|&id| id != f_id);
                 }
-                module.ops.remove(f_id);
+                module.remove_op_unlinked(f_id);
             }
         }
     }

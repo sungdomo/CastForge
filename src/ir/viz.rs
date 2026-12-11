@@ -581,13 +581,22 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     let raw_json = serde_json::to_string(frames)
         .unwrap_or_else(|_| "[]".to_string())
         .replace('<', "\\u003c")
-        .replace('>', "\\u003e");
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     let chars: Vec<char> = raw_json.chars().collect();
     let chunk_lines: Vec<String> = chars
         .chunks(32)
         .map(|chunk| {
             let s: String = chunk.iter().collect();
-            let quoted = serde_json::to_string(&s).unwrap_or_else(|_| "\"\"".to_string());
+            let quoted = serde_json::to_string(&s)
+                .unwrap_or_else(|_| "\"\"".to_string())
+                .replace('<', "\\u003c")
+                .replace('>', "\\u003e")
+                .replace('&', "\\u0026")
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029");
             format!("  {quoted}")
         })
         .collect();

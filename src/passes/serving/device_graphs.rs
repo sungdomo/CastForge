@@ -680,7 +680,7 @@ pub fn partition_device_graph_collective(module: &mut Module) -> Result<usize, S
                     }
                 }
             }
-            module.ops.remove(staging_op);
+            module.remove_op_unlinked(staging_op);
             partitioned_count += 1;
         }
     }
@@ -792,7 +792,7 @@ pub fn reconcile_and_resolve_device_graph_builder_casts(
             }
             for &op_id in ops.iter().rev() {
                 if dead_casts.contains(&op_id) {
-                    module.ops.remove(op_id);
+                    module.remove_op_unlinked(op_id);
                     resolved_count += 1;
                 } else if let Some(op) = module.ops.get(op_id)
                     && op.name.full_name() == "builtin.unrealized_conversion_cast"
@@ -801,7 +801,7 @@ pub fn reconcile_and_resolve_device_graph_builder_casts(
                 {
                     let prod_operands = op.operands.clone();
                     dead_casts.insert(op_id);
-                    module.ops.remove(op_id);
+                    module.remove_op_unlinked(op_id);
                     resolved_count += 1;
                     let _ = prod_operands;
                 }

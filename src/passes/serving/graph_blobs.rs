@@ -588,6 +588,6 @@ fn fuse_routine_blob_group(module: &mut Module, blk_id: BlockId, members: &[OpId
         blk_mut.ops = new_ops;
     }
     for &m_id in members {
-        module.ops.remove(m_id);
+        module.remove_op_unlinked(m_id);
     }
 }

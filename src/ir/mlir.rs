@@ -431,6 +431,15 @@ pub enum VerifyError {
 
     #[error("SSA Value definition metadata does not match owning Operation or Block")]
     InvalidValueDef,
+
+    #[error("Block `{0:?}` is referenced by more than one Region")]
+    DuplicateBlock(BlockId),
+
+    #[error("Operation `{op_name}` appears in more than one Block")]
+    DuplicateOp { op_name: String },
+
+    #[error("SlotMap key identity mismatch for `{kind}`")]
+    ArenaKeyMismatch { kind: &'static str },
 }
 
 new_key_type! {
@@ -748,6 +757,98 @@ impl Module {
         op_id
     }
 
+    /// Builds an $O(N)$ reverse use-list map (`ValueId -> [OpId]`) across all live operations in
+    /// the module.
+    pub fn build_use_map(&self) -> std::collections::HashMap<ValueId, SmallVec<[OpId; 4]>> {
+        let mut uses: std::collections::HashMap<ValueId, SmallVec<[OpId; 4]>> =
+            std::collections::HashMap::with_capacity(self.values.len());
+        for (_, region) in &self.regions {
+            for &block_id in &region.blocks {
+                let Some(block) = self.blocks.get(block_id) else {
+                    continue;
+                };
+                for &op_id in &block.ops {
+                    if let Some(op) = self.ops.get(op_id) {
+                        for &operand in &op.operands {
+                            let list = uses.entry(operand).or_default();
+                            if !list.contains(&op_id) {
+                                list.push(op_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        uses
+    }
+
+    /// Rewrites all operand uses in a single $O(N)$ pass according to `rewrites` (following
+    /// chains transitively with cycle protection).
+    pub fn batch_replace_uses(
+        &mut self,
+        rewrites: &std::collections::HashMap<ValueId, ValueId>,
+    ) -> usize {
+        if rewrites.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        for (_, op) in &mut self.ops {
+            for operand in &mut op.operands {
+                let orig = *operand;
+                let mut cur = orig;
+                for _ in 0..rewrites.len().min(64) {
+                    match rewrites.get(&cur) {
+                        Some(&next) if next != cur => cur = next,
+                        _ => break,
+                    }
+                }
+                if cur != orig {
+                    *operand = cur;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Returns `(orphaned_ops, orphaned_values)` unreachable from `self.root_region`.
+    pub fn audit_orphans(&self) -> (usize, usize) {
+        let mut live_ops = std::collections::HashSet::with_capacity(self.ops.len());
+        let mut live_vals = std::collections::HashSet::with_capacity(self.values.len());
+        let mut stack = vec![self.root_region];
+        let mut seen_regs = std::collections::HashSet::new();
+        while let Some(reg_id) = stack.pop() {
+            if !seen_regs.insert(reg_id) {
+                continue;
+            }
+            let Some(reg) = self.regions.get(reg_id) else {
+                continue;
+            };
+            for &blk_id in &reg.blocks {
+                let Some(blk) = self.blocks.get(blk_id) else {
+                    continue;
+                };
+                for &arg in &blk.arguments {
+                    live_vals.insert(arg);
+                }
+                for &op_id in &blk.ops {
+                    live_ops.insert(op_id);
+                    if let Some(op) = self.ops.get(op_id) {
+                        for &res in &op.results {
+                            live_vals.insert(res);
+                        }
+                        for &child_reg in &op.regions {
+                            stack.push(child_reg);
+                        }
+                    }
+                }
+            }
+        }
+        let orphan_ops = self.ops.len().saturating_sub(live_ops.len());
+        let orphan_vals = self.values.len().saturating_sub(live_vals.len());
+        (orphan_ops, orphan_vals)
+    }
+
     /// Replace all uses of `from` with `to` across all operations in the module.
     pub fn replace_all_uses(&mut self, from: ValueId, to: ValueId) -> usize {
         if from == to {
@@ -851,15 +952,25 @@ impl Module {
         self.remove_op_unlinked(op_id);
     }
 
-    /// Removes `op_id` (and its results and nested regions) from the module arenas assuming it has
-    /// already been unlinked from its parent block.
+    /// Removes `op_id` (and its owned results and unshared nested regions) from the module arenas
+    /// assuming it has already been unlinked from its parent block.
     pub fn remove_op_unlinked(&mut self, op_id: OpId) {
         if let Some(op) = self.ops.remove(op_id) {
             for res in op.results {
-                self.values.remove(res);
+                if self.values.get(res).is_some_and(
+                    |v| matches!(v.def, ValueDef::OpResult { op: owner, .. } if owner == op_id),
+                ) {
+                    self.values.remove(res);
+                }
             }
             for reg_id in op.regions {
-                self.remove_region(reg_id);
+                if !self
+                    .ops
+                    .values()
+                    .any(|other| other.regions.contains(&reg_id))
+                {
+                    self.remove_region(reg_id);
+                }
             }
         }
     }
@@ -1067,15 +1178,29 @@ impl Module {
         if root_reg.blocks.is_empty() {
             return Err(VerifyError::DanglingBlock);
         }
-        for (_, region) in &self.regions {
+        let mut seen_blocks = std::collections::HashSet::with_capacity(self.blocks.len());
+        let mut seen_ops = std::collections::HashSet::with_capacity(self.ops.len());
+        for (reg_key, region) in &self.regions {
+            if region.id != reg_key {
+                return Err(VerifyError::ArenaKeyMismatch { kind: "region" });
+            }
             for &block_id in &region.blocks {
+                if !seen_blocks.insert(block_id) {
+                    return Err(VerifyError::DuplicateBlock(block_id));
+                }
                 let Some(block) = self.blocks.get(block_id) else {
                     return Err(VerifyError::DanglingBlock);
                 };
+                if block.id != block_id {
+                    return Err(VerifyError::ArenaKeyMismatch { kind: "block" });
+                }
                 for (idx, &arg_id) in block.arguments.iter().enumerate() {
                     let Some(val) = self.values.get(arg_id) else {
                         return Err(VerifyError::DanglingBlockArgument);
                     };
+                    if val.id != arg_id {
+                        return Err(VerifyError::ArenaKeyMismatch { kind: "value" });
+                    }
                     if val.def
                         != (ValueDef::BlockArgument {
                             block: block_id,
@@ -1089,6 +1214,14 @@ impl Module {
                     let Some(op) = self.ops.get(op_id) else {
                         return Err(VerifyError::DanglingOp);
                     };
+                    if op.id != op_id {
+                        return Err(VerifyError::ArenaKeyMismatch { kind: "op" });
+                    }
+                    if !seen_ops.insert(op_id) {
+                        return Err(VerifyError::DuplicateOp {
+                            op_name: op.name.full_name(),
+                        });
+                    }
                     for &operand in &op.operands {
                         if !self.values.contains_key(operand) {
                             return Err(VerifyError::DanglingOperand {
@@ -1102,6 +1235,9 @@ impl Module {
                                 op_name: op.name.full_name(),
                             });
                         };
+                        if val.id != result {
+                            return Err(VerifyError::ArenaKeyMismatch { kind: "value" });
+                        }
                         if val.def
                             != (ValueDef::OpResult {
                                 op: op_id,

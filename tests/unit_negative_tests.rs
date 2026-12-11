@@ -647,3 +647,143 @@ module @conv_4d {
         vec![2.0_f32, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]
     );
 }
+
+#[test]
+fn test_phase2_ir_use_map_batch_replace_orphans_and_verify_duplicate_op() {
+    let mlir = r#"
+module @use_map_test {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %a = stablehlo.add %x, %x : tensor<2xf32>
+    %b = stablehlo.add %x, %x : tensor<2xf32>
+    %c = stablehlo.multiply %a, %b : tensor<2xf32>
+    func.return %c : tensor<2xf32>
+  }
+}
+"#;
+    let mut m = parse_mlir(mlir).expect("parse use_map_test");
+    let use_map = m.build_use_map();
+    let fn_id = m.functions()[0];
+    let blk_id = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+    let x_val = m.blocks[blk_id].arguments[0];
+    assert_eq!(use_map.get(&x_val).map(|v| v.len()), Some(2));
+    assert_eq!(m.audit_orphans(), (0, 0));
+
+    let reg = PassRegistry::with_builtin_passes();
+    let mut pm = PassManager::from_pipeline_str(&reg, "cse(gvn=true),dce").expect("cse+dce");
+    pm.run(&mut m).expect("run cse+dce");
+    assert_eq!(m.audit_orphans(), (0, 0));
+
+    // Direct batch_replace_uses test
+    let mul_op = m.blocks[blk_id].ops[1];
+    let x2_val = m.blocks[blk_id].arguments[0];
+    let a_rep = m.ops[mul_op].operands[0];
+    let mut rewrites = std::collections::HashMap::new();
+    rewrites.insert(a_rep, x2_val);
+    let replaced = m.batch_replace_uses(&rewrites);
+    assert!(replaced >= 1);
+
+    // Verify catches duplicate OpId inserted into a second block
+    let dup_op_id = m.blocks[blk_id].ops[0];
+    let extra_blk = m.create_block(Some("dup_blk".to_string()));
+    m.regions[m.ops[fn_id].regions[0]].blocks.push(extra_blk);
+    m.blocks[extra_blk].ops.push(dup_op_id);
+    assert!(m.verify().is_err());
+}
+
+#[test]
+fn test_phase2_tensor_store_dtypes_viz_xss_target_parse_and_pass_context() {
+    use castforge::codegen::CodegenTarget;
+    use castforge::ir::viz::{TimelineFrame, render_timeline_html};
+    use castforge::ir::{
+        Attribute, DType, Dim, TensorBacking, TensorEntry, TensorStore, TensorType,
+    };
+    use castforge::passes::Pass;
+
+    // 1. `resolve_f32_attr` decodes I32 integers numerically (not as f32 bit patterns)
+    let mut store = TensorStore::new();
+    let ty = TensorType::new(vec![Dim::Static(2)], DType::I32);
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&42i32.to_le_bytes());
+    raw.extend_from_slice(&(-7i32).to_le_bytes());
+    store.insert(TensorEntry {
+        name: "idx_i32".to_string(),
+        ty: ty.clone(),
+        backing: TensorBacking::InMemory(raw),
+    });
+    let attr = Attribute::TensorRef {
+        key: "idx_i32".to_string(),
+        ty,
+    };
+    let decoded = store.resolve_f32_attr(&attr, 2).expect("decode I32");
+    assert_eq!(decoded, vec![42.0_f32, -7.0_f32]);
+
+    // 2. `load_safetensors_lazy_file` rejects unsupported dtype strings
+    let bad_hdr = r#"{"w":{"dtype":"F99","shape":[2],"data_offsets":[0,8]}}"#;
+    let mut bad_st = Vec::new();
+    bad_st.extend_from_slice(&(bad_hdr.len() as u64).to_le_bytes());
+    bad_st.extend_from_slice(bad_hdr.as_bytes());
+    bad_st.extend_from_slice(&[0u8; 8]);
+    let tmp_st = std::env::temp_dir().join(format!(
+        "castforge_bad_dtype_{}.safetensors",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_st, &bad_st).expect("write tmp safetensors");
+    let mut lazy = TensorStore::new();
+    let lazy_res = lazy.load_safetensors_lazy_file(&tmp_st);
+    let _ = std::fs::remove_file(&tmp_st);
+    assert!(lazy_res.is_err());
+
+    // 3. `render_timeline_html` prevents `</script>` breakout in embedded JSON
+    let payload_mlir = r#"
+module @xss {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %y = stablehlo.add %x, %x {note = "</script><script>alert(1)</script>"} : tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#;
+    let m_xss = parse_mlir(payload_mlir).expect("parse xss");
+    let frame = TimelineFrame {
+        step_index: 0,
+        pass_name: "</script><b>pwn</b>".to_string(),
+        changed: true,
+        ops_removed: 0,
+        ops_modified: 0,
+        ops_created: 0,
+        graph: castforge::ir::viz::build_graph_json(&m_xss),
+        memory_plan: castforge::codegen::build_memory_plan(&m_xss),
+        mlir_text: print_mlir(&m_xss),
+    };
+    let html = render_timeline_html(&[frame]);
+    assert_eq!(html.matches("</script>").count(), 1);
+
+    // 4. `CodegenTarget::try_parse` rejects invalid/unsupported names
+    assert_eq!(CodegenTarget::try_parse("c99").ok(), Some(CodegenTarget::C));
+    assert!(CodegenTarget::try_parse("ptx").is_err());
+    assert!(CodegenTarget::try_parse("unknown").is_err());
+
+    // 5. `PassManager::run` error includes failing pass name
+    struct FailingPass;
+    impl Pass for FailingPass {
+        fn name(&self) -> &'static str {
+            "deliberate-fail-pass"
+        }
+        fn description(&self) -> &'static str {
+            "test pass failure context"
+        }
+        fn run(
+            &mut self,
+            _module: &mut castforge::ir::Module,
+        ) -> anyhow::Result<castforge::ir::PassResult> {
+            anyhow::bail!("synthetic failure");
+        }
+    }
+    let mut pm = PassManager::new().add_pass(FailingPass);
+    let mut m_ok = parse_mlir(
+        "module @ok {\n  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {\n    \
+         func.return %x : tensor<2xf32>\n  }\n}\n",
+    )
+    .expect("parse ok");
+    let err_msg = pm.run(&mut m_ok).unwrap_err().to_string();
+    assert!(err_msg.contains("deliberate-fail-pass"), "got: {err_msg}");
+}

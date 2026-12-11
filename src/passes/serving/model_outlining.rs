@@ -703,7 +703,8 @@ pub fn outline_models_to_mef_callables(
         if let Some(rb) = module.blocks.get_mut(root_blk) {
             rb.ops.retain(|&oid| oid != model_id);
         }
-        module.ops.remove(model_id);
+        module.ops[model_id].regions.clear();
+        module.remove_op_unlinked(model_id);
 
         ancestors.pop();
 

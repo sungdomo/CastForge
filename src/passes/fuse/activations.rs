@@ -72,20 +72,40 @@ impl Pass for FuseActivationsPass {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ElementwiseFusionOptions {
+    pub do_mlp: bool,
+    pub do_swiglu: bool,
+    pub do_gelu: bool,
+    pub do_moe: bool,
+    pub do_add_max: bool,
+    pub do_map_reduce: bool,
+    pub shared_expert: bool,
+    pub top_k: usize,
+    pub capacity_factor: f32,
+}
+
+impl Default for ElementwiseFusionOptions {
+    fn default() -> Self {
+        Self {
+            do_mlp: false,
+            do_swiglu: false,
+            do_gelu: false,
+            do_moe: false,
+            do_add_max: false,
+            do_map_reduce: false,
+            shared_expert: false,
+            top_k: 2,
+            capacity_factor: 1.25,
+        }
+    }
+}
+
 /// Executes horizontal gate/up dot pairing, SwiGLU, GELU/GeGLU, Gated-MLP, MoE, `add+max`, and
 /// `map+reduce` fusion in a single top-down traversal per block.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn fuse_elementwise_and_activations_single_traversal(
     module: &mut Module,
-    do_mlp: bool,
-    do_swiglu: bool,
-    do_gelu: bool,
-    do_moe: bool,
-    do_add_max: bool,
-    do_map_reduce: bool,
-    shared_expert: bool,
-    top_k: usize,
-    capacity_factor: f32,
+    opts: ElementwiseFusionOptions,
 ) -> (usize, usize, usize) {
     let mut created = 0usize;
     let mut modified = 0usize;
@@ -100,7 +120,7 @@ pub(crate) fn fuse_elementwise_and_activations_single_traversal(
             if !module.ops.contains_key(op_id) {
                 continue;
             }
-            if do_mlp
+            if opts.do_mlp
                 && let Some(op) = module.ops.get(op_id)
                 && let Some((key, cand)) = try_collect_horizontal_candidate(module, op)
             {
@@ -108,13 +128,13 @@ pub(crate) fn fuse_elementwise_and_activations_single_traversal(
                 continue;
             }
 
-            if (do_swiglu && try_fuse_swiglu_at_op(module, op_id))
-                || (do_gelu && try_fuse_gelu_or_geglu_at_op(module, op_id))
+            if (opts.do_swiglu && try_fuse_swiglu_at_op(module, op_id))
+                || (opts.do_gelu && try_fuse_gelu_or_geglu_at_op(module, op_id))
             {
                 created += 1;
             }
 
-            if do_mlp && is_swiglu_or_geglu_composite(module, op_id) {
+            if opts.do_mlp && is_swiglu_or_geglu_composite(module, op_id) {
                 flush_horizontal_groups(
                     module,
                     block_id,
@@ -128,22 +148,30 @@ pub(crate) fn fuse_elementwise_and_activations_single_traversal(
                 }
             }
 
-            if do_moe && try_fuse_moe_at_op(module, op_id, shared_expert, top_k, capacity_factor) {
+            if opts.do_moe
+                && try_fuse_moe_at_op(
+                    module,
+                    op_id,
+                    opts.shared_expert,
+                    opts.top_k,
+                    opts.capacity_factor,
+                )
+            {
                 created += 1;
                 modified += 1;
             }
 
-            if do_add_max && super::try_fuse_add_max_at_op(module, block_id, op_id) {
+            if opts.do_add_max && super::try_fuse_add_max_at_op(module, block_id, op_id) {
                 created += 1;
                 removed += 1;
             }
 
-            if do_map_reduce && super::try_fuse_map_reduce_at_op(module, op_id) {
+            if opts.do_map_reduce && super::try_fuse_map_reduce_at_op(module, op_id) {
                 created += 1;
             }
         }
 
-        if do_mlp {
+        if opts.do_mlp {
             flush_horizontal_groups(
                 module,
                 block_id,
@@ -197,7 +225,11 @@ impl Pass for FuseSwiGluPass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let (created, _, mut removed) = fuse_elementwise_and_activations_single_traversal(
-            module, false, true, false, false, false, false, false, 2, 1.25,
+            module,
+            ElementwiseFusionOptions {
+                do_swiglu: true,
+                ..Default::default()
+            },
         );
         if created > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
@@ -333,7 +365,11 @@ impl Pass for FuseGeluPass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let (created, _, mut removed) = fuse_elementwise_and_activations_single_traversal(
-            module, false, false, true, false, false, false, false, 2, 1.25,
+            module,
+            ElementwiseFusionOptions {
+                do_gelu: true,
+                ..Default::default()
+            },
         );
         if created > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
@@ -556,7 +592,13 @@ impl Pass for FuseGatedMlpPass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let (created, modified, mut removed) = fuse_elementwise_and_activations_single_traversal(
-            module, true, true, true, false, false, false, false, 2, 1.25,
+            module,
+            ElementwiseFusionOptions {
+                do_mlp: true,
+                do_swiglu: true,
+                do_gelu: true,
+                ..Default::default()
+            },
         );
         if created > 0 || modified > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
@@ -691,15 +733,13 @@ impl Pass for FuseMoePass {
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let (created, modified, mut removed) = fuse_elementwise_and_activations_single_traversal(
             module,
-            false,
-            false,
-            false,
-            true,
-            false,
-            false,
-            self.shared_expert,
-            self.top_k,
-            self.capacity_factor,
+            ElementwiseFusionOptions {
+                do_moe: true,
+                shared_expert: self.shared_expert,
+                top_k: self.top_k,
+                capacity_factor: self.capacity_factor,
+                ..Default::default()
+            },
         );
         if created > 0 {
             let dce = DeadCodeEliminationPass::ssa_only().run(module)?;

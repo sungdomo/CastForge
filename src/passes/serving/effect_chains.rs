@@ -263,7 +263,7 @@ pub fn elide_redundant_mutable_ops(module: &mut Module) -> usize {
                             }
                         }
                         module.blocks[bid].ops.retain(|&id| id != op_id);
-                        module.ops.remove(op_id);
+                        module.remove_op_unlinked(op_id);
                         elided += 1;
                         changed_in_iter = true;
                         break;
@@ -298,7 +298,7 @@ pub fn elide_redundant_mutable_ops(module: &mut Module) -> usize {
                             }
                         }
                         module.blocks[bid].ops.retain(|&id| id != op_id);
-                        module.ops.remove(op_id);
+                        module.remove_op_unlinked(op_id);
                         elided += 1;
                         changed_in_iter = true;
                         break;
@@ -726,7 +726,7 @@ pub fn create_parallel_from_unbundle(module: &mut Module) -> usize {
                 }
                 module.blocks[bid].ops = new_block_ops;
                 for cid in consumers {
-                    module.ops.remove(cid);
+                    module.remove_op_unlinked(cid);
                 }
 
                 wrapped_count += 1;
@@ -798,7 +798,7 @@ pub fn fold_identity_tensor_bundles(module: &mut Module) -> usize {
                 }
             }
             module.blocks[bid].ops.retain(|&id| id != op_id);
-            module.ops.remove(op_id);
+            module.remove_op_unlinked(op_id);
             folded += 1;
 
             // Remove `unbundle_id` if none of its results have remaining uses:
@@ -812,7 +812,7 @@ pub fn fold_identity_tensor_bundles(module: &mut Module) -> usize {
                 for b in module.blocks.values_mut() {
                     b.ops.retain(|&id| id != unbundle_id);
                 }
-                module.ops.remove(unbundle_id);
+                module.remove_op_unlinked(unbundle_id);
             }
         }
     }
@@ -1419,8 +1419,8 @@ pub fn merge_adjacent_parallels(module: &mut Module) -> usize {
                     }
                 }
                 module.blocks[bid].ops.retain(|&id| id != prod_id);
-                module.ops.remove(prod_id);
-                module.ops.remove(consumer_id);
+                module.remove_op_unlinked(prod_id);
+                module.remove_op_unlinked(consumer_id);
 
                 merged_count += 1;
                 merged_in_iter = true;

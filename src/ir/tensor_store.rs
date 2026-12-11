@@ -371,40 +371,97 @@ impl TensorStore {
         dtype: &DType,
         expected_len: usize,
     ) -> Option<Vec<f32>> {
-        if bytes.len() == expected_len * 4 {
-            Some(
+        match dtype {
+            DType::F32 if bytes.len() == expected_len * 4 => Some(
                 bytes
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .map(|c| f32::from_le_bytes(*c))
                     .collect(),
-            )
-        } else if bytes.len() == expected_len * 2 {
-            let is_bf16 = matches!(dtype, DType::BF16);
-            Some(
+            ),
+            DType::F64 if bytes.len() == expected_len * 8 => Some(
+                bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| f64::from_le_bytes(*c) as f32)
+                    .collect(),
+            ),
+            DType::F16 if bytes.len() == expected_len * 2 => Some(
                 bytes
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|c| {
-                        let bits = u16::from_le_bytes([c[0], c[1]]);
-                        if is_bf16 {
-                            bf16_bits_to_f32(bits)
-                        } else {
-                            f16_bits_to_f32(bits)
-                        }
-                    })
+                    .map(|c| f16_bits_to_f32(u16::from_le_bytes(*c)))
                     .collect(),
-            )
-        } else if bytes.len() == expected_len {
-            if matches!(dtype, DType::U8) {
-                Some(bytes.iter().map(|&b| b as f32).collect())
-            } else {
+            ),
+            DType::BF16 if bytes.len() == expected_len * 2 => Some(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| bf16_bits_to_f32(u16::from_le_bytes(*c)))
+                    .collect(),
+            ),
+            DType::I32 if bytes.len() == expected_len * 4 => Some(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| i32::from_le_bytes(*c) as f32)
+                    .collect(),
+            ),
+            DType::U32 if bytes.len() == expected_len * 4 => Some(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c) as f32)
+                    .collect(),
+            ),
+            DType::I64 if bytes.len() == expected_len * 8 => Some(
+                bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| i64::from_le_bytes(*c) as f32)
+                    .collect(),
+            ),
+            DType::U64 if bytes.len() == expected_len * 8 => Some(
+                bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| u64::from_le_bytes(*c) as f32)
+                    .collect(),
+            ),
+            DType::I16 if bytes.len() == expected_len * 2 => Some(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c) as f32)
+                    .collect(),
+            ),
+            DType::U16 if bytes.len() == expected_len * 2 => Some(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c) as f32)
+                    .collect(),
+            ),
+            DType::I8 if bytes.len() == expected_len => {
                 Some(bytes.iter().map(|&b| (b as i8) as f32).collect())
             }
-        } else {
-            None
+            DType::U8 | DType::I1 if bytes.len() == expected_len => {
+                Some(bytes.iter().map(|&b| b as f32).collect())
+            }
+            DType::QuantUniform { storage_type, .. } => {
+                Self::decode_raw_bytes_to_f32(bytes, storage_type, expected_len)
+            }
+            _ => None,
         }
     }
 
@@ -700,7 +757,8 @@ impl TensorStore {
                     loaded += 1;
                 }
                 _ => {
-                    let ty = TensorType::new(shape, DType::U8);
+                    let parsed_dtype = parse_safetensors_dtype(&hdr.dtype)?;
+                    let ty = TensorType::new(shape, parsed_dtype);
                     self.insert(TensorEntry {
                         name,
                         ty,
@@ -796,13 +854,7 @@ impl TensorStore {
             if start < end {
                 seen_ranges.push((start, end, name.clone()));
             }
-            let dtype = match hdr.dtype.as_str() {
-                "F16" => DType::F16,
-                "BF16" => DType::BF16,
-                "I8" => DType::I8,
-                "U8" => DType::U8,
-                _ => DType::F32,
-            };
+            let dtype = parse_safetensors_dtype(&hdr.dtype)?;
             let shape =
                 validate_safetensors_shape_and_bytes(&name, &hdr.shape, &hdr.dtype, end - start)?;
             pending.push((name, shape, dtype, abs_start, (end - start) as u64));
@@ -881,7 +933,7 @@ fn validate_safetensors_shape_and_bytes(
     let elem_bytes = match dtype_str {
         "F32" | "I32" | "U32" => Some(4usize),
         "F16" | "BF16" | "I16" | "U16" => Some(2usize),
-        "I8" | "U8" | "BOOL" => Some(1usize),
+        "I8" | "U8" | "BOOL" | "F8_E4M3" | "F8_E5M2" => Some(1usize),
         "F64" | "I64" | "U64" => Some(8usize),
         _ => None,
     };
@@ -903,6 +955,30 @@ fn validate_safetensors_shape_and_bytes(
         }
     }
     Ok(shape)
+}
+
+fn parse_safetensors_dtype(dtype: &str) -> std::io::Result<DType> {
+    match dtype {
+        "F32" => Ok(DType::F32),
+        "F64" => Ok(DType::F64),
+        "F16" => Ok(DType::F16),
+        "BF16" => Ok(DType::BF16),
+        "I8" => Ok(DType::I8),
+        "U8" => Ok(DType::U8),
+        "I16" => Ok(DType::I16),
+        "U16" => Ok(DType::U16),
+        "I32" => Ok(DType::I32),
+        "U32" => Ok(DType::U32),
+        "I64" => Ok(DType::I64),
+        "U64" => Ok(DType::U64),
+        "BOOL" => Ok(DType::I1),
+        "F8_E4M3" => Ok(DType::F8E4M3FN),
+        "F8_E5M2" => Ok(DType::F8E5M2),
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Unsupported SafeTensors dtype `{other}`"),
+        )),
+    }
 }
 
 fn parse_safetensors_header_map(

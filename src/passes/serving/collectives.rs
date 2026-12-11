@@ -841,7 +841,7 @@ pub fn fuse_horizontal_shared_input_ops(module: &mut Module) -> usize {
 
                 consumed.insert(a_id);
                 consumed.insert(b_id);
-                module.ops.remove(a_id);
+                module.remove_op_unlinked(a_id);
                 fused_pairs += 1;
                 break;
             }
@@ -1641,7 +1641,7 @@ pub fn elide_redundant_mutable_buffer_ops(module: &mut Module) -> usize {
                     }
                 }
                 module.blocks[block_id].ops.retain(|&id| id != dead_id);
-                module.ops.remove(dead_id);
+                module.remove_op_unlinked(dead_id);
                 for (old_v, _) in replacements {
                     module.values.remove(old_v);
                 }
@@ -1886,7 +1886,7 @@ pub fn coalesce_unbundle_consumers_to_parallel(module: &mut Module) -> usize {
                 .ops
                 .retain(|id| !to_remove.contains(id));
             for dead_id in to_remove {
-                module.ops.remove(dead_id);
+                module.remove_op_unlinked(dead_id);
             }
         }
     }

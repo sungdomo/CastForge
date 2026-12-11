@@ -685,7 +685,7 @@ pub fn hoist_constant_subgraphs_into_parent(module: &mut Module) -> usize {
             .ops
             .retain(|id| !const_op_set.contains(id));
         for &c_oid in &const_ops {
-            module.ops.remove(c_oid);
+            module.remove_op_unlinked(c_oid);
         }
 
         // 6. Move any `!mo.chain` arguments (and corresponding callsite operands) to the end:
@@ -1010,7 +1010,7 @@ pub fn hoist_parameter_expressions(module: &mut Module) -> usize {
                     }
                 }
                 module.blocks[bid].ops.remove(idx);
-                module.ops.remove(oid);
+                module.remove_op_unlinked(oid);
                 continue;
             }
             idx += 1;
@@ -1188,7 +1188,7 @@ pub fn invoke_shape_packing_functions(
                             }
                         } else {
                             module.blocks[bid].ops.remove(invoke_pos);
-                            module.ops.remove(op_id);
+                            module.remove_op_unlinked(op_id);
                         }
                     }
 
@@ -1489,7 +1489,7 @@ pub fn splat_large_constants(module: &mut Module, min_num_elements: i64) -> usiz
                 module.blocks[bid].ops[pos] = new_const_op;
                 module.blocks[bid].ops.insert(pos + 1, bcast_op);
             }
-            module.ops.remove(op_id);
+            module.remove_op_unlinked(op_id);
             splatted += 1;
         }
     }

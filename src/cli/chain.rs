@@ -46,19 +46,7 @@ impl Translator for LoadWeightsTranslator {
 
 /// Strictly validates and parses a [`CodegenTarget`] name, returning an error on unknown targets.
 pub(crate) fn parse_codegen_target_strict(s: &str) -> Result<CodegenTarget> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "rust" | "rs" => Ok(CodegenTarget::Rust),
-        "c" | "c99" => Ok(CodegenTarget::C),
-        "wgsl" | "webgpu" => Ok(CodegenTarget::Wgsl),
-        "cuda" | "cu" | "nvptx" => Ok(CodegenTarget::Cuda),
-        "msl" | "metal" => Ok(CodegenTarget::Msl),
-        "hip" | "rocm" => Ok(CodegenTarget::Hip),
-        "opencl" | "cl" => Ok(CodegenTarget::OpenCl),
-        other => anyhow::bail!(
-            "Unknown codegen target `{other}` \
-             (expected: rust, c, wgsl, cuda, msl, hip, opencl, header, loop-ir, or lib)"
-        ),
-    }
+    CodegenTarget::try_parse(s)
 }
 
 /// Strictly validates and parses a [`VizFormat`] name, returning an error on unknown formats.

@@ -693,7 +693,7 @@ pub fn legalize_rmo_ops(module: &mut Module) -> Result<RmoLegalizationReport, St
                     if let Some(&dup_res) = op.results.first() {
                         module.replace_all_uses(dup_res, existing_res);
                     }
-                    module.ops.remove(op_id);
+                    module.remove_op_unlinked(op_id);
                     report.deduplicated_asserts += 1;
                     continue;
                 }

@@ -991,7 +991,7 @@ pub fn raise_back_index_constants(module: &mut Module) -> usize {
                         module.blocks[bid].ops[pos] = idx_const_op;
                     }
                     module.replace_all_uses(old_res, idx_res);
-                    module.ops.remove(op_id);
+                    module.remove_op_unlinked(op_id);
                     raised += 1;
                 }
             }
