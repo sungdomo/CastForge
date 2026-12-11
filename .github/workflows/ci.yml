@@ -27,8 +27,14 @@ jobs:
           git ls-files -z | xargs -0 awk 'length($0) > 100 {
             print FILENAME ":" FNR ":" length($0) ":" $0; exit 1
           }'
-      - name: Check library with --no-default-features
-        run: cargo check --locked --lib --no-default-features
+      - name: Check zero unwrap in src
+        run: |
+          if grep -rn '\.unwrap()' src/; then
+            echo "Found forbidden .unwrap() in src/"
+            exit 1
+          fi
+      - name: Run tests with --no-default-features
+        run: cargo test --locked --no-default-features
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Check Rustdoc
@@ -53,6 +59,38 @@ jobs:
               '}\n'
           )
           opt_mlir, tel = cf.optimize(src, 'O1')
+          assert 'func.func @f' in opt_mlir
+          assert 'void f(' in cf.compile(src, 'c', 'O1')
+          "
+
+  macos-smoke:
+    name: macOS Smoke Test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run core, negative, and CLI tests
+        run: |
+          cargo test --locked --lib --test unit_negative_tests --test cli_e2e_tests
+      - name: Smoke test C header, C FFI, and Python SDK
+        run: |
+          cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
+          cargo build --locked --lib
+          CASTFORGE_LIB_PATH=target/debug/libcastforge.dylib python3 -c "
+          import sys
+          sys.path.insert(0, 'bindings/python')
+          from castforge import CastForge
+          cf = CastForge()
+          assert cf.abi_version() == 1
+          src = (
+              'module @m {\n'
+              '  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n'
+              '    func.return %x : tensor<4xf32>\n'
+              '  }\n'
+              '}\n'
+          )
+          opt_mlir, _ = cf.optimize(src, 'O1')
           assert 'func.func @f' in opt_mlir
           assert 'void f(' in cf.compile(src, 'c', 'O1')
           "

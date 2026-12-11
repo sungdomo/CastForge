@@ -13,7 +13,7 @@ optimizer, and multi-target code generator written in pure Rust.
    - **Compute Graph Plane**: Arena-allocated (`slotmap::SlotMap`) SSA operations (`OpId`), values
      (`ValueId`), basic blocks (`BlockId`), and regions (`RegionId`).
    - **Weight Plane (`TensorStore`)**: Dedicated storage holding `f32` buffers, quantized `i8`
-     tensors (`TensorBacking::QuantizedI8`), or lazy zero-copy `.safetensors` file slices
+     tensors (`TensorBacking::QuantizedI8`), or lazy on-demand `.safetensors` file slices
      (`TensorBacking::ExternalFile`).
 
 2. **Two-Tier Compilation (`Module` -> `LoopModule` -> Target Code)**
@@ -48,7 +48,7 @@ optimizer, and multi-target code generator written in pure Rust.
                      +---------------+---------------+
                                      |
                +---------------------+---------------------+
-               |    11 Optimization Packages (115 Passes)  |
+               |    11 Optimization Packages (116 Passes)  |
                |  canonicalize | shapes | weights          |
                |  quantize     | fuse   | memory           |
                |  distributed  | loops  | normalize        |

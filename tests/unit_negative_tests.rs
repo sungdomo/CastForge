@@ -787,3 +787,133 @@ module @xss {
     let err_msg = pm.run(&mut m_ok).unwrap_err().to_string();
     assert!(err_msg.contains("deliberate-fail-pass"), "got: {err_msg}");
 }
+
+#[test]
+fn test_phase3_catalog_registry_and_docs_parity() {
+    use castforge::passes::pass_catalog;
+    use std::collections::BTreeSet;
+
+    let reg = PassRegistry::with_builtin_passes();
+    let reg_names: BTreeSet<String> = reg.list().map(|(n, _)| n.to_string()).collect();
+    let cat_names: BTreeSet<String> = pass_catalog().pass.iter().map(|e| e.name.clone()).collect();
+    assert_eq!(cat_names.len(), 116);
+    assert_eq!(reg_names, cat_names);
+
+    let passes_md = include_str!("../docs/PASSES.md");
+    for name in &cat_names {
+        let needle = format!("`{name}`");
+        assert!(
+            passes_md.contains(&needle),
+            "docs/PASSES.md missing catalog pass {needle}"
+        );
+    }
+}
+
+#[test]
+fn test_phase3_generated_c_and_rust_compile_and_match_eval() {
+    use castforge::codegen::{CodegenTarget, evaluate_module, generate_code};
+    use std::process::Command;
+
+    let mlir = r#"
+module @masked_attn_exec {
+  func.func @forward(
+    %q: tensor<2x2xf32>,
+    %k: tensor<2x2xf32>,
+    %v: tensor<2x2xf32>,
+    %mask: tensor<2x2xf32>
+  ) -> tensor<2x2xf32> {
+    %o = stablehlo.composite %q, %k, %v, %mask
+      {name = "castforge.fused_attention", scale = 0.5 : f32, k_transposed = true}
+      : (tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+    func.return %o : tensor<2x2xf32>
+  }
+}
+"#;
+    let module = parse_mlir(mlir).expect("parse masked_attn_exec");
+    let q = vec![1.0_f32, 0.5, -0.5, 1.5];
+    let k = vec![0.5_f32, -1.0, 1.0, 0.5];
+    let v = vec![2.0_f32, -1.0, 0.5, 3.0];
+    let mask = vec![0.0_f32, -1e9, 0.0, 0.0];
+    let expected = evaluate_module(&module, &[q, k, v, mask]).expect("eval masked attn");
+
+    let c_src = generate_code(&module, CodegenTarget::C).expect("emit c");
+    let rust_src = generate_code(&module, CodegenTarget::Rust).expect("emit rust");
+
+    if Command::new("cc").arg("--version").output().is_ok() {
+        let pid = std::process::id();
+        let c_file = std::env::temp_dir().join(format!("cf_p3_{pid}.c"));
+        let bin_file = std::env::temp_dir().join(format!("cf_p3_{pid}.out"));
+        let full_c = format!(
+            "#include <stdio.h>\n{c_src}\n\
+             int main(void) {{\n\
+               float q[4] = {{1.0f, 0.5f, -0.5f, 1.5f}};\n\
+               float k[4] = {{0.5f, -1.0f, 1.0f, 0.5f}};\n\
+               float v[4] = {{2.0f, -1.0f, 0.5f, 3.0f}};\n\
+               float mask[4] = {{0.0f, -1e9f, 0.0f, 0.0f}};\n\
+               float out[4] = {{0}};\n\
+               forward(q, k, v, mask, out);\n\
+               printf(\"%.6f %.6f %.6f %.6f\\n\", out[0], out[1], out[2], out[3]);\n\
+               return 0;\n\
+             }}\n"
+        );
+        std::fs::write(&c_file, full_c).expect("write c harness");
+        let comp = Command::new("cc")
+            .args([
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Werror",
+                "-o",
+                bin_file.to_str().expect("bin utf8"),
+                c_file.to_str().expect("c utf8"),
+                "-lm",
+            ])
+            .output()
+            .expect("invoke cc");
+        let _ = std::fs::remove_file(&c_file);
+        assert!(
+            comp.status.success(),
+            "cc failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = Command::new(&bin_file).output().expect("run c binary");
+        let _ = std::fs::remove_file(&bin_file);
+        assert!(run.status.success());
+        let parsed: Vec<f32> = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("parse c float"))
+            .collect();
+        assert_eq!(parsed.len(), 4);
+        for (a, b) in parsed.iter().zip(expected[0].iter()) {
+            assert!((a - b).abs() < 1e-5, "C vs eval mismatch: {a} vs {b}");
+        }
+    }
+
+    if Command::new("rustc").arg("--version").output().is_ok() {
+        let pid = std::process::id();
+        let rs_file = std::env::temp_dir().join(format!("cf_p3_{pid}.rs"));
+        let rlib_file = std::env::temp_dir().join(format!("libcf_p3_{pid}.rlib"));
+        std::fs::write(&rs_file, &rust_src).expect("write rs source");
+        let comp = Command::new("rustc")
+            .args([
+                "--crate-type",
+                "lib",
+                "--edition",
+                "2021",
+                "-D",
+                "warnings",
+                "-o",
+                rlib_file.to_str().expect("rlib utf8"),
+                rs_file.to_str().expect("rs utf8"),
+            ])
+            .output()
+            .expect("invoke rustc");
+        let _ = std::fs::remove_file(&rs_file);
+        let _ = std::fs::remove_file(&rlib_file);
+        assert!(
+            comp.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+    }
+}

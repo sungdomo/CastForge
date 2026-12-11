@@ -1,26 +1,28 @@
 # CastForge
 
-> **Zero-C++ MLIR & StableHLO compiler in pure Rust: 115+ graph optimization, fusion, quantization,
+> **Zero-C++ MLIR & StableHLO compiler in pure Rust: 116 graph optimization, fusion, quantization,
 > and weight-surgery passes with standalone CPU/GPU codegen.**
 
 **CastForge** is a self-contained AI compiler and model surgery engine written in pure Rust. It
-combines an arena-allocated **MLIR / StableHLO compute graph** (`Module`) with a zero-copy **binary
-weight store** (`TensorStore`), allowing you to import models, run composable optimization
-pipelines, inspect transformations visually, and generate dependency-free CPU and GPU kernels.
+combines an arena-allocated **MLIR / StableHLO compute graph** (`Module`) with an on-demand
+**binary weight store** (`TensorStore`), allowing you to import models, run composable
+optimization pipelines, inspect transformations visually, and generate dependency-free CPU and GPU
+kernels.
 
 ## Highlights
 
-- **Zero C++ / LLVM Build Tax**: Pure Rust implementation (`cargo build --release` in seconds).
+- **Zero C++ / LLVM Build Tax**: Pure Rust core compiler (`cargo build --release` in seconds;
+  optional `--jit` / `compile-lib` commands invoke the host `cc`/`rustc` toolchain).
 - **Dual-Plane IR**: Separates symbolic graph topology (`Module`) from binary weights
   (`TensorStore`) with lazy `.safetensors` file indexing.
-- **115 Composable Passes**: 11 domain packages covering algebraic simplification, shape
+- **116 Composable Passes**: 11 domain packages covering algebraic simplification, shape
   specialization, weight merging/pruning, quantization, operator fusion, arena memory planning,
   distributed sharding, polyhedral loop scheduling, IR verification, and LLM serving/KV-cache.
 - **Multi-Format Importers & Exporters**: Symmetric support for **MLIR / StableHLO**, **ONNX-JSON**,
   **GGUF v2/v3**, **SafeTensors**, and **HuggingFace `config.json`**.
-- **7 Codegen Backends**: Emits standalone **Rust**, **C99**, **WebGPU (WGSL)**, **NVIDIA CUDA**,
-  **Apple Metal (MSL)**, **AMD ROCm (HIP)**, and **OpenCL** kernels, plus C/C++ headers (`.h`) and
-  native shared libraries (`.so` / `.dylib`).
+- **7 Codegen Backends**: Emits standalone **Rust**, **C99**, and experimental GPU backends
+  (**WebGPU WGSL**, **NVIDIA CUDA**, **Apple Metal**, **AMD ROCm HIP**, **OpenCL**), plus C/C++
+  headers (`.h`) and native shared libraries (`.so` / `.dylib`).
 - **Embeddable C ABI & Python SDK**: Link directly via [`include/castforge.h`](include/castforge.h)
   or call from Python via [`bindings/python/castforge.py`](bindings/python/castforge.py).
 
@@ -51,13 +53,13 @@ cargo run --bin castforge -- viz examples/weight_surgery.mlir \
   -p "merge-weights(method=slerp,t=0.5),quantize(bits=8)" \
   --format html -o examples/weight_surgery_trace.html
 
-# 7. Browse all 115 passes and their composite -> leaf hierarchy
+# 7. Browse all 116 passes and their composite -> leaf hierarchy
 cargo run --bin castforge -- list-passes --tree
 ```
 
 ## Optimization Domains & Presets
 
-CastForge organizes its 115 passes into 11 domain packages plus 3 optimization presets (`O1`, `O2`,
+CastForge organizes its 116 passes into 11 domain packages plus 3 optimization presets (`O1`, `O2`,
 `O3`). See [**`docs/PASSES.md`**](docs/PASSES.md) for the complete pass catalog and CLI options.
 
 | Domain | Key Passes | Purpose |
@@ -80,7 +82,7 @@ CastForge organizes its 115 passes into 11 domain packages plus 3 optimization p
 | :--- | :--- |
 | **Model Formats** | MLIR / StableHLO, ONNX-JSON, GGUF v2/v3, SafeTensors, HF `config.json` |
 | **CPU Codegen** | **Rust** (`scalar`/`avx2`/`avx512`/`neon`/`sve`/`rvv`), **C99**, `.so` |
-| **GPU Codegen** | **WebGPU WGSL**, **NVIDIA CUDA**, **Apple Metal**, **ROCm HIP**, **OpenCL** |
+| **GPU Codegen** | **WGSL**, **CUDA**, **Metal**, **HIP**, **OpenCL** *(experimental)* |
 | **Visualizers** | HTML Timeline Debugger, Mermaid, Graphviz DOT, JSON, Roofline & Arena Reports |
 
 ## Repository Structure
@@ -98,7 +100,7 @@ CastForge/
 ├── config/             # Pass catalog (`passes.toml`) & hardware profiles (`targets.toml`)
 ├── docs/               # Architecture (`DESIGN.md`) and pass reference (`PASSES.md`)
 ├── examples/           # Sample `.mlir` workloads and pipeline configs
-├── tests/              # 14 integration, property, fuzz, negative, and scaling test suites
+├── tests/              # 17 integration, CLI E2E, fuzz, negative, and scaling test suites
 └── benches/            # Compiler micro-benchmark suite (`compiler_bench.rs`)
 ```
 
@@ -106,7 +108,7 @@ CastForge/
 
 - [**Architecture & Design (`docs/DESIGN.md`)**](docs/DESIGN.md): Dual-Plane IR, static memory
   planning, polyhedral Loop IR, and backend codegen architecture.
-- [**Pass Reference (`docs/PASSES.md`)**](docs/PASSES.md): Detailed guide to all 115 composite and
+- [**Pass Reference (`docs/PASSES.md`)**](docs/PASSES.md): Detailed guide to all 116 composite and
   leaf optimization passes.
 - [**Contributing (`CONTRIBUTING.md`)**](CONTRIBUTING.md) &
   [**Security Policy (`SECURITY.md`)**](SECURITY.md).

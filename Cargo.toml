@@ -2,11 +2,12 @@
 name = "castforge"
 version = "1.0.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/sungdomo/CastForge"
 readme = "README.md"
 description = """
-Zero-C++ MLIR & StableHLO compiler in pure Rust: 115+ graph optimization, fusion, \
+Zero-C++ MLIR & StableHLO compiler in pure Rust: 116 graph optimization, fusion, \
 quantization, and weight-surgery passes with standalone CPU/GPU codegen."""
 keywords = ["mlir", "stablehlo", "compiler", "machine-learning", "codegen"]
 categories = ["compilers", "science", "command-line-utilities"]

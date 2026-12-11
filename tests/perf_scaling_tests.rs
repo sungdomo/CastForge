@@ -58,6 +58,8 @@ fn test_multi_layer_transformer_compile_scaling_and_arena_compression() {
 
     mod_4l.verify().expect("verify 4L post-O3");
     mod_12l.verify().expect("verify 12L post-O3");
+    assert_eq!(mod_4l.audit_orphans(), (0, 0));
+    assert_eq!(mod_12l.audit_orphans(), (0, 0));
 
     // Macro-fusion in O3 must reduce operation count significantly
     let ops_after_12l = mod_12l.live_ops().len();
@@ -68,6 +70,11 @@ fn test_multi_layer_transformer_compile_scaling_and_arena_compression() {
     assert!(
         dur_4l.as_secs_f64() < 5.0 && dur_12l.as_secs_f64() < 10.0,
         "O3 compile time exceeded budget: 4L={dur_4l:?}, 12L={dur_12l:?}"
+    );
+    let scaling_ratio = dur_12l.as_secs_f64() / dur_4l.as_secs_f64().max(0.01);
+    assert!(
+        scaling_ratio < 15.0,
+        "12L/4L compile-time scaling ratio regressed: {scaling_ratio:.2}x"
     );
 
     // 3. Linear-scan arena memory planner must achieve substantial buffer reuse on 12-layer graph

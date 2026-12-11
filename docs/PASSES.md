@@ -1,7 +1,7 @@
-# CastForge — Pass Reference (115 Graph Passes + Loop IR Optimizer)
+# CastForge — Pass Reference (116 Graph Passes + Loop IR Optimizer)
 
-CastForge provides **115 built-in optimization, fusion, quantization, and surgery passes** across
-11 domain packages in [`src/passes/`](../src/passes) (`38` top-level/composite passes and presets +
+CastForge provides **116 built-in optimization, fusion, quantization, and surgery passes** across
+11 domain packages in [`src/passes/`](../src/passes) (`39` top-level/composite passes and presets +
 `77` single-optimization leaf passes), plus [`OptimizeLoopIrPass`](../src/passes/loops/opt.rs)
 (`optimize-loop-ir`) on lowered loop nests and the [`serving/`](../src/passes/serving) LLM
 inference/KV-cache/device-graph optimization suite.
