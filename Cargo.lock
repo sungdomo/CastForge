@@ -106,17 +106,16 @@ dependencies = [
 name = "castforge"
 version = "1.0.0"
 dependencies = [
- "aes-gcm",
  "anyhow",
+ "castforge-ir",
+ "castforge-serving",
  "clap",
- "hkdf",
  "indexmap",
  "serde",
  "serde_json",
  "sha2",
  "slotmap",
  "smallvec",
- "subtle",
  "thiserror",
  "toml",
 ]
@@ -126,6 +125,36 @@ name = "castforge-capi"
 version = "1.0.0"
 dependencies = [
  "castforge",
+]
+
+[[package]]
+name = "castforge-ir"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "indexmap",
+ "serde",
+ "serde_json",
+ "slotmap",
+ "smallvec",
+ "thiserror",
+]
+
+[[package]]
+name = "castforge-serving"
+version = "1.0.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "castforge-ir",
+ "hkdf",
+ "indexmap",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smallvec",
+ "subtle",
+ "thiserror",
 ]
 
 [[package]]

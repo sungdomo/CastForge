@@ -29,8 +29,12 @@ jobs:
           }'
       - name: Check zero unwrap in src
         run: |
-          if grep -rn '\.unwrap()' src/ crates/castforge-capi/src/; then
-            echo "Found forbidden .unwrap() in src/"
+          if grep -rn '\.unwrap()' \
+            src/ \
+            crates/castforge-ir/src/ \
+            crates/castforge-serving/src/ \
+            crates/castforge-capi/src/; then
+            echo "Found forbidden .unwrap() in workspace src/"
             exit 1
           fi
       - name: Run tests with --no-default-features

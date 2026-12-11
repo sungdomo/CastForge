@@ -593,7 +593,7 @@ mod tests {
         assert_eq!(rep.total_ops, 1);
         assert_eq!(rep.op_histogram.get("stablehlo.add"), Some(&1));
 
-        let pcat = crate::ir::pass_catalog();
+        let pcat = crate::passes::pass_catalog();
         let passes_doc = include_str!("../../docs/PASSES.md");
         assert_eq!(pcat.pass.len(), reg.list().count());
         for (name, desc) in reg.list() {

@@ -774,7 +774,7 @@ module @xss {
         fn run(
             &mut self,
             _module: &mut castforge::ir::Module,
-        ) -> anyhow::Result<castforge::ir::PassResult> {
+        ) -> anyhow::Result<castforge::passes::PassResult> {
             anyhow::bail!("synthetic failure");
         }
     }

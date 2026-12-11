@@ -1330,7 +1330,7 @@ fn test_validate_device_dtypes_verify_device_graph_kernels_and_splat_large_const
     // 1. `f16` is rejected on `aarch64` CPUs, but permitted on `x86_64`:
     let err = validate_device_dtypes(&mut m, Some("aarch64-unknown-linux-gnu"))
         .expect_err("f16 must be rejected on aarch64");
-    assert!(err.contains("f16 data type is not supported"));
+    assert!(err.to_string().contains("f16 data type is not supported"));
 
     let fn_id = m.functions()[0];
     m.ops[fn_id].attributes.shift_remove("device_target_triple");
@@ -1452,7 +1452,10 @@ fn test_tenant_quota_manager_allowlist_vs_default_semantics_and_multi_serde_arit
     validate_multi_serde_group_size(&[Some(1u8), None], 2, "src").expect("arity 2 matches");
     let err = validate_multi_serde_group_size(&[Some(1u8)], 2, "dst")
         .expect_err("arity mismatch must error");
-    assert!(err.contains("MultiSerde dst group length 1 does not match expected 2"));
+    assert!(
+        err.to_string()
+            .contains("MultiSerde dst group length 1 does not match expected 2")
+    );
 }
 
 #[test]
@@ -2412,5 +2415,8 @@ fn test_add_fallback_shape_functions_inserts_host_transfer_and_maps_params() {
     );
     let mut bad_m = parse_mlir(bad_custom_src).unwrap();
     let err = add_fallback_shape_functions(&mut bad_m).unwrap_err();
-    assert!(err.contains("@extensibility.register_shape_function(\"my_unregistered_op\")"));
+    assert!(
+        err.to_string()
+            .contains("@extensibility.register_shape_function(\"my_unregistered_op\")")
+    );
 }

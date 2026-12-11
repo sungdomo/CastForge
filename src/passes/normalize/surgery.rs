@@ -673,13 +673,7 @@ impl Pass for StripDebugInfoPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let mut modified = 0usize;
-        for (_, op) in &mut module.ops {
-            if op.location != Location::Unknown {
-                op.location = Location::Unknown;
-                modified += 1;
-            }
-        }
+        let modified = module.strip_debug_info();
         Ok(PassResult {
             pass_name: self.name().to_string(),
             changed: modified > 0,

@@ -2,8 +2,8 @@
 //! (`castforge::passes`).
 //!
 //! Core pass execution and verification infrastructure ([`Pass`], [`PassManager`],
-//! [`PassRegistry`], [`VerifyIrPass`]) lives in [`crate::ir`] and is re-exported here for
-//! ergonomics.
+//! [`PassRegistry`], [`VerifyIrPass`]) is provided directly by `castforge::passes` (and
+//! `castforge::verify`).
 
 pub mod canonicalize;
 pub mod distributed;

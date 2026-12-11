@@ -1,0 +1,1584 @@
+//! Core MLIR-compatible SSA Compute Graph arena, type system, attributes, operations, blocks,
+//! regions, and [`Module`] representation (`castforge::ir::mlir`).
+
+use crate::TensorStore;
+use anyhow::Result;
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use slotmap::{SlotMap, new_key_type};
+use smallvec::SmallVec;
+use std::fmt;
+use thiserror::Error;
+
+/// Element data types supported in tensor and scalar types.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DType {
+    I1,
+    I4,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F8E4M3FN,
+    F8E5M2,
+    F16,
+    BF16,
+    F32,
+    F64,
+    Index,
+    QuantUniform {
+        storage_type: Box<DType>,
+        expressed_type: Box<DType>,
+        scale: String,
+        zero_point: i64,
+    },
+}
+
+impl DType {
+    pub fn bit_width(&self) -> usize {
+        match self {
+            DType::I1 => 1,
+            DType::I4 => 4,
+            DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 8,
+            DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 16,
+            DType::I32 | DType::U32 | DType::F32 => 32,
+            DType::I64 | DType::U64 | DType::F64 | DType::Index => 64,
+            DType::QuantUniform { storage_type, .. } => storage_type.bit_width(),
+        }
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(
+            self,
+            DType::F8E4M3FN | DType::F8E5M2 | DType::F16 | DType::BF16 | DType::F32 | DType::F64
+        )
+    }
+}
+
+impl fmt::Display for DType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DType::I1 => write!(f, "i1"),
+            DType::I4 => write!(f, "i4"),
+            DType::I8 => write!(f, "i8"),
+            DType::I16 => write!(f, "i16"),
+            DType::I32 => write!(f, "i32"),
+            DType::I64 => write!(f, "i64"),
+            DType::U8 => write!(f, "ui8"),
+            DType::U16 => write!(f, "ui16"),
+            DType::U32 => write!(f, "ui32"),
+            DType::U64 => write!(f, "ui64"),
+            DType::F8E4M3FN => write!(f, "f8E4M3FN"),
+            DType::F8E5M2 => write!(f, "f8E5M2"),
+            DType::F16 => write!(f, "f16"),
+            DType::BF16 => write!(f, "bf16"),
+            DType::F32 => write!(f, "f32"),
+            DType::F64 => write!(f, "f64"),
+            DType::Index => write!(f, "index"),
+            DType::QuantUniform {
+                storage_type,
+                expressed_type,
+                scale,
+                zero_point,
+            } => write!(
+                f,
+                "!quant.uniform<{}:{},{}:{}>",
+                storage_type, expressed_type, scale, zero_point
+            ),
+        }
+    }
+}
+
+/// Tensor dimension (static, dynamic `?`, or symbolic).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Dim {
+    Static(i64),
+    Dynamic,
+    Symbolic(String),
+}
+
+impl fmt::Display for Dim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Dim::Static(d) => write!(f, "{d}"),
+            Dim::Dynamic => write!(f, "?"),
+            Dim::Symbolic(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+/// Ranked or unranked tensor type (`tensor<4x8xf32>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TensorType {
+    pub shape: Vec<Dim>,
+    pub dtype: DType,
+    pub encoding: Option<String>,
+}
+
+impl TensorType {
+    pub fn new(shape: Vec<Dim>, dtype: DType) -> Self {
+        Self {
+            shape,
+            dtype,
+            encoding: None,
+        }
+    }
+
+    pub fn static_shape(dims: &[i64], dtype: DType) -> Self {
+        Self {
+            shape: dims.iter().copied().map(Dim::Static).collect(),
+            dtype,
+            encoding: None,
+        }
+    }
+
+    pub fn rank(&self) -> usize {
+        self.shape.len()
+    }
+
+    /// Maximum allowed number of elements in a single static tensor by default (`10^9` elements).
+    pub const MAX_TENSOR_ELEMENTS: i64 = 1_000_000_000;
+
+    /// Returns the currently configured maximum allowed static tensor element count.
+    pub fn max_tensor_elements() -> i64 {
+        MAX_TENSOR_ELEMENTS_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Configures the global maximum static tensor element limit (clamped to at least `1`).
+    pub fn set_max_tensor_elements(limit: i64) {
+        MAX_TENSOR_ELEMENTS_LIMIT.store(limit.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn num_elements(&self) -> Option<i64> {
+        let mut prod = 1i64;
+        for d in &self.shape {
+            match d {
+                Dim::Static(n) if *n >= 0 => prod = prod.checked_mul(*n)?,
+                _ => return None,
+            }
+        }
+        Some(prod)
+    }
+
+    /// Returns the checked byte footprint of this static tensor, or `None` if dynamic/overflowing.
+    pub fn checked_byte_len(&self) -> Option<usize> {
+        let elems = usize::try_from(self.num_elements()?).ok()?;
+        let elem_bytes = match &self.dtype {
+            DType::I1 | DType::I4 | DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 1,
+            DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
+            DType::I32 | DType::U32 | DType::F32 => 4,
+            DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
+            DType::QuantUniform { .. } => 1,
+        };
+        elems.checked_mul(elem_bytes)
+    }
+}
+
+impl fmt::Display for TensorType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "tensor<")?;
+        for d in &self.shape {
+            write!(f, "{d}x")?;
+        }
+        write!(f, "{}", self.dtype)?;
+        if let Some(enc) = &self.encoding {
+            write!(f, ", {enc}")?;
+        }
+        write!(f, ">")
+    }
+}
+
+/// IR Type representation (compatible with MLIR type system).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Type {
+    Tensor(TensorType),
+    Scalar(DType),
+    Tuple(Vec<Type>),
+    Function {
+        inputs: Vec<Type>,
+        results: Vec<Type>,
+    },
+    Opaque(String),
+}
+
+impl Type {
+    pub fn as_tensor(&self) -> Option<&TensorType> {
+        match self {
+            Type::Tensor(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Type::Tensor(t) => write!(f, "{t}"),
+            Type::Scalar(d) => write!(f, "{d}"),
+            Type::Tuple(items) => {
+                write!(f, "tuple<")?;
+                for (i, ty) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{ty}")?;
+                }
+                write!(f, ">")
+            }
+            Type::Function { inputs, results } => {
+                write!(f, "(")?;
+                for (i, inp) in inputs.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{inp}")?;
+                }
+                write!(f, ") -> ")?;
+                if results.len() == 1 {
+                    write!(f, "{}", results[0])
+                } else {
+                    write!(f, "(")?;
+                    for (i, res) in results.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{res}")?;
+                    }
+                    write!(f, ")")
+                }
+            }
+            Type::Opaque(raw) => write!(f, "{raw}"),
+        }
+    }
+}
+
+/// Compile-time attributes attached to MLIR/StableHLO operations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Attribute {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(String),
+    SymbolRef(String),
+    Type(Type),
+    Array(Vec<Attribute>),
+    DenseIntArray(Vec<i64>),
+    DenseF64Array(Vec<f64>),
+    DenseElements {
+        ty: TensorType,
+        raw_literal: String,
+    },
+    /// Reference to a weight tensor stored in the Module's `TensorStore`
+    TensorRef {
+        key: String,
+        ty: TensorType,
+    },
+    Dictionary(IndexMap<String, Attribute>),
+    Opaque(String),
+}
+
+impl Attribute {
+    pub fn as_int_slice(&self) -> Option<&[i64]> {
+        match self {
+            Attribute::DenseIntArray(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Attribute::String(s) | Attribute::SymbolRef(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// If this attribute is a scalar/splat `DenseElements` constant (e.g., `dense<0.0>` or a
+    /// bracketed literal where all elements are identical), parses and returns its scalar `f64`
+    /// value.
+    pub fn as_splat_f64(&self) -> Option<f64> {
+        match self {
+            Attribute::DenseElements { raw_literal, .. } => {
+                let s = raw_literal.trim();
+                if !s.starts_with('[') {
+                    return s.parse::<f64>().ok();
+                }
+                let cleaned: String = s
+                    .chars()
+                    .map(|c| if c == '[' || c == ']' { ' ' } else { c })
+                    .collect();
+                let mut first: Option<f64> = None;
+                for tok in cleaned.split(',') {
+                    let tok = tok.trim();
+                    if tok.is_empty() {
+                        continue;
+                    }
+                    let val = tok.parse::<f64>().ok()?;
+                    match first {
+                        None => first = Some(val),
+                        Some(f) if (val - f) == 0.0 => {}
+                        Some(_) => return None,
+                    }
+                }
+                first
+            }
+            Attribute::Float(f) => Some(*f),
+            Attribute::Int(i) => Some(*i as f64),
+            _ => None,
+        }
+    }
+
+    pub fn is_splat_zero(&self) -> bool {
+        self.as_splat_f64().map(|v| v == 0.0).unwrap_or(false)
+    }
+
+    pub fn is_splat_one(&self) -> bool {
+        self.as_splat_f64()
+            .map(|v| (v - 1.0).abs() < f64::EPSILON)
+            .unwrap_or(false)
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Attribute::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            Attribute::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Attribute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Attribute::Bool(b) => write!(f, "{b}"),
+            Attribute::Int(i) => write!(f, "{i}"),
+            Attribute::Float(v) => write!(f, "{v:?}"),
+            Attribute::String(s) => write!(f, "\"{}\"", s.escape_default()),
+            Attribute::SymbolRef(s) => write!(f, "@{s}"),
+            Attribute::Type(ty) => write!(f, "{ty}"),
+            Attribute::Array(items) => {
+                write!(f, "[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                write!(f, "]")
+            }
+            Attribute::DenseIntArray(vals) => {
+                write!(f, "array<i64: ")?;
+                for (i, v) in vals.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{v}")?;
+                }
+                write!(f, ">")
+            }
+            Attribute::DenseF64Array(vals) => {
+                write!(f, "array<f64: ")?;
+                for (i, v) in vals.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{v:?}")?;
+                }
+                write!(f, ">")
+            }
+            Attribute::DenseElements { ty, raw_literal } => {
+                write!(f, "dense<{raw_literal}> : {ty}")
+            }
+            Attribute::TensorRef { key, ty } => {
+                write!(f, "dense_resource<{key}> : {ty}")
+            }
+            Attribute::Dictionary(map) => {
+                write!(f, "{{")?;
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k} = {v}")?;
+                }
+                write!(f, "}}")
+            }
+            Attribute::Opaque(raw) => write!(f, "{raw}"),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum VerifyError {
+    #[error("Module root_region does not exist in regions arena")]
+    InvalidRootRegion,
+
+    #[error("Operation `{op_name}` references missing operand ValueId")]
+    DanglingOperand { op_name: String },
+
+    #[error("Operation `{op_name}` references missing result ValueId")]
+    DanglingResult { op_name: String },
+
+    #[error("Operation `{op_name}` references missing RegionId")]
+    DanglingRegion { op_name: String },
+
+    #[error("Block references missing argument ValueId")]
+    DanglingBlockArgument,
+
+    #[error("Region references missing BlockId")]
+    DanglingBlock,
+
+    #[error("Block references missing OpId")]
+    DanglingOp,
+
+    #[error("SSA Value definition metadata does not match owning Operation or Block")]
+    InvalidValueDef,
+
+    #[error("Block `{0:?}` is referenced by more than one Region")]
+    DuplicateBlock(BlockId),
+
+    #[error("Operation `{op_name}` appears in more than one Block")]
+    DuplicateOp { op_name: String },
+
+    #[error("SlotMap key identity mismatch for `{kind}`")]
+    ArenaKeyMismatch { kind: &'static str },
+
+    #[error("Terminator operation `{op_name}` is not the final operation in its block")]
+    TerminatorNotLast { op_name: String },
+
+    #[error("Operation `{op_name}` uses operand before its definition in scope")]
+    UseBeforeDef { op_name: String },
+
+    #[error("Call operation references undefined function `@{callee}`")]
+    UnresolvedCallee { callee: String },
+
+    #[error("Call to `@{callee}` passes {got} operand(s), expected {expected}")]
+    CallArityMismatch {
+        callee: String,
+        expected: usize,
+        got: usize,
+    },
+
+    #[error("Operation `{op_name}` has {got} operand(s), expected {expected}")]
+    OpArityMismatch {
+        op_name: String,
+        expected: usize,
+        got: usize,
+    },
+
+    #[error("Operation `{op_name}` uses operand from a non-dominating sibling block")]
+    NonDominatingUse { op_name: String },
+
+    #[error(
+        "Operation `{op_name}` has mismatched operand shapes ({lhs_shape} vs {rhs_shape}); \
+         StableHLO forbids implicit broadcast"
+    )]
+    ImplicitBroadcast {
+        op_name: String,
+        lhs_shape: String,
+        rhs_shape: String,
+    },
+}
+
+static MAX_TENSOR_ELEMENTS_LIMIT: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(TensorType::MAX_TENSOR_ELEMENTS);
+
+new_key_type! {
+    pub struct OpId;
+    pub struct ValueId;
+    pub struct BlockId;
+    pub struct RegionId;
+}
+
+/// Source location metadata (mirrors MLIR `loc(...)`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Location {
+    #[default]
+    Unknown,
+    Named(String),
+    FileLineCol {
+        file: String,
+        line: u32,
+        col: u32,
+    },
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Location::Unknown => write!(f, "loc(unknown)"),
+            Location::Named(name) => write!(f, "loc(\"{name}\")"),
+            Location::FileLineCol { file, line, col } => {
+                write!(f, "loc(\"{file}\":{line}:{col})")
+            }
+        }
+    }
+}
+
+/// Qualified operation name (`dialect.op_name`, e.g., `stablehlo.add`, `func.func`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OpName {
+    pub dialect: String,
+    pub name: String,
+}
+
+impl OpName {
+    pub fn new(dialect: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            dialect: dialect.into(),
+            name: name.into(),
+        }
+    }
+
+    pub fn parse(qualified: &str) -> Self {
+        if let Some((dialect, name)) = qualified.split_once('.') {
+            Self::new(dialect, name)
+        } else {
+            Self::new("builtin", qualified)
+        }
+    }
+
+    pub fn full_name(&self) -> String {
+        if self.dialect == "builtin" && self.name == "module" {
+            "builtin.module".to_string()
+        } else {
+            format!("{}.{}", self.dialect, self.name)
+        }
+    }
+}
+
+impl fmt::Display for OpName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.dialect, self.name)
+    }
+}
+
+/// How an SSA Value is defined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValueDef {
+    OpResult { op: OpId, index: u32 },
+    BlockArgument { block: BlockId, index: u32 },
+}
+
+/// An SSA Value in the compute graph.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Value {
+    pub id: ValueId,
+    /// Optional user-preserved SSA identifier (e.g., `arg0`, `0`, `hidden_states`).
+    pub ssa_name: Option<String>,
+    pub ty: Type,
+    pub def: ValueDef,
+}
+
+/// An MLIR-compatible Operation node in the arena.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Operation {
+    pub id: OpId,
+    pub name: OpName,
+    pub operands: SmallVec<[ValueId; 4]>,
+    pub results: SmallVec<[ValueId; 2]>,
+    pub attributes: IndexMap<String, Attribute>,
+    pub regions: Vec<RegionId>,
+    pub custom_syntax: bool,
+    pub location: Location,
+}
+
+impl Operation {
+    pub fn is_op(&self, dialect: &str, name: &str) -> bool {
+        self.name.dialect == dialect && self.name.name == name
+    }
+
+    /// Returns true if this operation is a block/region terminator (`return`, `yield`, `br`, etc.).
+    pub fn is_terminator(&self) -> bool {
+        matches!(self.name.name.as_str(), "return" | "yield")
+            || matches!(
+                (self.name.dialect.as_str(), self.name.name.as_str()),
+                ("cf", "br" | "cond_br") | ("scf", "condition")
+            )
+    }
+
+    /// Returns true if nested regions of this operation are isolated from the enclosing SSA scope.
+    pub fn is_isolated_from_above(&self) -> bool {
+        matches!(
+            (self.name.dialect.as_str(), self.name.name.as_str()),
+            ("builtin", "module")
+                | ("func", "func")
+                | ("stablehlo", "reduce")
+                | ("stablehlo", "sort")
+                | ("stablehlo", "scatter")
+                | ("stablehlo", "map")
+        )
+    }
+
+    /// Returns true if this operation has no side effects and can be safely eliminated when unused.
+    pub fn is_pure(&self) -> bool {
+        if self.is_terminator() {
+            return false;
+        }
+        match (self.name.dialect.as_str(), self.name.name.as_str()) {
+            ("func", "return") | ("func", "func") | ("func", "call") => false,
+            ("stablehlo", "composite") => {
+                let comp_name = self.attributes.get("name").and_then(|a| a.as_str());
+                !matches!(
+                    comp_name,
+                    Some(
+                        "castforge.profile_region"
+                            | "castforge.nan_guard"
+                            | "castforge.kv_cache_update"
+                            | "castforge.all_reduce"
+                            | "castforge.send"
+                            | "castforge.recv"
+                    )
+                )
+            }
+            ("stablehlo", "custom_call") => {
+                // Unless marked has_side_effect = true, custom_call is pure
+                !matches!(
+                    self.attributes.get("has_side_effect"),
+                    Some(Attribute::Bool(true))
+                )
+            }
+            ("stablehlo", name) => !matches!(
+                name,
+                "send"
+                    | "recv"
+                    | "infeed"
+                    | "outfeed"
+                    | "after_all"
+                    | "all_reduce"
+                    | "all_gather"
+                    | "reduce_scatter"
+                    | "all_to_all"
+                    | "collective_permute"
+                    | "rng"
+                    | "rng_bit_generator"
+            ),
+            ("castforge", name) => !matches!(
+                name,
+                "kv_cache_update"
+                    | "all_reduce"
+                    | "all_gather"
+                    | "reduce_scatter"
+                    | "all_to_all"
+                    | "send"
+                    | "recv"
+                    | "stream_wait"
+                    | "offload_to_host"
+                    | "offload_to_device"
+                    | "profile_region"
+            ),
+            _ => false,
+        }
+    }
+}
+
+/// A basic block containing a sequence of operations and block arguments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Block {
+    pub id: BlockId,
+    pub label: Option<String>,
+    pub arguments: Vec<ValueId>,
+    pub ops: Vec<OpId>,
+}
+
+/// A region containing one or more blocks (e.g., function body, module body, loop body).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Region {
+    pub id: RegionId,
+    pub blocks: Vec<BlockId>,
+}
+
+/// Top-level CastForge Dual-Plane IR Module (SSA Compute Graph + Weight TensorStore).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Module {
+    pub name: Option<String>,
+    pub ops: SlotMap<OpId, Operation>,
+    pub values: SlotMap<ValueId, Value>,
+    pub blocks: SlotMap<BlockId, Block>,
+    pub regions: SlotMap<RegionId, Region>,
+    pub root_region: RegionId,
+    pub tensor_store: TensorStore,
+    #[serde(skip)]
+    pub(crate) op_parent_block: std::collections::HashMap<OpId, BlockId>,
+}
+
+impl Default for Module {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl Module {
+    pub fn new(name: Option<String>) -> Self {
+        let mut module = Self {
+            name,
+            ops: SlotMap::with_key(),
+            values: SlotMap::with_key(),
+            blocks: SlotMap::with_key(),
+            regions: SlotMap::with_key(),
+            root_region: RegionId::default(),
+            tensor_store: TensorStore::default(),
+            op_parent_block: std::collections::HashMap::new(),
+        };
+        let entry_block = module.create_block(None);
+        let root_region = module.create_region(vec![entry_block]);
+        module.root_region = root_region;
+        module
+    }
+
+    pub fn body_block(&self) -> BlockId {
+        self.regions[self.root_region].blocks[0]
+    }
+
+    pub fn create_block(&mut self, label: Option<String>) -> BlockId {
+        self.blocks.insert_with_key(|id| Block {
+            id,
+            label,
+            arguments: Vec::new(),
+            ops: Vec::new(),
+        })
+    }
+
+    pub fn create_region(&mut self, blocks: Vec<BlockId>) -> RegionId {
+        self.regions.insert_with_key(|id| Region { id, blocks })
+    }
+
+    pub fn add_block_argument(
+        &mut self,
+        block: BlockId,
+        ssa_name: Option<String>,
+        ty: Type,
+    ) -> ValueId {
+        let index = self.blocks[block].arguments.len() as u32;
+        let val_id = self.values.insert_with_key(|id| Value {
+            id,
+            ssa_name,
+            ty,
+            def: ValueDef::BlockArgument { block, index },
+        });
+        self.blocks[block].arguments.push(val_id);
+        val_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_operation(
+        &mut self,
+        block: BlockId,
+        name: OpName,
+        operands: SmallVec<[ValueId; 4]>,
+        result_types: Vec<(Option<String>, Type)>,
+        attributes: IndexMap<String, Attribute>,
+        regions: Vec<RegionId>,
+        custom_syntax: bool,
+        location: Location,
+    ) -> OpId {
+        let op_id = self.ops.insert_with_key(|id| Operation {
+            id,
+            name,
+            operands,
+            results: SmallVec::new(),
+            attributes,
+            regions,
+            custom_syntax,
+            location,
+        });
+
+        let mut results = SmallVec::with_capacity(result_types.len());
+        for (idx, (ssa_name, ty)) in result_types.into_iter().enumerate() {
+            let val_id = self.values.insert_with_key(|id| Value {
+                id,
+                ssa_name,
+                ty,
+                def: ValueDef::OpResult {
+                    op: op_id,
+                    index: idx as u32,
+                },
+            });
+            results.push(val_id);
+        }
+        self.ops[op_id].results = results;
+        self.blocks[block].ops.push(op_id);
+        self.op_parent_block.insert(op_id, block);
+        op_id
+    }
+
+    /// Builds an $O(N)$ reverse use-list map (`ValueId -> [OpId]`) across all live operations in
+    /// the module.
+    pub fn build_use_map(&self) -> std::collections::HashMap<ValueId, SmallVec<[OpId; 4]>> {
+        let mut uses: std::collections::HashMap<ValueId, SmallVec<[OpId; 4]>> =
+            std::collections::HashMap::with_capacity(self.values.len());
+        for (_, region) in &self.regions {
+            for &block_id in &region.blocks {
+                let Some(block) = self.blocks.get(block_id) else {
+                    continue;
+                };
+                for &op_id in &block.ops {
+                    if let Some(op) = self.ops.get(op_id) {
+                        for &operand in &op.operands {
+                            let list = uses.entry(operand).or_default();
+                            if !list.contains(&op_id) {
+                                list.push(op_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        uses
+    }
+
+    /// Rewrites all operand uses in a single $O(N)$ pass according to `rewrites` (following
+    /// chains transitively with cycle protection).
+    pub fn batch_replace_uses(
+        &mut self,
+        rewrites: &std::collections::HashMap<ValueId, ValueId>,
+    ) -> usize {
+        if rewrites.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        for (_, op) in &mut self.ops {
+            for operand in &mut op.operands {
+                let orig = *operand;
+                let mut cur = orig;
+                for _ in 0..rewrites.len().min(64) {
+                    match rewrites.get(&cur) {
+                        Some(&next) if next != cur => cur = next,
+                        _ => break,
+                    }
+                }
+                if cur != orig {
+                    *operand = cur;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Returns `(orphaned_ops, orphaned_values)` unreachable from `self.root_region`.
+    pub fn audit_orphans(&self) -> (usize, usize) {
+        let mut live_ops = std::collections::HashSet::with_capacity(self.ops.len());
+        let mut live_vals = std::collections::HashSet::with_capacity(self.values.len());
+        let mut stack = vec![self.root_region];
+        let mut seen_regs = std::collections::HashSet::new();
+        while let Some(reg_id) = stack.pop() {
+            if !seen_regs.insert(reg_id) {
+                continue;
+            }
+            let Some(reg) = self.regions.get(reg_id) else {
+                continue;
+            };
+            for &blk_id in &reg.blocks {
+                let Some(blk) = self.blocks.get(blk_id) else {
+                    continue;
+                };
+                for &arg in &blk.arguments {
+                    live_vals.insert(arg);
+                }
+                for &op_id in &blk.ops {
+                    live_ops.insert(op_id);
+                    if let Some(op) = self.ops.get(op_id) {
+                        for &res in &op.results {
+                            live_vals.insert(res);
+                        }
+                        for &child_reg in &op.regions {
+                            stack.push(child_reg);
+                        }
+                    }
+                }
+            }
+        }
+        let orphan_ops = self.ops.len().saturating_sub(live_ops.len());
+        let orphan_vals = self.values.len().saturating_sub(live_vals.len());
+        (orphan_ops, orphan_vals)
+    }
+
+    /// Replace all uses of `from` with `to` across all operations in the module.
+    pub fn replace_all_uses(&mut self, from: ValueId, to: ValueId) -> usize {
+        if from == to {
+            return 0;
+        }
+        let mut count = 0;
+        for (_, op) in &mut self.ops {
+            for operand in &mut op.operands {
+                if *operand == from {
+                    *operand = to;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Count how many operation operands reference `val`.
+    pub fn use_count(&self, val: ValueId) -> usize {
+        let mut count = 0;
+        for (_, region) in &self.regions {
+            for &block_id in &region.blocks {
+                for &op_id in &self.blocks[block_id].ops {
+                    if let Some(op) = self.ops.get(op_id) {
+                        count += op.operands.iter().filter(|&&v| v == val).count();
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Computes a reference-count map (`ValueId -> use_count`) across all active operations
+    /// in the module in a single $O(N)$ pass.
+    pub fn compute_use_counts(&self) -> std::collections::HashMap<ValueId, usize> {
+        let mut counts = std::collections::HashMap::with_capacity(self.values.len());
+        for (_, region) in &self.regions {
+            for &block_id in &region.blocks {
+                for &op_id in &self.blocks[block_id].ops {
+                    if let Some(op) = self.ops.get(op_id) {
+                        for &operand in &op.operands {
+                            *counts.entry(operand).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        counts
+    }
+
+    /// Returns `true` if `op_id` and every non-terminator operation inside its nested regions
+    /// are pure.
+    pub fn is_op_pure(&self, op_id: OpId) -> bool {
+        self.is_op_pure_depth(op_id, 0)
+    }
+
+    fn is_op_pure_depth(&self, op_id: OpId, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        let Some(op) = self.ops.get(op_id) else {
+            return false;
+        };
+        if !op.is_pure() {
+            return false;
+        }
+        for &reg_id in &op.regions {
+            let Some(reg) = self.regions.get(reg_id) else {
+                return false;
+            };
+            for &blk_id in &reg.blocks {
+                let Some(blk) = self.blocks.get(blk_id) else {
+                    return false;
+                };
+                for &child_id in &blk.ops {
+                    let Some(child) = self.ops.get(child_id) else {
+                        return false;
+                    };
+                    if child.is_terminator() {
+                        continue;
+                    }
+                    if !self.is_op_pure_depth(child_id, depth + 1) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Returns all active `OpId`s in `block`.
+    pub fn block_ops(&self, block: BlockId) -> Vec<OpId> {
+        self.blocks[block].ops.clone()
+    }
+
+    /// Returns the owning [`BlockId`] of `op_id` if it belongs to a block in this module.
+    pub fn parent_block(&self, op_id: OpId) -> Option<BlockId> {
+        if let Some(&bid) = self.op_parent_block.get(&op_id)
+            && self.blocks.get(bid).is_some_and(|b| b.ops.contains(&op_id))
+        {
+            return Some(bid);
+        }
+        for (bid, blk) in &self.blocks {
+            if blk.ops.contains(&op_id) {
+                return Some(bid);
+            }
+        }
+        None
+    }
+
+    /// Removes `op_id` from its actual owning block (if any) and deletes it and owned
+    /// results/regions from the module arenas.
+    pub fn erase_op(&mut self, op_id: OpId) -> bool {
+        if !self.ops.contains_key(op_id) {
+            return false;
+        }
+        if let Some(owner_blk) = self.parent_block(op_id)
+            && let Some(blk) = self.blocks.get_mut(owner_blk)
+        {
+            blk.ops.retain(|&id| id != op_id);
+        }
+        self.remove_op_unlinked(op_id);
+        true
+    }
+
+    /// Removes `op_id` from `block` (or its actual owning block if `block` does not contain it)
+    /// and deletes it (and any nested regions) from the arena.
+    pub fn remove_op(&mut self, block: BlockId, op_id: OpId) {
+        let mut removed_from_block = false;
+        if let Some(blk) = self.blocks.get_mut(block) {
+            let before = blk.ops.len();
+            blk.ops.retain(|&id| id != op_id);
+            removed_from_block = blk.ops.len() != before;
+        }
+        if !removed_from_block
+            && let Some(owner_blk) = self.parent_block(op_id)
+            && let Some(blk) = self.blocks.get_mut(owner_blk)
+        {
+            blk.ops.retain(|&id| id != op_id);
+        }
+        self.remove_op_unlinked(op_id);
+    }
+
+    /// Removes `op_id` (and its owned results and unshared nested regions) from the module arenas
+    /// assuming it has already been unlinked from its parent block.
+    pub fn remove_op_unlinked(&mut self, op_id: OpId) {
+        self.op_parent_block.remove(&op_id);
+        if let Some(op) = self.ops.remove(op_id) {
+            for res in op.results {
+                if self.values.get(res).is_some_and(
+                    |v| matches!(v.def, ValueDef::OpResult { op: owner, .. } if owner == op_id),
+                ) {
+                    self.values.remove(res);
+                }
+            }
+            for reg_id in op.regions {
+                if !self
+                    .ops
+                    .values()
+                    .any(|other| other.regions.contains(&reg_id))
+                {
+                    self.remove_region(reg_id);
+                }
+            }
+        }
+    }
+
+    /// Removes `region_id` (and all blocks, block arguments, and operations inside it) from the
+    /// module arenas.
+    pub fn remove_region(&mut self, region_id: RegionId) {
+        if let Some(region) = self.regions.remove(region_id) {
+            for blk_id in region.blocks {
+                if let Some(blk) = self.blocks.remove(blk_id) {
+                    for arg in blk.arguments {
+                        self.values.remove(arg);
+                    }
+                    for op_id in blk.ops {
+                        self.remove_op_unlinked(op_id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns top-level function operations (`func.func`) inside the module.
+    pub fn functions(&self) -> Vec<OpId> {
+        let body = self.body_block();
+        self.blocks[body]
+            .ops
+            .iter()
+            .copied()
+            .filter(|&op_id| {
+                self.ops
+                    .get(op_id)
+                    .map(|op| op.is_op("func", "func"))
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// Returns all live operations reachable from `self.root_region` in program order.
+    pub fn live_ops(&self) -> Vec<OpId> {
+        let mut out = Vec::new();
+        self.collect_region_live_ops(self.root_region, &mut out);
+        out
+    }
+
+    fn collect_region_live_ops(&self, region_id: RegionId, out: &mut Vec<OpId>) {
+        let Some(region) = self.regions.get(region_id) else {
+            return;
+        };
+        for &blk_id in &region.blocks {
+            let Some(blk) = self.blocks.get(blk_id) else {
+                continue;
+            };
+            for &op_id in &blk.ops {
+                if let Some(op) = self.ops.get(op_id) {
+                    out.push(op_id);
+                    for &child_reg in &op.regions {
+                        self.collect_region_live_ops(child_reg, out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Deep-clones `src_regions` from `src_module` into `self`, updating `val_map`.
+    pub fn clone_regions_from(
+        &mut self,
+        src_module: &Module,
+        src_regions: &[RegionId],
+        val_map: &mut std::collections::HashMap<ValueId, ValueId>,
+    ) -> Vec<RegionId> {
+        let mut cloned_regs = Vec::with_capacity(src_regions.len());
+        for &src_reg_id in src_regions {
+            let Some(src_reg) = src_module.regions.get(src_reg_id) else {
+                continue;
+            };
+            let mut dst_blocks = Vec::with_capacity(src_reg.blocks.len());
+            for &src_blk_id in &src_reg.blocks {
+                let Some(src_blk) = src_module.blocks.get(src_blk_id) else {
+                    continue;
+                };
+                let dst_blk = self.create_block(src_blk.label.clone());
+                for &arg_id in &src_blk.arguments {
+                    let v = &src_module.values[arg_id];
+                    let new_arg =
+                        self.add_block_argument(dst_blk, v.ssa_name.clone(), v.ty.clone());
+                    val_map.insert(arg_id, new_arg);
+                }
+                for &op_id in &src_blk.ops {
+                    let Some(op) = src_module.ops.get(op_id) else {
+                        continue;
+                    };
+                    let mapped_operands: SmallVec<[ValueId; 4]> = op
+                        .operands
+                        .iter()
+                        .map(|&v| val_map.get(&v).copied().unwrap_or(v))
+                        .collect();
+                    let res_specs: Vec<(Option<String>, Type)> = op
+                        .results
+                        .iter()
+                        .map(|&r| {
+                            let rv = &src_module.values[r];
+                            (rv.ssa_name.clone(), rv.ty.clone())
+                        })
+                        .collect();
+                    let child_regs = self.clone_regions_from(src_module, &op.regions, val_map);
+                    let new_op_id = self.add_operation(
+                        dst_blk,
+                        op.name.clone(),
+                        mapped_operands,
+                        res_specs,
+                        op.attributes.clone(),
+                        child_regs,
+                        op.custom_syntax,
+                        op.location.clone(),
+                    );
+                    for (&old_r, &new_r) in
+                        op.results.iter().zip(self.ops[new_op_id].results.iter())
+                    {
+                        val_map.insert(old_r, new_r);
+                    }
+                }
+                dst_blocks.push(dst_blk);
+            }
+            cloned_regs.push(self.create_region(dst_blocks));
+        }
+        cloned_regs
+    }
+
+    /// Deep-clones `src_regions` within `self`, updating `val_map`.
+    pub fn clone_regions_local(
+        &mut self,
+        src_regions: &[RegionId],
+        val_map: &mut std::collections::HashMap<ValueId, ValueId>,
+    ) -> Vec<RegionId> {
+        let mut cloned_regs = Vec::with_capacity(src_regions.len());
+        for &src_reg_id in src_regions {
+            let Some(src_blocks) = self.regions.get(src_reg_id).map(|r| r.blocks.clone()) else {
+                continue;
+            };
+            let mut dst_blocks = Vec::with_capacity(src_blocks.len());
+            for src_blk_id in src_blocks {
+                let Some((label, args, ops)) = self
+                    .blocks
+                    .get(src_blk_id)
+                    .map(|b| (b.label.clone(), b.arguments.clone(), b.ops.clone()))
+                else {
+                    continue;
+                };
+                let dst_blk = self.create_block(label);
+                for arg_id in args {
+                    let (ssa_name, ty) = {
+                        let v = &self.values[arg_id];
+                        (v.ssa_name.clone(), v.ty.clone())
+                    };
+                    let new_arg = self.add_block_argument(dst_blk, ssa_name, ty);
+                    val_map.insert(arg_id, new_arg);
+                }
+                for op_id in ops {
+                    let Some(op) = self.ops.get(op_id).cloned() else {
+                        continue;
+                    };
+                    let mapped_operands: SmallVec<[ValueId; 4]> = op
+                        .operands
+                        .iter()
+                        .map(|&v| val_map.get(&v).copied().unwrap_or(v))
+                        .collect();
+                    let res_specs: Vec<(Option<String>, Type)> = op
+                        .results
+                        .iter()
+                        .map(|&r| {
+                            let rv = &self.values[r];
+                            (rv.ssa_name.clone(), rv.ty.clone())
+                        })
+                        .collect();
+                    let child_regs = self.clone_regions_local(&op.regions, val_map);
+                    let new_op_id = self.add_operation(
+                        dst_blk,
+                        op.name,
+                        mapped_operands,
+                        res_specs,
+                        op.attributes,
+                        child_regs,
+                        op.custom_syntax,
+                        op.location,
+                    );
+                    for (&old_r, &new_r) in
+                        op.results.iter().zip(self.ops[new_op_id].results.iter())
+                    {
+                        val_map.insert(old_r, new_r);
+                    }
+                }
+                dst_blocks.push(dst_blk);
+            }
+            cloned_regs.push(self.create_region(dst_blocks));
+        }
+        cloned_regs
+    }
+
+    /// Verifies structural integrity of the IR (all SSA ValueIds, OpIds, BlockIds, and RegionIds
+    /// resolve).
+    pub fn verify(&self) -> Result<(), VerifyError> {
+        let Some(root_reg) = self.regions.get(self.root_region) else {
+            return Err(VerifyError::InvalidRootRegion);
+        };
+        if root_reg.blocks.is_empty() {
+            return Err(VerifyError::DanglingBlock);
+        }
+        let mut seen_blocks = std::collections::HashSet::with_capacity(self.blocks.len());
+        let mut seen_ops = std::collections::HashSet::with_capacity(self.ops.len());
+        for (reg_key, region) in &self.regions {
+            if region.id != reg_key {
+                return Err(VerifyError::ArenaKeyMismatch { kind: "region" });
+            }
+            for &block_id in &region.blocks {
+                if !seen_blocks.insert(block_id) {
+                    return Err(VerifyError::DuplicateBlock(block_id));
+                }
+                let Some(block) = self.blocks.get(block_id) else {
+                    return Err(VerifyError::DanglingBlock);
+                };
+                if block.id != block_id {
+                    return Err(VerifyError::ArenaKeyMismatch { kind: "block" });
+                }
+                for (idx, &arg_id) in block.arguments.iter().enumerate() {
+                    let Some(val) = self.values.get(arg_id) else {
+                        return Err(VerifyError::DanglingBlockArgument);
+                    };
+                    if val.id != arg_id {
+                        return Err(VerifyError::ArenaKeyMismatch { kind: "value" });
+                    }
+                    if val.def
+                        != (ValueDef::BlockArgument {
+                            block: block_id,
+                            index: idx as u32,
+                        })
+                    {
+                        return Err(VerifyError::InvalidValueDef);
+                    }
+                }
+                for &op_id in &block.ops {
+                    let Some(op) = self.ops.get(op_id) else {
+                        return Err(VerifyError::DanglingOp);
+                    };
+                    if op.id != op_id {
+                        return Err(VerifyError::ArenaKeyMismatch { kind: "op" });
+                    }
+                    if !seen_ops.insert(op_id) {
+                        return Err(VerifyError::DuplicateOp {
+                            op_name: op.name.full_name(),
+                        });
+                    }
+                    for &operand in &op.operands {
+                        if !self.values.contains_key(operand) {
+                            return Err(VerifyError::DanglingOperand {
+                                op_name: op.name.full_name(),
+                            });
+                        }
+                    }
+                    for (idx, &result) in op.results.iter().enumerate() {
+                        let Some(val) = self.values.get(result) else {
+                            return Err(VerifyError::DanglingResult {
+                                op_name: op.name.full_name(),
+                            });
+                        };
+                        if val.id != result {
+                            return Err(VerifyError::ArenaKeyMismatch { kind: "value" });
+                        }
+                        if val.def
+                            != (ValueDef::OpResult {
+                                op: op_id,
+                                index: idx as u32,
+                            })
+                        {
+                            return Err(VerifyError::InvalidValueDef);
+                        }
+                    }
+                    for &reg_id in &op.regions {
+                        if !self.regions.contains_key(reg_id) {
+                            return Err(VerifyError::DanglingRegion {
+                                op_name: op.name.full_name(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Performs strict semantic verification on top of [`Module::verify`]: checks terminator
+    /// placement, lexical/block-order SSA definition before use, and `func.call` callee
+    /// resolution.
+    pub fn verify_strict(&self) -> Result<(), VerifyError> {
+        self.verify()?;
+        let defined_funcs: std::collections::HashMap<&str, usize> = self
+            .functions()
+            .into_iter()
+            .filter_map(|fn_id| {
+                let op = self.ops.get(fn_id)?;
+                let name = op.attributes.get("sym_name").and_then(|a| a.as_str())?;
+                let arg_count = op
+                    .regions
+                    .first()
+                    .and_then(|&rid| self.regions.get(rid))
+                    .and_then(|r| r.blocks.first())
+                    .and_then(|&bid| self.blocks.get(bid))
+                    .map(|b| b.arguments.len())
+                    .unwrap_or(0);
+                Some((name, arg_count))
+            })
+            .collect();
+        let mut outer_scope = std::collections::HashSet::new();
+        self.verify_region_strict(self.root_region, &outer_scope, &defined_funcs)?;
+        let _ = &mut outer_scope;
+        Ok(())
+    }
+
+    fn verify_region_strict(
+        &self,
+        region_id: RegionId,
+        outer_scope: &std::collections::HashSet<ValueId>,
+        defined_funcs: &std::collections::HashMap<&str, usize>,
+    ) -> Result<(), VerifyError> {
+        let Some(region) = self.regions.get(region_id) else {
+            return Err(VerifyError::DanglingBlock);
+        };
+        let mut entry_scope = outer_scope.clone();
+        let mut prior_sibling_defs = std::collections::HashSet::new();
+        for (blk_idx, &block_id) in region.blocks.iter().enumerate() {
+            let Some(block) = self.blocks.get(block_id) else {
+                return Err(VerifyError::DanglingBlock);
+            };
+            let mut blk_scope = if blk_idx == 0 {
+                outer_scope.clone()
+            } else {
+                entry_scope.clone()
+            };
+            for &arg_id in &block.arguments {
+                blk_scope.insert(arg_id);
+                if blk_idx == 0 {
+                    entry_scope.insert(arg_id);
+                } else {
+                    prior_sibling_defs.insert(arg_id);
+                }
+            }
+            let num_ops = block.ops.len();
+            for (op_idx, &op_id) in block.ops.iter().enumerate() {
+                let Some(op) = self.ops.get(op_id) else {
+                    return Err(VerifyError::DanglingOp);
+                };
+                if op.is_terminator() && op_idx + 1 != num_ops {
+                    return Err(VerifyError::TerminatorNotLast {
+                        op_name: op.name.full_name(),
+                    });
+                }
+                for &operand in &op.operands {
+                    if !blk_scope.contains(&operand) {
+                        if prior_sibling_defs.contains(&operand) {
+                            return Err(VerifyError::NonDominatingUse {
+                                op_name: op.name.full_name(),
+                            });
+                        }
+                        return Err(VerifyError::UseBeforeDef {
+                            op_name: op.name.full_name(),
+                        });
+                    }
+                }
+                if op.is_op("func", "call")
+                    && let Some(callee) = op.attributes.get("callee").and_then(|a| a.as_str())
+                {
+                    let Some(&expected) = defined_funcs.get(callee) else {
+                        return Err(VerifyError::UnresolvedCallee {
+                            callee: callee.to_string(),
+                        });
+                    };
+                    if op.operands.len() != expected {
+                        return Err(VerifyError::CallArityMismatch {
+                            callee: callee.to_string(),
+                            expected,
+                            got: op.operands.len(),
+                        });
+                    }
+                }
+                if op.name.dialect == "stablehlo" {
+                    let expected_arity = match op.name.name.as_str() {
+                        "exponential" | "tanh" | "rsqrt" | "sqrt" | "log" | "sine" | "cosine"
+                        | "abs" | "negate" | "logistic" | "transpose" | "reshape"
+                        | "broadcast_in_dim" | "convert" => Some(1),
+                        "add" | "subtract" | "multiply" | "divide" | "maximum" | "minimum"
+                        | "power" | "dot_general" | "convolution" | "compare" => Some(2),
+                        _ => None,
+                    };
+                    if let Some(expected) = expected_arity
+                        && op.operands.len() != expected
+                    {
+                        return Err(VerifyError::OpArityMismatch {
+                            op_name: op.name.full_name(),
+                            expected,
+                            got: op.operands.len(),
+                        });
+                    }
+                    if matches!(
+                        op.name.name.as_str(),
+                        "add"
+                            | "subtract"
+                            | "multiply"
+                            | "divide"
+                            | "maximum"
+                            | "minimum"
+                            | "power"
+                            | "compare"
+                    ) && op.operands.len() == 2
+                        && let (Some(lhs_t), Some(rhs_t)) = (
+                            self.values[op.operands[0]].ty.as_tensor(),
+                            self.values[op.operands[1]].ty.as_tensor(),
+                        )
+                        && lhs_t.shape != rhs_t.shape
+                    {
+                        return Err(VerifyError::ImplicitBroadcast {
+                            op_name: op.name.full_name(),
+                            lhs_shape: format!("{:?}", lhs_t.shape),
+                            rhs_shape: format!("{:?}", rhs_t.shape),
+                        });
+                    }
+                }
+                for &res_id in &op.results {
+                    blk_scope.insert(res_id);
+                    if blk_idx == 0 {
+                        entry_scope.insert(res_id);
+                    } else {
+                        prior_sibling_defs.insert(res_id);
+                    }
+                }
+                let child_outer = if op.is_isolated_from_above() {
+                    std::collections::HashSet::new()
+                } else {
+                    blk_scope.clone()
+                };
+                for &child_reg in &op.regions {
+                    self.verify_region_strict(child_reg, &child_outer, defined_funcs)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Strips source location metadata (`Location::Unknown`) from all operations in the
+    /// module, returning the number of operations modified.
+    pub fn strip_debug_info(&mut self) -> usize {
+        let mut modified = 0usize;
+        for (_, op) in &mut self.ops {
+            if op.location != Location::Unknown {
+                op.location = Location::Unknown;
+                modified += 1;
+            }
+        }
+        modified
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_mlir;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_use_map_batch_replace_unlinked_removal_and_verify_strict() {
+        let src = concat!(
+            "module @unit_mlir {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %v1 = stablehlo.tanh %x : tensor<4xf32>\n",
+            "    %v2 = stablehlo.exponential %x : tensor<4xf32>\n",
+            "    %v3 = stablehlo.negate %v1 : tensor<4xf32>\n",
+            "    func.return %v3 : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut m = parse_mlir(src).expect("parse unit_mlir");
+        let fn_id = m.functions()[0];
+        let blk_id = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let op1 = m.blocks[blk_id].ops[0];
+        let op2 = m.blocks[blk_id].ops[1];
+        let op3 = m.blocks[blk_id].ops[2];
+        let v1 = m.ops[op1].results[0];
+        let v2 = m.ops[op2].results[0];
+
+        let use_map = m.build_use_map();
+        assert_eq!(use_map.get(&v1).map(|u| u.as_slice()), Some(&[op3][..]));
+
+        let rewrites = HashMap::from([(v1, v2)]);
+        assert_eq!(m.batch_replace_uses(&rewrites), 1);
+        assert_eq!(m.ops[op3].operands.as_slice(), &[v2]);
+
+        m.blocks[blk_id].ops.retain(|&id| id != op1);
+        m.remove_op_unlinked(op1);
+        assert_eq!(m.audit_orphans(), (0, 0));
+        assert!(m.verify_strict().is_ok());
+
+        let mut bad = m.clone();
+        bad.blocks[blk_id].ops.swap(1, 2);
+        assert!(matches!(
+            bad.verify_strict(),
+            Err(VerifyError::TerminatorNotLast { .. })
+        ));
+
+        // Parent-block tracking & erase_op / wrong-block remove_op safety
+        assert_eq!(m.parent_block(op2), Some(blk_id));
+        let root_blk = m.body_block();
+        m.remove_op(root_blk, op2);
+        assert!(m.parent_block(op2).is_none());
+        assert!(!m.blocks[blk_id].ops.contains(&op2));
+        assert!(m.erase_op(op3));
+        assert!(!m.erase_op(op3));
+        assert_eq!(m.audit_orphans(), (0, 0));
+    }
+}

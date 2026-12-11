@@ -324,3 +324,39 @@ module @native_jit_parity {
         c_jit.max_abs_diff
     );
 }
+
+#[test]
+fn test_dce_preserves_nested_stablehlo_return_terminators() {
+    use castforge::passes::Pass;
+    let multi_region_mlir = concat!(
+        "module @mr {\n",
+        "  func.func @main(%x: tensor<2x4xf32>, %y: tensor<2x2xf32>)",
+        " -> tensor<2x6xf32> {\n",
+        "    %cat = stablehlo.concatenate %x, %y, dimension = 1 : i64",
+        " : (tensor<2x4xf32>, tensor<2x2xf32>) -> tensor<2x6xf32>\n",
+        "    %w = stablehlo.while %cat : (tensor<2x6xf32>) -> tensor<2x6xf32> {\n",
+        "    ^bb0(%arg0: tensor<2x6xf32>):\n",
+        "      %c = stablehlo.compare %arg0, %arg0, EQ",
+        " : (tensor<2x6xf32>, tensor<2x6xf32>) -> tensor<2x6xi1>\n",
+        "      stablehlo.return %c : tensor<2x6xi1>\n",
+        "    } {\n",
+        "    ^bb0(%arg1: tensor<2x6xf32>):\n",
+        "      %inv = stablehlo.add %x, %x : tensor<2x4xf32>\n",
+        "      %next = stablehlo.add %arg1, %arg1 : tensor<2x6xf32>\n",
+        "      stablehlo.return %next : tensor<2x6xf32>\n",
+        "    }\n",
+        "    return %w : tensor<2x6xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let mut mr_mod = parse_mlir(multi_region_mlir).expect("multi_region_mlir parses");
+    castforge::passes::DeadCodeEliminationPass::default()
+        .run(&mut mr_mod)
+        .expect("dce runs");
+    let after_dce = castforge::ir::print_mlir(&mr_mod);
+    assert_eq!(after_dce.matches("stablehlo.return").count(), 2);
+
+    let diff = castforge::ir::diff_mlir_strings("a\nb\nc\n", "a\nx\nb\nc\n");
+    assert!(diff.contains("+ x"));
+    assert!(diff.contains("// Summary: -0 removed / +1 added lines"));
+}

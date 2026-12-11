@@ -5,7 +5,7 @@
 use castforge::ir::{Attribute, DType, Location, Module, OpName, TensorType, Type};
 use castforge::passes::serving::{
     ApiKeyVerifier, ConstantIntRange, ConvFilterLayout, DeviceHostFuncDispatcher, IpcPolicy,
-    MpSessionManager, PackingTargetDesc, SymbolicParamExpr, calculate_matmul_tile_nk,
+    MpSessionManager, PackingTargetDesc, ServingError, SymbolicParamExpr, calculate_matmul_tile_nk,
     can_param_operator_be_nested, consumer_is_pure_reshape, consumer_reads_through_reshape,
     consumer_reads_untransformed, duplication_allowed_for_producer, fuse_map_inputs,
     fuse_map_outputs, fused_kernel_count, grow_opaque_outputs, infer_param_expr_range,
@@ -345,7 +345,7 @@ fn test_batch40_end_to_end_mp_session_host_completion_and_auth() {
         if payload == b"ok" {
             Ok(())
         } else {
-            Err("invalid payload".to_string())
+            Err(ServingError::invalid_arg("invalid payload"))
         }
     });
     disp.record_completion_on_stream(1, "finish_read_prefetched", b"ok".to_vec());

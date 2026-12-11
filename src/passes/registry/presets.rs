@@ -275,19 +275,16 @@ impl Pass for OptimizeServingPass {
             if run_all || mode == "topology" {
                 let block_ids: Vec<_> = module.blocks.keys().collect();
                 for blk_id in block_ids {
-                    modified += topologically_sort_block_with_parameters(module, blk_id)
-                        .map_err(|e| anyhow::anyhow!(e))?;
+                    modified += topologically_sort_block_with_parameters(module, blk_id)?;
                 }
                 modified += fixup_hanging_chain_overhangs(module);
                 modified += relax_non_aliasing_mutable_chain_sequences(module);
             }
 
             if run_all || mode == "device_graph" {
-                let _ = verify_device_graph_kernel_registrations(module)
-                    .map_err(|e| anyhow::anyhow!(e))?;
+                let _ = verify_device_graph_kernel_registrations(module)?;
                 modified += stage_device_graph_regions(module);
-                modified +=
-                    partition_device_graph_collective(module).map_err(|e| anyhow::anyhow!(e))?;
+                modified += partition_device_graph_collective(module)?;
             }
 
             if run_all || mode == "routines" {
@@ -296,8 +293,7 @@ impl Pass for OptimizeServingPass {
                 let (c, w) =
                     lower_primitives_to_async_routines(module, AsyncLaunchDispatch::Immediate);
                 modified += c + w;
-                modified += lower_compiled_routines_with_init_guards(module)
-                    .map_err(|e| anyhow::anyhow!(e))?;
+                modified += lower_compiled_routines_with_init_guards(module)?;
             }
 
             if run_all || mode == "memory" {
@@ -311,8 +307,7 @@ impl Pass for OptimizeServingPass {
                 modified += canonicalize_kernel_stubs_for_merge(module);
                 modified += deduplicate_kernel_stubs_bottom_up(module);
                 modified += raise_back_single_caller_index_constants(module);
-                modified +=
-                    globalize_mgp_call_slot_indices(module).map_err(|e| anyhow::anyhow!(e))?;
+                modified += globalize_mgp_call_slot_indices(module)?;
             }
 
             Ok(PassResult {

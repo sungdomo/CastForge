@@ -1,0 +1,20 @@
+[package]
+name = "castforge-serving"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Serving runtime subsystems and graph compiler optimization passes for CastForge"
+
+[dependencies]
+castforge-ir = { path = "../castforge-ir" }
+indexmap = { version = "2.7", features = ["serde"] }
+smallvec = { version = "1.13", features = ["serde"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+subtle = "2.6"

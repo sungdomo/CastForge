@@ -49,7 +49,7 @@ fn test_infer_and_propagate_tensor_layouts_and_conflict_detection() {
     );
     let mut m_conflict = parse_mlir(mlir_conflict).expect("valid MLIR");
     let err = infer_and_propagate_tensor_layouts(&mut m_conflict).unwrap_err();
-    assert!(err.contains("already constrained 'FCRS'"));
+    assert!(err.to_string().contains("already constrained 'FCRS'"));
 }
 
 #[test]
@@ -1128,7 +1128,7 @@ fn test_reconcile_and_resolve_device_graph_builder_casts_and_shape_only_check() 
     let mut bad_m = parse_mlir(bad_ir).expect("valid MLIR");
     let err = reconcile_and_resolve_device_graph_builder_casts(&mut bad_m)
         .expect_err("unaudited op should fail");
-    assert!(err.contains("unaudited op 'mgp.routine.async'"));
+    assert!(err.to_string().contains("unaudited op 'mgp.routine.async'"));
 }
 
 #[test]

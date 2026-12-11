@@ -1,0 +1,16 @@
+[package]
+name = "castforge-ir"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Core MLIR/StableHLO SSA IR, LoopIR, TensorStore, parser/printer, and model I/O"
+
+[dependencies]
+slotmap = { version = "1.0", features = ["serde"] }
+indexmap = { version = "2.7", features = ["serde"] }
+smallvec = { version = "1.13", features = ["serde"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
