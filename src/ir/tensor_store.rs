@@ -916,7 +916,7 @@ fn validate_safetensors_shape_and_bytes(
                 format!("Dimension product overflow for tensor `{name}`"),
             )
         })?;
-        if elem_prod > TensorType::MAX_TENSOR_ELEMENTS {
+        if elem_prod > TensorType::max_tensor_elements() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Tensor `{name}` exceeds max element limit"),

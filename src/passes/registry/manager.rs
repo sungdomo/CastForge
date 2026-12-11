@@ -546,7 +546,7 @@ impl PassRegistry {
             for (k, v) in opts {
                 let in_catalog = cat.options.iter().any(|o| o.name == *k);
                 let is_dim_binding = accepts_dim_bindings && v.parse::<i64>().is_ok();
-                if !in_catalog && !is_known_pass_option_alias(k) && !is_dim_binding {
+                if !in_catalog && !is_known_pass_option_alias(name, k) && !is_dim_binding {
                     let valid: Vec<&str> = cat.options.iter().map(|o| o.name.as_str()).collect();
                     return Err(anyhow!(
                         "Pass `{name}`: unrecognized option `{k}` (documented options: {})",
@@ -564,183 +564,169 @@ impl PassRegistry {
     }
 }
 
-fn is_known_pass_option_alias(key: &str) -> bool {
-    matches!(
-        key,
-        "mode"
-            | "kind"
-            | "target"
-            | "targets"
-            | "constants"
-            | "hoist"
-            | "dtype"
-            | "group"
-            | "mxfp8"
-            | "size"
-            | "samples"
-            | "num_samples"
-            | "inline"
-            | "chunk"
-            | "latent_rank"
-            | "rank"
-            | "seq_len"
-            | "block_size"
-            | "splits"
-            | "tokens"
-            | "depth"
-            | "draft_tokens"
-            | "tree_depth"
-            | "max_blocks"
-            | "window"
-            | "sliding_window"
-            | "sink_tokens"
-            | "rope_scaling"
-            | "rope_factor"
-            | "softcap"
-            | "logit_softcap"
-            | "qk_norm"
-            | "kv_dtype"
-            | "ssm_state_dim"
-            | "ssm_chunk_size"
-            | "prune_ratio"
-            | "learning_rate"
-            | "num_devices"
-            | "devices"
-            | "num_streams"
-            | "streams"
-            | "ring_size"
-            | "stages"
-            | "microbatches"
-            | "lr"
-            | "opt"
-            | "wd"
-            | "min_distance"
-            | "min_span"
-            | "l2_size"
-            | "reg_tile"
-            | "tensor_cores"
-            | "arch"
-            | "args"
-            | "outline"
-            | "rename_op"
-            | "symbols"
-            | "gvn"
-            | "layout"
-            | "method"
-            | "kv_lora_rank"
-            | "kv_format"
-            | "page_block_size"
-            | "window_size"
-            | "max_seq_len"
-            | "max_steps"
-            | "split_kv"
-            | "state_dim"
-            | "chunk_size"
-            | "capacity_factor"
-            | "top_k"
-            | "share_every"
-            | "drop_rate"
-            | "sparsity"
-            | "salient_ratio"
-            | "awq_salient"
-            | "clamp_max"
-            | "alpha"
-            | "lambda"
-            | "eps"
-            | "bits"
-            | "group_size"
-            | "filter"
-            | "prefix"
-            | "value"
-            | "buckets"
-            | "token_prune_ratio"
-            | "stride"
-            | "all"
-            | "annotate_op"
-            | "attributes"
-            | "batch"
-            | "coalesce"
-            | "conditional"
-            | "debuginfo"
-            | "decompose"
-            | "dedup"
-            | "egraph"
-            | "equiv"
-            | "fold_constants"
-            | "fuse_fma"
-            | "hadamard"
-            | "hash"
-            | "hoist_constants"
-            | "instrument"
-            | "isa"
-            | "licm"
-            | "lower_conv"
-            | "min_memory"
-            | "optimizer"
-            | "order"
-            | "profile"
-            | "propagate"
-            | "ratio"
-            | "reg_m"
-            | "reg_n"
-            | "sanitize"
-            | "scheme"
-            | "shapes"
-            | "shared_expert"
-            | "ssa"
-            | "t"
-            | "tol"
-            | "toposort"
-            | "unfreeze"
-            | "weight_decay"
-            | "tile_size"
-            | "tile"
-            | "tile_m"
-            | "tile_n"
-            | "tile_k"
-            | "l2_tile"
-            | "reg_tile_m"
-            | "reg_tile_n"
-            | "unroll"
-            | "factor"
-            | "multiple"
-            | "align"
-            | "collapse"
-            | "skew"
-            | "prefetch"
-            | "split_k"
-            | "double_buffer"
-            | "width"
-            | "parallel"
-            | "warp_specialized"
-            | "tmem_columns"
-            | "max_n"
-            | "set_attr"
-            | "attr"
-            | "parameterize"
-            | "freeze"
-            | "tap"
-            | "values"
-            | "output"
-            | "inputs"
-            | "stats"
-            | "ops"
-            | "tolerance"
-            | "limit"
-            | "bisect"
-            | "ridge"
-            | "format"
-            | "name"
-            | "count"
-            | "min_elements"
-            | "schedule"
-            | "mma_tile"
-            | "first"
-            | "second"
-            | "entry"
-            | "repeat"
-            | "stop_at"
-            | "max_ops"
-            | "keep_op"
-    )
+fn is_known_pass_option_alias(pass_name: &str, key: &str) -> bool {
+    match pass_name {
+        "cse" => key == "hoist",
+        "fold-views" => key == "target",
+        "simplify-algebraic" => matches!(key, "constants" | "mode"),
+        "quantize" => matches!(
+            key,
+            "awq_salient"
+                | "dtype"
+                | "group"
+                | "min_elements"
+                | "mode"
+                | "mxfp8"
+                | "num_samples"
+                | "samples"
+                | "size"
+        ),
+        "fold-weights" => matches!(key, "inline" | "kind"),
+        "prune-weights" => key == "kind",
+        "fuse-elementwise" => matches!(key, "capacity_factor" | "kind"),
+        "fuse-norm" | "fuse-softmax" => matches!(key, "chunk" | "mode"),
+        "fuse-attention" => matches!(
+            key,
+            "block_size"
+                | "chunk_size"
+                | "depth"
+                | "draft_tokens"
+                | "format"
+                | "kv_dtype"
+                | "latent_rank"
+                | "logit_softcap"
+                | "max_blocks"
+                | "mode"
+                | "qk_norm"
+                | "rank"
+                | "rope_factor"
+                | "rope_scaling"
+                | "seq_len"
+                | "share_every"
+                | "sink_tokens"
+                | "softcap"
+                | "splits"
+                | "ssm_chunk_size"
+                | "state_dim"
+                | "tokens"
+                | "tree_depth"
+                | "window_size"
+        ),
+        "canonicalize" | "topological-sort" => key == "schedule",
+        "resize-batch" => key == "size",
+        "prune-tokens" => key == "token_prune_ratio",
+        "quantize-groupwise" => key == "group",
+        "quantize-fp8" => key == "dtype",
+        "quantize-fp4" | "lower-mixed-precision" => key == "format",
+        "calibrate-quantize" | "smooth-quantize" => key == "num_samples",
+        "rotate-hadamard" => key == "size",
+        "fuse-activations" => key == "mode",
+        "fuse-linear-cross-entropy" => key == "chunk",
+        "fuse-mla" => matches!(key, "kv_lora_rank" | "rank"),
+        "inject-kv-cache" => key == "seq_len",
+        "lower-paged-attention" => matches!(key, "block_size" | "format"),
+        "lower-flash-decoding" => key == "splits",
+        "lower-tree-attention" => matches!(key, "depth" | "tokens"),
+        "shard-spmd" | "shard-fsdp" | "shard-experts" => key == "num_devices",
+        "shard-ring-attention" => key == "devices",
+        "schedule-streams" => key == "num_streams",
+        "pad-for-tiling" => key == "multiple",
+        "tile-loops" => matches!(key, "l2_size" | "tile_size"),
+        "unroll-loops" => key == "unroll",
+        "lower-tensor-cores" => matches!(key, "mma_tile" | "tensor_cores" | "tile"),
+        "tap-intermediates" => matches!(key, "tap" | "targets"),
+        "compose-functions" => key == "name",
+        "unroll-calls" => key == "count",
+        "verify-equiv" => key == "tolerance",
+        "bisect-passes" => key == "bisect",
+        "sanitize-numerics" => matches!(key, "all" | "stride"),
+        "specialize-shapes" => matches!(key, "prune_ratio" | "size"),
+        "offload-activations" => key == "min_distance",
+        "shard-distributed" => matches!(
+            key,
+            "coalesce"
+                | "learning_rate"
+                | "microbatches"
+                | "num_devices"
+                | "num_streams"
+                | "schedule"
+                | "streams"
+        ),
+        "autodiff" => matches!(key, "learning_rate" | "opt" | "wd"),
+        "schedule-loops" => matches!(
+            key,
+            "align"
+                | "arch"
+                | "double_buffer"
+                | "l2_tile"
+                | "limit"
+                | "lower_conv"
+                | "max_n"
+                | "mma_tile"
+                | "multiple"
+                | "tile"
+                | "tile_size"
+                | "tmem_columns"
+                | "warp_specialized"
+        ),
+        "split-large-gemm" => key == "limit",
+        "normalize-ir" => matches!(
+            key,
+            "args"
+                | "count"
+                | "dedup"
+                | "entry"
+                | "first"
+                | "freeze"
+                | "inline"
+                | "inputs"
+                | "keep_op"
+                | "max_ops"
+                | "min_elements"
+                | "name"
+                | "outline"
+                | "output"
+                | "parameterize"
+                | "prefix"
+                | "rename_op"
+                | "repeat"
+                | "second"
+                | "set_attr"
+                | "stop_at"
+                | "tap"
+                | "target"
+                | "targets"
+                | "unfreeze"
+                | "value"
+                | "values"
+        ),
+        "outline-subgraphs" => matches!(
+            key,
+            "count"
+                | "first"
+                | "inputs"
+                | "keep_op"
+                | "max_ops"
+                | "name"
+                | "output"
+                | "second"
+                | "target"
+        ),
+        "extract-subgraph" => matches!(key, "inputs" | "keep_op" | "max_ops" | "output"),
+        "verify-ir" => matches!(
+            key,
+            "bisect"
+                | "clamp_max"
+                | "eps"
+                | "filter"
+                | "limit"
+                | "ops"
+                | "profile"
+                | "ridge"
+                | "stats"
+                | "tolerance"
+        ),
+        "instrument-profiling" => key == "ops",
+        _ => false,
+    }
 }

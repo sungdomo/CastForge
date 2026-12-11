@@ -20,6 +20,7 @@ pub enum ParseError {
 pub struct MlirParser {
     pub(crate) value_map: HashMap<String, ValueId>,
     value_scopes: Vec<HashMap<String, ValueId>>,
+    loc_aliases: HashMap<String, Location>,
 }
 
 /// Maximum nested region depth allowed during parsing to prevent stack overflow on crafted inputs.
@@ -36,6 +37,7 @@ impl MlirParser {
         Self {
             value_map: HashMap::new(),
             value_scopes: Vec::new(),
+            loc_aliases: HashMap::new(),
         }
     }
 
@@ -45,9 +47,11 @@ impl MlirParser {
         let mut region_stack: Vec<RegionId> = vec![module.root_region];
         self.value_map.clear();
         self.value_scopes.clear();
+        self.loc_aliases.clear();
 
+        let expanded = expand_compact_mlir_lines(input);
         let mut logical_lines: Vec<(usize, String)> = Vec::new();
-        for (idx, raw_line) in input.lines().enumerate() {
+        for (idx, raw_line) in expanded.lines().enumerate() {
             let line_no = idx + 1;
             let line = strip_line_comment(raw_line).trim();
             if line.is_empty() {
@@ -81,6 +85,20 @@ impl MlirParser {
         for (line_no, line_buf) in logical_lines {
             last_line_no = line_no;
             let line = line_buf.as_str();
+
+            if line.starts_with('#') {
+                if let Some((alias_raw, rhs_raw)) = line.split_once('=')
+                    && let Some(loc_inner) = rhs_raw
+                        .trim()
+                        .strip_prefix("loc(")
+                        .and_then(|s| s.strip_suffix(')'))
+                {
+                    let alias = alias_raw.trim().trim_start_matches('#').to_string();
+                    let loc = parse_loc_inner(loc_inner, &self.loc_aliases);
+                    self.loc_aliases.insert(alias, loc);
+                }
+                continue;
+            }
 
             if let Some(rest) = line.strip_prefix("module") {
                 let rest = rest.trim();
@@ -190,7 +208,7 @@ impl MlirParser {
                                 message: format!("Invalid block argument `{arg_item}`"),
                             })?;
                         let ssa = val_str.trim().trim_start_matches('%').to_string();
-                        let ty = parse_type(ty_str.trim(), line_no)?;
+                        let ty = parse_type(strip_trailing_arg_attrs(ty_str.trim()), line_no)?;
                         let val_id = module.add_block_argument(target_blk, Some(ssa.clone()), ty);
                         self.value_map.insert(ssa, val_id);
                     }
@@ -262,7 +280,7 @@ impl MlirParser {
             line
         };
         // Strip optional trailing `loc(...)`
-        let (line, location) = extract_trailing_loc(line_no_brace);
+        let (line, location) = extract_trailing_loc_with_aliases(line_no_brace, &self.loc_aliases);
 
         // Split LHS results if `=` is present before any quotes/braces
         let (lhs_names, rhs) = if let Some(eq_idx) = find_top_level_eq(line) {
@@ -677,7 +695,10 @@ impl MlirParser {
     ) -> Result<Option<(RegionId, BlockId)>, ParseError> {
         self.value_map.clear();
         let has_body = line.trim_end().ends_with('{');
-        let (line, fn_loc) = extract_trailing_loc(line.trim().trim_end_matches('{').trim());
+        let (line, fn_loc) = extract_trailing_loc_with_aliases(
+            line.trim().trim_end_matches('{').trim(),
+            &self.loc_aliases,
+        );
         let after_kw = line.trim_start_matches("func.func").trim();
         let is_private = after_kw.starts_with("private ");
         let at_idx = line.find('@').ok_or_else(|| ParseError::Syntax {
@@ -715,7 +736,7 @@ impl MlirParser {
                 message: format!("Invalid function argument `{arg_item}`"),
             })?;
             let ssa = val_str.trim().trim_start_matches('%').to_string();
-            let ty = parse_type(ty_str.trim(), line_no)?;
+            let ty = parse_type(strip_trailing_arg_attrs(ty_str.trim()), line_no)?;
             input_types.push(ty.clone());
             let val_id = module.add_block_argument(fn_block, Some(ssa.clone()), ty);
             self.value_map.insert(ssa, val_id);
@@ -740,11 +761,12 @@ impl MlirParser {
                 let inner = &ret_part[1..ret_part.len() - 1];
                 for item in split_top_level(inner, ',') {
                     if !item.trim().is_empty() {
-                        result_types.push(parse_type(item.trim(), line_no)?);
+                        result_types
+                            .push(parse_type(strip_trailing_arg_attrs(item.trim()), line_no)?);
                     }
                 }
             } else if !ret_part.is_empty() {
-                result_types.push(parse_type(ret_part, line_no)?);
+                result_types.push(parse_type(strip_trailing_arg_attrs(ret_part), line_no)?);
             }
         }
 
@@ -980,12 +1002,21 @@ impl MlirParser {
 
 pub(crate) fn strip_line_comment(s: &str) -> &str {
     let mut in_quotes = false;
+    let mut escaped = false;
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
-            in_quotes = !in_quotes;
-        } else if !in_quotes && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_quotes = false;
+            }
+        } else if bytes[i] == b'"' {
+            in_quotes = true;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             return &s[..i];
         }
         i += 1;
@@ -993,27 +1024,174 @@ pub(crate) fn strip_line_comment(s: &str) -> &str {
     s
 }
 
-pub(crate) fn extract_trailing_loc(line: &str) -> (&str, Location) {
+fn parse_loc_inner(loc_part: &str, aliases: &HashMap<String, Location>) -> Location {
+    let loc_part = loc_part.trim();
+    if let Some(alias) = loc_part.strip_prefix('#')
+        && let Some(resolved) = aliases.get(alias.trim())
+    {
+        return resolved.clone();
+    }
+    if loc_part == "unknown" {
+        Location::Unknown
+    } else if let Some(after_quote) = loc_part.strip_prefix('"')
+        && let Some((file, rest)) = after_quote.split_once("\":")
+        && let Some((l_str, c_str)) = rest.split_once(':')
+        && let (Ok(l), Ok(c)) = (l_str.parse::<u32>(), c_str.parse::<u32>())
+    {
+        Location::FileLineCol {
+            file: file.to_string(),
+            line: l,
+            col: c,
+        }
+    } else {
+        Location::Named(loc_part.trim_matches('"').to_string())
+    }
+}
+
+pub(crate) fn extract_trailing_loc_with_aliases<'a>(
+    line: &'a str,
+    aliases: &HashMap<String, Location>,
+) -> (&'a str, Location) {
     if let Some(idx) = line.rfind(" loc(") {
         let loc_part = line[idx + 5..].trim().trim_end_matches(')');
-        let loc = if loc_part == "unknown" {
-            Location::Unknown
-        } else if let Some(after_quote) = loc_part.strip_prefix('"')
-            && let Some((file, rest)) = after_quote.split_once("\":")
-            && let Some((l_str, c_str)) = rest.split_once(':')
-            && let (Ok(l), Ok(c)) = (l_str.parse::<u32>(), c_str.parse::<u32>())
-        {
-            Location::FileLineCol {
-                file: file.to_string(),
-                line: l,
-                col: c,
-            }
-        } else {
-            Location::Named(loc_part.trim_matches('"').to_string())
-        };
+        let loc = parse_loc_inner(loc_part, aliases);
         (&line[..idx], loc)
     } else {
         (line, Location::Unknown)
+    }
+}
+
+pub(crate) fn extract_trailing_loc(line: &str) -> (&str, Location) {
+    let empty = HashMap::new();
+    extract_trailing_loc_with_aliases(line, &empty)
+}
+
+fn strip_trailing_arg_attrs(ty_str: &str) -> &str {
+    let s = ty_str.trim();
+    if s.ends_with('}')
+        && let Some(open_rel) = s.rfind('{')
+    {
+        let before = s[..open_rel].trim_end();
+        if !before.is_empty()
+            && !before.contains("!quant.uniform")
+            && find_matching_delim(&s[open_rel + 1..], '{', '}')
+                .is_some_and(|off| open_rel + 1 + off + 1 == s.len())
+        {
+            return before;
+        }
+    }
+    s
+}
+
+fn expand_compact_mlir_lines(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for line in input.lines() {
+        let trimmed = strip_line_comment(line).trim();
+        if trimmed.contains('{') || trimmed.contains('}') {
+            expand_compact_single_line(trimmed, &mut out);
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn is_inline_attr_dict(header_before_brace: &str, inner: &str) -> bool {
+    let inner_t = inner.trim();
+    if header_before_brace.trim_end().ends_with("attributes") {
+        return true;
+    }
+    let has_region_stmt = inner_t.starts_with("func.func")
+        || inner_t.starts_with("func.return")
+        || inner_t.starts_with("stablehlo.")
+        || inner_t.starts_with("cf.")
+        || inner_t.starts_with("scf.")
+        || inner_t.starts_with("return ")
+        || inner_t.starts_with('%')
+        || inner_t.starts_with('^');
+    !has_region_stmt && (inner_t.is_empty() || inner_t.contains('='))
+}
+
+fn expand_compact_single_line(s: &str, out: &mut String) {
+    let mut cur_line = String::new();
+    let bytes = s.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            let ch = s[i..].chars().next().unwrap_or('\0');
+            cur_line.push(ch);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+            cur_line.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_quotes && b == b'{' {
+            if let Some(close_rel) = find_matching_delim(&s[i + 1..], '{', '}')
+                && is_inline_attr_dict(&cur_line, &s[i + 1..i + 1 + close_rel])
+            {
+                let end_idx = i + 1 + close_rel + 1;
+                cur_line.push_str(&s[i..end_idx]);
+                i = end_idx;
+                continue;
+            }
+            cur_line.push('{');
+            let rest = s[i + 1..].trim();
+            if !rest.is_empty() {
+                out.push_str(cur_line.trim());
+                out.push('\n');
+                cur_line.clear();
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_quotes && b == b'}' {
+            if !cur_line.trim().is_empty() {
+                out.push_str(cur_line.trim());
+                out.push('\n');
+                cur_line.clear();
+            }
+            cur_line.push('}');
+            let rest = s[i + 1..].trim();
+            if !rest.is_empty() && !rest.starts_with("loc(") && !rest.starts_with('{') {
+                out.push_str(cur_line.trim());
+                out.push('\n');
+                cur_line.clear();
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap_or('\0');
+        cur_line.push(ch);
+        i += ch.len_utf8();
+    }
+    if !cur_line.trim().is_empty() {
+        out.push_str(cur_line.trim());
+        out.push('\n');
     }
 }
 
@@ -1035,17 +1213,28 @@ pub(crate) fn find_top_level_colon(s: &str) -> Option<usize> {
     let mut depth_angle = 0usize;
     let mut depth_brack = 0usize;
     let mut in_quotes = false;
+    let mut escaped = false;
     let bytes = s.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
         match b {
-            b'"' => in_quotes = !in_quotes,
-            b'{' if !in_quotes => depth_brace += 1,
-            b'}' if !in_quotes => depth_brace = depth_brace.saturating_sub(1),
-            b'<' if !in_quotes => depth_angle += 1,
-            b'>' if !in_quotes => depth_angle = depth_angle.saturating_sub(1),
-            b'[' if !in_quotes => depth_brack += 1,
-            b']' if !in_quotes => depth_brack = depth_brack.saturating_sub(1),
-            b':' if !in_quotes && depth_brace == 0 && depth_angle == 0 && depth_brack == 0 => {
+            b'"' => in_quotes = true,
+            b'{' => depth_brace += 1,
+            b'}' => depth_brace = depth_brace.saturating_sub(1),
+            b'<' => depth_angle += 1,
+            b'>' => depth_angle = depth_angle.saturating_sub(1),
+            b'[' => depth_brack += 1,
+            b']' => depth_brack = depth_brack.saturating_sub(1),
+            b':' if depth_brace == 0 && depth_angle == 0 && depth_brack == 0 => {
                 return Some(i);
             }
             _ => {}
@@ -1057,17 +1246,24 @@ pub(crate) fn find_top_level_colon(s: &str) -> Option<usize> {
 pub(crate) fn find_matching_delim(s: &str, open: char, close: char) -> Option<usize> {
     let mut depth = 1usize;
     let mut in_quotes = false;
+    let mut escaped = false;
     for (i, c) in s.char_indices() {
-        if c == '"' {
-            in_quotes = !in_quotes;
-        } else if !in_quotes {
-            if c == open {
-                depth += 1;
-            } else if c == close {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
             }
         }
     }
@@ -1079,11 +1275,19 @@ pub(crate) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     let mut start = 0usize;
     let mut depth = 0usize;
     let mut in_quotes = false;
+    let mut escaped = false;
     for (i, c) in s.char_indices() {
-        if c == '"' {
-            in_quotes = !in_quotes;
-        } else if !in_quotes {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+        } else {
             match c {
+                '"' => in_quotes = true,
                 '(' | '<' | '[' | '{' => depth += 1,
                 ')' | '>' | ']' | '}' => depth = depth.saturating_sub(1),
                 c if c == sep && depth == 0 => {
@@ -1153,7 +1357,7 @@ fn parse_attribute_value_inner(val_str: &str, depth: usize) -> Attribute {
     } else if val_str == "false" {
         Attribute::Bool(false)
     } else if let Some(stripped) = val_str.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        Attribute::String(stripped.to_string())
+        Attribute::String(unescape_mlir_string(stripped))
     } else if let Some(sym) = val_str.strip_prefix('@') {
         Attribute::SymbolRef(sym.to_string())
     } else if let Some(arr_inner) = val_str
@@ -1267,6 +1471,30 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
     parse_type_inner(s, line_no, 0)
 }
 
+fn unescape_mlir_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn parse_type_dims(
     dims: impl Iterator<Item = impl AsRef<str>>,
     line_no: usize,
@@ -1294,12 +1522,12 @@ fn parse_type_dims(
                     line: line_no,
                     message: format!("Tensor dimension product overflow in `{full_type}`"),
                 })?;
-            if prod > TensorType::MAX_TENSOR_ELEMENTS {
+            let max_elems = TensorType::max_tensor_elements();
+            if prod > max_elems {
                 return Err(ParseError::Syntax {
                     line: line_no,
                     message: format!(
-                        "Tensor element count {prod} exceeds limit ({}) in `{full_type}`",
-                        TensorType::MAX_TENSOR_ELEMENTS
+                        "Tensor element count {prod} exceeds limit ({max_elems}) in `{full_type}`",
                     ),
                 });
             }

@@ -140,8 +140,18 @@ impl TensorType {
         self.shape.len()
     }
 
-    /// Maximum allowed number of elements in a single static tensor (`10^9` elements).
+    /// Maximum allowed number of elements in a single static tensor by default (`10^9` elements).
     pub const MAX_TENSOR_ELEMENTS: i64 = 1_000_000_000;
+
+    /// Returns the currently configured maximum allowed static tensor element count.
+    pub fn max_tensor_elements() -> i64 {
+        MAX_TENSOR_ELEMENTS_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Configures the global maximum static tensor element limit (clamped to at least `1`).
+    pub fn set_max_tensor_elements(limit: i64) {
+        MAX_TENSOR_ELEMENTS_LIMIT.store(limit.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
 
     pub fn num_elements(&self) -> Option<i64> {
         let mut prod = 1i64;
@@ -440,7 +450,19 @@ pub enum VerifyError {
 
     #[error("SlotMap key identity mismatch for `{kind}`")]
     ArenaKeyMismatch { kind: &'static str },
+
+    #[error("Terminator operation `{op_name}` is not the final operation in its block")]
+    TerminatorNotLast { op_name: String },
+
+    #[error("Operation `{op_name}` uses operand before its definition in scope")]
+    UseBeforeDef { op_name: String },
+
+    #[error("Call operation references undefined function `@{callee}`")]
+    UnresolvedCallee { callee: String },
 }
+
+static MAX_TENSOR_ELEMENTS_LIMIT: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(TensorType::MAX_TENSOR_ELEMENTS);
 
 new_key_type! {
     pub struct OpId;
@@ -1254,6 +1276,92 @@ impl Module {
                             });
                         }
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Performs strict semantic verification on top of [`Module::verify`]: checks terminator
+    /// placement, lexical/block-order SSA definition before use, and `func.call` callee
+    /// resolution.
+    pub fn verify_strict(&self) -> Result<(), VerifyError> {
+        self.verify()?;
+        let defined_funcs: std::collections::HashSet<&str> = self
+            .functions()
+            .into_iter()
+            .filter_map(|fn_id| {
+                self.ops
+                    .get(fn_id)
+                    .and_then(|op| op.attributes.get("sym_name"))
+                    .and_then(|a| a.as_str())
+            })
+            .collect();
+        let mut outer_scope = std::collections::HashSet::new();
+        self.verify_region_strict(self.root_region, &outer_scope, &defined_funcs)?;
+        let _ = &mut outer_scope;
+        Ok(())
+    }
+
+    fn verify_region_strict(
+        &self,
+        region_id: RegionId,
+        outer_scope: &std::collections::HashSet<ValueId>,
+        defined_funcs: &std::collections::HashSet<&str>,
+    ) -> Result<(), VerifyError> {
+        let Some(region) = self.regions.get(region_id) else {
+            return Err(VerifyError::DanglingBlock);
+        };
+        let mut region_scope = outer_scope.clone();
+        for (blk_idx, &block_id) in region.blocks.iter().enumerate() {
+            let Some(block) = self.blocks.get(block_id) else {
+                return Err(VerifyError::DanglingBlock);
+            };
+            let mut blk_scope = if blk_idx == 0 {
+                outer_scope.clone()
+            } else {
+                region_scope.clone()
+            };
+            for &arg_id in &block.arguments {
+                blk_scope.insert(arg_id);
+                region_scope.insert(arg_id);
+            }
+            let num_ops = block.ops.len();
+            for (op_idx, &op_id) in block.ops.iter().enumerate() {
+                let Some(op) = self.ops.get(op_id) else {
+                    return Err(VerifyError::DanglingOp);
+                };
+                if op.is_terminator() && op_idx + 1 != num_ops {
+                    return Err(VerifyError::TerminatorNotLast {
+                        op_name: op.name.full_name(),
+                    });
+                }
+                for &operand in &op.operands {
+                    if !blk_scope.contains(&operand) {
+                        return Err(VerifyError::UseBeforeDef {
+                            op_name: op.name.full_name(),
+                        });
+                    }
+                }
+                if op.is_op("func", "call")
+                    && let Some(callee) = op.attributes.get("callee").and_then(|a| a.as_str())
+                    && !defined_funcs.contains(callee)
+                {
+                    return Err(VerifyError::UnresolvedCallee {
+                        callee: callee.to_string(),
+                    });
+                }
+                for &res_id in &op.results {
+                    blk_scope.insert(res_id);
+                    region_scope.insert(res_id);
+                }
+                let child_outer = if op.is_isolated_from_above() {
+                    std::collections::HashSet::new()
+                } else {
+                    blk_scope.clone()
+                };
+                for &child_reg in &op.regions {
+                    self.verify_region_strict(child_reg, &child_outer, defined_funcs)?;
                 }
             }
         }

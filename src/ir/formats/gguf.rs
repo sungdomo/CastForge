@@ -112,7 +112,7 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
             checked_elems = checked_elems
                 .checked_mul((di.max(1)) as usize)
                 .ok_or_else(|| anyhow!("GGUF tensor `{name}` dimension product overflow"))?;
-            if checked_elems > crate::ir::TensorType::MAX_TENSOR_ELEMENTS as usize {
+            if checked_elems > crate::ir::TensorType::max_tensor_elements() as usize {
                 bail!("GGUF tensor `{name}` exceeds max tensor element limit");
             }
             raw_dims.push(di);

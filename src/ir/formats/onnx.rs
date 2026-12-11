@@ -76,10 +76,10 @@ fn validate_onnx_shape(shape: &[i64], context: &str) -> Result<()> {
         prod = prod
             .checked_mul(d.max(1))
             .ok_or_else(|| anyhow!("ONNX {context} element count overflow"))?;
-        if prod > TensorType::MAX_TENSOR_ELEMENTS {
+        let max_elems = TensorType::max_tensor_elements();
+        if prod > max_elems {
             bail!(
-                "ONNX {context} element count ({prod}) exceeds MAX_TENSOR_ELEMENTS ({})",
-                TensorType::MAX_TENSOR_ELEMENTS
+                "ONNX {context} element count ({prod}) exceeds MAX_TENSOR_ELEMENTS ({max_elems})"
             );
         }
     }

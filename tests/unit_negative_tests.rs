@@ -917,3 +917,81 @@ module @masked_attn_exec {
         );
     }
 }
+
+#[test]
+fn test_phase5_parser_strict_verifier_element_limit_and_pass_options() {
+    use castforge::ir::{Location, OpName, TensorType};
+
+    // 1. Compact single-line MLIR, `#loc` alias, arg attrs, and string escape idempotency
+    let compact_src = concat!(
+        "#loc1 = loc(\"foo.py\":7:2)\n",
+        "module @compact { func.func @f(%x: tensor<2xf32> {jax.arg_info = \"x\"}) ",
+        "-> tensor<2xf32> { ",
+        "%y = stablehlo.add %x, %x {note = \"a\\\"b\\\\c\"} : tensor<2xf32> loc(#loc1)\n",
+        "func.return %y : tensor<2xf32> } }\n",
+    );
+    let m = parse_mlir(compact_src).expect("parse compact mlir with aliases & arg attrs");
+    let fn_id = m.functions()[0];
+    let blk_id = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+    let add_op = &m.ops[m.blocks[blk_id].ops[0]];
+    assert_eq!(
+        add_op.location,
+        Location::FileLineCol {
+            file: "foo.py".to_string(),
+            line: 7,
+            col: 2,
+        }
+    );
+    let printed_1 = print_mlir(&m);
+    let reparsed = parse_mlir(&printed_1).expect("reparse printed_1");
+    let printed_2 = print_mlir(&reparsed);
+    assert_eq!(printed_1, printed_2);
+    m.verify_strict()
+        .expect("strict verification passes on valid module");
+
+    // 2. `verify_strict()` rejects terminator-not-last and unresolved callee
+    let mut bad_term = m.clone();
+    let fn_id2 = bad_term.functions()[0];
+    let blk_id2 = bad_term.regions[bad_term.ops[fn_id2].regions[0]].blocks[0];
+    let last_op = bad_term.blocks[blk_id2].ops.pop().expect("ret op");
+    bad_term.blocks[blk_id2].ops.insert(0, last_op);
+    assert!(bad_term.verify_strict().is_err());
+
+    let mut bad_call = m.clone();
+    let fn_id3 = bad_call.functions()[0];
+    let blk_id3 = bad_call.regions[bad_call.ops[fn_id3].regions[0]].blocks[0];
+    let x_arg = bad_call.blocks[blk_id3].arguments[0];
+    let x_ty = bad_call.values[x_arg].ty.clone();
+    let mut call_attrs = indexmap::IndexMap::new();
+    call_attrs.insert(
+        "callee".to_string(),
+        castforge::ir::Attribute::SymbolRef("missing_fn".to_string()),
+    );
+    let call_id = bad_call.add_operation(
+        blk_id3,
+        OpName::new("func", "call"),
+        smallvec::smallvec![x_arg],
+        vec![(None, x_ty)],
+        call_attrs,
+        Vec::new(),
+        true,
+        Location::Unknown,
+    );
+    // Place call before return so only callee check fails
+    let len_ops = bad_call.blocks[blk_id3].ops.len();
+    bad_call.blocks[blk_id3].ops.swap(len_ops - 2, len_ops - 1);
+    let _ = call_id;
+    assert!(bad_call.verify_strict().is_err());
+
+    // 3. Configurable MAX_TENSOR_ELEMENTS
+    let orig_limit = TensorType::max_tensor_elements();
+    TensorType::set_max_tensor_elements(16);
+    assert!(parse_type("tensor<4x5xf32>", 1).is_err());
+    TensorType::set_max_tensor_elements(orig_limit);
+    assert!(parse_type("tensor<4x5xf32>", 1).is_ok());
+
+    // 4. Per-pass option validation rejects cross-pass options
+    let reg = PassRegistry::with_builtin_passes();
+    assert!(PassManager::from_pipeline_str(&reg, "cse(bits=4)").is_err());
+    assert!(PassManager::from_pipeline_str(&reg, "quantize(tile_m=16)").is_err());
+}
