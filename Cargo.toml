@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/castforge-capi"]
+resolver = "3"
+
 [package]
 name = "castforge"
 version = "1.0.0"
@@ -15,7 +19,7 @@ categories = ["compilers", "science", "command-line-utilities"]
 [lib]
 name = "castforge"
 path = "src/lib.rs"
-crate-type = ["rlib", "cdylib", "staticlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "castforge"

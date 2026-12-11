@@ -29,22 +29,22 @@ jobs:
           }'
       - name: Check zero unwrap in src
         run: |
-          if grep -rn '\.unwrap()' src/; then
+          if grep -rn '\.unwrap()' src/ crates/castforge-capi/src/; then
             echo "Found forbidden .unwrap() in src/"
             exit 1
           fi
       - name: Run tests with --no-default-features
         run: cargo test --locked --no-default-features
       - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - name: Check Rustdoc
-        run: cargo doc --locked --no-deps
+        run: cargo doc --workspace --locked --no-deps
       - name: Run test suite
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - name: Smoke test C header, C FFI, and Python SDK
         run: |
           cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
-          cargo build --locked --lib
+          cargo build --locked -p castforge-capi
           CASTFORGE_LIB_PATH=target/debug/libcastforge.so python3 -c "
           import sys
           sys.path.insert(0, 'bindings/python')
@@ -76,7 +76,7 @@ jobs:
       - name: Smoke test C header, C FFI, and Python SDK
         run: |
           cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
-          cargo build --locked --lib
+          cargo build --locked -p castforge-capi
           CASTFORGE_LIB_PATH=target/debug/libcastforge.dylib python3 -c "
           import sys
           sys.path.insert(0, 'bindings/python')

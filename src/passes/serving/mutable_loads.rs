@@ -25,31 +25,7 @@ pub const BLEND_INDEX_MIN_TABLE_SIZE: usize = 1 << 10;
 /// $$H([x_0, \dots, x_{k-1}]) = \sum_{i=0}^{k-1} x_i \cdot \text{base}^{k - 1 - i} \pmod{2^{64}}$$
 #[must_use]
 pub fn rolling_hash_windows_u64(tokens: &[u64], window_k: usize, base: u64) -> Vec<u64> {
-    if window_k == 0 || tokens.len() < window_k {
-        return Vec::new();
-    }
-    let n = tokens.len();
-    let mut out = Vec::with_capacity(n - window_k + 1);
-
-    let mut power = 1u64;
-    for _ in 0..(window_k - 1) {
-        power = power.wrapping_mul(base);
-    }
-
-    let mut h = 0u64;
-    for &tok in &tokens[..window_k] {
-        h = h.wrapping_mul(base).wrapping_add(tok);
-    }
-    out.push(h);
-
-    for i in window_k..n {
-        let old = tokens[i - window_k];
-        let new = tokens[i];
-        h = h.wrapping_sub(old.wrapping_mul(power));
-        h = h.wrapping_mul(base).wrapping_add(new);
-        out.push(h);
-    }
-    out
+    super::cacheblend::rolling_poly_hash_windows(tokens, window_k, base)
 }
 
 /// Computes non-overlapping chunk polynomial hashes of length `tokens.len() / window_k`.

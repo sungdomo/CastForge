@@ -17,12 +17,14 @@ use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
 };
 use crate::ir::{
-    Module, OpId, PassResult, Payload, PrintOptions, collect_module_tensors, export_gguf_file,
+    Module, OpId, Payload, PrintOptions, collect_module_tensors, export_gguf_file,
     export_onnx_file, import_gguf_file, import_hf_model_dir, import_onnx_file,
     import_safetensors_file, parse_mlir, print_mlir, print_mlir_with_options,
     verify_stablehlo_shapes,
 };
-use crate::passes::{ComposeFunctionsPass, Pass, PassManager, PassRegistry, link_modules};
+use crate::passes::{
+    ComposeFunctionsPass, Pass, PassManager, PassRegistry, PassResult, link_modules,
+};
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::fs;

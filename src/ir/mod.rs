@@ -16,11 +16,14 @@ pub mod tensor_store;
 pub mod translator;
 pub mod viz;
 
+// Backwards-compatibility re-exports; prefer importing pass types from `castforge::passes`.
+#[doc(hidden)]
 pub use crate::passes::normalize::verify::{
     BisectPassesPass, HashIrPass, InstrumentProfilingPass, PrintOpStatsPass, RooflineSummary,
     SanitizeNumericsPass, VerifyEquivPass, VerifyIrPass, VerifyShapesPass, analyze_roofline,
     compute_structural_hash,
 };
+#[doc(hidden)]
 pub use crate::passes::registry::manager::{
     Pass, PassCatalog, PassCatalogEntry, PassDescriptor, PassFactory, PassManager, PassOptionSpec,
     PassOptions, PassRegistry, PassResult, PassStepConfig, PassTelemetry, PassTraceStep,

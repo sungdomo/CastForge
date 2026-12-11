@@ -122,6 +122,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "castforge-capi"
+version = "1.0.0"
+dependencies = [
+ "castforge",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

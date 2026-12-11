@@ -3,7 +3,7 @@
 
 use crate::ir::verify_stablehlo_shapes;
 use crate::ir::{Attribute, Dim, Module, OpName, Operation, ValueId};
-use crate::ir::{Pass, PassResult};
+use crate::passes::{Pass, PassResult};
 use anyhow::{Result, anyhow, bail};
 use indexmap::IndexMap;
 use smallvec::smallvec;

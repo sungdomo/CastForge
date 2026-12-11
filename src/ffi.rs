@@ -13,13 +13,11 @@ pub const CASTFORGE_ABI_VERSION: u32 = 1;
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 /// Returns the C ABI version number (`1`).
-#[unsafe(no_mangle)]
 pub extern "C" fn castforge_abi_version() -> u32 {
     CASTFORGE_ABI_VERSION
 }
 
 /// Returns a static NUL-terminated version string matching `CARGO_PKG_VERSION`.
-#[unsafe(no_mangle)]
 pub extern "C" fn castforge_version() -> *const c_char {
     VERSION_CSTR.as_ptr().cast::<c_char>()
 }
@@ -30,7 +28,6 @@ pub extern "C" fn castforge_version() -> *const c_char {
 ///
 /// `ptr` must be either null or a pointer previously returned by `castforge_compile_mlir` or
 /// `castforge_optimize_mlir` that has not yet been freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn castforge_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
@@ -51,7 +48,6 @@ pub unsafe extern "C" fn castforge_free_string(ptr: *mut c_char) {
 /// - `out_mlir` must be a valid non-null pointer to a `*mut c_char`.
 /// - `out_telemetry_json` and `out_error` may be null or valid pointers to `*mut c_char`.
 /// - Non-null output pointers must not alias one another.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn castforge_optimize_mlir(
     input_mlir: *const c_char,
     pipeline_spec: *const c_char,
@@ -102,7 +98,6 @@ pub unsafe extern "C" fn castforge_optimize_mlir(
 /// - `out_code` must be a valid non-null pointer to `*mut c_char`.
 /// - `out_error` may be null or valid pointer to `*mut c_char`.
 /// - Non-null output pointers must not alias one another.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn castforge_compile_mlir(
     input_mlir: *const c_char,
     pipeline_spec: *const c_char,
