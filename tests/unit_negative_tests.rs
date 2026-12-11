@@ -1274,3 +1274,80 @@ fn test_phase8_giant_splat_const_unresolved_resource_eval_guards_and_strict_arit
         })
     ));
 }
+
+#[test]
+fn test_phase9_parent_block_erase_op_cfg_dominance_and_no_implicit_broadcast() {
+    use castforge::ir::VerifyError;
+
+    // 1. Entry block value dominates later sibling blocks; sibling-to-sibling does not dominate
+    let dom_ok_mlir = concat!(
+        "module @dom_ok {\n",
+        "  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    %e = stablehlo.tanh %x : tensor<2xf32>\n",
+        "    \"cf.br\"(%e) : (tensor<2xf32>) -> ()\n",
+        "  ^bb1(%a: tensor<2xf32>):\n",
+        "    \"cf.br\"(%a) : (tensor<2xf32>) -> ()\n",
+        "  ^bb2(%b: tensor<2xf32>):\n",
+        "    %out = stablehlo.add %e, %b : tensor<2xf32>\n",
+        "    func.return %out : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let m_ok = parse_mlir(dom_ok_mlir).expect("parse dom_ok");
+    assert!(m_ok.verify_strict().is_ok());
+
+    let bad_dom_mlir = concat!(
+        "module @bad_dom {\n",
+        "  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    \"cf.br\"(%x) : (tensor<2xf32>) -> ()\n",
+        "  ^bb1(%a: tensor<2xf32>):\n",
+        "    %sib = stablehlo.tanh %a : tensor<2xf32>\n",
+        "    \"cf.br\"(%sib) : (tensor<2xf32>) -> ()\n",
+        "  ^bb2(%b: tensor<2xf32>):\n",
+        "    %out = stablehlo.add %sib, %b : tensor<2xf32>\n",
+        "    func.return %out : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let m_bad_dom = parse_mlir(bad_dom_mlir).expect("parse bad_dom");
+    assert!(matches!(
+        m_bad_dom.verify_strict(),
+        Err(VerifyError::NonDominatingUse { .. })
+    ));
+
+    // 2. StableHLO strict verification forbids implicit broadcast on binary elementwise ops
+    let implicit_bcast_mlir = concat!(
+        "module @imp_bcast {\n",
+        "  func.func @main(%a: tensor<2x4xf32>, %b: tensor<4xf32>) -> tensor<2x4xf32> {\n",
+        "    %y = stablehlo.add %a, %b : (tensor<2x4xf32>, tensor<4xf32>) -> tensor<2x4xf32>\n",
+        "    func.return %y : tensor<2x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let m_bcast = parse_mlir(implicit_bcast_mlir).expect("parse imp_bcast");
+    assert!(matches!(
+        m_bcast.verify_strict(),
+        Err(VerifyError::ImplicitBroadcast { .. })
+    ));
+
+    // 3. `parent_block`, `erase_op`, and wrong-block `remove_op` leave zero dangling ops
+    let mut m_rm = m_ok.clone();
+    let fn_id = m_rm.functions()[0];
+    let fn_reg = m_rm.ops[fn_id].regions[0];
+    let bb0 = m_rm.regions[fn_reg].blocks[0];
+    let bb1 = m_rm.regions[fn_reg].blocks[1];
+    let e_op = m_rm.blocks[bb0].ops[0];
+    assert_eq!(m_rm.parent_block(e_op), Some(bb0));
+    // Intentionally pass wrong block `bb1` for `e_op` which lives in `bb0`
+    m_rm.remove_op(bb1, e_op);
+    assert!(!m_rm.blocks[bb0].ops.contains(&e_op));
+    assert!(m_rm.parent_block(e_op).is_none());
+    assert_eq!(m_rm.audit_orphans(), (0, 0));
+
+    let bb2 = m_rm.regions[fn_reg].blocks[2];
+    let add_op = m_rm.blocks[bb2].ops[0];
+    assert!(m_rm.erase_op(add_op));
+    assert!(!m_rm.erase_op(add_op));
+    assert!(!m_rm.blocks[bb2].ops.contains(&add_op));
+    assert_eq!(m_rm.audit_orphans(), (0, 0));
+}

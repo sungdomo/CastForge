@@ -473,6 +473,19 @@ pub enum VerifyError {
         expected: usize,
         got: usize,
     },
+
+    #[error("Operation `{op_name}` uses operand from a non-dominating sibling block")]
+    NonDominatingUse { op_name: String },
+
+    #[error(
+        "Operation `{op_name}` has mismatched operand shapes ({lhs_shape} vs {rhs_shape}); \
+         StableHLO forbids implicit broadcast"
+    )]
+    ImplicitBroadcast {
+        op_name: String,
+        lhs_shape: String,
+        rhs_shape: String,
+    },
 }
 
 static MAX_TENSOR_ELEMENTS_LIMIT: std::sync::atomic::AtomicI64 =
@@ -693,6 +706,8 @@ pub struct Module {
     pub regions: SlotMap<RegionId, Region>,
     pub root_region: RegionId,
     pub tensor_store: TensorStore,
+    #[serde(skip)]
+    pub(crate) op_parent_block: std::collections::HashMap<OpId, BlockId>,
 }
 
 impl Default for Module {
@@ -711,6 +726,7 @@ impl Module {
             regions: SlotMap::with_key(),
             root_region: RegionId::default(),
             tensor_store: TensorStore::default(),
+            op_parent_block: std::collections::HashMap::new(),
         };
         let entry_block = module.create_block(None);
         let root_region = module.create_region(vec![entry_block]);
@@ -790,6 +806,7 @@ impl Module {
         }
         self.ops[op_id].results = results;
         self.blocks[block].ops.push(op_id);
+        self.op_parent_block.insert(op_id, block);
         op_id
     }
 
@@ -980,9 +997,49 @@ impl Module {
         self.blocks[block].ops.clone()
     }
 
-    /// Removes `op_id` from `block` and deletes it (and any nested regions) from the arena.
+    /// Returns the owning [`BlockId`] of `op_id` if it belongs to a block in this module.
+    pub fn parent_block(&self, op_id: OpId) -> Option<BlockId> {
+        if let Some(&bid) = self.op_parent_block.get(&op_id)
+            && self.blocks.get(bid).is_some_and(|b| b.ops.contains(&op_id))
+        {
+            return Some(bid);
+        }
+        for (bid, blk) in &self.blocks {
+            if blk.ops.contains(&op_id) {
+                return Some(bid);
+            }
+        }
+        None
+    }
+
+    /// Removes `op_id` from its actual owning block (if any) and deletes it and owned
+    /// results/regions from the module arenas.
+    pub fn erase_op(&mut self, op_id: OpId) -> bool {
+        if !self.ops.contains_key(op_id) {
+            return false;
+        }
+        if let Some(owner_blk) = self.parent_block(op_id)
+            && let Some(blk) = self.blocks.get_mut(owner_blk)
+        {
+            blk.ops.retain(|&id| id != op_id);
+        }
+        self.remove_op_unlinked(op_id);
+        true
+    }
+
+    /// Removes `op_id` from `block` (or its actual owning block if `block` does not contain it)
+    /// and deletes it (and any nested regions) from the arena.
     pub fn remove_op(&mut self, block: BlockId, op_id: OpId) {
+        let mut removed_from_block = false;
         if let Some(blk) = self.blocks.get_mut(block) {
+            let before = blk.ops.len();
+            blk.ops.retain(|&id| id != op_id);
+            removed_from_block = blk.ops.len() != before;
+        }
+        if !removed_from_block
+            && let Some(owner_blk) = self.parent_block(op_id)
+            && let Some(blk) = self.blocks.get_mut(owner_blk)
+        {
             blk.ops.retain(|&id| id != op_id);
         }
         self.remove_op_unlinked(op_id);
@@ -991,6 +1048,7 @@ impl Module {
     /// Removes `op_id` (and its owned results and unshared nested regions) from the module arenas
     /// assuming it has already been unlinked from its parent block.
     pub fn remove_op_unlinked(&mut self, op_id: OpId) {
+        self.op_parent_block.remove(&op_id);
         if let Some(op) = self.ops.remove(op_id) {
             for res in op.results {
                 if self.values.get(res).is_some_and(
@@ -1333,7 +1391,8 @@ impl Module {
         let Some(region) = self.regions.get(region_id) else {
             return Err(VerifyError::DanglingBlock);
         };
-        let mut region_scope = outer_scope.clone();
+        let mut entry_scope = outer_scope.clone();
+        let mut prior_sibling_defs = std::collections::HashSet::new();
         for (blk_idx, &block_id) in region.blocks.iter().enumerate() {
             let Some(block) = self.blocks.get(block_id) else {
                 return Err(VerifyError::DanglingBlock);
@@ -1341,11 +1400,15 @@ impl Module {
             let mut blk_scope = if blk_idx == 0 {
                 outer_scope.clone()
             } else {
-                region_scope.clone()
+                entry_scope.clone()
             };
             for &arg_id in &block.arguments {
                 blk_scope.insert(arg_id);
-                region_scope.insert(arg_id);
+                if blk_idx == 0 {
+                    entry_scope.insert(arg_id);
+                } else {
+                    prior_sibling_defs.insert(arg_id);
+                }
             }
             let num_ops = block.ops.len();
             for (op_idx, &op_id) in block.ops.iter().enumerate() {
@@ -1359,6 +1422,11 @@ impl Module {
                 }
                 for &operand in &op.operands {
                     if !blk_scope.contains(&operand) {
+                        if prior_sibling_defs.contains(&operand) {
+                            return Err(VerifyError::NonDominatingUse {
+                                op_name: op.name.full_name(),
+                            });
+                        }
                         return Err(VerifyError::UseBeforeDef {
                             op_name: op.name.full_name(),
                         });
@@ -1398,10 +1466,37 @@ impl Module {
                             got: op.operands.len(),
                         });
                     }
+                    if matches!(
+                        op.name.name.as_str(),
+                        "add"
+                            | "subtract"
+                            | "multiply"
+                            | "divide"
+                            | "maximum"
+                            | "minimum"
+                            | "power"
+                            | "compare"
+                    ) && op.operands.len() == 2
+                        && let (Some(lhs_t), Some(rhs_t)) = (
+                            self.values[op.operands[0]].ty.as_tensor(),
+                            self.values[op.operands[1]].ty.as_tensor(),
+                        )
+                        && lhs_t.shape != rhs_t.shape
+                    {
+                        return Err(VerifyError::ImplicitBroadcast {
+                            op_name: op.name.full_name(),
+                            lhs_shape: format!("{:?}", lhs_t.shape),
+                            rhs_shape: format!("{:?}", rhs_t.shape),
+                        });
+                    }
                 }
                 for &res_id in &op.results {
                     blk_scope.insert(res_id);
-                    region_scope.insert(res_id);
+                    if blk_idx == 0 {
+                        entry_scope.insert(res_id);
+                    } else {
+                        prior_sibling_defs.insert(res_id);
+                    }
                 }
                 let child_outer = if op.is_isolated_from_above() {
                     std::collections::HashSet::new()
@@ -1456,11 +1551,21 @@ mod tests {
         assert_eq!(m.audit_orphans(), (0, 0));
         assert!(m.verify_strict().is_ok());
 
-        // TerminatorNotLast rejected by verify_strict
-        m.blocks[blk_id].ops.swap(1, 2);
+        let mut bad = m.clone();
+        bad.blocks[blk_id].ops.swap(1, 2);
         assert!(matches!(
-            m.verify_strict(),
+            bad.verify_strict(),
             Err(VerifyError::TerminatorNotLast { .. })
         ));
+
+        // Parent-block tracking & erase_op / wrong-block remove_op safety
+        assert_eq!(m.parent_block(op2), Some(blk_id));
+        let root_blk = m.body_block();
+        m.remove_op(root_blk, op2);
+        assert!(m.parent_block(op2).is_none());
+        assert!(!m.blocks[blk_id].ops.contains(&op2));
+        assert!(m.erase_op(op3));
+        assert!(!m.erase_op(op3));
+        assert_eq!(m.audit_orphans(), (0, 0));
     }
 }
