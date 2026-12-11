@@ -1,8 +1,8 @@
 //! C-like GPU Kernel Code Generators: NVIDIA CUDA (`.cu`), AMD ROCm HIP (`.hip.cpp`),
 //! Apple Metal Shading Language (`.metal`), and Khronos OpenCL C (`.cl`).
 
-use crate::codegen::backend::emit_c_like_loop_stmt;
-use crate::codegen::{LoopKernel, LoopModule, LoopStmt, TargetConfig, lower_to_loop_ir};
+use crate::codegen::targets::loop_emit::{LoopDialect, emit_c_family_loop_stmt};
+use crate::codegen::{LoopKernel, LoopModule, LoopStmt, TargetConfig, try_lower_to_loop_ir};
 use crate::ir::Module;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -54,7 +54,12 @@ pub(crate) fn split_gpu_stages(kernel: &LoopKernel) -> GpuKernelPlan<'_> {
                     extent: (*upper).max(1),
                 });
             }
-            LoopStmt::Assign { .. } => {
+            LoopStmt::Assign { .. }
+            | LoopStmt::ConstFill { .. }
+            | LoopStmt::LetScalar { .. }
+            | LoopStmt::SetScalar { .. }
+            | LoopStmt::If { .. }
+            | LoopStmt::Call { .. } => {
                 pending_assigns.push(stmt);
             }
         }
@@ -84,7 +89,7 @@ pub(crate) fn stage_kernel_name(base: &str, suffix: &str, idx: usize, total: usi
 
 /// Emits CUDA C++ (`.cu`) GPU kernels (`__global__ void`) for `module`.
 pub fn emit_cuda_module_with_config(module: &Module, base_config: &TargetConfig) -> Result<String> {
-    let loop_mod = lower_to_loop_ir(module, base_config);
+    let loop_mod = try_lower_to_loop_ir(module, base_config)?;
     let cfg = base_config.with_module_attributes(module);
     emit_cuda_from_loop_ir(&loop_mod, &cfg)
 }
@@ -264,91 +269,23 @@ pub fn emit_cuda_from_loop_ir(loop_mod: &LoopModule, cfg: &TargetConfig) -> Resu
 }
 
 fn emit_cuda_stmt(out: &mut String, stmt: &LoopStmt, ret_name: &str) -> Result<()> {
-    match stmt {
-        LoopStmt::Comment(c) => {
-            let safe = crate::codegen::sanitize_comment(c);
-            writeln!(out, "    // {safe}")?;
-        }
-        LoopStmt::Alloc { name, len } if name != ret_name => {
-            writeln!(out, "    float {name}[{len}];")?;
-        }
-        LoopStmt::Alloc { .. } => {}
-        LoopStmt::For {
-            var,
-            lower,
-            upper,
-            step,
-            unroll,
-            body,
-            ..
-        } => {
-            if *unroll > 1 {
-                writeln!(out, "    #pragma unroll {unroll}")?;
-            }
-            let st = (*step).max(1);
-            if st > 1 || *lower > 0 {
-                writeln!(
-                    out,
-                    "    for (int {var} = {lower} + tid * {st}; {var} < {upper}; \
-                     {var} += blockDim.x * gridDim.x * {st}) {{"
-                )?;
-            } else {
-                writeln!(
-                    out,
-                    "    for (int {var} = tid; {var} < {upper}; {var} += blockDim.x * gridDim.x) {{"
-                )?;
-            }
-            for inner in body {
-                emit_cuda_stmt_seq(out, inner, 2)?;
-            }
-            writeln!(out, "    }}")?;
-        }
-        LoopStmt::Assign { dst, index, expr } => {
-            writeln!(out, "    {dst}[{index}] = {expr};")?;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn emit_cuda_stmt_seq(out: &mut String, stmt: &LoopStmt, indent: usize) -> Result<()> {
-    let pad = "    ".repeat(indent);
-    match stmt {
-        LoopStmt::Comment(c) => {
-            let safe = crate::codegen::sanitize_comment(c);
-            writeln!(out, "{pad}// {safe}")?;
-        }
-        LoopStmt::Alloc { name, len } => writeln!(out, "{pad}float {name}[{len}];")?,
-        LoopStmt::For {
-            var,
-            lower,
-            upper,
-            step,
-            unroll,
-            body,
-            ..
-        } => {
-            if *unroll > 1 {
-                writeln!(out, "{pad}#pragma unroll {unroll}")?;
-            }
-            writeln!(
-                out,
-                "{pad}for (int {var} = {lower}; {var} < {upper}; {var} += {step}) {{"
-            )?;
-            for inner in body {
-                emit_cuda_stmt_seq(out, inner, indent + 1)?;
-            }
-            writeln!(out, "{pad}}}")?;
-        }
-        LoopStmt::Assign { dst, index, expr } => {
-            writeln!(out, "{pad}{dst}[{index}] = {expr};")?;
-        }
-    }
-    Ok(())
+    let grid_stride = matches!(stmt, LoopStmt::For { .. });
+    emit_c_family_loop_stmt(
+        out,
+        stmt,
+        ret_name,
+        LoopDialect::Cuda,
+        "tid",
+        1,
+        !grid_stride,
+        grid_stride,
+        None,
+    )
 }
 
 /// Emits AMD ROCm HIP C++ (`.hip.cpp`) GPU kernels for `module`.
 pub fn emit_hip_module_with_config(module: &Module, base_config: &TargetConfig) -> Result<String> {
-    let loop_mod = lower_to_loop_ir(module, base_config);
+    let loop_mod = try_lower_to_loop_ir(module, base_config)?;
     let cfg = base_config.with_module_attributes(module);
     emit_hip_from_loop_ir(&loop_mod, &cfg)
 }
@@ -402,7 +339,17 @@ pub fn emit_hip_from_loop_ir(loop_mod: &LoopModule, config: &TargetConfig) -> Re
                     writeln!(out, "    // {safe}")?;
                 }
                 for stmt in &stage.stmts {
-                    emit_c_like_loop_stmt(&mut out, stmt, &kernel.output.0, "tid", 1, true)?;
+                    emit_c_family_loop_stmt(
+                        &mut out,
+                        stmt,
+                        &kernel.output.0,
+                        LoopDialect::Hip,
+                        "tid",
+                        1,
+                        true,
+                        false,
+                        None,
+                    )?;
                 }
                 writeln!(out, "}}\n")?;
             }
@@ -418,7 +365,17 @@ pub fn emit_hip_from_loop_ir(loop_mod: &LoopModule, config: &TargetConfig) -> Re
                 "    const int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);"
             )?;
             for stmt in &kernel.body {
-                emit_c_like_loop_stmt(&mut out, stmt, &kernel.output.0, "tid", 1, true)?;
+                emit_c_family_loop_stmt(
+                    &mut out,
+                    stmt,
+                    &kernel.output.0,
+                    LoopDialect::Hip,
+                    "tid",
+                    1,
+                    true,
+                    false,
+                    None,
+                )?;
             }
             writeln!(out, "}}\n")?;
         }
@@ -503,7 +460,7 @@ pub fn emit_hip_from_loop_ir(loop_mod: &LoopModule, config: &TargetConfig) -> Re
 
 /// Emits Apple Metal Shading Language (`.metal`) GPU compute kernels for `module`.
 pub fn emit_msl_module_with_config(module: &Module, base_config: &TargetConfig) -> Result<String> {
-    let loop_mod = lower_to_loop_ir(module, base_config);
+    let loop_mod = try_lower_to_loop_ir(module, base_config)?;
     emit_msl_from_loop_ir(&loop_mod)
 }
 
@@ -575,41 +532,17 @@ pub fn emit_msl_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
 }
 
 fn emit_msl_stmt(out: &mut String, stmt: &LoopStmt, ret_name: &str) -> Result<()> {
-    match stmt {
-        LoopStmt::Comment(c) => {
-            let safe = crate::codegen::sanitize_comment(c);
-            writeln!(out, "    // {safe}")?;
-        }
-        LoopStmt::Alloc { name, len } if name != ret_name => {
-            writeln!(out, "    float {name}[{len}];")?;
-        }
-        LoopStmt::Alloc { .. } => {}
-        LoopStmt::For {
-            var,
-            lower,
-            upper,
-            step,
-            body,
-            ..
-        } => {
-            let st = (*step).max(1);
-            if st > 1 || *lower > 0 {
-                writeln!(out, "    if ({lower}u + gid * {st}u < {upper}u) {{")?;
-                writeln!(out, "        uint {var} = {lower}u + gid * {st}u;")?;
-            } else {
-                writeln!(out, "    if (gid < {upper}u) {{")?;
-                writeln!(out, "        uint {var} = gid;")?;
-            }
-            for inner in body {
-                emit_cuda_stmt_seq(out, inner, 2)?;
-            }
-            writeln!(out, "    }}")?;
-        }
-        LoopStmt::Assign { dst, index, expr } => {
-            writeln!(out, "    {dst}[{index}] = {expr};")?;
-        }
-    }
-    Ok(())
+    emit_c_family_loop_stmt(
+        out,
+        stmt,
+        ret_name,
+        LoopDialect::Msl,
+        "gid",
+        1,
+        true,
+        false,
+        None,
+    )
 }
 
 /// Emits Khronos OpenCL C (`.cl`) compute kernels for `module`.
@@ -617,7 +550,7 @@ pub fn emit_opencl_module_with_config(
     module: &Module,
     base_config: &TargetConfig,
 ) -> Result<String> {
-    let loop_mod = lower_to_loop_ir(module, base_config);
+    let loop_mod = try_lower_to_loop_ir(module, base_config)?;
     emit_opencl_from_loop_ir(&loop_mod)
 }
 
@@ -661,7 +594,17 @@ pub fn emit_opencl_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
                     writeln!(out, "    // {safe}")?;
                 }
                 for stmt in &stage.stmts {
-                    emit_c_like_loop_stmt(&mut out, stmt, &kernel.output.0, "gid", 1, true)?;
+                    emit_c_family_loop_stmt(
+                        &mut out,
+                        stmt,
+                        &kernel.output.0,
+                        LoopDialect::OpenCl,
+                        "gid",
+                        1,
+                        true,
+                        false,
+                        None,
+                    )?;
                 }
                 writeln!(out, "}}\n")?;
             }
@@ -674,7 +617,17 @@ pub fn emit_opencl_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
             )?;
             writeln!(out, "    const int gid = (int)get_global_id(0);")?;
             for stmt in &kernel.body {
-                emit_c_like_loop_stmt(&mut out, stmt, &kernel.output.0, "gid", 1, true)?;
+                emit_c_family_loop_stmt(
+                    &mut out,
+                    stmt,
+                    &kernel.output.0,
+                    LoopDialect::OpenCl,
+                    "gid",
+                    1,
+                    true,
+                    false,
+                    None,
+                )?;
             }
             writeln!(out, "}}\n")?;
         }

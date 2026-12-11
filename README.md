@@ -11,18 +11,19 @@ kernels.
 
 ## Highlights
 
-- **Zero C++ / LLVM Build Tax**: Pure Rust core compiler (`cargo build --release` in seconds;
-  optional `--jit` / `compile-lib` commands invoke the host `cc`/`rustc` toolchain).
-- **Dual-Plane IR**: Separates symbolic graph topology (`Module`) from binary weights
-  (`TensorStore`) with lazy `.safetensors` file indexing.
+- **Zero C++ / LLVM Build Tax**: Pure Rust 4-crate workspace (`castforge`, `castforge-ir`,
+  `castforge-serving`, `castforge-capi`) with fast builds; optional `--jit` / `compile-lib` invoke
+  the host `cc`/`rustc` toolchain.
+- **Span-Tracked Dual-Plane IR**: Recursive-descent MLIR/StableHLO parser with source spans
+  (`Module`) paired with an on-demand binary weight store (`TensorStore`) and `.safetensors` index.
 - **116 Composable Passes**: 11 domain packages covering algebraic simplification, shape
   specialization, weight merging/pruning, quantization, operator fusion, arena memory planning,
   distributed sharding, polyhedral loop scheduling, IR verification, and LLM serving/KV-cache.
 - **Multi-Format Importers & Exporters**: Symmetric support for **MLIR / StableHLO**, **ONNX-JSON**,
   **GGUF v2/v3**, **SafeTensors**, and **HuggingFace `config.json`**.
-- **7 Codegen Backends**: Emits standalone **Rust**, **C99**, and experimental GPU backends
-  (**WebGPU WGSL**, **NVIDIA CUDA**, **Apple Metal**, **AMD ROCm HIP**, **OpenCL**), plus C/C++
-  headers (`.h`) and native shared libraries (`.so` / `.dylib`).
+- **7 Unified Codegen Backends**: Typed `LoopIR` AST lowering & emission targeting **Rust**,
+  **C99**, and experimental GPU backends (**WebGPU WGSL**, **NVIDIA CUDA**, **Apple Metal**,
+  **AMD ROCm HIP**, **OpenCL**), plus C headers (`.h`) and shared libraries (`.so` / `.dylib`).
 - **Embeddable C ABI & Python SDK**: Link directly via [`include/castforge.h`](include/castforge.h)
   or call from Python via [`bindings/python/castforge.py`](bindings/python/castforge.py).
 

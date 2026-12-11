@@ -13,17 +13,16 @@ use crate::codegen::targets::{
     emit_wgsl_from_loop_ir_with_workgroup,
 };
 pub use crate::codegen::targets::{emit_wgsl_module, emit_wgsl_module_with_config};
-use crate::codegen::{LoopModule, LoopStmt, TargetConfig, lower_to_loop_ir};
+use crate::codegen::{LoopModule, LoopStmt, TargetConfig, try_lower_to_loop_ir};
 use crate::ir::{Module, Payload, Translator};
 use anyhow::{Result, anyhow};
 use std::collections::HashMap;
-use std::fmt::Write as _;
 
 /// Trait for pluggable target code generators in CastForge.
 ///
 /// Backends that operate on the lowered [`LoopModule`] (Progressive Loop IR) only need to
 /// implement [`CodegenBackend::emit_from_loop_ir`]; [`CodegenBackend::emit_module`] automatically
-/// lowers [`Module`] to [`LoopModule`] via [`lower_to_loop_ir`] by default.
+/// lowers [`Module`] to [`LoopModule`] via [`try_lower_to_loop_ir`] by default.
 pub trait CodegenBackend: Send + Sync {
     /// Canonical lowercase target identifier (e.g. `"rust"`, `"c"`, `"wgsl"`, `"cuda"`, `"msl"`,
     /// `"hip"`, `"opencl"`).
@@ -44,7 +43,7 @@ pub trait CodegenBackend: Send + Sync {
     /// By default, lowers `module` to [`LoopModule`] and delegates to
     /// [`CodegenBackend::emit_from_loop_ir`].
     fn emit_module(&self, module: &Module, config: &TargetConfig) -> Result<String> {
-        let loop_mod = lower_to_loop_ir(module, config);
+        let loop_mod = try_lower_to_loop_ir(module, config)?;
         self.emit_from_loop_ir(&loop_mod, config)
     }
 }
@@ -241,47 +240,17 @@ pub fn emit_c_like_loop_stmt(
     indent: usize,
     map_outer_for_to_thread: bool,
 ) -> Result<()> {
-    let pad = "    ".repeat(indent);
-    match stmt {
-        LoopStmt::Comment(c) => {
-            let safe = crate::codegen::sanitize_comment(c);
-            writeln!(out, "{pad}// {safe}")?;
-        }
-        LoopStmt::Alloc { name, len } if name != ret_name => {
-            writeln!(out, "{pad}float {name}[{len}];")?;
-        }
-        LoopStmt::Alloc { .. } => {}
-        LoopStmt::For {
-            var,
-            lower,
-            upper,
-            step,
-            body,
-            ..
-        } => {
-            if map_outer_for_to_thread && *lower == 0 && *step == 1 {
-                writeln!(out, "{pad}if ({thread_var} < {upper}) {{")?;
-                writeln!(out, "{pad}    const int {var} = {thread_var};")?;
-                for inner in body {
-                    emit_c_like_loop_stmt(out, inner, ret_name, thread_var, indent + 1, false)?;
-                }
-                writeln!(out, "{pad}}}")?;
-            } else {
-                writeln!(
-                    out,
-                    "{pad}for (int {var} = {lower}; {var} < {upper}; {var} += {step}) {{"
-                )?;
-                for inner in body {
-                    emit_c_like_loop_stmt(out, inner, ret_name, thread_var, indent + 1, false)?;
-                }
-                writeln!(out, "{pad}}}")?;
-            }
-        }
-        LoopStmt::Assign { dst, index, expr } => {
-            writeln!(out, "{pad}{dst}[{index}] = {expr};")?;
-        }
-    }
-    Ok(())
+    crate::codegen::targets::loop_emit::emit_c_family_loop_stmt(
+        out,
+        stmt,
+        ret_name,
+        crate::codegen::targets::loop_emit::LoopDialect::OpenCl,
+        thread_var,
+        indent,
+        map_outer_for_to_thread,
+        false,
+        None,
+    )
 }
 
 /// Dynamic Registry of [`CodegenBackend`] targets (`rust`, `c`, `wgsl`, `cuda`, `msl`, `hip`,

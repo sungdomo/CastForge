@@ -1,9 +1,9 @@
 //! Composite operation emitters and Loop-IR codegen for the Rust backend.
 
 use super::rust::{r_bcast_idx, r_idx};
+use crate::codegen::targets::loop_emit::emit_rust_loop_stmt;
 use crate::codegen::{
-    LoopExprTarget, LoopModule, LoopStmt, MemoryPlan, format_rust_f32, matmul_dims_ex, tensor_len,
-    tensor_shape_dims, translate_c_loop_expr,
+    LoopModule, MemoryPlan, format_rust_f32, matmul_dims_ex, tensor_len, tensor_shape_dims,
 };
 use crate::ir::{Module, ValueId};
 use anyhow::Result;
@@ -500,18 +500,32 @@ pub fn emit_rust_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
     )?;
     writeln!(
         out,
-        "#![allow(clippy::excessive_precision, unused_variables, clippy::identity_op, dead_code)]\n"
+        "#![allow(\n\
+         \x20   clippy::excessive_precision,\n\
+         \x20   unused_variables,\n\
+         \x20   clippy::identity_op,\n\
+         \x20   dead_code,\n\
+         \x20   unused_mut,\n\
+         \x20   unused_assignments\n\
+         )]\n"
     )?;
-    for kernel in &loop_mod.kernels {
+    let ordered: Vec<_> = loop_mod
+        .kernels
+        .iter()
+        .filter(|k| k.is_private)
+        .chain(loop_mod.kernels.iter().filter(|k| !k.is_private))
+        .collect();
+    for kernel in ordered {
         let params: Vec<String> = kernel
             .params
             .iter()
             .map(|(n, len)| format!("{n}: &[f32; {len}]"))
             .collect();
         let (out_name, out_len) = (&kernel.output.0, kernel.output.1);
+        let vis = if kernel.is_private { "" } else { "pub " };
         writeln!(
             out,
-            "pub fn {}({}) -> [f32; {out_len}] {{",
+            "{vis}fn {}({}) -> [f32; {out_len}] {{",
             kernel.name,
             params.join(", ")
         )?;
@@ -523,61 +537,4 @@ pub fn emit_rust_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
         writeln!(out, "}}\n")?;
     }
     Ok(out)
-}
-
-fn emit_rust_loop_stmt(
-    stmt: &LoopStmt,
-    ret_name: &str,
-    indent: usize,
-    out: &mut String,
-) -> Result<()> {
-    let pad = "    ".repeat(indent);
-    match stmt {
-        LoopStmt::Comment(c) => {
-            let safe = crate::codegen::sanitize_comment(c);
-            writeln!(out, "{pad}// {safe}")?;
-        }
-        LoopStmt::Alloc { name, len } if name != ret_name => {
-            writeln!(out, "{pad}let mut {name} = [0.0_f32; {len}];")?;
-        }
-        LoopStmt::Alloc { .. } => {}
-        LoopStmt::For {
-            var,
-            lower,
-            upper,
-            step,
-            parallel,
-            vectorized,
-            unroll,
-            body,
-        } => {
-            if *parallel {
-                writeln!(out, "{pad}// [parallel]")?;
-            }
-            if *vectorized {
-                writeln!(out, "{pad}// [vectorize]")?;
-            }
-            if *unroll > 1 {
-                writeln!(out, "{pad}// [unroll({unroll})]")?;
-            }
-            if *step <= 1 {
-                writeln!(out, "{pad}for {var} in {lower}..{upper} {{")?;
-            } else {
-                writeln!(
-                    out,
-                    "{pad}for {var} in ({lower}..{upper}).step_by({step}) {{"
-                )?;
-            }
-            for inner in body {
-                emit_rust_loop_stmt(inner, ret_name, indent + 1, out)?;
-            }
-            writeln!(out, "{pad}}}")?;
-        }
-        LoopStmt::Assign { dst, index, expr } => {
-            let r_index = translate_c_loop_expr(index, true, LoopExprTarget::Rust);
-            let r_expr = translate_c_loop_expr(expr, false, LoopExprTarget::Rust);
-            writeln!(out, "{pad}{dst}[{r_index}] = {r_expr};")?;
-        }
-    }
-    Ok(())
 }

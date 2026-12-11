@@ -473,12 +473,14 @@ fn test_defer_allocs_to_first_use_shrinks_loop_ir_live_ranges() {
 
     // Construct a kernel where `buf_late` and `buf_dead` are hoisted to the top of the function
     // before `buf_early`'s loop, inflating peak live memory across the first loop.
+    use castforge::ir::{BinaryLoopOp, IndexExpr, LoopExpr};
     let mut loop_mod = LoopModule {
         name: "defer_test".to_string(),
         kernels: vec![LoopKernel {
             name: "main".to_string(),
             params: vec![("arg0".to_string(), 16)],
             output: ("out0".to_string(), 16),
+            is_private: false,
             body: vec![
                 LoopStmt::Alloc {
                     name: "buf_early".to_string(),
@@ -502,8 +504,12 @@ fn test_defer_allocs_to_first_use_shrinks_loop_ir_live_ranges() {
                     unroll: 4,
                     body: vec![LoopStmt::Assign {
                         dst: "buf_early".to_string(),
-                        index: "i".to_string(),
-                        expr: "arg0[i] + 1.0".to_string(),
+                        index: IndexExpr::var("i"),
+                        expr: LoopExpr::binary(
+                            BinaryLoopOp::Add,
+                            LoopExpr::load("arg0", IndexExpr::var("i")),
+                            LoopExpr::f32(1.0),
+                        ),
                     }],
                 },
                 LoopStmt::For {
@@ -516,8 +522,12 @@ fn test_defer_allocs_to_first_use_shrinks_loop_ir_live_ranges() {
                     unroll: 4,
                     body: vec![LoopStmt::Assign {
                         dst: "buf_late".to_string(),
-                        index: "i".to_string(),
-                        expr: "buf_early[i] * 2.0".to_string(),
+                        index: IndexExpr::var("i"),
+                        expr: LoopExpr::binary(
+                            BinaryLoopOp::Mul,
+                            LoopExpr::load("buf_early", IndexExpr::var("i")),
+                            LoopExpr::f32(2.0),
+                        ),
                     }],
                 },
             ],
@@ -701,12 +711,14 @@ fn test_reuse_dead_loop_buffers_by_use_count_and_disjoint_liveness() {
     // `buf_a` (len 16) is used in statements 0 and 1 (2 uses).
     // `buf_b` (len 16) is used in statements 2 and 3 (2 uses, strictly after `buf_a`).
     // `buf_c` (len 32) has different length -> not merged with `buf_a`.
+    use castforge::ir::{BinaryLoopOp, IndexExpr, LoopExpr};
     let mut loop_mod = LoopModule {
         name: "reuse_test".to_string(),
         kernels: vec![LoopKernel {
             name: "main".to_string(),
             params: vec![("x".to_string(), 16)],
             output: ("out".to_string(), 16),
+            is_private: false,
             body: vec![
                 LoopStmt::Alloc {
                     name: "buf_a".to_string(),
@@ -722,23 +734,35 @@ fn test_reuse_dead_loop_buffers_by_use_count_and_disjoint_liveness() {
                 },
                 LoopStmt::Assign {
                     dst: "buf_a".to_string(),
-                    index: "0".to_string(),
-                    expr: "x[0] + 1.0".to_string(),
+                    index: IndexExpr::c(0),
+                    expr: LoopExpr::binary(
+                        BinaryLoopOp::Add,
+                        LoopExpr::load("x", IndexExpr::c(0)),
+                        LoopExpr::f32(1.0),
+                    ),
                 },
                 LoopStmt::Assign {
                     dst: "buf_c".to_string(),
-                    index: "0".to_string(),
-                    expr: "buf_a[0] * 2.0".to_string(),
+                    index: IndexExpr::c(0),
+                    expr: LoopExpr::binary(
+                        BinaryLoopOp::Mul,
+                        LoopExpr::load("buf_a", IndexExpr::c(0)),
+                        LoopExpr::f32(2.0),
+                    ),
                 },
                 LoopStmt::Assign {
                     dst: "buf_b".to_string(),
-                    index: "0".to_string(),
-                    expr: "buf_c[0] + 3.0".to_string(),
+                    index: IndexExpr::c(0),
+                    expr: LoopExpr::binary(
+                        BinaryLoopOp::Add,
+                        LoopExpr::load("buf_c", IndexExpr::c(0)),
+                        LoopExpr::f32(3.0),
+                    ),
                 },
                 LoopStmt::Assign {
                     dst: "out".to_string(),
-                    index: "0".to_string(),
-                    expr: "buf_b[0]".to_string(),
+                    index: IndexExpr::c(0),
+                    expr: LoopExpr::load("buf_b", IndexExpr::c(0)),
                 },
             ],
         }],
@@ -877,6 +901,7 @@ fn test_merge_adjacent_parallel_loops_forwards_yield_and_rejects_cross_iter_haza
     // Kernel 0: Producer writes `tmp[i] = x[i] + 1.0`, consumer reads `tmp[i] * 2.0` -> merged!
     // `tmp` is used only by the consumer -> `tmp`'s `Alloc` and store are dropped!
     // Kernel 1: Consumer reads `tmp[i + 1]` (cross-iteration stencil hazard) -> NOT merged!
+    use castforge::ir::{BinaryLoopOp, IndexExpr, LoopExpr};
     let mut loop_mod = LoopModule {
         name: "merge_parallels".to_string(),
         kernels: vec![
@@ -884,6 +909,7 @@ fn test_merge_adjacent_parallel_loops_forwards_yield_and_rejects_cross_iter_haza
                 name: "pointwise_ok".to_string(),
                 params: vec![("x".to_string(), 16)],
                 output: ("out".to_string(), 16),
+                is_private: false,
                 body: vec![
                     LoopStmt::Alloc {
                         name: "tmp".to_string(),
@@ -899,8 +925,12 @@ fn test_merge_adjacent_parallel_loops_forwards_yield_and_rejects_cross_iter_haza
                         unroll: 4,
                         body: vec![LoopStmt::Assign {
                             dst: "tmp".to_string(),
-                            index: "i".to_string(),
-                            expr: "x[i] + 1.0".to_string(),
+                            index: IndexExpr::var("i"),
+                            expr: LoopExpr::binary(
+                                BinaryLoopOp::Add,
+                                LoopExpr::load("x", IndexExpr::var("i")),
+                                LoopExpr::f32(1.0),
+                            ),
                         }],
                     },
                     LoopStmt::For {
@@ -913,8 +943,12 @@ fn test_merge_adjacent_parallel_loops_forwards_yield_and_rejects_cross_iter_haza
                         unroll: 4,
                         body: vec![LoopStmt::Assign {
                             dst: "out".to_string(),
-                            index: "i".to_string(),
-                            expr: "tmp[i] * 2.0".to_string(),
+                            index: IndexExpr::var("i"),
+                            expr: LoopExpr::binary(
+                                BinaryLoopOp::Mul,
+                                LoopExpr::load("tmp", IndexExpr::var("i")),
+                                LoopExpr::f32(2.0),
+                            ),
                         }],
                     },
                 ],
@@ -923,6 +957,7 @@ fn test_merge_adjacent_parallel_loops_forwards_yield_and_rejects_cross_iter_haza
                 name: "cross_iter_hazard".to_string(),
                 params: vec![("x".to_string(), 16)],
                 output: ("out".to_string(), 16),
+                is_private: false,
                 body: vec![
                     LoopStmt::Alloc {
                         name: "tmp".to_string(),
@@ -938,8 +973,12 @@ fn test_merge_adjacent_parallel_loops_forwards_yield_and_rejects_cross_iter_haza
                         unroll: 1,
                         body: vec![LoopStmt::Assign {
                             dst: "tmp".to_string(),
-                            index: "i".to_string(),
-                            expr: "x[i] + 1.0".to_string(),
+                            index: IndexExpr::var("i"),
+                            expr: LoopExpr::binary(
+                                BinaryLoopOp::Add,
+                                LoopExpr::load("x", IndexExpr::var("i")),
+                                LoopExpr::f32(1.0),
+                            ),
                         }],
                     },
                     LoopStmt::For {
@@ -952,8 +991,15 @@ fn test_merge_adjacent_parallel_loops_forwards_yield_and_rejects_cross_iter_haza
                         unroll: 1,
                         body: vec![LoopStmt::Assign {
                             dst: "out".to_string(),
-                            index: "i".to_string(),
-                            expr: "tmp[i + 1] * 2.0".to_string(),
+                            index: IndexExpr::var("i"),
+                            expr: LoopExpr::binary(
+                                BinaryLoopOp::Mul,
+                                LoopExpr::load(
+                                    "tmp",
+                                    IndexExpr::add(IndexExpr::var("i"), IndexExpr::c(1)),
+                                ),
+                                LoopExpr::f32(2.0),
+                            ),
                         }],
                     },
                 ],

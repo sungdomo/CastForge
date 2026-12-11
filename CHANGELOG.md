@@ -37,6 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dominance, call/op arity, and no-implicit-broadcast checks to `Module`/`verify_strict`.
 - Upgraded CUDA/HIP/MSL/OpenCL/LoopIR-WGSL multi-op lowering to emit separate global-buffer
   stages with host/buffer orchestration, plus WGSL helper functions and exact `f32` literals.
+- Extracted pure-IR crate `crates/castforge-ir` (`Module::strip_debug_info`, `kv_layout`, FNV-1a
+  hashing) and serving runtime crate `crates/castforge-serving` with typed `ServingError` /
+  `ServingResult<T>`.
+- Added typed LoopIR AST (`IndexExpr`, `LoopExpr`, `LoopCond`, `ConstFillValues`, `ConstFill`,
+  `LetScalar`, `SetScalar`, `If`, `Call`, `LoopKernel.is_private`), semantic
+  `try_lower_to_loop_ir`, unified multi-target emitter `src/codegen/targets/loop_emit.rs`, and
+  compiled LoopIR C99/Rust parity tests.
 
 ### Changed
 - Dropped MSVC / Windows support; CI and release packaging target Linux and macOS.
@@ -45,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Deduplicated serving CRC32 IEEE helpers (`compute_ieee_crc32` delegates to `compute_crc32_ieee`)
   and eliminated raw `module.ops.remove` calls in `src/passes/serving/` in favor of
   `remove_op_unlinked`.
+- Replaced `Result<_, String>` across `castforge-serving` with typed `ServingError`, removed legacy
+  `#[doc(hidden)]` pass re-exports from `castforge::ir`, and migrated serving LoopIR passes from
+  string scanning to typed AST queries/rewrites.
+- Replaced the line-oriented MLIR parser with a span-tracked lexer (`parser/lexer.rs`) and
+  recursive-descent parser (`parser/mod.rs`), and replaced string-based `translate_c_loop_expr`
+  across C99, Rust, WGSL, and GPU codegen with `loop_emit`.
 
 ### Fixed
 - Fixed IR purity/terminator modeling (`Operation::is_terminator`, `Module::is_op_pure`),

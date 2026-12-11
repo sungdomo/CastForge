@@ -31,7 +31,10 @@ pub use hash::{
     compute_module_structural_hash, compute_region_structural_hash, fnv1a_bytes, fnv1a_u64,
 };
 pub use kv_layout::{EngineKvFormat, checked_lcm_u64};
-pub use loops::{LoopKernel, LoopModule, LoopStmt};
+pub use loops::{
+    BinaryLoopOp, CmpLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopExpr, LoopKernel,
+    LoopModule, LoopStmt, UnaryLoopOp,
+};
 pub use mlir::{
     Attribute, Block, BlockId, DType, Dim, Location, Module, OpId, OpName, Operation, Region,
     RegionId, TensorType, Type, Value, ValueDef, ValueId, VerifyError,

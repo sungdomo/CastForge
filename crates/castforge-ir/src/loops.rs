@@ -1,22 +1,662 @@
-//! Lower-Level Imperative Loop Intermediate Representation (`LoopModule`, `LoopKernel`,
-//! `LoopStmt`).
+//! Lower-Level Typed Imperative Loop Intermediate Representation (`LoopModule`, `LoopKernel`,
+//! `LoopStmt`, `LoopExpr`, `IndexExpr`, `LoopCond`).
 //!
-//! While [`crate::Module`] represents high-level SSA tensor operations (`stablehlo.*`,
-//! `castforge.*`), [`LoopModule`] represents lowered imperative kernels composed of flat 1D buffer
-//! allocations (`Alloc`), bounded affine `For` loops (`parallel`, `vectorized`, `unroll`), and
-//! indexed scalar assignments (`Assign`).
+//! While [`crate::mlir::Module`] represents high-level SSA tensor operations (`stablehlo.*`,
+//! `castforge.*`), [`LoopModule`] represents lowered imperative kernels composed of typed scalar
+//! buffers, constant fills, affine `For` loops, bounds-guard `If` conditionals, scalar
+//! accumulators, and indexed scalar assignments over structured AST expressions (`LoopExpr`,
+//! `IndexExpr`, `LoopCond`).
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Statement in the progressive Loop IR ([`LoopModule`]).
+/// Typed integer indexing expression inside [`LoopStmt`] and [`LoopExpr`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IndexExpr {
+    /// Constant integer offset/multiplier.
+    Const(i64),
+    /// Loop induction variable or scalar integer symbol (`idx`, `row`, `col`, ...).
+    Var(String),
+    /// Indexed load from a buffer cast to an integer index (`(int)buf[index]`).
+    LoadToInt {
+        buf: String,
+        index: Box<IndexExpr>,
+    },
+    Add(Box<IndexExpr>, Box<IndexExpr>),
+    Sub(Box<IndexExpr>, Box<IndexExpr>),
+    Mul(Box<IndexExpr>, Box<IndexExpr>),
+    Div(Box<IndexExpr>, Box<IndexExpr>),
+    Rem(Box<IndexExpr>, Box<IndexExpr>),
+    Clamp {
+        val: Box<IndexExpr>,
+        lo: i64,
+        hi: i64,
+    },
+}
+
+impl IndexExpr {
+    pub fn c(v: i64) -> Self {
+        Self::Const(v)
+    }
+
+    pub fn u(v: usize) -> Self {
+        Self::Const(v as i64)
+    }
+
+    pub fn var(name: impl Into<String>) -> Self {
+        Self::Var(name.into())
+    }
+
+    pub fn load_int(buf: impl Into<String>, index: IndexExpr) -> Self {
+        Self::LoadToInt {
+            buf: buf.into(),
+            index: Box::new(index),
+        }
+    }
+
+    // Explicit AST node constructors parallel to `clamp` and `load_int`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn add(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+        Self::Add(Box::new(lhs), Box::new(rhs))
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn sub(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+        Self::Sub(Box::new(lhs), Box::new(rhs))
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn mul(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+        Self::Mul(Box::new(lhs), Box::new(rhs))
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn div(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+        Self::Div(Box::new(lhs), Box::new(rhs))
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn rem(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+        Self::Rem(Box::new(lhs), Box::new(rhs))
+    }
+
+    pub fn clamp(val: IndexExpr, lo: i64, hi: i64) -> Self {
+        Self::Clamp {
+            val: Box::new(val),
+            lo,
+            hi,
+        }
+    }
+
+    /// Returns `true` if `buf_name` is loaded inside this index expression.
+    pub fn references_buffer(&self, buf_name: &str) -> bool {
+        match self {
+            Self::Const(_) | Self::Var(_) => false,
+            Self::LoadToInt { buf, index } => buf == buf_name || index.references_buffer(buf_name),
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Rem(a, b) => a.references_buffer(buf_name) || b.references_buffer(buf_name),
+            Self::Clamp { val, .. } => val.references_buffer(buf_name),
+        }
+    }
+
+    /// Renames all references to buffer `from` into `to`.
+    pub fn rename_buffer(&mut self, from: &str, to: &str) {
+        match self {
+            Self::Const(_) | Self::Var(_) => {}
+            Self::LoadToInt { buf, index } => {
+                if buf == from {
+                    *buf = to.to_string();
+                }
+                index.rename_buffer(from, to);
+            }
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Rem(a, b) => {
+                a.rename_buffer(from, to);
+                b.rename_buffer(from, to);
+            }
+            Self::Clamp { val, .. } => val.rename_buffer(from, to),
+        }
+    }
+
+    /// Returns `true` if any reference to `buf_name` occurs inside this index expression.
+    pub fn has_any_buffer_access(&self, buf_name: &str) -> bool {
+        self.references_buffer(buf_name)
+    }
+
+    fn precedence(&self) -> u8 {
+        match self {
+            Self::Const(_) | Self::Var(_) | Self::LoadToInt { .. } | Self::Clamp { .. } => 3,
+            Self::Mul(_, _) | Self::Div(_, _) | Self::Rem(_, _) => 2,
+            Self::Add(_, _) | Self::Sub(_, _) => 1,
+        }
+    }
+}
+
+impl fmt::Display for IndexExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Const(v) => write!(f, "{v}"),
+            Self::Var(v) => write!(f, "{v}"),
+            Self::LoadToInt { buf, index } => write!(f, "int({buf}[{index}])"),
+            Self::Clamp { val, lo, hi } => write!(f, "clamp({val}, {lo}, {hi})"),
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Rem(a, b) => {
+                let op_sym = match self {
+                    Self::Add(..) => "+",
+                    Self::Sub(..) => "-",
+                    Self::Mul(..) => "*",
+                    Self::Div(..) => "/",
+                    Self::Rem(..) => "%",
+                    _ => "",
+                };
+                let my_p = self.precedence();
+                if a.precedence() < my_p {
+                    write!(f, "({a})")?;
+                } else {
+                    write!(f, "{a}")?;
+                }
+                write!(f, " {op_sym} ")?;
+                if b.precedence() < my_p
+                    || (b.precedence() == my_p && matches!(self, Self::Sub(..) | Self::Div(..)))
+                {
+                    write!(f, "({b})")
+                } else {
+                    write!(f, "{b}")
+                }
+            }
+        }
+    }
+}
+
+/// Unary scalar floating-point operation in [`LoopExpr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UnaryLoopOp {
+    Neg,
+    Abs,
+    Exp,
+    Log,
+    Tanh,
+    Sqrt,
+    Rsqrt,
+    Sin,
+    Cos,
+    Logistic,
+    Floor,
+    Ceil,
+    Sign,
+}
+
+impl UnaryLoopOp {
+    /// Human-readable canonical name for IR display.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Neg => "neg",
+            Self::Abs => "abs",
+            Self::Exp => "exp",
+            Self::Log => "log",
+            Self::Tanh => "tanh",
+            Self::Sqrt => "sqrt",
+            Self::Rsqrt => "rsqrt",
+            Self::Sin => "sin",
+            Self::Cos => "cos",
+            Self::Logistic => "sigmoid",
+            Self::Floor => "floor",
+            Self::Ceil => "ceil",
+            Self::Sign => "sign",
+        }
+    }
+}
+
+/// Binary scalar floating-point operation in [`LoopExpr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BinaryLoopOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Max,
+    Min,
+    Pow,
+}
+
+/// Scalar comparison operation in [`LoopExpr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CmpLoopOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CmpLoopOp {
+    /// Parses a StableHLO comparison direction string (`EQ`, `NE`, `LT`, `LE`, `GT`, `GE`).
+    pub fn from_dir(dir: &str) -> Self {
+        match dir.trim() {
+            "NE" => Self::Ne,
+            "LT" => Self::Lt,
+            "LE" => Self::Le,
+            "GT" => Self::Gt,
+            "GE" => Self::Ge,
+            _ => Self::Eq,
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+}
+
+/// Typed scalar expression evaluated inside [`LoopStmt`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LoopExpr {
+    ConstF32(f32),
+    /// Scalar local binding (`LetScalar` / `SetScalar`) or induction value.
+    Var(String),
+    /// Integer [`IndexExpr`] converted to `f32` (used by `stablehlo.iota`).
+    IndexAsF32(Box<IndexExpr>),
+    /// Indexed buffer load (`buf[index]`).
+    Load {
+        buf: String,
+        index: IndexExpr,
+    },
+    Unary {
+        op: UnaryLoopOp,
+        arg: Box<LoopExpr>,
+    },
+    Binary {
+        op: BinaryLoopOp,
+        lhs: Box<LoopExpr>,
+        rhs: Box<LoopExpr>,
+    },
+    Compare {
+        op: CmpLoopOp,
+        lhs: Box<LoopExpr>,
+        rhs: Box<LoopExpr>,
+    },
+    Select {
+        cond: Box<LoopExpr>,
+        on_true: Box<LoopExpr>,
+        on_false: Box<LoopExpr>,
+    },
+    IsNan(Box<LoopExpr>),
+    DequantI8 {
+        val: Box<LoopExpr>,
+        scale: f32,
+        zero_point: i64,
+    },
+}
+
+impl LoopExpr {
+    pub fn f32(v: f32) -> Self {
+        Self::ConstF32(v)
+    }
+
+    pub fn var(name: impl Into<String>) -> Self {
+        Self::Var(name.into())
+    }
+
+    pub fn index_as_f32(index: IndexExpr) -> Self {
+        Self::IndexAsF32(Box::new(index))
+    }
+
+    pub fn load(buf: impl Into<String>, index: IndexExpr) -> Self {
+        Self::Load {
+            buf: buf.into(),
+            index,
+        }
+    }
+
+    pub fn unary(op: UnaryLoopOp, arg: LoopExpr) -> Self {
+        Self::Unary {
+            op,
+            arg: Box::new(arg),
+        }
+    }
+
+    pub fn binary(op: BinaryLoopOp, lhs: LoopExpr, rhs: LoopExpr) -> Self {
+        Self::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        }
+    }
+
+    pub fn cmp(op: CmpLoopOp, lhs: LoopExpr, rhs: LoopExpr) -> Self {
+        Self::Compare {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        }
+    }
+
+    pub fn select(cond: LoopExpr, on_true: LoopExpr, on_false: LoopExpr) -> Self {
+        Self::Select {
+            cond: Box::new(cond),
+            on_true: Box::new(on_true),
+            on_false: Box::new(on_false),
+        }
+    }
+
+    pub fn is_nan(arg: LoopExpr) -> Self {
+        Self::IsNan(Box::new(arg))
+    }
+
+    pub fn dequant_i8(val: LoopExpr, scale: f32, zero_point: i64) -> Self {
+        Self::DequantI8 {
+            val: Box::new(val),
+            scale,
+            zero_point,
+        }
+    }
+
+    /// Returns `true` if `buf_name` is read anywhere in this expression.
+    pub fn references_buffer(&self, buf_name: &str) -> bool {
+        match self {
+            Self::ConstF32(_) | Self::Var(_) => false,
+            Self::IndexAsF32(idx) => idx.references_buffer(buf_name),
+            Self::Load { buf, index } => buf == buf_name || index.references_buffer(buf_name),
+            Self::Unary { arg, .. } | Self::IsNan(arg) | Self::DequantI8 { val: arg, .. } => {
+                arg.references_buffer(buf_name)
+            }
+            Self::Binary { lhs, rhs, .. } | Self::Compare { lhs, rhs, .. } => {
+                lhs.references_buffer(buf_name) || rhs.references_buffer(buf_name)
+            }
+            Self::Select {
+                cond,
+                on_true,
+                on_false,
+            } => {
+                cond.references_buffer(buf_name)
+                    || on_true.references_buffer(buf_name)
+                    || on_false.references_buffer(buf_name)
+            }
+        }
+    }
+
+    /// Renames all references to buffer `from` into `to`.
+    pub fn rename_buffer(&mut self, from: &str, to: &str) {
+        match self {
+            Self::ConstF32(_) | Self::Var(_) => {}
+            Self::IndexAsF32(idx) => idx.rename_buffer(from, to),
+            Self::Load { buf, index } => {
+                if buf == from {
+                    *buf = to.to_string();
+                }
+                index.rename_buffer(from, to);
+            }
+            Self::Unary { arg, .. } | Self::IsNan(arg) | Self::DequantI8 { val: arg, .. } => {
+                arg.rename_buffer(from, to);
+            }
+            Self::Binary { lhs, rhs, .. } | Self::Compare { lhs, rhs, .. } => {
+                lhs.rename_buffer(from, to);
+                rhs.rename_buffer(from, to);
+            }
+            Self::Select {
+                cond,
+                on_true,
+                on_false,
+            } => {
+                cond.rename_buffer(from, to);
+                on_true.rename_buffer(from, to);
+                on_false.rename_buffer(from, to);
+            }
+        }
+    }
+
+    /// Returns `true` if `buf_name` is read anywhere at an index other than
+    /// `IndexExpr::Var(loop_var)`.
+    pub fn has_non_pointwise_access(&self, buf_name: &str, loop_var: &str) -> bool {
+        match self {
+            Self::ConstF32(_) | Self::Var(_) => false,
+            Self::IndexAsF32(idx) => idx.has_any_buffer_access(buf_name),
+            Self::Load { buf, index } => {
+                if index.has_any_buffer_access(buf_name) {
+                    return true;
+                }
+                if buf == buf_name {
+                    return !matches!(index, IndexExpr::Var(v) if v == loop_var);
+                }
+                false
+            }
+            Self::Unary { arg, .. } | Self::IsNan(arg) | Self::DequantI8 { val: arg, .. } => {
+                arg.has_non_pointwise_access(buf_name, loop_var)
+            }
+            Self::Binary { lhs, rhs, .. } | Self::Compare { lhs, rhs, .. } => {
+                lhs.has_non_pointwise_access(buf_name, loop_var)
+                    || rhs.has_non_pointwise_access(buf_name, loop_var)
+            }
+            Self::Select {
+                cond,
+                on_true,
+                on_false,
+            } => {
+                cond.has_non_pointwise_access(buf_name, loop_var)
+                    || on_true.has_non_pointwise_access(buf_name, loop_var)
+                    || on_false.has_non_pointwise_access(buf_name, loop_var)
+            }
+        }
+    }
+
+    /// Substitutes pointwise loads `Load { buf: buf_name, index: Var(loop_var) }` with
+    /// `replacement`.
+    pub fn substitute_pointwise_load(
+        &mut self,
+        buf_name: &str,
+        loop_var: &str,
+        replacement: &LoopExpr,
+    ) {
+        match self {
+            Self::ConstF32(_) | Self::Var(_) | Self::IndexAsF32(_) => {}
+            Self::Load { buf, index } => {
+                if buf == buf_name && matches!(index, IndexExpr::Var(v) if v == loop_var) {
+                    *self = replacement.clone();
+                }
+            }
+            Self::Unary { arg, .. } | Self::IsNan(arg) | Self::DequantI8 { val: arg, .. } => {
+                arg.substitute_pointwise_load(buf_name, loop_var, replacement);
+            }
+            Self::Binary { lhs, rhs, .. } | Self::Compare { lhs, rhs, .. } => {
+                lhs.substitute_pointwise_load(buf_name, loop_var, replacement);
+                rhs.substitute_pointwise_load(buf_name, loop_var, replacement);
+            }
+            Self::Select {
+                cond,
+                on_true,
+                on_false,
+            } => {
+                cond.substitute_pointwise_load(buf_name, loop_var, replacement);
+                on_true.substitute_pointwise_load(buf_name, loop_var, replacement);
+                on_false.substitute_pointwise_load(buf_name, loop_var, replacement);
+            }
+        }
+    }
+
+    fn precedence(&self) -> u8 {
+        match self {
+            Self::ConstF32(_)
+            | Self::Var(_)
+            | Self::IndexAsF32(_)
+            | Self::Load { .. }
+            | Self::Unary { .. }
+            | Self::IsNan(_)
+            | Self::DequantI8 { .. }
+            | Self::Binary {
+                op: BinaryLoopOp::Max | BinaryLoopOp::Min | BinaryLoopOp::Pow,
+                ..
+            } => 4,
+            Self::Binary {
+                op: BinaryLoopOp::Mul | BinaryLoopOp::Div,
+                ..
+            } => 3,
+            Self::Binary {
+                op: BinaryLoopOp::Add | BinaryLoopOp::Sub,
+                ..
+            } => 2,
+            Self::Compare { .. } | Self::Select { .. } => 1,
+        }
+    }
+}
+
+impl fmt::Display for LoopExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConstF32(v) => write!(f, "{v:?}"),
+            Self::Var(v) => write!(f, "{v}"),
+            Self::IndexAsF32(idx) => write!(f, "f32({idx})"),
+            Self::Load { buf, index } => write!(f, "{buf}[{index}]"),
+            Self::Unary { op, arg } => write!(f, "{}({arg})", op.as_str()),
+            Self::IsNan(arg) => write!(f, "isnan({arg})"),
+            Self::DequantI8 {
+                val,
+                scale,
+                zero_point,
+            } => write!(f, "dequant_i8({val}, scale={scale:?}, zp={zero_point})"),
+            Self::Binary { op, lhs, rhs } => match op {
+                BinaryLoopOp::Max => write!(f, "max({lhs}, {rhs})"),
+                BinaryLoopOp::Min => write!(f, "min({lhs}, {rhs})"),
+                BinaryLoopOp::Pow => write!(f, "pow({lhs}, {rhs})"),
+                BinaryLoopOp::Add | BinaryLoopOp::Sub | BinaryLoopOp::Mul | BinaryLoopOp::Div => {
+                    let sym = match op {
+                        BinaryLoopOp::Add => "+",
+                        BinaryLoopOp::Sub => "-",
+                        BinaryLoopOp::Mul => "*",
+                        BinaryLoopOp::Div => "/",
+                        _ => "",
+                    };
+                    let my_p = self.precedence();
+                    if lhs.precedence() < my_p {
+                        write!(f, "({lhs})")?;
+                    } else {
+                        write!(f, "{lhs}")?;
+                    }
+                    write!(f, " {sym} ")?;
+                    if rhs.precedence() < my_p
+                        || (rhs.precedence() == my_p
+                            && matches!(op, BinaryLoopOp::Sub | BinaryLoopOp::Div))
+                    {
+                        write!(f, "({rhs})")
+                    } else {
+                        write!(f, "{rhs}")
+                    }
+                }
+            },
+            Self::Compare { op, lhs, rhs } => write!(f, "({lhs} {} {rhs})", op.symbol()),
+            Self::Select {
+                cond,
+                on_true,
+                on_false,
+            } => write!(f, "select({cond}, {on_true}, {on_false})"),
+        }
+    }
+}
+
+/// Typed boolean condition in [`LoopStmt::If`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LoopCond {
+    /// Checks `lo <= expr && expr < hi`.
+    InBounds { expr: IndexExpr, lo: i64, hi: i64 },
+    /// Logical conjunction `a && b`.
+    And(Box<LoopCond>, Box<LoopCond>),
+    /// Checks `expr != 0.0`.
+    NonZero(LoopExpr),
+}
+
+impl LoopCond {
+    pub fn in_bounds(expr: IndexExpr, lo: i64, hi: i64) -> Self {
+        Self::InBounds { expr, lo, hi }
+    }
+
+    pub fn and(lhs: LoopCond, rhs: LoopCond) -> Self {
+        Self::And(Box::new(lhs), Box::new(rhs))
+    }
+
+    pub fn non_zero(expr: LoopExpr) -> Self {
+        Self::NonZero(expr)
+    }
+
+    pub fn references_buffer(&self, buf_name: &str) -> bool {
+        match self {
+            Self::InBounds { expr, .. } => expr.references_buffer(buf_name),
+            Self::And(a, b) => a.references_buffer(buf_name) || b.references_buffer(buf_name),
+            Self::NonZero(e) => e.references_buffer(buf_name),
+        }
+    }
+
+    pub fn rename_buffer(&mut self, from: &str, to: &str) {
+        match self {
+            Self::InBounds { expr, .. } => expr.rename_buffer(from, to),
+            Self::And(a, b) => {
+                a.rename_buffer(from, to);
+                b.rename_buffer(from, to);
+            }
+            Self::NonZero(e) => e.rename_buffer(from, to),
+        }
+    }
+
+    pub fn has_non_pointwise_access(&self, buf_name: &str, loop_var: &str) -> bool {
+        match self {
+            Self::InBounds { expr, .. } => expr.has_any_buffer_access(buf_name),
+            Self::And(a, b) => {
+                a.has_non_pointwise_access(buf_name, loop_var)
+                    || b.has_non_pointwise_access(buf_name, loop_var)
+            }
+            Self::NonZero(e) => e.has_non_pointwise_access(buf_name, loop_var),
+        }
+    }
+}
+
+impl fmt::Display for LoopCond {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InBounds { expr, lo, hi } => write!(f, "{lo} <= {expr} < {hi}"),
+            Self::And(a, b) => write!(f, "({a}) && ({b})"),
+            Self::NonZero(e) => write!(f, "({e} != 0.0)"),
+        }
+    }
+}
+
+/// Constant initialization payload for [`LoopStmt::ConstFill`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ConstFillValues {
+    Splat { value: f32, len: usize },
+    Dense(Vec<f32>),
+}
+
+/// Statement in the progressive typed Loop IR ([`LoopModule`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LoopStmt {
     /// Comment annotation (`// ...`).
     Comment(String),
     /// Static buffer declaration (`float buf[N];`).
     Alloc { name: String, len: usize },
-    /// Bounded affine loop (`for var in (0..upper).step_by(step)`).
+    /// Constant buffer initialization (`dst[0..N] = constant`).
+    ConstFill {
+        dst: String,
+        values: ConstFillValues,
+    },
+    /// Scalar local binding (`let mut name = init;`).
+    LetScalar { name: String, init: LoopExpr },
+    /// Scalar local mutation (`name = expr;`).
+    SetScalar { name: String, expr: LoopExpr },
+    /// Bounded affine loop (`for var in (lower..upper).step_by(step)`).
     For {
         var: String,
         lower: usize,
@@ -27,16 +667,142 @@ pub enum LoopStmt {
         unroll: usize,
         body: Vec<LoopStmt>,
     },
+    /// Conditional statement (`if cond { ... } else { ... }`).
+    If {
+        cond: LoopCond,
+        then_body: Vec<LoopStmt>,
+        else_body: Vec<LoopStmt>,
+    },
     /// Indexed scalar assignment (`dst[idx] = expr;`).
     Assign {
         dst: String,
-        index: String,
-        expr: String,
+        index: IndexExpr,
+        expr: LoopExpr,
+    },
+    /// Function call (`dst = callee(args...);`).
+    Call {
+        callee: String,
+        args: Vec<String>,
+        dst: String,
+        dst_len: usize,
     },
 }
 
+impl LoopStmt {
+    /// Returns `true` if `buf_name` is referenced anywhere inside this statement.
+    pub fn references_buffer(&self, buf_name: &str) -> bool {
+        match self {
+            Self::Comment(_) | Self::Alloc { .. } => false,
+            Self::ConstFill { dst, .. } => dst == buf_name,
+            Self::LetScalar { init, .. } => init.references_buffer(buf_name),
+            Self::SetScalar { expr, .. } => expr.references_buffer(buf_name),
+            Self::For { body, .. } => body.iter().any(|s| s.references_buffer(buf_name)),
+            Self::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                cond.references_buffer(buf_name)
+                    || then_body.iter().any(|s| s.references_buffer(buf_name))
+                    || else_body.iter().any(|s| s.references_buffer(buf_name))
+            }
+            Self::Assign { dst, index, expr } => {
+                dst == buf_name
+                    || index.references_buffer(buf_name)
+                    || expr.references_buffer(buf_name)
+            }
+            Self::Call { dst, args, .. } => dst == buf_name || args.iter().any(|a| a == buf_name),
+        }
+    }
+
+    /// Renames buffer references from `from` to `to` across compute statements (excluding
+    /// `Alloc`, whose alias elimination is handled by buffer reuse passes).
+    pub fn rename_buffer(&mut self, from: &str, to: &str) {
+        match self {
+            Self::Comment(_) | Self::Alloc { .. } => {}
+            Self::ConstFill { dst, .. } => {
+                if dst == from {
+                    *dst = to.to_string();
+                }
+            }
+            Self::LetScalar { init, .. } => init.rename_buffer(from, to),
+            Self::SetScalar { expr, .. } => expr.rename_buffer(from, to),
+            Self::For { body, .. } => {
+                for inner in body {
+                    inner.rename_buffer(from, to);
+                }
+            }
+            Self::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                cond.rename_buffer(from, to);
+                for s in then_body {
+                    s.rename_buffer(from, to);
+                }
+                for s in else_body {
+                    s.rename_buffer(from, to);
+                }
+            }
+            Self::Assign { dst, index, expr } => {
+                if dst == from {
+                    *dst = to.to_string();
+                }
+                index.rename_buffer(from, to);
+                expr.rename_buffer(from, to);
+            }
+            Self::Call { dst, args, .. } => {
+                if dst == from {
+                    *dst = to.to_string();
+                }
+                for a in args {
+                    if a == from {
+                        *a = to.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if `buf_name` is accessed inside `self` in a non-pointwise manner with
+    /// respect to `loop_var`.
+    pub fn has_non_pointwise_access(&self, buf_name: &str, loop_var: &str) -> bool {
+        match self {
+            Self::Comment(_) | Self::Alloc { .. } => false,
+            Self::ConstFill { dst, .. } => dst == buf_name,
+            Self::LetScalar { init, .. } => init.has_non_pointwise_access(buf_name, loop_var),
+            Self::SetScalar { expr, .. } => expr.has_non_pointwise_access(buf_name, loop_var),
+            Self::Assign { dst, index, expr } => {
+                if dst == buf_name && !matches!(index, IndexExpr::Var(v) if v == loop_var) {
+                    return true;
+                }
+                index.has_any_buffer_access(buf_name)
+                    || expr.has_non_pointwise_access(buf_name, loop_var)
+            }
+            Self::For { body, .. } => body
+                .iter()
+                .any(|s| s.has_non_pointwise_access(buf_name, loop_var)),
+            Self::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                cond.has_non_pointwise_access(buf_name, loop_var)
+                    || then_body
+                        .iter()
+                        .any(|s| s.has_non_pointwise_access(buf_name, loop_var))
+                    || else_body
+                        .iter()
+                        .any(|s| s.has_non_pointwise_access(buf_name, loop_var))
+            }
+            Self::Call { dst, args, .. } => dst == buf_name || args.iter().any(|a| a == buf_name),
+        }
+    }
+}
+
 /// Lowered function kernel in [`LoopModule`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoopKernel {
     /// Sanitized function symbol name.
     pub name: String,
@@ -44,12 +810,14 @@ pub struct LoopKernel {
     pub params: Vec<(String, usize)>,
     /// Output buffer parameter `(name, num_elements)`.
     pub output: (String, usize),
+    /// Whether the function was marked private visibility.
+    pub is_private: bool,
     /// Sequence of loop and buffer statements.
     pub body: Vec<LoopStmt>,
 }
 
-/// Progressive Loop IR module lowered from a Tensor-level [`crate::Module`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Progressive Loop IR module lowered from a Tensor-level [`crate::mlir::Module`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoopModule {
     /// Module name.
     pub name: String,
@@ -57,12 +825,18 @@ pub struct LoopModule {
     pub kernels: Vec<LoopKernel>,
 }
 
+fn sanitize_ctrl(s: &str) -> String {
+    s.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
 impl fmt::Display for LoopModule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
             "// CastForge Progressive Loop IR (module: {})",
-            self.name
+            sanitize_ctrl(&self.name)
         )?;
         for kernel in &self.kernels {
             let params_str = kernel
@@ -88,14 +862,23 @@ impl fmt::Display for LoopModule {
 fn fmt_stmt(f: &mut fmt::Formatter<'_>, stmt: &LoopStmt, indent: usize) -> fmt::Result {
     let pad = "  ".repeat(indent);
     match stmt {
-        LoopStmt::Comment(c) => {
-            let safe: String = c
-                .chars()
-                .map(|ch| if ch.is_control() { ' ' } else { ch })
-                .collect();
-            writeln!(f, "{pad}// {safe}")
-        }
+        LoopStmt::Comment(c) => writeln!(f, "{pad}// {}", sanitize_ctrl(c)),
         LoopStmt::Alloc { name, len } => writeln!(f, "{pad}alloc {name}: f32[{len}]"),
+        LoopStmt::ConstFill { dst, values } => match values {
+            ConstFillValues::Splat { value, len } => {
+                writeln!(f, "{pad}fill {dst}[0..{len}] = splat({value:?})")
+            }
+            ConstFillValues::Dense(vals) => {
+                writeln!(
+                    f,
+                    "{pad}fill {dst}[0..{}] = dense({} vals)",
+                    vals.len(),
+                    vals.len()
+                )
+            }
+        },
+        LoopStmt::LetScalar { name, init } => writeln!(f, "{pad}let {name} = {init}"),
+        LoopStmt::SetScalar { name, expr } => writeln!(f, "{pad}{name} = {expr}"),
         LoopStmt::For {
             var,
             lower,
@@ -127,8 +910,35 @@ fn fmt_stmt(f: &mut fmt::Formatter<'_>, stmt: &LoopStmt, indent: usize) -> fmt::
             }
             writeln!(f, "{pad}}}")
         }
+        LoopStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            writeln!(f, "{pad}if {cond} {{")?;
+            for s in then_body {
+                fmt_stmt(f, s, indent + 1)?;
+            }
+            if !else_body.is_empty() {
+                writeln!(f, "{pad}}} else {{")?;
+                for s in else_body {
+                    fmt_stmt(f, s, indent + 1)?;
+                }
+            }
+            writeln!(f, "{pad}}}")
+        }
         LoopStmt::Assign { dst, index, expr } => {
             writeln!(f, "{pad}{dst}[{index}] = {expr}")
         }
+        LoopStmt::Call {
+            callee,
+            args,
+            dst,
+            dst_len,
+        } => writeln!(
+            f,
+            "{pad}{dst}: f32[{dst_len}] = call @{callee}({})",
+            args.join(", ")
+        ),
     }
 }

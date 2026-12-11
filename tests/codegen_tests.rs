@@ -585,21 +585,18 @@ fn format_rust_array_literal(vals: &[f32]) -> String {
         .join(", ")
 }
 
-fn verify_compiled_c_and_rust_parity(
+fn compile_and_verify_c_rust_sources(
     tag: &str,
-    mlir: &str,
+    expected: &[f32],
+    c_src: &str,
+    rs_src: &str,
     inputs: &[Vec<f32>],
     out_len: usize,
     tol: f32,
 ) {
     use std::process::Command;
 
-    let module = parse_mlir(mlir).expect("parse parity mlir");
-    let expected = &evaluate_module(&module, inputs).expect("eval parity mlir")[0];
     assert_eq!(expected.len(), out_len);
-
-    let c_src = generate_code(&module, CodegenTarget::C).expect("emit c parity");
-    let rs_src = generate_code(&module, CodegenTarget::Rust).expect("emit rust parity");
     let pid = std::process::id();
 
     if Command::new("cc").arg("--version").output().is_ok() {
@@ -723,6 +720,41 @@ fn verify_compiled_c_and_rust_parity(
             );
         }
     }
+}
+
+fn verify_compiled_c_and_rust_parity(
+    tag: &str,
+    mlir: &str,
+    inputs: &[Vec<f32>],
+    out_len: usize,
+    tol: f32,
+) {
+    let module = parse_mlir(mlir).expect("parse parity mlir");
+    let expected = &evaluate_module(&module, inputs).expect("eval parity mlir")[0];
+    let c_src = generate_code(&module, CodegenTarget::C).expect("emit c parity");
+    let rs_src = generate_code(&module, CodegenTarget::Rust).expect("emit rust parity");
+    compile_and_verify_c_rust_sources(tag, expected, &c_src, &rs_src, inputs, out_len, tol);
+}
+
+fn verify_loop_ir_compiled_parity(
+    tag: &str,
+    mlir: &str,
+    inputs: &[Vec<f32>],
+    out_len: usize,
+    tol: f32,
+) {
+    use castforge::codegen::{emit_c_from_loop_ir, emit_rust_from_loop_ir, emit_wgsl_from_loop_ir};
+    use castforge::passes::loops::try_lower_to_loop_ir;
+
+    let module = parse_mlir(mlir).expect("parse loop_ir parity mlir");
+    let expected = &evaluate_module(&module, inputs).expect("eval loop_ir parity mlir")[0];
+    let loop_mod = try_lower_to_loop_ir(&module, &TargetConfig::default()).expect("lower loop_ir");
+    let c_src = emit_c_from_loop_ir(&loop_mod).expect("emit c from loop_ir");
+    let rs_src = emit_rust_from_loop_ir(&loop_mod).expect("emit rust from loop_ir");
+    let wgsl_src = emit_wgsl_from_loop_ir(&loop_mod).expect("emit wgsl from loop_ir");
+    assert!(wgsl_src.contains("fn "), "missing WGSL function for {tag}");
+    let ltag = format!("loop_{tag}");
+    compile_and_verify_c_rust_sources(&ltag, expected, &c_src, &rs_src, inputs, out_len, tol);
 }
 
 #[test]
@@ -1102,4 +1134,159 @@ module @multi_stage_gpu {
     );
     let missing_wgsl_mod = parse_mlir(missing_wgsl_mlir).expect("parse wgsl missing");
     assert!(generate_code(&missing_wgsl_mod, CodegenTarget::Wgsl).is_err());
+}
+
+#[test]
+fn test_epic3_typed_loop_ir_compiled_c_and_rust_parity() {
+    use castforge::passes::loops::try_lower_to_loop_ir;
+
+    // 1. Fused RMSNorm + Fused Softmax compiled C99 & Rust parity
+    let norm_soft_mlir = r#"
+module @epic3_norm_soft {
+  func.func @forward(%x: tensor<2x4xf32>, %w: tensor<4xf32>) -> tensor<2x4xf32> {
+    %n = "castforge.fused_rmsnorm"(%x, %w) : (tensor<2x4xf32>, tensor<4xf32>) -> tensor<2x4xf32>
+    %s = "castforge.fused_softmax"(%n) : (tensor<2x4xf32>) -> tensor<2x4xf32>
+    func.return %s : tensor<2x4xf32>
+  }
+}
+"#;
+    let x_ns = vec![0.5, -1.0, 1.5, 2.0, -0.25, 0.75, 1.25, -1.5];
+    let w_ns = vec![1.0, 0.5, 1.25, 0.75];
+    verify_compiled_c_and_rust_parity(
+        "e3_norm_soft",
+        norm_soft_mlir,
+        &[x_ns.clone(), w_ns.clone()],
+        8,
+        1e-4,
+    );
+    verify_loop_ir_compiled_parity("e3_norm_soft", norm_soft_mlir, &[x_ns, w_ns], 8, 1e-4);
+
+    // 2. Fused attention compiled C99 & Rust parity
+    let attn_mlir = r#"
+module @epic3_attn {
+  func.func @forward(
+    %q: tensor<2x2xf32>, %k: tensor<2x2xf32>, %v: tensor<2x2xf32>
+  ) -> tensor<2x2xf32> {
+    %a = "castforge.fused_attention"(%q, %k, %v)
+      : (tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+    func.return %a : tensor<2x2xf32>
+  }
+}
+"#;
+    let q = vec![1.0, 0.5, -0.5, 1.0];
+    let k = vec![0.5, 1.0, 1.0, -0.5];
+    let v = vec![1.0, 2.0, 3.0, 4.0];
+    verify_compiled_c_and_rust_parity(
+        "e3_attn",
+        attn_mlir,
+        &[q.clone(), k.clone(), v.clone()],
+        4,
+        1e-4,
+    );
+    verify_loop_ir_compiled_parity("e3_attn", attn_mlir, &[q, k, v], 4, 1e-4);
+
+    // 3. Gather + slice + 2D pad (non-zero edge_padding_low) + concatenate via LoopIR parity
+    let shape_ops_mlir = concat!(
+        "module @epic3_shape_ops {\n",
+        "  func.func @forward(%tbl: tensor<4x2xf32>, %idx: tensor<2xf32>) -> tensor<2x4xf32> {\n",
+        "    %g = \"stablehlo.gather\"(%tbl, %idx) {slice_sizes = array<i64: 1, 2>} : ",
+        "(tensor<4x2xf32>, tensor<2xf32>) -> tensor<2x2xf32>\n",
+        "    %sl = \"stablehlo.slice\"(%tbl) {start_indices = array<i64: 1, 0>, ",
+        "limit_indices = array<i64: 2, 2>} : (tensor<4x2xf32>) -> tensor<1x2xf32>\n",
+        "    %pv = stablehlo.constant dense<-1.0> : tensor<f32>\n",
+        "    %pad = \"stablehlo.pad\"(%sl, %pv) {edge_padding_low = array<i64: 1, 0>, ",
+        "edge_padding_high = array<i64: 0, 0>, interior_padding = array<i64: 0, 0>} : ",
+        "(tensor<1x2xf32>, tensor<f32>) -> tensor<2x2xf32>\n",
+        "    %cat = \"stablehlo.concatenate\"(%g, %pad) {dimension = 1 : i64} : ",
+        "(tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x4xf32>\n",
+        "    func.return %cat : tensor<2x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let tbl = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let idx = vec![3.0, 0.0];
+    verify_loop_ir_compiled_parity("e3_shape_ops", shape_ops_mlir, &[tbl, idx], 8, 1e-4);
+
+    // 4. Helper call + transpose + broadcast compiled C99 & Rust parity
+    let call_bcast_mlir = concat!(
+        "module @epic3_call_bcast {\n",
+        "  func.func @forward(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+        "    %h = func.call @scale_bias(%x) : (tensor<2x2xf32>) -> tensor<2x2xf32>\n",
+        "    %t = stablehlo.transpose %h, dims = [1, 0] : ",
+        "(tensor<2x2xf32>) -> tensor<2x2xf32>\n",
+        "    func.return %t : tensor<2x2xf32>\n",
+        "  }\n",
+        "  func.func private @scale_bias(%a: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+        "    %k = stablehlo.constant dense<2.0> : tensor<f32>\n",
+        "    %kb = stablehlo.broadcast_in_dim %k, dims = [] : ",
+        "(tensor<f32>) -> tensor<2x2xf32>\n",
+        "    %m = stablehlo.multiply %a, %kb : tensor<2x2xf32>\n",
+        "    func.return %m : tensor<2x2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    verify_compiled_c_and_rust_parity(
+        "e3_call_bcast",
+        call_bcast_mlir,
+        &[vec![1.0, 2.0, 3.0, 4.0]],
+        4,
+        1e-4,
+    );
+    verify_loop_ir_compiled_parity(
+        "e3_call_bcast",
+        call_bcast_mlir,
+        &[vec![1.0, 2.0, 3.0, 4.0]],
+        4,
+        1e-4,
+    );
+    let parsed_call = parse_mlir(call_bcast_mlir).expect("parse call bcast");
+    let loop_mod = try_lower_to_loop_ir(&parsed_call, &TargetConfig::default()).expect("lower");
+    assert_eq!(loop_mod.kernels.len(), 2);
+    assert!(loop_mod.kernels[1].is_private);
+
+    // 5. Strict error rejection for unsupported op and missing external resource
+    let bad_op_mlir = r#"
+module @epic3_bad_op {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %y = stablehlo.unknown_experimental_op %x : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+    let bad_mod = parse_mlir(bad_op_mlir).expect("parse bad op");
+    assert!(try_lower_to_loop_ir(&bad_mod, &TargetConfig::default()).is_err());
+    for tgt in [
+        CodegenTarget::Cuda,
+        CodegenTarget::Hip,
+        CodegenTarget::Msl,
+        CodegenTarget::OpenCl,
+    ] {
+        assert!(
+            generate_code(&bad_mod, tgt).is_err(),
+            "expected {tgt:?} error"
+        );
+    }
+
+    let missing_res_mlir = r#"
+module @epic3_missing_res {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %w = stablehlo.constant dense_resource<missing_w> : tensor<4xf32>
+    %y = stablehlo.add %x, %w : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+    let missing_mod = parse_mlir(missing_res_mlir).expect("parse missing res");
+    assert!(try_lower_to_loop_ir(&missing_mod, &TargetConfig::default()).is_err());
+    for tgt in [
+        CodegenTarget::Cuda,
+        CodegenTarget::Hip,
+        CodegenTarget::Msl,
+        CodegenTarget::OpenCl,
+    ] {
+        assert!(
+            generate_code(&missing_mod, tgt).is_err(),
+            "expected {tgt:?} missing weight error"
+        );
+    }
 }

@@ -170,68 +170,86 @@ fn optimize_loop_stmt(
     is_outer: bool,
 ) -> usize {
     let mut count = 0usize;
-    if let LoopStmt::For {
-        var,
-        parallel: p,
-        vectorized: v,
-        unroll: u,
-        body,
-        ..
-    } = stmt
-    {
-        if interchange
-            && var == "i"
-            && body.len() == 1
-            && let LoopStmt::For {
-                var: v_mid,
-                lower: l_mid,
-                upper: u_mid,
-                step: s_mid,
-                body: mid_body,
-                ..
-            } = &mut body[0]
-            && v_mid == "j"
-            && mid_body.len() == 1
-            && let LoopStmt::For {
-                var: v_in,
-                lower: l_in,
-                upper: u_in,
-                step: s_in,
-                ..
-            } = &mut mid_body[0]
-            && v_in == "p"
-        {
-            std::mem::swap(v_mid, v_in);
-            std::mem::swap(l_mid, l_in);
-            std::mem::swap(u_mid, u_in);
-            std::mem::swap(s_mid, s_in);
-            count += 1;
-        }
-        let has_nested_for = body.iter().any(|s| matches!(s, LoopStmt::For { .. }));
-        if is_outer && parallel && !*p {
-            *p = true;
-            count += 1;
-        }
-        if !has_nested_for {
-            if vectorize && !*v {
-                *v = true;
+    match stmt {
+        LoopStmt::For {
+            var,
+            parallel: p,
+            vectorized: v,
+            unroll: u,
+            body,
+            ..
+        } => {
+            if interchange
+                && var == "i"
+                && body.len() == 1
+                && let LoopStmt::For {
+                    var: v_mid,
+                    lower: l_mid,
+                    upper: u_mid,
+                    step: s_mid,
+                    body: mid_body,
+                    ..
+                } = &mut body[0]
+                && v_mid == "j"
+                && mid_body.len() == 1
+                && let LoopStmt::For {
+                    var: v_in,
+                    lower: l_in,
+                    upper: u_in,
+                    step: s_in,
+                    ..
+                } = &mut mid_body[0]
+                && v_in == "p"
+            {
+                std::mem::swap(v_mid, v_in);
+                std::mem::swap(l_mid, l_in);
+                std::mem::swap(u_mid, u_in);
+                std::mem::swap(s_mid, s_in);
                 count += 1;
             }
-            if unroll_factor > 1 && *u != unroll_factor {
-                *u = unroll_factor;
+            let has_nested_for = body.iter().any(|s| matches!(s, LoopStmt::For { .. }));
+            if is_outer && parallel && !*p {
+                *p = true;
                 count += 1;
             }
+            if !has_nested_for {
+                if vectorize && !*v {
+                    *v = true;
+                    count += 1;
+                }
+                if unroll_factor > 1 && *u != unroll_factor {
+                    *u = unroll_factor;
+                    count += 1;
+                }
+            }
+            for inner in body {
+                count += optimize_loop_stmt(
+                    inner,
+                    parallel,
+                    vectorize,
+                    unroll_factor,
+                    interchange,
+                    false,
+                );
+            }
         }
-        for inner in body {
-            count += optimize_loop_stmt(
-                inner,
-                parallel,
-                vectorize,
-                unroll_factor,
-                interchange,
-                false,
-            );
+        LoopStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            for inner in then_body.iter_mut().chain(else_body.iter_mut()) {
+                count += optimize_loop_stmt(
+                    inner,
+                    parallel,
+                    vectorize,
+                    unroll_factor,
+                    interchange,
+                    false,
+                );
+            }
         }
+        _ => {}
     }
     count
 }

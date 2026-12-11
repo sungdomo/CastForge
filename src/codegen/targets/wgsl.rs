@@ -1,9 +1,9 @@
 //! WebGPU WGSL Compute Shader Code Generator (`CodegenTarget::Wgsl`).
 
+use crate::codegen::targets::loop_emit::emit_wgsl_loop_stmt;
 use crate::codegen::{
-    LoopExprTarget, LoopModule, LoopStmt, MAX_INLINE_CONST_ELEMS, TargetConfig, build_memory_plan,
-    format_wgsl_f32, matmul_dims_ex, sanitize_ident, tensor_len, tensor_shape_dims,
-    translate_c_loop_expr, value_ident,
+    LoopModule, MAX_INLINE_CONST_ELEMS, TargetConfig, build_memory_plan, format_wgsl_f32,
+    matmul_dims_ex, sanitize_ident, tensor_len, tensor_shape_dims, value_ident,
 };
 use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -1688,58 +1688,4 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
         }
     }
     Ok(out)
-}
-
-fn emit_wgsl_loop_stmt(
-    stmt: &LoopStmt,
-    ret_name: &str,
-    indent: usize,
-    map_outer_to_gid: bool,
-    out: &mut String,
-) -> Result<()> {
-    let pad = "    ".repeat(indent);
-    match stmt {
-        LoopStmt::Comment(c) => {
-            let safe = crate::codegen::sanitize_comment(c);
-            writeln!(out, "{pad}// {safe}")?;
-        }
-        LoopStmt::Alloc { name, len } if name != ret_name => {
-            writeln!(out, "{pad}var {name}: array<f32, {len}>;")?;
-        }
-        LoopStmt::Alloc { .. } => {}
-        LoopStmt::For {
-            var,
-            lower,
-            upper,
-            step,
-            body,
-            ..
-        } => {
-            let st = (*step).max(1);
-            if map_outer_to_gid && *lower == 0 && st == 1 {
-                writeln!(out, "{pad}if (gid.x < {upper}u) {{")?;
-                writeln!(out, "{pad}    let {var}: u32 = gid.x;")?;
-                for inner in body {
-                    emit_wgsl_loop_stmt(inner, ret_name, indent + 1, false, out)?;
-                }
-                writeln!(out, "{pad}}}")?;
-            } else {
-                writeln!(
-                    out,
-                    "{pad}for (var {var}: u32 = {lower}u; {var} < {upper}u; \
-                     {var} = {var} + {st}u) {{"
-                )?;
-                for inner in body {
-                    emit_wgsl_loop_stmt(inner, ret_name, indent + 1, false, out)?;
-                }
-                writeln!(out, "{pad}}}")?;
-            }
-        }
-        LoopStmt::Assign { dst, index, expr } => {
-            let w_index = translate_c_loop_expr(index, true, LoopExprTarget::Wgsl);
-            let w_expr = translate_c_loop_expr(expr, false, LoopExprTarget::Wgsl);
-            writeln!(out, "{pad}{dst}[{w_index}] = {w_expr};")?;
-        }
-    }
-    Ok(())
 }

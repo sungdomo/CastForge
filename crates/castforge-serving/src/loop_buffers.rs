@@ -1,9 +1,6 @@
 //! KV storage key codecs, loop buffer reuse, memory pool planning, and slice passes.
 
-use super::{
-    checked_lcm_u64, expr_contains_ident, fuse_locations, stamp_fused_provenance,
-    stmt_references_buffer,
-};
+use super::{checked_lcm_u64, fuse_locations, stamp_fused_provenance, stmt_references_buffer};
 use castforge_ir::{Attribute, Dim, Location, Module, OpId, Operation, Type, ValueDef, ValueId};
 use indexmap::IndexMap;
 
@@ -198,53 +195,12 @@ impl L2FaultInjectPolicy {
     }
 }
 
-pub(super) fn replace_ident_in_text(text: &str, from: &str, to: &str) -> String {
-    if from.is_empty() || from == to {
-        return text.to_string();
-    }
-    let bytes = text.as_bytes();
-    let id_len = from.len();
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = text[cursor..].find(from) {
-        let pos = cursor + rel;
-        let before_ok = pos == 0 || !is_word(bytes[pos - 1]);
-        let after_ok = pos + id_len >= bytes.len() || !is_word(bytes[pos + id_len]);
-        if before_ok && after_ok {
-            out.push_str(&text[cursor..pos]);
-            out.push_str(to);
-            cursor = pos + id_len;
-        } else {
-            out.push_str(&text[cursor..pos + 1]);
-            cursor = pos + 1;
-        }
-    }
-    out.push_str(&text[cursor..]);
-    out
-}
-
 pub(super) fn rewrite_stmt_buffer_name(
     stmt: &mut castforge_ir::loops::LoopStmt,
     from: &str,
     to: &str,
 ) {
-    use castforge_ir::loops::LoopStmt;
-    match stmt {
-        LoopStmt::Comment(_) | LoopStmt::Alloc { .. } => {}
-        LoopStmt::Assign { dst, index, expr } => {
-            if dst == from {
-                *dst = to.to_string();
-            }
-            *index = replace_ident_in_text(index, from, to);
-            *expr = replace_ident_in_text(expr, from, to);
-        }
-        LoopStmt::For { body, .. } => {
-            for inner in body {
-                rewrite_stmt_buffer_name(inner, from, to);
-            }
-        }
-    }
+    stmt.rename_buffer(from, to);
 }
 
 /// Aliases non-overlapping `LoopStmt::Alloc` scratchpad buffers of identical length within each
@@ -856,23 +812,7 @@ pub(super) fn stmt_has_non_pointwise_access(
     buf_name: &str,
     loop_var: &str,
 ) -> bool {
-    use castforge_ir::loops::LoopStmt;
-    let exact_ref = format!("{buf_name}[{loop_var}]");
-    match stmt {
-        LoopStmt::Comment(_) | LoopStmt::Alloc { .. } => false,
-        LoopStmt::Assign { dst, index, expr } => {
-            if dst == buf_name && index != loop_var {
-                return true;
-            }
-            let stripped_idx = index.replace(&exact_ref, "");
-            let stripped_expr = expr.replace(&exact_ref, "");
-            expr_contains_ident(&stripped_idx, buf_name)
-                || expr_contains_ident(&stripped_expr, buf_name)
-        }
-        LoopStmt::For { body, .. } => body
-            .iter()
-            .any(|s| stmt_has_non_pointwise_access(s, buf_name, loop_var)),
-    }
+    stmt.has_non_pointwise_access(buf_name, loop_var)
 }
 
 /// Merges adjacent parallel `LoopStmt::For` regions sharing identical `(lower, upper, step)`
@@ -882,7 +822,7 @@ pub(super) fn stmt_has_non_pointwise_access(
 ///
 /// Returns the number of adjacent parallel loop pairs merged.
 pub fn merge_adjacent_parallel_loops(loop_module: &mut castforge_ir::loops::LoopModule) -> usize {
-    use castforge_ir::loops::LoopStmt;
+    use castforge_ir::loops::{IndexExpr, LoopExpr, LoopStmt};
     let mut merged_count = 0usize;
 
     for kernel in &mut loop_module.kernels {
@@ -922,11 +862,15 @@ pub fn merge_adjacent_parallel_loops(loop_module: &mut castforge_ir::loops::Loop
                 }
 
                 // Collect buffers written pointwisely (`dst[var] = expr`) by the producer loop.
-                let mut prod_writes: IndexMap<String, String> = IndexMap::new();
+                let mut prod_writes: IndexMap<String, LoopExpr> = IndexMap::new();
                 let mut valid_prod = true;
                 for stmt in p_body {
                     match stmt {
-                        LoopStmt::Assign { dst, index, expr } if index == p_var => {
+                        LoopStmt::Assign {
+                            dst,
+                            index: IndexExpr::Var(v),
+                            expr,
+                        } if v == p_var => {
                             prod_writes.insert(dst.clone(), expr.clone());
                         }
                         LoopStmt::Comment(_) => {}
@@ -985,9 +929,7 @@ pub fn merge_adjacent_parallel_loops(loop_module: &mut castforge_ir::loops::Loop
                     if let LoopStmt::Assign { ref mut expr, .. } = cloned {
                         for buf in &dead_after_consumer {
                             if let Some(prod_expr) = prod_writes.get(buf) {
-                                let target = format!("{buf}[{p_var}]");
-                                let replacement = format!("({prod_expr})");
-                                *expr = expr.replace(&target, &replacement);
+                                expr.substitute_pointwise_load(buf, p_var, prod_expr);
                             }
                         }
                     }

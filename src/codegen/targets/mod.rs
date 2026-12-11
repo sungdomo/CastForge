@@ -3,6 +3,7 @@
 pub mod c;
 mod c_composites;
 pub mod gpu_c;
+pub mod loop_emit;
 pub mod rust;
 mod rust_composites;
 pub mod wgsl;

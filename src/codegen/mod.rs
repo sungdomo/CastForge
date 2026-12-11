@@ -11,10 +11,13 @@ pub mod eval;
 pub mod memory_plan;
 pub mod targets;
 
-pub use crate::ir::loops::{LoopKernel, LoopModule, LoopStmt};
+pub use crate::ir::loops::{
+    BinaryLoopOp, CmpLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopExpr, LoopKernel,
+    LoopModule, LoopStmt, UnaryLoopOp,
+};
 pub use crate::passes::loops::{
     LoopPass, OptimizeLoopIrPass, OptimizeLoopIrTranslator, TensorToLoopTranslator,
-    lower_to_loop_ir,
+    lower_to_loop_ir, try_lower_to_loop_ir,
 };
 pub use autotune::{
     AutotuneCandidate, AutotuneReport, AutotuneScheduleTranslator, JitBenchmarkResult,
@@ -31,10 +34,10 @@ pub use config::{
     format_rust_f32, format_wgsl_f32, generate_code, generate_code_with_config,
 };
 pub(crate) use config::{
-    LoopExprTarget, MAX_INLINE_CONST_ELEMS, STACK_ARENA_MAX_ELEMS, compute_strides, conv2d_params,
+    MAX_INLINE_CONST_ELEMS, STACK_ARENA_MAX_ELEMS, compute_strides, conv2d_params,
     create_secure_temp_dir, matmul_dims_ex, run_command_with_timeout, sanitize_comment,
     sanitize_ident, sanitize_label, scatter_update_kind, splat_f32_attr, tensor_len,
-    tensor_shape_dims, translate_c_loop_expr, value_ident,
+    tensor_shape_dims, value_ident,
 };
 pub use cost_model::{
     BottleneckKind, GemmLoopOrder, HardwareRoofline, ModuleCostReport, OpCostProfile, SimdIsa,

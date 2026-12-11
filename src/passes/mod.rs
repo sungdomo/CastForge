@@ -44,7 +44,7 @@ pub use loops::{
     LoopPass, LowerConvToGemmPass, LowerTensorCoresPass, OptimizeLoopIrPass,
     OptimizeLoopIrTranslator, PadForTilingPass, PermuteLoopsPass, ScheduleLoopsPass,
     SplitLargeGemmPass, TensorToLoopTranslator, TileLoopsPass, UnrollLoopsPass, VectorizeLoopsPass,
-    lower_to_loop_ir,
+    lower_to_loop_ir, try_lower_to_loop_ir,
 };
 pub use memory::{
     BufferizeInplacePass, EliminateConcatCopiesPass, OffloadActivationsPass, OptimizeMemoryPass,
