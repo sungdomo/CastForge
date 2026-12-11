@@ -123,6 +123,7 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
                 .get("castforge.quant_scheme")
                 .and_then(|a| a.as_str())
             {
+                let scheme = crate::codegen::sanitize_comment(scheme);
                 body.push(LoopStmt::Comment(format!(
                     "Groupwise quantized weight ({scheme})"
                 )));
@@ -132,6 +133,7 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
                 .get("castforge.provenance")
                 .and_then(|a| a.as_str())
             {
+                let prov = crate::codegen::sanitize_comment(prov);
                 body.push(LoopStmt::Comment(format!("Provenance: {prov}")));
             }
             if let Some(acc_dt) = op
@@ -139,11 +141,13 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
                 .get("castforge.accumulator_dtype")
                 .and_then(|a| a.as_str())
             {
-                let down = op
-                    .attributes
-                    .get("castforge.epilogue_downcast")
-                    .and_then(|a| a.as_str())
-                    .unwrap_or("none");
+                let acc_dt = crate::codegen::sanitize_comment(acc_dt);
+                let down = crate::codegen::sanitize_comment(
+                    op.attributes
+                        .get("castforge.epilogue_downcast")
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("none"),
+                );
                 body.push(LoopStmt::Comment(format!(
                     "Mixed-precision accumulator ({acc_dt}, epilogue downcast -> {down})"
                 )));
@@ -154,7 +158,8 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
                 .get("castforge.profiled")
                 .is_some_and(|a| matches!(a, Attribute::Bool(true)));
             if is_profiled {
-                body.push(LoopStmt::Comment(format!("PROF_PUSH:{}", op.name)));
+                let name = crate::codegen::sanitize_comment(&op.name.to_string());
+                body.push(LoopStmt::Comment(format!("PROF_PUSH:{name}")));
             }
 
             let (dialect, op_name) = if op.is_op("stablehlo", "composite") {
@@ -730,7 +735,8 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
                 });
             }
             if is_profiled {
-                body.push(LoopStmt::Comment(format!("PROF_POP:{}", op.name)));
+                let name = crate::codegen::sanitize_comment(&op.name.to_string());
+                body.push(LoopStmt::Comment(format!("PROF_POP:{name}")));
             }
         }
 

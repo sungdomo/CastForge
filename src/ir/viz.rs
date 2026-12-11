@@ -241,6 +241,52 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
     }
 }
 
+fn sanitize_graph_id(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "id".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn escape_mermaid_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '#' => out.push_str("#35;"),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn escape_dot_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn render_mermaid(module: &Module) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "flowchart TD");
@@ -256,8 +302,10 @@ pub fn render_mermaid(module: &Module) -> String {
             .get("sym_name")
             .and_then(|a| a.as_str())
             .unwrap_or("main");
+        let fn_id = sanitize_graph_id(fn_name);
+        let fn_label = escape_mermaid_label(fn_name);
 
-        let _ = writeln!(out, "  subgraph fn_{fn_name}[\"func.func @{fn_name}\"]");
+        let _ = writeln!(out, "  subgraph fn_{fn_id}[\"func.func @{fn_label}\"]");
         let Some(&region_id) = func_op.regions.first() else {
             let _ = writeln!(out, "  end");
             continue;
@@ -272,8 +320,9 @@ pub fn render_mermaid(module: &Module) -> String {
             counter += 1;
             let nid = format!("N{counter}");
             let val = &module.values[arg_id];
-            let ssa = val.ssa_name.as_deref().unwrap_or("arg");
-            let _ = writeln!(out, "    {nid}([\"%{ssa} : {}\"])", val.ty);
+            let ssa = escape_mermaid_label(val.ssa_name.as_deref().unwrap_or("arg"));
+            let ty_label = escape_mermaid_label(&val.ty.to_string());
+            let _ = writeln!(out, "    {nid}([\"%{ssa} : {ty_label}\"])");
             arg_node_ids.insert(arg_id, nid);
         }
 
@@ -281,7 +330,8 @@ pub fn render_mermaid(module: &Module) -> String {
             counter += 1;
             let nid = format!("N{counter}");
             let op = &module.ops[op_id];
-            let _ = writeln!(out, "    {nid}[\"{}\"]", op.name);
+            let op_label = escape_mermaid_label(&op.name.to_string());
+            let _ = writeln!(out, "    {nid}[\"{op_label}\"]");
             op_node_ids.insert(op_id, nid.clone());
 
             for &operand_val in &op.operands {
@@ -291,7 +341,8 @@ pub fn render_mermaid(module: &Module) -> String {
                     ValueDef::OpResult { op: prod_op, .. } => op_node_ids.get(&prod_op).cloned(),
                 };
                 if let Some(src) = src_nid {
-                    let _ = writeln!(out, "    {src} -->|\"{}\"| {nid}", val.ty);
+                    let ty_label = escape_mermaid_label(&val.ty.to_string());
+                    let _ = writeln!(out, "    {src} -->|\"{ty_label}\"| {nid}");
                 }
             }
         }
@@ -304,7 +355,7 @@ pub fn render_mermaid(module: &Module) -> String {
 
 pub fn render_dot(module: &Module) -> String {
     let mut out = String::new();
-    let mod_name = module.name.as_deref().unwrap_or("castforge_module");
+    let mod_name = escape_dot_label(module.name.as_deref().unwrap_or("castforge_module"));
     let _ = writeln!(out, "digraph \"{mod_name}\" {{");
     let _ = writeln!(out, "  rankdir=TB;");
     let _ = writeln!(
@@ -325,9 +376,11 @@ pub fn render_dot(module: &Module) -> String {
             .get("sym_name")
             .and_then(|a| a.as_str())
             .unwrap_or("main");
+        let fn_id = sanitize_graph_id(fn_name);
+        let fn_label = escape_dot_label(fn_name);
 
-        let _ = writeln!(out, "  subgraph cluster_{fn_name} {{");
-        let _ = writeln!(out, "    label=\"func.func @{fn_name}\";");
+        let _ = writeln!(out, "  subgraph cluster_{fn_id} {{");
+        let _ = writeln!(out, "    label=\"func.func @{fn_label}\";");
         let Some(&region_id) = func_op.regions.first() else {
             let _ = writeln!(out, "  }}");
             continue;
@@ -342,11 +395,11 @@ pub fn render_dot(module: &Module) -> String {
             counter += 1;
             let nid = format!("n{counter}");
             let val = &module.values[arg_id];
-            let ssa = val.ssa_name.as_deref().unwrap_or("arg");
+            let ssa = escape_dot_label(val.ssa_name.as_deref().unwrap_or("arg"));
+            let ty_label = escape_dot_label(&val.ty.to_string());
             let _ = writeln!(
                 out,
-                "    {nid} [label=\"%{ssa}\\n{}\", shape=oval, fillcolor=\"#e0f2fe\"];",
-                val.ty
+                "    {nid} [label=\"%{ssa}\\n{ty_label}\", shape=oval, fillcolor=\"#e0f2fe\"];"
             );
             arg_node_ids.insert(arg_id, nid);
         }
@@ -355,7 +408,8 @@ pub fn render_dot(module: &Module) -> String {
             counter += 1;
             let nid = format!("n{counter}");
             let op = &module.ops[op_id];
-            let _ = writeln!(out, "    {nid} [label=\"{}\"];", op.name);
+            let op_label = escape_dot_label(&op.name.to_string());
+            let _ = writeln!(out, "    {nid} [label=\"{op_label}\"];");
             op_node_ids.insert(op_id, nid.clone());
 
             for &operand_val in &op.operands {
@@ -365,7 +419,8 @@ pub fn render_dot(module: &Module) -> String {
                     ValueDef::OpResult { op: prod_op, .. } => op_node_ids.get(&prod_op).cloned(),
                 };
                 if let Some(src) = src_nid {
-                    let _ = writeln!(out, "    {src} -> {nid} [label=\"{}\"];", val.ty);
+                    let ty_label = escape_dot_label(&val.ty.to_string());
+                    let _ = writeln!(out, "    {src} -> {nid} [label=\"{ty_label}\"];");
                 }
             }
         }
@@ -527,29 +582,15 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
         .unwrap_or_else(|_| "[]".to_string())
         .replace('<', "\\u003c")
         .replace('>', "\\u003e");
-    // Escape backslashes and quotes so we can wrap the JSON across <=80-col JS string lines
-    let escaped: String = raw_json
-        .chars()
-        .flat_map(|c| match c {
-            '\\' => vec!['\\', '\\'],
-            '"' => vec!['\\', '"'],
-            '\n' => vec!['\\', 'n'],
-            '\r' => vec![],
-            other => vec![other],
+    let chars: Vec<char> = raw_json.chars().collect();
+    let chunk_lines: Vec<String> = chars
+        .chunks(32)
+        .map(|chunk| {
+            let s: String = chunk.iter().collect();
+            let quoted = serde_json::to_string(&s).unwrap_or_else(|_| "\"\"".to_string());
+            format!("  {quoted}")
         })
         .collect();
-    let chars: Vec<char> = escaped.chars().collect();
-    let mut chunk_lines = Vec::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let mut end = (i + 72).min(chars.len());
-        while end > i && chars[end - 1] == '\\' {
-            end -= 1;
-        }
-        let s: String = chars[i..end].iter().collect();
-        chunk_lines.push(format!("  \"{s}\""));
-        i = end;
-    }
     let frames_expr = format!("JSON.parse([\n{}\n].join(''))", chunk_lines.join(",\n"));
 
     format!(
@@ -726,7 +767,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
 </div>
 <script>
 const FRAMES = {frames_expr};
-let currentIdx = FRAMES.length - 1;
+let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
 
 function esc(s) {{
   return String(s ?? '')
@@ -737,6 +778,12 @@ function esc(s) {{
 }}
 
 function selectStep(idx) {{
+  if (FRAMES.length === 0) {{
+    currentIdx = 0;
+    renderSidebar();
+    renderMain();
+    return;
+  }}
   currentIdx = Math.max(0, Math.min(FRAMES.length - 1, idx));
   renderSidebar();
   renderMain();
@@ -768,6 +815,13 @@ function renderSidebar() {{
 }}
 
 function renderMain() {{
+  if (FRAMES.length === 0) {{
+    document.getElementById('stepIndicator').textContent = 'No frames';
+    document.getElementById('mlirCode').textContent = '';
+    document.getElementById('arenaPanel').textContent = '';
+    document.getElementById('canvasPane').textContent = 'No timeline frames.';
+    return;
+  }}
   const f = FRAMES[currentIdx];
   const total = FRAMES.length - 1;
   const ind = document.getElementById('stepIndicator');

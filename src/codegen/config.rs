@@ -262,6 +262,108 @@ pub(crate) fn sanitize_label(raw: &str) -> String {
     }
 }
 
+pub(crate) fn sanitize_comment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(256)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub(crate) fn create_secure_temp_dir(prefix: &str) -> Result<std::path::PathBuf> {
+    use anyhow::Context;
+    use std::io::Read;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let base = std::env::temp_dir();
+    for _ in 0..16 {
+        let mut rand_bytes = [0u8; 16];
+        let mut urandom = std::fs::File::open("/dev/urandom")
+            .context("Failed to open /dev/urandom for secure temp directory")?;
+        urandom
+            .read_exact(&mut rand_bytes)
+            .context("Failed to read random bytes for secure temp directory")?;
+        let mut hex = String::with_capacity(32);
+        for b in rand_bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let dir = base.join(format!("{prefix}_{hex}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to create secure temp dir {}", dir.display())
+                });
+            }
+        }
+    }
+    anyhow::bail!("Exhausted retries creating unique secure temp directory")
+}
+
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<std::process::Output> {
+    use anyhow::Context;
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to spawn `{label}`"))?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Missing stdout pipe for `{label}`"))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Missing stderr pipe for `{label}`"))?;
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child
+            .try_wait()
+            .with_context(|| format!("Failed waiting on `{label}`"))?
+        {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            anyhow::bail!("{label} timed out after {}s", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 pub(crate) fn value_ident(
     module: &Module,
     val_id: ValueId,

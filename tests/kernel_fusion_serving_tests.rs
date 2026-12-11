@@ -1081,22 +1081,32 @@ fn test_aesgcm_frame_serde_tenant_isolation_and_fp8_quantization_serde() {
         AESGCM_FRAME_OVERHEAD_BYTES, AesGcmFrameSerde, Fp8E4M3QuantSerde, HkdfTenantKeyProvider,
     };
 
-    let provider = HkdfTenantKeyProvider::new(
-        b"0123456789abcdef0123456789abcdef".to_vec(),
-        256,
-        b"castforge-l2-aesgcm-v1".to_vec(),
-    )
-    .expect("valid 256-bit HKDF provider");
+    assert!(
+        HkdfTenantKeyProvider::new(b"short".to_vec(), 256, b"castforge-l2-aesgcm-v1".to_vec())
+            .is_err()
+    );
+    let master = b"0123456789abcdef0123456789abcdef".to_vec();
+    let provider = HkdfTenantKeyProvider::new(master, 256, b"castforge-l2-aesgcm-v1".to_vec())
+        .expect("valid 256-bit HKDF provider");
+    assert!(!format!("{provider:?}").contains("0123456789"));
     let mut serde = AesGcmFrameSerde::new(provider);
+    assert!(!format!("{serde:?}").contains("0123456789"));
 
     let plaintext = b"kv-cache-layer-0-block-77-payload";
-    let iv = [7u8; 12];
     assert_eq!(
         AesGcmFrameSerde::estimate_serialized_size(plaintext.len()),
         plaintext.len() + AESGCM_FRAME_OVERHEAD_BYTES
     );
 
-    let mut frame = serde.serialize(plaintext, &iv, "tenant_alpha");
+    assert!(serde.serialize(plaintext, "").is_err());
+    let mut frame = serde
+        .serialize(plaintext, "tenant_alpha")
+        .expect("serialize with CSPRNG nonce");
+    let frame2 = serde
+        .serialize(plaintext, "tenant_alpha")
+        .expect("second serialize uses fresh nonce");
+    assert_ne!(&frame[1..13], &frame2[1..13]);
+    assert_ne!(frame, frame2);
     assert_eq!(frame.len(), plaintext.len() + 29);
     // Append trailing storage padding to verify `deserialize` uses `dst.len()` as plaintext length:
     frame.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
@@ -1115,7 +1125,14 @@ fn test_aesgcm_frame_serde_tenant_isolation_and_fp8_quantization_serde() {
             .is_err()
     );
 
-    // Tampered ciphertext byte must fail authentication:
+    // Tampered IV byte or ciphertext byte must fail authentication:
+    let mut tampered_iv = frame.clone();
+    tampered_iv[2] ^= 0x01;
+    assert!(
+        serde
+            .deserialize(&tampered_iv, &mut wrong_out, "tenant_alpha")
+            .is_err()
+    );
     let mut tampered = frame.clone();
     tampered[15] ^= 0x01;
     assert!(

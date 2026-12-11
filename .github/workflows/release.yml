@@ -18,13 +18,8 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
-            archive: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -32,11 +27,10 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Run release test suite
-        run: cargo test --release --target ${{ matrix.target }}
+        run: cargo test --locked --release --target ${{ matrix.target }}
       - name: Build release artifacts
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Package Unix archive
-        if: matrix.archive == 'tar.gz'
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/castforge dist/
@@ -51,28 +45,35 @@ jobs:
           ARCHIVE="castforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz"
           tar -czf "$ARCHIVE" -C dist .
           shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
-      - name: Package Windows archive
-        if: matrix.archive == 'zip'
-        shell: pwsh
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            castforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+            castforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches Cargo.toml version
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/castforge.exe dist/
-          foreach ($lib in @("castforge.dll", "castforge.dll.lib", "castforge.lib")) {
-            $path = "target/${{ matrix.target }}/release/$lib"
-            if (Test-Path $path) { Copy-Item $path dist/ }
-          }
-          Copy-Item include/castforge.h dist/
-          Copy-Item bindings/python/castforge.py dist/
-          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/
-          $archive = "castforge-${{ github.ref_name }}-${{ matrix.target }}.zip"
-          Compress-Archive -Path dist/* -DestinationPath $archive
-          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
-          "$hash  $archive" | Out-File -Encoding ascii "$archive.sha256"
-      - name: Upload release asset
+          PKG_VER=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          if [ "v${PKG_VER}" != "${{ github.ref_name }}" ]; then
+            echo "Tag ${{ github.ref_name }} does not match Cargo.toml v${PKG_VER}"
+            exit 1
+          fi
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: artifacts
+      - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            castforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
-            castforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
-            castforge-${{ github.ref_name }}-${{ matrix.target }}.zip
-            castforge-${{ github.ref_name }}-${{ matrix.target }}.zip.sha256
+            artifacts/*.tar.gz
+            artifacts/*.tar.gz.sha256

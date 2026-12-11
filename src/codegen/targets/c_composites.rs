@@ -3,8 +3,9 @@
 
 use super::c::c_idx;
 use crate::codegen::{
-    CodegenTarget, TargetConfig, generate_code_with_config, lower_to_loop_ir, matmul_dims_ex,
-    sanitize_ident, tensor_len, tensor_shape_dims, value_ident,
+    CodegenTarget, TargetConfig, create_secure_temp_dir, generate_code_with_config,
+    lower_to_loop_ir, matmul_dims_ex, run_command_with_timeout, sanitize_ident, tensor_len,
+    tensor_shape_dims, value_ident,
 };
 use crate::ir::{LoopModule, Module, Payload, Translator, ValueId};
 use anyhow::{Context, Result, bail};
@@ -12,9 +13,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::fs;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-static SHLIB_COUNTER: AtomicUsize = AtomicUsize::new(0);
+use std::time::Duration;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_c_fused_attention(
@@ -447,10 +446,7 @@ pub fn emit_c_header(module: &Module) -> Result<String> {
 /// Compiles `module` into a native shared library (`.so` / `.dylib`) byte vector.
 pub fn compile_shared_lib(module: &Module, config: &TargetConfig) -> Result<Vec<u8>> {
     let c_src = generate_code_with_config(module, CodegenTarget::C, config)?;
-    let seq = SHLIB_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp_dir = std::env::temp_dir().join(format!("castforge_shlib_{pid}_{seq}"));
-    fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = create_secure_temp_dir("castforge_shlib")?;
     struct TempDirGuard(std::path::PathBuf);
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
@@ -459,21 +455,28 @@ pub fn compile_shared_lib(module: &Module, config: &TargetConfig) -> Result<Vec<
     }
     let _tmp_guard = TempDirGuard(tmp_dir.clone());
     let src_path = tmp_dir.join("kernel.c");
-    let lib_path = tmp_dir.join("libcastforge_kernel.so");
+    #[cfg(target_os = "macos")]
+    let (lib_name, shared_flag) = ("libcastforge_kernel.dylib", "-dynamiclib");
+    #[cfg(not(target_os = "macos"))]
+    let (lib_name, shared_flag) = ("libcastforge_kernel.so", "-shared");
+    let lib_path = tmp_dir.join(lib_name);
     fs::write(&src_path, &c_src)?;
 
-    let status = Command::new("cc")
-        .arg("-O3")
-        .arg("-shared")
+    let mut cmd = Command::new("cc");
+    cmd.arg("-O3")
+        .arg(shared_flag)
         .arg("-fPIC")
         .arg(&src_path)
         .arg("-lm")
         .arg("-o")
-        .arg(&lib_path)
-        .status()
-        .context("Failed to invoke `cc` for shared library compilation")?;
-    if !status.success() {
-        bail!("`cc -shared` exited with non-zero status: {status}");
+        .arg(&lib_path);
+    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(30), "cc shared lib")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "`cc {shared_flag}` exited with non-zero status {}: {stderr}",
+            out.status
+        );
     }
     let bytes = fs::read(&lib_path).context("Failed to read compiled shared library")?;
     Ok(bytes)

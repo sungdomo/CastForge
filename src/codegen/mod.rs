@@ -31,7 +31,8 @@ pub use config::{
     generate_code, generate_code_with_config,
 };
 pub(crate) use config::{
-    matmul_dims_ex, sanitize_ident, sanitize_label, tensor_len, tensor_shape_dims, value_ident,
+    create_secure_temp_dir, matmul_dims_ex, run_command_with_timeout, sanitize_comment,
+    sanitize_ident, sanitize_label, tensor_len, tensor_shape_dims, value_ident,
 };
 pub use cost_model::{
     BottleneckKind, GemmLoopOrder, HardwareRoofline, ModuleCostReport, OpCostProfile, SimdIsa,

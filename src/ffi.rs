@@ -7,7 +7,16 @@ use crate::passes::{PassManager, PassRegistry};
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+/// ABI version exported by [`castforge_abi_version`] (matches `CASTFORGE_ABI_VERSION`).
+pub const CASTFORGE_ABI_VERSION: u32 = 1;
+
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+
+/// Returns the C ABI version number (`1`).
+#[unsafe(no_mangle)]
+pub extern "C" fn castforge_abi_version() -> u32 {
+    CASTFORGE_ABI_VERSION
+}
 
 /// Returns a static NUL-terminated version string matching `CARGO_PKG_VERSION`.
 #[unsafe(no_mangle)]
@@ -30,9 +39,8 @@ pub unsafe extern "C" fn castforge_free_string(ptr: *mut c_char) {
     }
 }
 
-/// Optimizes an MLIR text string using `pipeline_spec` (e.g., `"O2"`, `"llm-opt"`, or
-/// `"cse,dce"`) and writes the resulting MLIR text to `*out_mlir` and optional JSON telemetry to
-/// `*out_telemetry_json`.
+/// Optimizes an MLIR text string using `pipeline_spec` (e.g., `"O2"`, `"cse,dce"`) and writes
+/// the resulting MLIR text to `*out_mlir` and optional JSON telemetry to `*out_telemetry_json`.
 ///
 /// Returns `0` on success or a non-zero status code on failure (populating `*out_error` when
 /// non-null).
@@ -42,6 +50,7 @@ pub unsafe extern "C" fn castforge_free_string(ptr: *mut c_char) {
 /// - `input_mlir` and `pipeline_spec` must be valid, NUL-terminated UTF-8 C strings.
 /// - `out_mlir` must be a valid non-null pointer to a `*mut c_char`.
 /// - `out_telemetry_json` and `out_error` may be null or valid pointers to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn castforge_optimize_mlir(
     input_mlir: *const c_char,
@@ -54,6 +63,15 @@ pub unsafe extern "C" fn castforge_optimize_mlir(
         init_out_ptr(out_mlir);
         init_out_ptr(out_telemetry_json);
         init_out_ptr(out_error);
+    }
+    if has_aliasing_out_ptrs(&[out_mlir, out_telemetry_json, out_error]) {
+        unsafe {
+            write_c_string(
+                out_error,
+                "Aliasing output pointers in castforge_optimize_mlir",
+            )
+        };
+        return 1;
     }
     let result = catch_unwind(AssertUnwindSafe(|| unsafe {
         optimize_mlir_inner(input_mlir, pipeline_spec, out_mlir, out_telemetry_json)
@@ -82,7 +100,8 @@ pub unsafe extern "C" fn castforge_optimize_mlir(
 ///
 /// - `input_mlir`, `pipeline_spec`, and `target_name` must be valid NUL-terminated C strings.
 /// - `out_code` must be a valid non-null pointer to `*mut c_char`.
-/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - `out_error` may be null or valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn castforge_compile_mlir(
     input_mlir: *const c_char,
@@ -94,6 +113,15 @@ pub unsafe extern "C" fn castforge_compile_mlir(
     unsafe {
         init_out_ptr(out_code);
         init_out_ptr(out_error);
+    }
+    if has_aliasing_out_ptrs(&[out_code, out_error]) {
+        unsafe {
+            write_c_string(
+                out_error,
+                "Aliasing output pointers in castforge_compile_mlir",
+            )
+        };
+        return 1;
     }
     let result = catch_unwind(AssertUnwindSafe(|| unsafe {
         compile_mlir_inner(input_mlir, pipeline_spec, target_name, out_code)
@@ -135,10 +163,14 @@ unsafe fn optimize_mlir_inner(
         .map_err(|e| e.to_string())?;
 
     let printed = print_mlir(&module);
-    unsafe { write_c_string(out_mlir, &printed) };
+    let tel_json = if !out_telemetry_json.is_null() {
+        Some(PassManager::telemetry_to_json(&telemetry).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
 
-    if !out_telemetry_json.is_null() {
-        let json = PassManager::telemetry_to_json(&telemetry).map_err(|e| e.to_string())?;
+    unsafe { write_c_string(out_mlir, &printed) };
+    if let Some(json) = tel_json {
         unsafe { write_c_string(out_telemetry_json, &json) };
     }
     Ok(())
@@ -193,6 +225,15 @@ fn build_pass_manager(spec: &str) -> Result<PassManager, String> {
         return Ok(PassManager::new());
     }
     PassManager::from_pipeline_str(&reg, spec).map_err(|e| e.to_string())
+}
+
+fn has_aliasing_out_ptrs(ptrs: &[*mut *mut c_char]) -> bool {
+    for (i, &p) in ptrs.iter().enumerate() {
+        if !p.is_null() && ptrs[i + 1..].contains(&p) {
+            return true;
+        }
+    }
+    false
 }
 
 unsafe fn init_out_ptr(dst: *mut *mut c_char) {

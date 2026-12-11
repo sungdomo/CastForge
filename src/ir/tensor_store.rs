@@ -110,9 +110,15 @@ pub fn f32_to_bf16_bits(val: f32) -> u16 {
     (val.to_bits() >> 16) as u16
 }
 
+/// Maximum number of elements allowed when materializing an inline dense literal.
+pub const MAX_INLINE_DENSE_ELEMENTS: usize = 16_777_216;
+
 /// Parse a flat or nested MLIR dense literal (e.g., `[[1.0, 2.0], [3.0, 4.0]]` or `0.5`)
 /// into a vector of `f32` of length `expected_len` (expanding splats automatically).
 pub fn parse_dense_f32_literal(raw_literal: &str, expected_len: usize) -> Option<Vec<f32>> {
+    if expected_len > MAX_INLINE_DENSE_ELEMENTS {
+        return None;
+    }
     let trimmed = raw_literal.trim();
     if !trimmed.starts_with('[') {
         let val = trimmed.parse::<f32>().ok()?;
@@ -604,7 +610,8 @@ impl TensorStore {
         let raw_map = parse_safetensors_header_map(header_slice)?;
 
         let mut loaded = 0usize;
-        let mut seen_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut seen_ranges: Vec<(usize, usize, String)> = Vec::new();
+        let mut pending = Vec::new();
         for (name, val) in raw_map {
             if name == "__metadata__" {
                 continue;
@@ -618,51 +625,19 @@ impl TensorStore {
                     format!("Invalid data_offsets [{start}, {end}] for tensor `{name}`"),
                 ));
             }
-            if start < end && seen_ranges.iter().any(|&(s, e)| start < e && s < end) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Overlapping data_offsets [{start}, {end}] for tensor `{name}`"),
-                ));
-            }
             if start < end {
-                seen_ranges.push((start, end));
+                seen_ranges.push((start, end, name.clone()));
             }
-            let mut shape = Vec::with_capacity(hdr.shape.len());
-            let mut elem_prod = 1i64;
-            for &d in &hdr.shape {
-                let di = i64::try_from(d).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Dimension {d} overflows i64 for tensor `{name}`"),
-                    )
-                })?;
-                elem_prod = elem_prod.checked_mul(di.max(1)).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Dimension product overflow for tensor `{name}`"),
-                    )
-                })?;
-                if elem_prod > TensorType::MAX_TENSOR_ELEMENTS {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Tensor `{name}` exceeds max element limit"),
-                    ));
-                }
-                shape.push(Dim::Static(di));
-            }
+            let shape =
+                validate_safetensors_shape_and_bytes(&name, &hdr.shape, &hdr.dtype, end - start)?;
+            pending.push((name, hdr, shape, start, end));
+        }
+        check_no_overlapping_ranges(&mut seen_ranges)?;
+        for (name, hdr, shape, start, end) in pending {
             let slice = &body_slice[start..end];
 
             match hdr.dtype.as_str() {
                 "F32" => {
-                    if !slice.len().is_multiple_of(4) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "F32 tensor `{name}` byte length {} is not a multiple of 4",
-                                slice.len()
-                            ),
-                        ));
-                    }
                     let vals: Vec<f32> = slice
                         .as_chunks::<4>()
                         .0
@@ -674,15 +649,6 @@ impl TensorStore {
                     loaded += 1;
                 }
                 "F16" => {
-                    if !slice.len().is_multiple_of(2) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "F16 tensor `{name}` byte length {} is not a multiple of 2",
-                                slice.len()
-                            ),
-                        ));
-                    }
                     let vals: Vec<f32> = slice
                         .as_chunks::<2>()
                         .0
@@ -694,15 +660,6 @@ impl TensorStore {
                     loaded += 1;
                 }
                 "BF16" => {
-                    if !slice.len().is_multiple_of(2) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "BF16 tensor `{name}` byte length {} is not a multiple of 2",
-                                slice.len()
-                            ),
-                        ));
-                    }
                     let vals: Vec<f32> = slice
                         .as_chunks::<2>()
                         .0
@@ -809,8 +766,8 @@ impl TensorStore {
         })?;
         let raw_map = parse_safetensors_header_map(&header_bytes)?;
 
-        let mut count = 0usize;
-        let mut seen_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut seen_ranges: Vec<(usize, usize, String)> = Vec::new();
+        let mut pending = Vec::new();
         for (name, val) in raw_map {
             if name == "__metadata__" {
                 continue;
@@ -836,14 +793,8 @@ impl TensorStore {
                     format!("Out-of-bounds data_offsets for tensor `{name}`"),
                 ));
             }
-            if start < end && seen_ranges.iter().any(|&(s, e)| start < e && s < end) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Overlapping data_offsets [{start}, {end}] for tensor `{name}`"),
-                ));
-            }
             if start < end {
-                seen_ranges.push((start, end));
+                seen_ranges.push((start, end, name.clone()));
             }
             let dtype = match hdr.dtype.as_str() {
                 "F16" => DType::F16,
@@ -852,42 +803,106 @@ impl TensorStore {
                 "U8" => DType::U8,
                 _ => DType::F32,
             };
-            let mut shape = Vec::with_capacity(hdr.shape.len());
-            let mut elem_prod = 1i64;
-            for &d in &hdr.shape {
-                let di = i64::try_from(d).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Dimension {d} overflows i64 for tensor `{name}`"),
-                    )
-                })?;
-                elem_prod = elem_prod.checked_mul(di.max(1)).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Dimension product overflow for tensor `{name}`"),
-                    )
-                })?;
-                if elem_prod > TensorType::MAX_TENSOR_ELEMENTS {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Tensor `{name}` exceeds max element limit"),
-                    ));
-                }
-                shape.push(Dim::Static(di));
-            }
+            let shape =
+                validate_safetensors_shape_and_bytes(&name, &hdr.shape, &hdr.dtype, end - start)?;
+            pending.push((name, shape, dtype, abs_start, (end - start) as u64));
+        }
+        check_no_overlapping_ranges(&mut seen_ranges)?;
+        let count = pending.len();
+        for (name, shape, dtype, abs_start, len) in pending {
             self.insert(TensorEntry {
                 name,
                 ty: TensorType::new(shape, dtype),
                 backing: TensorBacking::ExternalFile {
                     path: path_ref.to_path_buf(),
                     offset: abs_start,
-                    length: (end - start) as u64,
+                    length: len,
                 },
             });
-            count += 1;
         }
         Ok(count)
     }
+}
+
+fn check_no_overlapping_ranges(ranges: &mut [(usize, usize, String)]) -> std::io::Result<()> {
+    ranges.sort_unstable_by_key(|(s, e, _)| (*s, *e));
+    for pair in ranges.windows(2) {
+        let (_, prev_end, _) = &pair[0];
+        let (curr_start, curr_end, curr_name) = &pair[1];
+        if *prev_end > *curr_start {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Overlapping data_offsets [{curr_start}, {curr_end}] for tensor `{curr_name}`"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_safetensors_shape_and_bytes(
+    name: &str,
+    raw_shape: &[usize],
+    dtype_str: &str,
+    byte_len: usize,
+) -> std::io::Result<Vec<Dim>> {
+    use std::io;
+    let mut shape = Vec::with_capacity(raw_shape.len());
+    let mut elem_prod = 1i64;
+    let mut actual_elems: usize = 1;
+    for &d in raw_shape {
+        let di = i64::try_from(d).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Dimension {d} overflows i64 for tensor `{name}`"),
+            )
+        })?;
+        elem_prod = elem_prod.checked_mul(di.max(1)).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Dimension product overflow for tensor `{name}`"),
+            )
+        })?;
+        if elem_prod > TensorType::MAX_TENSOR_ELEMENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Tensor `{name}` exceeds max element limit"),
+            ));
+        }
+        actual_elems = actual_elems.checked_mul(d).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Element count overflow for tensor `{name}`"),
+            )
+        })?;
+        shape.push(Dim::Static(di));
+    }
+    let elem_bytes = match dtype_str {
+        "F32" | "I32" | "U32" => Some(4usize),
+        "F16" | "BF16" | "I16" | "U16" => Some(2usize),
+        "I8" | "U8" | "BOOL" => Some(1usize),
+        "F64" | "I64" | "U64" => Some(8usize),
+        _ => None,
+    };
+    if let Some(eb) = elem_bytes {
+        let expected_bytes = actual_elems.checked_mul(eb).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Byte length overflow for tensor `{name}`"),
+            )
+        })?;
+        if byte_len != expected_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{dtype_str} tensor `{name}` byte length {byte_len} does not match expected \
+                     {expected_bytes}"
+                ),
+            ));
+        }
+    }
+    Ok(shape)
 }
 
 fn parse_safetensors_header_map(

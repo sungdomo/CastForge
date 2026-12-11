@@ -243,7 +243,10 @@ pub fn emit_c_like_loop_stmt(
 ) -> Result<()> {
     let pad = "    ".repeat(indent);
     match stmt {
-        LoopStmt::Comment(c) => writeln!(out, "{pad}// {c}")?,
+        LoopStmt::Comment(c) => {
+            let safe = crate::codegen::sanitize_comment(c);
+            writeln!(out, "{pad}// {safe}")?;
+        }
         LoopStmt::Alloc { name, len } if name != ret_name => {
             writeln!(out, "{pad}float {name}[{len}];")?;
         }

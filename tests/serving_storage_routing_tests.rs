@@ -1946,9 +1946,17 @@ fn test_multi_tier_prefetch_planner_bitmap2d_and_l1_affinity() {
 
 #[test]
 fn test_salt_key_provider_and_l2_authenticated_kv_frame_codec() {
-    // Rejects empty master key or unsupported AES key bit-width (`192`).
+    // Rejects short master key, empty salt, or unsupported AES key bit-width (`192`).
     assert!(SaltKeyProvider::new(vec![], 128, L2_HKDF_INFO_PREFIX.to_vec()).is_none());
-    assert!(SaltKeyProvider::new(b"master".to_vec(), 192, L2_HKDF_INFO_PREFIX.to_vec()).is_none());
+    assert!(SaltKeyProvider::new(b"short".to_vec(), 256, L2_HKDF_INFO_PREFIX.to_vec()).is_none());
+    assert!(
+        SaltKeyProvider::new(
+            b"0123456789abcdef".to_vec(),
+            192,
+            L2_HKDF_INFO_PREFIX.to_vec()
+        )
+        .is_none()
+    );
 
     let mut provider = SaltKeyProvider::new(
         b"0123456789abcdef0123456789abcdef".to_vec(),
@@ -1958,10 +1966,12 @@ fn test_salt_key_provider_and_l2_authenticated_kv_frame_codec() {
     .expect("valid 256-bit key provider");
     assert_eq!(provider.key_len(), 32);
     assert_eq!(provider.cached_salt_count(), 0);
+    assert!(!format!("{provider:?}").contains("0123456789"));
 
-    let k_a1 = provider.get_key("tenant-alpha");
-    let k_a2 = provider.get_key("tenant-alpha");
-    let k_b = provider.get_key("tenant-beta");
+    assert!(provider.get_key("").is_err());
+    let k_a1 = provider.get_key("tenant-alpha").expect("tenant-alpha key");
+    let k_a2 = provider.get_key("tenant-alpha").expect("cached key");
+    let k_b = provider.get_key("tenant-beta").expect("tenant-beta key");
     assert_eq!(k_a1.len(), 32);
     assert_eq!(k_a1, k_a2);
     assert_ne!(k_a1, k_b);
@@ -1974,8 +1984,13 @@ fn test_salt_key_provider_and_l2_authenticated_kv_frame_codec() {
     );
 
     let plaintext = b"kv-cache-layer-block-payload-bytes-0123456789";
-    let iv: [u8; L2_AEAD_IV_LEN] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-    let frame = seal_l2_kv_frame(&mut provider, "tenant-alpha", &iv, plaintext);
+    let frame = seal_l2_kv_frame(&mut provider, "tenant-alpha", plaintext).expect("seal frame");
+    let frame2 =
+        seal_l2_kv_frame(&mut provider, "tenant-alpha", plaintext).expect("fresh nonce seal");
+    assert_ne!(
+        &frame[1..1 + L2_AEAD_IV_LEN],
+        &frame2[1..1 + L2_AEAD_IV_LEN]
+    );
     assert_eq!(frame.len(), plaintext.len() + L2_AEAD_FRAME_OVERHEAD);
 
     // Roundtrip with exact frame buffer AND with trailing slab padding:
@@ -1985,10 +2000,10 @@ fn test_salt_key_provider_and_l2_authenticated_kv_frame_codec() {
         .expect("authentic frame with trailing padding");
     assert_eq!(opened, plaintext);
 
-    // Wrong tenant `cache_salt` fails authentication:
+    // Wrong tenant `cache_salt`, wrong length, or tampered header/ciphertext fails:
     assert!(open_l2_kv_frame(&mut provider, "tenant-beta", &frame, plaintext.len()).is_none());
+    assert!(open_l2_kv_frame(&mut provider, "tenant-alpha", &frame, plaintext.len() - 1).is_none());
 
-    // Tampered ciphertext byte fails authentication:
     let mut tampered = frame.clone();
     tampered[15] ^= 0x01;
     assert!(open_l2_kv_frame(&mut provider, "tenant-alpha", &tampered, plaintext.len()).is_none());

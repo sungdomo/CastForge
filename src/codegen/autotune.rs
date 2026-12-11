@@ -9,16 +9,16 @@ use crate::codegen::cost_model::{
     GemmLoopOrder, HardwareRoofline, TargetConfig, analyze_module_cost_with_roofline,
 };
 use crate::codegen::{
-    CodegenTarget, evaluate_module, generate_code_with_config, generate_synthetic_inputs,
-    sanitize_ident, tensor_len,
+    CodegenTarget, create_secure_temp_dir, evaluate_module, generate_code_with_config,
+    generate_synthetic_inputs, run_command_with_timeout, sanitize_ident, tensor_len,
 };
 use crate::ir::{Dim, Module};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::fs;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// A single evaluated schedule candidate from the auto-tuner search space.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,8 +496,6 @@ impl crate::ir::Translator for AutotuneScheduleTranslator {
     }
 }
 
-static JIT_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
 /// Result of compiling and benchmarking a generated kernel on the native host CPU.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JitBenchmarkResult {
@@ -571,10 +569,7 @@ pub fn jit_execute_and_benchmark(
     let iters = iterations.max(1);
     let warm = warmup.max(1);
 
-    let seq = JIT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp_dir = std::env::temp_dir().join(format!("castforge_jit_{pid}_{seq}"));
-    fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = create_secure_temp_dir("castforge_jit")?;
     struct TempDirGuard(std::path::PathBuf);
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
@@ -637,16 +632,15 @@ pub fn jit_execute_and_benchmark(
 
             let src_path = tmp_dir.join("kernel_bench.rs");
             fs::write(&src_path, &code)?;
-            let status = Command::new("rustc")
-                .arg("-C")
+            let mut cmd = Command::new("rustc");
+            cmd.arg("-C")
                 .arg("opt-level=3")
                 .arg("-A")
                 .arg("warnings")
                 .arg(&src_path)
                 .arg("-o")
-                .arg(&bin_path)
-                .output()
-                .context("Failed to invoke `rustc` for JIT compilation")?;
+                .arg(&bin_path);
+            let status = run_command_with_timeout(&mut cmd, Duration::from_secs(30), "rustc JIT")?;
             if !status.status.success() {
                 let stderr = String::from_utf8_lossy(&status.stderr);
                 bail!("rustc JIT compilation failed: {stderr}");
@@ -708,15 +702,14 @@ pub fn jit_execute_and_benchmark(
 
             let src_path = tmp_dir.join("kernel_bench.c");
             fs::write(&src_path, &full_c)?;
-            let status = Command::new("cc")
-                .arg("-std=c99")
+            let mut cmd = Command::new("cc");
+            cmd.arg("-std=c99")
                 .arg("-O3")
                 .arg(&src_path)
                 .arg("-o")
                 .arg(&bin_path)
-                .arg("-lm")
-                .output()
-                .context("Failed to invoke `cc` for C99 JIT compilation")?;
+                .arg("-lm");
+            let status = run_command_with_timeout(&mut cmd, Duration::from_secs(30), "cc JIT")?;
             if !status.status.success() {
                 let stderr = String::from_utf8_lossy(&status.stderr);
                 bail!("cc JIT compilation failed: {stderr}");
@@ -731,9 +724,9 @@ pub fn jit_execute_and_benchmark(
         }
     }
 
-    let run_out = Command::new(&bin_path)
-        .output()
-        .context("Failed to execute compiled JIT binary")?;
+    let mut run_cmd = Command::new(&bin_path);
+    let run_out =
+        run_command_with_timeout(&mut run_cmd, Duration::from_secs(30), "compiled JIT binary")?;
     if !run_out.status.success() {
         bail!("Compiled JIT binary exited with non-zero status");
     }

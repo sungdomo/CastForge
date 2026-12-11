@@ -247,3 +247,151 @@ module @view_unit {
             .passed
     );
 }
+
+#[test]
+fn test_phase0_security_dos_and_escaping_hardening() {
+    use castforge::codegen::{
+        TargetConfig, build_memory_plan, emit_rust_module, emit_wgsl_module, lower_to_loop_ir,
+    };
+    use castforge::ir::{
+        Attribute, MAX_INLINE_DENSE_ELEMENTS, TensorStore, TimelineFrame, build_graph_json,
+        import_gguf_bytes, import_hf_config_json, import_onnx_json, parse_dense_f32_literal,
+        render_dot, render_mermaid, render_timeline_html,
+    };
+
+    // 1. Codegen comment newline injection sanitization
+    let mut inj_mod = parse_mlir(
+        "module @m {\n  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n    \
+         %y = stablehlo.negate %x : tensor<4xf32>\n    \
+         func.return %y : tensor<4xf32>\n  }\n}\n",
+    )
+    .unwrap();
+    inj_mod.name = Some("evil\npub fn pwn() {}".to_string());
+    let fn_id = inj_mod.functions()[0];
+    let reg_id = inj_mod.ops[fn_id].regions[0];
+    let blk_id = inj_mod.regions[reg_id].blocks[0];
+    let neg_id = inj_mod.blocks[blk_id].ops[0];
+    inj_mod.ops[neg_id].attributes.insert(
+        "castforge.provenance".to_string(),
+        Attribute::String("ok\nint hacked = 1;".to_string()),
+    );
+    let rust_src = emit_rust_module(&inj_mod).unwrap();
+    assert!(!rust_src.contains("\npub fn pwn()"));
+    let loop_ir = lower_to_loop_ir(&inj_mod, &TargetConfig::default());
+    let loop_txt = loop_ir.to_string();
+    assert!(!loop_txt.contains("\nint hacked = 1;"));
+    let _ = emit_wgsl_module(&inj_mod).unwrap();
+
+    // 2. ONNX castforge.* op_type injection rejection & Tile repeat limit
+    let bad_onnx_op = r#"{
+        "name": "bad",
+        "inputs": [{"name": "x", "shape": [2, 2]}],
+        "nodes": [{"op_type": "castforge.evil\"(x)\n", "inputs": ["x"],
+                   "outputs": ["y"], "output_shape": [2, 2]}],
+        "outputs": [{"name": "y", "shape": [2, 2]}]
+    }"#;
+    assert!(import_onnx_json(bad_onnx_op).is_err());
+
+    let bad_onnx_tile = r#"{
+        "name": "tile_dos",
+        "inputs": [{"name": "x", "shape": [1, 1]}],
+        "nodes": [{"op_type": "Tile", "inputs": ["x"],
+                   "outputs": ["y"], "output_shape": [1, 5000]}],
+        "outputs": [{"name": "y", "shape": [1, 5000]}]
+    }"#;
+    assert!(import_onnx_json(bad_onnx_tile).is_err());
+
+    // 3. Visualizer backslash infinite-loop regression, empty frames, & DOT/Mermaid escaping
+    let slash_frame = TimelineFrame {
+        step_index: 0,
+        pass_name: "\\".repeat(32),
+        changed: false,
+        ops_removed: 0,
+        ops_modified: 0,
+        ops_created: 0,
+        mlir_text: "module {}".to_string(),
+        graph: build_graph_json(&inj_mod),
+        memory_plan: build_memory_plan(&inj_mod),
+    };
+    let html = render_timeline_html(&[slash_frame]);
+    assert!(html.contains("JSON.parse("));
+    let empty_html = render_timeline_html(&[]);
+    assert!(empty_html.contains("FRAMES.length > 0"));
+
+    inj_mod.name = Some("a\"]; evil [label=\"x".to_string());
+    let dot = render_dot(&inj_mod);
+    assert!(dot.contains("\\\""));
+    let mmd = render_mermaid(&inj_mod);
+    assert!(!mmd.contains("evil\npub"));
+
+    // 4. MLIR parser depth, !quant.uniform bounds, & large splat non-OOM
+    let mut nested_ty = "tensor<2xf32>".to_string();
+    for _ in 0..80 {
+        nested_ty = format!("tuple<{nested_ty}>");
+    }
+    assert!(parse_type(&nested_ty, 1).is_err());
+    assert!(parse_type("tensor<-4x4x!quant.uniform<i8:f32, 0.1:0>>", 1).is_err());
+    assert!(
+        parse_type(
+            "tensor<1000000000x1000000000x!quant.uniform<i8:f32, 0.1:0>>",
+            1
+        )
+        .is_err()
+    );
+    assert!(parse_dense_f32_literal("0.0", MAX_INLINE_DENSE_ELEMENTS + 1).is_none());
+
+    let big_splat_mlir = concat!(
+        "module @big_splat {\n",
+        "  func.func @main(%x: tensor<1000x1000x1000xf32>) -> tensor<1000x1000x1000xf32> {\n",
+        "    %c = stablehlo.constant dense<0.0> : tensor<1000x1000x1000xf32>\n",
+        "    func.return %c : tensor<1000x1000x1000xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let parsed_splat = parse_mlir(big_splat_mlir).unwrap();
+    assert_eq!(parsed_splat.tensor_store.len(), 0);
+
+    // 5. GGUF alignment overflow & nested array depth limit
+    let mut gguf_align = Vec::new();
+    gguf_align.extend_from_slice(b"GGUF");
+    gguf_align.extend_from_slice(&3u32.to_le_bytes());
+    gguf_align.extend_from_slice(&0u64.to_le_bytes());
+    gguf_align.extend_from_slice(&1u64.to_le_bytes());
+    let key = b"general.alignment";
+    gguf_align.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    gguf_align.extend_from_slice(key);
+    gguf_align.extend_from_slice(&8u32.to_le_bytes());
+    let val = format!("{}", 1usize << 30);
+    gguf_align.extend_from_slice(&(val.len() as u64).to_le_bytes());
+    gguf_align.extend_from_slice(val.as_bytes());
+    assert!(import_gguf_bytes(&gguf_align).is_err());
+
+    let mut gguf_deep = Vec::new();
+    gguf_deep.extend_from_slice(b"GGUF");
+    gguf_deep.extend_from_slice(&3u32.to_le_bytes());
+    gguf_deep.extend_from_slice(&0u64.to_le_bytes());
+    gguf_deep.extend_from_slice(&1u64.to_le_bytes());
+    let k2 = b"deep";
+    gguf_deep.extend_from_slice(&(k2.len() as u64).to_le_bytes());
+    gguf_deep.extend_from_slice(k2);
+    for _ in 0..40 {
+        gguf_deep.extend_from_slice(&9u32.to_le_bytes());
+        gguf_deep.extend_from_slice(&9u32.to_le_bytes());
+        gguf_deep.extend_from_slice(&1u64.to_le_bytes());
+    }
+    gguf_deep.extend_from_slice(&4u32.to_le_bytes());
+    gguf_deep.extend_from_slice(&0u32.to_le_bytes());
+    assert!(import_gguf_bytes(&gguf_deep).is_err());
+
+    // 6. HF config oversized dimension rejection
+    let bad_hf = r#"{"model_type":"llama","hidden_size":100000,"intermediate_size":200000}"#;
+    assert!(import_hf_config_json(bad_hf, None).is_err());
+
+    // 7. SafeTensors shape vs byte-length mismatch rejection
+    let st_hdr = r#"{"w":{"dtype":"F32","shape":[2,2],"data_offsets":[0,8]}}"#;
+    let mut st_bad = Vec::new();
+    st_bad.extend_from_slice(&(st_hdr.len() as u64).to_le_bytes());
+    st_bad.extend_from_slice(st_hdr.as_bytes());
+    st_bad.resize(8 + st_hdr.len() + 8, 0u8);
+    assert!(TensorStore::from_safetensors_bytes(&st_bad).is_err());
+}

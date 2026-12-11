@@ -427,10 +427,7 @@ pub fn duplication_allowed_for_producer(
         return false;
     };
     let distinct_consumers: IndexSet<OpId> = sites.iter().map(|&(_, c, _)| c).collect();
-    if distinct_consumers.len() > 1 && !is_cheap_to_duplicate_map_foreach(module, producer_op) {
-        return false;
-    }
-    true
+    distinct_consumers.len() <= 1 || is_cheap_to_duplicate_map_foreach(module, producer_op)
 }
 
 /// Splices the body of `producer_op` right before `load_op_id` inside `consumer_op`'s region,

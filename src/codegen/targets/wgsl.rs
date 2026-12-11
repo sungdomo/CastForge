@@ -177,6 +177,7 @@ fn emit_wgsl_func(
                 }
                 _ => "outlined_fn".to_string(),
             };
+            let callee = crate::codegen::sanitize_comment(&callee);
             writeln!(
                 out,
                 "    // func.call @{callee} ({} args)",
@@ -1434,7 +1435,10 @@ fn emit_wgsl_loop_stmt(
 ) -> Result<()> {
     let pad = "    ".repeat(indent);
     match stmt {
-        LoopStmt::Comment(c) => writeln!(out, "{pad}// {c}")?,
+        LoopStmt::Comment(c) => {
+            let safe = crate::codegen::sanitize_comment(c);
+            writeln!(out, "{pad}// {safe}")?;
+        }
         LoopStmt::Alloc { name, len } if name != ret_name => {
             writeln!(out, "{pad}var {name}: array<f32, {len}>;")?;
         }

@@ -67,6 +67,25 @@ pub fn import_onnx_file(path: impl AsRef<Path>) -> Result<Module> {
     import_onnx_json(&text)
 }
 
+fn validate_onnx_shape(shape: &[i64], context: &str) -> Result<()> {
+    let mut prod: i64 = 1;
+    for &d in shape {
+        if d < 0 {
+            bail!("ONNX {context} has negative static dimension {d}");
+        }
+        prod = prod
+            .checked_mul(d.max(1))
+            .ok_or_else(|| anyhow!("ONNX {context} element count overflow"))?;
+        if prod > TensorType::MAX_TENSOR_ELEMENTS {
+            bail!(
+                "ONNX {context} element count ({prod}) exceeds MAX_TENSOR_ELEMENTS ({})",
+                TensorType::MAX_TENSOR_ELEMENTS
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Parses an ONNX-JSON graph string into a CastForge [`Module`] + [`TensorStore`].
 pub fn import_onnx_json(json_str: &str) -> Result<Module> {
     let spec: OnnxJsonModel =
@@ -75,19 +94,15 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
     let mut shapes: HashMap<String, Vec<i64>> = HashMap::new();
 
     for inp in &spec.inputs {
-        if inp.shape.iter().any(|&d| d < 0) {
-            bail!("ONNX input `{}` has negative static dimension", inp.name);
-        }
+        validate_onnx_shape(&inp.shape, &format!("input `{}`", inp.name))?;
         shapes.insert(inp.name.clone(), inp.shape.clone());
     }
     for init in &spec.initializers {
-        if init.shape.iter().any(|&d| d < 0) {
-            bail!(
-                "ONNX initializer `{}` has negative static dimension",
-                init.name
-            );
-        }
+        validate_onnx_shape(&init.shape, &format!("initializer `{}`", init.name))?;
         shapes.insert(init.name.clone(), init.shape.clone());
+    }
+    for out in &spec.outputs {
+        validate_onnx_shape(&out.shape, &format!("output `{}`", out.name))?;
     }
 
     let mut mlir = String::new();
@@ -125,6 +140,7 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
     }
 
     for (idx, node) in spec.nodes.iter().enumerate() {
+        validate_onnx_shape(&node.output_shape, &format!("node {idx} output_shape"))?;
         let out_name = sanitize_name(
             node.outputs
                 .first()
@@ -342,6 +358,13 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
                 )?;
             }
             s if s.starts_with("castforge.") => {
+                if s.ends_with('.')
+                    || !s
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                {
+                    bail!("Invalid castforge op_type `{s}` in ONNX JSON");
+                }
                 let ins: Vec<String> = node
                     .inputs
                     .iter()
@@ -412,7 +435,13 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
                 let axis = node.output_shape.len().saturating_sub(1);
                 let in_dim = in0_sh.get(axis).copied().unwrap_or(1).max(1);
                 let out_dim = node.output_shape.get(axis).copied().unwrap_or(in_dim);
+                if out_dim < 0 {
+                    bail!("ONNX Tile output dimension must be non-negative, got {out_dim}");
+                }
                 let repeats = (out_dim / in_dim).max(1) as usize;
+                if repeats > 1024 {
+                    bail!("ONNX Tile repeats ({repeats}) exceeds maximum limit 1024");
+                }
                 let ins = vec![format!("%{in0}"); repeats].join(", ");
                 let in_tys = vec![in0_ty.clone(); repeats].join(", ");
                 writeln!(

@@ -1,6 +1,9 @@
 //! L1 memory affinity, tiered prefetch, L2 KV frames, and buffer free insertion.
 
-use super::{FULL_ATTENTION_WINDOW, fold_unfold_hybrid_prefix_bitmaps};
+use super::{
+    AESGCM_IV_BYTES, AESGCM_TAG_BYTES, AESGCM_WIRE_VERSION, AesGcmFrameSerde,
+    FULL_ATTENTION_WINDOW, HkdfTenantKeyProvider, fold_unfold_hybrid_prefix_bitmaps,
+};
 use crate::ir::{
     Attribute, BlockId, DType, Dim, Module, OpId, OpName, Operation, Value, ValueDef, ValueId,
 };
@@ -351,13 +354,13 @@ pub fn plan_l1_prefetch_retention(num_keys: usize, retain_in_l1: bool) -> Vec<bo
 // ============================================================================
 
 /// Wire frame version byte for L2-at-rest authenticated KV chunks.
-pub const L2_AEAD_VERSION: u8 = 1;
+pub const L2_AEAD_VERSION: u8 = AESGCM_WIRE_VERSION;
 
 /// 96-bit (12-byte) nonce / initialization vector length per L2 frame.
-pub const L2_AEAD_IV_LEN: usize = 12;
+pub const L2_AEAD_IV_LEN: usize = AESGCM_IV_BYTES;
 
 /// 128-bit (16-byte) authentication tag length per L2 frame.
-pub const L2_AEAD_TAG_LEN: usize = 16;
+pub const L2_AEAD_TAG_LEN: usize = AESGCM_TAG_BYTES;
 
 /// Header length in bytes (`1B version + 12B IV`).
 pub const L2_AEAD_HDR_LEN: usize = 1 + L2_AEAD_IV_LEN;
@@ -372,57 +375,36 @@ pub const L2_HKDF_INFO_PREFIX: &[u8] = b"castforge-l2-aesgcm-v1";
 /// `32`-byte (`256`-bit) data encryption keys (DEKs) from a master key and domain prefix.
 #[derive(Debug, Clone)]
 pub struct SaltKeyProvider {
-    master_key: Vec<u8>,
-    key_len: usize,
-    info_prefix: Vec<u8>,
-    cache: IndexMap<String, Vec<u8>>,
+    inner: HkdfTenantKeyProvider,
 }
 
 impl SaltKeyProvider {
     /// Creates a new [`SaltKeyProvider`].
     ///
-    /// Returns `None` if `master_key` is empty or `aes_bits` is not `128` or `256`.
+    /// Returns `None` if `master_key` is shorter than 16 bytes or `aes_bits` is not `128` or `256`.
     #[must_use]
     pub fn new(master_key: Vec<u8>, aes_bits: usize, info_prefix: Vec<u8>) -> Option<Self> {
-        if master_key.is_empty() || !matches!(aes_bits, 128 | 256) {
-            return None;
-        }
-        Some(Self {
-            master_key,
-            key_len: aes_bits / 8,
-            info_prefix,
-            cache: IndexMap::new(),
-        })
+        HkdfTenantKeyProvider::new(master_key, aes_bits, info_prefix)
+            .ok()
+            .map(|inner| Self { inner })
     }
 
     /// Returns the derived key length in bytes (`16` or `32`).
     #[must_use]
     pub fn key_len(&self) -> usize {
-        self.key_len
+        self.inner.key_len()
     }
 
     /// Returns the number of distinct `cache_salt` entries currently memoized.
     #[must_use]
     pub fn cached_salt_count(&self) -> usize {
-        self.cache.len()
+        self.inner.cached_tenant_count()
     }
 
-    /// Derives (or retrieves from the memoization cache) the tenant DEK for `cache_salt`
+    /// Derives (or retrieves from the bounded cache) the tenant DEK for a non-empty `cache_salt`
     /// using RFC 5869 HKDF-SHA256.
-    pub fn get_key(&mut self, cache_salt: &str) -> Vec<u8> {
-        if let Some(existing) = self.cache.get(cache_salt) {
-            return existing.clone();
-        }
-        let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(cache_salt.as_bytes()), &self.master_key);
-        let mut derived = vec![0u8; self.key_len];
-        let mut info = Vec::with_capacity(self.info_prefix.len() + 1 + cache_salt.len());
-        info.extend_from_slice(&self.info_prefix);
-        info.push(b':');
-        info.extend_from_slice(cache_salt.as_bytes());
-        hk.expand(&info, &mut derived)
-            .expect("HKDF-SHA256 output length (16 or 32 bytes) is always valid");
-        self.cache.insert(cache_salt.to_string(), derived.clone());
-        derived
+    pub fn get_key(&mut self, cache_salt: &str) -> Result<Vec<u8>, String> {
+        self.inner.get_key(cache_salt)
     }
 }
 
@@ -438,34 +420,17 @@ pub fn estimate_l2_framed_size(layout_shapes_and_elem_bytes: &[(usize, usize)]) 
 }
 
 /// Seals `plaintext` into an authenticated L2 KV wire frame
-/// `[1B version = 1][12B iv][ciphertext || 16B tag]` keyed by `cache_salt`.
+/// `[1B version = 1][12B iv][ciphertext || 16B tag]` using a fresh CSPRNG nonce keyed by
+/// `cache_salt`.
 pub fn seal_l2_kv_frame(
     provider: &mut SaltKeyProvider,
     cache_salt: &str,
-    iv: &[u8; L2_AEAD_IV_LEN],
     plaintext: &[u8],
-) -> Vec<u8> {
-    use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce, aead::AeadInPlace};
-    let dek = provider.get_key(cache_salt);
-    let mut frame = Vec::with_capacity(plaintext.len() + L2_AEAD_FRAME_OVERHEAD);
-    frame.push(L2_AEAD_VERSION);
-    frame.extend_from_slice(iv);
-    frame.extend_from_slice(plaintext);
-    let nonce = Nonce::from_slice(iv);
-    let aad = &[L2_AEAD_VERSION];
-    let tag = if dek.len() == 16 {
-        let cipher = Aes128Gcm::new_from_slice(&dek).expect("16-byte AES-128 key");
-        cipher
-            .encrypt_in_place_detached(nonce, aad, &mut frame[L2_AEAD_HDR_LEN..])
-            .expect("AES-128-GCM in-place encryption should not fail")
-    } else {
-        let cipher = Aes256Gcm::new_from_slice(&dek).expect("32-byte AES-256 key");
-        cipher
-            .encrypt_in_place_detached(nonce, aad, &mut frame[L2_AEAD_HDR_LEN..])
-            .expect("AES-256-GCM in-place encryption should not fail")
-    };
-    frame.extend_from_slice(tag.as_slice());
-    frame
+) -> Result<Vec<u8>, String> {
+    let mut serde = AesGcmFrameSerde::new(provider.inner.clone());
+    let out = serde.serialize(plaintext, cache_salt)?;
+    provider.inner = serde.key_provider().clone();
+    Ok(out)
 }
 
 /// Opens and authenticates an L2 KV wire frame keyed by `cache_salt`.
@@ -480,31 +445,14 @@ pub fn open_l2_kv_frame(
     src_blob: &[u8],
     expected_plaintext_len: usize,
 ) -> Option<Vec<u8>> {
-    use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce, Tag, aead::AeadInPlace};
-    let frame_end = L2_AEAD_HDR_LEN
-        .checked_add(expected_plaintext_len)?
-        .checked_add(L2_AEAD_TAG_LEN)?;
-    if src_blob.len() < frame_end || src_blob[0] != L2_AEAD_VERSION {
+    let mut plaintext = vec![0u8; expected_plaintext_len];
+    let mut serde = AesGcmFrameSerde::new(provider.inner.clone());
+    let res = serde.deserialize(src_blob, &mut plaintext, cache_salt);
+    provider.inner = serde.key_provider().clone();
+    if res.is_err() {
+        super::parameters::zeroize_slice(&mut plaintext);
         return None;
     }
-    let iv = &src_blob[1..L2_AEAD_HDR_LEN];
-    let ct_end = L2_AEAD_HDR_LEN + expected_plaintext_len;
-    let ciphertext = &src_blob[L2_AEAD_HDR_LEN..ct_end];
-    let stored_tag = &src_blob[ct_end..frame_end];
-
-    let dek = provider.get_key(cache_salt);
-    let mut plaintext = ciphertext.to_vec();
-    let nonce = Nonce::from_slice(iv);
-    let tag = Tag::from_slice(stored_tag);
-    let aad = &[L2_AEAD_VERSION];
-    let res = if dek.len() == 16 {
-        let cipher = Aes128Gcm::new_from_slice(&dek).expect("16-byte AES-128 key");
-        cipher.decrypt_in_place_detached(nonce, aad, &mut plaintext, tag)
-    } else {
-        let cipher = Aes256Gcm::new_from_slice(&dek).expect("32-byte AES-256 key");
-        cipher.decrypt_in_place_detached(nonce, aad, &mut plaintext, tag)
-    };
-    res.ok()?;
     Some(plaintext)
 }
 

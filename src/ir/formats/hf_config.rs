@@ -60,16 +60,32 @@ fn default_hf_seq() -> i64 {
 pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) -> Result<Module> {
     let cfg: HfModelConfig = serde_json::from_str(config_json)
         .context("Failed to parse HuggingFace config.json specification")?;
+    if cfg.hidden_size > 65_536 || cfg.intermediate_size > 262_144 || cfg.seq_len > 131_072 {
+        anyhow::bail!(
+            "HuggingFace config dimensions (hidden={}, inter={}, seq={}) exceed safety limits",
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.seq_len
+        );
+    }
     let h = cfg.hidden_size.max(2);
     let inter = cfg.intermediate_size.max(2);
     let seq = cfg.seq_len.max(1);
+    let _ = h
+        .checked_mul(inter)
+        .filter(|&n| (n as usize) <= crate::ir::MAX_INLINE_DENSE_ELEMENTS)
+        .ok_or_else(|| anyhow::anyhow!("HF weight matrix {h}x{inter} exceeds element limit"))?;
     let layers = cfg.num_hidden_layers.clamp(1, 32);
     let mod_name = sanitize_name(&format!("hf_{}", cfg.model_type));
     let mut store = weights.unwrap_or_default();
 
     let mut get_or_init = |key: &str, rows: i64, cols: i64, seed: usize| -> String {
         let dims = vec![Dim::Static(rows), Dim::Static(cols)];
-        let num = (rows * cols).max(1) as usize;
+        let num = rows
+            .max(1)
+            .checked_mul(cols.max(1))
+            .unwrap_or(1)
+            .min(crate::ir::MAX_INLINE_DENSE_ELEMENTS as i64) as usize;
         let vals = if let Some(entry) = store.get(key)
             && let Some(slice) = entry.as_f32_slice()
             && slice.len() == num

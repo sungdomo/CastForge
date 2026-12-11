@@ -728,5 +728,24 @@ mod tests {
         unsafe {
             castforge_free_string(out_err);
         }
+
+        // 5. FFI ABI version & aliasing output pointer rejection
+        assert_eq!(crate::ffi::castforge_abi_version(), 1);
+        let good_cstr = CString::new("module {}").expect("good_cstr");
+        let mut aliased: *mut std::ffi::c_char = std::ptr::null_mut();
+        let alias_rc = unsafe {
+            castforge_optimize_mlir(
+                good_cstr.as_ptr(),
+                spec_cstr.as_ptr(),
+                &mut aliased,
+                std::ptr::null_mut(),
+                &mut aliased,
+            )
+        };
+        assert_eq!(alias_rc, 1);
+        assert!(!aliased.is_null());
+        unsafe {
+            castforge_free_string(aliased);
+        }
     }
 }

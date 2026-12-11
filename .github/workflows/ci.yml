@@ -24,25 +24,27 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Check 100-column line length limit
         run: |
-          git ls-files | xargs awk 'length($0) > 100 {
+          git ls-files -z | xargs -0 awk 'length($0) > 100 {
             print FILENAME ":" FNR ":" length($0) ":" $0; exit 1
           }'
       - name: Check library with --no-default-features
-        run: cargo check --lib --no-default-features
+        run: cargo check --locked --lib --no-default-features
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Check Rustdoc
-        run: cargo doc --no-deps
+        run: cargo doc --locked --no-deps
       - name: Run test suite
-        run: cargo test
-      - name: Smoke test C FFI and Python SDK
+        run: cargo test --locked
+      - name: Smoke test C header, C FFI, and Python SDK
         run: |
-          cargo build --lib
+          cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
+          cargo build --locked --lib
           CASTFORGE_LIB_PATH=target/debug/libcastforge.so python3 -c "
           import sys
           sys.path.insert(0, 'bindings/python')
           from castforge import CastForge
           cf = CastForge()
+          assert cf.abi_version() == 1
           src = (
               'module @m {\n'
               '  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n'

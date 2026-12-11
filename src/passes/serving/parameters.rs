@@ -2,6 +2,10 @@
 
 use super::is_chain_type;
 use crate::ir::{Attribute, BlockId, Module, OpId, Type, ValueId};
+use indexmap::IndexMap;
+use std::fmt;
+use std::fs::File;
+use std::io::Read;
 
 /// Wire format version for L2 authenticated encryption frames
 /// (`[1B version][12B IV][ciphertext][16B tag]`).
@@ -16,21 +20,86 @@ pub const AESGCM_TAG_BYTES: usize = 16;
 /// Total byte overhead added by an L2 AEAD frame (`1 + 12 + 16 = 29` bytes).
 pub const AESGCM_FRAME_OVERHEAD_BYTES: usize = 1 + AESGCM_IV_BYTES + AESGCM_TAG_BYTES;
 
-/// Domain-separated per-tenant (`cache_salt`) key derivation provider with caching.
-#[derive(Debug, Clone)]
+/// Minimum accepted master key length in bytes (128 bits).
+pub const MIN_MASTER_KEY_BYTES: usize = 16;
+
+/// Maximum number of derived per-tenant DEKs retained in the provider cache.
+pub const MAX_CACHED_TENANTS: usize = 4096;
+
+pub(crate) fn zeroize_slice(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(buf.as_ptr());
+}
+
+pub(crate) fn generate_csprng_nonce() -> Result<[u8; AESGCM_IV_BYTES], String> {
+    let mut nonce = [0u8; AESGCM_IV_BYTES];
+    let mut urandom = File::open("/dev/urandom")
+        .map_err(|e| format!("aesgcm: failed to open /dev/urandom for nonce: {e}"))?;
+    urandom
+        .read_exact(&mut nonce)
+        .map_err(|e| format!("aesgcm: failed to read CSPRNG nonce: {e}"))?;
+    Ok(nonce)
+}
+
+pub(crate) fn build_frame_aad(
+    version: u8,
+    iv: &[u8],
+    plaintext_len: usize,
+    cache_salt: &str,
+    context: &[u8],
+) -> Vec<u8> {
+    let salt_bytes = cache_salt.as_bytes();
+    let salt_len = u32::try_from(salt_bytes.len()).unwrap_or(u32::MAX);
+    let ctx_len = u32::try_from(context.len()).unwrap_or(u32::MAX);
+    let cap = 1 + iv.len() + 8 + 4 + salt_bytes.len() + 4 + context.len();
+    let mut aad = Vec::with_capacity(cap);
+    aad.push(version);
+    aad.extend_from_slice(iv);
+    aad.extend_from_slice(&(plaintext_len as u64).to_le_bytes());
+    aad.extend_from_slice(&salt_len.to_le_bytes());
+    aad.extend_from_slice(salt_bytes);
+    aad.extend_from_slice(&ctx_len.to_le_bytes());
+    aad.extend_from_slice(context);
+    aad
+}
+
+/// Domain-separated per-tenant (`cache_salt`) key derivation provider with bounded caching.
+#[derive(Clone)]
 pub struct HkdfTenantKeyProvider {
     master_key: Vec<u8>,
     key_len: usize,
     info_prefix: Vec<u8>,
-    cache: std::collections::HashMap<String, Vec<u8>>,
+    cache: IndexMap<String, Vec<u8>>,
+}
+
+impl fmt::Debug for HkdfTenantKeyProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HkdfTenantKeyProvider")
+            .field("key_len", &self.key_len)
+            .field("cached_tenants", &self.cache.len())
+            .field("master_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for HkdfTenantKeyProvider {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.master_key);
+        for (_, dek) in &mut self.cache {
+            zeroize_slice(dek);
+        }
+    }
 }
 
 impl HkdfTenantKeyProvider {
-    /// Creates a new key provider for `aes_bits` (`128` or `256`) from a non-empty `master_key`
-    /// and domain-separation `info_prefix`.
+    /// Creates a new key provider for `aes_bits` (`128` or `256`) from a `master_key` of at
+    /// least 16 bytes and domain-separation `info_prefix`.
     pub fn new(master_key: Vec<u8>, aes_bits: usize, info_prefix: Vec<u8>) -> Result<Self, String> {
-        if master_key.is_empty() {
-            return Err("master_key must be non-empty".to_string());
+        if master_key.len() < MIN_MASTER_KEY_BYTES {
+            return Err(format!(
+                "master_key must be at least {MIN_MASTER_KEY_BYTES} bytes, got {}",
+                master_key.len()
+            ));
         }
         if aes_bits != 128 && aes_bits != 256 {
             return Err(format!(
@@ -41,14 +110,23 @@ impl HkdfTenantKeyProvider {
             master_key,
             key_len: aes_bits / 8,
             info_prefix,
-            cache: std::collections::HashMap::new(),
+            cache: IndexMap::new(),
         })
     }
 
-    /// Derives and caches the tenant key for `cache_salt` using RFC 5869 HKDF-SHA256.
-    pub fn get_key(&mut self, cache_salt: &str) -> Vec<u8> {
+    /// Returns the derived key length in bytes (`16` or `32`).
+    #[must_use]
+    pub fn key_len(&self) -> usize {
+        self.key_len
+    }
+
+    /// Derives and caches the tenant key for a non-empty `cache_salt` using RFC 5869 HKDF-SHA256.
+    pub fn get_key(&mut self, cache_salt: &str) -> Result<Vec<u8>, String> {
+        if cache_salt.is_empty() {
+            return Err("cache_salt must be non-empty".to_string());
+        }
         if let Some(existing) = self.cache.get(cache_salt) {
-            return existing.clone();
+            return Ok(existing.clone());
         }
         let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(cache_salt.as_bytes()), &self.master_key);
         let mut derived = vec![0u8; self.key_len];
@@ -58,8 +136,13 @@ impl HkdfTenantKeyProvider {
         info.extend_from_slice(cache_salt.as_bytes());
         hk.expand(&info, &mut derived)
             .expect("HKDF-SHA256 output length (16 or 32 bytes) is always valid");
+        if self.cache.len() >= MAX_CACHED_TENANTS
+            && let Some((_, mut evicted)) = self.cache.shift_remove_index(0)
+        {
+            zeroize_slice(&mut evicted);
+        }
         self.cache.insert(cache_salt.to_string(), derived.clone());
-        derived
+        Ok(derived)
     }
 
     /// Returns the number of cached tenant keys.
@@ -70,9 +153,17 @@ impl HkdfTenantKeyProvider {
 }
 
 /// L2 at-rest authenticated frame serializer and deserializer keyed per `cache_salt`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AesGcmFrameSerde {
     key_provider: HkdfTenantKeyProvider,
+}
+
+impl fmt::Debug for AesGcmFrameSerde {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AesGcmFrameSerde")
+            .field("key_provider", &self.key_provider)
+            .finish()
+    }
 }
 
 impl AesGcmFrameSerde {
@@ -82,41 +173,62 @@ impl AesGcmFrameSerde {
         Self { key_provider }
     }
 
+    /// Returns a reference to the underlying key provider.
+    #[must_use]
+    pub fn key_provider(&self) -> &HkdfTenantKeyProvider {
+        &self.key_provider
+    }
+
+    /// Returns a mutable reference to the underlying key provider.
+    pub fn key_provider_mut(&mut self) -> &mut HkdfTenantKeyProvider {
+        &mut self.key_provider
+    }
+
     /// Returns the exact serialized frame size (`plaintext_len + 29` bytes).
     #[must_use]
     pub const fn estimate_serialized_size(plaintext_len: usize) -> usize {
         plaintext_len + AESGCM_FRAME_OVERHEAD_BYTES
     }
 
-    /// Encrypts `src` into `[1B version][12B iv][ciphertext][16B tag]` using `cache_salt`'s DEK.
-    pub fn serialize(
+    /// Encrypts `src` into `[1B version][12B iv][ciphertext][16B tag]` using a fresh CSPRNG
+    /// nonce and `cache_salt`'s DEK.
+    pub fn serialize(&mut self, src: &[u8], cache_salt: &str) -> Result<Vec<u8>, String> {
+        self.serialize_with_context(src, cache_salt, &[])
+    }
+
+    /// Encrypts `src` into `[1B version][12B iv][ciphertext][16B tag]` using a fresh CSPRNG
+    /// nonce, binding `cache_salt`, frame metadata, and `context_aad` into AAD.
+    pub fn serialize_with_context(
         &mut self,
         src: &[u8],
-        iv: &[u8; AESGCM_IV_BYTES],
         cache_salt: &str,
-    ) -> Vec<u8> {
+        context_aad: &[u8],
+    ) -> Result<Vec<u8>, String> {
         use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce, aead::AeadInPlace};
-        let dek = self.key_provider.get_key(cache_salt);
-        let mut out = Vec::with_capacity(Self::estimate_serialized_size(src.len()));
+        let mut dek = self.key_provider.get_key(cache_salt)?;
+        let iv = generate_csprng_nonce()?;
+        let cap = src
+            .len()
+            .checked_add(AESGCM_FRAME_OVERHEAD_BYTES)
+            .ok_or_else(|| "aesgcm serde: frame size overflow".to_string())?;
+        let mut out = Vec::with_capacity(cap);
         out.push(AESGCM_WIRE_VERSION);
-        out.extend_from_slice(iv);
+        out.extend_from_slice(&iv);
         let ct_start = out.len();
         out.extend_from_slice(src);
-        let nonce = Nonce::from_slice(iv);
-        let aad = &[AESGCM_WIRE_VERSION];
-        let tag = if dek.len() == 16 {
+        let nonce = Nonce::from_slice(&iv);
+        let aad = build_frame_aad(AESGCM_WIRE_VERSION, &iv, src.len(), cache_salt, context_aad);
+        let enc_res = if dek.len() == 16 {
             let cipher = Aes128Gcm::new_from_slice(&dek).expect("16-byte AES-128 key");
-            cipher
-                .encrypt_in_place_detached(nonce, aad, &mut out[ct_start..])
-                .expect("AES-128-GCM in-place encryption should not fail")
+            cipher.encrypt_in_place_detached(nonce, &aad, &mut out[ct_start..])
         } else {
             let cipher = Aes256Gcm::new_from_slice(&dek).expect("32-byte AES-256 key");
-            cipher
-                .encrypt_in_place_detached(nonce, aad, &mut out[ct_start..])
-                .expect("AES-256-GCM in-place encryption should not fail")
+            cipher.encrypt_in_place_detached(nonce, &aad, &mut out[ct_start..])
         };
+        zeroize_slice(&mut dek);
+        let tag = enc_res.map_err(|_| "aesgcm serde: encryption failed".to_string())?;
         out.extend_from_slice(tag.as_slice());
-        out
+        Ok(out)
     }
 
     /// Decrypts and authenticates `src` into `dst` (whose length defines `plaintext_len`,
@@ -127,6 +239,18 @@ impl AesGcmFrameSerde {
         dst: &mut [u8],
         cache_salt: &str,
     ) -> Result<(), String> {
+        self.deserialize_with_context(src, dst, cache_salt, &[])
+    }
+
+    /// Decrypts and authenticates `src` into `dst`, verifying AAD binding `cache_salt`,
+    /// frame metadata, and `context_aad`. Zeroizes `dst` on failure.
+    pub fn deserialize_with_context(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        cache_salt: &str,
+        context_aad: &[u8],
+    ) -> Result<(), String> {
         use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce, Tag, aead::AeadInPlace};
         let plaintext_len = dst.len();
         let frame_end = 1usize
@@ -135,6 +259,7 @@ impl AesGcmFrameSerde {
             .and_then(|n| n.checked_add(AESGCM_TAG_BYTES))
             .ok_or_else(|| "aesgcm serde: frame size overflow".to_string())?;
         if src.len() < frame_end || src[0] != AESGCM_WIRE_VERSION {
+            zeroize_slice(dst);
             return Err("aesgcm serde: malformed frame or unknown version".to_string());
         }
         let iv = &src[1..1 + AESGCM_IV_BYTES];
@@ -143,20 +268,33 @@ impl AesGcmFrameSerde {
         let ciphertext = &src[ct_start..ct_end];
         let provided_tag = &src[ct_end..frame_end];
 
-        let dek = self.key_provider.get_key(cache_salt);
+        let mut dek = match self.key_provider.get_key(cache_salt) {
+            Ok(k) => k,
+            Err(e) => {
+                zeroize_slice(dst);
+                return Err(e);
+            }
+        };
         dst.copy_from_slice(ciphertext);
         let nonce = Nonce::from_slice(iv);
         let tag = Tag::from_slice(provided_tag);
-        let aad = &[AESGCM_WIRE_VERSION];
+        let aad = build_frame_aad(
+            AESGCM_WIRE_VERSION,
+            iv,
+            plaintext_len,
+            cache_salt,
+            context_aad,
+        );
         let res = if dek.len() == 16 {
             let cipher = Aes128Gcm::new_from_slice(&dek).expect("16-byte AES-128 key");
-            cipher.decrypt_in_place_detached(nonce, aad, dst, tag)
+            cipher.decrypt_in_place_detached(nonce, &aad, dst, tag)
         } else {
             let cipher = Aes256Gcm::new_from_slice(&dek).expect("32-byte AES-256 key");
-            cipher.decrypt_in_place_detached(nonce, aad, dst, tag)
+            cipher.decrypt_in_place_detached(nonce, &aad, dst, tag)
         };
+        zeroize_slice(&mut dek);
         if res.is_err() {
-            dst.fill(0);
+            zeroize_slice(dst);
             return Err(
                 "aesgcm serde: authentication tag mismatch (tampered ciphertext or wrong key)"
                     .to_string(),

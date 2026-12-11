@@ -212,14 +212,7 @@ impl BinaryTraceRecorder {
         if self.closed || self.header_written {
             return;
         }
-        let mut json = String::from("{");
-        for (idx, (k, v)) in config_kv.iter().enumerate() {
-            if idx > 0 {
-                json.push(',');
-            }
-            json.push_str(&format!("\"{k}\":\"{v}\""));
-        }
-        json.push('}');
+        let json = serde_json::to_string(config_kv).unwrap_or_else(|_| "{}".to_string());
 
         let mut hasher = Sha256::new();
         hasher.update(json.as_bytes());
@@ -418,5 +411,13 @@ mod tests {
         rec.close();
         assert!(!rec.tracing_gate_enabled());
         assert_eq!(rec.read_frames().len(), 2);
+
+        let mut esc_rec = BinaryTraceRecorder::new("storage", false, 0);
+        let mut esc_cfg = BTreeMap::new();
+        esc_cfg.insert("k\"1".to_string(), "v\\2\n".to_string());
+        esc_rec.attach_storage_config(&esc_cfg);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&esc_rec.sm_config_json).expect("valid escaped json");
+        assert_eq!(parsed["k\"1"], "v\\2\n");
     }
 }

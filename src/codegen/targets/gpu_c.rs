@@ -122,7 +122,10 @@ pub fn emit_cuda_from_loop_ir(loop_mod: &LoopModule, cfg: &TargetConfig) -> Resu
 
 fn emit_cuda_stmt(out: &mut String, stmt: &LoopStmt, ret_name: &str) -> Result<()> {
     match stmt {
-        LoopStmt::Comment(c) => writeln!(out, "    // {c}")?,
+        LoopStmt::Comment(c) => {
+            let safe = crate::codegen::sanitize_comment(c);
+            writeln!(out, "    // {safe}")?;
+        }
         LoopStmt::Alloc { name, len } if name != ret_name => {
             writeln!(out, "    float {name}[{len}];")?;
         }
@@ -167,7 +170,10 @@ fn emit_cuda_stmt(out: &mut String, stmt: &LoopStmt, ret_name: &str) -> Result<(
 pub(crate) fn emit_cuda_stmt_seq(out: &mut String, stmt: &LoopStmt, indent: usize) -> Result<()> {
     let pad = "    ".repeat(indent);
     match stmt {
-        LoopStmt::Comment(c) => writeln!(out, "{pad}// {c}")?,
+        LoopStmt::Comment(c) => {
+            let safe = crate::codegen::sanitize_comment(c);
+            writeln!(out, "{pad}// {safe}")?;
+        }
         LoopStmt::Alloc { name, len } => writeln!(out, "{pad}float {name}[{len}];")?,
         LoopStmt::For {
             var,
@@ -331,7 +337,10 @@ pub fn emit_msl_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
 
 fn emit_msl_stmt(out: &mut String, stmt: &LoopStmt, ret_name: &str) -> Result<()> {
     match stmt {
-        LoopStmt::Comment(c) => writeln!(out, "    // {c}")?,
+        LoopStmt::Comment(c) => {
+            let safe = crate::codegen::sanitize_comment(c);
+            writeln!(out, "    // {safe}")?;
+        }
         LoopStmt::Alloc { name, len } if name != ret_name => {
             writeln!(out, "    float {name}[{len}];")?;
         }

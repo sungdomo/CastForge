@@ -16,7 +16,9 @@
 //!      container-isolation (`isolated_ipc`) and VMM (`use_vmm_api`) IPC policy flags.
 
 use indexmap::IndexMap;
+use sha2::{Digest, Sha256};
 use std::fmt;
+use subtle::ConstantTimeEq;
 
 /// Byte width of a single packed token ID (`4` bytes / `u32`).
 pub const MP_TOKEN_STRIDE_BYTES: usize = 4;
@@ -335,6 +337,18 @@ impl MpSessionManager {
     }
 }
 
+fn validate_header_token(key: &str, source: &str) -> Result<String, String> {
+    if key.is_empty() {
+        return Err(format!("{source} API key must not be empty"));
+    }
+    if key.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "{source} API key must not contain control characters or newlines"
+        ));
+    }
+    Ok(key.to_string())
+}
+
 /// Validates and extracts a single-line API key from file contents.
 pub fn parse_single_line_api_key(contents: &str, source_label: &str) -> Result<String, String> {
     let trimmed = contents.trim();
@@ -346,7 +360,7 @@ pub fn parse_single_line_api_key(contents: &str, source_label: &str) -> Result<S
             "API key file must contain exactly one line: {source_label}"
         ));
     }
-    Ok(trimmed.to_string())
+    validate_header_token(trimmed, source_label)
 }
 
 /// Loads accepted service API keys in cumulative rotation order:
@@ -370,7 +384,7 @@ pub fn load_service_api_keys(
     if let Some(env_val) = env_key_value
         && !env_val.is_empty()
     {
-        keys.push(env_val.to_string());
+        keys.push(validate_header_token(env_val, "env_key_value")?);
     }
     Ok(keys)
 }
@@ -388,10 +402,7 @@ pub fn load_request_client_api_key(
     env_key_value: Option<&str>,
 ) -> Result<Option<String>, String> {
     if let Some(explicit) = explicit_api_key {
-        if explicit.is_empty() {
-            return Err("Request client API key must not be empty".to_string());
-        }
-        return Ok(Some(explicit.to_string()));
+        return validate_header_token(explicit, "Request client").map(Some);
     }
     if !cli_key_files.is_empty() {
         let mut parsed = Vec::with_capacity(cli_key_files.len());
@@ -426,14 +437,9 @@ pub fn request_client_auth_headers(
 
 #[must_use]
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    bool::from(da.as_slice().ct_eq(db.as_slice()))
 }
 
 /// Verifies caller-supplied bearer tokens against one or more accepted rotation API keys in
@@ -443,10 +449,18 @@ pub struct ApiKeyVerifier {
     api_keys: Vec<Vec<u8>>,
 }
 
+impl Drop for ApiKeyVerifier {
+    fn drop(&mut self) {
+        for key in &mut self.api_keys {
+            super::parameters::zeroize_slice(key);
+        }
+    }
+}
+
 impl ApiKeyVerifier {
     /// Creates a new [`ApiKeyVerifier`] from accepted plaintext API keys.
     ///
-    /// Returns an error if any configured key is empty.
+    /// Returns an error if any configured key is empty or contains control characters.
     pub fn new<I, S>(api_keys: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
@@ -454,11 +468,8 @@ impl ApiKeyVerifier {
     {
         let mut encoded = Vec::new();
         for key in api_keys {
-            let s = key.as_ref();
-            if s.is_empty() {
-                return Err("API keys must not be empty".to_string());
-            }
-            encoded.push(s.as_bytes().to_vec());
+            let s = validate_header_token(key.as_ref(), "verifier")?;
+            encoded.push(s.into_bytes());
         }
         Ok(Self { api_keys: encoded })
     }
@@ -629,5 +640,9 @@ mod tests {
             headers.get("Authorization").map(String::as_str),
             Some("Bearer secret-old-key")
         );
+
+        assert!(request_client_auth_headers(Some("bad\r\nX-Inject: 1"), &[], None, None).is_err());
+        assert!(load_service_api_keys(&[], None, Some("bad\nkey")).is_err());
+        assert!(ApiKeyVerifier::new(["bad\0key"]).is_err());
     }
 }

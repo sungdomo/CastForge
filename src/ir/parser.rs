@@ -1061,7 +1061,16 @@ pub(crate) fn parse_int_list(s: &str) -> Vec<i64> {
         .collect()
 }
 
+const MAX_TYPE_ATTR_DEPTH: usize = 64;
+
 pub(crate) fn parse_attr_dict(s: &str, attrs: &mut IndexMap<String, Attribute>) {
+    parse_attr_dict_inner(s, attrs, 0);
+}
+
+fn parse_attr_dict_inner(s: &str, attrs: &mut IndexMap<String, Attribute>, depth: usize) {
+    if depth > MAX_TYPE_ATTR_DEPTH {
+        return;
+    }
     let inner = s
         .trim()
         .trim_start_matches('{')
@@ -1072,13 +1081,21 @@ pub(crate) fn parse_attr_dict(s: &str, attrs: &mut IndexMap<String, Attribute>) 
         if let Some((k, v)) = entry.split_once('=') {
             let key = k.trim().to_string();
             let val_str = v.trim();
-            let attr = parse_attribute_value(val_str);
+            let attr = parse_attribute_value_inner(val_str, depth + 1);
             attrs.insert(key, attr);
         }
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_attribute_value(val_str: &str) -> Attribute {
+    parse_attribute_value_inner(val_str, 0)
+}
+
+fn parse_attribute_value_inner(val_str: &str, depth: usize) -> Attribute {
+    if depth > MAX_TYPE_ATTR_DEPTH {
+        return Attribute::Opaque(val_str.to_string());
+    }
     if val_str == "true" {
         Attribute::Bool(true)
     } else if val_str == "false" {
@@ -1107,7 +1124,7 @@ pub(crate) fn parse_attribute_value(val_str: &str) -> Attribute {
         Attribute::DenseF64Array(nums)
     } else if val_str.starts_with('{') && val_str.ends_with('}') {
         let mut dict = IndexMap::new();
-        parse_attr_dict(val_str, &mut dict);
+        parse_attr_dict_inner(val_str, &mut dict, depth + 1);
         Attribute::Dictionary(dict)
     } else if val_str.starts_with('[') && val_str.ends_with(']') {
         let inner = val_str[1..val_str.len() - 1].trim();
@@ -1130,7 +1147,7 @@ pub(crate) fn parse_attribute_value(val_str: &str) -> Attribute {
         } else {
             let parsed_items = items
                 .into_iter()
-                .map(|t| parse_attribute_value(t.trim()))
+                .map(|t| parse_attribute_value_inner(t.trim(), depth + 1))
                 .collect();
             Attribute::Array(parsed_items)
         }
@@ -1195,6 +1212,60 @@ pub(crate) fn parse_attribute_value(val_str: &str) -> Attribute {
 }
 
 pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
+    parse_type_inner(s, line_no, 0)
+}
+
+fn parse_type_dims(
+    dims: impl Iterator<Item = impl AsRef<str>>,
+    line_no: usize,
+    full_type: &str,
+) -> Result<Vec<Dim>, ParseError> {
+    let mut shape = Vec::new();
+    let mut prod = 1i64;
+    for dim_tok_raw in dims {
+        let dim_tok = dim_tok_raw.as_ref();
+        if dim_tok.is_empty() {
+            continue;
+        }
+        if dim_tok == "?" {
+            shape.push(Dim::Dynamic);
+        } else if let Ok(n) = dim_tok.parse::<i64>() {
+            if n < 0 {
+                return Err(ParseError::Syntax {
+                    line: line_no,
+                    message: format!("Negative static dimension `{n}` in `{full_type}`"),
+                });
+            }
+            prod = prod
+                .checked_mul(n.max(1))
+                .ok_or_else(|| ParseError::Syntax {
+                    line: line_no,
+                    message: format!("Tensor dimension product overflow in `{full_type}`"),
+                })?;
+            if prod > TensorType::MAX_TENSOR_ELEMENTS {
+                return Err(ParseError::Syntax {
+                    line: line_no,
+                    message: format!(
+                        "Tensor element count {prod} exceeds limit ({}) in `{full_type}`",
+                        TensorType::MAX_TENSOR_ELEMENTS
+                    ),
+                });
+            }
+            shape.push(Dim::Static(n));
+        } else {
+            shape.push(Dim::Symbolic(dim_tok.to_string()));
+        }
+    }
+    Ok(shape)
+}
+
+fn parse_type_inner(s: &str, line_no: usize, depth: usize) -> Result<Type, ParseError> {
+    if depth > MAX_TYPE_ATTR_DEPTH {
+        return Err(ParseError::Syntax {
+            line: line_no,
+            message: format!("Type nesting depth exceeds limit ({MAX_TYPE_ATTR_DEPTH})"),
+        });
+    }
     let s = s.trim();
     if let Some(after_open) = s.strip_prefix('(') {
         let close =
@@ -1206,7 +1277,7 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
         let mut inputs = Vec::new();
         for item in split_top_level(args_inner, ',') {
             if !item.trim().is_empty() {
-                inputs.push(parse_type(item.trim(), line_no)?);
+                inputs.push(parse_type_inner(item.trim(), line_no, depth + 1)?);
             }
         }
         let rest = s[close + 1..].trim();
@@ -1220,11 +1291,11 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
             let inner = &after_arrow[1..after_arrow.len() - 1];
             for item in split_top_level(inner, ',') {
                 if !item.trim().is_empty() {
-                    results.push(parse_type(item.trim(), line_no)?);
+                    results.push(parse_type_inner(item.trim(), line_no, depth + 1)?);
                 }
             }
         } else if !after_arrow.is_empty() {
-            results.push(parse_type(after_arrow, line_no)?);
+            results.push(parse_type_inner(after_arrow, line_no, depth + 1)?);
         }
         return Ok(Type::Function { inputs, results });
     }
@@ -1234,7 +1305,7 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
         for item in split_top_level(inner, ',') {
             let trimmed = item.trim();
             if !trimmed.is_empty() {
-                elems.push(parse_type(trimmed, line_no)?);
+                elems.push(parse_type_inner(trimmed, line_no, depth + 1)?);
             }
         }
         return Ok(Type::Tuple(elems));
@@ -1252,19 +1323,7 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
         if let Some(q_idx) = inner.find("!quant.uniform<") {
             let dims_prefix = &inner[..q_idx];
             let quant_part = &inner[q_idx..];
-            let mut shape = Vec::new();
-            for dim_tok in dims_prefix.trim_end_matches('x').split('x') {
-                if dim_tok.is_empty() {
-                    continue;
-                }
-                if dim_tok == "?" {
-                    shape.push(Dim::Dynamic);
-                } else if let Ok(n) = dim_tok.parse::<i64>() {
-                    shape.push(Dim::Static(n));
-                } else {
-                    shape.push(Dim::Symbolic(dim_tok.to_string()));
-                }
-            }
+            let shape = parse_type_dims(dims_prefix.trim_end_matches('x').split('x'), line_no, s)?;
             let dtype = parse_dtype(quant_part);
             return Ok(Type::Tensor(TensorType {
                 shape,
@@ -1284,38 +1343,11 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
             line: line_no,
             message: format!("Unknown tensor element type `{dtype_str}` in `{s}`"),
         })?;
-        let mut shape = Vec::with_capacity(tokens.len().saturating_sub(1));
-        let mut prod = 1i64;
-        for &dim_tok in &tokens[..tokens.len().saturating_sub(1)] {
-            if dim_tok == "?" {
-                shape.push(Dim::Dynamic);
-            } else if let Ok(n) = dim_tok.parse::<i64>() {
-                if n < 0 {
-                    return Err(ParseError::Syntax {
-                        line: line_no,
-                        message: format!("Negative static dimension `{n}` in `{s}`"),
-                    });
-                }
-                prod = prod
-                    .checked_mul(n.max(1))
-                    .ok_or_else(|| ParseError::Syntax {
-                        line: line_no,
-                        message: format!("Tensor dimension product overflow in `{s}`"),
-                    })?;
-                if prod > TensorType::MAX_TENSOR_ELEMENTS {
-                    return Err(ParseError::Syntax {
-                        line: line_no,
-                        message: format!(
-                            "Tensor element count {prod} exceeds limit ({}) in `{s}`",
-                            TensorType::MAX_TENSOR_ELEMENTS
-                        ),
-                    });
-                }
-                shape.push(Dim::Static(n));
-            } else {
-                shape.push(Dim::Symbolic(dim_tok.to_string()));
-            }
-        }
+        let shape = parse_type_dims(
+            tokens[..tokens.len().saturating_sub(1)].iter().copied(),
+            line_no,
+            s,
+        )?;
         return Ok(Type::Tensor(TensorType {
             shape,
             dtype,

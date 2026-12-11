@@ -481,7 +481,10 @@ fn emit_rust_loop_stmt(
 ) -> Result<()> {
     let pad = "    ".repeat(indent);
     match stmt {
-        LoopStmt::Comment(c) => writeln!(out, "{pad}// {c}")?,
+        LoopStmt::Comment(c) => {
+            let safe = crate::codegen::sanitize_comment(c);
+            writeln!(out, "{pad}// {safe}")?;
+        }
         LoopStmt::Alloc { name, len } if name != ret_name => {
             writeln!(out, "{pad}let mut {name} = [0.0_f32; {len}];")?;
         }

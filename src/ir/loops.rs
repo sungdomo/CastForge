@@ -88,7 +88,13 @@ impl fmt::Display for LoopModule {
 fn fmt_stmt(f: &mut fmt::Formatter<'_>, stmt: &LoopStmt, indent: usize) -> fmt::Result {
     let pad = "  ".repeat(indent);
     match stmt {
-        LoopStmt::Comment(c) => writeln!(f, "{pad}// {c}"),
+        LoopStmt::Comment(c) => {
+            let safe: String = c
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            writeln!(f, "{pad}// {safe}")
+        }
         LoopStmt::Alloc { name, len } => writeln!(f, "{pad}alloc {name}: f32[{len}]"),
         LoopStmt::For {
             var,

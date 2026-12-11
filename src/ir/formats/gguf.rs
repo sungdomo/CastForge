@@ -77,7 +77,7 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
     for _ in 0..kv_count {
         let key = read_gguf_string(bytes, &mut cursor)?;
         let val_ty = read_u32(bytes, &mut cursor)?;
-        let str_val = skip_or_read_gguf_val(bytes, &mut cursor, val_ty)?;
+        let str_val = skip_or_read_gguf_val(bytes, &mut cursor, val_ty, 0)?;
         if key == "general.name"
             && let Some(s) = str_val
         {
@@ -85,8 +85,10 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
         } else if key == "general.alignment"
             && let Some(s) = str_val
             && let Ok(a) = s.parse::<usize>()
-            && a.is_power_of_two()
         {
+            if !a.is_power_of_two() || a > (1 << 20) {
+                bail!("GGUF general.alignment {a} is invalid or exceeds 1 MiB");
+            }
             alignment = a;
         }
     }
@@ -121,7 +123,8 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
             raw_dims.push(1);
         }
         let ggml_type = GgmlType::from_u32(read_u32(bytes, &mut cursor)?)?;
-        let offset = read_u64(bytes, &mut cursor)? as usize;
+        let offset_u64 = read_u64(bytes, &mut cursor)?;
+        let offset = usize::try_from(offset_u64).context("GGUF tensor offset overflows usize")?;
         infos.push(GgufTensorInfo {
             name,
             shape: raw_dims,
@@ -130,16 +133,20 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
         });
     }
 
-    let data_base = cursor.div_ceil(alignment) * alignment;
+    let data_base = cursor
+        .checked_next_multiple_of(alignment)
+        .ok_or_else(|| anyhow!("GGUF alignment overflow"))?;
     let mut decoded_tensors: Vec<(GgufTensorInfo, Vec<f32>)> = Vec::with_capacity(infos.len());
     for info in infos {
-        let num_elems: usize = info
-            .shape
-            .iter()
-            .map(|&d| d.max(1) as usize)
-            .product::<usize>()
-            .max(1);
-        let start = data_base + info.offset;
+        let mut num_elems: usize = 1;
+        for &d in &info.shape {
+            num_elems = num_elems
+                .checked_mul(d.max(1) as usize)
+                .ok_or_else(|| anyhow!("GGUF tensor `{}` element count overflow", info.name))?;
+        }
+        let start = data_base
+            .checked_add(info.offset)
+            .ok_or_else(|| anyhow!("GGUF tensor `{}` offset overflow", info.name))?;
         let vals = decode_ggml_tensor(bytes, start, num_elems, info.ggml_type)?;
         decoded_tensors.push((info, vals));
     }
@@ -430,7 +437,18 @@ fn write_gguf_string(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn skip_or_read_gguf_val(bytes: &[u8], cursor: &mut usize, val_ty: u32) -> Result<Option<String>> {
+const MAX_GGUF_ARRAY_DEPTH: usize = 32;
+const MAX_GGUF_ARRAY_LEN: usize = 1_000_000;
+
+fn skip_or_read_gguf_val(
+    bytes: &[u8],
+    cursor: &mut usize,
+    val_ty: u32,
+    depth: usize,
+) -> Result<Option<String>> {
+    if depth > MAX_GGUF_ARRAY_DEPTH {
+        bail!("GGUF metadata array nesting exceeds max depth ({MAX_GGUF_ARRAY_DEPTH})");
+    }
     match val_ty {
         0 | 1 | 7 => {
             if *cursor + 1 > bytes.len() {
@@ -453,9 +471,13 @@ fn skip_or_read_gguf_val(bytes: &[u8], cursor: &mut usize, val_ty: u32) -> Resul
         8 => Ok(Some(read_gguf_string(bytes, cursor)?)),
         9 => {
             let elem_ty = read_u32(bytes, cursor)?;
-            let len = read_u64(bytes, cursor)? as usize;
+            let len_u64 = read_u64(bytes, cursor)?;
+            let len = usize::try_from(len_u64).context("GGUF array length overflows usize")?;
+            if len > MAX_GGUF_ARRAY_LEN {
+                bail!("GGUF metadata array length {len} exceeds safety limit");
+            }
             for _ in 0..len {
-                let _ = skip_or_read_gguf_val(bytes, cursor, elem_ty)?;
+                let _ = skip_or_read_gguf_val(bytes, cursor, elem_ty, depth + 1)?;
             }
             Ok(None)
         }
@@ -467,6 +489,12 @@ fn skip_or_read_gguf_val(bytes: &[u8], cursor: &mut usize, val_ty: u32) -> Resul
     }
 }
 
+fn checked_gguf_end(start: usize, byte_len: usize) -> Result<usize> {
+    start
+        .checked_add(byte_len)
+        .ok_or_else(|| anyhow!("GGUF tensor slice end overflows usize"))
+}
+
 fn decode_ggml_tensor(
     bytes: &[u8],
     start: usize,
@@ -475,9 +503,12 @@ fn decode_ggml_tensor(
 ) -> Result<Vec<f32>> {
     match ggml_type {
         GgmlType::F32 => {
-            let byte_len = num_elems * 4;
+            let byte_len = num_elems
+                .checked_mul(4)
+                .ok_or_else(|| anyhow!("GGUF F32 tensor byte length overflow"))?;
+            let end = checked_gguf_end(start, byte_len)?;
             let raw = bytes
-                .get(start..start + byte_len)
+                .get(start..end)
                 .ok_or_else(|| anyhow!("GGUF F32 tensor data out of bounds"))?;
             Ok(raw
                 .as_chunks::<4>()
@@ -487,9 +518,12 @@ fn decode_ggml_tensor(
                 .collect())
         }
         GgmlType::F16 => {
-            let byte_len = num_elems * 2;
+            let byte_len = num_elems
+                .checked_mul(2)
+                .ok_or_else(|| anyhow!("GGUF F16 tensor byte length overflow"))?;
+            let end = checked_gguf_end(start, byte_len)?;
             let raw = bytes
-                .get(start..start + byte_len)
+                .get(start..end)
                 .ok_or_else(|| anyhow!("GGUF F16 tensor data out of bounds"))?;
             Ok(raw
                 .as_chunks::<2>()
@@ -499,9 +533,12 @@ fn decode_ggml_tensor(
                 .collect())
         }
         GgmlType::BF16 => {
-            let byte_len = num_elems * 2;
+            let byte_len = num_elems
+                .checked_mul(2)
+                .ok_or_else(|| anyhow!("GGUF BF16 tensor byte length overflow"))?;
+            let end = checked_gguf_end(start, byte_len)?;
             let raw = bytes
-                .get(start..start + byte_len)
+                .get(start..end)
                 .ok_or_else(|| anyhow!("GGUF BF16 tensor data out of bounds"))?;
             Ok(raw
                 .as_chunks::<2>()
@@ -513,8 +550,12 @@ fn decode_ggml_tensor(
         GgmlType::Q4_0 => {
             // Q4_0 block: 2-byte f16 scale + 16 packed nibble-pair bytes = 18 bytes per 32 elems
             let blocks = num_elems.div_ceil(32);
+            let byte_len = blocks
+                .checked_mul(18)
+                .ok_or_else(|| anyhow!("GGUF Q4_0 tensor byte length overflow"))?;
+            let end = checked_gguf_end(start, byte_len)?;
             let raw = bytes
-                .get(start..start + blocks * 18)
+                .get(start..end)
                 .ok_or_else(|| anyhow!("GGUF Q4_0 tensor data out of bounds"))?;
             let mut out = Vec::with_capacity(num_elems);
             for blk in raw.as_chunks::<18>().0 {
@@ -535,8 +576,12 @@ fn decode_ggml_tensor(
         GgmlType::Q8_0 => {
             // Q8_0 block: 2-byte f16 scale + 32 x i8 quants = 34 bytes per 32 elements
             let blocks = num_elems.div_ceil(32);
+            let byte_len = blocks
+                .checked_mul(34)
+                .ok_or_else(|| anyhow!("GGUF Q8_0 tensor byte length overflow"))?;
+            let end = checked_gguf_end(start, byte_len)?;
             let raw = bytes
-                .get(start..start + blocks * 34)
+                .get(start..end)
                 .ok_or_else(|| anyhow!("GGUF Q8_0 tensor data out of bounds"))?;
             let mut out = Vec::with_capacity(num_elems);
             for blk in raw.as_chunks::<34>().0 {
