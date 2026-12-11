@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`lhs_contracting_dimensions`), and N-D `reverse` lowering.
 - Split monolithic `commercial_readiness_tests.rs` into domain-focused suites
   (`ffi_security_io_tests.rs`, `serving_kv_cache_tests.rs`, `serving_compiler_passes_tests.rs`),
-  added per-module unit tests, live multi-shape DAG fuzzing, `deny.toml`, and Miri FFI CI.
+  added per-module unit tests, live multi-shape DAG fuzzing, and `deny.toml`.
 
 ### Changed
 - Dropped MSVC / Windows support; CI and release packaging target Linux and macOS.
