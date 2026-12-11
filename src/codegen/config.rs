@@ -173,6 +173,23 @@ impl crate::ir::Translator for MemoryPlanTranslator {
 }
 
 pub(crate) const STACK_ARENA_MAX_ELEMS: usize = 65_536;
+pub(crate) const MAX_INLINE_CONST_ELEMS: usize = 65_536;
+
+pub(crate) fn splat_f32_attr(attr: &Attribute) -> Option<f32> {
+    match attr {
+        Attribute::DenseElements { raw_literal, .. } => {
+            let trimmed = raw_literal.trim();
+            if !trimmed.contains('[') {
+                trimmed.parse::<f32>().ok()
+            } else {
+                None
+            }
+        }
+        Attribute::Float(f) => Some(*f as f32),
+        Attribute::Int(i) => Some(*i as f32),
+        _ => None,
+    }
+}
 
 pub(crate) fn is_codegen_reserved_word(s: &str) -> bool {
     matches!(

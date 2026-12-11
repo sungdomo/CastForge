@@ -9,9 +9,10 @@ use super::c_composites::{
     emit_c_qmatmul, emit_c_residual_rmsnorm,
 };
 use crate::codegen::{
-    GemmLoopOrder, STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig, build_function_memory_plan,
-    build_memory_plan, compute_strides, conv2d_params, format_c_f32, matmul_dims_ex,
-    sanitize_ident, scatter_update_kind, tensor_len, tensor_shape_dims, value_ident,
+    GemmLoopOrder, MAX_INLINE_CONST_ELEMS, STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig,
+    build_function_memory_plan, build_memory_plan, compute_strides, conv2d_params, format_c_f32,
+    matmul_dims_ex, sanitize_ident, scatter_update_kind, splat_f32_attr, tensor_len,
+    tensor_shape_dims, value_ident,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -42,14 +43,16 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
         {
             return module.blocks[blk_id].ops.iter().any(|&op_id| {
                 let op = &module.ops[op_id];
-                !op.is_op("stablehlo", "constant")
-                    && op.results.first().is_some_and(|&rv| {
-                        fn_plan
-                            .allocation_for(rv)
-                            .and_then(|a| a.arena_slot)
-                            .is_none()
-                            && tensor_len(module, rv) > STACK_ARENA_MAX_ELEMS
-                    })
+                op.results.first().is_some_and(|&rv| {
+                    if op.is_op("stablehlo", "constant") {
+                        return tensor_len(module, rv) > MAX_INLINE_CONST_ELEMS;
+                    }
+                    fn_plan
+                        .allocation_for(rv)
+                        .and_then(|a| a.arena_slot)
+                        .is_none()
+                        && tensor_len(module, rv) > STACK_ARENA_MAX_ELEMS
+                })
             });
         }
         false
@@ -275,10 +278,47 @@ fn emit_c_func(
                 .as_tensor()
                 .ok_or_else(|| anyhow!("constant without tensor type"))?;
             let val_attr = op.attributes.get("value");
+            if res_len > MAX_INLINE_CONST_ELEMS {
+                if !matches!(t_ty.dtype, DType::QuantUniform { .. })
+                    && let Some(splat) = val_attr.and_then(splat_f32_attr)
+                {
+                    writeln!(
+                        out,
+                        "    float* {res_name} = (float*)calloc({res_len}, sizeof(float));"
+                    )?;
+                    writeln!(out, "    if (!{res_name}) {{")?;
+                    for prev in heap_temps.iter().rev() {
+                        writeln!(out, "        free({prev});")?;
+                    }
+                    if heap_arena {
+                        writeln!(out, "        free(arena);")?;
+                    }
+                    writeln!(out, "        return;")?;
+                    writeln!(out, "    }}")?;
+                    if splat != 0.0 || splat.is_sign_negative() {
+                        let s = format_c_f32(splat);
+                        writeln!(
+                            out,
+                            "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {s};"
+                        )?;
+                    }
+                    heap_temps.push(res_name.clone());
+                    continue;
+                }
+                bail!(
+                    "Constant `{res_name}` ({res_len} elements) exceeds inline C99 codegen \
+                     limit ({MAX_INLINE_CONST_ELEMS})"
+                );
+            }
             if let DType::QuantUniform { .. } = &t_ty.dtype {
-                let q_vals = val_attr
-                    .and_then(|a| module.tensor_store.resolve_i8_attr(a, res_len))
-                    .unwrap_or_else(|| vec![0; res_len]);
+                let resolved =
+                    val_attr.and_then(|a| module.tensor_store.resolve_i8_attr(a, res_len));
+                if resolved.is_none()
+                    && let Some(Attribute::TensorRef { key, .. }) = val_attr
+                {
+                    bail!("Unresolved external weight resource `{key}`");
+                }
+                let q_vals = resolved.unwrap_or_else(|| vec![0; res_len]);
                 let elems: Vec<String> = q_vals.iter().map(|v| v.to_string()).collect();
                 writeln!(
                     out,
@@ -286,9 +326,14 @@ fn emit_c_func(
                     elems.join(", ")
                 )?;
             } else {
-                let vals = val_attr
-                    .and_then(|a| module.tensor_store.resolve_f32_attr(a, res_len))
-                    .unwrap_or_else(|| vec![0.0; res_len]);
+                let resolved =
+                    val_attr.and_then(|a| module.tensor_store.resolve_f32_attr(a, res_len));
+                if resolved.is_none()
+                    && let Some(Attribute::TensorRef { key, .. }) = val_attr
+                {
+                    bail!("Unresolved external weight resource `{key}`");
+                }
+                let vals = resolved.unwrap_or_else(|| vec![0.0; res_len]);
                 let elems: Vec<String> = vals.iter().map(|v| format_c_f32(*v)).collect();
                 writeln!(
                     out,

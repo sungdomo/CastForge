@@ -6,10 +6,10 @@ use super::rust_composites::{
     emit_rust_layernorm, emit_rust_qmatmul, emit_rust_residual_rmsnorm,
 };
 use crate::codegen::{
-    GemmLoopOrder, MemoryPlan, STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig,
-    build_function_memory_plan, build_memory_plan, compute_strides, conv2d_params, format_rust_f32,
-    matmul_dims_ex, sanitize_ident, scatter_update_kind, tensor_len, tensor_shape_dims,
-    value_ident,
+    GemmLoopOrder, MAX_INLINE_CONST_ELEMS, MemoryPlan, STACK_ARENA_MAX_ELEMS, SimdIsa,
+    TargetConfig, build_function_memory_plan, build_memory_plan, compute_strides, conv2d_params,
+    format_rust_f32, matmul_dims_ex, sanitize_ident, scatter_update_kind, splat_f32_attr,
+    tensor_len, tensor_shape_dims, value_ident,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -270,10 +270,29 @@ fn emit_rust_func(
                 .ok_or_else(|| anyhow!("constant without tensor type"))?;
             let val_attr = op.attributes.get("value");
 
+            if res_len > MAX_INLINE_CONST_ELEMS {
+                if !matches!(t_ty.dtype, DType::QuantUniform { .. })
+                    && let Some(splat) = val_attr.and_then(splat_f32_attr)
+                {
+                    let lit = format_rust_f32(splat);
+                    writeln!(out, "    let {res_name} = vec![{lit}; {res_len}];")?;
+                    continue;
+                }
+                bail!(
+                    "Constant `{res_name}` ({res_len} elements) exceeds inline Rust codegen \
+                     limit ({MAX_INLINE_CONST_ELEMS})"
+                );
+            }
+
             if let DType::QuantUniform { .. } = &t_ty.dtype {
-                let q_vals = val_attr
-                    .and_then(|a| module.tensor_store.resolve_i8_attr(a, res_len))
-                    .unwrap_or_else(|| vec![0; res_len]);
+                let resolved =
+                    val_attr.and_then(|a| module.tensor_store.resolve_i8_attr(a, res_len));
+                if resolved.is_none()
+                    && let Some(Attribute::TensorRef { key, .. }) = val_attr
+                {
+                    bail!("Unresolved external weight resource `{key}`");
+                }
+                let q_vals = resolved.unwrap_or_else(|| vec![0; res_len]);
                 let elems: Vec<String> = q_vals.iter().map(|v| v.to_string()).collect();
                 writeln!(
                     out,
@@ -281,9 +300,14 @@ fn emit_rust_func(
                     elems.join(", ")
                 )?;
             } else {
-                let vals = val_attr
-                    .and_then(|a| module.tensor_store.resolve_f32_attr(a, res_len))
-                    .unwrap_or_else(|| vec![0.0; res_len]);
+                let resolved =
+                    val_attr.and_then(|a| module.tensor_store.resolve_f32_attr(a, res_len));
+                if resolved.is_none()
+                    && let Some(Attribute::TensorRef { key, .. }) = val_attr
+                {
+                    bail!("Unresolved external weight resource `{key}`");
+                }
+                let vals = resolved.unwrap_or_else(|| vec![0.0; res_len]);
                 let elems: Vec<String> = vals.iter().map(|v| format_rust_f32(*v)).collect();
                 writeln!(
                     out,

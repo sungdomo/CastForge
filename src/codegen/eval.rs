@@ -2,12 +2,16 @@
 //! pass bisection engine (`verify_module_numerics`, `bisect_module_snapshots`).
 
 use crate::codegen::{
-    compute_strides, conv2d_params, scatter_update_kind, tensor_len, tensor_shape_dims,
+    compute_strides, conv2d_params, scatter_update_kind, splat_f32_attr, tensor_len,
+    tensor_shape_dims,
 };
-use crate::ir::{DType, Module, OpId, Operation, ValueId};
+use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
 use crate::stablehlo::StableHloOp;
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
+
+const MAX_EVAL_CALL_DEPTH: usize = 64;
+const MAX_WHILE_ITERS: usize = 1024;
 
 /// Numerical comparison report between two IR evaluations (e.g. before vs. after optimization).
 #[derive(Debug, Clone)]
@@ -187,6 +191,15 @@ pub fn evaluate_function(
     fn_op_id: OpId,
     inputs: &[Vec<f32>],
 ) -> Result<Vec<Vec<f32>>> {
+    evaluate_function_inner(module, fn_op_id, inputs, 0)
+}
+
+fn evaluate_function_inner(
+    module: &Module,
+    fn_op_id: OpId,
+    inputs: &[Vec<f32>],
+    depth: usize,
+) -> Result<Vec<Vec<f32>>> {
     let fn_op = &module.ops[fn_op_id];
     let reg_id = fn_op.regions[0];
     let blk_id = module.regions[reg_id].blocks[0];
@@ -202,7 +215,7 @@ pub fn evaluate_function(
 
     let mut env: HashMap<ValueId, Vec<f32>> = HashMap::new();
     let mut q_env: HashMap<ValueId, Vec<i8>> = HashMap::new();
-    evaluate_region(module, reg_id, inputs, &mut env, &mut q_env)
+    evaluate_region(module, reg_id, inputs, &mut env, &mut q_env, depth)
 }
 
 fn evaluate_region(
@@ -211,6 +224,7 @@ fn evaluate_region(
     inputs: &[Vec<f32>],
     env: &mut HashMap<ValueId, Vec<f32>>,
     q_env: &mut HashMap<ValueId, Vec<i8>>,
+    depth: usize,
 ) -> Result<Vec<Vec<f32>>> {
     let blk_id = module.regions[reg_id].blocks[0];
     let block = &module.blocks[blk_id];
@@ -245,16 +259,21 @@ fn evaluate_region(
                         .unwrap_or_else(|| vec![0.0; tensor_len(module, v)])
                 })
                 .collect();
-            for _step in 0..64 {
-                let cond_out = evaluate_region(module, cond_reg, &state, env, q_env)?;
+            let mut terminated = false;
+            for _step in 0..MAX_WHILE_ITERS {
+                let cond_out = evaluate_region(module, cond_reg, &state, env, q_env, depth)?;
                 let keep_going = cond_out
                     .first()
                     .and_then(|v| v.first())
                     .is_some_and(|&c| c > 0.5);
                 if !keep_going {
+                    terminated = true;
                     break;
                 }
-                state = evaluate_region(module, body_reg, &state, env, q_env)?;
+                state = evaluate_region(module, body_reg, &state, env, q_env, depth)?;
+            }
+            if !terminated {
+                bail!("stablehlo.while exceeded maximum iteration limit ({MAX_WHILE_ITERS})");
             }
             for (&res_id, vec_val) in op.results.iter().zip(state) {
                 env.insert(res_id, vec_val);
@@ -272,7 +291,8 @@ fn evaluate_region(
             } else {
                 (idx_val.round() as usize).min(op.regions.len() - 1)
             };
-            let branch_outs = evaluate_region(module, op.regions[branch_idx], &[], env, q_env)?;
+            let branch_outs =
+                evaluate_region(module, op.regions[branch_idx], &[], env, q_env, depth)?;
             for (&res_id, vec_val) in op.results.iter().zip(branch_outs) {
                 env.insert(res_id, vec_val);
             }
@@ -292,12 +312,18 @@ fn evaluate_region(
                     .and_then(|a| a.as_str())
                     == Some(callee_sym)
             }) {
+                if depth >= MAX_EVAL_CALL_DEPTH {
+                    bail!(
+                        "Evaluator exceeded maximum call depth ({MAX_EVAL_CALL_DEPTH}) calling \
+                         `@{callee_sym}`"
+                    );
+                }
                 let call_args: Vec<Vec<f32>> = op
                     .operands
                     .iter()
                     .map(|&v| env.get(&v).cloned().unwrap_or_default())
                     .collect();
-                let call_outs = evaluate_function(module, callee_id, &call_args)?;
+                let call_outs = evaluate_function_inner(module, callee_id, &call_args, depth + 1)?;
                 for (&res_id, out_vec) in op.results.iter().zip(call_outs) {
                     env.insert(res_id, out_vec);
                 }
@@ -323,9 +349,14 @@ fn evaluate_region(
                 scale, zero_point, ..
             } = &t_ty.dtype
             {
-                let q_vals = val_attr
-                    .and_then(|a| module.tensor_store.resolve_i8_attr(a, res_len))
-                    .unwrap_or_else(|| vec![0; res_len]);
+                let resolved =
+                    val_attr.and_then(|a| module.tensor_store.resolve_i8_attr(a, res_len));
+                if resolved.is_none()
+                    && let Some(Attribute::TensorRef { key, .. }) = val_attr
+                {
+                    bail!("Unresolved external weight resource `{key}`");
+                }
+                let q_vals = resolved.unwrap_or_else(|| vec![0; res_len]);
                 let sc = scale.parse::<f32>().unwrap_or(1.0);
                 let zp = *zero_point;
                 let deq: Vec<f32> = q_vals
@@ -335,8 +366,15 @@ fn evaluate_region(
                 q_env.insert(res_val, q_vals);
                 env.insert(res_val, deq);
             } else {
-                let vals = val_attr
-                    .and_then(|a| module.tensor_store.resolve_f32_attr(a, res_len))
+                let resolved =
+                    val_attr.and_then(|a| module.tensor_store.resolve_f32_attr(a, res_len));
+                if resolved.is_none()
+                    && let Some(Attribute::TensorRef { key, .. }) = val_attr
+                {
+                    bail!("Unresolved external weight resource `{key}`");
+                }
+                let vals = resolved
+                    .or_else(|| val_attr.and_then(splat_f32_attr).map(|s| vec![s; res_len]))
                     .unwrap_or_else(|| vec![0.0; res_len]);
                 env.insert(res_val, vals);
             }

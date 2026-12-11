@@ -995,3 +995,282 @@ fn test_phase5_parser_strict_verifier_element_limit_and_pass_options() {
     assert!(PassManager::from_pipeline_str(&reg, "cse(bits=4)").is_err());
     assert!(PassManager::from_pipeline_str(&reg, "quantize(tile_m=16)").is_err());
 }
+
+#[test]
+fn test_phase8_giant_splat_const_unresolved_resource_eval_guards_and_strict_arity() {
+    use castforge::codegen::{CodegenTarget, evaluate_module, generate_code};
+    use castforge::ir::{
+        Attribute, Block, DType, Dim, Location, OpName, Region, TensorType, Type, Value, ValueDef,
+        VerifyError,
+    };
+    use std::process::Command;
+
+    // 1. Giant splat constant (> 65_536 elements) emits compact codegen and compiles cleanly
+    let splat_mlir = concat!(
+        "module @giant_splat {\n",
+        "  func.func @forward(%x: tensor<1xf32>) -> tensor<1xf32> {\n",
+        "    %c = stablehlo.constant dense<0.5> : tensor<100000xf32>\n",
+        "    %z = stablehlo.constant dense<0.0> : tensor<f32>\n",
+        "    %r = stablehlo.reduce %c, %z {dimensions = [0], reducer = \"stablehlo.add\"} ",
+        ": (tensor<100000xf32>, tensor<f32>) -> tensor<1xf32>\n",
+        "    %out = stablehlo.add %r, %x : tensor<1xf32>\n",
+        "    func.return %out : tensor<1xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let splat_mod = parse_mlir(splat_mlir).expect("parse giant splat");
+    let c_splat = generate_code(&splat_mod, CodegenTarget::C).expect("c splat");
+    let rs_splat = generate_code(&splat_mod, CodegenTarget::Rust).expect("rs splat");
+    assert!(c_splat.len() < 4096, "C source bloated: {}", c_splat.len());
+    assert!(
+        rs_splat.len() < 4096,
+        "Rust source bloated: {}",
+        rs_splat.len()
+    );
+    assert!(c_splat.contains("calloc(100000"));
+    assert!(c_splat.contains("free("));
+    assert!(rs_splat.contains("vec![0.5_f32; 100000]"));
+    let eval_splat = evaluate_module(&splat_mod, &[vec![2.0]]).expect("eval giant splat");
+    assert!((eval_splat[0][0] - 50_002.0).abs() < 1e-2);
+
+    let pid = std::process::id();
+    if Command::new("cc").arg("--version").output().is_ok() {
+        let c_file = std::env::temp_dir().join(format!("cf_p8_splat_{pid}.c"));
+        let obj_file = std::env::temp_dir().join(format!("cf_p8_splat_{pid}.o"));
+        std::fs::write(&c_file, &c_splat).expect("write c splat");
+        let comp = Command::new("cc")
+            .args([
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Werror",
+                "-c",
+                "-o",
+                obj_file.to_str().expect("obj"),
+                c_file.to_str().expect("c"),
+            ])
+            .output()
+            .expect("compile c splat");
+        let _ = std::fs::remove_file(&c_file);
+        let _ = std::fs::remove_file(&obj_file);
+        assert!(
+            comp.status.success(),
+            "cc failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+    }
+    if Command::new("rustc").arg("--version").output().is_ok() {
+        let rs_file = std::env::temp_dir().join(format!("cf_p8_splat_{pid}.rs"));
+        let rlib_file = std::env::temp_dir().join(format!("libcf_p8_splat_{pid}.rlib"));
+        std::fs::write(&rs_file, &rs_splat).expect("write rs splat");
+        let comp = Command::new("rustc")
+            .args([
+                "--crate-type",
+                "lib",
+                "--edition",
+                "2021",
+                "-D",
+                "warnings",
+                "-o",
+                rlib_file.to_str().expect("rlib"),
+                rs_file.to_str().expect("rs"),
+            ])
+            .output()
+            .expect("compile rs splat");
+        let _ = std::fs::remove_file(&rs_file);
+        let _ = std::fs::remove_file(&rlib_file);
+        assert!(
+            comp.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+    }
+
+    // 2. Unresolved dense_resource fails explicitly in C, Rust, and evaluator
+    let missing_res_mlir = concat!(
+        "module @missing_weight {\n",
+        "  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %w = stablehlo.constant dense_resource<missing_w> : tensor<4xf32>\n",
+        "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+        "    func.return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let missing_mod = parse_mlir(missing_res_mlir).expect("parse missing_weight");
+    assert!(generate_code(&missing_mod, CodegenTarget::C).is_err());
+    assert!(generate_code(&missing_mod, CodegenTarget::Rust).is_err());
+    assert!(evaluate_module(&missing_mod, &[vec![1.0; 4]]).is_err());
+
+    // 3. Evaluator recursive call depth limit
+    let rec_mlir = concat!(
+        "module @recurse {\n",
+        "  func.func @f(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    %y = func.call @f(%x) : (tensor<2xf32>) -> tensor<2xf32>\n",
+        "    func.return %y : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let rec_mod = parse_mlir(rec_mlir).expect("parse recurse");
+    let rec_err = evaluate_module(&rec_mod, &[vec![1.0, 2.0]]).expect_err("recursion fails");
+    assert!(rec_err.to_string().contains("maximum call depth"));
+
+    // 4. Evaluator while-loop iteration limit rejects non-terminating loop
+    let base_while_mlir = concat!(
+        "module @inf_while {\n",
+        "  func.func @f(%x: tensor<1xf32>) -> tensor<1xf32> {\n",
+        "    func.return %x : tensor<1xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let mut while_mod = parse_mlir(base_while_mlir).expect("parse base while");
+    let fn_id = while_mod.functions()[0];
+    let fn_blk = while_mod.regions[while_mod.ops[fn_id].regions[0]].blocks[0];
+    let x_arg = while_mod.blocks[fn_blk].arguments[0];
+    let ty_1 = while_mod.values[x_arg].ty.clone();
+    let ty_cond = Type::Tensor(TensorType::new(vec![Dim::Static(1)], DType::I1));
+
+    let base_reg = while_mod.ops[fn_id].regions[0];
+    let cond_reg = while_mod.regions.insert(Region {
+        id: base_reg,
+        blocks: Vec::new(),
+    });
+    let cond_blk = while_mod.blocks.insert(Block {
+        id: fn_blk,
+        label: None,
+        arguments: Vec::new(),
+        ops: Vec::new(),
+    });
+    while_mod.blocks[cond_blk].id = cond_blk;
+    while_mod.regions[cond_reg].id = cond_reg;
+    while_mod.regions[cond_reg].blocks.push(cond_blk);
+    let c_arg = while_mod.values.insert(Value {
+        id: x_arg,
+        ty: ty_1.clone(),
+        def: ValueDef::BlockArgument {
+            block: cond_blk,
+            index: 0,
+        },
+        ssa_name: None,
+    });
+    while_mod.values[c_arg].id = c_arg;
+    while_mod.blocks[cond_blk].arguments.push(c_arg);
+    let mut true_attrs = indexmap::IndexMap::new();
+    true_attrs.insert(
+        "value".to_string(),
+        Attribute::DenseElements {
+            ty: TensorType::new(vec![Dim::Static(1)], DType::F32),
+            raw_literal: "1.0".to_string(),
+        },
+    );
+    let c_true = while_mod.add_operation(
+        cond_blk,
+        OpName::new("stablehlo", "constant"),
+        smallvec::SmallVec::new(),
+        vec![(None, ty_cond)],
+        true_attrs,
+        Vec::new(),
+        true,
+        Location::Unknown,
+    );
+    let true_val = while_mod.ops[c_true].results[0];
+    while_mod.add_operation(
+        cond_blk,
+        OpName::new("stablehlo", "return"),
+        smallvec::smallvec![true_val],
+        Vec::new(),
+        indexmap::IndexMap::new(),
+        Vec::new(),
+        true,
+        Location::Unknown,
+    );
+
+    let body_reg = while_mod.regions.insert(Region {
+        id: base_reg,
+        blocks: Vec::new(),
+    });
+    let body_blk = while_mod.blocks.insert(Block {
+        id: fn_blk,
+        label: None,
+        arguments: Vec::new(),
+        ops: Vec::new(),
+    });
+    while_mod.blocks[body_blk].id = body_blk;
+    while_mod.regions[body_reg].id = body_reg;
+    while_mod.regions[body_reg].blocks.push(body_blk);
+    let b_arg = while_mod.values.insert(Value {
+        id: x_arg,
+        ty: ty_1.clone(),
+        def: ValueDef::BlockArgument {
+            block: body_blk,
+            index: 0,
+        },
+        ssa_name: None,
+    });
+    while_mod.values[b_arg].id = b_arg;
+    while_mod.blocks[body_blk].arguments.push(b_arg);
+    while_mod.add_operation(
+        body_blk,
+        OpName::new("stablehlo", "return"),
+        smallvec::smallvec![b_arg],
+        Vec::new(),
+        indexmap::IndexMap::new(),
+        Vec::new(),
+        true,
+        Location::Unknown,
+    );
+
+    let w_op = while_mod.add_operation(
+        fn_blk,
+        OpName::new("stablehlo", "while"),
+        smallvec::smallvec![x_arg],
+        vec![(None, ty_1.clone())],
+        indexmap::IndexMap::new(),
+        vec![cond_reg, body_reg],
+        true,
+        Location::Unknown,
+    );
+    let w_res = while_mod.ops[w_op].results[0];
+    while_mod.blocks[fn_blk].ops.swap(0, 1);
+    let ret_op = while_mod.blocks[fn_blk].ops[1];
+    while_mod.ops[ret_op].operands = smallvec::smallvec![w_res];
+    let while_err = evaluate_module(&while_mod, &[vec![1.0]]).expect_err("infinite while fails");
+    assert!(while_err.to_string().contains("maximum iteration limit"));
+
+    // 5. verify_strict checks CallArityMismatch and OpArityMismatch
+    let mut arity_mod = rec_mod.clone();
+    let a_fn = arity_mod.functions()[0];
+    let a_blk = arity_mod.regions[arity_mod.ops[a_fn].regions[0]].blocks[0];
+    let a_call = arity_mod.blocks[a_blk].ops[0];
+    let a_x = arity_mod.blocks[a_blk].arguments[0];
+    arity_mod.ops[a_call].operands.push(a_x);
+    assert!(matches!(
+        arity_mod.verify_strict(),
+        Err(VerifyError::CallArityMismatch {
+            expected: 1,
+            got: 2,
+            ..
+        })
+    ));
+
+    let op_arity_mlir = concat!(
+        "module @bad_op_arity {\n",
+        "  func.func @f(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    %y = stablehlo.add %x, %x : tensor<2xf32>\n",
+        "    func.return %y : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let mut bad_op_mod = parse_mlir(op_arity_mlir).expect("parse op arity");
+    let o_fn = bad_op_mod.functions()[0];
+    let o_blk = bad_op_mod.regions[bad_op_mod.ops[o_fn].regions[0]].blocks[0];
+    let add_op = bad_op_mod.blocks[o_blk].ops[0];
+    bad_op_mod.ops[add_op].operands.pop();
+    assert!(matches!(
+        bad_op_mod.verify_strict(),
+        Err(VerifyError::OpArityMismatch {
+            expected: 2,
+            got: 1,
+            ..
+        })
+    ));
+}

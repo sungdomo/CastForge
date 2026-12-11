@@ -146,13 +146,7 @@ pub fn validate_multi_serde_group_size<T>(
     expected: usize,
     role: &str,
 ) -> Result<(), String> {
-    if group.len() != expected {
-        return Err(format!(
-            "MultiSerde {role} group length {} does not match expected {expected}",
-            group.len()
-        ));
-    }
-    Ok(())
+    super::mutable_loads::validate_multi_serde_group_arity(group.len(), expected, role)
 }
 
 /// Checks whether a `map.iter.opaque` kernel contains an accumulating `map.call_opaque`

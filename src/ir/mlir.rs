@@ -459,6 +459,20 @@ pub enum VerifyError {
 
     #[error("Call operation references undefined function `@{callee}`")]
     UnresolvedCallee { callee: String },
+
+    #[error("Call to `@{callee}` passes {got} operand(s), expected {expected}")]
+    CallArityMismatch {
+        callee: String,
+        expected: usize,
+        got: usize,
+    },
+
+    #[error("Operation `{op_name}` has {got} operand(s), expected {expected}")]
+    OpArityMismatch {
+        op_name: String,
+        expected: usize,
+        got: usize,
+    },
 }
 
 static MAX_TENSOR_ELEMENTS_LIMIT: std::sync::atomic::AtomicI64 =
@@ -1287,14 +1301,21 @@ impl Module {
     /// resolution.
     pub fn verify_strict(&self) -> Result<(), VerifyError> {
         self.verify()?;
-        let defined_funcs: std::collections::HashSet<&str> = self
+        let defined_funcs: std::collections::HashMap<&str, usize> = self
             .functions()
             .into_iter()
             .filter_map(|fn_id| {
-                self.ops
-                    .get(fn_id)
-                    .and_then(|op| op.attributes.get("sym_name"))
-                    .and_then(|a| a.as_str())
+                let op = self.ops.get(fn_id)?;
+                let name = op.attributes.get("sym_name").and_then(|a| a.as_str())?;
+                let arg_count = op
+                    .regions
+                    .first()
+                    .and_then(|&rid| self.regions.get(rid))
+                    .and_then(|r| r.blocks.first())
+                    .and_then(|&bid| self.blocks.get(bid))
+                    .map(|b| b.arguments.len())
+                    .unwrap_or(0);
+                Some((name, arg_count))
             })
             .collect();
         let mut outer_scope = std::collections::HashSet::new();
@@ -1307,7 +1328,7 @@ impl Module {
         &self,
         region_id: RegionId,
         outer_scope: &std::collections::HashSet<ValueId>,
-        defined_funcs: &std::collections::HashSet<&str>,
+        defined_funcs: &std::collections::HashMap<&str, usize>,
     ) -> Result<(), VerifyError> {
         let Some(region) = self.regions.get(region_id) else {
             return Err(VerifyError::DanglingBlock);
@@ -1345,11 +1366,38 @@ impl Module {
                 }
                 if op.is_op("func", "call")
                     && let Some(callee) = op.attributes.get("callee").and_then(|a| a.as_str())
-                    && !defined_funcs.contains(callee)
                 {
-                    return Err(VerifyError::UnresolvedCallee {
-                        callee: callee.to_string(),
-                    });
+                    let Some(&expected) = defined_funcs.get(callee) else {
+                        return Err(VerifyError::UnresolvedCallee {
+                            callee: callee.to_string(),
+                        });
+                    };
+                    if op.operands.len() != expected {
+                        return Err(VerifyError::CallArityMismatch {
+                            callee: callee.to_string(),
+                            expected,
+                            got: op.operands.len(),
+                        });
+                    }
+                }
+                if op.name.dialect == "stablehlo" {
+                    let expected_arity = match op.name.name.as_str() {
+                        "exponential" | "tanh" | "rsqrt" | "sqrt" | "log" | "sine" | "cosine"
+                        | "abs" | "negate" | "logistic" | "transpose" | "reshape"
+                        | "broadcast_in_dim" | "convert" => Some(1),
+                        "add" | "subtract" | "multiply" | "divide" | "maximum" | "minimum"
+                        | "power" | "dot_general" | "convolution" | "compare" => Some(2),
+                        _ => None,
+                    };
+                    if let Some(expected) = expected_arity
+                        && op.operands.len() != expected
+                    {
+                        return Err(VerifyError::OpArityMismatch {
+                            op_name: op.name.full_name(),
+                            expected,
+                            got: op.operands.len(),
+                        });
+                    }
                 }
                 for &res_id in &op.results {
                     blk_scope.insert(res_id);

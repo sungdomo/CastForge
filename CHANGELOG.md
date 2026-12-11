@@ -30,7 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`lhs_contracting_dimensions`), and N-D `reverse` lowering.
 - Split monolithic `commercial_readiness_tests.rs` into domain-focused suites
   (`ffi_security_io_tests.rs`, `serving_kv_cache_tests.rs`, `serving_compiler_passes_tests.rs`),
-  added per-module unit tests, live multi-shape DAG fuzzing, and `deny.toml`.
+  added per-module unit tests, live multi-shape DAG fuzzing, `deny.toml`, and `cargo-deny` CI.
+- Guarded giant splat constants (`MAX_INLINE_CONST_ELEMS`) and unresolved `dense_resource<...>`
+  weights across C/Rust codegen and evaluation, added evaluator recursion depth & `stablehlo.while`
+  iteration bounds, and added call/op arity checks to `Module::verify_strict`.
 
 ### Changed
 - Dropped MSVC / Windows support; CI and release packaging target Linux and macOS.

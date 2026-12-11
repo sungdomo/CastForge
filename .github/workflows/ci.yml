@@ -94,3 +94,13 @@ jobs:
           assert 'func.func @f' in opt_mlir
           assert 'void f(' in cf.compile(src, 'c', 'O1')
           "
+
+  deny:
+    name: Advisories & License Policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features --locked
