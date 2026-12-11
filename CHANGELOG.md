@@ -18,6 +18,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes (`atomic_write_bytes`).
 - Standard RustCrypto (`aes-gcm`, `hkdf`, `sha2`, `subtle`) authenticated encryption, per-tenant
   key derivation, and constant-time HMAC-authenticated session API-key checks.
+- Workspace crate split: extracted `crates/castforge-capi` (`cdylib`/`staticlib`, zero `clap`/
+  `serving` dependencies) while keeping the root `castforge` crate as an `rlib` + optional `cli`
+  binary.
+- Configurable tensor element limit (`TensorType::max_tensor_elements` /
+  `set_max_tensor_elements`), strict semantic IR verifier (`Module::verify_strict`), and
+  per-pass `(pass_name, key)` option validation in `PassManager`.
+- Heap-backed arena fallback (`calloc`/`free` in C, `vec!` in Rust when `arena_elems > 65_536`),
+  per-op `TargetConfig` schedule isolation, and expanded N-D `Reduce`, `Scatter` update
+  computation, 4D `Convolution` (strides, padding, dilation, groups), `DotGeneral`
+  (`lhs_contracting_dimensions`), and N-D `reverse` lowering.
+- Split monolithic `commercial_readiness_tests.rs` into domain-focused suites
+  (`ffi_security_io_tests.rs`, `serving_kv_cache_tests.rs`, `serving_compiler_passes_tests.rs`),
+  added per-module unit tests, live multi-shape DAG fuzzing, `deny.toml`, and Miri FFI CI.
 
 ### Changed
 - Dropped MSVC / Windows support; CI and release packaging target Linux and macOS.
@@ -39,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   codegen/LoopIR comments, and `</script>` in HTML visualization frames).
 - Hardened JIT/shared-library compilation with private secure temp directories (`0700`) and
   process timeouts.
+- Fixed quote-escape handling across MLIR parser utilities (`find_top_level_colon`,
+  `find_matching_delim`, `split_top_level`, `strip_line_comment`), compact single-line MLIR,
+  `#loc` aliases, `{jax.arg_info = ...}` attribute stripping, and `unescape_mlir_string`.
+- Fixed SafeTensors `TensorBacking::InMemory` dtype header serialization (F16/BF16/I8/F32 instead
+  of hardcoding `U8`), codegen SSA/loop variable collisions, `Gather`/`Scatter` indentation under
+  `-Wall -Werror`, `im2col` `x` shadowing and shape fallback, and Rust 1D conv bounds.
 
 ## [1.0.0] - 2026-10-31
 

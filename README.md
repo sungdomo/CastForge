@@ -100,7 +100,9 @@ CastForge/
 ├── config/             # Pass catalog (`passes.toml`) & hardware profiles (`targets.toml`)
 ├── docs/               # Architecture (`DESIGN.md`) and pass reference (`PASSES.md`)
 ├── examples/           # Sample `.mlir` workloads and pipeline configs
-├── tests/              # 17 integration, CLI E2E, fuzz, negative, and scaling test suites
+├── crates/
+│   └── castforge-capi/ # Standalone C-ABI shared/static library (`cdylib` / `staticlib`)
+├── tests/              # 19 integration, CLI E2E, fuzz, negative, and scaling test suites
 └── benches/            # Compiler micro-benchmark suite (`compiler_bench.rs`)
 ```
 

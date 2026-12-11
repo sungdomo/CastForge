@@ -249,3 +249,126 @@ unsafe fn write_c_string(dst: *mut *mut c_char, text: &str) {
         *dst = cstr.into_raw();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ffi_version_and_abi_version() {
+        assert_eq!(castforge_abi_version(), 1);
+        let ver_ptr = castforge_version();
+        assert!(!ver_ptr.is_null());
+        let ver = unsafe { CStr::from_ptr(ver_ptr) }
+            .to_str()
+            .expect("version utf8");
+        assert_eq!(ver, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn test_ffi_optimize_and_compile_memory_safety() {
+        let mlir = CString::new(
+            "module @m {\n  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n\
+             \x20\x20\x20\x20%y = stablehlo.tanh %x : tensor<4xf32>\n\
+             \x20\x20\x20\x20func.return %y : tensor<4xf32>\n\
+             \x20\x20}\n}\n",
+        )
+        .expect("mlir cstr");
+        let preset = CString::new("O1").expect("preset cstr");
+        let mut out_mlir: *mut c_char = std::ptr::null_mut();
+        let mut out_tel: *mut c_char = std::ptr::null_mut();
+        let mut out_err: *mut c_char = std::ptr::null_mut();
+
+        let rc = unsafe {
+            castforge_optimize_mlir(
+                mlir.as_ptr(),
+                preset.as_ptr(),
+                &mut out_mlir,
+                &mut out_tel,
+                &mut out_err,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert!(!out_mlir.is_null());
+        assert!(!out_tel.is_null());
+        assert!(out_err.is_null());
+
+        unsafe {
+            castforge_free_string(out_mlir);
+            castforge_free_string(out_tel);
+            castforge_free_string(std::ptr::null_mut());
+        }
+
+        let target = CString::new("c").expect("target cstr");
+        let mut out_code: *mut c_char = std::ptr::null_mut();
+        let mut err_c: *mut c_char = std::ptr::null_mut();
+        let rc2 = unsafe {
+            castforge_compile_mlir(
+                mlir.as_ptr(),
+                preset.as_ptr(),
+                target.as_ptr(),
+                &mut out_code,
+                &mut err_c,
+            )
+        };
+        assert_eq!(rc2, 0);
+        assert!(!out_code.is_null());
+        assert!(err_c.is_null());
+        let c_txt = unsafe { CStr::from_ptr(out_code) }
+            .to_str()
+            .expect("c utf8");
+        assert!(c_txt.contains("void f("));
+        unsafe { castforge_free_string(out_code) };
+    }
+
+    #[test]
+    fn test_ffi_null_aliasing_and_invalid_utf8_guards() {
+        let mlir = CString::new("module @m {}").expect("m cstr");
+        let preset = CString::new("O1").expect("o1 cstr");
+        let mut slot: *mut c_char = std::ptr::null_mut();
+        let mut err_out: *mut c_char = std::ptr::null_mut();
+
+        // 1. Null input pointer returns error
+        let rc_null = unsafe {
+            castforge_optimize_mlir(
+                std::ptr::null(),
+                preset.as_ptr(),
+                &mut slot,
+                &mut err_out,
+                &mut err_out,
+            )
+        };
+        assert_ne!(rc_null, 0);
+        assert!(!err_out.is_null());
+        unsafe { castforge_free_string(err_out) };
+
+        // 2. Aliasing out pointers rejected cleanly
+        let mut err_alias: *mut c_char = std::ptr::null_mut();
+        let err_ptr: *mut *mut c_char = &mut err_alias;
+        let rc_alias = unsafe {
+            castforge_optimize_mlir(mlir.as_ptr(), preset.as_ptr(), err_ptr, &mut slot, err_ptr)
+        };
+        assert_ne!(rc_alias, 0);
+        assert!(!err_alias.is_null());
+        unsafe { castforge_free_string(err_alias) };
+
+        // 3. Invalid UTF-8 rejected with clean error message
+        let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        let mut out_code: *mut c_char = std::ptr::null_mut();
+        let mut err_utf8: *mut c_char = std::ptr::null_mut();
+        let target = CString::new("rust").expect("target");
+        let rc_utf8 = unsafe {
+            castforge_compile_mlir(
+                bad_utf8.as_ptr().cast::<c_char>(),
+                preset.as_ptr(),
+                target.as_ptr(),
+                &mut out_code,
+                &mut err_utf8,
+            )
+        };
+        assert_ne!(rc_utf8, 0);
+        assert!(out_code.is_null());
+        assert!(!err_utf8.is_null());
+        unsafe { castforge_free_string(err_utf8) };
+    }
+}

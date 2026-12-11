@@ -1368,3 +1368,51 @@ impl Module {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::parse_mlir;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_use_map_batch_replace_unlinked_removal_and_verify_strict() {
+        let src = concat!(
+            "module @unit_mlir {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %v1 = stablehlo.tanh %x : tensor<4xf32>\n",
+            "    %v2 = stablehlo.exponential %x : tensor<4xf32>\n",
+            "    %v3 = stablehlo.negate %v1 : tensor<4xf32>\n",
+            "    func.return %v3 : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut m = parse_mlir(src).expect("parse unit_mlir");
+        let fn_id = m.functions()[0];
+        let blk_id = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let op1 = m.blocks[blk_id].ops[0];
+        let op2 = m.blocks[blk_id].ops[1];
+        let op3 = m.blocks[blk_id].ops[2];
+        let v1 = m.ops[op1].results[0];
+        let v2 = m.ops[op2].results[0];
+
+        let use_map = m.build_use_map();
+        assert_eq!(use_map.get(&v1).map(|u| u.as_slice()), Some(&[op3][..]));
+
+        let rewrites = HashMap::from([(v1, v2)]);
+        assert_eq!(m.batch_replace_uses(&rewrites), 1);
+        assert_eq!(m.ops[op3].operands.as_slice(), &[v2]);
+
+        m.blocks[blk_id].ops.retain(|&id| id != op1);
+        m.remove_op_unlinked(op1);
+        assert_eq!(m.audit_orphans(), (0, 0));
+        assert!(m.verify_strict().is_ok());
+
+        // TerminatorNotLast rejected by verify_strict
+        m.blocks[blk_id].ops.swap(1, 2);
+        assert!(matches!(
+            m.verify_strict(),
+            Err(VerifyError::TerminatorNotLast { .. })
+        ));
+    }
+}

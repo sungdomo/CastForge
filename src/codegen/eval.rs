@@ -2005,3 +2005,30 @@ fn eval_conv_2d(
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compare_output_tensors_non_finite_and_bounds() {
+        let rep_nan =
+            compare_output_tensors(&[vec![1.0, f32::NAN]], &[vec![1.0, 2.0]], 1e-3).expect("nan");
+        assert!(!rep_nan.passed);
+
+        let rep_inf_mismatch =
+            compare_output_tensors(&[vec![f32::INFINITY]], &[vec![f32::NEG_INFINITY]], 1e-3)
+                .expect("inf mismatch");
+        assert!(!rep_inf_mismatch.passed);
+
+        let rep_inf_match =
+            compare_output_tensors(&[vec![f32::INFINITY]], &[vec![f32::INFINITY]], 1e-3)
+                .expect("inf match");
+        assert!(rep_inf_match.passed);
+
+        assert!(compare_output_tensors(&[vec![1.0]], &[vec![1.0, 2.0]], 1e-3).is_err());
+
+        let rep_tol = compare_output_tensors(&[vec![1.0]], &[vec![1.005]], 1e-3).expect("tol fail");
+        assert!(!rep_tol.passed);
+    }
+}

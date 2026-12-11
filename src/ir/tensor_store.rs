@@ -560,11 +560,12 @@ impl TensorStore {
                 }
                 TensorBacking::InMemory(raw) => {
                     data_buf.extend_from_slice(raw);
+                    let dtype_str = dtype_to_safetensors_str(&entry.ty.dtype);
                     let end = data_buf.len();
                     headers.insert(
                         name.clone(),
                         SafeTensorEntryHeader {
-                            dtype: "U8".to_string(),
+                            dtype: dtype_str.to_string(),
                             shape,
                             data_offsets: [start, end],
                             scale: None,
@@ -579,13 +580,7 @@ impl TensorStore {
                 } => {
                     let slice = Self::read_external_slice(path, *offset, *length)?;
                     data_buf.extend_from_slice(&slice);
-                    let dtype_str = match entry.ty.dtype {
-                        DType::F16 => "F16",
-                        DType::BF16 => "BF16",
-                        DType::I8 => "I8",
-                        DType::U8 => "U8",
-                        _ => "F32",
-                    };
+                    let dtype_str = dtype_to_safetensors_str(&entry.ty.dtype);
                     let end = data_buf.len();
                     headers.insert(
                         name.clone(),
@@ -957,6 +952,26 @@ fn validate_safetensors_shape_and_bytes(
     Ok(shape)
 }
 
+fn dtype_to_safetensors_str(dtype: &DType) -> &'static str {
+    match dtype {
+        DType::F16 => "F16",
+        DType::BF16 => "BF16",
+        DType::F64 => "F64",
+        DType::I8 => "I8",
+        DType::U8 => "U8",
+        DType::I16 => "I16",
+        DType::U16 => "U16",
+        DType::I32 => "I32",
+        DType::U32 => "U32",
+        DType::I64 => "I64",
+        DType::U64 => "U64",
+        DType::I1 => "BOOL",
+        DType::F8E4M3FN => "F8_E4M3",
+        DType::F8E5M2 => "F8_E5M2",
+        _ => "F32",
+    }
+}
+
 fn parse_safetensors_dtype(dtype: &str) -> std::io::Result<DType> {
     match dtype {
         "F32" => Ok(DType::F32),
@@ -1015,4 +1030,80 @@ fn parse_safetensors_header_map(
     let mut de = serde_json::Deserializer::from_slice(header_slice);
     de.deserialize_map(UniqueMapVisitor)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Dim;
+
+    #[test]
+    fn test_safetensors_roundtrip_dtypes_and_header_validation() {
+        let mut store = TensorStore::new();
+        store.insert(TensorEntry::from_f32(
+            "w_f32",
+            TensorType::new(vec![Dim::Static(2)], DType::F32),
+            vec![1.25, -3.5],
+        ));
+        store.insert(TensorEntry {
+            name: "w_f16".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2)], DType::F16),
+            backing: TensorBacking::InMemory(
+                [f32_to_f16_bits(2.0), f32_to_f16_bits(-0.5)]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            ),
+        });
+        store.insert(TensorEntry {
+            name: "w_bf16".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2)], DType::BF16),
+            backing: TensorBacking::InMemory(
+                [f32_to_bf16_bits(4.0), f32_to_bf16_bits(-1.0)]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            ),
+        });
+        store.insert(TensorEntry {
+            name: "w_i8".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2)], DType::I8),
+            backing: TensorBacking::InMemory(vec![(-4i8) as u8, 7u8]),
+        });
+        store.insert(TensorEntry {
+            name: "w_u8".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2)], DType::U8),
+            backing: TensorBacking::InMemory(vec![10u8, 250u8]),
+        });
+
+        let bytes = store.to_safetensors_bytes().expect("serialize safetensors");
+        let rt = TensorStore::from_safetensors_bytes(&bytes).expect("parse safetensors");
+        assert_eq!(rt.len(), 5);
+        assert_eq!(
+            rt.get("w_f32")
+                .expect("w_f32")
+                .as_f32_slice()
+                .expect("f32 slice"),
+            &[1.25, -3.5]
+        );
+        assert!(matches!(
+            rt.get("w_f16").expect("w_f16").ty.dtype,
+            DType::F16
+        ));
+        assert!(matches!(
+            rt.get("w_bf16").expect("w_bf16").ty.dtype,
+            DType::BF16
+        ));
+
+        // Truncated header rejected
+        assert!(TensorStore::from_safetensors_bytes(&[8, 0, 0, 0]).is_err());
+
+        // Unsupported dtype rejected strictly
+        let hdr = br#"{"x":{"dtype":"COMPLEX128","shape":[1],"data_offsets":[0,16]}}"#;
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        bad.extend_from_slice(hdr);
+        bad.extend_from_slice(&[0u8; 16]);
+        assert!(TensorStore::from_safetensors_bytes(&bad).is_err());
+    }
 }

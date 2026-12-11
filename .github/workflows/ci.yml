@@ -94,3 +94,15 @@ jobs:
           assert 'func.func @f' in opt_mlir
           assert 'void f(' in cf.compile(src, 'c', 'O1')
           "
+
+  miri-ffi:
+    name: Miri C-ABI & Memory Safety Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Miri on FFI unit tests
+        run: cargo +nightly miri test --locked --no-default-features --lib -- ffi

@@ -483,3 +483,45 @@ fn build_memory_plan_from_liveness(
     plan.total_activation_bytes = current_offset + arg_bytes;
     plan
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::parse_mlir;
+
+    #[test]
+    fn test_memory_plan_slot_reuse_and_dead_donor_aliasing() {
+        // Forked graph where %t1 stays live across %t2 -> cannot reuse %t1 in-place for %t2
+        let fork_mlir = concat!(
+            "module @fork_plan {\n",
+            "  func.func @f(%x: tensor<8xf32>) -> tensor<8xf32> {\n",
+            "    %t1 = stablehlo.tanh %x : tensor<8xf32>\n",
+            "    %t2 = stablehlo.exponential %t1 {inplace_operand = 0 : i64} : tensor<8xf32>\n",
+            "    %out = stablehlo.add %t1, %t2 : tensor<8xf32>\n",
+            "    func.return %out : tensor<8xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let fork_mod = parse_mlir(fork_mlir).expect("parse fork");
+        let fork_plan = build_memory_plan(&fork_mod);
+        assert!(fork_plan.reusable_slot_count >= 2);
+        assert_eq!(fork_plan.inplace_reuse_count, 0);
+
+        // Linear chain where %t1 dies at %t2 -> dead-donor in-place aliasing compresses to 1 slot
+        let seq_mlir = concat!(
+            "module @seq_plan {\n",
+            "  func.func @f(%x: tensor<8xf32>) -> tensor<8xf32> {\n",
+            "    %t1 = stablehlo.tanh %x : tensor<8xf32>\n",
+            "    %t2 = stablehlo.exponential %t1 {inplace_operand = 0 : i64} : tensor<8xf32>\n",
+            "    %t3 = stablehlo.negate %t2 {inplace_operand = 0 : i64} : tensor<8xf32>\n",
+            "    func.return %t3 : tensor<8xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let seq_mod = parse_mlir(seq_mlir).expect("parse seq");
+        let seq_plan = build_memory_plan(&seq_mod);
+        assert_eq!(seq_plan.reusable_slot_count, 1);
+        assert_eq!(seq_plan.inplace_reuse_count, 2);
+        assert!(seq_plan.saved_activation_bytes() >= 64);
+    }
+}
