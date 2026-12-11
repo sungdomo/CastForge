@@ -2,10 +2,85 @@
 //! Apple Metal Shading Language (`.metal`), and Khronos OpenCL C (`.cl`).
 
 use crate::codegen::backend::emit_c_like_loop_stmt;
-use crate::codegen::{LoopModule, LoopStmt, TargetConfig, lower_to_loop_ir};
+use crate::codegen::{LoopKernel, LoopModule, LoopStmt, TargetConfig, lower_to_loop_ir};
 use crate::ir::Module;
 use anyhow::Result;
+use std::collections::HashSet;
 use std::fmt::Write;
+
+pub(crate) struct GpuStage<'a> {
+    pub(crate) comments: Vec<String>,
+    pub(crate) stmts: Vec<&'a LoopStmt>,
+    pub(crate) extent: usize,
+}
+
+pub(crate) struct GpuKernelPlan<'a> {
+    pub(crate) workspace_bufs: Vec<(String, usize)>,
+    pub(crate) stages: Vec<GpuStage<'a>>,
+}
+
+pub(crate) fn split_gpu_stages(kernel: &LoopKernel) -> GpuKernelPlan<'_> {
+    let param_names: HashSet<&str> = kernel.params.iter().map(|(n, _)| n.as_str()).collect();
+    let mut workspace_bufs: Vec<(String, usize)> = Vec::new();
+    let mut seen_ws: HashSet<&str> = HashSet::new();
+    let mut stages: Vec<GpuStage<'_>> = Vec::new();
+    let mut pending_comments: Vec<String> = Vec::new();
+    let mut pending_assigns: Vec<&LoopStmt> = Vec::new();
+
+    for stmt in &kernel.body {
+        match stmt {
+            LoopStmt::Alloc { name, len } => {
+                if name != &kernel.output.0
+                    && !param_names.contains(name.as_str())
+                    && seen_ws.insert(name.as_str())
+                {
+                    workspace_bufs.push((name.clone(), *len));
+                }
+            }
+            LoopStmt::Comment(c) => {
+                pending_comments.push(c.clone());
+            }
+            LoopStmt::For { upper, .. } => {
+                if !pending_assigns.is_empty() {
+                    stages.push(GpuStage {
+                        comments: Vec::new(),
+                        stmts: std::mem::take(&mut pending_assigns),
+                        extent: kernel.output.1.max(1),
+                    });
+                }
+                stages.push(GpuStage {
+                    comments: std::mem::take(&mut pending_comments),
+                    stmts: vec![stmt],
+                    extent: (*upper).max(1),
+                });
+            }
+            LoopStmt::Assign { .. } => {
+                pending_assigns.push(stmt);
+            }
+        }
+    }
+
+    if !pending_assigns.is_empty() || !pending_comments.is_empty() || stages.is_empty() {
+        stages.push(GpuStage {
+            comments: pending_comments,
+            stmts: pending_assigns,
+            extent: kernel.output.1.max(1),
+        });
+    }
+
+    GpuKernelPlan {
+        workspace_bufs,
+        stages,
+    }
+}
+
+pub(crate) fn stage_kernel_name(base: &str, suffix: &str, idx: usize, total: usize) -> String {
+    if idx + 1 >= total {
+        format!("{base}_{suffix}_kernel")
+    } else {
+        format!("{base}_stage_{idx}_{suffix}_kernel")
+    }
+}
 
 /// Emits CUDA C++ (`.cu`) GPU kernels (`__global__ void`) for `module`.
 pub fn emit_cuda_module_with_config(module: &Module, base_config: &TargetConfig) -> Result<String> {
@@ -52,31 +127,63 @@ pub fn emit_cuda_from_loop_ir(loop_mod: &LoopModule, cfg: &TargetConfig) -> Resu
     writeln!(out)?;
 
     for kernel in &loop_mod.kernels {
+        let gpu_plan = split_gpu_stages(kernel);
+        let multi_stage = gpu_plan.stages.len() > 1 || !gpu_plan.workspace_bufs.is_empty();
         let mut sig_params: Vec<String> = kernel
             .params
             .iter()
             .map(|(n, _)| format!("const float* __restrict__ {n}"))
             .collect();
-        sig_params.push(format!("float* __restrict__ {}", kernel.output.0));
-        writeln!(
-            out,
-            "extern \"C\" __global__ void {}_cuda_kernel({}) {{",
-            kernel.name,
-            sig_params.join(", ")
-        )?;
-        writeln!(
-            out,
-            "    const int tid = blockIdx.x * blockDim.x + threadIdx.x;"
-        )?;
-        writeln!(out, "    __shared__ float shared_tile[{block_dim}];")?;
-        writeln!(out, "    (void)shared_tile;")?;
-        for stmt in &kernel.body {
-            emit_cuda_stmt(&mut out, stmt, &kernel.output.0)?;
+        for (ws_name, _) in &gpu_plan.workspace_bufs {
+            sig_params.push(format!("float* __restrict__ {ws_name}"));
         }
-        writeln!(out, "}}\n")?;
+        sig_params.push(format!("float* __restrict__ {}", kernel.output.0));
+
+        if multi_stage {
+            let total_stages = gpu_plan.stages.len();
+            for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
+                let fn_name = stage_kernel_name(&kernel.name, "cuda", s_idx, total_stages);
+                writeln!(
+                    out,
+                    "extern \"C\" __global__ void {fn_name}({}) {{",
+                    sig_params.join(", ")
+                )?;
+                writeln!(
+                    out,
+                    "    const int tid = blockIdx.x * blockDim.x + threadIdx.x;"
+                )?;
+                writeln!(out, "    __shared__ float shared_tile[{block_dim}];")?;
+                writeln!(out, "    (void)shared_tile;")?;
+                for c in &stage.comments {
+                    let safe = crate::codegen::sanitize_comment(c);
+                    writeln!(out, "    // {safe}")?;
+                }
+                for stmt in &stage.stmts {
+                    emit_cuda_stmt(&mut out, stmt, &kernel.output.0)?;
+                }
+                writeln!(out, "}}\n")?;
+            }
+        } else {
+            writeln!(
+                out,
+                "extern \"C\" __global__ void {}_cuda_kernel({}) {{",
+                kernel.name,
+                sig_params.join(", ")
+            )?;
+            writeln!(
+                out,
+                "    const int tid = blockIdx.x * blockDim.x + threadIdx.x;"
+            )?;
+            writeln!(out, "    __shared__ float shared_tile[{block_dim}];")?;
+            writeln!(out, "    (void)shared_tile;")?;
+            for stmt in &kernel.body {
+                emit_cuda_stmt(&mut out, stmt, &kernel.output.0)?;
+            }
+            writeln!(out, "}}\n")?;
+        }
 
         let prof_labels = collect_kernel_profile_labels(&kernel.body);
-        if !prof_labels.is_empty() {
+        if !prof_labels.is_empty() || multi_stage {
             let mut host_params: Vec<String> = kernel
                 .params
                 .iter()
@@ -87,9 +194,9 @@ pub fn emit_cuda_from_loop_ir(loop_mod: &LoopModule, cfg: &TargetConfig) -> Resu
                 .params
                 .iter()
                 .map(|(n, _)| n.clone())
+                .chain(gpu_plan.workspace_bufs.iter().map(|(n, _)| n.clone()))
                 .chain(std::iter::once(kernel.output.0.clone()))
                 .collect();
-            let total = kernel.output.1.max(1);
             let range_label = format!("{}:{}", kernel.name, prof_labels.join("+"));
             writeln!(
                 out,
@@ -97,23 +204,59 @@ pub fn emit_cuda_from_loop_ir(loop_mod: &LoopModule, cfg: &TargetConfig) -> Resu
                 kernel.name,
                 host_params.join(", ")
             )?;
-            writeln!(out, "#ifdef CASTFORGE_ENABLE_NVTX")?;
-            writeln!(out, "    nvtxRangePushA(\"{range_label}\");")?;
-            writeln!(out, "#endif")?;
+            for (idx, (ws_name, ws_len)) in gpu_plan.workspace_bufs.iter().enumerate() {
+                writeln!(out, "    float* {ws_name} = nullptr;")?;
+                writeln!(
+                    out,
+                    "    if (cudaMalloc((void**)&{ws_name}, {}u * sizeof(float)) != cudaSuccess) \
+                     {{",
+                    (*ws_len).max(1)
+                )?;
+                for (prev, _) in gpu_plan.workspace_bufs.iter().take(idx) {
+                    writeln!(out, "        if ({prev}) cudaFree({prev});")?;
+                }
+                writeln!(out, "        return;")?;
+                writeln!(out, "    }}")?;
+            }
+            if !prof_labels.is_empty() {
+                writeln!(out, "#ifdef CASTFORGE_ENABLE_NVTX")?;
+                writeln!(out, "    nvtxRangePushA(\"{range_label}\");")?;
+                writeln!(out, "#endif")?;
+            }
             writeln!(out, "    const unsigned int threads = {block_dim}u;")?;
-            writeln!(
-                out,
-                "    const unsigned int blocks = ({total}u + threads - 1u) / threads;"
-            )?;
-            writeln!(
-                out,
-                "    {}_cuda_kernel<<<blocks, threads>>>({});",
-                kernel.name,
-                arg_names.join(", ")
-            )?;
-            writeln!(out, "#ifdef CASTFORGE_ENABLE_NVTX")?;
-            writeln!(out, "    nvtxRangePop();")?;
-            writeln!(out, "#endif")?;
+            if multi_stage {
+                let total_stages = gpu_plan.stages.len();
+                for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
+                    let fn_name = stage_kernel_name(&kernel.name, "cuda", s_idx, total_stages);
+                    let stage_elems = stage.extent.max(1);
+                    writeln!(
+                        out,
+                        "    {fn_name}<<<({stage_elems}u + threads - 1u) / threads, \
+                         threads>>>({});",
+                        arg_names.join(", ")
+                    )?;
+                }
+            } else {
+                let total = kernel.output.1.max(1);
+                writeln!(
+                    out,
+                    "    const unsigned int blocks = ({total}u + threads - 1u) / threads;"
+                )?;
+                writeln!(
+                    out,
+                    "    {}_cuda_kernel<<<blocks, threads>>>({});",
+                    kernel.name,
+                    arg_names.join(", ")
+                )?;
+            }
+            if !prof_labels.is_empty() {
+                writeln!(out, "#ifdef CASTFORGE_ENABLE_NVTX")?;
+                writeln!(out, "    nvtxRangePop();")?;
+                writeln!(out, "#endif")?;
+            }
+            for (ws_name, _) in &gpu_plan.workspace_bufs {
+                writeln!(out, "    cudaFree({ws_name});")?;
+            }
             writeln!(out, "}}\n")?;
         }
     }
@@ -229,26 +372,56 @@ pub fn emit_hip_from_loop_ir(loop_mod: &LoopModule, config: &TargetConfig) -> Re
     writeln!(out)?;
 
     for kernel in &loop_mod.kernels {
+        let gpu_plan = split_gpu_stages(kernel);
+        let multi_stage = gpu_plan.stages.len() > 1 || !gpu_plan.workspace_bufs.is_empty();
         let mut sig_params: Vec<String> = kernel
             .params
             .iter()
             .map(|(n, _)| format!("const float* __restrict__ {n}"))
             .collect();
-        sig_params.push(format!("float* __restrict__ {}", kernel.output.0));
-        writeln!(
-            out,
-            "extern \"C\" __global__ void {}_hip_kernel({}) {{",
-            kernel.name,
-            sig_params.join(", ")
-        )?;
-        writeln!(
-            out,
-            "    const int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);"
-        )?;
-        for stmt in &kernel.body {
-            emit_c_like_loop_stmt(&mut out, stmt, &kernel.output.0, "tid", 1, true)?;
+        for (ws_name, _) in &gpu_plan.workspace_bufs {
+            sig_params.push(format!("float* __restrict__ {ws_name}"));
         }
-        writeln!(out, "}}\n")?;
+        sig_params.push(format!("float* __restrict__ {}", kernel.output.0));
+
+        if multi_stage {
+            let total_stages = gpu_plan.stages.len();
+            for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
+                let fn_name = stage_kernel_name(&kernel.name, "hip", s_idx, total_stages);
+                writeln!(
+                    out,
+                    "extern \"C\" __global__ void {fn_name}({}) {{",
+                    sig_params.join(", ")
+                )?;
+                writeln!(
+                    out,
+                    "    const int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);"
+                )?;
+                for c in &stage.comments {
+                    let safe = crate::codegen::sanitize_comment(c);
+                    writeln!(out, "    // {safe}")?;
+                }
+                for stmt in &stage.stmts {
+                    emit_c_like_loop_stmt(&mut out, stmt, &kernel.output.0, "tid", 1, true)?;
+                }
+                writeln!(out, "}}\n")?;
+            }
+        } else {
+            writeln!(
+                out,
+                "extern \"C\" __global__ void {}_hip_kernel({}) {{",
+                kernel.name,
+                sig_params.join(", ")
+            )?;
+            writeln!(
+                out,
+                "    const int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);"
+            )?;
+            for stmt in &kernel.body {
+                emit_c_like_loop_stmt(&mut out, stmt, &kernel.output.0, "tid", 1, true)?;
+            }
+            writeln!(out, "}}\n")?;
+        }
 
         let mut host_params: Vec<String> = kernel
             .params
@@ -260,9 +433,9 @@ pub fn emit_hip_from_loop_ir(loop_mod: &LoopModule, config: &TargetConfig) -> Re
             .params
             .iter()
             .map(|(n, _)| n.clone())
+            .chain(gpu_plan.workspace_bufs.iter().map(|(n, _)| n.clone()))
             .chain(std::iter::once(kernel.output.0.clone()))
             .collect();
-        let total = kernel.output.1.max(1);
         let prof_labels = collect_kernel_profile_labels(&kernel.body);
         writeln!(
             out,
@@ -270,6 +443,19 @@ pub fn emit_hip_from_loop_ir(loop_mod: &LoopModule, config: &TargetConfig) -> Re
             kernel.name,
             host_params.join(", ")
         )?;
+        for (idx, (ws_name, ws_len)) in gpu_plan.workspace_bufs.iter().enumerate() {
+            writeln!(out, "    float* {ws_name} = nullptr;")?;
+            writeln!(
+                out,
+                "    if (hipMalloc((void**)&{ws_name}, {}u * sizeof(float)) != hipSuccess) {{",
+                (*ws_len).max(1)
+            )?;
+            for (prev, _) in gpu_plan.workspace_bufs.iter().take(idx) {
+                writeln!(out, "        if ({prev}) (void)hipFree({prev});")?;
+            }
+            writeln!(out, "        return;")?;
+            writeln!(out, "    }}")?;
+        }
         if !prof_labels.is_empty() {
             let range_label = format!("{}:{}", kernel.name, prof_labels.join("+"));
             writeln!(out, "#ifdef CASTFORGE_ENABLE_ROCTX")?;
@@ -277,20 +463,38 @@ pub fn emit_hip_from_loop_ir(loop_mod: &LoopModule, config: &TargetConfig) -> Re
             writeln!(out, "#endif")?;
         }
         writeln!(out, "    const unsigned int threads = {block_dim}u;")?;
-        writeln!(
-            out,
-            "    const unsigned int blocks = ({total}u + threads - 1u) / threads;"
-        )?;
-        writeln!(
-            out,
-            "    hipLaunchKernelGGL({}_hip_kernel, dim3(blocks), dim3(threads), 0, 0, {});",
-            kernel.name,
-            arg_names.join(", ")
-        )?;
+        if multi_stage {
+            let total_stages = gpu_plan.stages.len();
+            for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
+                let fn_name = stage_kernel_name(&kernel.name, "hip", s_idx, total_stages);
+                let stage_elems = stage.extent.max(1);
+                writeln!(
+                    out,
+                    "    hipLaunchKernelGGL({fn_name}, dim3(({stage_elems}u + threads - 1u) / \
+                     threads), dim3(threads), 0, 0, {});",
+                    arg_names.join(", ")
+                )?;
+            }
+        } else {
+            let total = kernel.output.1.max(1);
+            writeln!(
+                out,
+                "    const unsigned int blocks = ({total}u + threads - 1u) / threads;"
+            )?;
+            writeln!(
+                out,
+                "    hipLaunchKernelGGL({}_hip_kernel, dim3(blocks), dim3(threads), 0, 0, {});",
+                kernel.name,
+                arg_names.join(", ")
+            )?;
+        }
         if !prof_labels.is_empty() {
             writeln!(out, "#ifdef CASTFORGE_ENABLE_ROCTX")?;
             writeln!(out, "    roctxRangePop();")?;
             writeln!(out, "#endif")?;
+        }
+        for (ws_name, _) in &gpu_plan.workspace_bufs {
+            writeln!(out, "    (void)hipFree({ws_name});")?;
         }
         writeln!(out, "}}\n")?;
     }
@@ -311,26 +515,61 @@ pub fn emit_msl_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
     writeln!(out, "using namespace metal;\n")?;
 
     for kernel in &loop_mod.kernels {
+        let gpu_plan = split_gpu_stages(kernel);
+        let multi_stage = gpu_plan.stages.len() > 1 || !gpu_plan.workspace_bufs.is_empty();
         let mut sig_params = Vec::new();
-        for (idx, (n, _)) in kernel.params.iter().enumerate() {
-            sig_params.push(format!("device const float* {n} [[buffer({idx})]]"));
+        let mut buf_idx = 0usize;
+        for (n, _) in &kernel.params {
+            sig_params.push(format!("device const float* {n} [[buffer({buf_idx})]]"));
+            buf_idx += 1;
         }
-        let out_idx = kernel.params.len();
+        for (ws_name, _) in &gpu_plan.workspace_bufs {
+            sig_params.push(format!("device float* {ws_name} [[buffer({buf_idx})]]"));
+            buf_idx += 1;
+        }
         sig_params.push(format!(
-            "device float* {} [[buffer({out_idx})]]",
+            "device float* {} [[buffer({buf_idx})]]",
             kernel.output.0
         ));
         sig_params.push("uint gid [[thread_position_in_grid]]".to_string());
-        writeln!(
-            out,
-            "kernel void {}_msl_kernel({}) {{",
-            kernel.name,
-            sig_params.join(", ")
-        )?;
-        for stmt in &kernel.body {
-            emit_msl_stmt(&mut out, stmt, &kernel.output.0)?;
+
+        if multi_stage {
+            let ws_desc: Vec<String> = gpu_plan
+                .workspace_bufs
+                .iter()
+                .map(|(n, l)| format!("{n}:{l}xf32"))
+                .collect();
+            writeln!(
+                out,
+                "// Dispatch schedule for {}: workspaces=[{}]",
+                kernel.name,
+                ws_desc.join(", ")
+            )?;
+            let total_stages = gpu_plan.stages.len();
+            for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
+                let fn_name = stage_kernel_name(&kernel.name, "msl", s_idx, total_stages);
+                writeln!(out, "kernel void {fn_name}({}) {{", sig_params.join(", "))?;
+                for c in &stage.comments {
+                    let safe = crate::codegen::sanitize_comment(c);
+                    writeln!(out, "    // {safe}")?;
+                }
+                for stmt in &stage.stmts {
+                    emit_msl_stmt(&mut out, stmt, &kernel.output.0)?;
+                }
+                writeln!(out, "}}\n")?;
+            }
+        } else {
+            writeln!(
+                out,
+                "kernel void {}_msl_kernel({}) {{",
+                kernel.name,
+                sig_params.join(", ")
+            )?;
+            for stmt in &kernel.body {
+                emit_msl_stmt(&mut out, stmt, &kernel.output.0)?;
+            }
+            writeln!(out, "}}\n")?;
         }
-        writeln!(out, "}}\n")?;
     }
     Ok(out)
 }
@@ -388,23 +627,57 @@ pub fn emit_opencl_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
     writeln!(out, "/* Auto-generated by CastForge OpenCL C Backend */")?;
 
     for kernel in &loop_mod.kernels {
+        let gpu_plan = split_gpu_stages(kernel);
+        let multi_stage = gpu_plan.stages.len() > 1 || !gpu_plan.workspace_bufs.is_empty();
         let mut sig_params: Vec<String> = kernel
             .params
             .iter()
             .map(|(n, _)| format!("__global const float* restrict {n}"))
             .collect();
-        sig_params.push(format!("__global float* restrict {}", kernel.output.0));
-        writeln!(
-            out,
-            "__kernel void {}_opencl_kernel({}) {{",
-            kernel.name,
-            sig_params.join(", ")
-        )?;
-        writeln!(out, "    const int gid = (int)get_global_id(0);")?;
-        for stmt in &kernel.body {
-            emit_c_like_loop_stmt(&mut out, stmt, &kernel.output.0, "gid", 1, true)?;
+        for (ws_name, _) in &gpu_plan.workspace_bufs {
+            sig_params.push(format!("__global float* restrict {ws_name}"));
         }
-        writeln!(out, "}}\n")?;
+        sig_params.push(format!("__global float* restrict {}", kernel.output.0));
+
+        if multi_stage {
+            let ws_desc: Vec<String> = gpu_plan
+                .workspace_bufs
+                .iter()
+                .map(|(n, l)| format!("{n}:{l}xf32"))
+                .collect();
+            writeln!(
+                out,
+                "/* Dispatch schedule for {}: workspaces=[{}] */",
+                kernel.name,
+                ws_desc.join(", ")
+            )?;
+            let total_stages = gpu_plan.stages.len();
+            for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
+                let fn_name = stage_kernel_name(&kernel.name, "opencl", s_idx, total_stages);
+                writeln!(out, "__kernel void {fn_name}({}) {{", sig_params.join(", "))?;
+                writeln!(out, "    const int gid = (int)get_global_id(0);")?;
+                for c in &stage.comments {
+                    let safe = crate::codegen::sanitize_comment(c);
+                    writeln!(out, "    // {safe}")?;
+                }
+                for stmt in &stage.stmts {
+                    emit_c_like_loop_stmt(&mut out, stmt, &kernel.output.0, "gid", 1, true)?;
+                }
+                writeln!(out, "}}\n")?;
+            }
+        } else {
+            writeln!(
+                out,
+                "__kernel void {}_opencl_kernel({}) {{",
+                kernel.name,
+                sig_params.join(", ")
+            )?;
+            writeln!(out, "    const int gid = (int)get_global_id(0);")?;
+            for stmt in &kernel.body {
+                emit_c_like_loop_stmt(&mut out, stmt, &kernel.output.0, "gid", 1, true)?;
+            }
+            writeln!(out, "}}\n")?;
+        }
     }
     Ok(out)
 }

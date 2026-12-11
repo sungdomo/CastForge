@@ -1,12 +1,13 @@
 //! WebGPU WGSL Compute Shader Code Generator (`CodegenTarget::Wgsl`).
 
 use crate::codegen::{
-    LoopExprTarget, LoopModule, LoopStmt, TargetConfig, build_memory_plan, format_wgsl_f32,
-    matmul_dims_ex, tensor_len, tensor_shape_dims, translate_c_loop_expr, value_ident,
+    LoopExprTarget, LoopModule, LoopStmt, MAX_INLINE_CONST_ELEMS, TargetConfig, build_memory_plan,
+    format_wgsl_f32, matmul_dims_ex, sanitize_ident, tensor_len, tensor_shape_dims,
+    translate_c_loop_expr, value_ident,
 };
 use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
 use crate::stablehlo::StableHloOp;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -34,11 +35,93 @@ pub fn emit_wgsl_module_with_config(module: &Module, config: &TargetConfig) -> R
         plan.reusable_slot_count
     )?;
 
-    if let Some(&fn_op_id) = module.functions().first() {
-        emit_wgsl_func(module, fn_op_id, config, &mut out)?;
+    let funcs = module.functions();
+    if !funcs.is_empty() {
+        let is_private = |fid: OpId| {
+            module.ops[fid]
+                .attributes
+                .get("sym_visibility")
+                .and_then(|a| a.as_str())
+                == Some("private")
+        };
+        let entry_id = funcs
+            .iter()
+            .copied()
+            .rfind(|&fid| !is_private(fid))
+            .unwrap_or(funcs[0]);
+        let mut helper_fns: HashMap<String, String> = HashMap::new();
+        for &fid in &funcs {
+            if fid != entry_id
+                && let Some(sym) = module.ops[fid]
+                    .attributes
+                    .get("sym_name")
+                    .and_then(|a| a.as_str())
+            {
+                helper_fns.insert(sym.to_string(), sanitize_ident(sym));
+            }
+        }
+        for &fid in &funcs {
+            if fid != entry_id {
+                emit_wgsl_helper_func(module, fid, &helper_fns, &mut out)?;
+            }
+        }
+        emit_wgsl_func(module, entry_id, config, &helper_fns, &mut out)?;
     }
 
     Ok(out)
+}
+
+fn emit_wgsl_const_decl(
+    module: &Module,
+    op: &Operation,
+    res_val: ValueId,
+    res_name: &str,
+    res_len: usize,
+    module_scope: bool,
+    out: &mut String,
+) -> Result<()> {
+    let Some(t_ty) = module.values[res_val].ty.as_tensor() else {
+        return Ok(());
+    };
+    if res_len > MAX_INLINE_CONST_ELEMS {
+        bail!(
+            "Constant `{res_name}` ({res_len} elements) exceeds inline WGSL codegen \
+             limit ({MAX_INLINE_CONST_ELEMS})"
+        );
+    }
+    let indent = if module_scope { "" } else { "    " };
+    let kw = if module_scope { "const" } else { "let" };
+    let val_attr = op.attributes.get("value");
+    if let DType::QuantUniform { .. } = &t_ty.dtype {
+        let resolved = val_attr.and_then(|a| module.tensor_store.resolve_i8_attr(a, res_len));
+        if resolved.is_none()
+            && let Some(Attribute::TensorRef { key, .. }) = val_attr
+        {
+            bail!("Unresolved external weight resource `{key}`");
+        }
+        let q_vals = resolved.unwrap_or_else(|| vec![0; res_len]);
+        let elems: Vec<String> = q_vals.iter().map(|v| format!("{v}i")).collect();
+        writeln!(
+            out,
+            "{indent}{kw} {res_name}: array<i32, {res_len}> = array<i32, {res_len}>({});",
+            elems.join(", ")
+        )?;
+    } else {
+        let resolved = val_attr.and_then(|a| module.tensor_store.resolve_f32_attr(a, res_len));
+        if resolved.is_none()
+            && let Some(Attribute::TensorRef { key, .. }) = val_attr
+        {
+            bail!("Unresolved external weight resource `{key}`");
+        }
+        let vals = resolved.unwrap_or_else(|| vec![0.0; res_len]);
+        let elems: Vec<String> = vals.iter().map(|v| format_wgsl_f32(*v)).collect();
+        writeln!(
+            out,
+            "{indent}{kw} {res_name}: array<f32, {res_len}> = array<f32, {res_len}>({});",
+            elems.join(", ")
+        )?;
+    }
+    Ok(())
 }
 
 fn wgsl_idx(module: &Module, vid: ValueId, res_len: usize, name: &str, idx_var: &str) -> String {
@@ -52,10 +135,95 @@ fn wgsl_idx(module: &Module, vid: ValueId, res_len: usize, name: &str, idx_var: 
     }
 }
 
+fn emit_wgsl_helper_func(
+    module: &Module,
+    fn_op_id: OpId,
+    helper_fns: &HashMap<String, String>,
+    out: &mut String,
+) -> Result<()> {
+    let fn_op = &module.ops[fn_op_id];
+    let fn_name = sanitize_ident(
+        fn_op
+            .attributes
+            .get("sym_name")
+            .and_then(|a| a.as_str())
+            .unwrap_or("helper"),
+    );
+    let region_id = fn_op.regions[0];
+    let block_id = module.regions[region_id].blocks[0];
+    let block = &module.blocks[block_id];
+    let mut names: HashMap<ValueId, String> = HashMap::new();
+    let mut counter = 0usize;
+    let mut params = Vec::new();
+    for &arg_id in &block.arguments {
+        let name = value_ident(module, arg_id, &mut names, &mut counter);
+        let len = tensor_len(module, arg_id);
+        params.push(format!("{name}: array<f32, {len}>"));
+    }
+    let ret_len = block
+        .ops
+        .iter()
+        .filter_map(|&oid| {
+            let op = &module.ops[oid];
+            if op.is_op("func", "return") {
+                op.operands.first().map(|&v| tensor_len(module, v))
+            } else {
+                None
+            }
+        })
+        .next()
+        .unwrap_or(1);
+
+    writeln!(
+        out,
+        "fn {fn_name}({}) -> array<f32, {ret_len}> {{",
+        params.join(", ")
+    )?;
+    for &op_id in &block.ops {
+        let op = &module.ops[op_id];
+        if op.is_op("stablehlo", "constant") {
+            if let Some(&res_val) = op.results.first() {
+                let res_name = value_ident(module, res_val, &mut names, &mut counter);
+                let res_len = tensor_len(module, res_val);
+                emit_wgsl_const_decl(module, op, res_val, &res_name, res_len, false, out)?;
+            }
+            continue;
+        }
+        if op.is_op("func", "return") {
+            if let Some(&ret_val) = op.operands.first() {
+                let r_name = value_ident(module, ret_val, &mut names, &mut counter);
+                writeln!(out, "    return {r_name};")?;
+            }
+            continue;
+        }
+        let Some(&res_val) = op.results.first() else {
+            continue;
+        };
+        let res_name = value_ident(module, res_val, &mut names, &mut counter);
+        let res_len = tensor_len(module, res_val);
+        emit_wgsl_op_stmt(
+            module,
+            &block.arguments,
+            op,
+            res_val,
+            &res_name,
+            res_len,
+            helper_fns,
+            false,
+            &mut names,
+            &mut counter,
+            out,
+        )?;
+    }
+    writeln!(out, "}}\n")?;
+    Ok(())
+}
+
 fn emit_wgsl_func(
     module: &Module,
     fn_op_id: OpId,
     config: &TargetConfig,
+    helper_fns: &HashMap<String, String>,
     out: &mut String,
 ) -> Result<()> {
     let fn_op = &module.ops[fn_op_id];
@@ -91,31 +259,7 @@ fn emit_wgsl_func(
         };
         let res_name = value_ident(module, res_val, &mut names, &mut counter);
         let res_len = tensor_len(module, res_val);
-        let Some(t_ty) = module.values[res_val].ty.as_tensor() else {
-            continue;
-        };
-        let val_attr = op.attributes.get("value");
-        if let DType::QuantUniform { .. } = &t_ty.dtype {
-            let q_vals = val_attr
-                .and_then(|a| module.tensor_store.resolve_i8_attr(a, res_len))
-                .unwrap_or_else(|| vec![0; res_len]);
-            let elems: Vec<String> = q_vals.iter().map(|v| format!("{v}i")).collect();
-            writeln!(
-                out,
-                "const {res_name}: array<i32, {res_len}> = array<i32, {res_len}>({});",
-                elems.join(", ")
-            )?;
-        } else {
-            let vals = val_attr
-                .and_then(|a| module.tensor_store.resolve_f32_attr(a, res_len))
-                .unwrap_or_else(|| vec![0.0; res_len]);
-            let elems: Vec<String> = vals.iter().map(|v| format!("{v:.6}")).collect();
-            writeln!(
-                out,
-                "const {res_name}: array<f32, {res_len}> = array<f32, {res_len}>({});",
-                elems.join(", ")
-            )?;
-        }
+        emit_wgsl_const_decl(module, op, res_val, &res_name, res_len, true, out)?;
     }
 
     let wg_size = config.wgsl_workgroup_size.max(1);
@@ -150,528 +294,565 @@ fn emit_wgsl_func(
         };
         let res_name = value_ident(module, res_val, &mut names, &mut counter);
         let res_len = tensor_len(module, res_val);
+        emit_wgsl_op_stmt(
+            module,
+            &block.arguments,
+            op,
+            res_val,
+            &res_name,
+            res_len,
+            helper_fns,
+            true,
+            &mut names,
+            &mut counter,
+            out,
+        )?;
+    }
 
-        if op.is_op("stablehlo", "uniform_dequantize") {
-            let src_val = op.operands[0];
-            let src_name = value_ident(module, src_val, &mut names, &mut counter);
-            let (scale, zp) = match module.values[src_val].ty.as_tensor().map(|t| &t.dtype) {
-                Some(DType::QuantUniform {
-                    scale, zero_point, ..
-                }) => (scale.parse::<f32>().unwrap_or(1.0), *zero_point),
-                _ => (1.0, 0),
-            };
-            writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-            writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-            writeln!(
-                out,
-                "        {res_name}[i] = f32({src_name}[i] - {zp}i) * {scale:.6};"
-            )?;
-            writeln!(out, "    }}")?;
-            continue;
-        }
+    writeln!(out, "}}")?;
+    Ok(())
+}
 
-        if op.is_op("func", "call") {
-            let callee = match op.attributes.get("callee") {
-                Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => {
-                    s.trim_start_matches('@').to_string()
+#[allow(clippy::too_many_arguments)]
+fn emit_wgsl_op_stmt(
+    module: &Module,
+    block_args: &[ValueId],
+    op: &Operation,
+    res_val: ValueId,
+    res_name: &str,
+    res_len: usize,
+    helper_fns: &HashMap<String, String>,
+    storage_block_args: bool,
+    names: &mut HashMap<ValueId, String>,
+    counter: &mut usize,
+    out: &mut String,
+) -> Result<()> {
+    if op.is_op("stablehlo", "uniform_dequantize") {
+        let src_val = op.operands[0];
+        let src_name = value_ident(module, src_val, names, counter);
+        let (scale, zp) = match module.values[src_val].ty.as_tensor().map(|t| &t.dtype) {
+            Some(DType::QuantUniform {
+                scale, zero_point, ..
+            }) => (scale.parse::<f32>().unwrap_or(1.0), *zero_point),
+            _ => (1.0, 0),
+        };
+        let sc_s = format_wgsl_f32(scale);
+        writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+        writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+        writeln!(
+            out,
+            "        {res_name}[i] = f32({src_name}[i] - {zp}i) * {sc_s};"
+        )?;
+        writeln!(out, "    }}")?;
+        return Ok(());
+    }
+
+    if op.is_op("func", "call") {
+        let raw_callee = match op.attributes.get("callee") {
+            Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => {
+                s.trim_start_matches('@').to_string()
+            }
+            _ => "outlined_fn".to_string(),
+        };
+        let comment_callee = crate::codegen::sanitize_comment(&raw_callee);
+        writeln!(
+            out,
+            "    // func.call @{comment_callee} ({} args)",
+            op.operands.len()
+        )?;
+        if let Some(helper_ident) = helper_fns.get(&raw_callee) {
+            let mut call_args = Vec::with_capacity(op.operands.len());
+            for (arg_i, &arg_id) in op.operands.iter().enumerate() {
+                let a_name = value_ident(module, arg_id, names, counter);
+                if storage_block_args && block_args.contains(&arg_id) {
+                    let tmp = format!("{res_name}_arg{arg_i}");
+                    let a_len = tensor_len(module, arg_id);
+                    writeln!(out, "    var {tmp}: array<f32, {a_len}>;")?;
+                    writeln!(
+                        out,
+                        "    for (var j = 0u; j < {a_len}u; j = j + 1u) {{ \
+                             {tmp}[j] = {a_name}[j]; }}"
+                    )?;
+                    call_args.push(tmp);
+                } else {
+                    call_args.push(a_name);
                 }
-                _ => "outlined_fn".to_string(),
-            };
-            let callee = crate::codegen::sanitize_comment(&callee);
+            }
             writeln!(
                 out,
-                "    // func.call @{callee} ({} args)",
-                op.operands.len()
+                "    var {res_name}: array<f32, {res_len}> = {helper_ident}({});",
+                call_args.join(", ")
             )?;
+        } else {
             writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
             if let Some(&arg0) = op.operands.first() {
-                let a = value_ident(module, arg0, &mut names, &mut counter);
+                let a = value_ident(module, arg0, names, counter);
                 let a_len = tensor_len(module, arg0).max(1);
                 writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
                 writeln!(out, "        {res_name}[i] = {a}[i % {a_len}u];")?;
                 writeln!(out, "    }}")?;
             }
-            continue;
         }
+        return Ok(());
+    }
 
-        if let Some(hlo) = StableHloOp::from_op(op) {
-            match hlo {
-                StableHloOp::Add { lhs, rhs, .. }
-                | StableHloOp::Subtract { lhs, rhs, .. }
-                | StableHloOp::Multiply { lhs, rhs, .. }
-                | StableHloOp::Divide { lhs, rhs, .. }
-                | StableHloOp::Maximum { lhs, rhs, .. }
-                | StableHloOp::Minimum { lhs, rhs, .. }
-                | StableHloOp::Power { lhs, rhs, .. } => {
-                    let a_name = value_ident(module, lhs, &mut names, &mut counter);
-                    let b_name = value_ident(module, rhs, &mut names, &mut counter);
-                    let a = wgsl_idx(module, lhs, res_len, &a_name, "i");
-                    let b = wgsl_idx(module, rhs, res_len, &b_name, "i");
-                    let expr = match op.name.name.as_str() {
-                        "add" => format!("{a} + {b}"),
-                        "subtract" => format!("{a} - {b}"),
-                        "multiply" => format!("{a} * {b}"),
-                        "divide" => format!("{a} / {b}"),
-                        "maximum" => format!("max({a}, {b})"),
-                        "power" => format!("pow({a}, {b})"),
-                        _ => format!("min({a}, {b})"),
-                    };
+    if let Some(hlo) = StableHloOp::from_op(op) {
+        match hlo {
+            StableHloOp::Add { lhs, rhs, .. }
+            | StableHloOp::Subtract { lhs, rhs, .. }
+            | StableHloOp::Multiply { lhs, rhs, .. }
+            | StableHloOp::Divide { lhs, rhs, .. }
+            | StableHloOp::Maximum { lhs, rhs, .. }
+            | StableHloOp::Minimum { lhs, rhs, .. }
+            | StableHloOp::Power { lhs, rhs, .. } => {
+                let a_name = value_ident(module, lhs, names, counter);
+                let b_name = value_ident(module, rhs, names, counter);
+                let a = wgsl_idx(module, lhs, res_len, &a_name, "i");
+                let b = wgsl_idx(module, rhs, res_len, &b_name, "i");
+                let expr = match op.name.name.as_str() {
+                    "add" => format!("{a} + {b}"),
+                    "subtract" => format!("{a} - {b}"),
+                    "multiply" => format!("{a} * {b}"),
+                    "divide" => format!("{a} / {b}"),
+                    "maximum" => format!("max({a}, {b})"),
+                    "power" => format!("pow({a}, {b})"),
+                    _ => format!("min({a}, {b})"),
+                };
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                writeln!(out, "        {res_name}[i] = {expr};")?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::Exp { operand, .. }
+            | StableHloOp::Log { operand, .. }
+            | StableHloOp::Tanh { operand, .. }
+            | StableHloOp::Sqrt { operand, .. }
+            | StableHloOp::Rsqrt { operand, .. }
+            | StableHloOp::Sine { operand, .. }
+            | StableHloOp::Cosine { operand, .. }
+            | StableHloOp::Abs { operand, .. }
+            | StableHloOp::Negate { operand, .. }
+            | StableHloOp::Logistic { operand, .. }
+            | StableHloOp::Convert { operand, .. }
+            | StableHloOp::Reshape { operand, .. } => {
+                let x = value_ident(module, operand, names, counter);
+                let expr = match op.name.name.as_str() {
+                    "exponential" => format!("exp({x}[i])"),
+                    "log" => format!("log({x}[i])"),
+                    "tanh" => format!("tanh({x}[i])"),
+                    "sqrt" => format!("sqrt({x}[i])"),
+                    "rsqrt" => format!("inverseSqrt({x}[i])"),
+                    "sine" => format!("sin({x}[i])"),
+                    "cosine" => format!("cos({x}[i])"),
+                    "abs" => format!("abs({x}[i])"),
+                    "negate" => format!("-{x}[i]"),
+                    "logistic" => format!("1.0 / (1.0 + exp(-{x}[i]))"),
+                    _ => format!("{x}[i]"),
+                };
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                writeln!(out, "        {res_name}[i] = {expr};")?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::Clamp {
+                min, operand, max, ..
+            } => {
+                let lo = value_ident(module, min, names, counter);
+                let x = value_ident(module, operand, names, counter);
+                let hi = value_ident(module, max, names, counter);
+                let lo_len = tensor_len(module, min).max(1);
+                let hi_len = tensor_len(module, max).max(1);
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                writeln!(
+                    out,
+                    "        {res_name}[i] = clamp({x}[i], {lo}[i % {lo_len}u], \
+                         {hi}[i % {hi_len}u]);"
+                )?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::Transpose {
+                operand,
+                permutation,
+                ..
+            } => {
+                let x = value_ident(module, operand, names, counter);
+                let in_dims = module.values[operand]
+                    .ty
+                    .as_tensor()
+                    .map(tensor_shape_dims)
+                    .unwrap_or_default();
+                if in_dims.len() == 2 && permutation.as_slice() == [1, 0] {
+                    let (rows, cols) = (in_dims[0], in_dims[1]);
                     writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                    writeln!(out, "        {res_name}[i] = {expr};")?;
-                    writeln!(out, "    }}")?;
-                }
-                StableHloOp::Exp { operand, .. }
-                | StableHloOp::Log { operand, .. }
-                | StableHloOp::Tanh { operand, .. }
-                | StableHloOp::Sqrt { operand, .. }
-                | StableHloOp::Rsqrt { operand, .. }
-                | StableHloOp::Sine { operand, .. }
-                | StableHloOp::Cosine { operand, .. }
-                | StableHloOp::Abs { operand, .. }
-                | StableHloOp::Negate { operand, .. }
-                | StableHloOp::Logistic { operand, .. }
-                | StableHloOp::Convert { operand, .. }
-                | StableHloOp::Reshape { operand, .. } => {
-                    let x = value_ident(module, operand, &mut names, &mut counter);
-                    let expr = match op.name.name.as_str() {
-                        "exponential" => format!("exp({x}[i])"),
-                        "log" => format!("log({x}[i])"),
-                        "tanh" => format!("tanh({x}[i])"),
-                        "sqrt" => format!("sqrt({x}[i])"),
-                        "rsqrt" => format!("inverseSqrt({x}[i])"),
-                        "sine" => format!("sin({x}[i])"),
-                        "cosine" => format!("cos({x}[i])"),
-                        "abs" => format!("abs({x}[i])"),
-                        "negate" => format!("-{x}[i]"),
-                        "logistic" => format!("1.0 / (1.0 + exp(-{x}[i]))"),
-                        _ => format!("{x}[i]"),
-                    };
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                    writeln!(out, "        {res_name}[i] = {expr};")?;
-                    writeln!(out, "    }}")?;
-                }
-                StableHloOp::Clamp {
-                    min, operand, max, ..
-                } => {
-                    let lo = value_ident(module, min, &mut names, &mut counter);
-                    let x = value_ident(module, operand, &mut names, &mut counter);
-                    let hi = value_ident(module, max, &mut names, &mut counter);
-                    let lo_len = tensor_len(module, min).max(1);
-                    let hi_len = tensor_len(module, max).max(1);
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                    writeln!(out, "    for (var r = 0u; r < {rows}u; r = r + 1u) {{")?;
+                    writeln!(out, "        for (var c = 0u; c < {cols}u; c = c + 1u) {{")?;
                     writeln!(
                         out,
-                        "        {res_name}[i] = clamp({x}[i], {lo}[i % {lo_len}u], \
-                         {hi}[i % {hi_len}u]);"
+                        "            {res_name}[c * {rows}u + r] = {x}[r * {cols}u + c];"
                     )?;
+                    writeln!(out, "        }}")?;
                     writeln!(out, "    }}")?;
-                }
-                StableHloOp::Transpose {
-                    operand,
-                    permutation,
-                    ..
-                } => {
-                    let x = value_ident(module, operand, &mut names, &mut counter);
-                    let in_dims = module.values[operand]
-                        .ty
-                        .as_tensor()
-                        .map(tensor_shape_dims)
-                        .unwrap_or_default();
-                    if in_dims.len() == 2 && permutation.as_slice() == [1, 0] {
-                        let (rows, cols) = (in_dims[0], in_dims[1]);
-                        writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                        writeln!(out, "    for (var r = 0u; r < {rows}u; r = r + 1u) {{")?;
-                        writeln!(out, "        for (var c = 0u; c < {cols}u; c = c + 1u) {{")?;
-                        writeln!(
-                            out,
-                            "            {res_name}[c * {rows}u + r] = {x}[r * {cols}u + c];"
-                        )?;
-                        writeln!(out, "        }}")?;
-                        writeln!(out, "    }}")?;
-                    } else {
-                        let x_len = tensor_len(module, operand).max(1);
-                        writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                        writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                        writeln!(out, "        {res_name}[i] = {x}[i % {x_len}u];")?;
-                        writeln!(out, "    }}")?;
-                    }
-                }
-                StableHloOp::Slice {
-                    operand,
-                    start_indices,
-                    strides,
-                    ..
-                } => {
-                    let x = value_ident(module, operand, &mut names, &mut counter);
-                    let in_dims = module.values[operand]
-                        .ty
-                        .as_tensor()
-                        .map(tensor_shape_dims)
-                        .unwrap_or_else(|| vec![tensor_len(module, operand).max(1)]);
-                    let out_dims = module.values[res_val]
-                        .ty
-                        .as_tensor()
-                        .map(tensor_shape_dims)
-                        .unwrap_or_else(|| vec![res_len]);
-                    if in_dims.len() == 2 && out_dims.len() == 2 {
-                        let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
-                        let s1 = (*start_indices.get(1).unwrap_or(&0)).max(0) as usize;
-                        let st0 = (*strides.first().unwrap_or(&1)).max(1) as usize;
-                        let st1 = (*strides.get(1).unwrap_or(&1)).max(1) as usize;
-                        let in_c = in_dims[1].max(1);
-                        let (out_r, out_c) = (out_dims[0], out_dims[1]);
-                        writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                        writeln!(out, "    for (var r = 0u; r < {out_r}u; r = r + 1u) {{")?;
-                        writeln!(out, "        for (var c = 0u; c < {out_c}u; c = c + 1u) {{")?;
-                        writeln!(
-                            out,
-                            "            {res_name}[r * {out_c}u + c] = \
-                             {x}[({s0}u + r * {st0}u) * {in_c}u + ({s1}u + c * {st1}u)];"
-                        )?;
-                        writeln!(out, "        }}")?;
-                        writeln!(out, "    }}")?;
-                    } else {
-                        let x_len = tensor_len(module, operand).max(1);
-                        let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
-                        let st0 = (*strides.first().unwrap_or(&1)).max(1) as usize;
-                        writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                        writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                        writeln!(
-                            out,
-                            "        {res_name}[i] = {x}[({s0}u + i * {st0}u) % {x_len}u];"
-                        )?;
-                        writeln!(out, "    }}")?;
-                    }
-                }
-                StableHloOp::BroadcastInDim { operand, .. }
-                | StableHloOp::DynamicSlice { operand, .. }
-                | StableHloOp::Pad { operand, .. } => {
-                    let x = value_ident(module, operand, &mut names, &mut counter);
+                } else {
                     let x_len = tensor_len(module, operand).max(1);
                     writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
                     writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
                     writeln!(out, "        {res_name}[i] = {x}[i % {x_len}u];")?;
                     writeln!(out, "    }}")?;
                 }
-                StableHloOp::Concatenate {
-                    inputs, dimension, ..
-                } => {
-                    let out_dims = module.values[res_val]
-                        .ty
-                        .as_tensor()
-                        .map(tensor_shape_dims)
-                        .unwrap_or_else(|| vec![res_len]);
-                    let dim = (dimension.max(0) as usize).min(out_dims.len().saturating_sub(1));
-                    let outer: usize = out_dims.iter().take(dim).product::<usize>().max(1);
-                    let out_cat_stride: usize = out_dims.iter().skip(dim).product::<usize>().max(1);
-                    let inner: usize = out_dims.iter().skip(dim + 1).product::<usize>().max(1);
+            }
+            StableHloOp::Slice {
+                operand,
+                start_indices,
+                strides,
+                ..
+            } => {
+                let x = value_ident(module, operand, names, counter);
+                let in_dims = module.values[operand]
+                    .ty
+                    .as_tensor()
+                    .map(tensor_shape_dims)
+                    .unwrap_or_else(|| vec![tensor_len(module, operand).max(1)]);
+                let out_dims = module.values[res_val]
+                    .ty
+                    .as_tensor()
+                    .map(tensor_shape_dims)
+                    .unwrap_or_else(|| vec![res_len]);
+                if in_dims.len() == 2 && out_dims.len() == 2 {
+                    let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
+                    let s1 = (*start_indices.get(1).unwrap_or(&0)).max(0) as usize;
+                    let st0 = (*strides.first().unwrap_or(&1)).max(1) as usize;
+                    let st1 = (*strides.get(1).unwrap_or(&1)).max(1) as usize;
+                    let in_c = in_dims[1].max(1);
+                    let (out_r, out_c) = (out_dims[0], out_dims[1]);
                     writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    let mut cat_offset = 0usize;
-                    for &inp in &inputs {
-                        let a = value_ident(module, inp, &mut names, &mut counter);
-                        let in_dims = module.values[inp]
-                            .ty
-                            .as_tensor()
-                            .map(tensor_shape_dims)
-                            .unwrap_or_else(|| vec![tensor_len(module, inp).max(1)]);
-                        let in_cat = (*in_dims.get(dim).unwrap_or(&1)).max(1);
-                        let chunk = in_cat * inner;
-                        writeln!(out, "    for (var o = 0u; o < {outer}u; o = o + 1u) {{")?;
-                        writeln!(out, "        for (var c = 0u; c < {chunk}u; c = c + 1u) {{")?;
-                        writeln!(
-                            out,
-                            "            {res_name}[o * {out_cat_stride}u + {cat_offset}u + c] = \
-                             {a}[o * {chunk}u + c];"
-                        )?;
-                        writeln!(out, "        }}")?;
-                        writeln!(out, "    }}")?;
-                        cat_offset += chunk;
-                    }
-                }
-                StableHloOp::Reduce {
-                    inputs,
-                    init_values,
-                    dimensions,
-                    reducer_op,
-                    ..
-                } if !inputs.is_empty() => {
-                    let operand = inputs[0];
-                    let x = value_ident(module, operand, &mut names, &mut counter);
-                    let in_dims = module.values[operand]
-                        .ty
-                        .as_tensor()
-                        .map(tensor_shape_dims)
-                        .unwrap_or_default();
-                    let init_expr = init_values
-                        .first()
-                        .map(|&v| {
-                            let n = value_ident(module, v, &mut names, &mut counter);
-                            format!("{n}[0u]")
-                        })
-                        .unwrap_or_else(|| "0.0".to_string());
-                    let x_len = tensor_len(module, operand);
-                    let red_ext = (x_len / res_len.max(1)).max(1);
-                    let elem = if in_dims.len() == 2 && dimensions.as_slice() == [0] {
-                        format!("{x}[c * {res_len}u + r]")
-                    } else {
-                        format!("{x}[r * {red_ext}u + c]")
-                    };
-                    let red_op = reducer_op.as_deref().unwrap_or("add");
-                    let step_expr = if red_op.contains("max") {
-                        format!("max(acc, {elem})")
-                    } else if red_op.contains("min") {
-                        format!("min(acc, {elem})")
-                    } else if red_op.contains("mul") {
-                        format!("acc * {elem}")
-                    } else {
-                        format!("acc + {elem}")
-                    };
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var r = 0u; r < {res_len}u; r = r + 1u) {{")?;
-                    writeln!(out, "        var acc: f32 = {init_expr};")?;
+                    writeln!(out, "    for (var r = 0u; r < {out_r}u; r = r + 1u) {{")?;
+                    writeln!(out, "        for (var c = 0u; c < {out_c}u; c = c + 1u) {{")?;
                     writeln!(
                         out,
-                        "        for (var c = 0u; c < {red_ext}u; c = c + 1u) {{"
-                    )?;
-                    writeln!(out, "            acc = {step_expr};")?;
-                    writeln!(out, "        }}")?;
-                    writeln!(out, "        {res_name}[r] = acc;")?;
-                    writeln!(out, "    }}")?;
-                }
-                StableHloOp::Compare {
-                    lhs,
-                    rhs,
-                    direction,
-                    ..
-                } => {
-                    let a_n = value_ident(module, lhs, &mut names, &mut counter);
-                    let b_n = value_ident(module, rhs, &mut names, &mut counter);
-                    let a = wgsl_idx(module, lhs, res_len, &a_n, "i");
-                    let b = wgsl_idx(module, rhs, res_len, &b_n, "i");
-                    let cmp_op = match direction.as_str() {
-                        "EQ" => "==",
-                        "NE" => "!=",
-                        "LT" => "<",
-                        "LE" => "<=",
-                        "GT" => ">",
-                        "GE" => ">=",
-                        _ => "==",
-                    };
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                    writeln!(
-                        out,
-                        "        {res_name}[i] = select(0.0, 1.0, ({a}) {cmp_op} ({b}));"
-                    )?;
-                    writeln!(out, "    }}")?;
-                }
-                StableHloOp::Select {
-                    pred,
-                    on_true,
-                    on_false,
-                    ..
-                } => {
-                    let p_n = value_ident(module, pred, &mut names, &mut counter);
-                    let t_n = value_ident(module, on_true, &mut names, &mut counter);
-                    let f_n = value_ident(module, on_false, &mut names, &mut counter);
-                    let p = wgsl_idx(module, pred, res_len, &p_n, "i");
-                    let t = wgsl_idx(module, on_true, res_len, &t_n, "i");
-                    let f = wgsl_idx(module, on_false, res_len, &f_n, "i");
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                    writeln!(
-                        out,
-                        "        {res_name}[i] = select({f}, {t}, ({p}) != 0.0);"
-                    )?;
-                    writeln!(out, "    }}")?;
-                }
-                StableHloOp::Iota { iota_dimension, .. } => {
-                    let dims = module.values[res_val]
-                        .ty
-                        .as_tensor()
-                        .map(tensor_shape_dims)
-                        .unwrap_or_else(|| vec![res_len]);
-                    let d = (iota_dimension.max(0) as usize).min(dims.len().saturating_sub(1));
-                    let dim_size = (*dims.get(d).unwrap_or(&res_len)).max(1);
-                    let inner: usize = dims.iter().skip(d + 1).product::<usize>().max(1);
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                    writeln!(
-                        out,
-                        "        {res_name}[i] = f32((i / {inner}u) % {dim_size}u);"
-                    )?;
-                    writeln!(out, "    }}")?;
-                }
-                StableHloOp::DynamicUpdateSlice {
-                    operand,
-                    update,
-                    start_indices,
-                    ..
-                } => {
-                    let x = value_ident(module, operand, &mut names, &mut counter);
-                    let u = value_ident(module, update, &mut names, &mut counter);
-                    let u_len = tensor_len(module, update).min(res_len);
-                    let max_start = res_len.saturating_sub(u_len);
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                    writeln!(out, "        {res_name}[i] = {x}[i];")?;
-                    writeln!(out, "    }}")?;
-                    if let Some(&s_id) = start_indices.first() {
-                        let s0 = value_ident(module, s_id, &mut names, &mut counter);
-                        writeln!(
-                            out,
-                            "    let upd_off_{res_name} = \
-                             u32(clamp(i32(round({s0}[0u])), 0i, {max_start}i));"
-                        )?;
-                        writeln!(out, "    for (var i = 0u; i < {u_len}u; i = i + 1u) {{")?;
-                        writeln!(out, "        {res_name}[upd_off_{res_name} + i] = {u}[i];")?;
-                        writeln!(out, "    }}")?;
-                    } else {
-                        writeln!(out, "    for (var i = 0u; i < {u_len}u; i = i + 1u) {{")?;
-                        writeln!(out, "        {res_name}[i] = {u}[i];")?;
-                        writeln!(out, "    }}")?;
-                    }
-                }
-                StableHloOp::Convolution { lhs, rhs, .. } => {
-                    let a = value_ident(module, lhs, &mut names, &mut counter);
-                    let b = value_ident(module, rhs, &mut names, &mut counter);
-                    let a_len = tensor_len(module, lhs).max(1);
-                    let b_len = tensor_len(module, rhs).max(1);
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                    writeln!(out, "        var acc: f32 = 0.0;")?;
-                    writeln!(out, "        for (var k = 0u; k < {b_len}u; k = k + 1u) {{")?;
-                    writeln!(
-                        out,
-                        "            if (i + k < {a_len}u) {{ acc = acc + {a}[i + k] * {b}[k]; }}"
-                    )?;
-                    writeln!(out, "        }}")?;
-                    writeln!(out, "        {res_name}[i] = acc;")?;
-                    writeln!(out, "    }}")?;
-                }
-                StableHloOp::Gather {
-                    operand,
-                    start_indices,
-                    ..
-                } => {
-                    let tbl = value_ident(module, operand, &mut names, &mut counter);
-                    let idx_v = value_ident(module, start_indices, &mut names, &mut counter);
-                    let n_idx = tensor_len(module, start_indices).max(1);
-                    let cols = (res_len / n_idx).max(1);
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var r = 0u; r < {n_idx}u; r = r + 1u) {{")?;
-                    writeln!(out, "        let row = u32({idx_v}[r]);")?;
-                    writeln!(out, "        for (var c = 0u; c < {cols}u; c = c + 1u) {{")?;
-                    writeln!(
-                        out,
-                        "            {res_name}[r * {cols}u + c] = {tbl}[row * {cols}u + c];"
+                        "            {res_name}[r * {out_c}u + c] = \
+                             {x}[({s0}u + r * {st0}u) * {in_c}u + ({s1}u + c * {st1}u)];"
                     )?;
                     writeln!(out, "        }}")?;
                     writeln!(out, "    }}")?;
-                }
-                StableHloOp::Scatter {
-                    operand,
-                    scatter_indices,
-                    updates,
-                    ..
-                } => {
-                    let base = value_ident(module, operand, &mut names, &mut counter);
-                    let idx_v = value_ident(module, scatter_indices, &mut names, &mut counter);
-                    let upd = value_ident(module, updates, &mut names, &mut counter);
-                    let n_idx = tensor_len(module, scatter_indices).max(1);
-                    let upd_len = tensor_len(module, updates);
-                    let cols = (upd_len / n_idx).max(1);
+                } else {
+                    let x_len = tensor_len(module, operand).max(1);
+                    let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
+                    let st0 = (*strides.first().unwrap_or(&1)).max(1) as usize;
                     writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
                     writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                    writeln!(out, "        {res_name}[i] = {base}[i];")?;
-                    writeln!(out, "    }}")?;
-                    writeln!(out, "    for (var r = 0u; r < {n_idx}u; r = r + 1u) {{")?;
-                    writeln!(out, "        let row = u32({idx_v}[r]);")?;
-                    writeln!(out, "        for (var c = 0u; c < {cols}u; c = c + 1u) {{")?;
                     writeln!(
                         out,
-                        "            {res_name}[row * {cols}u + c] = {upd}[r * {cols}u + c];"
+                        "        {res_name}[i] = {x}[({s0}u + i * {st0}u) % {x_len}u];"
                     )?;
-                    writeln!(out, "        }}")?;
-                    writeln!(out, "    }}")?;
-                }
-                StableHloOp::DotGeneral {
-                    lhs,
-                    rhs,
-                    dimension_numbers: dims,
-                    ..
-                } => {
-                    let packed = dims.rhs_contracting_dimensions == [1];
-                    let a = value_ident(module, lhs, &mut names, &mut counter);
-                    let b = value_ident(module, rhs, &mut names, &mut counter);
-                    let (m, k, n) = matmul_dims_ex(module, lhs, rhs, packed);
-                    let b_idx = if packed {
-                        format!("n * {k}u + k")
-                    } else {
-                        format!("k * {n}u + n")
-                    };
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var m = 0u; m < {m}u; m = m + 1u) {{")?;
-                    writeln!(out, "        for (var n = 0u; n < {n}u; n = n + 1u) {{")?;
-                    writeln!(out, "            var acc: f32 = 0.0;")?;
-                    writeln!(out, "            for (var k = 0u; k < {k}u; k = k + 1u) {{")?;
-                    writeln!(
-                        out,
-                        "                acc = acc + {a}[m * {k}u + k] * {b}[{b_idx}];"
-                    )?;
-                    writeln!(out, "            }}")?;
-                    writeln!(out, "            {res_name}[m * {n}u + n] = acc;")?;
-                    writeln!(out, "        }}")?;
-                    writeln!(out, "    }}")?;
-                }
-                StableHloOp::Composite { name, inputs, .. } => {
-                    emit_wgsl_composite(
-                        module,
-                        op,
-                        &name,
-                        &inputs,
-                        res_val,
-                        &res_name,
-                        res_len,
-                        &mut names,
-                        &mut counter,
-                        out,
-                    )?;
-                }
-                _ => {
-                    let a = op
-                        .operands
-                        .first()
-                        .map(|&v| value_ident(module, v, &mut names, &mut counter))
-                        .unwrap_or_else(|| "input_0".to_string());
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                    writeln!(out, "        {res_name}[i] = {a}[i];")?;
                     writeln!(out, "    }}")?;
                 }
             }
-        } else if op.name.dialect == "castforge" {
-            let full_name = format!("castforge.{}", op.name.name);
-            let inputs: Vec<ValueId> = op.operands.to_vec();
-            emit_wgsl_composite(
-                module,
-                op,
-                &full_name,
-                &inputs,
-                res_val,
-                &res_name,
-                res_len,
-                &mut names,
-                &mut counter,
-                out,
-            )?;
+            StableHloOp::BroadcastInDim { operand, .. }
+            | StableHloOp::DynamicSlice { operand, .. }
+            | StableHloOp::Pad { operand, .. } => {
+                let x = value_ident(module, operand, names, counter);
+                let x_len = tensor_len(module, operand).max(1);
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                writeln!(out, "        {res_name}[i] = {x}[i % {x_len}u];")?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::Concatenate {
+                inputs, dimension, ..
+            } => {
+                let out_dims = module.values[res_val]
+                    .ty
+                    .as_tensor()
+                    .map(tensor_shape_dims)
+                    .unwrap_or_else(|| vec![res_len]);
+                let dim = (dimension.max(0) as usize).min(out_dims.len().saturating_sub(1));
+                let outer: usize = out_dims.iter().take(dim).product::<usize>().max(1);
+                let out_cat_stride: usize = out_dims.iter().skip(dim).product::<usize>().max(1);
+                let inner: usize = out_dims.iter().skip(dim + 1).product::<usize>().max(1);
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                let mut cat_offset = 0usize;
+                for &inp in &inputs {
+                    let a = value_ident(module, inp, names, counter);
+                    let in_dims = module.values[inp]
+                        .ty
+                        .as_tensor()
+                        .map(tensor_shape_dims)
+                        .unwrap_or_else(|| vec![tensor_len(module, inp).max(1)]);
+                    let in_cat = (*in_dims.get(dim).unwrap_or(&1)).max(1);
+                    let chunk = in_cat * inner;
+                    writeln!(out, "    for (var o = 0u; o < {outer}u; o = o + 1u) {{")?;
+                    writeln!(out, "        for (var c = 0u; c < {chunk}u; c = c + 1u) {{")?;
+                    writeln!(
+                        out,
+                        "            {res_name}[o * {out_cat_stride}u + {cat_offset}u + c] = \
+                             {a}[o * {chunk}u + c];"
+                    )?;
+                    writeln!(out, "        }}")?;
+                    writeln!(out, "    }}")?;
+                    cat_offset += chunk;
+                }
+            }
+            StableHloOp::Reduce {
+                inputs,
+                init_values,
+                dimensions,
+                reducer_op,
+                ..
+            } if !inputs.is_empty() => {
+                let operand = inputs[0];
+                let x = value_ident(module, operand, names, counter);
+                let in_dims = module.values[operand]
+                    .ty
+                    .as_tensor()
+                    .map(tensor_shape_dims)
+                    .unwrap_or_default();
+                let init_expr = init_values
+                    .first()
+                    .map(|&v| {
+                        let n = value_ident(module, v, names, counter);
+                        format!("{n}[0u]")
+                    })
+                    .unwrap_or_else(|| "0.0".to_string());
+                let x_len = tensor_len(module, operand);
+                let red_ext = (x_len / res_len.max(1)).max(1);
+                let elem = if in_dims.len() == 2 && dimensions.as_slice() == [0] {
+                    format!("{x}[c * {res_len}u + r]")
+                } else {
+                    format!("{x}[r * {red_ext}u + c]")
+                };
+                let red_op = reducer_op.as_deref().unwrap_or("add");
+                let step_expr = if red_op.contains("max") {
+                    format!("max(acc, {elem})")
+                } else if red_op.contains("min") {
+                    format!("min(acc, {elem})")
+                } else if red_op.contains("mul") {
+                    format!("acc * {elem}")
+                } else {
+                    format!("acc + {elem}")
+                };
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var r = 0u; r < {res_len}u; r = r + 1u) {{")?;
+                writeln!(out, "        var acc: f32 = {init_expr};")?;
+                writeln!(
+                    out,
+                    "        for (var c = 0u; c < {red_ext}u; c = c + 1u) {{"
+                )?;
+                writeln!(out, "            acc = {step_expr};")?;
+                writeln!(out, "        }}")?;
+                writeln!(out, "        {res_name}[r] = acc;")?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::Compare {
+                lhs,
+                rhs,
+                direction,
+                ..
+            } => {
+                let a_n = value_ident(module, lhs, names, counter);
+                let b_n = value_ident(module, rhs, names, counter);
+                let a = wgsl_idx(module, lhs, res_len, &a_n, "i");
+                let b = wgsl_idx(module, rhs, res_len, &b_n, "i");
+                let cmp_op = match direction.as_str() {
+                    "EQ" => "==",
+                    "NE" => "!=",
+                    "LT" => "<",
+                    "LE" => "<=",
+                    "GT" => ">",
+                    "GE" => ">=",
+                    _ => "==",
+                };
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                writeln!(
+                    out,
+                    "        {res_name}[i] = select(0.0, 1.0, ({a}) {cmp_op} ({b}));"
+                )?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::Select {
+                pred,
+                on_true,
+                on_false,
+                ..
+            } => {
+                let p_n = value_ident(module, pred, names, counter);
+                let t_n = value_ident(module, on_true, names, counter);
+                let f_n = value_ident(module, on_false, names, counter);
+                let p = wgsl_idx(module, pred, res_len, &p_n, "i");
+                let t = wgsl_idx(module, on_true, res_len, &t_n, "i");
+                let f = wgsl_idx(module, on_false, res_len, &f_n, "i");
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                writeln!(
+                    out,
+                    "        {res_name}[i] = select({f}, {t}, ({p}) != 0.0);"
+                )?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::Iota { iota_dimension, .. } => {
+                let dims = module.values[res_val]
+                    .ty
+                    .as_tensor()
+                    .map(tensor_shape_dims)
+                    .unwrap_or_else(|| vec![res_len]);
+                let d = (iota_dimension.max(0) as usize).min(dims.len().saturating_sub(1));
+                let dim_size = (*dims.get(d).unwrap_or(&res_len)).max(1);
+                let inner: usize = dims.iter().skip(d + 1).product::<usize>().max(1);
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                writeln!(
+                    out,
+                    "        {res_name}[i] = f32((i / {inner}u) % {dim_size}u);"
+                )?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::DynamicUpdateSlice {
+                operand,
+                update,
+                start_indices,
+                ..
+            } => {
+                let x = value_ident(module, operand, names, counter);
+                let u = value_ident(module, update, names, counter);
+                let u_len = tensor_len(module, update).min(res_len);
+                let max_start = res_len.saturating_sub(u_len);
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                writeln!(out, "        {res_name}[i] = {x}[i];")?;
+                writeln!(out, "    }}")?;
+                if let Some(&s_id) = start_indices.first() {
+                    let s0 = value_ident(module, s_id, names, counter);
+                    writeln!(
+                        out,
+                        "    let upd_off_{res_name} = \
+                             u32(clamp(i32(round({s0}[0u])), 0i, {max_start}i));"
+                    )?;
+                    writeln!(out, "    for (var i = 0u; i < {u_len}u; i = i + 1u) {{")?;
+                    writeln!(out, "        {res_name}[upd_off_{res_name} + i] = {u}[i];")?;
+                    writeln!(out, "    }}")?;
+                } else {
+                    writeln!(out, "    for (var i = 0u; i < {u_len}u; i = i + 1u) {{")?;
+                    writeln!(out, "        {res_name}[i] = {u}[i];")?;
+                    writeln!(out, "    }}")?;
+                }
+            }
+            StableHloOp::Convolution { lhs, rhs, .. } => {
+                let a = value_ident(module, lhs, names, counter);
+                let b = value_ident(module, rhs, names, counter);
+                let a_len = tensor_len(module, lhs).max(1);
+                let b_len = tensor_len(module, rhs).max(1);
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                writeln!(out, "        var acc: f32 = 0.0;")?;
+                writeln!(out, "        for (var k = 0u; k < {b_len}u; k = k + 1u) {{")?;
+                writeln!(
+                    out,
+                    "            if (i + k < {a_len}u) {{ acc = acc + {a}[i + k] * {b}[k]; }}"
+                )?;
+                writeln!(out, "        }}")?;
+                writeln!(out, "        {res_name}[i] = acc;")?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::Gather {
+                operand,
+                start_indices,
+                ..
+            } => {
+                let tbl = value_ident(module, operand, names, counter);
+                let idx_v = value_ident(module, start_indices, names, counter);
+                let n_idx = tensor_len(module, start_indices).max(1);
+                let cols = (res_len / n_idx).max(1);
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var r = 0u; r < {n_idx}u; r = r + 1u) {{")?;
+                writeln!(out, "        let row = u32({idx_v}[r]);")?;
+                writeln!(out, "        for (var c = 0u; c < {cols}u; c = c + 1u) {{")?;
+                writeln!(
+                    out,
+                    "            {res_name}[r * {cols}u + c] = {tbl}[row * {cols}u + c];"
+                )?;
+                writeln!(out, "        }}")?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::Scatter {
+                operand,
+                scatter_indices,
+                updates,
+                ..
+            } => {
+                let base = value_ident(module, operand, names, counter);
+                let idx_v = value_ident(module, scatter_indices, names, counter);
+                let upd = value_ident(module, updates, names, counter);
+                let n_idx = tensor_len(module, scatter_indices).max(1);
+                let upd_len = tensor_len(module, updates);
+                let cols = (upd_len / n_idx).max(1);
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                writeln!(out, "        {res_name}[i] = {base}[i];")?;
+                writeln!(out, "    }}")?;
+                writeln!(out, "    for (var r = 0u; r < {n_idx}u; r = r + 1u) {{")?;
+                writeln!(out, "        let row = u32({idx_v}[r]);")?;
+                writeln!(out, "        for (var c = 0u; c < {cols}u; c = c + 1u) {{")?;
+                writeln!(
+                    out,
+                    "            {res_name}[row * {cols}u + c] = {upd}[r * {cols}u + c];"
+                )?;
+                writeln!(out, "        }}")?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::DotGeneral {
+                lhs,
+                rhs,
+                dimension_numbers: dims,
+                ..
+            } => {
+                let packed = dims.rhs_contracting_dimensions == [1];
+                let a = value_ident(module, lhs, names, counter);
+                let b = value_ident(module, rhs, names, counter);
+                let (m, k, n) = matmul_dims_ex(module, lhs, rhs, packed);
+                let b_idx = if packed {
+                    format!("n * {k}u + k")
+                } else {
+                    format!("k * {n}u + n")
+                };
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var m = 0u; m < {m}u; m = m + 1u) {{")?;
+                writeln!(out, "        for (var n = 0u; n < {n}u; n = n + 1u) {{")?;
+                writeln!(out, "            var acc: f32 = 0.0;")?;
+                writeln!(out, "            for (var k = 0u; k < {k}u; k = k + 1u) {{")?;
+                writeln!(
+                    out,
+                    "                acc = acc + {a}[m * {k}u + k] * {b}[{b_idx}];"
+                )?;
+                writeln!(out, "            }}")?;
+                writeln!(out, "            {res_name}[m * {n}u + n] = acc;")?;
+                writeln!(out, "        }}")?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::Composite { name, inputs, .. } => {
+                emit_wgsl_composite(
+                    module, op, &name, &inputs, res_val, res_name, res_len, names, counter, out,
+                )?;
+            }
+            _ => {
+                let a = op
+                    .operands
+                    .first()
+                    .map(|&v| value_ident(module, v, names, counter))
+                    .unwrap_or_else(|| "input_0".to_string());
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                writeln!(out, "        {res_name}[i] = {a}[i];")?;
+                writeln!(out, "    }}")?;
+            }
         }
+    } else if op.name.dialect == "castforge" {
+        let full_name = format!("castforge.{}", op.name.name);
+        let inputs: Vec<ValueId> = op.operands.to_vec();
+        emit_wgsl_composite(
+            module, op, &full_name, &inputs, res_val, res_name, res_len, names, counter, out,
+        )?;
     }
-
-    writeln!(out, "}}")?;
     Ok(())
 }
 
@@ -1448,28 +1629,63 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
         "// Auto-generated by CastForge Loop-IR Codegen (Target: WebGPU WGSL)"
     )?;
     for kernel in &loop_mod.kernels {
-        for (b_idx, (name, _)) in kernel.params.iter().enumerate() {
+        let gpu_plan = crate::codegen::targets::gpu_c::split_gpu_stages(kernel);
+        let multi_stage = gpu_plan.stages.len() > 1 || !gpu_plan.workspace_bufs.is_empty();
+        let mut binding_idx = 0usize;
+        for (name, _) in &kernel.params {
             writeln!(
                 out,
-                "@group(0) @binding({b_idx}) var<storage, read> {name}: array<f32>;"
+                "@group(0) @binding({binding_idx}) var<storage, read> {name}: array<f32>;"
             )?;
+            binding_idx += 1;
         }
-        let out_binding = kernel.params.len();
+        for (ws_name, _) in &gpu_plan.workspace_bufs {
+            writeln!(
+                out,
+                "@group(0) @binding({binding_idx}) var<storage, read_write> {ws_name}: array<f32>;"
+            )?;
+            binding_idx += 1;
+        }
         let (out_name, _) = &kernel.output;
         writeln!(
             out,
-            "@group(0) @binding({out_binding}) var<storage, read_write> {out_name}: array<f32>;\n"
+            "@group(0) @binding({binding_idx}) var<storage, read_write> {out_name}: array<f32>;\n"
         )?;
-        writeln!(out, "@compute @workgroup_size({wg_size})")?;
-        writeln!(
-            out,
-            "fn {}_wgsl(@builtin(global_invocation_id) gid: vec3<u32>) {{",
-            kernel.name
-        )?;
-        for stmt in &kernel.body {
-            emit_wgsl_loop_stmt(stmt, out_name, 1, true, &mut out)?;
+
+        if multi_stage {
+            let total_stages = gpu_plan.stages.len();
+            for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
+                let entry_name = if s_idx + 1 >= total_stages {
+                    format!("{}_wgsl", kernel.name)
+                } else {
+                    format!("{}_stage_{s_idx}_wgsl", kernel.name)
+                };
+                writeln!(out, "@compute @workgroup_size({wg_size})")?;
+                writeln!(
+                    out,
+                    "fn {entry_name}(@builtin(global_invocation_id) gid: vec3<u32>) {{"
+                )?;
+                for c in &stage.comments {
+                    let safe = crate::codegen::sanitize_comment(c);
+                    writeln!(out, "    // {safe}")?;
+                }
+                for stmt in &stage.stmts {
+                    emit_wgsl_loop_stmt(stmt, out_name, 1, true, &mut out)?;
+                }
+                writeln!(out, "}}")?;
+            }
+        } else {
+            writeln!(out, "@compute @workgroup_size({wg_size})")?;
+            writeln!(
+                out,
+                "fn {}_wgsl(@builtin(global_invocation_id) gid: vec3<u32>) {{",
+                kernel.name
+            )?;
+            for stmt in &kernel.body {
+                emit_wgsl_loop_stmt(stmt, out_name, 1, true, &mut out)?;
+            }
+            writeln!(out, "}}")?;
         }
-        writeln!(out, "}}")?;
     }
     Ok(out)
 }

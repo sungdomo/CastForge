@@ -1018,3 +1018,88 @@ module @scatter_add_mod {
     let bb: Vec<f32> = (1..=24).map(|v| (v as f32 - 12.0) * 0.1).collect();
     verify_compiled_c_and_rust_parity("bdot_lhs_cfirst", bdot_mlir, &[ba, bb], 16, 1e-4);
 }
+
+#[test]
+fn test_phase10_gpu_multi_stage_global_buffers_and_wgsl_helpers_literals() {
+    // 1. Multi-op graph lowers to multi-kernel global-buffer stages across CUDA/HIP/MSL/OpenCL/WGSL
+    let multi_op_mlir = r#"
+module @multi_stage_gpu {
+  func.func @forward(%x: tensor<2x4xf32>, %w: tensor<4x4xf32>) -> tensor<2x4xf32> {
+    %t1 = stablehlo.tanh %x : tensor<2x4xf32>
+    %mm = stablehlo.dot_general %t1, %w : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    func.return %mm : tensor<2x4xf32>
+  }
+}
+"#;
+    let multi_mod = parse_mlir(multi_op_mlir).expect("parse multi_stage_gpu");
+    let loop_mod = castforge::codegen::lower_to_loop_ir(&multi_mod, &TargetConfig::default());
+
+    let cuda_src = generate_code(&multi_mod, CodegenTarget::Cuda).expect("cuda multi");
+    assert!(cuda_src.contains("forward_stage_0_cuda_kernel("));
+    assert!(cuda_src.contains("forward_cuda_kernel("));
+    assert!(cuda_src.contains("cudaMalloc("));
+    assert!(cuda_src.contains("cudaFree("));
+    assert!(!cuda_src.contains("float t1["));
+
+    let hip_src = generate_code(&multi_mod, CodegenTarget::Hip).expect("hip multi");
+    assert!(hip_src.contains("forward_stage_0_hip_kernel("));
+    assert!(hip_src.contains("forward_hip_kernel("));
+    assert!(hip_src.contains("hipMalloc("));
+    assert!(hip_src.contains("hipFree("));
+    assert!(!hip_src.contains("float t1["));
+
+    let msl_src = generate_code(&multi_mod, CodegenTarget::Msl).expect("msl multi");
+    assert!(msl_src.contains("kernel void forward_stage_0_msl_kernel("));
+    assert!(msl_src.contains("kernel void forward_msl_kernel("));
+    assert!(msl_src.contains("// Dispatch schedule for forward:"));
+    assert!(!msl_src.contains("float t1["));
+
+    let ocl_src = generate_code(&multi_mod, CodegenTarget::OpenCl).expect("opencl multi");
+    assert!(ocl_src.contains("__kernel void forward_stage_0_opencl_kernel("));
+    assert!(ocl_src.contains("__kernel void forward_opencl_kernel("));
+    assert!(ocl_src.contains("/* Dispatch schedule for forward:"));
+    assert!(!ocl_src.contains("float t1["));
+
+    let loop_wgsl = castforge::codegen::emit_wgsl_from_loop_ir(&loop_mod).expect("loop wgsl multi");
+    assert!(loop_wgsl.contains("var<storage, read_write> t1: array<f32>;"));
+    assert!(loop_wgsl.contains("fn forward_stage_0_wgsl("));
+    assert!(loop_wgsl.contains("fn forward_wgsl("));
+    assert!(!loop_wgsl.contains("var t1: array<f32,"));
+
+    // 2. Multi-function WGSL module emits helpers, calls them from main, and keeps small floats
+    let helper_mlir = concat!(
+        "module @wgsl_multi_fn {\n",
+        "  func.func private @helper(%a: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %c = stablehlo.constant dense<1e-7> : tensor<4xf32>\n",
+        "    %sum = stablehlo.add %a, %c : tensor<4xf32>\n",
+        "    func.return %sum : tensor<4xf32>\n",
+        "  }\n",
+        "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %h = func.call @helper(%x) : (tensor<4xf32>) -> tensor<4xf32>\n",
+        "    %y = stablehlo.tanh %h : tensor<4xf32>\n",
+        "    func.return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let helper_mod = parse_mlir(helper_mlir).expect("parse wgsl_multi_fn");
+    let wgsl_multi = generate_code(&helper_mod, CodegenTarget::Wgsl).expect("wgsl multi fn");
+    assert!(wgsl_multi.contains("fn helper(a: array<f32, 4>) -> array<f32, 4>"));
+    assert!(wgsl_multi.contains("1e-7") || wgsl_multi.contains("1e-07"));
+    assert!(
+        wgsl_multi.contains("var v_h: array<f32, 4> = helper("),
+        "WGSL missing helper call:\n{wgsl_multi}"
+    );
+
+    // 3. WGSL rejects unresolved external weight resource
+    let missing_wgsl_mlir = concat!(
+        "module @wgsl_missing {\n",
+        "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %w = stablehlo.constant dense_resource<missing_w> : tensor<4xf32>\n",
+        "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+        "    func.return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let missing_wgsl_mod = parse_mlir(missing_wgsl_mlir).expect("parse wgsl missing");
+    assert!(generate_code(&missing_wgsl_mod, CodegenTarget::Wgsl).is_err());
+}

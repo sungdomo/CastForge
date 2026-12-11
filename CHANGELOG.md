@@ -32,8 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`ffi_security_io_tests.rs`, `serving_kv_cache_tests.rs`, `serving_compiler_passes_tests.rs`),
   added per-module unit tests, live multi-shape DAG fuzzing, `deny.toml`, and `cargo-deny` CI.
 - Guarded giant splat constants (`MAX_INLINE_CONST_ELEMS`) and unresolved `dense_resource<...>`
-  weights across C/Rust codegen and evaluation, added evaluator recursion depth & `stablehlo.while`
-  iteration bounds, and added call/op arity checks to `Module::verify_strict`.
+  weights across C/Rust/WGSL codegen and evaluation, added evaluator recursion depth &
+  `stablehlo.while` iteration bounds, and added `parent_block`/`erase_op`, multi-block CFG
+  dominance, call/op arity, and no-implicit-broadcast checks to `Module`/`verify_strict`.
+- Upgraded CUDA/HIP/MSL/OpenCL/LoopIR-WGSL multi-op lowering to emit separate global-buffer
+  stages with host/buffer orchestration, plus WGSL helper functions and exact `f32` literals.
 
 ### Changed
 - Dropped MSVC / Windows support; CI and release packaging target Linux and macOS.
