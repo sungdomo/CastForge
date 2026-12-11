@@ -481,6 +481,7 @@ fn test_defer_allocs_to_first_use_shrinks_loop_ir_live_ranges() {
             params: vec![("arg0".to_string(), 16)],
             output: ("out0".to_string(), 16),
             is_private: false,
+            buffer_dtypes: Default::default(),
             body: vec![
                 LoopStmt::Alloc {
                     name: "buf_early".to_string(),
@@ -719,6 +720,7 @@ fn test_reuse_dead_loop_buffers_by_use_count_and_disjoint_liveness() {
             params: vec![("x".to_string(), 16)],
             output: ("out".to_string(), 16),
             is_private: false,
+            buffer_dtypes: Default::default(),
             body: vec![
                 LoopStmt::Alloc {
                     name: "buf_a".to_string(),
@@ -910,6 +912,7 @@ fn test_merge_adjacent_parallel_loops_forwards_yield_and_rejects_cross_iter_haza
                 params: vec![("x".to_string(), 16)],
                 output: ("out".to_string(), 16),
                 is_private: false,
+                buffer_dtypes: Default::default(),
                 body: vec![
                     LoopStmt::Alloc {
                         name: "tmp".to_string(),
@@ -958,6 +961,7 @@ fn test_merge_adjacent_parallel_loops_forwards_yield_and_rejects_cross_iter_haza
                 params: vec![("x".to_string(), 16)],
                 output: ("out".to_string(), 16),
                 is_private: false,
+                buffer_dtypes: Default::default(),
                 body: vec![
                     LoopStmt::Alloc {
                         name: "tmp".to_string(),

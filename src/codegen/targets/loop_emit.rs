@@ -1,15 +1,19 @@
 //! Shared Multi-Target LoopIR Statement & Expression Emitter (`loop_emit`).
 //!
 //! Renders typed [`IndexExpr`], [`LoopExpr`], [`LoopCond`], and [`LoopStmt`] nodes across C99,
-//! CUDA, HIP, MSL, OpenCL, Rust, and WebGPU WGSL without intermediate C-string regex translation.
+//! CUDA, HIP, MSL, OpenCL, Rust, and WebGPU WGSL without intermediate C-string regex translation,
+//! supporting native multi-dtype storage and compute (`f32`, `f64`, `f16`, `bf16`, `i8..i64`,
+//! `u8..u64`, and `bool`).
 
 use crate::codegen::{
     STACK_ARENA_MAX_ELEMS, format_c_f32, format_rust_f32, format_wgsl_f32, sanitize_comment,
 };
+use crate::ir::tensor_store::{f32_to_bf16_bits, f32_to_f16_bits};
 use crate::ir::{
-    BinaryLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopExpr, LoopStmt, UnaryLoopOp,
+    BinaryLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopDType, LoopExpr, LoopStmt, UnaryLoopOp,
 };
 use anyhow::Result;
+use indexmap::IndexMap;
 use std::fmt::Write;
 
 /// Target dialect for rendering typed LoopIR nodes.
@@ -33,11 +37,387 @@ impl LoopDialect {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComputeMode {
+    F32,
+    F64,
+    Int(LoopDType),
+}
+
+/// Returns the target scalar element type name for `dt` in `dialect`.
+pub fn target_type_name(dt: LoopDType, dialect: LoopDialect) -> &'static str {
+    match dialect {
+        LoopDialect::C99 | LoopDialect::Cuda | LoopDialect::Hip => match dt {
+            LoopDType::F32 => "float",
+            LoopDType::F64 => "double",
+            LoopDType::F16 | LoopDType::BF16 => "uint16_t",
+            LoopDType::I8 => "int8_t",
+            LoopDType::I16 => "int16_t",
+            LoopDType::I32 => "int32_t",
+            LoopDType::I64 => "int64_t",
+            LoopDType::U8 => "uint8_t",
+            LoopDType::U16 => "uint16_t",
+            LoopDType::U32 => "uint32_t",
+            LoopDType::U64 => "uint64_t",
+            LoopDType::Bool => "bool",
+        },
+        LoopDialect::Rust => match dt {
+            LoopDType::F32 => "f32",
+            LoopDType::F64 => "f64",
+            LoopDType::F16 | LoopDType::BF16 => "u16",
+            LoopDType::I8 => "i8",
+            LoopDType::I16 => "i16",
+            LoopDType::I32 => "i32",
+            LoopDType::I64 => "i64",
+            LoopDType::U8 => "u8",
+            LoopDType::U16 => "u16",
+            LoopDType::U32 => "u32",
+            LoopDType::U64 => "u64",
+            LoopDType::Bool => "bool",
+        },
+        LoopDialect::Msl => match dt {
+            LoopDType::F32 | LoopDType::F64 => "float",
+            LoopDType::F16 => "half",
+            LoopDType::BF16 | LoopDType::U16 => "ushort",
+            LoopDType::I8 => "char",
+            LoopDType::I16 => "short",
+            LoopDType::I32 => "int",
+            LoopDType::I64 => "long",
+            LoopDType::U8 => "uchar",
+            LoopDType::U32 => "uint",
+            LoopDType::U64 => "ulong",
+            LoopDType::Bool => "bool",
+        },
+        LoopDialect::OpenCl => match dt {
+            LoopDType::F32 => "float",
+            LoopDType::F64 => "double",
+            LoopDType::F16 | LoopDType::BF16 | LoopDType::U16 => "ushort",
+            LoopDType::I8 => "char",
+            LoopDType::I16 => "short",
+            LoopDType::I32 => "int",
+            LoopDType::I64 => "long",
+            LoopDType::U8 | LoopDType::Bool => "uchar",
+            LoopDType::U32 => "uint",
+            LoopDType::U64 => "ulong",
+        },
+        LoopDialect::Wgsl => match dt {
+            LoopDType::F32 | LoopDType::F64 | LoopDType::F16 | LoopDType::BF16 => "f32",
+            LoopDType::I8 | LoopDType::I16 | LoopDType::I32 | LoopDType::I64 => "i32",
+            LoopDType::U8 | LoopDType::U16 | LoopDType::U32 | LoopDType::U64 | LoopDType::Bool => {
+                "u32"
+            }
+        },
+    }
+}
+
+/// Returns a zero-initialization literal for `dt` in `dialect`.
+pub fn target_zero_lit(dt: LoopDType, dialect: LoopDialect) -> &'static str {
+    match dialect {
+        LoopDialect::Rust => match dt {
+            LoopDType::F32 => "0.0_f32",
+            LoopDType::F64 => "0.0_f64",
+            LoopDType::F16 | LoopDType::BF16 | LoopDType::U16 => "0_u16",
+            LoopDType::I8 => "0_i8",
+            LoopDType::I16 => "0_i16",
+            LoopDType::I32 => "0_i32",
+            LoopDType::I64 => "0_i64",
+            LoopDType::U8 => "0_u8",
+            LoopDType::U32 => "0_u32",
+            LoopDType::U64 => "0_u64",
+            LoopDType::Bool => "false",
+        },
+        LoopDialect::Wgsl => {
+            if dt.is_float() {
+                "0.0"
+            } else if dt.is_signed_int() {
+                "0i"
+            } else {
+                "0u"
+            }
+        }
+        _ => "0",
+    }
+}
+
+/// Emits strict-aliasing-safe IEEE `f16`/`bf16` conversion helpers when required by the kernel.
+pub fn emit_half_conversion_helpers(
+    out: &mut String,
+    dialect: LoopDialect,
+    need_f16: bool,
+    need_bf16: bool,
+) -> Result<()> {
+    if !need_f16 && !need_bf16 {
+        return Ok(());
+    }
+    match dialect {
+        LoopDialect::Rust => {
+            if need_f16 {
+                writeln!(
+                    out,
+                    "fn cf_f16_to_f32(h: u16) -> f32 {{\n\
+                     \x20   let sign = ((h >> 15) as u32) << 31;\n\
+                     \x20   let exp = ((h >> 10) & 0x1f) as u32;\n\
+                     \x20   let mant = (h & 0x03ff) as u32;\n\
+                     \x20   let f32_bits = if exp == 0 {{\n\
+                     \x20       if mant == 0 {{\n\
+                     \x20           sign\n\
+                     \x20       }} else {{\n\
+                     \x20           let mut m = mant;\n\
+                     \x20           let mut e = 127 - 14;\n\
+                     \x20           while (m & 0x0400) == 0 {{\n\
+                     \x20               m <<= 1;\n\
+                     \x20               e -= 1;\n\
+                     \x20           }}\n\
+                     \x20           sign | (e << 23) | ((m & 0x03ff) << 13)\n\
+                     \x20       }}\n\
+                     \x20   }} else if exp == 0x1f {{\n\
+                     \x20       sign | 0x7f80_0000 | (mant << 13)\n\
+                     \x20   }} else {{\n\
+                     \x20       sign | ((exp + 127 - 15) << 23) | (mant << 13)\n\
+                     \x20   }};\n\
+                     \x20   f32::from_bits(f32_bits)\n\
+                     }}\n\
+                     fn cf_f32_to_f16(val: f32) -> u16 {{\n\
+                     \x20   let bits = val.to_bits();\n\
+                     \x20   let sign = ((bits >> 16) & 0x8000) as u16;\n\
+                     \x20   let exp = ((bits >> 23) & 0xff) as i32;\n\
+                     \x20   let mant = bits & 0x007f_ffff;\n\
+                     \x20   if exp == 255 {{\n\
+                     \x20       return sign | 0x7c00 | if mant != 0 {{ 0x0200 }} else {{ 0 }};\n\
+                     \x20   }}\n\
+                     \x20   let new_exp = exp - 127 + 15;\n\
+                     \x20   if new_exp >= 31 {{\n\
+                     \x20       sign | 0x7c00\n\
+                     \x20   }} else if new_exp <= 0 {{\n\
+                     \x20       sign\n\
+                     \x20   }} else {{\n\
+                     \x20       sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)\n\
+                     \x20   }}\n\
+                     }}\n"
+                )?;
+            }
+            if need_bf16 {
+                writeln!(
+                    out,
+                    "fn cf_bf16_to_f32(b: u16) -> f32 {{ f32::from_bits((b as u32) << 16) }}\n\
+                     fn cf_f32_to_bf16(val: f32) -> u16 {{ (val.to_bits() >> 16) as u16 }}\n"
+                )?;
+            }
+        }
+        LoopDialect::C99 | LoopDialect::Cuda | LoopDialect::Hip => {
+            let qual = if matches!(dialect, LoopDialect::C99) {
+                "static inline"
+            } else {
+                "__device__ static inline"
+            };
+            if need_f16 {
+                writeln!(
+                    out,
+                    "{qual} float cf_f16_to_f32(uint16_t h) {{\n\
+                     \x20   uint32_t sign = ((uint32_t)(h >> 15)) << 31;\n\
+                     \x20   uint32_t exp = (uint32_t)((h >> 10) & 0x1fu);\n\
+                     \x20   uint32_t mant = (uint32_t)(h & 0x03ffu);\n\
+                     \x20   uint32_t f32_bits;\n\
+                     \x20   if (exp == 0u) {{\n\
+                     \x20       if (mant == 0u) {{\n\
+                     \x20           f32_bits = sign;\n\
+                     \x20       }} else {{\n\
+                     \x20           uint32_t m = mant;\n\
+                     \x20           uint32_t e = 127u - 14u;\n\
+                     \x20           while ((m & 0x0400u) == 0u) {{ m <<= 1; e -= 1u; }}\n\
+                     \x20           m &= 0x03ffu;\n\
+                     \x20           f32_bits = sign | (e << 23) | (m << 13);\n\
+                     \x20       }}\n\
+                     \x20   }} else if (exp == 0x1fu) {{\n\
+                     \x20       f32_bits = sign | 0x7f800000u | (mant << 13);\n\
+                     \x20   }} else {{\n\
+                     \x20       f32_bits = sign | ((exp + 127u - 15u) << 23) | (mant << 13);\n\
+                     \x20   }}\n\
+                     \x20   float out = 0.0f;\n\
+                     \x20   memcpy(&out, &f32_bits, sizeof(out));\n\
+                     \x20   return out;\n\
+                     }}\n\
+                     {qual} uint16_t cf_f32_to_f16(float x) {{\n\
+                     \x20   uint32_t bits = 0u;\n\
+                     \x20   memcpy(&bits, &x, sizeof(bits));\n\
+                     \x20   uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);\n\
+                     \x20   int32_t exp = (int32_t)((bits >> 23) & 0xffu);\n\
+                     \x20   uint32_t mant = bits & 0x007fffffu;\n\
+                     \x20   if (exp == 255) {{\n\
+                     \x20       return (uint16_t)(sign | 0x7c00u | (mant != 0u ? 0x0200u : 0u));\n\
+                     \x20   }}\n\
+                     \x20   int32_t new_exp = exp - 127 + 15;\n\
+                     \x20   if (new_exp >= 31) {{ return (uint16_t)(sign | 0x7c00u); }}\n\
+                     \x20   if (new_exp <= 0) {{ return sign; }}\n\
+                     \x20   return (uint16_t)(sign | (((uint16_t)new_exp) << 10) | \
+                     ((uint16_t)(mant >> 13)));\n\
+                     }}\n"
+                )?;
+            }
+            if need_bf16 {
+                writeln!(
+                    out,
+                    "{qual} float cf_bf16_to_f32(uint16_t b) {{\n\
+                     \x20   uint32_t f32_bits = ((uint32_t)b) << 16;\n\
+                     \x20   float out = 0.0f;\n\
+                     \x20   memcpy(&out, &f32_bits, sizeof(out));\n\
+                     \x20   return out;\n\
+                     }}\n\
+                     {qual} uint16_t cf_f32_to_bf16(float x) {{\n\
+                     \x20   uint32_t bits = 0u;\n\
+                     \x20   memcpy(&bits, &x, sizeof(bits));\n\
+                     \x20   return (uint16_t)(bits >> 16);\n\
+                     }}\n"
+                )?;
+            }
+        }
+        LoopDialect::Msl | LoopDialect::OpenCl => {
+            let qual = if matches!(dialect, LoopDialect::Msl) {
+                "inline"
+            } else {
+                "static inline"
+            };
+            let cast_f = if matches!(dialect, LoopDialect::Msl) {
+                "as_type<float>"
+            } else {
+                "as_float"
+            };
+            let cast_u = if matches!(dialect, LoopDialect::Msl) {
+                "as_type<uint>"
+            } else {
+                "as_uint"
+            };
+            if need_f16 && matches!(dialect, LoopDialect::OpenCl) {
+                writeln!(
+                    out,
+                    "{qual} float cf_f16_to_f32(ushort h) {{\n\
+                     \x20   uint sign = ((uint)(h >> 15)) << 31;\n\
+                     \x20   uint exp = (uint)((h >> 10) & 0x1fu);\n\
+                     \x20   uint mant = (uint)(h & 0x03ffu);\n\
+                     \x20   uint f32_bits = (exp == 0u)\n\
+                     \x20       ? (mant == 0u ? sign : (sign | (113u << 23) | (mant << 13)))\n\
+                     \x20       : (exp == 0x1fu ? (sign | 0x7f800000u | (mant << 13))\n\
+                     \x20           : (sign | ((exp + 112u) << 23) | (mant << 13)));\n\
+                     \x20   return {cast_f}(f32_bits);\n\
+                     }}\n\
+                     {qual} ushort cf_f32_to_f16(float x) {{\n\
+                     \x20   uint bits = {cast_u}(x);\n\
+                     \x20   ushort sign = (ushort)((bits >> 16) & 0x8000u);\n\
+                     \x20   int exp = (int)((bits >> 23) & 0xffu);\n\
+                     \x20   uint mant = bits & 0x007fffffu;\n\
+                     \x20   if (exp == 255) return (ushort)(sign | 0x7c00u);\n\
+                     \x20   int ne = exp - 127 + 15;\n\
+                     \x20   if (ne >= 31) return (ushort)(sign | 0x7c00u);\n\
+                     \x20   if (ne <= 0) return sign;\n\
+                     \x20   return (ushort)(sign | ((ushort)ne << 10) | ((ushort)(mant >> 13)));\n\
+                     }}\n"
+                )?;
+            }
+            if need_bf16 {
+                writeln!(
+                    out,
+                    "{qual} float cf_bf16_to_f32(ushort b) {{ \
+                     return {cast_f}(((uint)b) << 16); }}\n\
+                     {qual} ushort cf_f32_to_bf16(float x) {{ \
+                     return (ushort)({cast_u}(x) >> 16); }}\n"
+                )?;
+            }
+        }
+        LoopDialect::Wgsl => {}
+    }
+    Ok(())
+}
+
 fn format_f32_lit(v: f32, dialect: LoopDialect) -> String {
     match dialect {
         LoopDialect::Rust => format_rust_f32(v),
         LoopDialect::Wgsl => format_wgsl_f32(v),
         _ => format_c_f32(v),
+    }
+}
+
+fn format_f64_lit(v: f64, dialect: LoopDialect) -> String {
+    if !v.is_finite() {
+        return match dialect {
+            LoopDialect::Rust => {
+                if v.is_nan() {
+                    "f64::NAN".to_string()
+                } else if v.is_sign_positive() {
+                    "f64::INFINITY".to_string()
+                } else {
+                    "f64::NEG_INFINITY".to_string()
+                }
+            }
+            _ => {
+                if v.is_nan() {
+                    "NAN".to_string()
+                } else if v.is_sign_positive() {
+                    "INFINITY".to_string()
+                } else {
+                    "-INFINITY".to_string()
+                }
+            }
+        };
+    }
+    let s = if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:?}")
+    };
+    match dialect {
+        LoopDialect::Rust => format!("{s}_f64"),
+        _ => s,
+    }
+}
+
+fn format_int_lit(v: i64, dt: LoopDType, dialect: LoopDialect) -> String {
+    if dt == LoopDType::Bool {
+        return match dialect {
+            LoopDialect::Wgsl => {
+                if v != 0 {
+                    "1u".to_string()
+                } else {
+                    "0u".to_string()
+                }
+            }
+            _ => {
+                if v != 0 {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
+            }
+        };
+    }
+    let ty = target_type_name(dt, dialect);
+    match dialect {
+        LoopDialect::Rust => {
+            if dt.is_unsigned_int() {
+                format!("{}_{ty}", v.max(0))
+            } else {
+                format!("{v}_{ty}")
+            }
+        }
+        LoopDialect::Wgsl => {
+            if dt.is_unsigned_int() {
+                format!("{}u", v.max(0))
+            } else {
+                format!("i32({v})")
+            }
+        }
+        _ => {
+            if dt == LoopDType::I64 {
+                if v == i64::MIN {
+                    "(-9223372036854775807LL - 1LL)".to_string()
+                } else {
+                    format!("{v}LL")
+                }
+            } else if dt == LoopDType::U64 {
+                format!("{}ULL", v.max(0))
+            } else {
+                format!("(({ty}){v})")
+            }
+        }
     }
 }
 
@@ -53,7 +433,11 @@ fn index_needs_signed(expr: &IndexExpr) -> bool {
     }
 }
 
-fn render_signed_index(expr: &IndexExpr, dialect: LoopDialect) -> String {
+fn render_signed_index_typed(
+    expr: &IndexExpr,
+    dialect: LoopDialect,
+    buf_dtypes: &IndexMap<String, LoopDType>,
+) -> String {
     match expr {
         IndexExpr::Const(v) => match dialect {
             LoopDialect::Rust => format!("{v}_isize"),
@@ -66,15 +450,35 @@ fn render_signed_index(expr: &IndexExpr, dialect: LoopDialect) -> String {
             _ => format!("((int){v})"),
         },
         IndexExpr::LoadToInt { buf, index } => {
-            let idx = render_index_expr(index, dialect);
-            match dialect {
-                LoopDialect::Rust => format!("({buf}[{idx}] as isize)"),
-                LoopDialect::Wgsl => format!("i32({buf}[{idx}])"),
+            let idx = render_index_expr_typed(index, dialect, buf_dtypes);
+            let src_dt = buf_dtypes.get(buf).copied().unwrap_or(LoopDType::F32);
+            match (src_dt, dialect) {
+                (LoopDType::F16, LoopDialect::Msl) => format!("((int)(float){buf}[{idx}])"),
+                (LoopDType::F16, LoopDialect::Rust) => {
+                    format!("(cf_f16_to_f32({buf}[{idx}]) as isize)")
+                }
+                (
+                    LoopDType::F16,
+                    LoopDialect::C99 | LoopDialect::Cuda | LoopDialect::Hip | LoopDialect::OpenCl,
+                ) => {
+                    format!("((int)cf_f16_to_f32({buf}[{idx}]))")
+                }
+                (LoopDType::BF16, LoopDialect::Rust) => {
+                    format!("(cf_bf16_to_f32({buf}[{idx}]) as isize)")
+                }
+                (LoopDType::BF16, _) if !matches!(dialect, LoopDialect::Wgsl) => {
+                    format!("((int)cf_bf16_to_f32({buf}[{idx}]))")
+                }
+                (LoopDType::Bool, LoopDialect::Rust) => {
+                    format!("(if {buf}[{idx}] {{ 1_isize }} else {{ 0_isize }})")
+                }
+                (_, LoopDialect::Rust) => format!("({buf}[{idx}] as isize)"),
+                (_, LoopDialect::Wgsl) => format!("i32({buf}[{idx}])"),
                 _ => format!("((int){buf}[{idx}])"),
             }
         }
         IndexExpr::Clamp { val, lo, hi } => {
-            let v = render_signed_index(val, dialect);
+            let v = render_signed_index_typed(val, dialect, buf_dtypes);
             match dialect {
                 LoopDialect::Rust => format!("({v}).clamp({lo}, {hi})"),
                 LoopDialect::Wgsl => format!("clamp({v}, i32({lo}), i32({hi}))"),
@@ -94,14 +498,18 @@ fn render_signed_index(expr: &IndexExpr, dialect: LoopDialect) -> String {
                 IndexExpr::Rem(..) => "%",
                 _ => "",
             };
-            let la = render_signed_index(a, dialect);
-            let rb = render_signed_index(b, dialect);
+            let la = render_signed_index_typed(a, dialect, buf_dtypes);
+            let rb = render_signed_index_typed(b, dialect, buf_dtypes);
             format!("({la} {sym} {rb})")
         }
     }
 }
 
-fn render_unsigned_index(expr: &IndexExpr, dialect: LoopDialect) -> String {
+fn render_unsigned_index_typed(
+    expr: &IndexExpr,
+    dialect: LoopDialect,
+    buf_dtypes: &IndexMap<String, LoopDType>,
+) -> String {
     match expr {
         IndexExpr::Const(v) => match dialect {
             LoopDialect::Wgsl => format!("{v}u"),
@@ -109,7 +517,7 @@ fn render_unsigned_index(expr: &IndexExpr, dialect: LoopDialect) -> String {
         },
         IndexExpr::Var(v) => v.clone(),
         IndexExpr::LoadToInt { .. } | IndexExpr::Sub(..) | IndexExpr::Clamp { .. } => {
-            let signed = render_signed_index(expr, dialect);
+            let signed = render_signed_index_typed(expr, dialect, buf_dtypes);
             match dialect {
                 LoopDialect::Rust => format!("({signed} as usize)"),
                 LoopDialect::Wgsl => format!("u32({signed})"),
@@ -127,49 +535,106 @@ fn render_unsigned_index(expr: &IndexExpr, dialect: LoopDialect) -> String {
                 IndexExpr::Rem(..) => "%",
                 _ => "",
             };
-            let la = render_unsigned_index(a, dialect);
-            let rb = render_unsigned_index(b, dialect);
+            let la = render_unsigned_index_typed(a, dialect, buf_dtypes);
+            let rb = render_unsigned_index_typed(b, dialect, buf_dtypes);
             format!("({la} {sym} {rb})")
         }
     }
 }
 
-/// Renders an [`IndexExpr`] for buffer subscripting in `dialect`.
-pub fn render_index_expr(expr: &IndexExpr, dialect: LoopDialect) -> String {
+fn render_index_expr_typed(
+    expr: &IndexExpr,
+    dialect: LoopDialect,
+    buf_dtypes: &IndexMap<String, LoopDType>,
+) -> String {
     let raw = if index_needs_signed(expr) {
-        let signed = render_signed_index(expr, dialect);
+        let signed = render_signed_index_typed(expr, dialect, buf_dtypes);
         match dialect {
             LoopDialect::Rust => format!("({signed} as usize)"),
             LoopDialect::Wgsl => format!("u32({signed})"),
             _ => signed,
         }
     } else {
-        render_unsigned_index(expr, dialect)
+        render_unsigned_index_typed(expr, dialect, buf_dtypes)
     };
     unwrap_outer_parens(&raw).to_string()
 }
 
-fn render_bool_expr(expr: &LoopExpr, dialect: LoopDialect) -> String {
+/// Renders an [`IndexExpr`] for buffer subscripting in `dialect`.
+pub fn render_index_expr(expr: &IndexExpr, dialect: LoopDialect) -> String {
+    render_index_expr_typed(expr, dialect, &IndexMap::new())
+}
+
+fn expr_supports_int(expr: &LoopExpr, buf_dtypes: &IndexMap<String, LoopDType>, top: bool) -> bool {
     match expr {
-        LoopExpr::Compare { op, lhs, rhs } => {
-            let l = render_loop_expr(lhs, dialect);
-            let r = render_loop_expr(rhs, dialect);
-            format!("({l} {} {r})", op.symbol())
+        LoopExpr::ConstF32(v) => v.is_finite() && v.fract() == 0.0 && v.abs() <= 16_777_216.0,
+        LoopExpr::Var(_) | LoopExpr::IndexAsF32(_) => true,
+        LoopExpr::Load { buf, .. } => {
+            let dt = buf_dtypes.get(buf).copied().unwrap_or(LoopDType::F32);
+            top || dt.is_int() || dt == LoopDType::Bool
         }
-        LoopExpr::IsNan(arg) => {
-            let a = render_loop_expr(arg, dialect);
-            match dialect {
-                LoopDialect::Rust => format!("({a}).is_nan()"),
-                LoopDialect::Wgsl => format!("({a} != {a})"),
-                _ => format!("isnan({a})"),
-            }
+        LoopExpr::Unary {
+            op: UnaryLoopOp::Neg | UnaryLoopOp::Abs | UnaryLoopOp::Sign,
+            arg,
+        } => expr_supports_int(arg, buf_dtypes, false),
+        LoopExpr::Binary {
+            op:
+                BinaryLoopOp::Add
+                | BinaryLoopOp::Sub
+                | BinaryLoopOp::Mul
+                | BinaryLoopOp::Div
+                | BinaryLoopOp::Max
+                | BinaryLoopOp::Min,
+            lhs,
+            rhs,
+        } => expr_supports_int(lhs, buf_dtypes, false) && expr_supports_int(rhs, buf_dtypes, false),
+        LoopExpr::Compare { lhs, rhs, .. } => {
+            expr_supports_int(lhs, buf_dtypes, false) && expr_supports_int(rhs, buf_dtypes, false)
         }
-        other => {
-            let v = render_loop_expr(other, dialect);
-            let zero = format_f32_lit(0.0, dialect);
-            format!("(({v}) != {zero})")
+        LoopExpr::Select {
+            cond,
+            on_true,
+            on_false,
+        } => {
+            cond_supports_int(cond, buf_dtypes)
+                && expr_supports_int(on_true, buf_dtypes, false)
+                && expr_supports_int(on_false, buf_dtypes, false)
         }
+        _ => false,
     }
+}
+
+fn cond_supports_int(cond: &LoopExpr, buf_dtypes: &IndexMap<String, LoopDType>) -> bool {
+    match cond {
+        LoopExpr::Compare { lhs, rhs, .. } => {
+            expr_supports_int(lhs, buf_dtypes, false) && expr_supports_int(rhs, buf_dtypes, false)
+        }
+        other => expr_supports_int(other, buf_dtypes, false),
+    }
+}
+
+fn choose_compute_mode(
+    dst_dt: LoopDType,
+    expr: &LoopExpr,
+    dialect: LoopDialect,
+    buf_dtypes: &IndexMap<String, LoopDType>,
+) -> ComputeMode {
+    if dst_dt == LoopDType::F64
+        && matches!(
+            dialect,
+            LoopDialect::C99
+                | LoopDialect::Cuda
+                | LoopDialect::Hip
+                | LoopDialect::OpenCl
+                | LoopDialect::Rust
+        )
+    {
+        return ComputeMode::F64;
+    }
+    if dst_dt.is_int() && expr_supports_int(expr, buf_dtypes, true) {
+        return ComputeMode::Int(dst_dt);
+    }
+    ComputeMode::F32
 }
 
 fn unwrap_outer_parens(mut s: &str) -> &str {
@@ -205,122 +670,467 @@ fn paren_receiver(s: &str) -> String {
     format!("({})", unwrap_outer_parens(s))
 }
 
-/// Renders a typed [`LoopExpr`] as a standalone statement RHS without redundant outer parens.
-pub fn render_top_loop_expr(expr: &LoopExpr, dialect: LoopDialect) -> String {
-    unwrap_outer_parens(&render_loop_expr(expr, dialect)).to_string()
+fn load_to_mode(raw: String, src_dt: LoopDType, dialect: LoopDialect, mode: ComputeMode) -> String {
+    match mode {
+        ComputeMode::F32 => match src_dt {
+            LoopDType::F32 => raw,
+            LoopDType::F16 => match dialect {
+                LoopDialect::Msl => format!("((float){raw})"),
+                LoopDialect::Wgsl => raw,
+                _ => format!("cf_f16_to_f32({raw})"),
+            },
+            LoopDType::BF16 => match dialect {
+                LoopDialect::Wgsl => raw,
+                _ => format!("cf_bf16_to_f32({raw})"),
+            },
+            LoopDType::Bool => match dialect {
+                LoopDialect::Rust => format!("(if {raw} {{ 1.0_f32 }} else {{ 0.0_f32 }})"),
+                LoopDialect::Wgsl => format!("f32({raw})"),
+                _ => format!("((float)({raw}))"),
+            },
+            _ => match dialect {
+                LoopDialect::Rust => format!("({raw} as f32)"),
+                LoopDialect::Wgsl => format!("f32({raw})"),
+                _ => format!("((float)({raw}))"),
+            },
+        },
+        ComputeMode::F64 => match src_dt {
+            LoopDType::F64 => raw,
+            LoopDType::F16 => match dialect {
+                LoopDialect::Rust => format!("(cf_f16_to_f32({raw}) as f64)"),
+                _ => format!("((double)cf_f16_to_f32({raw}))"),
+            },
+            LoopDType::BF16 => match dialect {
+                LoopDialect::Rust => format!("(cf_bf16_to_f32({raw}) as f64)"),
+                _ => format!("((double)cf_bf16_to_f32({raw}))"),
+            },
+            LoopDType::Bool => match dialect {
+                LoopDialect::Rust => format!("(if {raw} {{ 1.0_f64 }} else {{ 0.0_f64 }})"),
+                _ => format!("((double)({raw}))"),
+            },
+            _ => match dialect {
+                LoopDialect::Rust => format!("({raw} as f64)"),
+                _ => format!("((double)({raw}))"),
+            },
+        },
+        ComputeMode::Int(int_dt) => {
+            if src_dt == int_dt {
+                return raw;
+            }
+            let as_f32 = if src_dt == LoopDType::F16 {
+                match dialect {
+                    LoopDialect::Msl => format!("((float){raw})"),
+                    LoopDialect::Wgsl => raw,
+                    _ => format!("cf_f16_to_f32({raw})"),
+                }
+            } else if src_dt == LoopDType::BF16 && !matches!(dialect, LoopDialect::Wgsl) {
+                format!("cf_bf16_to_f32({raw})")
+            } else {
+                raw
+            };
+            let ty = target_type_name(int_dt, dialect);
+            match dialect {
+                LoopDialect::Rust => {
+                    if src_dt == LoopDType::Bool {
+                        format!("(if {as_f32} {{ 1_{ty} }} else {{ 0_{ty} }})")
+                    } else {
+                        format!("({as_f32} as {ty})")
+                    }
+                }
+                LoopDialect::Wgsl => format!("{ty}({as_f32})"),
+                _ => format!("(({ty})({as_f32}))"),
+            }
+        }
+    }
 }
 
-/// Renders a typed [`LoopExpr`] in the target `dialect`.
-pub fn render_loop_expr(expr: &LoopExpr, dialect: LoopDialect) -> String {
+fn cast_mode_for_store(
+    rendered: String,
+    src_mode: ComputeMode,
+    dst_dt: LoopDType,
+    dialect: LoopDialect,
+) -> String {
+    match (src_mode, dst_dt) {
+        (ComputeMode::F32, LoopDType::F32) | (ComputeMode::F64, LoopDType::F64) => rendered,
+        (ComputeMode::Int(m), dt) if m == dt => rendered,
+        (_, LoopDType::F16) => {
+            let as_f32 = if src_mode == ComputeMode::F64 {
+                match dialect {
+                    LoopDialect::Rust => format!("({rendered} as f32)"),
+                    _ => format!("((float)({rendered}))"),
+                }
+            } else {
+                rendered
+            };
+            let inner = unwrap_outer_parens(&as_f32);
+            match dialect {
+                LoopDialect::Msl => format!("half({inner})"),
+                LoopDialect::Wgsl => as_f32,
+                _ => format!("cf_f32_to_f16({inner})"),
+            }
+        }
+        (_, LoopDType::BF16) => {
+            let as_f32 = if src_mode == ComputeMode::F64 {
+                match dialect {
+                    LoopDialect::Rust => format!("({rendered} as f32)"),
+                    _ => format!("((float)({rendered}))"),
+                }
+            } else {
+                rendered
+            };
+            let inner = unwrap_outer_parens(&as_f32);
+            match dialect {
+                LoopDialect::Wgsl => as_f32,
+                _ => format!("cf_f32_to_bf16({inner})"),
+            }
+        }
+        (_, LoopDType::Bool) => {
+            let zero = match (src_mode, dialect) {
+                (ComputeMode::F64, LoopDialect::Rust) => "0.0_f64".to_string(),
+                (ComputeMode::F64, _) => "0.0".to_string(),
+                (ComputeMode::F32, LoopDialect::Rust) => "0.0_f32".to_string(),
+                (ComputeMode::F32, LoopDialect::Wgsl) => "0.0".to_string(),
+                (ComputeMode::F32, _) => "0.0f".to_string(),
+                (ComputeMode::Int(dt), _) => target_zero_lit(dt, dialect).to_string(),
+            };
+            match dialect {
+                LoopDialect::Wgsl => format!("select(0u, 1u, ({rendered}) != {zero})"),
+                _ => format!("(({rendered}) != {zero})"),
+            }
+        }
+        _ => {
+            let ty = target_type_name(dst_dt, dialect);
+            match dialect {
+                LoopDialect::Rust => format!("({rendered} as {ty})"),
+                LoopDialect::Wgsl => format!("{ty}({rendered})"),
+                _ => format!("(({ty})({rendered}))"),
+            }
+        }
+    }
+}
+
+fn render_bool_expr_typed(
+    expr: &LoopExpr,
+    dialect: LoopDialect,
+    mode: ComputeMode,
+    buf_dtypes: &IndexMap<String, LoopDType>,
+) -> String {
     match expr {
-        LoopExpr::ConstF32(v) => format_f32_lit(*v, dialect),
+        LoopExpr::Compare { op, lhs, rhs } => {
+            let l = render_expr_mode(lhs, dialect, mode, buf_dtypes);
+            let r = render_expr_mode(rhs, dialect, mode, buf_dtypes);
+            format!("({l} {} {r})", op.symbol())
+        }
+        LoopExpr::IsNan(arg) => {
+            let a = render_expr_mode(arg, dialect, mode, buf_dtypes);
+            match dialect {
+                LoopDialect::Rust => format!("{}.is_nan()", paren_receiver(&a)),
+                LoopDialect::Wgsl => format!("({a} != {a})"),
+                _ => format!("isnan({a})"),
+            }
+        }
+        other => {
+            let v = render_expr_mode(other, dialect, mode, buf_dtypes);
+            let zero = match (mode, dialect) {
+                (ComputeMode::Int(dt), _) => target_zero_lit(dt, dialect).to_string(),
+                (ComputeMode::F64, LoopDialect::Rust) => "0.0_f64".to_string(),
+                (ComputeMode::F64, _) => "0.0".to_string(),
+                (ComputeMode::F32, _) => format_f32_lit(0.0, dialect),
+            };
+            format!("(({v}) != {zero})")
+        }
+    }
+}
+
+fn render_expr_mode(
+    expr: &LoopExpr,
+    dialect: LoopDialect,
+    mode: ComputeMode,
+    buf_dtypes: &IndexMap<String, LoopDType>,
+) -> String {
+    match expr {
+        LoopExpr::ConstF32(v) => match mode {
+            ComputeMode::F32 => format_f32_lit(*v, dialect),
+            ComputeMode::F64 => format_f64_lit(*v as f64, dialect),
+            ComputeMode::Int(dt) => format_int_lit(*v as i64, dt, dialect),
+        },
         LoopExpr::Var(v) => v.clone(),
         LoopExpr::IndexAsF32(idx) => {
             let rendered = if index_needs_signed(idx) {
-                render_signed_index(idx, dialect)
+                render_signed_index_typed(idx, dialect, buf_dtypes)
             } else {
-                render_unsigned_index(idx, dialect)
+                render_unsigned_index_typed(idx, dialect, buf_dtypes)
             };
-            match dialect {
-                LoopDialect::Rust => format!("(({rendered}) as f32)"),
-                LoopDialect::Wgsl => format!("f32({rendered})"),
-                _ => format!("((float)({rendered}))"),
+            match mode {
+                ComputeMode::F64 => match dialect {
+                    LoopDialect::Rust => format!("(({rendered}) as f64)"),
+                    _ => format!("((double)({rendered}))"),
+                },
+                ComputeMode::Int(dt) => {
+                    let ty = target_type_name(dt, dialect);
+                    match dialect {
+                        LoopDialect::Rust => format!("(({rendered}) as {ty})"),
+                        LoopDialect::Wgsl => format!("{ty}({rendered})"),
+                        _ => format!("(({ty})({rendered}))"),
+                    }
+                }
+                ComputeMode::F32 => match dialect {
+                    LoopDialect::Rust => format!("(({rendered}) as f32)"),
+                    LoopDialect::Wgsl => format!("f32({rendered})"),
+                    _ => format!("((float)({rendered}))"),
+                },
             }
         }
         LoopExpr::Load { buf, index } => {
-            let idx = render_index_expr(index, dialect);
-            format!("{buf}[{idx}]")
+            let idx = render_index_expr_typed(index, dialect, buf_dtypes);
+            let src_dt = buf_dtypes.get(buf).copied().unwrap_or(LoopDType::F32);
+            load_to_mode(format!("{buf}[{idx}]"), src_dt, dialect, mode)
         }
         LoopExpr::Unary { op, arg } => {
-            let a = render_loop_expr(arg, dialect);
-            match (op, dialect) {
-                (UnaryLoopOp::Neg, _) => format!("(-({a}))"),
-                (UnaryLoopOp::Abs, LoopDialect::Rust) => format!("{}.abs()", paren_receiver(&a)),
-                (UnaryLoopOp::Abs, LoopDialect::Wgsl) => format!("abs({a})"),
-                (UnaryLoopOp::Abs, _) => format!("fabsf({a})"),
-                (UnaryLoopOp::Exp, LoopDialect::Rust) => format!("{}.exp()", paren_receiver(&a)),
-                (UnaryLoopOp::Exp, LoopDialect::Wgsl) => format!("exp({a})"),
-                (UnaryLoopOp::Exp, _) => format!("expf({a})"),
-                (UnaryLoopOp::Log, LoopDialect::Rust) => format!("{}.ln()", paren_receiver(&a)),
-                (UnaryLoopOp::Log, LoopDialect::Wgsl) => format!("log({a})"),
-                (UnaryLoopOp::Log, _) => format!("logf({a})"),
-                (UnaryLoopOp::Tanh, LoopDialect::Rust) => format!("{}.tanh()", paren_receiver(&a)),
-                (UnaryLoopOp::Tanh, LoopDialect::Wgsl) => format!("tanh({a})"),
-                (UnaryLoopOp::Tanh, _) => format!("tanhf({a})"),
-                (UnaryLoopOp::Sqrt, LoopDialect::Rust) => format!("{}.sqrt()", paren_receiver(&a)),
-                (UnaryLoopOp::Sqrt, LoopDialect::Wgsl) => format!("sqrt({a})"),
-                (UnaryLoopOp::Sqrt, _) => format!("sqrtf({a})"),
-                (UnaryLoopOp::Rsqrt, LoopDialect::Rust) => {
-                    format!("(1.0_f32 / {}.sqrt())", paren_receiver(&a))
-                }
-                (UnaryLoopOp::Rsqrt, LoopDialect::Wgsl) => format!("(1.0 / sqrt({a}))"),
-                (UnaryLoopOp::Rsqrt, _) => format!("(1.0f / sqrtf({a}))"),
-                (UnaryLoopOp::Sin, LoopDialect::Rust) => format!("{}.sin()", paren_receiver(&a)),
-                (UnaryLoopOp::Sin, LoopDialect::Wgsl) => format!("sin({a})"),
-                (UnaryLoopOp::Sin, _) => format!("sinf({a})"),
-                (UnaryLoopOp::Cos, LoopDialect::Rust) => format!("{}.cos()", paren_receiver(&a)),
-                (UnaryLoopOp::Cos, LoopDialect::Wgsl) => format!("cos({a})"),
-                (UnaryLoopOp::Cos, _) => format!("cosf({a})"),
-                (UnaryLoopOp::Logistic, LoopDialect::Rust) => {
-                    format!("(1.0_f32 / (1.0_f32 + (-({a})).exp()))")
-                }
-                (UnaryLoopOp::Logistic, LoopDialect::Wgsl) => {
-                    format!("(1.0 / (1.0 + exp(-({a}))))")
-                }
-                (UnaryLoopOp::Logistic, _) => format!("(1.0f / (1.0f + expf(-({a}))))"),
-                (UnaryLoopOp::Floor, LoopDialect::Rust) => {
-                    format!("{}.floor()", paren_receiver(&a))
-                }
-                (UnaryLoopOp::Floor, LoopDialect::Wgsl) => format!("floor({a})"),
-                (UnaryLoopOp::Floor, _) => format!("floorf({a})"),
-                (UnaryLoopOp::Ceil, LoopDialect::Rust) => format!("{}.ceil()", paren_receiver(&a)),
-                (UnaryLoopOp::Ceil, LoopDialect::Wgsl) => format!("ceil({a})"),
-                (UnaryLoopOp::Ceil, _) => format!("ceilf({a})"),
-                (UnaryLoopOp::Sign, LoopDialect::Rust) => format!(
-                    "(if ({a}) > 0.0_f32 {{ 1.0_f32 }} else if ({a}) < 0.0_f32 \
-                     {{ -1.0_f32 }} else {{ 0.0_f32 }})"
-                ),
-                (UnaryLoopOp::Sign, LoopDialect::Wgsl) => {
-                    format!("select(select(0.0, -1.0, ({a}) < 0.0), 1.0, ({a}) > 0.0)")
-                }
-                (UnaryLoopOp::Sign, _) => {
-                    format!("((({a}) > 0.0f) ? 1.0f : ((({a}) < 0.0f) ? -1.0f : 0.0f))")
-                }
+            let a = render_expr_mode(arg, dialect, mode, buf_dtypes);
+            match mode {
+                ComputeMode::Int(dt) => match (op, dialect) {
+                    (UnaryLoopOp::Neg, _) => format!("(-({a}))"),
+                    (UnaryLoopOp::Abs, LoopDialect::Rust) => {
+                        format!("{}.abs()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Abs, LoopDialect::Wgsl) => format!("abs({a})"),
+                    (UnaryLoopOp::Abs, _) => {
+                        let zero = target_zero_lit(dt, dialect);
+                        let ty = target_type_name(dt, dialect);
+                        format!("(({a}) < {zero} ? ({ty})(-({a})) : ({a}))")
+                    }
+                    (UnaryLoopOp::Sign, LoopDialect::Rust) => {
+                        let z = format_int_lit(0, dt, dialect);
+                        let p = format_int_lit(1, dt, dialect);
+                        let n = format_int_lit(-1, dt, dialect);
+                        format!(
+                            "(if ({a}) > {z} {{ {p} }} else if ({a}) < {z} \
+                             {{ {n} }} else {{ {z} }})"
+                        )
+                    }
+                    (UnaryLoopOp::Sign, LoopDialect::Wgsl) => {
+                        let z = format_int_lit(0, dt, dialect);
+                        let p = format_int_lit(1, dt, dialect);
+                        let n = format_int_lit(-1, dt, dialect);
+                        format!("select(select({z}, {n}, ({a}) < {z}), {p}, ({a}) > {z})")
+                    }
+                    (UnaryLoopOp::Sign, _) => {
+                        let z = format_int_lit(0, dt, dialect);
+                        let p = format_int_lit(1, dt, dialect);
+                        let n = format_int_lit(-1, dt, dialect);
+                        format!("((({a}) > {z}) ? {p} : ((({a}) < {z}) ? {n} : {z}))")
+                    }
+                    _ => render_expr_mode(expr, dialect, ComputeMode::F32, buf_dtypes),
+                },
+                ComputeMode::F64 => match (op, dialect) {
+                    (UnaryLoopOp::Neg, _) => format!("(-({a}))"),
+                    (UnaryLoopOp::Abs, LoopDialect::Rust) => {
+                        format!("{}.abs()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Abs, _) => format!("fabs({a})"),
+                    (UnaryLoopOp::Exp, LoopDialect::Rust) => {
+                        format!("{}.exp()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Exp, _) => format!("exp({a})"),
+                    (UnaryLoopOp::Log, LoopDialect::Rust) => {
+                        format!("{}.ln()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Log, _) => format!("log({a})"),
+                    (UnaryLoopOp::Tanh, LoopDialect::Rust) => {
+                        format!("{}.tanh()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Tanh, _) => format!("tanh({a})"),
+                    (UnaryLoopOp::Sqrt, LoopDialect::Rust) => {
+                        format!("{}.sqrt()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Sqrt, _) => format!("sqrt({a})"),
+                    (UnaryLoopOp::Rsqrt, LoopDialect::Rust) => {
+                        format!("(1.0_f64 / {}.sqrt())", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Rsqrt, _) => format!("(1.0 / sqrt({a}))"),
+                    (UnaryLoopOp::Sin, LoopDialect::Rust) => {
+                        format!("{}.sin()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Sin, _) => format!("sin({a})"),
+                    (UnaryLoopOp::Cos, LoopDialect::Rust) => {
+                        format!("{}.cos()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Cos, _) => format!("cos({a})"),
+                    (UnaryLoopOp::Logistic, LoopDialect::Rust) => {
+                        format!("(1.0_f64 / (1.0_f64 + (-({a})).exp()))")
+                    }
+                    (UnaryLoopOp::Logistic, _) => format!("(1.0 / (1.0 + exp(-({a}))))"),
+                    (UnaryLoopOp::Floor, LoopDialect::Rust) => {
+                        format!("{}.floor()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Floor, _) => format!("floor({a})"),
+                    (UnaryLoopOp::Ceil, LoopDialect::Rust) => {
+                        format!("{}.ceil()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Ceil, _) => format!("ceil({a})"),
+                    (UnaryLoopOp::Sign, LoopDialect::Rust) => format!(
+                        "(if ({a}) > 0.0_f64 {{ 1.0_f64 }} else if ({a}) < 0.0_f64 \
+                             {{ -1.0_f64 }} else {{ 0.0_f64 }})"
+                    ),
+                    (UnaryLoopOp::Sign, _) => {
+                        format!("((({a}) > 0.0) ? 1.0 : ((({a}) < 0.0) ? -1.0 : 0.0))")
+                    }
+                },
+                ComputeMode::F32 => match (op, dialect) {
+                    (UnaryLoopOp::Neg, _) => format!("(-({a}))"),
+                    (UnaryLoopOp::Abs, LoopDialect::Rust) => {
+                        format!("{}.abs()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Abs, LoopDialect::Wgsl) => format!("abs({a})"),
+                    (UnaryLoopOp::Abs, _) => format!("fabsf({a})"),
+                    (UnaryLoopOp::Exp, LoopDialect::Rust) => {
+                        format!("{}.exp()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Exp, LoopDialect::Wgsl) => format!("exp({a})"),
+                    (UnaryLoopOp::Exp, _) => format!("expf({a})"),
+                    (UnaryLoopOp::Log, LoopDialect::Rust) => format!("{}.ln()", paren_receiver(&a)),
+                    (UnaryLoopOp::Log, LoopDialect::Wgsl) => format!("log({a})"),
+                    (UnaryLoopOp::Log, _) => format!("logf({a})"),
+                    (UnaryLoopOp::Tanh, LoopDialect::Rust) => {
+                        format!("{}.tanh()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Tanh, LoopDialect::Wgsl) => format!("tanh({a})"),
+                    (UnaryLoopOp::Tanh, _) => format!("tanhf({a})"),
+                    (UnaryLoopOp::Sqrt, LoopDialect::Rust) => {
+                        format!("{}.sqrt()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Sqrt, LoopDialect::Wgsl) => format!("sqrt({a})"),
+                    (UnaryLoopOp::Sqrt, _) => format!("sqrtf({a})"),
+                    (UnaryLoopOp::Rsqrt, LoopDialect::Rust) => {
+                        format!("(1.0_f32 / {}.sqrt())", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Rsqrt, LoopDialect::Wgsl) => format!("(1.0 / sqrt({a}))"),
+                    (UnaryLoopOp::Rsqrt, _) => format!("(1.0f / sqrtf({a}))"),
+                    (UnaryLoopOp::Sin, LoopDialect::Rust) => {
+                        format!("{}.sin()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Sin, LoopDialect::Wgsl) => format!("sin({a})"),
+                    (UnaryLoopOp::Sin, _) => format!("sinf({a})"),
+                    (UnaryLoopOp::Cos, LoopDialect::Rust) => {
+                        format!("{}.cos()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Cos, LoopDialect::Wgsl) => format!("cos({a})"),
+                    (UnaryLoopOp::Cos, _) => format!("cosf({a})"),
+                    (UnaryLoopOp::Logistic, LoopDialect::Rust) => {
+                        format!("(1.0_f32 / (1.0_f32 + (-({a})).exp()))")
+                    }
+                    (UnaryLoopOp::Logistic, LoopDialect::Wgsl) => {
+                        format!("(1.0 / (1.0 + exp(-({a}))))")
+                    }
+                    (UnaryLoopOp::Logistic, _) => format!("(1.0f / (1.0f + expf(-({a}))))"),
+                    (UnaryLoopOp::Floor, LoopDialect::Rust) => {
+                        format!("{}.floor()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Floor, LoopDialect::Wgsl) => format!("floor({a})"),
+                    (UnaryLoopOp::Floor, _) => format!("floorf({a})"),
+                    (UnaryLoopOp::Ceil, LoopDialect::Rust) => {
+                        format!("{}.ceil()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Ceil, LoopDialect::Wgsl) => format!("ceil({a})"),
+                    (UnaryLoopOp::Ceil, _) => format!("ceilf({a})"),
+                    (UnaryLoopOp::Sign, LoopDialect::Rust) => format!(
+                        "(if ({a}) > 0.0_f32 {{ 1.0_f32 }} else if ({a}) < 0.0_f32 \
+                         {{ -1.0_f32 }} else {{ 0.0_f32 }})"
+                    ),
+                    (UnaryLoopOp::Sign, LoopDialect::Wgsl) => {
+                        format!("select(select(0.0, -1.0, ({a}) < 0.0), 1.0, ({a}) > 0.0)")
+                    }
+                    (UnaryLoopOp::Sign, _) => {
+                        format!("((({a}) > 0.0f) ? 1.0f : ((({a}) < 0.0f) ? -1.0f : 0.0f))")
+                    }
+                },
             }
         }
         LoopExpr::Binary { op, lhs, rhs } => {
-            let l = render_loop_expr(lhs, dialect);
-            let r = render_loop_expr(rhs, dialect);
-            match (op, dialect) {
-                (BinaryLoopOp::Add, _) => format!("({l} + {r})"),
-                (BinaryLoopOp::Sub, _) => format!("({l} - {r})"),
-                (BinaryLoopOp::Mul, _) => format!("({l} * {r})"),
-                (BinaryLoopOp::Div, _) => format!("({l} / {r})"),
-                (BinaryLoopOp::Max, LoopDialect::Rust) => {
-                    format!("{}.max({r})", paren_receiver(&l))
-                }
-                (BinaryLoopOp::Max, LoopDialect::Wgsl) => format!("max({l}, {r})"),
-                (BinaryLoopOp::Max, _) => format!("fmaxf({l}, {r})"),
-                (BinaryLoopOp::Min, LoopDialect::Rust) => {
-                    format!("{}.min({r})", paren_receiver(&l))
-                }
-                (BinaryLoopOp::Min, LoopDialect::Wgsl) => format!("min({l}, {r})"),
-                (BinaryLoopOp::Min, _) => format!("fminf({l}, {r})"),
-                (BinaryLoopOp::Pow, LoopDialect::Rust) => {
-                    format!("{}.powf({r})", paren_receiver(&l))
-                }
-                (BinaryLoopOp::Pow, LoopDialect::Wgsl) => format!("pow({l}, {r})"),
-                (BinaryLoopOp::Pow, _) => format!("powf({l}, {r})"),
+            let l = render_expr_mode(lhs, dialect, mode, buf_dtypes);
+            let r = render_expr_mode(rhs, dialect, mode, buf_dtypes);
+            match mode {
+                ComputeMode::Int(_) => match (op, dialect) {
+                    (BinaryLoopOp::Add, _) => format!("({l} + {r})"),
+                    (BinaryLoopOp::Sub, _) => format!("({l} - {r})"),
+                    (BinaryLoopOp::Mul, _) => format!("({l} * {r})"),
+                    (BinaryLoopOp::Div, _) => format!("({l} / {r})"),
+                    (BinaryLoopOp::Max, LoopDialect::Rust) => {
+                        format!("{}.max({r})", paren_receiver(&l))
+                    }
+                    (BinaryLoopOp::Max, LoopDialect::Wgsl) => format!("max({l}, {r})"),
+                    (BinaryLoopOp::Max, _) => format!("(({l}) > ({r}) ? ({l}) : ({r}))"),
+                    (BinaryLoopOp::Min, LoopDialect::Rust) => {
+                        format!("{}.min({r})", paren_receiver(&l))
+                    }
+                    (BinaryLoopOp::Min, LoopDialect::Wgsl) => format!("min({l}, {r})"),
+                    (BinaryLoopOp::Min, _) => format!("(({l}) < ({r}) ? ({l}) : ({r}))"),
+                    (BinaryLoopOp::Pow, _) => {
+                        render_expr_mode(expr, dialect, ComputeMode::F32, buf_dtypes)
+                    }
+                },
+                ComputeMode::F64 => match (op, dialect) {
+                    (BinaryLoopOp::Add, _) => format!("({l} + {r})"),
+                    (BinaryLoopOp::Sub, _) => format!("({l} - {r})"),
+                    (BinaryLoopOp::Mul, _) => format!("({l} * {r})"),
+                    (BinaryLoopOp::Div, _) => format!("({l} / {r})"),
+                    (BinaryLoopOp::Max, LoopDialect::Rust) => {
+                        format!("{}.max({r})", paren_receiver(&l))
+                    }
+                    (BinaryLoopOp::Max, _) => format!("fmax({l}, {r})"),
+                    (BinaryLoopOp::Min, LoopDialect::Rust) => {
+                        format!("{}.min({r})", paren_receiver(&l))
+                    }
+                    (BinaryLoopOp::Min, _) => format!("fmin({l}, {r})"),
+                    (BinaryLoopOp::Pow, LoopDialect::Rust) => {
+                        format!("{}.powf({r})", paren_receiver(&l))
+                    }
+                    (BinaryLoopOp::Pow, _) => format!("pow({l}, {r})"),
+                },
+                ComputeMode::F32 => match (op, dialect) {
+                    (BinaryLoopOp::Add, _) => format!("({l} + {r})"),
+                    (BinaryLoopOp::Sub, _) => format!("({l} - {r})"),
+                    (BinaryLoopOp::Mul, _) => format!("({l} * {r})"),
+                    (BinaryLoopOp::Div, _) => format!("({l} / {r})"),
+                    (BinaryLoopOp::Max, LoopDialect::Rust) => {
+                        format!("{}.max({r})", paren_receiver(&l))
+                    }
+                    (BinaryLoopOp::Max, LoopDialect::Wgsl) => format!("max({l}, {r})"),
+                    (BinaryLoopOp::Max, _) => format!("fmaxf({l}, {r})"),
+                    (BinaryLoopOp::Min, LoopDialect::Rust) => {
+                        format!("{}.min({r})", paren_receiver(&l))
+                    }
+                    (BinaryLoopOp::Min, LoopDialect::Wgsl) => format!("min({l}, {r})"),
+                    (BinaryLoopOp::Min, _) => format!("fminf({l}, {r})"),
+                    (BinaryLoopOp::Pow, LoopDialect::Rust) => {
+                        format!("{}.powf({r})", paren_receiver(&l))
+                    }
+                    (BinaryLoopOp::Pow, LoopDialect::Wgsl) => format!("pow({l}, {r})"),
+                    (BinaryLoopOp::Pow, _) => format!("powf({l}, {r})"),
+                },
             }
         }
         LoopExpr::Compare { op, lhs, rhs } => {
-            let l = render_loop_expr(lhs, dialect);
-            let r = render_loop_expr(rhs, dialect);
+            let l = render_expr_mode(lhs, dialect, mode, buf_dtypes);
+            let r = render_expr_mode(rhs, dialect, mode, buf_dtypes);
             let sym = op.symbol();
+            let (one, zero) = match (mode, dialect) {
+                (ComputeMode::Int(dt), _) => (
+                    format_int_lit(1, dt, dialect),
+                    format_int_lit(0, dt, dialect),
+                ),
+                (ComputeMode::F64, _) => {
+                    (format_f64_lit(1.0, dialect), format_f64_lit(0.0, dialect))
+                }
+                (ComputeMode::F32, _) => {
+                    (format_f32_lit(1.0, dialect), format_f32_lit(0.0, dialect))
+                }
+            };
             match dialect {
-                LoopDialect::Rust => format!("(if {l} {sym} {r} {{ 1.0_f32 }} else {{ 0.0_f32 }})"),
-                LoopDialect::Wgsl => format!("select(0.0, 1.0, {l} {sym} {r})"),
-                _ => format!("(({l} {sym} {r}) ? 1.0f : 0.0f)"),
+                LoopDialect::Rust => format!("(if {l} {sym} {r} {{ {one} }} else {{ {zero} }})"),
+                LoopDialect::Wgsl => format!("select({zero}, {one}, {l} {sym} {r})"),
+                _ => format!("(({l} {sym} {r}) ? {one} : {zero})"),
             }
         }
         LoopExpr::Select {
@@ -328,9 +1138,9 @@ pub fn render_loop_expr(expr: &LoopExpr, dialect: LoopDialect) -> String {
             on_true,
             on_false,
         } => {
-            let c = render_bool_expr(cond, dialect);
-            let t = render_loop_expr(on_true, dialect);
-            let f = render_loop_expr(on_false, dialect);
+            let c = render_bool_expr_typed(cond, dialect, mode, buf_dtypes);
+            let t = render_expr_mode(on_true, dialect, mode, buf_dtypes);
+            let f = render_expr_mode(on_false, dialect, mode, buf_dtypes);
             match dialect {
                 LoopDialect::Rust => format!("(if {c} {{ {t} }} else {{ {f} }})"),
                 LoopDialect::Wgsl => format!("select({f}, {t}, {c})"),
@@ -338,13 +1148,37 @@ pub fn render_loop_expr(expr: &LoopExpr, dialect: LoopDialect) -> String {
             }
         }
         LoopExpr::IsNan(arg) => {
-            let a = render_loop_expr(arg, dialect);
-            match dialect {
-                LoopDialect::Rust => {
+            let f_mode = if mode == ComputeMode::F64 {
+                ComputeMode::F64
+            } else {
+                ComputeMode::F32
+            };
+            let a = render_expr_mode(arg, dialect, f_mode, buf_dtypes);
+            match (mode, dialect) {
+                (ComputeMode::F64, LoopDialect::Rust) => {
+                    format!("(if ({a}).is_nan() {{ 1.0_f64 }} else {{ 0.0_f64 }})")
+                }
+                (ComputeMode::F64, _) => format!("(isnan({a}) ? 1.0 : 0.0)"),
+                (ComputeMode::Int(dt), LoopDialect::Rust) => {
+                    let o = format_int_lit(1, dt, dialect);
+                    let z = format_int_lit(0, dt, dialect);
+                    format!("(if ({a}).is_nan() {{ {o} }} else {{ {z} }})")
+                }
+                (ComputeMode::Int(dt), LoopDialect::Wgsl) => {
+                    let o = format_int_lit(1, dt, dialect);
+                    let z = format_int_lit(0, dt, dialect);
+                    format!("select({z}, {o}, ({a} != {a}))")
+                }
+                (ComputeMode::Int(dt), _) => {
+                    let o = format_int_lit(1, dt, dialect);
+                    let z = format_int_lit(0, dt, dialect);
+                    format!("(isnan({a}) ? {o} : {z})")
+                }
+                (ComputeMode::F32, LoopDialect::Rust) => {
                     format!("(if ({a}).is_nan() {{ 1.0_f32 }} else {{ 0.0_f32 }})")
                 }
-                LoopDialect::Wgsl => format!("select(0.0, 1.0, ({a} != {a}))"),
-                _ => format!("(isnan({a}) ? 1.0f : 0.0f)"),
+                (ComputeMode::F32, LoopDialect::Wgsl) => format!("select(0.0, 1.0, ({a} != {a}))"),
+                (ComputeMode::F32, _) => format!("(isnan({a}) ? 1.0f : 0.0f)"),
             }
         }
         LoopExpr::DequantI8 {
@@ -352,7 +1186,7 @@ pub fn render_loop_expr(expr: &LoopExpr, dialect: LoopDialect) -> String {
             scale,
             zero_point,
         } => {
-            let v = render_loop_expr(val, dialect);
+            let v = render_expr_mode(val, dialect, ComputeMode::F32, buf_dtypes);
             let sc = format_f32_lit(*scale, dialect);
             match dialect {
                 LoopDialect::Rust => {
@@ -365,25 +1199,55 @@ pub fn render_loop_expr(expr: &LoopExpr, dialect: LoopDialect) -> String {
     }
 }
 
-/// Renders a [`LoopCond`] boolean expression in `dialect`.
-pub fn render_loop_cond(cond: &LoopCond, dialect: LoopDialect) -> String {
+/// Renders a typed [`LoopExpr`] as a standalone statement RHS without redundant outer parens.
+pub fn render_top_loop_expr(expr: &LoopExpr, dialect: LoopDialect) -> String {
+    unwrap_outer_parens(&render_loop_expr(expr, dialect)).to_string()
+}
+
+fn render_top_loop_expr_for_dst(
+    expr: &LoopExpr,
+    dst_dt: LoopDType,
+    dialect: LoopDialect,
+    buf_dtypes: &IndexMap<String, LoopDType>,
+) -> String {
+    let mode = choose_compute_mode(dst_dt, expr, dialect, buf_dtypes);
+    let raw = render_expr_mode(expr, dialect, mode, buf_dtypes);
+    let conv = cast_mode_for_store(raw, mode, dst_dt, dialect);
+    unwrap_outer_parens(&conv).to_string()
+}
+
+/// Renders a typed [`LoopExpr`] in the target `dialect` (default `f32` buffer types).
+pub fn render_loop_expr(expr: &LoopExpr, dialect: LoopDialect) -> String {
+    render_expr_mode(expr, dialect, ComputeMode::F32, &IndexMap::new())
+}
+
+fn render_loop_cond_typed(
+    cond: &LoopCond,
+    dialect: LoopDialect,
+    buf_dtypes: &IndexMap<String, LoopDType>,
+) -> String {
     match cond {
         LoopCond::InBounds { expr, lo, hi } => {
-            let e = render_signed_index(expr, dialect);
+            let e = render_signed_index_typed(expr, dialect, buf_dtypes);
             match dialect {
                 LoopDialect::Wgsl => format!("(i32({lo}) <= {e} && {e} < i32({hi}))"),
                 _ => format!("({lo} <= {e} && {e} < {hi})"),
             }
         }
-        LoopCond::And(a, b) => {
-            format!(
-                "({} && {})",
-                render_loop_cond(a, dialect),
-                render_loop_cond(b, dialect)
-            )
+        LoopCond::And(a, b) => format!(
+            "({} && {})",
+            render_loop_cond_typed(a, dialect, buf_dtypes),
+            render_loop_cond_typed(b, dialect, buf_dtypes)
+        ),
+        LoopCond::NonZero(expr) => {
+            render_bool_expr_typed(expr, dialect, ComputeMode::F32, buf_dtypes)
         }
-        LoopCond::NonZero(expr) => render_bool_expr(expr, dialect),
     }
+}
+
+/// Renders a [`LoopCond`] boolean expression in `dialect`.
+pub fn render_loop_cond(cond: &LoopCond, dialect: LoopDialect) -> String {
+    render_loop_cond_typed(cond, dialect, &IndexMap::new())
 }
 
 /// Checks whether a slice of statements allocates any heap buffer (`len > STACK_ARENA_MAX_ELEMS`).
@@ -400,6 +1264,136 @@ pub fn stmts_use_heap_alloc(stmts: &[LoopStmt]) -> bool {
     })
 }
 
+fn render_const_elem_lit(
+    f32_val: Option<f32>,
+    f64_val: Option<f64>,
+    int_val: Option<i64>,
+    dst_dt: LoopDType,
+    dialect: LoopDialect,
+) -> String {
+    match dst_dt {
+        LoopDType::F64 => {
+            let v = f64_val.unwrap_or_else(|| f32_val.unwrap_or(0.0) as f64);
+            if matches!(dialect, LoopDialect::Wgsl | LoopDialect::Msl) {
+                format_f32_lit(v as f32, dialect)
+            } else {
+                format_f64_lit(v, dialect)
+            }
+        }
+        LoopDType::F16 => {
+            let v = f32_val.unwrap_or_else(|| f64_val.unwrap_or(0.0) as f32);
+            match dialect {
+                LoopDialect::Wgsl => format_wgsl_f32(v),
+                LoopDialect::Msl => format!("half({})", format_c_f32(v)),
+                LoopDialect::Rust => format!("0x{:04x}_u16", f32_to_f16_bits(v)),
+                _ => format!("0x{:04x}u", f32_to_f16_bits(v)),
+            }
+        }
+        LoopDType::BF16 => {
+            let v = f32_val.unwrap_or_else(|| f64_val.unwrap_or(0.0) as f32);
+            match dialect {
+                LoopDialect::Wgsl => format_wgsl_f32(v),
+                LoopDialect::Rust => format!("0x{:04x}_u16", f32_to_bf16_bits(v)),
+                _ => format!("0x{:04x}u", f32_to_bf16_bits(v)),
+            }
+        }
+        dt if dt.is_int() || dt == LoopDType::Bool => {
+            let v = int_val.unwrap_or_else(|| f32_val.unwrap_or(0.0) as i64);
+            format_int_lit(v, dt, dialect)
+        }
+        _ => format_f32_lit(f32_val.unwrap_or(0.0), dialect),
+    }
+}
+
+fn emit_const_fill_elems(
+    out: &mut String,
+    pad: &str,
+    dst: &str,
+    values: &ConstFillValues,
+    dst_dt: LoopDType,
+    dialect: LoopDialect,
+) -> Result<()> {
+    match values {
+        ConstFillValues::Splat { value, len } => {
+            let lit = render_const_elem_lit(Some(*value), None, None, dst_dt, dialect);
+            emit_const_splat_loop(out, pad, dst, *len, &lit, dialect)
+        }
+        ConstFillValues::SplatF64 { value, len } => {
+            let lit = render_const_elem_lit(None, Some(*value), None, dst_dt, dialect);
+            emit_const_splat_loop(out, pad, dst, *len, &lit, dialect)
+        }
+        ConstFillValues::SplatInt { value, len } => {
+            let lit = render_const_elem_lit(None, None, Some(*value), dst_dt, dialect);
+            emit_const_splat_loop(out, pad, dst, *len, &lit, dialect)
+        }
+        ConstFillValues::Dense(vals) => {
+            for (i, &v) in vals.iter().enumerate() {
+                let lit = render_const_elem_lit(Some(v), None, None, dst_dt, dialect);
+                let idx = if matches!(dialect, LoopDialect::Wgsl) {
+                    format!("{i}u")
+                } else {
+                    format!("{i}")
+                };
+                writeln!(out, "{pad}{dst}[{idx}] = {lit};")?;
+            }
+            Ok(())
+        }
+        ConstFillValues::DenseF64(vals) => {
+            for (i, &v) in vals.iter().enumerate() {
+                let lit = render_const_elem_lit(None, Some(v), None, dst_dt, dialect);
+                let idx = if matches!(dialect, LoopDialect::Wgsl) {
+                    format!("{i}u")
+                } else {
+                    format!("{i}")
+                };
+                writeln!(out, "{pad}{dst}[{idx}] = {lit};")?;
+            }
+            Ok(())
+        }
+        ConstFillValues::DenseInt(vals) => {
+            for (i, &v) in vals.iter().enumerate() {
+                let lit = render_const_elem_lit(None, None, Some(v), dst_dt, dialect);
+                let idx = if matches!(dialect, LoopDialect::Wgsl) {
+                    format!("{i}u")
+                } else {
+                    format!("{i}")
+                };
+                writeln!(out, "{pad}{dst}[{idx}] = {lit};")?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn emit_const_splat_loop(
+    out: &mut String,
+    pad: &str,
+    dst: &str,
+    len: usize,
+    lit: &str,
+    dialect: LoopDialect,
+) -> Result<()> {
+    match dialect {
+        LoopDialect::Rust => {
+            writeln!(out, "{pad}for _ci in 0..{len} {{ {dst}[_ci] = {lit}; }}")?;
+        }
+        LoopDialect::Wgsl => {
+            writeln!(
+                out,
+                "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
+                 {{ {dst}[_ci] = {lit}; }}"
+            )?;
+        }
+        _ => {
+            writeln!(
+                out,
+                "{pad}for (int _ci = 0; _ci < {len}; ++_ci) {{ {dst}[_ci] = {lit}; }}"
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Emits a C-family statement (`C99`, `Cuda`, `Hip`, `Msl`, or `OpenCl`) from a typed [`LoopStmt`].
 #[allow(clippy::too_many_arguments)]
 pub fn emit_c_family_loop_stmt(
@@ -411,6 +1405,7 @@ pub fn emit_c_family_loop_stmt(
     indent: usize,
     map_outer_for_to_thread: bool,
     grid_stride_for: bool,
+    buf_dtypes: &IndexMap<String, LoopDType>,
     heap_allocs: Option<&mut Vec<String>>,
 ) -> Result<()> {
     let mut heap_allocs = heap_allocs;
@@ -422,40 +1417,34 @@ pub fn emit_c_family_loop_stmt(
         }
         LoopStmt::Alloc { name, len } if name != ret_name => {
             let alloc_len = (*len).max(1);
+            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+            let ty = target_type_name(dt, dialect);
             if matches!(dialect, LoopDialect::C99) && alloc_len > STACK_ARENA_MAX_ELEMS {
                 writeln!(
                     out,
-                    "{pad}float* {name} = (float*)calloc({alloc_len}u, sizeof(float));"
+                    "{pad}{ty}* {name} = ({ty}*)calloc({alloc_len}u, sizeof({ty}));"
                 )?;
                 if let Some(track) = heap_allocs.as_deref_mut() {
                     track.push(name.clone());
                 }
             } else {
-                writeln!(out, "{pad}float {name}[{alloc_len}] = {{0}};")?;
+                writeln!(out, "{pad}{ty} {name}[{alloc_len}] = {{0}};")?;
             }
         }
         LoopStmt::Alloc { .. } => {}
-        LoopStmt::ConstFill { dst, values } => match values {
-            ConstFillValues::Splat { value, len } => {
-                let lit = format_c_f32(*value);
-                writeln!(
-                    out,
-                    "{pad}for (int _ci = 0; _ci < {len}; ++_ci) {{ {dst}[_ci] = {lit}; }}"
-                )?;
-            }
-            ConstFillValues::Dense(vals) => {
-                for (i, &v) in vals.iter().enumerate() {
-                    let lit = format_c_f32(v);
-                    writeln!(out, "{pad}{dst}[{i}] = {lit};")?;
-                }
-            }
-        },
+        LoopStmt::ConstFill { dst, values } => {
+            let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
+            emit_const_fill_elems(out, &pad, dst, values, dt, dialect)?;
+        }
         LoopStmt::LetScalar { name, init } => {
-            let init_s = render_top_loop_expr(init, dialect);
-            writeln!(out, "{pad}float {name} = {init_s};")?;
+            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+            let ty = target_type_name(dt, dialect);
+            let init_s = render_top_loop_expr_for_dst(init, dt, dialect, buf_dtypes);
+            writeln!(out, "{pad}{ty} {name} = {init_s};")?;
         }
         LoopStmt::SetScalar { name, expr } => {
-            let expr_s = render_top_loop_expr(expr, dialect);
+            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+            let expr_s = render_top_loop_expr_for_dst(expr, dt, dialect, buf_dtypes);
             writeln!(out, "{pad}{name} = {expr_s};")?;
         }
         LoopStmt::For {
@@ -495,6 +1484,7 @@ pub fn emit_c_family_loop_stmt(
                         indent + 1,
                         false,
                         false,
+                        buf_dtypes,
                         heap_allocs.as_deref_mut(),
                     )?;
                 }
@@ -525,6 +1515,7 @@ pub fn emit_c_family_loop_stmt(
                         indent + 1,
                         false,
                         false,
+                        buf_dtypes,
                         heap_allocs.as_deref_mut(),
                     )?;
                 }
@@ -544,6 +1535,7 @@ pub fn emit_c_family_loop_stmt(
                         indent + 1,
                         false,
                         false,
+                        buf_dtypes,
                         heap_allocs.as_deref_mut(),
                     )?;
                 }
@@ -555,7 +1547,7 @@ pub fn emit_c_family_loop_stmt(
             then_body,
             else_body,
         } => {
-            let c_str = render_loop_cond(cond, dialect);
+            let c_str = render_loop_cond_typed(cond, dialect, buf_dtypes);
             writeln!(out, "{pad}if ({c_str}) {{")?;
             for inner in then_body {
                 emit_c_family_loop_stmt(
@@ -567,6 +1559,7 @@ pub fn emit_c_family_loop_stmt(
                     indent + 1,
                     false,
                     false,
+                    buf_dtypes,
                     heap_allocs.as_deref_mut(),
                 )?;
             }
@@ -582,6 +1575,7 @@ pub fn emit_c_family_loop_stmt(
                         indent + 1,
                         false,
                         false,
+                        buf_dtypes,
                         heap_allocs.as_deref_mut(),
                     )?;
                 }
@@ -589,8 +1583,9 @@ pub fn emit_c_family_loop_stmt(
             writeln!(out, "{pad}}}")?;
         }
         LoopStmt::Assign { dst, index, expr } => {
-            let idx_s = render_index_expr(index, dialect);
-            let expr_s = render_top_loop_expr(expr, dialect);
+            let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
+            let idx_s = render_index_expr_typed(index, dialect, buf_dtypes);
+            let expr_s = render_top_loop_expr_for_dst(expr, dt, dialect, buf_dtypes);
             writeln!(out, "{pad}{dst}[{idx_s}] = {expr_s};")?;
         }
         LoopStmt::Call {
@@ -609,6 +1604,7 @@ pub fn emit_rust_loop_stmt(
     stmt: &LoopStmt,
     ret_name: &str,
     indent: usize,
+    buf_dtypes: &IndexMap<String, LoopDType>,
     out: &mut String,
 ) -> Result<()> {
     let pad = "    ".repeat(indent);
@@ -619,31 +1615,28 @@ pub fn emit_rust_loop_stmt(
         }
         LoopStmt::Alloc { name, len } if name != ret_name => {
             let alloc_len = (*len).max(1);
+            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+            let zero = target_zero_lit(dt, LoopDialect::Rust);
             if alloc_len > STACK_ARENA_MAX_ELEMS {
-                writeln!(out, "{pad}let mut {name} = vec![0.0_f32; {alloc_len}];")?;
+                writeln!(out, "{pad}let mut {name} = vec![{zero}; {alloc_len}];")?;
             } else {
-                writeln!(out, "{pad}let mut {name} = [0.0_f32; {alloc_len}];")?;
+                writeln!(out, "{pad}let mut {name} = [{zero}; {alloc_len}];")?;
             }
         }
         LoopStmt::Alloc { .. } => {}
-        LoopStmt::ConstFill { dst, values } => match values {
-            ConstFillValues::Splat { value, len } => {
-                let lit = format_rust_f32(*value);
-                writeln!(out, "{pad}for _ci in 0..{len} {{ {dst}[_ci] = {lit}; }}")?;
-            }
-            ConstFillValues::Dense(vals) => {
-                for (i, &v) in vals.iter().enumerate() {
-                    let lit = format_rust_f32(v);
-                    writeln!(out, "{pad}{dst}[{i}] = {lit};")?;
-                }
-            }
-        },
+        LoopStmt::ConstFill { dst, values } => {
+            let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
+            emit_const_fill_elems(out, &pad, dst, values, dt, LoopDialect::Rust)?;
+        }
         LoopStmt::LetScalar { name, init } => {
-            let init_s = render_top_loop_expr(init, LoopDialect::Rust);
-            writeln!(out, "{pad}let mut {name}: f32 = {init_s};")?;
+            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+            let ty = target_type_name(dt, LoopDialect::Rust);
+            let init_s = render_top_loop_expr_for_dst(init, dt, LoopDialect::Rust, buf_dtypes);
+            writeln!(out, "{pad}let mut {name}: {ty} = {init_s};")?;
         }
         LoopStmt::SetScalar { name, expr } => {
-            let expr_s = render_top_loop_expr(expr, LoopDialect::Rust);
+            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+            let expr_s = render_top_loop_expr_for_dst(expr, dt, LoopDialect::Rust, buf_dtypes);
             writeln!(out, "{pad}{name} = {expr_s};")?;
         }
         LoopStmt::For {
@@ -674,7 +1667,7 @@ pub fn emit_rust_loop_stmt(
                 )?;
             }
             for inner in body {
-                emit_rust_loop_stmt(inner, ret_name, indent + 1, out)?;
+                emit_rust_loop_stmt(inner, ret_name, indent + 1, buf_dtypes, out)?;
             }
             writeln!(out, "{pad}}}")?;
         }
@@ -683,23 +1676,24 @@ pub fn emit_rust_loop_stmt(
             then_body,
             else_body,
         } => {
-            let c_raw = render_loop_cond(cond, LoopDialect::Rust);
+            let c_raw = render_loop_cond_typed(cond, LoopDialect::Rust, buf_dtypes);
             let c_str = unwrap_outer_parens(&c_raw);
             writeln!(out, "{pad}if {c_str} {{")?;
             for inner in then_body {
-                emit_rust_loop_stmt(inner, ret_name, indent + 1, out)?;
+                emit_rust_loop_stmt(inner, ret_name, indent + 1, buf_dtypes, out)?;
             }
             if !else_body.is_empty() {
                 writeln!(out, "{pad}}} else {{")?;
                 for inner in else_body {
-                    emit_rust_loop_stmt(inner, ret_name, indent + 1, out)?;
+                    emit_rust_loop_stmt(inner, ret_name, indent + 1, buf_dtypes, out)?;
                 }
             }
             writeln!(out, "{pad}}}")?;
         }
         LoopStmt::Assign { dst, index, expr } => {
-            let r_index = render_index_expr(index, LoopDialect::Rust);
-            let r_expr = render_top_loop_expr(expr, LoopDialect::Rust);
+            let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
+            let r_index = render_index_expr_typed(index, LoopDialect::Rust, buf_dtypes);
+            let r_expr = render_top_loop_expr_for_dst(expr, dt, LoopDialect::Rust, buf_dtypes);
             writeln!(out, "{pad}{dst}[{r_index}] = {r_expr};")?;
         }
         LoopStmt::Call {
@@ -718,6 +1712,7 @@ pub fn emit_wgsl_loop_stmt(
     ret_name: &str,
     indent: usize,
     map_outer_to_gid: bool,
+    buf_dtypes: &IndexMap<String, LoopDType>,
     out: &mut String,
 ) -> Result<()> {
     let pad = "    ".repeat(indent);
@@ -727,31 +1722,24 @@ pub fn emit_wgsl_loop_stmt(
             writeln!(out, "{pad}// {safe}")?;
         }
         LoopStmt::Alloc { name, len } if name != ret_name => {
-            writeln!(out, "{pad}var {name}: array<f32, {len}>;")?;
+            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+            let ty = target_type_name(dt, LoopDialect::Wgsl);
+            writeln!(out, "{pad}var {name}: array<{ty}, {len}>;")?;
         }
         LoopStmt::Alloc { .. } => {}
-        LoopStmt::ConstFill { dst, values } => match values {
-            ConstFillValues::Splat { value, len } => {
-                let lit = format_wgsl_f32(*value);
-                writeln!(
-                    out,
-                    "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
-                     {{ {dst}[_ci] = {lit}; }}"
-                )?;
-            }
-            ConstFillValues::Dense(vals) => {
-                for (i, &v) in vals.iter().enumerate() {
-                    let lit = format_wgsl_f32(v);
-                    writeln!(out, "{pad}{dst}[{i}u] = {lit};")?;
-                }
-            }
-        },
+        LoopStmt::ConstFill { dst, values } => {
+            let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
+            emit_const_fill_elems(out, &pad, dst, values, dt, LoopDialect::Wgsl)?;
+        }
         LoopStmt::LetScalar { name, init } => {
-            let init_s = render_top_loop_expr(init, LoopDialect::Wgsl);
-            writeln!(out, "{pad}var {name}: f32 = {init_s};")?;
+            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+            let ty = target_type_name(dt, LoopDialect::Wgsl);
+            let init_s = render_top_loop_expr_for_dst(init, dt, LoopDialect::Wgsl, buf_dtypes);
+            writeln!(out, "{pad}var {name}: {ty} = {init_s};")?;
         }
         LoopStmt::SetScalar { name, expr } => {
-            let expr_s = render_top_loop_expr(expr, LoopDialect::Wgsl);
+            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+            let expr_s = render_top_loop_expr_for_dst(expr, dt, LoopDialect::Wgsl, buf_dtypes);
             writeln!(out, "{pad}{name} = {expr_s};")?;
         }
         LoopStmt::For {
@@ -767,7 +1755,7 @@ pub fn emit_wgsl_loop_stmt(
                 writeln!(out, "{pad}if (gid.x < {upper}u) {{")?;
                 writeln!(out, "{pad}    let {var}: u32 = gid.x;")?;
                 for inner in body {
-                    emit_wgsl_loop_stmt(inner, ret_name, indent + 1, false, out)?;
+                    emit_wgsl_loop_stmt(inner, ret_name, indent + 1, false, buf_dtypes, out)?;
                 }
                 writeln!(out, "{pad}}}")?;
             } else {
@@ -777,7 +1765,7 @@ pub fn emit_wgsl_loop_stmt(
                      {var} = {var} + {st}u) {{"
                 )?;
                 for inner in body {
-                    emit_wgsl_loop_stmt(inner, ret_name, indent + 1, false, out)?;
+                    emit_wgsl_loop_stmt(inner, ret_name, indent + 1, false, buf_dtypes, out)?;
                 }
                 writeln!(out, "{pad}}}")?;
             }
@@ -787,22 +1775,23 @@ pub fn emit_wgsl_loop_stmt(
             then_body,
             else_body,
         } => {
-            let c_str = render_loop_cond(cond, LoopDialect::Wgsl);
+            let c_str = render_loop_cond_typed(cond, LoopDialect::Wgsl, buf_dtypes);
             writeln!(out, "{pad}if ({c_str}) {{")?;
             for inner in then_body {
-                emit_wgsl_loop_stmt(inner, ret_name, indent + 1, false, out)?;
+                emit_wgsl_loop_stmt(inner, ret_name, indent + 1, false, buf_dtypes, out)?;
             }
             if !else_body.is_empty() {
                 writeln!(out, "{pad}}} else {{")?;
                 for inner in else_body {
-                    emit_wgsl_loop_stmt(inner, ret_name, indent + 1, false, out)?;
+                    emit_wgsl_loop_stmt(inner, ret_name, indent + 1, false, buf_dtypes, out)?;
                 }
             }
             writeln!(out, "{pad}}}")?;
         }
         LoopStmt::Assign { dst, index, expr } => {
-            let w_index = render_index_expr(index, LoopDialect::Wgsl);
-            let w_expr = render_top_loop_expr(expr, LoopDialect::Wgsl);
+            let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
+            let w_index = render_index_expr_typed(index, LoopDialect::Wgsl, buf_dtypes);
+            let w_expr = render_top_loop_expr_for_dst(expr, dt, LoopDialect::Wgsl, buf_dtypes);
             writeln!(out, "{pad}{dst}[{w_index}] = {w_expr};")?;
         }
         LoopStmt::Call {

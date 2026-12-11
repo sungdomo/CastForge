@@ -1,0 +1,32 @@
+[package]
+name = "castforge-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+castforge-ir = { path = "../crates/castforge-ir" }
+
+[[bin]]
+name = "parse_mlir"
+path = "fuzz_targets/parse_mlir.rs"
+doc = false
+
+[[bin]]
+name = "import_onnx"
+path = "fuzz_targets/import_onnx.rs"
+doc = false
+
+[[bin]]
+name = "import_gguf"
+path = "fuzz_targets/import_gguf.rs"
+doc = false
+
+[[bin]]
+name = "import_safetensors"
+path = "fuzz_targets/import_safetensors.rs"
+doc = false

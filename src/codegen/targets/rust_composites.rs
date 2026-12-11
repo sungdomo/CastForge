@@ -1,9 +1,13 @@
 //! Composite operation emitters and Loop-IR codegen for the Rust backend.
 
 use super::rust::{r_bcast_idx, r_idx};
-use crate::codegen::targets::loop_emit::emit_rust_loop_stmt;
+use crate::codegen::targets::loop_emit::{
+    LoopDialect, emit_half_conversion_helpers, emit_rust_loop_stmt, target_type_name,
+    target_zero_lit,
+};
 use crate::codegen::{
-    LoopModule, MemoryPlan, format_rust_f32, matmul_dims_ex, tensor_len, tensor_shape_dims,
+    LoopDType, LoopModule, MemoryPlan, format_rust_f32, matmul_dims_ex, tensor_len,
+    tensor_shape_dims,
 };
 use crate::ir::{Module, ValueId};
 use anyhow::Result;
@@ -509,6 +513,15 @@ pub fn emit_rust_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
          \x20   unused_assignments\n\
          )]\n"
     )?;
+    let need_f16 = loop_mod
+        .kernels
+        .iter()
+        .any(|k| k.uses_dtype(LoopDType::F16));
+    let need_bf16 = loop_mod
+        .kernels
+        .iter()
+        .any(|k| k.uses_dtype(LoopDType::BF16));
+    emit_half_conversion_helpers(&mut out, LoopDialect::Rust, need_f16, need_bf16)?;
     let ordered: Vec<_> = loop_mod
         .kernels
         .iter()
@@ -519,19 +532,25 @@ pub fn emit_rust_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
         let params: Vec<String> = kernel
             .params
             .iter()
-            .map(|(n, len)| format!("{n}: &[f32; {len}]"))
+            .map(|(n, len)| {
+                let ty = target_type_name(kernel.buffer_dtype(n), LoopDialect::Rust);
+                format!("{n}: &[{ty}; {len}]")
+            })
             .collect();
         let (out_name, out_len) = (&kernel.output.0, kernel.output.1);
+        let out_dt = kernel.buffer_dtype(out_name);
+        let out_ty = target_type_name(out_dt, LoopDialect::Rust);
+        let out_zero = target_zero_lit(out_dt, LoopDialect::Rust);
         let vis = if kernel.is_private { "" } else { "pub " };
         writeln!(
             out,
-            "{vis}fn {}({}) -> [f32; {out_len}] {{",
+            "{vis}fn {}({}) -> [{out_ty}; {out_len}] {{",
             kernel.name,
             params.join(", ")
         )?;
-        writeln!(out, "    let mut {out_name} = [0.0_f32; {out_len}];")?;
+        writeln!(out, "    let mut {out_name} = [{out_zero}; {out_len}];")?;
         for stmt in &kernel.body {
-            emit_rust_loop_stmt(stmt, &kernel.output.0, 1, &mut out)?;
+            emit_rust_loop_stmt(stmt, &kernel.output.0, 1, &kernel.buffer_dtypes, &mut out)?;
         }
         writeln!(out, "    {out_name}")?;
         writeln!(out, "}}\n")?;

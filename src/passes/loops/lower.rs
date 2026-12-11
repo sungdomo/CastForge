@@ -7,11 +7,12 @@ use crate::codegen::{
     splat_f32_attr, tensor_len, tensor_shape_dims, value_ident,
 };
 use crate::ir::{
-    Attribute, BinaryLoopOp, CmpLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopExpr, LoopKernel,
-    LoopModule, LoopStmt, Module, Operation, Payload, Translator, UnaryLoopOp, ValueId,
+    Attribute, BinaryLoopOp, CmpLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopDType, LoopExpr,
+    LoopKernel, LoopModule, LoopStmt, Module, Operation, Payload, Translator, UnaryLoopOp, ValueId,
     parse_dense_f32_literal,
 };
 use anyhow::{Result, bail};
+use indexmap::IndexMap;
 use std::collections::HashMap;
 
 /// Lowers a tensor-level CastForge [`Module`] into a typed progressive [`LoopModule`], falling
@@ -70,11 +71,20 @@ fn lower_to_loop_ir_inner(
         let block = &module.blocks[blk_id];
 
         let mut names: HashMap<ValueId, String> = HashMap::new();
+        let mut buffer_dtypes: IndexMap<String, LoopDType> = IndexMap::new();
         let mut counter = 0usize;
         let mut params = Vec::new();
         for &arg_id in &block.arguments {
             let name = value_ident(module, arg_id, &mut names, &mut counter);
             let len = tensor_len(module, arg_id);
+            let dt = module.values[arg_id]
+                .ty
+                .as_tensor()
+                .map(|t| LoopDType::from_ir_dtype(&t.dtype))
+                .unwrap_or(LoopDType::F32);
+            if dt != LoopDType::F32 {
+                buffer_dtypes.insert(name.clone(), dt);
+            }
             params.push((name, len));
         }
 
@@ -94,12 +104,20 @@ fn lower_to_loop_ir_inner(
                 if let Some(&ret_val) = op.operands.first() {
                     let r_name = value_ident(module, ret_val, &mut names, &mut counter);
                     let r_len = tensor_len(module, ret_val);
+                    let r_dt = module.values[ret_val]
+                        .ty
+                        .as_tensor()
+                        .map(|t| LoopDType::from_ir_dtype(&t.dtype))
+                        .unwrap_or(LoopDType::F32);
                     if params.iter().any(|(p, _)| p == &r_name) {
                         let mut out_buf = "out".to_string();
                         let mut suffix = 0usize;
                         while params.iter().any(|(p, _)| p == &out_buf) {
                             suffix += 1;
                             out_buf = format!("out_{suffix}");
+                        }
+                        if r_dt != LoopDType::F32 {
+                            buffer_dtypes.insert(out_buf.clone(), r_dt);
                         }
                         body.push(LoopStmt::For {
                             var: "idx".to_string(),
@@ -117,6 +135,9 @@ fn lower_to_loop_ir_inner(
                         });
                         output = (out_buf, r_len);
                     } else {
+                        if r_dt != LoopDType::F32 {
+                            buffer_dtypes.insert(r_name.clone(), r_dt);
+                        }
                         output = (r_name, r_len);
                     }
                 }
@@ -127,6 +148,14 @@ fn lower_to_loop_ir_inner(
             };
             let dst = value_ident(module, res_val, &mut names, &mut counter);
             let len = tensor_len(module, res_val);
+            let dst_dtype = module.values[res_val]
+                .ty
+                .as_tensor()
+                .map(|t| LoopDType::from_ir_dtype(&t.dtype))
+                .unwrap_or(LoopDType::F32);
+            if dst_dtype != LoopDType::F32 {
+                buffer_dtypes.insert(dst.clone(), dst_dtype);
+            }
             let res_dims = module.values[res_val]
                 .ty
                 .as_tensor()
@@ -168,10 +197,12 @@ fn lower_to_loop_ir_inner(
                 module,
                 op,
                 dst: &dst,
+                dst_dtype,
                 len,
                 res_dims: &res_dims,
                 cfg: &cfg,
                 names: &mut names,
+                buffer_dtypes: &mut buffer_dtypes,
                 counter: &mut counter,
                 scalar_id: &mut scalar_id,
                 strict,
@@ -189,6 +220,7 @@ fn lower_to_loop_ir_inner(
             params,
             output,
             is_private,
+            buffer_dtypes,
             body,
         });
     }
@@ -203,10 +235,12 @@ struct LowerCtx<'a> {
     module: &'a Module,
     op: &'a Operation,
     dst: &'a str,
+    dst_dtype: LoopDType,
     len: usize,
     res_dims: &'a [usize],
     cfg: &'a TargetConfig,
     names: &'a mut HashMap<ValueId, String>,
+    buffer_dtypes: &'a mut IndexMap<String, LoopDType>,
     counter: &'a mut usize,
     scalar_id: &'a mut usize,
     strict: bool,
@@ -489,7 +523,188 @@ fn lower_single_op(
     Ok(())
 }
 
+fn parse_dense_f64_literal(raw_literal: &str, expected_len: usize) -> Option<Vec<f64>> {
+    if expected_len > MAX_INLINE_CONST_ELEMS {
+        return None;
+    }
+    let trimmed = raw_literal.trim();
+    if !trimmed.starts_with('[') {
+        let val = trimmed.parse::<f64>().ok()?;
+        return Some(vec![val; expected_len.max(1)]);
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| if c == '[' || c == ']' { ' ' } else { c })
+        .collect();
+    let mut vals = Vec::new();
+    for tok in cleaned.split(',') {
+        let t = tok.trim();
+        if !t.is_empty() {
+            vals.push(t.parse::<f64>().ok()?);
+        }
+    }
+    if vals.len() == 1 && expected_len > 1 {
+        return Some(vec![vals[0]; expected_len]);
+    }
+    Some(vals)
+}
+
+fn parse_int_or_bool_tok(tok: &str) -> Option<i64> {
+    match tok.trim() {
+        "true" => Some(1),
+        "false" => Some(0),
+        other => other
+            .parse::<i64>()
+            .ok()
+            .or_else(|| other.parse::<f64>().ok().map(|f| f as i64)),
+    }
+}
+
+fn parse_dense_int_literal(raw_literal: &str, expected_len: usize) -> Option<Vec<i64>> {
+    if expected_len > MAX_INLINE_CONST_ELEMS {
+        return None;
+    }
+    let trimmed = raw_literal.trim();
+    if !trimmed.starts_with('[') {
+        let val = parse_int_or_bool_tok(trimmed)?;
+        return Some(vec![val; expected_len.max(1)]);
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| if c == '[' || c == ']' { ' ' } else { c })
+        .collect();
+    let mut vals = Vec::new();
+    for tok in cleaned.split(',') {
+        let t = tok.trim();
+        if !t.is_empty() {
+            vals.push(parse_int_or_bool_tok(t)?);
+        }
+    }
+    if vals.len() == 1 && expected_len > 1 {
+        return Some(vec![vals[0]; expected_len]);
+    }
+    Some(vals)
+}
+
 fn lower_constant(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+    if ctx.dst_dtype == LoopDType::F64
+        && let Some(val_attr) = ctx.op.attributes.get("value")
+    {
+        match val_attr {
+            Attribute::Float(f) => {
+                body.push(LoopStmt::ConstFill {
+                    dst: ctx.dst.to_string(),
+                    values: ConstFillValues::SplatF64 {
+                        value: *f,
+                        len: ctx.len,
+                    },
+                });
+                return Ok(());
+            }
+            Attribute::Int(i) => {
+                body.push(LoopStmt::ConstFill {
+                    dst: ctx.dst.to_string(),
+                    values: ConstFillValues::SplatF64 {
+                        value: *i as f64,
+                        len: ctx.len,
+                    },
+                });
+                return Ok(());
+            }
+            Attribute::DenseElements { raw_literal, .. } => {
+                let trimmed = raw_literal.trim();
+                if !trimmed.contains('[')
+                    && let Ok(v) = trimmed.parse::<f64>()
+                {
+                    body.push(LoopStmt::ConstFill {
+                        dst: ctx.dst.to_string(),
+                        values: ConstFillValues::SplatF64 {
+                            value: v,
+                            len: ctx.len,
+                        },
+                    });
+                    return Ok(());
+                }
+                if ctx.len > MAX_INLINE_CONST_ELEMS && ctx.strict {
+                    bail!(
+                        "Dense f64 constant `{}` has {} elements, exceeding \
+                         MAX_INLINE_CONST_ELEMS ({})",
+                        ctx.dst,
+                        ctx.len,
+                        MAX_INLINE_CONST_ELEMS
+                    );
+                }
+                if let Some(vals) = parse_dense_f64_literal(raw_literal, ctx.len) {
+                    body.push(LoopStmt::ConstFill {
+                        dst: ctx.dst.to_string(),
+                        values: ConstFillValues::DenseF64(vals),
+                    });
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if (ctx.dst_dtype.is_int() || ctx.dst_dtype == LoopDType::Bool)
+        && let Some(val_attr) = ctx.op.attributes.get("value")
+    {
+        match val_attr {
+            Attribute::Int(i) => {
+                body.push(LoopStmt::ConstFill {
+                    dst: ctx.dst.to_string(),
+                    values: ConstFillValues::SplatInt {
+                        value: *i,
+                        len: ctx.len,
+                    },
+                });
+                return Ok(());
+            }
+            Attribute::Bool(b) => {
+                body.push(LoopStmt::ConstFill {
+                    dst: ctx.dst.to_string(),
+                    values: ConstFillValues::SplatInt {
+                        value: i64::from(*b),
+                        len: ctx.len,
+                    },
+                });
+                return Ok(());
+            }
+            Attribute::DenseElements { raw_literal, .. } => {
+                let trimmed = raw_literal.trim();
+                if !trimmed.contains('[')
+                    && let Some(v) = parse_int_or_bool_tok(trimmed)
+                {
+                    body.push(LoopStmt::ConstFill {
+                        dst: ctx.dst.to_string(),
+                        values: ConstFillValues::SplatInt {
+                            value: v,
+                            len: ctx.len,
+                        },
+                    });
+                    return Ok(());
+                }
+                if ctx.len > MAX_INLINE_CONST_ELEMS && ctx.strict {
+                    bail!(
+                        "Dense int constant `{}` has {} elements, exceeding \
+                         MAX_INLINE_CONST_ELEMS ({})",
+                        ctx.dst,
+                        ctx.len,
+                        MAX_INLINE_CONST_ELEMS
+                    );
+                }
+                if let Some(vals) = parse_dense_int_literal(raw_literal, ctx.len) {
+                    body.push(LoopStmt::ConstFill {
+                        dst: ctx.dst.to_string(),
+                        values: ConstFillValues::DenseInt(vals),
+                    });
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+
     if let Some(Attribute::TensorRef { key, .. }) = ctx.op.attributes.get("value") {
         if let Some(vals) = ctx
             .module
@@ -1324,6 +1539,9 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
     let c_out_group = (c_out / groups).max(1);
 
     let acc_var = ctx.fresh_scalar("conv_acc");
+    if ctx.dst_dtype == LoopDType::F64 || ctx.dst_dtype.is_int() {
+        ctx.buffer_dtypes.insert(acc_var.clone(), ctx.dst_dtype);
+    }
     let ih = IndexExpr::sub(
         IndexExpr::add(
             IndexExpr::mul(IndexExpr::var("oh"), IndexExpr::u(sh)),

@@ -47,6 +47,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `[workspace.lints]` across workspace crates, N-D `stablehlo.pad` parity across `eval`,
   C99, and Rust codegen, C-header <-> `castforge-capi` symbol drift check, structural WGSL
   checks, and deterministic mutation fuzzing for MLIR/ONNX/GGUF/SafeTensors parsers.
+- Added native multi-dtype codegen (`f32`, `f64`, `f16`, `bf16`, `i8..i64`, `u8..u64`, `bool`) via
+  `LoopDType` and `LoopKernel.buffer_dtypes`, strict-aliasing-safe IEEE `f16`/`bf16` helpers,
+  typed C headers, and compiled `f64`/`i32`/`i64`/`f16`/`bf16`/cross-dtype `convert` parity tests.
+- Enforced `#![forbid(unsafe_code)]` on `castforge-ir` and `castforge-serving`, added standalone
+  `fuzz/` package (`exclude = ["fuzz"]`) with `libfuzzer-sys` targets (`parse_mlir`,
+  `import_onnx`, `import_gguf`, `import_safetensors`), and added `wgsl-validate` (`naga-cli`) and
+  `coverage` (`cargo-llvm-cov`) CI jobs.
 
 ### Changed
 - Dropped MSVC / Windows support; CI and release packaging target Linux and macOS.

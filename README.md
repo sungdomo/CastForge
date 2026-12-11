@@ -21,9 +21,10 @@ kernels.
   distributed sharding, polyhedral loop scheduling, IR verification, and LLM serving/KV-cache.
 - **Multi-Format Importers & Exporters**: Symmetric support for **MLIR / StableHLO**, **ONNX-JSON**,
   **GGUF v2/v3**, **SafeTensors**, and **HuggingFace `config.json`**.
-- **7 Unified Codegen Backends**: Typed `LoopIR` AST lowering & emission targeting **Rust**,
-  **C99**, and experimental GPU backends (**WebGPU WGSL**, **NVIDIA CUDA**, **Apple Metal**,
-  **AMD ROCm HIP**, **OpenCL**), plus C headers (`.h`) and shared libraries (`.so` / `.dylib`).
+- **7 Unified Codegen Backends**: Multi-dtype (`f32`/`f64`/`f16`/`bf16`/integers/`bool`) typed
+  `LoopIR` lowering & emission targeting **Rust**, **C99**, and experimental GPU backends
+  (**WebGPU WGSL**, **NVIDIA CUDA**, **Apple Metal**, **AMD ROCm HIP**, **OpenCL**), plus C headers
+  (`.h`) and shared libraries (`.so` / `.dylib`).
 - **Embeddable C ABI & Python SDK**: Link directly via [`include/castforge.h`](include/castforge.h)
   or call from Python via [`bindings/python/castforge.py`](bindings/python/castforge.py).
 

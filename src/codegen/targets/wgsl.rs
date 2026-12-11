@@ -1,6 +1,6 @@
 //! WebGPU WGSL Compute Shader Code Generator (`CodegenTarget::Wgsl`).
 
-use crate::codegen::targets::loop_emit::emit_wgsl_loop_stmt;
+use crate::codegen::targets::loop_emit::{LoopDialect, emit_wgsl_loop_stmt, target_type_name};
 use crate::codegen::{
     LoopModule, MAX_INLINE_CONST_ELEMS, TargetConfig, build_memory_plan, format_wgsl_f32,
     matmul_dims_ex, sanitize_ident, tensor_len, tensor_shape_dims, value_ident,
@@ -18,6 +18,11 @@ pub fn emit_wgsl_module(module: &Module) -> Result<String> {
 
 /// WebGPU WGSL Compute Shader Generator parameterized by [`TargetConfig`].
 pub fn emit_wgsl_module_with_config(module: &Module, config: &TargetConfig) -> Result<String> {
+    if crate::codegen::module_has_native_non_f32_signature(module) {
+        let loop_mod = crate::codegen::try_lower_to_loop_ir(module, config)?;
+        let wg_size = config.wgsl_workgroup_size.max(1);
+        return emit_wgsl_from_loop_ir_with_workgroup(&loop_mod, wg_size);
+    }
     let mut out = String::new();
     let plan = build_memory_plan(module);
     writeln!(
@@ -1633,25 +1638,29 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
         let multi_stage = gpu_plan.stages.len() > 1 || !gpu_plan.workspace_bufs.is_empty();
         let mut binding_idx = 0usize;
         for (name, _) in &kernel.params {
+            let ty = target_type_name(kernel.buffer_dtype(name), LoopDialect::Wgsl);
             writeln!(
                 out,
-                "@group({group_idx}) @binding({binding_idx}) var<storage, read> {name}: array<f32>;"
+                "@group({group_idx}) @binding({binding_idx}) \
+                 var<storage, read> {name}: array<{ty}>;"
             )?;
             binding_idx += 1;
         }
         for (ws_name, _) in &gpu_plan.workspace_bufs {
+            let ty = target_type_name(kernel.buffer_dtype(ws_name), LoopDialect::Wgsl);
             writeln!(
                 out,
                 "@group({group_idx}) @binding({binding_idx}) \
-                 var<storage, read_write> {ws_name}: array<f32>;"
+                 var<storage, read_write> {ws_name}: array<{ty}>;"
             )?;
             binding_idx += 1;
         }
         let (out_name, _) = &kernel.output;
+        let out_ty = target_type_name(kernel.buffer_dtype(out_name), LoopDialect::Wgsl);
         writeln!(
             out,
             "@group({group_idx}) @binding({binding_idx}) \
-             var<storage, read_write> {out_name}: array<f32>;\n"
+             var<storage, read_write> {out_name}: array<{out_ty}>;\n"
         )?;
 
         if multi_stage {
@@ -1672,7 +1681,7 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
                     writeln!(out, "    // {safe}")?;
                 }
                 for stmt in &stage.stmts {
-                    emit_wgsl_loop_stmt(stmt, out_name, 1, true, &mut out)?;
+                    emit_wgsl_loop_stmt(stmt, out_name, 1, true, &kernel.buffer_dtypes, &mut out)?;
                 }
                 writeln!(out, "}}")?;
             }
@@ -1684,7 +1693,7 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
                 kernel.name
             )?;
             for stmt in &kernel.body {
-                emit_wgsl_loop_stmt(stmt, out_name, 1, true, &mut out)?;
+                emit_wgsl_loop_stmt(stmt, out_name, 1, true, &kernel.buffer_dtypes, &mut out)?;
             }
             writeln!(out, "}}")?;
         }

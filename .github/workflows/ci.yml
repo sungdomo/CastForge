@@ -108,3 +108,42 @@ jobs:
         with:
           command: check
           arguments: --all-features --locked
+
+  wgsl-validate:
+    name: Validate Generated WGSL Shaders (naga)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install naga-cli
+        run: cargo install --locked naga-cli
+      - name: Emit and validate WGSL shaders
+        run: |
+          cargo run --locked --bin castforge -- \
+            codegen examples/llama_block.mlir -t wgsl -o /tmp/llama.wgsl
+          naga /tmp/llama.wgsl
+          cat <<'EOF' > /tmp/i32_add.mlir
+          module @i32_add {
+            func.func @forward(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> {
+              %c = stablehlo.add %a, %b : tensor<4xi32>
+              func.return %c : tensor<4xi32>
+            }
+          }
+          EOF
+          cargo run --locked --bin castforge -- \
+            codegen /tmp/i32_add.mlir -t wgsl -o /tmp/i32_add.wgsl
+          naga /tmp/i32_add.wgsl
+
+  coverage:
+    name: Workspace Coverage Summary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Run cargo llvm-cov
+        run: cargo llvm-cov --workspace --locked --summary-only

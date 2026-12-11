@@ -3,8 +3,10 @@
 //! Provides arena-allocated SSA IR data structures ([`Module`], [`Operation`], [`Value`],
 //! [`Block`], [`Region`], [`Type`], [`Attribute`], [`Location`]), the [`TensorStore`] weight
 //! plane, SafeTensors binary I/O, strongly-typed [`StableHloOp`] dialect views, the MLIR
-//! parser/printer, ONNX/GGUF importers/exporters, structural hashing, progressive [`LoopModule`]
+//! Parser/printer, ONNX/GGUF importers/exporters, structural hashing, progressive [`LoopModule`]
 //! definitions, and the composable [`Translator`] / [`TranslatorChain`] A-to-B pipeline.
+
+#![forbid(unsafe_code)]
 
 pub mod formats;
 pub mod hash;
@@ -32,7 +34,7 @@ pub use hash::{
 };
 pub use kv_layout::{EngineKvFormat, checked_lcm_u64};
 pub use loops::{
-    BinaryLoopOp, CmpLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopExpr, LoopKernel,
+    BinaryLoopOp, CmpLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopDType, LoopExpr, LoopKernel,
     LoopModule, LoopStmt, UnaryLoopOp,
 };
 pub use mlir::{

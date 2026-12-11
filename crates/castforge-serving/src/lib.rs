@@ -1,5 +1,7 @@
 //! Serving runtime subsystems and graph compiler optimization passes.
 
+#![forbid(unsafe_code)]
+
 pub mod cache_control;
 pub mod cacheblend;
 pub mod collectives;

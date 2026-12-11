@@ -191,6 +191,38 @@ pub(crate) fn splat_f32_attr(attr: &Attribute) -> Option<f32> {
     }
 }
 
+pub(crate) fn module_has_native_non_f32_signature(module: &Module) -> bool {
+    let is_native_non_f32 = |val: crate::ir::ValueId| {
+        module.values[val].ty.as_tensor().is_some_and(|t| {
+            !matches!(
+                t.dtype,
+                crate::ir::DType::F32 | crate::ir::DType::QuantUniform { .. }
+            )
+        })
+    };
+    for fn_id in module.functions() {
+        let Some(&reg_id) = module.ops[fn_id].regions.first() else {
+            continue;
+        };
+        let Some(&blk_id) = module.regions[reg_id].blocks.first() else {
+            continue;
+        };
+        let blk = &module.blocks[blk_id];
+        if blk.arguments.iter().copied().any(is_native_non_f32) {
+            return true;
+        }
+        for &op_id in &blk.ops {
+            let op = &module.ops[op_id];
+            if (op.is_op("func", "return") || op.is_op("stablehlo", "return"))
+                && op.operands.iter().copied().any(is_native_non_f32)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn is_codegen_reserved_word(s: &str) -> bool {
     matches!(
         s,

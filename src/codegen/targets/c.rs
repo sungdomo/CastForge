@@ -27,6 +27,10 @@ pub fn emit_c_module(module: &Module) -> Result<String> {
 
 /// Portable C99 Code Generator parameterized by `TargetConfig`.
 pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Result<String> {
+    if crate::codegen::module_has_native_non_f32_signature(module) {
+        let loop_mod = crate::codegen::try_lower_to_loop_ir(module, base_cfg)?;
+        return emit_c_from_loop_ir(&loop_mod);
+    }
     let mod_cfg = base_cfg.with_module_attributes(module);
     let config = &mod_cfg;
     let mut out = String::new();

@@ -761,12 +761,29 @@ fn verify_loop_ir_compiled_parity(
 
 fn assert_valid_wgsl_structure(wgsl: &str, tag: &str) {
     assert!(wgsl.contains("fn "), "missing WGSL fn in {tag}");
+    assert!(
+        wgsl.contains("@compute @workgroup_size("),
+        "missing @compute @workgroup_size in WGSL {tag}"
+    );
+    assert!(
+        wgsl.contains("var<storage, read"),
+        "missing storage buffer binding in WGSL {tag}"
+    );
     let mut brace_depth = 0isize;
     let mut paren_depth = 0isize;
     let mut seen_bindings = std::collections::BTreeSet::new();
 
     for line in wgsl.lines() {
         let code = line.split("//").next().unwrap_or("");
+        if code.contains("var<storage,") {
+            let valid_ty = code.contains("array<f32>")
+                || code.contains("array<i32>")
+                || code.contains("array<u32>");
+            assert!(
+                valid_ty,
+                "invalid WGSL storage element type in {tag}: {line}"
+            );
+        }
         for ch in code.chars() {
             match ch {
                 '{' => brace_depth += 1,
@@ -1351,4 +1368,287 @@ module @epic3_missing_res {
             "expected {tgt:?} missing weight error"
         );
     }
+}
+
+fn compile_and_run_c_and_rust(
+    tag: &str,
+    c_src: &str,
+    c_main: &str,
+    rs_src: &str,
+    rs_main: &str,
+) -> (Vec<String>, Vec<String>) {
+    use std::process::Command;
+
+    let pid = std::process::id();
+    let mut c_tokens = Vec::new();
+    if Command::new("cc").arg("--version").output().is_ok() {
+        let c_file = std::env::temp_dir().join(format!("cf_dt_{pid}_{tag}.c"));
+        let c_bin = std::env::temp_dir().join(format!("cf_dt_{pid}_{tag}_c.out"));
+        std::fs::write(&c_file, format!("{c_src}\n{c_main}")).expect("write c dt");
+        let comp = Command::new("cc")
+            .args([
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Werror",
+                "-o",
+                c_bin.to_str().expect("c_bin utf8"),
+                c_file.to_str().expect("c_file utf8"),
+                "-lm",
+            ])
+            .output()
+            .expect("compile c dt");
+        let _ = std::fs::remove_file(&c_file);
+        assert!(
+            comp.status.success(),
+            "cc failed for {tag}: {}\n{c_src}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = Command::new(&c_bin).output().expect("run c dt");
+        let _ = std::fs::remove_file(&c_bin);
+        assert!(run.status.success(), "c runtime failed for {tag}");
+        c_tokens = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+    }
+
+    let mut rs_tokens = Vec::new();
+    if Command::new("rustc").arg("--version").output().is_ok() {
+        let rs_file = std::env::temp_dir().join(format!("cf_dt_{pid}_{tag}.rs"));
+        let rs_bin = std::env::temp_dir().join(format!("cf_dt_{pid}_{tag}_rs.out"));
+        std::fs::write(&rs_file, format!("{rs_src}\n{rs_main}")).expect("write rs dt");
+        let comp = Command::new("rustc")
+            .args([
+                "--edition",
+                "2021",
+                "-D",
+                "warnings",
+                "-o",
+                rs_bin.to_str().expect("rs_bin utf8"),
+                rs_file.to_str().expect("rs_file utf8"),
+            ])
+            .output()
+            .expect("compile rs dt");
+        let _ = std::fs::remove_file(&rs_file);
+        assert!(
+            comp.status.success(),
+            "rustc failed for {tag}: {}\n{rs_src}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = Command::new(&rs_bin).output().expect("run rs dt");
+        let _ = std::fs::remove_file(&rs_bin);
+        assert!(run.status.success(), "rust runtime failed for {tag}");
+        rs_tokens = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+    }
+
+    (c_tokens, rs_tokens)
+}
+
+#[test]
+fn test_native_multi_dtype_compiled_c_rust_and_gpu_codegen() {
+    use castforge::codegen::emit_c_header;
+    use castforge::ir::tensor_store::{f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits};
+
+    // 1. Native f64 preserving full 64-bit precision (`1.0 + 1e-12`)
+    let f64_mlir = r#"
+module @dt_f64 {
+  func.func @forward(%x: tensor<2xf64>) -> tensor<2xf64> {
+    %eps = stablehlo.constant dense<1.0e-12> : tensor<2xf64>
+    %two = stablehlo.constant dense<2.0> : tensor<2xf64>
+    %s = stablehlo.add %x, %eps : tensor<2xf64>
+    %y = stablehlo.multiply %s, %two : tensor<2xf64>
+    func.return %y : tensor<2xf64>
+  }
+}
+"#;
+    let m64 = parse_mlir(f64_mlir).expect("parse f64");
+    let c64 = generate_code(&m64, CodegenTarget::C).expect("c f64");
+    let r64 = generate_code(&m64, CodegenTarget::Rust).expect("rust f64");
+    assert!(c64.contains("const double ") && r64.contains(": &[f64; 2]"));
+    let (c_out64, r_out64) = compile_and_run_c_and_rust(
+        "f64",
+        &c64,
+        concat!(
+            "#include <stdio.h>\n",
+            "int main(void) { double x[2]={1.0, 2.5}; double o[2]={0}; ",
+            "forward(x, o); printf(\"%.13f %.13f\\n\", o[0], o[1]); return 0; }\n"
+        ),
+        &r64,
+        "fn main() { let x=[1.0_f64, 2.5_f64]; let o=forward(&x); \
+         println!(\"{:.13} {:.13}\", o[0], o[1]); }\n",
+    );
+    assert_eq!(c_out64, vec!["2.0000000000020", "5.0000000000020"]);
+    assert_eq!(r_out64, vec!["2.0000000000020", "5.0000000000020"]);
+
+    // 2. Native i32 & i64 exact integer arithmetic above 2^24 (`16_777_217 + 2 = 16_777_219`)
+    let i32_mlir = r#"
+module @dt_i32 {
+  func.func @forward(%a: tensor<2xi32>) -> tensor<2xi32> {
+    %k = stablehlo.constant dense<2> : tensor<2xi32>
+    %s = stablehlo.add %a, %k : tensor<2xi32>
+    func.return %s : tensor<2xi32>
+  }
+}
+"#;
+    let m32 = parse_mlir(i32_mlir).expect("parse i32");
+    let c32 = generate_code(&m32, CodegenTarget::C).expect("c i32");
+    let r32 = generate_code(&m32, CodegenTarget::Rust).expect("rust i32");
+    assert!(c32.contains("int32_t ") && r32.contains("-> [i32; 2]"));
+    let (c_out32, r_out32) = compile_and_run_c_and_rust(
+        "i32",
+        &c32,
+        concat!(
+            "#include <stdio.h>\n",
+            "int main(void) { int32_t x[2]={16777217, -5}; int32_t o[2]={0}; ",
+            "forward(x, o); printf(\"%d %d\\n\", (int)o[0], (int)o[1]); return 0; }\n"
+        ),
+        &r32,
+        "fn main() { let x=[16_777_217_i32, -5_i32]; let o=forward(&x); \
+         println!(\"{} {}\", o[0], o[1]); }\n",
+    );
+    assert_eq!(c_out32, vec!["16777219", "-3"]);
+    assert_eq!(r_out32, vec!["16777219", "-3"]);
+
+    let i64_mlir = r#"
+module @dt_i64 {
+  func.func @forward(%a: tensor<2xi64>) -> tensor<2xi64> {
+    %k = stablehlo.constant dense<3> : tensor<2xi64>
+    %s = stablehlo.multiply %a, %k : tensor<2xi64>
+    func.return %s : tensor<2xi64>
+  }
+}
+"#;
+    let m64i = parse_mlir(i64_mlir).expect("parse i64");
+    let c64i = generate_code(&m64i, CodegenTarget::C).expect("c i64");
+    let r64i = generate_code(&m64i, CodegenTarget::Rust).expect("rust i64");
+    let (c_out64i, r_out64i) = compile_and_run_c_and_rust(
+        "i64",
+        &c64i,
+        concat!(
+            "#include <stdio.h>\n",
+            "int main(void) { int64_t x[2]={3000000000LL, -7LL}; int64_t o[2]={0}; ",
+            "forward(x, o); printf(\"%lld %lld\\n\", (long long)o[0], (long long)o[1]); ",
+            "return 0; }\n"
+        ),
+        &r64i,
+        "fn main() { let x=[3_000_000_000_i64, -7_i64]; let o=forward(&x); \
+         println!(\"{} {}\", o[0], o[1]); }\n",
+    );
+    assert_eq!(c_out64i, vec!["9000000000", "-21"]);
+    assert_eq!(r_out64i, vec!["9000000000", "-21"]);
+
+    // 3. Native f16 & bf16 with exact IEEE bit conversions
+    let f16_mlir = r#"
+module @dt_f16 {
+  func.func @forward(%a: tensor<2xf16>) -> tensor<2xf16> {
+    %k = stablehlo.constant dense<1.5> : tensor<2xf16>
+    %s = stablehlo.add %a, %k : tensor<2xf16>
+    func.return %s : tensor<2xf16>
+  }
+}
+"#;
+    let mf16 = parse_mlir(f16_mlir).expect("parse f16");
+    let cf16 = generate_code(&mf16, CodegenTarget::C).expect("c f16");
+    let rf16 = generate_code(&mf16, CodegenTarget::Rust).expect("rust f16");
+    let h_in0 = f32_to_f16_bits(2.0);
+    let h_in1 = f32_to_f16_bits(-0.5);
+    let (c_h, r_h) = compile_and_run_c_and_rust(
+        "f16",
+        &cf16,
+        &format!(
+            "#include <stdio.h>\nint main(void) {{ uint16_t x[2]={{{h_in0}u, {h_in1}u}}; \
+             uint16_t o[2]={{0}}; forward(x, o); printf(\"%u %u\\n\", o[0], o[1]); return 0; }}\n"
+        ),
+        &rf16,
+        &format!(
+            "fn main() {{ let x=[{h_in0}_u16, {h_in1}_u16]; let o=forward(&x); \
+             println!(\"{{}} {{}}\", o[0], o[1]); }}\n"
+        ),
+    );
+    assert_eq!(c_h, r_h);
+    assert!(
+        (f16_bits_to_f32(c_h[0].parse::<u16>().expect("u16")) - 3.5).abs() < 1e-3
+            && (f16_bits_to_f32(c_h[1].parse::<u16>().expect("u16")) - 1.0).abs() < 1e-3
+    );
+
+    let bf16_mlir = r#"
+module @dt_bf16 {
+  func.func @forward(%a: tensor<2xbf16>) -> tensor<2xbf16> {
+    %k = stablehlo.constant dense<2.0> : tensor<2xbf16>
+    %s = stablehlo.multiply %a, %k : tensor<2xbf16>
+    func.return %s : tensor<2xbf16>
+  }
+}
+"#;
+    let mbf16 = parse_mlir(bf16_mlir).expect("parse bf16");
+    let cbf16 = generate_code(&mbf16, CodegenTarget::C).expect("c bf16");
+    let rbf16 = generate_code(&mbf16, CodegenTarget::Rust).expect("rust bf16");
+    let b_in0 = f32_to_bf16_bits(1.5);
+    let b_in1 = f32_to_bf16_bits(-3.0);
+    let b_exp0 = f32_to_bf16_bits(3.0).to_string();
+    let b_exp1 = f32_to_bf16_bits(-6.0).to_string();
+    let (c_b, r_b) = compile_and_run_c_and_rust(
+        "bf16",
+        &cbf16,
+        &format!(
+            "#include <stdio.h>\nint main(void) {{ uint16_t x[2]={{{b_in0}u, {b_in1}u}}; \
+             uint16_t o[2]={{0}}; forward(x, o); printf(\"%u %u\\n\", o[0], o[1]); return 0; }}\n"
+        ),
+        &rbf16,
+        &format!(
+            "fn main() {{ let x=[{b_in0}_u16, {b_in1}_u16]; let o=forward(&x); \
+             println!(\"{{}} {{}}\", o[0], o[1]); }}\n"
+        ),
+    );
+    assert_eq!(c_b, vec![b_exp0.clone(), b_exp1.clone()]);
+    assert_eq!(r_b, vec![b_exp0, b_exp1]);
+
+    // 4. Cross-dtype convert (`i8 -> f32 -> f16`), typed C header, and GPU/WGSL signatures
+    let conv_mlir = r#"
+module @dt_conv {
+  func.func @forward(%x: tensor<2xi8>) -> tensor<2xf16> {
+    %f = stablehlo.convert %x : (tensor<2xi8>) -> tensor<2xf32>
+    %h = stablehlo.convert %f : (tensor<2xf32>) -> tensor<2xf16>
+    func.return %h : tensor<2xf16>
+  }
+}
+"#;
+    let mconv = parse_mlir(conv_mlir).expect("parse conv");
+    let cconv = generate_code(&mconv, CodegenTarget::C).expect("c conv");
+    let rconv = generate_code(&mconv, CodegenTarget::Rust).expect("rust conv");
+    let hdr = emit_c_header(&mconv).expect("emit typed c header");
+    assert!(hdr.contains("#include <stdint.h>"));
+    assert!(hdr.contains("const int8_t ") && hdr.contains("uint16_t "));
+    let (c_cv, r_cv) = compile_and_run_c_and_rust(
+        "i8_to_f16",
+        &cconv,
+        concat!(
+            "#include <stdio.h>\n",
+            "int main(void) { int8_t x[2]={-4, 7}; uint16_t o[2]={0}; ",
+            "forward(x, o); printf(\"%u %u\\n\", o[0], o[1]); return 0; }\n"
+        ),
+        &rconv,
+        "fn main() { let x=[-4_i8, 7_i8]; let o=forward(&x); \
+         println!(\"{} {}\", o[0], o[1]); }\n",
+    );
+    let h_neg4 = f32_to_f16_bits(-4.0).to_string();
+    let h_7 = f32_to_f16_bits(7.0).to_string();
+    assert_eq!(c_cv, vec![h_neg4.clone(), h_7.clone()]);
+    assert_eq!(r_cv, vec![h_neg4, h_7]);
+
+    let cuda_i32 = generate_code(&m32, CodegenTarget::Cuda).expect("cuda i32");
+    let hip_f64 = generate_code(&m64, CodegenTarget::Hip).expect("hip f64");
+    let msl_i32 = generate_code(&m32, CodegenTarget::Msl).expect("msl i32");
+    let ocl_f16 = generate_code(&mf16, CodegenTarget::OpenCl).expect("opencl f16");
+    let wgsl_i32 = generate_code(&m32, CodegenTarget::Wgsl).expect("wgsl i32");
+    assert!(cuda_i32.contains("const int32_t* __restrict__"));
+    assert!(hip_f64.contains("const double* __restrict__"));
+    assert!(msl_i32.contains("device const int*"));
+    assert!(ocl_f16.contains("__global const ushort*"));
+    assert_valid_wgsl_structure(&wgsl_i32, "dt_i32");
+    assert!(wgsl_i32.contains("array<i32>"));
 }

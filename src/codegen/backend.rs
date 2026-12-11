@@ -240,6 +240,7 @@ pub fn emit_c_like_loop_stmt(
     indent: usize,
     map_outer_for_to_thread: bool,
 ) -> Result<()> {
+    let empty_dtypes = indexmap::IndexMap::new();
     crate::codegen::targets::loop_emit::emit_c_family_loop_stmt(
         out,
         stmt,
@@ -249,6 +250,7 @@ pub fn emit_c_like_loop_stmt(
         indent,
         map_outer_for_to_thread,
         false,
+        &empty_dtypes,
         None,
     )
 }

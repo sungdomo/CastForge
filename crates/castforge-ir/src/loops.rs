@@ -7,8 +7,97 @@
 //! accumulators, and indexed scalar assignments over structured AST expressions (`LoopExpr`,
 //! `IndexExpr`, `LoopCond`).
 
+use crate::mlir::DType;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+/// Scalar element storage/compute dtype inside [`LoopKernel`] and [`ConstFillValues`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum LoopDType {
+    #[default]
+    F32,
+    F64,
+    F16,
+    BF16,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    Bool,
+}
+
+impl LoopDType {
+    /// Maps an MLIR tensor element [`DType`] to its [`LoopDType`] representation.
+    pub fn from_ir_dtype(dt: &DType) -> Self {
+        match dt {
+            DType::F64 => Self::F64,
+            DType::F16 => Self::F16,
+            DType::BF16 => Self::BF16,
+            DType::I1 => Self::Bool,
+            DType::I8 | DType::I4 | DType::F8E4M3FN | DType::F8E5M2 => Self::I8,
+            DType::I16 => Self::I16,
+            DType::I32 => Self::I32,
+            DType::I64 | DType::Index => Self::I64,
+            DType::U8 => Self::U8,
+            DType::U16 => Self::U16,
+            DType::U32 => Self::U32,
+            DType::U64 => Self::U64,
+            DType::F32 | DType::QuantUniform { .. } => Self::F32,
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64 | Self::F16 | Self::BF16)
+    }
+
+    pub fn is_signed_int(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
+    }
+
+    pub fn is_unsigned_int(self) -> bool {
+        matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::U64)
+    }
+
+    pub fn is_int(self) -> bool {
+        self.is_signed_int() || self.is_unsigned_int()
+    }
+
+    pub fn is_half_storage(self) -> bool {
+        matches!(self, Self::F16 | Self::BF16)
+    }
+
+    pub fn byte_size(self) -> usize {
+        match self {
+            Self::I8 | Self::U8 | Self::Bool => 1,
+            Self::F16 | Self::BF16 | Self::I16 | Self::U16 => 2,
+            Self::F32 | Self::I32 | Self::U32 => 4,
+            Self::F64 | Self::I64 | Self::U64 => 8,
+        }
+    }
+
+    pub fn ir_name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+            Self::F16 => "f16",
+            Self::BF16 => "bf16",
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::Bool => "i1",
+        }
+    }
+}
 
 /// Typed integer indexing expression inside [`LoopStmt`] and [`LoopExpr`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -638,6 +727,10 @@ impl fmt::Display for LoopCond {
 pub enum ConstFillValues {
     Splat { value: f32, len: usize },
     Dense(Vec<f32>),
+    SplatF64 { value: f64, len: usize },
+    DenseF64(Vec<f64>),
+    SplatInt { value: i64, len: usize },
+    DenseInt(Vec<i64>),
 }
 
 /// Statement in the progressive typed Loop IR ([`LoopModule`]).
@@ -812,8 +905,38 @@ pub struct LoopKernel {
     pub output: (String, usize),
     /// Whether the function was marked private visibility.
     pub is_private: bool,
+    /// Per-buffer scalar element dtype (missing entries default to [`LoopDType::F32`]).
+    #[serde(default)]
+    pub buffer_dtypes: IndexMap<String, LoopDType>,
     /// Sequence of loop and buffer statements.
     pub body: Vec<LoopStmt>,
+}
+
+impl LoopKernel {
+    /// Returns the element [`LoopDType`] for `name`, defaulting to [`LoopDType::F32`].
+    pub fn buffer_dtype(&self, name: &str) -> LoopDType {
+        self.buffer_dtypes
+            .get(name)
+            .copied()
+            .unwrap_or(LoopDType::F32)
+    }
+
+    /// Returns `true` if any parameter, output, local buffer, or constant uses `dt`.
+    pub fn uses_dtype(&self, dt: LoopDType) -> bool {
+        self.buffer_dtypes.values().any(|&v| v == dt)
+    }
+
+    /// Returns `true` if any buffer in this kernel has a non-`f32` native dtype.
+    pub fn uses_non_f32_types(&self) -> bool {
+        self.buffer_dtypes.values().any(|&v| v != LoopDType::F32)
+    }
+
+    /// Returns `true` if any buffer uses an integer or 16-bit storage type (`stddef`/`stdint`).
+    pub fn uses_int_or_half_types(&self) -> bool {
+        self.buffer_dtypes
+            .values()
+            .any(|v| v.is_int() || v.is_half_storage() || *v == LoopDType::Bool)
+    }
 }
 
 /// Progressive Loop IR module lowered from a Tensor-level [`crate::mlir::Module`].
@@ -842,16 +965,20 @@ impl fmt::Display for LoopModule {
             let params_str = kernel
                 .params
                 .iter()
-                .map(|(n, len)| format!("{n}: &f32[{len}]"))
+                .map(|(n, len)| {
+                    let dt = kernel.buffer_dtype(n).ir_name();
+                    format!("{n}: &{dt}[{len}]")
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let out_dt = kernel.buffer_dtype(&kernel.output.0).ir_name();
             writeln!(
                 f,
-                "kernel @{}({}) -> {}: &mut f32[{}] {{",
+                "kernel @{}({}) -> {}: &mut {out_dt}[{}] {{",
                 kernel.name, params_str, kernel.output.0, kernel.output.1
             )?;
             for stmt in &kernel.body {
-                fmt_stmt(f, stmt, 1)?;
+                fmt_stmt(f, kernel, stmt, 1)?;
             }
             writeln!(f, "}}")?;
         }
@@ -859,11 +986,19 @@ impl fmt::Display for LoopModule {
     }
 }
 
-fn fmt_stmt(f: &mut fmt::Formatter<'_>, stmt: &LoopStmt, indent: usize) -> fmt::Result {
+fn fmt_stmt(
+    f: &mut fmt::Formatter<'_>,
+    kernel: &LoopKernel,
+    stmt: &LoopStmt,
+    indent: usize,
+) -> fmt::Result {
     let pad = "  ".repeat(indent);
     match stmt {
         LoopStmt::Comment(c) => writeln!(f, "{pad}// {}", sanitize_ctrl(c)),
-        LoopStmt::Alloc { name, len } => writeln!(f, "{pad}alloc {name}: f32[{len}]"),
+        LoopStmt::Alloc { name, len } => {
+            let dt = kernel.buffer_dtype(name).ir_name();
+            writeln!(f, "{pad}alloc {name}: {dt}[{len}]")
+        }
         LoopStmt::ConstFill { dst, values } => match values {
             ConstFillValues::Splat { value, len } => {
                 writeln!(f, "{pad}fill {dst}[0..{len}] = splat({value:?})")
@@ -872,6 +1007,28 @@ fn fmt_stmt(f: &mut fmt::Formatter<'_>, stmt: &LoopStmt, indent: usize) -> fmt::
                 writeln!(
                     f,
                     "{pad}fill {dst}[0..{}] = dense({} vals)",
+                    vals.len(),
+                    vals.len()
+                )
+            }
+            ConstFillValues::SplatF64 { value, len } => {
+                writeln!(f, "{pad}fill {dst}[0..{len}] = splat_f64({value:?})")
+            }
+            ConstFillValues::DenseF64(vals) => {
+                writeln!(
+                    f,
+                    "{pad}fill {dst}[0..{}] = dense_f64({} vals)",
+                    vals.len(),
+                    vals.len()
+                )
+            }
+            ConstFillValues::SplatInt { value, len } => {
+                writeln!(f, "{pad}fill {dst}[0..{len}] = splat_int({value})")
+            }
+            ConstFillValues::DenseInt(vals) => {
+                writeln!(
+                    f,
+                    "{pad}fill {dst}[0..{}] = dense_int({} vals)",
                     vals.len(),
                     vals.len()
                 )
@@ -906,7 +1063,7 @@ fn fmt_stmt(f: &mut fmt::Formatter<'_>, stmt: &LoopStmt, indent: usize) -> fmt::
             };
             writeln!(f, "{pad}for {var} in {lower}..{upper} step {step}{attr} {{")?;
             for inner in body {
-                fmt_stmt(f, inner, indent + 1)?;
+                fmt_stmt(f, kernel, inner, indent + 1)?;
             }
             writeln!(f, "{pad}}}")
         }
@@ -917,12 +1074,12 @@ fn fmt_stmt(f: &mut fmt::Formatter<'_>, stmt: &LoopStmt, indent: usize) -> fmt::
         } => {
             writeln!(f, "{pad}if {cond} {{")?;
             for s in then_body {
-                fmt_stmt(f, s, indent + 1)?;
+                fmt_stmt(f, kernel, s, indent + 1)?;
             }
             if !else_body.is_empty() {
                 writeln!(f, "{pad}}} else {{")?;
                 for s in else_body {
-                    fmt_stmt(f, s, indent + 1)?;
+                    fmt_stmt(f, kernel, s, indent + 1)?;
                 }
             }
             writeln!(f, "{pad}}}")
@@ -935,10 +1092,13 @@ fn fmt_stmt(f: &mut fmt::Formatter<'_>, stmt: &LoopStmt, indent: usize) -> fmt::
             args,
             dst,
             dst_len,
-        } => writeln!(
-            f,
-            "{pad}{dst}: f32[{dst_len}] = call @{callee}({})",
-            args.join(", ")
-        ),
+        } => {
+            let dt = kernel.buffer_dtype(dst).ir_name();
+            writeln!(
+                f,
+                "{pad}{dst}: {dt}[{dst_len}] = call @{callee}({})",
+                args.join(", ")
+            )
+        }
     }
 }
