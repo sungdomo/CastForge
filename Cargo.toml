@@ -50,8 +50,8 @@ cli = ["dep:clap"]
 serving = ["dep:castforge-serving"]
 
 [dependencies]
-castforge-ir = { path = "crates/castforge-ir" }
-castforge-serving = { path = "crates/castforge-serving", optional = true }
+castforge-ir = { version = "1.0.0", path = "crates/castforge-ir" }
+castforge-serving = { version = "1.0.0", path = "crates/castforge-serving", optional = true }
 slotmap = { version = "1.0", features = ["serde"] }
 indexmap = { version = "2.7", features = ["serde"] }
 smallvec = { version = "1.13", features = ["serde"] }

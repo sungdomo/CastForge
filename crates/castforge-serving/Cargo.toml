@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 description = "Serving runtime subsystems and graph compiler optimization passes for CastForge"
 
 [dependencies]
-castforge-ir = { path = "../castforge-ir" }
+castforge-ir = { version = "1.0.0", path = "../castforge-ir" }
 indexmap = { version = "2.7", features = ["serde"] }
 smallvec = { version = "1.13", features = ["serde"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
