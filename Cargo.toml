@@ -45,7 +45,7 @@ name = "compiler_bench"
 harness = false
 
 [features]
-default = ["cli", "serving"]
+default = ["cli"]
 cli = ["dep:clap"]
 serving = ["dep:castforge-serving"]
 

@@ -58,7 +58,8 @@ inference/KV-cache/device-graph optimization suite.
 
 ### Leaf Passes
 `hoist-loop-invariants`, `hoist-constants`, `fold-constants`, `fuse-fma`, `topological-sort`,
-`convert-layout`.
+`convert-layout`, `sink-transposes`, `flatten-elementwise`, `fuse-reshape-epilogue`,
+`promote-narrow-accumulators`.
 
 ---
 

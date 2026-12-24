@@ -5,6 +5,7 @@ pub mod activations;
 pub mod attention;
 pub mod decompose;
 pub mod decompose_helpers;
+pub mod elem_flatten;
 pub mod elementwise;
 pub mod epilogue;
 pub mod gemm;
@@ -19,6 +20,10 @@ pub use activations::{
 };
 pub use attention::{FuseAttentionPass, FuseMlaPass, FuseRopePass};
 pub use decompose::DecomposeCompositesPass;
+pub use elem_flatten::{
+    FlattenElementwisePass, FuseReshapeEpiloguePass, flatten_elementwise_chains,
+    fuse_reshape_epilogue, fuse_reshape_epilogue_with,
+};
 pub use elementwise::{FuseAddMaxPass, FuseElementwisePass, FuseFmaPass, FuseMapReducePass};
 pub(crate) use elementwise::{try_fuse_add_max_at_op, try_fuse_map_reduce_at_op};
 pub use gemm::{

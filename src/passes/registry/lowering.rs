@@ -679,8 +679,28 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         |opts| Ok(Box::new(build_o3_preset("O3", opts))),
     );
     reg.register(
+        "sink-transposes",
+        "Sinks sole-use transposes past elementwise ops and right-aligned broadcasts",
+        |_opts| Ok(Box::new(SinkTransposesPass)),
+    );
+    reg.register(
+        "flatten-elementwise",
+        "Flattens high-rank elementwise chains to 1D tensors and folds interior reshapes",
+        |_opts| Ok(Box::new(FlattenElementwisePass)),
+    );
+    reg.register(
+        "fuse-reshape-epilogue",
+        "Commutes elementwise epilogues across reshape to enable matmul-epilogue fusion",
+        |_opts| Ok(Box::new(FuseReshapeEpiloguePass)),
+    );
+    reg.register(
+        "promote-narrow-accumulators",
+        "Marks narrow-float GEMM/conv/reduce ops to accumulate in f32 with epilogue downcast",
+        |_opts| Ok(Box::new(PromoteNarrowAccumulatorsPass)),
+    );
+    reg.register(
         "optimize-serving",
-        "Unified serving pass (mode=all|topology|device_graph|routines|memory|stubs)",
+        "Unified serving pass (mode=all|layout|precision|kv)",
         |opts| {
             let mode = opts
                 .get("mode")

@@ -21,7 +21,8 @@ pub mod weights;
 pub use canonicalize::{
     CanonicalizePass, ConvertLayoutPass, CsePass, DeadCodeEliminationPass, FoldConstantsPass,
     FoldViewsPass, HoistConstantsPass, HoistLoopInvariantsPass, SimplifyAlgebraicPass,
-    TopologicalSortPass,
+    SinkTransposesPass, TopologicalSortPass, sink_transpose_through_elementwise_and_broadcast,
+    unpermute_slice,
 };
 pub use distributed::{
     AutodiffPass, CoalesceAllReducePass, ScheduleStreamsPass, ShardDistributedPass,
@@ -29,16 +30,18 @@ pub use distributed::{
     ShardSpmdPass,
 };
 pub use fuse::{
-    DecomposeCompositesPass, EngineKvFormat, FuseActivationsPass, FuseAddMaxPass,
-    FuseAttentionPass, FuseDequantMatmulPass, FuseElementwisePass, FuseFmaPass, FuseGatedMlpPass,
-    FuseGeluPass, FuseGemmPass, FuseHorizontalDotPass, FuseLayerNormPass,
+    DecomposeCompositesPass, EngineKvFormat, FlattenElementwisePass, FuseActivationsPass,
+    FuseAddMaxPass, FuseAttentionPass, FuseDequantMatmulPass, FuseElementwisePass, FuseFmaPass,
+    FuseGatedMlpPass, FuseGeluPass, FuseGemmPass, FuseHorizontalDotPass, FuseLayerNormPass,
     FuseLinearCrossEntropyPass, FuseLoopsPass, FuseMapReducePass, FuseMatmulEpiloguePass,
-    FuseMegakernelPass, FuseMlaPass, FuseMoePass, FuseNormPass, FuseResidualNormPass,
-    FuseRmsNormPass, FuseRopePass, FuseSoftmaxPass, FuseSwiGluPass, InjectKvCachePass,
-    JengaPoolGeometry, KvAttentionMaskKind, KvLayerGroup, KvPageSpec, LowerFlashDecodingPass,
-    LowerPagedAttentionPass, LowerTreeAttentionPass, SplitLoopsPass, analyze_kv_layer_groups,
-    longest_full_attention_hit, longest_joint_prefix_hit, longest_sliding_window_hit,
-    match_gelu_op, match_gelu_val, match_silu_val, plan_jenga_kv_geometry,
+    FuseMegakernelPass, FuseMlaPass, FuseMoePass, FuseNormPass, FuseReshapeEpiloguePass,
+    FuseResidualNormPass, FuseRmsNormPass, FuseRopePass, FuseSoftmaxPass, FuseSwiGluPass,
+    InjectKvCachePass, JengaPoolGeometry, KvAttentionMaskKind, KvLayerGroup, KvPageSpec,
+    LowerFlashDecodingPass, LowerPagedAttentionPass, LowerTreeAttentionPass, SplitLoopsPass,
+    analyze_kv_layer_groups, flatten_elementwise_chains, fuse_reshape_epilogue,
+    fuse_reshape_epilogue_with, longest_full_attention_hit, longest_joint_prefix_hit,
+    longest_sliding_window_hit, match_gelu_op, match_gelu_val, match_silu_val,
+    plan_jenga_kv_geometry,
 };
 pub use loops::{
     LoopPass, LowerConvToGemmPass, LowerTensorCoresPass, OptimizeLoopIrPass,
@@ -59,9 +62,10 @@ pub use normalize::{
     VerifyShapesPass, analyze_roofline, compute_structural_hash, link_modules,
 };
 pub use quantize::{
-    CalibrateQuantizePass, InsertQatStePass, LowerMixedPrecisionPass, QuantizeFp4Pass,
-    QuantizeFp8Pass, QuantizeGroupwisePass, QuantizePass, QuantizeWeightsPass, RotateHadamardPass,
-    SmoothQuantizePass, quantize_symmetric_f32,
+    CalibrateQuantizePass, InsertQatStePass, LowerMixedPrecisionPass,
+    PromoteNarrowAccumulatorsPass, QuantizeFp4Pass, QuantizeFp8Pass, QuantizeGroupwisePass,
+    QuantizePass, QuantizeWeightsPass, RotateHadamardPass, SmoothQuantizePass,
+    promote_narrow_accumulators, quantize_symmetric_f32,
 };
 pub use registry::{
     OptO1Pass, OptO2Pass, OptO3Pass, OptimizeServingPass, Pass, PassCatalog, PassCatalogEntry,

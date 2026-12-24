@@ -796,7 +796,7 @@ fn test_phase3_catalog_registry_and_docs_parity() {
     let reg = PassRegistry::with_builtin_passes();
     let reg_names: BTreeSet<String> = reg.list().map(|(n, _)| n.to_string()).collect();
     let cat_names: BTreeSet<String> = pass_catalog().pass.iter().map(|e| e.name.clone()).collect();
-    assert_eq!(cat_names.len(), 116);
+    assert_eq!(cat_names.len(), 120);
     assert_eq!(reg_names, cat_names);
 
     let passes_md = include_str!("../docs/PASSES.md");

@@ -1191,9 +1191,37 @@ options = [
 ]
 
 [[pass]]
+name = "sink-transposes"
+family = "canonicalize"
+description = "Sinks sole-use transposes past elementwise ops and right-aligned broadcasts"
+child_passes = []
+options = []
+
+[[pass]]
+name = "flatten-elementwise"
+family = "fuse"
+description = "Flattens high-rank elementwise chains to 1D tensors and folds interior reshapes"
+child_passes = []
+options = []
+
+[[pass]]
+name = "fuse-reshape-epilogue"
+family = "fuse"
+description = "Commutes elementwise epilogues across reshape to enable matmul-epilogue fusion"
+child_passes = []
+options = []
+
+[[pass]]
+name = "promote-narrow-accumulators"
+family = "quantize"
+description = "Marks narrow-float GEMM/conv/reduce ops to accumulate in f32 with epilogue downcast"
+child_passes = []
+options = []
+
+[[pass]]
 name = "optimize-serving"
 family = "serving"
-description = "Unified serving pass (mode=all|topology|device_graph|routines|memory|stubs)"
+description = "Unified serving pass (mode=all|layout|precision|kv)"
 child_passes = []
 options = [
   { name = "mode", default = "all", desc = "Serving pass stage" },

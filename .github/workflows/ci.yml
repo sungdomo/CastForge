@@ -40,11 +40,11 @@ jobs:
       - name: Run tests with --no-default-features
         run: cargo test --locked --no-default-features
       - name: Run Clippy
-        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-features --locked --all-targets -- -D warnings
       - name: Check Rustdoc
-        run: cargo doc --workspace --locked --no-deps
+        run: cargo doc --workspace --all-features --locked --no-deps
       - name: Run test suite
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --all-features --locked
       - name: Smoke test C header, C FFI, and Python SDK
         run: |
           cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
