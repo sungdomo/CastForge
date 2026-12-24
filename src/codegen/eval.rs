@@ -728,8 +728,36 @@ fn eval_stablehlo_op(
             }
             out_v
         }
-        StableHloOp::Convert { operand, .. } | StableHloOp::Reshape { operand, .. } => {
-            get_v(operand)
+        StableHloOp::Reshape { operand, .. } => get_v(operand),
+        StableHloOp::Convert { operand, result } => {
+            let vals = get_v(operand);
+            let dst_dt = module.values[result].ty.as_tensor().map(|t| &t.dtype);
+            vals.into_iter()
+                .map(|v| match dst_dt {
+                    Some(DType::F16) => crate::ir::f16_bits_to_f32(crate::ir::f32_to_f16_bits(v)),
+                    Some(DType::BF16) => {
+                        crate::ir::bf16_bits_to_f32(crate::ir::f32_to_bf16_bits(v))
+                    }
+                    Some(DType::I1) => {
+                        if v != 0.0 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    Some(DType::I8) => {
+                        (v.trunc().clamp(i8::MIN as f32, i8::MAX as f32)) as i8 as f32
+                    }
+                    Some(DType::U8) => (v.trunc().clamp(0.0, u8::MAX as f32)) as u8 as f32,
+                    Some(DType::I16) => {
+                        (v.trunc().clamp(i16::MIN as f32, i16::MAX as f32)) as i16 as f32
+                    }
+                    Some(DType::U16) => (v.trunc().clamp(0.0, u16::MAX as f32)) as u16 as f32,
+                    Some(DType::I32) => v.trunc().clamp(i32::MIN as f32, i32::MAX as f32),
+                    Some(DType::U32) => v.trunc().clamp(0.0, u32::MAX as f32),
+                    _ => v,
+                })
+                .collect()
         }
         StableHloOp::Transpose {
             operand,
@@ -1504,8 +1532,18 @@ fn eval_stablehlo_op(
                         }
                     })
                     .collect()
-            } else {
+            } else if matches!(
+                name.as_str(),
+                "castforge.profile_region"
+                    | "castforge.kv_cache_update"
+                    | "castforge.host_offload"
+                    | "castforge.stream_wait"
+                    | "castforge.all_reduce"
+            ) && !inputs.is_empty()
+            {
                 get_v(inputs[0])
+            } else {
+                bail!("Unsupported composite `{name}` in reference evaluator")
             }
         }
         StableHloOp::Iota { iota_dimension, .. } => {
@@ -1521,10 +1559,11 @@ fn eval_stablehlo_op(
                 .map(|i| ((i / inner) % dim_size) as f32)
                 .collect()
         }
-        StableHloOp::CustomCall { inputs, .. } => inputs
-            .first()
-            .map(|&v| get_v(v))
-            .unwrap_or_else(|| vec![0.0; res_len]),
+        StableHloOp::CustomCall {
+            call_target_name, ..
+        } => {
+            bail!("Unsupported custom_call `{call_target_name}` in reference evaluator")
+        }
         StableHloOp::Other { op_name } => match op_name.as_str() {
             "negate" if !op.operands.is_empty() => {
                 get_v(op.operands[0]).into_iter().map(|x| -x).collect()

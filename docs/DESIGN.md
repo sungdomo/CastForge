@@ -48,7 +48,7 @@ optimizer, and multi-target code generator written in pure Rust.
                      +---------------+---------------+
                                      |
                +---------------------+---------------------+
-               |    11 Optimization Packages (116 Passes)  |
+               |    11 Optimization Packages (120 Passes)  |
                |  canonicalize | shapes | weights          |
                |  quantize     | fuse   | memory           |
                |  distributed  | loops  | normalize        |

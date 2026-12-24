@@ -1856,12 +1856,18 @@ fn emit_rust_hlo_op(
                 writeln!(out, "    for i in 0..{res_len} {{")?;
                 writeln!(out, "        {dst} = {src};")?;
                 writeln!(out, "    }}")?;
-            } else {
+            } else if matches!(
+                name.as_str(),
+                "castforge.kv_cache_update" | "castforge.stream_wait" | "castforge.all_reduce"
+            ) && !inputs.is_empty()
+            {
                 let src = r_idx(module, plan, inputs[0], "i", names, counter);
                 let dst = r_idx(module, plan, res_val, "i", names, counter);
                 writeln!(out, "    for i in 0..{res_len} {{")?;
                 writeln!(out, "        {dst} = {src};")?;
                 writeln!(out, "    }}")?;
+            } else {
+                bail!("Unsupported composite `{name}` in Rust codegen");
             }
         }
         StableHloOp::Compare {
@@ -2218,15 +2224,10 @@ fn emit_rust_hlo_op(
                 writeln!(out, "    }}")?;
             }
         }
-        StableHloOp::CustomCall { inputs, .. } => {
-            if let Some(&src_id) = inputs.first() {
-                let src = r_bcast_idx(module, plan, src_id, "i", res_len, names, counter);
-                let dst = r_idx(module, plan, res_val, "i", names, counter);
-                writeln!(out, "    for i in 0..{res_len} {{ {dst} = {src}; }}")?;
-            } else {
-                let dst = r_idx(module, plan, res_val, "i", names, counter);
-                writeln!(out, "    for i in 0..{res_len} {{ {dst} = 0.0_f32; }}")?;
-            }
+        StableHloOp::CustomCall {
+            call_target_name, ..
+        } => {
+            bail!("Unsupported custom_call `{call_target_name}` in Rust codegen");
         }
         StableHloOp::Other { op_name } => match op_name.as_str() {
             "reverse" if !op.operands.is_empty() => {

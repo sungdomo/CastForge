@@ -501,8 +501,8 @@ module @moe_block {
     assert!(mp_ir.contains("stablehlo.convert"));
     assert!(mp_ir.contains("tensor<2x4xbf16>"));
     assert!(mp_ir.contains("tensor<4x4xbf16>"));
-    let mp_rep = verify_module_numerics(&before, &mp_mod, 1e-5).expect("verify mp");
-    assert!(mp_rep.passed);
+    let mp_rep = verify_module_numerics(&before, &mp_mod, 5e-2).expect("verify mp");
+    assert!(mp_rep.passed, "bf16 max_abs_diff = {}", mp_rep.max_abs_diff);
 
     let cfg_db = TargetConfig::cpu_tiled(2).with_double_buffer(true);
     let rust_db = generate_code_with_config(&before, CodegenTarget::Rust, &cfg_db).expect("r db");

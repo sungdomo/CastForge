@@ -16,11 +16,17 @@ pub struct PassOptionSpec {
     pub desc: String,
 }
 
+fn default_pass_tier() -> String {
+    "rewrite".to_string()
+}
+
 /// Declarative metadata entry for a single pass in `config/passes.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PassCatalogEntry {
     pub name: String,
     pub family: String,
+    #[serde(default = "default_pass_tier")]
+    pub tier: String,
     pub description: String,
     #[serde(default)]
     pub child_passes: Vec<String>,
@@ -321,7 +327,7 @@ impl PassManager {
                     .run(module)
                     .with_context(|| format!("Pass `{pass_name}` failed"))?;
                 if self.verify_after_each_pass {
-                    module.verify().with_context(|| {
+                    module.verify_strict().with_context(|| {
                         format!("IR verification failed after pass `{pass_name}`")
                     })?;
                 }
@@ -355,7 +361,7 @@ impl PassManager {
                     .run(module)
                     .with_context(|| format!("Pass `{pass_name}` failed"))?;
                 if self.verify_after_each_pass {
-                    module.verify().with_context(|| {
+                    module.verify_strict().with_context(|| {
                         format!("IR verification failed after pass `{pass_name}`")
                     })?;
                 }
@@ -390,7 +396,7 @@ impl PassManager {
                     .with_context(|| format!("Pass `{pass_name}` failed"))?;
                 let elapsed_us = t0.elapsed().as_micros() as u64;
                 if self.verify_after_each_pass {
-                    module.verify().with_context(|| {
+                    module.verify_strict().with_context(|| {
                         format!("IR verification failed after pass `{pass_name}`")
                     })?;
                 }

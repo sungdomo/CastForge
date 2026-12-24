@@ -1,6 +1,6 @@
 # CastForge
 
-> **Zero-C++ MLIR & StableHLO compiler in pure Rust: 116 graph optimization, fusion, quantization,
+> **Zero-C++ MLIR & StableHLO compiler in pure Rust: 120 graph optimization, fusion, quantization,
 > and weight-surgery passes with standalone CPU/GPU codegen.**
 
 **CastForge** is a self-contained AI compiler and model surgery engine written in pure Rust. It
@@ -12,13 +12,15 @@ kernels.
 ## Highlights
 
 - **Zero C++ / LLVM Build Tax**: Pure Rust 4-crate workspace (`castforge`, `castforge-ir`,
-  `castforge-serving`, `castforge-capi`) with fast builds; optional `--jit` / `compile-lib` invoke
-  the host `cc`/`rustc` toolchain.
+  optional `castforge-serving` KV/crypto codecs via `--features serving`, `castforge-capi`) with
+  fast builds; optional `--jit` / `compile-lib` invoke the host `cc`/`rustc` toolchain.
 - **Span-Tracked Dual-Plane IR**: Recursive-descent MLIR/StableHLO parser with source spans
   (`Module`) paired with an on-demand binary weight store (`TensorStore`) and `.safetensors` index.
-- **116 Composable Passes**: 11 domain packages covering algebraic simplification, shape
-  specialization, weight merging/pruning, quantization, operator fusion, arena memory planning,
-  distributed sharding, polyhedral loop scheduling, IR verification, and LLM serving/KV-cache.
+- **120 Composable Passes (`4` presets, `20` composites, `96` leaves)**: 11 domain packages
+  covering algebraic simplification, shape specialization, weight merging/pruning, quantization,
+  operator fusion, arena memory planning, distributed sharding hints, loop scheduling, IR
+  verification, and KV-cache optimization. Passes are tagged by `tier` (`rewrite`, `hint`,
+  `simulation`, `preset`) in `config/passes.toml` and `castforge list-passes`.
 - **Multi-Format Importers & Exporters**: Symmetric support for **MLIR / StableHLO**, **ONNX-JSON**,
   **GGUF v2/v3**, **SafeTensors**, and **HuggingFace `config.json`**.
 - **7 Unified Codegen Backends**: Multi-dtype (`f32`/`f64`/`f16`/`bf16`/integers/`bool`) typed
@@ -55,27 +57,28 @@ cargo run --bin castforge -- viz examples/weight_surgery.mlir \
   -p "merge-weights(method=slerp,t=0.5),quantize(bits=8)" \
   --format html -o examples/weight_surgery_trace.html
 
-# 7. Browse all 116 passes and their composite -> leaf hierarchy
+# 7. Browse all 120 passes, tiers, and their composite -> leaf hierarchy
 cargo run --bin castforge -- list-passes --tree
 ```
 
 ## Optimization Domains & Presets
 
-CastForge organizes its 116 passes into 11 domain packages plus 3 optimization presets (`O1`, `O2`,
-`O3`). See [**`docs/PASSES.md`**](docs/PASSES.md) for the complete pass catalog and CLI options.
+CastForge organizes its 120 passes into 11 domain packages plus 4 presets (`O1`, `O2`, `O3`,
+`optimize-serving`). See [**`docs/PASSES.md`**](docs/PASSES.md) for the complete pass catalog,
+tiers, and CLI options.
 
 | Domain | Key Passes | Purpose |
 | :--- | :--- | :--- |
 | **`canonicalize`** | `dce`, `cse`, `simplify-algebraic` | Algebraic folding, GVN/CSE, topo-sort |
 | **`shapes`** | `fold-views`, `specialize-shapes` | View folding & dynamic shape binding |
 | **`weights`** | `merge-weights`, `fold-weights`, `prune-weights` | LoRA, SLERP/TIES, 2:4 pruning |
-| **`quantize`** | `quantize`, `lower-mixed-precision` | INT8/INT4/FP8/NF4/AWQ/GPTQ PTQ |
+| **`quantize`** | `quantize`, `lower-mixed-precision` | INT8 PTQ + F32 fake-quant simulations |
 | **`fuse`** | `fuse-norm`, `fuse-attention`, `fuse-gemm` | RMSNorm, RoPE, SDPA, SwiGLU, epilogues |
 | **`memory`** | `optimize-memory`, `rematerialize` | In-place buffers & checkpointing |
-| **`distributed`** | `shard-distributed`, `autodiff` | SPMD sharding, ring attn, VJP autodiff |
-| **`loops`** | `schedule-loops`, `lower-conv-to-gemm` | Tiling, interchange, unroll, SIMD |
+| **`distributed`** | `shard-distributed`, `autodiff` | Sharding hints & VJP autodiff |
+| **`loops`** | `schedule-loops`, `lower-conv-to-gemm` | Tiling/unroll/SIMD knobs & conv lowering |
 | **`normalize`** | `verify-ir`, `reduce-ir`, `inline-calls` | Verification, bisection, IR reducer |
-| **`serving`** | KV-cache, prefix routing, device graphs | LLM serving & tiered KV storage |
+| **`serving`** | `optimize-serving` | Core KV/layout passes + opt-in codecs |
 | **`registry`** | `O1`, `O2`, `O3` | Turnkey optimization pipelines |
 
 ## Supported Formats & Codegen Targets
@@ -84,7 +87,7 @@ CastForge organizes its 116 passes into 11 domain packages plus 3 optimization p
 | :--- | :--- |
 | **Model Formats** | MLIR / StableHLO, ONNX-JSON, GGUF v2/v3, SafeTensors, HF `config.json` |
 | **CPU Codegen** | **Rust** (`scalar`/`avx2`/`avx512`/`neon`/`sve`/`rvv`), **C99**, `.so` |
-| **GPU Codegen** | **WGSL**, **CUDA**, **Metal**, **HIP**, **OpenCL** *(experimental)* |
+| **GPU Codegen** | **WGSL** *(naga in CI)*; **CUDA**, **Metal**, **HIP**, **OpenCL** *(exp.)* |
 | **Visualizers** | HTML Timeline Debugger, Mermaid, Graphviz DOT, JSON, Roofline & Arena Reports |
 
 ## Repository Structure

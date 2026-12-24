@@ -1606,12 +1606,22 @@ fn emit_wgsl_composite(
         )?;
         writeln!(out, "        {res_name}[i] = gv * {u}[i];")?;
         writeln!(out, "    }}")?;
-    } else if let Some(&first_in) = inputs.first() {
-        let a = value_ident(module, first_in, names, counter);
+    } else if matches!(
+        name,
+        "castforge.profile_region"
+            | "castforge.kv_cache_update"
+            | "castforge.host_offload"
+            | "castforge.stream_wait"
+            | "castforge.all_reduce"
+    ) && !inputs.is_empty()
+    {
+        let a = value_ident(module, inputs[0], names, counter);
         writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
         writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
         writeln!(out, "        {res_name}[i] = {a}[i];")?;
         writeln!(out, "    }}")?;
+    } else {
+        bail!("Unsupported composite `{name}` in WGSL codegen");
     }
     Ok(())
 }

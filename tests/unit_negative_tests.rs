@@ -1351,3 +1351,34 @@ fn test_phase9_parent_block_erase_op_cfg_dominance_and_no_implicit_broadcast() {
     assert!(!m_rm.blocks[bb2].ops.contains(&add_op));
     assert_eq!(m_rm.audit_orphans(), (0, 0));
 }
+
+#[test]
+fn test_unknown_composite_rejected_and_o3_verify_strict() {
+    use castforge::codegen::{emit_c_module, emit_rust_module, emit_wgsl_module, evaluate_module};
+
+    let bad_comp = r#"
+module @bad_comp {
+  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %y = stablehlo.composite %x {name = "castforge.nonexistent"}
+      : (tensor<4xf32>) -> tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+    let m_bad = parse_mlir(bad_comp).expect("parse bad composite");
+    assert!(evaluate_module(&m_bad, &[vec![1.0, 2.0, 3.0, 4.0]]).is_err());
+    assert!(emit_c_module(&m_bad).is_err());
+    assert!(emit_rust_module(&m_bad).is_err());
+    assert!(emit_wgsl_module(&m_bad).is_err());
+
+    let reg = PassRegistry::with_builtin_passes();
+    for src in [
+        include_str!("../examples/llama_block.mlir"),
+        include_str!("../examples/transformer_rmsnorm.mlir"),
+    ] {
+        let mut m = parse_mlir(src).expect("parse example");
+        let mut pm = PassManager::from_pipeline_str(&reg, "O3").expect("O3");
+        pm.run(&mut m).expect("run O3 with verify_strict");
+        m.verify_strict().expect("verify_strict after O3");
+    }
+}

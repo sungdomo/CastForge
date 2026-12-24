@@ -1,10 +1,24 @@
-# CastForge — Pass Reference (116 Graph Passes + Loop IR Optimizer)
+# CastForge — Pass Reference (120 Graph Passes + Loop IR Optimizer)
 
-CastForge provides **116 built-in optimization, fusion, quantization, and surgery passes** across
-11 domain packages in [`src/passes/`](../src/passes) (`39` top-level/composite passes and presets +
-`77` single-optimization leaf passes), plus [`OptimizeLoopIrPass`](../src/passes/loops/opt.rs)
-(`optimize-loop-ir`) on lowered loop nests and the [`serving/`](../src/passes/serving) LLM
-inference/KV-cache/device-graph optimization suite.
+CastForge provides **120 built-in passes** across 11 domain packages in
+[`src/passes/`](../src/passes): **`4` presets** (`O1`, `O2`, `O3`, `optimize-serving`),
+**`20` composite dispatchers**, and **`96` leaf passes** (`72` IR rewrites/analyses,
+`19` metadata/codegen-hint annotators, and `5` F32 fake-quantization simulations), plus
+[`OptimizeLoopIrPass`](../src/passes/loops/opt.rs) (`optimize-loop-ir`) on lowered loop nests.
+Optional pure-Rust KV-cache codecs and AEAD/HKDF framing utilities live in `castforge-serving`
+(`--features serving`).
+
+### Pass Tiers (`tier` in `config/passes.toml` and `castforge list-passes`)
+- **`preset`**: End-to-end pipelines (`O1`, `O2`, `O3`, `optimize-serving`).
+- **`rewrite`**: Performs genuine IR restructuring, fusion, lowering, or verification.
+- **`hint`**: Stamps `castforge.*` metadata attributes consumed by downstream codegen or planners
+  (`prune-tokens`, `prune-activations`, `fuse-megakernel`, `fuse-linear-cross-entropy`, `fuse-mla`,
+  `lower-paged-attention`, `lower-flash-decoding`, `lower-tree-attention`, `shard-ring-attention`,
+  `shard-pipeline-parallel`, `shard-fsdp`, `shard-experts`, `pad-for-tiling`, `tile-loops`,
+  `permute-loops`, `unroll-loops`, `vectorize-loops`, `lower-tensor-cores`, `bisect-passes`).
+- **`simulation`**: Quantize-dequantize simulation in `F32` with metadata tags rather than packed
+  sub-byte storage (`quantize-groupwise`, `quantize-fp8`, `quantize-fp4`, `insert-qat-ste`,
+  `smooth-quantize`).
 
 - **Composite Passes** (`Pass::is_composite() == true`): Orchestrate an ordered sequence of
   lower-level passes (`Pass::child_passes()`).
@@ -17,16 +31,16 @@ inference/KV-cache/device-graph optimization suite.
 
 | # | Package (`src/passes/`) | Representative Composite Passes | Leaf Passes |
 | :-: | :--- | :--- | :---: |
-| 1 | **`canonicalize/`** | `dce`, `cse`, `simplify-algebraic`, `canonicalize`, `fold-views` | 6 |
+| 1 | **`canonicalize/`** | `dce`, `cse`, `simplify-algebraic`, `canonicalize`, `fold-views` | 7 |
 | 2 | **`shapes/`** | `specialize-shapes` | 3 |
 | 3 | **`weights/`** | `merge-weights`, `fold-weights`, `prune-weights`, `externalize-weights` | 9 |
-| 4 | **`quantize/`** | `quantize` | 10 |
-| 5 | **`fuse/`** | `fuse-elementwise`, `fuse-gemm`, `fuse-norm`, `fuse-attention` | 26 |
+| 4 | **`quantize/`** | `quantize` | 11 |
+| 5 | **`fuse/`** | `fuse-elementwise`, `fuse-gemm`, `fuse-norm`, `fuse-attention` | 28 |
 | 6 | **`memory/`** | `optimize-memory`, `rematerialize`, `offload-activations` | 2 |
 | 7 | **`distributed/`** | `shard-distributed`, `autodiff`, `coalesce-all-reduce` | 6 |
 | 8 | **`loops/`** | `schedule-loops`, `lower-conv-to-gemm`, `split-large-gemm` | 6 |
 | 9 | **`normalize/`** | `normalize-ir`, `inline-calls`, `outline-subgraphs`, `verify-ir` | 15 |
-| 10 | **`serving/`** | `optimize-serving` (KV-cache codecs, device-graph & storage passes) | — |
+| 10 | **`serving/`** | `optimize-serving` (core + opt-in `--features serving` codecs) | — |
 | 11 | **`registry/`** | `O1`, `O2`, `O3` (Optimization Presets) | — |
 
 ---

@@ -912,10 +912,10 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                 for i in 0..out_ty.rank() {
                     if let (Dim::Static(dt), Dim::Static(df), Dim::Static(do_)) =
                         (&t_ty.shape[i], &f_ty.shape[i], &out_ty.shape[i])
-                        && ((*dt != *do_ && *dt != 1) || (*df != *do_ && *df != 1))
+                        && (*dt != *do_ || *df != *do_)
                     {
                         return Err(format!(
-                            "stablehlo.select dim mismatch at axis {i}: \
+                            "stablehlo.select implicit broadcast at axis {i}: \
                              on_true={dt}, on_false={df}, out={do_}"
                         ));
                     }
@@ -1048,10 +1048,10 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                 for i in 0..out_ty.rank() {
                     if let (Dim::Static(dl), Dim::Static(dr), Dim::Static(do_)) =
                         (&l_ty.shape[i], &r_ty.shape[i], &out_ty.shape[i])
-                        && ((*dl != *do_ && *dl != 1) || (*dr != *do_ && *dr != 1))
+                        && (*dl != *do_ || *dr != *do_)
                     {
                         return Err(format!(
-                            "{} incompatible dims at axis {i}: lhs={dl}, rhs={dr}, out={do_}",
+                            "{} implicit broadcast at axis {i}: lhs={dl}, rhs={dr}, out={do_}",
                             op.name
                         ));
                     }

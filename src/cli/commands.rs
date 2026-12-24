@@ -896,10 +896,12 @@ pub fn run() -> Result<()> {
                                     .unwrap_or_default()
                             });
                         let family = cat.map(|c| c.family.as_str()).unwrap_or("custom");
+                        let tier = cat.map(|c| c.tier.as_str()).unwrap_or("rewrite");
                         let pass_opts = cat.map(|c| c.options.as_slice()).unwrap_or(&[]);
                         serde_json::json!({
                             "name": name,
                             "family": family,
+                            "tier": tier,
                             "description": desc,
                             "is_composite": !children.is_empty(),
                             "child_passes": children,
@@ -915,12 +917,17 @@ pub fn run() -> Result<()> {
                     "Available CastForge Passes ({} matched):",
                     entries.len()
                 );
-                let _ = writeln!(out, "{:<28} {:<18} DESCRIPTION", "PASS NAME", "FAMILY");
+                let _ = writeln!(
+                    out,
+                    "{:<26} {:<15} {:<11} DESCRIPTION",
+                    "PASS NAME", "FAMILY", "TIER"
+                );
                 let _ = writeln!(out, "{}", "-".repeat(96));
                 for (name, desc) in entries {
                     let cat = registry.catalog_entry(name);
                     let family = cat.map(|c| c.family.as_str()).unwrap_or("custom");
-                    let _ = writeln!(out, "{:<28} {:<18} {}", name, family, desc);
+                    let tier = cat.map(|c| c.tier.as_str()).unwrap_or("rewrite");
+                    let _ = writeln!(out, "{:<26} {:<15} {:<11} {}", name, family, tier, desc);
                     if tree {
                         let children: Vec<String> =
                             cat.map(|c| c.child_passes.clone()).unwrap_or_else(|| {

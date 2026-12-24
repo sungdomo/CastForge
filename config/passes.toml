@@ -6,6 +6,7 @@
 [[pass]]
 name = "dce"
 family = "dce"
+tier = "rewrite"
 description = "Dead Code Elimination (removes unused pure SSA ops and dead private symbols)"
 child_passes = []
 options = [
@@ -15,6 +16,7 @@ options = [
 [[pass]]
 name = "cse"
 family = "cse"
+tier = "rewrite"
 description = "Unified CSE, dominator-aware GVN, LICM, and entry constant hoisting"
 child_passes = ["hoist-loop-invariants", "hoist-constants"]
 options = [
@@ -26,6 +28,7 @@ options = [
 [[pass]]
 name = "fold-views"
 family = "fold_views"
+tier = "rewrite"
 description = "Unified folding of transpose, reshape, broadcast, slice/concat, convert, and layout"
 child_passes = ["convert-layout"]
 options = [
@@ -36,6 +39,7 @@ options = [
 [[pass]]
 name = "simplify-algebraic"
 family = "simplify_algebraic"
+tier = "rewrite"
 description = "Unified constant folding, SCCP, algebraic identities, e-graph factoring & FMA"
 child_passes = ["fold-constants", "fuse-fma"]
 options = [
@@ -48,6 +52,7 @@ options = [
 [[pass]]
 name = "quantize"
 family = "quantize"
+tier = "rewrite"
 description = "Unified quantization (weight|awq|fp8|nvfp4|f16|bf16|w8a8|smooth|hadamard)"
 child_passes = [
   "rotate-hadamard",
@@ -73,6 +78,7 @@ options = [
 [[pass]]
 name = "merge-weights"
 family = "merge_weights"
+tier = "rewrite"
 description = "Unified model merging & adapter baking (method=linear|slerp|ties|dare|lora)"
 child_passes = ["bake-lora", "bake-dora", "merge-task-vectors"]
 options = [
@@ -86,6 +92,7 @@ options = [
 [[pass]]
 name = "fold-weights"
 family = "fold_weights"
+tier = "rewrite"
 description = "Unified weight folding, SIMD pre-packing, SafeTensors externalization & pruning"
 child_passes = [
   "fold-norm-weights",
@@ -103,6 +110,7 @@ options = [
 [[pass]]
 name = "prune-weights"
 family = "fold_weights"
+tier = "rewrite"
 description = "Compile-time weight pruning (mode=structured|2to4|activation_sparse, sparsity)"
 child_passes = ["prune-structured", "prune-2to4", "prune-activations"]
 options = [
@@ -113,6 +121,7 @@ options = [
 [[pass]]
 name = "externalize-weights"
 family = "fold_weights"
+tier = "rewrite"
 description = "Externalize or inline weight constants between IR and SafeTensors TensorStore"
 child_passes = []
 options = [
@@ -123,6 +132,7 @@ options = [
 [[pass]]
 name = "fuse-elementwise"
 family = "fuse_elementwise"
+tier = "rewrite"
 description = "Unified elementwise, activation (SwiGLU/GELU/GeGLU/MoE), map-reduce & loop fusion"
 child_passes = [
   "fuse-activations",
@@ -145,6 +155,7 @@ options = [
 [[pass]]
 name = "decompose-composites"
 family = "fuse_elementwise"
+tier = "rewrite"
 description = "Expands castforge.* composite operations into primitive StableHLO ops"
 child_passes = []
 options = []
@@ -152,6 +163,7 @@ options = []
 [[pass]]
 name = "fuse-loops"
 family = "fuse_elementwise"
+tier = "rewrite"
 description = "Fuses multi-step elementwise chains into castforge.fused_elementwise_chain"
 child_passes = []
 options = []
@@ -159,6 +171,7 @@ options = []
 [[pass]]
 name = "split-loops"
 family = "fuse_elementwise"
+tier = "rewrite"
 description = "Splits oversized fused_elementwise_chain ops at max_steps register-pressure limits"
 child_passes = []
 options = [
@@ -168,6 +181,7 @@ options = [
 [[pass]]
 name = "fuse-gemm"
 family = "fuse_gemm"
+tier = "rewrite"
 description = "Unified GEMM fusion (horizontal QKV/MLP dot, dequant+GEMM, and GEMM+bias/act/res)"
 child_passes = [
   "fuse-horizontal-dot",
@@ -181,6 +195,7 @@ options = [
 [[pass]]
 name = "fuse-norm"
 family = "fuse_norm"
+tier = "rewrite"
 description = "Unified normalization & softmax fusion (RMSNorm, LayerNorm, Softmax, Cross-Entropy)"
 child_passes = [
   "fuse-rmsnorm",
@@ -197,6 +212,7 @@ options = [
 [[pass]]
 name = "fuse-attention"
 family = "fuse_attention"
+tier = "rewrite"
 description = "Unified attention & serving (SDPA/RoPE/MLA/KV-cache/Paged/Flash/Sliding/Share)"
 child_passes = [
   "fuse-rope",
@@ -218,6 +234,7 @@ options = [
 [[pass]]
 name = "canonicalize"
 family = "canonicalize"
+tier = "rewrite"
 description = "Composite canonicalization & topological/peak-memory scheduler (mode=all|min_memory)"
 child_passes = [
   "cse",
@@ -234,6 +251,7 @@ options = [
 [[pass]]
 name = "specialize-shapes"
 family = "specialize_shapes"
+tier = "rewrite"
 description = "Unified shape specialization, static batch resizing, bucketing, and token pruning"
 child_passes = ["resize-batch", "bucket-shapes", "prune-tokens"]
 options = [
@@ -246,6 +264,7 @@ options = [
 [[pass]]
 name = "optimize-memory"
 family = "optimize_memory"
+tier = "rewrite"
 description = "Unified memory pass (mode=all|inplace|zero_copy|remat|offload, min_distance)"
 child_passes = [
   "bufferize-inplace",
@@ -262,6 +281,7 @@ options = [
 [[pass]]
 name = "rematerialize"
 family = "optimize_memory"
+tier = "rewrite"
 description = "Activation rematerialization / checkpointing for long-lived intermediates"
 child_passes = []
 options = [
@@ -271,6 +291,7 @@ options = [
 [[pass]]
 name = "offload-activations"
 family = "optimize_memory"
+tier = "rewrite"
 description = "Inserts host-device DRAM offload markers on long-lived activations"
 child_passes = []
 options = [
@@ -280,6 +301,7 @@ options = [
 [[pass]]
 name = "shard-distributed"
 family = "shard_distributed"
+tier = "rewrite"
 description = "Unified distributed parallelism (TP, Ring-CP, PP, FSDP, EP, streams, & reverse VJP)"
 child_passes = [
   "shard-spmd",
@@ -302,6 +324,7 @@ options = [
 [[pass]]
 name = "autodiff"
 family = "shard_distributed"
+tier = "rewrite"
 description = "Reverse-mode automatic differentiation (VJP backward graph + SGD/AdamW update)"
 child_passes = []
 options = [
@@ -313,6 +336,7 @@ options = [
 [[pass]]
 name = "coalesce-all-reduce"
 family = "shard_distributed"
+tier = "rewrite"
 description = "Coalesces adjacent all_reduce ops and annotates compute-communication overlap"
 child_passes = []
 options = []
@@ -320,6 +344,7 @@ options = []
 [[pass]]
 name = "schedule-loops"
 family = "schedule_loops"
+tier = "rewrite"
 description = "Unified loop schedule, conv-to-gemm & tensor-core pass (tile, permute, unroll)"
 child_passes = [
   "lower-conv-to-gemm",
@@ -344,6 +369,7 @@ options = [
 [[pass]]
 name = "lower-conv-to-gemm"
 family = "schedule_loops"
+tier = "rewrite"
 description = "Lowers 1x1 NHWC 2D convolutions into reshape + dot_general GEMMs"
 child_passes = []
 options = []
@@ -351,6 +377,7 @@ options = []
 [[pass]]
 name = "split-large-gemm"
 family = "schedule_loops"
+tier = "rewrite"
 description = "Splits wide dot_general RHS weights along N into cache-friendly chunks"
 child_passes = []
 options = [
@@ -360,6 +387,7 @@ options = [
 [[pass]]
 name = "normalize-ir"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Unified IR normalization, subgraph outlining/inlining/extraction, freezing & tapping"
 child_passes = [
   "outline-subgraphs",
@@ -380,6 +408,7 @@ options = [
 [[pass]]
 name = "inline-calls"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Inlines func.call sites by cloning callee body operations into the caller"
 child_passes = []
 options = []
@@ -387,6 +416,7 @@ options = []
 [[pass]]
 name = "outline-subgraphs"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Outlines composite/GEMM ops into reusable private functions and deduplicates"
 child_passes = [
   "outline-kernels",
@@ -405,6 +435,7 @@ options = [
 [[pass]]
 name = "extract-subgraph"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Slices the backward dependency cone of target SSA values"
 child_passes = []
 options = [
@@ -415,6 +446,7 @@ options = [
 [[pass]]
 name = "reduce-ir"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Delta-debugging IR reducer (truncates function body to max_ops or keep_op)"
 child_passes = []
 options = [
@@ -425,6 +457,7 @@ options = [
 [[pass]]
 name = "verify-ir"
 family = "verify_ir"
+tier = "rewrite"
 description = "Unified IR verifier, structural hasher, equivalence, sanitizer & profiling"
 child_passes = [
   "sanitize-numerics",
@@ -446,6 +479,7 @@ options = [
 [[pass]]
 name = "sanitize-numerics"
 family = "verify_ir"
+tier = "rewrite"
 description = "Inserts FP16/BF16 finite clamps and non-zero division guards"
 child_passes = []
 options = [
@@ -456,6 +490,7 @@ options = [
 [[pass]]
 name = "instrument-profiling"
 family = "verify_ir"
+tier = "rewrite"
 description = "Wraps target ops in castforge.profile_region timing markers"
 child_passes = []
 options = [
@@ -465,6 +500,7 @@ options = [
 [[pass]]
 name = "O1"
 family = "presets"
+tier = "preset"
 description = "Preset O1: Inlining, simplify-algebraic, LICM, GVN, fold-views, canonicalize, dce"
 child_passes = [
   "inline-calls",
@@ -480,6 +516,7 @@ options = []
 [[pass]]
 name = "O2"
 family = "presets"
+tier = "preset"
 description = "Preset O2: O1 + LoRA/BatchNorm weight folding + unified Transformer/GEMM fusions"
 child_passes = [
   "O1",
@@ -500,6 +537,7 @@ options = []
 [[pass]]
 name = "O3"
 family = "presets"
+tier = "preset"
 description = "Preset O3: Shape specialization + O2 + MoE/FMA/zero-copy + weight packing + arena"
 child_passes = [
   "specialize-shapes",
@@ -518,6 +556,7 @@ options = [
 [[pass]]
 name = "topological-sort"
 family = "canonicalize"
+tier = "rewrite"
 description = "Reorders operations for SSA def-before-use and optional peak-memory minimization"
 child_passes = []
 options = [
@@ -527,6 +566,7 @@ options = [
 [[pass]]
 name = "hoist-loop-invariants"
 family = "cse"
+tier = "rewrite"
 description = "Hoists loop- and region-invariant pure operations out of nested regions (LICM)"
 child_passes = []
 options = []
@@ -534,6 +574,7 @@ options = []
 [[pass]]
 name = "hoist-constants"
 family = "cse"
+tier = "rewrite"
 description = "Hoists stablehlo.constant ops to block entry and deduplicates identical constants"
 child_passes = []
 options = []
@@ -541,6 +582,7 @@ options = []
 [[pass]]
 name = "fold-constants"
 family = "simplify_algebraic"
+tier = "rewrite"
 description = "Evaluates pure operations on constant inputs at compile time (including SCCP)"
 child_passes = []
 options = []
@@ -548,6 +590,7 @@ options = []
 [[pass]]
 name = "fuse-fma"
 family = "simplify_algebraic"
+tier = "rewrite"
 description = "Applies e-graph distributive factoring (a*b+a*c -> a*(b+c)) and extracts fma"
 child_passes = []
 options = []
@@ -555,6 +598,7 @@ options = []
 [[pass]]
 name = "convert-layout"
 family = "fold_views"
+tier = "rewrite"
 description = "Converts spatial/matrix layouts (nhwc/nchw/col_major) and propagates layouts"
 child_passes = []
 options = [
@@ -565,6 +609,7 @@ options = [
 [[pass]]
 name = "resize-batch"
 family = "specialize_shapes"
+tier = "rewrite"
 description = "Rewrites leading batch dim across activations while preserving 2D GEMM weights"
 child_passes = []
 options = [
@@ -574,6 +619,7 @@ options = [
 [[pass]]
 name = "bucket-shapes"
 family = "specialize_shapes"
+tier = "rewrite"
 description = "Clones the entry function into batch-specialized bucket variants (@fn_batch_B)"
 child_passes = []
 options = [
@@ -583,6 +629,7 @@ options = [
 [[pass]]
 name = "prune-tokens"
 family = "specialize_shapes"
+tier = "hint"
 description = "Applies ToMe/FastV dynamic sequence token pruning and bipartite token merging"
 child_passes = []
 options = [
@@ -592,6 +639,7 @@ options = [
 [[pass]]
 name = "quantize-weights"
 family = "quantize"
+tier = "rewrite"
 description = "Per-tensor symmetric INT8/INT4 weight quantization with uniform_dequantize"
 child_passes = []
 options = [
@@ -602,6 +650,7 @@ options = [
 [[pass]]
 name = "quantize-groupwise"
 family = "quantize"
+tier = "simulation"
 description = "Group-wise INT4/INT8 weight quantization with AWQ salient-channel protection"
 child_passes = []
 options = [
@@ -614,6 +663,7 @@ options = [
 [[pass]]
 name = "quantize-fp8"
 family = "quantize"
+tier = "simulation"
 description = "FP8 (E4M3FN/E5M2) and OCP Microscaling MXFP8 block-scaled quantization"
 child_passes = []
 options = [
@@ -625,6 +675,7 @@ options = [
 [[pass]]
 name = "quantize-fp4"
 family = "quantize"
+tier = "simulation"
 description = "Quantizes weights to Blackwell NVFP4 / OCP MXFP4 E2M1 4-bit float blocks"
 child_passes = []
 options = [
@@ -635,6 +686,7 @@ options = [
 [[pass]]
 name = "calibrate-quantize"
 family = "quantize"
+tier = "rewrite"
 description = "Profile-guided static W8A8/W4A8 calibration and quantization"
 child_passes = []
 options = [
@@ -645,6 +697,7 @@ options = [
 [[pass]]
 name = "smooth-quantize"
 family = "quantize"
+tier = "simulation"
 description = "Migrates activation outlier difficulty into weights via SmoothQuant alpha scaling"
 child_passes = []
 options = [
@@ -656,6 +709,7 @@ options = [
 [[pass]]
 name = "insert-qat-ste"
 family = "quantize"
+tier = "simulation"
 description = "Applies fake-quantization with Straight-Through Estimator (QAT-STE) for training"
 child_passes = []
 options = [
@@ -665,6 +719,7 @@ options = [
 [[pass]]
 name = "rotate-hadamard"
 family = "quantize"
+tier = "rewrite"
 description = "Applies orthogonal Walsh-Hadamard rotation (QuaRot/SpinQuant) to suppress outliers"
 child_passes = []
 options = [
@@ -674,6 +729,7 @@ options = [
 [[pass]]
 name = "lower-mixed-precision"
 family = "quantize"
+tier = "rewrite"
 description = "Lowers heavy GEMM/Conv ops to F16/BF16 while keeping reductions and norms in F32"
 child_passes = []
 options = [
@@ -683,6 +739,7 @@ options = [
 [[pass]]
 name = "bake-lora"
 family = "merge_weights"
+tier = "rewrite"
 description = "Folds low-rank LoRA adapters (W + alpha * A @ B) into base weight constants"
 child_passes = []
 options = [
@@ -692,6 +749,7 @@ options = [
 [[pass]]
 name = "bake-dora"
 family = "merge_weights"
+tier = "rewrite"
 description = "Bakes DoRA adapters via column-wise directional normalization and magnitude scale"
 child_passes = []
 options = [
@@ -701,6 +759,7 @@ options = [
 [[pass]]
 name = "merge-task-vectors"
 family = "merge_weights"
+tier = "rewrite"
 description = "Merges fine-tuned task vectors into base weights via Task Arithmetic and DARE"
 child_passes = []
 options = [
@@ -711,6 +770,7 @@ options = [
 [[pass]]
 name = "fold-norm-weights"
 family = "fold_weights"
+tier = "rewrite"
 description = "Absorbs constant RMSNorm/LayerNorm scale multiply into adjacent dot_general weights"
 child_passes = []
 options = []
@@ -718,6 +778,7 @@ options = []
 [[pass]]
 name = "fold-batchnorm"
 family = "fold_weights"
+tier = "rewrite"
 description = "Absorbs BatchNorm / channel scale into preceding convolution or dot_general weights"
 child_passes = []
 options = []
@@ -725,6 +786,7 @@ options = []
 [[pass]]
 name = "pack-weights"
 family = "fold_weights"
+tier = "rewrite"
 description = "Pre-packs 2D constant RHS weights from [K, N] to [N, K] for unit-stride SIMD MatMul"
 child_passes = []
 options = []
@@ -732,6 +794,7 @@ options = []
 [[pass]]
 name = "prune-structured"
 family = "fold_weights"
+tier = "rewrite"
 description = "Structured L1 channel pruning on 2D weight matrices in dot_general (sparsity=0.5)"
 child_passes = []
 options = [
@@ -741,6 +804,7 @@ options = [
 [[pass]]
 name = "prune-2to4"
 family = "fold_weights"
+tier = "rewrite"
 description = "Prunes 2D weight matrices to NVIDIA 2:4 semi-structured sparsity (2 non-zeros per 4)"
 child_passes = []
 options = []
@@ -748,6 +812,7 @@ options = []
 [[pass]]
 name = "prune-activations"
 family = "fold_weights"
+tier = "hint"
 description = "Applies TEAL/CATS dynamic top-k magnitude activation sparsity to GEMM inputs"
 child_passes = []
 options = [
@@ -757,6 +822,7 @@ options = [
 [[pass]]
 name = "fuse-map-reduce"
 family = "fuse_elementwise"
+tier = "rewrite"
 description = "Fuses elementwise map producers directly into stablehlo.reduce (fused_map_reduce)"
 child_passes = []
 options = []
@@ -764,6 +830,7 @@ options = []
 [[pass]]
 name = "fuse-megakernel"
 family = "fuse_elementwise"
+tier = "hint"
 description = "Fuses sequential ops into a single persistent grid-synced megakernel launch"
 child_passes = []
 options = []
@@ -771,6 +838,7 @@ options = []
 [[pass]]
 name = "fuse-activations"
 family = "fuse_elementwise"
+tier = "rewrite"
 description = "Unified activation, gated-MLP & MoE fusion (SwiGLU, GELU, GeGLU, GatedMLP, MoE)"
 child_passes = ["fuse-swiglu", "fuse-gelu", "fuse-gated-mlp", "fuse-moe"]
 options = [
@@ -782,6 +850,7 @@ options = [
 [[pass]]
 name = "fuse-swiglu"
 family = "fuse_elementwise"
+tier = "rewrite"
 description = "Fuses SwiGLU (gate / (1 + exp(-gate)) * up) into stablehlo.composite (fused_swiglu)"
 child_passes = []
 options = []
@@ -789,6 +858,7 @@ options = []
 [[pass]]
 name = "fuse-gelu"
 family = "fuse_elementwise"
+tier = "rewrite"
 description = "Fuses GELU and GeGLU subgraphs into stablehlo.composite (fused_gelu / fused_geglu)"
 child_passes = []
 options = []
@@ -796,6 +866,7 @@ options = []
 [[pass]]
 name = "fuse-gated-mlp"
 family = "fuse_elementwise"
+tier = "rewrite"
 description = "Fuses gate/up projections + SwiGLU/GeGLU + down projection into fused_gated_mlp"
 child_passes = []
 options = []
@@ -803,6 +874,7 @@ options = []
 [[pass]]
 name = "fuse-moe"
 family = "fuse_elementwise"
+tier = "rewrite"
 description = "Fuses Top-K router + expert gated MLPs into castforge.fused_moe"
 child_passes = []
 options = [
@@ -814,6 +886,7 @@ options = [
 [[pass]]
 name = "fuse-horizontal-dot"
 family = "fuse_gemm"
+tier = "rewrite"
 description = "Horizontally fuses parallel dot_general ops sharing an LHS input (Q/K/V projections)"
 child_passes = []
 options = []
@@ -821,6 +894,7 @@ options = []
 [[pass]]
 name = "fuse-dequant-matmul"
 family = "fuse_gemm"
+tier = "rewrite"
 description = "Fuses uniform_dequantize + dot_general into on-the-fly quantized GEMM"
 child_passes = []
 options = []
@@ -828,6 +902,7 @@ options = []
 [[pass]]
 name = "fuse-matmul-epilogue"
 family = "fuse_gemm"
+tier = "rewrite"
 description = "Fuses dot_general + bias add (+ relu/tanh/silu/scale epilogue) into composite"
 child_passes = []
 options = []
@@ -835,6 +910,7 @@ options = []
 [[pass]]
 name = "fuse-residual-norm"
 family = "fuse_norm"
+tier = "rewrite"
 description = "Fuses add(x, residual) + RMSNorm into stablehlo.composite (fused_residual_rmsnorm)"
 child_passes = []
 options = []
@@ -842,6 +918,7 @@ options = []
 [[pass]]
 name = "fuse-rmsnorm"
 family = "fuse_norm"
+tier = "rewrite"
 description = "Fuses x * rsqrt(mean(x^2) + eps) * weight into stablehlo.composite (fused_rmsnorm)"
 child_passes = []
 options = []
@@ -849,6 +926,7 @@ options = []
 [[pass]]
 name = "fuse-layernorm"
 family = "fuse_norm"
+tier = "rewrite"
 description = "Fuses (x - mean(x)) * rsqrt(var(x) + eps) * gamma + beta into fused_layernorm"
 child_passes = []
 options = []
@@ -856,6 +934,7 @@ options = []
 [[pass]]
 name = "fuse-softmax"
 family = "fuse_norm"
+tier = "rewrite"
 description = "Unified Softmax, LogSoftmax, and chunked Linear Cross-Entropy fusion"
 child_passes = []
 options = [
@@ -866,6 +945,7 @@ options = [
 [[pass]]
 name = "fuse-linear-cross-entropy"
 family = "fuse_norm"
+tier = "hint"
 description = "Fuses classifier GEMM + online log-sum-exp Cross-Entropy without full logits"
 child_passes = []
 options = [
@@ -875,6 +955,7 @@ options = [
 [[pass]]
 name = "fuse-rope"
 family = "fuse_attention"
+tier = "rewrite"
 description = "Fuses decomposed Rotary Position Embedding (RoPE) subgraphs into stablehlo.composite"
 child_passes = []
 options = []
@@ -882,6 +963,7 @@ options = []
 [[pass]]
 name = "fuse-mla"
 family = "fuse_attention"
+tier = "hint"
 description = "Fuses Multi-Head Latent Attention (MLA) by absorbing KV up-proj into Q/O weights"
 child_passes = []
 options = [
@@ -891,6 +973,7 @@ options = [
 [[pass]]
 name = "inject-kv-cache"
 family = "fuse_attention"
+tier = "rewrite"
 description = "Injects autoregressive KV-cache state updates (castforge.kv_cache_update)"
 child_passes = []
 options = [
@@ -900,6 +983,7 @@ options = [
 [[pass]]
 name = "lower-paged-attention"
 family = "fuse_attention"
+tier = "hint"
 description = "Lowers fused_attention to vLLM-style PagedAttention with block-table KV addressing"
 child_passes = []
 options = [
@@ -911,6 +995,7 @@ options = [
 [[pass]]
 name = "lower-flash-decoding"
 family = "fuse_attention"
+tier = "hint"
 description = "Partitions KV sequence across parallel splits with LSE reduction for LLM decoding"
 child_passes = []
 options = [
@@ -920,6 +1005,7 @@ options = [
 [[pass]]
 name = "lower-tree-attention"
 family = "fuse_attention"
+tier = "hint"
 description = "Configures Medusa/EAGLE speculative decoding tree-attention verification masks"
 child_passes = []
 options = [
@@ -930,6 +1016,7 @@ options = [
 [[pass]]
 name = "bufferize-inplace"
 family = "optimize_memory"
+tier = "rewrite"
 description = "Annotates elementwise ops whose input buffer is on its last use for in-place reuse"
 child_passes = []
 options = []
@@ -937,6 +1024,7 @@ options = []
 [[pass]]
 name = "eliminate-concat-copies"
 family = "optimize_memory"
+tier = "rewrite"
 description = "Eliminates intermediate concatenate copies via zero-copy destination subviews"
 child_passes = []
 options = []
@@ -944,6 +1032,7 @@ options = []
 [[pass]]
 name = "shard-spmd"
 family = "shard_distributed"
+tier = "rewrite"
 description = "Partitions GEMM ops for Megatron-style SPMD tensor parallelism with all_reduce"
 child_passes = []
 options = [
@@ -953,6 +1042,7 @@ options = [
 [[pass]]
 name = "shard-ring-attention"
 family = "shard_distributed"
+tier = "hint"
 description = "Shards sequence context across a device ring with overlapped P2P KV send/recv"
 child_passes = []
 options = [
@@ -962,6 +1052,7 @@ options = [
 [[pass]]
 name = "shard-pipeline-parallel"
 family = "shard_distributed"
+tier = "hint"
 description = "Partitions ops across pipeline stages with 1F1B / Zero-Bubble microbatch schedules"
 child_passes = []
 options = [
@@ -973,6 +1064,7 @@ options = [
 [[pass]]
 name = "shard-fsdp"
 family = "shard_distributed"
+tier = "hint"
 description = "Shards GEMM weights with ZeRO-3/FSDP all_gather prefetch and reduce_scatter sync"
 child_passes = []
 options = [
@@ -982,6 +1074,7 @@ options = [
 [[pass]]
 name = "shard-experts"
 family = "shard_distributed"
+tier = "hint"
 description = "Shards MoE/MLP experts across devices with all_to_all token dispatch and combine"
 child_passes = []
 options = [
@@ -991,6 +1084,7 @@ options = [
 [[pass]]
 name = "schedule-streams"
 family = "shard_distributed"
+tier = "rewrite"
 description = "Assigns independent branches to concurrent execution streams with stream barriers"
 child_passes = []
 options = [
@@ -1000,6 +1094,7 @@ options = [
 [[pass]]
 name = "pad-for-tiling"
 family = "schedule_loops"
+tier = "hint"
 description = "Computes tile-aligned (M, K, N) multiples for GEMM ops to eliminate remainder tails"
 child_passes = []
 options = [
@@ -1009,6 +1104,7 @@ options = [
 [[pass]]
 name = "tile-loops"
 family = "schedule_loops"
+tier = "hint"
 description = "Translates GEMM ops by attaching L1/L2 cache and register tiling schedule attributes"
 child_passes = []
 options = [
@@ -1020,6 +1116,7 @@ options = [
 [[pass]]
 name = "permute-loops"
 family = "schedule_loops"
+tier = "hint"
 description = "Translates loop nests by attaching permutation (mnk/mkn/nkm), collapse, or skew"
 child_passes = []
 options = [
@@ -1031,6 +1128,7 @@ options = [
 [[pass]]
 name = "unroll-loops"
 family = "schedule_loops"
+tier = "hint"
 description = "Translates reduction loops by attaching unroll, prefetch, split-k, and double-buffer"
 child_passes = []
 options = [
@@ -1043,6 +1141,7 @@ options = [
 [[pass]]
 name = "vectorize-loops"
 family = "schedule_loops"
+tier = "hint"
 description = "Translates compute ops by attaching SIMD vectorization, ISA, and parallel attrs"
 child_passes = []
 options = [
@@ -1054,6 +1153,7 @@ options = [
 [[pass]]
 name = "lower-tensor-cores"
 family = "schedule_loops"
+tier = "hint"
 description = "Lowers GEMMs to GPU Tensor/Matrix Core instructions (WMMA, WGMMA, tcgen05, MFMA)"
 child_passes = []
 options = [
@@ -1065,6 +1165,7 @@ options = [
 [[pass]]
 name = "freeze-inputs"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Freezes function input arguments into inline constant tensors"
 child_passes = []
 options = [
@@ -1075,6 +1176,7 @@ options = [
 [[pass]]
 name = "parameterize-constants"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Hoists inline weight constants into explicit function arguments"
 child_passes = []
 options = [
@@ -1084,6 +1186,7 @@ options = [
 [[pass]]
 name = "tap-intermediates"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Exposes intermediate SSA values as additional function return outputs"
 child_passes = []
 options = [
@@ -1093,6 +1196,7 @@ options = [
 [[pass]]
 name = "normalize-ssa"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Renames SSA values in canonical topological order and sorts operation attributes"
 child_passes = []
 options = [
@@ -1102,6 +1206,7 @@ options = [
 [[pass]]
 name = "strip-debuginfo"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Strips source location metadata (loc(...)) from all operations in the module"
 child_passes = []
 options = []
@@ -1109,6 +1214,7 @@ options = []
 [[pass]]
 name = "strip-attributes"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Strips transient castforge.* and schedule attributes for portable StableHLO export"
 child_passes = []
 options = []
@@ -1116,6 +1222,7 @@ options = []
 [[pass]]
 name = "outline-kernels"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Outlines GEMM and composite subgraphs into private func.func kernels + func.call"
 child_passes = []
 options = [
@@ -1125,6 +1232,7 @@ options = [
 [[pass]]
 name = "dedup-functions"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Deduplicates structurally identical private functions and rewrites call sites"
 child_passes = []
 options = []
@@ -1132,6 +1240,7 @@ options = []
 [[pass]]
 name = "compose-functions"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Chains two functions (@first -> @second) into a composed entry pipeline function"
 child_passes = []
 options = [
@@ -1143,6 +1252,7 @@ options = [
 [[pass]]
 name = "unroll-calls"
 family = "normalize_ir"
+tier = "rewrite"
 description = "Unrolls repeated func.call chains or self-recurrent blocks by a static repeat factor"
 child_passes = []
 options = [
@@ -1152,6 +1262,7 @@ options = [
 [[pass]]
 name = "verify-shapes"
 family = "verify_ir"
+tier = "rewrite"
 description = "Verifies StableHLO static/dynamic tensor shape and element-type invariants"
 child_passes = []
 options = []
@@ -1159,6 +1270,7 @@ options = []
 [[pass]]
 name = "hash-ir"
 family = "verify_ir"
+tier = "rewrite"
 description = "Computes a 64-bit SSA-invariant structural hash and stamps it onto entry function"
 child_passes = []
 options = []
@@ -1166,6 +1278,7 @@ options = []
 [[pass]]
 name = "verify-equiv"
 family = "verify_ir"
+tier = "rewrite"
 description = "Verifies structural SSA integrity and function I/O signature consistency"
 child_passes = []
 options = [
@@ -1175,6 +1288,7 @@ options = [
 [[pass]]
 name = "bisect-passes"
 family = "verify_ir"
+tier = "hint"
 description = "Verifies IR invariants and stamps a numbered bisection checkpoint on entry function"
 child_passes = []
 options = [
@@ -1184,6 +1298,7 @@ options = [
 [[pass]]
 name = "print-op-stats"
 family = "verify_ir"
+tier = "rewrite"
 description = "Computes operation counts, parameter sizes, FLOPs, and Roofline arithmetic intensity"
 child_passes = []
 options = [
@@ -1193,6 +1308,7 @@ options = [
 [[pass]]
 name = "sink-transposes"
 family = "canonicalize"
+tier = "rewrite"
 description = "Sinks sole-use transposes past elementwise ops and right-aligned broadcasts"
 child_passes = []
 options = []
@@ -1200,6 +1316,7 @@ options = []
 [[pass]]
 name = "flatten-elementwise"
 family = "fuse"
+tier = "rewrite"
 description = "Flattens high-rank elementwise chains to 1D tensors and folds interior reshapes"
 child_passes = []
 options = []
@@ -1207,6 +1324,7 @@ options = []
 [[pass]]
 name = "fuse-reshape-epilogue"
 family = "fuse"
+tier = "rewrite"
 description = "Commutes elementwise epilogues across reshape to enable matmul-epilogue fusion"
 child_passes = []
 options = []
@@ -1214,6 +1332,7 @@ options = []
 [[pass]]
 name = "promote-narrow-accumulators"
 family = "quantize"
+tier = "rewrite"
 description = "Marks narrow-float GEMM/conv/reduce ops to accumulate in f32 with epilogue downcast"
 child_passes = []
 options = []
@@ -1221,6 +1340,7 @@ options = []
 [[pass]]
 name = "optimize-serving"
 family = "serving"
+tier = "preset"
 description = "Unified serving pass (mode=all|layout|precision|kv)"
 child_passes = []
 options = [

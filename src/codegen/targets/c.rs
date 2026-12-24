@@ -1824,12 +1824,18 @@ fn emit_c_hlo_op(
                 writeln!(out, "#ifdef CASTFORGE_ENABLE_NVTX")?;
                 writeln!(out, "    nvtxRangePop();")?;
                 writeln!(out, "#endif")?;
-            } else {
+            } else if matches!(
+                name.as_str(),
+                "castforge.kv_cache_update" | "castforge.stream_wait" | "castforge.all_reduce"
+            ) && !inputs.is_empty()
+            {
                 let src = value_ident(module, inputs[0], names, counter);
                 writeln!(
                     out,
                     "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {src}[i];"
                 )?;
+            } else {
+                bail!("Unsupported composite `{name}` in C99 codegen");
             }
         }
         StableHloOp::Compare {
@@ -2197,20 +2203,10 @@ fn emit_c_hlo_op(
                 writeln!(out, "    }}")?;
             }
         }
-        StableHloOp::CustomCall { inputs, .. } => {
-            if let Some(&src_id) = inputs.first() {
-                let src = value_ident(module, src_id, names, counter);
-                let src_len = tensor_len(module, src_id).max(1);
-                writeln!(
-                    out,
-                    "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {src}[i % {src_len}];"
-                )?;
-            } else {
-                writeln!(
-                    out,
-                    "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = 0.0f;"
-                )?;
-            }
+        StableHloOp::CustomCall {
+            call_target_name, ..
+        } => {
+            bail!("Unsupported custom_call `{call_target_name}` in C99 codegen");
         }
         StableHloOp::Other { op_name } => match op_name.as_str() {
             "reverse" if !op.operands.is_empty() => {
