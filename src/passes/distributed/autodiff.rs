@@ -832,20 +832,66 @@ impl Pass for AutodiffPass {
                             );
                         }
                     }
+                    StableHloOp::Reduce {
+                        inputs,
+                        dimensions,
+                        reducer_op,
+                        ..
+                    } if reducer_op.as_deref() == Some("stablehlo.add")
+                        && let Some(&operand) = inputs.first() =>
+                    {
+                        let opnd_ty = module.values[operand].ty.clone();
+                        let rank = opnd_ty.as_tensor().map(|t| t.rank()).unwrap_or(0);
+                        let bcast_dims: Vec<i64> = (0..rank as i64)
+                            .filter(|ax| !dimensions.contains(ax))
+                            .collect();
+                        let mut b_attrs = IndexMap::new();
+                        b_attrs.insert(
+                            "broadcast_dimensions".to_string(),
+                            Attribute::DenseIntArray(bcast_dims),
+                        );
+                        let grad_in = insert_vjp_op(
+                            module,
+                            block_id,
+                            ret_op_id,
+                            OpName::new("stablehlo", "broadcast_in_dim"),
+                            &[dy],
+                            b_attrs,
+                            opnd_ty,
+                        );
+                        created += 1;
+                        accumulate_grad(
+                            module,
+                            block_id,
+                            ret_op_id,
+                            &mut grads,
+                            operand,
+                            grad_in,
+                            &mut created,
+                        );
+                    }
                     _ => {}
                 }
             }
 
             let block_args = module.blocks[block_id].arguments.clone();
-            let target_arg = block_args
+            let exact_arg = block_args
                 .iter()
                 .rev()
                 .copied()
                 .find(|&arg| grads.contains_key(&arg) && module.values[arg].ty == ret_ty);
+            let target_arg = exact_arg.or_else(|| {
+                block_args
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&arg| grads.contains_key(&arg))
+            });
 
             if let Some(arg_val) = target_arg
                 && let Some(&grad_val) = grads.get(&arg_val)
             {
+                let grad_ty = module.values[arg_val].ty.clone();
                 let new_ret = if self.learning_rate > 0.0 {
                     let is_adamw = self.optimizer.eq_ignore_ascii_case("adamw");
                     let base_param = if is_adamw && self.weight_decay > 0.0 {
@@ -854,7 +900,7 @@ impl Pass for AutodiffPass {
                             module,
                             block_id,
                             ret_op_id,
-                            &ret_ty,
+                            &grad_ty,
                             decay_factor,
                         );
                         let decayed = insert_vjp_op(
@@ -864,7 +910,7 @@ impl Pass for AutodiffPass {
                             OpName::new("stablehlo", "multiply"),
                             &[arg_val, wd_c],
                             IndexMap::new(),
-                            ret_ty.clone(),
+                            grad_ty.clone(),
                         );
                         created += 2;
                         decayed
@@ -879,10 +925,10 @@ impl Pass for AutodiffPass {
                             OpName::new("stablehlo", "multiply"),
                             &[grad_val, grad_val],
                             IndexMap::new(),
-                            ret_ty.clone(),
+                            grad_ty.clone(),
                         );
                         let eps_c =
-                            insert_splat_const_before(module, block_id, ret_op_id, &ret_ty, 1e-8);
+                            insert_splat_const_before(module, block_id, ret_op_id, &grad_ty, 1e-8);
                         let v_eps = insert_vjp_op(
                             module,
                             block_id,
@@ -890,7 +936,7 @@ impl Pass for AutodiffPass {
                             OpName::new("stablehlo", "add"),
                             &[g2, eps_c],
                             IndexMap::new(),
-                            ret_ty.clone(),
+                            grad_ty.clone(),
                         );
                         let inv_rms = insert_vjp_op(
                             module,
@@ -899,7 +945,7 @@ impl Pass for AutodiffPass {
                             OpName::new("stablehlo", "rsqrt"),
                             &[v_eps],
                             IndexMap::new(),
-                            ret_ty.clone(),
+                            grad_ty.clone(),
                         );
                         let norm_g = insert_vjp_op(
                             module,
@@ -908,7 +954,7 @@ impl Pass for AutodiffPass {
                             OpName::new("stablehlo", "multiply"),
                             &[grad_val, inv_rms],
                             IndexMap::new(),
-                            ret_ty.clone(),
+                            grad_ty.clone(),
                         );
                         created += 5;
                         norm_g
@@ -919,7 +965,7 @@ impl Pass for AutodiffPass {
                         module,
                         block_id,
                         ret_op_id,
-                        &ret_ty,
+                        &grad_ty,
                         self.learning_rate,
                     );
                     let step = insert_vjp_op(
@@ -929,7 +975,7 @@ impl Pass for AutodiffPass {
                         OpName::new("stablehlo", "multiply"),
                         &[eff_grad, lr_const],
                         IndexMap::new(),
-                        ret_ty.clone(),
+                        grad_ty.clone(),
                     );
                     let mut upd_attrs = IndexMap::new();
                     upd_attrs.insert(
@@ -943,7 +989,7 @@ impl Pass for AutodiffPass {
                         OpName::new("stablehlo", "subtract"),
                         &[base_param, step],
                         upd_attrs,
-                        ret_ty,
+                        grad_ty.clone(),
                     );
                     created += 3;
                     updated
@@ -951,6 +997,18 @@ impl Pass for AutodiffPass {
                     grad_val
                 };
                 module.ops[ret_op_id].operands[0] = new_ret;
+                if grad_ty != ret_ty
+                    && let Some(Attribute::Type(crate::ir::Type::Function { inputs, .. })) =
+                        module.ops[fn_id].attributes.get("function_type").cloned()
+                {
+                    module.ops[fn_id].attributes.insert(
+                        "function_type".to_string(),
+                        Attribute::Type(crate::ir::Type::Function {
+                            inputs,
+                            results: vec![grad_ty],
+                        }),
+                    );
+                }
                 modified += 1;
             }
         }

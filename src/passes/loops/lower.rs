@@ -470,6 +470,12 @@ fn lower_single_op(
         ("castforge", "fused_attention" | "flash_attention") if ctx.op.operands.len() >= 3 => {
             return lower_fused_attention(ctx, op_name, body);
         }
+        ("castforge", "fused_gated_mlp") if ctx.op.operands.len() >= 2 => {
+            return lower_fused_gated_mlp(ctx, body);
+        }
+        ("castforge", "fused_moe") if ctx.op.operands.len() >= 5 => {
+            return lower_fused_moe(ctx, body);
+        }
         ("castforge", "fused_rope") if ctx.op.operands.len() >= 3 => {
             return lower_fused_rope(ctx, body);
         }
@@ -1336,7 +1342,7 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
             expr: LoopExpr::binary(
                 BinaryLoopOp::Add,
                 LoopExpr::load(ctx.dst, out_idx.clone()),
-                LoopExpr::binary(BinaryLoopOp::Mul, lhs_term, rhs_term),
+                LoopExpr::binary(BinaryLoopOp::Mul, lhs_term.clone(), rhs_term.clone()),
             ),
         }],
     };
@@ -1351,7 +1357,56 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
         body: vec![j_fma_loop],
     };
 
-    let mut i_body = vec![init_j_loop, p_loop];
+    let use_f32_acc = ctx
+        .op
+        .attributes
+        .get("castforge.accumulator_dtype")
+        .and_then(|a| a.as_str())
+        == Some("f32");
+    let mut i_body = if use_f32_acc {
+        let acc_s = ctx.fresh_scalar("gemm_acc");
+        let p_acc_loop = LoopStmt::For {
+            var: "p".to_string(),
+            lower: 0,
+            upper: k,
+            step: 1,
+            parallel: false,
+            vectorized: false,
+            unroll: 1,
+            body: vec![LoopStmt::SetScalar {
+                name: acc_s.clone(),
+                expr: LoopExpr::binary(
+                    BinaryLoopOp::Add,
+                    LoopExpr::var(&acc_s),
+                    LoopExpr::binary(BinaryLoopOp::Mul, lhs_term.clone(), rhs_term.clone()),
+                ),
+            }],
+        };
+        let j_acc_loop = LoopStmt::For {
+            var: "j".to_string(),
+            lower: 0,
+            upper: n,
+            step: 1,
+            parallel: false,
+            vectorized: ctx.cfg.vectorize,
+            unroll: ctx.cfg.unroll_factor,
+            body: vec![
+                LoopStmt::LetScalar {
+                    name: acc_s.clone(),
+                    init: LoopExpr::f32(0.0),
+                },
+                p_acc_loop,
+                LoopStmt::Assign {
+                    dst: ctx.dst.to_string(),
+                    index: out_idx.clone(),
+                    expr: LoopExpr::var(acc_s),
+                },
+            ],
+        };
+        vec![j_acc_loop]
+    } else {
+        vec![init_j_loop, p_loop]
+    };
     if matches!(op_name, "fused_matmul_epilogue" | "fused_qmatmul") && ctx.op.operands.len() >= 3 {
         let bias = ctx.ident(ctx.op.operands[2]);
         let bias_len = tensor_len(ctx.module, ctx.op.operands[2]).max(1);
@@ -2123,8 +2178,12 @@ fn lower_fused_attention(
     let scores_buf = ctx.fresh_scalar("attn_scores");
     body.push(LoopStmt::Alloc {
         name: scores_buf.clone(),
-        len: seq_kv,
+        len: seq_q * seq_kv,
     });
+    let scores_idx = IndexExpr::add(
+        IndexExpr::mul(IndexExpr::var("qi"), IndexExpr::u(seq_kv)),
+        IndexExpr::var("kj"),
+    );
 
     let q_idx = IndexExpr::add(
         IndexExpr::mul(IndexExpr::var("qi"), IndexExpr::u(d_head)),
@@ -2209,7 +2268,7 @@ fn lower_fused_attention(
             dot_loop,
             LoopStmt::Assign {
                 dst: scores_buf.clone(),
-                index: IndexExpr::var("kj"),
+                index: scores_idx.clone(),
                 expr: scaled_score,
             },
             LoopStmt::SetScalar {
@@ -2217,7 +2276,7 @@ fn lower_fused_attention(
                 expr: LoopExpr::binary(
                     BinaryLoopOp::Max,
                     LoopExpr::var(&max_s),
-                    LoopExpr::load(&scores_buf, IndexExpr::var("kj")),
+                    LoopExpr::load(&scores_buf, scores_idx.clone()),
                 ),
             },
         ],
@@ -2234,12 +2293,12 @@ fn lower_fused_attention(
         body: vec![
             LoopStmt::Assign {
                 dst: scores_buf.clone(),
-                index: IndexExpr::var("kj"),
+                index: scores_idx.clone(),
                 expr: LoopExpr::unary(
                     UnaryLoopOp::Exp,
                     LoopExpr::binary(
                         BinaryLoopOp::Sub,
-                        LoopExpr::load(&scores_buf, IndexExpr::var("kj")),
+                        LoopExpr::load(&scores_buf, scores_idx.clone()),
                         LoopExpr::var(&max_s),
                     ),
                 ),
@@ -2249,7 +2308,7 @@ fn lower_fused_attention(
                 expr: LoopExpr::binary(
                     BinaryLoopOp::Add,
                     LoopExpr::var(&sum_s),
-                    LoopExpr::load(&scores_buf, IndexExpr::var("kj")),
+                    LoopExpr::load(&scores_buf, scores_idx.clone()),
                 ),
             },
         ],
@@ -2272,7 +2331,7 @@ fn lower_fused_attention(
                     BinaryLoopOp::Mul,
                     LoopExpr::binary(
                         BinaryLoopOp::Div,
-                        LoopExpr::load(&scores_buf, IndexExpr::var("kj")),
+                        LoopExpr::load(&scores_buf, scores_idx),
                         LoopExpr::var(&sum_s),
                     ),
                     LoopExpr::load(v, v_idx),
@@ -2323,6 +2382,279 @@ fn lower_fused_attention(
             exp_pass,
             dv_loop,
         ],
+    });
+    Ok(())
+}
+
+fn lower_fused_gated_mlp(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+    let x = ctx.ident(ctx.op.operands[0]);
+    let x_dims = ctx.dims_of(ctx.op.operands[0]);
+    let out_dims = &ctx.res_dims;
+    let n = (*out_dims.last().unwrap_or(&ctx.len)).max(1);
+    let m = (ctx.len / n).max(1);
+    let k = (*x_dims.last().unwrap_or(&1)).max(1);
+    let packed = ctx
+        .op
+        .attributes
+        .get("packed_rhs")
+        .is_some_and(|a| matches!(a, Attribute::Bool(true)));
+    let is_geglu = ctx.op.attributes.get("activation").and_then(|a| a.as_str()) == Some("geglu");
+    let gate_s = ctx.fresh_scalar("mlp_gate");
+    let up_s = ctx.fresh_scalar("mlp_up");
+    let x_idx = IndexExpr::add(
+        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(k)),
+        IndexExpr::var("kk"),
+    );
+    let (w_gate_expr, w_up_expr) = if ctx.op.operands.len() >= 3 {
+        let wg = ctx.ident(ctx.op.operands[1]);
+        let wu = ctx.ident(ctx.op.operands[2]);
+        let w_idx = if packed {
+            IndexExpr::add(
+                IndexExpr::mul(IndexExpr::var("col"), IndexExpr::u(k)),
+                IndexExpr::var("kk"),
+            )
+        } else {
+            IndexExpr::add(
+                IndexExpr::mul(IndexExpr::var("kk"), IndexExpr::u(n)),
+                IndexExpr::var("col"),
+            )
+        };
+        (LoopExpr::load(wg, w_idx.clone()), LoopExpr::load(wu, w_idx))
+    } else {
+        let w = ctx.ident(ctx.op.operands[1]);
+        let (g_idx, u_idx) = if packed {
+            (
+                IndexExpr::add(
+                    IndexExpr::mul(IndexExpr::var("col"), IndexExpr::u(k)),
+                    IndexExpr::var("kk"),
+                ),
+                IndexExpr::add(
+                    IndexExpr::mul(
+                        IndexExpr::add(IndexExpr::var("col"), IndexExpr::u(n)),
+                        IndexExpr::u(k),
+                    ),
+                    IndexExpr::var("kk"),
+                ),
+            )
+        } else {
+            (
+                IndexExpr::add(
+                    IndexExpr::mul(IndexExpr::var("kk"), IndexExpr::u(2 * n)),
+                    IndexExpr::var("col"),
+                ),
+                IndexExpr::add(
+                    IndexExpr::mul(IndexExpr::var("kk"), IndexExpr::u(2 * n)),
+                    IndexExpr::add(IndexExpr::var("col"), IndexExpr::u(n)),
+                ),
+            )
+        };
+        (LoopExpr::load(&w, g_idx), LoopExpr::load(w, u_idx))
+    };
+    let gate_act = if is_geglu {
+        gelu_expr(LoopExpr::var(&gate_s))
+    } else {
+        LoopExpr::binary(
+            BinaryLoopOp::Mul,
+            LoopExpr::var(&gate_s),
+            LoopExpr::unary(UnaryLoopOp::Logistic, LoopExpr::var(&gate_s)),
+        )
+    };
+    let out_idx = IndexExpr::add(
+        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(n)),
+        IndexExpr::var("col"),
+    );
+    let k_loop = LoopStmt::For {
+        var: "kk".to_string(),
+        lower: 0,
+        upper: k,
+        step: 1,
+        parallel: false,
+        vectorized: false,
+        unroll: 1,
+        body: vec![
+            LoopStmt::SetScalar {
+                name: gate_s.clone(),
+                expr: LoopExpr::binary(
+                    BinaryLoopOp::Add,
+                    LoopExpr::var(&gate_s),
+                    LoopExpr::binary(
+                        BinaryLoopOp::Mul,
+                        LoopExpr::load(&x, x_idx.clone()),
+                        w_gate_expr,
+                    ),
+                ),
+            },
+            LoopStmt::SetScalar {
+                name: up_s.clone(),
+                expr: LoopExpr::binary(
+                    BinaryLoopOp::Add,
+                    LoopExpr::var(&up_s),
+                    LoopExpr::binary(BinaryLoopOp::Mul, LoopExpr::load(x, x_idx), w_up_expr),
+                ),
+            },
+        ],
+    };
+    let col_loop = LoopStmt::For {
+        var: "col".to_string(),
+        lower: 0,
+        upper: n,
+        step: 1,
+        parallel: false,
+        vectorized: false,
+        unroll: 1,
+        body: vec![
+            LoopStmt::LetScalar {
+                name: gate_s,
+                init: LoopExpr::f32(0.0),
+            },
+            LoopStmt::LetScalar {
+                name: up_s.clone(),
+                init: LoopExpr::f32(0.0),
+            },
+            k_loop,
+            LoopStmt::Assign {
+                dst: ctx.dst.to_string(),
+                index: out_idx,
+                expr: LoopExpr::binary(BinaryLoopOp::Mul, gate_act, LoopExpr::var(up_s)),
+            },
+        ],
+    };
+    body.push(LoopStmt::Comment(format!(
+        "Fused gated MLP (fused_gated_mlp) {m}x{k}x{n}"
+    )));
+    body.push(LoopStmt::For {
+        var: "row".to_string(),
+        lower: 0,
+        upper: m,
+        step: 1,
+        parallel: ctx.cfg.parallel,
+        vectorized: false,
+        unroll: 1,
+        body: vec![col_loop],
+    });
+    Ok(())
+}
+
+fn lower_fused_moe(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+    let x = ctx.ident(ctx.op.operands[0]);
+    let w0 = ctx.ident(ctx.op.operands[1]);
+    let w1 = ctx.ident(ctx.op.operands[2]);
+    let g0 = ctx.ident(ctx.op.operands[3]);
+    let g1 = ctx.ident(ctx.op.operands[4]);
+    let g0_len = tensor_len(ctx.module, ctx.op.operands[3]).max(1);
+    let g1_len = tensor_len(ctx.module, ctx.op.operands[4]).max(1);
+    let x_dims = ctx.dims_of(ctx.op.operands[0]);
+    let n = (*ctx.res_dims.last().unwrap_or(&ctx.len)).max(1);
+    let m = (ctx.len / n).max(1);
+    let k = (*x_dims.last().unwrap_or(&1)).max(1);
+    let e0_s = ctx.fresh_scalar("moe_e0");
+    let e1_s = ctx.fresh_scalar("moe_e1");
+    let x_idx = IndexExpr::add(
+        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(k)),
+        IndexExpr::var("kk"),
+    );
+    let w_idx = IndexExpr::add(
+        IndexExpr::mul(IndexExpr::var("kk"), IndexExpr::u(n)),
+        IndexExpr::var("col"),
+    );
+    let out_idx = IndexExpr::add(
+        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(n)),
+        IndexExpr::var("col"),
+    );
+    let g0_idx = if g0_len == 1 {
+        IndexExpr::u(0)
+    } else {
+        IndexExpr::rem(out_idx.clone(), IndexExpr::u(g0_len))
+    };
+    let g1_idx = if g1_len == 1 {
+        IndexExpr::u(0)
+    } else {
+        IndexExpr::rem(out_idx.clone(), IndexExpr::u(g1_len))
+    };
+    let k_loop = LoopStmt::For {
+        var: "kk".to_string(),
+        lower: 0,
+        upper: k,
+        step: 1,
+        parallel: false,
+        vectorized: false,
+        unroll: 1,
+        body: vec![
+            LoopStmt::SetScalar {
+                name: e0_s.clone(),
+                expr: LoopExpr::binary(
+                    BinaryLoopOp::Add,
+                    LoopExpr::var(&e0_s),
+                    LoopExpr::binary(
+                        BinaryLoopOp::Mul,
+                        LoopExpr::load(&x, x_idx.clone()),
+                        LoopExpr::load(w0, w_idx.clone()),
+                    ),
+                ),
+            },
+            LoopStmt::SetScalar {
+                name: e1_s.clone(),
+                expr: LoopExpr::binary(
+                    BinaryLoopOp::Add,
+                    LoopExpr::var(&e1_s),
+                    LoopExpr::binary(
+                        BinaryLoopOp::Mul,
+                        LoopExpr::load(x, x_idx),
+                        LoopExpr::load(w1, w_idx),
+                    ),
+                ),
+            },
+        ],
+    };
+    let col_loop = LoopStmt::For {
+        var: "col".to_string(),
+        lower: 0,
+        upper: n,
+        step: 1,
+        parallel: false,
+        vectorized: false,
+        unroll: 1,
+        body: vec![
+            LoopStmt::LetScalar {
+                name: e0_s.clone(),
+                init: LoopExpr::f32(0.0),
+            },
+            LoopStmt::LetScalar {
+                name: e1_s.clone(),
+                init: LoopExpr::f32(0.0),
+            },
+            k_loop,
+            LoopStmt::Assign {
+                dst: ctx.dst.to_string(),
+                index: out_idx,
+                expr: LoopExpr::binary(
+                    BinaryLoopOp::Add,
+                    LoopExpr::binary(
+                        BinaryLoopOp::Mul,
+                        LoopExpr::var(e0_s),
+                        LoopExpr::load(g0, g0_idx),
+                    ),
+                    LoopExpr::binary(
+                        BinaryLoopOp::Mul,
+                        LoopExpr::var(e1_s),
+                        LoopExpr::load(g1, g1_idx),
+                    ),
+                ),
+            },
+        ],
+    };
+    body.push(LoopStmt::Comment(format!(
+        "Fused MoE (fused_moe) {m}x{k}x{n}"
+    )));
+    body.push(LoopStmt::For {
+        var: "row".to_string(),
+        lower: 0,
+        upper: m,
+        step: 1,
+        parallel: ctx.cfg.parallel,
+        vectorized: false,
+        unroll: 1,
+        body: vec![col_loop],
     });
     Ok(())
 }
@@ -2938,7 +3270,7 @@ fn lower_elementwise_expr(
         ("ceil", [a]) => LoopExpr::unary(UnaryLoopOp::Ceil, a.clone()),
         ("sign", [a]) => LoopExpr::unary(UnaryLoopOp::Sign, a.clone()),
         ("fused_gelu", [a]) => gelu_expr(a.clone()),
-        ("fused_fma", [a, b, c]) => LoopExpr::binary(
+        ("fma" | "fused_fma", [a, b, c]) => LoopExpr::binary(
             BinaryLoopOp::Add,
             LoopExpr::binary(BinaryLoopOp::Mul, a.clone(), b.clone()),
             c.clone(),
@@ -2948,7 +3280,7 @@ fn lower_elementwise_expr(
             LoopExpr::binary(BinaryLoopOp::Add, a.clone(), b.clone()),
             c.clone(),
         ),
-        ("fused_swiglu" | "fused_gated_mlp", [g, u]) => LoopExpr::binary(
+        ("fused_swiglu", [g, u]) => LoopExpr::binary(
             BinaryLoopOp::Mul,
             LoopExpr::binary(
                 BinaryLoopOp::Mul,
@@ -2957,16 +3289,6 @@ fn lower_elementwise_expr(
             ),
             u.clone(),
         ),
-        ("fused_swiglu" | "fused_gated_mlp", [x, wg, wu]) => {
-            let lhs = LoopExpr::binary(BinaryLoopOp::Mul, x.clone(), wg.clone());
-            let gate = LoopExpr::binary(
-                BinaryLoopOp::Mul,
-                lhs.clone(),
-                LoopExpr::unary(UnaryLoopOp::Logistic, lhs),
-            );
-            let up = LoopExpr::binary(BinaryLoopOp::Mul, x.clone(), wu.clone());
-            LoopExpr::binary(BinaryLoopOp::Mul, gate, up)
-        }
         ("profile_region", [a]) => {
             let pid = match ctx.op.attributes.get("profile_id") {
                 Some(Attribute::Int(v)) => *v,

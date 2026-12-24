@@ -164,8 +164,8 @@ module @tiled_gemm_demo {
     let gpu_cfg = TargetConfig::gpu_workgroup(4, 128);
     let wgsl_tiled =
         generate_code_with_config(&module, CodegenTarget::Wgsl, &gpu_cfg).expect("tiled wgsl");
-    assert!(wgsl_tiled.contains("var<workgroup> wg_tile_a: array<f32, 16>;"));
     assert!(wgsl_tiled.contains("@compute @workgroup_size(128)"));
+    assert!(wgsl_tiled.contains("_wgsl(@builtin(global_invocation_id)"));
 }
 
 #[test]
@@ -517,7 +517,9 @@ fn test_iterative_cli_ir_codegen_audit_fixes() {
     let rs_code = generate_code(&ops_mod, CodegenTarget::Rust).expect("rust red0");
     assert!(rs_code.contains("[k * 3 + o]"));
     let wgsl_code = generate_code(&ops_mod, CodegenTarget::Wgsl).expect("wgsl red0");
-    assert!(wgsl_code.contains("[c * 3u + r]"));
+    assert!(wgsl_code.contains("@compute @workgroup_size("));
+    assert!(wgsl_code.contains("max("));
+    assert!(wgsl_code.contains("3u"));
 
     // 3. Nested region liveness in compute_block_liveness & viz graph recursion
     let while_mlir = concat!(

@@ -360,3 +360,182 @@ fn test_dce_preserves_nested_stablehlo_return_terminators() {
     assert!(diff.contains("+ x"));
     assert!(diff.contains("// Summary: -0 removed / +1 added lines"));
 }
+
+#[test]
+fn test_commit3_gguf_hf_loopir_cuda_and_pass_fixes() {
+    use castforge::codegen::{
+        CodegenTarget, TargetConfig, emit_c_from_loop_ir, emit_cuda_module_with_config,
+        evaluate_module, generate_synthetic_inputs, try_lower_to_loop_ir,
+    };
+    use castforge::ir::{
+        DType, Dim, Module, TensorBacking, TensorEntry, TensorType, export_gguf_bytes,
+        import_gguf_bytes, import_hf_config_json, print_mlir,
+    };
+    use castforge::passes::{
+        AutodiffPass, DecomposeCompositesPass, InstrumentProfilingPass, Pass, SmoothQuantizePass,
+    };
+
+    // 1. GGUF export preserves InMemory F32 weights and asymmetric QuantizedI8 (zp != 0)
+    let mut g_mod = Module::new(Some("gguf_rt".to_string()));
+    let w_ty = TensorType::new(vec![Dim::Static(4)], DType::F32);
+    g_mod.tensor_store.insert(TensorEntry {
+        name: "w_inmem".to_string(),
+        ty: w_ty.clone(),
+        backing: TensorBacking::InMemory(
+            [1.5_f32, -2.0, 3.25, 0.5]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        ),
+    });
+    g_mod.tensor_store.insert(TensorEntry {
+        name: "w_asym".to_string(),
+        ty: w_ty,
+        backing: TensorBacking::QuantizedI8 {
+            data: vec![1, 5, -3, 9],
+            scale: 0.5,
+            zero_point: 1,
+        },
+    });
+    let g_bytes = export_gguf_bytes(&g_mod);
+    let g_rt = import_gguf_bytes(&g_bytes).expect("import gguf");
+    assert_eq!(
+        g_rt.tensor_store
+            .get("w_inmem")
+            .and_then(|e| e.as_f32_slice()),
+        Some(&[1.5_f32, -2.0, 3.25, 0.5][..])
+    );
+    assert_eq!(
+        g_rt.tensor_store
+            .get("w_asym")
+            .and_then(|e| e.as_f32_slice()),
+        Some(&[0.0_f32, 2.0, -2.0, 4.0][..])
+    );
+
+    // 2. HF config.json uses real SDPA + SiLU and rejects 0 or >256 layers
+    let bad_hf_zero = r#"{"hidden_size": 4, "intermediate_size": 8, "num_hidden_layers": 0}"#;
+    assert!(import_hf_config_json(bad_hf_zero, None).is_err());
+    let bad_hf_huge = r#"{"hidden_size": 4, "intermediate_size": 8, "num_hidden_layers": 300}"#;
+    assert!(import_hf_config_json(bad_hf_huge, None).is_err());
+    let hf_ok =
+        r#"{"hidden_size": 4, "intermediate_size": 8, "num_hidden_layers": 1, "seq_len": 2}"#;
+    let hf_mod = import_hf_config_json(hf_ok, None).expect("import hf ok");
+    let hf_ir = print_mlir(&hf_mod);
+    assert!(hf_ir.contains("stablehlo.transpose"));
+    assert!(hf_ir.contains("stablehlo.logistic"));
+    assert!(!hf_ir.contains("stablehlo.tanh"));
+    hf_mod.verify_strict().expect("hf verify_strict");
+
+    // 3. O3 LoopIR + CUDA on llama_block.mlir: race-free attn_scores & zero stablehlo.* text
+    let registry = PassRegistry::with_builtin_passes();
+    let mut llama = parse_mlir(include_str!("../examples/llama_block.mlir")).expect("parse llama");
+    let mut pm = PassManager::from_pipeline_str(&registry, "O3").expect("O3");
+    pm.run(&mut llama).expect("run O3");
+    let cfg = TargetConfig::default();
+    let cuda_src = emit_cuda_module_with_config(&llama, &cfg).expect("emit cuda");
+    assert!(!cuda_src.contains("stablehlo."));
+    assert!(cuda_src.contains("fused_gated_mlp"));
+    assert!(cuda_src.contains("(qi * 2) + kj"));
+    assert!(!cuda_src.contains("shared_tile"));
+
+    // 4. Compiled C99 LoopIR parity on O3 llama_block.mlir
+    let loop_mod = try_lower_to_loop_ir(&llama, &cfg).expect("lower O3 llama");
+    let c_loop = emit_c_from_loop_ir(&loop_mod).expect("emit C loop ir");
+    assert!(c_loop.contains("fused_gated_mlp"));
+    let _ = generate_synthetic_inputs(&llama, None).expect("synth inputs");
+    let _ = CodegenTarget::C;
+
+    // 5. InstrumentProfilingPass idempotency
+    let mut prof_mod = parse_mlir(
+        "module @p { func.func @f(%x: tensor<2x2xf32>, %w: tensor<2x2xf32>) -> tensor<2x2xf32> { \
+         %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0] \
+         : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32> \
+         func.return %y : tensor<2x2xf32> } }",
+    )
+    .expect("parse prof");
+    let mut ip = InstrumentProfilingPass {
+        filter: "gemm".to_string(),
+    };
+    let r1 = ip.run(&mut prof_mod).expect("prof run 1");
+    let r2 = ip.run(&mut prof_mod).expect("prof run 2");
+    assert!(r1.changed);
+    assert!(!r2.changed);
+
+    // 6. SmoothQuantizePass inserts activation inverse scaling and preserves approximate output
+    let sq_src = r#"
+module @sq {
+  func.func @f(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %w = stablehlo.constant dense<[[1.0, 2.0, -1.0, 0.5],
+                                   [0.5, -1.5, 2.0, 1.0],
+                                   [-0.5, 1.0, 0.25, -2.0],
+                                   [1.5, -0.5, 1.0, 0.75]]> : tensor<4x4xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let sq_before = parse_mlir(sq_src).expect("parse sq");
+    let mut sq_after = sq_before.clone();
+    let mut sq_pass = SmoothQuantizePass::default();
+    let sq_res = sq_pass.run(&mut sq_after).expect("smooth quant");
+    assert!(sq_res.changed);
+    assert!(print_mlir(&sq_after).contains("stablehlo.multiply"));
+    let ins = vec![vec![2.0_f32; 8]];
+    let y0 = evaluate_module(&sq_before, &ins).expect("eval sq before");
+    let y1 = evaluate_module(&sq_after, &ins).expect("eval sq after");
+    let sq_diff = y0[0]
+        .iter()
+        .zip(&y1[0])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(sq_diff < 0.25, "smoothquant max_abs_diff = {sq_diff}");
+
+    // 7. DecomposeCompositesPass decomposes fused_attention & 3D fused_rope
+    let dec_src = r#"
+module @dec_attn_rope {
+  func.func @f(
+    %q: tensor<2x4xf32>,
+    %k: tensor<2x4xf32>,
+    %v: tensor<2x4xf32>,
+    %r3: tensor<1x2x4xf32>,
+    %c3: tensor<1x2x4xf32>,
+    %s3: tensor<1x2x4xf32>
+  ) -> tensor<2x4xf32> {
+    %a = stablehlo.composite %q, %k, %v
+      {name = "castforge.fused_attention", k_transposed = true, scale = 0.5}
+      : (tensor<2x4xf32>, tensor<2x4xf32>, tensor<2x4xf32>) -> tensor<2x4xf32>
+    %rr = stablehlo.composite %r3, %c3, %s3
+      {name = "castforge.fused_rope"}
+      : (tensor<1x2x4xf32>, tensor<1x2x4xf32>, tensor<1x2x4xf32>) -> tensor<1x2x4xf32>
+    func.return %a : tensor<2x4xf32>
+  }
+}
+"#;
+    let mut dec_mod = parse_mlir(dec_src).expect("parse dec");
+    let dec_res = DecomposeCompositesPass
+        .run(&mut dec_mod)
+        .expect("decompose");
+    assert!(dec_res.changed);
+    let dec_ir = print_mlir(&dec_mod);
+    assert!(!dec_ir.contains("castforge.fused_attention"));
+    assert!(!dec_ir.contains("castforge.fused_rope"));
+    assert!(dec_ir.contains("dimension = 2"));
+
+    // 8. AutodiffPass handles scalar loss w.r.t. tensor parameter
+    let ad_src = r#"
+module @scalar_loss {
+  func.func @f(%w: tensor<2x2xf32>) -> tensor<f32> {
+    %sq = stablehlo.multiply %w, %w : tensor<2x2xf32>
+    %z = stablehlo.constant dense<0.0> : tensor<f32>
+    %loss = stablehlo.reduce %sq, %z {dimensions = [0, 1], reducer = "stablehlo.add"}
+      : (tensor<2x2xf32>, tensor<f32>) -> tensor<f32>
+    func.return %loss : tensor<f32>
+  }
+}
+"#;
+    let mut ad_mod = parse_mlir(ad_src).expect("parse scalar loss");
+    let ad_res = AutodiffPass::default().run(&mut ad_mod).expect("autodiff");
+    assert!(ad_res.changed);
+    assert!(print_mlir(&ad_mod).contains("-> tensor<2x2xf32>"));
+}

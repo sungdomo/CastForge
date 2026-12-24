@@ -101,11 +101,14 @@ impl crate::Translator for SafetensorsExportTranslator {
 /// Imports a `.safetensors` binary buffer into a CastForge [`Module`] with a populated
 /// [`TensorStore`] and `dense_resource<...>` constants.
 pub fn import_safetensors_bytes(bytes: &[u8]) -> Result<Module> {
+    let store = TensorStore::from_safetensors_bytes(bytes)?;
+    module_from_tensor_store(store)
+}
+
+fn module_from_tensor_store(store: TensorStore) -> Result<Module> {
     use crate::{Attribute, Location, OpName, Type};
     use indexmap::IndexMap;
     use smallvec::SmallVec;
-
-    let store = TensorStore::from_safetensors_bytes(bytes)?;
     let mut module = Module::new(Some("safetensors_model".to_string()));
 
     let fn_blk = module.create_block(None);
@@ -182,10 +185,11 @@ pub fn import_safetensors_bytes(bytes: &[u8]) -> Result<Module> {
     Ok(module)
 }
 
-/// Imports a `.safetensors` file from disk into a CastForge [`Module`].
+/// Imports a `.safetensors` file lazily via [`TensorStore::load_safetensors_lazy_file`].
 pub fn import_safetensors_file(path: impl AsRef<std::path::Path>) -> Result<Module> {
-    let bytes = std::fs::read(path.as_ref())?;
-    import_safetensors_bytes(&bytes)
+    let mut store = TensorStore::new();
+    store.load_safetensors_lazy_file(path.as_ref())?;
+    module_from_tensor_store(store)
 }
 
 /// A-to-B Weight Import Translator (`Bytes(SafeTensors) -> Ir(Module)`).

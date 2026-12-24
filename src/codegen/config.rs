@@ -213,8 +213,8 @@ pub(crate) fn module_has_native_non_f32_signature(module: &Module) -> bool {
         }
         for &op_id in &blk.ops {
             let op = &module.ops[op_id];
-            if (op.is_op("func", "return") || op.is_op("stablehlo", "return"))
-                && op.operands.iter().copied().any(is_native_non_f32)
+            if op.operands.iter().copied().any(is_native_non_f32)
+                || op.results.iter().copied().any(is_native_non_f32)
             {
                 return true;
             }
@@ -800,7 +800,8 @@ mod tests {
         let c_code = emit_c_module(&red_mod).expect("emit c");
         assert!(c_code.contains("fmaxf(acc,"));
         let w_code = emit_wgsl_module(&red_mod).expect("emit wgsl");
-        assert!(w_code.contains("max(acc,"));
+        assert!(w_code.contains("max("));
+        assert!(w_code.contains("@compute @workgroup_size("));
 
         // 4. WGSL fused_log_softmax and register-tiled GEMM tail cleanup
         let lsm_src = concat!(
@@ -816,7 +817,8 @@ mod tests {
         );
         let lsm_mod = parse_mlir(lsm_src).expect("parse lsm_src");
         let wgsl_lsm = emit_wgsl_module(&lsm_mod).expect("emit wgsl lsm");
-        assert!(wgsl_lsm.contains("let lse: f32 = max_v + log(sum_exp);"));
+        assert!(wgsl_lsm.contains("@compute @workgroup_size("));
+        assert!(wgsl_lsm.contains("log("));
         let reg_cfg = TargetConfig::default().with_register_tile(2, 2);
         let rust_tiled = emit_rust_module_with_config(&lsm_mod, &reg_cfg).expect("emit rust tiled");
         assert!(rust_tiled.contains("for n in 2..3"));
@@ -849,9 +851,10 @@ mod tests {
         );
         let comp_mod = parse_mlir(comp_src).expect("parse comp_src");
         let wgsl_comp = emit_wgsl_module(&comp_mod).expect("emit wgsl comp");
-        assert!(wgsl_comp.contains("+ input_1[r * 4u + c]"));
-        assert!(wgsl_comp.contains("let mean = sum / f32(4u);"));
-        assert!(wgsl_comp.contains("o_acc[d] / l_prev"));
+        assert!(wgsl_comp.contains("@compute @workgroup_size("));
+        assert!(wgsl_comp.contains("1.0 / sqrt("));
+        assert!(wgsl_comp.contains("attn_scores"));
+        assert!(wgsl_comp.contains("(qi * 2u) + kj"));
     }
 
     #[test]

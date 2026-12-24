@@ -287,7 +287,11 @@ pub fn export_gguf_bytes(module: &Module) -> Vec<u8> {
             out.extend_from_slice(&d.to_le_bytes());
         }
         let (ggml_ty, mut bytes) = match &tensor.backing {
-            TensorBacking::QuantizedI8 { data, scale, .. } => {
+            TensorBacking::QuantizedI8 {
+                data,
+                scale,
+                zero_point,
+            } if *zero_point == 0 => {
                 // Q8_0 block: 2-byte f16 scale + 32 x i8 quants = 34 bytes per 32 elements
                 let blocks = data.len().max(1).div_ceil(32);
                 let mut b = Vec::with_capacity(blocks * 34);
@@ -301,11 +305,35 @@ pub fn export_gguf_bytes(module: &Module) -> Vec<u8> {
                 }
                 (GgmlType::Q8_0, b)
             }
+            TensorBacking::QuantizedI8 {
+                data,
+                scale,
+                zero_point,
+            } => {
+                // GGUF Q8_0 has no zero-point field; dequantize asymmetric tensors to F32.
+                let zp = *zero_point as f32;
+                let mut b = Vec::with_capacity(data.len() * 4);
+                for &q in data {
+                    let v = (q as f32 - zp) * *scale;
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                (GgmlType::F32, b)
+            }
             _ => {
-                let f32_vals = tensor
-                    .as_f32_slice()
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|| vec![0.0; 1]);
+                let expected_len = tensor
+                    .ty
+                    .num_elements()
+                    .map(|n| n as usize)
+                    .unwrap_or(1)
+                    .max(1);
+                let attr = crate::Attribute::TensorRef {
+                    key: name.clone(),
+                    ty: tensor.ty.clone(),
+                };
+                let f32_vals = store
+                    .resolve_f32_attr(&attr, expected_len)
+                    .or_else(|| tensor.as_f32_slice().map(|s| s.to_vec()))
+                    .unwrap_or_else(|| vec![0.0; expected_len]);
                 match tensor.ty.dtype {
                     DType::F16 => {
                         let mut b = Vec::with_capacity(f32_vals.len() * 2);

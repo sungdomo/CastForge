@@ -275,7 +275,7 @@ module @export_and_gpu_demo {
         .into_text()
         .expect("cuda text");
     assert!(cuda_src.contains("__global__ void forward_cuda_kernel("));
-    assert!(cuda_src.contains("__shared__ float shared_tile["));
+    assert!(!cuda_src.contains("(void)shared_tile;"));
 
     let mut msl_chain = TranslatorChain::new()
         .then(MlirParseTranslator)
@@ -1109,7 +1109,8 @@ module @gather_scatter_mod {
 
     // Verify WebGPU WGSL operator coverage & emit_from_loop_ir across all 7 backends
     let wgsl_fused = generate_code(&fused_mod, CodegenTarget::Wgsl).expect("wgsl fused_mod");
-    assert!(wgsl_fused.contains("inverseSqrt(sq / f32("));
+    assert!(wgsl_fused.contains("1.0 / sqrt("));
+    assert!(wgsl_fused.contains("@compute @workgroup_size("));
     let wgsl_gather = generate_code(&module, CodegenTarget::Wgsl).expect("wgsl gather_mod");
     assert!(wgsl_gather.contains("clamp("));
     let backend_reg = castforge::codegen::BackendRegistry::with_builtin_backends();

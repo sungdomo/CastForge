@@ -183,8 +183,6 @@ pub fn emit_cuda_from_loop_ir(loop_mod: &LoopModule, cfg: &TargetConfig) -> Resu
                     out,
                     "    const int tid = blockIdx.x * blockDim.x + threadIdx.x;"
                 )?;
-                writeln!(out, "    __shared__ float shared_tile[{block_dim}];")?;
-                writeln!(out, "    (void)shared_tile;")?;
                 for c in &stage.comments {
                     let safe = crate::codegen::sanitize_comment(c);
                     writeln!(out, "    // {safe}")?;
@@ -205,8 +203,6 @@ pub fn emit_cuda_from_loop_ir(loop_mod: &LoopModule, cfg: &TargetConfig) -> Resu
                 out,
                 "    const int tid = blockIdx.x * blockDim.x + threadIdx.x;"
             )?;
-            writeln!(out, "    __shared__ float shared_tile[{block_dim}];")?;
-            writeln!(out, "    (void)shared_tile;")?;
             for stmt in &kernel.body {
                 emit_cuda_stmt(&mut out, stmt, &kernel.output.0, &kernel.buffer_dtypes)?;
             }

@@ -328,7 +328,7 @@ impl Pass for VerifyEquivPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        module.verify()?;
+        module.verify_strict()?;
         let mut modified = 0usize;
         for fn_id in module.functions() {
             let fn_op = &module.ops[fn_id];
@@ -412,6 +412,20 @@ impl Pass for VerifyEquivPass {
                     Attribute::Float(self.tolerance),
                 );
                 modified += 1;
+            }
+        }
+
+        if let Ok(inputs) = crate::codegen::generate_synthetic_inputs(module, None)
+            && !inputs.is_empty()
+            && let Ok(outputs) = crate::codegen::evaluate_module(module, &inputs)
+        {
+            if outputs.is_empty() {
+                bail!("VerifyEquivPass: evaluation produced no outputs");
+            }
+            for (out_idx, out_vec) in outputs.iter().enumerate() {
+                if let Some(&bad) = out_vec.iter().find(|v| !v.is_finite()) {
+                    bail!("VerifyEquivPass: non-finite output value {bad} in result #{out_idx}");
+                }
             }
         }
 
@@ -930,7 +944,7 @@ impl Pass for InstrumentProfilingPass {
                     let o = &module.ops[other_id];
                     o.is_op("stablehlo", "composite")
                         && o.attributes.get("name").and_then(|a| a.as_str())
-                            == Some("castforge.nan_guard")
+                            == Some("castforge.profile_region")
                         && o.operands.contains(&orig_res)
                 });
                 if already_guarded {

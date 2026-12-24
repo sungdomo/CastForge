@@ -81,7 +81,7 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
-/// Converts an `f32` value to an IEEE 754 `f16` 16-bit pattern.
+/// Converts an `f32` value to an IEEE 754 `f16` 16-bit pattern using round-to-nearest-even.
 pub fn f32_to_f16_bits(val: f32) -> u16 {
     let bits = val.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -92,12 +92,29 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
     }
     let new_exp = exp - 127 + 15;
     if new_exp >= 31 {
-        sign | 0x7c00
-    } else if new_exp <= 0 {
-        sign
-    } else {
-        sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
+        return sign | 0x7c00;
     }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        let round_bit = 1u32 << (shift - 1);
+        let mut sub = full_mant >> shift;
+        let rem = full_mant & ((1u32 << shift) - 1);
+        if rem > round_bit || (rem == round_bit && (sub & 1) != 0) {
+            sub += 1;
+        }
+        return sign | (sub as u16);
+    }
+    let round_bit = 0x1000u32;
+    let rem = mant & 0x1fff;
+    let mut rounded = ((new_exp as u32) << 10) | (mant >> 13);
+    if rem > round_bit || (rem == round_bit && (rounded & 1) != 0) {
+        rounded += 1;
+    }
+    sign | (rounded as u16)
 }
 
 /// Converts a `bf16` 16-bit pattern to `f32`.
@@ -105,9 +122,14 @@ pub fn bf16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
-/// Converts an `f32` value to a `bf16` 16-bit pattern.
+/// Converts an `f32` value to a `bf16` 16-bit pattern using round-to-nearest-even.
 pub fn f32_to_bf16_bits(val: f32) -> u16 {
-    (val.to_bits() >> 16) as u16
+    let bits = val.to_bits();
+    if (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let rounding_bias = 0x7fffu32 + ((bits >> 16) & 1);
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
 }
 
 /// Maximum number of elements allowed when materializing an inline dense literal.
@@ -458,8 +480,16 @@ impl TensorStore {
             DType::U8 | DType::I1 if bytes.len() == expected_len => {
                 Some(bytes.iter().map(|&b| b as f32).collect())
             }
-            DType::QuantUniform { storage_type, .. } => {
-                Self::decode_raw_bytes_to_f32(bytes, storage_type, expected_len)
+            DType::QuantUniform {
+                storage_type,
+                scale,
+                zero_point,
+                ..
+            } => {
+                let sc = scale.parse::<f32>().ok()?;
+                let zp = *zero_point as f32;
+                let raw = Self::decode_raw_bytes_to_f32(bytes, storage_type, expected_len)?;
+                Some(raw.into_iter().map(|v| (v - zp) * sc).collect())
             }
             _ => None,
         }
@@ -561,6 +591,12 @@ impl TensorStore {
                 TensorBacking::InMemory(raw) => {
                     data_buf.extend_from_slice(raw);
                     let dtype_str = dtype_to_safetensors_str(&entry.ty.dtype);
+                    let (scale, zero_point) = match &entry.ty.dtype {
+                        DType::QuantUniform {
+                            scale, zero_point, ..
+                        } => (scale.parse::<f32>().ok(), Some(*zero_point)),
+                        _ => (None, None),
+                    };
                     let end = data_buf.len();
                     headers.insert(
                         name.clone(),
@@ -568,8 +604,8 @@ impl TensorStore {
                             dtype: dtype_str.to_string(),
                             shape,
                             data_offsets: [start, end],
-                            scale: None,
-                            zero_point: None,
+                            scale,
+                            zero_point,
                         },
                     );
                 }
@@ -581,6 +617,12 @@ impl TensorStore {
                     let slice = Self::read_external_slice(path, *offset, *length)?;
                     data_buf.extend_from_slice(&slice);
                     let dtype_str = dtype_to_safetensors_str(&entry.ty.dtype);
+                    let (scale, zero_point) = match &entry.ty.dtype {
+                        DType::QuantUniform {
+                            scale, zero_point, ..
+                        } => (scale.parse::<f32>().ok(), Some(*zero_point)),
+                        _ => (None, None),
+                    };
                     let end = data_buf.len();
                     headers.insert(
                         name.clone(),
@@ -588,8 +630,8 @@ impl TensorStore {
                             dtype: dtype_str.to_string(),
                             shape,
                             data_offsets: [start, end],
-                            scale: None,
-                            zero_point: None,
+                            scale,
+                            zero_point,
                         },
                     );
                 }
@@ -968,6 +1010,7 @@ fn dtype_to_safetensors_str(dtype: &DType) -> &'static str {
         DType::I1 => "BOOL",
         DType::F8E4M3FN => "F8_E4M3",
         DType::F8E5M2 => "F8_E5M2",
+        DType::QuantUniform { storage_type, .. } => dtype_to_safetensors_str(storage_type),
         _ => "F32",
     }
 }
@@ -1105,5 +1148,49 @@ mod tests {
         bad.extend_from_slice(hdr);
         bad.extend_from_slice(&[0u8; 16]);
         assert!(TensorStore::from_safetensors_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn test_f16_bf16_rne_subnormals_and_quant_uniform_decode() {
+        // Subnormal f16 smallest positive value: 2^-24
+        let tiny = 2.0_f32.powi(-24);
+        let tiny_bits = f32_to_f16_bits(tiny);
+        assert_eq!(tiny_bits, 0x0001);
+        assert!((f16_bits_to_f32(tiny_bits) - tiny).abs() < 1e-10);
+
+        // f16 RNE tie-to-even at 1.0 + 2^-11 (ties between 1.0 and 1.0 + 2^-10 -> 1.0)
+        assert_eq!(f32_to_f16_bits(1.0 + 2.0_f32.powi(-11)), 0x3c00);
+        // 1.0 + 3 * 2^-11 rounds up to 1.0 + 2 * 2^-10
+        assert_eq!(f32_to_f16_bits(1.0 + 3.0 * 2.0_f32.powi(-11)), 0x3c02);
+
+        // bf16 RNE preserves NaN and rounds upward past midpoint
+        let bf_nan = f32_to_bf16_bits(f32::NAN);
+        assert!(bf16_bits_to_f32(bf_nan).is_nan());
+        let near_two = f32::from_bits(0x3fff_c000);
+        assert_eq!(bf16_bits_to_f32(f32_to_bf16_bits(near_two)), 2.0);
+
+        // QuantUniform InMemory decoding applies (q - zero_point) * scale
+        let mut store = TensorStore::new();
+        let q_dt = DType::QuantUniform {
+            storage_type: Box::new(DType::I8),
+            expressed_type: Box::new(DType::F32),
+            scale: "0.25".to_string(),
+            zero_point: 2,
+        };
+        store.insert(TensorEntry {
+            name: "q".to_string(),
+            ty: TensorType::new(vec![Dim::Static(4)], q_dt.clone()),
+            backing: TensorBacking::InMemory(vec![2u8, 6u8, (-2i8) as u8, 10u8]),
+        });
+        let vals = store
+            .resolve_f32_attr(
+                &Attribute::TensorRef {
+                    key: "q".to_string(),
+                    ty: TensorType::new(vec![Dim::Static(4)], q_dt),
+                },
+                4,
+            )
+            .expect("resolve quantized");
+        assert_eq!(vals, vec![0.0, 1.0, -1.0, 2.0]);
     }
 }

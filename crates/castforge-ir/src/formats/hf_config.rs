@@ -75,7 +75,16 @@ pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) ->
         .checked_mul(inter)
         .filter(|&n| (n as usize) <= crate::MAX_INLINE_DENSE_ELEMENTS)
         .ok_or_else(|| anyhow::anyhow!("HF weight matrix {h}x{inter} exceeds element limit"))?;
-    let layers = cfg.num_hidden_layers.clamp(1, 32);
+    if cfg.num_hidden_layers == 0 || cfg.num_hidden_layers > 256 {
+        anyhow::bail!(
+            "HuggingFace config num_hidden_layers={} must be in 1..=256",
+            cfg.num_hidden_layers
+        );
+    }
+    let layers = cfg.num_hidden_layers;
+    let num_heads = cfg.num_attention_heads.max(1) as i64;
+    let head_dim = (h / num_heads).max(1);
+    let inv_sqrt_d = 1.0_f32 / (head_dim as f32).sqrt();
     let mod_name = sanitize_name(&format!("hf_{}", cfg.model_type));
     let mut store = weights.unwrap_or_default();
 
@@ -190,11 +199,69 @@ pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) ->
         )?;
         writeln!(
             mlir,
-            "    %attn_sum{l} = stablehlo.add %q{l}, %k{l} : tensor<{seq}x{h}xf32>"
+            "    %kt{l} = stablehlo.transpose %k{l}, dims = [1, 0] \
+             : (tensor<{seq}x{h}xf32>) -> tensor<{h}x{seq}xf32>"
         )?;
         writeln!(
             mlir,
-            "    %attn_ctx{l} = stablehlo.multiply %attn_sum{l}, %v{l} : tensor<{seq}x{h}xf32>"
+            "    %qk{l} = stablehlo.dot_general %q{l}, %kt{l}, contracting_dims = [1] x [0] \
+             : (tensor<{seq}x{h}xf32>, tensor<{h}x{seq}xf32>) -> tensor<{seq}x{seq}xf32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %scale{l} = stablehlo.constant dense<{inv_sqrt_d:.6}> : tensor<{seq}x{seq}xf32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %scores{l} = stablehlo.multiply %qk{l}, %scale{l} : tensor<{seq}x{seq}xf32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %neg_inf{l} = stablehlo.constant dense<-1.0e9> : tensor<f32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %zero_s{l} = stablehlo.constant dense<0.0> : tensor<f32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %smax1d{l} = stablehlo.reduce %scores{l}, %neg_inf{l} \
+             {{dimensions = [1], reducer = \"stablehlo.maximum\"}} \
+             : (tensor<{seq}x{seq}xf32>, tensor<f32>) -> tensor<{seq}xf32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %smax{l} = stablehlo.broadcast_in_dim %smax1d{l}, dims = [0] \
+             : (tensor<{seq}xf32>) -> tensor<{seq}x{seq}xf32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %shifted{l} = stablehlo.subtract %scores{l}, %smax{l} : tensor<{seq}x{seq}xf32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %ex{l} = stablehlo.exponential %shifted{l} : tensor<{seq}x{seq}xf32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %esum1d{l} = stablehlo.reduce %ex{l}, %zero_s{l} \
+             {{dimensions = [1], reducer = \"stablehlo.add\"}} \
+             : (tensor<{seq}x{seq}xf32>, tensor<f32>) -> tensor<{seq}xf32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %esum{l} = stablehlo.broadcast_in_dim %esum1d{l}, dims = [0] \
+             : (tensor<{seq}xf32>) -> tensor<{seq}x{seq}xf32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %probs{l} = stablehlo.divide %ex{l}, %esum{l} : tensor<{seq}x{seq}xf32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %attn_ctx{l} = stablehlo.dot_general %probs{l}, %v{l}, \
+             contracting_dims = [1] x [0] \
+             : (tensor<{seq}x{seq}xf32>, tensor<{seq}x{h}xf32>) -> tensor<{seq}x{h}xf32>"
         )?;
         writeln!(
             mlir,
@@ -232,7 +299,11 @@ pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) ->
         )?;
         writeln!(
             mlir,
-            "    %act{l} = stablehlo.tanh %gate{l} : tensor<{seq}x{inter}xf32>"
+            "    %sig{l} = stablehlo.logistic %gate{l} : tensor<{seq}x{inter}xf32>"
+        )?;
+        writeln!(
+            mlir,
+            "    %act{l} = stablehlo.multiply %gate{l}, %sig{l} : tensor<{seq}x{inter}xf32>"
         )?;
         writeln!(
             mlir,

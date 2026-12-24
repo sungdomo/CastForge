@@ -399,24 +399,64 @@ impl Pass for DecomposeCompositesPass {
                     }
                     "castforge.fused_rope" if inputs.len() >= 3 => {
                         let (x, cos_v, sin_v) = (inputs[0], inputs[1], inputs[2]);
-                        let (half_ty, rows, cols) = half_col_type(&out_ty);
+                        let (half_ty, shape_i64, cols) = if let Some(tt) = out_ty.as_tensor()
+                            && tt.shape.len() >= 2
+                        {
+                            let dims: Vec<i64> = tt
+                                .shape
+                                .iter()
+                                .map(|d| match d {
+                                    Dim::Static(n) if *n > 0 => *n,
+                                    _ => 1,
+                                })
+                                .collect();
+                            let c = *dims.last().unwrap_or(&2).max(&2);
+                            let mut hs = dims.clone();
+                            if let Some(last) = hs.last_mut() {
+                                *last = c / 2;
+                            }
+                            let hty = Type::Tensor(TensorType {
+                                shape: hs.iter().map(|&n| Dim::Static(n)).collect(),
+                                dtype: tt.dtype.clone(),
+                                encoding: None,
+                            });
+                            (hty, dims, c)
+                        } else {
+                            let (hty, r, c) = half_col_type(&out_ty);
+                            (hty, vec![r, c], c)
+                        };
+                        let rank = shape_i64.len();
+                        let last_axis = rank - 1;
                         let half = cols / 2;
-                        let x_lo = insert_slice_2d_before(
+                        let mut lo_limits = shape_i64.clone();
+                        lo_limits[last_axis] = half;
+                        let mut hi_starts = vec![0i64; rank];
+                        hi_starts[last_axis] = half;
+                        let hi_limits = shape_i64.clone();
+                        let strides = vec![1i64; rank];
+                        let make_slice_attrs = |s: Vec<i64>, l: Vec<i64>, st: Vec<i64>| {
+                            let mut a = IndexMap::new();
+                            a.insert("start_indices".to_string(), Attribute::DenseIntArray(s));
+                            a.insert("limit_indices".to_string(), Attribute::DenseIntArray(l));
+                            a.insert("strides".to_string(), Attribute::DenseIntArray(st));
+                            a
+                        };
+                        let x_lo = insert_op_before(
                             module,
                             block_id,
                             op_id,
-                            x,
-                            [0, 0],
-                            [rows, half],
+                            OpName::new("stablehlo", "slice"),
+                            &[x],
+                            make_slice_attrs(vec![0i64; rank], lo_limits, strides.clone()),
                             half_ty.clone(),
                         );
-                        let x_hi = insert_slice_2d_before(
+                        let x_hi = insert_op_before(
                             module,
                             block_id,
                             op_id,
-                            x,
-                            [0, half],
-                            [rows, cols],
+                            OpName::new("stablehlo", "slice"),
+                            &[x],
+                            make_slice_attrs(hi_starts, hi_limits, strides),
                             half_ty.clone(),
                         );
                         let zero_hi = insert_zero_tensor_before(module, block_id, op_id, &half_ty);
@@ -430,7 +470,7 @@ impl Pass for DecomposeCompositesPass {
                             half_ty,
                         );
                         let mut cat_attrs = IndexMap::new();
-                        cat_attrs.insert("dimension".to_string(), Attribute::Int(1));
+                        cat_attrs.insert("dimension".to_string(), Attribute::Int(last_axis as i64));
                         let rot_x = insert_op_before(
                             module,
                             block_id,
@@ -1006,6 +1046,272 @@ impl Pass for DecomposeCompositesPass {
                         op_mut.attributes.clear();
                         created += 4;
                         modified += 1;
+                    }
+                    "castforge.fused_attention" if inputs.len() >= 3 => {
+                        let (q, k, v) = (inputs[0], inputs[1], inputs[2]);
+                        let q_tt = module.values[q].ty.as_tensor().cloned();
+                        let v_tt = module.values[v].ty.as_tensor().cloned();
+                        if let (Some(qt), Some(vt)) = (q_tt, v_tt)
+                            && qt.shape.len() == 2
+                            && vt.shape.len() == 2
+                        {
+                            let seq_q = qt.shape[0].clone();
+                            let d_k = qt.shape[1].clone();
+                            let seq_kv = vt.shape[0].clone();
+                            let k_transposed = op
+                                .attributes
+                                .get("k_transposed")
+                                .is_some_and(|a| matches!(a, Attribute::Bool(true)));
+                            let scale = op
+                                .attributes
+                                .get("scale")
+                                .and_then(|a| a.as_float())
+                                .unwrap_or(1.0) as f32;
+                            let k_for_dot = if k_transposed {
+                                let kt_ty = Type::Tensor(TensorType::new(
+                                    vec![d_k.clone(), seq_kv.clone()],
+                                    qt.dtype.clone(),
+                                ));
+                                let mut t_attrs = IndexMap::new();
+                                t_attrs.insert(
+                                    "permutation".to_string(),
+                                    Attribute::DenseIntArray(vec![1, 0]),
+                                );
+                                created += 1;
+                                insert_op_before(
+                                    module,
+                                    block_id,
+                                    op_id,
+                                    OpName::new("stablehlo", "transpose"),
+                                    &[k],
+                                    t_attrs,
+                                    kt_ty,
+                                )
+                            } else {
+                                k
+                            };
+                            let scores_ty = Type::Tensor(TensorType::new(
+                                vec![seq_q.clone(), seq_kv.clone()],
+                                qt.dtype.clone(),
+                            ));
+                            let mut qk_attrs = IndexMap::new();
+                            qk_attrs.insert(
+                                "lhs_contracting_dimensions".to_string(),
+                                Attribute::Array(vec![Attribute::Int(1)]),
+                            );
+                            qk_attrs.insert(
+                                "rhs_contracting_dimensions".to_string(),
+                                Attribute::Array(vec![Attribute::Int(0)]),
+                            );
+                            let qk = insert_op_before(
+                                module,
+                                block_id,
+                                op_id,
+                                OpName::new("stablehlo", "dot_general"),
+                                &[q, k_for_dot],
+                                qk_attrs,
+                                scores_ty.clone(),
+                            );
+                            let sc_c = insert_splat_tensor_before(
+                                module, block_id, op_id, &scores_ty, scale,
+                            );
+                            let mut scaled = insert_op_before(
+                                module,
+                                block_id,
+                                op_id,
+                                OpName::new("stablehlo", "multiply"),
+                                &[qk, sc_c],
+                                IndexMap::new(),
+                                scores_ty.clone(),
+                            );
+                            created += 3;
+                            if let Some(&mask) = inputs.get(3) {
+                                scaled = insert_op_before(
+                                    module,
+                                    block_id,
+                                    op_id,
+                                    OpName::new("stablehlo", "add"),
+                                    &[scaled, mask],
+                                    IndexMap::new(),
+                                    scores_ty.clone(),
+                                );
+                                created += 1;
+                            }
+                            let (red_ty, red_axis, bcast_dims) = reduced_row_type(&scores_ty);
+                            let neg_inf =
+                                insert_scalar_const_before(module, block_id, op_id, -1.0e9_f32);
+                            let zero_s =
+                                insert_scalar_const_before(module, block_id, op_id, 0.0_f32);
+                            let mut max_attrs = IndexMap::new();
+                            max_attrs.insert(
+                                "dimensions".to_string(),
+                                Attribute::DenseIntArray(vec![red_axis]),
+                            );
+                            max_attrs.insert(
+                                "reducer".to_string(),
+                                Attribute::String("stablehlo.maximum".to_string()),
+                            );
+                            let max1d = insert_op_before(
+                                module,
+                                block_id,
+                                op_id,
+                                OpName::new("stablehlo", "reduce"),
+                                &[scaled, neg_inf],
+                                max_attrs,
+                                red_ty.clone(),
+                            );
+                            let mut b_attrs = IndexMap::new();
+                            b_attrs.insert(
+                                "broadcast_dimensions".to_string(),
+                                Attribute::DenseIntArray(bcast_dims),
+                            );
+                            let max_b = insert_op_before(
+                                module,
+                                block_id,
+                                op_id,
+                                OpName::new("stablehlo", "broadcast_in_dim"),
+                                &[max1d],
+                                b_attrs.clone(),
+                                scores_ty.clone(),
+                            );
+                            let shifted = insert_op_before(
+                                module,
+                                block_id,
+                                op_id,
+                                OpName::new("stablehlo", "subtract"),
+                                &[scaled, max_b],
+                                IndexMap::new(),
+                                scores_ty.clone(),
+                            );
+                            let ex = insert_op_before(
+                                module,
+                                block_id,
+                                op_id,
+                                OpName::new("stablehlo", "exponential"),
+                                &[shifted],
+                                IndexMap::new(),
+                                scores_ty.clone(),
+                            );
+                            let mut sum_attrs = IndexMap::new();
+                            sum_attrs.insert(
+                                "dimensions".to_string(),
+                                Attribute::DenseIntArray(vec![red_axis]),
+                            );
+                            sum_attrs.insert(
+                                "reducer".to_string(),
+                                Attribute::String("stablehlo.add".to_string()),
+                            );
+                            let sum1d = insert_op_before(
+                                module,
+                                block_id,
+                                op_id,
+                                OpName::new("stablehlo", "reduce"),
+                                &[ex, zero_s],
+                                sum_attrs,
+                                red_ty,
+                            );
+                            let sum_b = insert_op_before(
+                                module,
+                                block_id,
+                                op_id,
+                                OpName::new("stablehlo", "broadcast_in_dim"),
+                                &[sum1d],
+                                b_attrs,
+                                scores_ty.clone(),
+                            );
+                            let probs = insert_op_before(
+                                module,
+                                block_id,
+                                op_id,
+                                OpName::new("stablehlo", "divide"),
+                                &[ex, sum_b],
+                                IndexMap::new(),
+                                scores_ty,
+                            );
+                            let mut pv_attrs = IndexMap::new();
+                            pv_attrs.insert(
+                                "lhs_contracting_dimensions".to_string(),
+                                Attribute::Array(vec![Attribute::Int(1)]),
+                            );
+                            pv_attrs.insert(
+                                "rhs_contracting_dimensions".to_string(),
+                                Attribute::Array(vec![Attribute::Int(0)]),
+                            );
+                            let op_mut = &mut module.ops[op_id];
+                            op_mut.name = OpName::new("stablehlo", "dot_general");
+                            op_mut.operands = SmallVec::from_slice(&[probs, v]);
+                            op_mut.attributes = pv_attrs;
+                            created += 9;
+                            modified += 1;
+                        }
+                    }
+                    "castforge.fused_loop_chain" => {
+                        if let Some(steps_str) = op.attributes.get("steps").and_then(|a| a.as_str())
+                        {
+                            let specs: Vec<&str> =
+                                steps_str.split(';').filter(|s| !s.is_empty()).collect();
+                            let mut step_vals = Vec::with_capacity(specs.len());
+                            let mut ok = !specs.is_empty();
+                            let mut parsed = Vec::with_capacity(specs.len());
+                            for spec in &specs {
+                                let Some(open) = spec.find('(') else {
+                                    ok = false;
+                                    break;
+                                };
+                                let Some(close) = spec.rfind(')') else {
+                                    ok = false;
+                                    break;
+                                };
+                                let short = &spec[..open];
+                                let args_s = &spec[open + 1..close];
+                                let args: Vec<&str> =
+                                    args_s.split(',').filter(|a| !a.is_empty()).collect();
+                                parsed.push((short, args));
+                            }
+                            if ok {
+                                for (idx, (short, args)) in parsed.iter().enumerate() {
+                                    let mut ops_in: Vec<crate::ir::ValueId> = Vec::new();
+                                    for a in args {
+                                        if let Some(si) = a
+                                            .strip_prefix('s')
+                                            .and_then(|r| r.parse::<usize>().ok())
+                                            .and_then(|i| step_vals.get(i).copied())
+                                        {
+                                            ops_in.push(si);
+                                        } else if let Some(ei) =
+                                            a.parse::<usize>().ok().and_then(|i| inputs.get(i))
+                                        {
+                                            ops_in.push(*ei);
+                                        } else {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !ok {
+                                        break;
+                                    }
+                                    if idx + 1 == parsed.len() {
+                                        let op_mut = &mut module.ops[op_id];
+                                        op_mut.name = OpName::new("stablehlo", *short);
+                                        op_mut.operands = SmallVec::from_slice(&ops_in);
+                                        op_mut.attributes.clear();
+                                        modified += 1;
+                                    } else {
+                                        let v_new = insert_op_before(
+                                            module,
+                                            block_id,
+                                            op_id,
+                                            OpName::new("stablehlo", *short),
+                                            &ops_in,
+                                            IndexMap::new(),
+                                            out_ty.clone(),
+                                        );
+                                        step_vals.push(v_new);
+                                        created += 1;
+                                    }
+                                }
+                            }
+                        }
                     }
                     "castforge.stream_wait"
                     | "castforge.static_quantize"

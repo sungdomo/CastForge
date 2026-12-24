@@ -201,7 +201,7 @@ fn run_smoothquant(
 
     for block_id in blocks {
         let ops = module.block_ops(block_id);
-        for op_id in ops {
+        for &op_id in &ops {
             let Some(op) = module.ops.get(op_id).cloned() else {
                 continue;
             };
@@ -233,18 +233,101 @@ fn run_smoothquant(
                 continue;
             };
 
-            let act_max = ranges.get(&res_id).copied().unwrap_or(1.0) as f32;
+            let mut dot_consumers: Vec<(crate::ir::OpId, crate::ir::ValueId)> = Vec::new();
+            for &other_id in &ops {
+                if let Some(other_op) = module.ops.get(other_id)
+                    && other_op.is_op("stablehlo", "dot_general")
+                    && other_op.operands.len() == 2
+                    && other_op.operands[1] == res_id
+                {
+                    dot_consumers.push((other_id, other_op.operands[0]));
+                }
+            }
+            let act_max = dot_consumers
+                .iter()
+                .filter_map(|&(_, act_id)| ranges.get(&act_id).copied())
+                .fold(0.0_f64, f64::max) as f32;
+            let eff_act_max = if act_max > 0.0 {
+                act_max
+            } else {
+                ranges.get(&res_id).copied().unwrap_or(1.0) as f32
+            };
             let w_max = raw_f32
                 .iter()
                 .fold(0.0_f32, |acc, &v| acc.max(v.abs()))
                 .max(1e-5);
-            let smooth_scale = (act_max.max(1e-4).powf(alpha) / w_max.powf(1.0 - alpha)).max(1e-4);
+            let smooth_scale =
+                (eff_act_max.max(1e-4).powf(alpha) / w_max.powf(1.0 - alpha)).max(1e-4);
             let eff_qscale = (w_max * smooth_scale / qmax).max(1e-6);
 
+            // Migrate factor `smooth_scale` into weight and inverse `1 / smooth_scale` onto
+            // activation input so `X_smooth @ W_smooth == X @ W` prior to quantize-dequantize.
+            let can_scale_act = !dot_consumers.is_empty();
             for v in &mut raw_f32 {
                 let migrated = *v * smooth_scale;
                 let q = (migrated / eff_qscale).round().clamp(qmin, qmax);
-                *v = (q * eff_qscale) / smooth_scale;
+                *v = if can_scale_act {
+                    q * eff_qscale
+                } else {
+                    (q * eff_qscale) / smooth_scale
+                };
+            }
+
+            if can_scale_act {
+                let inv_s = 1.0_f32 / smooth_scale;
+                for (dot_id, act_id) in dot_consumers {
+                    let act_ty = module.values[act_id].ty.clone();
+                    let Some(act_tt) = act_ty.as_tensor().cloned() else {
+                        continue;
+                    };
+                    let mut c_attrs = IndexMap::new();
+                    c_attrs.insert(
+                        "value".to_string(),
+                        Attribute::DenseElements {
+                            ty: act_tt,
+                            raw_literal: format!("{inv_s:.8}"),
+                        },
+                    );
+                    c_attrs.insert(
+                        "castforge.quant_scheme".to_string(),
+                        Attribute::String("smoothquant".to_string()),
+                    );
+                    let c_op = module.add_operation(
+                        block_id,
+                        OpName::new("stablehlo", "constant"),
+                        SmallVec::new(),
+                        vec![(None, act_ty.clone())],
+                        c_attrs,
+                        Vec::new(),
+                        true,
+                        op.location.clone(),
+                    );
+                    let c_val = module.ops[c_op].results[0];
+                    let mul_op = module.add_operation(
+                        block_id,
+                        OpName::new("stablehlo", "multiply"),
+                        smallvec::smallvec![act_id, c_val],
+                        vec![(None, act_ty)],
+                        IndexMap::new(),
+                        Vec::new(),
+                        true,
+                        op.location.clone(),
+                    );
+                    let scaled_act = module.ops[mul_op].results[0];
+                    module.blocks[block_id].ops.pop();
+                    module.blocks[block_id].ops.pop();
+                    if let Some(pos) = module.blocks[block_id]
+                        .ops
+                        .iter()
+                        .position(|&id| id == dot_id)
+                    {
+                        module.blocks[block_id].ops.insert(pos, mul_op);
+                        module.blocks[block_id].ops.insert(pos, c_op);
+                    }
+                    if let Some(d_mut) = module.ops.get_mut(dot_id) {
+                        d_mut.operands[0] = scaled_act;
+                    }
+                }
             }
 
             let new_val = match val_attr {

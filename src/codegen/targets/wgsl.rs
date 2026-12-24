@@ -18,10 +18,20 @@ pub fn emit_wgsl_module(module: &Module) -> Result<String> {
 
 /// WebGPU WGSL Compute Shader Generator parameterized by [`TargetConfig`].
 pub fn emit_wgsl_module_with_config(module: &Module, config: &TargetConfig) -> Result<String> {
-    if crate::codegen::module_has_native_non_f32_signature(module) {
-        let loop_mod = crate::codegen::try_lower_to_loop_ir(module, config)?;
-        let wg_size = config.wgsl_workgroup_size.max(1);
-        return emit_wgsl_from_loop_ir_with_workgroup(&loop_mod, wg_size);
+    let funcs = module.functions();
+    let has_calls = module.ops.values().any(|op| op.is_op("func", "call"));
+    if crate::codegen::module_has_native_non_f32_signature(module)
+        || (funcs.len() == 1 && !has_calls)
+    {
+        if let Ok(loop_mod) = crate::codegen::try_lower_to_loop_ir(module, config) {
+            let wg_size = config.wgsl_workgroup_size.max(1);
+            return emit_wgsl_from_loop_ir_with_workgroup(&loop_mod, wg_size);
+        }
+        if crate::codegen::module_has_native_non_f32_signature(module) {
+            let loop_mod = crate::codegen::try_lower_to_loop_ir(module, config)?;
+            let wg_size = config.wgsl_workgroup_size.max(1);
+            return emit_wgsl_from_loop_ir_with_workgroup(&loop_mod, wg_size);
+        }
     }
     let mut out = String::new();
     let plan = build_memory_plan(module);
