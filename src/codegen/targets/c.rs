@@ -123,6 +123,21 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
                 "    _mm256_storeu_ps(dst, _mm256_fmadd_ps(va, vb, vc));"
             )?;
             writeln!(out, "}}")?;
+            writeln!(
+                out,
+                "static inline void castforge_avx2_fmadd_sv8(\
+                 float* dst, float a, const float* b) {{"
+            )?;
+            writeln!(
+                out,
+                "    __m256 va = _mm256_set1_ps(a), \
+                 vb = _mm256_loadu_ps(b), vc = _mm256_loadu_ps(dst);"
+            )?;
+            writeln!(
+                out,
+                "    _mm256_storeu_ps(dst, _mm256_fmadd_ps(va, vb, vc));"
+            )?;
+            writeln!(out, "}}")?;
             writeln!(out, "#endif\n")?;
         }
         SimdIsa::Neon => {
@@ -139,6 +154,17 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
             )?;
             writeln!(out, "    vst1q_f32(dst, vfmaq_f32(vc, va, vb));")?;
             writeln!(out, "}}")?;
+            writeln!(
+                out,
+                "static inline void castforge_neon_fmadd_sv4(\
+                 float* dst, float a, const float* b) {{"
+            )?;
+            writeln!(
+                out,
+                "    float32x4_t va = vdupq_n_f32(a), vb = vld1q_f32(b), vc = vld1q_f32(dst);"
+            )?;
+            writeln!(out, "    vst1q_f32(dst, vfmaq_f32(vc, va, vb));")?;
+            writeln!(out, "}}")?;
             writeln!(out, "#endif\n")?;
         }
         SimdIsa::Avx512 => {
@@ -152,6 +178,21 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
             writeln!(
                 out,
                 "    __m512 va = _mm512_loadu_ps(a), \
+                 vb = _mm512_loadu_ps(b), vc = _mm512_loadu_ps(dst);"
+            )?;
+            writeln!(
+                out,
+                "    _mm512_storeu_ps(dst, _mm512_fmadd_ps(va, vb, vc));"
+            )?;
+            writeln!(out, "}}")?;
+            writeln!(
+                out,
+                "static inline void castforge_avx512_fmadd_sv16(\
+                 float* dst, float a, const float* b) {{"
+            )?;
+            writeln!(
+                out,
+                "    __m512 va = _mm512_set1_ps(a), \
                  vb = _mm512_loadu_ps(b), vc = _mm512_loadu_ps(dst);"
             )?;
             writeln!(
@@ -1267,26 +1308,79 @@ fn emit_c_hlo_op(
                         }
                         SimdIsa::Scalar => {}
                     }
-                    if config.parallel {
+                    if !packed
+                        && let Some((guard, helper, lanes)) = match config.simd_isa {
+                            SimdIsa::Avx2 if n >= 8 => Some((
+                                "defined(__AVX2__) && defined(__FMA__)",
+                                "castforge_avx2_fmadd_sv8",
+                                8usize,
+                            )),
+                            SimdIsa::Neon if n >= 4 => {
+                                Some(("defined(__ARM_NEON)", "castforge_neon_fmadd_sv4", 4usize))
+                            }
+                            SimdIsa::Avx512 if n >= 16 => Some((
+                                "defined(__AVX512F__)",
+                                "castforge_avx512_fmadd_sv16",
+                                16usize,
+                            )),
+                            _ => None,
+                        }
+                    {
+                        let n_vec = (n / lanes) * lanes;
+                        if config.parallel {
+                            writeln!(out, "    #pragma omp parallel for schedule(static)")?;
+                        }
+                        writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                         writeln!(
                             out,
-                            "    #pragma omp parallel for collapse(2) schedule(static)"
+                            "        for (int n = 0; n < {n}; ++n) {res_name}[m * {n} + n] = 0.0f;"
                         )?;
+                        writeln!(out, "        for (int k = 0; k < {k}; ++k) {{")?;
+                        writeln!(out, "            const float a_s = {a}[m * {k} + k];")?;
+                        writeln!(out, "#if {guard}")?;
+                        writeln!(
+                            out,
+                            "            for (int n = 0; n < {n_vec}; n += {lanes}) \
+                             {helper}(&{res_name}[m * {n} + n], a_s, &{b}[k * {n} + n]);"
+                        )?;
+                        if n_vec < n {
+                            writeln!(
+                                out,
+                                "            for (int n = {n_vec}; n < {n}; ++n) \
+                                 {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
+                            )?;
+                        }
+                        writeln!(out, "#else")?;
+                        writeln!(
+                            out,
+                            "            for (int n = 0; n < {n}; ++n) \
+                             {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
+                        )?;
+                        writeln!(out, "#endif")?;
+                        writeln!(out, "        }}")?;
+                        writeln!(out, "    }}")?;
+                    } else {
+                        if config.parallel {
+                            writeln!(
+                                out,
+                                "    #pragma omp parallel for collapse(2) schedule(static)"
+                            )?;
+                        }
+                        writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
+                        writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
+                        writeln!(out, "            float acc = 0.0f;")?;
+                        if config.vectorize {
+                            writeln!(out, "            #pragma omp simd reduction(+:acc)")?;
+                        }
+                        writeln!(
+                            out,
+                            "            for (int k = 0; k < {k}; ++k) \
+                         acc += {a}[m * {k} + k] * {b}[{b_idx}];"
+                        )?;
+                        writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
+                        writeln!(out, "        }}")?;
+                        writeln!(out, "    }}")?;
                     }
-                    writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
-                    writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
-                    writeln!(out, "            float acc = 0.0f;")?;
-                    if config.vectorize {
-                        writeln!(out, "            #pragma omp simd reduction(+:acc)")?;
-                    }
-                    writeln!(
-                        out,
-                        "            for (int k = 0; k < {k}; ++k) \
-                     acc += {a}[m * {k} + k] * {b}[{b_idx}];"
-                    )?;
-                    writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
-                    writeln!(out, "        }}")?;
-                    writeln!(out, "    }}")?;
                 }
             }
         }

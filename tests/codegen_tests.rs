@@ -1654,3 +1654,115 @@ module @dt_conv {
     assert_valid_wgsl_structure(&wgsl_i32, "dt_i32");
     assert!(wgsl_i32.contains("array<i32>"));
 }
+
+#[test]
+fn test_commit4_simd_loop_ir_arena_parity_and_parallel_o3_wgsl() {
+    use castforge::codegen::{
+        CodegenTarget, SimdIsa, TargetConfig, emit_c_from_loop_ir, emit_rust_from_loop_ir,
+        evaluate_module, generate_code_with_config, generate_synthetic_inputs,
+        jit_execute_and_benchmark, try_lower_to_loop_ir,
+    };
+
+    // 1. Direct C99 and Rust GEMM actually invoke AVX2 SIMD helpers (not dead code)
+    let gemm_src = r#"
+module @simd_gemm {
+  func.func @forward(%a: tensor<4x8xf32>, %b: tensor<8x16xf32>) -> tensor<4x16xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<4x8xf32>, tensor<8x16xf32>) -> tensor<4x16xf32>
+    func.return %c : tensor<4x16xf32>
+  }
+}
+"#;
+    let gemm_mod = parse_mlir(gemm_src).expect("parse simd_gemm");
+    let simd_cfg = TargetConfig::default().with_simd_isa(SimdIsa::Avx2);
+    let c_simd = generate_code_with_config(&gemm_mod, CodegenTarget::C, &simd_cfg).expect("c simd");
+    let r_simd =
+        generate_code_with_config(&gemm_mod, CodegenTarget::Rust, &simd_cfg).expect("rust simd");
+    assert!(c_simd.contains("castforge_avx2_fmadd_sv8("));
+    assert!(r_simd.contains("castforge_avx2_fma8("));
+
+    let c_jit = jit_execute_and_benchmark(&gemm_mod, CodegenTarget::C, &simd_cfg, 2, 5)
+        .expect("jit c simd");
+    assert!(c_jit.numerics_verified, "c diff={}", c_jit.max_abs_diff);
+    let r_jit = jit_execute_and_benchmark(&gemm_mod, CodegenTarget::Rust, &simd_cfg, 2, 5)
+        .expect("jit rust simd");
+    assert!(r_jit.numerics_verified, "rust diff={}", r_jit.max_abs_diff);
+
+    // 2. O3 llama_block.mlir LoopIR arena reuse in C99 & Rust with compiled numerical parity
+    let reg = PassRegistry::with_builtin_passes();
+    let mut llama = parse_mlir(include_str!("../examples/llama_block.mlir")).expect("parse llama");
+    let mut pm = PassManager::from_pipeline_str(&reg, "O3").expect("O3");
+    pm.run(&mut llama).expect("run O3");
+    let cfg = TargetConfig::default();
+    let loop_mod = try_lower_to_loop_ir(&llama, &cfg).expect("lower O3 llama");
+    assert!(loop_mod.kernels[0].arena_len > 0);
+    assert!(!loop_mod.kernels[0].arena_offsets.is_empty());
+
+    let c_loop = emit_c_from_loop_ir(&loop_mod).expect("emit c loop");
+    let r_loop = emit_rust_from_loop_ir(&loop_mod).expect("emit rust loop");
+    assert!(c_loop.contains("cf_arena["));
+    assert!(r_loop.contains("cf_arena["));
+
+    let inputs = generate_synthetic_inputs(&llama, None).expect("synth inputs");
+    let expected = evaluate_module(&llama, &inputs).expect("eval O3 llama")[0].clone();
+
+    let mut c_main = String::from("#include <stdio.h>\nint main(void) {\n");
+    let mut c_args = Vec::new();
+    let mut r_main = String::from("fn main() {\n");
+    let mut r_args = Vec::new();
+    for (idx, vals) in inputs.iter().enumerate() {
+        let c_lit: Vec<String> = vals.iter().map(|v| format!("{v:.6}f")).collect();
+        let r_lit: Vec<String> = vals.iter().map(|v| format!("{v:.6}_f32")).collect();
+        c_main.push_str(&format!(
+            "  float a{idx}[{}] = {{{}}};\n",
+            vals.len(),
+            c_lit.join(", ")
+        ));
+        r_main.push_str(&format!(
+            "  let a{idx}: [f32; {}] = [{}];\n",
+            vals.len(),
+            r_lit.join(", ")
+        ));
+        c_args.push(format!("a{idx}"));
+        r_args.push(format!("&a{idx}"));
+    }
+    c_main.push_str(&format!(
+        "  float out[{}] = {{0}}; forward({}, out);\n",
+        expected.len(),
+        c_args.join(", ")
+    ));
+    c_main.push_str(&format!(
+        "  for (int i = 0; i < {}; ++i) printf(\"%.6f \", out[i]);\n",
+        expected.len()
+    ));
+    c_main.push_str("  printf(\"\\n\"); return 0; }\n");
+    r_main.push_str(&format!("  let out = forward({});\n", r_args.join(", ")));
+    r_main.push_str("  for v in out { print!(\"{v:.6} \"); } println!();\n}\n");
+
+    let (c_out, r_out) =
+        compile_and_run_c_and_rust("o3_llama_arena", &c_loop, &c_main, &r_loop, &r_main);
+    assert_eq!(c_out.len(), expected.len());
+    assert_eq!(r_out.len(), expected.len());
+    for i in 0..expected.len() {
+        let cv: f32 = c_out[i].parse().expect("c float");
+        let rv: f32 = r_out[i].parse().expect("r float");
+        assert!(
+            (cv - expected[i]).abs() < 1e-4,
+            "C loop arena diff at {i}: {cv} vs {}",
+            expected[i]
+        );
+        assert!(
+            (rv - expected[i]).abs() < 1e-4,
+            "Rust loop arena diff at {i}: {rv} vs {}",
+            expected[i]
+        );
+    }
+
+    // 3. Parallel multi-stage O3 WGSL validation
+    let wgsl_o3 = generate_code_with_config(&llama, CodegenTarget::Wgsl, &cfg).expect("o3 wgsl");
+    assert!(!wgsl_o3.contains("var norm: array<f32, 8>;"));
+    assert!(wgsl_o3.contains("@compute @workgroup_size("));
+    assert!(wgsl_o3.contains("forward_stage_0_wgsl"));
+    assert!(wgsl_o3.contains("(qi * 2u) + kj"));
+    assert!(wgsl_o3.contains("fused_gated_mlp"));
+}

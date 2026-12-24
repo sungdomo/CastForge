@@ -908,6 +908,12 @@ pub struct LoopKernel {
     /// Per-buffer scalar element dtype (missing entries default to [`LoopDType::F32`]).
     #[serde(default)]
     pub buffer_dtypes: IndexMap<String, LoopDType>,
+    /// Shared `f32` arena workspace length in elements (`0` when no arena reuse is active).
+    #[serde(default)]
+    pub arena_len: usize,
+    /// Mapping from arena-backed `f32` intermediate buffer name to element offset in `cf_arena`.
+    #[serde(default)]
+    pub arena_offsets: IndexMap<String, usize>,
     /// Sequence of loop and buffer statements.
     pub body: Vec<LoopStmt>,
 }

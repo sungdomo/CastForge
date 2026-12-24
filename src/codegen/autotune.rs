@@ -635,6 +635,8 @@ pub fn jit_execute_and_benchmark(
             let mut cmd = Command::new("rustc");
             cmd.arg("-C")
                 .arg("opt-level=3")
+                .arg("-C")
+                .arg("target-cpu=native")
                 .arg("-A")
                 .arg("warnings")
                 .arg(&src_path)
@@ -702,14 +704,19 @@ pub fn jit_execute_and_benchmark(
 
             let src_path = tmp_dir.join("kernel_bench.c");
             fs::write(&src_path, &full_c)?;
-            let mut cmd = Command::new("cc");
-            cmd.arg("-std=c99")
-                .arg("-O3")
-                .arg(&src_path)
-                .arg("-o")
-                .arg(&bin_path)
-                .arg("-lm");
-            let status = run_command_with_timeout(&mut cmd, Duration::from_secs(30), "cc JIT")?;
+            let run_cc = |use_omp: bool| -> Result<std::process::Output> {
+                let mut cmd = Command::new("cc");
+                cmd.arg("-std=c99").arg("-O3").arg("-march=native");
+                if use_omp {
+                    cmd.arg("-fopenmp");
+                }
+                cmd.arg(&src_path).arg("-o").arg(&bin_path).arg("-lm");
+                run_command_with_timeout(&mut cmd, Duration::from_secs(30), "cc JIT")
+            };
+            let mut status = run_cc(config.parallel)?;
+            if !status.status.success() && config.parallel {
+                status = run_cc(false)?;
+            }
             if !status.status.success() {
                 let stderr = String::from_utf8_lossy(&status.stderr);
                 bail!("cc JIT compilation failed: {stderr}");

@@ -1196,19 +1196,87 @@ fn emit_rust_hlo_op(
                     if config.vectorize {
                         writeln!(out, "    // [simd:vectorize(width={})]", config.simd_width)?;
                     }
-                    writeln!(out, "    for m in 0..{m} {{")?;
-                    writeln!(out, "        for n in 0..{n} {{")?;
-                    writeln!(out, "            let mut acc = 0.0_f32;")?;
-                    writeln!(out, "            for k in 0..{k} {{")?;
-                    if config.simd_isa != SimdIsa::Scalar {
-                        writeln!(out, "                acc = ({a}).mul_add({b}, acc);")?;
+                    let simd_lanes = match config.simd_isa {
+                        SimdIsa::Avx2 if n >= 8 => Some((
+                            "all(target_arch = \"x86_64\", target_feature = \"avx2\", \
+                             target_feature = \"fma\")",
+                            "castforge_avx2_fma8",
+                            8usize,
+                        )),
+                        SimdIsa::Neon if n >= 4 => {
+                            Some(("target_arch = \"aarch64\"", "castforge_neon_fma4", 4usize))
+                        }
+                        _ => None,
+                    };
+                    if !packed && let Some((cfg_pred, helper, lanes)) = simd_lanes {
+                        let n_vec = (n / lanes) * lanes;
+                        let a_k = r_idx(module, plan, lhs, "m * 0", names, counter);
+                        let _ = a_k;
+                        writeln!(out, "    for m in 0..{m} {{")?;
+                        writeln!(out, "        for n0 in (0..{n_vec}).step_by({lanes}) {{")?;
+                        writeln!(out, "            let mut acc_v = [0.0_f32; {lanes}];")?;
+                        writeln!(out, "            for k in 0..{k} {{")?;
+                        writeln!(out, "                let a_s = {a};")?;
+                        writeln!(out, "                let a_v = [a_s; {lanes}];")?;
+                        writeln!(out, "                let mut b_v = [0.0_f32; {lanes}];")?;
+                        for l_idx in 0..lanes {
+                            let b_l = r_idx(
+                                module,
+                                plan,
+                                rhs,
+                                &format!("k * {n} + n0 + {l_idx}"),
+                                names,
+                                counter,
+                            );
+                            writeln!(out, "                b_v[{l_idx}] = {b_l};")?;
+                        }
+                        writeln!(out, "                #[cfg({cfg_pred})]")?;
+                        writeln!(
+                            out,
+                            "                unsafe {{ {helper}(a_v.as_ptr(), b_v.as_ptr(), \
+                             acc_v.as_mut_ptr()); }}"
+                        )?;
+                        writeln!(out, "                #[cfg(not({cfg_pred}))]")?;
+                        writeln!(
+                            out,
+                            "                for li in 0..{lanes} {{ acc_v[li] += a_s * b_v[li]; }}"
+                        )?;
+                        writeln!(out, "            }}")?;
+                        for l_idx in 0..lanes {
+                            let dst_l = r_idx(
+                                module,
+                                plan,
+                                res_val,
+                                &format!("m * {n} + n0 + {l_idx}"),
+                                names,
+                                counter,
+                            );
+                            writeln!(out, "            {dst_l} = acc_v[{l_idx}];")?;
+                        }
+                        writeln!(out, "        }}")?;
+                        if n_vec < n {
+                            writeln!(out, "        for n in {n_vec}..{n} {{")?;
+                            writeln!(out, "            let mut acc = 0.0_f32;")?;
+                            writeln!(out, "            for k in 0..{k} {{ acc += {a} * {b}; }}")?;
+                            writeln!(out, "            {dst} = acc;")?;
+                            writeln!(out, "        }}")?;
+                        }
+                        writeln!(out, "    }}")?;
                     } else {
-                        writeln!(out, "                acc += {a} * {b};")?;
+                        writeln!(out, "    for m in 0..{m} {{")?;
+                        writeln!(out, "        for n in 0..{n} {{")?;
+                        writeln!(out, "            let mut acc = 0.0_f32;")?;
+                        writeln!(out, "            for k in 0..{k} {{")?;
+                        if config.simd_isa != SimdIsa::Scalar {
+                            writeln!(out, "                acc = ({a}).mul_add({b}, acc);")?;
+                        } else {
+                            writeln!(out, "                acc += {a} * {b};")?;
+                        }
+                        writeln!(out, "            }}")?;
+                        writeln!(out, "            {dst} = acc;")?;
+                        writeln!(out, "        }}")?;
+                        writeln!(out, "    }}")?;
                     }
-                    writeln!(out, "            }}")?;
-                    writeln!(out, "            {dst} = acc;")?;
-                    writeln!(out, "        }}")?;
-                    writeln!(out, "    }}")?;
                 }
             }
         }

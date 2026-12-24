@@ -534,15 +534,22 @@ pub fn compile_shared_lib(module: &Module, config: &TargetConfig) -> Result<Vec<
     let lib_path = tmp_dir.join(lib_name);
     fs::write(&src_path, &c_src)?;
 
-    let mut cmd = Command::new("cc");
-    cmd.arg("-O3")
-        .arg(shared_flag)
-        .arg("-fPIC")
-        .arg(&src_path)
-        .arg("-lm")
-        .arg("-o")
-        .arg(&lib_path);
-    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(30), "cc shared lib")?;
+    let run_cc = |use_omp: bool| -> Result<std::process::Output> {
+        let mut cmd = Command::new("cc");
+        cmd.arg("-O3")
+            .arg("-march=native")
+            .arg(shared_flag)
+            .arg("-fPIC");
+        if use_omp {
+            cmd.arg("-fopenmp");
+        }
+        cmd.arg(&src_path).arg("-lm").arg("-o").arg(&lib_path);
+        run_command_with_timeout(&mut cmd, Duration::from_secs(30), "cc shared lib")
+    };
+    let mut out = run_cc(config.parallel)?;
+    if !out.status.success() && config.parallel {
+        out = run_cc(false)?;
+    }
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
@@ -584,7 +591,7 @@ pub fn emit_c_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
     if loop_mod
         .kernels
         .iter()
-        .any(|k| stmts_use_heap_alloc(&k.body))
+        .any(|k| k.arena_len > 65_536 || stmts_use_heap_alloc(&k.body))
     {
         writeln!(out, "#include <stdlib.h>")?;
     }
@@ -610,7 +617,29 @@ pub fn emit_c_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
         let prefix = if kernel.is_private { "static " } else { "" };
         writeln!(out, "{prefix}void {}({}) {{", kernel.name, sig.join(", "))?;
         let mut heap_allocs = Vec::new();
+        let use_arena = kernel.arena_len > 0 && !kernel.arena_offsets.is_empty();
+        if use_arena {
+            if kernel.arena_len > 65_536 {
+                writeln!(
+                    out,
+                    "    float* cf_arena = (float*)calloc({}u, sizeof(float));",
+                    kernel.arena_len
+                )?;
+                writeln!(out, "    if (!cf_arena) return;")?;
+                heap_allocs.push("cf_arena".to_string());
+            } else {
+                writeln!(out, "    float cf_arena[{}] = {{0}};", kernel.arena_len)?;
+            }
+        }
         for stmt in &kernel.body {
+            if use_arena
+                && let crate::codegen::LoopStmt::Alloc { name, .. } = stmt
+                && name != &kernel.output.0
+                && let Some(&off) = kernel.arena_offsets.get(name)
+            {
+                writeln!(out, "    float* {name} = cf_arena + {off};")?;
+                continue;
+            }
             emit_c_family_loop_stmt(
                 &mut out,
                 stmt,

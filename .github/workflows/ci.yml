@@ -123,6 +123,16 @@ jobs:
           cargo run --locked --bin castforge -- \
             codegen examples/llama_block.mlir -t wgsl -o /tmp/llama.wgsl
           naga /tmp/llama.wgsl
+          cargo run --locked --bin castforge -- \
+            opt examples/llama_block.mlir -p O3 -o /tmp/llama_o3.mlir
+          cargo run --locked --bin castforge -- \
+            codegen /tmp/llama_o3.mlir -t wgsl -o /tmp/llama_o3.wgsl
+          naga /tmp/llama_o3.wgsl
+          cargo run --locked --bin castforge -- \
+            opt examples/transformer_rmsnorm.mlir -p O3 -o /tmp/rmsnorm_o3.mlir
+          cargo run --locked --bin castforge -- \
+            codegen /tmp/rmsnorm_o3.mlir -t wgsl -o /tmp/rmsnorm_o3.wgsl
+          naga /tmp/rmsnorm_o3.wgsl
           cat <<'EOF' > /tmp/i32_add.mlir
           module @i32_add {
             func.func @forward(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> {

@@ -89,6 +89,8 @@ fn lower_to_loop_ir_inner(
         }
 
         let mut body = Vec::new();
+        let mut arena_offsets: IndexMap<String, usize> = IndexMap::new();
+        let mut max_arena_end = 0usize;
         body.push(LoopStmt::Comment(format!(
             "MemoryPlan: arena_workspace_bytes={} (f32_len={}, slots={}, saved_bytes={})",
             mem_plan.arena_workspace_bytes,
@@ -165,10 +167,14 @@ fn lower_to_loop_ir_inner(
 
             if let Some(alloc) = mem_plan.allocation_for(res_val) {
                 if let (Some(slot), Some(off)) = (alloc.arena_slot, alloc.arena_offset) {
+                    let f32_off = off / 4;
                     body.push(LoopStmt::Comment(format!(
-                        "Arena bind {dst} -> slot #{slot} (byte_offset={off}, f32_offset={})",
-                        off / 4
+                        "Arena bind {dst} -> slot #{slot} (byte_offset={off}, f32_offset={f32_off})"
                     )));
+                    if dst_dtype == LoopDType::F32 && dst != output.0 {
+                        arena_offsets.insert(dst.clone(), f32_off);
+                        max_arena_end = max_arena_end.max(f32_off + len.max(1));
+                    }
                 } else if let Some(inpl) = alloc.inplace_from {
                     let inpl_name = value_ident(module, inpl, &mut names, &mut counter);
                     body.push(LoopStmt::Comment(format!(
@@ -215,12 +221,28 @@ fn lower_to_loop_ir_inner(
             }
         }
 
+        arena_offsets.shift_remove(&output.0);
+        for stmt in &body {
+            if let LoopStmt::Call { args, dst, .. } = stmt {
+                arena_offsets.shift_remove(dst);
+                for a in args {
+                    arena_offsets.shift_remove(a);
+                }
+            }
+        }
+        let arena_len = if arena_offsets.is_empty() {
+            0
+        } else {
+            max_arena_end.max(mem_plan.total_activation_bytes / 4)
+        };
         kernels.push(LoopKernel {
             name: fn_name,
             params,
             output,
             is_private,
             buffer_dtypes,
+            arena_len,
+            arena_offsets,
             body,
         });
     }

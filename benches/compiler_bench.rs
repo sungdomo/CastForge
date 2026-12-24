@@ -1,8 +1,8 @@
 //! Zero-dependency compiler & codegen throughput benchmark suite (`cargo bench`).
 
 use castforge::codegen::{
-    CodegenTarget, LoopPass, OptimizeLoopIrPass, TargetConfig, build_memory_plan,
-    generate_code_with_config, lower_to_loop_ir,
+    CodegenTarget, LoopPass, OptimizeLoopIrPass, SimdIsa, TargetConfig, build_memory_plan,
+    generate_code_with_config, jit_execute_and_benchmark, lower_to_loop_ir,
 };
 use castforge::ir::{import_hf_config_json, parse_mlir, print_mlir};
 use castforge::passes::{PassManager, PassRegistry};
@@ -89,6 +89,41 @@ fn main() {
             std::hint::black_box(code.len());
         }
     });
+
+    // 6. Compiled Kernel Runtime & GFLOP/s (32x64 @ 64x64 GEMM on C99 & Rust)
+    let gemm_mlir = r#"
+module @gemm_bench {
+  func.func @forward(%a: tensor<32x64xf32>, %b: tensor<64x64xf32>) -> tensor<32x64xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<32x64xf32>, tensor<64x64xf32>) -> tensor<32x64xf32>
+    func.return %c : tensor<32x64xf32>
+  }
+}
+"#;
+    let gemm_mod = parse_mlir(gemm_mlir).expect("parse gemm_bench");
+    let simd_cfg = TargetConfig::default().with_simd_isa(SimdIsa::Avx2);
+    let flops = (2u64 * 32 * 64 * 64) as f64;
+    for (label, target) in [
+        ("6a. C99 SIMD GEMM 32x64x64 Runtime", CodegenTarget::C),
+        ("6b. Rust SIMD GEMM 32x64x64 Runtime", CodegenTarget::Rust),
+    ] {
+        match jit_execute_and_benchmark(&gemm_mod, target, &simd_cfg, 5, 30) {
+            Ok(res) => {
+                assert!(
+                    res.max_abs_diff < 1e-3,
+                    "{label} max_abs_diff={}",
+                    res.max_abs_diff
+                );
+                let gflops = flops / (res.min_latency_ns.max(1.0) * 1e-9) / 1e9;
+                println!(
+                    "{label:<48} | min {:>7.2} us | {:>6.2} GFLOP/s",
+                    res.min_latency_ns / 1e3,
+                    gflops
+                );
+            }
+            Err(e) => println!("{label:<48} | skipped: {e}"),
+        }
+    }
 
     println!("============================================================================");
 }

@@ -549,11 +549,249 @@ pub fn emit_rust_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
             params.join(", ")
         )?;
         writeln!(out, "    let mut {out_name} = [{out_zero}; {out_len}];")?;
+        let use_arena = kernel.arena_len > 0 && !kernel.arena_offsets.is_empty();
+        if use_arena {
+            writeln!(
+                out,
+                "    let mut cf_arena = vec![0.0_f32; {}];",
+                kernel.arena_len
+            )?;
+        }
         for stmt in &kernel.body {
-            emit_rust_loop_stmt(stmt, &kernel.output.0, 1, &kernel.buffer_dtypes, &mut out)?;
+            if use_arena
+                && let crate::codegen::LoopStmt::Alloc { name, .. } = stmt
+                && kernel.arena_offsets.contains_key(name)
+            {
+                continue;
+            }
+            if use_arena
+                && let crate::codegen::LoopStmt::ConstFill { dst, values } = stmt
+                && let Some(&off) = kernel.arena_offsets.get(dst)
+            {
+                match values {
+                    castforge_ir::ConstFillValues::Splat { value, len } => {
+                        let lit = crate::codegen::format_rust_f32(*value);
+                        writeln!(out, "    for cf_i in 0..{len} {{")?;
+                        writeln!(out, "        cf_arena[{off} + cf_i] = {lit};")?;
+                        writeln!(out, "    }}")?;
+                    }
+                    castforge_ir::ConstFillValues::Dense(vals) => {
+                        for (i, v) in vals.iter().enumerate() {
+                            let lit = crate::codegen::format_rust_f32(*v);
+                            writeln!(out, "    cf_arena[{}] = {lit};", off + i)?;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let effective = if use_arena {
+                rewrite_loop_stmt_arena(stmt, &kernel.arena_offsets)
+            } else {
+                stmt.clone()
+            };
+            emit_rust_loop_stmt(
+                &effective,
+                &kernel.output.0,
+                1,
+                &kernel.buffer_dtypes,
+                &mut out,
+            )?;
         }
         writeln!(out, "    {out_name}")?;
         writeln!(out, "}}\n")?;
     }
     Ok(out)
+}
+
+fn rewrite_index_arena(
+    idx: &crate::codegen::IndexExpr,
+    offsets: &indexmap::IndexMap<String, usize>,
+) -> crate::codegen::IndexExpr {
+    use crate::codegen::IndexExpr;
+    match idx {
+        IndexExpr::Const(v) => IndexExpr::Const(*v),
+        IndexExpr::Var(s) => IndexExpr::Var(s.clone()),
+        IndexExpr::LoadToInt { buf, index } => {
+            let inner = rewrite_index_arena(index, offsets);
+            if let Some(&off) = offsets.get(buf) {
+                IndexExpr::LoadToInt {
+                    buf: "cf_arena".to_string(),
+                    index: Box::new(IndexExpr::add(IndexExpr::u(off), inner)),
+                }
+            } else {
+                IndexExpr::LoadToInt {
+                    buf: buf.clone(),
+                    index: Box::new(inner),
+                }
+            }
+        }
+        IndexExpr::Add(a, b) => IndexExpr::Add(
+            Box::new(rewrite_index_arena(a, offsets)),
+            Box::new(rewrite_index_arena(b, offsets)),
+        ),
+        IndexExpr::Sub(a, b) => IndexExpr::Sub(
+            Box::new(rewrite_index_arena(a, offsets)),
+            Box::new(rewrite_index_arena(b, offsets)),
+        ),
+        IndexExpr::Mul(a, b) => IndexExpr::Mul(
+            Box::new(rewrite_index_arena(a, offsets)),
+            Box::new(rewrite_index_arena(b, offsets)),
+        ),
+        IndexExpr::Div(a, b) => IndexExpr::Div(
+            Box::new(rewrite_index_arena(a, offsets)),
+            Box::new(rewrite_index_arena(b, offsets)),
+        ),
+        IndexExpr::Rem(a, b) => IndexExpr::Rem(
+            Box::new(rewrite_index_arena(a, offsets)),
+            Box::new(rewrite_index_arena(b, offsets)),
+        ),
+        IndexExpr::Clamp { val, lo, hi } => IndexExpr::Clamp {
+            val: Box::new(rewrite_index_arena(val, offsets)),
+            lo: *lo,
+            hi: *hi,
+        },
+    }
+}
+
+fn rewrite_expr_arena(
+    expr: &crate::codegen::LoopExpr,
+    offsets: &indexmap::IndexMap<String, usize>,
+) -> crate::codegen::LoopExpr {
+    use crate::codegen::{IndexExpr, LoopExpr};
+    match expr {
+        LoopExpr::Load { buf, index } => {
+            let inner = rewrite_index_arena(index, offsets);
+            if let Some(&off) = offsets.get(buf) {
+                LoopExpr::Load {
+                    buf: "cf_arena".to_string(),
+                    index: IndexExpr::add(IndexExpr::u(off), inner),
+                }
+            } else {
+                LoopExpr::Load {
+                    buf: buf.clone(),
+                    index: inner,
+                }
+            }
+        }
+        LoopExpr::Unary { op, arg } => LoopExpr::Unary {
+            op: *op,
+            arg: Box::new(rewrite_expr_arena(arg, offsets)),
+        },
+        LoopExpr::Binary { op, lhs, rhs } => LoopExpr::Binary {
+            op: *op,
+            lhs: Box::new(rewrite_expr_arena(lhs, offsets)),
+            rhs: Box::new(rewrite_expr_arena(rhs, offsets)),
+        },
+        LoopExpr::Select {
+            cond,
+            on_true,
+            on_false,
+        } => LoopExpr::Select {
+            cond: Box::new(rewrite_expr_arena(cond, offsets)),
+            on_true: Box::new(rewrite_expr_arena(on_true, offsets)),
+            on_false: Box::new(rewrite_expr_arena(on_false, offsets)),
+        },
+        LoopExpr::DequantI8 {
+            val,
+            scale,
+            zero_point,
+        } => LoopExpr::DequantI8 {
+            val: Box::new(rewrite_expr_arena(val, offsets)),
+            scale: *scale,
+            zero_point: *zero_point,
+        },
+        other => other.clone(),
+    }
+}
+
+fn rewrite_cond_arena(
+    cond: &crate::codegen::LoopCond,
+    offsets: &indexmap::IndexMap<String, usize>,
+) -> crate::codegen::LoopCond {
+    use crate::codegen::LoopCond;
+    match cond {
+        LoopCond::InBounds { expr, lo, hi } => LoopCond::InBounds {
+            expr: rewrite_index_arena(expr, offsets),
+            lo: *lo,
+            hi: *hi,
+        },
+        LoopCond::And(a, b) => LoopCond::And(
+            Box::new(rewrite_cond_arena(a, offsets)),
+            Box::new(rewrite_cond_arena(b, offsets)),
+        ),
+        LoopCond::NonZero(e) => LoopCond::NonZero(rewrite_expr_arena(e, offsets)),
+    }
+}
+
+fn rewrite_loop_stmt_arena(
+    stmt: &crate::codegen::LoopStmt,
+    offsets: &indexmap::IndexMap<String, usize>,
+) -> crate::codegen::LoopStmt {
+    use crate::codegen::{IndexExpr, LoopStmt};
+    match stmt {
+        LoopStmt::LetScalar { name, init } => LoopStmt::LetScalar {
+            name: name.clone(),
+            init: rewrite_expr_arena(init, offsets),
+        },
+        LoopStmt::SetScalar { name, expr } => LoopStmt::SetScalar {
+            name: name.clone(),
+            expr: rewrite_expr_arena(expr, offsets),
+        },
+        LoopStmt::For {
+            var,
+            lower,
+            upper,
+            step,
+            parallel,
+            vectorized,
+            unroll,
+            body,
+        } => LoopStmt::For {
+            var: var.clone(),
+            lower: *lower,
+            upper: *upper,
+            step: *step,
+            parallel: *parallel,
+            vectorized: *vectorized,
+            unroll: *unroll,
+            body: body
+                .iter()
+                .map(|s| rewrite_loop_stmt_arena(s, offsets))
+                .collect(),
+        },
+        LoopStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => LoopStmt::If {
+            cond: rewrite_cond_arena(cond, offsets),
+            then_body: then_body
+                .iter()
+                .map(|s| rewrite_loop_stmt_arena(s, offsets))
+                .collect(),
+            else_body: else_body
+                .iter()
+                .map(|s| rewrite_loop_stmt_arena(s, offsets))
+                .collect(),
+        },
+        LoopStmt::Assign { dst, index, expr } => {
+            let new_idx = rewrite_index_arena(index, offsets);
+            let new_expr = rewrite_expr_arena(expr, offsets);
+            if let Some(&off) = offsets.get(dst) {
+                LoopStmt::Assign {
+                    dst: "cf_arena".to_string(),
+                    index: IndexExpr::add(IndexExpr::u(off), new_idx),
+                    expr: new_expr,
+                }
+            } else {
+                LoopStmt::Assign {
+                    dst: dst.clone(),
+                    index: new_idx,
+                    expr: new_expr,
+                }
+            }
+        }
+        other => other.clone(),
+    }
 }
