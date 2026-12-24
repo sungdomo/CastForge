@@ -1,34 +1,58 @@
+<div align="center">
+
 # CastForge
 
-> **Zero-C++ MLIR & StableHLO compiler in pure Rust: 120 graph optimization, fusion, quantization,
-> and weight-surgery passes with standalone CPU/GPU codegen.**
+**Zero-C++ MLIR & StableHLO compiler and model surgery engine in pure Rust.**
 
-**CastForge** is a self-contained AI compiler and model surgery engine written in pure Rust. It
-combines an arena-allocated **MLIR / StableHLO compute graph** (`Module`) with an on-demand
-**binary weight store** (`TensorStore`), allowing you to import models, run composable
-optimization pipelines, inspect transformations visually, and generate dependency-free CPU and GPU
-kernels.
+[![CI][ci-badge]][ci-url]
+[![Rust 1.88+][rust-badge]][rust-url]
+[![License][license-badge]][license-url]
+[![Unsafe Forbidden][safety-badge]][safety-url]
 
-## Highlights
+[Architecture](#architecture) · [Quick Start](#quick-start) ·
+[Passes](#optimization-domains--presets) · [Backends](#formats--codegen-matrix) ·
+[Benchmarks](#benchmarks--quality-gates) · [Layout](#repository-structure) ·
+[Docs](#documentation)
 
-- **Zero C++ / LLVM Build Tax**: Pure Rust 4-crate workspace (`castforge`, `castforge-ir`,
-  optional `castforge-serving` KV/crypto codecs via `--features serving`, `castforge-capi`) with
-  fast builds; optional `--jit` / `compile-lib` invoke the host `cc`/`rustc` toolchain.
+</div>
+
+---
+
+**CastForge** is a self-contained AI compiler and model surgery engine written in pure Rust for
+Unix hosts (`Linux` / `macOS`). It pairs an arena-allocated **MLIR / StableHLO compute graph**
+(`Module`) with an on-demand **binary weight store** (`TensorStore`) so you can import models,
+compose optimization pipelines, inspect transformations visually, and emit standalone CPU/GPU
+kernels—without linking LLVM or C++.
+
+## Why CastForge
+
+- **Zero C++ / LLVM Build Tax**: Pure Rust 4-crate workspace (`castforge`, `castforge-ir`, opt-in
+  `castforge-serving`, `castforge-capi`) with fast incremental builds. Optional `--jit` /
+  `compile-lib` modes invoke your host `cc` or `rustc` toolchain only when requested.
 - **Span-Tracked Dual-Plane IR**: Recursive-descent MLIR/StableHLO parser with source spans
-  (`Module`) paired with an on-demand binary weight store (`TensorStore`) and `.safetensors` index.
-- **120 Composable Passes (`4` presets, `20` composites, `96` leaves)**: 11 domain packages
-  covering algebraic simplification, shape specialization, weight merging/pruning, quantization,
-  operator fusion, arena memory planning, distributed sharding hints, loop scheduling, IR
-  verification, and KV-cache optimization. Passes are tagged by `tier` (`rewrite`, `hint`,
-  `simulation`, `preset`) in `config/passes.toml` and `castforge list-passes`.
-- **Multi-Format Importers & Exporters**: Symmetric support for **MLIR / StableHLO**, **ONNX-JSON**,
-  **GGUF v2/v3**, **SafeTensors**, and **HuggingFace `config.json`**.
-- **7 Unified Codegen Backends**: Multi-dtype (`f32`/`f64`/`f16`/`bf16`/integers/`bool`) typed
-  `LoopIR` lowering & emission targeting **Rust**, **C99**, and experimental GPU backends
-  (**WebGPU WGSL**, **NVIDIA CUDA**, **Apple Metal**, **AMD ROCm HIP**, **OpenCL**), plus C headers
-  (`.h`) and shared libraries (`.so` / `.dylib`).
-- **Embeddable C ABI & Python SDK**: Link directly via [`include/castforge.h`](include/castforge.h)
-  or call from Python via [`bindings/python/castforge.py`](bindings/python/castforge.py).
+  (`Module`) paired with lazy binary weight storage (`TensorStore`) and `.safetensors` indexing.
+- **120 Composable Passes (`4` presets · `20` composites · `96` leaves)**: Organized across 11
+  domain packages with explicit `tier` tags (`preset`, `rewrite`, `hint`, `simulation`) in
+  [`config/passes.toml`](config/passes.toml) and `castforge list-passes`.
+- **Real SIMD Codegen & Arena Reuse**: Multi-dtype (`f32`/`f64`/`f16`/`bf16`/int/`bool`) typed
+  `LoopIR` lowering with static `cf_arena` buffer reuse, C99 & Rust AVX2/NEON/AVX-512 SIMD kernels
+  (plus optional OpenMP), and `naga`-validated parallel WebGPU WGSL.
+- **Symmetric Formats & FFI**: Importers and exporters for MLIR/StableHLO, ONNX-JSON, GGUF v2/v3,
+  SafeTensors, and HF `config.json`, plus a panic-safe C ABI
+  ([`include/castforge.h`](include/castforge.h)) and zero-dependency Python SDK
+  ([`bindings/python/castforge.py`](bindings/python/castforge.py)).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    In["Formats<br/>MLIR / ONNX / GGUF / ST"] --> IR["Dual-Plane IR<br/>(Module + TensorStore)"]
+    IR --> Opt["120 Tiered Passes<br/>(O1 / O2 / O3 / Surgery)"]
+    Opt --> Plan["MemoryPlan Arena<br/>+ Typed LoopIR"]
+    Plan --> CPU["CPU SIMD<br/>(C99 / Rust / .so)"]
+    Plan --> GPU["GPU Kernels<br/>(WGSL + Exp. CUDA/MSL/HIP/CL)"]
+    Plan --> Out["Export & Viz<br/>(GGUF / HTML / DOT / Mermaid)"]
+```
 
 ## Quick Start
 
@@ -57,15 +81,49 @@ cargo run --bin castforge -- viz examples/weight_surgery.mlir \
   -p "merge-weights(method=slerp,t=0.5),quantize(bits=8)" \
   --format html -o examples/weight_surgery_trace.html
 
-# 7. Browse all 120 passes, tiers, and their composite -> leaf hierarchy
+# 7. Browse all 120 passes, tiers, and composite -> leaf hierarchy
 cargo run --bin castforge -- list-passes --tree
 ```
 
+### Cargo Features
+
+| Feature Flag | Default | Description |
+| :--- | :---: | :--- |
+| `cli` | Yes | Enables the `castforge` CLI binary (`clap`-based runner and inspectors). |
+| `--no-default-features` | — | Core library only (IR, passes, codegen, C FFI) without `clap`. |
+| `serving` | No | Opt-in `castforge-serving` pure-Rust KV-cache codecs & AES-GCM/HKDF helpers. |
+
+<details>
+<summary><strong>Python SDK & C ABI Example</strong></summary>
+
+Build the C-ABI library with `cargo build -p castforge-capi --release`, then call it from Python
+using [`bindings/python/castforge.py`](bindings/python/castforge.py) or link directly against
+[`include/castforge.h`](include/castforge.h):
+
+```python
+from pathlib import Path
+from castforge import CastForge
+
+cf = CastForge()  # loads libcastforge.so / libcastforge.dylib or CASTFORGE_LIB_PATH
+mlir = Path("examples/llama_block.mlir").read_text()
+
+optimized_mlir, telemetry = cf.optimize(mlir, pipeline="O2")
+rust_code = cf.compile(mlir, target="rust", pipeline="O3")
+print(f"ABI v{cf.abi_version()} | passes run: {len(telemetry)} | emitted {len(rust_code)} bytes")
+```
+
+</details>
+
 ## Optimization Domains & Presets
 
-CastForge organizes its 120 passes into 11 domain packages plus 4 presets (`O1`, `O2`, `O3`,
-`optimize-serving`). See [**`docs/PASSES.md`**](docs/PASSES.md) for the complete pass catalog,
-tiers, and CLI options.
+CastForge organizes **120 passes** (`4` presets, `20` composites, `96` leaves) into 11 domain
+packages. Each pass carries an explicit tier tag so metadata hints and simulations are clearly
+distinguished from semantics-preserving rewrites:
+
+- **`preset`** — Turnkey multi-stage pipelines (`O1`, `O2`, `O3`, `optimize-serving`).
+- **`rewrite`** — Direct IR or weight-plane transformations (fusion, folding, lowering, surgery).
+- **`hint`** — Metadata/schedule annotations consumed by downstream lowering or planners.
+- **`simulation`** — Analytical or fake-quant passes that emulate behavior without native kernels.
 
 | Domain | Key Passes | Purpose |
 | :--- | :--- | :--- |
@@ -81,41 +139,89 @@ tiers, and CLI options.
 | **`serving`** | `optimize-serving` | Core KV/layout passes + opt-in codecs |
 | **`registry`** | `O1`, `O2`, `O3` | Turnkey optimization pipelines |
 
-## Supported Formats & Codegen Targets
+See [**`docs/PASSES.md`**](docs/PASSES.md) for the complete catalog, tiers, and CLI options.
 
-| Category | Supported Formats & Targets |
-| :--- | :--- |
-| **Model Formats** | MLIR / StableHLO, ONNX-JSON, GGUF v2/v3, SafeTensors, HF `config.json` |
-| **CPU Codegen** | **Rust** (`scalar`/`avx2`/`avx512`/`neon`/`sve`/`rvv`), **C99**, `.so` |
-| **GPU Codegen** | **WGSL** *(naga in CI)*; **CUDA**, **Metal**, **HIP**, **OpenCL** *(exp.)* |
-| **Visualizers** | HTML Timeline Debugger, Mermaid, Graphviz DOT, JSON, Roofline & Arena Reports |
+## Formats & Codegen Matrix
+
+| Category | Targets & Formats | Validation Status |
+| :--- | :--- | :--- |
+| **Model Formats** | MLIR/StableHLO, ONNX-JSON, GGUF v2/v3, SafeTensors, HF config | CI-validated |
+| **CPU Codegen** | **Rust** (`scalar`/`avx2`/`avx512`/`neon`/`sve`/`rvv`), C99 | CI-validated |
+| **WebGPU Codegen** | **WGSL** (parallel O3 compute shaders) | `naga` in CI |
+| **GPU Source Emission** | **CUDA**, **Metal**, **HIP**, **OpenCL** | Experimental |
+| **Visualizers** | HTML Timeline, Mermaid, DOT, JSON, Roofline & Arena Reports | CI-validated |
+
+> **Note:** Experimental GPU backends (`CUDA`, `Metal`, `HIP`, `OpenCL`) emit readable kernel
+> source strings but are not compiled against vendor SDK toolchains in CI.
+
+## Benchmarks & Quality Gates
+
+Sample micro-benchmark results on `32x64x64` GEMM (x86-64 AVX2, `cargo bench`):
+
+| Kernel Target | Latency | Throughput |
+| :--- | :---: | :---: |
+| **C99 SIMD** (`cf_arena` + vectorized inner loop) | `1.75 us` | `149.54 GFLOP/s` |
+| **Rust SIMD** (`cf_arena` + vectorized inner loop) | `4.33 us` | `60.57 GFLOP/s` |
+
+Reproduce locally:
+
+```bash
+cargo bench --bench compiler_bench --locked
+```
+
+**Engineering & Safety Guarantees**
+
+- `#![forbid(unsafe_code)]` enforced on both `castforge-ir` and `castforge-serving`.
+- Zero `.unwrap()` calls across library code in `src/` and `crates/*/src/`.
+- Strict CI gates: `cargo fmt --check`, `cargo clippy --all-targets -D warnings`,
+  `RUSTDOCFLAGS="-D warnings" cargo doc`, `cargo test` across default / `--no-default-features` /
+  `--all-features`, and a 100-column line-length check across tracked files.
+- 4 `libfuzzer-sys` fuzz targets in `fuzz/` covering MLIR, GGUF, ONNX, and SafeTensors parsing.
 
 ## Repository Structure
 
 ```text
 CastForge/
 ├── src/
-│   ├── ir/             # MLIR/StableHLO AST, parser/printer, TensorStore, LoopModule
-│   ├── passes/         # 11 pass packages + PassRegistry, PassManager, O1/O2/O3 presets
-│   ├── codegen/        # Liveness arena planner, Roofline model, interpreter, 7 backends
-│   ├── cli/            # CLI parser, stage chain runner, and inspection commands
-│   └── ffi.rs          # Panic-safe C ABI (`extern "C"`)
-├── include/            # C/C++ header (`castforge.h`)
-├── bindings/python/    # Zero-dependency Python ctypes SDK (`castforge.py`)
-├── config/             # Pass catalog (`passes.toml`) & hardware profiles (`targets.toml`)
-├── docs/               # Architecture (`DESIGN.md`) and pass reference (`PASSES.md`)
-├── examples/           # Sample `.mlir` workloads and pipeline configs
+│   ├── ir/                # IR re-exports and facade over `castforge-ir`
+│   ├── passes/            # 11 pass packages + PassRegistry, PassManager, O1/O2/O3 presets
+│   ├── codegen/           # Liveness arena planner, Roofline model, interpreter, 7 backends
+│   ├── cli/               # CLI parser, stage chain runner, and inspection commands
+│   └── ffi.rs             # Panic-safe C ABI (`extern "C"`)
 ├── crates/
-│   └── castforge-capi/ # Standalone C-ABI shared/static library (`cdylib` / `staticlib`)
-├── tests/              # 19 integration, CLI E2E, fuzz, negative, and scaling test suites
-└── benches/            # Compiler micro-benchmark suite (`compiler_bench.rs`)
+│   ├── castforge-ir/      # Forbids unsafe; SlotMap SSA IR, parser, TensorStore, formats
+│   ├── castforge-serving/ # Forbids unsafe; opt-in KV-cache codecs & AES-GCM/HKDF utils
+│   └── castforge-capi/    # Standalone C-ABI shared/static library (`cdylib` / `staticlib`)
+├── include/               # C/C++ header (`castforge.h`)
+├── bindings/python/       # Zero-dependency Python ctypes SDK (`castforge.py`)
+├── config/                # Pass catalog (`passes.toml`) & hardware profiles (`targets.toml`)
+├── docs/                  # Architecture (`DESIGN.md`) and pass reference (`PASSES.md`)
+├── examples/              # Sample `.mlir` workloads and pipeline configs
+├── fuzz/                  # 4 `libfuzzer-sys` fuzz targets (MLIR, GGUF, ONNX, SafeTensors)
+├── tests/                 # 13 integration, CLI E2E, negative, and scaling test suites
+└── benches/               # Compiler micro-benchmark suite (`compiler_bench.rs`)
 ```
 
 ## Documentation
 
-- [**Architecture & Design (`docs/DESIGN.md`)**](docs/DESIGN.md): Dual-Plane IR, static memory
+- [**Architecture & Design (`docs/DESIGN.md`)**](docs/DESIGN.md) — Dual-Plane IR, static memory
   planning, polyhedral Loop IR, and backend codegen architecture.
-- [**Pass Reference (`docs/PASSES.md`)**](docs/PASSES.md): Detailed guide to all 116 composite and
-  leaf optimization passes.
+- [**Pass Reference (`docs/PASSES.md`)**](docs/PASSES.md) — Guide to all 120 passes (`4` presets,
+  `20` composites, `96` leaves), tier classifications, and options.
 - [**Contributing (`CONTRIBUTING.md`)**](CONTRIBUTING.md) &
-  [**Security Policy (`SECURITY.md`)**](SECURITY.md).
+  [**Security Policy (`SECURITY.md`)**](SECURITY.md) — Development workflow, CI checks, and
+  vulnerability reporting.
+
+## License
+
+Dual-licensed under either [**MIT**](LICENSE-MIT) or [**Apache-2.0**](LICENSE-APACHE), at your
+option.
+
+[ci-badge]: https://github.com/sungdomo/CastForge/actions/workflows/ci.yml/badge.svg
+[ci-url]: https://github.com/sungdomo/CastForge/actions/workflows/ci.yml
+[rust-badge]: https://img.shields.io/badge/Rust-1.88%2B-DEA584?logo=rust&logoColor=white
+[rust-url]: https://www.rust-lang.org
+[license-badge]: https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue
+[license-url]: LICENSE-MIT
+[safety-badge]: https://img.shields.io/badge/unsafe-forbidden%20(IR)-brightgreen
+[safety-url]: crates/castforge-ir/src/lib.rs
