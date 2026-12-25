@@ -714,3 +714,111 @@ module @square_block {
     let prof_rep = verify_module_numerics(&base, &prof_mod, 1e-5).expect("verify prof_mod");
     assert!(prof_rep.passed);
 }
+
+#[test]
+fn test_streaming_literal_writers_match_formatters() {
+    use castforge::codegen::{
+        format_c_f32, format_rust_f32, format_wgsl_f32, write_c_f32, write_rust_f32, write_wgsl_f32,
+    };
+
+    let cases = [
+        0.0_f32,
+        -0.0_f32,
+        1.5_f32,
+        -1e-7_f32,
+        42.0_f32,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for v in cases {
+        let mut c_buf = String::new();
+        write_c_f32(&mut c_buf, v).expect("write_c_f32");
+        assert_eq!(c_buf, format_c_f32(v));
+
+        let mut r_buf = String::new();
+        write_rust_f32(&mut r_buf, v).expect("write_rust_f32");
+        assert_eq!(r_buf, format_rust_f32(v));
+
+        let mut w_buf = String::new();
+        write_wgsl_f32(&mut w_buf, v).expect("write_wgsl_f32");
+        assert_eq!(w_buf, format_wgsl_f32(v));
+    }
+}
+
+#[test]
+fn test_compact_const_array_initializers_across_targets() {
+    use castforge::codegen::{
+        LoopPass, OptimizeLoopIrPass, emit_c_from_loop_ir, emit_rust_from_loop_ir, lower_to_loop_ir,
+    };
+
+    let mlir = r#"
+module @dense_const_compact {
+  func.func @forward(%x: tensor<8xf32>) -> tensor<8xf32> {
+    %c = stablehlo.constant dense<[1.25, -2.5, 0.0, 3.75, -0.5, 4.0, 1.0, -1.0]> : tensor<8xf32>
+    %y = stablehlo.add %x, %c : tensor<8xf32>
+    func.return %y : tensor<8xf32>
+  }
+}
+"#;
+    let module = parse_mlir(mlir).expect("parse dense_const_compact");
+
+    // CUDA, MSL, HIP, OpenCL: compact const array + copy loop, no unrolled scalar assignments
+    for target in [
+        CodegenTarget::Cuda,
+        CodegenTarget::Msl,
+        CodegenTarget::Hip,
+        CodegenTarget::OpenCl,
+    ] {
+        let code = generate_code(&module, target).expect("emit gpu target");
+        assert!(
+            code.contains("const float _cf_data[8] = { 1.25f, -2.5f"),
+            "missing compact array in {target:?}:\n{code}"
+        );
+        assert!(
+            code.contains("for (int _ci = 0; _ci < 8; ++_ci)"),
+            "missing compact copy loop in {target:?}:\n{code}"
+        );
+        assert!(
+            !code.contains("[0] = 1.25f;") && !code.contains("[1] = -2.5f;"),
+            "found unrolled scalar assignment in {target:?}:\n{code}"
+        );
+    }
+
+    // WGSL: compact array constructor + u32 copy loop, no unrolled scalar assignments
+    let wgsl = generate_code(&module, CodegenTarget::Wgsl).expect("emit wgsl");
+    assert!(
+        wgsl.contains("var _cf_data: array<f32, 8> = array<f32, 8>(1.25, -2.5"),
+        "missing compact WGSL array:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("for (var _ci: u32 = 0u; _ci < 8u; _ci = _ci + 1u)"),
+        "missing compact WGSL copy loop:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("[0u] = 1.25;") && !wgsl.contains("[1u] = -2.5;"),
+        "found unrolled WGSL scalar assignment:\n{wgsl}"
+    );
+
+    // Loop-IR C99: static const array + memcpy + #include <string.h>
+    let cfg = TargetConfig::default();
+    let lm = lower_to_loop_ir(&module, &cfg);
+    let c_loop = emit_c_from_loop_ir(&lm).expect("emit c loop ir");
+    assert!(c_loop.contains("#include <string.h>"));
+    assert!(c_loop.contains("static const float _cf_data[8] = { 1.25f, -2.5f"));
+    assert!(c_loop.contains("memcpy("));
+    assert!(!c_loop.contains("[0] = 1.25f;"));
+
+    // Loop-IR Rust (non-arena and arena-optimized): static array + copy_from_slice
+    let rust_loop = emit_rust_from_loop_ir(&lm).expect("emit rust loop ir");
+    assert!(rust_loop.contains("static _CF_DATA: [f32; 8] = [1.25_f32, -2.5_f32"));
+    assert!(rust_loop.contains(".copy_from_slice(&_CF_DATA);"));
+    assert!(!rust_loop.contains("[0] = 1.25_f32;"));
+
+    let mut lm_opt = lm.clone();
+    OptimizeLoopIrPass::default().run(&mut lm_opt);
+    let rust_arena = emit_rust_from_loop_ir(&lm_opt).expect("emit rust arena loop ir");
+    assert!(rust_arena.contains("static _CF_DATA: [f32; 8] = [1.25_f32, -2.5_f32"));
+    assert!(rust_arena.contains(".copy_from_slice(&_CF_DATA);"));
+    assert!(!rust_arena.contains("cf_arena[0] = 1.25_f32;"));
+}

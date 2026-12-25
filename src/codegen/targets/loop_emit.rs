@@ -7,10 +7,12 @@
 
 use crate::codegen::{
     STACK_ARENA_MAX_ELEMS, format_c_f32, format_rust_f32, format_wgsl_f32, sanitize_comment,
+    write_c_f32, write_rust_f32, write_wgsl_f32,
 };
 use crate::ir::tensor_store::{f32_to_bf16_bits, f32_to_f16_bits};
 use crate::ir::{
-    BinaryLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopDType, LoopExpr, LoopStmt, UnaryLoopOp,
+    BinaryLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopDType, LoopExpr, LoopModule, LoopStmt,
+    UnaryLoopOp,
 };
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -319,6 +321,15 @@ pub fn emit_half_conversion_helpers(
     Ok(())
 }
 
+fn write_f32_lit(out: &mut String, v: f32, dialect: LoopDialect) -> Result<()> {
+    match dialect {
+        LoopDialect::Rust => write_rust_f32(out, v)?,
+        LoopDialect::Wgsl => write_wgsl_f32(out, v)?,
+        _ => write_c_f32(out, v)?,
+    }
+    Ok(())
+}
+
 fn format_f32_lit(v: f32, dialect: LoopDialect) -> String {
     match dialect {
         LoopDialect::Rust => format_rust_f32(v),
@@ -327,89 +338,106 @@ fn format_f32_lit(v: f32, dialect: LoopDialect) -> String {
     }
 }
 
-fn format_f64_lit(v: f64, dialect: LoopDialect) -> String {
+fn write_f64_lit(out: &mut String, v: f64, dialect: LoopDialect) -> Result<()> {
     if !v.is_finite() {
-        return match dialect {
+        let s = match dialect {
             LoopDialect::Rust => {
                 if v.is_nan() {
-                    "f64::NAN".to_string()
+                    "f64::NAN"
                 } else if v.is_sign_positive() {
-                    "f64::INFINITY".to_string()
+                    "f64::INFINITY"
                 } else {
-                    "f64::NEG_INFINITY".to_string()
+                    "f64::NEG_INFINITY"
                 }
             }
             _ => {
                 if v.is_nan() {
-                    "NAN".to_string()
+                    "NAN"
                 } else if v.is_sign_positive() {
-                    "INFINITY".to_string()
+                    "INFINITY"
                 } else {
-                    "-INFINITY".to_string()
+                    "-INFINITY"
                 }
             }
         };
+        out.push_str(s);
+        return Ok(());
     }
-    let s = if v.fract() == 0.0 && v.abs() < 1e15 {
-        format!("{v:.1}")
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        write!(out, "{v:.1}")?;
     } else {
-        format!("{v:?}")
-    };
-    match dialect {
-        LoopDialect::Rust => format!("{s}_f64"),
-        _ => s,
+        write!(out, "{v:?}")?;
     }
+    if matches!(dialect, LoopDialect::Rust) {
+        out.push_str("_f64");
+    }
+    Ok(())
 }
 
-fn format_int_lit(v: i64, dt: LoopDType, dialect: LoopDialect) -> String {
+fn format_f64_lit(v: f64, dialect: LoopDialect) -> String {
+    let mut out = String::with_capacity(24);
+    let _ = write_f64_lit(&mut out, v, dialect);
+    out
+}
+
+fn write_int_lit(out: &mut String, v: i64, dt: LoopDType, dialect: LoopDialect) -> Result<()> {
     if dt == LoopDType::Bool {
-        return match dialect {
+        let s = match dialect {
             LoopDialect::Wgsl => {
                 if v != 0 {
-                    "1u".to_string()
+                    "1u"
                 } else {
-                    "0u".to_string()
+                    "0u"
                 }
             }
             _ => {
                 if v != 0 {
-                    "true".to_string()
+                    "true"
                 } else {
-                    "false".to_string()
+                    "false"
                 }
             }
         };
+        out.push_str(s);
+        return Ok(());
     }
     let ty = target_type_name(dt, dialect);
     match dialect {
         LoopDialect::Rust => {
             if dt.is_unsigned_int() {
-                format!("{}_{ty}", v.max(0))
+                write!(out, "{}_{ty}", v.max(0))?;
             } else {
-                format!("{v}_{ty}")
+                write!(out, "{v}_{ty}")?;
             }
         }
         LoopDialect::Wgsl => {
             if dt.is_unsigned_int() {
-                format!("{}u", v.max(0))
+                write!(out, "{}u", v.max(0))?;
             } else {
-                format!("i32({v})")
+                write!(out, "i32({v})")?;
             }
         }
         _ => {
             if dt == LoopDType::I64 {
                 if v == i64::MIN {
-                    "(-9223372036854775807LL - 1LL)".to_string()
+                    out.push_str("(-9223372036854775807LL - 1LL)");
                 } else {
-                    format!("{v}LL")
+                    write!(out, "{v}LL")?;
                 }
             } else if dt == LoopDType::U64 {
-                format!("{}ULL", v.max(0))
+                write!(out, "{}ULL", v.max(0))?;
             } else {
-                format!("(({ty}){v})")
+                write!(out, "(({ty}){v})")?;
             }
         }
     }
+    Ok(())
+}
+
+fn format_int_lit(v: i64, dt: LoopDType, dialect: LoopDialect) -> String {
+    let mut out = String::with_capacity(24);
+    let _ = write_int_lit(&mut out, v, dt, dialect);
+    out
 }
 
 fn index_needs_signed(expr: &IndexExpr) -> bool {
@@ -1235,45 +1263,275 @@ pub fn stmts_use_heap_alloc(stmts: &[LoopStmt]) -> bool {
     })
 }
 
-fn render_const_elem_lit(
+/// Checks whether a slice of statements emits any dense constant fill (needing `memcpy` in C99).
+pub fn stmts_use_dense_const_fill(stmts: &[LoopStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        LoopStmt::ConstFill { values, .. } => match values {
+            ConstFillValues::Dense(v) => !v.is_empty(),
+            ConstFillValues::DenseF64(v) => !v.is_empty(),
+            ConstFillValues::DenseInt(v) => !v.is_empty(),
+            _ => false,
+        },
+        LoopStmt::For { body, .. } => stmts_use_dense_const_fill(body),
+        LoopStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_use_dense_const_fill(then_body) || stmts_use_dense_const_fill(else_body),
+        _ => false,
+    })
+}
+
+fn count_loop_stmt_stats(stmts: &[LoopStmt]) -> (usize, usize) {
+    let mut dense_elems = 0usize;
+    let mut stmt_count = 0usize;
+    for stmt in stmts {
+        stmt_count = stmt_count.saturating_add(1);
+        match stmt {
+            LoopStmt::ConstFill { values, .. } => {
+                let n = match values {
+                    ConstFillValues::Dense(v) => v.len(),
+                    ConstFillValues::DenseF64(v) => v.len(),
+                    ConstFillValues::DenseInt(v) => v.len(),
+                    _ => 0,
+                };
+                dense_elems = dense_elems.saturating_add(n);
+            }
+            LoopStmt::For { body, .. } => {
+                let (d, s) = count_loop_stmt_stats(body);
+                dense_elems = dense_elems.saturating_add(d);
+                stmt_count = stmt_count.saturating_add(s);
+            }
+            LoopStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let (d1, s1) = count_loop_stmt_stats(then_body);
+                let (d2, s2) = count_loop_stmt_stats(else_body);
+                dense_elems = dense_elems.saturating_add(d1).saturating_add(d2);
+                stmt_count = stmt_count.saturating_add(s1).saturating_add(s2);
+            }
+            _ => {}
+        }
+    }
+    (dense_elems, stmt_count)
+}
+
+/// Estimates an initial `String` capacity for emitting source code from `loop_mod`.
+pub fn estimate_loop_module_output_capacity(loop_mod: &LoopModule) -> usize {
+    const MAX_OUTPUT_CAPACITY_ESTIMATE: usize = 16 * 1024 * 1024;
+    let mut dense_elems = 0usize;
+    let mut stmt_count = 0usize;
+    for kernel in &loop_mod.kernels {
+        let (d, s) = count_loop_stmt_stats(&kernel.body);
+        dense_elems = dense_elems.saturating_add(d);
+        stmt_count = stmt_count.saturating_add(s);
+    }
+    dense_elems
+        .saturating_mul(16)
+        .saturating_add(stmt_count.saturating_mul(128))
+        .saturating_add(4096)
+        .min(MAX_OUTPUT_CAPACITY_ESTIMATE)
+}
+
+fn write_const_elem_lit(
+    out: &mut String,
     f32_val: Option<f32>,
     f64_val: Option<f64>,
     int_val: Option<i64>,
     dst_dt: LoopDType,
     dialect: LoopDialect,
-) -> String {
+) -> Result<()> {
     match dst_dt {
         LoopDType::F64 => {
             let v = f64_val.unwrap_or_else(|| f32_val.unwrap_or(0.0) as f64);
             if matches!(dialect, LoopDialect::Wgsl | LoopDialect::Msl) {
-                format_f32_lit(v as f32, dialect)
+                write_f32_lit(out, v as f32, dialect)
             } else {
-                format_f64_lit(v, dialect)
+                write_f64_lit(out, v, dialect)
             }
         }
         LoopDType::F16 => {
             let v = f32_val.unwrap_or_else(|| f64_val.unwrap_or(0.0) as f32);
             match dialect {
-                LoopDialect::Wgsl => format_wgsl_f32(v),
-                LoopDialect::Msl => format!("half({})", format_c_f32(v)),
-                LoopDialect::Rust => format!("0x{:04x}_u16", f32_to_f16_bits(v)),
-                _ => format!("0x{:04x}u", f32_to_f16_bits(v)),
+                LoopDialect::Wgsl => {
+                    write_wgsl_f32(out, v)?;
+                    Ok(())
+                }
+                LoopDialect::Msl => {
+                    out.push_str("half(");
+                    write_c_f32(out, v)?;
+                    out.push(')');
+                    Ok(())
+                }
+                LoopDialect::Rust => {
+                    write!(out, "0x{:04x}_u16", f32_to_f16_bits(v))?;
+                    Ok(())
+                }
+                _ => {
+                    write!(out, "0x{:04x}u", f32_to_f16_bits(v))?;
+                    Ok(())
+                }
             }
         }
         LoopDType::BF16 => {
             let v = f32_val.unwrap_or_else(|| f64_val.unwrap_or(0.0) as f32);
             match dialect {
-                LoopDialect::Wgsl => format_wgsl_f32(v),
-                LoopDialect::Rust => format!("0x{:04x}_u16", f32_to_bf16_bits(v)),
-                _ => format!("0x{:04x}u", f32_to_bf16_bits(v)),
+                LoopDialect::Wgsl => {
+                    write_wgsl_f32(out, v)?;
+                    Ok(())
+                }
+                LoopDialect::Rust => {
+                    write!(out, "0x{:04x}_u16", f32_to_bf16_bits(v))?;
+                    Ok(())
+                }
+                _ => {
+                    write!(out, "0x{:04x}u", f32_to_bf16_bits(v))?;
+                    Ok(())
+                }
             }
         }
         dt if dt.is_int() || dt == LoopDType::Bool => {
             let v = int_val.unwrap_or_else(|| f32_val.unwrap_or(0.0) as i64);
-            format_int_lit(v, dt, dialect)
+            write_int_lit(out, v, dt, dialect)
         }
-        _ => format_f32_lit(f32_val.unwrap_or(0.0), dialect),
+        _ => write_f32_lit(out, f32_val.unwrap_or(0.0), dialect),
     }
+}
+
+fn emit_dense_const_array<F>(
+    out: &mut String,
+    pad: &str,
+    dst: &str,
+    len: usize,
+    dst_dt: LoopDType,
+    dialect: LoopDialect,
+    mut write_elem: F,
+) -> Result<()>
+where
+    F: FnMut(&mut String, usize) -> Result<()>,
+{
+    if len == 0 {
+        return Ok(());
+    }
+    let ty = target_type_name(dst_dt, dialect);
+    if matches!(dialect, LoopDialect::Wgsl) {
+        const WGSL_CHUNK_ELEMS: usize = 1024;
+        let tmp_name = if dst == "_cf_data" {
+            "_cf_const_data"
+        } else {
+            "_cf_data"
+        };
+        let mut offset = 0usize;
+        while offset < len {
+            let chunk_len = (len - offset).min(WGSL_CHUNK_ELEMS);
+            writeln!(out, "{pad}{{")?;
+            write!(
+                out,
+                "{pad}    var {tmp_name}: array<{ty}, {chunk_len}> = array<{ty}, {chunk_len}>("
+            )?;
+            for i in 0..chunk_len {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_elem(out, offset + i)?;
+            }
+            writeln!(out, ");")?;
+            if offset == 0 {
+                writeln!(
+                    out,
+                    "{pad}    for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
+                     _ci = _ci + 1u) {{ {dst}[_ci] = {tmp_name}[_ci]; }}"
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "{pad}    for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
+                     _ci = _ci + 1u) {{ {dst}[{offset}u + _ci] = {tmp_name}[_ci]; }}"
+                )?;
+            }
+            writeln!(out, "{pad}}}")?;
+            offset += chunk_len;
+        }
+        return Ok(());
+    }
+    let tmp_name = if dst == "_cf_data" {
+        "_cf_const_data"
+    } else {
+        "_cf_data"
+    };
+    let rust_tmp_name = if dst == "_CF_DATA" {
+        "_CF_CONST_DATA"
+    } else {
+        "_CF_DATA"
+    };
+    match dialect {
+        LoopDialect::Rust => {
+            writeln!(out, "{pad}{{")?;
+            write!(out, "{pad}    static {rust_tmp_name}: [{ty}; {len}] = [")?;
+            for i in 0..len {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_elem(out, i)?;
+            }
+            writeln!(out, "];")?;
+            writeln!(
+                out,
+                "{pad}    {dst}[..{len}].copy_from_slice(&{rust_tmp_name});"
+            )?;
+            writeln!(out, "{pad}}}")?;
+        }
+        LoopDialect::C99 => {
+            writeln!(out, "{pad}{{")?;
+            write!(out, "{pad}    static const {ty} {tmp_name}[{len}] = {{ ")?;
+            for i in 0..len {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_elem(out, i)?;
+            }
+            writeln!(out, " }};")?;
+            writeln!(
+                out,
+                "{pad}    memcpy({dst}, {tmp_name}, sizeof({tmp_name}));"
+            )?;
+            writeln!(out, "{pad}}}")?;
+        }
+        _ => {
+            const GPU_C_CHUNK_ELEMS: usize = 1024;
+            let mut offset = 0usize;
+            while offset < len {
+                let chunk_len = (len - offset).min(GPU_C_CHUNK_ELEMS);
+                writeln!(out, "{pad}{{")?;
+                write!(out, "{pad}    const {ty} {tmp_name}[{chunk_len}] = {{ ")?;
+                for i in 0..chunk_len {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_elem(out, offset + i)?;
+                }
+                writeln!(out, " }};")?;
+                if offset == 0 {
+                    writeln!(
+                        out,
+                        "{pad}    for (int _ci = 0; _ci < {chunk_len}; ++_ci) \
+                         {{ {dst}[_ci] = {tmp_name}[_ci]; }}"
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "{pad}    for (int _ci = 0; _ci < {chunk_len}; ++_ci) \
+                         {{ {dst}[{offset} + _ci] = {tmp_name}[_ci]; }}"
+                    )?;
+                }
+                writeln!(out, "{pad}}}")?;
+                offset += chunk_len;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn emit_const_fill_elems(
@@ -1286,82 +1544,68 @@ fn emit_const_fill_elems(
 ) -> Result<()> {
     match values {
         ConstFillValues::Splat { value, len } => {
-            let lit = render_const_elem_lit(Some(*value), None, None, dst_dt, dialect);
-            emit_const_splat_loop(out, pad, dst, *len, &lit, dialect)
+            emit_const_splat_loop(out, pad, dst, *len, dialect, |buf| {
+                write_const_elem_lit(buf, Some(*value), None, None, dst_dt, dialect)
+            })
         }
         ConstFillValues::SplatF64 { value, len } => {
-            let lit = render_const_elem_lit(None, Some(*value), None, dst_dt, dialect);
-            emit_const_splat_loop(out, pad, dst, *len, &lit, dialect)
+            emit_const_splat_loop(out, pad, dst, *len, dialect, |buf| {
+                write_const_elem_lit(buf, None, Some(*value), None, dst_dt, dialect)
+            })
         }
         ConstFillValues::SplatInt { value, len } => {
-            let lit = render_const_elem_lit(None, None, Some(*value), dst_dt, dialect);
-            emit_const_splat_loop(out, pad, dst, *len, &lit, dialect)
+            emit_const_splat_loop(out, pad, dst, *len, dialect, |buf| {
+                write_const_elem_lit(buf, None, None, Some(*value), dst_dt, dialect)
+            })
         }
         ConstFillValues::Dense(vals) => {
-            for (i, &v) in vals.iter().enumerate() {
-                let lit = render_const_elem_lit(Some(v), None, None, dst_dt, dialect);
-                let idx = if matches!(dialect, LoopDialect::Wgsl) {
-                    format!("{i}u")
-                } else {
-                    format!("{i}")
-                };
-                writeln!(out, "{pad}{dst}[{idx}] = {lit};")?;
-            }
-            Ok(())
+            emit_dense_const_array(out, pad, dst, vals.len(), dst_dt, dialect, |buf, i| {
+                write_const_elem_lit(buf, Some(vals[i]), None, None, dst_dt, dialect)
+            })
         }
         ConstFillValues::DenseF64(vals) => {
-            for (i, &v) in vals.iter().enumerate() {
-                let lit = render_const_elem_lit(None, Some(v), None, dst_dt, dialect);
-                let idx = if matches!(dialect, LoopDialect::Wgsl) {
-                    format!("{i}u")
-                } else {
-                    format!("{i}")
-                };
-                writeln!(out, "{pad}{dst}[{idx}] = {lit};")?;
-            }
-            Ok(())
+            emit_dense_const_array(out, pad, dst, vals.len(), dst_dt, dialect, |buf, i| {
+                write_const_elem_lit(buf, None, Some(vals[i]), None, dst_dt, dialect)
+            })
         }
         ConstFillValues::DenseInt(vals) => {
-            for (i, &v) in vals.iter().enumerate() {
-                let lit = render_const_elem_lit(None, None, Some(v), dst_dt, dialect);
-                let idx = if matches!(dialect, LoopDialect::Wgsl) {
-                    format!("{i}u")
-                } else {
-                    format!("{i}")
-                };
-                writeln!(out, "{pad}{dst}[{idx}] = {lit};")?;
-            }
-            Ok(())
+            emit_dense_const_array(out, pad, dst, vals.len(), dst_dt, dialect, |buf, i| {
+                write_const_elem_lit(buf, None, None, Some(vals[i]), dst_dt, dialect)
+            })
         }
     }
 }
 
-fn emit_const_splat_loop(
+fn emit_const_splat_loop<F>(
     out: &mut String,
     pad: &str,
     dst: &str,
     len: usize,
-    lit: &str,
     dialect: LoopDialect,
-) -> Result<()> {
+    write_lit: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut String) -> Result<()>,
+{
     match dialect {
         LoopDialect::Rust => {
-            writeln!(out, "{pad}for _ci in 0..{len} {{ {dst}[_ci] = {lit}; }}")?;
+            write!(out, "{pad}for _ci in 0..{len} {{ {dst}[_ci] = ")?;
         }
         LoopDialect::Wgsl => {
-            writeln!(
+            write!(
                 out,
-                "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
-                 {{ {dst}[_ci] = {lit}; }}"
+                "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) {{ {dst}[_ci] = "
             )?;
         }
         _ => {
-            writeln!(
+            write!(
                 out,
-                "{pad}for (int _ci = 0; _ci < {len}; ++_ci) {{ {dst}[_ci] = {lit}; }}"
+                "{pad}for (int _ci = 0; _ci < {len}; ++_ci) {{ {dst}[_ci] = "
             )?;
         }
     }
+    write_lit(out)?;
+    writeln!(out, "; }}")?;
     Ok(())
 }
 

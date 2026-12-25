@@ -12,9 +12,10 @@ use crate::codegen::{
     DotGeneralPlan, GemmLoopOrder, Im2ColParams, MAX_INLINE_CONST_ELEMS, MatmulEpilogue,
     STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig, broadcast_in_dim_index_expr,
     build_function_memory_plan, build_memory_plan, compute_strides, conv2d_params,
-    dot_general_plan, format_c_f32, im2col_params, matmul_dims_ex, packed_rhs_index_expr,
-    parse_matmul_epilogue, reduce_non_trailing_index_expr, reverse_index_expr, sanitize_ident,
-    scatter_update_kind, tensor_len, tensor_shape_dims, value_ident,
+    dot_general_plan, estimate_module_output_capacity, format_c_f32, im2col_params, matmul_dims_ex,
+    packed_rhs_index_expr, parse_matmul_epilogue, reduce_non_trailing_index_expr,
+    reverse_index_expr, sanitize_ident, scatter_update_kind, tensor_len, tensor_shape_dims,
+    value_ident, write_c_f32,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -56,8 +57,8 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
     }
     let mod_cfg = base_cfg.with_module_attributes(module);
     let config = &mod_cfg;
-    let mut out = String::new();
     let plan = build_memory_plan(module);
+    let mut out = String::with_capacity(estimate_module_output_capacity(module));
     let funcs = module.functions();
     let needs_stdlib = funcs.iter().any(|&fn_op_id| {
         let fn_plan = build_function_memory_plan(module, fn_op_id);
@@ -409,12 +410,14 @@ fn emit_c_func(
                     bail!("Unresolved external weight resource `{key}`");
                 }
                 let q_vals = resolved.unwrap_or_else(|| vec![0; res_len]);
-                let elems: Vec<String> = q_vals.iter().map(|v| v.to_string()).collect();
-                writeln!(
-                    out,
-                    "    static const int8_t {res_name}[{res_len}] = {{ {} }};",
-                    elems.join(", ")
-                )?;
+                write!(out, "    static const int8_t {res_name}[{res_len}] = {{ ")?;
+                for (i, &v) in q_vals.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write!(out, "{v}")?;
+                }
+                writeln!(out, " }};")?;
             } else {
                 let resolved =
                     val_attr.and_then(|a| module.tensor_store.resolve_f32_attr(a, res_len));
@@ -424,12 +427,14 @@ fn emit_c_func(
                     bail!("Unresolved external weight resource `{key}`");
                 }
                 let vals = resolved.unwrap_or_else(|| vec![0.0; res_len]);
-                let elems: Vec<String> = vals.iter().map(|v| format_c_f32(*v)).collect();
-                writeln!(
-                    out,
-                    "    static const float {res_name}[{res_len}] = {{ {} }};",
-                    elems.join(", ")
-                )?;
+                write!(out, "    static const float {res_name}[{res_len}] = {{ ")?;
+                for (i, &v) in vals.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_c_f32(out, v)?;
+                }
+                writeln!(out, " }};")?;
             }
             continue;
         }
