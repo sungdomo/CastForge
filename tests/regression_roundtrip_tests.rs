@@ -369,7 +369,7 @@ fn test_commit3_gguf_hf_loopir_cuda_and_pass_fixes() {
     };
     use castforge::ir::{
         DType, Dim, Module, TensorBacking, TensorEntry, TensorType, export_gguf_bytes,
-        import_gguf_bytes, import_hf_config_json, print_mlir,
+        import_gguf_bytes, import_hf_config_json_with_options, print_mlir,
     };
     use castforge::passes::{
         AutodiffPass, DecomposeCompositesPass, InstrumentProfilingPass, Pass, SmoothQuantizePass,
@@ -413,13 +413,21 @@ fn test_commit3_gguf_hf_loopir_cuda_and_pass_fixes() {
     );
 
     // 2. HF config.json uses real SDPA + SiLU and rejects 0 or >256 layers
-    let bad_hf_zero = r#"{"hidden_size": 4, "intermediate_size": 8, "num_hidden_layers": 0}"#;
-    assert!(import_hf_config_json(bad_hf_zero, None).is_err());
-    let bad_hf_huge = r#"{"hidden_size": 4, "intermediate_size": 8, "num_hidden_layers": 300}"#;
-    assert!(import_hf_config_json(bad_hf_huge, None).is_err());
-    let hf_ok =
-        r#"{"hidden_size": 4, "intermediate_size": 8, "num_hidden_layers": 1, "seq_len": 2}"#;
-    let hf_mod = import_hf_config_json(hf_ok, None).expect("import hf ok");
+    let bad_hf_zero = concat!(
+        r#"{"model_type": "llama", "hidden_size": 4, "intermediate_size": 8, "#,
+        r#""num_hidden_layers": 0, "num_attention_heads": 2}"#
+    );
+    assert!(import_hf_config_json_with_options(bad_hf_zero, None, true).is_err());
+    let bad_hf_huge = concat!(
+        r#"{"model_type": "llama", "hidden_size": 4, "intermediate_size": 8, "#,
+        r#""num_hidden_layers": 300, "num_attention_heads": 2}"#
+    );
+    assert!(import_hf_config_json_with_options(bad_hf_huge, None, true).is_err());
+    let hf_ok = concat!(
+        r#"{"model_type": "llama", "hidden_size": 4, "intermediate_size": 8, "#,
+        r#""num_hidden_layers": 1, "num_attention_heads": 2, "seq_len": 2}"#
+    );
+    let hf_mod = import_hf_config_json_with_options(hf_ok, None, true).expect("import hf ok");
     let hf_ir = print_mlir(&hf_mod);
     assert!(hf_ir.contains("stablehlo.transpose"));
     assert!(hf_ir.contains("stablehlo.logistic"));

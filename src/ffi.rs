@@ -1305,16 +1305,42 @@ mod tests {
             let _ = std::fs::remove_file(path);
         }
 
-        // HuggingFace config.json import
+        // HuggingFace config.json + model.safetensors import (strict real-weight loading)
+        let hf_dir = std::env::temp_dir().join(format!("castforge_ffi_hf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&hf_dir);
+        std::fs::create_dir_all(&hf_dir).expect("mkdir hf_dir");
+        let hf_cfg_path = hf_dir.join("config.json");
         std::fs::write(
-            &hf_path,
+            &hf_cfg_path,
             concat!(
                 r#"{"model_type":"llama","hidden_size":4,"intermediate_size":8,"#,
                 r#""num_hidden_layers":1,"num_attention_heads":2,"seq_len":2}"#,
             ),
         )
         .expect("write hf config");
-        let hf_c = CString::new(hf_path.to_string_lossy().as_ref()).expect("hf path");
+        let mut hf_store = crate::ir::TensorStore::new();
+        let t44 = crate::ir::TensorType::static_shape(&[4, 4], crate::ir::DType::F32);
+        let t48 = crate::ir::TensorType::static_shape(&[4, 8], crate::ir::DType::F32);
+        let t84 = crate::ir::TensorType::static_shape(&[8, 4], crate::ir::DType::F32);
+        for (name, ty, n) in [
+            ("model.layers.0.self_attn.q_proj.weight", &t44, 16),
+            ("model.layers.0.self_attn.k_proj.weight", &t44, 16),
+            ("model.layers.0.self_attn.v_proj.weight", &t44, 16),
+            ("model.layers.0.self_attn.o_proj.weight", &t44, 16),
+            ("model.layers.0.mlp.gate_proj.weight", &t48, 32),
+            ("model.layers.0.mlp.up_proj.weight", &t48, 32),
+            ("model.layers.0.mlp.down_proj.weight", &t84, 32),
+        ] {
+            hf_store.insert(crate::ir::TensorEntry::from_f32(
+                name,
+                ty.clone(),
+                vec![0.1; n],
+            ));
+        }
+        hf_store
+            .save_safetensors_file(hf_dir.join("model.safetensors"))
+            .expect("save hf model.safetensors");
+        let hf_c = CString::new(hf_cfg_path.to_string_lossy().as_ref()).expect("hf path");
         let hf_fmt = CString::new("hf_config").expect("hf fmt");
         let mut hf_mlir: *mut c_char = std::ptr::null_mut();
         let mut hf_err: *mut c_char = std::ptr::null_mut();
@@ -1332,6 +1358,8 @@ mod tests {
         assert!(hf_err.is_null());
         let hf_text = take_c_string(hf_mlir);
         assert!(hf_text.contains("func.func"));
+        assert!(hf_text.contains("dense_resource<"));
+        let _ = std::fs::remove_dir_all(&hf_dir);
         let _ = std::fs::remove_file(&hf_path);
 
         // Invalid UTF-8 & null guard on import/export

@@ -6,7 +6,7 @@ use castforge::codegen::{
     analyze_module_cost_with_roofline, build_memory_plan, generate_code_with_config,
     lower_to_loop_ir,
 };
-use castforge::ir::import_hf_config_json;
+use castforge::ir::import_hf_config_json_with_options;
 use castforge::passes::{PassManager, PassRegistry};
 use std::time::Instant;
 
@@ -38,8 +38,10 @@ fn test_multi_layer_transformer_compile_scaling_and_arena_compression() {
     let cfg_4l = build_llama_config_json(4, 64, 128);
     let cfg_12l = build_llama_config_json(12, 64, 128);
 
-    let mut mod_4l = import_hf_config_json(&cfg_4l, None).expect("import 4-layer LLaMA");
-    let mut mod_12l = import_hf_config_json(&cfg_12l, None).expect("import 12-layer LLaMA");
+    let mut mod_4l =
+        import_hf_config_json_with_options(&cfg_4l, None, true).expect("import 4-layer LLaMA");
+    let mut mod_12l =
+        import_hf_config_json_with_options(&cfg_12l, None, true).expect("import 12-layer LLaMA");
 
     let ops_before_4l = mod_4l.live_ops().len();
     let ops_before_12l = mod_12l.live_ops().len();

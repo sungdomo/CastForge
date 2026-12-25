@@ -1717,3 +1717,161 @@ fn test_cli_import_sharded_hf_and_safetensors_index() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_strict_hf_onnx_and_gguf_diagnostics() {
+    use castforge::ir::{DType, Dim, TensorBacking, TensorEntry, TensorStore, TensorType};
+
+    let pid = std::process::id();
+    let base_dir = std::env::temp_dir().join(format!("castforge_cli_strict_{pid}"));
+    let _ = fs::remove_dir_all(&base_dir);
+    fs::create_dir_all(&base_dir).expect("create base_dir");
+
+    // 1. GPT-2 config.json -> exit code 1, names gpt2 and supported architectures
+    let gpt2_dir = base_dir.join("gpt2");
+    fs::create_dir_all(&gpt2_dir).expect("create gpt2_dir");
+    let gpt2_cfg_path = gpt2_dir.join("config.json");
+    fs::write(
+        &gpt2_cfg_path,
+        concat!(
+            r#"{"model_type":"gpt2","hidden_size":4,"intermediate_size":8,"#,
+            r#""num_hidden_layers":1,"num_attention_heads":2}"#
+        ),
+    )
+    .expect("write gpt2 config");
+    let gpt2_out = run_cli(
+        &["import", gpt2_cfg_path.to_str().expect("gpt2 path")],
+        None,
+    );
+    assert_eq!(gpt2_out.status.code(), Some(1));
+    let gpt2_stderr = String::from_utf8_lossy(&gpt2_out.stderr);
+    assert!(gpt2_stderr.contains("gpt2"), "stderr: {gpt2_stderr}");
+    assert!(gpt2_stderr.contains("llama"), "stderr: {gpt2_stderr}");
+    assert!(gpt2_stderr.contains("qwen2"), "stderr: {gpt2_stderr}");
+    assert!(gpt2_stderr.contains("mistral"), "stderr: {gpt2_stderr}");
+    assert!(gpt2_stderr.contains("deepseek_v2"), "stderr: {gpt2_stderr}");
+
+    // 2. HF config without weights -> fails by default, succeeds with --synthetic-weights
+    let synth_dir = base_dir.join("llama_no_weights");
+    fs::create_dir_all(&synth_dir).expect("create synth_dir");
+    let llama_cfg = concat!(
+        r#"{"model_type":"llama","hidden_size":4,"intermediate_size":8,"#,
+        r#""num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1}"#
+    );
+    fs::write(synth_dir.join("config.json"), llama_cfg).expect("write llama config");
+
+    let no_w_out = run_cli(&["import", synth_dir.to_str().expect("synth dir")], None);
+    assert_eq!(no_w_out.status.code(), Some(1));
+    let no_w_stderr = String::from_utf8_lossy(&no_w_out.stderr);
+    assert!(
+        no_w_stderr.contains("model.layers.0.self_attn.q_proj.weight"),
+        "stderr: {no_w_stderr}"
+    );
+
+    let synth_out = run_cli(
+        &[
+            "import",
+            synth_dir.to_str().expect("synth dir"),
+            "--synthetic-weights",
+        ],
+        None,
+    );
+    assert!(
+        synth_out.status.success(),
+        "synthetic import failed: {}",
+        String::from_utf8_lossy(&synth_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&synth_out.stderr).contains("--synthetic-weights"));
+    assert!(String::from_utf8_lossy(&synth_out.stdout).contains("module @hf_llama"));
+
+    // 3. Real HF checkpoint with GQA + I8 + sharded safetensors
+    let real_dir = base_dir.join("llama_real_sharded");
+    fs::create_dir_all(&real_dir).expect("create real_dir");
+    fs::write(real_dir.join("config.json"), llama_cfg).expect("write real config");
+    let mut shard1 = TensorStore::new();
+    shard1.insert(TensorEntry::from_f32(
+        "model.layers.0.self_attn.q_proj.weight",
+        TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32),
+        vec![1.5; 16],
+    ));
+    shard1.insert(TensorEntry::from_f32(
+        "model.layers.0.self_attn.k_proj.weight",
+        TensorType::new(vec![Dim::Static(2), Dim::Static(4)], DType::F32),
+        vec![2.25; 8],
+    ));
+    shard1.insert(TensorEntry {
+        name: "model.layers.0.self_attn.v_proj.weight".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2), Dim::Static(4)], DType::I8),
+        backing: TensorBacking::QuantizedI8 {
+            data: vec![7i8; 8],
+            scale: 0.5,
+            zero_point: 0,
+        },
+    });
+    shard1.insert(TensorEntry::from_f32(
+        "model.layers.0.self_attn.o_proj.weight",
+        TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32),
+        vec![1.75; 16],
+    ));
+    let mut shard2 = TensorStore::new();
+    shard2.insert(TensorEntry::from_f32(
+        "model.layers.0.mlp.gate_proj.weight",
+        TensorType::new(vec![Dim::Static(8), Dim::Static(4)], DType::F32),
+        vec![3.25; 32],
+    ));
+    shard2.insert(TensorEntry::from_f32(
+        "model.layers.0.mlp.up_proj.weight",
+        TensorType::new(vec![Dim::Static(8), Dim::Static(4)], DType::F32),
+        vec![4.25; 32],
+    ));
+    shard2.insert(TensorEntry::from_f32(
+        "model.layers.0.mlp.down_proj.weight",
+        TensorType::new(vec![Dim::Static(4), Dim::Static(8)], DType::F32),
+        vec![5.25; 32],
+    ));
+    shard1
+        .save_safetensors_file(real_dir.join("model-00001-of-00002.safetensors"))
+        .expect("save shard1");
+    shard2
+        .save_safetensors_file(real_dir.join("model-00002-of-00002.safetensors"))
+        .expect("save shard2");
+    let index_json = r#"{
+  "weight_map": {
+    "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00002.safetensors",
+    "model.layers.0.self_attn.k_proj.weight": "model-00001-of-00002.safetensors",
+    "model.layers.0.self_attn.v_proj.weight": "model-00001-of-00002.safetensors",
+    "model.layers.0.self_attn.o_proj.weight": "model-00001-of-00002.safetensors",
+    "model.layers.0.mlp.gate_proj.weight": "model-00002-of-00002.safetensors",
+    "model.layers.0.mlp.up_proj.weight": "model-00002-of-00002.safetensors",
+    "model.layers.0.mlp.down_proj.weight": "model-00002-of-00002.safetensors"
+  }
+}"#;
+    fs::write(real_dir.join("model.safetensors.index.json"), index_json)
+        .expect("write safetensors index");
+
+    let real_out = run_cli(&["import", real_dir.to_str().expect("real dir")], None);
+    assert!(
+        real_out.status.success(),
+        "real sharded import failed: {}",
+        String::from_utf8_lossy(&real_out.stderr)
+    );
+    let real_stdout = String::from_utf8_lossy(&real_out.stdout);
+    assert!(
+        real_stdout.contains("dense_resource<model.layers.0.self_attn.k_proj.weight>"),
+        "expected lazy dense_resource k_proj: {real_stdout}"
+    );
+    assert!(
+        real_stdout.contains("stablehlo.transpose"),
+        "expected lazy transpose for PyTorch [out, in] weights: {real_stdout}"
+    );
+    assert!(
+        real_stdout.contains("stablehlo.broadcast_in_dim"),
+        "expected lazy GQA head broadcast: {real_stdout}"
+    );
+    assert!(
+        real_stdout.contains("stablehlo.convert"),
+        "expected lazy dtype convert for i8 v_proj: {real_stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&base_dir);
+}

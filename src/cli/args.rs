@@ -530,6 +530,10 @@ pub enum Commands {
         /// Optional output `.safetensors` file to save imported TensorStore weights
         #[arg(long = "save-weights")]
         save_weights: Option<PathBuf>,
+
+        /// Generate deterministic synthetic weights when HuggingFace safetensors are absent
+        #[arg(long = "synthetic-weights")]
+        synthetic_weights: bool,
     },
 
     /// Export a CastForge MLIR module to an external model format (ONNX JSON, GGUF v3, SafeTensors)

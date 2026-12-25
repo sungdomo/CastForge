@@ -15,7 +15,8 @@ pub use gguf::{
     export_gguf_file, import_gguf_bytes, import_gguf_file,
 };
 pub use hf_config::{
-    HfConfigImportTranslator, HfModelConfig, import_hf_config_json, import_hf_model_dir,
+    HfConfigImportTranslator, HfModelConfig, import_hf_config_json,
+    import_hf_config_json_with_options, import_hf_model_dir, import_hf_model_dir_with_options,
 };
 pub use onnx::{
     OnnxBinaryImportTranslator, OnnxExportTranslator, OnnxImportTranslator, OnnxJsonInitializer,
