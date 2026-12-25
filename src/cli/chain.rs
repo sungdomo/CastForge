@@ -56,9 +56,15 @@ pub(crate) fn parse_viz_format_strict(s: &str) -> Result<VizFormat> {
         "dot" | "graphviz" => Ok(VizFormat::Dot),
         "json" => Ok(VizFormat::Json),
         "html" | "timeline" => Ok(VizFormat::Html),
-        other => anyhow::bail!(
-            "Unknown visualization format `{other}` (expected: mermaid, dot, json, or html)"
-        ),
+        other => {
+            let suggestions =
+                crate::suggest::closest_matches(other, ["mermaid", "dot", "json", "html"], 3);
+            let hint = crate::suggest::format_did_you_mean(&suggestions);
+            anyhow::bail!(
+                "Unknown visualization format `{other}` \
+                 (expected: mermaid, dot, json, or html).{hint}"
+            );
+        }
     }
 }
 
@@ -68,15 +74,25 @@ pub(crate) fn validate_arch_profile(arch: &str) -> Result<()> {
     if matches!(lower.as_str(), "scalar" | "generic" | "default" | "host") {
         return Ok(());
     }
-    let found = crate::cli::target_catalog()
+    let catalog = crate::cli::target_catalog();
+    let found = catalog
         .arch_profile
         .iter()
         .any(|p| p.arch == lower || p.aliases.iter().any(|a| a == &lower));
     if found {
         Ok(())
     } else {
+        let mut candidates: Vec<&str> = vec!["scalar", "generic", "default", "host"];
+        for p in &catalog.arch_profile {
+            candidates.push(p.arch.as_str());
+            for alias in &p.aliases {
+                candidates.push(alias.as_str());
+            }
+        }
+        let suggestions = crate::suggest::closest_matches(&lower, candidates, 3);
+        let hint = crate::suggest::format_did_you_mean(&suggestions);
         anyhow::bail!(
-            "Unknown hardware architecture profile `{arch}`. \
+            "Unknown hardware architecture profile `{arch}`.{hint} \
              Run `castforge list-targets` to see valid `--arch` profiles."
         )
     }
@@ -88,7 +104,11 @@ pub(crate) fn parse_loop_order_strict(s: &str) -> Result<GemmLoopOrder> {
         "mnk" | "ijk" => Ok(GemmLoopOrder::Mnk),
         "mkn" | "ikj" | "broadcast-a" | "broadcast_a" => Ok(GemmLoopOrder::Mkn),
         "nkm" | "jki" => Ok(GemmLoopOrder::Nkm),
-        other => anyhow::bail!("Unknown loop order `{other}` (expected: mnk, mkn, or nkm)"),
+        other => {
+            let suggestions = crate::suggest::closest_matches(other, ["mnk", "mkn", "nkm"], 3);
+            let hint = crate::suggest::format_did_you_mean(&suggestions);
+            anyhow::bail!("Unknown loop order `{other}` (expected: mnk, mkn, or nkm).{hint}");
+        }
     }
 }
 
@@ -102,9 +122,18 @@ pub(crate) fn parse_simd_isa_strict(s: &str) -> Result<SimdIsa> {
         "sve" | "sve2" | "aarch64-sve" => Ok(SimdIsa::Sve),
         "rvv" | "riscv-v" | "riscv64-rvv" => Ok(SimdIsa::Rvv),
         "wasm" | "simd128" | "wasm-simd128" | "wasm32-simd128" => Ok(SimdIsa::WasmSimd128),
-        other => anyhow::bail!(
-            "Unknown SIMD ISA `{other}` (expected: scalar, avx2, avx512, neon, sve, rvv, or wasm)"
-        ),
+        other => {
+            let suggestions = crate::suggest::closest_matches(
+                other,
+                ["scalar", "avx2", "avx512", "neon", "sve", "rvv", "wasm"],
+                3,
+            );
+            let hint = crate::suggest::format_did_you_mean(&suggestions);
+            anyhow::bail!(
+                "Unknown SIMD ISA `{other}` \
+                 (expected: scalar, avx2, avx512, neon, sve, rvv, or wasm).{hint}"
+            );
+        }
     }
 }
 

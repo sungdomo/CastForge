@@ -28,7 +28,7 @@ use crate::passes::{
     PassRegistry, PassResult, PassTimingInstrumentation, format_pass_timing_table, link_modules,
 };
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -496,7 +496,22 @@ pub fn run() -> Result<()> {
                     write_binary_output(output.as_ref(), &bytes)?;
                 }
                 _ => {
-                    let tgt = parse_codegen_target_strict(&target)?;
+                    let tgt = match parse_codegen_target_strict(&target) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            let all_targets = [
+                                "rust", "c", "wgsl", "cuda", "msl", "hip", "opencl", "header",
+                                "loop-ir", "lib",
+                            ];
+                            let suggestions =
+                                crate::suggest::closest_matches(&target_lower, all_targets, 3);
+                            let hint = crate::suggest::format_did_you_mean(&suggestions);
+                            anyhow::bail!(
+                                "Unknown codegen target `{target}` (expected: rust, c, wgsl, \
+                                 cuda, msl, hip, opencl, header, loop-ir, or lib).{hint}"
+                            );
+                        }
+                    };
                     eprintln!(
                         "[castforge:codegen] Target: {:?} | Constant Weights: {} B | \
                          Activation Workspace: {} B (Naive: {} B, Saved: {} B across {} slots)",
@@ -1097,12 +1112,124 @@ fn run_pipeline_with_bisect_func(
     Ok(())
 }
 
+/// Prints usage, pass metadata, documented pass options, and direct-pass flags for a valid pass.
+fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) {
+    let cat = registry.catalog_entry(pass_name);
+    let desc = cat
+        .map(|c| c.description.as_str())
+        .or_else(|| registry.description(pass_name))
+        .unwrap_or("Direct IR transformation pass");
+    println!("castforge {pass_name} — {desc}");
+    if let Some(entry) = cat {
+        println!("Family: {} | Tier: {}", entry.family, entry.tier);
+    }
+    println!();
+    println!("Usage:");
+    println!("  castforge {pass_name} [key=val ...] [INPUT] [OPTIONS]");
+    println!("  castforge \"{pass_name}(key=val,...)\" [INPUT] [OPTIONS]");
+    println!();
+    println!("Pass Options (key=val):");
+    if let Some(entry) = cat
+        && !entry.options.is_empty()
+    {
+        for opt in &entry.options {
+            let def = if opt.default.is_empty() {
+                "\"\""
+            } else {
+                opt.default.as_str()
+            };
+            println!("  {}=<val> (default: {}) — {}", opt.name, def, opt.desc);
+        }
+    } else {
+        println!("  (none)");
+    }
+    if let Some(entry) = cat
+        && !entry.child_passes.is_empty()
+    {
+        println!();
+        println!("Child Passes: {}", entry.child_passes.join(", "));
+    }
+    println!();
+    println!("Direct-Pass Flags:");
+    println!("  -o, --output <PATH>        Output MLIR file path (defaults to stdout)");
+    println!("  -w, --weights <PATH>       Input `.safetensors` file to load into TensorStore");
+    println!("      --save-weights <PATH>  Output `.safetensors` file to save weights");
+    println!("      --generic              Emit canonical MLIR Generic Form");
+    println!("      --locations            Emit source location annotations (`loc(...)`)");
+    println!("      --verify-shapes        Verify StableHLO shape & type inference rules");
+    println!("      --verify-numerics      Verify numerical equivalence before vs. after pass");
+    println!("      --bisect               Bisect pipeline to pinpoint numerical drift");
+    println!("      --tolerance <FLOAT>    Max abs diff for numeric check (default: 1e-4)");
+    println!("      --stats[=true|false]   Print pass statistics to stderr");
+    println!("  -q, --quiet                Suppress pass statistics logging to stderr");
+    println!("  -h, --help                 Print help for this pass");
+}
+
 /// Executes a pass invoked directly as a top-level subcommand
 /// (`castforge <pass-spec> [key=val ...] [input] [-o <output>] [-w <weights>]`).
 fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let Some(pass_name) = args.first() else {
         anyhow::bail!("Missing pass name for direct pass invocation");
     };
+    let is_bare_single =
+        !pass_name.contains(',') && !pass_name.contains('|') && !pass_name.contains('(');
+    let items: Vec<&str> = crate::passes::split_pipeline_spec(pass_name)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        anyhow::bail!("Missing pass name for direct pass invocation");
+    }
+    let mut base_name = String::new();
+    if is_bare_single {
+        let single = pass_name.trim();
+        if !registry.contains(single) {
+            let cmd = Cli::command();
+            let mut candidates: Vec<String> = Vec::new();
+            for sub in cmd.get_subcommands() {
+                candidates.push(sub.get_name().to_string());
+                for alias in sub.get_visible_aliases() {
+                    candidates.push(alias.to_string());
+                }
+            }
+            for (name, _) in registry.list() {
+                candidates.push(name.to_string());
+            }
+            let cand_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let suggestions = crate::suggest::closest_matches(single, cand_refs, 3);
+            let hint = crate::suggest::format_did_you_mean(&suggestions);
+            anyhow::bail!(
+                "Unknown subcommand or pass `{single}`.{hint} \
+                 Run `castforge --help` or `castforge list-passes` to see available commands \
+                 and passes."
+            );
+        }
+        base_name = single.to_string();
+    } else {
+        for item in &items {
+            let (name, _) = crate::passes::parse_pass_spec_item(item)?;
+            if !registry.contains(&name) {
+                let pass_cands: Vec<&str> = registry.list().map(|(n, _)| n).collect();
+                let suggestions = crate::suggest::closest_matches(&name, pass_cands, 3);
+                let hint = crate::suggest::format_did_you_mean(&suggestions);
+                anyhow::bail!(
+                    "Unknown pass `{name}`.{hint} \
+                     Run `castforge list-passes` to see available passes."
+                );
+            }
+            if base_name.is_empty() {
+                base_name = name;
+            }
+        }
+    }
+    let base_name = base_name.as_str();
+
+    if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+        print_direct_pass_help(registry, base_name);
+        return Ok(());
+    }
+
     let mut input_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut weights_path: Option<PathBuf> = None;
@@ -1126,11 +1253,23 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("Missing file path after `-o`/`--output`"))?;
                 output_path = Some(PathBuf::from(val));
             }
+            arg if let Some(val) = arg.strip_prefix("--output=") => {
+                if val.is_empty() {
+                    anyhow::bail!("Missing file path after `--output=`");
+                }
+                output_path = Some(PathBuf::from(val));
+            }
             "-w" | "--weights" => {
                 idx += 1;
                 let val = args
                     .get(idx)
                     .ok_or_else(|| anyhow::anyhow!("Missing file path after `-w`/`--weights`"))?;
+                weights_path = Some(PathBuf::from(val));
+            }
+            arg if let Some(val) = arg.strip_prefix("--weights=") => {
+                if val.is_empty() {
+                    anyhow::bail!("Missing file path after `--weights=`");
+                }
                 weights_path = Some(PathBuf::from(val));
             }
             "--save-weights" => {
@@ -1140,11 +1279,25 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("Missing file path after `--save-weights`"))?;
                 save_weights_path = Some(PathBuf::from(val));
             }
+            arg if let Some(val) = arg.strip_prefix("--save-weights=") => {
+                if val.is_empty() {
+                    anyhow::bail!("Missing file path after `--save-weights=`");
+                }
+                save_weights_path = Some(PathBuf::from(val));
+            }
             "--tolerance" => {
                 idx += 1;
                 let val = args
                     .get(idx)
                     .ok_or_else(|| anyhow::anyhow!("Missing float value after `--tolerance`"))?;
+                tolerance = val
+                    .parse()
+                    .with_context(|| format!("Invalid tolerance `{val}`"))?;
+            }
+            arg if let Some(val) = arg.strip_prefix("--tolerance=") => {
+                if val.is_empty() {
+                    anyhow::bail!("Missing float value after `--tolerance=`");
+                }
                 tolerance = val
                     .parse()
                     .with_context(|| format!("Invalid tolerance `{val}`"))?;
@@ -1261,17 +1414,43 @@ fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<OpId>
             .ok_or_else(|| anyhow::anyhow!("Module contains no `func.func` operations"));
     };
     let clean = target.trim().trim_start_matches('@');
+    let mut available: Vec<&str> = Vec::with_capacity(fns.len());
     for fn_id in fns {
-        if module.ops[fn_id]
+        if let Some(sym) = module.ops[fn_id]
             .attributes
             .get("sym_name")
             .and_then(|a| a.as_str())
-            .is_some_and(|s| s == clean)
         {
-            return Ok(fn_id);
+            if sym == clean {
+                return Ok(fn_id);
+            }
+            available.push(sym);
         }
     }
-    anyhow::bail!("Function `@{clean}` not found in module")
+    if available.is_empty() {
+        anyhow::bail!(
+            "Function `@{clean}` not found in module (module contains no named functions)"
+        );
+    }
+    let suggestions = crate::suggest::closest_matches(clean, available.iter().copied(), 3);
+    let hint = crate::suggest::format_did_you_mean_with_prefix(&suggestions, "@");
+    const MAX_SHOWN: usize = 10;
+    let shown: Vec<String> = available
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|s| format!("@{s}"))
+        .collect();
+    let avail_str = if available.len() > MAX_SHOWN {
+        format!(
+            "{} (and {} more; {} total)",
+            shown.join(", "),
+            available.len() - MAX_SHOWN,
+            available.len()
+        )
+    } else {
+        shown.join(", ")
+    };
+    anyhow::bail!("Function `@{clean}` not found in module.{hint} Available functions: {avail_str}")
 }
 
 fn parse_cli_inputs(spec: &str) -> Result<Vec<Vec<f32>>> {
