@@ -1,0 +1,12 @@
+[build-system]
+requires = []
+build-backend = "_build_backend"
+backend-path = ["."]
+
+[project]
+name = "castforge"
+version = "1.0.0"
+description = "Zero-dependency Python ctypes SDK for the CastForge C ABI (libcastforge)."
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = []

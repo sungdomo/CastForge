@@ -82,3 +82,64 @@ pub unsafe extern "C" fn castforge_compile_mlir(
         )
     }
 }
+
+/// Compiles an MLIR text string through `pipeline_spec` and emits source code for `target_name`
+/// using an optional UTF-8 JSON `config_json` payload.
+///
+/// # Safety
+///
+/// - `input_mlir`, `pipeline_spec`, and `target_name` must be valid NUL-terminated C strings.
+/// - `config_json` may be null or a valid NUL-terminated UTF-8 JSON C string.
+/// - `out_code` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_compile_mlir_with_config(
+    input_mlir: *const c_char,
+    pipeline_spec: *const c_char,
+    target_name: *const c_char,
+    config_json: *const c_char,
+    out_code: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        castforge::ffi::castforge_compile_mlir_with_config(
+            input_mlir,
+            pipeline_spec,
+            target_name,
+            config_json,
+            out_code,
+            out_error,
+        )
+    }
+}
+
+/// Writes a JSON array of all registered codegen targets to `*out_json`.
+///
+/// # Safety
+///
+/// - `out_json` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_list_targets(
+    out_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe { castforge::ffi::castforge_list_targets(out_json, out_error) }
+}
+
+/// Writes a JSON array of all registered optimization passes to `*out_json`.
+///
+/// # Safety
+///
+/// - `out_json` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_list_passes(
+    out_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe { castforge::ffi::castforge_list_passes(out_json, out_error) }
+}

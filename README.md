@@ -96,20 +96,35 @@ cargo run --bin castforge -- list-passes --tree
 <details>
 <summary><strong>Python SDK & C ABI Example</strong></summary>
 
-Build the C-ABI library with `cargo build -p castforge-capi --release`, then call it from Python
-using [`bindings/python/castforge.py`](bindings/python/castforge.py) or link directly against
-[`include/castforge.h`](include/castforge.h):
+Build the C-ABI library and install the zero-dependency Python package from the repository root:
+
+```bash
+cargo build -p castforge-capi --release
+pip install -e bindings/python
+```
+
+Then import `castforge` directly from Python (or link against
+[`include/castforge.h`](include/castforge.h)):
 
 ```python
 from pathlib import Path
-from castforge import CastForge
+from castforge import CastForge, TargetConfig
 
 cf = CastForge()  # loads libcastforge.so / libcastforge.dylib or CASTFORGE_LIB_PATH
 mlir = Path("examples/llama_block.mlir").read_text()
 
+targets = [t.name for t in cf.list_targets()]
 optimized_mlir, telemetry = cf.optimize(mlir, pipeline="O2")
-rust_code = cf.compile(mlir, target="rust", pipeline="O3")
-print(f"ABI v{cf.abi_version()} | passes run: {len(telemetry)} | emitted {len(rust_code)} bytes")
+rust_code = cf.compile(
+    mlir,
+    target="rust",
+    pipeline="O3",
+    config=TargetConfig(arch="x86_64-avx2"),
+)
+print(
+    f"ABI v{cf.abi_version()} | targets: {targets} | "
+    f"passes run: {len(telemetry)} | emitted {len(rust_code)} bytes"
+)
 ```
 
 </details>
