@@ -1389,6 +1389,185 @@ impl TensorStore {
         }
         Ok(count)
     }
+
+    /// Returns `true` if `path` refers to a HuggingFace sharded SafeTensors index manifest
+    /// (`*.safetensors.index.json`, case-insensitive).
+    pub fn is_safetensors_index_path(path: impl AsRef<std::path::Path>) -> bool {
+        path.as_ref()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".safetensors.index.json")
+    }
+
+    /// Lazily indexes a HuggingFace `model.safetensors.index.json` manifest by deduplicating
+    /// shard filenames from `weight_map`, validating every shard resolves inside the checkpoint
+    /// directory, verifying every mapped tensor key exists in its declared shard header, and
+    /// registering `TensorBacking::ExternalFile` descriptors without reading weight payloads.
+    pub fn load_safetensors_index_lazy_file(
+        &mut self,
+        index_path: impl AsRef<std::path::Path>,
+    ) -> Result<usize, std::io::Error> {
+        use std::io;
+        let index_ref = index_path.as_ref();
+        let raw_json = std::fs::read_to_string(index_ref).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "Failed to read SafeTensors index `{}`: {e}",
+                    index_ref.display()
+                ),
+            )
+        })?;
+        let manifest: SafeTensorsIndexFile = serde_json::from_str(&raw_json).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Failed to parse SafeTensors index `{}`: {e}",
+                    index_ref.display()
+                ),
+            )
+        })?;
+
+        let raw_base = index_ref
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let canonical_base = std::fs::canonicalize(raw_base).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "Failed to resolve checkpoint directory `{}`: {e}",
+                    raw_base.display()
+                ),
+            )
+        })?;
+
+        if manifest.weight_map.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "SafeTensors index `{}` has an empty `weight_map`",
+                    index_ref.display()
+                ),
+            ));
+        }
+
+        let mut shards: IndexMap<String, (PathBuf, Vec<String>)> = IndexMap::new();
+        for (tensor_key, shard_name) in manifest.weight_map {
+            if let Some((_, keys)) = shards.get_mut(&shard_name) {
+                keys.push(tensor_key);
+            } else {
+                let resolved = resolve_shard_path(&canonical_base, &shard_name)?;
+                shards.insert(shard_name, (resolved, vec![tensor_key]));
+            }
+        }
+
+        let mut staged: Vec<TensorEntry> = Vec::new();
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (shard_name, (shard_path, expected_keys)) in shards {
+            let mut shard_store = TensorStore::new();
+            shard_store
+                .load_safetensors_lazy_file(&shard_path)
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("Failed to index SafeTensors shard `{shard_name}`: {e}"),
+                    )
+                })?;
+            for key in expected_keys {
+                if !seen_keys.insert(key.clone()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Duplicate tensor `{key}` mapped across multiple SafeTensors shards"
+                        ),
+                    ));
+                }
+                let Some(entry) = shard_store.get(&key) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Tensor `{key}` mapped to shard `{shard_name}` \
+                             was not found in shard header"
+                        ),
+                    ));
+                };
+                staged.push(entry.clone());
+            }
+        }
+
+        let count = staged.len();
+        for entry in staged {
+            self.insert(entry);
+        }
+        Ok(count)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SafeTensorsIndexFile {
+    weight_map: IndexMap<String, String>,
+}
+
+fn resolve_shard_path(
+    canonical_base: &std::path::Path,
+    shard_name: &str,
+) -> std::io::Result<PathBuf> {
+    use std::io;
+    use std::path::{Component, Path};
+
+    if shard_name.is_empty() || shard_name.contains('\\') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid shard path `{shard_name}` in SafeTensors index"),
+        ));
+    }
+    let rel = Path::new(shard_name);
+    if rel.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Shard path `{shard_name}` must be relative to the checkpoint directory"),
+        ));
+    }
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Shard path `{shard_name}` escapes checkpoint directory via traversal"),
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid shard path `{shard_name}` in SafeTensors index"),
+        ));
+    }
+    let candidate = canonical_base.join(rel);
+    let canonical_shard = std::fs::canonicalize(&candidate).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("Missing or unreadable SafeTensors shard `{shard_name}`: {e}"),
+        )
+    })?;
+    if !canonical_shard.starts_with(canonical_base) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Shard path `{shard_name}` resolves outside checkpoint directory"),
+        ));
+    }
+    if !canonical_shard.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Shard path `{shard_name}` is not a regular file"),
+        ));
+    }
+    Ok(canonical_shard)
 }
 
 fn check_no_overlapping_ranges(ranges: &mut [(usize, usize, String)]) -> std::io::Result<()> {
@@ -2530,5 +2709,164 @@ mod tests {
             ("b_i32".to_string(), vec![3], vec![10.0, -20.0, 30.0])
         );
         assert_eq!(extracted[2], ("c_f16".to_string(), vec![2], vec![0.5, 3.0]));
+    }
+
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("castforge_ts_{tag}_{}_{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn test_load_safetensors_index_lazy_file_valid_and_on_demand_resolve() {
+        let dir = make_temp_test_dir("sharded_ok");
+        let mut s1 = TensorStore::new();
+        s1.insert(TensorEntry::from_f32(
+            "layer0.w1",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+        s1.insert(TensorEntry::from_f32(
+            "layer0.w2",
+            TensorType::new(vec![Dim::Static(2)], DType::F32),
+            vec![5.0, 6.0],
+        ));
+        let shard1_path = dir.join("model-00001-of-00002.safetensors");
+        s1.save_safetensors_file(&shard1_path)
+            .expect("write shard1");
+
+        let mut s2 = TensorStore::new();
+        s2.insert(TensorEntry::from_f32(
+            "layer1.w1",
+            TensorType::new(vec![Dim::Static(3)], DType::F32),
+            vec![-1.5, 0.25, 2.5],
+        ));
+        let shard2_path = dir.join("model-00002-of-00002.safetensors");
+        s2.save_safetensors_file(&shard2_path)
+            .expect("write shard2");
+
+        let index_json = r#"{
+            "metadata": { "total_size": 36 },
+            "weight_map": {
+                "layer0.w1": "model-00001-of-00002.safetensors",
+                "layer0.w2": "model-00001-of-00002.safetensors",
+                "layer1.w1": "model-00002-of-00002.safetensors"
+            }
+        }"#;
+        let index_path = dir.join("model.safetensors.index.json");
+        std::fs::write(&index_path, index_json).expect("write index");
+        assert!(TensorStore::is_safetensors_index_path(&index_path));
+
+        let mut loaded = TensorStore::new();
+        let count = loaded
+            .load_safetensors_index_lazy_file(&index_path)
+            .expect("load sharded index lazily");
+        assert_eq!(count, 3);
+        assert_eq!(loaded.len(), 3);
+        for (_, entry) in loaded.iter() {
+            assert!(
+                matches!(entry.backing, TensorBacking::ExternalFile { .. }),
+                "expected ExternalFile backing for {}",
+                entry.name
+            );
+        }
+
+        let w1_vals = loaded
+            .resolve_f32_attr(
+                &Attribute::TensorRef {
+                    key: "layer0.w1".to_string(),
+                    ty: TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+                },
+                4,
+            )
+            .expect("resolve layer0.w1");
+        assert_eq!(w1_vals, vec![1.0, 2.0, 3.0, 4.0]);
+
+        let w3_vals = loaded
+            .resolve_f32_attr(
+                &Attribute::TensorRef {
+                    key: "layer1.w1".to_string(),
+                    ty: TensorType::new(vec![Dim::Static(3)], DType::F32),
+                },
+                3,
+            )
+            .expect("resolve layer1.w1");
+        assert_eq!(w3_vals, vec![-1.5, 0.25, 2.5]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_safetensors_index_lazy_file_error_cases() {
+        let dir = make_temp_test_dir("sharded_err");
+        let mut s1 = TensorStore::new();
+        s1.insert(TensorEntry::from_f32(
+            "present.weight",
+            TensorType::new(vec![Dim::Static(2)], DType::F32),
+            vec![1.0, 2.0],
+        ));
+        let shard1_path = dir.join("model-00001-of-00002.safetensors");
+        s1.save_safetensors_file(&shard1_path)
+            .expect("write shard1");
+
+        // 1. Parent directory traversal rejected
+        let trav_idx = dir.join("trav.safetensors.index.json");
+        std::fs::write(
+            &trav_idx,
+            r#"{"weight_map":{"w":"../outside.safetensors"}}"#,
+        )
+        .expect("write trav index");
+        let err = TensorStore::new()
+            .load_safetensors_index_lazy_file(&trav_idx)
+            .expect_err("parent traversal must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // 2. Absolute path outside checkpoint dir rejected
+        let abs_idx = dir.join("abs.safetensors.index.json");
+        std::fs::write(
+            &abs_idx,
+            r#"{"weight_map":{"w":"/tmp/outside.safetensors"}}"#,
+        )
+        .expect("write abs index");
+        let err = TensorStore::new()
+            .load_safetensors_index_lazy_file(&abs_idx)
+            .expect_err("absolute shard path must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // 3. Missing shard names the missing file
+        let missing_shard_idx = dir.join("missing_shard.safetensors.index.json");
+        std::fs::write(
+            &missing_shard_idx,
+            r#"{"weight_map":{"w":"model-00002-of-00002.safetensors"}}"#,
+        )
+        .expect("write missing shard index");
+        let err = TensorStore::new()
+            .load_safetensors_index_lazy_file(&missing_shard_idx)
+            .expect_err("missing shard must fail");
+        assert!(
+            err.to_string().contains("model-00002-of-00002.safetensors"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Missing tensor key in declared shard names the key
+        let missing_key_idx = dir.join("missing_key.safetensors.index.json");
+        std::fs::write(
+            &missing_key_idx,
+            r#"{"weight_map":{"absent.weight":"model-00001-of-00002.safetensors"}}"#,
+        )
+        .expect("write missing key index");
+        let err = TensorStore::new()
+            .load_safetensors_index_lazy_file(&missing_key_idx)
+            .expect_err("missing key in shard must fail");
+        assert!(
+            err.to_string().contains("absent.weight"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

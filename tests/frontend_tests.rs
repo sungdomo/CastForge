@@ -1170,3 +1170,200 @@ module @gather_scatter_mod {
     assert!(o3_pass.is_composite());
     assert!(!o3_pass.child_passes().is_empty());
 }
+
+#[test]
+fn test_hf_sharded_checkpoint_and_7b_8b_external_refs() {
+    use castforge::ir::{
+        Attribute, DType, Dim, TensorBacking, TensorEntry, TensorStore, TensorType,
+        import_hf_config_json, import_hf_model_dir, import_safetensors_file, print_mlir,
+    };
+    use std::path::PathBuf;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("castforge_hf_sharded_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create sharded hf test dir");
+
+    let cfg = r#"{
+        "model_type": "llama",
+        "hidden_size": 4,
+        "intermediate_size": 8,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "seq_len": 2
+    }"#;
+    std::fs::write(tmp_dir.join("config.json"), cfg).expect("write config.json");
+
+    // Shard 1: attention projection weights
+    let mut shard1 = TensorStore::new();
+    for (idx, suffix) in [
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let key = format!("model.layers.0.{suffix}");
+        let vals = vec![(idx as f32 + 1.0) * 0.25; 16];
+        shard1.insert(TensorEntry::from_f32(
+            key,
+            TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32),
+            vals,
+        ));
+    }
+    shard1
+        .save_safetensors_file(tmp_dir.join("model-00001-of-00002.safetensors"))
+        .expect("write shard1");
+
+    // Shard 2: MLP weights
+    let mut shard2 = TensorStore::new();
+    shard2.insert(TensorEntry::from_f32(
+        "model.layers.0.mlp.gate_proj.weight",
+        TensorType::new(vec![Dim::Static(4), Dim::Static(8)], DType::F32),
+        vec![0.5; 32],
+    ));
+    shard2.insert(TensorEntry::from_f32(
+        "model.layers.0.mlp.up_proj.weight",
+        TensorType::new(vec![Dim::Static(4), Dim::Static(8)], DType::F32),
+        vec![-0.5; 32],
+    ));
+    shard2.insert(TensorEntry::from_f32(
+        "model.layers.0.mlp.down_proj.weight",
+        TensorType::new(vec![Dim::Static(8), Dim::Static(4)], DType::F32),
+        vec![0.125; 32],
+    ));
+    shard2
+        .save_safetensors_file(tmp_dir.join("model-00002-of-00002.safetensors"))
+        .expect("write shard2");
+
+    let index_json = r#"{
+        "metadata": { "total_size": 640 },
+        "weight_map": {
+            "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.self_attn.k_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.self_attn.v_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.self_attn.o_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.mlp.gate_proj.weight": "model-00002-of-00002.safetensors",
+            "model.layers.0.mlp.up_proj.weight": "model-00002-of-00002.safetensors",
+            "model.layers.0.mlp.down_proj.weight": "model-00002-of-00002.safetensors"
+        }
+    }"#;
+    let index_path = tmp_dir.join("model.safetensors.index.json");
+    std::fs::write(&index_path, index_json).expect("write index.json");
+
+    // 1. import_hf_model_dir loads sharded index lazily and emits dense_resource<...>
+    let hf_mod = import_hf_model_dir(&tmp_dir).expect("import sharded hf dir");
+    hf_mod.verify_strict().expect("verify sharded hf module");
+    assert_eq!(hf_mod.tensor_store.len(), 7);
+    for (_, entry) in hf_mod.tensor_store.iter() {
+        assert!(
+            matches!(entry.backing, TensorBacking::ExternalFile { .. }),
+            "expected ExternalFile for {}",
+            entry.name
+        );
+    }
+    let mlir_txt = print_mlir(&hf_mod);
+    assert!(mlir_txt.contains("dense_resource<model.layers.0.self_attn.q_proj.weight>"));
+    assert!(mlir_txt.contains("dense_resource<model.layers.0.mlp.down_proj.weight>"));
+    let resolved_q = hf_mod
+        .tensor_store
+        .resolve_f32_attr(
+            &Attribute::TensorRef {
+                key: "model.layers.0.self_attn.q_proj.weight".to_string(),
+                ty: TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32),
+            },
+            16,
+        )
+        .expect("resolve q_proj from external shard");
+    assert_eq!(resolved_q, vec![0.25; 16]);
+
+    // 2. import_safetensors_file supports model.safetensors.index.json directly
+    let st_mod = import_safetensors_file(&index_path).expect("import index via safetensors");
+    assert_eq!(st_mod.tensor_store.len(), 7);
+    for (_, entry) in st_mod.tensor_store.iter() {
+        assert!(matches!(entry.backing, TensorBacking::ExternalFile { .. }));
+    }
+
+    // 3. Missing weight key or incompatible shape errors explicitly (no synthetic fallback)
+    let mut incomplete = TensorStore::new();
+    incomplete.insert(TensorEntry::from_f32(
+        "model.layers.0.self_attn.q_proj.weight",
+        TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32),
+        vec![0.0; 16],
+    ));
+    let missing_err = import_hf_config_json(cfg, Some(incomplete))
+        .expect_err("missing key must fail when weights provided");
+    assert!(
+        missing_err
+            .to_string()
+            .contains("model.layers.0.self_attn.k_proj.weight"),
+        "unexpected missing key error: {missing_err}"
+    );
+
+    let mut wrong_shape = hf_mod.tensor_store.clone();
+    wrong_shape.insert(TensorEntry {
+        name: "model.layers.0.mlp.gate_proj.weight".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+        backing: TensorBacking::ExternalFile {
+            path: PathBuf::from("dummy.safetensors"),
+            offset: 0,
+            length: 16,
+        },
+    });
+    let shape_err =
+        import_hf_config_json(cfg, Some(wrong_shape)).expect_err("incompatible shape must fail");
+    assert!(
+        shape_err
+            .to_string()
+            .contains("model.layers.0.mlp.gate_proj.weight"),
+        "unexpected shape error: {shape_err}"
+    );
+
+    // 4. Llama-2-7B (4096x11008) & Llama-3-8B (4096x14336) succeed with external TensorStore
+    //    references while inline config-only mode still enforces MAX_INLINE_DENSE_ELEMENTS
+    for (hidden, inter) in [(4096i64, 11008i64), (4096i64, 14336i64)] {
+        let large_cfg = format!(
+            r#"{{
+                "model_type": "llama",
+                "hidden_size": {hidden},
+                "intermediate_size": {inter},
+                "num_hidden_layers": 1,
+                "num_attention_heads": 32,
+                "seq_len": 2
+            }}"#
+        );
+        assert!(
+            import_hf_config_json(&large_cfg, None).is_err(),
+            "inline synthesis must still reject {hidden}x{inter}"
+        );
+        let mut ext_store = TensorStore::new();
+        for (name, r, c) in [
+            ("model.layers.0.self_attn.q_proj.weight", hidden, hidden),
+            ("model.layers.0.self_attn.k_proj.weight", hidden, hidden),
+            ("model.layers.0.self_attn.v_proj.weight", hidden, hidden),
+            ("model.layers.0.self_attn.o_proj.weight", hidden, hidden),
+            ("model.layers.0.mlp.gate_proj.weight", hidden, inter),
+            ("model.layers.0.mlp.up_proj.weight", hidden, inter),
+            ("model.layers.0.mlp.down_proj.weight", inter, hidden),
+        ] {
+            ext_store.insert(TensorEntry {
+                name: name.to_string(),
+                ty: TensorType::new(vec![Dim::Static(r), Dim::Static(c)], DType::BF16),
+                backing: TensorBacking::ExternalFile {
+                    path: PathBuf::from("shard.safetensors"),
+                    offset: 0,
+                    length: (r * c * 2) as u64,
+                },
+            });
+        }
+        let large_mod =
+            import_hf_config_json(&large_cfg, Some(ext_store)).expect("7B/8B external import");
+        large_mod.verify_strict().expect("verify 7B/8B module");
+        let large_ir = print_mlir(&large_mod);
+        assert!(large_ir.contains("dense_resource<model.layers.0.mlp.gate_proj.weight>"));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

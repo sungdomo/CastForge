@@ -1587,3 +1587,133 @@ fn test_cli_tensor_input_and_tolerance_negative_cases() {
     let _ = fs::remove_file(&npy_short);
     let _ = fs::remove_file(&npy_fortran);
 }
+
+#[test]
+fn test_cli_import_sharded_hf_and_safetensors_index() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let dir = std::env::temp_dir().join(format!("castforge_cli_sharded_hf_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create cli sharded dir");
+
+    let cfg = r#"{
+        "model_type": "llama",
+        "hidden_size": 4,
+        "intermediate_size": 8,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "seq_len": 2
+    }"#;
+    fs::write(dir.join("config.json"), cfg).expect("write config.json");
+
+    let mut shard1 = TensorStore::new();
+    for suffix in [
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+    ] {
+        shard1.insert(TensorEntry::from_f32(
+            format!("model.layers.0.{suffix}"),
+            TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32),
+            vec![0.1; 16],
+        ));
+    }
+    shard1
+        .save_safetensors_file(dir.join("model-00001-of-00002.safetensors"))
+        .expect("write shard1");
+
+    let mut shard2 = TensorStore::new();
+    shard2.insert(TensorEntry::from_f32(
+        "model.layers.0.mlp.gate_proj.weight",
+        TensorType::new(vec![Dim::Static(4), Dim::Static(8)], DType::F32),
+        vec![0.2; 32],
+    ));
+    shard2.insert(TensorEntry::from_f32(
+        "model.layers.0.mlp.up_proj.weight",
+        TensorType::new(vec![Dim::Static(4), Dim::Static(8)], DType::F32),
+        vec![0.3; 32],
+    ));
+    shard2.insert(TensorEntry::from_f32(
+        "model.layers.0.mlp.down_proj.weight",
+        TensorType::new(vec![Dim::Static(8), Dim::Static(4)], DType::F32),
+        vec![0.4; 32],
+    ));
+    shard2
+        .save_safetensors_file(dir.join("model-00002-of-00002.safetensors"))
+        .expect("write shard2");
+
+    let index_path = dir.join("model.safetensors.index.json");
+    let index_json = r#"{
+        "weight_map": {
+            "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.self_attn.k_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.self_attn.v_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.self_attn.o_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.mlp.gate_proj.weight": "model-00002-of-00002.safetensors",
+            "model.layers.0.mlp.up_proj.weight": "model-00002-of-00002.safetensors",
+            "model.layers.0.mlp.down_proj.weight": "model-00002-of-00002.safetensors"
+        }
+    }"#;
+    fs::write(&index_path, index_json).expect("write index.json");
+
+    let dir_s = dir.to_str().expect("dir utf8");
+    let idx_s = index_path.to_str().expect("index utf8");
+
+    // 1. castforge import <hf_dir>
+    let hf_out = run_cli(&["import", dir_s], None);
+    assert!(
+        hf_out.status.success(),
+        "import sharded hf dir failed: {}",
+        String::from_utf8_lossy(&hf_out.stderr)
+    );
+    let hf_mlir = String::from_utf8_lossy(&hf_out.stdout);
+    assert!(hf_mlir.contains("dense_resource<model.layers.0.self_attn.q_proj.weight>"));
+    assert!(hf_mlir.contains("dense_resource<model.layers.0.mlp.down_proj.weight>"));
+
+    // 2. castforge import <model.safetensors.index.json>
+    let idx_out = run_cli(&["import", idx_s], None);
+    assert!(
+        idx_out.status.success(),
+        "import index.json failed: {}",
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    let idx_mlir = String::from_utf8_lossy(&idx_out.stdout);
+    assert!(idx_mlir.contains("dense_resource<model.layers.0.self_attn.q_proj.weight>"));
+
+    // 3. castforge export with --weights <model.safetensors.index.json>
+    let tmp_mlir = dir.join("imported.mlir");
+    fs::write(&tmp_mlir, hf_mlir.as_ref()).expect("write imported.mlir");
+    let tmp_out_st = dir.join("exported.safetensors");
+    let exp_out = run_cli(
+        &[
+            "export",
+            tmp_mlir.to_str().expect("mlir utf8"),
+            "--weights",
+            idx_s,
+            "--format",
+            "safetensors",
+            "-o",
+            tmp_out_st.to_str().expect("out st utf8"),
+        ],
+        None,
+    );
+    assert!(
+        exp_out.status.success(),
+        "export with --weights index.json failed: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    assert!(tmp_out_st.is_file());
+
+    // 4. Missing shard returns clear error naming the missing shard
+    fs::remove_file(dir.join("model-00002-of-00002.safetensors")).expect("remove shard2");
+    let missing_out = run_cli(&["import", dir_s], None);
+    assert!(!missing_out.status.success());
+    let missing_err = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_err.contains("model-00002-of-00002.safetensors"),
+        "expected missing shard name in stderr, got: {missing_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

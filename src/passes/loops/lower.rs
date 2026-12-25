@@ -733,25 +733,23 @@ fn lower_constant(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()
         }
     }
 
-    if let Some(Attribute::TensorRef { key, .. }) = ctx.op.attributes.get("value") {
-        if let Some(entry) = ctx.module.tensor_store.get(key) {
-            if let Some(splat) = entry.as_f32_splat() {
-                body.push(LoopStmt::ConstFill {
-                    dst: ctx.dst.to_string(),
-                    values: ConstFillValues::Splat {
-                        value: splat,
-                        len: ctx.len,
-                    },
-                });
-                return Ok(());
-            }
-            if let Some(vals) = entry.as_f32_slice() {
-                body.push(LoopStmt::ConstFill {
-                    dst: ctx.dst.to_string(),
-                    values: ConstFillValues::Dense(vals.to_vec()),
-                });
-                return Ok(());
-            }
+    if let Some(val_attr @ Attribute::TensorRef { key, .. }) = ctx.op.attributes.get("value") {
+        if let Some(splat) = ctx.module.tensor_store.resolve_f32_splat(val_attr) {
+            body.push(LoopStmt::ConstFill {
+                dst: ctx.dst.to_string(),
+                values: ConstFillValues::Splat {
+                    value: splat,
+                    len: ctx.len,
+                },
+            });
+            return Ok(());
+        }
+        if let Some(vals) = ctx.module.tensor_store.resolve_f32_attr(val_attr, ctx.len) {
+            body.push(LoopStmt::ConstFill {
+                dst: ctx.dst.to_string(),
+                values: ConstFillValues::Dense(vals),
+            });
+            return Ok(());
         }
         if ctx.strict {
             bail!("Unresolved external constant resource `{key}` in LoopIR lowering");
