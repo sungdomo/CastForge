@@ -1464,7 +1464,8 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("Missing file path after `-o`/`--output`"))?;
                 output_path = Some(PathBuf::from(val));
             }
-            arg if let Some(val) = arg.strip_prefix("--output=") => {
+            arg if arg.starts_with("--output=") => {
+                let val = arg.strip_prefix("--output=").unwrap_or("");
                 if val.is_empty() {
                     anyhow::bail!("Missing file path after `--output=`");
                 }
@@ -1477,7 +1478,8 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("Missing file path after `-w`/`--weights`"))?;
                 weights_path = Some(PathBuf::from(val));
             }
-            arg if let Some(val) = arg.strip_prefix("--weights=") => {
+            arg if arg.starts_with("--weights=") => {
+                let val = arg.strip_prefix("--weights=").unwrap_or("");
                 if val.is_empty() {
                     anyhow::bail!("Missing file path after `--weights=`");
                 }
@@ -1490,7 +1492,8 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("Missing file path after `--save-weights`"))?;
                 save_weights_path = Some(PathBuf::from(val));
             }
-            arg if let Some(val) = arg.strip_prefix("--save-weights=") => {
+            arg if arg.starts_with("--save-weights=") => {
+                let val = arg.strip_prefix("--save-weights=").unwrap_or("");
                 if val.is_empty() {
                     anyhow::bail!("Missing file path after `--save-weights=`");
                 }
@@ -1505,7 +1508,8 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                     .parse()
                     .with_context(|| format!("Invalid tolerance `{val}`"))?;
             }
-            arg if let Some(val) = arg.strip_prefix("--tolerance=") => {
+            arg if arg.starts_with("--tolerance=") => {
+                let val = arg.strip_prefix("--tolerance=").unwrap_or("");
                 if val.is_empty() {
                     anyhow::bail!("Missing float value after `--tolerance=`");
                 }

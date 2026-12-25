@@ -47,6 +47,12 @@ Every pull request is validated against strict repository checks:
    `cargo deny check --all-features --locked` must pass against `deny.toml`.
 9. **Module Hygiene**: All `mod.rs` files must contain only module declarations (`pub mod ...;`)
    and re-exports (`pub use ...;`), with no inline implementation logic.
+10. **MSRV (Rust 1.88.0)**: Install Rust `1.88.0` and verify workspace compilation:
+    ```sh
+    rustup toolchain install 1.88.0 --profile minimal
+    cargo +1.88.0 check --locked --no-default-features
+    cargo +1.88.0 check --workspace --all-features --all-targets --locked
+    ```
 
 ## Adding a New Optimization Pass
 
