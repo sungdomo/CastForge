@@ -63,35 +63,40 @@ pub fn emit_rust_module_with_config(module: &Module, base_cfg: &TargetConfig) ->
         SimdIsa::Avx2 => {
             writeln!(
                 out,
-                "#[cfg(all(target_arch = \"x86_64\", target_feature = \"fma\"))]"
+                "#[cfg(all(target_arch = \"x86_64\", target_feature = \"avx2\", \
+                 target_feature = \"fma\"))]"
             )?;
             writeln!(
                 out,
-                "#[inline] unsafe fn castforge_avx2_fma8(\
-                 a: *const f32, b: *const f32, c: *mut f32) {{"
+                "#[inline(always)] unsafe fn castforge_avx2_fmadd_sv8(\
+                 dst: *mut f32, a: f32, b: *const f32) {{"
             )?;
             writeln!(out, "    use std::arch::x86_64::*;")?;
+            writeln!(out, "    unsafe {{")?;
             writeln!(
                 out,
-                "    let r = _mm256_fmadd_ps(\
-                 _mm256_loadu_ps(a), _mm256_loadu_ps(b), _mm256_loadu_ps(c));"
+                "        let r = _mm256_fmadd_ps(\
+                 _mm256_set1_ps(a), _mm256_loadu_ps(b), _mm256_loadu_ps(dst));"
             )?;
-            writeln!(out, "    _mm256_storeu_ps(c, r);")?;
+            writeln!(out, "        _mm256_storeu_ps(dst, r);")?;
+            writeln!(out, "    }}")?;
             writeln!(out, "}}\n")?;
         }
         SimdIsa::Neon => {
             writeln!(out, "#[cfg(target_arch = \"aarch64\")]")?;
             writeln!(
                 out,
-                "#[inline] unsafe fn castforge_neon_fma4(\
-                 a: *const f32, b: *const f32, c: *mut f32) {{"
+                "#[inline(always)] unsafe fn castforge_neon_fmadd_sv4(\
+                 dst: *mut f32, a: f32, b: *const f32) {{"
             )?;
             writeln!(out, "    use std::arch::aarch64::*;")?;
+            writeln!(out, "    unsafe {{")?;
             writeln!(
                 out,
-                "    let r = vfmaq_f32(vld1q_f32(c), vld1q_f32(a), vld1q_f32(b));"
+                "        let r = vfmaq_f32(vld1q_f32(dst), vdupq_n_f32(a), vld1q_f32(b));"
             )?;
-            writeln!(out, "    vst1q_f32(c, r);")?;
+            writeln!(out, "        vst1q_f32(dst, r);")?;
+            writeln!(out, "    }}")?;
             writeln!(out, "}}\n")?;
         }
         SimdIsa::Avx512 | SimdIsa::Sve | SimdIsa::Rvv | SimdIsa::WasmSimd128 => {
@@ -1079,67 +1084,137 @@ fn emit_rust_hlo_op(
                         SimdIsa::Avx2 if n >= 8 => Some((
                             "all(target_arch = \"x86_64\", target_feature = \"avx2\", \
                              target_feature = \"fma\")",
-                            "castforge_avx2_fma8",
+                            "castforge_avx2_fmadd_sv8",
                             8usize,
                         )),
-                        SimdIsa::Neon if n >= 4 => {
-                            Some(("target_arch = \"aarch64\"", "castforge_neon_fma4", 4usize))
-                        }
+                        SimdIsa::Neon if n >= 4 => Some((
+                            "target_arch = \"aarch64\"",
+                            "castforge_neon_fmadd_sv4",
+                            4usize,
+                        )),
                         _ => None,
                     };
-                    if !packed && let Some((cfg_pred, helper, lanes)) = simd_lanes {
+                    let c_off = plan.arena_f32_offset(res_val);
+                    let b_off = plan.arena_f32_offset(rhs);
+                    let rhs_is_f32 = matches!(
+                        module.values[rhs].ty.as_tensor().map(|t| &t.dtype),
+                        Some(DType::F32)
+                    );
+                    let res_is_f32 = matches!(
+                        module.values[res_val].ty.as_tensor().map(|t| &t.dtype),
+                        Some(DType::F32)
+                    );
+                    let simd_bounds_ok = !packed
+                        && rhs_is_f32
+                        && res_is_f32
+                        && k.checked_mul(n)
+                            .is_some_and(|kn| tensor_len(module, rhs) >= kn)
+                        && m.checked_mul(n).is_some_and(|mn| res_len >= mn)
+                        && (c_off != b_off || c_off.is_none());
+                    if simd_bounds_ok && let Some((cfg_pred, helper, lanes)) = simd_lanes {
                         let n_vec = (n / lanes) * lanes;
-                        let a_k = r_idx(module, plan, lhs, "m * 0", names, counter);
-                        let _ = a_k;
+                        let c_name = if c_off.is_none() {
+                            Some(value_ident(module, res_val, names, counter))
+                        } else {
+                            None
+                        };
+                        let b_name = if b_off.is_none() {
+                            Some(value_ident(module, rhs, names, counter))
+                        } else {
+                            None
+                        };
+                        let off_idx = |off: usize, idx: &str| {
+                            if off == 0 {
+                                idx.to_string()
+                            } else {
+                                format!("{off} + {idx}")
+                            }
+                        };
                         writeln!(out, "    for m in 0..{m} {{")?;
-                        writeln!(out, "        for n0 in (0..{n_vec}).step_by({lanes}) {{")?;
-                        writeln!(out, "            let mut acc_v = [0.0_f32; {lanes}];")?;
-                        writeln!(out, "            for k in 0..{k} {{")?;
-                        writeln!(out, "                let a_s = {a};")?;
-                        writeln!(out, "                let a_v = [a_s; {lanes}];")?;
-                        writeln!(out, "                let mut b_v = [0.0_f32; {lanes}];")?;
-                        for l_idx in 0..lanes {
-                            let b_l = r_idx(
-                                module,
-                                plan,
-                                rhs,
-                                &format!("k * {n} + n0 + {l_idx}"),
-                                names,
-                                counter,
-                            );
-                            writeln!(out, "                b_v[{l_idx}] = {b_l};")?;
+                        writeln!(out, "        for n in 0..{n} {{ {dst} = 0.0_f32; }}")?;
+                        writeln!(out, "        for k in 0..{k} {{")?;
+                        writeln!(out, "            let a_s = {a};")?;
+                        writeln!(out, "            #[cfg({cfg_pred})]")?;
+                        writeln!(out, "            {{")?;
+                        writeln!(out, "                unsafe {{")?;
+                        match (c_off, b_off) {
+                            (Some(co), Some(bo)) => {
+                                let c_idx = off_idx(co, &format!("m * {n}"));
+                                let b_idx_expr = off_idx(bo, &format!("k * {n}"));
+                                writeln!(out, "                    let ap = arena.as_mut_ptr();")?;
+                                writeln!(out, "                    let c_row = ap.add({c_idx});")?;
+                                writeln!(
+                                    out,
+                                    "                    let b_row = \
+                                     ap.add({b_idx_expr}) as *const f32;"
+                                )?;
+                            }
+                            (Some(co), None) => {
+                                let c_idx = off_idx(co, &format!("m * {n}"));
+                                let bn = b_name.as_deref().unwrap_or("rhs");
+                                writeln!(
+                                    out,
+                                    "                    let c_row = \
+                                     arena.as_mut_ptr().add({c_idx});"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                    let b_row = {bn}.as_ptr().add(k * {n});"
+                                )?;
+                            }
+                            (None, Some(bo)) => {
+                                let b_idx_expr = off_idx(bo, &format!("k * {n}"));
+                                let cn = c_name.as_deref().unwrap_or("dst");
+                                writeln!(
+                                    out,
+                                    "                    let c_row = \
+                                     {cn}.as_mut_ptr().add(m * {n});"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                    let b_row = \
+                                     arena.as_ptr().add({b_idx_expr});"
+                                )?;
+                            }
+                            (None, None) => {
+                                let cn = c_name.as_deref().unwrap_or("dst");
+                                let bn = b_name.as_deref().unwrap_or("rhs");
+                                writeln!(
+                                    out,
+                                    "                    let c_row = \
+                                     {cn}.as_mut_ptr().add(m * {n});"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                    let b_row = {bn}.as_ptr().add(k * {n});"
+                                )?;
+                            }
                         }
-                        writeln!(out, "                #[cfg({cfg_pred})]")?;
                         writeln!(
                             out,
-                            "                unsafe {{ {helper}(a_v.as_ptr(), b_v.as_ptr(), \
-                             acc_v.as_mut_ptr()); }}"
+                            "                    for n0 in (0..{n_vec}).step_by({lanes}) {{"
                         )?;
-                        writeln!(out, "                #[cfg(not({cfg_pred}))]")?;
                         writeln!(
                             out,
-                            "                for li in 0..{lanes} {{ acc_v[li] += a_s * b_v[li]; }}"
+                            "                        {helper}(c_row.add(n0), a_s, b_row.add(n0));"
+                        )?;
+                        writeln!(out, "                    }}")?;
+                        writeln!(out, "                }}")?;
+                        if n_vec < n {
+                            writeln!(
+                                out,
+                                "                for n in {n_vec}..{n} {{ {dst} += a_s * {b}; }}"
+                            )?;
+                        }
+                        writeln!(out, "            }}")?;
+                        writeln!(out, "            #[cfg(not({cfg_pred}))]")?;
+                        writeln!(out, "            {{")?;
+                        writeln!(
+                            out,
+                            "                for n in 0..{n} {{ {dst} += a_s * {b}; }}"
                         )?;
                         writeln!(out, "            }}")?;
-                        for l_idx in 0..lanes {
-                            let dst_l = r_idx(
-                                module,
-                                plan,
-                                res_val,
-                                &format!("m * {n} + n0 + {l_idx}"),
-                                names,
-                                counter,
-                            );
-                            writeln!(out, "            {dst_l} = acc_v[{l_idx}];")?;
-                        }
                         writeln!(out, "        }}")?;
-                        if n_vec < n {
-                            writeln!(out, "        for n in {n_vec}..{n} {{")?;
-                            writeln!(out, "            let mut acc = 0.0_f32;")?;
-                            writeln!(out, "            for k in 0..{k} {{ acc += {a} * {b}; }}")?;
-                            writeln!(out, "            {dst} = acc;")?;
-                            writeln!(out, "        }}")?;
-                        }
                         writeln!(out, "    }}")?;
                     } else {
                         writeln!(out, "    for m in 0..{m} {{")?;
