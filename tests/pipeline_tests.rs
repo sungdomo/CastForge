@@ -646,3 +646,224 @@ module @dag_loop {
     let sub_res = sub_pm.run(&mut gemm_mod).unwrap();
     assert!(sub_res[0].changed);
 }
+
+#[test]
+fn test_pass_instrumentation_hook_order_and_failure_callbacks() {
+    use castforge::ir::Module;
+    use castforge::passes::{Pass, PassInstrumentation, PassResult};
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingInst {
+        tag: &'static str,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PassInstrumentation for RecordingInst {
+        fn run_before_iteration(&mut self, iteration: usize) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:iter:{iteration}", self.tag));
+        }
+
+        fn run_before_pass(&mut self, pass_name: &str, _module: &Module) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:before:{pass_name}", self.tag));
+        }
+
+        fn run_after_pass(&mut self, pass_name: &str, _module: &Module, result: &PassResult) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:after:{pass_name}:{}", self.tag, result.changed));
+        }
+
+        fn run_after_pass_failed(
+            &mut self,
+            pass_name: &str,
+            _module: &Module,
+            err: &anyhow::Error,
+        ) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:failed:{pass_name}:{err}", self.tag));
+        }
+    }
+
+    // 1. Hook ordering across multiple instrumentations (before = FIFO, after = LIFO).
+    let registry = PassRegistry::with_builtin_passes();
+    let mut module = parse_mlir(SAMPLE_MLIR).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut pm = PassManager::from_pipeline_str(&registry, "fold-views,dce").unwrap();
+    pm.add_instrumentation(RecordingInst {
+        tag: "outer",
+        events: Arc::clone(&events),
+    })
+    .add_instrumentation(RecordingInst {
+        tag: "inner",
+        events: Arc::clone(&events),
+    });
+
+    pm.run(&mut module).unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "outer:iter:0",
+            "inner:iter:0",
+            "outer:before:fold-views",
+            "inner:before:fold-views",
+            "inner:after:fold-views:true",
+            "outer:after:fold-views:true",
+            "outer:before:dce",
+            "inner:before:dce",
+            "inner:after:dce:false",
+            "outer:after:dce:false",
+        ]
+    );
+
+    // 2. Failure callback when a pass returns Err.
+    struct FailingPass;
+    impl Pass for FailingPass {
+        fn name(&self) -> &'static str {
+            "failing-pass"
+        }
+        fn description(&self) -> &'static str {
+            "always fails"
+        }
+        fn run(&mut self, _module: &mut Module) -> anyhow::Result<PassResult> {
+            anyhow::bail!("synthetic failure")
+        }
+    }
+
+    let fail_events = Arc::new(Mutex::new(Vec::new()));
+    let mut fail_pm = PassManager::new().add_pass(FailingPass);
+    fail_pm
+        .add_instrumentation(RecordingInst {
+            tag: "outer",
+            events: Arc::clone(&fail_events),
+        })
+        .add_instrumentation(RecordingInst {
+            tag: "inner",
+            events: Arc::clone(&fail_events),
+        });
+    let mut module2 = parse_mlir(SAMPLE_MLIR).unwrap();
+    assert!(fail_pm.run(&mut module2).is_err());
+    let recorded = fail_events.lock().unwrap().clone();
+    assert_eq!(recorded[0], "outer:iter:0");
+    assert_eq!(recorded[1], "inner:iter:0");
+    assert_eq!(recorded[2], "outer:before:failing-pass");
+    assert_eq!(recorded[3], "inner:before:failing-pass");
+    assert!(recorded[4].starts_with("inner:failed:failing-pass:"));
+    assert!(recorded[5].starts_with("outer:failed:failing-pass:"));
+    assert_eq!(recorded.len(), 6);
+
+    // 3. Failure callback when post-pass verify_strict() fails.
+    let bad_mlir = r#"
+module @bad_call {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %y = func.call @missing_callee(%x) : (tensor<4xf32>) -> tensor<4xf32>
+    return %y : tensor<4xf32>
+  }
+}
+"#;
+    let verify_events = Arc::new(Mutex::new(Vec::new()));
+    let mut verify_pm = PassManager::from_pipeline_str(&registry, "dce").unwrap();
+    verify_pm.add_instrumentation(RecordingInst {
+        tag: "v",
+        events: Arc::clone(&verify_events),
+    });
+    let mut bad_mod = parse_mlir(bad_mlir).unwrap();
+    assert!(verify_pm.run(&mut bad_mod).is_err());
+    let v_events = verify_events.lock().unwrap().clone();
+    assert_eq!(v_events[0], "v:iter:0");
+    assert_eq!(v_events[1], "v:before:dce");
+    assert!(v_events[2].contains("v:failed:dce:IR verification failed after pass `dce`"));
+    assert_eq!(v_events.len(), 3);
+}
+
+#[test]
+fn test_ir_printing_and_timing_instrumentations() {
+    use castforge::passes::{
+        IrPrintConfig, IrPrintingInstrumentation, PassTelemetry, PassTimingInstrumentation,
+        format_pass_timing_table,
+    };
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let registry = PassRegistry::with_builtin_passes();
+
+    // 1. Filtered before/after printing with generic form + PassTimingInstrumentation.
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let telemetry_buf = Arc::new(Mutex::new(Vec::new()));
+    let mut pm = PassManager::from_pipeline_str(&registry, "fold-views,cse,dce").unwrap();
+    pm.add_instrumentation(IrPrintingInstrumentation::new(
+        SharedWriter(Arc::clone(&buf)),
+        IrPrintConfig {
+            print_before: vec!["cse".to_string()],
+            print_after: vec!["cse".to_string()],
+            print_options: PrintOptions {
+                generic_form: true,
+                print_locations: false,
+            },
+            ..IrPrintConfig::default()
+        },
+    ))
+    .add_instrumentation(PassTimingInstrumentation::new(Arc::clone(&telemetry_buf)));
+
+    let mut module = parse_mlir(SAMPLE_MLIR).unwrap();
+    pm.run(&mut module).unwrap();
+
+    let dumped = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    assert!(dumped.contains("// -----// IR Dump Before cse //----- //"));
+    assert!(dumped.contains("// -----// IR Dump After cse //----- //"));
+    assert!(!dumped.contains("IR Dump Before fold-views"));
+    assert!(!dumped.contains("IR Dump After dce"));
+    assert!(dumped.contains("\"stablehlo.add\""));
+
+    let records = telemetry_buf.lock().unwrap().clone();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].pass_name, "fold-views");
+    assert_eq!(records[1].pass_name, "cse");
+    assert_eq!(records[2].pass_name, "dce");
+    let json = PassManager::telemetry_to_json(&records).unwrap();
+    let parsed: Vec<PassTelemetry> = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.len(), 3);
+    let table = format_pass_timing_table(&records);
+    assert!(table.contains("CastForge Pass Execution Timing"));
+    assert!(table.contains("fold-views"));
+    assert!(table.contains("Total"));
+
+    // 2. print_after_change prints only passes that changed IR.
+    let change_buf = Arc::new(Mutex::new(Vec::new()));
+    let mut change_pm = PassManager::from_pipeline_str(&registry, "fold-views,fold-views").unwrap();
+    change_pm.add_instrumentation(IrPrintingInstrumentation::new(
+        SharedWriter(Arc::clone(&change_buf)),
+        IrPrintConfig {
+            print_after_change: true,
+            ..IrPrintConfig::default()
+        },
+    ));
+    let mut module2 = parse_mlir(SAMPLE_MLIR).unwrap();
+    change_pm.run(&mut module2).unwrap();
+    let change_dumped = String::from_utf8(change_buf.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        change_dumped
+            .matches("// -----// IR Dump After fold-views //----- //")
+            .count(),
+        1
+    );
+}
