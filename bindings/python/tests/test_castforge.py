@@ -151,7 +151,9 @@ class CastForgeSdkTests(unittest.TestCase):
                 imported = self.cf.import_model(out_path, format=fmt)
                 self.assertIn("module ", imported)
 
-            hf_cfg_path = tmp / "config.json"
+            hf_dir = tmp / "hf_model"
+            hf_dir.mkdir()
+            hf_cfg_path = hf_dir / "config.json"
             hf_cfg_path.write_text(
                 json.dumps(
                     {
@@ -165,8 +167,39 @@ class CastForgeSdkTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            # First verify bare config.json fails without weights (strict import).
+            with self.assertRaises(CastForgeError):
+                self.cf.import_model(hf_cfg_path, format="hf_config")
+
+            # Write a minimal valid SafeTensors checkpoint with all 7 layer-0 weights.
+            import struct
+
+            header: dict[str, dict[str, object]] = {}
+            payload = bytearray()
+            for name, shape in (
+                ("model.layers.0.self_attn.q_proj.weight", [4, 4]),
+                ("model.layers.0.self_attn.k_proj.weight", [4, 4]),
+                ("model.layers.0.self_attn.v_proj.weight", [4, 4]),
+                ("model.layers.0.self_attn.o_proj.weight", [4, 4]),
+                ("model.layers.0.mlp.gate_proj.weight", [4, 8]),
+                ("model.layers.0.mlp.up_proj.weight", [4, 8]),
+                ("model.layers.0.mlp.down_proj.weight", [8, 4]),
+            ):
+                nbytes = shape[0] * shape[1] * 4
+                start = len(payload)
+                payload.extend(struct.pack(f"<{shape[0] * shape[1]}f", *([0.1] * (nbytes // 4))))
+                header[name] = {
+                    "dtype": "F32",
+                    "shape": shape,
+                    "data_offsets": [start, len(payload)],
+                }
+            hdr_bytes = json.dumps(header).encode("utf-8")
+            (hf_dir / "model.safetensors").write_bytes(
+                struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + payload
+            )
             hf_mlir = self.cf.import_model(hf_cfg_path, format="hf_config")
             self.assertIn("func.func", hf_mlir)
+            self.assertIn("dense_resource<", hf_mlir)
 
             with self.assertRaises(CastForgeError):
                 self.cf.export_model(WEIGHTED_MLIR, tmp / "out.json", format="hf_config")
