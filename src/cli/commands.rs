@@ -6,6 +6,7 @@ use crate::cli::chain::{
     parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
 use crate::cli::inspect::{run_inspect, run_list_targets};
+use crate::cli::parse_mlir_with_diagnostics;
 use crate::codegen::{
     CodegenTarget, GemmLoopOrder, HardwareRoofline, OptimizeLoopIrPass, TargetConfig,
     analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
@@ -18,9 +19,9 @@ use crate::ir::viz::{
 };
 use crate::ir::{
     Module, OpId, Payload, PrintOptions, collect_module_tensors, export_gguf_file,
-    export_onnx_file, import_gguf_file, import_hf_model_dir, import_onnx_file,
-    import_safetensors_file, parse_mlir, print_mlir, print_mlir_with_options,
-    verify_stablehlo_shapes,
+    export_onnx_file, format_shape_verify_errors, import_gguf_file, import_hf_model_dir,
+    import_onnx_file, import_safetensors_file, print_mlir, print_mlir_with_options,
+    verify_module_stablehlo_shapes,
 };
 use crate::passes::{
     ComposeFunctionsPass, IrPrintConfig, IrPrintingInstrumentation, Pass, PassManager,
@@ -65,7 +66,7 @@ pub fn run() -> Result<()> {
             let show_stats = stats && !quiet;
             let registry = PassRegistry::with_builtin_passes();
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), show_stats)?;
 
             let need_verify = verify_numerics || bisect;
@@ -215,7 +216,7 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             let fn_id = resolve_target_func(&module, func.as_deref())?;
             let inputs = match raw_inputs {
@@ -286,7 +287,7 @@ pub fn run() -> Result<()> {
             verify_shapes,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let module = parse_mlir(&src)?;
+            let module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             module.verify()?;
             if verify_shapes {
                 verify_all_stablehlo_shapes(&module)?;
@@ -310,7 +311,7 @@ pub fn run() -> Result<()> {
         } => {
             let fmt = parse_viz_format_strict(&format)?;
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
 
             let rendered = if fmt == VizFormat::Html {
@@ -388,7 +389,7 @@ pub fn run() -> Result<()> {
             arch,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
 
             if let Some(spec) = passes {
@@ -525,7 +526,7 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -600,7 +601,7 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let before = analyze_module_cost_with_roofline(&module, &roofline);
@@ -665,7 +666,7 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -700,11 +701,11 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src_a = read_input_text(input.as_ref())?;
-            let mut mod_a = parse_mlir(&src_a)?;
+            let mut mod_a = parse_mlir_with_diagnostics(&src_a, input.as_ref())?;
             load_optional_weights(&mut mod_a, weights.as_ref(), false)?;
             let mod_b = if let Some(sec_path) = second {
                 let src_b = read_input_text(Some(&sec_path))?;
-                let mut parsed_b = parse_mlir(&src_b)?;
+                let mut parsed_b = parse_mlir_with_diagnostics(&src_b, Some(&sec_path))?;
                 load_optional_weights(&mut parsed_b, weights.as_ref(), false)?;
                 if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
@@ -794,7 +795,7 @@ pub fn run() -> Result<()> {
             weights,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -878,10 +879,10 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let first_src = read_input_text(inputs.first())?;
-            let mut base = parse_mlir(&first_src)?;
+            let mut base = parse_mlir_with_diagnostics(&first_src, inputs.first())?;
             for path in inputs.iter().skip(1) {
                 let src = read_input_text(Some(path))?;
-                let other = parse_mlir(&src)?;
+                let other = parse_mlir_with_diagnostics(&src, Some(path))?;
                 link_modules(&mut base, &other)?;
             }
             load_optional_weights(&mut base, weights.as_ref(), false)?;
@@ -1200,7 +1201,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     };
 
     let src = read_input_text(input_path.as_ref())?;
-    let mut module = parse_mlir(&src)?;
+    let mut module = parse_mlir_with_diagnostics(&src, input_path.as_ref())?;
     load_optional_weights(&mut module, weights_path.as_ref(), !quiet)?;
     let baseline_eval = if verify_numerics || bisect {
         let inputs = generate_synthetic_inputs(&module, None)?;
@@ -1482,8 +1483,9 @@ fn write_text_output(output: Option<&PathBuf>, content: &str) -> Result<()> {
 }
 
 fn verify_all_stablehlo_shapes(module: &Module) -> Result<()> {
-    for op_id in module.live_ops() {
-        verify_stablehlo_shapes(module, op_id).map_err(|e| anyhow::anyhow!(e))?;
+    let errors = verify_module_stablehlo_shapes(module);
+    if !errors.is_empty() {
+        anyhow::bail!("{}", format_shape_verify_errors(&errors));
     }
     Ok(())
 }

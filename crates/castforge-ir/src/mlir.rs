@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use slotmap::{SlotMap, new_key_type};
 use smallvec::SmallVec;
 use std::fmt;
-use thiserror::Error;
 
 /// Element data types supported in tensor and scalar types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -416,77 +415,254 @@ impl fmt::Display for Attribute {
     }
 }
 
-#[derive(Debug, Error)]
+/// Optional source and IR context attached to verification diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VerifyContext {
+    pub func_name: Option<String>,
+    pub ssa_result: Option<String>,
+    pub location: Location,
+}
+
+impl VerifyContext {
+    /// Returns `true` when no enclosing function, SSA result, or source location is set.
+    pub fn is_empty(&self) -> bool {
+        self.func_name.is_none() && self.ssa_result.is_none() && self.location == Location::Unknown
+    }
+
+    /// Formats the available context fields as a human-readable prefix ending in `": "`,
+    /// or returns an empty string when no context is present.
+    pub fn format_prefix(&self) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let mut parts = Vec::new();
+        match (&self.func_name, &self.ssa_result) {
+            (Some(f), Some(r)) => parts.push(format!("in @{f} (%{r})")),
+            (Some(f), None) => parts.push(format!("in @{f}")),
+            (None, Some(r)) => parts.push(format!("(%{r})")),
+            (None, None) => {}
+        }
+        if self.location != Location::Unknown {
+            parts.push(format!("at {}", self.location));
+        }
+        format!("{}: ", parts.join(" "))
+    }
+}
+
+#[derive(Debug)]
 pub enum VerifyError {
-    #[error("Module root_region does not exist in regions arena")]
     InvalidRootRegion,
-
-    #[error("Operation `{op_name}` references missing operand ValueId")]
-    DanglingOperand { op_name: String },
-
-    #[error("Operation `{op_name}` references missing result ValueId")]
-    DanglingResult { op_name: String },
-
-    #[error("Operation `{op_name}` references missing RegionId")]
-    DanglingRegion { op_name: String },
-
-    #[error("Block references missing argument ValueId")]
+    DanglingOperand {
+        op_name: String,
+        ctx: Box<VerifyContext>,
+    },
+    DanglingResult {
+        op_name: String,
+        ctx: Box<VerifyContext>,
+    },
+    DanglingRegion {
+        op_name: String,
+        ctx: Box<VerifyContext>,
+    },
     DanglingBlockArgument,
-
-    #[error("Region references missing BlockId")]
     DanglingBlock,
-
-    #[error("Block references missing OpId")]
     DanglingOp,
-
-    #[error("SSA Value definition metadata does not match owning Operation or Block")]
     InvalidValueDef,
-
-    #[error("Block `{0:?}` is referenced by more than one Region")]
-    DuplicateBlock(BlockId),
-
-    #[error("Operation `{op_name}` appears in more than one Block")]
-    DuplicateOp { op_name: String },
-
-    #[error("SlotMap key identity mismatch for `{kind}`")]
-    ArenaKeyMismatch { kind: &'static str },
-
-    #[error("Terminator operation `{op_name}` is not the final operation in its block")]
-    TerminatorNotLast { op_name: String },
-
-    #[error("Operation `{op_name}` uses operand before its definition in scope")]
-    UseBeforeDef { op_name: String },
-
-    #[error("Call operation references undefined function `@{callee}`")]
-    UnresolvedCallee { callee: String },
-
-    #[error("Call to `@{callee}` passes {got} operand(s), expected {expected}")]
+    DuplicateBlock {
+        block_index: usize,
+        label: Option<String>,
+        func_name: Option<String>,
+    },
+    DuplicateOp {
+        op_name: String,
+        ctx: Box<VerifyContext>,
+    },
+    ArenaKeyMismatch {
+        kind: &'static str,
+    },
+    TerminatorNotLast {
+        op_name: String,
+        ctx: Box<VerifyContext>,
+    },
+    UseBeforeDef {
+        op_name: String,
+        ctx: Box<VerifyContext>,
+    },
+    UnresolvedCallee {
+        callee: String,
+        ctx: Box<VerifyContext>,
+    },
     CallArityMismatch {
         callee: String,
         expected: usize,
         got: usize,
+        ctx: Box<VerifyContext>,
     },
-
-    #[error("Operation `{op_name}` has {got} operand(s), expected {expected}")]
     OpArityMismatch {
         op_name: String,
         expected: usize,
         got: usize,
+        ctx: Box<VerifyContext>,
     },
-
-    #[error("Operation `{op_name}` uses operand from a non-dominating sibling block")]
-    NonDominatingUse { op_name: String },
-
-    #[error(
-        "Operation `{op_name}` has mismatched operand shapes ({lhs_shape} vs {rhs_shape}); \
-         StableHLO forbids implicit broadcast"
-    )]
+    NonDominatingUse {
+        op_name: String,
+        ctx: Box<VerifyContext>,
+    },
     ImplicitBroadcast {
         op_name: String,
         lhs_shape: String,
         rhs_shape: String,
+        ctx: Box<VerifyContext>,
     },
+    Multiple(Vec<VerifyError>),
 }
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VerifyError::InvalidRootRegion => {
+                write!(f, "Module root_region does not exist in regions arena")
+            }
+            VerifyError::DanglingOperand { op_name, ctx } => {
+                write!(
+                    f,
+                    "{}Operation `{op_name}` references missing operand ValueId",
+                    ctx.format_prefix()
+                )
+            }
+            VerifyError::DanglingResult { op_name, ctx } => {
+                write!(
+                    f,
+                    "{}Operation `{op_name}` references missing result ValueId",
+                    ctx.format_prefix()
+                )
+            }
+            VerifyError::DanglingRegion { op_name, ctx } => {
+                write!(
+                    f,
+                    "{}Operation `{op_name}` references missing RegionId",
+                    ctx.format_prefix()
+                )
+            }
+            VerifyError::DanglingBlockArgument => {
+                write!(f, "Block references missing argument ValueId")
+            }
+            VerifyError::DanglingBlock => write!(f, "Region references missing BlockId"),
+            VerifyError::DanglingOp => write!(f, "Block references missing OpId"),
+            VerifyError::InvalidValueDef => write!(
+                f,
+                "SSA Value definition metadata does not match owning Operation or Block"
+            ),
+            VerifyError::DuplicateBlock {
+                block_index,
+                label,
+                func_name,
+            } => {
+                if let Some(func) = func_name {
+                    write!(f, "in @{func}: ")?;
+                }
+                match label {
+                    Some(lbl) => write!(
+                        f,
+                        "Block `^{lbl}` (index {block_index}) is referenced by more than one Region"
+                    ),
+                    None => write!(
+                        f,
+                        "Block `^bb{block_index}` is referenced by more than one Region"
+                    ),
+                }
+            }
+            VerifyError::DuplicateOp { op_name, ctx } => {
+                write!(
+                    f,
+                    "{}Operation `{op_name}` appears in more than one Block",
+                    ctx.format_prefix()
+                )
+            }
+            VerifyError::ArenaKeyMismatch { kind } => {
+                write!(f, "SlotMap key identity mismatch for `{kind}`")
+            }
+            VerifyError::TerminatorNotLast { op_name, ctx } => {
+                write!(
+                    f,
+                    "{}Terminator operation `{op_name}` is not the final operation in its block",
+                    ctx.format_prefix()
+                )
+            }
+            VerifyError::UseBeforeDef { op_name, ctx } => {
+                write!(
+                    f,
+                    "{}Operation `{op_name}` uses operand before its definition in scope",
+                    ctx.format_prefix()
+                )
+            }
+            VerifyError::UnresolvedCallee { callee, ctx } => {
+                write!(
+                    f,
+                    "{}Call operation references undefined function `@{callee}`",
+                    ctx.format_prefix()
+                )
+            }
+            VerifyError::CallArityMismatch {
+                callee,
+                expected,
+                got,
+                ctx,
+            } => {
+                write!(
+                    f,
+                    "{}Call to `@{callee}` passes {got} operand(s), expected {expected}",
+                    ctx.format_prefix()
+                )
+            }
+            VerifyError::OpArityMismatch {
+                op_name,
+                expected,
+                got,
+                ctx,
+            } => {
+                write!(
+                    f,
+                    "{}Operation `{op_name}` has {got} operand(s), expected {expected}",
+                    ctx.format_prefix()
+                )
+            }
+            VerifyError::NonDominatingUse { op_name, ctx } => {
+                write!(
+                    f,
+                    "{}Operation `{op_name}` uses operand from a non-dominating sibling block",
+                    ctx.format_prefix()
+                )
+            }
+            VerifyError::ImplicitBroadcast {
+                op_name,
+                lhs_shape,
+                rhs_shape,
+                ctx,
+            } => {
+                write!(
+                    f,
+                    "{}Operation `{op_name}` has mismatched operand shapes \
+                     ({lhs_shape} vs {rhs_shape}); StableHLO forbids implicit broadcast",
+                    ctx.format_prefix()
+                )
+            }
+            VerifyError::Multiple(errors) => {
+                writeln!(f, "{} IR verification errors:", errors.len())?;
+                for (i, err) in errors.iter().enumerate() {
+                    if i + 1 < errors.len() {
+                        writeln!(f, "  {}. {err}", i + 1)?;
+                    } else {
+                        write!(f, "  {}. {err}", i + 1)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for VerifyError {}
 
 static MAX_TENSOR_ELEMENTS_LIMIT: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(TensorType::MAX_TENSOR_ELEMENTS);
@@ -1356,6 +1532,96 @@ impl Module {
         cloned_regs
     }
 
+    /// Returns the symbol name of the `func.func` enclosing `op_id`, if any.
+    pub fn enclosing_func_name(&self, target_op: OpId) -> Option<String> {
+        for fn_id in self.functions() {
+            let Some(fn_op) = self.ops.get(fn_id) else {
+                continue;
+            };
+            let Some(fn_name) = fn_op.attributes.get("sym_name").and_then(|a| a.as_str()) else {
+                continue;
+            };
+            if fn_id == target_op {
+                return Some(fn_name.to_string());
+            }
+            let mut stack = fn_op.regions.clone();
+            while let Some(reg_id) = stack.pop() {
+                let Some(region) = self.regions.get(reg_id) else {
+                    continue;
+                };
+                for &blk_id in &region.blocks {
+                    let Some(block) = self.blocks.get(blk_id) else {
+                        continue;
+                    };
+                    for &child_id in &block.ops {
+                        if child_id == target_op {
+                            return Some(fn_name.to_string());
+                        }
+                        if let Some(child_op) = self.ops.get(child_id) {
+                            stack.extend_from_slice(&child_op.regions);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn enclosing_func_name_for_region(&self, target_reg: RegionId) -> Option<String> {
+        for fn_id in self.functions() {
+            let Some(fn_op) = self.ops.get(fn_id) else {
+                continue;
+            };
+            let Some(fn_name) = fn_op.attributes.get("sym_name").and_then(|a| a.as_str()) else {
+                continue;
+            };
+            let mut stack = fn_op.regions.clone();
+            while let Some(reg_id) = stack.pop() {
+                if reg_id == target_reg {
+                    return Some(fn_name.to_string());
+                }
+                let Some(region) = self.regions.get(reg_id) else {
+                    continue;
+                };
+                for &blk_id in &region.blocks {
+                    let Some(block) = self.blocks.get(blk_id) else {
+                        continue;
+                    };
+                    for &child_id in &block.ops {
+                        if let Some(child_op) = self.ops.get(child_id) {
+                            stack.extend_from_slice(&child_op.regions);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Builds a [`VerifyContext`] for `op_id`, using `func_name` if already known.
+    pub fn op_verify_context(&self, op_id: OpId, func_name: Option<&str>) -> VerifyContext {
+        let Some(op) = self.ops.get(op_id) else {
+            return VerifyContext {
+                func_name: func_name.map(ToString::to_string),
+                ssa_result: None,
+                location: Location::Unknown,
+            };
+        };
+        let ssa_result = op
+            .results
+            .first()
+            .and_then(|&vid| self.values.get(vid))
+            .and_then(|val| val.ssa_name.clone());
+        let resolved_func = func_name
+            .map(ToString::to_string)
+            .or_else(|| self.enclosing_func_name(op_id));
+        VerifyContext {
+            func_name: resolved_func,
+            ssa_result,
+            location: op.location.clone(),
+        }
+    }
+
     /// Verifies structural integrity of the IR (all SSA ValueIds, OpIds, BlockIds, and RegionIds
     /// resolve).
     pub fn verify(&self) -> Result<(), VerifyError> {
@@ -1371,9 +1637,15 @@ impl Module {
             if region.id != reg_key {
                 return Err(VerifyError::ArenaKeyMismatch { kind: "region" });
             }
-            for &block_id in &region.blocks {
+            for (blk_idx, &block_id) in region.blocks.iter().enumerate() {
                 if !seen_blocks.insert(block_id) {
-                    return Err(VerifyError::DuplicateBlock(block_id));
+                    let label = self.blocks.get(block_id).and_then(|b| b.label.clone());
+                    let func_name = self.enclosing_func_name_for_region(reg_key);
+                    return Err(VerifyError::DuplicateBlock {
+                        block_index: blk_idx,
+                        label,
+                        func_name,
+                    });
                 }
                 let Some(block) = self.blocks.get(block_id) else {
                     return Err(VerifyError::DanglingBlock);
@@ -1407,12 +1679,14 @@ impl Module {
                     if !seen_ops.insert(op_id) {
                         return Err(VerifyError::DuplicateOp {
                             op_name: op.name.full_name(),
+                            ctx: Box::new(self.op_verify_context(op_id, None)),
                         });
                     }
                     for &operand in &op.operands {
                         if !self.values.contains_key(operand) {
                             return Err(VerifyError::DanglingOperand {
                                 op_name: op.name.full_name(),
+                                ctx: Box::new(self.op_verify_context(op_id, None)),
                             });
                         }
                     }
@@ -1420,6 +1694,7 @@ impl Module {
                         let Some(val) = self.values.get(result) else {
                             return Err(VerifyError::DanglingResult {
                                 op_name: op.name.full_name(),
+                                ctx: Box::new(self.op_verify_context(op_id, None)),
                             });
                         };
                         if val.id != result {
@@ -1438,6 +1713,7 @@ impl Module {
                         if !self.regions.contains_key(reg_id) {
                             return Err(VerifyError::DanglingRegion {
                                 op_name: op.name.full_name(),
+                                ctx: Box::new(self.op_verify_context(op_id, None)),
                             });
                         }
                     }
@@ -1448,10 +1724,22 @@ impl Module {
     }
 
     /// Performs strict semantic verification on top of [`Module::verify`]: checks terminator
-    /// placement, lexical/block-order SSA definition before use, and `func.call` callee
-    /// resolution.
+    /// placement, lexical/block-order SSA definition before use, `func.call` callee resolution,
+    /// and StableHLO arity/broadcast rules, collecting all violations in one pass.
     pub fn verify_strict(&self) -> Result<(), VerifyError> {
-        self.verify()?;
+        let mut errors = self.verify_strict_all();
+        match errors.len() {
+            0 => Ok(()),
+            1 => Err(errors.remove(0)),
+            _ => Err(VerifyError::Multiple(errors)),
+        }
+    }
+
+    /// Collects all strict verification violations in the module in a single pass.
+    pub fn verify_strict_all(&self) -> Vec<VerifyError> {
+        if let Err(err) = self.verify() {
+            return vec![err];
+        }
         let defined_funcs: std::collections::HashMap<&str, usize> = self
             .functions()
             .into_iter()
@@ -1469,10 +1757,16 @@ impl Module {
                 Some((name, arg_count))
             })
             .collect();
-        let mut outer_scope = std::collections::HashSet::new();
-        self.verify_region_strict(self.root_region, &outer_scope, &defined_funcs)?;
-        let _ = &mut outer_scope;
-        Ok(())
+        let outer_scope = std::collections::HashSet::new();
+        let mut errors = Vec::new();
+        self.verify_region_strict(
+            self.root_region,
+            &outer_scope,
+            &defined_funcs,
+            None,
+            &mut errors,
+        );
+        errors
     }
 
     fn verify_region_strict(
@@ -1480,15 +1774,19 @@ impl Module {
         region_id: RegionId,
         outer_scope: &std::collections::HashSet<ValueId>,
         defined_funcs: &std::collections::HashMap<&str, usize>,
-    ) -> Result<(), VerifyError> {
+        current_func: Option<&str>,
+        errors: &mut Vec<VerifyError>,
+    ) {
         let Some(region) = self.regions.get(region_id) else {
-            return Err(VerifyError::DanglingBlock);
+            errors.push(VerifyError::DanglingBlock);
+            return;
         };
         let mut entry_scope = outer_scope.clone();
         let mut prior_sibling_defs = std::collections::HashSet::new();
         for (blk_idx, &block_id) in region.blocks.iter().enumerate() {
             let Some(block) = self.blocks.get(block_id) else {
-                return Err(VerifyError::DanglingBlock);
+                errors.push(VerifyError::DanglingBlock);
+                continue;
             };
             let mut blk_scope = if blk_idx == 0 {
                 outer_scope.clone()
@@ -1506,39 +1804,50 @@ impl Module {
             let num_ops = block.ops.len();
             for (op_idx, &op_id) in block.ops.iter().enumerate() {
                 let Some(op) = self.ops.get(op_id) else {
-                    return Err(VerifyError::DanglingOp);
+                    errors.push(VerifyError::DanglingOp);
+                    continue;
                 };
                 if op.is_terminator() && op_idx + 1 != num_ops {
-                    return Err(VerifyError::TerminatorNotLast {
+                    errors.push(VerifyError::TerminatorNotLast {
                         op_name: op.name.full_name(),
+                        ctx: Box::new(self.op_verify_context(op_id, current_func)),
                     });
+                    continue;
                 }
                 for &operand in &op.operands {
                     if !blk_scope.contains(&operand) {
                         if prior_sibling_defs.contains(&operand) {
-                            return Err(VerifyError::NonDominatingUse {
+                            errors.push(VerifyError::NonDominatingUse {
                                 op_name: op.name.full_name(),
+                                ctx: Box::new(self.op_verify_context(op_id, current_func)),
+                            });
+                        } else {
+                            errors.push(VerifyError::UseBeforeDef {
+                                op_name: op.name.full_name(),
+                                ctx: Box::new(self.op_verify_context(op_id, current_func)),
                             });
                         }
-                        return Err(VerifyError::UseBeforeDef {
-                            op_name: op.name.full_name(),
-                        });
                     }
                 }
                 if op.is_op("func", "call")
                     && let Some(callee) = op.attributes.get("callee").and_then(|a| a.as_str())
                 {
-                    let Some(&expected) = defined_funcs.get(callee) else {
-                        return Err(VerifyError::UnresolvedCallee {
-                            callee: callee.to_string(),
-                        });
-                    };
-                    if op.operands.len() != expected {
-                        return Err(VerifyError::CallArityMismatch {
-                            callee: callee.to_string(),
-                            expected,
-                            got: op.operands.len(),
-                        });
+                    match defined_funcs.get(callee) {
+                        None => {
+                            errors.push(VerifyError::UnresolvedCallee {
+                                callee: callee.to_string(),
+                                ctx: Box::new(self.op_verify_context(op_id, current_func)),
+                            });
+                        }
+                        Some(&expected) if op.operands.len() != expected => {
+                            errors.push(VerifyError::CallArityMismatch {
+                                callee: callee.to_string(),
+                                expected,
+                                got: op.operands.len(),
+                                ctx: Box::new(self.op_verify_context(op_id, current_func)),
+                            });
+                        }
+                        Some(_) => {}
                     }
                 }
                 if op.name.dialect == "stablehlo" {
@@ -1553,10 +1862,11 @@ impl Module {
                     if let Some(expected) = expected_arity
                         && op.operands.len() != expected
                     {
-                        return Err(VerifyError::OpArityMismatch {
+                        errors.push(VerifyError::OpArityMismatch {
                             op_name: op.name.full_name(),
                             expected,
                             got: op.operands.len(),
+                            ctx: Box::new(self.op_verify_context(op_id, current_func)),
                         });
                     }
                     if matches!(
@@ -1576,10 +1886,11 @@ impl Module {
                         )
                         && lhs_t.shape != rhs_t.shape
                     {
-                        return Err(VerifyError::ImplicitBroadcast {
+                        errors.push(VerifyError::ImplicitBroadcast {
                             op_name: op.name.full_name(),
-                            lhs_shape: format!("{:?}", lhs_t.shape),
-                            rhs_shape: format!("{:?}", rhs_t.shape),
+                            lhs_shape: lhs_t.to_string(),
+                            rhs_shape: rhs_t.to_string(),
+                            ctx: Box::new(self.op_verify_context(op_id, current_func)),
                         });
                     }
                 }
@@ -1596,12 +1907,25 @@ impl Module {
                 } else {
                     blk_scope.clone()
                 };
+                let child_func = if op.is_op("func", "func") {
+                    op.attributes
+                        .get("sym_name")
+                        .and_then(|a| a.as_str())
+                        .or(current_func)
+                } else {
+                    current_func
+                };
                 for &child_reg in &op.regions {
-                    self.verify_region_strict(child_reg, &child_outer, defined_funcs)?;
+                    self.verify_region_strict(
+                        child_reg,
+                        &child_outer,
+                        defined_funcs,
+                        child_func,
+                        errors,
+                    );
                 }
             }
         }
-        Ok(())
     }
 
     /// Strips source location metadata (`Location::Unknown`) from all operations in the
@@ -1775,5 +2099,72 @@ mod tests {
         assert_eq!(m.parent_block(fallback_after), Some(blk_id));
         assert!(!m.ops[fallback_after].custom_syntax);
         assert_eq!(m.audit_orphans(), (0, 0));
+    }
+
+    #[test]
+    fn test_enriched_verify_diagnostics_and_aggregation() {
+        // 1. ImplicitBroadcast includes @main, %y, loc(...), and MLIR tensor notation
+        let bcast_src = concat!(
+            "module @m {\n",
+            "  func.func @main(%a: tensor<2x4xf32>, %b: tensor<4xf32>) -> tensor<2x4xf32> {\n",
+            "    %y = stablehlo.add %a, %b : ",
+            "(tensor<2x4xf32>, tensor<4xf32>) -> tensor<2x4xf32> loc(\"model.py\":42:8)\n",
+            "    func.return %y : tensor<2x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let bcast_mod = parse_mlir(bcast_src).expect("parse bcast_src");
+        let err = bcast_mod
+            .verify_strict()
+            .expect_err("implicit broadcast must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("@main"), "expected @main in: {msg}");
+        assert!(msg.contains("%y"), "expected %y in: {msg}");
+        assert!(
+            msg.contains("loc(\"model.py\":42:8)"),
+            "expected loc in: {msg}"
+        );
+        assert!(
+            msg.contains("tensor<2x4xf32> vs tensor<4xf32>"),
+            "expected MLIR tensor notation in: {msg}"
+        );
+
+        // 2. Multiple strict verification errors are collected in one pass
+        let multi_src = concat!(
+            "module @m {\n",
+            "  func.func @main(%a: tensor<2x4xf32>, %b: tensor<4xf32>) -> tensor<2x4xf32> {\n",
+            "    %y1 = stablehlo.add %a, %b : ",
+            "(tensor<2x4xf32>, tensor<4xf32>) -> tensor<2x4xf32> loc(\"model.py\":10:4)\n",
+            "    %y2 = stablehlo.multiply %a, %b : ",
+            "(tensor<2x4xf32>, tensor<4xf32>) -> tensor<2x4xf32> loc(\"model.py\":11:4)\n",
+            "    func.return %y2 : tensor<2x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let multi_mod = parse_mlir(multi_src).expect("parse multi_src");
+        let multi_err = multi_mod
+            .verify_strict()
+            .expect_err("two implicit broadcasts must fail");
+        assert!(matches!(multi_err, VerifyError::Multiple(ref errs) if errs.len() == 2));
+        let multi_msg = multi_err.to_string();
+        assert!(multi_msg.contains("%y1") && multi_msg.contains("loc(\"model.py\":10:4)"));
+        assert!(multi_msg.contains("%y2") && multi_msg.contains("loc(\"model.py\":11:4)"));
+
+        // 3. DuplicateBlock formats human-readable block index and never SlotMap debug keys
+        let mut dup_mod = parse_mlir(bcast_src).expect("parse for dup block");
+        let fn_id = dup_mod.functions()[0];
+        let fn_reg = dup_mod.ops[fn_id].regions[0];
+        let blk_id = dup_mod.regions[fn_reg].blocks[0];
+        dup_mod.regions[fn_reg].blocks.push(blk_id);
+        let dup_err = dup_mod.verify().expect_err("duplicate block must fail");
+        let dup_msg = dup_err.to_string();
+        assert!(
+            !dup_msg.contains("BlockId(") && !dup_msg.contains("KeyData("),
+            "raw SlotMap key leaked in: {dup_msg}"
+        );
+        assert!(
+            dup_msg.contains("^bb1") || dup_msg.contains("index 1"),
+            "expected readable block index in: {dup_msg}"
+        );
     }
 }

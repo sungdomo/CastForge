@@ -3,7 +3,8 @@
 
 pub mod lexer;
 
-use self::lexer::{Span, Token, TokenKind, tokenize};
+pub use self::lexer::Span;
+use self::lexer::{Token, TokenKind, tokenize};
 use crate::{
     Attribute, BlockId, DEFAULT_MAX_TENSOR_STORE_BYTES, DType, Dim, Location,
     MAX_INLINE_DENSE_ELEMENTS, Module, OpName, ParsedDenseF32, RegionId, TensorEntry, TensorStore,
@@ -25,6 +26,7 @@ pub enum ParseError {
     Syntax {
         line: usize,
         col: usize,
+        span: Span,
         message: String,
     },
 
@@ -32,6 +34,7 @@ pub enum ParseError {
     UndefinedValue {
         line: usize,
         col: usize,
+        span: Span,
         name: String,
     },
 
@@ -39,8 +42,29 @@ pub enum ParseError {
     MemoryBudgetExceeded {
         line: usize,
         col: usize,
+        span: Span,
         message: String,
     },
+}
+
+impl ParseError {
+    /// Returns the full byte-range and line/column [`Span`] of this parse error.
+    pub fn span(&self) -> Span {
+        match self {
+            ParseError::Syntax { span, .. }
+            | ParseError::UndefinedValue { span, .. }
+            | ParseError::MemoryBudgetExceeded { span, .. } => *span,
+        }
+    }
+
+    /// Returns the human-readable diagnostic message without a line/column prefix.
+    pub fn message(&self) -> String {
+        match self {
+            ParseError::Syntax { message, .. }
+            | ParseError::MemoryBudgetExceeded { message, .. } => message.clone(),
+            ParseError::UndefinedValue { name, .. } => format!("Undefined SSA value `%{name}`"),
+        }
+    }
 }
 
 /// Recursive-descent MLIR and StableHLO parser.
@@ -101,11 +125,21 @@ impl MlirParser {
 /// Parses an MLIR type string (e.g. `tensor<2x4xf32>`, `(tensor<4xf32>) -> tensor<4xf32>`).
 pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
     let tokens = tokenize(s).map_err(|e| match e {
-        ParseError::Syntax { col, message, .. } => ParseError::Syntax {
-            line: line_no.max(1),
+        ParseError::Syntax {
             col,
+            mut span,
             message,
-        },
+            ..
+        } => {
+            let line = line_no.max(1);
+            span.line = line;
+            ParseError::Syntax {
+                line,
+                col,
+                span,
+                message,
+            }
+        }
         other => other,
     })?;
     let mut vm = HashMap::new();
@@ -184,25 +218,31 @@ impl<'a, 's> ParserCursor<'a, 's> {
     }
 
     fn syntax_err(&self, sp: Span, message: impl Into<String>) -> ParseError {
+        let line = sp.line + self.line_offset;
         ParseError::Syntax {
-            line: sp.line + self.line_offset,
+            line,
             col: sp.col,
+            span: Span { line, ..sp },
             message: message.into(),
         }
     }
 
     fn undefined_err(&self, sp: Span, name: impl Into<String>) -> ParseError {
+        let line = sp.line + self.line_offset;
         ParseError::UndefinedValue {
-            line: sp.line + self.line_offset,
+            line,
             col: sp.col,
+            span: Span { line, ..sp },
             name: name.into(),
         }
     }
 
     fn budget_err(&self, sp: Span, message: impl Into<String>) -> ParseError {
+        let line = sp.line + self.line_offset;
         ParseError::MemoryBudgetExceeded {
-            line: sp.line + self.line_offset,
+            line,
             col: sp.col,
+            span: Span { line, ..sp },
             message: message.into(),
         }
     }
@@ -1710,14 +1750,13 @@ impl<'a, 's> ParserCursor<'a, 's> {
 
 fn parse_tensor_inner_str(inner: &str, sp: Span, line_offset: usize) -> Result<Type, ParseError> {
     let line = sp.line + line_offset;
-    let col = sp.col;
+    let adj_span = Span { line, ..sp };
     if let Some(q_idx) = inner.find("!quant.uniform<") {
         let dims_prefix = &inner[..q_idx];
         let quant_part = &inner[q_idx..];
         let shape = parse_type_dims(
             dims_prefix.trim_end_matches('x').split('x'),
-            line,
-            col,
+            adj_span,
             inner,
         )?;
         let dtype = parse_dtype(quant_part);
@@ -1735,14 +1774,14 @@ fn parse_tensor_inner_str(inner: &str, sp: Span, line_offset: usize) -> Result<T
     let tokens: Vec<&str> = shape_dtype.split('x').collect();
     let dtype_str = tokens.last().copied().unwrap_or("");
     let dtype = try_parse_dtype(dtype_str).ok_or_else(|| ParseError::Syntax {
-        line,
-        col,
+        line: adj_span.line,
+        col: adj_span.col,
+        span: adj_span,
         message: format!("Unknown tensor element type `{dtype_str}` in `tensor<{inner}>`"),
     })?;
     let shape = parse_type_dims(
         tokens[..tokens.len().saturating_sub(1)].iter().copied(),
-        line,
-        col,
+        adj_span,
         inner,
     )?;
     Ok(Type::Tensor(TensorType {
@@ -1780,8 +1819,7 @@ fn split_first_top_level_comma(s: &str) -> Option<(&str, &str)> {
 
 fn parse_type_dims(
     dims: impl Iterator<Item = impl AsRef<str>>,
-    line: usize,
-    col: usize,
+    span: Span,
     full_type: &str,
 ) -> Result<Vec<Dim>, ParseError> {
     let mut shape = Vec::new();
@@ -1796,23 +1834,26 @@ fn parse_type_dims(
         } else if let Ok(n) = dim_tok.parse::<i64>() {
             if n < 0 {
                 return Err(ParseError::Syntax {
-                    line,
-                    col,
+                    line: span.line,
+                    col: span.col,
+                    span,
                     message: format!("Negative static dimension `{n}` in `tensor<{full_type}>`"),
                 });
             }
             prod = prod
                 .checked_mul(n.max(1))
                 .ok_or_else(|| ParseError::Syntax {
-                    line,
-                    col,
+                    line: span.line,
+                    col: span.col,
+                    span,
                     message: format!("Tensor dimension product overflow in `tensor<{full_type}>`"),
                 })?;
             let max_elems = TensorType::max_tensor_elements();
             if prod > max_elems {
                 return Err(ParseError::Syntax {
-                    line,
-                    col,
+                    line: span.line,
+                    col: span.col,
+                    span,
                     message: format!(
                         "Tensor element count {prod} exceeds limit ({max_elems}) in \
                          `tensor<{full_type}>`"

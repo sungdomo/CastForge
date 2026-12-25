@@ -609,13 +609,71 @@ impl StableHloOp {
     }
 }
 
+/// Structured StableHLO shape verification error carrying operation and source context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapeVerifyError {
+    pub op_name: String,
+    pub func_name: Option<String>,
+    pub ssa_result: Option<String>,
+    pub location: crate::Location,
+    pub message: String,
+}
+
+impl std::fmt::Display for ShapeVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ctx = crate::VerifyContext {
+            func_name: self.func_name.clone(),
+            ssa_result: self.ssa_result.clone(),
+            location: self.location.clone(),
+        };
+        write!(f, "{}{}", ctx.format_prefix(), self.message)
+    }
+}
+
+impl std::error::Error for ShapeVerifyError {}
+
+/// Formats one or more [`ShapeVerifyError`] diagnostics into a single display message.
+pub fn format_shape_verify_errors(errors: &[ShapeVerifyError]) -> String {
+    if errors.len() == 1 {
+        return errors[0].to_string();
+    }
+    let mut out = format!("{} StableHLO shape verification errors:", errors.len());
+    for (i, err) in errors.iter().enumerate() {
+        out.push_str(&format!("\n  {}. {err}", i + 1));
+    }
+    out
+}
+
+/// Validates StableHLO tensor shape rules across all live operations in `module`, returning all
+/// violations found in one pass.
+pub fn verify_module_stablehlo_shapes(module: &Module) -> Vec<ShapeVerifyError> {
+    let mut errors = Vec::new();
+    for op_id in module.live_ops() {
+        if let Err(err) = verify_stablehlo_shapes(module, op_id) {
+            errors.push(*err);
+        }
+    }
+    errors
+}
+
 /// Validates StableHLO tensor shape rules for `op_id` inside `module`.
-pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), String> {
+pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Box<ShapeVerifyError>> {
     let Some(op) = module.ops.get(op_id) else {
         return Ok(());
     };
     let Some(hlo) = StableHloOp::from_op(op) else {
         return Ok(());
+    };
+
+    let make_err = |message: String| -> Box<ShapeVerifyError> {
+        let ctx = module.op_verify_context(op_id, None);
+        Box::new(ShapeVerifyError {
+            op_name: op.name.full_name(),
+            func_name: ctx.func_name,
+            ssa_result: ctx.ssa_result,
+            location: ctx.location,
+            message,
+        })
     };
 
     match hlo {
@@ -631,26 +689,26 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                 return Ok(());
             };
             if in_ty.rank() != permutation.len() || out_ty.rank() != permutation.len() {
-                return Err(format!(
+                return Err(make_err(format!(
                     "stablehlo.transpose rank mismatch: input rank {}, perm {:?}, output rank {}",
                     in_ty.rank(),
                     permutation,
                     out_ty.rank()
-                ));
+                )));
             }
             for (out_idx, &in_idx) in permutation.iter().enumerate() {
                 let Some(in_dim) = in_ty.shape.get(in_idx as usize) else {
-                    return Err(format!(
+                    return Err(make_err(format!(
                         "stablehlo.transpose permutation index {in_idx} out of bounds"
-                    ));
+                    )));
                 };
                 let out_dim = &out_ty.shape[out_idx];
                 if let (Dim::Static(a), Dim::Static(b)) = (in_dim, out_dim)
                     && a != b
                 {
-                    return Err(format!(
+                    return Err(make_err(format!(
                         "stablehlo.transpose dim mismatch at axis {out_idx}: {a} vs {b}"
-                    ));
+                    )));
                 }
             }
         }
@@ -664,9 +722,9 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
             if let (Some(in_elems), Some(out_elems)) = (in_ty.num_elements(), out_ty.num_elements())
                 && in_elems != out_elems
             {
-                return Err(format!(
+                return Err(make_err(format!(
                     "stablehlo.reshape count mismatch: {in_ty} ({in_elems}) vs {out_ty}"
-                ));
+                )));
             }
         }
         StableHloOp::Slice {
@@ -687,9 +745,9 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                 if let Some(Dim::Static(actual)) = out_ty.shape.get(i)
                     && *actual != expected
                 {
-                    return Err(format!(
+                    return Err(make_err(format!(
                         "stablehlo.slice axis {i} expected dim {expected}, got {actual}"
-                    ));
+                    )));
                 }
             }
         }
@@ -703,10 +761,10 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                 return Ok(());
             };
             if in_ty.shape != out_ty.shape {
-                return Err(format!(
-                    "stablehlo.dynamic_update_slice result shape {:?} must match operand {:?}",
-                    out_ty.shape, in_ty.shape
-                ));
+                return Err(make_err(format!(
+                    "stablehlo.dynamic_update_slice result shape {out_ty} \
+                     must match operand {in_ty}"
+                )));
             }
         }
         StableHloOp::Clamp {
@@ -719,10 +777,9 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                 return Ok(());
             };
             if in_ty.shape != out_ty.shape {
-                return Err(format!(
-                    "stablehlo.clamp result shape {:?} must match operand {:?}",
-                    out_ty.shape, in_ty.shape
-                ));
+                return Err(make_err(format!(
+                    "stablehlo.clamp result shape {out_ty} must match operand {in_ty}"
+                )));
             }
         }
         StableHloOp::DotGeneral {
@@ -740,7 +797,9 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
             if dimension_numbers.lhs_batching_dimensions.len()
                 != dimension_numbers.rhs_batching_dimensions.len()
             {
-                return Err("stablehlo.dot_general batching dimension count mismatch".to_string());
+                return Err(make_err(
+                    "stablehlo.dot_general batching dimension count mismatch".to_string(),
+                ));
             }
             for (&lb, &rb) in dimension_numbers
                 .lhs_batching_dimensions
@@ -751,10 +810,10 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                     (lhs_ty.shape.get(lb as usize), rhs_ty.shape.get(rb as usize))
                     && a != b
                 {
-                    return Err(format!(
+                    return Err(make_err(format!(
                         "stablehlo.dot_general batching dim mismatch: \
                          lhs[{lb}]={a} vs rhs[{rb}]={b}"
-                    ));
+                    )));
                 }
             }
             for (&lc, &rc) in dimension_numbers
@@ -766,10 +825,10 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                     (lhs_ty.shape.get(lc as usize), rhs_ty.shape.get(rc as usize))
                     && a != b
                 {
-                    return Err(format!(
+                    return Err(make_err(format!(
                         "stablehlo.dot_general contracting dim mismatch: \
                          lhs[{lc}]={a} vs rhs[{rc}]={b}"
-                    ));
+                    )));
                 }
             }
         }
@@ -789,11 +848,11 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                     continue;
                 };
                 if in_ty.rank() != out_ty.rank() {
-                    return Err(format!(
+                    return Err(make_err(format!(
                         "stablehlo.concatenate input rank {} != result rank {}",
                         in_ty.rank(),
                         out_ty.rank()
-                    ));
+                    )));
                 }
                 match in_ty.shape.get(axis) {
                     Some(Dim::Static(n)) => sum_axis += *n,
@@ -804,9 +863,9 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                 && let Some(Dim::Static(out_n)) = out_ty.shape.get(axis)
                 && *out_n != sum_axis
             {
-                return Err(format!(
+                return Err(make_err(format!(
                     "stablehlo.concatenate axis {axis} sum {sum_axis} != result dim {out_n}"
-                ));
+                )));
             }
         }
         StableHloOp::BroadcastInDim {
@@ -822,10 +881,10 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
             };
             for &bdim in &broadcast_dimensions {
                 if bdim < 0 || (bdim as usize) >= out_ty.rank() {
-                    return Err(format!(
+                    return Err(make_err(format!(
                         "stablehlo.broadcast_in_dim axis {bdim} out of bounds for rank {}",
                         out_ty.rank()
-                    ));
+                    )));
                 }
             }
             if broadcast_dimensions.len() == in_ty.rank() {
@@ -835,10 +894,10 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                         && *in_d != 1
                         && in_d != out_d
                     {
-                        return Err(format!(
+                        return Err(make_err(format!(
                             "stablehlo.broadcast_in_dim dim mismatch at axis {in_axis} -> {bdim}: \
                              {in_d} vs {out_d}"
-                        ));
+                        )));
                     }
                 }
             }
@@ -851,10 +910,10 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                 && out_ty.rank() > 0
                 && (iota_dimension < 0 || (iota_dimension as usize) >= out_ty.rank())
             {
-                return Err(format!(
+                return Err(make_err(format!(
                     "stablehlo.iota dim {iota_dimension} out of bounds for rank {}",
                     out_ty.rank()
-                ));
+                )));
             }
         }
         StableHloOp::Reduce {
@@ -868,10 +927,10 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
             {
                 for &dim in &dimensions {
                     if dim < 0 || (dim as usize) >= in_ty.rank() {
-                        return Err(format!(
+                        return Err(make_err(format!(
                             "stablehlo.reduce dimension {dim} out of bounds for rank {}",
                             in_ty.rank()
-                        ));
+                        )));
                     }
                 }
                 if let Some(&res) = results.first()
@@ -879,13 +938,13 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                 {
                     let expected_rank = in_ty.rank().saturating_sub(dimensions.len());
                     if out_ty.rank() != expected_rank && out_ty.rank() != in_ty.rank() {
-                        return Err(format!(
+                        return Err(make_err(format!(
                             "stablehlo.reduce output rank {} incompatible with input rank {} \
                              and reduced dims {:?}",
                             out_ty.rank(),
                             in_ty.rank(),
                             dimensions
-                        ));
+                        )));
                     }
                 }
             }
@@ -902,33 +961,33 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                 module.values[result].ty.as_tensor(),
             ) {
                 if t_ty.rank() != out_ty.rank() || f_ty.rank() != out_ty.rank() {
-                    return Err(format!(
+                    return Err(make_err(format!(
                         "stablehlo.select rank mismatch: on_true={}, on_false={}, out={}",
                         t_ty.rank(),
                         f_ty.rank(),
                         out_ty.rank()
-                    ));
+                    )));
                 }
                 for i in 0..out_ty.rank() {
                     if let (Dim::Static(dt), Dim::Static(df), Dim::Static(do_)) =
                         (&t_ty.shape[i], &f_ty.shape[i], &out_ty.shape[i])
                         && (*dt != *do_ || *df != *do_)
                     {
-                        return Err(format!(
+                        return Err(make_err(format!(
                             "stablehlo.select implicit broadcast at axis {i}: \
                              on_true={dt}, on_false={df}, out={do_}"
-                        ));
+                        )));
                     }
                 }
                 if let Some(p_ty) = module.values[pred].ty.as_tensor()
                     && p_ty.rank() != 0
                     && p_ty.rank() != out_ty.rank()
                 {
-                    return Err(format!(
+                    return Err(make_err(format!(
                         "stablehlo.select pred rank {} must be 0 or match output rank {}",
                         p_ty.rank(),
                         out_ty.rank()
-                    ));
+                    )));
                 }
             }
         }
@@ -956,9 +1015,9 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                         let interior = interior_padding.get(i).copied().unwrap_or(0);
                         let expected = *in_d + low + high + (*in_d - 1).max(0) * interior;
                         if *out_d != expected {
-                            return Err(format!(
+                            return Err(make_err(format!(
                                 "stablehlo.pad axis {i} expected dim {expected}, got {out_d}"
-                            ));
+                            )));
                         }
                     }
                 }
@@ -976,19 +1035,19 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
             ) && !slice_sizes.is_empty()
             {
                 if slice_sizes.len() != in_ty.rank() || slice_sizes.len() != out_ty.rank() {
-                    return Err(format!(
+                    return Err(make_err(format!(
                         "stablehlo.dynamic_slice slice_sizes len {} != rank {}",
                         slice_sizes.len(),
                         in_ty.rank()
-                    ));
+                    )));
                 }
                 for (i, &sz) in slice_sizes.iter().enumerate() {
                     if let Dim::Static(out_d) = out_ty.shape[i]
                         && out_d != sz
                     {
-                        return Err(format!(
+                        return Err(make_err(format!(
                             "stablehlo.dynamic_slice axis {i} slice_size {sz} != out dim {out_d}"
-                        ));
+                        )));
                     }
                 }
             }
@@ -1009,21 +1068,21 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                 module.values[result].ty.as_tensor(),
             ) {
                 if in_ty.rank() != out_ty.rank() {
-                    return Err(format!(
+                    return Err(make_err(format!(
                         "{} rank mismatch: {} vs {}",
                         op.name,
                         in_ty.rank(),
                         out_ty.rank()
-                    ));
+                    )));
                 }
                 for (i, (a, b)) in in_ty.shape.iter().zip(out_ty.shape.iter()).enumerate() {
                     if let (Dim::Static(da), Dim::Static(db)) = (a, b)
                         && da != db
                     {
-                        return Err(format!(
+                        return Err(make_err(format!(
                             "{} dim mismatch at axis {i}: {da} vs {db}",
                             op.name
-                        ));
+                        )));
                     }
                 }
             }
@@ -1042,18 +1101,22 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Strin
                 module.values[lhs].ty.as_tensor(),
                 module.values[rhs].ty.as_tensor(),
                 module.values[result].ty.as_tensor(),
-            ) && l_ty.rank() == r_ty.rank()
-                && l_ty.rank() == out_ty.rank()
-            {
+            ) {
+                if l_ty.rank() != r_ty.rank() || l_ty.rank() != out_ty.rank() {
+                    return Err(make_err(format!(
+                        "{} shape mismatch: lhs={l_ty}, rhs={r_ty}, out={out_ty}",
+                        op.name
+                    )));
+                }
                 for i in 0..out_ty.rank() {
                     if let (Dim::Static(dl), Dim::Static(dr), Dim::Static(do_)) =
                         (&l_ty.shape[i], &r_ty.shape[i], &out_ty.shape[i])
                         && (*dl != *do_ || *dr != *do_)
                     {
-                        return Err(format!(
+                        return Err(make_err(format!(
                             "{} implicit broadcast at axis {i}: lhs={dl}, rhs={dr}, out={do_}",
                             op.name
-                        ));
+                        )));
                     }
                 }
             }
@@ -1087,5 +1150,41 @@ impl<'a> FuncView<'a> {
             sym_name,
             function_type,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_mlir;
+
+    #[test]
+    fn test_shape_verify_error_includes_context_and_aggregates() {
+        let src = concat!(
+            "module @m {\n",
+            "  func.func @main(%x: tensor<2x4xf32>) -> tensor<3x3xf32> {\n",
+            "    %r1 = stablehlo.reshape %x : (tensor<2x4xf32>) -> tensor<3x3xf32> ",
+            "loc(\"model.py\":99:4)\n",
+            "    %r2 = stablehlo.reshape %x : (tensor<2x4xf32>) -> tensor<5x5xf32> ",
+            "loc(\"model.py\":104:4)\n",
+            "    func.return %r1 : tensor<3x3xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = parse_mlir(src).expect("parse module with shape mismatches");
+        let errors = verify_module_stablehlo_shapes(&module);
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0].func_name.as_deref(), Some("main"));
+        assert_eq!(errors[0].ssa_result.as_deref(), Some("r1"));
+        assert_eq!(errors[0].location.to_string(), "loc(\"model.py\":99:4)");
+        assert_eq!(errors[1].ssa_result.as_deref(), Some("r2"));
+        assert_eq!(errors[1].location.to_string(), "loc(\"model.py\":104:4)");
+
+        let formatted = format_shape_verify_errors(&errors);
+        assert!(formatted.contains("@main"));
+        assert!(formatted.contains("%r1"));
+        assert!(formatted.contains("loc(\"model.py\":99:4)"));
+        assert!(formatted.contains("%r2"));
+        assert!(formatted.contains("loc(\"model.py\":104:4)"));
     }
 }

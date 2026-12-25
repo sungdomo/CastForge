@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod diagnostic;
 pub mod formats;
 pub mod hash;
 pub mod kv_layout;
@@ -19,6 +20,9 @@ pub mod stablehlo;
 pub mod tensor_store;
 pub mod translator;
 
+pub use diagnostic::{
+    render_parse_error, render_parse_error_with_color, render_span_snippet, should_use_color,
+};
 pub use formats::{
     GgmlType, GgufExportTranslator, GgufImportTranslator, HfConfigImportTranslator, HfModelConfig,
     OnnxExportTranslator, OnnxImportTranslator, OnnxJsonInitializer, OnnxJsonModel, OnnxJsonNode,
@@ -39,13 +43,16 @@ pub use loops::{
 };
 pub use mlir::{
     Attribute, Block, BlockId, DType, Dim, Location, Module, OpId, OpName, Operation, Region,
-    RegionId, TensorType, Type, Value, ValueDef, ValueId, VerifyError,
+    RegionId, TensorType, Type, Value, ValueDef, ValueId, VerifyContext, VerifyError,
 };
-pub use parser::{MlirParseTranslator, MlirParser, ParseError, parse_mlir, parse_type};
+pub use parser::{MlirParseTranslator, MlirParser, ParseError, Span, parse_mlir, parse_type};
 pub use printer::{
     MlirPrintTranslator, MlirPrinter, PrintOptions, print_mlir, print_mlir_with_options,
 };
-pub use stablehlo::{DotDimensionNumbers, FuncView, StableHloOp, verify_stablehlo_shapes};
+pub use stablehlo::{
+    DotDimensionNumbers, FuncView, ShapeVerifyError, StableHloOp, format_shape_verify_errors,
+    verify_module_stablehlo_shapes, verify_stablehlo_shapes,
+};
 pub use tensor_store::{
     DEFAULT_MAX_TENSOR_STORE_BYTES, MAX_INLINE_DENSE_ELEMENTS, ParsedDenseF32, TensorBacking,
     TensorEntry, TensorStore, TensorStoreBudgetError, bf16_bits_to_f32, f16_bits_to_f32,

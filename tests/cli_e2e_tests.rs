@@ -402,3 +402,142 @@ exec "$3" opt "$4" -o "$5""#,
 
     let _ = fs::remove_dir_all(&run_dir);
 }
+
+#[test]
+fn test_cli_parse_and_verification_diagnostics() {
+    let valid_mlir = concat!(
+        "module @good {\n",
+        "  func.func @ok(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    func.return %x : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let bad_syntax_mlir = concat!(
+        "module @bad {\n",
+        "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %y = stablehlo.add %x, %x, bogus_kw : tensor<4xf32>\n",
+        "    func.return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    let good_path = unique_tmp_path("diag_good", "mlir");
+    let bad_path = unique_tmp_path("diag_bad", "mlir");
+    fs::write(&good_path, valid_mlir).expect("write good_path");
+    fs::write(&bad_path, bad_syntax_mlir).expect("write bad_path");
+    let good_s = good_path.to_str().expect("good path utf8");
+    let bad_s = bad_path.to_str().expect("bad path utf8");
+
+    // 1. `castforge parse` on malformed file prints filename, line:col, source line, and caret
+    let parse_out = run_cli(&["parse", bad_s], None);
+    assert!(!parse_out.status.success());
+    let parse_err = String::from_utf8_lossy(&parse_out.stderr);
+    assert!(
+        parse_err.contains(&format!("{bad_s}:3:32")),
+        "missing file:line:col in: {parse_err}"
+    );
+    assert!(
+        parse_err.contains("3 |     %y = stablehlo.add %x, %x, bogus_kw : tensor<4xf32>"),
+        "missing source line in: {parse_err}"
+    );
+    assert!(
+        parse_err.contains("^^^^^^^^"),
+        "missing caret underline in: {parse_err}"
+    );
+    assert!(
+        !parse_err.contains("\x1b["),
+        "unexpected ANSI escape in non-tty stderr: {parse_err}"
+    );
+
+    // 2. `castforge diff` with two files reports the exact failing file path
+    let diff_out = run_cli(&["diff", good_s, bad_s], None);
+    assert!(!diff_out.status.success());
+    let diff_err = String::from_utf8_lossy(&diff_out.stderr);
+    assert!(
+        diff_err.contains(&format!("{bad_s}:3:32")),
+        "diff must report failing second file: {diff_err}"
+    );
+    assert!(diff_err.contains("^^^^^^^^"));
+
+    // 3. `castforge link` with two files reports the exact failing file path
+    let link_out = run_cli(&["link", good_s, bad_s], None);
+    assert!(!link_out.status.success());
+    let link_err = String::from_utf8_lossy(&link_out.stderr);
+    assert!(
+        link_err.contains(&format!("{bad_s}:3:32")),
+        "link must report failing second file: {link_err}"
+    );
+    assert!(link_err.contains("^^^^^^^^"));
+
+    let _ = fs::remove_file(&good_path);
+    let _ = fs::remove_file(&bad_path);
+
+    // 4. `castforge parse` and `castforge inspect` on malformed stdin print `<stdin>:line:col`
+    let parse_stdin = run_cli(&["parse", "-"], Some(bad_syntax_mlir));
+    assert!(!parse_stdin.status.success());
+    let parse_stdin_err = String::from_utf8_lossy(&parse_stdin.stderr);
+    assert!(
+        parse_stdin_err.contains("<stdin>:3:32"),
+        "parse stdin missing <stdin>:3:32 in: {parse_stdin_err}"
+    );
+    assert!(parse_stdin_err.contains("^^^^^^^^"));
+
+    let inspect_stdin = run_cli(&["inspect", "-"], Some(bad_syntax_mlir));
+    assert!(!inspect_stdin.status.success());
+    let inspect_stdin_err = String::from_utf8_lossy(&inspect_stdin.stderr);
+    assert!(
+        inspect_stdin_err.contains("<stdin>:3:32"),
+        "inspect stdin missing <stdin>:3:32 in: {inspect_stdin_err}"
+    );
+    assert!(inspect_stdin_err.contains("^^^^^^^^"));
+
+    // 5. `castforge opt` on ImplicitBroadcast with loc("model.py":42:8)
+    let bcast_mlir = concat!(
+        "module @bcast {\n",
+        "  func.func @main(%a: tensor<2x4xf32>, %b: tensor<4xf32>) -> tensor<2x4xf32> {\n",
+        "    %y = stablehlo.add %a, %b : (tensor<2x4xf32>, tensor<4xf32>) -> tensor<2x4xf32> ",
+        "loc(\"model.py\":42:8)\n",
+        "    func.return %y : tensor<2x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let opt_out = run_cli(&["opt", "-"], Some(bcast_mlir));
+    assert!(!opt_out.status.success());
+    let opt_err = String::from_utf8_lossy(&opt_out.stderr);
+    assert!(opt_err.contains("@main"), "missing @main in: {opt_err}");
+    assert!(opt_err.contains("%y"), "missing %y in: {opt_err}");
+    assert!(
+        opt_err.contains("loc(\"model.py\":42:8)"),
+        "missing loc in: {opt_err}"
+    );
+    assert!(
+        opt_err.contains("tensor<2x4xf32> vs tensor<4xf32>"),
+        "missing readable tensor shapes in: {opt_err}"
+    );
+
+    // 6. `castforge parse --verify-shapes` reports both shape mismatches in one run
+    let two_shapes_mlir = concat!(
+        "module @shapes {\n",
+        "  func.func @main(%x: tensor<2x4xf32>) -> tensor<3x3xf32> {\n",
+        "    %y1 = stablehlo.reshape %x : (tensor<2x4xf32>) -> tensor<3x3xf32> ",
+        "loc(\"model.py\":99:4)\n",
+        "    %y2 = stablehlo.reshape %x : (tensor<2x4xf32>) -> tensor<5x5xf32> ",
+        "loc(\"model.py\":104:4)\n",
+        "    func.return %y1 : tensor<3x3xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let shapes_out = run_cli(&["parse", "-", "--verify-shapes"], Some(two_shapes_mlir));
+    assert!(!shapes_out.status.success());
+    let shapes_err = String::from_utf8_lossy(&shapes_out.stderr);
+    assert!(
+        shapes_err.contains("@main")
+            && shapes_err.contains("%y1")
+            && shapes_err.contains("loc(\"model.py\":99:4)"),
+        "missing first shape error in: {shapes_err}"
+    );
+    assert!(
+        shapes_err.contains("%y2") && shapes_err.contains("loc(\"model.py\":104:4)"),
+        "missing second shape error in: {shapes_err}"
+    );
+}
