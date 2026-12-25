@@ -796,3 +796,159 @@ fn test_fuse_dequant_matmul_residual_norm_layernorm_gelu_and_gated_mlp() {
     assert!(c_ln.contains("float mean = sum / 2.0f;"));
     assert!(c_ln.contains("0.79788456f"));
 }
+
+#[test]
+fn test_deferred_singleton_horizontal_fusion_and_tensorstore_weight_promotion() {
+    // 1. Singleton dot_general with an unparseable DenseElements literal must not be decoded
+    //    when no second candidate shares its (lhs, m, k) key.
+    let singleton_src = r#"
+module @singleton_defer {
+  func.func @forward(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {
+    %w_bad = stablehlo.constant dense<NOT_PARSED_SINGLETON> : tensor<2x2xf32>
+    %y = stablehlo.dot_general %x, %w_bad, contracting_dims = [1] x [0]
+      : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+    func.return %y : tensor<2x2xf32>
+  }
+}
+"#;
+    let mut singleton_mod = parse_mlir(singleton_src).expect("parse singleton");
+    // Ensure TensorStore has no entry for %w_bad so any decode attempt would hit the bad literal.
+    singleton_mod.tensor_store.remove("%w_bad");
+    let registry = PassRegistry::with_builtin_passes();
+    let mut pm_horiz =
+        PassManager::from_pipeline_str(&registry, "fuse-horizontal-dot").expect("horiz pm");
+    let res = pm_horiz
+        .run(&mut singleton_mod)
+        .expect("run horiz on singleton");
+    assert!(!res[0].changed, "singleton dot_general must not fuse");
+
+    // 2. Small inline-origin horizontal fusion + weight packing stays inline (no dangling
+    //    dense_resource) and preserves exact f32 numerical outputs in eval and codegen.
+    let horiz_src = r#"
+module @horiz_pack_inline {
+  func.func @forward(%x: tensor<2x3xf32>) -> tensor<2x4xf32> {
+    %w1 = stablehlo.constant dense<[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]> : tensor<3x2xf32>
+    %w2 = stablehlo.constant dense<[[-1.0, 0.5], [2.0, -0.5], [0.25, 1.5]]> : tensor<3x2xf32>
+    %y1 = stablehlo.dot_general %x, %w1, contracting_dims = [1] x [0]
+      : (tensor<2x3xf32>, tensor<3x2xf32>) -> tensor<2x2xf32>
+    %y2 = stablehlo.dot_general %x, %w2, contracting_dims = [1] x [0]
+      : (tensor<2x3xf32>, tensor<3x2xf32>) -> tensor<2x2xf32>
+    %out = stablehlo.concatenate %y1, %y2 {dimension = 1}
+      : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x4xf32>
+    func.return %out : tensor<2x4xf32>
+  }
+}
+"#;
+    let before = parse_mlir(horiz_src).expect("parse horiz");
+    let mut opt = before.clone();
+    let mut pm =
+        PassManager::from_pipeline_str(&registry, "fuse-horizontal-dot,fold-weights(mode=pack)")
+            .expect("horiz+pack pm");
+    let res = pm.run(&mut opt).expect("run horiz+pack");
+    assert!(res[0].changed);
+    assert!(res[1].changed);
+
+    let printed = print_mlir(&opt);
+    assert!(
+        !printed.contains("dense_resource<"),
+        "small inline-origin constants must stay inline:\n{printed}"
+    );
+    assert!(printed.contains("packed_rhs = true"));
+    let rep = verify_module_numerics(&before, &opt, 1e-6).expect("verify horiz+pack numerics");
+    assert!(rep.passed, "max_abs_diff = {}", rep.max_abs_diff);
+    let reparsed_inline = parse_mlir(&printed).expect("reparse inline mlir");
+    let rep_inline =
+        verify_module_numerics(&before, &reparsed_inline, 1e-6).expect("verify reparsed inline");
+    assert!(rep_inline.passed);
+    for target in [CodegenTarget::Rust, CodegenTarget::C, CodegenTarget::Wgsl] {
+        let code = generate_code(&reparsed_inline, target).expect("codegen inline");
+        assert!(!code.is_empty());
+    }
+
+    // 3. TensorRef-origin horizontal fusion + packing stays in TensorStore and round-trips
+    //    through .safetensors binary weights with exact numerical parity.
+    let ref_src = r#"
+module @horiz_pack_tensorstore {
+  func.func @forward(%x: tensor<2x3xf32>) -> tensor<2x4xf32> {
+    %w1 = stablehlo.constant dense_resource<w1_res> : tensor<3x2xf32>
+    %w2 = stablehlo.constant dense_resource<w2_res> : tensor<3x2xf32>
+    %y1 = stablehlo.dot_general %x, %w1, contracting_dims = [1] x [0]
+      : (tensor<2x3xf32>, tensor<3x2xf32>) -> tensor<2x2xf32>
+    %y2 = stablehlo.dot_general %x, %w2, contracting_dims = [1] x [0]
+      : (tensor<2x3xf32>, tensor<3x2xf32>) -> tensor<2x2xf32>
+    %out = stablehlo.concatenate %y1, %y2 {dimension = 1}
+      : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x4xf32>
+    func.return %out : tensor<2x4xf32>
+  }
+}
+"#;
+    let mut ref_before = parse_mlir(ref_src).expect("parse ref horiz");
+    let w_ty = castforge::ir::TensorType::new(
+        vec![castforge::ir::Dim::Static(3), castforge::ir::Dim::Static(2)],
+        castforge::ir::DType::F32,
+    );
+    ref_before
+        .tensor_store
+        .insert(castforge::ir::TensorEntry::from_f32(
+            "w1_res",
+            w_ty.clone(),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        ));
+    ref_before
+        .tensor_store
+        .insert(castforge::ir::TensorEntry::from_f32(
+            "w2_res",
+            w_ty,
+            vec![-1.0, 0.5, 2.0, -0.5, 0.25, 1.5],
+        ));
+    let mut ref_opt = ref_before.clone();
+    let mut pm_ref =
+        PassManager::from_pipeline_str(&registry, "fuse-horizontal-dot,fold-weights(mode=pack)")
+            .expect("ref horiz+pack pm");
+    let ref_res = pm_ref.run(&mut ref_opt).expect("run ref horiz+pack");
+    assert!(ref_res[0].changed);
+    assert!(ref_res[1].changed);
+
+    let ref_printed = print_mlir(&ref_opt);
+    assert!(
+        ref_printed.contains("dense_resource<fused_horiz_w>"),
+        "expected dense_resource<fused_horiz_w> in:\n{ref_printed}"
+    );
+    assert!(ref_printed.contains("packed_rhs = true"));
+
+    let entry = ref_opt
+        .tensor_store
+        .get("fused_horiz_w")
+        .expect("fused_horiz_w in TensorStore");
+    let expected_packed: Vec<f32> = vec![
+        1.0, 3.0, 5.0, // col 0 of w1
+        2.0, 4.0, 6.0, // col 1 of w1
+        -1.0, 2.0, 0.25, // col 0 of w2
+        0.5, -0.5, 1.5, // col 1 of w2
+    ];
+    assert_eq!(
+        entry.as_f32_slice().expect("f32 slice"),
+        expected_packed.as_slice()
+    );
+
+    let st_bytes = ref_opt
+        .tensor_store
+        .to_safetensors_bytes()
+        .expect("export safetensors");
+    let mut reloaded = parse_mlir(&ref_printed).expect("reparse printed ref mlir");
+    reloaded
+        .tensor_store
+        .load_safetensors_bytes(&st_bytes)
+        .expect("reload safetensors");
+    let rep_rt = verify_module_numerics(&ref_before, &reloaded, 1e-6).expect("verify reloaded");
+    assert!(
+        rep_rt.passed,
+        "reloaded max_abs_diff = {}",
+        rep_rt.max_abs_diff
+    );
+
+    for target in [CodegenTarget::Rust, CodegenTarget::C, CodegenTarget::Wgsl] {
+        let code = generate_code(&reloaded, target).expect("codegen reloaded");
+        assert!(!code.is_empty());
+    }
+}
