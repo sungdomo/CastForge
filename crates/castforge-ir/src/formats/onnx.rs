@@ -1,10 +1,7 @@
 //! Declarative ONNX-JSON graph importer and exporter.
 
 use super::{fmt_shape, sanitize_name};
-use crate::{
-    Attribute, DType, Dim, Module, TensorEntry, TensorStore, TensorType, format_dense_f32_literal,
-    parse_mlir,
-};
+use crate::{Attribute, DType, Dim, Module, TensorEntry, TensorStore, TensorType, parse_mlir};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -131,11 +128,9 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
     for init in &spec.initializers {
         let ssa = sanitize_name(&init.name);
         let sh = fmt_shape(&init.shape);
-        let dims: Vec<Dim> = init.shape.iter().map(|&d| Dim::Static(d)).collect();
-        let lit = format_dense_f32_literal(&init.values, &dims);
         writeln!(
             mlir,
-            "    %{ssa} = stablehlo.constant dense<{lit}> : tensor<{sh}xf32>"
+            "    %{ssa} = stablehlo.constant dense_resource<{ssa}> : tensor<{sh}xf32>"
         )?;
     }
 

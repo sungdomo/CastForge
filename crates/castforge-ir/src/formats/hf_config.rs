@@ -2,9 +2,7 @@
 //! `deepseek_v2`) into CastForge's Dual-Plane StableHLO IR (`Module` + `TensorStore`).
 
 use super::sanitize_name;
-use crate::{
-    DType, Dim, Module, TensorEntry, TensorStore, TensorType, format_dense_f32_literal, parse_mlir,
-};
+use crate::{DType, Dim, Module, TensorEntry, TensorStore, TensorType, parse_mlir};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -95,23 +93,21 @@ pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) ->
             .checked_mul(cols.max(1))
             .unwrap_or(1)
             .min(crate::MAX_INLINE_DENSE_ELEMENTS as i64) as usize;
-        let vals = if let Some(entry) = store.get(key)
-            && let Some(slice) = entry.as_f32_slice()
-            && slice.len() == num
-        {
-            slice.to_vec()
-        } else {
+        let has_matching = store
+            .get(key)
+            .and_then(|entry| entry.as_f32_slice())
+            .is_some_and(|slice| slice.len() == num);
+        if !has_matching {
             let v: Vec<f32> = (0..num)
                 .map(|i| (((i * 5 + seed * 11 + 1) % 17) as f32 - 8.0) * 0.05)
                 .collect();
             store.insert(TensorEntry::from_f32(
                 key.to_string(),
-                TensorType::new(dims.clone(), DType::F32),
-                v.clone(),
+                TensorType::new(dims, DType::F32),
+                v,
             ));
-            v
-        };
-        format_dense_f32_literal(&vals, &dims)
+        }
+        key.to_string()
     };
 
     let mut mlir = String::new();
@@ -123,43 +119,43 @@ pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) ->
     let mut cur = "%x".to_string();
 
     for l in 0..layers {
-        let wq_lit = get_or_init(
+        let wq_key = get_or_init(
             &format!("model.layers.{l}.self_attn.q_proj.weight"),
             h,
             h,
             l * 7 + 1,
         );
-        let wk_lit = get_or_init(
+        let wk_key = get_or_init(
             &format!("model.layers.{l}.self_attn.k_proj.weight"),
             h,
             h,
             l * 7 + 2,
         );
-        let wv_lit = get_or_init(
+        let wv_key = get_or_init(
             &format!("model.layers.{l}.self_attn.v_proj.weight"),
             h,
             h,
             l * 7 + 3,
         );
-        let wo_lit = get_or_init(
+        let wo_key = get_or_init(
             &format!("model.layers.{l}.self_attn.o_proj.weight"),
             h,
             h,
             l * 7 + 4,
         );
-        let wg_lit = get_or_init(
+        let wg_key = get_or_init(
             &format!("model.layers.{l}.mlp.gate_proj.weight"),
             h,
             inter,
             l * 7 + 5,
         );
-        let wu_lit = get_or_init(
+        let wu_key = get_or_init(
             &format!("model.layers.{l}.mlp.up_proj.weight"),
             h,
             inter,
             l * 7 + 6,
         );
-        let wd_lit = get_or_init(
+        let wd_key = get_or_init(
             &format!("model.layers.{l}.mlp.down_proj.weight"),
             inter,
             h,
@@ -168,19 +164,19 @@ pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) ->
 
         writeln!(
             mlir,
-            "    %wq{l} = stablehlo.constant dense<{wq_lit}> : tensor<{h}x{h}xf32>"
+            "    %wq{l} = stablehlo.constant dense_resource<{wq_key}> : tensor<{h}x{h}xf32>"
         )?;
         writeln!(
             mlir,
-            "    %wk{l} = stablehlo.constant dense<{wk_lit}> : tensor<{h}x{h}xf32>"
+            "    %wk{l} = stablehlo.constant dense_resource<{wk_key}> : tensor<{h}x{h}xf32>"
         )?;
         writeln!(
             mlir,
-            "    %wv{l} = stablehlo.constant dense<{wv_lit}> : tensor<{h}x{h}xf32>"
+            "    %wv{l} = stablehlo.constant dense_resource<{wv_key}> : tensor<{h}x{h}xf32>"
         )?;
         writeln!(
             mlir,
-            "    %wo{l} = stablehlo.constant dense<{wo_lit}> : tensor<{h}x{h}xf32>"
+            "    %wo{l} = stablehlo.constant dense_resource<{wo_key}> : tensor<{h}x{h}xf32>"
         )?;
         writeln!(
             mlir,
@@ -275,15 +271,15 @@ pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) ->
         )?;
         writeln!(
             mlir,
-            "    %wg{l} = stablehlo.constant dense<{wg_lit}> : tensor<{h}x{inter}xf32>"
+            "    %wg{l} = stablehlo.constant dense_resource<{wg_key}> : tensor<{h}x{inter}xf32>"
         )?;
         writeln!(
             mlir,
-            "    %wu{l} = stablehlo.constant dense<{wu_lit}> : tensor<{h}x{inter}xf32>"
+            "    %wu{l} = stablehlo.constant dense_resource<{wu_key}> : tensor<{h}x{inter}xf32>"
         )?;
         writeln!(
             mlir,
-            "    %wd{l} = stablehlo.constant dense<{wd_lit}> : tensor<{inter}x{h}xf32>"
+            "    %wd{l} = stablehlo.constant dense_resource<{wd_key}> : tensor<{inter}x{h}xf32>"
         )?;
         writeln!(
             mlir,

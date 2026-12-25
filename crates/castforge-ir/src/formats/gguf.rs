@@ -3,7 +3,7 @@
 use super::{collect_module_tensors, fmt_shape, sanitize_name};
 use crate::{
     DType, Dim, Module, TensorBacking, TensorEntry, TensorStore, TensorType, bf16_bits_to_f32,
-    f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, format_dense_f32_literal, parse_mlir,
+    f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, parse_mlir,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use std::fmt::Write as _;
@@ -170,14 +170,14 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
         let mut cur_cols = first_k;
         let mut cur_ssa = "%x".to_string();
         let mut body = String::new();
-        for (idx, (info, vals)) in decoded_tensors.iter().enumerate() {
+        for (idx, (info, _vals)) in decoded_tensors.iter().enumerate() {
             let w_ssa = format!("%w{idx}");
             let shape_str = fmt_shape(&info.shape);
-            let dims: Vec<Dim> = info.shape.iter().map(|&d| Dim::Static(d)).collect();
-            let lit = format_dense_f32_literal(vals, &dims);
+            let res_key = sanitize_resource_key(&info.name, idx);
             writeln!(
                 body,
-                "    {w_ssa} = stablehlo.constant dense<{lit}> : tensor<{shape_str}xf32>"
+                "    {w_ssa} = stablehlo.constant dense_resource<{res_key}> \
+                 : tensor<{shape_str}xf32>"
             )?;
             if info.shape.len() == 2 && info.shape[0] == cur_cols {
                 let next_cols = info.shape[1];
@@ -239,15 +239,33 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
 
     let mut module = parse_mlir(&mlir).context("Failed to parse synthesized GGUF MLIR")?;
     module.tensor_store = TensorStore::new();
-    for (info, vals) in decoded_tensors {
+    for (idx, (info, vals)) in decoded_tensors.into_iter().enumerate() {
         let dims: Vec<Dim> = info.shape.iter().map(|&d| Dim::Static(d)).collect();
+        let res_key = sanitize_resource_key(&info.name, idx);
         module.tensor_store.insert(TensorEntry::from_f32(
-            info.name,
+            res_key,
             TensorType::new(dims, DType::F32),
             vals,
         ));
     }
     Ok(module)
+}
+
+fn sanitize_resource_key(name: &str, idx: usize) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return format!("tensor_{idx}");
+    }
+    trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Serializes all tensors in `module.tensor_store` (or inline constants) into a valid binary

@@ -1170,3 +1170,167 @@ module @gather_scatter_mod {
     assert!(o3_pass.is_composite());
     assert!(!o3_pass.child_passes().is_empty());
 }
+
+#[test]
+fn test_importers_emit_dense_resource_tensor_refs() {
+    use castforge::ir::{
+        Attribute, DType, Dim, Module, TensorEntry, TensorType, export_gguf_bytes,
+        import_gguf_bytes, import_hf_config_json, import_onnx_json,
+    };
+
+    let assert_tensor_refs_and_roundtrip =
+        |module: &Module, expected_refs: usize, expected_scalars: usize| {
+            module.verify_strict().expect("verify_strict");
+
+            let mut ref_count = 0usize;
+            let mut scalar_count = 0usize;
+            for op_id in module.live_ops() {
+                let op = &module.ops[op_id];
+                if !op.is_op("stablehlo", "constant") {
+                    continue;
+                }
+                let attr = op
+                    .attributes
+                    .get("value")
+                    .expect("constant must have value attr");
+                match attr {
+                    Attribute::TensorRef { key, ty } => {
+                        ref_count += 1;
+                        let num_elems = ty.num_elements().expect("static elements") as usize;
+                        let resolved = module
+                            .tensor_store
+                            .resolve_f32_attr(attr, num_elems)
+                            .unwrap_or_else(|| panic!("missing TensorStore entry `{key}`"));
+                        assert_eq!(resolved.len(), num_elems);
+                        let stored = module
+                            .tensor_store
+                            .get(key)
+                            .and_then(|e| e.as_f32_slice())
+                            .unwrap_or_else(|| panic!("expected f32 slice for `{key}`"));
+                        assert_eq!(resolved.as_slice(), stored);
+                    }
+                    Attribute::DenseElements { ty, .. } => {
+                        let ssa = op
+                            .results
+                            .first()
+                            .and_then(|&v| module.values[v].ssa_name.as_deref())
+                            .unwrap_or("")
+                            .trim_start_matches('%');
+                        assert!(
+                            ssa.starts_with("scale")
+                                || ssa.starts_with("neg_inf")
+                                || ssa.starts_with("zero_s")
+                                || ty.shape.is_empty(),
+                            "unexpected inline DenseElements weight constant `{ssa}`: {ty}"
+                        );
+                        scalar_count += 1;
+                    }
+                    other => panic!("unexpected constant value attribute: {other:?}"),
+                }
+            }
+            assert_eq!(ref_count, expected_refs);
+            assert_eq!(scalar_count, expected_scalars);
+
+            let printed = print_mlir(module);
+            assert!(printed.contains("dense_resource<"));
+            let mut reparsed = parse_mlir(&printed).expect("round-trip parse_mlir");
+            reparsed.tensor_store = module.tensor_store.clone();
+            reparsed.verify_strict().expect("reparsed verify_strict");
+            let reparsed_refs = reparsed
+                .live_ops()
+                .into_iter()
+                .filter(|&id| {
+                    let op = &reparsed.ops[id];
+                    op.is_op("stablehlo", "constant")
+                        && matches!(
+                            op.attributes.get("value"),
+                            Some(Attribute::TensorRef { .. })
+                        )
+                })
+                .count();
+            assert_eq!(reparsed_refs, expected_refs);
+        };
+
+    // 1. HuggingFace config.json importer: 2 layers => 14 weight matrices + 6 inline scalars
+    let hf_cfg = r#"{
+        "model_type": "llama",
+        "hidden_size": 4,
+        "intermediate_size": 8,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "seq_len": 2
+    }"#;
+    let hf_mod = import_hf_config_json(hf_cfg, None).expect("import hf config");
+    assert_eq!(hf_mod.tensor_store.len(), 14);
+    assert_tensor_refs_and_roundtrip(&hf_mod, 14, 6);
+
+    // 2. GGUF importer: includes normal name plus angle brackets & surrounding whitespace
+    let mut g_src = Module::new(Some("gguf_dense_res".to_string()));
+    let w0_vals = vec![1.0_f32, -0.5, 0.25, 2.0];
+    let w1_vals = vec![0.5_f32, 1.5];
+    g_src.tensor_store.insert(TensorEntry::from_f32(
+        "blk.0.attn_q.weight".to_string(),
+        TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+        w0_vals.clone(),
+    ));
+    g_src.tensor_store.insert(TensorEntry::from_f32(
+        "  layer<0>.bias>  ".to_string(),
+        TensorType::new(vec![Dim::Static(2)], DType::F32),
+        w1_vals.clone(),
+    ));
+    let gguf_bytes = export_gguf_bytes(&g_src);
+    let gguf_mod = import_gguf_bytes(&gguf_bytes).expect("import gguf");
+    assert_eq!(gguf_mod.tensor_store.len(), 2);
+    assert_tensor_refs_and_roundtrip(&gguf_mod, 2, 0);
+    assert_eq!(
+        gguf_mod
+            .tensor_store
+            .get("blk.0.attn_q.weight")
+            .and_then(|e| e.as_f32_slice()),
+        Some(w0_vals.as_slice())
+    );
+    assert_eq!(
+        gguf_mod
+            .tensor_store
+            .get("layer_0_.bias_")
+            .and_then(|e| e.as_f32_slice()),
+        Some(w1_vals.as_slice())
+    );
+
+    // 3. ONNX-JSON importer: all initializers emit dense_resource<sanitize_name>
+    let onnx_json = r#"{
+        "name": "onnx_dense_res",
+        "inputs": [{ "name": "x", "shape": [2, 2], "dtype": "f32" }],
+        "initializers": [
+            {
+                "name": "layer.0/weight",
+                "shape": [2, 2],
+                "values": [0.25, -0.5, 1.0, 0.75]
+            },
+            {
+                "name": "layer.0/bias",
+                "shape": [2, 2],
+                "values": [0.1, 0.2, 0.3, 0.4]
+            }
+        ],
+        "nodes": [
+            {
+                "op_type": "Gemm",
+                "inputs": ["x", "layer.0/weight", "layer.0/bias"],
+                "outputs": ["y"],
+                "output_shape": [2, 2]
+            }
+        ],
+        "outputs": [{ "name": "y", "shape": [2, 2], "dtype": "f32" }]
+    }"#;
+    let onnx_mod = import_onnx_json(onnx_json).expect("import onnx json");
+    assert_eq!(onnx_mod.tensor_store.len(), 2);
+    assert_tensor_refs_and_roundtrip(&onnx_mod, 2, 0);
+    assert_eq!(
+        onnx_mod
+            .tensor_store
+            .get("layer_0_weight")
+            .and_then(|e| e.as_f32_slice()),
+        Some(&[0.25_f32, -0.5, 1.0, 0.75][..])
+    );
+}
