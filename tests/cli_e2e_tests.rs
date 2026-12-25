@@ -176,3 +176,180 @@ fn test_cli_negative_error_cases() {
     let missing_file = run_cli(&["opt", "/nonexistent/castforge_missing_model.mlir"], None);
     assert!(!missing_file.status.success());
 }
+
+#[test]
+fn test_cli_opt_instrumentation_and_verify_each_flags() {
+    let sample_mlir = r#"
+module @inst_test {
+  func.func @main(%arg0: tensor<4x8xf32>, %bias: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    %t1 = stablehlo.transpose %arg0, dims = [1, 0] : (tensor<4x8xf32>) -> tensor<8x4xf32>
+    %t2 = stablehlo.transpose %t1, dims = [1, 0] : (tensor<8x4xf32>) -> tensor<4x8xf32>
+    %sum = stablehlo.add %t2, %bias : tensor<4x8xf32>
+    %dup = stablehlo.add %t2, %bias : tensor<4x8xf32>
+    %dead = stablehlo.multiply %dup, %bias : tensor<4x8xf32>
+    return %sum : tensor<4x8xf32>
+  }
+}
+"#;
+
+    // 1. --print-ir-before-all and --print-ir-after-all stream to stderr while stdout stays clean.
+    let all_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "fold-views,cse,dce",
+            "--print-ir-before-all",
+            "--print-ir-after-all",
+        ],
+        Some(sample_mlir),
+    );
+    assert!(
+        all_out.status.success(),
+        "opt failed: {}",
+        String::from_utf8_lossy(&all_out.stderr)
+    );
+    let all_stdout = String::from_utf8_lossy(&all_out.stdout);
+    let all_stderr = String::from_utf8_lossy(&all_out.stderr);
+    assert!(all_stdout.contains("module @inst_test"));
+    assert!(!all_stdout.contains("IR Dump"));
+    for pass in ["fold-views", "cse", "dce"] {
+        assert!(all_stderr.contains(&format!("// -----// IR Dump Before {pass} //----- //")));
+        assert!(all_stderr.contains(&format!("// -----// IR Dump After {pass} //----- //")));
+    }
+
+    // 2. --print-ir-after-change prints IR only for passes where changed == true.
+    let change_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "fold-views,fold-views",
+            "--print-ir-after-change",
+        ],
+        Some(sample_mlir),
+    );
+    assert!(change_out.status.success());
+    let change_stderr = String::from_utf8_lossy(&change_out.stderr);
+    assert_eq!(
+        change_stderr
+            .matches("// -----// IR Dump After fold-views //----- //")
+            .count(),
+        1
+    );
+
+    // 3. Combined --print-ir-before=cse, --pass-timing, --telemetry-json, and --generic.
+    let tmp_tel = unique_tmp_path("telemetry", "json");
+    let tmp_tel_s = tmp_tel.to_str().expect("tmp_tel utf8");
+    let combo_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "fold-views,cse,dce",
+            "--print-ir-before=cse",
+            "--pass-timing",
+            "--telemetry-json",
+            tmp_tel_s,
+            "--generic",
+        ],
+        Some(sample_mlir),
+    );
+    assert!(
+        combo_out.status.success(),
+        "combo opt failed: {}",
+        String::from_utf8_lossy(&combo_out.stderr)
+    );
+    let combo_stderr = String::from_utf8_lossy(&combo_out.stderr);
+    let combo_stdout = String::from_utf8_lossy(&combo_out.stdout);
+    assert!(combo_stderr.contains("// -----// IR Dump Before cse //----- //"));
+    assert!(combo_stderr.contains("\"stablehlo.add\""));
+    assert!(combo_stderr.contains("CastForge Pass Execution Timing"));
+    assert!(!combo_stdout.contains("IR Dump"));
+    assert!(!combo_stdout.contains("CastForge Pass Execution Timing"));
+
+    let tel_str = fs::read_to_string(&tmp_tel).expect("read telemetry json");
+    let _ = fs::remove_file(&tmp_tel);
+    let tel_val: serde_json::Value = serde_json::from_str(&tel_str).expect("valid telemetry json");
+    let tel_arr = tel_val.as_array().expect("telemetry json array");
+    assert_eq!(tel_arr.len(), 3);
+    assert_eq!(tel_arr[0]["pass_name"], "fold-views");
+    assert_eq!(tel_arr[1]["pass_name"], "cse");
+    assert_eq!(tel_arr[2]["pass_name"], "dce");
+
+    // 4. --verify-each precedence and flushing --print-ir-before on verification failure.
+    let bad_call_mlir = r#"
+module @bad_verify {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %y = func.call @missing_callee(%x) : (tensor<4xf32>) -> tensor<4xf32>
+    return %y : tensor<4xf32>
+  }
+}
+"#;
+    let fail_verify = run_cli(
+        &["opt", "-", "-p", "dce", "--print-ir-before=dce"],
+        Some(bad_call_mlir),
+    );
+    assert!(!fail_verify.status.success());
+    let fail_stderr = String::from_utf8_lossy(&fail_verify.stderr);
+    assert!(fail_stderr.contains("// -----// IR Dump Before dce //----- //"));
+    assert!(fail_stderr.contains("IR verification failed after pass `dce`"));
+
+    let skip_verify = run_cli(
+        &["opt", "-", "-p", "dce", "--verify-each=false"],
+        Some(bad_call_mlir),
+    );
+    assert!(
+        skip_verify.status.success(),
+        "--verify-each=false failed: {}",
+        String::from_utf8_lossy(&skip_verify.stderr)
+    );
+
+    // TOML config with verify_after_each_pass = false remains authoritative without --verify-each.
+    let tmp_cfg = unique_tmp_path("pipeline", "toml");
+    let tmp_cfg_s = tmp_cfg.to_str().expect("tmp_cfg utf8");
+    fs::write(
+        &tmp_cfg,
+        "[settings]\nverify_after_each_pass = false\n\n[[pipeline]]\npass = \"dce\"\n",
+    )
+    .expect("write pipeline toml");
+
+    let cfg_ok = run_cli(&["opt", "-", "--config", tmp_cfg_s], Some(bad_call_mlir));
+    assert!(
+        cfg_ok.status.success(),
+        "config with verify_after_each_pass=false failed: {}",
+        String::from_utf8_lossy(&cfg_ok.stderr)
+    );
+
+    let cfg_override = run_cli(
+        &["opt", "-", "--config", tmp_cfg_s, "--verify-each=true"],
+        Some(bad_call_mlir),
+    );
+    let _ = fs::remove_file(&tmp_cfg);
+    assert!(!cfg_override.status.success());
+    assert!(
+        String::from_utf8_lossy(&cfg_override.stderr)
+            .contains("IR verification failed after pass `dce`")
+    );
+
+    // 5. Pass name validation: unknown pass errors; valid unscheduled pass warns.
+    let bad_flag_pass = run_cli(
+        &["opt", "-", "-p", "dce", "--print-ir-before=not-a-pass"],
+        Some(sample_mlir),
+    );
+    assert!(!bad_flag_pass.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_flag_pass.stderr)
+            .contains("Unknown pass `not-a-pass` in --print-ir-before")
+    );
+
+    let unsched_pass = run_cli(
+        &["opt", "-", "-p", "dce", "--print-ir-after=cse"],
+        Some(sample_mlir),
+    );
+    assert!(unsched_pass.status.success());
+    assert!(
+        String::from_utf8_lossy(&unsched_pass.stderr)
+            .contains("Pass `cse` specified in --print-ir-after is not scheduled")
+    );
+}

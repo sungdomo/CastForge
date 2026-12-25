@@ -23,13 +23,15 @@ use crate::ir::{
     verify_stablehlo_shapes,
 };
 use crate::passes::{
-    ComposeFunctionsPass, Pass, PassManager, PassRegistry, PassResult, link_modules,
+    ComposeFunctionsPass, IrPrintConfig, IrPrintingInstrumentation, Pass, PassManager,
+    PassRegistry, PassResult, PassTimingInstrumentation, format_pass_timing_table, link_modules,
 };
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 /// Parses CLI arguments and executes the requested `castforge` subcommand.
 pub fn run() -> Result<()> {
@@ -51,6 +53,14 @@ pub fn run() -> Result<()> {
             verify_numerics,
             bisect,
             tolerance,
+            print_ir_before,
+            print_ir_before_all,
+            print_ir_after,
+            print_ir_after_all,
+            print_ir_after_change,
+            pass_timing,
+            telemetry_json,
+            verify_each,
         } => {
             let show_stats = stats && !quiet;
             let registry = PassRegistry::with_builtin_passes();
@@ -75,6 +85,52 @@ pub fn run() -> Result<()> {
                 PassManager::from_pipeline_str(&registry, &spec)?
             } else {
                 PassManager::from_pipeline_str(&registry, "canonicalize")?
+            };
+
+            if let Some(verify) = verify_each {
+                pm.verify_after_each_pass = verify;
+            }
+
+            let scheduled = pm.pass_names();
+            let validated_before = validate_ir_print_pass_names(
+                &registry,
+                &scheduled,
+                "--print-ir-before",
+                &print_ir_before,
+            )?;
+            let validated_after = validate_ir_print_pass_names(
+                &registry,
+                &scheduled,
+                "--print-ir-after",
+                &print_ir_after,
+            )?;
+
+            let print_opts = PrintOptions {
+                generic_form: generic,
+                print_locations: locations,
+            };
+            let enable_ir_print = print_ir_before_all
+                || print_ir_after_all
+                || print_ir_after_change
+                || !validated_before.is_empty()
+                || !validated_after.is_empty();
+            if enable_ir_print {
+                pm.add_instrumentation(IrPrintingInstrumentation::to_stderr(IrPrintConfig {
+                    print_before_all: print_ir_before_all,
+                    print_after_all: print_ir_after_all,
+                    print_after_change: print_ir_after_change,
+                    print_before: validated_before,
+                    print_after: validated_after,
+                    print_options: print_opts,
+                }));
+            }
+
+            let telemetry_records = if pass_timing || telemetry_json.is_some() {
+                let records = Arc::new(Mutex::new(Vec::new()));
+                pm.add_instrumentation(PassTimingInstrumentation::new(Arc::clone(&records)));
+                Some(records)
+            } else {
+                None
             };
 
             if bisect {
@@ -110,6 +166,20 @@ pub fn run() -> Result<()> {
                 }
             }
 
+            if let Some(records_lock) = telemetry_records {
+                let records = records_lock
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Failed to lock pass telemetry buffer"))?
+                    .clone();
+                if pass_timing {
+                    eprint!("{}", format_pass_timing_table(&records));
+                }
+                if let Some(json_path) = telemetry_json {
+                    let json = PassManager::telemetry_to_json(&records)?;
+                    atomic_write_bytes(&json_path, json.as_bytes())?;
+                }
+            }
+
             if verify_shapes {
                 module.verify()?;
                 verify_all_stablehlo_shapes(&module)?;
@@ -129,13 +199,7 @@ pub fn run() -> Result<()> {
                 }
             }
 
-            let formatted = print_mlir_with_options(
-                &module,
-                PrintOptions {
-                    generic_form: generic,
-                    print_locations: locations,
-                },
-            );
+            let formatted = print_mlir_with_options(&module, print_opts);
             write_text_output(output.as_ref(), &formatted)?;
         }
 
@@ -1261,6 +1325,35 @@ fn log_pass_results(results: &[PassResult]) {
             r.pass_name, r.changed, r.ops_removed, r.ops_modified, r.ops_created
         );
     }
+}
+
+fn validate_ir_print_pass_names(
+    registry: &PassRegistry,
+    scheduled: &[&str],
+    flag: &str,
+    raw_names: &[String],
+) -> Result<Vec<String>> {
+    let mut validated = Vec::with_capacity(raw_names.len());
+    for raw in raw_names {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !registry.has_pass(name) {
+            anyhow::bail!(
+                "Unknown pass `{name}` in {flag}. \
+                 Run `castforge list-passes` to see available passes."
+            );
+        }
+        if !scheduled.contains(&name) {
+            eprintln!(
+                "[castforge:warn] Pass `{name}` specified in {flag} \
+                 is not scheduled in the active pipeline"
+            );
+        }
+        validated.push(name.to_string());
+    }
+    Ok(validated)
 }
 
 fn run_pipeline_with_bisect(
