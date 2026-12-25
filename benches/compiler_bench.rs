@@ -61,7 +61,7 @@ fn main() {
         std::hint::black_box(m.live_ops().len());
     });
 
-    let mut opt_mod = base_mod.clone();
+    let mut opt_mod = base_mod;
     PassManager::from_pipeline_str(&registry, "O3")
         .unwrap()
         .run(&mut opt_mod)
@@ -147,7 +147,7 @@ module @gemm_bench {
             pm.run(&mut m).unwrap();
             std::hint::black_box(m.live_ops().len());
         });
-        let mut verified_mod = layer_mod.clone();
+        let mut verified_mod = layer_mod;
         PassManager::from_pipeline_str(&registry, "O3")
             .unwrap()
             .run(&mut verified_mod)

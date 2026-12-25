@@ -869,7 +869,7 @@ fn lower_layer_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Res
         .enumerate()
         .map(|(i, d)| if i >= axis { Dim::Static(1) } else { d.clone() })
         .collect();
-    let keep_ty = TensorType::new(keep_shape.clone(), dtype.clone());
+    let keep_ty = TensorType::new(keep_shape, dtype.clone());
     let scalar_ty = TensorType::new(Vec::new(), dtype.clone());
     let axes_str = norm_axes
         .iter()
@@ -2296,7 +2296,7 @@ fn lower_tile(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
         .unwrap_or_else(|| vec![1; in0_ty.shape.len()]);
 
     let mut cur_ssa = in0_ssa;
-    let mut cur_ty = in0_ty.clone();
+    let mut cur_ty = in0_ty;
     let mut active_axes = Vec::new();
     for (ax, &rep) in reps.iter().enumerate() {
         if !(0..=1024).contains(&rep) {

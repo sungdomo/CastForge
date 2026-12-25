@@ -257,7 +257,7 @@ impl Pass for OutlineKernelsPass {
                 "function_type".to_string(),
                 Attribute::Type(Type::Function {
                     inputs: in_types,
-                    results: out_types.clone(),
+                    results: out_types,
                 }),
             );
             module.add_operation(

@@ -3707,7 +3707,7 @@ mod tests {
             chain_a,
             OpName::new("stablehlo", "cosine"),
             smallvec::smallvec![y],
-            vec![(Some("chain_b".to_string()), f32_4.clone())],
+            vec![(Some("chain_b".to_string()), f32_4)],
             IndexMap::new(),
             Vec::new(),
             true,
@@ -3806,7 +3806,7 @@ mod tests {
             Err(VerifyError::UseDefIndexMismatch { .. })
         ));
 
-        let mut bad_reg = rt.clone();
+        let mut bad_reg = rt;
         bad_reg.region_ref_counts.insert(fn_reg, 99);
         assert!(matches!(
             bad_reg.verify(),

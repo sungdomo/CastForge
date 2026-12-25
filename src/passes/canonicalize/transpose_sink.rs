@@ -228,7 +228,7 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                     let inter_tt = TensorType {
                         shape: raw_in_tt.shape,
                         dtype: orig_res_tt.dtype.clone(),
-                        encoding: orig_res_tt.encoding.clone(),
+                        encoding: orig_res_tt.encoding,
                     };
                     let inter_val = module.values.insert_with_key(|vid| Value {
                         id: vid,
@@ -306,7 +306,7 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                     let inter_tt = TensorType {
                         shape: in1_tt.shape,
                         dtype: orig_res_tt.dtype.clone(),
-                        encoding: orig_res_tt.encoding.clone(),
+                        encoding: orig_res_tt.encoding,
                     };
                     let inter_val = module.values.insert_with_key(|vid| Value {
                         id: vid,
@@ -389,7 +389,7 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                     let inter_tt = TensorType {
                         shape: new_bcast_shape,
                         dtype: orig_res_tt.dtype.clone(),
-                        encoding: orig_res_tt.encoding.clone(),
+                        encoding: orig_res_tt.encoding,
                     };
                     let inter_val = module.values.insert_with_key(|vid| Value {
                         id: vid,

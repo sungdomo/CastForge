@@ -220,7 +220,7 @@ impl Pass for SplitLargeGemmPass {
 
                 let out_r_ty = Type::Tensor(TensorType::new(
                     vec![Dim::Static(*m), Dim::Static(n_right)],
-                    dt.clone(),
+                    dt,
                 ));
                 let dot_r_op = module.add_operation(
                     block_id,
@@ -245,7 +245,7 @@ impl Pass for SplitLargeGemmPass {
                     cat_attrs,
                     Vec::new(),
                     true,
-                    op.location.clone(),
+                    op.location,
                 );
                 let cat_val = module.ops[cat_op].results[0];
 

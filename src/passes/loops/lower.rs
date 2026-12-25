@@ -1293,8 +1293,8 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
 
     let out_ij = IndexExpr::var("i") * IndexExpr::u(n) + IndexExpr::var("j");
     let out_idx = match &batch_off_out {
-        Some(bo) => bo.clone() + out_ij.clone(),
-        None => out_ij.clone(),
+        Some(bo) => bo.clone() + out_ij,
+        None => out_ij,
     };
 
     let lhs_coord = if lhs_transposed {
@@ -1410,7 +1410,7 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
                 expr: LoopExpr::binary(
                     BinaryLoopOp::Add,
                     LoopExpr::var(&acc_s),
-                    LoopExpr::binary(BinaryLoopOp::Mul, lhs_term.clone(), rhs_term.clone()),
+                    LoopExpr::binary(BinaryLoopOp::Mul, lhs_term, rhs_term),
                 ),
             }],
         };
@@ -1992,7 +1992,7 @@ fn lower_rowwise_norm_or_softmax(
                 },
                 mean_loop,
                 LoopStmt::LetScalar {
-                    name: mean_s.clone(),
+                    name: mean_s,
                     init: LoopExpr::binary(
                         BinaryLoopOp::Div,
                         LoopExpr::var(&sum_s),

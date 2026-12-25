@@ -446,7 +446,7 @@ impl Pass for DecomposeCompositesPass {
                         lo_limits[last_axis] = half;
                         let mut hi_starts = vec![0i64; rank];
                         hi_starts[last_axis] = half;
-                        let hi_limits = shape_i64.clone();
+                        let hi_limits = shape_i64;
                         let strides = vec![1i64; rank];
                         let make_slice_attrs = |s: Vec<i64>, l: Vec<i64>, st: Vec<i64>| {
                             let mut a = IndexMap::new();
@@ -1083,7 +1083,7 @@ impl Pass for DecomposeCompositesPass {
                                 .unwrap_or(1.0) as f32;
                             let k_for_dot = if k_transposed {
                                 let kt_ty = Type::Tensor(TensorType::new(
-                                    vec![d_k.clone(), seq_kv.clone()],
+                                    vec![d_k, seq_kv.clone()],
                                     qt.dtype.clone(),
                                 ));
                                 let mut t_attrs = IndexMap::new();
@@ -1104,10 +1104,8 @@ impl Pass for DecomposeCompositesPass {
                             } else {
                                 k
                             };
-                            let scores_ty = Type::Tensor(TensorType::new(
-                                vec![seq_q.clone(), seq_kv.clone()],
-                                qt.dtype.clone(),
-                            ));
+                            let scores_ty =
+                                Type::Tensor(TensorType::new(vec![seq_q, seq_kv], qt.dtype));
                             let mut qk_attrs = IndexMap::new();
                             qk_attrs.insert(
                                 "lhs_contracting_dimensions".to_string(),

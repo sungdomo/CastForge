@@ -127,7 +127,7 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
                 IndexMap::new(),
                 Vec::new(),
                 true,
-                op.location.clone(),
+                op.location,
             );
             let restored_val = module.ops[exit_r_op].results[0];
 
@@ -304,7 +304,7 @@ where
                 module.set_operands(cons_id, smallvec::smallvec![r_val]);
                 if let Some(resh_mut) = module.ops.get_mut(cons_id) {
                     resh_mut.name = OpName::new("stablehlo", "reshape");
-                    resh_mut.attributes = resh_op.attributes.clone();
+                    resh_mut.attributes = resh_op.attributes;
                     stamp_fused_provenance(resh_mut, &merged_locs);
                 }
                 if let Some(dead_id) = dead_other_resh {

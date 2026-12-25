@@ -530,7 +530,7 @@ module @chain_demo {
 "#;
     // 1. Test pipe-separated IR pass pipeline (A -> B -> C -> D) stamping loop attributes on IR
     let before = parse_mlir(mlir).expect("parse chain_demo");
-    let mut scheduled = before.clone();
+    let mut scheduled = before;
     let registry = PassRegistry::with_builtin_passes();
     let mut pm = PassManager::from_pipeline_str(
         &registry,
@@ -815,7 +815,7 @@ module @dense_const_compact {
     assert!(rust_loop.contains(".copy_from_slice(&_CF_DATA);"));
     assert!(!rust_loop.contains("[0] = 1.25_f32;"));
 
-    let mut lm_opt = lm.clone();
+    let mut lm_opt = lm;
     OptimizeLoopIrPass::default().run(&mut lm_opt);
     let rust_arena = emit_rust_from_loop_ir(&lm_opt).expect("emit rust arena loop ir");
     assert!(rust_arena.contains("static _CF_DATA: [f32; 8] = [1.25_f32, -2.5_f32"));

@@ -109,13 +109,12 @@ module @autodiff_demo {
     }
 
     // Verify SGD step via shard-distributed(mode=autodiff,lr=0.1)
-    let mut sgd_mod = fwd_mod.clone();
+    let mut sgd_mod = fwd_mod;
     let mut sgd_pm =
         PassManager::from_pipeline_str(&registry, "shard-distributed(mode=autodiff,lr=0.1)")
             .expect("autodiff lr");
     sgd_pm.run(&mut sgd_mod).expect("run sgd");
-    let w_updated =
-        evaluate_module(&sgd_mod, &[x_in.clone(), w_in.clone()]).expect("eval sgd")[0].clone();
+    let w_updated = evaluate_module(&sgd_mod, &[x_in, w_in.clone()]).expect("eval sgd")[0].clone();
     for i in 0..4 {
         let expected = w_in[i] - 0.1 * vjp_out[i];
         assert!((w_updated[i] - expected).abs() < 1e-5);
@@ -505,7 +504,7 @@ module @stage2_mod {
 }
 "#;
     let stage2 = parse_mlir(stage2_mlir).expect("parse stage2");
-    let mut linked = base.clone();
+    let mut linked = base;
     let count = link_modules(&mut linked, &stage2).expect("link_modules");
     assert_eq!(count, 1);
     assert_eq!(linked.functions().len(), 2);
@@ -604,7 +603,7 @@ module @two_layer_gemm {
     assert!(dedup_rep.passed);
 
     // 5. Canonical SSA Renamer & Attribute Sorter (`normalize-ir(prefix=t)`)
-    let mut norm = base.clone();
+    let mut norm = base;
     let mut norm_pm = PassManager::from_pipeline_str(&registry, "normalize-ir(prefix=t)")
         .expect("normalize-ir(prefix=t)");
     let norm_res = norm_pm.run(&mut norm).expect("run normalize-ir(prefix=t)");
@@ -1302,7 +1301,7 @@ fn test_hf_sharded_checkpoint_and_7b_8b_external_refs() {
         "unexpected missing key error: {missing_err}"
     );
 
-    let mut wrong_shape = hf_mod.tensor_store.clone();
+    let mut wrong_shape = hf_mod.tensor_store;
     wrong_shape.insert(TensorEntry {
         name: "model.layers.0.mlp.gate_proj.weight".to_string(),
         ty: TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
@@ -1416,12 +1415,12 @@ fn test_hf_lazy_gqa_pytorch_transpose_numerical_eval() {
     store.insert(TensorEntry::from_f32(
         "model.layers.0.self_attn.k_proj.weight",
         t24.clone(),
-        wk.clone(),
+        wk,
     ));
     store.insert(TensorEntry::from_f32(
         "model.layers.0.self_attn.v_proj.weight",
         t24,
-        wv.clone(),
+        wv,
     ));
     store.insert(TensorEntry::from_f32(
         "model.layers.0.self_attn.o_proj.weight",

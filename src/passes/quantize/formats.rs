@@ -379,7 +379,7 @@ impl Pass for RotateHadamardPass {
                     h_attrs,
                     Vec::new(),
                     true,
-                    op.location.clone(),
+                    op.location,
                 );
                 let h_val = module.ops[h_const_id].results[0];
                 module.move_op_after(block_id, h_const_id, op_id);
@@ -668,7 +668,7 @@ impl Pass for LowerMixedPrecisionPass {
                     continue;
                 }
 
-                let mut new_operands = op.operands.clone();
+                let mut new_operands = op.operands;
                 for opnd_slot in new_operands.iter_mut().take(2) {
                     let orig_val = *opnd_slot;
                     let Some(t_ty) = module.values[orig_val].ty.as_tensor().cloned() else {

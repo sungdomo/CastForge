@@ -122,7 +122,7 @@ pub(crate) fn run_convert_layout(
                     p_attrs,
                     Vec::new(),
                     true,
-                    op.location.clone(),
+                    op.location,
                 );
                 let t2_res = module.ops[t2_id].results[0];
 
