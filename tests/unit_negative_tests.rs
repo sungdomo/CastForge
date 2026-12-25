@@ -1641,3 +1641,167 @@ module @bad_comp {
         m.verify_strict().expect("verify_strict after O3");
     }
 }
+
+#[test]
+fn test_html_debugger_graph_grouping_ui_and_xss_invariants() {
+    use castforge::codegen::build_memory_plan;
+    use castforge::ir::viz::{
+        GraphJson, TimelineFrame, build_graph_json, render_json, render_timeline_html,
+    };
+    use std::collections::{BTreeSet, HashMap};
+
+    // 1. Multi-function module records function_name per node and emits zero cross-function edges
+    let multi_src = include_str!("../examples/call_and_sccp.mlir");
+    let multi_mod = parse_mlir(multi_src).expect("parse call_and_sccp");
+    let graph = build_graph_json(&multi_mod);
+    let fn_names: BTreeSet<&str> = graph
+        .nodes
+        .iter()
+        .map(|n| n.function_name.as_str())
+        .collect();
+    assert_eq!(
+        fn_names,
+        BTreeSet::from(["dead_helper", "main", "scale_and_bias"])
+    );
+    let node_fn: HashMap<&str, &str> = graph
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.function_name.as_str()))
+        .collect();
+    for edge in &graph.edges {
+        assert_eq!(
+            node_fn.get(edge.from.as_str()),
+            node_fn.get(edge.to.as_str()),
+            "edge {:?} crossed function boundary",
+            edge
+        );
+    }
+
+    // `render_json` preserves all existing fields plus `function_name`
+    let json_txt = render_json(&multi_mod);
+    for key in [
+        "\"id\"",
+        "\"label\"",
+        "\"op_name\"",
+        "\"category\"",
+        "\"result_type\"",
+        "\"attributes\"",
+        "\"function_name\"",
+    ] {
+        assert!(json_txt.contains(key), "render_json missing {key}");
+    }
+
+    // 2. Multi-step timeline with XSS payload in diff & pass name keeps single </script> tag
+    let xss_before = r#"
+module @xss_diff {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %y = stablehlo.add %x, %x {note = "</script><img src=x>"} : tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#;
+    let xss_after = r#"
+module @xss_diff {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %y = stablehlo.multiply %x, %x {note = "</script><svg onload=alert(1)>"} : tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#;
+    let m0 = parse_mlir(xss_before).expect("parse xss_before");
+    let m1 = parse_mlir(xss_after).expect("parse xss_after");
+    let frames = vec![
+        TimelineFrame {
+            step_index: 0,
+            pass_name: "Initial IR".to_string(),
+            changed: false,
+            ops_removed: 0,
+            ops_modified: 0,
+            ops_created: 0,
+            mlir_text: print_mlir(&m0),
+            graph: build_graph_json(&m0),
+            memory_plan: build_memory_plan(&m0),
+        },
+        TimelineFrame {
+            step_index: 1,
+            pass_name: "</script><b>rewrite</b>".to_string(),
+            changed: true,
+            ops_removed: 1,
+            ops_modified: 0,
+            ops_created: 1,
+            mlir_text: print_mlir(&m1),
+            graph: build_graph_json(&m1),
+            memory_plan: build_memory_plan(&m1),
+        },
+        TimelineFrame {
+            step_index: 2,
+            pass_name: "empty-step".to_string(),
+            changed: true,
+            ops_removed: 2,
+            ops_modified: 0,
+            ops_created: 0,
+            mlir_text: "module @empty {}".to_string(),
+            graph: GraphJson {
+                module_name: Some("empty".to_string()),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            memory_plan: Default::default(),
+        },
+    ];
+
+    let html = render_timeline_html(&frames);
+    let html_repeat = render_timeline_html(&frames);
+    assert_eq!(
+        html, html_repeat,
+        "render_timeline_html must be deterministic"
+    );
+    assert_eq!(html.matches("</script>").count(), 1);
+
+    // 3. Key HTML, CSS, and JS invariants
+    for needle in [
+        "legend-swatch",
+        "cat-arg",
+        "cat-constant",
+        "cat-shape",
+        "cat-quant",
+        "cat-composite",
+        "cat-return",
+        "cat-compute",
+        "fn-section",
+        "empty-state",
+        "diffToggleBtn",
+        "mlir_diff",
+        "resetInspector()",
+        "max-height: 240px",
+        "@media (max-width: 1024px)",
+        "<nav ",
+        "<main ",
+        "<aside ",
+        "<h2 class=\"pane-header\">",
+        "id=\"sidebarList\"",
+        "id=\"canvasContent\"",
+        "document.createElement('button')",
+        "btn.type = 'button'",
+        "card.type = 'button'",
+        "hadSidebarFocus && activeBtn",
+        "role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"",
+        "id=\"inspector\" aria-live=\"polite\"",
+        "--border-interactive: #64748b",
+        "overflow-wrap: anywhere",
+        "<pre id=\"mlirCode\" tabindex=\"0\"></pre>",
+        "active.id === 'mlirCode'",
+        "aria-pressed",
+        "prevBtn.disabled",
+        "nextBtn.disabled",
+        "if (incoming.length > 0)",
+    ] {
+        assert!(html.contains(needle), "rendered HTML missing `{needle}`");
+    }
+
+    // 4. Zero-frame timeline stays valid and safe
+    let empty_html = render_timeline_html(&[]);
+    assert_eq!(empty_html.matches("</script>").count(), 1);
+    assert!(empty_html.contains("FRAMES.length > 0"));
+    assert!(empty_html.contains("No timeline frames."));
+}
