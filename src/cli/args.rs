@@ -253,9 +253,9 @@ pub enum Commands {
         #[arg(long = "vectorize", num_args = 0..=1, default_missing_value = "true")]
         vectorize: Option<bool>,
 
-        /// Register micro-kernel Unroll-and-Jam tile size (0 = disabled, e.g. 2 for 2x2)
+        /// Register micro-kernel Unroll-and-Jam tile size (0 = disabled, N for NxN, or MxN)
         #[arg(long = "reg-tile")]
-        reg_tile: Option<usize>,
+        reg_tile: Option<String>,
 
         /// Collapse/coalesce nested 2D loops into 1D loops
         #[arg(long = "collapse-loops", num_args = 0..=1, default_missing_value = "true")]
@@ -403,6 +403,10 @@ pub enum Commands {
         #[arg(long = "bench-jit")]
         bench_jit: bool,
 
+        /// Fall back to the analytical Roofline winner if all --bench-jit candidates fail
+        #[arg(long = "allow-analytical-fallback")]
+        allow_analytical_fallback: bool,
+
         /// Optional hardware architecture Roofline preset (e.g. x86_64-avx512, nvidia-hopper)
         #[arg(long = "arch")]
         arch: Option<String>,
@@ -411,9 +415,14 @@ pub enum Commands {
         #[arg(long = "json")]
         json: bool,
 
-        /// Optional output file path to write the schedule-stamped MLIR module (or JSON if --json)
+        /// Optional output file path for the schedule-stamped MLIR module (always MLIR, even
+        /// with --json; use --report-out to write the ASCII or JSON report to a file)
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
+
+        /// Optional output file path for the ASCII table or JSON report (defaults to stdout)
+        #[arg(long = "report-out")]
+        report_out: Option<PathBuf>,
     },
 
     /// Compute a unified MLIR diff between two files or before vs. after a pass pipeline

@@ -21,8 +21,9 @@ pub use crate::passes::loops::{
     lower_to_loop_ir, try_lower_to_loop_ir,
 };
 pub use autotune::{
-    AutotuneCandidate, AutotuneReport, AutotuneScheduleTranslator, JitBenchmarkResult,
-    apply_schedule_to_module, autotune_module, autotune_module_jit, jit_execute_and_benchmark,
+    AutotuneCandidate, AutotuneCandidateStatus, AutotuneReport, AutotuneScheduleTranslator,
+    JitBenchmarkResult, apply_schedule_to_module, autotune_module, autotune_module_jit,
+    autotune_module_jit_with_fallback, jit_execute_and_benchmark,
 };
 pub use backend::{
     BackendRegistry, C99Backend, CodegenBackend, CompilationCache, CudaBackend,
@@ -45,9 +46,9 @@ pub use cost_model::{
     TargetConfig, analyze_module_cost, analyze_module_cost_with_roofline,
 };
 pub use eval::{
-    BisectReport, BisectStep, NumericVerificationReport, bisect_module_snapshots,
-    compare_output_tensors, evaluate_function, evaluate_module, generate_synthetic_inputs,
-    verify_module_numerics,
+    BisectReport, BisectStep, NonFiniteKind, NumericMismatchDetail, NumericVerificationReport,
+    bisect_module_snapshots, compare_output_tensors, evaluate_function, evaluate_module,
+    generate_synthetic_inputs, verify_module_numerics,
 };
 pub use memory_plan::{
     BufferAllocation, LiveInterval, MemoryPlan, build_function_memory_plan, build_memory_plan,

@@ -20,6 +20,54 @@ use std::fs;
 use std::process::Command;
 use std::time::Duration;
 
+/// Verification and measurement provenance for an [`AutotuneCandidate`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutotuneCandidateStatus {
+    /// Scored only by the analytical Roofline cost model (not empirically JIT-benchmarked).
+    #[default]
+    Analytical,
+    /// Compiled, executed, and numerically verified via native JIT benchmarking.
+    JitVerified,
+    /// Native JIT compilation or execution failed.
+    JitCompileFailed {
+        /// Diagnostic error message from compilation or execution.
+        reason: String,
+    },
+    /// Native JIT executed, but outputs failed numerical verification against the reference IR.
+    JitNumericFailed {
+        /// Diagnostic details of the numerical verification mismatch.
+        reason: String,
+    },
+}
+
+impl AutotuneCandidateStatus {
+    /// Short fixed-width table label for this verification status.
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Analytical => "analytical",
+            Self::JitVerified => "jit-ok",
+            Self::JitCompileFailed { .. } => "jit-err",
+            Self::JitNumericFailed { .. } => "num-err",
+        }
+    }
+
+    /// Returns `true` if this candidate was empirically timed and numerically verified via JIT.
+    pub fn is_jit_verified(&self) -> bool {
+        matches!(self, Self::JitVerified)
+    }
+
+    /// Returns the recorded failure reason, if JIT compilation or numerical verification failed.
+    pub fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::JitCompileFailed { reason } | Self::JitNumericFailed { reason } => {
+                Some(reason.as_str())
+            }
+            Self::Analytical | Self::JitVerified => None,
+        }
+    }
+}
+
 /// A single evaluated schedule candidate from the auto-tuner search space.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutotuneCandidate {
@@ -35,6 +83,55 @@ pub struct AutotuneCandidate {
     pub estimated_latency_ns: f64,
     /// Speedup factor relative to the naive baseline schedule (`TargetConfig::default()`).
     pub speedup_over_baseline: f64,
+    /// Verification and measurement provenance for this candidate.
+    #[serde(default)]
+    pub status: AutotuneCandidateStatus,
+}
+
+impl AutotuneCandidate {
+    /// Formats the canonical `castforge codegen` CLI flags needed to reproduce this schedule.
+    pub fn cli_flags(&self) -> String {
+        let cfg = &self.config;
+        let mut flags = vec![format!("--loop-order {}", cfg.loop_order.as_str())];
+        if cfg.tile_m > 0 {
+            flags.push(format!("--tile-size {}", cfg.tile_m));
+        }
+        if cfg.l2_tile_size > 0 {
+            flags.push(format!("--l2-tile-size {}", cfg.l2_tile_size));
+        }
+        if cfg.reg_tile_m > 0 || cfg.reg_tile_n > 0 {
+            if cfg.reg_tile_m == cfg.reg_tile_n {
+                flags.push(format!("--reg-tile {}", cfg.reg_tile_m));
+            } else {
+                flags.push(format!("--reg-tile {}x{}", cfg.reg_tile_m, cfg.reg_tile_n));
+            }
+        }
+        if cfg.unroll_factor > 1 {
+            flags.push(format!("--unroll {}", cfg.unroll_factor));
+        }
+        if cfg.prefetch_distance > 0 {
+            flags.push(format!("--prefetch {}", cfg.prefetch_distance));
+        }
+        if cfg.split_k > 1 {
+            flags.push(format!("--split-k {}", cfg.split_k));
+        }
+        if cfg.parallel {
+            flags.push("--parallel".to_string());
+        }
+        if cfg.collapse_loops {
+            flags.push("--collapse-loops".to_string());
+        }
+        if cfg.vectorize {
+            flags.push("--vectorize".to_string());
+        }
+        if cfg.double_buffer {
+            flags.push("--double-buffer".to_string());
+        }
+        if cfg.loop_skew {
+            flags.push("--loop-skew".to_string());
+        }
+        flags.join(" ")
+    }
 }
 
 /// Complete auto-tuning report over a module for a target [`HardwareRoofline`].
@@ -69,32 +166,33 @@ impl AutotuneReport {
         );
         let _ = writeln!(
             out,
-            "Recommended Schedule: {} (--loop-order {:?} --tile-size {} --reg-tile {})",
+            "Recommended Schedule: {} ({})",
             self.best.label,
-            self.best.config.loop_order,
-            self.best.config.tile_m,
-            self.best.config.reg_tile_m
+            self.best.cli_flags()
         );
-        let _ = writeln!(
-            out,
-            "{:<4} | {:<44} | {:>10} | {:>12} | {:>10} | {:>8}",
-            "Rank", "Schedule Configuration", "Eff. Bytes", "Eff. GFLOP/s", "Est. (ns)", "Speedup"
+        let header = format!(
+            "{:<4} | {:<44} | {:>10} | {:>12} | {:>10} | {:>8} | {:<10}",
+            "Rank",
+            "Schedule Configuration",
+            "Eff. Bytes",
+            "Eff. GFLOP/s",
+            "Est. (ns)",
+            "Speedup",
+            "Status"
         );
-        let _ = writeln!(
-            out,
-            "{}",
-            "-".repeat(102).chars().take(98).collect::<String>()
-        );
+        let _ = writeln!(out, "{header}");
+        let _ = writeln!(out, "{}", "-".repeat(header.len()));
         for (idx, cand) in self.candidates.iter().take(top_k).enumerate() {
             let _ = writeln!(
                 out,
-                "#{:<3} | {:<44} | {:>10} | {:>12.2} | {:>10.2} | {:>7.2}x",
+                "#{:<3} | {:<44} | {:>10} | {:>12.2} | {:>10.2} | {:>7.2}x | {:<10}",
                 idx + 1,
                 cand.label,
                 cand.effective_memory_bytes,
                 cand.effective_gflops,
                 cand.estimated_latency_ns,
-                cand.speedup_over_baseline
+                cand.speedup_over_baseline,
+                cand.status.short_label()
             );
         }
         out
@@ -317,6 +415,7 @@ fn score_candidate(
         effective_gflops,
         estimated_latency_ns,
         speedup_over_baseline,
+        status: AutotuneCandidateStatus::Analytical,
     }
 }
 
@@ -763,7 +862,7 @@ pub fn jit_execute_and_benchmark(
             std::slice::from_ref(&outputs),
             std::slice::from_ref(&ref_out),
         )
-        .map(|(d, nf, _)| (d, nf))
+        .map(|s| (s.max_abs_diff, s.has_non_finite_mismatch))
         .unwrap_or((f32::INFINITY, true))
     } else {
         (f32::INFINITY, true)
@@ -785,56 +884,355 @@ pub fn jit_execute_and_benchmark(
 
 /// Runs Roofline analytical schedule search followed by hardware-in-the-loop native JIT
 /// compilation and empirical timing of the top `top_k_empirically` candidate schedules.
+///
+/// Returns an error if every tested candidate fails JIT compilation or numerical verification.
+/// To permit falling back to analytical estimates when all JIT candidates fail, use
+/// [`autotune_module_jit_with_fallback`].
 pub fn autotune_module_jit(
     module: &Module,
     roofline: &HardwareRoofline,
     top_k_empirically: usize,
 ) -> Result<AutotuneReport> {
+    autotune_module_jit_with_fallback(module, roofline, top_k_empirically, false)
+}
+
+/// Runs Roofline analytical schedule search followed by hardware-in-the-loop native JIT
+/// compilation and empirical timing of the top `top_k_empirically` candidate schedules,
+/// with optional analytical fallback if all tested candidates fail.
+pub fn autotune_module_jit_with_fallback(
+    module: &Module,
+    roofline: &HardwareRoofline,
+    top_k_empirically: usize,
+    allow_analytical_fallback: bool,
+) -> Result<AutotuneReport> {
+    autotune_module_jit_with_runner(
+        module,
+        roofline,
+        top_k_empirically,
+        allow_analytical_fallback,
+        |cfg| jit_execute_and_benchmark(module, CodegenTarget::Rust, cfg, 3, 15),
+    )
+}
+
+fn autotune_module_jit_with_runner<F>(
+    module: &Module,
+    roofline: &HardwareRoofline,
+    top_k_empirically: usize,
+    allow_analytical_fallback: bool,
+    mut runner: F,
+) -> Result<AutotuneReport>
+where
+    F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
+{
     let mut report = autotune_module(module, roofline);
     let base_cost = analyze_module_cost_with_roofline(module, roofline);
     let flops = base_cost.total_flops.max(1) as f64;
 
-    let base_jit =
-        jit_execute_and_benchmark(module, CodegenTarget::Rust, &TargetConfig::default(), 3, 15)?;
-    let base_ns = base_jit.min_latency_ns.max(0.1);
-    report.baseline_latency_ns = base_ns;
+    let base_ns = match runner(&TargetConfig::default()) {
+        Ok(bench) if bench.numerics_verified => {
+            let measured = bench.min_latency_ns.max(0.1);
+            report.baseline_latency_ns = measured;
+            measured
+        }
+        Ok(bench) if !allow_analytical_fallback => {
+            bail!(
+                "Baseline JIT numeric verification failed \
+                 (max_abs_diff={:.6e}, tol=1.00e-3); pass --allow-analytical-fallback to \
+                 accept analytical estimates",
+                bench.max_abs_diff
+            );
+        }
+        Err(err) if !allow_analytical_fallback => return Err(err),
+        Ok(_) | Err(_) => {
+            // Keep analytical baseline latency when fallback is explicitly allowed.
+            report.baseline_latency_ns.max(0.1)
+        }
+    };
 
-    let k_count = top_k_empirically.clamp(1, report.candidates.len().max(1));
-    let mut verified_flags = vec![false; k_count];
-    for (cand, verified) in report
-        .candidates
-        .iter_mut()
-        .take(k_count)
-        .zip(verified_flags.iter_mut())
-    {
-        if let Ok(bench) =
-            jit_execute_and_benchmark(module, CodegenTarget::Rust, &cand.config, 3, 15)
-            && bench.numerics_verified
-        {
-            let measured_ns = bench.min_latency_ns.max(0.1);
-            cand.estimated_latency_ns = measured_ns;
-            cand.effective_gflops = flops / measured_ns;
-            cand.speedup_over_baseline = base_ns / measured_ns;
-            *verified = true;
+    let k_count = top_k_empirically.max(1).min(report.candidates.len());
+    let mut verified_count = 0usize;
+    for cand in report.candidates.iter_mut().take(k_count) {
+        match runner(&cand.config) {
+            Ok(bench) if bench.numerics_verified => {
+                let measured_ns = bench.min_latency_ns.max(0.1);
+                cand.estimated_latency_ns = measured_ns;
+                cand.effective_gflops = flops / measured_ns;
+                cand.speedup_over_baseline = base_ns / measured_ns;
+                cand.status = AutotuneCandidateStatus::JitVerified;
+                verified_count += 1;
+            }
+            Ok(bench) => {
+                cand.status = AutotuneCandidateStatus::JitNumericFailed {
+                    reason: format!(
+                        "numeric verification failed (max_abs_diff={:.6e}, tol=1.00e-3)",
+                        bench.max_abs_diff
+                    ),
+                };
+            }
+            Err(err) => {
+                cand.status = AutotuneCandidateStatus::JitCompileFailed {
+                    reason: err.to_string(),
+                };
+            }
         }
     }
 
-    let mut ranked: Vec<(bool, AutotuneCandidate)> = verified_flags
-        .into_iter()
-        .zip(report.candidates.drain(..k_count))
-        .collect();
-    ranked.sort_by(|(va, a), (vb, b)| {
-        vb.cmp(va).then_with(|| {
-            a.estimated_latency_ns
-                .partial_cmp(&b.estimated_latency_ns)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+    if k_count > 0 && verified_count == 0 && !allow_analytical_fallback {
+        let mut details = String::new();
+        for (idx, cand) in report.candidates.iter().take(k_count).enumerate() {
+            let reason = cand.status.failure_reason().unwrap_or("unknown failure");
+            let _ = write!(
+                details,
+                "\n  #{} [{}] {}: {}",
+                idx + 1,
+                cand.status.short_label(),
+                cand.label,
+                reason
+            );
+        }
+        bail!(
+            "All {k_count} JIT autotune candidates failed compilation or numerical verification \
+             (pass --allow-analytical-fallback to accept analytical estimates):{details}"
+        );
+    }
+
+    let mut ranked: Vec<AutotuneCandidate> = report.candidates.drain(..k_count).collect();
+    ranked.sort_by(|a, b| {
+        b.status
+            .is_jit_verified()
+            .cmp(&a.status.is_jit_verified())
+            .then_with(|| {
+                a.estimated_latency_ns
+                    .partial_cmp(&b.estimated_latency_ns)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     });
     let mut tail = report.candidates;
-    report.candidates = ranked.into_iter().map(|(_, c)| c).collect();
+    report.candidates = ranked;
     report.candidates.append(&mut tail);
     if let Some(first) = report.candidates.first().cloned() {
         report.best = first;
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::parse_mlir;
+
+    const SAMPLE_MATMUL: &str = concat!(
+        "module @m {\n",
+        "  func.func @forward(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>) -> tensor<4x4xf32> {\n",
+        "    %c = stablehlo.dot_general %a, %b : ",
+        "(tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>\n",
+        "    func.return %c : tensor<4x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    fn fake_bench(
+        cfg: &TargetConfig,
+        min_latency_ns: f64,
+        numerics_verified: bool,
+        max_abs_diff: f32,
+    ) -> JitBenchmarkResult {
+        JitBenchmarkResult {
+            target: CodegenTarget::Rust,
+            config: *cfg,
+            avg_latency_ns: min_latency_ns + 1.0,
+            min_latency_ns,
+            iterations: 5,
+            outputs: vec![0.0; 16],
+            numerics_verified,
+            max_abs_diff,
+        }
+    }
+
+    #[test]
+    fn test_autotune_jit_records_failures_and_ranks_verified_first() {
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let roofline = HardwareRoofline::default();
+        let mut call_idx = 0usize;
+
+        let report = autotune_module_jit_with_runner(&module, &roofline, 3, false, |cfg| {
+            let idx = call_idx;
+            call_idx += 1;
+            match idx {
+                0 => Ok(fake_bench(cfg, 100.0, true, 0.0)), // baseline
+                1 => Err(anyhow!("rustc failed on candidate 1")),
+                2 => Ok(fake_bench(cfg, 20.0, false, 2.5e-2)),
+                _ => Ok(fake_bench(cfg, 25.0, true, 1e-6)),
+            }
+        })
+        .expect("at least one candidate verified");
+
+        assert_eq!(report.best.status, AutotuneCandidateStatus::JitVerified);
+        assert_eq!(
+            report.candidates[0].status,
+            AutotuneCandidateStatus::JitVerified
+        );
+        assert!(matches!(
+            report.candidates[1].status,
+            AutotuneCandidateStatus::JitCompileFailed { .. }
+                | AutotuneCandidateStatus::JitNumericFailed { .. }
+        ));
+        assert!(matches!(
+            report.candidates[2].status,
+            AutotuneCandidateStatus::JitCompileFailed { .. }
+                | AutotuneCandidateStatus::JitNumericFailed { .. }
+        ));
+        let compile_failed = report
+            .candidates
+            .iter()
+            .find(|c| matches!(c.status, AutotuneCandidateStatus::JitCompileFailed { .. }))
+            .expect("compile failure recorded");
+        assert!(
+            compile_failed
+                .status
+                .failure_reason()
+                .expect("reason")
+                .contains("rustc failed on candidate 1")
+        );
+        let numeric_failed = report
+            .candidates
+            .iter()
+            .find(|c| matches!(c.status, AutotuneCandidateStatus::JitNumericFailed { .. }))
+            .expect("numeric failure recorded");
+        assert!(
+            numeric_failed
+                .status
+                .failure_reason()
+                .expect("reason")
+                .contains("2.500000e-2")
+        );
+        assert_eq!(
+            report.candidates[3].status,
+            AutotuneCandidateStatus::Analytical
+        );
+    }
+
+    #[test]
+    fn test_autotune_jit_errors_when_all_top_k_fail_unless_fallback_enabled() {
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let roofline = HardwareRoofline::default();
+
+        let mut call_idx = 0usize;
+        let err = autotune_module_jit_with_runner(&module, &roofline, 2, false, |cfg| {
+            let idx = call_idx;
+            call_idx += 1;
+            match idx {
+                0 => Ok(fake_bench(cfg, 100.0, true, 0.0)),
+                1 => Err(anyhow!("compile failure")),
+                _ => Ok(fake_bench(cfg, 10.0, false, f32::INFINITY)),
+            }
+        })
+        .expect_err("all failed must return error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("All 2 JIT autotune candidates failed"),
+            "{msg}"
+        );
+        assert!(msg.contains("compile failure"), "{msg}");
+        assert!(msg.contains("num-err"), "{msg}");
+
+        let mut fb_idx = 0usize;
+        let fb_report = autotune_module_jit_with_runner(&module, &roofline, 2, true, |cfg| {
+            let idx = fb_idx;
+            fb_idx += 1;
+            match idx {
+                0 => Ok(fake_bench(cfg, 100.0, true, 0.0)),
+                1 => Err(anyhow!("compile failure")),
+                _ => Ok(fake_bench(cfg, 10.0, false, 0.5)),
+            }
+        })
+        .expect("fallback should succeed");
+        assert!(matches!(
+            fb_report.candidates[0].status,
+            AutotuneCandidateStatus::JitCompileFailed { .. }
+                | AutotuneCandidateStatus::JitNumericFailed { .. }
+        ));
+    }
+
+    #[test]
+    fn test_autotune_candidate_legacy_json_defaults_status_to_analytical() {
+        let legacy_json = serde_json::json!({
+            "label": "ord=MNK L1=0 L2=0 reg=2x4 uf=1 sk=1 vec=1 par=0",
+            "config": TargetConfig::default(),
+            "effective_memory_bytes": 128,
+            "effective_gflops": 10.0,
+            "estimated_latency_ns": 1.0,
+            "speedup_over_baseline": 2.0
+        });
+        let cand: AutotuneCandidate =
+            serde_json::from_value(legacy_json).expect("deserialize legacy candidate");
+        assert_eq!(cand.status, AutotuneCandidateStatus::Analytical);
+    }
+
+    #[test]
+    fn test_summary_table_flags_status_and_divider_alignment() {
+        let cfg = TargetConfig {
+            loop_order: GemmLoopOrder::Mkn,
+            tile_m: 16,
+            tile_n: 16,
+            tile_k: 16,
+            l2_tile_size: 64,
+            reg_tile_m: 2,
+            reg_tile_n: 4,
+            unroll_factor: 4,
+            prefetch_distance: 4,
+            split_k: 2,
+            parallel: true,
+            collapse_loops: true,
+            vectorize: true,
+            double_buffer: true,
+            ..TargetConfig::default()
+        };
+
+        let cand = AutotuneCandidate {
+            label: "ord=MKN L1=16 L2=64 reg=2x4 uf=4 sk=2 vec=1 par=1".to_string(),
+            config: cfg,
+            effective_memory_bytes: 256,
+            effective_gflops: 120.0,
+            estimated_latency_ns: 4.5,
+            speedup_over_baseline: 3.2,
+            status: AutotuneCandidateStatus::JitVerified,
+        };
+        let flags = cand.cli_flags();
+        for expected in [
+            "--loop-order mkn",
+            "--tile-size 16",
+            "--l2-tile-size 64",
+            "--reg-tile 2x4",
+            "--unroll 4",
+            "--prefetch 4",
+            "--split-k 2",
+            "--parallel",
+            "--collapse-loops",
+            "--vectorize",
+            "--double-buffer",
+        ] {
+            assert!(
+                flags.contains(expected),
+                "missing `{expected}` in `{flags}`"
+            );
+        }
+
+        let report = AutotuneReport {
+            roofline: HardwareRoofline::default(),
+            baseline_latency_ns: 14.4,
+            best: cand.clone(),
+            candidates: vec![cand],
+            total_evaluated: 1,
+        };
+        let table = report.summary_table(5);
+        let lines: Vec<&str> = table.lines().collect();
+        let header_line = lines[3];
+        let divider_line = lines[4];
+        assert_eq!(header_line.len(), divider_line.len());
+        assert!(divider_line.chars().all(|c| c == '-'));
+        assert!(lines[2].contains("--loop-order mkn"));
+        assert!(lines[2].contains("--reg-tile 2x4"));
+        assert!(lines[5].contains("jit-ok"));
+    }
 }
