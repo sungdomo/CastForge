@@ -1,0 +1,26 @@
+//! Shared IR-construction helper functions used across CastForge passes.
+
+/// Allocates a single-result operation with `custom_syntax = true` and `Location::Unknown`,
+/// splices it into `block_id` immediately before `before_op`, and returns its result `ValueId`.
+pub(crate) fn insert_op_before(
+    module: &mut crate::ir::Module,
+    block_id: crate::ir::BlockId,
+    before_op: crate::ir::OpId,
+    name: crate::ir::OpName,
+    operands: &[crate::ir::ValueId],
+    attrs: indexmap::IndexMap<String, crate::ir::Attribute>,
+    out_ty: crate::ir::Type,
+) -> crate::ir::ValueId {
+    let op_id = module.insert_operation_before(
+        block_id,
+        before_op,
+        name,
+        smallvec::SmallVec::from_slice(operands),
+        vec![(None, out_ty)],
+        attrs,
+        Vec::new(),
+        true,
+        crate::ir::Location::Unknown,
+    );
+    module.ops[op_id].results[0]
+}
