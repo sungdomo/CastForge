@@ -57,7 +57,7 @@ fn test_frontend_importers_autodiff_and_native_jit() {
     pm.run(&mut onnx_opt).expect("run fuse-matmul-epilogue");
     assert!(print_mlir(&onnx_opt).contains("castforge.fused_matmul_epilogue"));
 
-    let gguf_bytes = export_gguf_bytes(&onnx_mod);
+    let gguf_bytes = export_gguf_bytes(&onnx_mod).unwrap();
     assert_eq!(&gguf_bytes[0..4], b"GGUF");
     let gguf_mod = import_gguf_bytes(&gguf_bytes).expect("import gguf bytes");
     assert_eq!(gguf_mod.tensor_store.len(), 2);

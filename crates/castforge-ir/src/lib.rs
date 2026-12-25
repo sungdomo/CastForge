@@ -24,13 +24,14 @@ pub use diagnostic::{
     render_parse_error, render_parse_error_with_color, render_span_snippet, should_use_color,
 };
 pub use formats::{
-    GgmlType, GgufExportTranslator, GgufImportTranslator, HfConfigImportTranslator, HfModelConfig,
-    OnnxExportTranslator, OnnxImportTranslator, OnnxJsonInitializer, OnnxJsonModel, OnnxJsonNode,
-    OnnxJsonValueInfo, SafetensorsExportTranslator, SafetensorsImportTranslator,
-    collect_module_tensors, export_gguf_bytes, export_gguf_file, export_onnx_file,
-    export_onnx_json, import_gguf_bytes, import_gguf_file, import_hf_config_json,
-    import_hf_model_dir, import_onnx_file, import_onnx_json, import_safetensors_bytes,
-    import_safetensors_file,
+    GgmlType, GgufExportTranslator, GgufImportTranslator, GgufMetadataValue, GgufValueType,
+    HfConfigImportTranslator, HfModelConfig, OnnxExportTranslator, OnnxImportTranslator,
+    OnnxJsonInitializer, OnnxJsonModel, OnnxJsonNode, OnnxJsonValueInfo,
+    SafetensorsExportTranslator, SafetensorsImportTranslator, collect_module_tensors,
+    decode_ggml_blocks, encode_ggml_blocks, export_gguf_bytes, export_gguf_bytes_with_target,
+    export_gguf_file, export_onnx_file, export_onnx_json, import_gguf_bytes, import_gguf_file,
+    import_hf_config_json, import_hf_model_dir, import_onnx_file, import_onnx_json,
+    import_safetensors_bytes, import_safetensors_file,
 };
 pub use hash::{
     FNV_OFFSET_BASIS, FNV_PRIME, compute_function_structural_hashes,
@@ -54,9 +55,9 @@ pub use stablehlo::{
     verify_module_stablehlo_shapes, verify_stablehlo_shapes,
 };
 pub use tensor_store::{
-    DEFAULT_MAX_TENSOR_STORE_BYTES, MAX_INLINE_DENSE_ELEMENTS, NamedF32Tensor, ParsedDenseF32,
-    TensorBacking, TensorEntry, TensorStore, TensorStoreBudgetError, bf16_bits_to_f32,
-    f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, format_dense_f32_literal,
+    DEFAULT_MAX_TENSOR_STORE_BYTES, GgmlBlockStorage, MAX_INLINE_DENSE_ELEMENTS, NamedF32Tensor,
+    ParsedDenseF32, TensorBacking, TensorEntry, TensorStore, TensorStoreBudgetError,
+    bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, format_dense_f32_literal,
     format_dense_i8_literal, load_npy_f32_bytes, load_npy_f32_file, load_safetensors_f32_bytes,
     load_safetensors_f32_file, parse_dense_f32_literal, parse_dense_f32_literal_lazy,
     parse_splat_f32_literal,

@@ -228,6 +228,21 @@ pub fn compute_structural_hash(module: &Module) -> u64 {
                     mix(&[q as u8]);
                 }
             }
+            crate::ir::TensorBacking::QuantizedBlocks { ggml_type, storage } => {
+                mix(&(*ggml_type as u32).to_le_bytes());
+                match storage {
+                    crate::ir::GgmlBlockStorage::InMemory(bytes) => mix(bytes),
+                    crate::ir::GgmlBlockStorage::ExternalFile {
+                        path,
+                        offset,
+                        length,
+                    } => {
+                        mix(path.to_string_lossy().as_bytes());
+                        mix(&offset.to_le_bytes());
+                        mix(&length.to_le_bytes());
+                    }
+                }
+            }
             crate::ir::TensorBacking::InMemory(bytes) => {
                 mix(bytes);
             }

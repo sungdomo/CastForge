@@ -397,7 +397,7 @@ fn test_commit3_gguf_hf_loopir_cuda_and_pass_fixes() {
             zero_point: 1,
         },
     });
-    let g_bytes = export_gguf_bytes(&g_mod);
+    let g_bytes = export_gguf_bytes(&g_mod).unwrap();
     let g_rt = import_gguf_bytes(&g_bytes).expect("import gguf");
     assert_eq!(
         g_rt.tensor_store

@@ -882,6 +882,10 @@ pub struct Module {
     pub regions: SlotMap<RegionId, Region>,
     pub root_region: RegionId,
     pub tensor_store: TensorStore,
+    /// Preserved GGUF v2/v3 metadata key-value pairs (e.g., `general.architecture`,
+    /// hyperparameters, `tokenizer.ggml.*`) for lossless GGUF round-tripping.
+    #[serde(default)]
+    pub gguf_metadata: IndexMap<String, crate::GgufMetadataValue>,
     #[serde(skip)]
     pub(crate) op_parent_block: std::collections::HashMap<OpId, BlockId>,
 }
@@ -902,6 +906,7 @@ impl Module {
             regions: SlotMap::with_key(),
             root_region: RegionId::default(),
             tensor_store: TensorStore::default(),
+            gguf_metadata: IndexMap::new(),
             op_parent_block: std::collections::HashMap::new(),
         };
         let entry_block = module.create_block(None);
