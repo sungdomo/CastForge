@@ -1,16 +1,48 @@
 //! C Foreign Function Interface (`extern "C"` ABI) for embedding CastForge in C, C++, Python,
 //! Go, or other host runtimes (`src/ffi.rs`).
 
-use crate::codegen::{BackendRegistry, TargetConfig};
-use crate::ir::{parse_mlir, print_mlir};
+use crate::codegen::{
+    BackendRegistry, GemmLoopOrder, SimdIsa, TargetConfig, evaluate_function,
+    generate_synthetic_inputs, inspect_module,
+};
+use crate::ir::{
+    Module, OpId, collect_module_tensors, export_gguf_file, export_onnx_file, import_gguf_file,
+    import_hf_model_dir, import_onnx_file, import_safetensors_file, parse_mlir, print_mlir,
+};
 use crate::passes::{PassManager, PassRegistry};
+use serde::Deserialize;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 
 /// ABI version exported by [`castforge_abi_version`] (matches `CASTFORGE_ABI_VERSION`).
 pub const CASTFORGE_ABI_VERSION: u32 = 1;
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompileConfigOverrides {
+    arch: Option<String>,
+    tile_m: Option<usize>,
+    tile_n: Option<usize>,
+    tile_k: Option<usize>,
+    simd_width: Option<usize>,
+    wgsl_workgroup_size: Option<u32>,
+    loop_order: Option<String>,
+    unroll_factor: Option<usize>,
+    vectorize: Option<bool>,
+    reg_tile_m: Option<usize>,
+    reg_tile_n: Option<usize>,
+    collapse_loops: Option<bool>,
+    parallel: Option<bool>,
+    l2_tile_size: Option<usize>,
+    prefetch_distance: Option<usize>,
+    split_k: Option<usize>,
+    loop_skew: Option<bool>,
+    double_buffer: Option<bool>,
+    simd_isa: Option<String>,
+}
 
 /// Returns the C ABI version number (`1`).
 pub extern "C" fn castforge_abi_version() -> u32 {
@@ -26,8 +58,8 @@ pub extern "C" fn castforge_version() -> *const c_char {
 ///
 /// # Safety
 ///
-/// `ptr` must be either null or a pointer previously returned by `castforge_compile_mlir` or
-/// `castforge_optimize_mlir` that has not yet been freed.
+/// `ptr` must be either null or a pointer previously returned by a CastForge FFI function that
+/// has not yet been freed.
 pub unsafe extern "C" fn castforge_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
@@ -69,20 +101,9 @@ pub unsafe extern "C" fn castforge_optimize_mlir(
         };
         return 1;
     }
-    let result = catch_unwind(AssertUnwindSafe(|| unsafe {
+    run_ffi_guarded(out_error, || unsafe {
         optimize_mlir_inner(input_mlir, pipeline_spec, out_mlir, out_telemetry_json)
-    }));
-    match result {
-        Ok(Ok(())) => 0,
-        Ok(Err(msg)) => {
-            unsafe { write_c_string(out_error, &msg) };
-            1
-        }
-        Err(_) => {
-            unsafe { write_c_string(out_error, "panic caught across FFI boundary") };
-            2
-        }
-    }
+    })
 }
 
 /// Compiles an MLIR text string through `pipeline_spec` (or empty string for no passes) and emits
@@ -118,10 +139,218 @@ pub unsafe extern "C" fn castforge_compile_mlir(
         };
         return 1;
     }
-    let result = catch_unwind(AssertUnwindSafe(|| unsafe {
+    run_ffi_guarded(out_error, || unsafe {
         compile_mlir_inner(input_mlir, pipeline_spec, target_name, out_code)
-    }));
-    match result {
+    })
+}
+
+/// Compiles an MLIR text string through optional `pipeline_spec`, optional JSON [`TargetConfig`]
+/// overrides (`config_json`), and optional `.safetensors` weights (`weights_path`), emitting
+/// source code for `target_name`.
+///
+/// Returns `0` on success or a non-zero status code on failure (populating `*out_error` when
+/// non-null).
+///
+/// # Safety
+///
+/// - `input_mlir` and `target_name` must be valid non-null NUL-terminated UTF-8 C strings.
+/// - `pipeline_spec`, `config_json`, and `weights_path` may be null or valid UTF-8 C strings.
+/// - `out_code` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+pub unsafe extern "C" fn castforge_compile_mlir_with_config(
+    input_mlir: *const c_char,
+    pipeline_spec: *const c_char,
+    target_name: *const c_char,
+    config_json: *const c_char,
+    weights_path: *const c_char,
+    out_code: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_code);
+        init_out_ptr(out_error);
+    }
+    if has_aliasing_out_ptrs(&[out_code, out_error]) {
+        unsafe {
+            write_c_string(
+                out_error,
+                "Aliasing output pointers in castforge_compile_mlir_with_config",
+            )
+        };
+        return 1;
+    }
+    run_ffi_guarded(out_error, || unsafe {
+        compile_mlir_with_config_inner(
+            input_mlir,
+            pipeline_spec,
+            target_name,
+            config_json,
+            weights_path,
+            out_code,
+        )
+    })
+}
+
+/// Imports a model file or directory (`gguf`, `onnx`, `safetensors`, or `hf_config`), optionally
+/// runs `pipeline_spec`, optionally saves weights to `save_weights_path`, and writes the
+/// resulting MLIR text to `*out_mlir`.
+///
+/// Returns `0` on success or a non-zero status code on failure (populating `*out_error` when
+/// non-null).
+///
+/// # Safety
+///
+/// - `input_path` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `format`, `pipeline_spec`, and `save_weights_path` may be null or valid UTF-8 C strings.
+/// - `out_mlir` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+pub unsafe extern "C" fn castforge_import_model(
+    input_path: *const c_char,
+    format: *const c_char,
+    pipeline_spec: *const c_char,
+    save_weights_path: *const c_char,
+    out_mlir: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_mlir);
+        init_out_ptr(out_error);
+    }
+    if has_aliasing_out_ptrs(&[out_mlir, out_error]) {
+        unsafe {
+            write_c_string(
+                out_error,
+                "Aliasing output pointers in castforge_import_model",
+            )
+        };
+        return 1;
+    }
+    run_ffi_guarded(out_error, || unsafe {
+        import_model_inner(
+            input_path,
+            format,
+            pipeline_spec,
+            save_weights_path,
+            out_mlir,
+        )
+    })
+}
+
+/// Exports an MLIR module (optionally loading `.safetensors` `weights_path` and running
+/// `pipeline_spec`) to `output_path` in `format` (`gguf`, `onnx`, or `safetensors`).
+///
+/// Returns `0` on success or a non-zero status code on failure (populating `*out_error` when
+/// non-null).
+///
+/// # Safety
+///
+/// - `input_mlir` and `output_path` must be valid non-null NUL-terminated UTF-8 C strings.
+/// - `format`, `pipeline_spec`, and `weights_path` may be null or valid UTF-8 C strings.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+pub unsafe extern "C" fn castforge_export_model(
+    input_mlir: *const c_char,
+    output_path: *const c_char,
+    format: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_error);
+    }
+    run_ffi_guarded(out_error, || unsafe {
+        export_model_inner(input_mlir, output_path, format, pipeline_spec, weights_path)
+    })
+}
+
+/// Inspects an MLIR module (optionally loading `weights_path` and running `pipeline_spec`) and
+/// writes the JSON-serialized [`crate::codegen::ModuleInspectionReport`] to `*out_report_json`.
+///
+/// Returns `0` on success or a non-zero status code on failure (populating `*out_error` when
+/// non-null).
+///
+/// # Safety
+///
+/// - `input_mlir` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `pipeline_spec` and `weights_path` may be null or valid UTF-8 C strings.
+/// - `out_report_json` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+pub unsafe extern "C" fn castforge_inspect_mlir(
+    input_mlir: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    out_report_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_report_json);
+        init_out_ptr(out_error);
+    }
+    if has_aliasing_out_ptrs(&[out_report_json, out_error]) {
+        unsafe {
+            write_c_string(
+                out_error,
+                "Aliasing output pointers in castforge_inspect_mlir",
+            )
+        };
+        return 1;
+    }
+    run_ffi_guarded(out_error, || unsafe {
+        inspect_mlir_inner(input_mlir, pipeline_spec, weights_path, out_report_json)
+    })
+}
+
+/// Evaluates an MLIR module using the reference interpreter with optional `func_name`, optional
+/// JSON input tensors (`inputs_json`, an array of float arrays), and optional `.safetensors`
+/// `weights_path`, writing JSON `{"function", "inputs", "outputs"}` to `*out_result_json`.
+///
+/// Returns `0` on success or a non-zero status code on failure (populating `*out_error` when
+/// non-null).
+///
+/// # Safety
+///
+/// - `input_mlir` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `func_name`, `inputs_json`, and `weights_path` may be null or valid UTF-8 C strings.
+/// - `out_result_json` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+pub unsafe extern "C" fn castforge_run_mlir(
+    input_mlir: *const c_char,
+    func_name: *const c_char,
+    inputs_json: *const c_char,
+    weights_path: *const c_char,
+    out_result_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_result_json);
+        init_out_ptr(out_error);
+    }
+    if has_aliasing_out_ptrs(&[out_result_json, out_error]) {
+        unsafe {
+            write_c_string(out_error, "Aliasing output pointers in castforge_run_mlir");
+        }
+        return 1;
+    }
+    run_ffi_guarded(out_error, || unsafe {
+        run_mlir_inner(
+            input_mlir,
+            func_name,
+            inputs_json,
+            weights_path,
+            out_result_json,
+        )
+    })
+}
+
+fn run_ffi_guarded<F>(out_error: *mut *mut c_char, f: F) -> i32
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => 0,
         Ok(Err(msg)) => {
             unsafe { write_c_string(out_error, &msg) };
@@ -143,13 +372,8 @@ unsafe fn optimize_mlir_inner(
     if input_mlir.is_null() || pipeline_spec.is_null() || out_mlir.is_null() {
         return Err("Null pointer passed to castforge_optimize_mlir".to_string());
     }
-    let src = unsafe { CStr::from_ptr(input_mlir) }
-        .to_str()
-        .map_err(|e| format!("Invalid UTF-8 in input_mlir: {e}"))?;
-    let spec = unsafe { CStr::from_ptr(pipeline_spec) }
-        .to_str()
-        .map_err(|e| format!("Invalid UTF-8 in pipeline_spec: {e}"))?
-        .trim();
+    let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
+    let spec = unsafe { read_required_c_str(pipeline_spec, "pipeline_spec") }?.trim();
 
     let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
     let mut pm = build_pass_manager(spec)?;
@@ -184,17 +408,9 @@ unsafe fn compile_mlir_inner(
     {
         return Err("Null pointer passed to castforge_compile_mlir".to_string());
     }
-    let src = unsafe { CStr::from_ptr(input_mlir) }
-        .to_str()
-        .map_err(|e| format!("Invalid UTF-8 in input_mlir: {e}"))?;
-    let spec = unsafe { CStr::from_ptr(pipeline_spec) }
-        .to_str()
-        .map_err(|e| format!("Invalid UTF-8 in pipeline_spec: {e}"))?
-        .trim();
-    let target_str = unsafe { CStr::from_ptr(target_name) }
-        .to_str()
-        .map_err(|e| format!("Invalid UTF-8 in target_name: {e}"))?
-        .trim();
+    let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
+    let spec = unsafe { read_required_c_str(pipeline_spec, "pipeline_spec") }?.trim();
+    let target_str = unsafe { read_required_c_str(target_name, "target_name") }?.trim();
 
     let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
     if !spec.is_empty() {
@@ -212,6 +428,502 @@ unsafe fn compile_mlir_inner(
         .map_err(|e| e.to_string())?;
     unsafe { write_c_string(out_code, &code) };
     Ok(())
+}
+
+unsafe fn compile_mlir_with_config_inner(
+    input_mlir: *const c_char,
+    pipeline_spec: *const c_char,
+    target_name: *const c_char,
+    config_json: *const c_char,
+    weights_path: *const c_char,
+    out_code: *mut *mut c_char,
+) -> Result<(), String> {
+    if input_mlir.is_null() || target_name.is_null() || out_code.is_null() {
+        return Err("Null pointer passed to castforge_compile_mlir_with_config".to_string());
+    }
+    let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
+    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
+        .unwrap_or("")
+        .trim();
+    let target_str = unsafe { read_required_c_str(target_name, "target_name") }?.trim();
+    let cfg_str = unsafe { read_optional_c_str(config_json, "config_json") }?
+        .unwrap_or("")
+        .trim();
+    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let cfg = resolve_target_config(cfg_str)?;
+    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
+    if let Some(w_path) = weights {
+        module
+            .tensor_store
+            .load_safetensors_file(Path::new(w_path))
+            .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
+    }
+    if !spec.is_empty() {
+        let mut pm = build_pass_manager(spec)?;
+        pm.run(&mut module).map_err(|e| e.to_string())?;
+    }
+
+    let cg_reg = BackendRegistry::with_builtin_backends();
+    let backend = cg_reg
+        .get(target_str)
+        .ok_or_else(|| format!("Unknown codegen target `{target_str}`"))?;
+    let code = backend
+        .emit_module(&module, &cfg)
+        .map_err(|e| e.to_string())?;
+    unsafe { write_c_string(out_code, &code) };
+    Ok(())
+}
+
+unsafe fn import_model_inner(
+    input_path: *const c_char,
+    format: *const c_char,
+    pipeline_spec: *const c_char,
+    save_weights_path: *const c_char,
+    out_mlir: *mut *mut c_char,
+) -> Result<(), String> {
+    if input_path.is_null() || out_mlir.is_null() {
+        return Err("Null pointer passed to castforge_import_model".to_string());
+    }
+    let path_str = unsafe { read_required_c_str(input_path, "input_path") }?.trim();
+    if path_str.is_empty() {
+        return Err("input_path must not be empty".to_string());
+    }
+    let fmt_opt = unsafe { read_optional_c_str(format, "format") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
+        .unwrap_or("")
+        .trim();
+    let save_weights = unsafe { read_optional_c_str(save_weights_path, "save_weights_path") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let path = Path::new(path_str);
+    let fmt = match fmt_opt {
+        Some(f) => f.to_ascii_lowercase(),
+        None => detect_import_format(path),
+    };
+
+    let mut module = match fmt.as_str() {
+        "gguf" => import_gguf_file(path).map_err(|e| e.to_string())?,
+        "safetensors" | "st" => import_safetensors_file(path).map_err(|e| e.to_string())?,
+        "hf_config" | "hf" | "huggingface" | "config.json" => {
+            import_hf_model_dir(path).map_err(|e| e.to_string())?
+        }
+        "onnx" | "onnx.json" | "json" => import_onnx_file(path).map_err(|e| e.to_string())?,
+        other => {
+            return Err(format!(
+                "Unknown import format `{other}` (expected: gguf, onnx, safetensors, or hf_config)"
+            ));
+        }
+    };
+
+    if !spec.is_empty() {
+        let mut pm = build_pass_manager(spec)?;
+        pm.run(&mut module).map_err(|e| e.to_string())?;
+    }
+    if let Some(sw_path) = save_weights {
+        module
+            .tensor_store
+            .save_safetensors_file(Path::new(sw_path))
+            .map_err(|e| format!("Failed to save weights `{sw_path}`: {e}"))?;
+    }
+    let printed = print_mlir(&module);
+    unsafe { write_c_string(out_mlir, &printed) };
+    Ok(())
+}
+
+unsafe fn export_model_inner(
+    input_mlir: *const c_char,
+    output_path: *const c_char,
+    format: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+) -> Result<(), String> {
+    if input_mlir.is_null() || output_path.is_null() {
+        return Err("Null pointer passed to castforge_export_model".to_string());
+    }
+    let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
+    let out_path_str = unsafe { read_required_c_str(output_path, "output_path") }?.trim();
+    if out_path_str.is_empty() {
+        return Err("output_path must not be empty".to_string());
+    }
+    let fmt_opt = unsafe { read_optional_c_str(format, "format") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
+        .unwrap_or("")
+        .trim();
+    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
+    if let Some(w_path) = weights {
+        module
+            .tensor_store
+            .load_safetensors_file(Path::new(w_path))
+            .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
+    }
+    if !spec.is_empty() {
+        let mut pm = build_pass_manager(spec)?;
+        pm.run(&mut module).map_err(|e| e.to_string())?;
+    }
+
+    let out_path = Path::new(out_path_str);
+    let fmt = match fmt_opt {
+        Some(f) => f.to_ascii_lowercase(),
+        None => detect_export_format(out_path),
+    };
+
+    match fmt.as_str() {
+        "gguf" => export_gguf_file(&module, out_path).map_err(|e| e.to_string())?,
+        "safetensors" | "st" => {
+            let store = collect_module_tensors(&module);
+            store
+                .save_safetensors_file(out_path)
+                .map_err(|e| e.to_string())?;
+        }
+        "onnx" | "onnx.json" | "json" => {
+            export_onnx_file(&module, out_path).map_err(|e| e.to_string())?;
+        }
+        "hf_config" | "hf" | "huggingface" => {
+            return Err(
+                "Format `hf_config` is import-only; supported export formats: gguf, onnx, \
+                 safetensors"
+                    .to_string(),
+            );
+        }
+        other => {
+            return Err(format!(
+                "Unknown export format `{other}` (expected: gguf, onnx, or safetensors)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+unsafe fn inspect_mlir_inner(
+    input_mlir: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    out_report_json: *mut *mut c_char,
+) -> Result<(), String> {
+    if input_mlir.is_null() || out_report_json.is_null() {
+        return Err("Null pointer passed to castforge_inspect_mlir".to_string());
+    }
+    let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
+    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
+        .unwrap_or("")
+        .trim();
+    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
+    if let Some(w_path) = weights {
+        module
+            .tensor_store
+            .load_safetensors_file(Path::new(w_path))
+            .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
+    }
+    if !spec.is_empty() {
+        let mut pm = build_pass_manager(spec)?;
+        pm.run(&mut module).map_err(|e| e.to_string())?;
+    }
+
+    let report = inspect_module(&module);
+    let json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
+    unsafe { write_c_string(out_report_json, &json) };
+    Ok(())
+}
+
+unsafe fn run_mlir_inner(
+    input_mlir: *const c_char,
+    func_name: *const c_char,
+    inputs_json: *const c_char,
+    weights_path: *const c_char,
+    out_result_json: *mut *mut c_char,
+) -> Result<(), String> {
+    if input_mlir.is_null() || out_result_json.is_null() {
+        return Err("Null pointer passed to castforge_run_mlir".to_string());
+    }
+    let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
+    let fn_opt = unsafe { read_optional_c_str(func_name, "func_name") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let inputs_str = unsafe { read_optional_c_str(inputs_json, "inputs_json") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
+    if let Some(w_path) = weights {
+        module
+            .tensor_store
+            .load_safetensors_file(Path::new(w_path))
+            .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
+    }
+
+    let (fn_id, resolved_name) = resolve_target_func(&module, fn_opt)?;
+    let inputs: Vec<Vec<f32>> = match inputs_str {
+        Some(raw) => serde_json::from_str(raw).map_err(|e| {
+            format!("Invalid inputs_json (expected JSON array of float arrays): {e}")
+        })?,
+        None => generate_synthetic_inputs(&module, Some(fn_id)).map_err(|e| e.to_string())?,
+    };
+    let outputs = evaluate_function(&module, fn_id, &inputs).map_err(|e| e.to_string())?;
+    let payload = serde_json::json!({
+        "function": resolved_name,
+        "inputs": inputs,
+        "outputs": outputs,
+    });
+    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    unsafe { write_c_string(out_result_json, &json) };
+    Ok(())
+}
+
+fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
+    if cfg_str.is_empty() {
+        return Ok(TargetConfig::default());
+    }
+    let req: CompileConfigOverrides =
+        serde_json::from_str(cfg_str).map_err(|e| format!("Invalid config_json: {e}"))?;
+    let mut cfg = match req.arch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(arch) => {
+            if !is_known_arch_profile(arch) {
+                return Err(format!("Unknown hardware architecture profile `{arch}`"));
+            }
+            TargetConfig::for_arch(arch)
+        }
+        None => TargetConfig::default(),
+    };
+
+    if let Some(v) = req.tile_m {
+        cfg.tile_m = v;
+    }
+    if let Some(v) = req.tile_n {
+        cfg.tile_n = v;
+    }
+    if let Some(v) = req.tile_k {
+        cfg.tile_k = v;
+    }
+    if let Some(v) = req.wgsl_workgroup_size {
+        cfg.wgsl_workgroup_size = v.max(1);
+    }
+    if let Some(ref order) = req.loop_order {
+        cfg.loop_order = parse_loop_order_ffi(order)?;
+    }
+    if let Some(v) = req.unroll_factor {
+        cfg.unroll_factor = v.max(1);
+    }
+    if let Some(v) = req.vectorize {
+        cfg.vectorize = v;
+    }
+    if let Some(v) = req.reg_tile_m {
+        cfg.reg_tile_m = v;
+    }
+    if let Some(v) = req.reg_tile_n {
+        cfg.reg_tile_n = v;
+    }
+    if let Some(v) = req.collapse_loops {
+        cfg.collapse_loops = v;
+    }
+    if let Some(v) = req.parallel {
+        cfg.parallel = v;
+    }
+    if let Some(v) = req.l2_tile_size {
+        cfg.l2_tile_size = v;
+    }
+    if let Some(v) = req.prefetch_distance {
+        cfg.prefetch_distance = v;
+    }
+    if let Some(v) = req.split_k {
+        cfg.split_k = v.max(1);
+    }
+    if let Some(v) = req.loop_skew {
+        cfg.loop_skew = v;
+    }
+    if let Some(v) = req.double_buffer {
+        cfg.double_buffer = v;
+    }
+    if let Some(ref isa) = req.simd_isa {
+        let parsed = parse_simd_isa_ffi(isa)?;
+        cfg.simd_isa = parsed;
+        if req.vectorize.is_none() && parsed != SimdIsa::Scalar {
+            cfg.vectorize = true;
+        }
+        if req.simd_width.is_none() {
+            cfg.simd_width = parsed.default_lanes().max(1);
+        }
+    }
+    if let Some(v) = req.simd_width {
+        cfg.simd_width = v.max(1);
+    }
+    Ok(cfg)
+}
+
+fn is_known_arch_profile(arch: &str) -> bool {
+    matches!(
+        arch.trim().to_ascii_lowercase().as_str(),
+        "scalar"
+            | "generic"
+            | "default"
+            | "host"
+            | "x86_64-avx512"
+            | "avx512"
+            | "avx-512"
+            | "x86_64-avx2"
+            | "x86_64"
+            | "avx2"
+            | "aarch64-sve"
+            | "sve"
+            | "sve2"
+            | "armv9"
+            | "aarch64-neon"
+            | "aarch64"
+            | "arm64"
+            | "neon"
+            | "riscv64-rvv"
+            | "riscv64"
+            | "rvv"
+            | "wasm32-simd128"
+            | "wasm32"
+            | "wasm"
+            | "cuda-sm80"
+            | "nvidia-ampere"
+            | "cuda"
+            | "a100"
+            | "sm80"
+            | "nvidia-hopper"
+            | "hopper"
+            | "sm90"
+            | "h100"
+            | "nvidia-blackwell"
+            | "blackwell"
+            | "sm100"
+            | "b200"
+            | "rocm-gfx90a"
+            | "amd-cdna3"
+            | "hip"
+            | "rocm"
+            | "mi250"
+            | "mi300"
+            | "mi300x"
+            | "metal-apple"
+            | "apple-m-series"
+            | "metal"
+            | "msl"
+            | "m1"
+            | "m2"
+            | "m3"
+            | "m3-max"
+            | "m4"
+            | "opencl"
+            | "webgpu"
+            | "wgsl"
+    )
+}
+
+fn parse_loop_order_ffi(s: &str) -> Result<GemmLoopOrder, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "mnk" | "ijk" => Ok(GemmLoopOrder::Mnk),
+        "mkn" | "ikj" | "broadcast-a" | "broadcast_a" => Ok(GemmLoopOrder::Mkn),
+        "nkm" | "jki" => Ok(GemmLoopOrder::Nkm),
+        other => Err(format!(
+            "Unknown loop_order `{other}` (expected: mnk, mkn, or nkm)"
+        )),
+    }
+}
+
+fn parse_simd_isa_ffi(s: &str) -> Result<SimdIsa, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "scalar" | "none" => Ok(SimdIsa::Scalar),
+        "avx2" | "fma" | "x86-avx2" | "x86_64-avx2" => Ok(SimdIsa::Avx2),
+        "avx512" | "avx-512" | "avx512f" | "x86-avx512" | "x86_64-avx512" => Ok(SimdIsa::Avx512),
+        "neon" | "asimd" | "aarch64-neon" | "arm64" => Ok(SimdIsa::Neon),
+        "sve" | "sve2" | "armv9" | "aarch64-sve" => Ok(SimdIsa::Sve),
+        "rvv" | "riscv" | "riscv-v" | "riscv64-rvv" => Ok(SimdIsa::Rvv),
+        "wasm" | "wasm32" | "simd128" | "wasm-simd128" | "wasm_simd128" | "wasmsimd128"
+        | "wasm32-simd128" => Ok(SimdIsa::WasmSimd128),
+        other => Err(format!(
+            "Unknown simd_isa `{other}` (expected: scalar, avx2, avx512, neon, sve, rvv, or wasm)"
+        )),
+    }
+}
+
+fn detect_import_format(path: &Path) -> String {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.ends_with(".gguf") {
+        "gguf".to_string()
+    } else if lower.ends_with(".safetensors") {
+        "safetensors".to_string()
+    } else if path.is_dir() || lower.ends_with("config.json") {
+        "hf_config".to_string()
+    } else {
+        "onnx".to_string()
+    }
+}
+
+fn detect_export_format(path: &Path) -> String {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.ends_with(".gguf") {
+        "gguf".to_string()
+    } else if lower.ends_with(".safetensors") {
+        "safetensors".to_string()
+    } else {
+        "onnx".to_string()
+    }
+}
+
+fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<(OpId, String), String> {
+    let fns = module.functions();
+    let fn_id = match func_name {
+        None => fns
+            .first()
+            .copied()
+            .ok_or_else(|| "Module contains no `func.func` operations".to_string())?,
+        Some(target) => {
+            let clean = target.trim().trim_start_matches('@');
+            fns.into_iter()
+                .find(|&id| {
+                    module.ops[id]
+                        .attributes
+                        .get("sym_name")
+                        .and_then(|a| a.as_str())
+                        .is_some_and(|s| s == clean)
+                })
+                .ok_or_else(|| format!("Function `@{clean}` not found in module"))?
+        }
+    };
+    let name = module.ops[fn_id]
+        .attributes
+        .get("sym_name")
+        .and_then(|a| a.as_str())
+        .unwrap_or("main")
+        .to_string();
+    Ok((fn_id, name))
+}
+
+unsafe fn read_required_c_str<'a>(ptr: *const c_char, field: &str) -> Result<&'a str, String> {
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|e| format!("Invalid UTF-8 in {field}: {e}"))
+}
+
+unsafe fn read_optional_c_str<'a>(
+    ptr: *const c_char,
+    field: &str,
+) -> Result<Option<&'a str>, String> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    unsafe { read_required_c_str(ptr, field) }.map(Some)
 }
 
 fn build_pass_manager(spec: &str) -> Result<PassManager, String> {
@@ -253,6 +965,29 @@ unsafe fn write_c_string(dst: *mut *mut c_char, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_path(suffix: &str) -> std::path::PathBuf {
+        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "castforge_ffi_test_{}_{}_{}",
+            std::process::id(),
+            id,
+            suffix
+        ))
+    }
+
+    fn take_c_string(ptr: *mut c_char) -> String {
+        assert!(!ptr.is_null());
+        let s = unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .expect("utf8 output")
+            .to_string();
+        unsafe { castforge_free_string(ptr) };
+        s
+    }
 
     #[test]
     fn test_ffi_version_and_abi_version() {
@@ -314,11 +1049,8 @@ mod tests {
         assert_eq!(rc2, 0);
         assert!(!out_code.is_null());
         assert!(err_c.is_null());
-        let c_txt = unsafe { CStr::from_ptr(out_code) }
-            .to_str()
-            .expect("c utf8");
+        let c_txt = take_c_string(out_code);
         assert!(c_txt.contains("void f("));
-        unsafe { castforge_free_string(out_code) };
     }
 
     #[test]
@@ -328,7 +1060,6 @@ mod tests {
         let mut slot: *mut c_char = std::ptr::null_mut();
         let mut err_out: *mut c_char = std::ptr::null_mut();
 
-        // 1. Null input pointer returns error
         let rc_null = unsafe {
             castforge_optimize_mlir(
                 std::ptr::null(),
@@ -342,7 +1073,6 @@ mod tests {
         assert!(!err_out.is_null());
         unsafe { castforge_free_string(err_out) };
 
-        // 2. Aliasing out pointers rejected cleanly
         let mut err_alias: *mut c_char = std::ptr::null_mut();
         let err_ptr: *mut *mut c_char = &mut err_alias;
         let rc_alias = unsafe {
@@ -352,7 +1082,6 @@ mod tests {
         assert!(!err_alias.is_null());
         unsafe { castforge_free_string(err_alias) };
 
-        // 3. Invalid UTF-8 rejected with clean error message
         let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
         let mut out_code: *mut c_char = std::ptr::null_mut();
         let mut err_utf8: *mut c_char = std::ptr::null_mut();
@@ -369,6 +1098,258 @@ mod tests {
         assert_ne!(rc_utf8, 0);
         assert!(out_code.is_null());
         assert!(!err_utf8.is_null());
+        unsafe { castforge_free_string(err_utf8) };
+    }
+
+    #[test]
+    fn test_ffi_compile_with_config_and_guards() {
+        let mlir = CString::new(
+            "module @m {\n  func.func @gemm(%a: tensor<16x16xf32>, %b: tensor<16x16xf32>) \
+             -> tensor<16x16xf32> {\n    %c = stablehlo.dot_general %a, %b, \
+             contracting_dims = [1] x [0] : \
+             (tensor<16x16xf32>, tensor<16x16xf32>) -> tensor<16x16xf32>\n    \
+             func.return %c : tensor<16x16xf32>\n  }\n}\n",
+        )
+        .expect("mlir");
+        let target = CString::new("c").expect("target");
+        let cfg = CString::new(r#"{"arch":"x86_64-avx2","tile_m":8}"#).expect("cfg");
+        let mut out_code: *mut c_char = std::ptr::null_mut();
+        let mut out_err: *mut c_char = std::ptr::null_mut();
+
+        let rc = unsafe {
+            castforge_compile_mlir_with_config(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                target.as_ptr(),
+                cfg.as_ptr(),
+                std::ptr::null(),
+                &mut out_code,
+                &mut out_err,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert!(out_err.is_null());
+        let code = take_c_string(out_code);
+        assert!(code.contains("void gemm("));
+        assert!(code.contains("immintrin.h") || code.contains("_mm256_"));
+
+        // Aliasing output pointers rejected
+        let mut alias_slot: *mut c_char = std::ptr::null_mut();
+        let alias_ptr: *mut *mut c_char = &mut alias_slot;
+        let rc_alias = unsafe {
+            castforge_compile_mlir_with_config(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                target.as_ptr(),
+                cfg.as_ptr(),
+                std::ptr::null(),
+                alias_ptr,
+                alias_ptr,
+            )
+        };
+        assert_ne!(rc_alias, 0);
+        let msg = take_c_string(alias_slot);
+        assert!(msg.contains("Aliasing"));
+
+        // Unknown arch rejected
+        let bad_cfg = CString::new(r#"{"arch":"not-a-real-arch"}"#).expect("bad cfg");
+        let mut err_arch: *mut c_char = std::ptr::null_mut();
+        let rc_arch = unsafe {
+            castforge_compile_mlir_with_config(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                target.as_ptr(),
+                bad_cfg.as_ptr(),
+                std::ptr::null(),
+                &mut out_code,
+                &mut err_arch,
+            )
+        };
+        assert_ne!(rc_arch, 0);
+        assert!(out_code.is_null());
+        let arch_msg = take_c_string(err_arch);
+        assert!(arch_msg.contains("Unknown hardware architecture profile"));
+    }
+
+    #[test]
+    fn test_ffi_inspect_and_run_mlir() {
+        let mlir = CString::new(
+            "module @calc {\n  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) \
+             -> tensor<4xf32> {\n    %c = stablehlo.add %a, %b : tensor<4xf32>\n    \
+             func.return %c : tensor<4xf32>\n  }\n}\n",
+        )
+        .expect("mlir");
+
+        let mut report_ptr: *mut c_char = std::ptr::null_mut();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc_insp = unsafe {
+            castforge_inspect_mlir(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut report_ptr,
+                &mut err_ptr,
+            )
+        };
+        assert_eq!(rc_insp, 0);
+        assert!(err_ptr.is_null());
+        let report_str = take_c_string(report_ptr);
+        let report: serde_json::Value = serde_json::from_str(&report_str).expect("report json");
+        assert_eq!(report["name"], "calc");
+        assert_eq!(report["total_ops"], 1);
+        assert_eq!(report["op_histogram"]["stablehlo.add"], 1);
+
+        let inputs = CString::new("[[1.0,2.0,3.0,4.0],[10.0,20.0,30.0,40.0]]").expect("inputs");
+        let func = CString::new("add").expect("func");
+        let mut run_ptr: *mut c_char = std::ptr::null_mut();
+        let mut run_err: *mut c_char = std::ptr::null_mut();
+        let rc_run = unsafe {
+            castforge_run_mlir(
+                mlir.as_ptr(),
+                func.as_ptr(),
+                inputs.as_ptr(),
+                std::ptr::null(),
+                &mut run_ptr,
+                &mut run_err,
+            )
+        };
+        assert_eq!(rc_run, 0);
+        assert!(run_err.is_null());
+        let run_str = take_c_string(run_ptr);
+        let run_val: serde_json::Value = serde_json::from_str(&run_str).expect("run json");
+        assert_eq!(run_val["function"], "add");
+        assert_eq!(run_val["outputs"][0][0], 11.0);
+        assert_eq!(run_val["outputs"][0][3], 44.0);
+
+        // Null pointer guard on inspect and run
+        let mut err_null: *mut c_char = std::ptr::null_mut();
+        let rc_null = unsafe {
+            castforge_inspect_mlir(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut report_ptr,
+                &mut err_null,
+            )
+        };
+        assert_ne!(rc_null, 0);
+        unsafe { castforge_free_string(err_null) };
+
+        let mut err_run_null: *mut c_char = std::ptr::null_mut();
+        let rc_run_null = unsafe {
+            castforge_run_mlir(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut run_ptr,
+                &mut err_run_null,
+            )
+        };
+        assert_ne!(rc_run_null, 0);
+        unsafe { castforge_free_string(err_run_null) };
+    }
+
+    #[test]
+    fn test_ffi_import_and_export_models() {
+        let mlir = CString::new(
+            "module @wmod {\n  func.func @f(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n    \
+             %w = stablehlo.constant dense<1.5> : tensor<2x2xf32>\n    \
+             %y = stablehlo.add %x, %w : tensor<2x2xf32>\n    \
+             func.return %y : tensor<2x2xf32>\n  }\n}\n",
+        )
+        .expect("mlir");
+
+        let gguf_path = temp_path("model.gguf");
+        let onnx_path = temp_path("model.onnx.json");
+        let st_path = temp_path("weights.safetensors");
+        let hf_path = temp_path("config.json");
+
+        for (path, fmt) in [
+            (&gguf_path, "gguf"),
+            (&onnx_path, "onnx"),
+            (&st_path, "safetensors"),
+        ] {
+            let p_c = CString::new(path.to_string_lossy().as_ref()).expect("path");
+            let f_c = CString::new(fmt).expect("fmt");
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let rc_exp = unsafe {
+                castforge_export_model(
+                    mlir.as_ptr(),
+                    p_c.as_ptr(),
+                    f_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut err_ptr,
+                )
+            };
+            assert_eq!(rc_exp, 0, "export {fmt} failed");
+            assert!(err_ptr.is_null());
+
+            let mut out_mlir: *mut c_char = std::ptr::null_mut();
+            let mut imp_err: *mut c_char = std::ptr::null_mut();
+            let rc_imp = unsafe {
+                castforge_import_model(
+                    p_c.as_ptr(),
+                    f_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut out_mlir,
+                    &mut imp_err,
+                )
+            };
+            assert_eq!(rc_imp, 0, "import {fmt} failed");
+            assert!(imp_err.is_null());
+            let imported = take_c_string(out_mlir);
+            assert!(imported.contains("module "));
+            let _ = std::fs::remove_file(path);
+        }
+
+        // HuggingFace config.json import
+        std::fs::write(
+            &hf_path,
+            concat!(
+                r#"{"model_type":"llama","hidden_size":4,"intermediate_size":8,"#,
+                r#""num_hidden_layers":1,"num_attention_heads":2,"seq_len":2}"#,
+            ),
+        )
+        .expect("write hf config");
+        let hf_c = CString::new(hf_path.to_string_lossy().as_ref()).expect("hf path");
+        let hf_fmt = CString::new("hf_config").expect("hf fmt");
+        let mut hf_mlir: *mut c_char = std::ptr::null_mut();
+        let mut hf_err: *mut c_char = std::ptr::null_mut();
+        let rc_hf = unsafe {
+            castforge_import_model(
+                hf_c.as_ptr(),
+                hf_fmt.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut hf_mlir,
+                &mut hf_err,
+            )
+        };
+        assert_eq!(rc_hf, 0);
+        assert!(hf_err.is_null());
+        let hf_text = take_c_string(hf_mlir);
+        assert!(hf_text.contains("func.func"));
+        let _ = std::fs::remove_file(&hf_path);
+
+        // Invalid UTF-8 & null guard on import/export
+        let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        let mut out_mlir: *mut c_char = std::ptr::null_mut();
+        let mut err_utf8: *mut c_char = std::ptr::null_mut();
+        let rc_bad = unsafe {
+            castforge_import_model(
+                bad_utf8.as_ptr().cast::<c_char>(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut out_mlir,
+                &mut err_utf8,
+            )
+        };
+        assert_ne!(rc_bad, 0);
+        assert!(out_mlir.is_null());
         unsafe { castforge_free_string(err_utf8) };
     }
 }

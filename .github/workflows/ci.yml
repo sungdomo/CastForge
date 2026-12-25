@@ -72,6 +72,8 @@ jobs:
           assert 'func.func @f' in opt_mlir
           assert 'void f(' in cf.compile(src, 'c', 'O1')
           "
+          CASTFORGE_LIB_PATH=target/debug/libcastforge.so \
+            python3 -m unittest discover -s bindings/python/tests -v
 
   macos-smoke:
     name: macOS Smoke Test
@@ -104,6 +106,8 @@ jobs:
           assert 'func.func @f' in opt_mlir
           assert 'void f(' in cf.compile(src, 'c', 'O1')
           "
+          CASTFORGE_LIB_PATH=target/debug/libcastforge.dylib \
+            python3 -m unittest discover -s bindings/python/tests -v
 
   deny:
     name: Advisories & License Policy

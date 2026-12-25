@@ -8,6 +8,7 @@ pub mod backend;
 pub mod config;
 pub mod cost_model;
 pub mod eval;
+pub mod inspect;
 pub mod memory_plan;
 mod op_helpers;
 pub mod targets;
@@ -49,6 +50,10 @@ pub use eval::{
     BisectReport, BisectStep, NonFiniteKind, NumericMismatchDetail, NumericVerificationReport,
     bisect_module_snapshots, compare_output_tensors, compare_output_tensors_with_tol,
     evaluate_function, evaluate_module, generate_synthetic_inputs, verify_module_numerics,
+};
+pub use inspect::{
+    FunctionSummary, ModuleInspectionReport, WeightTensorSummary, inspect_module,
+    inspect_tensor_store_only,
 };
 pub use memory_plan::{
     BufferAllocation, LiveInterval, MemoryPlan, build_function_memory_plan, build_memory_plan,
