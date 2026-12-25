@@ -214,6 +214,10 @@ pub fn compute_structural_hash(module: &Module) -> u64 {
                     mix(&v.to_bits().to_le_bytes());
                 }
             }
+            crate::ir::TensorBacking::SplatF32(val) => {
+                mix(b"splat_f32");
+                mix(&val.to_bits().to_le_bytes());
+            }
             crate::ir::TensorBacking::QuantizedI8 {
                 data,
                 scale,
