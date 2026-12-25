@@ -47,8 +47,8 @@ pub use cost_model::{
 };
 pub use eval::{
     BisectReport, BisectStep, NonFiniteKind, NumericMismatchDetail, NumericVerificationReport,
-    bisect_module_snapshots, compare_output_tensors, evaluate_function, evaluate_module,
-    generate_synthetic_inputs, verify_module_numerics,
+    bisect_module_snapshots, compare_output_tensors, compare_output_tensors_with_tol,
+    evaluate_function, evaluate_module, generate_synthetic_inputs, verify_module_numerics,
 };
 pub use memory_plan::{
     BufferAllocation, LiveInterval, MemoryPlan, build_function_memory_plan, build_memory_plan,

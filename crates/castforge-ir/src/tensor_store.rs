@@ -88,6 +88,90 @@ impl TensorEntry {
             _ => None,
         }
     }
+
+    /// Decode this tensor entry into a flat `Vec<f32>` according to its backing and dtype.
+    pub fn to_f32_vec(&self) -> Result<Vec<f32>, std::io::Error> {
+        use std::io;
+        let mut expected_len = 1usize;
+        for dim in &self.ty.shape {
+            match dim {
+                Dim::Static(n) if *n >= 0 => {
+                    expected_len = expected_len.checked_mul(*n as usize).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Element count overflow for tensor `{}`", self.name),
+                        )
+                    })?;
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Dynamic or negative shape in tensor `{}`", self.name),
+                    ));
+                }
+            }
+        }
+        match &self.backing {
+            TensorBacking::SplatF32(v) => {
+                let max_elems = TensorType::max_tensor_elements().max(0) as usize;
+                if expected_len > max_elems {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        format!(
+                            "Splat tensor `{}` ({expected_len} elements) exceeds limit \
+                             ({max_elems})",
+                            self.name
+                        ),
+                    ));
+                }
+                Ok(vec![*v; expected_len])
+            }
+            TensorBacking::F32Data(vals) => Ok(vals.clone()),
+            TensorBacking::QuantizedI8 {
+                data,
+                scale,
+                zero_point,
+            } => Ok(data
+                .iter()
+                .map(|&q| (q as i64 - *zero_point) as f32 * *scale)
+                .collect()),
+            TensorBacking::InMemory(bytes) => {
+                TensorStore::decode_raw_bytes_to_f32(bytes, &self.ty.dtype, expected_len)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "Failed to decode tensor `{}` ({:?}, {} bytes) to f32",
+                                self.name,
+                                self.ty.dtype,
+                                bytes.len()
+                            ),
+                        )
+                    })
+            }
+            TensorBacking::ExternalFile {
+                path,
+                offset,
+                length,
+            } => {
+                let slice = TensorStore::read_external_slice(path, *offset, *length)?;
+                TensorStore::decode_raw_bytes_to_f32(&slice, &self.ty.dtype, expected_len)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "Failed to decode external tensor `{}` ({:?}) to f32",
+                                self.name, self.ty.dtype
+                            ),
+                        )
+                    })
+            }
+            TensorBacking::Symbolic => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Cannot decode symbolic tensor `{}` to f32", self.name),
+            )),
+        }
+    }
 }
 
 /// Converts an IEEE 754 `f16` 16-bit pattern to `f32`.
@@ -1469,6 +1553,576 @@ fn parse_safetensors_header_map(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Decoded numeric tensor `(name, shape, values)` loaded from a `.safetensors` container.
+pub type NamedF32Tensor = (String, Vec<usize>, Vec<f32>);
+
+/// Decodes all tensors from raw `.safetensors` bytes into `(name, shape, values)` tuples in
+/// header order.
+pub fn load_safetensors_f32_bytes(bytes: &[u8]) -> Result<Vec<NamedF32Tensor>, std::io::Error> {
+    let store = TensorStore::from_safetensors_bytes(bytes)?;
+    extract_safetensors_inputs(&store)
+}
+
+/// Loads a `.safetensors` file via [`TensorStore::load_safetensors_file`] and decodes each
+/// tensor into `(name, shape, values)` tuples in header order.
+pub fn load_safetensors_f32_file(
+    path: impl AsRef<std::path::Path>,
+) -> Result<Vec<NamedF32Tensor>, std::io::Error> {
+    let mut store = TensorStore::new();
+    store.load_safetensors_file(path)?;
+    extract_safetensors_inputs(&store)
+}
+
+fn extract_safetensors_inputs(store: &TensorStore) -> Result<Vec<NamedF32Tensor>, std::io::Error> {
+    let mut out = Vec::with_capacity(store.len());
+    for (name, entry) in store.iter() {
+        let mut shape = Vec::with_capacity(entry.ty.shape.len());
+        for dim in &entry.ty.shape {
+            match dim {
+                Dim::Static(n) if *n >= 0 => shape.push(*n as usize),
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Non-static shape in SafeTensors tensor `{name}`"),
+                    ));
+                }
+            }
+        }
+        let vals = entry.to_f32_vec()?;
+        out.push((name.clone(), shape, vals));
+    }
+    Ok(out)
+}
+
+const NPY_MAGIC: &[u8; 6] = b"\x93NUMPY";
+const MAX_NPY_HEADER_LEN: usize = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NpyEndian {
+    Little,
+    Big,
+    Native,
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NpyScalarKind {
+    F16,
+    F32,
+    F64,
+    I8,
+    U8,
+    Bool,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+}
+
+impl NpyScalarKind {
+    fn elem_bytes(self) -> usize {
+        match self {
+            Self::I8 | Self::U8 | Self::Bool => 1,
+            Self::F16 | Self::I16 | Self::U16 => 2,
+            Self::F32 | Self::I32 | Self::U32 => 4,
+            Self::F64 | Self::I64 | Self::U64 => 8,
+        }
+    }
+}
+
+struct NpyHeader {
+    endian: NpyEndian,
+    kind: NpyScalarKind,
+    fortran_order: bool,
+    shape: Vec<usize>,
+}
+
+/// Loads a NumPy `.npy` (v1.0 or v2.0) file from disk and decodes numeric elements to `Vec<f32>`.
+pub fn load_npy_f32_file(
+    path: impl AsRef<std::path::Path>,
+) -> Result<(Vec<usize>, Vec<f32>), std::io::Error> {
+    use std::io;
+    let path_ref = path.as_ref();
+    let max_file_bytes =
+        (DEFAULT_MAX_TENSOR_STORE_BYTES as u64).saturating_add(MAX_NPY_HEADER_LEN as u64 + 16);
+    let file_len = std::fs::metadata(path_ref)?.len();
+    if file_len > max_file_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!(
+                ".npy file `{}` ({file_len} B) exceeds maximum allowed size ({max_file_bytes} B)",
+                path_ref.display()
+            ),
+        ));
+    }
+    let bytes = std::fs::read(path_ref)?;
+    load_npy_f32_bytes(&bytes)
+}
+
+/// Parses a NumPy `.npy` (v1.0 or v2.0) byte buffer and decodes numeric elements to `Vec<f32>`.
+///
+/// Rejects unsupported `.npy` versions, malformed headers, Fortran-order arrays, unsupported
+/// dtypes, oversized shapes, and payload length mismatches.
+pub fn load_npy_f32_bytes(bytes: &[u8]) -> Result<(Vec<usize>, Vec<f32>), std::io::Error> {
+    use std::io;
+    if bytes.len() < 10 || &bytes[0..6] != NPY_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid .npy file: missing \\x93NUMPY magic header",
+        ));
+    }
+    let major = bytes[6];
+    let minor = bytes[7];
+    let (header_start, header_len) = match (major, minor) {
+        (1, 0) => {
+            let len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+            (10usize, len)
+        }
+        (2, 0) => {
+            if bytes.len() < 12 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Truncated .npy v2.0 header",
+                ));
+            }
+            let len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            (12usize, len)
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported .npy version {major}.{minor} (expected 1.0 or 2.0)"),
+            ));
+        }
+    };
+    if header_len == 0 || header_len > MAX_NPY_HEADER_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid .npy header length {header_len}"),
+        ));
+    }
+    let data_start = header_start
+        .checked_add(header_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, ".npy header length overflow"))?;
+    if data_start > bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Truncated .npy header payload",
+        ));
+    }
+    let header_str = std::str::from_utf8(&bytes[header_start..data_start]).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid UTF-8 in .npy header: {e}"),
+        )
+    })?;
+    let header = parse_npy_header_dict(header_str)?;
+    if header.fortran_order {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Fortran-order .npy arrays are not supported",
+        ));
+    }
+    let mut elem_prod_i64 = 1i64;
+    let mut total_elems = 1usize;
+    for &d in &header.shape {
+        let di = i64::try_from(d).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Dimension {d} overflows i64 in .npy header"),
+            )
+        })?;
+        elem_prod_i64 = elem_prod_i64.checked_mul(di.max(1)).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, ".npy shape product overflow")
+        })?;
+        if elem_prod_i64 > TensorType::max_tensor_elements() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ".npy tensor exceeds max element limit",
+            ));
+        }
+        total_elems = total_elems.checked_mul(d).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, ".npy element count overflow")
+        })?;
+    }
+    let expected_bytes = total_elems
+        .checked_mul(header.kind.elem_bytes())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, ".npy byte length overflow"))?;
+    let payload = &bytes[data_start..];
+    if payload.len() != expected_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                ".npy payload byte length {} does not match expected {}",
+                payload.len(),
+                expected_bytes
+            ),
+        ));
+    }
+    let vals = decode_npy_payload(payload, header.kind, header.endian);
+    Ok((header.shape, vals))
+}
+
+fn parse_npy_header_dict(raw: &str) -> Result<NpyHeader, std::io::Error> {
+    use std::io;
+    let s = raw.trim();
+    if !s.starts_with('{') || !s.ends_with('}') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Malformed .npy header: expected Python dict literal",
+        ));
+    }
+    let mut cur = &s[1..s.len() - 1];
+    let mut descr: Option<String> = None;
+    let mut fortran_order: Option<bool> = None;
+    let mut shape: Option<Vec<usize>> = None;
+
+    loop {
+        cur = cur.trim_start();
+        if cur.is_empty() {
+            break;
+        }
+        let (key, rest) = parse_py_quoted_str(cur)?;
+        cur = rest.trim_start();
+        cur = cur.strip_prefix(':').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Malformed .npy header: missing `:` after key `{key}`"),
+            )
+        })?;
+        cur = cur.trim_start();
+        match key.as_str() {
+            "descr" => {
+                if descr.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Duplicate `descr` key in .npy header",
+                    ));
+                }
+                let (val, rest) = parse_py_quoted_str(cur)?;
+                descr = Some(val);
+                cur = rest;
+            }
+            "fortran_order" => {
+                if fortran_order.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Duplicate `fortran_order` key in .npy header",
+                    ));
+                }
+                if let Some(rest) = cur.strip_prefix("True") {
+                    fortran_order = Some(true);
+                    cur = rest;
+                } else if let Some(rest) = cur.strip_prefix("False") {
+                    fortran_order = Some(false);
+                    cur = rest;
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Malformed .npy header: expected True/False for `fortran_order`",
+                    ));
+                }
+            }
+            "shape" => {
+                if shape.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Duplicate `shape` key in .npy header",
+                    ));
+                }
+                let (dims, rest) = parse_py_shape_tuple(cur)?;
+                shape = Some(dims);
+                cur = rest;
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Unsupported key `{other}` in .npy header"),
+                ));
+            }
+        }
+        cur = cur.trim_start();
+        if let Some(rest) = cur.strip_prefix(',') {
+            cur = rest;
+        } else if !cur.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Malformed .npy header: expected `,` between dict entries",
+            ));
+        }
+    }
+
+    let descr_str = descr.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "Missing `descr` in .npy header")
+    })?;
+    let fortran_val = fortran_order.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Missing `fortran_order` in .npy header",
+        )
+    })?;
+    let shape_val = shape.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "Missing `shape` in .npy header")
+    })?;
+    let (endian, kind) = parse_npy_descr(&descr_str)?;
+    Ok(NpyHeader {
+        endian,
+        kind,
+        fortran_order: fortran_val,
+        shape: shape_val,
+    })
+}
+
+fn parse_py_quoted_str(s: &str) -> Result<(String, &str), std::io::Error> {
+    use std::io;
+    let mut chars = s.char_indices();
+    let Some((_, quote)) = chars.next() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Malformed .npy header: expected quoted string",
+        ));
+    };
+    if quote != '\'' && quote != '"' {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Malformed .npy header: expected single or double quote",
+        ));
+    }
+    let start = quote.len_utf8();
+    for (idx, ch) in chars {
+        if ch == quote {
+            return Ok((s[start..idx].to_string(), &s[idx + ch.len_utf8()..]));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Malformed .npy header: unterminated string literal",
+    ))
+}
+
+fn parse_py_shape_tuple(s: &str) -> Result<(Vec<usize>, &str), std::io::Error> {
+    use std::io;
+    let Some(mut cur) = s.strip_prefix('(') else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Malformed .npy header: `shape` must be a tuple",
+        ));
+    };
+    let mut dims = Vec::new();
+    loop {
+        cur = cur.trim_start();
+        if let Some(rest) = cur.strip_prefix(')') {
+            return Ok((dims, rest));
+        }
+        let end = cur.find(|c: char| !c.is_ascii_digit()).unwrap_or(cur.len());
+        if end == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Malformed .npy header: expected non-negative integer in `shape`",
+            ));
+        }
+        let dim: usize = cur[..end].parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid dimension in .npy `shape`: {e}"),
+            )
+        })?;
+        dims.push(dim);
+        cur = cur[end..].trim_start();
+        if let Some(rest) = cur.strip_prefix(',') {
+            cur = rest;
+        } else if let Some(rest) = cur.strip_prefix(')') {
+            return Ok((dims, rest));
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Malformed .npy header: expected `,` or `)` in `shape`",
+            ));
+        }
+    }
+}
+
+fn parse_npy_descr(descr: &str) -> Result<(NpyEndian, NpyScalarKind), std::io::Error> {
+    use std::io;
+    let mut chars = descr.chars();
+    let first = chars
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Empty .npy `descr` string"))?;
+    let (endian, type_str) = match first {
+        '<' => (NpyEndian::Little, chars.as_str()),
+        '>' => (NpyEndian::Big, chars.as_str()),
+        '=' => (NpyEndian::Native, chars.as_str()),
+        '|' => (NpyEndian::NotApplicable, chars.as_str()),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported .npy dtype descriptor `{descr}`"),
+            ));
+        }
+    };
+    let kind = match type_str {
+        "f2" => NpyScalarKind::F16,
+        "f4" => NpyScalarKind::F32,
+        "f8" => NpyScalarKind::F64,
+        "i1" => NpyScalarKind::I8,
+        "u1" => NpyScalarKind::U8,
+        "b1" => NpyScalarKind::Bool,
+        "i2" => NpyScalarKind::I16,
+        "u2" => NpyScalarKind::U16,
+        "i4" => NpyScalarKind::I32,
+        "u4" => NpyScalarKind::U32,
+        "i8" => NpyScalarKind::I64,
+        "u8" => NpyScalarKind::U64,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported .npy numeric dtype `{descr}`"),
+            ));
+        }
+    };
+    if endian == NpyEndian::NotApplicable && kind.elem_bytes() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid byte order `|` for multi-byte .npy dtype `{descr}`"),
+        ));
+    }
+    Ok((endian, kind))
+}
+
+fn decode_npy_payload(bytes: &[u8], kind: NpyScalarKind, endian: NpyEndian) -> Vec<f32> {
+    let is_be = match endian {
+        NpyEndian::Big => true,
+        NpyEndian::Little | NpyEndian::NotApplicable => false,
+        NpyEndian::Native => cfg!(target_endian = "big"),
+    };
+    match kind {
+        NpyScalarKind::I8 => bytes.iter().map(|&b| (b as i8) as f32).collect(),
+        NpyScalarKind::U8 => bytes.iter().map(|&b| b as f32).collect(),
+        NpyScalarKind::Bool => bytes
+            .iter()
+            .map(|&b| if b != 0 { 1.0 } else { 0.0 })
+            .collect(),
+        NpyScalarKind::F16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                let bits = if is_be {
+                    u16::from_be_bytes(*c)
+                } else {
+                    u16::from_le_bytes(*c)
+                };
+                f16_bits_to_f32(bits)
+            })
+            .collect(),
+        NpyScalarKind::I16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    i16::from_be_bytes(*c)
+                } else {
+                    i16::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+        NpyScalarKind::U16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    u16::from_be_bytes(*c)
+                } else {
+                    u16::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+        NpyScalarKind::F32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                if is_be {
+                    f32::from_be_bytes(*c)
+                } else {
+                    f32::from_le_bytes(*c)
+                }
+            })
+            .collect(),
+        NpyScalarKind::I32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    i32::from_be_bytes(*c)
+                } else {
+                    i32::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+        NpyScalarKind::U32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    u32::from_be_bytes(*c)
+                } else {
+                    u32::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+        NpyScalarKind::F64 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    f64::from_be_bytes(*c)
+                } else {
+                    f64::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+        NpyScalarKind::I64 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    i64::from_be_bytes(*c)
+                } else {
+                    i64::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+        NpyScalarKind::U64 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    u64::from_be_bytes(*c)
+                } else {
+                    u64::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1715,5 +2369,166 @@ mod tests {
             de.get("sp").and_then(TensorEntry::as_f32_splat),
             Some(-1.25)
         );
+    }
+
+    fn build_npy_bytes(version: (u8, u8), header: &str, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(NPY_MAGIC);
+        out.push(version.0);
+        out.push(version.1);
+        let hdr_bytes = header.as_bytes();
+        if version == (1, 0) {
+            out.extend_from_slice(&(hdr_bytes.len() as u16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(hdr_bytes);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn test_npy_v1_v2_dtypes_and_validation() {
+        // v1.0 little-endian f32 2x2
+        let f32_payload: Vec<u8> = [1.5_f32, -2.25, 0.0, 4.5]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let npy_v1 = build_npy_bytes(
+            (1, 0),
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 2), }\n",
+            &f32_payload,
+        );
+        let (shape, vals) = load_npy_f32_bytes(&npy_v1).expect("load npy v1 f32");
+        assert_eq!(shape, vec![2, 2]);
+        assert_eq!(vals, vec![1.5, -2.25, 0.0, 4.5]);
+
+        // v2.0 big-endian f64 1D
+        let f64_payload: Vec<u8> = [3.25_f64, -7.5]
+            .into_iter()
+            .flat_map(f64::to_be_bytes)
+            .collect();
+        let npy_v2 = build_npy_bytes(
+            (2, 0),
+            "{\"shape\": (2,), \"fortran_order\": False, \"descr\": \">f8\"}\n",
+            &f64_payload,
+        );
+        let (shape2, vals2) = load_npy_f32_bytes(&npy_v2).expect("load npy v2 f64");
+        assert_eq!(shape2, vec![2]);
+        assert_eq!(vals2, vec![3.25, -7.5]);
+
+        // f16, i32, i8, bool, 0D scalar
+        let f16_payload: Vec<u8> = [f32_to_f16_bits(2.0), f32_to_f16_bits(-0.5)]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let npy_f16 = build_npy_bytes(
+            (1, 0),
+            "{'descr': '<f2', 'fortran_order': False, 'shape': (2,)}\n",
+            &f16_payload,
+        );
+        let (_, vals_f16) = load_npy_f32_bytes(&npy_f16).expect("load npy f16");
+        assert_eq!(vals_f16, vec![2.0, -0.5]);
+
+        let i32_payload: Vec<u8> = [-5_i32, 42]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let npy_i32 = build_npy_bytes(
+            (1, 0),
+            "{'descr': '<i4', 'fortran_order': False, 'shape': (2,)}\n",
+            &i32_payload,
+        );
+        let (_, vals_i32) = load_npy_f32_bytes(&npy_i32).expect("load npy i32");
+        assert_eq!(vals_i32, vec![-5.0, 42.0]);
+
+        let npy_scalar = build_npy_bytes(
+            (1, 0),
+            "{'descr': '|i1', 'fortran_order': False, 'shape': ()}\n",
+            &[(-9_i8) as u8],
+        );
+        let (sc_shape, sc_vals) = load_npy_f32_bytes(&npy_scalar).expect("load npy scalar");
+        assert!(sc_shape.is_empty());
+        assert_eq!(sc_vals, vec![-9.0]);
+
+        let npy_bool = build_npy_bytes(
+            (1, 0),
+            "{'descr': '|b1', 'fortran_order': False, 'shape': (3,)}\n",
+            &[0, 1, 2],
+        );
+        let (_, bool_vals) = load_npy_f32_bytes(&npy_bool).expect("load npy bool");
+        assert_eq!(bool_vals, vec![0.0, 1.0, 1.0]);
+
+        // Reject Fortran-order arrays
+        let npy_fortran = build_npy_bytes(
+            (1, 0),
+            "{'descr': '<f4', 'fortran_order': True, 'shape': (2, 2)}\n",
+            &f32_payload,
+        );
+        assert!(load_npy_f32_bytes(&npy_fortran).is_err());
+
+        // Reject unsupported version, payload mismatch, and unsupported dtype
+        let npy_v3 = build_npy_bytes(
+            (3, 0),
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (1,)}\n",
+            &[0u8; 4],
+        );
+        assert!(load_npy_f32_bytes(&npy_v3).is_err());
+
+        let npy_short = build_npy_bytes(
+            (1, 0),
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (2,)}\n",
+            &[0u8; 4],
+        );
+        assert!(load_npy_f32_bytes(&npy_short).is_err());
+
+        let npy_complex = build_npy_bytes(
+            (1, 0),
+            "{'descr': '<c8', 'fortran_order': False, 'shape': (1,)}\n",
+            &[0u8; 8],
+        );
+        assert!(load_npy_f32_bytes(&npy_complex).is_err());
+    }
+
+    #[test]
+    fn test_load_safetensors_f32_inputs_multi_dtype() {
+        let mut store = TensorStore::new();
+        store.insert(TensorEntry::from_f32(
+            "a_f32",
+            TensorType::new(vec![Dim::Static(2)], DType::F32),
+            vec![1.0, -2.5],
+        ));
+        store.insert(TensorEntry {
+            name: "b_i32".to_string(),
+            ty: TensorType::new(vec![Dim::Static(3)], DType::I32),
+            backing: TensorBacking::InMemory(
+                [10_i32, -20, 30]
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect(),
+            ),
+        });
+        store.insert(TensorEntry {
+            name: "c_f16".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2)], DType::F16),
+            backing: TensorBacking::InMemory(
+                [f32_to_f16_bits(0.5), f32_to_f16_bits(3.0)]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            ),
+        });
+        let bytes = store.to_safetensors_bytes().expect("serialize safetensors");
+        let extracted = load_safetensors_f32_bytes(&bytes).expect("extract safetensors inputs");
+        assert_eq!(extracted.len(), 3);
+        assert_eq!(
+            extracted[0],
+            ("a_f32".to_string(), vec![2], vec![1.0, -2.5])
+        );
+        assert_eq!(
+            extracted[1],
+            ("b_i32".to_string(), vec![3], vec![10.0, -20.0, 30.0])
+        );
+        assert_eq!(extracted[2], ("c_f16".to_string(), vec![2], vec![0.5, 3.0]));
     }
 }

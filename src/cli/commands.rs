@@ -10,10 +10,10 @@ use crate::cli::parse_mlir_with_diagnostics;
 use crate::codegen::{
     CodegenTarget, GemmLoopOrder, HardwareRoofline, ModuleCostReport, OptimizeLoopIrPass,
     TargetConfig, analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
-    autotune_module_jit_with_fallback, build_memory_plan, compare_output_tensors,
+    autotune_module_jit_with_fallback, build_memory_plan, compare_output_tensors_with_tol,
     compile_shared_lib, emit_c_header, evaluate_function, evaluate_module,
     generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark,
-    lower_to_loop_ir,
+    lower_to_loop_ir, tensor_len,
 };
 use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
@@ -21,8 +21,8 @@ use crate::ir::viz::{
 use crate::ir::{
     Module, OpId, Payload, PrintOptions, collect_module_tensors, export_gguf_file,
     export_onnx_file, format_shape_verify_errors, import_gguf_file, import_hf_model_dir,
-    import_onnx_file, import_safetensors_file, print_mlir, print_mlir_with_options,
-    verify_module_stablehlo_shapes,
+    import_onnx_file, import_safetensors_file, load_npy_f32_file, load_safetensors_f32_file,
+    print_mlir, print_mlir_with_options, verify_module_stablehlo_shapes,
 };
 use crate::passes::{
     ComposeFunctionsPass, IrPrintConfig, IrPrintingInstrumentation, Pass, PassManager,
@@ -32,7 +32,7 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Parses CLI arguments and executes the requested `castforge` subcommand.
@@ -64,8 +64,18 @@ pub fn run() -> Result<()> {
             telemetry_json,
             verify_each,
             strict_rewrites,
+            atol,
+            rtol,
+            inputs: raw_inputs,
+            input_files,
         } => {
             let show_stats = stats && !quiet;
+            let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
+            if raw_inputs.is_some() && !input_files.is_empty() {
+                anyhow::bail!(
+                    "Conflicting flags: specify either --inputs or --input-file, not both"
+                );
+            }
             let registry = PassRegistry::with_builtin_passes();
             let src = read_input_text(input.as_ref())?;
             let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
@@ -133,7 +143,8 @@ pub fn run() -> Result<()> {
 
             let need_verify = verify_numerics || bisect;
             let baseline_eval = if need_verify {
-                let inputs = generate_synthetic_inputs(&module, None)?;
+                let inputs =
+                    resolve_eval_inputs(&module, None, raw_inputs.as_deref(), &input_files)?;
                 let out_before = evaluate_module(&module, &inputs)?;
                 Some((inputs, out_before))
             } else {
@@ -148,7 +159,8 @@ pub fn run() -> Result<()> {
                     &mut module,
                     inputs,
                     out_before,
-                    tolerance,
+                    atol_val,
+                    rtol_val,
                     show_stats,
                 )?;
             } else {
@@ -159,13 +171,20 @@ pub fn run() -> Result<()> {
                 }
                 if let Some((inputs, out_before)) = &baseline_eval {
                     let out_after = evaluate_module(&module, inputs)?;
-                    let rep = compare_output_tensors(out_before, &out_after, tolerance)?;
+                    let rep = compare_output_tensors_with_tol(
+                        out_before, &out_after, atol_val, rtol_val,
+                    )?;
                     if rep.passed {
                         if show_stats {
                             eprintln!(
-                                "[castforge:verify] passed: true | max_abs_diff: {:.6e} \
-                                 (tol: {:.2e}, checked {} elements)",
-                                rep.max_abs_diff, rep.tolerance, rep.num_outputs_checked
+                                "[castforge:verify] passed: true | max_abs_diff: {:.6e} | \
+                                 max_rel_diff: {:.6e} (atol: {:.2e}, rtol: {:.2e}, \
+                                 checked {} elements)",
+                                rep.max_abs_diff,
+                                rep.max_rel_diff,
+                                rep.atol,
+                                rep.rtol,
+                                rep.num_outputs_checked
                             );
                         }
                     } else {
@@ -219,19 +238,21 @@ pub fn run() -> Result<()> {
             weights,
             func,
             inputs: raw_inputs,
+            input_files,
             bisect,
             tolerance,
+            atol,
+            rtol,
             json,
             output,
         } => {
+            let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
             let src = read_input_text(input.as_ref())?;
             let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             let fn_id = resolve_target_func(&module, func.as_deref())?;
-            let inputs = match raw_inputs {
-                Some(spec) => parse_cli_inputs(&spec)?,
-                None => generate_synthetic_inputs(&module, Some(fn_id))?,
-            };
+            let inputs =
+                resolve_eval_inputs(&module, Some(fn_id), raw_inputs.as_deref(), &input_files)?;
             let baseline = evaluate_function(&module, fn_id, &inputs)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -244,7 +265,8 @@ pub fn run() -> Result<()> {
                         func.as_deref(),
                         &inputs,
                         &baseline,
-                        tolerance,
+                        atol_val,
+                        rtol_val,
                         true,
                     )?;
                 } else {
@@ -252,22 +274,29 @@ pub fn run() -> Result<()> {
                 }
                 let opt_fn_id = resolve_target_func(&module, func.as_deref())?;
                 let optimized_out = evaluate_function(&module, opt_fn_id, &inputs)?;
-                let rep = compare_output_tensors(&baseline, &optimized_out, tolerance)?;
+                let rep =
+                    compare_output_tensors_with_tol(&baseline, &optimized_out, atol_val, rtol_val)?;
                 let text = if json {
                     let payload = serde_json::json!({
                         "passed": rep.passed,
                         "max_abs_diff": rep.max_abs_diff,
+                        "max_rel_diff": rep.max_rel_diff,
                         "tolerance": rep.tolerance,
+                        "atol": rep.atol,
+                        "rtol": rep.rtol,
                         "outputs": optimized_out,
                     });
                     format!("{}\n", serde_json::to_string_pretty(&payload)?)
                 } else {
                     format!(
-                        "Numerical verification: {} (max_abs_diff = {:.6e}, tol = {:.2e})\n\
+                        "Numerical verification: {} (max_abs_diff = {:.6e}, \
+                         max_rel_diff = {:.6e}, atol = {:.2e}, rtol = {:.2e})\n\
                          Outputs: {optimized_out:?}\n",
                         if rep.passed { "PASSED" } else { "FAILED" },
                         rep.max_abs_diff,
-                        rep.tolerance
+                        rep.max_rel_diff,
+                        rep.atol,
+                        rep.rtol
                     )
                 };
                 write_text_output(output.as_ref(), &text)?;
@@ -1127,11 +1156,12 @@ fn run_pipeline_with_bisect_func(
     func_name: Option<&str>,
     inputs: &[Vec<f32>],
     out_before: &[Vec<f32>],
-    tolerance: f32,
+    atol: f32,
+    rtol: f32,
     show_stats: bool,
 ) -> Result<()> {
     let trace_steps = pm.run_with_trace(module)?;
-    let mut first_failing: Option<(usize, String, f32)> = None;
+    let mut first_failing: Option<(usize, String, f32, f32)> = None;
     let mut executed_results: Vec<PassResult> = Vec::new();
     for step in &trace_steps {
         if let Some(r) = &step.result {
@@ -1145,22 +1175,29 @@ fn run_pipeline_with_bisect_func(
         }
         let step_fn_id = resolve_target_func(&step.module, func_name)?;
         let out_step = evaluate_function(&step.module, step_fn_id, inputs)?;
-        let rep = compare_output_tensors(out_before, &out_step, tolerance)?;
+        let rep = compare_output_tensors_with_tol(out_before, &out_step, atol, rtol)?;
         eprintln!(
-            "[castforge:bisect] step #{:<2} {:<22} | passed: {:<5} | max_abs_diff: {:.6e}",
-            step.step_index, step.label, rep.passed, rep.max_abs_diff
+            "[castforge:bisect] step #{:<2} {:<22} | passed: {:<5} | \
+             max_abs_diff: {:.6e} | max_rel_diff: {:.6e}",
+            step.step_index, step.label, rep.passed, rep.max_abs_diff, rep.max_rel_diff
         );
         if !rep.passed && first_failing.is_none() {
-            first_failing = Some((step.step_index, step.label.clone(), rep.max_abs_diff));
+            first_failing = Some((
+                step.step_index,
+                step.label.clone(),
+                rep.max_abs_diff,
+                rep.max_rel_diff,
+            ));
         }
     }
     if show_stats {
         warn_non_rewrite_tiers(registry, &executed_results);
     }
-    if let Some((idx, name, diff)) = first_failing {
+    if let Some((idx, name, abs_diff, rel_diff)) = first_failing {
         anyhow::bail!(
             "Pass bisection identified numerical failure at step #{idx} (`{name}`): \
-             max_abs_diff {diff:.6e} > tol {tolerance:.2e}"
+             max_abs_diff {abs_diff:.6e}, max_rel_diff {rel_diff:.6e} \
+             (atol {atol:.2e}, rtol {rtol:.2e})"
         );
     }
     Ok(())
@@ -1296,6 +1333,10 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let mut verify_numerics = false;
     let mut bisect = false;
     let mut tolerance = 1e-4_f32;
+    let mut atol: Option<f32> = None;
+    let mut rtol: Option<f32> = None;
+    let mut raw_inputs: Option<String> = None;
+    let mut input_files: Vec<PathBuf> = Vec::new();
 
     let mut idx = 1usize;
     while idx < args.len() {
@@ -1356,6 +1397,40 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                     .parse()
                     .with_context(|| format!("Invalid tolerance `{val}`"))?;
             }
+            "--atol" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing float value after `--atol`"))?;
+                atol = Some(
+                    val.parse()
+                        .with_context(|| format!("Invalid atol `{val}`"))?,
+                );
+            }
+            "--rtol" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing float value after `--rtol`"))?;
+                rtol = Some(
+                    val.parse()
+                        .with_context(|| format!("Invalid rtol `{val}`"))?,
+                );
+            }
+            "--inputs" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing tensor spec after `--inputs`"))?;
+                raw_inputs = Some(val.clone());
+            }
+            "--input-file" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing file path after `--input-file`"))?;
+                input_files.push(PathBuf::from(val));
+            }
             "--generic" => {
                 generic = true;
             }
@@ -1399,6 +1474,11 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
         idx += 1;
     }
 
+    let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
+    if raw_inputs.is_some() && !input_files.is_empty() {
+        anyhow::bail!("Conflicting flags: specify either --inputs or --input-file, not both");
+    }
+
     let full_spec = if extra_opts.is_empty() {
         pass_name.clone()
     } else if let Some(prefix) = pass_name.strip_suffix(')') {
@@ -1411,7 +1491,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let mut module = parse_mlir_with_diagnostics(&src, input_path.as_ref())?;
     load_optional_weights(&mut module, weights_path.as_ref(), !quiet)?;
     let baseline_eval = if verify_numerics || bisect {
-        let inputs = generate_synthetic_inputs(&module, None)?;
+        let inputs = resolve_eval_inputs(&module, None, raw_inputs.as_deref(), &input_files)?;
         let out_before = evaluate_module(&module, &inputs)?;
         Some((inputs, out_before))
     } else {
@@ -1427,7 +1507,8 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
             &mut module,
             inputs,
             out_before,
-            tolerance,
+            atol_val,
+            rtol_val,
             !quiet,
         )?;
     } else {
@@ -1438,7 +1519,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
         }
         if let Some((inputs, out_before)) = &baseline_eval {
             let out_after = evaluate_module(&module, inputs)?;
-            let rep = compare_output_tensors(out_before, &out_after, tolerance)?;
+            let rep = compare_output_tensors_with_tol(out_before, &out_after, atol_val, rtol_val)?;
             if !rep.passed {
                 anyhow::bail!("{}", rep.format_failure());
             }
@@ -1512,11 +1593,63 @@ fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<OpId>
     anyhow::bail!("Function `@{clean}` not found in module.{hint} Available functions: {avail_str}")
 }
 
+fn resolve_tolerances(tolerance: f32, atol: Option<f32>, rtol: Option<f32>) -> Result<(f32, f32)> {
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        anyhow::bail!("Invalid --tolerance `{tolerance}`: must be finite and >= 0");
+    }
+    let atol_val = atol.unwrap_or(tolerance);
+    let rtol_val = rtol.unwrap_or(0.0);
+    if !atol_val.is_finite() || atol_val < 0.0 {
+        anyhow::bail!("Invalid --atol `{atol_val}`: must be finite and >= 0");
+    }
+    if !rtol_val.is_finite() || rtol_val < 0.0 {
+        anyhow::bail!("Invalid --rtol `{rtol_val}`: must be finite and >= 0");
+    }
+    Ok((atol_val, rtol_val))
+}
+
+fn load_input_tensor_file(path: &Path) -> Result<Vec<Vec<f32>>> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("npy") => {
+            let (_shape, vals) = load_npy_f32_file(path)
+                .with_context(|| format!("Failed to load .npy input {}", path.display()))?;
+            Ok(vec![vals])
+        }
+        Some("safetensors") => {
+            let loaded = load_safetensors_f32_file(path)
+                .with_context(|| format!("Failed to load .safetensors input {}", path.display()))?;
+            if loaded.is_empty() {
+                anyhow::bail!(
+                    "SafeTensors input file {} contains no tensors",
+                    path.display()
+                );
+            }
+            Ok(loaded.into_iter().map(|(_, _, vals)| vals).collect())
+        }
+        _ => anyhow::bail!(
+            "Unsupported input tensor file extension for {} (expected .npy or .safetensors)",
+            path.display()
+        ),
+    }
+}
+
 fn parse_cli_inputs(spec: &str) -> Result<Vec<Vec<f32>>> {
     let mut tensors = Vec::new();
     for group in spec.split(';') {
         let g = group.trim();
         if g.is_empty() {
+            continue;
+        }
+        if let Some(raw_path) = g.strip_prefix('@') {
+            let p = raw_path.trim();
+            if p.is_empty() {
+                anyhow::bail!("Empty file path after `@` in --inputs");
+            }
+            tensors.extend(load_input_tensor_file(Path::new(p))?);
             continue;
         }
         let mut vals = Vec::new();
@@ -1533,6 +1666,69 @@ fn parse_cli_inputs(spec: &str) -> Result<Vec<Vec<f32>>> {
         tensors.push(vals);
     }
     Ok(tensors)
+}
+
+fn resolve_eval_inputs(
+    module: &Module,
+    fn_op_id: Option<OpId>,
+    raw_inputs: Option<&str>,
+    input_files: &[PathBuf],
+) -> Result<Vec<Vec<f32>>> {
+    if raw_inputs.is_some() && !input_files.is_empty() {
+        anyhow::bail!("Conflicting flags: specify either --inputs or --input-file, not both");
+    }
+    let tensors = if let Some(spec) = raw_inputs {
+        parse_cli_inputs(spec)?
+    } else if !input_files.is_empty() {
+        let mut loaded = Vec::new();
+        for path in input_files {
+            loaded.extend(load_input_tensor_file(path)?);
+        }
+        loaded
+    } else {
+        return generate_synthetic_inputs(module, fn_op_id);
+    };
+    validate_eval_inputs(module, fn_op_id, &tensors)?;
+    Ok(tensors)
+}
+
+fn validate_eval_inputs(
+    module: &Module,
+    fn_op_id: Option<OpId>,
+    tensors: &[Vec<f32>],
+) -> Result<()> {
+    let target_fn = match fn_op_id {
+        Some(id) => id,
+        None => resolve_target_func(module, None)?,
+    };
+    let fn_op = &module.ops[target_fn];
+    let reg_id = *fn_op
+        .regions
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("Function has no body region"))?;
+    let blk_id = *module.regions[reg_id]
+        .blocks
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("Function region has no entry block"))?;
+    let block = &module.blocks[blk_id];
+
+    if tensors.len() != block.arguments.len() {
+        anyhow::bail!(
+            "Input tensor count mismatch: function expects {} input(s), got {}",
+            block.arguments.len(),
+            tensors.len()
+        );
+    }
+    for (idx, (&arg_id, tensor)) in block.arguments.iter().zip(tensors.iter()).enumerate() {
+        let expected_len = tensor_len(module, arg_id);
+        if tensor.len() != expected_len {
+            anyhow::bail!(
+                "Input tensor #{idx} length mismatch: expected {expected_len} element(s), got {}",
+                tensor.len()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn load_optional_weights(
@@ -1698,17 +1894,19 @@ fn validate_ir_print_pass_names(
     Ok(validated)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_pipeline_with_bisect(
     registry: &PassRegistry,
     pm: &mut PassManager,
     module: &mut Module,
     inputs: &[Vec<f32>],
     out_before: &[Vec<f32>],
-    tolerance: f32,
+    atol: f32,
+    rtol: f32,
     show_stats: bool,
 ) -> Result<()> {
     run_pipeline_with_bisect_func(
-        registry, pm, module, None, inputs, out_before, tolerance, show_stats,
+        registry, pm, module, None, inputs, out_before, atol, rtol, show_stats,
     )
 }
 
