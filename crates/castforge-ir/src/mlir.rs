@@ -305,13 +305,9 @@ impl Attribute {
                 if !s.starts_with('[') {
                     return s.parse::<f64>().ok();
                 }
-                let cleaned: String = s
-                    .chars()
-                    .map(|c| if c == '[' || c == ']' { ' ' } else { c })
-                    .collect();
                 let mut first: Option<f64> = None;
-                for tok in cleaned.split(',') {
-                    let tok = tok.trim();
+                for tok in s.split(',') {
+                    let tok = crate::tensor_store::trim_dense_element(tok);
                     if tok.is_empty() {
                         continue;
                     }

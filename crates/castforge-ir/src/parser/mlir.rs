@@ -233,6 +233,19 @@ impl<'a, 's> ParserCursor<'a, 's> {
         }
     }
 
+    fn expect_dense_payload(&mut self) -> Result<&'a str, ParseError> {
+        let sp = self.span();
+        if let TokenKind::DensePayload(inner) = self.cur().kind {
+            self.bump();
+            Ok(inner)
+        } else {
+            Err(self.syntax_err(
+                sp,
+                format!("Expected `<`, found `{}`", self.cur().slice(self.src)),
+            ))
+        }
+    }
+
     fn budget_err(&self, sp: Span, message: impl Into<String>) -> ParseError {
         let line = sp.line + self.line_offset;
         ParseError::MemoryBudgetExceeded {
@@ -897,10 +910,10 @@ impl<'a, 's> ParserCursor<'a, 's> {
             Attr(Attribute),
         }
         let parsed_lit = if self.eat(&TokenKind::BareId("dense")) {
-            let inner = self.slice_balanced(&TokenKind::LAngle, &TokenKind::RAngle, "<")?;
+            let inner = self.expect_dense_payload()?;
             ConstLit::Dense(inner)
         } else if self.eat(&TokenKind::BareId("dense_resource")) {
-            let inner = self.slice_balanced(&TokenKind::LAngle, &TokenKind::RAngle, "<")?;
+            let inner = self.expect_dense_payload()?;
             ConstLit::Resource(inner.trim().to_string())
         } else {
             ConstLit::Attr(self.parse_attribute_value_inner(0)?)
@@ -1500,10 +1513,12 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 }
             }
             TokenKind::BareId("dense_resource")
-                if self.peek(1).is_some_and(|t| t.kind == TokenKind::LAngle) =>
+                if self
+                    .peek(1)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::DensePayload(_))) =>
             {
                 self.bump();
-                let key = self.slice_balanced(&TokenKind::LAngle, &TokenKind::RAngle, "<")?;
+                let key = self.expect_dense_payload()?;
                 let ty = if self.eat(&TokenKind::Colon) {
                     self.parse_type_inner(depth + 1)?
                         .as_tensor()
@@ -1518,10 +1533,12 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 })
             }
             TokenKind::BareId("dense")
-                if self.peek(1).is_some_and(|t| t.kind == TokenKind::LAngle) =>
+                if self
+                    .peek(1)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::DensePayload(_))) =>
             {
                 self.bump();
-                let inner = self.slice_balanced(&TokenKind::LAngle, &TokenKind::RAngle, "<")?;
+                let inner = self.expect_dense_payload()?;
                 let ty = if self.eat(&TokenKind::Colon) {
                     self.parse_type_inner(depth + 1)?
                         .as_tensor()
@@ -1943,13 +1960,12 @@ fn parse_dense_f32_within_budget(
     if !trimmed.starts_with('[') {
         return Ok(None);
     }
-    let mut vals = Vec::new();
-    let cleaned: String = trimmed
-        .chars()
-        .map(|c| if c == '[' || c == ']' { ' ' } else { c })
-        .collect();
-    for tok in cleaned.split(',') {
-        let tok = tok.trim();
+    let cap = max_budget_elems
+        .min(MAX_INLINE_DENSE_ELEMENTS)
+        .min(trimmed.len() / 2 + 1);
+    let mut vals = Vec::with_capacity(cap);
+    for tok in trimmed.split(',') {
+        let tok = crate::tensor_store::trim_dense_element(tok);
         if tok.is_empty() {
             continue;
         }

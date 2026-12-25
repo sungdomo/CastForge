@@ -576,3 +576,27 @@ fn test_diff_mlir_strings_large_bounded_memory() {
     assert!(diff.contains("+     %vend = stablehlo.abs %v9999 : tensor<1xf32>\n"));
     assert!(diff.ends_with("// Summary: -2 removed / +2 added lines\n"));
 }
+
+#[test]
+fn test_llama_8l_dense_mlir_byte_identical_roundtrip() {
+    let llama_8l_cfg = r#"{
+  "architectures": ["LlamaForCausalLM"],
+  "model_type": "llama",
+  "hidden_size": 64,
+  "intermediate_size": 128,
+  "num_hidden_layers": 8,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "vocab_size": 128,
+  "rms_norm_eps": 1e-5
+}"#;
+    let base_mod = castforge::ir::import_hf_config_json_with_options(llama_8l_cfg, None, true)
+        .expect("import 8L LLaMA");
+    let mlir_text = print_mlir(&base_mod);
+    let reparsed = parse_mlir(&mlir_text).expect("parse 8L LLaMA MLIR");
+    let reprinted = print_mlir(&reparsed);
+    assert_eq!(reprinted, mlir_text);
+    let reparsed_again = parse_mlir(&reprinted).expect("reparse 8L LLaMA MLIR");
+    assert_eq!(reparsed_again.tensor_store, reparsed.tensor_store);
+    assert!(reparsed.tensor_store.len() >= base_mod.tensor_store.len());
+}
