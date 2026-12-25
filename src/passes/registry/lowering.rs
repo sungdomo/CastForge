@@ -361,13 +361,11 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                     None
                 }
             });
-            let dedup = opts.get("dedup").map_or_else(
-                || {
-                    matches!(
-                        mode.as_deref(),
-                        Some("outline" | "all" | "gemm" | "composites" | "dedup")
-                    )
-                },
+            let dedup = opts.get("dedup").map_or(
+                matches!(
+                    mode.as_deref(),
+                    Some("outline" | "all" | "gemm" | "composites" | "dedup")
+                ),
                 |s| s != "false" && s != "0",
             );
             let first = opts.get("first").cloned().unwrap_or_default();
