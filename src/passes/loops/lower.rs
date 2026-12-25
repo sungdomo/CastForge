@@ -400,14 +400,14 @@ fn linear_coord_expr(strides: &[usize], idx_var: &str, dim: usize) -> IndexExpr 
     let q = if s <= 1 {
         IndexExpr::var(idx_var)
     } else {
-        IndexExpr::div(IndexExpr::var(idx_var), IndexExpr::u(s))
+        IndexExpr::var(idx_var) / IndexExpr::u(s)
     };
     if dim == 0 {
         q
     } else {
         let prev = *strides.get(dim - 1).unwrap_or(&1);
         let d_size = (prev / s.max(1)).max(1);
-        IndexExpr::rem(q, IndexExpr::u(d_size))
+        q % IndexExpr::u(d_size)
     }
 }
 
@@ -895,11 +895,11 @@ fn lower_transpose(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<(
         let term = if in_stride <= 1 {
             coord
         } else {
-            IndexExpr::mul(coord, IndexExpr::u(in_stride))
+            coord * IndexExpr::u(in_stride)
         };
         src_idx = Some(match src_idx {
             None => term,
-            Some(acc) => IndexExpr::add(acc, term),
+            Some(acc) => acc + term,
         });
     }
     let idx_expr = src_idx.unwrap_or_else(|| IndexExpr::var("idx"));
@@ -947,11 +947,11 @@ fn lower_broadcast_in_dim(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> R
         let term = if s <= 1 {
             coord
         } else {
-            IndexExpr::mul(coord, IndexExpr::u(s))
+            coord * IndexExpr::u(s)
         };
         src_idx = Some(match src_idx {
             None => term,
-            Some(acc) => IndexExpr::add(acc, term),
+            Some(acc) => acc + term,
         });
     }
     let idx_expr = src_idx.unwrap_or_else(|| IndexExpr::c(0));
@@ -990,22 +990,22 @@ fn lower_slice(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
         let scaled = if st <= 1 {
             out_c
         } else {
-            IndexExpr::mul(out_c, IndexExpr::u(st))
+            out_c * IndexExpr::u(st)
         };
         let in_c = if sb == 0 {
             scaled
         } else {
-            IndexExpr::add(IndexExpr::u(sb), scaled)
+            IndexExpr::u(sb) + scaled
         };
         let in_s = *in_strides.get(d).unwrap_or(&1);
         let term = if in_s <= 1 {
             in_c
         } else {
-            IndexExpr::mul(in_c, IndexExpr::u(in_s))
+            in_c * IndexExpr::u(in_s)
         };
         src_idx = Some(match src_idx {
             None => term,
-            Some(acc) => IndexExpr::add(acc, term),
+            Some(acc) => acc + term,
         });
     }
     let idx_expr = src_idx.unwrap_or_else(|| IndexExpr::var("idx"));
@@ -1037,7 +1037,7 @@ fn lower_concatenate(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
         for d in 0..ctx.res_dims.len() {
             let in_c = linear_coord_expr(&in_strides, "idx", d);
             let out_c = if d == concat_dim && dim_offset > 0 {
-                IndexExpr::add(in_c, IndexExpr::u(dim_offset))
+                in_c + IndexExpr::u(dim_offset)
             } else {
                 in_c
             };
@@ -1045,11 +1045,11 @@ fn lower_concatenate(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
             let term = if s <= 1 {
                 out_c
             } else {
-                IndexExpr::mul(out_c, IndexExpr::u(s))
+                out_c * IndexExpr::u(s)
             };
             out_idx = Some(match out_idx {
                 None => term,
-                Some(acc) => IndexExpr::add(acc, term),
+                Some(acc) => acc + term,
             });
         }
         body.push(LoopStmt::For {
@@ -1109,12 +1109,12 @@ fn lower_pad(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
         let scaled = if interior == 1 {
             c
         } else {
-            IndexExpr::mul(c, IndexExpr::c(interior))
+            c * IndexExpr::c(interior)
         };
         let oc = if lo == 0 {
             scaled
         } else {
-            IndexExpr::add(IndexExpr::c(lo), scaled)
+            IndexExpr::c(lo) + scaled
         };
         let bound = *ctx.res_dims.get(d).unwrap_or(&1) as i64;
         let in_b = LoopCond::in_bounds(oc.clone(), 0, bound);
@@ -1123,14 +1123,10 @@ fn lower_pad(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
             Some(prev) => LoopCond::and(prev, in_b),
         });
         let s = *out_strides.get(d).unwrap_or(&1);
-        let term = if s <= 1 {
-            oc
-        } else {
-            IndexExpr::mul(oc, IndexExpr::u(s))
-        };
+        let term = if s <= 1 { oc } else { oc * IndexExpr::u(s) };
         out_idx_opt = Some(match out_idx_opt {
             None => term,
-            Some(acc) => IndexExpr::add(acc, term),
+            Some(acc) => acc + term,
         });
     }
     let assign = LoopStmt::Assign {
@@ -1173,7 +1169,7 @@ fn lower_reverse(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()>
     for (d, &d_size) in ctx.res_dims.iter().enumerate() {
         let coord = linear_coord_expr(&strides, "idx", d);
         let mapped = if rev_dims.contains(&d) {
-            IndexExpr::sub(IndexExpr::u(d_size.saturating_sub(1)), coord)
+            IndexExpr::u(d_size.saturating_sub(1)) - coord
         } else {
             coord
         };
@@ -1181,11 +1177,11 @@ fn lower_reverse(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()>
         let term = if s <= 1 {
             mapped
         } else {
-            IndexExpr::mul(mapped, IndexExpr::u(s))
+            mapped * IndexExpr::u(s)
         };
         src_idx = Some(match src_idx {
             None => term,
-            Some(acc) => IndexExpr::add(acc, term),
+            Some(acc) => acc + term,
         });
     }
     body.push(pointwise_for(
@@ -1280,59 +1276,44 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
     )));
 
     let batch_off_lhs = if batched {
-        Some(IndexExpr::mul(IndexExpr::var("b"), IndexExpr::u(m * k)))
+        Some(IndexExpr::var("b") * IndexExpr::u(m * k))
     } else {
         None
     };
     let batch_off_rhs = if batched {
-        Some(IndexExpr::mul(IndexExpr::var("b"), IndexExpr::u(k * n)))
+        Some(IndexExpr::var("b") * IndexExpr::u(k * n))
     } else {
         None
     };
     let batch_off_out = if batched {
-        Some(IndexExpr::mul(IndexExpr::var("b"), IndexExpr::u(m * n)))
+        Some(IndexExpr::var("b") * IndexExpr::u(m * n))
     } else {
         None
     };
 
-    let out_ij = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("i"), IndexExpr::u(n)),
-        IndexExpr::var("j"),
-    );
+    let out_ij = IndexExpr::var("i") * IndexExpr::u(n) + IndexExpr::var("j");
     let out_idx = match &batch_off_out {
-        Some(bo) => IndexExpr::add(bo.clone(), out_ij.clone()),
+        Some(bo) => bo.clone() + out_ij.clone(),
         None => out_ij.clone(),
     };
 
     let lhs_coord = if lhs_transposed {
-        IndexExpr::add(
-            IndexExpr::mul(IndexExpr::var("p"), IndexExpr::u(m)),
-            IndexExpr::var("i"),
-        )
+        IndexExpr::var("p") * IndexExpr::u(m) + IndexExpr::var("i")
     } else {
-        IndexExpr::add(
-            IndexExpr::mul(IndexExpr::var("i"), IndexExpr::u(k)),
-            IndexExpr::var("p"),
-        )
+        IndexExpr::var("i") * IndexExpr::u(k) + IndexExpr::var("p")
     };
     let lhs_idx = match &batch_off_lhs {
-        Some(bo) => IndexExpr::add(bo.clone(), lhs_coord),
+        Some(bo) => bo.clone() + lhs_coord,
         None => lhs_coord,
     };
 
     let rhs_coord = if packed_rhs {
-        IndexExpr::add(
-            IndexExpr::mul(IndexExpr::var("j"), IndexExpr::u(k)),
-            IndexExpr::var("p"),
-        )
+        IndexExpr::var("j") * IndexExpr::u(k) + IndexExpr::var("p")
     } else {
-        IndexExpr::add(
-            IndexExpr::mul(IndexExpr::var("p"), IndexExpr::u(n)),
-            IndexExpr::var("j"),
-        )
+        IndexExpr::var("p") * IndexExpr::u(n) + IndexExpr::var("j")
     };
     let rhs_idx = match &batch_off_rhs {
-        Some(bo) => IndexExpr::add(bo.clone(), rhs_coord),
+        Some(bo) => bo.clone() + rhs_coord,
         None => rhs_coord,
     };
 
@@ -1579,13 +1560,8 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
                 expr: LoopExpr::f32(0.0),
             }],
         };
-        let iw = IndexExpr::sub(
-            IndexExpr::add(
-                IndexExpr::mul(IndexExpr::var("ow"), IndexExpr::u(sw)),
-                IndexExpr::mul(IndexExpr::var("k"), IndexExpr::u(dw)),
-            ),
-            IndexExpr::c(pw_low as i64),
-        );
+        let iw = IndexExpr::var("ow") * IndexExpr::u(sw) + IndexExpr::var("k") * IndexExpr::u(dw)
+            - IndexExpr::c(pw_low as i64);
         let cond = LoopCond::in_bounds(iw.clone(), 0, l_in as i64);
         let prod = LoopExpr::binary(
             BinaryLoopOp::Mul,
@@ -1648,79 +1624,34 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
     if ctx.dst_dtype == LoopDType::F64 || ctx.dst_dtype.is_int() {
         ctx.buffer_dtypes.insert(acc_var.clone(), ctx.dst_dtype);
     }
-    let ih = IndexExpr::sub(
-        IndexExpr::add(
-            IndexExpr::mul(IndexExpr::var("oh"), IndexExpr::u(sh)),
-            IndexExpr::mul(IndexExpr::var("kh"), IndexExpr::u(dh)),
-        ),
-        IndexExpr::c(ph_low as i64),
-    );
-    let iw = IndexExpr::sub(
-        IndexExpr::add(
-            IndexExpr::mul(IndexExpr::var("ow"), IndexExpr::u(sw)),
-            IndexExpr::mul(IndexExpr::var("kw"), IndexExpr::u(dw)),
-        ),
-        IndexExpr::c(pw_low as i64),
-    );
+    let ih = IndexExpr::var("oh") * IndexExpr::u(sh) + IndexExpr::var("kh") * IndexExpr::u(dh)
+        - IndexExpr::c(ph_low as i64);
+    let iw = IndexExpr::var("ow") * IndexExpr::u(sw) + IndexExpr::var("kw") * IndexExpr::u(dw)
+        - IndexExpr::c(pw_low as i64);
     let bounds = LoopCond::and(
         LoopCond::in_bounds(ih.clone(), 0, h_in as i64),
         LoopCond::in_bounds(iw.clone(), 0, w_in as i64),
     );
 
-    let g = IndexExpr::div(IndexExpr::var("oc"), IndexExpr::u(c_out_group));
+    let g = IndexExpr::var("oc") / IndexExpr::u(c_out_group);
     let ic_abs = if groups > 1 {
-        IndexExpr::add(
-            IndexExpr::mul(g, IndexExpr::u(c_in_group)),
-            IndexExpr::var("ic"),
-        )
+        g * IndexExpr::u(c_in_group) + IndexExpr::var("ic")
     } else {
         IndexExpr::var("ic")
     };
-    let x_idx = IndexExpr::add(
-        IndexExpr::mul(
-            IndexExpr::add(
-                IndexExpr::mul(
-                    IndexExpr::add(IndexExpr::mul(IndexExpr::var("nb"), IndexExpr::u(h_in)), ih),
-                    IndexExpr::u(w_in),
-                ),
-                iw,
-            ),
-            IndexExpr::u(c_in),
-        ),
-        ic_abs,
-    );
-    let w_idx = IndexExpr::add(
-        IndexExpr::mul(
-            IndexExpr::add(
-                IndexExpr::mul(
-                    IndexExpr::add(
-                        IndexExpr::mul(IndexExpr::var("kh"), IndexExpr::u(kw)),
-                        IndexExpr::var("kw"),
-                    ),
-                    IndexExpr::u(c_in_group),
-                ),
-                IndexExpr::var("ic"),
-            ),
-            IndexExpr::u(c_out),
-        ),
-        IndexExpr::var("oc"),
-    );
-    let out_idx = IndexExpr::add(
-        IndexExpr::mul(
-            IndexExpr::add(
-                IndexExpr::mul(
-                    IndexExpr::add(
-                        IndexExpr::mul(IndexExpr::var("nb"), IndexExpr::u(h_out)),
-                        IndexExpr::var("oh"),
-                    ),
-                    IndexExpr::u(w_out),
-                ),
-                IndexExpr::var("ow"),
-            ),
-            IndexExpr::u(c_out),
-        ),
-        IndexExpr::var("oc"),
-    );
+    let x_idx = ((IndexExpr::var("nb") * IndexExpr::u(h_in) + ih) * IndexExpr::u(w_in) + iw)
+        * IndexExpr::u(c_in)
+        + ic_abs;
+    let w_idx = ((IndexExpr::var("kh") * IndexExpr::u(kw) + IndexExpr::var("kw"))
+        * IndexExpr::u(c_in_group)
+        + IndexExpr::var("ic"))
+        * IndexExpr::u(c_out)
+        + IndexExpr::var("oc");
+    let out_idx = ((IndexExpr::var("nb") * IndexExpr::u(h_out) + IndexExpr::var("oh"))
+        * IndexExpr::u(w_out)
+        + IndexExpr::var("ow"))
+        * IndexExpr::u(c_out)
+        + IndexExpr::var("oc");
 
     let inner_ic = LoopStmt::For {
         var: "ic".to_string(),
@@ -1833,10 +1764,7 @@ fn lower_rowwise_norm_or_softmax(
     body.push(LoopStmt::Comment(format!(
         "Row-wise reduction + normalization ({op_name}) rows={rows} cols={cols}"
     )));
-    let rc_idx = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(cols)),
-        IndexExpr::var("col"),
-    );
+    let rc_idx = IndexExpr::var("row") * IndexExpr::u(cols) + IndexExpr::var("col");
 
     if matches!(op_name, "fused_softmax" | "fused_log_softmax") {
         let max_s = ctx.fresh_scalar("row_max");
@@ -2231,34 +2159,16 @@ fn lower_fused_attention(
         name: scores_buf.clone(),
         len: seq_q * seq_kv,
     });
-    let scores_idx = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("qi"), IndexExpr::u(seq_kv)),
-        IndexExpr::var("kj"),
-    );
+    let scores_idx = IndexExpr::var("qi") * IndexExpr::u(seq_kv) + IndexExpr::var("kj");
 
-    let q_idx = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("qi"), IndexExpr::u(d_head)),
-        IndexExpr::var("dh"),
-    );
+    let q_idx = IndexExpr::var("qi") * IndexExpr::u(d_head) + IndexExpr::var("dh");
     let k_idx = if k_transposed {
-        IndexExpr::add(
-            IndexExpr::mul(IndexExpr::var("kj"), IndexExpr::u(d_head)),
-            IndexExpr::var("dh"),
-        )
+        IndexExpr::var("kj") * IndexExpr::u(d_head) + IndexExpr::var("dh")
     } else {
-        IndexExpr::add(
-            IndexExpr::mul(IndexExpr::var("dh"), IndexExpr::u(seq_kv)),
-            IndexExpr::var("kj"),
-        )
+        IndexExpr::var("dh") * IndexExpr::u(seq_kv) + IndexExpr::var("kj")
     };
-    let v_idx = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("kj"), IndexExpr::u(d_v)),
-        IndexExpr::var("dv"),
-    );
-    let out_idx = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("qi"), IndexExpr::u(d_v)),
-        IndexExpr::var("dv"),
-    );
+    let v_idx = IndexExpr::var("kj") * IndexExpr::u(d_v) + IndexExpr::var("dv");
+    let out_idx = IndexExpr::var("qi") * IndexExpr::u(d_v) + IndexExpr::var("dv");
 
     let dot_s = ctx.fresh_scalar("attn_dot");
     let max_s = ctx.fresh_scalar("attn_max");
@@ -2292,10 +2202,7 @@ fn lower_fused_attention(
         LoopExpr::f32(scale),
     );
     if let Some(mask_name) = mask_opt {
-        let mask_idx = IndexExpr::add(
-            IndexExpr::mul(IndexExpr::var("qi"), IndexExpr::u(seq_kv)),
-            IndexExpr::var("kj"),
-        );
+        let mask_idx = IndexExpr::var("qi") * IndexExpr::u(seq_kv) + IndexExpr::var("kj");
         scaled_score = LoopExpr::binary(
             BinaryLoopOp::Add,
             scaled_score,
@@ -2452,51 +2359,28 @@ fn lower_fused_gated_mlp(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Re
     let is_geglu = ctx.op.attributes.get("activation").and_then(|a| a.as_str()) == Some("geglu");
     let gate_s = ctx.fresh_scalar("mlp_gate");
     let up_s = ctx.fresh_scalar("mlp_up");
-    let x_idx = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(k)),
-        IndexExpr::var("kk"),
-    );
+    let x_idx = IndexExpr::var("row") * IndexExpr::u(k) + IndexExpr::var("kk");
     let (w_gate_expr, w_up_expr) = if ctx.op.operands.len() >= 3 {
         let wg = ctx.ident(ctx.op.operands[1]);
         let wu = ctx.ident(ctx.op.operands[2]);
         let w_idx = if packed {
-            IndexExpr::add(
-                IndexExpr::mul(IndexExpr::var("col"), IndexExpr::u(k)),
-                IndexExpr::var("kk"),
-            )
+            IndexExpr::var("col") * IndexExpr::u(k) + IndexExpr::var("kk")
         } else {
-            IndexExpr::add(
-                IndexExpr::mul(IndexExpr::var("kk"), IndexExpr::u(n)),
-                IndexExpr::var("col"),
-            )
+            IndexExpr::var("kk") * IndexExpr::u(n) + IndexExpr::var("col")
         };
         (LoopExpr::load(wg, w_idx.clone()), LoopExpr::load(wu, w_idx))
     } else {
         let w = ctx.ident(ctx.op.operands[1]);
         let (g_idx, u_idx) = if packed {
             (
-                IndexExpr::add(
-                    IndexExpr::mul(IndexExpr::var("col"), IndexExpr::u(k)),
-                    IndexExpr::var("kk"),
-                ),
-                IndexExpr::add(
-                    IndexExpr::mul(
-                        IndexExpr::add(IndexExpr::var("col"), IndexExpr::u(n)),
-                        IndexExpr::u(k),
-                    ),
-                    IndexExpr::var("kk"),
-                ),
+                IndexExpr::var("col") * IndexExpr::u(k) + IndexExpr::var("kk"),
+                (IndexExpr::var("col") + IndexExpr::u(n)) * IndexExpr::u(k) + IndexExpr::var("kk"),
             )
         } else {
             (
-                IndexExpr::add(
-                    IndexExpr::mul(IndexExpr::var("kk"), IndexExpr::u(2 * n)),
-                    IndexExpr::var("col"),
-                ),
-                IndexExpr::add(
-                    IndexExpr::mul(IndexExpr::var("kk"), IndexExpr::u(2 * n)),
-                    IndexExpr::add(IndexExpr::var("col"), IndexExpr::u(n)),
-                ),
+                IndexExpr::var("kk") * IndexExpr::u(2 * n) + IndexExpr::var("col"),
+                IndexExpr::var("kk") * IndexExpr::u(2 * n)
+                    + (IndexExpr::var("col") + IndexExpr::u(n)),
             )
         };
         (LoopExpr::load(&w, g_idx), LoopExpr::load(w, u_idx))
@@ -2510,10 +2394,7 @@ fn lower_fused_gated_mlp(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Re
             LoopExpr::unary(UnaryLoopOp::Logistic, LoopExpr::var(&gate_s)),
         )
     };
-    let out_idx = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(n)),
-        IndexExpr::var("col"),
-    );
+    let out_idx = IndexExpr::var("row") * IndexExpr::u(n) + IndexExpr::var("col");
     let k_loop = LoopStmt::For {
         var: "kk".to_string(),
         lower: 0,
@@ -2600,27 +2481,18 @@ fn lower_fused_moe(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<(
     let k = (*x_dims.last().unwrap_or(&1)).max(1);
     let e0_s = ctx.fresh_scalar("moe_e0");
     let e1_s = ctx.fresh_scalar("moe_e1");
-    let x_idx = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(k)),
-        IndexExpr::var("kk"),
-    );
-    let w_idx = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("kk"), IndexExpr::u(n)),
-        IndexExpr::var("col"),
-    );
-    let out_idx = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(n)),
-        IndexExpr::var("col"),
-    );
+    let x_idx = IndexExpr::var("row") * IndexExpr::u(k) + IndexExpr::var("kk");
+    let w_idx = IndexExpr::var("kk") * IndexExpr::u(n) + IndexExpr::var("col");
+    let out_idx = IndexExpr::var("row") * IndexExpr::u(n) + IndexExpr::var("col");
     let g0_idx = if g0_len == 1 {
         IndexExpr::u(0)
     } else {
-        IndexExpr::rem(out_idx.clone(), IndexExpr::u(g0_len))
+        out_idx.clone() % IndexExpr::u(g0_len)
     };
     let g1_idx = if g1_len == 1 {
         IndexExpr::u(0)
     } else {
-        IndexExpr::rem(out_idx.clone(), IndexExpr::u(g1_len))
+        out_idx.clone() % IndexExpr::u(g1_len)
     };
     let k_loop = LoopStmt::For {
         var: "kk".to_string(),
@@ -2718,14 +2590,9 @@ fn lower_fused_rope(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<
     let rows = (ctx.len / cols).max(1);
     let half = cols / 2;
 
-    let idx_lo = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(cols)),
-        IndexExpr::var("col"),
-    );
-    let idx_hi = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(cols)),
-        IndexExpr::add(IndexExpr::var("col"), IndexExpr::u(half)),
-    );
+    let idx_lo = IndexExpr::var("row") * IndexExpr::u(cols) + IndexExpr::var("col");
+    let idx_hi =
+        IndexExpr::var("row") * IndexExpr::u(cols) + (IndexExpr::var("col") + IndexExpr::u(half));
     let lo_expr = LoopExpr::binary(
         BinaryLoopOp::Sub,
         LoopExpr::binary(
@@ -2763,10 +2630,7 @@ fn lower_fused_rope(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<
         body: vec![
             LoopStmt::Assign {
                 dst: ctx.dst.to_string(),
-                index: IndexExpr::add(
-                    IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(cols)),
-                    IndexExpr::var("col"),
-                ),
+                index: IndexExpr::var("row") * IndexExpr::u(cols) + IndexExpr::var("col"),
                 expr: lo_expr,
             },
             LoopStmt::Assign {
@@ -2811,42 +2675,14 @@ fn lower_im2col(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> 
     let pad_w = attr_usize("pad_w", 0) as i64;
     let patch_cols = kh * kw * c_in;
 
-    let ih = IndexExpr::sub(
-        IndexExpr::add(
-            IndexExpr::mul(IndexExpr::var("oy"), IndexExpr::u(sh)),
-            IndexExpr::var("r"),
-        ),
-        IndexExpr::c(pad_h),
-    );
-    let iw = IndexExpr::sub(
-        IndexExpr::add(
-            IndexExpr::mul(IndexExpr::var("ox"), IndexExpr::u(sw)),
-            IndexExpr::var("s"),
-        ),
-        IndexExpr::c(pad_w),
-    );
-    let row = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("oy"), IndexExpr::u(w_out)),
-        IndexExpr::var("ox"),
-    );
-    let col = IndexExpr::add(
-        IndexExpr::mul(
-            IndexExpr::add(
-                IndexExpr::mul(IndexExpr::var("r"), IndexExpr::u(kw)),
-                IndexExpr::var("s"),
-            ),
-            IndexExpr::u(c_in),
-        ),
-        IndexExpr::var("c"),
-    );
-    let out_idx = IndexExpr::add(IndexExpr::mul(row, IndexExpr::u(patch_cols)), col);
-    let in_idx = IndexExpr::add(
-        IndexExpr::mul(
-            IndexExpr::add(IndexExpr::mul(ih.clone(), IndexExpr::u(w_in)), iw.clone()),
-            IndexExpr::u(c_in),
-        ),
-        IndexExpr::var("c"),
-    );
+    let ih = IndexExpr::var("oy") * IndexExpr::u(sh) + IndexExpr::var("r") - IndexExpr::c(pad_h);
+    let iw = IndexExpr::var("ox") * IndexExpr::u(sw) + IndexExpr::var("s") - IndexExpr::c(pad_w);
+    let row = IndexExpr::var("oy") * IndexExpr::u(w_out) + IndexExpr::var("ox");
+    let col = (IndexExpr::var("r") * IndexExpr::u(kw) + IndexExpr::var("s")) * IndexExpr::u(c_in)
+        + IndexExpr::var("c");
+    let out_idx = row * IndexExpr::u(patch_cols) + col;
+    let in_idx =
+        (ih.clone() * IndexExpr::u(w_in) + iw.clone()) * IndexExpr::u(c_in) + IndexExpr::var("c");
     let cond = LoopCond::and(
         LoopCond::in_bounds(ih, 0, h_in as i64),
         LoopCond::in_bounds(iw, 0, w_in as i64),
@@ -3052,11 +2888,11 @@ fn lower_reduce(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> 
         let term = if src_strides[src_d] <= 1 {
             coord
         } else {
-            IndexExpr::mul(coord, IndexExpr::u(src_strides[src_d]))
+            coord * IndexExpr::u(src_strides[src_d])
         };
         src_idx = Some(match src_idx {
             None => term,
-            Some(acc) => IndexExpr::add(acc, term),
+            Some(acc) => acc + term,
         });
     }
     for (r_i, &src_d) in red_dims.iter().enumerate() {
@@ -3064,11 +2900,11 @@ fn lower_reduce(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> 
         let term = if src_strides[src_d] <= 1 {
             coord
         } else {
-            IndexExpr::mul(coord, IndexExpr::u(src_strides[src_d]))
+            coord * IndexExpr::u(src_strides[src_d])
         };
         src_idx = Some(match src_idx {
             None => term,
-            Some(acc) => IndexExpr::add(acc, term),
+            Some(acc) => acc + term,
         });
     }
     let src_idx_expr = src_idx.unwrap_or_else(|| IndexExpr::var("r"));
@@ -3148,14 +2984,8 @@ fn lower_gather(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> 
         0,
         (rows.saturating_sub(1)) as i64,
     );
-    let tbl_idx = IndexExpr::add(
-        IndexExpr::mul(clamped_row, IndexExpr::u(cols)),
-        IndexExpr::var("col"),
-    );
-    let out_idx = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(cols)),
-        IndexExpr::var("col"),
-    );
+    let tbl_idx = clamped_row * IndexExpr::u(cols) + IndexExpr::var("col");
+    let out_idx = IndexExpr::var("row") * IndexExpr::u(cols) + IndexExpr::var("col");
     let col_loop = LoopStmt::For {
         var: "col".to_string(),
         lower: 0,
@@ -3204,14 +3034,8 @@ fn lower_scatter(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()>
         0,
         (rows.saturating_sub(1)) as i64,
     );
-    let dst_idx = IndexExpr::add(
-        IndexExpr::mul(clamped_row, IndexExpr::u(cols)),
-        IndexExpr::var("col"),
-    );
-    let upd_idx = IndexExpr::add(
-        IndexExpr::mul(IndexExpr::var("row"), IndexExpr::u(cols)),
-        IndexExpr::var("col"),
-    );
+    let dst_idx = clamped_row * IndexExpr::u(cols) + IndexExpr::var("col");
+    let upd_idx = IndexExpr::var("row") * IndexExpr::u(cols) + IndexExpr::var("col");
     let upd_val = LoopExpr::load(upd_buf, upd_idx);
     let dst_cur = LoopExpr::load(ctx.dst, dst_idx.clone());
     let expr = match update_kind {
