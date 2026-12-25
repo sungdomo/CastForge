@@ -315,8 +315,31 @@ fn test_phase0_security_dos_and_escaping_hardening() {
     };
     let html = render_timeline_html(&[slash_frame]);
     assert!(html.contains("JSON.parse("));
+    for expected in [
+        "<nav class=\"sidebar\"",
+        "<main class=\"canvas-pane\"",
+        "<aside class=\"code-pane\"",
+        "<h2 class=\"sr-only\">Pass Timeline</h2>",
+        "<h2 class=\"sr-only\">Computation Graph</h2>",
+        "<h2 class=\"pane-header\">MLIR IR Snapshot</h2>",
+        "id=\"sidebarList\"",
+        "id=\"canvasContent\"",
+    ] {
+        assert!(html.contains(expected), "missing {expected} in HTML");
+    }
     let empty_html = render_timeline_html(&[]);
     assert!(empty_html.contains("FRAMES.length > 0"));
+    for expected in [
+        "<nav class=\"sidebar\"",
+        "<main class=\"canvas-pane\"",
+        "<aside class=\"code-pane\"",
+        "<h2 ",
+    ] {
+        assert!(
+            empty_html.contains(expected),
+            "missing {expected} in empty HTML"
+        );
+    }
 
     inj_mod.name = Some("a\"]; evil [label=\"x".to_string());
     let dot = render_dot(&inj_mod);

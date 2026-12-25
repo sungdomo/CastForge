@@ -691,6 +691,22 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     align-items: center;
     padding: 24px;
   }}
+  .canvas-content {{
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }}
+  .sr-only {{
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }}
   .code-pane {{
     background: #0b1120;
     border-left: 1px solid var(--border);
@@ -761,18 +777,24 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   </div>
 </header>
 <div class="workspace">
-  <div class="sidebar" id="sidebar"></div>
-  <div class="canvas-pane" id="canvasPane"></div>
-  <div class="code-pane">
-    <div class="pane-header">MLIR IR Snapshot</div>
+  <nav class="sidebar" id="sidebar" aria-label="Pass timeline">
+    <h2 class="sr-only">Pass Timeline</h2>
+    <div id="sidebarList"></div>
+  </nav>
+  <main class="canvas-pane" id="canvasPane" aria-label="Computation graph">
+    <h2 class="sr-only">Computation Graph</h2>
+    <div class="canvas-content" id="canvasContent"></div>
+  </main>
+  <aside class="code-pane" aria-label="IR and operation details">
+    <h2 class="pane-header">MLIR IR Snapshot</h2>
     <pre id="mlirCode"></pre>
-    <div class="pane-header">Arena Memory & Liveness Summary</div>
+    <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
     <div id="arenaPanel" style="padding:10px 14px; font-size:12px;"></div>
-    <div class="pane-header">Selected Operation Inspector</div>
+    <h2 class="pane-header">Selected Operation Inspector</h2>
     <div class="inspector" id="inspector">
       Click any node in the graph to inspect its tensor types and attributes.
     </div>
-  </div>
+  </aside>
 </div>
 <script>
 const FRAMES = {frames_expr};
@@ -799,7 +821,7 @@ function selectStep(idx) {{
 }}
 
 function renderSidebar() {{
-  const sb = document.getElementById('sidebar');
+  const sb = document.getElementById('sidebarList');
   sb.innerHTML = '';
   FRAMES.forEach((f, idx) => {{
     const div = document.createElement('div');
@@ -828,7 +850,7 @@ function renderMain() {{
     document.getElementById('stepIndicator').textContent = 'No frames';
     document.getElementById('mlirCode').textContent = '';
     document.getElementById('arenaPanel').textContent = '';
-    document.getElementById('canvasPane').textContent = 'No timeline frames.';
+    document.getElementById('canvasContent').textContent = 'No timeline frames.';
     return;
   }}
   const f = FRAMES[currentIdx];
@@ -845,7 +867,7 @@ function renderMain() {{
     Slots: ${{mp.reusable_slot_count || 0}})</div>
   `;
 
-  const canvas = document.getElementById('canvasPane');
+  const canvas = document.getElementById('canvasContent');
   canvas.innerHTML = '';
   f.graph.nodes.forEach((n, i) => {{
     if (i > 0) {{
