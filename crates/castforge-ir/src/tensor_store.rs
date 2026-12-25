@@ -1091,6 +1091,27 @@ impl TensorStore {
                     loaded += 1;
                 }
                 "F16" => {
+                    let out_bytes = (slice.len() / 2).checked_mul(4).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            format!("Decoded F16 tensor `{name}` size overflows usize"),
+                        )
+                    })?;
+                    let old_bytes = self
+                        .entries
+                        .get(&name)
+                        .map_or(0, |e| e.backing.materialized_bytes());
+                    let used = self.materialized_bytes();
+                    if used.saturating_sub(old_bytes).saturating_add(out_bytes) > self.max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            format!(
+                                "TensorStore memory budget exceeded loading F16 `{name}` \
+                                 ({out_bytes} B > {} B remaining)",
+                                self.remaining_bytes().saturating_add(old_bytes)
+                            ),
+                        ));
+                    }
                     let vals: Vec<f32> = slice
                         .as_chunks::<2>()
                         .0
@@ -1103,6 +1124,27 @@ impl TensorStore {
                     loaded += 1;
                 }
                 "BF16" => {
+                    let out_bytes = (slice.len() / 2).checked_mul(4).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            format!("Decoded BF16 tensor `{name}` size overflows usize"),
+                        )
+                    })?;
+                    let old_bytes = self
+                        .entries
+                        .get(&name)
+                        .map_or(0, |e| e.backing.materialized_bytes());
+                    let used = self.materialized_bytes();
+                    if used.saturating_sub(old_bytes).saturating_add(out_bytes) > self.max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            format!(
+                                "TensorStore memory budget exceeded loading BF16 `{name}` \
+                                 ({out_bytes} B > {} B remaining)",
+                                self.remaining_bytes().saturating_add(old_bytes)
+                            ),
+                        ));
+                    }
                     let vals: Vec<f32> = slice
                         .as_chunks::<2>()
                         .0

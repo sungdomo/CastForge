@@ -510,6 +510,21 @@ fn test_lazy_splats_end_to_end_ffi_passes_and_loop_lowering() {
     });
     assert!(has_splat_fill);
 
+    // Verify externalized large splat works in FoldConstantsPass, C99, and Rust codegen.
+    let main_fn = module.functions()[0];
+    let entry_block = module.regions[module.ops[main_fn].regions[0]].blocks[0];
+    let first_op = module.blocks[entry_block].ops[0];
+    let first_val = module.ops[first_op].results[0];
+    assert_eq!(
+        castforge::passes::FoldConstantsPass::const_splat(&module, first_val),
+        Some(0.0)
+    );
+    assert_eq!(module.tensor_store.materialized_bytes(), 0);
+    let c_code = castforge::codegen::emit_c_module(&module).unwrap();
+    assert!(c_code.contains("calloc(16777216, sizeof(float))"));
+    let rust_code = castforge::codegen::emit_rust_module(&module).unwrap();
+    assert!(rust_code.contains("vec![0.0_f32; 16777216]"));
+
     let mut inl_pass = ExternalizeWeightsPass {
         min_elements: 2,
         inline: true,

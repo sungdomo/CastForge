@@ -14,7 +14,7 @@ use crate::codegen::{
     build_function_memory_plan, build_memory_plan, compute_strides, conv2d_params,
     dot_general_plan, format_c_f32, im2col_params, matmul_dims_ex, packed_rhs_index_expr,
     parse_matmul_epilogue, reduce_non_trailing_index_expr, reverse_index_expr, sanitize_ident,
-    scatter_update_kind, splat_f32_attr, tensor_len, tensor_shape_dims, value_ident,
+    scatter_update_kind, tensor_len, tensor_shape_dims, value_ident,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -327,7 +327,8 @@ fn emit_c_func(
             let val_attr = op.attributes.get("value");
             if res_len > MAX_INLINE_CONST_ELEMS {
                 if !matches!(t_ty.dtype, DType::QuantUniform { .. })
-                    && let Some(splat) = val_attr.and_then(splat_f32_attr)
+                    && let Some(splat) =
+                        val_attr.and_then(|a| module.tensor_store.resolve_f32_splat(a))
                 {
                     writeln!(
                         out,
