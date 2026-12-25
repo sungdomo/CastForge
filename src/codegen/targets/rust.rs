@@ -6,10 +6,12 @@ use super::rust_composites::{
     emit_rust_layernorm, emit_rust_qmatmul, emit_rust_residual_rmsnorm,
 };
 use crate::codegen::{
-    GemmLoopOrder, MAX_INLINE_CONST_ELEMS, MemoryPlan, STACK_ARENA_MAX_ELEMS, SimdIsa,
-    TargetConfig, build_function_memory_plan, build_memory_plan, compute_strides, conv2d_params,
-    format_rust_f32, matmul_dims_ex, sanitize_ident, scatter_update_kind, splat_f32_attr,
-    tensor_len, tensor_shape_dims, value_ident,
+    DotGeneralPlan, GemmLoopOrder, Im2ColParams, MAX_INLINE_CONST_ELEMS, MatmulEpilogue,
+    MemoryPlan, STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig, broadcast_in_dim_index_expr,
+    build_function_memory_plan, build_memory_plan, compute_strides, conv2d_params,
+    dot_general_plan, format_rust_f32, im2col_params, matmul_dims_ex, packed_rhs_index_expr,
+    parse_matmul_epilogue, reduce_non_trailing_index_expr, reverse_index_expr, sanitize_ident,
+    scatter_update_kind, splat_f32_attr, tensor_len, tensor_shape_dims, value_ident,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -680,50 +682,13 @@ fn emit_rust_hlo_op(
             broadcast_dimensions,
             ..
         } => {
-            let in_dims = module.values[operand]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![tensor_len(module, operand).max(1)]);
-            let out_dims = module.values[res_val]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
-            let idx_expr = if !broadcast_dimensions.is_empty()
-                && broadcast_dimensions.len() == in_dims.len()
-                && out_dims.len() >= in_dims.len()
-            {
-                let out_rank = out_dims.len();
-                let in_rank = in_dims.len();
-                let mut out_strides = vec![1usize; out_rank];
-                for d in (0..out_rank.saturating_sub(1)).rev() {
-                    out_strides[d] = out_strides[d + 1] * out_dims[d + 1].max(1);
-                }
-                let mut in_strides = vec![1usize; in_rank];
-                for d in (0..in_rank.saturating_sub(1)).rev() {
-                    in_strides[d] = in_strides[d + 1] * in_dims[d + 1].max(1);
-                }
-                let mut terms = Vec::new();
-                for (in_axis, &out_axis) in broadcast_dimensions.iter().enumerate() {
-                    if in_dims[in_axis] > 1
-                        && let Some(&ost) = out_strides.get(out_axis as usize)
-                    {
-                        let odim = out_dims.get(out_axis as usize).copied().unwrap_or(1).max(1);
-                        let ist = in_strides[in_axis];
-                        terms.push(format!("((i / {ost}) % {odim}) * {ist}"));
-                    }
-                }
-                if terms.is_empty() {
-                    "0".to_string()
-                } else {
-                    terms.join(" + ")
-                }
-            } else {
-                let in_len = tensor_len(module, operand).max(1);
-                let stride = (res_len / in_len).max(1);
-                format!("(i / {stride}) % {in_len}")
-            };
+            let idx_expr = broadcast_in_dim_index_expr(
+                module,
+                operand,
+                res_val,
+                res_len,
+                &broadcast_dimensions,
+            );
             let src = r_idx(module, plan, operand, &idx_expr, names, counter);
             let dst = r_idx(module, plan, res_val, "i", names, counter);
             writeln!(out, "    for i in 0..{res_len} {{")?;
@@ -761,43 +726,7 @@ fn emit_rust_hlo_op(
                     };
                     (inner, idx_s)
                 } else {
-                    let kept_axes: Vec<usize> = (0..in_dims.len())
-                        .filter(|d| !dimensions.contains(&(*d as i64)))
-                        .collect();
-                    let red_axes: Vec<usize> = (0..in_dims.len())
-                        .filter(|d| dimensions.contains(&(*d as i64)))
-                        .collect();
-                    let in_strides = compute_strides(&in_dims);
-                    let kept_dims: Vec<usize> = kept_axes.iter().map(|&d| in_dims[d]).collect();
-                    let out_strides = compute_strides(&kept_dims);
-                    let red_dims: Vec<usize> = red_axes.iter().map(|&d| in_dims[d]).collect();
-                    let red_strides = compute_strides(&red_dims);
-                    let red_total: usize = red_dims.iter().product::<usize>().max(1);
-                    let mut terms = Vec::new();
-                    for (pos, &ax) in kept_axes.iter().enumerate() {
-                        let dim = in_dims[ax].max(1);
-                        if dim > 1 {
-                            terms.push(format!(
-                                "((o / {}) % {dim}) * {}",
-                                out_strides[pos], in_strides[ax]
-                            ));
-                        }
-                    }
-                    for (pos, &ax) in red_axes.iter().enumerate() {
-                        let dim = in_dims[ax].max(1);
-                        if dim > 1 {
-                            terms.push(format!(
-                                "((k / {}) % {dim}) * {}",
-                                red_strides[pos], in_strides[ax]
-                            ));
-                        }
-                    }
-                    let idx_s = if terms.is_empty() {
-                        "0".to_string()
-                    } else {
-                        terms.join(" + ")
-                    };
-                    (red_total, idx_s)
+                    reduce_non_trailing_index_expr(&in_dims, &dimensions)
                 };
             let src = r_idx(module, plan, inputs[0], &src_idx, names, counter);
             let dst = r_idx(module, plan, res_val, "o", names, counter);
@@ -824,57 +753,16 @@ fn emit_rust_hlo_op(
             rhs,
             dimension_numbers: dims,
             ..
-        } => {
-            let lhs_dims = module.values[lhs]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![1, 1]);
-            let rhs_dims = module.values[rhs]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![1, 1]);
-            let batch_count: usize = dims
-                .lhs_batching_dimensions
-                .iter()
-                .filter_map(|&ax| lhs_dims.get(ax as usize).copied())
-                .product::<usize>()
-                .max(1);
-            if batch_count > 1 || !dims.lhs_batching_dimensions.is_empty() {
-                let k: usize = dims
-                    .lhs_contracting_dimensions
-                    .iter()
-                    .filter_map(|&ax| lhs_dims.get(ax as usize).copied())
-                    .product::<usize>()
-                    .max(1);
-                let lhs_total: usize = lhs_dims.iter().product::<usize>().max(1);
-                let rhs_total: usize = rhs_dims.iter().product::<usize>().max(1);
-                let m = (lhs_total / (batch_count * k).max(1)).max(1);
-                let n = (rhs_total / (batch_count * k).max(1)).max(1);
-                let lhs_contract_first = dims
-                    .lhs_contracting_dimensions
-                    .last()
-                    .copied()
-                    .is_some_and(|d| !lhs_dims.is_empty() && (d as usize) + 2 == lhs_dims.len());
-                let rhs_contract_last = dims
-                    .rhs_contracting_dimensions
-                    .last()
-                    .copied()
-                    .is_some_and(|d| (d as usize) + 1 == rhs_dims.len());
-                let a_bs = m * k;
-                let b_bs = k * n;
-                let c_bs = m * n;
-                let a_idx = if lhs_contract_first {
-                    format!("batch * {a_bs} + k * {m} + m")
-                } else {
-                    format!("batch * {a_bs} + m * {k} + k")
-                };
-                let b_idx = if rhs_contract_last {
-                    format!("batch * {b_bs} + n * {k} + k")
-                } else {
-                    format!("batch * {b_bs} + k * {n} + n")
-                };
+        } => match dot_general_plan(module, lhs, rhs, &dims) {
+            DotGeneralPlan::Batched {
+                batch_count,
+                m,
+                k,
+                n,
+                a_idx,
+                b_idx,
+                c_bs,
+            } => {
                 let a = r_idx(module, plan, lhs, &a_idx, names, counter);
                 let b = r_idx(module, plan, rhs, &b_idx, names, counter);
                 let dst = r_idx(
@@ -897,20 +785,15 @@ fn emit_rust_hlo_op(
                 writeln!(out, "            }}")?;
                 writeln!(out, "        }}")?;
                 writeln!(out, "    }}")?;
-            } else if dims.lhs_contracting_dimensions == [0] {
-                let packed = dims.rhs_contracting_dimensions == [1];
-                let k = *lhs_dims.first().unwrap_or(&1);
-                let m = *lhs_dims.get(1).unwrap_or(&1);
-                let n = if packed {
-                    *rhs_dims.first().unwrap_or(&1)
-                } else {
-                    *rhs_dims.get(1).unwrap_or(&1)
-                };
-                let b_idx = if packed {
-                    format!("n * {k} + k")
-                } else {
-                    format!("k * {n} + n")
-                };
+            }
+            DotGeneralPlan::TwoD {
+                m,
+                k,
+                n,
+                lhs_transposed: true,
+                b_idx,
+                ..
+            } => {
                 let a = r_idx(module, plan, lhs, &format!("k * {m} + m"), names, counter);
                 let b = r_idx(module, plan, rhs, &b_idx, names, counter);
                 let dst = r_idx(
@@ -928,20 +811,15 @@ fn emit_rust_hlo_op(
                 writeln!(out, "            {dst} = acc;")?;
                 writeln!(out, "        }}")?;
                 writeln!(out, "    }}")?;
-            } else {
-                let packed = dims.rhs_contracting_dimensions == [1];
-                let m = *lhs_dims.first().unwrap_or(&1);
-                let k = *lhs_dims.get(1).unwrap_or(&1);
-                let n = if packed {
-                    *rhs_dims.first().unwrap_or(&1)
-                } else {
-                    *rhs_dims.get(1).unwrap_or(&1)
-                };
-                let b_idx = if packed {
-                    format!("n * {k} + k")
-                } else {
-                    format!("k * {n} + n")
-                };
+            }
+            DotGeneralPlan::TwoD {
+                m,
+                k,
+                n,
+                lhs_transposed: false,
+                packed,
+                b_idx,
+            } => {
                 let a = r_idx(module, plan, lhs, &format!("m * {k} + k"), names, counter);
                 let b = r_idx(module, plan, rhs, &b_idx, names, counter);
                 let dst = r_idx(
@@ -1279,7 +1157,7 @@ fn emit_rust_hlo_op(
                     }
                 }
             }
-        }
+        },
         StableHloOp::Composite { name, inputs, .. } => {
             if name == "castforge.fused_add_max" && inputs.len() == 3 {
                 let a = r_idx(module, plan, inputs[0], "i", names, counter);
@@ -1294,28 +1172,8 @@ fn emit_rust_hlo_op(
                     .attributes
                     .get("packed_rhs")
                     .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
-                let lhs_dims = module.values[inputs[0]]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, 1]);
-                let rhs_dims = module.values[inputs[1]]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, 1]);
-                let m = *lhs_dims.first().unwrap_or(&1);
-                let k = *lhs_dims.get(1).unwrap_or(&1);
-                let n = if packed {
-                    *rhs_dims.first().unwrap_or(&1)
-                } else {
-                    *rhs_dims.get(1).unwrap_or(&1)
-                };
-                let b_idx = if packed {
-                    format!("n * {k} + k")
-                } else {
-                    format!("k * {n} + n")
-                };
+                let (m, k, n) = matmul_dims_ex(module, inputs[0], inputs[1], packed);
+                let b_idx = packed_rhs_index_expr(packed, k, n);
                 let a = r_idx(
                     module,
                     plan,
@@ -1333,17 +1191,10 @@ fn emit_rust_hlo_op(
                 };
                 let bias = r_idx(module, plan, inputs[2], &bias_idx_str, names, counter);
                 let dst = r_idx(module, plan, res_val, "idx", names, counter);
-                let epilogue = op
-                    .attributes
-                    .get("epilogue")
-                    .and_then(|attr| attr.as_str())
-                    .unwrap_or("bias");
-                let (base_ep, has_res) = if let Some(stripped) = epilogue.strip_suffix("_residual")
-                {
-                    (stripped, true)
-                } else {
-                    (epilogue, false)
-                };
+                let MatmulEpilogue {
+                    base: base_ep,
+                    has_residual: has_res,
+                } = parse_matmul_epilogue(op);
                 writeln!(out, "    for m in 0..{m} {{")?;
                 writeln!(out, "        for n in 0..{n} {{")?;
                 writeln!(out, "            let mut acc = 0.0_f32;")?;
@@ -1687,48 +1538,21 @@ fn emit_rust_hlo_op(
                 )?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.im2col" && !inputs.is_empty() {
-                let in_dims = module.values[inputs[0]]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, 1, 1, 1]);
-                let n = *in_dims.first().unwrap_or(&1);
-                let h = *in_dims.get(1).unwrap_or(&1);
-                let w = *in_dims.get(2).unwrap_or(&1);
-                let c = *in_dims.get(3).unwrap_or(&1);
-                let kh = match op.attributes.get("kh") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
-                };
-                let kw = match op.attributes.get("kw") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
-                };
-                let sh = match op.attributes.get("stride_h") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
-                };
-                let sw = match op.attributes.get("stride_w") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
-                };
-                let ph = match op.attributes.get("pad_h") {
-                    Some(Attribute::Int(v)) => (*v).max(0) as usize,
-                    _ => 0,
-                };
-                let pw = match op.attributes.get("pad_w") {
-                    Some(Attribute::Int(v)) => (*v).max(0) as usize,
-                    _ => 0,
-                };
-                let oh = match op.attributes.get("oh") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
-                };
-                let ow = match op.attributes.get("ow") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
-                };
-                let k_dim = kh * kw * c;
+                let Im2ColParams {
+                    n,
+                    h,
+                    w,
+                    c,
+                    kh,
+                    kw,
+                    sh,
+                    sw,
+                    ph,
+                    pw,
+                    oh,
+                    ow,
+                    k_dim,
+                } = im2col_params(module, op, inputs[0]);
                 let src = r_idx(
                     module,
                     plan,
@@ -2299,40 +2123,7 @@ fn emit_rust_hlo_op(
         }
         StableHloOp::Other { op_name } => match op_name.as_str() {
             "reverse" if !op.operands.is_empty() => {
-                let src_len = tensor_len(module, op.operands[0]).max(1);
-                let in_dims = module.values[op.operands[0]]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![src_len]);
-                let rev_dims: Vec<usize> = op
-                    .attributes
-                    .get("dimensions")
-                    .and_then(|a| a.as_int_slice())
-                    .map(|s| s.iter().filter_map(|&d| usize::try_from(d).ok()).collect())
-                    .unwrap_or_default();
-                let idx_expr = if in_dims.len() >= 2 && !rev_dims.is_empty() {
-                    let strides = compute_strides(&in_dims);
-                    let mut terms = Vec::with_capacity(in_dims.len());
-                    for (ax, (&dim, &st)) in in_dims.iter().zip(&strides).enumerate() {
-                        let d_len = dim.max(1);
-                        if d_len > 1 {
-                            if rev_dims.contains(&ax) {
-                                terms
-                                    .push(format!("({d_len} - 1 - ((i / {st}) % {d_len})) * {st}"));
-                            } else {
-                                terms.push(format!("((i / {st}) % {d_len}) * {st}"));
-                            }
-                        }
-                    }
-                    if terms.is_empty() {
-                        "0".to_string()
-                    } else {
-                        terms.join(" + ")
-                    }
-                } else {
-                    format!("{src_len} - 1 - (i % {src_len})")
-                };
+                let idx_expr = reverse_index_expr(module, op, op.operands[0], false);
                 let src = r_idx(module, plan, op.operands[0], &idx_expr, names, counter);
                 let dst = r_idx(module, plan, res_val, "i", names, counter);
                 writeln!(out, "    for i in 0..{res_len} {{ {dst} = {src}; }}")?;
