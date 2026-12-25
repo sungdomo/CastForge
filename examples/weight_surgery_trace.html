@@ -3,17 +3,29 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>CastForge — Interactive Pass Timeline & Graph Debugger</title>
+<title>CastForge — Interactive Pass Timeline &amp; Graph Debugger</title>
 <style>
   :root {
     --bg: #0f172a;
     --panel: #1e293b;
     --border: #334155;
+    --border-interactive: #64748b;
     --text: #f8fafc;
     --muted: #94a3b8;
     --accent: #38bdf8;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
   body {
     font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
     background: var(--bg);
@@ -38,7 +50,7 @@
   button {
     background: var(--panel);
     color: var(--text);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-interactive);
     padding: 6px 12px;
     border-radius: 6px;
     cursor: pointer;
@@ -52,9 +64,15 @@
   }
   button:focus-visible,
   .step-item:focus-visible,
-  .node-card:focus-visible {
+  .node-card:focus-visible,
+  #mlirCode:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
+  }
+  #stepIndicator {
+    font-size: 13px;
+    color: var(--muted);
+    overflow-wrap: anywhere;
   }
   .mini-btn {
     padding: 3px 8px;
@@ -78,8 +96,15 @@
     border-right: 1px solid var(--border);
     overflow-y: auto;
     padding: 12px;
+    min-width: 0;
   }
   .step-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    color: inherit;
+    font: inherit;
+    background: transparent;
     padding: 10px 12px;
     border-radius: 8px;
     border: 1px solid transparent;
@@ -97,9 +122,17 @@
     font-weight: 600;
     display: flex;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 8px;
   }
-  .badges { display: flex; gap: 6px; margin-top: 6px; font-size: 11px; color: var(--muted); }
+  .badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--muted);
+  }
   .badge { padding: 2px 6px; border-radius: 4px; background: #0f172a; }
   .badge.changed { color: #4ade80; }
   .canvas-pane {
@@ -107,12 +140,15 @@
     overflow: auto;
     background: radial-gradient(#1e293b 1px, transparent 1px);
     background-size: 20px 20px;
+    padding: 18px 24px 28px;
+    min-width: 0;
+  }
+  #canvasContent {
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 16px;
-    padding: 18px 24px 28px;
-    min-width: 0;
+    width: 100%;
   }
   .legend {
     display: flex;
@@ -207,6 +243,7 @@
   pre {
     flex: 1;
     min-height: 180px;
+    max-width: 100%;
     padding: 14px;
     overflow: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -238,6 +275,9 @@
     font-size: 12px;
   }
   .node-card {
+    display: block;
+    color: inherit;
+    font: inherit;
     width: min(300px, 100%);
     border-radius: 8px;
     padding: 10px 14px;
@@ -261,8 +301,9 @@
   .cat-composite { border-color: #10b981; background: #093527; }
   .cat-return { border-color: #64748b; background: #1e293b; }
   .cat-compute { border-color: #60a5fa; background: #172554; }
-  .node-op { font-family: monospace; font-weight: 700; font-size: 13px; }
+  .node-op { display: block; font-family: monospace; font-weight: 700; font-size: 13px; }
   .node-ty {
+    display: block;
     font-family: monospace;
     font-size: 11px;
     color: var(--muted);
@@ -310,31 +351,37 @@
 </head>
 <body>
 <header>
-  <h1>CastForge Pass Timeline & IR Debugger</h1>
+  <h1>CastForge Pass Timeline &amp; IR Debugger</h1>
   <div class="controls">
     <button id="prevBtn" type="button">&#8592; Prev Pass</button>
-    <span id="stepIndicator" style="font-size:13px; color:var(--muted);">Step 0</span>
+    <span id="stepIndicator" role="status" aria-live="polite" aria-atomic="true">Step 0</span>
     <button id="nextBtn" type="button">Next Pass &#8594;</button>
   </div>
 </header>
 <div class="workspace">
-  <div class="sidebar" id="sidebar" aria-label="Pass timeline"></div>
-  <div class="canvas-pane" id="canvasPane" aria-label="Computation graph"></div>
-  <div class="code-pane">
-    <div class="pane-header">
+  <nav class="sidebar" id="sidebar" aria-label="Pass timeline">
+    <h2 class="sr-only">Pass Timeline</h2>
+    <div id="sidebarList"></div>
+  </nav>
+  <main class="canvas-pane" id="canvasPane" aria-label="Computation graph">
+    <h2 class="sr-only">Computation Graph</h2>
+    <div id="canvasContent"></div>
+  </main>
+  <aside class="code-pane" aria-label="IR and operation inspector">
+    <h2 class="pane-header">
       <span id="mlirHeaderTitle">MLIR IR Snapshot</span>
       <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
         Show Diff
       </button>
-    </div>
-    <pre id="mlirCode"></pre>
-    <div class="pane-header">Arena Memory & Liveness Summary</div>
+    </h2>
+    <pre id="mlirCode" tabindex="0"></pre>
+    <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
     <div id="arenaPanel" class="arena-panel"></div>
-    <div class="pane-header">Selected Operation Inspector</div>
-    <div class="inspector" id="inspector">
+    <h2 class="pane-header">Selected Operation Inspector</h2>
+    <div class="inspector" id="inspector" aria-live="polite">
       Click any node in the graph to inspect its tensor types and attributes.
     </div>
-  </div>
+  </aside>
 </div>
 <script>
 const FRAMES = JSON.parse([
@@ -691,7 +738,6 @@ const CATEGORIES = [
   ['compute', 'Compute']
 ];
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
-let selectedNodeId = null;
 let showDiff = false;
 
 function esc(s) {
@@ -703,7 +749,6 @@ function esc(s) {
 }
 
 function resetInspector() {
-  selectedNodeId = null;
   document.getElementById('inspector').textContent = INSPECTOR_PLACEHOLDER;
 }
 
@@ -752,7 +797,6 @@ function renderMlirPane(f) {
 }
 
 function selectNode(node, cardEl) {
-  selectedNodeId = node.id;
   document.querySelectorAll('.node-card.selected').forEach(el => {
     el.classList.remove('selected');
     el.setAttribute('aria-pressed', 'false');
@@ -815,46 +859,44 @@ function selectStep(idx) {
 }
 
 function renderSidebar() {
-  const sb = document.getElementById('sidebar');
+  const sb = document.getElementById('sidebarList');
+  const hadSidebarFocus = sb.contains(document.activeElement);
   sb.innerHTML = '';
+  let activeBtn = null;
   FRAMES.forEach((f, idx) => {
-    const div = document.createElement('div');
+    const btn = document.createElement('button');
     const isActive = idx === currentIdx;
-    div.className = 'step-item' + (isActive ? ' active' : '');
-    div.tabIndex = 0;
-    div.setAttribute('role', 'button');
-    div.setAttribute('aria-pressed', isActive ? 'true' : 'false');
-    if (isActive) div.setAttribute('aria-current', 'step');
-    div.onclick = () => selectStep(idx);
-    div.onkeydown = e => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        selectStep(idx);
-      }
-    };
+    btn.type = 'button';
+    btn.className = 'step-item' + (isActive ? ' active' : '');
+    if (isActive) {
+      btn.setAttribute('aria-current', 'step');
+      activeBtn = btn;
+    }
+    btn.onclick = () => selectStep(idx);
     const statusCls = f.changed ? 'changed' : '';
     const statusTxt = f.changed ? 'CHANGED' : 'NO-OP';
-    div.innerHTML = `
-      <div class="step-title">
+    btn.innerHTML = `
+      <span class="step-title">
         <span>#${f.step_index} ${esc(f.pass_name)}</span>
         <span>${f.graph.nodes.length} nodes</span>
-      </div>
-      <div class="badges">
+      </span>
+      <span class="badges">
         <span class="badge ${statusCls}">${statusTxt}</span>
         <span class="badge">-${f.ops_removed}</span>
         <span class="badge">~${f.ops_modified}</span>
         <span class="badge">+${f.ops_created}</span>
-      </div>
+      </span>
     `;
-    sb.appendChild(div);
+    sb.appendChild(btn);
   });
+  if (hadSidebarFocus && activeBtn) activeBtn.focus();
 }
 
 function renderMain() {
   const prevBtn = document.getElementById('prevBtn');
   const nextBtn = document.getElementById('nextBtn');
   const diffBtn = document.getElementById('diffToggleBtn');
-  const canvas = document.getElementById('canvasPane');
+  const canvas = document.getElementById('canvasContent');
 
   if (FRAMES.length === 0) {
     prevBtn.disabled = true;
@@ -947,22 +989,15 @@ function renderMain() {
         arrow.textContent = '↓ ' + edgeLabel;
         body.appendChild(arrow);
       }
-      const card = document.createElement('div');
+      const card = document.createElement('button');
+      card.type = 'button';
       card.className = `node-card cat-${esc(n.category)}`;
-      card.tabIndex = 0;
-      card.setAttribute('role', 'button');
       card.setAttribute('aria-pressed', 'false');
       card.innerHTML = `
-        <div class="node-op">${esc(n.label)}</div>
-        <div class="node-ty">${esc(n.result_type)}</div>
+        <span class="node-op">${esc(n.label)}</span>
+        <span class="node-ty">${esc(n.result_type)}</span>
       `;
       card.onclick = () => selectNode(n, card);
-      card.onkeydown = e => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          selectNode(n, card);
-        }
-      };
       body.appendChild(card);
     });
 
@@ -979,6 +1014,10 @@ document.getElementById('diffToggleBtn').onclick = () => {
   renderMlirPane(FRAMES[currentIdx]);
 };
 window.addEventListener('keydown', e => {
+  const active = document.activeElement;
+  if (active && (active.id === 'mlirCode' || active.closest('input, textarea, select'))) {
+    return;
+  }
   if (e.key === 'ArrowLeft') selectStep(currentIdx - 1);
   if (e.key === 'ArrowRight') selectStep(currentIdx + 1);
 });
