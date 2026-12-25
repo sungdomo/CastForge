@@ -514,6 +514,11 @@ pub enum VerifyError {
         rhs_shape: String,
         ctx: Box<VerifyContext>,
     },
+    ShapeOrAttributeMismatch {
+        op_name: String,
+        detail: String,
+        ctx: Box<VerifyContext>,
+    },
     Multiple(Vec<VerifyError>),
 }
 
@@ -612,6 +617,17 @@ impl fmt::Display for VerifyError {
                 write!(
                     f,
                     "{}Call to `@{callee}` passes {got} operand(s), expected {expected}",
+                    ctx.format_prefix()
+                )
+            }
+            VerifyError::ShapeOrAttributeMismatch {
+                op_name,
+                detail,
+                ctx,
+            } => {
+                write!(
+                    f,
+                    "{}Operation `{op_name}` failed shape/attribute verification: {detail}",
                     ctx.format_prefix()
                 )
             }
@@ -1859,9 +1875,12 @@ impl Module {
                     let expected_arity = match op.name.name.as_str() {
                         "exponential" | "tanh" | "rsqrt" | "sqrt" | "log" | "sine" | "cosine"
                         | "abs" | "negate" | "logistic" | "transpose" | "reshape"
-                        | "broadcast_in_dim" | "convert" => Some(1),
+                        | "broadcast_in_dim" | "convert" | "slice" | "uniform_dequantize" => {
+                            Some(1)
+                        }
                         "add" | "subtract" | "multiply" | "divide" | "maximum" | "minimum"
-                        | "power" | "dot_general" | "convolution" | "compare" => Some(2),
+                        | "power" | "dot_general" | "convolution" | "compare" | "gather" => Some(2),
+                        "scatter" => Some(3),
                         _ => None,
                     };
                     if let Some(expected) = expected_arity
@@ -1899,6 +1918,9 @@ impl Module {
                         });
                     }
                 }
+                if let Err(err) = self.verify_op_shapes_and_attrs(op_id, op, current_func) {
+                    errors.push(err);
+                }
                 for &res_id in &op.results {
                     blk_scope.insert(res_id);
                     if blk_idx == 0 {
@@ -1931,6 +1953,548 @@ impl Module {
                 }
             }
         }
+    }
+
+    /// Performs layout-agnostic shape and attribute verification for core StableHLO ops and
+    /// `castforge.im2col`. Layout-specific constraints (e.g., NHWC conv, 1D gather/scatter table)
+    /// belong in backends that assume those layouts.
+    fn verify_op_shapes_and_attrs(
+        &self,
+        op_id: OpId,
+        op: &Operation,
+        current_func: Option<&str>,
+    ) -> Result<(), VerifyError> {
+        let shape_err = |op_name: &str, detail: String| VerifyError::ShapeOrAttributeMismatch {
+            op_name: op_name.to_string(),
+            detail,
+            ctx: Box::new(self.op_verify_context(op_id, current_func)),
+        };
+        let static_dims = |ty: &TensorType| -> Option<Vec<usize>> {
+            ty.shape
+                .iter()
+                .map(|d| match d {
+                    Dim::Static(n) if *n >= 0 => usize::try_from(*n).ok(),
+                    _ => None,
+                })
+                .collect()
+        };
+        let checked_prod =
+            |dims: &[usize]| dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d));
+
+        let is_im2col = op.is_op("castforge", "im2col")
+            || (op.is_op("stablehlo", "composite")
+                && op.attributes.get("name").and_then(|a| a.as_str()) == Some("castforge.im2col"));
+        if is_im2col {
+            let op_name = "castforge.im2col";
+            let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
+                (Some(s), Some(r)) => (s, r),
+                _ => {
+                    return Err(shape_err(
+                        op_name,
+                        "requires >= 1 operand and 1 result".into(),
+                    ));
+                }
+            };
+            let (Some(src_ty), Some(res_ty)) = (
+                self.values[src_id].ty.as_tensor(),
+                self.values[res_id].ty.as_tensor(),
+            ) else {
+                return Ok(());
+            };
+            let (Some(in_dims), Some(res_elems)) = (
+                static_dims(src_ty),
+                res_ty.num_elements().and_then(|n| usize::try_from(n).ok()),
+            ) else {
+                return Ok(());
+            };
+            let get_int = |key: &str, default: usize, min: i64| -> Result<usize, VerifyError> {
+                match op.attributes.get(key) {
+                    None => Ok(default),
+                    Some(Attribute::Int(v)) if *v >= min => usize::try_from(*v)
+                        .map_err(|_| shape_err(op_name, format!("{key}={v} out of range"))),
+                    Some(other) => Err(shape_err(
+                        op_name,
+                        format!("invalid {key} attribute `{other}` (must be >= {min})"),
+                    )),
+                }
+            };
+            let n = in_dims.first().copied().unwrap_or(1);
+            let c = in_dims.get(3).copied().unwrap_or(1);
+            let kh = get_int("kh", 1, 1)?;
+            let kw = get_int("kw", 1, 1)?;
+            let _ = get_int("stride_h", 1, 1)?;
+            let _ = get_int("stride_w", 1, 1)?;
+            let _ = get_int("pad_h", 0, 0)?;
+            let _ = get_int("pad_w", 0, 0)?;
+            let oh = get_int("oh", 1, 1)?;
+            let ow = get_int("ow", 1, 1)?;
+            let out_extent = n
+                .checked_mul(oh)
+                .and_then(|v| v.checked_mul(ow))
+                .and_then(|v| v.checked_mul(kh))
+                .and_then(|v| v.checked_mul(kw))
+                .and_then(|v| v.checked_mul(c))
+                .ok_or_else(|| shape_err(op_name, "output extent overflow".into()))?;
+            if out_extent != res_elems {
+                return Err(shape_err(
+                    op_name,
+                    format!("computed output extent {out_extent} != result length {res_elems}"),
+                ));
+            }
+            return Ok(());
+        }
+
+        if op.name.dialect != "stablehlo" {
+            return Ok(());
+        }
+
+        match op.name.name.as_str() {
+            "concatenate" => {
+                let op_name = "stablehlo.concatenate";
+                if op.operands.is_empty() {
+                    return Err(shape_err(op_name, "requires at least 1 operand".into()));
+                }
+                let Some(&res_id) = op.results.first() else {
+                    return Err(shape_err(op_name, "requires 1 result".into()));
+                };
+                let Some(out_ty) = self.values[res_id].ty.as_tensor() else {
+                    return Ok(());
+                };
+                let dim_i64 = match op
+                    .attributes
+                    .get("dimension")
+                    .or_else(|| op.attributes.get("iota_dimension"))
+                {
+                    Some(Attribute::Int(d)) => *d,
+                    None => 0,
+                    Some(other) => {
+                        return Err(shape_err(op_name, format!("invalid dimension `{other}`")));
+                    }
+                };
+                let dim = usize::try_from(dim_i64).map_err(|_| {
+                    shape_err(op_name, format!("dimension {dim_i64} must be non-negative"))
+                })?;
+                if dim >= out_ty.rank() {
+                    return Err(shape_err(
+                        op_name,
+                        format!("dimension {dim} out of bounds for rank {}", out_ty.rank()),
+                    ));
+                }
+                let Some(out_dims) = static_dims(out_ty) else {
+                    return Ok(());
+                };
+                let mut sum_dim = 0usize;
+                for (idx, &inp) in op.operands.iter().enumerate() {
+                    let Some(in_ty) = self.values[inp].ty.as_tensor() else {
+                        continue;
+                    };
+                    if in_ty.rank() != out_dims.len() {
+                        return Err(shape_err(
+                            op_name,
+                            format!("operand {idx} rank {} != {}", in_ty.rank(), out_dims.len()),
+                        ));
+                    }
+                    let Some(in_dims) = static_dims(in_ty) else {
+                        return Ok(());
+                    };
+                    for ax in 0..out_dims.len() {
+                        if ax != dim && in_dims[ax] != out_dims[ax] {
+                            return Err(shape_err(
+                                op_name,
+                                format!(
+                                    "operand {idx} axis {ax} dim {} != {}",
+                                    in_dims[ax], out_dims[ax]
+                                ),
+                            ));
+                        }
+                    }
+                    sum_dim = sum_dim
+                        .checked_add(in_dims[dim])
+                        .ok_or_else(|| shape_err(op_name, "concat axis sum overflow".into()))?;
+                }
+                if sum_dim != out_dims[dim] {
+                    return Err(shape_err(
+                        op_name,
+                        format!("concatenated axis {dim} sum {sum_dim} != {}", out_dims[dim]),
+                    ));
+                }
+            }
+            "slice" => {
+                let op_name = "stablehlo.slice";
+                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
+                    (Some(s), Some(r)) => (s, r),
+                    _ => return Err(shape_err(op_name, "requires 1 operand and 1 result".into())),
+                };
+                let (Some(in_ty), Some(out_ty)) = (
+                    self.values[src_id].ty.as_tensor(),
+                    self.values[res_id].ty.as_tensor(),
+                ) else {
+                    return Ok(());
+                };
+                if in_ty.rank() != out_ty.rank() {
+                    return Err(shape_err(
+                        op_name,
+                        format!(
+                            "input rank {} != result rank {}",
+                            in_ty.rank(),
+                            out_ty.rank()
+                        ),
+                    ));
+                }
+                let (Some(in_dims), Some(out_dims)) = (static_dims(in_ty), static_dims(out_ty))
+                else {
+                    return Ok(());
+                };
+                let rank = in_dims.len();
+                let starts = op
+                    .attributes
+                    .get("start_indices")
+                    .and_then(|a| a.as_int_slice())
+                    .unwrap_or(&[]);
+                let limits = op
+                    .attributes
+                    .get("limit_indices")
+                    .and_then(|a| a.as_int_slice())
+                    .unwrap_or(&[]);
+                let strides = op
+                    .attributes
+                    .get("strides")
+                    .and_then(|a| a.as_int_slice())
+                    .unwrap_or(&[]);
+                for (lbl, arr) in [
+                    ("start_indices", starts),
+                    ("limit_indices", limits),
+                    ("strides", strides),
+                ] {
+                    if !arr.is_empty() && arr.len() != rank {
+                        return Err(shape_err(
+                            op_name,
+                            format!("{lbl} len {} != rank {rank}", arr.len()),
+                        ));
+                    }
+                }
+                for ax in 0..rank {
+                    let s_i = starts.get(ax).copied().unwrap_or(0);
+                    let st_i = strides.get(ax).copied().unwrap_or(1);
+                    let s = usize::try_from(s_i)
+                        .map_err(|_| shape_err(op_name, format!("axis {ax} start {s_i} < 0")))?;
+                    if st_i < 1 {
+                        return Err(shape_err(op_name, format!("axis {ax} stride {st_i} < 1")));
+                    }
+                    let st = usize::try_from(st_i)
+                        .map_err(|_| shape_err(op_name, format!("axis {ax} stride overflow")))?;
+                    if let Some(&l_i) = limits.get(ax) {
+                        let l = usize::try_from(l_i).map_err(|_| {
+                            shape_err(op_name, format!("axis {ax} limit {l_i} < 0"))
+                        })?;
+                        if s > l || l > in_dims[ax] {
+                            return Err(shape_err(
+                                op_name,
+                                format!("axis {ax} slice [{s}, {l}) OOB for dim {}", in_dims[ax]),
+                            ));
+                        }
+                        let span = l - s;
+                        let exp = if span == 0 { 0 } else { (span - 1) / st + 1 };
+                        if out_dims[ax] != exp {
+                            return Err(shape_err(
+                                op_name,
+                                format!("axis {ax} expected dim {exp}, got {}", out_dims[ax]),
+                            ));
+                        }
+                    }
+                    if out_dims[ax] > 0 {
+                        let last = (out_dims[ax] - 1)
+                            .checked_mul(st)
+                            .and_then(|v| v.checked_add(s))
+                            .ok_or_else(|| {
+                                shape_err(op_name, format!("axis {ax} index overflow"))
+                            })?;
+                        if last >= in_dims[ax] {
+                            return Err(shape_err(
+                                op_name,
+                                format!("axis {ax} max read {last} >= dim {}", in_dims[ax]),
+                            ));
+                        }
+                    }
+                }
+            }
+            "transpose" => {
+                let op_name = "stablehlo.transpose";
+                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
+                    (Some(s), Some(r)) => (s, r),
+                    _ => return Err(shape_err(op_name, "requires 1 operand and 1 result".into())),
+                };
+                let (Some(in_ty), Some(out_ty)) = (
+                    self.values[src_id].ty.as_tensor(),
+                    self.values[res_id].ty.as_tensor(),
+                ) else {
+                    return Ok(());
+                };
+                let rank = in_ty.rank();
+                if out_ty.rank() != rank {
+                    return Err(shape_err(
+                        op_name,
+                        format!("input rank {rank} != result rank {}", out_ty.rank()),
+                    ));
+                }
+                let perm = op
+                    .attributes
+                    .get("permutation")
+                    .and_then(|a| a.as_int_slice())
+                    .unwrap_or(&[]);
+                if perm.len() != rank {
+                    return Err(shape_err(
+                        op_name,
+                        format!("permutation len {} != rank {rank}", perm.len()),
+                    ));
+                }
+                let mut seen = vec![false; rank];
+                for (out_ax, &p) in perm.iter().enumerate() {
+                    let in_ax = usize::try_from(p).map_err(|_| {
+                        shape_err(op_name, format!("permutation[{out_ax}]={p} negative"))
+                    })?;
+                    if in_ax >= rank || seen[in_ax] {
+                        return Err(shape_err(
+                            op_name,
+                            format!("invalid or duplicate permutation axis {in_ax}"),
+                        ));
+                    }
+                    seen[in_ax] = true;
+                    if let (Dim::Static(id), Dim::Static(od)) =
+                        (&in_ty.shape[in_ax], &out_ty.shape[out_ax])
+                        && id != od
+                    {
+                        return Err(shape_err(
+                            op_name,
+                            format!("axis {out_ax} dim mismatch: expected {id}, got {od}"),
+                        ));
+                    }
+                }
+            }
+            "dot_general" => {
+                let op_name = "stablehlo.dot_general";
+                if op.operands.len() != 2 {
+                    return Err(shape_err(op_name, "requires 2 operands".into()));
+                }
+                let Some(&res_id) = op.results.first() else {
+                    return Err(shape_err(op_name, "requires 1 result".into()));
+                };
+                let (Some(lhs_ty), Some(rhs_ty), Some(out_ty)) = (
+                    self.values[op.operands[0]].ty.as_tensor(),
+                    self.values[op.operands[1]].ty.as_tensor(),
+                    self.values[res_id].ty.as_tensor(),
+                ) else {
+                    return Ok(());
+                };
+                let attr_axes = |k: &str, def: &[i64]| -> Vec<i64> {
+                    op.attributes
+                        .get(k)
+                        .and_then(|a| a.as_int_slice())
+                        .map(|s| s.to_vec())
+                        .unwrap_or_else(|| def.to_vec())
+                };
+                let lb = attr_axes("lhs_batching_dimensions", &[]);
+                let rb = attr_axes("rhs_batching_dimensions", &[]);
+                let lc = attr_axes("lhs_contracting_dimensions", &[1]);
+                let rc = attr_axes("rhs_contracting_dimensions", &[0]);
+                if lb.len() != rb.len() || lc.len() != rc.len() {
+                    return Err(shape_err(op_name, "batch/contracting rank mismatch".into()));
+                }
+                let check_axes = |a: &[i64], b: &[i64], rank: usize, side: &str| {
+                    let mut used = vec![false; rank];
+                    for &ax in a.iter().chain(b.iter()) {
+                        let u = usize::try_from(ax).map_err(|_| {
+                            shape_err(op_name, format!("{side} axis {ax} negative"))
+                        })?;
+                        if u >= rank || used[u] {
+                            return Err(shape_err(
+                                op_name,
+                                format!("invalid or duplicate {side} axis {u}"),
+                            ));
+                        }
+                        used[u] = true;
+                    }
+                    Ok(used)
+                };
+                let l_used = check_axes(&lb, &lc, lhs_ty.rank(), "lhs")?;
+                let r_used = check_axes(&rb, &rc, rhs_ty.rank(), "rhs")?;
+                let (Some(ld), Some(rd), Some(od)) = (
+                    static_dims(lhs_ty),
+                    static_dims(rhs_ty),
+                    static_dims(out_ty),
+                ) else {
+                    return Ok(());
+                };
+                for (&l, &r) in lb.iter().zip(&rb) {
+                    if ld[l as usize] != rd[r as usize] {
+                        return Err(shape_err(
+                            op_name,
+                            format!(
+                                "batching dim mismatch: lhs[{l}]={} vs rhs[{r}]={}",
+                                ld[l as usize], rd[r as usize]
+                            ),
+                        ));
+                    }
+                }
+                for (&l, &r) in lc.iter().zip(&rc) {
+                    if ld[l as usize] != rd[r as usize] {
+                        return Err(shape_err(
+                            op_name,
+                            format!(
+                                "contracting dim mismatch: lhs[{l}]={} vs rhs[{r}]={}",
+                                ld[l as usize], rd[r as usize]
+                            ),
+                        ));
+                    }
+                }
+                let mut exp = Vec::new();
+                for &l in &lb {
+                    exp.push(ld[l as usize]);
+                }
+                for (ax, &d) in ld.iter().enumerate() {
+                    if !l_used[ax] {
+                        exp.push(d);
+                    }
+                }
+                for (ax, &d) in rd.iter().enumerate() {
+                    if !r_used[ax] {
+                        exp.push(d);
+                    }
+                }
+                if od != exp {
+                    return Err(shape_err(
+                        op_name,
+                        format!("expected output shape {exp:?}, got {od:?}"),
+                    ));
+                }
+                let _ = checked_prod(&ld)
+                    .ok_or_else(|| shape_err(op_name, "lhs element count overflow".into()))?;
+                let _ = checked_prod(&rd)
+                    .ok_or_else(|| shape_err(op_name, "rhs element count overflow".into()))?;
+                let _ = checked_prod(&od)
+                    .ok_or_else(|| shape_err(op_name, "result element count overflow".into()))?;
+            }
+            "uniform_dequantize" => {
+                let op_name = "stablehlo.uniform_dequantize";
+                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
+                    (Some(s), Some(r)) => (s, r),
+                    _ => return Err(shape_err(op_name, "requires 1 operand and 1 result".into())),
+                };
+                if let (Some(in_ty), Some(out_ty)) = (
+                    self.values[src_id].ty.as_tensor(),
+                    self.values[res_id].ty.as_tensor(),
+                ) && let (Some(ie), Some(oe)) = (in_ty.num_elements(), out_ty.num_elements())
+                    && ie != oe
+                {
+                    return Err(shape_err(
+                        op_name,
+                        format!("operand elements {ie} != result elements {oe}"),
+                    ));
+                }
+            }
+            "gather" => {
+                let op_name = "stablehlo.gather";
+                if op.operands.len() != 2 {
+                    return Err(shape_err(op_name, "requires 2 operands".into()));
+                }
+                if let Some(tbl_ty) = self.values[op.operands[0]].ty.as_tensor()
+                    && let Some(slice_sizes) = op
+                        .attributes
+                        .get("slice_sizes")
+                        .and_then(|a| a.as_int_slice())
+                {
+                    if slice_sizes.len() != tbl_ty.rank() {
+                        return Err(shape_err(
+                            op_name,
+                            format!(
+                                "slice_sizes len {} != operand rank {}",
+                                slice_sizes.len(),
+                                tbl_ty.rank()
+                            ),
+                        ));
+                    }
+                    for (ax, &sz) in slice_sizes.iter().enumerate() {
+                        if sz < 0 {
+                            return Err(shape_err(op_name, format!("slice_sizes[{ax}]={sz} < 0")));
+                        }
+                        if let Dim::Static(d) = tbl_ty.shape[ax]
+                            && sz > d
+                        {
+                            return Err(shape_err(
+                                op_name,
+                                format!("slice_sizes[{ax}]={sz} exceeds operand dim {d}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            "scatter" => {
+                let op_name = "stablehlo.scatter";
+                if op.operands.len() != 3 {
+                    return Err(shape_err(op_name, "requires 3 operands".into()));
+                }
+                if let Some(&res_id) = op.results.first()
+                    && let (Some(dst_ty), Some(out_ty)) = (
+                        self.values[op.operands[0]].ty.as_tensor(),
+                        self.values[res_id].ty.as_tensor(),
+                    )
+                    && dst_ty.shape != out_ty.shape
+                {
+                    return Err(shape_err(
+                        op_name,
+                        format!(
+                            "result shape {:?} must match operand shape {:?}",
+                            out_ty.shape, dst_ty.shape
+                        ),
+                    ));
+                }
+            }
+            "convolution" => {
+                let op_name = "stablehlo.convolution";
+                if op.operands.len() != 2 {
+                    return Err(shape_err(op_name, "requires 2 operands".into()));
+                }
+                for key in ["window_strides", "rhs_dilation"] {
+                    if let Some(arr) = op.attributes.get(key).and_then(|a| a.as_int_slice())
+                        && let Some(&v) = arr.iter().find(|&&v| v < 1)
+                    {
+                        return Err(shape_err(op_name, format!("{key} value {v} must be >= 1")));
+                    }
+                }
+                for key in ["stride_h", "stride_w", "dilation_h", "dilation_w"] {
+                    if let Some(Attribute::Int(v)) = op.attributes.get(key)
+                        && *v < 1
+                    {
+                        return Err(shape_err(op_name, format!("{key}={v} must be >= 1")));
+                    }
+                }
+                if let Some(arr) = op.attributes.get("padding").and_then(|a| a.as_int_slice())
+                    && let Some(&v) = arr.iter().find(|&&v| v < 0)
+                {
+                    return Err(shape_err(
+                        op_name,
+                        format!("padding value {v} must be >= 0"),
+                    ));
+                }
+                for key in ["pad_h", "pad_w"] {
+                    if let Some(Attribute::Int(v)) = op.attributes.get(key)
+                        && *v < 0
+                    {
+                        return Err(shape_err(op_name, format!("{key}={v} must be >= 0")));
+                    }
+                }
+                if let Some(Attribute::Int(g)) = op.attributes.get("feature_group_count")
+                    && *g < 1
+                {
+                    return Err(shape_err(
+                        op_name,
+                        format!("feature_group_count={g} must be >= 1"),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Strips source location metadata (`Location::Unknown`) from all operations in the
