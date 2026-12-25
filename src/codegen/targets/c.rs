@@ -27,8 +27,29 @@ pub fn emit_c_module(module: &Module) -> Result<String> {
     emit_c_module_with_config(module, &TargetConfig::default())
 }
 
+fn ensure_i32_extent(op_name: &str, label: &str, val: usize) -> Result<()> {
+    if i32::try_from(val).is_err() {
+        bail!(
+            "{op_name}: {label} ({val}) exceeds C99 int32 range ({})",
+            i32::MAX
+        );
+    }
+    Ok(())
+}
+
+fn ensure_i32_attr_range(op_name: &str, key: &str, val: i64, min: i64) -> Result<()> {
+    if val < min || val > i64::from(i32::MAX) {
+        bail!(
+            "{op_name}: attribute `{key}`={val} out of C99 int32 range [{min}, {}]",
+            i32::MAX
+        );
+    }
+    Ok(())
+}
+
 /// Portable C99 Code Generator parameterized by `TargetConfig`.
 pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Result<String> {
+    module.verify_strict()?;
     if crate::codegen::module_has_native_non_f32_signature(module) {
         let loop_mod = crate::codegen::try_lower_to_loop_ir(module, base_cfg)?;
         return emit_c_from_loop_ir(&loop_mod);
@@ -299,6 +320,15 @@ fn emit_c_func(
         )?;
     }
     let mut heap_temps: Vec<String> = Vec::new();
+    let expected_ret_len: Option<usize> = match fn_op.attributes.get("function_type") {
+        Some(Attribute::Type(crate::ir::Type::Function { results, .. })) => results
+            .first()
+            .and_then(|t| t.as_tensor())
+            .and_then(|t| t.num_elements())
+            .and_then(|n| usize::try_from(n).ok())
+            .map(|n| n.max(1)),
+        _ => None,
+    };
 
     for &op_id in &block.ops {
         let op = &module.ops[op_id];
@@ -306,10 +336,22 @@ fn emit_c_func(
             if let Some(&ret_val) = op.operands.first() {
                 let r_name = value_ident(module, ret_val, &mut names, &mut counter);
                 let r_len = tensor_len(module, ret_val);
+                if let Some(exp_len) = expected_ret_len
+                    && r_len != exp_len
+                {
+                    bail!(
+                        "func.return in `{fn_name}` returns {r_len} elements, expected {exp_len}"
+                    );
+                }
+                ensure_i32_extent("func.return", "return length", r_len)?;
                 writeln!(
                     out,
                     "    for (int i = 0; i < {r_len}; ++i) out_buf[i] = {r_name}[i];"
                 )?;
+            } else if let Some(exp_len) = expected_ret_len {
+                bail!(
+                    "func.return in `{fn_name}` has no operand, expected {exp_len}-element result"
+                );
             }
             continue;
         }
@@ -429,6 +471,11 @@ fn emit_c_func(
 
         if op.is_op("stablehlo", "uniform_dequantize") {
             let src_val = op.operands[0];
+            let src_len = tensor_len(module, src_val);
+            if src_len != res_len {
+                bail!("stablehlo.uniform_dequantize operand length {src_len} != result {res_len}");
+            }
+            ensure_i32_extent("stablehlo.uniform_dequantize", "result length", res_len)?;
             let src_name = value_ident(module, src_val, &mut names, &mut counter);
             let (scale, zp) = match module.values[src_val].ty.as_tensor().map(|t| &t.dtype) {
                 Some(DType::QuantUniform {
@@ -447,12 +494,51 @@ fn emit_c_func(
         }
 
         if op.is_op("func", "call") {
-            let callee = sanitize_ident(
-                op.attributes
-                    .get("callee")
+            let raw_callee = op
+                .attributes
+                .get("callee")
+                .and_then(|a| a.as_str())
+                .unwrap_or("callee");
+            if let Some(callee_id) = module.functions().into_iter().find(|&fid| {
+                module.ops[fid]
+                    .attributes
+                    .get("sym_name")
                     .and_then(|a| a.as_str())
-                    .unwrap_or("callee"),
-            );
+                    == Some(raw_callee)
+            }) {
+                let callee_op = &module.ops[callee_id];
+                let c_blk_id = module.regions[callee_op.regions[0]].blocks[0];
+                let c_args = &module.blocks[c_blk_id].arguments;
+                if c_args.len() != op.operands.len() {
+                    bail!(
+                        "func.call @{raw_callee} passes {} operands, expected {}",
+                        op.operands.len(),
+                        c_args.len()
+                    );
+                }
+                for (i, (&arg_v, &op_v)) in c_args.iter().zip(&op.operands).enumerate() {
+                    let al = tensor_len(module, arg_v);
+                    let ol = tensor_len(module, op_v);
+                    if al != ol {
+                        bail!(
+                            "func.call @{raw_callee} arg {i} length mismatch: \
+                             caller {ol} vs callee {al}"
+                        );
+                    }
+                }
+                if let Some(Attribute::Type(crate::ir::Type::Function { results, .. })) =
+                    callee_op.attributes.get("function_type")
+                    && let Some(ret_t) = results.first().and_then(|t| t.as_tensor())
+                    && let Some(ret_n) = ret_t.num_elements()
+                    && res_len != (ret_n.max(1) as usize)
+                {
+                    bail!(
+                        "func.call @{raw_callee} result length mismatch: \
+                         caller {res_len} vs callee {ret_n}"
+                    );
+                }
+            }
+            let callee = sanitize_ident(raw_callee);
             let mut call_args: Vec<String> = op
                 .operands
                 .iter()
@@ -626,9 +712,30 @@ fn emit_c_hlo_op(
                 .as_tensor()
                 .map(tensor_shape_dims)
                 .unwrap_or_else(|| vec![res_len, 1]);
-            let num_rows = (*tbl_dims.first().unwrap_or(&1)).max(1);
-            let row_width = (tensor_len(module, operand) / num_rows).max(1);
-            let num_idx = (res_len / row_width).max(1);
+            let num_rows = tbl_dims
+                .first()
+                .copied()
+                .filter(|&r| r >= 1)
+                .ok_or_else(|| anyhow!("stablehlo.gather: operand leading dim must be >= 1"))?;
+            let tbl_len = tensor_len(module, operand);
+            let idx_len = tensor_len(module, start_indices);
+            let row_width = tbl_dims[1..]
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .filter(|&w| w >= 1)
+                .ok_or_else(|| anyhow!("stablehlo.gather: invalid row width"))?;
+            if !res_len.is_multiple_of(row_width) {
+                bail!(
+                    "stablehlo.gather: result length {res_len} not divisible by row_width \
+                     {row_width}"
+                );
+            }
+            let num_idx = res_len / row_width;
+            if num_idx > idx_len {
+                bail!("stablehlo.gather: requires {num_idx} indices, start_indices has {idx_len}");
+            }
+            ensure_i32_extent("stablehlo.gather", "table extent", tbl_len)?;
+            ensure_i32_extent("stablehlo.gather", "result extent", res_len)?;
             writeln!(out, "    for (int k = 0; k < {num_idx}; ++k) {{")?;
             writeln!(out, "        int row = (int)roundf({idx}[k]);")?;
             writeln!(
@@ -657,9 +764,29 @@ fn emit_c_hlo_op(
                 .as_tensor()
                 .map(tensor_shape_dims)
                 .unwrap_or_else(|| vec![res_len, 1]);
-            let num_rows = (*dst_dims.first().unwrap_or(&1)).max(1);
-            let row_width = (res_len / num_rows).max(1);
-            let num_idx = tensor_len(module, scatter_indices).max(1);
+            let num_rows = dst_dims
+                .first()
+                .copied()
+                .filter(|&r| r >= 1)
+                .ok_or_else(|| anyhow!("stablehlo.scatter: operand leading dim must be >= 1"))?;
+            let row_width = dst_dims[1..]
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .filter(|&w| w >= 1)
+                .ok_or_else(|| anyhow!("stablehlo.scatter: invalid row width"))?;
+            let num_idx = tensor_len(module, scatter_indices);
+            let upd_len = tensor_len(module, updates);
+            let upd_needed = num_idx
+                .checked_mul(row_width)
+                .ok_or_else(|| anyhow!("stablehlo.scatter: updates extent overflow"))?;
+            if upd_needed > upd_len {
+                bail!(
+                    "stablehlo.scatter: updates extent {upd_needed} exceeds updates length \
+                     {upd_len}"
+                );
+            }
+            ensure_i32_extent("stablehlo.scatter", "result extent", res_len)?;
+            ensure_i32_extent("stablehlo.scatter", "updates extent", upd_needed)?;
             writeln!(
                 out,
                 "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {src}[i];"
@@ -713,6 +840,7 @@ fn emit_c_hlo_op(
                 .map(tensor_shape_dims)
                 .unwrap_or_else(|| vec![res_len]);
             let rank = in_dims.len();
+            ensure_i32_extent("stablehlo.transpose", "result extent", res_len)?;
             if rank == 2 && permutation == vec![1, 0] {
                 let (r, c) = (in_dims[0], in_dims[1]);
                 writeln!(out, "    for (int r = 0; r < {r}; ++r) {{")?;
@@ -830,6 +958,20 @@ fn emit_c_hlo_op(
         } => {
             let a = value_ident(module, lhs, names, counter);
             let b = value_ident(module, rhs, names, counter);
+            if dims.lhs_batching_dimensions.is_empty()
+                && dims.rhs_batching_dimensions.is_empty()
+                && ((dims.lhs_contracting_dimensions != [1]
+                    && dims.lhs_contracting_dimensions != [0])
+                    || (dims.rhs_contracting_dimensions != [0]
+                        && dims.rhs_contracting_dimensions != [1]))
+            {
+                bail!(
+                    "stablehlo.dot_general: C99 non-batched emitter requires contracting dims \
+                     in {{[0], [1]}}, got {:?} x {:?}",
+                    dims.lhs_contracting_dimensions,
+                    dims.rhs_contracting_dimensions
+                );
+            }
             match dot_general_plan(module, lhs, rhs, &dims) {
                 DotGeneralPlan::Batched {
                     batch_count,
@@ -840,6 +982,19 @@ fn emit_c_hlo_op(
                     b_idx,
                     c_bs,
                 } => {
+                    ensure_i32_extent("stablehlo.dot_general", "batch_count", batch_count)?;
+                    ensure_i32_extent("stablehlo.dot_general", "m", m)?;
+                    ensure_i32_extent("stablehlo.dot_general", "k", k)?;
+                    ensure_i32_extent("stablehlo.dot_general", "n", n)?;
+                    let mk = m
+                        .checked_mul(k)
+                        .ok_or_else(|| anyhow!("stablehlo.dot_general: m * k overflow"))?;
+                    let kn = k
+                        .checked_mul(n)
+                        .ok_or_else(|| anyhow!("stablehlo.dot_general: k * n overflow"))?;
+                    ensure_i32_extent("stablehlo.dot_general", "lhs extent", mk)?;
+                    ensure_i32_extent("stablehlo.dot_general", "rhs extent", kn)?;
+                    ensure_i32_extent("stablehlo.dot_general", "out extent", res_len)?;
                     writeln!(
                         out,
                         "    for (int batch = 0; batch < {batch_count}; ++batch) {{"
@@ -868,6 +1023,18 @@ fn emit_c_hlo_op(
                     b_idx,
                     ..
                 } => {
+                    ensure_i32_extent("stablehlo.dot_general", "m", m)?;
+                    ensure_i32_extent("stablehlo.dot_general", "k", k)?;
+                    ensure_i32_extent("stablehlo.dot_general", "n", n)?;
+                    let mk = m
+                        .checked_mul(k)
+                        .ok_or_else(|| anyhow!("stablehlo.dot_general: m * k overflow"))?;
+                    let kn = k
+                        .checked_mul(n)
+                        .ok_or_else(|| anyhow!("stablehlo.dot_general: k * n overflow"))?;
+                    ensure_i32_extent("stablehlo.dot_general", "lhs extent", mk)?;
+                    ensure_i32_extent("stablehlo.dot_general", "rhs extent", kn)?;
+                    ensure_i32_extent("stablehlo.dot_general", "out extent", res_len)?;
                     writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                     writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
                     writeln!(out, "            float acc = 0.0f;")?;
@@ -888,6 +1055,18 @@ fn emit_c_hlo_op(
                     packed,
                     b_idx,
                 } => {
+                    ensure_i32_extent("stablehlo.dot_general", "m", m)?;
+                    ensure_i32_extent("stablehlo.dot_general", "k", k)?;
+                    ensure_i32_extent("stablehlo.dot_general", "n", n)?;
+                    let mk = m
+                        .checked_mul(k)
+                        .ok_or_else(|| anyhow!("stablehlo.dot_general: m * k overflow"))?;
+                    let kn = k
+                        .checked_mul(n)
+                        .ok_or_else(|| anyhow!("stablehlo.dot_general: k * n overflow"))?;
+                    ensure_i32_extent("stablehlo.dot_general", "lhs extent", mk)?;
+                    ensure_i32_extent("stablehlo.dot_general", "rhs extent", kn)?;
+                    ensure_i32_extent("stablehlo.dot_general", "out extent", res_len)?;
                     if config.l2_tile_size > 0 {
                         let l2 = config.l2_tile_size;
                         let l1 = config.tile_m.max(1);
@@ -1587,6 +1766,24 @@ fn emit_c_hlo_op(
                     ow,
                     k_dim,
                 } = im2col_params(module, op, inputs[0]);
+                for (key, val, min) in [
+                    ("kh", kh, 1),
+                    ("kw", kw, 1),
+                    ("stride_h", sh, 1),
+                    ("stride_w", sw, 1),
+                    ("pad_h", ph, 0),
+                    ("pad_w", pw, 0),
+                    ("oh", oh, 1),
+                    ("ow", ow, 1),
+                ] {
+                    ensure_i32_attr_range("castforge.im2col", key, val as i64, min)?;
+                }
+                ensure_i32_extent(
+                    "castforge.im2col",
+                    "input extent",
+                    tensor_len(module, inputs[0]),
+                )?;
+                ensure_i32_extent("castforge.im2col", "output extent", res_len)?;
                 writeln!(out, "    for (int b = 0; b < {n}; ++b) {{")?;
                 writeln!(out, "        for (int y = 0; y < {oh}; ++y) {{")?;
                 writeln!(out, "            for (int ox = 0; ox < {ow}; ++ox) {{")?;
@@ -1829,6 +2026,15 @@ fn emit_c_hlo_op(
             ..
         } => {
             let x = value_ident(module, operand, names, counter);
+            for &st in &strides {
+                ensure_i32_attr_range("stablehlo.slice", "strides", st, 1)?;
+            }
+            ensure_i32_extent(
+                "stablehlo.slice",
+                "input extent",
+                tensor_len(module, operand),
+            )?;
+            ensure_i32_extent("stablehlo.slice", "output extent", res_len)?;
             let in_dims = module.values[operand]
                 .ty
                 .as_tensor()
@@ -1997,6 +2203,7 @@ fn emit_c_hlo_op(
                 .as_tensor()
                 .map(tensor_shape_dims)
                 .unwrap_or_else(|| vec![res_len]);
+            ensure_i32_extent("stablehlo.concatenate", "result extent", res_len)?;
             let dim = (dimension.max(0) as usize).min(out_dims.len().saturating_sub(1));
             let outer: usize = out_dims.iter().take(dim).product::<usize>().max(1);
             let out_cat_stride: usize = out_dims.iter().skip(dim).product::<usize>().max(1);
@@ -2044,8 +2251,51 @@ fn emit_c_hlo_op(
             if in_dims.len() == 4 && w_dims.len() == 4 && out_dims.len() == 4 {
                 let (b_sz, ih, iw, ic) = (in_dims[0], in_dims[1], in_dims[2], in_dims[3]);
                 let (kh, kw, w_ic, oc) = (w_dims[0], w_dims[1], w_dims[2], w_dims[3]);
-                let (_, oh, ow, _) = (out_dims[0], out_dims[1], out_dims[2], out_dims[3]);
+                let (out_b, oh, ow, out_c) = (out_dims[0], out_dims[1], out_dims[2], out_dims[3]);
                 let (sh, sw, ph, pw, dh, dw, groups) = conv2d_params(op);
+                if out_b != b_sz {
+                    bail!(
+                        "stablehlo.convolution: C99 NHWC emitter batch mismatch {out_b} != {b_sz}"
+                    );
+                }
+                if out_c != oc {
+                    bail!(
+                        "stablehlo.convolution: C99 NHWC emitter channel mismatch {out_c} != {oc}"
+                    );
+                }
+                if groups == 0 || !ic.is_multiple_of(groups) || !oc.is_multiple_of(groups) {
+                    bail!(
+                        "stablehlo.convolution: feature_group_count={groups} incompatible with \
+                         ic={ic}, oc={oc}"
+                    );
+                }
+                if w_ic != ic / groups {
+                    bail!(
+                        "stablehlo.convolution: C99 NHWC filter ic {w_ic} != ic/groups ({})",
+                        ic / groups
+                    );
+                }
+                for (key, val, min) in [
+                    ("stride_h", sh as i64, 1),
+                    ("stride_w", sw as i64, 1),
+                    ("pad_h", ph as i64, 0),
+                    ("pad_w", pw as i64, 0),
+                    ("dilation_h", dh as i64, 1),
+                    ("dilation_w", dw as i64, 1),
+                ] {
+                    ensure_i32_attr_range("stablehlo.convolution", key, val, min)?;
+                }
+                ensure_i32_extent(
+                    "stablehlo.convolution",
+                    "input extent",
+                    tensor_len(module, lhs),
+                )?;
+                ensure_i32_extent(
+                    "stablehlo.convolution",
+                    "filter extent",
+                    tensor_len(module, rhs),
+                )?;
+                ensure_i32_extent("stablehlo.convolution", "output extent", res_len)?;
                 let g = groups.min(ic.max(1)).min(oc.max(1)).max(1);
                 let ic_g = w_ic.max(1).min((ic / g).max(1));
                 let oc_g = (oc / g).max(1);

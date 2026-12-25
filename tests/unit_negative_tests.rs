@@ -1930,3 +1930,352 @@ fn test_strict_pass_option_parsing_and_dim_bindings() {
         "expected positive dim error, got: {dim_err:#}"
     );
 }
+
+#[test]
+fn test_c99_codegen_and_verify_strict_reject_oob_shapes_and_attrs() {
+    use castforge::codegen::{TargetConfig, emit_c_module, emit_c_module_with_config};
+
+    let ir_bad_cases: &[(&str, &str)] = &[
+        (
+            "im2col_oob",
+            r#"
+module @im2col_oob {
+  func.func @forward(%x: tensor<1x1x1x1xf32>) -> tensor<1xf32> {
+    %y = castforge.im2col %x {oh = 16, ow = 1, kh = 1, kw = 1}
+      : (tensor<1x1x1x1xf32>) -> tensor<1xf32>
+    func.return %y : tensor<1xf32>
+  }
+}
+"#,
+        ),
+        (
+            "im2col_overflow",
+            r#"
+module @im2col_overflow {
+  func.func @forward(%x: tensor<1x1x1x1xf32>) -> tensor<1xf32> {
+    %y = stablehlo.composite %x
+      {name = "castforge.im2col", oh = 4294967296, ow = 4294967296, kh = 2, kw = 2}
+      : (tensor<1x1x1x1xf32>) -> tensor<1xf32>
+    func.return %y : tensor<1xf32>
+  }
+}
+"#,
+        ),
+        (
+            "im2col_neg_pad",
+            r#"
+module @im2col_neg_pad {
+  func.func @forward(%x: tensor<1x1x1x1xf32>) -> tensor<1xf32> {
+    %y = castforge.im2col %x {oh = 1, ow = 1, kh = 1, kw = 1, pad_h = -1}
+      : (tensor<1x1x1x1xf32>) -> tensor<1xf32>
+    func.return %y : tensor<1xf32>
+  }
+}
+"#,
+        ),
+        (
+            "concat_oob",
+            r#"
+module @concat_oob {
+  func.func @forward(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<1xf32> {
+    %y = stablehlo.concatenate %a, %b {dimension = 0}
+      : (tensor<4xf32>, tensor<4xf32>) -> tensor<1xf32>
+    func.return %y : tensor<1xf32>
+  }
+}
+"#,
+        ),
+        (
+            "concat_bad_dim",
+            r#"
+module @concat_bad_dim {
+  func.func @forward(%a: tensor<2xf32>, %b: tensor<2xf32>) -> tensor<4xf32> {
+    %y = stablehlo.concatenate %a, %b {dimension = 3}
+      : (tensor<2xf32>, tensor<2xf32>) -> tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#,
+        ),
+        (
+            "slice_2d_oob",
+            r#"
+module @slice_2d_oob {
+  func.func @forward(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {
+    %y = stablehlo.slice %x
+      {start_indices = [1, 1], limit_indices = [3, 3], strides = [1, 1]}
+      : (tensor<2x2xf32>) -> tensor<2x2xf32>
+    func.return %y : tensor<2x2xf32>
+  }
+}
+"#,
+        ),
+        (
+            "slice_zero_stride",
+            r#"
+module @slice_zero_stride {
+  func.func @forward(%x: tensor<4x4xf32>) -> tensor<2x2xf32> {
+    %y = stablehlo.slice %x
+      {start_indices = [0, 0], limit_indices = [2, 2], strides = [0, 1]}
+      : (tensor<4x4xf32>) -> tensor<2x2xf32>
+    func.return %y : tensor<2x2xf32>
+  }
+}
+"#,
+        ),
+        (
+            "transpose_dim_mismatch",
+            r#"
+module @transpose_dim_mismatch {
+  func.func @forward(%x: tensor<2x4xf32>) -> tensor<2x2xf32> {
+    %y = stablehlo.transpose %x, dims = [1, 0]
+      : (tensor<2x4xf32>) -> tensor<2x2xf32>
+    func.return %y : tensor<2x2xf32>
+  }
+}
+"#,
+        ),
+        (
+            "transpose_dup_perm",
+            r#"
+module @transpose_dup_perm {
+  func.func @forward(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {
+    %y = stablehlo.transpose %x, dims = [0, 0]
+      : (tensor<2x2xf32>) -> tensor<2x2xf32>
+    func.return %y : tensor<2x2xf32>
+  }
+}
+"#,
+        ),
+        (
+            "dot_general_out_oob",
+            r#"
+module @dot_general_out_oob {
+  func.func @forward(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>) -> tensor<1x1xf32> {
+    %y = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<1x1xf32>
+    func.return %y : tensor<1x1xf32>
+  }
+}
+"#,
+        ),
+        (
+            "dot_general_k_mismatch",
+            r#"
+module @dot_general_k_mismatch {
+  func.func @forward(%a: tensor<2x3xf32>, %b: tensor<5x4xf32>) -> tensor<2x4xf32> {
+    %y = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<2x3xf32>, tensor<5x4xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#,
+        ),
+        (
+            "scatter_res_mismatch",
+            r#"
+module @scatter_res_mismatch {
+  func.func @forward(
+    %tbl: tensor<3x4xf32>,
+    %idx: tensor<2xf32>,
+    %upd: tensor<2x4xf32>
+  ) -> tensor<1x4xf32> {
+    %y = "stablehlo.scatter"(%tbl, %idx, %upd)
+      : (tensor<3x4xf32>, tensor<2xf32>, tensor<2x4xf32>) -> tensor<1x4xf32>
+    func.return %y : tensor<1x4xf32>
+  }
+}
+"#,
+        ),
+        (
+            "dequant_len_mismatch",
+            r#"
+module @dequant_len_mismatch {
+  func.func @forward(%x: tensor<2xf32>) -> tensor<8xf32> {
+    %y = stablehlo.uniform_dequantize %x : (tensor<2xf32>) -> tensor<8xf32>
+    func.return %y : tensor<8xf32>
+  }
+}
+"#,
+        ),
+    ];
+
+    let cfg = TargetConfig::default();
+    for &(label, src) in ir_bad_cases {
+        let m = parse_mlir(src).unwrap_or_else(|e| panic!("failed to parse {label}: {e}"));
+        assert!(
+            m.verify_strict().is_err(),
+            "verify_strict should reject {label}"
+        );
+        assert!(
+            emit_c_module(&m).is_err(),
+            "emit_c_module should reject {label}"
+        );
+        assert!(
+            emit_c_module_with_config(&m, &cfg).is_err(),
+            "emit_c_module_with_config should reject {label}"
+        );
+    }
+
+    // Layout-specific checks: NCHW conv & gather/scatter are valid at IR level,
+    // while C99 codegen rejects incompatible layouts / extents / i32-overflowing attrs.
+    let nchw_conv = r#"
+module @nchw_conv {
+  func.func @forward(
+    %x: tensor<1x3x8x8xf32>,
+    %w: tensor<4x3x3x3xf32>
+  ) -> tensor<1x4x6x6xf32> {
+    %y = stablehlo.convolution %x, %w
+      {window_strides = [1, 1], padding = [0, 0, 0, 0]}
+      : (tensor<1x3x8x8xf32>, tensor<4x3x3x3xf32>) -> tensor<1x4x6x6xf32>
+    func.return %y : tensor<1x4x6x6xf32>
+  }
+}
+"#;
+    let m_nchw = parse_mlir(nchw_conv).expect("parse nchw conv");
+    assert!(
+        m_nchw.verify_strict().is_ok(),
+        "verify_strict must allow layout-agnostic NCHW convolution"
+    );
+    assert!(
+        emit_c_module(&m_nchw).is_err(),
+        "C99 NHWC emitter must reject NCHW convolution"
+    );
+
+    let c99_bad_cases: &[(&str, &str)] = &[
+        (
+            "gather_res_oob",
+            r#"
+module @gather_res_oob {
+  func.func @forward(%tbl: tensor<3x4xf32>, %idx: tensor<2xf32>) -> tensor<1xf32> {
+    %y = "stablehlo.gather"(%tbl, %idx) {slice_sizes = array<i64: 1, 4>}
+      : (tensor<3x4xf32>, tensor<2xf32>) -> tensor<1xf32>
+    func.return %y : tensor<1xf32>
+  }
+}
+"#,
+        ),
+        (
+            "gather_idx_short",
+            r#"
+module @gather_idx_short {
+  func.func @forward(%tbl: tensor<3x4xf32>, %idx: tensor<1xf32>) -> tensor<4x4xf32> {
+    %y = "stablehlo.gather"(%tbl, %idx) {slice_sizes = array<i64: 1, 4>}
+      : (tensor<3x4xf32>, tensor<1xf32>) -> tensor<4x4xf32>
+    func.return %y : tensor<4x4xf32>
+  }
+}
+"#,
+        ),
+        (
+            "scatter_upd_short",
+            r#"
+module @scatter_upd_short {
+  func.func @forward(
+    %tbl: tensor<3x4xf32>,
+    %idx: tensor<2xf32>,
+    %upd: tensor<1x2xf32>
+  ) -> tensor<3x4xf32> {
+    %y = "stablehlo.scatter"(%tbl, %idx, %upd)
+      : (tensor<3x4xf32>, tensor<2xf32>, tensor<1x2xf32>) -> tensor<3x4xf32>
+    func.return %y : tensor<3x4xf32>
+  }
+}
+"#,
+        ),
+        (
+            "conv_4d_ic_mismatch",
+            r#"
+module @conv_4d_ic_mismatch {
+  func.func @forward(
+    %lhs: tensor<1x4x4x4xf32>,
+    %rhs: tensor<1x1x2x4xf32>
+  ) -> tensor<1x4x4x4xf32> {
+    %y = stablehlo.convolution %lhs, %rhs
+      {window_strides = [1, 1], padding = [0, 0]}
+      : (tensor<1x4x4x4xf32>, tensor<1x1x2x4xf32>) -> tensor<1x4x4x4xf32>
+    func.return %y : tensor<1x4x4x4xf32>
+  }
+}
+"#,
+        ),
+        (
+            "conv_stride_i32_overflow",
+            r#"
+module @conv_stride_i32_overflow {
+  func.func @forward(
+    %lhs: tensor<1x4x4x2xf32>,
+    %rhs: tensor<1x1x2x2xf32>
+  ) -> tensor<1x1x1x2xf32> {
+    %y = stablehlo.convolution %lhs, %rhs
+      {stride_h = 3000000000, stride_w = 1, pad_h = 0, pad_w = 0}
+      : (tensor<1x4x4x2xf32>, tensor<1x1x2x2xf32>) -> tensor<1x1x1x2xf32>
+    func.return %y : tensor<1x1x1x2xf32>
+  }
+}
+"#,
+        ),
+        (
+            "dot_general_axis_2_nonbatched",
+            r#"
+module @dot_general_axis_2_nonbatched {
+  func.func @forward(%a: tensor<2x2x2xf32>, %b: tensor<2x2x2xf32>) -> tensor<2x2x2x2xf32> {
+    %y = stablehlo.dot_general %a, %b, contracting_dims = [2] x [0]
+      : (tensor<2x2x2xf32>, tensor<2x2x2xf32>) -> tensor<2x2x2x2xf32>
+    func.return %y : tensor<2x2x2x2xf32>
+  }
+}
+"#,
+        ),
+        (
+            "call_arg_len_mismatch",
+            r#"
+module @call_arg_len_mismatch {
+  func.func @callee(%a: tensor<8xf32>) -> tensor<8xf32> {
+    func.return %a : tensor<8xf32>
+  }
+  func.func @main(%x: tensor<2xf32>) -> tensor<8xf32> {
+    %y = func.call @callee(%x) : (tensor<2xf32>) -> tensor<8xf32>
+    func.return %y : tensor<8xf32>
+  }
+}
+"#,
+        ),
+        (
+            "call_res_len_mismatch",
+            r#"
+module @call_res_len_mismatch {
+  func.func @callee(%a: tensor<8xf32>) -> tensor<8xf32> {
+    func.return %a : tensor<8xf32>
+  }
+  func.func @main(%x: tensor<8xf32>) -> tensor<2xf32> {
+    %y = func.call @callee(%x) : (tensor<8xf32>) -> tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#,
+        ),
+        (
+            "return_len_mismatch",
+            r#"
+module @return_len_mismatch {
+  func.func @main(%x: tensor<8xf32>) -> tensor<2xf32> {
+    func.return %x : tensor<8xf32>
+  }
+}
+"#,
+        ),
+    ];
+
+    for &(label, src) in c99_bad_cases {
+        let m = parse_mlir(src).unwrap_or_else(|e| panic!("failed to parse {label}: {e}"));
+        assert!(
+            emit_c_module(&m).is_err(),
+            "emit_c_module should reject {label}"
+        );
+        assert!(
+            emit_c_module_with_config(&m, &cfg).is_err(),
+            "emit_c_module_with_config should reject {label}"
+        );
+    }
+}
