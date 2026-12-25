@@ -9,7 +9,7 @@ optimizer, and multi-target code generator written in pure Rust.
 
 1. **Dual-Plane Intermediate Representation (`Module` + `TensorStore`)**
    CastForge separates symbolic graph topology from bulk model parameters inside
-   [`castforge::ir::Module`](../src/ir/mlir.rs):
+   [`castforge::ir::Module`](../crates/castforge-ir/src/mlir.rs):
    - **Compute Graph Plane**: Arena-allocated (`slotmap::SlotMap`) SSA operations (`OpId`), values
      (`ValueId`), basic blocks (`BlockId`), and regions (`RegionId`).
    - **Weight Plane (`TensorStore`)**: Dedicated storage holding `f32` buffers, quantized `i8`
@@ -25,8 +25,9 @@ optimizer, and multi-target code generator written in pure Rust.
 
 3. **Composable Pipeline Stages (`Translator` & `PassManager`)**
    Every importer, pass, lowering step, visualizer, and code generator implements the unified
-   [`Translator`](../src/ir/translator.rs) interface over `Payload` (`Text`, `Bytes`, `Ir`),
-   allowing stages to be composed in-memory (`TranslatorChain`) or across Unix pipes.
+   [`Translator`](../crates/castforge-ir/src/translator.rs) interface over `Payload`
+   (`Text`, `Bytes`, `Ir`), allowing stages to be composed in-memory (`TranslatorChain`) or across
+   Unix pipes.
 
 ---
 
@@ -83,10 +84,11 @@ optimizer, and multi-target code generator written in pure Rust.
 
 ## 3. Codebase Organization
 
-- **Core IR ([`src/ir/`](../src/ir))**: `Module` arena (`mlir.rs`), `StableHloOp` dialect views
-  (`stablehlo.rs`), MLIR parser/printer (`parser.rs`, `printer.rs`), `TensorStore`
-  (`tensor_store.rs`), `LoopModule` (`loops.rs`), visualizers (`viz.rs`), and
-  ONNX/GGUF/SafeTensors/HF formats (`formats/`).
+- **Core IR ([`crates/castforge-ir/src/`](../crates/castforge-ir/src) & [`src/ir/`](../src/ir))**:
+  `Module` arena (`mlir.rs`), `StableHloOp` dialect views (`stablehlo.rs`), MLIR parser/printer
+  (`parser/`, `printer.rs`), `TensorStore` (`tensor_store.rs`), `LoopModule` (`loops.rs`),
+  `Translator` (`translator.rs`), ONNX/GGUF/SafeTensors/HF formats (`formats/`), plus crate
+  re-exports (`src/ir/mod.rs`) and visualizers (`src/ir/viz.rs`).
 - **Passes ([`src/passes/`](../src/passes))**: `PassRegistry`, `PassManager`, structured
   `PassTelemetry`, `O1`/`O2`/`O3` presets (`registry/`), and 10 domain pass packages
   (`canonicalize`, `shapes`, `weights`, `quantize`, `fuse`, `memory`, `distributed`, `loops`,
@@ -101,7 +103,7 @@ optimizer, and multi-target code generator written in pure Rust.
 
 ---
 
-## 4. Dual-Plane IR Design (`src/ir/`)
+## 4. Dual-Plane IR Design (`crates/castforge-ir/src/`)
 
 ### 4.1 SSA Compute Graph (`mlir.rs`)
 - **SlotMap Arenas**: Operations (`OpId`), SSA values (`ValueId`), blocks (`BlockId`), and regions
@@ -143,7 +145,7 @@ optimizer, and multi-target code generator written in pure Rust.
 
 ## 6. Loop IR & Multi-Target Code Generation (`src/codegen/`)
 
-### 6.1 Imperative Loop IR (`src/ir/loops.rs`, `src/passes/loops/`)
+### 6.1 Imperative Loop IR (`crates/castforge-ir/src/loops.rs`, `src/passes/loops/`)
 `lower_to_loop_ir` converts tensor operations into `LoopKernel`s composed of `LoopStmt` nodes
 (`For`, `Alloc`, `Assign`, `Comment`) annotated with `Parallel`, `Vectorize(width)`, `Unroll(n)`,
 and `SimdIsa`. `OptimizeLoopIrPass` performs loop fusion, fission, interchange, parallel collapse,

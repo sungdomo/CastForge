@@ -790,8 +790,9 @@ module @xss {
 
 #[test]
 fn test_phase3_catalog_registry_and_docs_parity() {
-    use castforge::passes::pass_catalog;
-    use std::collections::BTreeSet;
+    use castforge::passes::{PassOptions, pass_catalog};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
 
     let reg = PassRegistry::with_builtin_passes();
     let reg_names: BTreeSet<String> = reg.list().map(|(n, _)| n.to_string()).collect();
@@ -800,13 +801,271 @@ fn test_phase3_catalog_registry_and_docs_parity() {
     assert_eq!(reg_names, cat_names);
 
     let passes_md = include_str!("../docs/PASSES.md");
-    for name in &cat_names {
-        let needle = format!("`{name}`");
+    let design_md = include_str!("../docs/DESIGN.md");
+
+    // 1. Bidirectional pass parity between PassRegistry and docs/PASSES.md sections.
+    let mut doc_passes = BTreeSet::new();
+    let mut doc_options: Vec<(String, String, String)> = Vec::new();
+    let lines: Vec<&str> = passes_md.lines().collect();
+    let mut i = 0;
+    let mut current_passes: Vec<String> = Vec::new();
+    let mut in_pass_sections = false;
+    let mut in_leaf_section = false;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if line.starts_with("## 1.") {
+            in_pass_sections = true;
+        }
+        if !in_pass_sections {
+            i += 1;
+            continue;
+        }
+        if trimmed == "### Leaf Passes" {
+            in_leaf_section = true;
+            current_passes.clear();
+            i += 1;
+            continue;
+        }
+        if in_leaf_section {
+            if trimmed.is_empty() || trimmed == "---" || trimmed.starts_with('#') {
+                in_leaf_section = false;
+            } else {
+                for tok in extract_backtick_tokens(trimmed) {
+                    doc_passes.insert(tok);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("- **")
+            && let Some(bold_end) = rest.find("**")
+        {
+            let bold = &rest[..bold_end];
+            let head = bold.split('(').next().unwrap_or(bold);
+            let names = extract_backtick_tokens(head);
+            if !names.is_empty() {
+                for n in &names {
+                    doc_passes.insert(n.clone());
+                }
+                current_passes = names;
+            }
+        } else if let Some(opts_start) = line.strip_prefix("  - *Options*:") {
+            let mut full = opts_start.trim().to_string();
+            while i + 1 < lines.len()
+                && lines[i + 1].starts_with("    ")
+                && !lines[i + 1].trim_start().starts_with("- *")
+            {
+                i += 1;
+                full.push(' ');
+                full.push_str(lines[i].trim());
+            }
+            let (target_pass, opts_body) = if let Some((before, after)) = full.split_once("(for ") {
+                let target = extract_backtick_tokens(after)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                (target, before)
+            } else {
+                (
+                    current_passes.first().cloned().unwrap_or_default(),
+                    full.as_str(),
+                )
+            };
+            if !target_pass.is_empty() && target_pass != "optimize-loop-ir" {
+                for span in extract_backtick_tokens(opts_body) {
+                    for part in span.split(',') {
+                        if let Some((k, raw_v)) = part.split_once('=') {
+                            let sample = sample_option_value(raw_v);
+                            doc_options.push((target_pass.clone(), k.trim().to_string(), sample));
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // `optimize-loop-ir` is the standalone Loop IR optimizer, not a graph pass in PassRegistry.
+    doc_passes.remove("optimize-loop-ir");
+    assert_eq!(
+        doc_passes, reg_names,
+        "docs/PASSES.md pass listings drifted from PassRegistry"
+    );
+
+    // 2. Validate every documented pass option through PassRegistry::create_pass.
+    assert!(
+        doc_options.len() >= 60,
+        "expected >= 60 documented pass options, parsed {}",
+        doc_options.len()
+    );
+    for (pass_name, key, val) in &doc_options {
+        let mut opts = PassOptions::new();
+        opts.insert(key.clone(), val.clone());
         assert!(
-            passes_md.contains(&needle),
-            "docs/PASSES.md missing catalog pass {needle}"
+            reg.create_pass(pass_name, &opts).is_ok(),
+            "PassRegistry::create_pass rejected documented option `{pass_name}({key}={val})`"
         );
     }
+    let newly_cataloged = [
+        ("quantize", "hadamard", "true"),
+        ("schedule-loops", "collapse", "true"),
+        ("schedule-loops", "skew", "true"),
+        ("schedule-loops", "factor", "4"),
+        ("schedule-loops", "prefetch", "2"),
+        ("schedule-loops", "split_k", "2"),
+        ("verify-ir", "tol", "1e-4"),
+        ("normalize-ir", "annotate_op", "add:k=v"),
+    ];
+    for (pass_name, key, val) in newly_cataloged {
+        let mut opts = PassOptions::new();
+        opts.insert(key.to_string(), val.to_string());
+        assert!(
+            reg.create_pass(pass_name, &opts).is_ok(),
+            "expected `{pass_name}({key}={val})` to be accepted"
+        );
+    }
+
+    // 3. Verify Domain Overview leaf pass counts match registered leaf passes.
+    let mut expected_by_pkg: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut registered_leaf_total = 0usize;
+    for entry in &pass_catalog().pass {
+        if entry.tier == "preset" {
+            continue;
+        }
+        let pass = reg
+            .create_pass(&entry.name, &PassOptions::new())
+            .expect("create builtin pass");
+        if !pass.is_composite() {
+            registered_leaf_total += 1;
+            let pkg = match entry.family.as_str() {
+                "canonicalize" | "cse" | "dce" | "fold_views" | "simplify_algebraic" => {
+                    "canonicalize/"
+                }
+                "specialize_shapes" => "shapes/",
+                "fold_weights" | "merge_weights" => "weights/",
+                "quantize" => "quantize/",
+                "fuse" | "fuse_attention" | "fuse_elementwise" | "fuse_gemm" | "fuse_norm" => {
+                    "fuse/"
+                }
+                "optimize_memory" => "memory/",
+                "shard_distributed" => "distributed/",
+                "schedule_loops" => "loops/",
+                "normalize_ir" | "verify_ir" => "normalize/",
+                other => panic!("unexpected leaf pass family `{other}` for `{}`", entry.name),
+            };
+            *expected_by_pkg.entry(pkg).or_default() += 1;
+        }
+    }
+
+    let mut table_leaf_total = 0usize;
+    let mut table_rows = 0usize;
+    let mut in_overview = false;
+    for line in passes_md.lines() {
+        let t = line.trim();
+        if t == "## Domain Overview" {
+            in_overview = true;
+            continue;
+        }
+        if in_overview && t == "---" {
+            break;
+        }
+        if in_overview && t.starts_with('|') {
+            let cols: Vec<&str> = t.split('|').map(str::trim).collect();
+            if cols.len() >= 5 && cols[1].parse::<usize>().is_ok() {
+                table_rows += 1;
+                let pkg = extract_backtick_tokens(cols[2])
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let count = if cols[4] == "—" || cols[4] == "-" {
+                    0
+                } else {
+                    cols[4]
+                        .parse::<usize>()
+                        .unwrap_or_else(|e| panic!("invalid leaf count `{}`: {e}", cols[4]))
+                };
+                let expected = expected_by_pkg.get(pkg.as_str()).copied().unwrap_or(0);
+                assert_eq!(
+                    count, expected,
+                    "Domain Overview leaf count mismatch for `{pkg}`"
+                );
+                table_leaf_total += count;
+            }
+        }
+    }
+    assert_eq!(table_rows, 11, "expected 11 rows in Domain Overview table");
+    assert_eq!(table_leaf_total, registered_leaf_total);
+
+    // 4. Verify every relative link in docs/PASSES.md and docs/DESIGN.md resolves.
+    let docs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    for (doc_name, content, min_links) in [
+        ("docs/PASSES.md", passes_md, 2usize),
+        ("docs/DESIGN.md", design_md, 6usize),
+    ] {
+        let links = extract_relative_md_links(content);
+        assert!(
+            links.len() >= min_links,
+            "expected >= {min_links} relative links in {doc_name}, found {}",
+            links.len()
+        );
+        for rel in links {
+            let resolved = docs_dir.join(&rel);
+            assert!(
+                resolved.exists(),
+                "broken relative link `{rel}` in {doc_name} (resolved: {})",
+                resolved.display()
+            );
+        }
+    }
+}
+
+fn extract_backtick_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('`') {
+        rest = &rest[start + 1..];
+        if let Some(end) = rest.find('`') {
+            out.push(rest[..end].to_string());
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn sample_option_value(raw: &str) -> String {
+    let first = raw.split('|').next().unwrap_or(raw).trim();
+    match first {
+        "val" | "N" => "1".to_string(),
+        "..." => "add".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn extract_relative_md_links(md: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = md;
+    while let Some(idx) = rest.find("](") {
+        rest = &rest[idx + 2..];
+        if let Some(end) = rest.find(')') {
+            let target = rest[..end].trim();
+            let path_part = target.split('#').next().unwrap_or("").trim();
+            if !path_part.is_empty()
+                && !path_part.starts_with("http://")
+                && !path_part.starts_with("https://")
+                && !path_part.starts_with("mailto:")
+            {
+                out.push(path_part.to_string());
+            }
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 #[test]
