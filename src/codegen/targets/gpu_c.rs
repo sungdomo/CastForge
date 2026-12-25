@@ -2,7 +2,8 @@
 //! Apple Metal Shading Language (`.metal`), and Khronos OpenCL C (`.cl`).
 
 use crate::codegen::targets::loop_emit::{
-    LoopDialect, emit_c_family_loop_stmt, emit_half_conversion_helpers, target_type_name,
+    LoopDialect, emit_c_family_loop_stmt, emit_half_conversion_helpers,
+    estimate_loop_module_output_capacity, target_type_name,
 };
 use crate::codegen::{
     LoopDType, LoopKernel, LoopModule, LoopStmt, TargetConfig, try_lower_to_loop_ir,
@@ -285,7 +286,7 @@ fn emit_gpu_c_from_loop_ir(
     let need_stdint = spec.emit_stdint_and_string_includes
         && loop_mod.kernels.iter().any(|k| k.uses_int_or_half_types());
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(estimate_loop_module_output_capacity(loop_mod));
     for line in spec.header_lines {
         writeln!(out, "{line}")?;
     }

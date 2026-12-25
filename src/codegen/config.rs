@@ -5,6 +5,7 @@ use crate::ir::{Attribute, Dim, Module, Operation, TensorType, ValueId};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt::Write;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodegenTarget {
@@ -381,57 +382,118 @@ pub(crate) fn sanitize_ident(raw: &str) -> String {
     }
 }
 
-/// Formats an `f32` literal safely for C99 output (preserving small magnitudes, `NAN`, and
-/// `INFINITY`).
-pub fn format_c_f32(v: f32) -> String {
+/// Writes an `f32` literal safely for C99 output (preserving small magnitudes, `-0.0`, `NAN`,
+/// and `INFINITY`) directly into `out` without intermediate heap allocations.
+pub fn write_c_f32<W: Write + ?Sized>(out: &mut W, v: f32) -> std::fmt::Result {
     if v.is_nan() {
-        "NAN".to_string()
+        out.write_str("NAN")
     } else if v.is_infinite() {
         if v.is_sign_negative() {
-            "(-INFINITY)".to_string()
+            out.write_str("(-INFINITY)")
         } else {
-            "INFINITY".to_string()
+            out.write_str("INFINITY")
         }
     } else if v == 0.0 {
         if v.is_sign_negative() {
-            "(-0.0f)".to_string()
+            out.write_str("(-0.0f)")
         } else {
-            "0.0f".to_string()
+            out.write_str("0.0f")
         }
     } else {
-        format!("{v:?}f")
+        write!(out, "{v:?}f")
+    }
+}
+
+/// Formats an `f32` literal safely for C99 output (preserving small magnitudes, `NAN`, and
+/// `INFINITY`).
+pub fn format_c_f32(v: f32) -> String {
+    let mut out = String::with_capacity(16);
+    let _ = write_c_f32(&mut out, v);
+    out
+}
+
+/// Writes an `f32` literal safely for Rust output (`f32::NAN`, `f32::INFINITY`,
+/// `f32::NEG_INFINITY`, or `{v:?}_f32`) directly into `out` without intermediate heap
+/// allocations.
+pub fn write_rust_f32<W: Write + ?Sized>(out: &mut W, v: f32) -> std::fmt::Result {
+    if v.is_nan() {
+        out.write_str("f32::NAN")
+    } else if v.is_infinite() {
+        if v.is_sign_negative() {
+            out.write_str("f32::NEG_INFINITY")
+        } else {
+            out.write_str("f32::INFINITY")
+        }
+    } else {
+        write!(out, "{v:?}_f32")
     }
 }
 
 /// Formats an `f32` literal safely for Rust output (`f32::NAN`, `f32::INFINITY`,
 /// `f32::NEG_INFINITY`, or `{v:?}_f32`).
 pub fn format_rust_f32(v: f32) -> String {
+    let mut out = String::with_capacity(20);
+    let _ = write_rust_f32(&mut out, v);
+    out
+}
+
+/// Writes an `f32` literal safely for WGSL output directly into `out` without intermediate heap
+/// allocations.
+pub fn write_wgsl_f32<W: Write + ?Sized>(out: &mut W, v: f32) -> std::fmt::Result {
     if v.is_nan() {
-        "f32::NAN".to_string()
+        out.write_str("0.0")
     } else if v.is_infinite() {
         if v.is_sign_negative() {
-            "f32::NEG_INFINITY".to_string()
+            out.write_str("-3.4028235e38")
         } else {
-            "f32::INFINITY".to_string()
+            out.write_str("3.4028235e38")
         }
     } else {
-        format!("{v:?}_f32")
+        write!(out, "{v:?}")
     }
 }
 
 /// Formats an `f32` literal safely for WGSL output.
 pub fn format_wgsl_f32(v: f32) -> String {
-    if v.is_nan() {
-        "0.0".to_string()
-    } else if v.is_infinite() {
-        if v.is_sign_negative() {
-            "-3.4028235e38".to_string()
-        } else {
-            "3.4028235e38".to_string()
+    let mut out = String::with_capacity(16);
+    let _ = write_wgsl_f32(&mut out, v);
+    out
+}
+
+pub(crate) fn estimate_module_output_capacity(module: &Module) -> usize {
+    const MAX_OUTPUT_CAPACITY_ESTIMATE: usize = 16 * 1024 * 1024;
+    let mut inline_const_elems = 0usize;
+    for op in module.ops.values() {
+        if op.name.dialect != "stablehlo" || op.name.name != "constant" {
+            continue;
         }
-    } else {
-        format!("{v:?}")
+        let Some(&res_val) = op.results.first() else {
+            continue;
+        };
+        let len = tensor_len(module, res_val);
+        if len > MAX_INLINE_CONST_ELEMS {
+            continue;
+        }
+        if let Some(attr) = op.attributes.get("value") {
+            if splat_f32_attr(attr).is_some() {
+                continue;
+            }
+            if let Attribute::TensorRef { key, .. } = attr
+                && matches!(
+                    module.tensor_store.get(key).map(|e| &e.backing),
+                    Some(crate::ir::TensorBacking::SplatF32(_))
+                )
+            {
+                continue;
+            }
+        }
+        inline_const_elems = inline_const_elems.saturating_add(len);
     }
+    inline_const_elems
+        .saturating_mul(16)
+        .saturating_add(module.ops.len().saturating_mul(256))
+        .saturating_add(4096)
+        .min(MAX_OUTPUT_CAPACITY_ESTIMATE)
 }
 
 pub(crate) fn sanitize_label(raw: &str) -> String {
