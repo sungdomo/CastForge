@@ -1611,7 +1611,7 @@ mod tests {
         assert_eq!(module.tensor_store.len(), 2);
 
         // Roundtrip through export_gguf_bytes must also succeed.
-        let exported = export_gguf_bytes(&module).unwrap();
+        let exported = export_gguf_bytes(&module).expect("export valid GGUF");
         let reimported = import_gguf_bytes(&exported).expect("re-import exported GGUF");
         assert_eq!(reimported.tensor_store.len(), 2);
     }

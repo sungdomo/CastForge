@@ -1242,12 +1242,19 @@ fn test_phase5_parser_strict_verifier_element_limit_and_pass_options() {
     let _ = call_id;
     assert!(bad_call.verify_strict().is_err());
 
-    // 3. Configurable MAX_TENSOR_ELEMENTS
-    let orig_limit = TensorType::max_tensor_elements();
-    TensorType::set_max_tensor_elements(16);
-    assert!(parse_type("tensor<4x5xf32>", 1).is_err());
-    TensorType::set_max_tensor_elements(orig_limit);
-    assert!(parse_type("tensor<4x5xf32>", 1).is_ok());
+    // 3. Configurable MAX_TENSOR_ELEMENTS (keep >= 100_000 so parallel tests parsing
+    //    `tensor<100000xf32>` do not race on the process-global limit)
+    struct MaxElementsGuard(i64);
+    impl Drop for MaxElementsGuard {
+        fn drop(&mut self) {
+            TensorType::set_max_tensor_elements(self.0);
+        }
+    }
+    let guard = MaxElementsGuard(TensorType::max_tensor_elements());
+    TensorType::set_max_tensor_elements(1_000_000);
+    assert!(parse_type("tensor<2000x1000xf32>", 1).is_err());
+    drop(guard);
+    assert!(parse_type("tensor<2000x1000xf32>", 1).is_ok());
 
     // 4. Per-pass option validation rejects cross-pass options
     let reg = PassRegistry::with_builtin_passes();
