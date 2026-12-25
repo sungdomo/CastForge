@@ -31,6 +31,8 @@ jobs:
       - name: Build release artifacts
         run: cargo build --locked --release --workspace --target ${{ matrix.target }}
       - name: Package Unix archive
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/castforge dist/
@@ -42,7 +44,7 @@ jobs:
           cp include/castforge.h dist/
           cp bindings/python/castforge.py dist/
           cp README.md LICENSE-MIT LICENSE-APACHE dist/
-          ARCHIVE="castforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz"
+          ARCHIVE="castforge-${RELEASE_TAG}-${{ matrix.target }}.tar.gz"
           tar -czf "$ARCHIVE" -C dist .
           shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
       - name: Upload build artifact
@@ -60,10 +62,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify tag matches Cargo.toml version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           PKG_VER=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
-          if [ "v${PKG_VER}" != "${{ github.ref_name }}" ]; then
-            echo "Tag ${{ github.ref_name }} does not match Cargo.toml v${PKG_VER}"
+          if [ "v${PKG_VER}" != "$RELEASE_TAG" ]; then
+            printf 'Tag %s does not match Cargo.toml v%s\n' "$RELEASE_TAG" "$PKG_VER"
             exit 1
           fi
       - name: Download release artifacts
