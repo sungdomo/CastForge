@@ -718,3 +718,127 @@ fn test_cli_fuzzy_suggestions_and_function_listing() {
         String::from_utf8_lossy(&multi.stderr)
     );
 }
+
+#[test]
+fn test_cli_profile_and_viz_reports_accuracy() {
+    let call_sccp = repo_file("examples/call_and_sccp.mlir");
+    let call_sccp_s = call_sccp.to_str().expect("call_and_sccp path utf8");
+    let surgery = repo_file("examples/weight_surgery.mlir");
+    let surgery_s = surgery.to_str().expect("weight_surgery path utf8");
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama_block path utf8");
+
+    // 1. call_and_sccp.mlir: 128 FLOPs (no double counting) + func.call(@scale_and_bias) row
+    let prof_call = run_cli(&["profile", call_sccp_s], None);
+    assert!(
+        prof_call.status.success(),
+        "profile call_and_sccp failed: {}",
+        String::from_utf8_lossy(&prof_call.stderr)
+    );
+    let call_out = String::from_utf8_lossy(&prof_call.stdout);
+    assert!(call_out.contains("Total FLOPs: 128"), "got:\n{call_out}");
+    assert!(!call_out.contains("Total FLOPs: 192"), "got:\n{call_out}");
+    assert!(
+        call_out.contains("func.call(@scale_and_bias)"),
+        "got:\n{call_out}"
+    );
+    assert!(call_out.contains("%called"), "got:\n{call_out}");
+    assert!(call_out.contains("Latency"), "got:\n{call_out}");
+
+    // 2. weight_surgery.mlir -p quantize-weights: +120 B traffic regression
+    let prof_surg = run_cli(&["profile", surgery_s, "-p", "quantize-weights"], None);
+    assert!(
+        prof_surg.status.success(),
+        "profile weight_surgery failed: {}",
+        String::from_utf8_lossy(&prof_surg.stderr)
+    );
+    let surg_out = String::from_utf8_lossy(&prof_surg.stdout);
+    assert!(
+        surg_out.contains("Memory Traffic Increase: +120 B"),
+        "got:\n{surg_out}"
+    );
+    assert!(surg_out.contains("regression"), "got:\n{surg_out}");
+    assert!(
+        !surg_out.contains("0 B (0.0% reduction)"),
+        "got:\n{surg_out}"
+    );
+
+    // 3. Constant-foldable module with -p fold-constants,dce -> empty-state note, not 1.00x
+    let foldable = concat!(
+        "module @fold_all {\n",
+        "  func.func @main() -> tensor<4xf32> {\n",
+        "    %a = stablehlo.constant dense<2.0> : tensor<4xf32>\n",
+        "    %b = stablehlo.constant dense<3.0> : tensor<4xf32>\n",
+        "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+        "    func.return %c : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let prof_fold = run_cli(
+        &["profile", "-", "-p", "fold-constants,dce"],
+        Some(foldable),
+    );
+    assert!(
+        prof_fold.status.success(),
+        "profile fold_all failed: {}",
+        String::from_utf8_lossy(&prof_fold.stderr)
+    );
+    let fold_out = String::from_utf8_lossy(&prof_fold.stdout);
+    assert!(
+        fold_out.contains("no runtime compute or memory operations"),
+        "got:\n{fold_out}"
+    );
+    assert!(
+        fold_out.contains("all compute eliminated"),
+        "got:\n{fold_out}"
+    );
+    assert!(
+        !fold_out.contains("Est. Speedup: 1.00x"),
+        "got:\n{fold_out}"
+    );
+
+    // 4. Already metadata-only module (0 -> 0 latency) reports 1.00x speedup and 0 B change
+    let meta_only = concat!(
+        "module @meta_only {\n",
+        "  func.func @main() -> tensor<4xf32> {\n",
+        "    %a = stablehlo.constant dense<5.0> : tensor<4xf32>\n",
+        "    func.return %a : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let prof_meta = run_cli(&["profile", "-", "-p", "dce"], Some(meta_only));
+    assert!(prof_meta.status.success());
+    let meta_out = String::from_utf8_lossy(&prof_meta.stdout);
+    assert!(
+        meta_out.contains("Memory Traffic Delta: 0 B (0.0% change)"),
+        "got:\n{meta_out}"
+    );
+    assert!(meta_out.contains("Est. Speedup: 1.00x"), "got:\n{meta_out}");
+
+    // 5. llama_block.mlir -p O2 Mermaid & DOT distinguish all 4 composites + category styles
+    let mmd_res = run_cli(&["viz", llama_s, "-p", "O2", "--format", "mermaid"], None);
+    assert!(mmd_res.status.success());
+    let mmd = String::from_utf8_lossy(&mmd_res.stdout);
+    for expected in [
+        "%norm = stablehlo.composite (castforge.fused_residual_rmsnorm)",
+        "%q = stablehlo.composite (castforge.fused_rope)",
+        "%attn = stablehlo.composite (castforge.fused_attention)",
+        "%ffn = stablehlo.composite (castforge.fused_gated_mlp)",
+        "classDef composite",
+    ] {
+        assert!(mmd.contains(expected), "missing {expected} in:\n{mmd}");
+    }
+
+    let dot_res = run_cli(&["viz", llama_s, "-p", "O2", "--format", "dot"], None);
+    assert!(dot_res.status.success());
+    let dot = String::from_utf8_lossy(&dot_res.stdout);
+    for expected in [
+        "%norm = stablehlo.composite (castforge.fused_residual_rmsnorm)",
+        "%q = stablehlo.composite (castforge.fused_rope)",
+        "%attn = stablehlo.composite (castforge.fused_attention)",
+        "%ffn = stablehlo.composite (castforge.fused_gated_mlp)",
+        "fillcolor=\"#dcfce7\"",
+    ] {
+        assert!(dot.contains(expected), "missing {expected} in:\n{dot}");
+    }
+}

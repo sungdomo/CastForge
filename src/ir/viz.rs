@@ -2,9 +2,9 @@
 //! Pass Timeline Debugger) and IR snapshot diffing translators (`castforge::ir::viz`).
 
 use crate::codegen::{MemoryPlan, build_memory_plan};
-use crate::ir::{Module, OpId, ValueDef, ValueId, print_mlir};
+use crate::ir::{Attribute, BlockId, Module, OpId, ValueDef, ValueId, print_mlir};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +259,66 @@ fn sanitize_graph_id(s: &str) -> String {
     }
 }
 
+fn unique_graph_id(s: &str, used: &mut HashSet<String>) -> String {
+    let base = sanitize_graph_id(s);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn format_op_display_label(module: &Module, op_id: OpId) -> String {
+    let op = &module.ops[op_id];
+    let op_part = if op.name.name == "composite" {
+        if let Some(Attribute::String(comp_name)) = op.attributes.get("name") {
+            format!("{} ({comp_name})", op.name)
+        } else {
+            op.name.to_string()
+        }
+    } else if op.is_op("func", "call") {
+        match op.attributes.get("callee") {
+            Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => {
+                let callee = s.trim_start_matches('@');
+                format!("{} (@{callee})", op.name)
+            }
+            _ => op.name.to_string(),
+        }
+    } else {
+        op.name.to_string()
+    };
+
+    let res_names: Vec<String> = op
+        .results
+        .iter()
+        .filter_map(|&r| module.values[r].ssa_name.as_deref())
+        .map(|s| format!("%{s}"))
+        .collect();
+
+    if res_names.is_empty() {
+        op_part
+    } else {
+        format!("{} = {op_part}", res_names.join(", "))
+    }
+}
+
+fn dot_category_fillcolor(category: &str) -> &'static str {
+    match category {
+        "constant" => "#fef3c7",
+        "shape" => "#f3e8ff",
+        "quant" => "#fce7f3",
+        "composite" => "#dcfce7",
+        "return" => "#e2e8f0",
+        _ => "#f8fafc",
+    }
+}
+
 fn escape_mermaid_label(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -267,6 +327,7 @@ fn escape_mermaid_label(s: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '#' => out.push_str("#35;"),
+            '|' => out.push_str("#124;"),
             '\n' | '\r' => out.push(' '),
             _ => out.push(c),
         }
@@ -290,48 +351,71 @@ fn escape_dot_label(s: &str) -> String {
 pub fn render_mermaid(module: &Module) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "flowchart TD");
+    let _ = writeln!(
+        out,
+        "  classDef arg fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e"
+    );
+    let _ = writeln!(
+        out,
+        "  classDef constant fill:#fef3c7,stroke:#d97706,color:#78350f"
+    );
+    let _ = writeln!(
+        out,
+        "  classDef shape fill:#f3e8ff,stroke:#9333ea,color:#581c87"
+    );
+    let _ = writeln!(
+        out,
+        "  classDef quant fill:#fce7f3,stroke:#db2777,color:#831843"
+    );
+    let _ = writeln!(
+        out,
+        "  classDef composite fill:#dcfce7,stroke:#16a34a,color:#14532d"
+    );
+    let _ = writeln!(
+        out,
+        "  classDef return fill:#e2e8f0,stroke:#475569,color:#0f172a"
+    );
+    let _ = writeln!(
+        out,
+        "  classDef compute fill:#f8fafc,stroke:#334155,color:#0f172a"
+    );
 
     let mut op_node_ids: HashMap<OpId, String> = HashMap::new();
     let mut arg_node_ids: HashMap<ValueId, String> = HashMap::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
     let mut counter = 0usize;
 
-    for func_op_id in module.functions() {
-        let func_op = &module.ops[func_op_id];
-        let fn_name = func_op
-            .attributes
-            .get("sym_name")
-            .and_then(|a| a.as_str())
-            .unwrap_or("main");
-        let fn_id = sanitize_graph_id(fn_name);
-        let fn_label = escape_mermaid_label(fn_name);
-
-        let _ = writeln!(out, "  subgraph fn_{fn_id}[\"func.func @{fn_label}\"]");
-        let Some(&region_id) = func_op.regions.first() else {
-            let _ = writeln!(out, "  end");
-            continue;
-        };
-        let Some(&block_id) = module.regions[region_id].blocks.first() else {
-            let _ = writeln!(out, "  end");
-            continue;
-        };
+    #[allow(clippy::too_many_arguments)]
+    fn render_mermaid_block(
+        module: &Module,
+        block_id: BlockId,
+        indent: &str,
+        out: &mut String,
+        op_node_ids: &mut HashMap<OpId, String>,
+        arg_node_ids: &mut HashMap<ValueId, String>,
+        counter: &mut usize,
+    ) {
         let block = &module.blocks[block_id];
-
         for &arg_id in &block.arguments {
-            counter += 1;
+            *counter += 1;
             let nid = format!("N{counter}");
             let val = &module.values[arg_id];
             let ssa = escape_mermaid_label(val.ssa_name.as_deref().unwrap_or("arg"));
             let ty_label = escape_mermaid_label(&val.ty.to_string());
-            let _ = writeln!(out, "    {nid}([\"%{ssa} : {ty_label}\"])");
+            let _ = writeln!(out, "{indent}{nid}([\"%{ssa} : {ty_label}\"])");
+            let _ = writeln!(out, "{indent}class {nid} arg");
             arg_node_ids.insert(arg_id, nid);
         }
 
         for &op_id in &block.ops {
-            counter += 1;
+            *counter += 1;
             let nid = format!("N{counter}");
             let op = &module.ops[op_id];
-            let op_label = escape_mermaid_label(&op.name.to_string());
-            let _ = writeln!(out, "    {nid}[\"{op_label}\"]");
+            let op_name = op.name.to_string();
+            let category = classify_op_category(&op_name);
+            let op_label = escape_mermaid_label(&format_op_display_label(module, op_id));
+            let _ = writeln!(out, "{indent}{nid}[\"{op_label}\"]");
+            let _ = writeln!(out, "{indent}class {nid} {category}");
             op_node_ids.insert(op_id, nid.clone());
 
             for &operand_val in &op.operands {
@@ -342,7 +426,79 @@ pub fn render_mermaid(module: &Module) -> String {
                 };
                 if let Some(src) = src_nid {
                     let ty_label = escape_mermaid_label(&val.ty.to_string());
-                    let _ = writeln!(out, "    {src} -->|\"{ty_label}\"| {nid}");
+                    let _ = writeln!(out, "{indent}{src} -->|\"{ty_label}\"| {nid}");
+                }
+            }
+
+            for &sub_reg in &op.regions {
+                if let Some(reg) = module.regions.get(sub_reg) {
+                    for &sub_blk in &reg.blocks {
+                        render_mermaid_block(
+                            module,
+                            sub_blk,
+                            indent,
+                            out,
+                            op_node_ids,
+                            arg_node_ids,
+                            counter,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    for func_op_id in module.functions() {
+        let func_op = &module.ops[func_op_id];
+        let fn_name = func_op
+            .attributes
+            .get("sym_name")
+            .and_then(|a| a.as_str())
+            .unwrap_or("main");
+        let fn_id = unique_graph_id(&format!("fn_{fn_name}"), &mut used_ids);
+        let fn_label = escape_mermaid_label(fn_name);
+
+        let _ = writeln!(out, "  subgraph {fn_id}[\"func.func @{fn_label}\"]");
+        for &region_id in &func_op.regions {
+            let Some(reg) = module.regions.get(region_id) else {
+                continue;
+            };
+            let multi_block = reg.blocks.len() > 1;
+            for (blk_idx, &block_id) in reg.blocks.iter().enumerate() {
+                if multi_block {
+                    let raw_lbl = module.blocks[block_id]
+                        .label
+                        .as_deref()
+                        .unwrap_or("bb")
+                        .trim_start_matches('^');
+                    let blk_lbl = if module.blocks[block_id].label.is_some() {
+                        format!("^{raw_lbl}")
+                    } else {
+                        format!("^bb{blk_idx}")
+                    };
+                    let blk_sg_id = unique_graph_id(&format!("{fn_id}_{blk_lbl}"), &mut used_ids);
+                    let esc_lbl = escape_mermaid_label(&blk_lbl);
+                    let _ = writeln!(out, "    subgraph {blk_sg_id}[\"{esc_lbl}\"]");
+                    render_mermaid_block(
+                        module,
+                        block_id,
+                        "      ",
+                        &mut out,
+                        &mut op_node_ids,
+                        &mut arg_node_ids,
+                        &mut counter,
+                    );
+                    let _ = writeln!(out, "    end");
+                } else {
+                    render_mermaid_block(
+                        module,
+                        block_id,
+                        "    ",
+                        &mut out,
+                        &mut op_node_ids,
+                        &mut arg_node_ids,
+                        &mut counter,
+                    );
                 }
             }
         }
@@ -367,49 +523,45 @@ pub fn render_dot(module: &Module) -> String {
 
     let mut op_node_ids: HashMap<OpId, String> = HashMap::new();
     let mut arg_node_ids: HashMap<ValueId, String> = HashMap::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
     let mut counter = 0usize;
 
-    for func_op_id in module.functions() {
-        let func_op = &module.ops[func_op_id];
-        let fn_name = func_op
-            .attributes
-            .get("sym_name")
-            .and_then(|a| a.as_str())
-            .unwrap_or("main");
-        let fn_id = sanitize_graph_id(fn_name);
-        let fn_label = escape_dot_label(fn_name);
-
-        let _ = writeln!(out, "  subgraph cluster_{fn_id} {{");
-        let _ = writeln!(out, "    label=\"func.func @{fn_label}\";");
-        let Some(&region_id) = func_op.regions.first() else {
-            let _ = writeln!(out, "  }}");
-            continue;
-        };
-        let Some(&block_id) = module.regions[region_id].blocks.first() else {
-            let _ = writeln!(out, "  }}");
-            continue;
-        };
+    #[allow(clippy::too_many_arguments)]
+    fn render_dot_block(
+        module: &Module,
+        block_id: BlockId,
+        indent: &str,
+        out: &mut String,
+        op_node_ids: &mut HashMap<OpId, String>,
+        arg_node_ids: &mut HashMap<ValueId, String>,
+        counter: &mut usize,
+    ) {
         let block = &module.blocks[block_id];
-
         for &arg_id in &block.arguments {
-            counter += 1;
+            *counter += 1;
             let nid = format!("n{counter}");
             let val = &module.values[arg_id];
             let ssa = escape_dot_label(val.ssa_name.as_deref().unwrap_or("arg"));
             let ty_label = escape_dot_label(&val.ty.to_string());
             let _ = writeln!(
                 out,
-                "    {nid} [label=\"%{ssa}\\n{ty_label}\", shape=oval, fillcolor=\"#e0f2fe\"];"
+                "{indent}{nid} [label=\"%{ssa}\\n{ty_label}\", shape=oval, fillcolor=\"#e0f2fe\"];"
             );
             arg_node_ids.insert(arg_id, nid);
         }
 
         for &op_id in &block.ops {
-            counter += 1;
+            *counter += 1;
             let nid = format!("n{counter}");
             let op = &module.ops[op_id];
-            let op_label = escape_dot_label(&op.name.to_string());
-            let _ = writeln!(out, "    {nid} [label=\"{op_label}\"];");
+            let op_name = op.name.to_string();
+            let category = classify_op_category(&op_name);
+            let fill = dot_category_fillcolor(category);
+            let op_label = escape_dot_label(&format_op_display_label(module, op_id));
+            let _ = writeln!(
+                out,
+                "{indent}{nid} [label=\"{op_label}\", fillcolor=\"{fill}\"];"
+            );
             op_node_ids.insert(op_id, nid.clone());
 
             for &operand_val in &op.operands {
@@ -420,7 +572,81 @@ pub fn render_dot(module: &Module) -> String {
                 };
                 if let Some(src) = src_nid {
                     let ty_label = escape_dot_label(&val.ty.to_string());
-                    let _ = writeln!(out, "    {src} -> {nid} [label=\"{ty_label}\"];");
+                    let _ = writeln!(out, "{indent}{src} -> {nid} [label=\"{ty_label}\"];");
+                }
+            }
+
+            for &sub_reg in &op.regions {
+                if let Some(reg) = module.regions.get(sub_reg) {
+                    for &sub_blk in &reg.blocks {
+                        render_dot_block(
+                            module,
+                            sub_blk,
+                            indent,
+                            out,
+                            op_node_ids,
+                            arg_node_ids,
+                            counter,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    for func_op_id in module.functions() {
+        let func_op = &module.ops[func_op_id];
+        let fn_name = func_op
+            .attributes
+            .get("sym_name")
+            .and_then(|a| a.as_str())
+            .unwrap_or("main");
+        let fn_id = unique_graph_id(&format!("cluster_{fn_name}"), &mut used_ids);
+        let fn_label = escape_dot_label(fn_name);
+
+        let _ = writeln!(out, "  subgraph {fn_id} {{");
+        let _ = writeln!(out, "    label=\"func.func @{fn_label}\";");
+        for &region_id in &func_op.regions {
+            let Some(reg) = module.regions.get(region_id) else {
+                continue;
+            };
+            let multi_block = reg.blocks.len() > 1;
+            for (blk_idx, &block_id) in reg.blocks.iter().enumerate() {
+                if multi_block {
+                    let raw_lbl = module.blocks[block_id]
+                        .label
+                        .as_deref()
+                        .unwrap_or("bb")
+                        .trim_start_matches('^');
+                    let blk_lbl = if module.blocks[block_id].label.is_some() {
+                        format!("^{raw_lbl}")
+                    } else {
+                        format!("^bb{blk_idx}")
+                    };
+                    let blk_sg_id = unique_graph_id(&format!("{fn_id}_{blk_lbl}"), &mut used_ids);
+                    let esc_lbl = escape_dot_label(&blk_lbl);
+                    let _ = writeln!(out, "    subgraph {blk_sg_id} {{");
+                    let _ = writeln!(out, "      label=\"{esc_lbl}\";");
+                    render_dot_block(
+                        module,
+                        block_id,
+                        "      ",
+                        &mut out,
+                        &mut op_node_ids,
+                        &mut arg_node_ids,
+                        &mut counter,
+                    );
+                    let _ = writeln!(out, "    }}");
+                } else {
+                    render_dot_block(
+                        module,
+                        block_id,
+                        "    ",
+                        &mut out,
+                        &mut op_node_ids,
+                        &mut arg_node_ids,
+                        &mut counter,
+                    );
                 }
             }
         }
