@@ -20,9 +20,9 @@ use crate::ir::viz::{
 };
 use crate::ir::{
     Module, OpId, Payload, PrintOptions, TensorStore, collect_module_tensors, export_gguf_file,
-    export_onnx_file, format_shape_verify_errors, import_gguf_file, import_hf_model_dir,
-    import_onnx_file, import_safetensors_file, load_npy_f32_file, load_safetensors_f32_file,
-    print_mlir, print_mlir_with_options, verify_module_stablehlo_shapes,
+    export_onnx_file, format_shape_verify_errors, import_gguf_file,
+    import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, load_npy_f32_file,
+    load_safetensors_f32_file, print_mlir, print_mlir_with_options, verify_module_stablehlo_shapes,
 };
 use crate::passes::{
     ComposeFunctionsPass, ExternalCmdStatus, IrPrintConfig, IrPrintingInstrumentation, Pass,
@@ -820,6 +820,7 @@ pub fn run() -> Result<()> {
             passes,
             output,
             save_weights,
+            synthetic_weights,
         } => {
             let fmt = match format {
                 Some(f) => f,
@@ -854,7 +855,15 @@ pub fn run() -> Result<()> {
             let mut module = match fmt.trim().to_ascii_lowercase().as_str() {
                 "gguf" => import_gguf_file(&input)?,
                 "safetensors" | "st" => import_safetensors_file(&input)?,
-                "hf" | "huggingface" | "config.json" => import_hf_model_dir(&input)?,
+                "hf" | "huggingface" | "config.json" => {
+                    if synthetic_weights {
+                        eprintln!(
+                            "Notice: --synthetic-weights enabled; generating deterministic \
+                             synthetic weights for missing HuggingFace tensors."
+                        );
+                    }
+                    import_hf_model_dir_with_options(&input, synthetic_weights)?
+                }
                 "onnx" | "onnx.json" | "json" => import_onnx_file(&input)?,
                 other => {
                     anyhow::bail!(

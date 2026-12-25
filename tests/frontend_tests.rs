@@ -1045,8 +1045,8 @@ module @gather_scatter_mod {
         "num_attention_heads": 2,
         "seq_len": 2
     }"#;
-    let mut hf_mod =
-        castforge::ir::import_hf_config_json(hf_cfg, None).expect("import_hf_config_json");
+    let mut hf_mod = castforge::ir::import_hf_config_json_with_options(hf_cfg, None, true)
+        .expect("import_hf_config_json_with_options");
     assert_eq!(hf_mod.tensor_store.len(), 7);
     let registry = PassRegistry::with_builtin_passes();
     let mut pm = PassManager::from_pipeline_str(&registry, "O2").expect("O2 on hf_mod");
@@ -1335,7 +1335,7 @@ fn test_hf_sharded_checkpoint_and_7b_8b_external_refs() {
             }}"#
         );
         assert!(
-            import_hf_config_json(&large_cfg, None).is_err(),
+            castforge::ir::import_hf_config_json_with_options(&large_cfg, None, true).is_err(),
             "inline synthesis must still reject {hidden}x{inter}"
         );
         let mut ext_store = TensorStore::new();
@@ -1366,4 +1366,96 @@ fn test_hf_sharded_checkpoint_and_7b_8b_external_refs() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_hf_lazy_gqa_pytorch_transpose_numerical_eval() {
+    use castforge::codegen::evaluate_module;
+    use castforge::ir::{
+        DType, Dim, TensorEntry, TensorStore, TensorType, import_hf_config_json, print_mlir,
+    };
+
+    // h=4, num_attention_heads=2, num_key_value_heads=1 -> head_dim=2, kv_dim=2, repeat=2
+    // Verify that PyTorch-layout [kv_dim, h] weights are lazily transposed to [h, kv_dim]
+    // AND GQA-expanded across heads (no eager materialization), matching exact reference math.
+    let cfg = r#"{
+        "model_type": "llama",
+        "hidden_size": 4,
+        "intermediate_size": 4,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "seq_len": 1
+    }"#;
+
+    // Choose non-symmetric W_k [2, 4] so forgetting the transpose changes the output completely!
+    let wk = vec![
+        1.0_f32, 0.0, 2.0, -1.0, // kv head 0, dim 0
+        0.0, 3.0, -1.0, 1.0, // kv head 0, dim 1
+    ];
+    let wv = vec![
+        0.5_f32, 1.0, 0.0, 0.0, // kv head 0, dim 0
+        0.0, 0.0, 1.0, -0.5, // kv head 0, dim 1
+    ];
+    let eye4 = vec![
+        1.0_f32, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let zero16 = vec![0.0_f32; 16];
+
+    let mut store = TensorStore::new();
+    let t44 = TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32);
+    let t24 = TensorType::new(vec![Dim::Static(2), Dim::Static(4)], DType::F32);
+    store.insert(TensorEntry::from_f32(
+        "model.layers.0.self_attn.q_proj.weight",
+        t44.clone(),
+        eye4.clone(),
+    ));
+    store.insert(TensorEntry::from_f32(
+        "model.layers.0.self_attn.k_proj.weight",
+        t24.clone(),
+        wk.clone(),
+    ));
+    store.insert(TensorEntry::from_f32(
+        "model.layers.0.self_attn.v_proj.weight",
+        t24,
+        wv.clone(),
+    ));
+    store.insert(TensorEntry::from_f32(
+        "model.layers.0.self_attn.o_proj.weight",
+        t44.clone(),
+        eye4,
+    ));
+    // Zero MLP weights so output = x + attn_out = x + v (since seq_len=1 -> softmax([score]) = [1])
+    for name in [
+        "model.layers.0.mlp.gate_proj.weight",
+        "model.layers.0.mlp.up_proj.weight",
+        "model.layers.0.mlp.down_proj.weight",
+    ] {
+        store.insert(TensorEntry::from_f32(name, t44.clone(), zero16.clone()));
+    }
+
+    let module = import_hf_config_json(cfg, Some(store)).expect("import lazy GQA model");
+    module.verify_strict().expect("verify_strict lazy GQA");
+    let mlir = print_mlir(&module);
+    assert!(mlir.contains("dense_resource<model.layers.0.self_attn.v_proj.weight>"));
+    assert!(mlir.contains("stablehlo.transpose"));
+    assert!(mlir.contains("stablehlo.broadcast_in_dim"));
+
+    // For x = [2, 1, 3, 4], seq_len=1 -> attn_out = (x @ W_v^T) repeated across both heads:
+    //   v0 = 0.5*2 + 1.0*1 = 2.0
+    //   v1 = 1.0*3 - 0.5*4 = 1.0
+    // Expanded GQA v = [2.0, 1.0, 2.0, 1.0], so output = x + v = [4.0, 2.0, 5.0, 5.0].
+    let x = vec![2.0_f32, 1.0, 3.0, 4.0];
+    let out = evaluate_module(&module, &[x]).expect("evaluate lazy GQA model");
+    let expected = [4.0_f32, 2.0, 5.0, 5.0];
+    for (i, (&got, &exp)) in out[0].iter().zip(&expected).enumerate() {
+        assert!(
+            (got - exp).abs() < 1e-5,
+            "mismatch at idx {i}: got {got}, expected {exp} (full: {:?})",
+            out[0]
+        );
+    }
 }

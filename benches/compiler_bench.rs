@@ -4,7 +4,7 @@ use castforge::codegen::{
     CodegenTarget, LoopPass, OptimizeLoopIrPass, SimdIsa, TargetConfig, build_memory_plan,
     generate_code_with_config, jit_execute_and_benchmark, lower_to_loop_ir,
 };
-use castforge::ir::{import_hf_config_json, parse_mlir, print_mlir};
+use castforge::ir::{import_hf_config_json_with_options, parse_mlir, print_mlir};
 use castforge::passes::{PassManager, PassRegistry};
 use std::time::Instant;
 
@@ -37,7 +37,8 @@ fn main() {
   "rms_norm_eps": 1e-5
 }"#;
 
-    let base_mod = import_hf_config_json(llama_8l_cfg, None).expect("import 8L LLaMA");
+    let base_mod =
+        import_hf_config_json_with_options(llama_8l_cfg, None, true).expect("import 8L LLaMA");
     let mlir_text = print_mlir(&base_mod);
     let registry = PassRegistry::with_builtin_passes();
 
