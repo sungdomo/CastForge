@@ -1,10 +1,10 @@
 //! Submodule `formats` of `quantize`.
 
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, Location, Module, OpId, OpName, Operation, TensorType, Type,
-    Value, ValueDef, ValueId, format_dense_f32_literal,
+    Attribute, BlockId, DType, Dim, Module, OpId, OpName, TensorType, Type, ValueDef, ValueId,
+    format_dense_f32_literal,
 };
-use crate::passes::{Pass, PassResult};
+use crate::passes::{Pass, PassResult, insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -195,46 +195,26 @@ fn insert_static_quantize_before(
     bits: i64,
 ) -> ValueId {
     let out_ty: Type = module.values[input].ty.clone();
-    let new_op_id = module.ops.insert_with_key(|id| Operation {
-        id,
-        name: OpName::new("stablehlo", "composite"),
-        operands: SmallVec::from_slice(&[input]),
-        results: SmallVec::new(),
-        attributes: {
-            let mut m = IndexMap::new();
-            m.insert(
-                "name".to_string(),
-                Attribute::String("castforge.static_quantize".to_string()),
-            );
-            m.insert(
-                "decomposition".to_string(),
-                Attribute::SymbolRef("static_quantize_impl".to_string()),
-            );
-            m.insert("scale".to_string(), Attribute::Float(scale));
-            m.insert("bits".to_string(), Attribute::Int(bits));
-            m
-        },
-        regions: Vec::new(),
-        custom_syntax: true,
-        location: Location::Unknown,
-    });
-    let res_val = module.values.insert_with_key(|id| Value {
-        id,
-        ssa_name: None,
-        ty: out_ty,
-        def: ValueDef::OpResult {
-            op: new_op_id,
-            index: 0,
-        },
-    });
-    module.ops[new_op_id].results.push(res_val);
-    let block_ops = &mut module.blocks[block_id].ops;
-    let pos = block_ops
-        .iter()
-        .position(|&x| x == before_op)
-        .unwrap_or(block_ops.len());
-    block_ops.insert(pos, new_op_id);
-    res_val
+    let mut attrs = IndexMap::new();
+    attrs.insert(
+        "name".to_string(),
+        Attribute::String("castforge.static_quantize".to_string()),
+    );
+    attrs.insert(
+        "decomposition".to_string(),
+        Attribute::SymbolRef("static_quantize_impl".to_string()),
+    );
+    attrs.insert("scale".to_string(), Attribute::Float(scale));
+    attrs.insert("bits".to_string(), Attribute::Int(bits));
+    insert_op_before(
+        module,
+        block_id,
+        before_op,
+        OpName::new("stablehlo", "composite"),
+        &[input],
+        attrs,
+        out_ty,
+    )
 }
 
 /// QuaRot / SpinQuant Walsh-Hadamard Outlier Suppression Pass (`rotate-hadamard`).
@@ -753,34 +733,15 @@ fn insert_convert_before(
 ) -> ValueId {
     let mut attrs = IndexMap::new();
     attrs.insert("amp_cast".to_string(), Attribute::Bool(true));
-    let new_op_id = module.ops.insert_with_key(|id| Operation {
-        id,
-        name: OpName::new("stablehlo", "convert"),
-        operands: SmallVec::from_slice(&[input_val]),
-        results: SmallVec::new(),
-        attributes: attrs,
-        regions: Vec::new(),
-        custom_syntax: true,
-        location: Location::Unknown,
-    });
-    let val_id = module.values.insert_with_key(|id| Value {
-        id,
-        ssa_name: None,
-        ty: out_ty,
-        def: ValueDef::OpResult {
-            op: new_op_id,
-            index: 0,
-        },
-    });
-    module.ops[new_op_id].results.push(val_id);
-
-    let block_ops = &mut module.blocks[block_id].ops;
-    if let Some(pos) = block_ops.iter().position(|&id| id == before_op) {
-        block_ops.insert(pos, new_op_id);
-    } else {
-        block_ops.push(new_op_id);
-    }
-    val_id
+    insert_op_before(
+        module,
+        block_id,
+        before_op,
+        OpName::new("stablehlo", "convert"),
+        &[input_val],
+        attrs,
+        out_ty,
+    )
 }
 
 /// Returns `(effective_bits, qmin, qmax)` for symmetric signed `i4` (`4`) or `i8` (`8`)

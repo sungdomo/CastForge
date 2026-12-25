@@ -8,10 +8,8 @@
 //! - `mode=streams|async` (`ScheduleStreamsPass` — multi-stream compute/copy overlap)
 
 use super::autodiff::*;
-use crate::ir::{
-    Attribute, BlockId, Location, Module, OpId, OpName, Operation, Value, ValueDef, ValueId,
-};
-use crate::passes::{Pass, PassResult};
+use crate::ir::{Attribute, BlockId, Location, Module, OpId, OpName, Operation, ValueDef, ValueId};
+use crate::passes::{Pass, PassResult, insert_op_before};
 use anyhow::Result;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
@@ -465,33 +463,18 @@ fn insert_all_reduce_after(
     );
     attrs.insert("num_devices".to_string(), Attribute::Int(devices));
 
-    let ar_op_id = module.ops.insert_with_key(|id| Operation {
-        id,
-        name: OpName::new("stablehlo", "composite"),
-        operands: SmallVec::from_slice(&[src_val]),
-        results: SmallVec::new(),
-        attributes: attrs,
-        regions: Vec::new(),
-        custom_syntax: true,
-        location: Location::Unknown,
-    });
-    let ar_val = module.values.insert_with_key(|id| Value {
-        id,
-        ssa_name: None,
-        ty: out_ty,
-        def: ValueDef::OpResult {
-            op: ar_op_id,
-            index: 0,
-        },
-    });
-    module.ops[ar_op_id].results.push(ar_val);
-
-    let block_ops = &mut module.blocks[block_id].ops;
-    if let Some(pos) = block_ops.iter().position(|&id| id == after_op) {
-        block_ops.insert(pos + 1, ar_op_id);
-    } else {
-        block_ops.push(ar_op_id);
-    }
+    let ar_op_id = module.insert_operation_after(
+        block_id,
+        after_op,
+        OpName::new("stablehlo", "composite"),
+        SmallVec::from_slice(&[src_val]),
+        vec![(None, out_ty)],
+        attrs,
+        Vec::new(),
+        true,
+        Location::Unknown,
+    );
+    let ar_val = module.ops[ar_op_id].results[0];
 
     let all_ops: Vec<OpId> = module.blocks[block_id].ops.clone();
     for op_id in all_ops {
@@ -748,46 +731,26 @@ fn insert_stream_wait_before(
     wait_stream: i64,
 ) -> ValueId {
     let out_ty = module.values[val].ty.clone();
-    let new_op_id = module.ops.insert_with_key(|id| Operation {
-        id,
-        name: OpName::new("stablehlo", "composite"),
-        operands: SmallVec::from_slice(&[val]),
-        results: SmallVec::new(),
-        attributes: {
-            let mut m = IndexMap::new();
-            m.insert(
-                "name".to_string(),
-                Attribute::String("castforge.stream_wait".to_string()),
-            );
-            m.insert(
-                "decomposition".to_string(),
-                Attribute::SymbolRef("stream_wait_impl".to_string()),
-            );
-            m.insert("wait_stream".to_string(), Attribute::Int(wait_stream));
-            m.insert("target_stream".to_string(), Attribute::Int(0));
-            m
-        },
-        regions: Vec::new(),
-        custom_syntax: true,
-        location: Location::Unknown,
-    });
-    let res_val = module.values.insert_with_key(|id| Value {
-        id,
-        ssa_name: None,
-        ty: out_ty,
-        def: ValueDef::OpResult {
-            op: new_op_id,
-            index: 0,
-        },
-    });
-    module.ops[new_op_id].results.push(res_val);
-    let block_ops = &mut module.blocks[block_id].ops;
-    let pos = block_ops
-        .iter()
-        .position(|&x| x == before_op)
-        .unwrap_or(block_ops.len());
-    block_ops.insert(pos, new_op_id);
-    res_val
+    let mut attrs = IndexMap::new();
+    attrs.insert(
+        "name".to_string(),
+        Attribute::String("castforge.stream_wait".to_string()),
+    );
+    attrs.insert(
+        "decomposition".to_string(),
+        Attribute::SymbolRef("stream_wait_impl".to_string()),
+    );
+    attrs.insert("wait_stream".to_string(), Attribute::Int(wait_stream));
+    attrs.insert("target_stream".to_string(), Attribute::Int(0));
+    insert_op_before(
+        module,
+        block_id,
+        before_op,
+        OpName::new("stablehlo", "composite"),
+        &[val],
+        attrs,
+        out_ty,
+    )
 }
 
 /// ZeRO-3 / FSDP Parameter Sharding Pass (`shard-fsdp`).

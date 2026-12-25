@@ -1,10 +1,8 @@
 //! Elementwise loop-chain fusion (`FuseLoopsPass`), loop splitting (`SplitLoopsPass`), and
 //! persistent megakernel fusion (`FuseMegakernelPass`).
 
-use crate::ir::{
-    Attribute, BlockId, Location, Module, OpId, OpName, Operation, Type, Value, ValueDef, ValueId,
-};
-use crate::passes::{DeadCodeEliminationPass, Pass, PassResult};
+use crate::ir::{Attribute, BlockId, Module, OpId, OpName, Type, ValueId};
+use crate::passes::{DeadCodeEliminationPass, Pass, PassResult, insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -387,34 +385,15 @@ fn insert_subchain_before(
         Attribute::String(steps_str.to_string()),
     );
 
-    let new_op_id = module.ops.insert_with_key(|id| Operation {
-        id,
-        name: OpName::new("stablehlo", "composite"),
-        operands: SmallVec::from_slice(operands),
-        results: SmallVec::new(),
-        attributes: attrs,
-        regions: Vec::new(),
-        custom_syntax: true,
-        location: Location::Unknown,
-    });
-    let val_id = module.values.insert_with_key(|id| Value {
-        id,
-        ssa_name: None,
-        ty: out_ty,
-        def: ValueDef::OpResult {
-            op: new_op_id,
-            index: 0,
-        },
-    });
-    module.ops[new_op_id].results.push(val_id);
-
-    let block_ops = &mut module.blocks[block_id].ops;
-    if let Some(pos) = block_ops.iter().position(|&id| id == before_op) {
-        block_ops.insert(pos, new_op_id);
-    } else {
-        block_ops.push(new_op_id);
-    }
-    val_id
+    insert_op_before(
+        module,
+        block_id,
+        before_op,
+        OpName::new("stablehlo", "composite"),
+        operands,
+        attrs,
+        out_ty,
+    )
 }
 
 /// Persistent Megakernel Fusion Pass (`fuse-megakernel`).

@@ -1,11 +1,8 @@
 //! Primitive StableHLO op builders used by [`super::decompose::DecomposeCompositesPass`].
 
-use crate::ir::{
-    Attribute, BlockId, DType, Dim, Location, Module, OpId, OpName, Operation, TensorType, Type,
-    Value, ValueDef, ValueId,
-};
+use crate::ir::{Attribute, BlockId, DType, Dim, Module, OpId, OpName, TensorType, Type, ValueId};
+use crate::passes::insert_op_before;
 use indexmap::IndexMap;
-use smallvec::SmallVec;
 
 pub(super) fn reduced_row_type(out_ty: &Type) -> (Type, i64, Vec<i64>) {
     if let Some(t) = out_ty.as_tensor() {
@@ -224,45 +221,6 @@ pub(super) fn insert_zero_tensor_before(
         attrs,
         ty.clone(),
     )
-}
-
-pub(super) fn insert_op_before(
-    module: &mut Module,
-    block_id: BlockId,
-    before_op: OpId,
-    name: OpName,
-    operands: &[ValueId],
-    attrs: IndexMap<String, Attribute>,
-    out_ty: Type,
-) -> ValueId {
-    let new_op_id = module.ops.insert_with_key(|id| Operation {
-        id,
-        name,
-        operands: SmallVec::from_slice(operands),
-        results: SmallVec::new(),
-        attributes: attrs,
-        regions: Vec::new(),
-        custom_syntax: true,
-        location: Location::Unknown,
-    });
-    let val_id = module.values.insert_with_key(|id| Value {
-        id,
-        ssa_name: None,
-        ty: out_ty,
-        def: ValueDef::OpResult {
-            op: new_op_id,
-            index: 0,
-        },
-    });
-    module.ops[new_op_id].results.push(val_id);
-
-    let block_ops = &mut module.blocks[block_id].ops;
-    if let Some(pos) = block_ops.iter().position(|&id| id == before_op) {
-        block_ops.insert(pos, new_op_id);
-    } else {
-        block_ops.push(new_op_id);
-    }
-    val_id
 }
 
 pub(super) fn insert_splat_tensor_before(

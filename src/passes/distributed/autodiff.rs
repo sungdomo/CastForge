@@ -1,14 +1,13 @@
 //! Submodule `autodiff` of `shard_distributed`.
 
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, Location, Module, OpId, OpName, Operation, TensorType, Type,
-    Value, ValueDef, ValueId, format_dense_f32_literal,
+    Attribute, BlockId, DType, Dim, Module, OpId, OpName, TensorType, Type, ValueId,
+    format_dense_f32_literal,
 };
-use crate::passes::{Pass, PassResult};
+use crate::passes::{Pass, PassResult, insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
-use smallvec::SmallVec;
 use std::collections::HashMap;
 
 /// Reverse-Mode Automatic Differentiation Pass (`autodiff`).
@@ -1208,34 +1207,7 @@ fn insert_vjp_op(
             Attribute::String("vjp_grad".to_string()),
         );
     }
-    let new_op_id = module.ops.insert_with_key(|id| Operation {
-        id,
-        name,
-        operands: SmallVec::from_slice(operands),
-        results: SmallVec::new(),
-        attributes: attrs,
-        regions: Vec::new(),
-        custom_syntax: true,
-        location: Location::Unknown,
-    });
-    let val_id = module.values.insert_with_key(|id| Value {
-        id,
-        ssa_name: None,
-        ty: out_ty,
-        def: ValueDef::OpResult {
-            op: new_op_id,
-            index: 0,
-        },
-    });
-    module.ops[new_op_id].results.push(val_id);
-
-    let block_ops = &mut module.blocks[block_id].ops;
-    if let Some(pos) = block_ops.iter().position(|&id| id == before_op) {
-        block_ops.insert(pos, new_op_id);
-    } else {
-        block_ops.push(new_op_id);
-    }
-    val_id
+    insert_op_before(module, block_id, before_op, name, operands, attrs, out_ty)
 }
 
 fn reduce_for_broadcast_dims(
