@@ -8,8 +8,9 @@ use crate::codegen::{
 use crate::ir::viz::{IrDiffTranslator, SnapshotIrTranslator, VizFormat, VizTranslator};
 use crate::ir::{
     GgufExportTranslator, GgufImportTranslator, HfConfigImportTranslator, MlirParseTranslator,
-    MlirPrintTranslator, OnnxExportTranslator, OnnxImportTranslator, Payload, PrintOptions,
-    SafetensorsExportTranslator, SafetensorsImportTranslator, Translator, TranslatorChain,
+    MlirPrintTranslator, OnnxBinaryImportTranslator, OnnxExportTranslator, OnnxImportTranslator,
+    Payload, PrintOptions, SafetensorsExportTranslator, SafetensorsImportTranslator, Translator,
+    TranslatorChain,
 };
 use crate::passes::{OptionParser, PassRegistry, parse_pass_spec_item, split_pipeline_spec};
 use anyhow::{Context, Result};
@@ -231,6 +232,18 @@ pub fn build_translator_chain_with_weights(
                     first_in = "text";
                 }
                 chain.push(Box::new(OnnxImportTranslator));
+                if idx == 0
+                    && let Some(w_path) = weights.clone()
+                {
+                    chain.push(Box::new(LoadWeightsTranslator { path: w_path }));
+                }
+                last_out = "ir";
+            }
+            "import-onnx-bytes" => {
+                if idx == 0 {
+                    first_in = "bytes";
+                }
+                chain.push(Box::new(OnnxBinaryImportTranslator));
                 if idx == 0
                     && let Some(w_path) = weights.clone()
                 {

@@ -60,11 +60,36 @@ fn default_onnx_name() -> String {
     "onnx_model".to_string()
 }
 
-/// Imports an ONNX-JSON graph file from disk into a CastForge [`Module`] + [`TensorStore`].
+/// Imports an ONNX model file (standard binary protobuf `.onnx` or legacy CastForge ONNX-JSON)
+/// from disk into a CastForge [`Module`] + [`TensorStore`].
 pub fn import_onnx_file(path: impl AsRef<Path>) -> Result<Module> {
-    let text = fs::read_to_string(path.as_ref())
-        .with_context(|| format!("Failed to read ONNX JSON {}", path.as_ref().display()))?;
-    import_onnx_json(&text)
+    let bytes = fs::read(path.as_ref())
+        .with_context(|| format!("Failed to read ONNX file {}", path.as_ref().display()))?;
+    if is_json_payload(&bytes) {
+        let text = std::str::from_utf8(&bytes).with_context(|| {
+            format!(
+                "ONNX JSON file {} is not valid UTF-8",
+                path.as_ref().display()
+            )
+        })?;
+        import_onnx_json(text)
+    } else {
+        import_onnx_bytes(&bytes)
+    }
+}
+
+/// Imports a standard binary ONNX protobuf byte buffer into a CastForge [`Module`] +
+/// [`TensorStore`].
+pub fn import_onnx_bytes(bytes: &[u8]) -> Result<Module> {
+    super::onnx_binary::import_onnx_proto_bytes(bytes)
+}
+
+fn is_json_payload(bytes: &[u8]) -> bool {
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    slice
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'{')
 }
 
 fn validate_onnx_shape(shape: &[i64], context: &str) -> Result<()> {
@@ -908,6 +933,30 @@ fn map_stablehlo_to_onnx_op(hlo_name: &str) -> String {
         "reshape" => "Reshape".to_string(),
         "convolution" => "Conv".to_string(),
         other => other.to_string(),
+    }
+}
+
+/// A-to-B Model Import Translator (`Bytes(ONNX Protobuf) -> Ir(Module)`).
+#[derive(Default)]
+pub struct OnnxBinaryImportTranslator;
+
+impl crate::Translator for OnnxBinaryImportTranslator {
+    fn name(&self) -> &str {
+        "import-onnx-bytes"
+    }
+
+    fn input_kind(&self) -> &'static str {
+        "bytes"
+    }
+
+    fn output_kind(&self) -> &'static str {
+        "ir"
+    }
+
+    fn translate(&mut self, input: crate::Payload) -> Result<crate::Payload> {
+        let bytes = input.into_bytes()?;
+        let module = import_onnx_bytes(&bytes)?;
+        Ok(crate::Payload::from_ir(module))
     }
 }
 
