@@ -185,10 +185,17 @@ fn module_from_tensor_store(store: TensorStore) -> Result<Module> {
     Ok(module)
 }
 
-/// Imports a `.safetensors` file lazily via [`TensorStore::load_safetensors_lazy_file`].
+/// Imports a `.safetensors` file or sharded `.safetensors.index.json` manifest lazily via
+/// [`TensorStore::load_safetensors_lazy_file`] or
+/// [`TensorStore::load_safetensors_index_lazy_file`].
 pub fn import_safetensors_file(path: impl AsRef<std::path::Path>) -> Result<Module> {
+    let path_ref = path.as_ref();
     let mut store = TensorStore::new();
-    store.load_safetensors_lazy_file(path.as_ref())?;
+    if TensorStore::is_safetensors_index_path(path_ref) {
+        store.load_safetensors_index_lazy_file(path_ref)?;
+    } else {
+        store.load_safetensors_lazy_file(path_ref)?;
+    }
     module_from_tensor_store(store)
 }
 

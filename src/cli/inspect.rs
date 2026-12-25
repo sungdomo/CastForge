@@ -130,24 +130,39 @@ pub fn run_inspect(
     output: Option<&PathBuf>,
 ) -> Result<()> {
     if let Some(p) = input
-        && p.to_string_lossy()
+        && (p
+            .to_string_lossy()
             .to_ascii_lowercase()
             .ends_with(".safetensors")
+            || TensorStore::is_safetensors_index_path(p))
     {
         let mut store = TensorStore::new();
-        store
-            .load_safetensors_file(p)
-            .with_context(|| format!("Failed to load {}", p.display()))?;
+        if TensorStore::is_safetensors_index_path(p) {
+            store
+                .load_safetensors_index_lazy_file(p)
+                .with_context(|| format!("Failed to load {}", p.display()))?;
+        } else {
+            store
+                .load_safetensors_file(p)
+                .with_context(|| format!("Failed to load {}", p.display()))?;
+        }
         let report = inspect_tensor_store_only(&p.display().to_string(), &store);
         return emit_inspection_report(&report, json, output);
     }
 
     let mut module = load_any_module(input)?;
     if let Some(w_path) = weights {
-        module
-            .tensor_store
-            .load_safetensors_file(w_path)
-            .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
+        if TensorStore::is_safetensors_index_path(w_path) {
+            module
+                .tensor_store
+                .load_safetensors_index_lazy_file(w_path)
+                .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
+        } else {
+            module
+                .tensor_store
+                .load_safetensors_file(w_path)
+                .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
+        }
     }
     if let Some(spec) = passes {
         let registry = PassRegistry::with_builtin_passes();
@@ -409,7 +424,7 @@ fn load_any_module(input: Option<&PathBuf>) -> Result<Module> {
         let lower = path.to_string_lossy().to_ascii_lowercase();
         if lower.ends_with(".gguf") {
             return import_gguf_file(path);
-        } else if lower.ends_with(".safetensors") {
+        } else if lower.ends_with(".safetensors") || TensorStore::is_safetensors_index_path(path) {
             return import_safetensors_file(path);
         } else if path.is_dir() || lower.ends_with("config.json") {
             return import_hf_model_dir(path);
