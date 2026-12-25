@@ -41,7 +41,8 @@
     cursor: pointer;
     font-size: 13px;
   }
-  button:hover { border-color: var(--accent); }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
   .workspace {
     flex: 1;
     display: grid;
@@ -150,9 +151,15 @@
 <header>
   <h1>CastForge Pass Timeline & IR Debugger</h1>
   <div class="controls">
-    <button id="prevBtn">&#8592; Prev Pass</button>
-    <span id="stepIndicator" style="font-size:13px; color:var(--muted);">Step 0</span>
-    <button id="nextBtn">Next Pass &#8594;</button>
+    <button type="button" id="prevBtn">&#8592; Prev Pass</button>
+    <span
+      id="stepIndicator"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+      style="font-size:13px; color:var(--muted);"
+    >Step 0</span>
+    <button type="button" id="nextBtn">Next Pass &#8594;</button>
   </div>
 </header>
 <div class="workspace">
@@ -161,140 +168,348 @@
   <div class="code-pane">
     <div class="pane-header">MLIR IR Snapshot</div>
     <pre id="mlirCode"></pre>
+    <div class="pane-header">Arena Memory & Liveness Summary</div>
+    <div id="arenaPanel" style="padding:10px 14px; font-size:12px;"></div>
     <div class="pane-header">Selected Operation Inspector</div>
-    <div class="inspector" id="inspector">
+    <div class="inspector" id="inspector" aria-live="polite">
       Click any node in the graph to inspect its tensor types and attributes.
     </div>
   </div>
 </div>
 <script>
 const FRAMES = JSON.parse([
-  "[{\"step_index\":0,\"pass_name\":\"Initial IR\",\"changed\":false,\"ops_",
-  "removed\":0,\"ops_modified\":0,\"ops_created\":0,\"mlir_text\":\"module ",
-  "@weight_surgery_demo {\\n  func.func @forward(%x: tensor<2x3xf32>) -> te",
-  "nsor<2x4xf32> {\\n    %w_expert_a = stablehlo.constant dense<[ [1.0, 0.0",
-  "5, 2.0, -0.02], [0.8, -0.01, 1.5, 0.03], [1.2, 0.02, 2.5, -0.01] ]> : te",
-  "nsor<3x4xf32>\\n    %w_expert_b = stablehlo.constant dense<[ [1.4, -0.03",
-  ", 1.8, 0.01], [1.0, 0.02, 1.7, -0.02], [0.9, 0.01, 2.1, 0.04] ]> : tenso",
-  "r<3x4xf32>\\n    %w_merged = stablehlo.custom_call %w_expert_a, %w_exper",
-  "t_b {call_target_name = \\\"castforge.merge\\\"} : (tensor<3x4xf32>, ten",
-  "sor<3x4xf32>) -> tensor<3x4xf32>\\n    %out = stablehlo.dot_general %x, ",
-  "%w_merged {lhs_contracting_dimensions = array<i64: 1>, rhs_contracting_d",
-  "imensions = array<i64: 0>} : (tensor<2x3xf32>, tensor<3x4xf32>) -> tenso",
-  "r<2x4xf32>\\n    return %out : tensor<2x4xf32>\\n  }\\n}\\n\",\"graph\":",
-  "{\"module_name\":\"weight_surgery_demo\",\"nodes\":[{\"id\":\"n1\",\"lab",
-  "el\":\"%x\",\"op_name\":\"input_arg\",\"category\":\"arg\",\"result_type",
-  "\":\"tensor<2x3xf32>\",\"attributes\":{}},{\"id\":\"n2\",\"label\":\"sta",
-  "blehlo.constant\",\"op_name\":\"stablehlo.constant\",\"category\":\"cons",
-  "tant\",\"result_type\":\"tensor<3x4xf32>\",\"attributes\":{\"value\":\"d",
-  "ense<[ [1.0, 0.05, 2.0, -0.02], [0.8, -0.01, 1.5, 0.03], [1.2, 0.02, 2.5",
-  ", -0.01] ]> : tensor<3x4xf32>\"}},{\"id\":\"n3\",\"label\":\"stablehlo.c",
-  "onstant\",\"op_name\":\"stablehlo.constant\",\"category\":\"constant\",",
-  "\"result_type\":\"tensor<3x4xf32>\",\"attributes\":{\"value\":\"dense<[ ",
-  "[1.4, -0.03, 1.8, 0.01], [1.0, 0.02, 1.7, -0.02], [0.9, 0.01, 2.1, 0.04]",
-  " ]> : tensor<3x4xf32>\"}},{\"id\":\"n4\",\"label\":\"stablehlo.custom_ca",
-  "ll\",\"op_name\":\"stablehlo.custom_call\",\"category\":\"compute\",\"re",
-  "sult_type\":\"tensor<3x4xf32>\",\"attributes\":{\"call_target_name\":\"",
-  "\\\"castforge.merge\\\"\"}},{\"id\":\"n5\",\"label\":\"stablehlo.dot_gen",
-  "eral\",\"op_name\":\"stablehlo.dot_general\",\"category\":\"compute\",\"",
-  "result_type\":\"tensor<2x4xf32>\",\"attributes\":{\"lhs_contracting_dime",
-  "nsions\":\"array<i64: 1>\",\"rhs_contracting_dimensions\":\"array<i64: 0",
-  ">\"}},{\"id\":\"n6\",\"label\":\"func.return\",\"op_name\":\"func.return",
-  "\",\"category\":\"return\",\"result_type\":\"()\",\"attributes\":{}}],\"",
-  "edges\":[{\"from\":\"n2\",\"to\":\"n4\",\"ssa_name\":\"w_expert_a\",\"te",
-  "nsor_type\":\"tensor<3x4xf32>\"},{\"from\":\"n3\",\"to\":\"n4\",\"ssa_na",
-  "me\":\"w_expert_b\",\"tensor_type\":\"tensor<3x4xf32>\"},{\"from\":\"n1",
-  "\",\"to\":\"n5\",\"ssa_name\":\"x\",\"tensor_type\":\"tensor<2x3xf32>\"}",
-  ",{\"from\":\"n4\",\"to\":\"n5\",\"ssa_name\":\"w_merged\",\"tensor_type",
-  "\":\"tensor<3x4xf32>\"},{\"from\":\"n5\",\"to\":\"n6\",\"ssa_name\":\"ou",
-  "t\",\"tensor_type\":\"tensor<2x4xf32>\"}]}},{\"step_index\":1,\"pass_nam",
-  "e\":\"merge-weights\",\"changed\":true,\"ops_removed\":2,\"ops_modified",
-  "\":1,\"ops_created\":0,\"mlir_text\":\"module @weight_surgery_demo {\\n ",
-  " func.func @forward(%x: tensor<2x3xf32>) -> tensor<2x4xf32> {\\n    %w_m",
-  "erged = stablehlo.constant dense<[[1.2052188, 0.010043491, 1.9082631, -0",
-  ".005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.05456",
-  "64, 0.015065234, 2.3100026, 0.015065234]]> : tensor<3x4xf32>\\n    %out ",
-  "= stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = arra",
-  "y<i64: 1>, rhs_contracting_dimensions = array<i64: 0>} : (tensor<2x3xf32",
-  ">, tensor<3x4xf32>) -> tensor<2x4xf32>\\n    return %out : tensor<2x4xf3",
-  "2>\\n  }\\n}\\n\",\"graph\":{\"module_name\":\"weight_surgery_demo\",\"n",
-  "odes\":[{\"id\":\"n1\",\"label\":\"%x\",\"op_name\":\"input_arg\",\"cate",
-  "gory\":\"arg\",\"result_type\":\"tensor<2x3xf32>\",\"attributes\":{}},{",
-  "\"id\":\"n2\",\"label\":\"stablehlo.constant\",\"op_name\":\"stablehlo.c",
-  "onstant\",\"category\":\"constant\",\"result_type\":\"tensor<3x4xf32>\",",
-  "\"attributes\":{\"value\":\"dense<[[1.2052188, 0.010043491, 1.9082631, -",
-  "0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545",
-  "664, 0.015065234, 2.3100026, 0.015065234]]> : tensor<3x4xf32>\"}},{\"id",
-  "\":\"n3\",\"label\":\"stablehlo.dot_general\",\"op_name\":\"stablehlo.do",
-  "t_general\",\"category\":\"compute\",\"result_type\":\"tensor<2x4xf32>\"",
-  ",\"attributes\":{\"lhs_contracting_dimensions\":\"array<i64: 1>\",\"rhs_",
-  "contracting_dimensions\":\"array<i64: 0>\"}},{\"id\":\"n4\",\"label\":\"",
-  "func.return\",\"op_name\":\"func.return\",\"category\":\"return\",\"resu",
-  "lt_type\":\"()\",\"attributes\":{}}],\"edges\":[{\"from\":\"n1\",\"to\":",
-  "\"n3\",\"ssa_name\":\"x\",\"tensor_type\":\"tensor<2x3xf32>\"},{\"from\"",
-  ":\"n2\",\"to\":\"n3\",\"ssa_name\":\"w_merged\",\"tensor_type\":\"tensor",
-  "<3x4xf32>\"},{\"from\":\"n3\",\"to\":\"n4\",\"ssa_name\":\"out\",\"tenso",
-  "r_type\":\"tensor<2x4xf32>\"}]}},{\"step_index\":2,\"pass_name\":\"prune",
-  "-structured\",\"changed\":true,\"ops_removed\":0,\"ops_modified\":1,\"op",
-  "s_created\":0,\"mlir_text\":\"module @weight_surgery_demo {\\n  func.fun",
-  "c @forward(%x: tensor<2x3xf32>) -> tensor<2x2xf32> {\\n    %w_merged = s",
-  "tablehlo.constant dense<[[1.2052188, 1.9082631], [0.9039141, 1.6069584],",
-  " [1.0545664, 2.3100026]]> : tensor<3x2xf32>\\n    %out = stablehlo.dot_g",
-  "eneral %x, %w_merged {lhs_contracting_dimensions = array<i64: 1>, rhs_co",
-  "ntracting_dimensions = array<i64: 0>} : (tensor<2x3xf32>, tensor<3x2xf32",
-  ">) -> tensor<2x2xf32>\\n    return %out : tensor<2x2xf32>\\n  }\\n}\\n\"",
-  ",\"graph\":{\"module_name\":\"weight_surgery_demo\",\"nodes\":[{\"id\":",
-  "\"n1\",\"label\":\"%x\",\"op_name\":\"input_arg\",\"category\":\"arg\",",
-  "\"result_type\":\"tensor<2x3xf32>\",\"attributes\":{}},{\"id\":\"n2\",\"",
-  "label\":\"stablehlo.constant\",\"op_name\":\"stablehlo.constant\",\"cate",
-  "gory\":\"constant\",\"result_type\":\"tensor<3x2xf32>\",\"attributes\":{",
-  "\"value\":\"dense<[[1.2052188, 1.9082631], [0.9039141, 1.6069584], [1.05",
-  "45664, 2.3100026]]> : tensor<3x2xf32>\"}},{\"id\":\"n3\",\"label\":\"sta",
-  "blehlo.dot_general\",\"op_name\":\"stablehlo.dot_general\",\"category\":",
-  "\"compute\",\"result_type\":\"tensor<2x2xf32>\",\"attributes\":{\"rhs_co",
-  "ntracting_dimensions\":\"array<i64: 0>\",\"lhs_contracting_dimensions\":",
-  "\"array<i64: 1>\"}},{\"id\":\"n4\",\"label\":\"func.return\",\"op_name\"",
-  ":\"func.return\",\"category\":\"return\",\"result_type\":\"()\",\"attrib",
-  "utes\":{}}],\"edges\":[{\"from\":\"n1\",\"to\":\"n3\",\"ssa_name\":\"x\"",
-  ",\"tensor_type\":\"tensor<2x3xf32>\"},{\"from\":\"n2\",\"to\":\"n3\",\"s",
-  "sa_name\":\"w_merged\",\"tensor_type\":\"tensor<3x2xf32>\"},{\"from\":\"",
-  "n3\",\"to\":\"n4\",\"ssa_name\":\"out\",\"tensor_type\":\"tensor<2x2xf32",
-  ">\"}]}},{\"step_index\":3,\"pass_name\":\"quantize-weights\",\"changed\"",
-  ":true,\"ops_removed\":0,\"ops_modified\":1,\"ops_created\":1,\"mlir_text",
-  "\":\"module @weight_surgery_demo {\\n  func.func @forward(%x: tensor<2x3",
-  "xf32>) -> tensor<2x2xf32> {\\n    %w_merged = stablehlo.constant dense<[",
-  "[66, 105], [50, 88], [58, 127]]> : tensor<3x2x!quant.uniform<i8:f32,0.01",
-  "8189:0>>\\n    %w_merged_deq = stablehlo.uniform_dequantize %w_merged : ",
-  "(tensor<3x2x!quant.uniform<i8:f32,0.018189:0>>) -> tensor<3x2xf32>\\n   ",
-  " %out = stablehlo.dot_general %x, %w_merged_deq {lhs_contracting_dimensi",
-  "ons = array<i64: 1>, rhs_contracting_dimensions = array<i64: 0>} : (tens",
-  "or<2x3xf32>, tensor<3x2xf32>) -> tensor<2x2xf32>\\n    return %out : ten",
-  "sor<2x2xf32>\\n  }\\n}\\n\",\"graph\":{\"module_name\":\"weight_surgery_",
-  "demo\",\"nodes\":[{\"id\":\"n1\",\"label\":\"%x\",\"op_name\":\"input_ar",
-  "g\",\"category\":\"arg\",\"result_type\":\"tensor<2x3xf32>\",\"attribute",
-  "s\":{}},{\"id\":\"n2\",\"label\":\"stablehlo.constant\",\"op_name\":\"st",
-  "ablehlo.constant\",\"category\":\"constant\",\"result_type\":\"tensor<3x",
-  "2x!quant.uniform<i8:f32,0.018189:0>>\",\"attributes\":{\"value\":\"dense",
-  "<[[66, 105], [50, 88], [58, 127]]> : tensor<3x2x!quant.uniform<i8:f32,0.",
-  "018189:0>>\"}},{\"id\":\"n3\",\"label\":\"stablehlo.uniform_dequantize\"",
-  ",\"op_name\":\"stablehlo.uniform_dequantize\",\"category\":\"quant\",\"r",
-  "esult_type\":\"tensor<3x2xf32>\",\"attributes\":{}},{\"id\":\"n4\",\"lab",
-  "el\":\"stablehlo.dot_general\",\"op_name\":\"stablehlo.dot_general\",\"c",
-  "ategory\":\"compute\",\"result_type\":\"tensor<2x2xf32>\",\"attributes\"",
-  ":{\"lhs_contracting_dimensions\":\"array<i64: 1>\",\"rhs_contracting_dim",
-  "ensions\":\"array<i64: 0>\"}},{\"id\":\"n5\",\"label\":\"func.return\",",
-  "\"op_name\":\"func.return\",\"category\":\"return\",\"result_type\":\"()",
-  "\",\"attributes\":{}}],\"edges\":[{\"from\":\"n2\",\"to\":\"n3\",\"ssa_n",
-  "ame\":\"w_merged\",\"tensor_type\":\"tensor<3x2x!quant.uniform<i8:f32,0.",
-  "018189:0>>\"},{\"from\":\"n1\",\"to\":\"n4\",\"ssa_name\":\"x\",\"tensor",
-  "_type\":\"tensor<2x3xf32>\"},{\"from\":\"n3\",\"to\":\"n4\",\"ssa_name\"",
-  ":\"w_merged_deq\",\"tensor_type\":\"tensor<3x2xf32>\"},{\"from\":\"n4\",",
-  "\"to\":\"n5\",\"ssa_name\":\"out\",\"tensor_type\":\"tensor<2x2xf32>\"}]",
+  "[{\"step_index\":0,\"pass_name\":\"In",
+  "itial IR\",\"changed\":false,\"ops_r",
+  "emoved\":0,\"ops_modified\":0,\"ops_",
+  "created\":0,\"mlir_text\":\"module @",
+  "weight_surgery_demo {\\n  func.fu",
+  "nc @forward(%x: tensor\\u003c2x3x",
+  "f32\\u003e) -\\u003e tensor\\u003c2",
+  "x4xf32\\u003e {\\n    %w_expert_a ",
+  "= stablehlo.constant dense\\u003c",
+  "[\\n      [1.0, 0.05, 2.0, -0.02]",
+  ",\\n      [0.8, -0.01, 1.5, 0.03]",
+  ",\\n      [1.2, 0.02, 2.5, -0.01]",
+  "\\n    ]\\u003e : tensor\\u003c3x4x",
+  "f32\\u003e\\n    %w_expert_b = sta",
+  "blehlo.constant dense\\u003c[\\n  ",
+  "    [1.4, -0.03, 1.8, 0.01],\\n  ",
+  "    [1.0, 0.02, 1.7, -0.02],\\n  ",
+  "    [0.9, 0.01, 2.1, 0.04]\\n    ",
+  "]\\u003e : tensor\\u003c3x4xf32\\u0",
+  "03e\\n    %w_merged = stablehlo.c",
+  "ustom_call %w_expert_a, %w_exper",
+  "t_b {call_target_name = \\\"castfo",
+  "rge.merge\\\"} : (tensor\\u003c3x4x",
+  "f32\\u003e, tensor\\u003c3x4xf32\\u",
+  "003e) -\\u003e tensor\\u003c3x4xf3",
+  "2\\u003e\\n    %out = stablehlo.do",
+  "t_general %x, %w_merged {lhs_con",
+  "tracting_dimensions = array\\u003",
+  "ci64: 1\\u003e, rhs_contracting_d",
+  "imensions = array\\u003ci64: 0\\u0",
+  "03e} : (tensor\\u003c2x3xf32\\u003",
+  "e, tensor\\u003c3x4xf32\\u003e) -\\",
+  "u003e tensor\\u003c2x4xf32\\u003e\\",
+  "n    return %out : tensor\\u003c2",
+  "x4xf32\\u003e\\n  }\\n}\\n\",\"graph\":",
+  "{\"module_name\":\"weight_surgery_d",
+  "emo\",\"nodes\":[{\"id\":\"n1\",\"label\"",
+  ":\"%x\",\"op_name\":\"input_arg\",\"cat",
+  "egory\":\"arg\",\"result_type\":\"tens",
+  "or\\u003c2x3xf32\\u003e\",\"attribut",
+  "es\":{}},{\"id\":\"n2\",\"label\":\"stab",
+  "lehlo.constant\",\"op_name\":\"stabl",
+  "ehlo.constant\",\"category\":\"const",
+  "ant\",\"result_type\":\"tensor\\u003c",
+  "3x4xf32\\u003e\",\"attributes\":{\"va",
+  "lue\":\"dense\\u003c[\\n      [1.0, ",
+  "0.05, 2.0, -0.02],\\n      [0.8, ",
+  "-0.01, 1.5, 0.03],\\n      [1.2, ",
+  "0.02, 2.5, -0.01]\\n    ]\\u003e :",
+  " tensor\\u003c3x4xf32\\u003e\"}},{\"",
+  "id\":\"n3\",\"label\":\"stablehlo.cons",
+  "tant\",\"op_name\":\"stablehlo.const",
+  "ant\",\"category\":\"constant\",\"resu",
+  "lt_type\":\"tensor\\u003c3x4xf32\\u0",
+  "03e\",\"attributes\":{\"value\":\"dens",
+  "e\\u003c[\\n      [1.4, -0.03, 1.8",
+  ", 0.01],\\n      [1.0, 0.02, 1.7,",
+  " -0.02],\\n      [0.9, 0.01, 2.1,",
+  " 0.04]\\n    ]\\u003e : tensor\\u00",
+  "3c3x4xf32\\u003e\"}},{\"id\":\"n4\",\"l",
+  "abel\":\"stablehlo.custom_call\",\"o",
+  "p_name\":\"stablehlo.custom_call\",",
+  "\"category\":\"compute\",\"result_typ",
+  "e\":\"tensor\\u003c3x4xf32\\u003e\",\"",
+  "attributes\":{\"call_target_name\":",
+  "\"\\\"castforge.merge\\\"\"}},{\"id\":\"n",
+  "5\",\"label\":\"stablehlo.dot_genera",
+  "l\",\"op_name\":\"stablehlo.dot_gene",
+  "ral\",\"category\":\"compute\",\"resul",
+  "t_type\":\"tensor\\u003c2x4xf32\\u00",
+  "3e\",\"attributes\":{\"rhs_contracti",
+  "ng_dimensions\":\"array\\u003ci64: ",
+  "0\\u003e\",\"lhs_contracting_dimens",
+  "ions\":\"array\\u003ci64: 1\\u003e\"}",
+  "},{\"id\":\"n6\",\"label\":\"func.retur",
+  "n\",\"op_name\":\"func.return\",\"cate",
+  "gory\":\"return\",\"result_type\":\"()",
+  "\",\"attributes\":{}}],\"edges\":[{\"f",
+  "rom\":\"n2\",\"to\":\"n4\",\"ssa_name\":\"",
+  "w_expert_a\",\"tensor_type\":\"tenso",
+  "r\\u003c3x4xf32\\u003e\"},{\"from\":\"",
+  "n3\",\"to\":\"n4\",\"ssa_name\":\"w_expe",
+  "rt_b\",\"tensor_type\":\"tensor\\u003",
+  "c3x4xf32\\u003e\"},{\"from\":\"n1\",\"t",
+  "o\":\"n5\",\"ssa_name\":\"x\",\"tensor_t",
+  "ype\":\"tensor\\u003c2x3xf32\\u003e\"",
+  "},{\"from\":\"n4\",\"to\":\"n5\",\"ssa_na",
+  "me\":\"w_merged\",\"tensor_type\":\"te",
+  "nsor\\u003c3x4xf32\\u003e\"},{\"from",
+  "\":\"n5\",\"to\":\"n6\",\"ssa_name\":\"out",
+  "\",\"tensor_type\":\"tensor\\u003c2x4",
+  "xf32\\u003e\"}]},\"memory_plan\":{\"a",
+  "llocations\":[{\"value_id\":{\"idx\":",
+  "1,\"version\":1},\"name\":\"x\",\"num_e",
+  "lements\":6,\"byte_size\":24,\"is_co",
+  "nstant\":false,\"first_def\":0,\"las",
+  "t_use\":4,\"arena_offset\":null,\"ar",
+  "ena_slot\":null,\"inplace_from\":nu",
+  "ll},{\"value_id\":{\"idx\":2,\"versio",
+  "n\":1},\"name\":\"w_expert_a\",\"num_e",
+  "lements\":12,\"byte_size\":48,\"is_c",
+  "onstant\":true,\"first_def\":1,\"las",
+  "t_use\":3,\"arena_offset\":null,\"ar",
+  "ena_slot\":null,\"inplace_from\":nu",
+  "ll},{\"value_id\":{\"idx\":3,\"versio",
+  "n\":1},\"name\":\"w_expert_b\",\"num_e",
+  "lements\":12,\"byte_size\":48,\"is_c",
+  "onstant\":true,\"first_def\":2,\"las",
+  "t_use\":3,\"arena_offset\":null,\"ar",
+  "ena_slot\":null,\"inplace_from\":nu",
+  "ll},{\"value_id\":{\"idx\":4,\"versio",
+  "n\":1},\"name\":\"w_merged\",\"num_ele",
+  "ments\":12,\"byte_size\":48,\"is_con",
+  "stant\":false,\"first_def\":3,\"last",
+  "_use\":4,\"arena_offset\":0,\"arena_",
+  "slot\":0,\"inplace_from\":null},{\"v",
+  "alue_id\":{\"idx\":5,\"version\":1},\"",
+  "name\":\"out\",\"num_elements\":8,\"by",
+  "te_size\":32,\"is_constant\":false,",
+  "\"first_def\":4,\"last_use\":6,\"aren",
+  "a_offset\":48,\"arena_slot\":1,\"inp",
+  "lace_from\":null}],\"total_constan",
+  "t_bytes\":96,\"total_activation_by",
+  "tes\":104,\"naive_activation_bytes",
+  "\":104,\"reusable_slot_count\":2,\"a",
+  "rena_workspace_bytes\":80,\"inplac",
+  "e_reuse_count\":0}},{\"step_index\"",
+  ":1,\"pass_name\":\"merge-weights\",\"",
+  "changed\":true,\"ops_removed\":2,\"o",
+  "ps_modified\":1,\"ops_created\":0,\"",
+  "mlir_text\":\"module @weight_surge",
+  "ry_demo {\\n  func.func @forward(",
+  "%x: tensor\\u003c2x3xf32\\u003e) -",
+  "\\u003e tensor\\u003c2x4xf32\\u003e",
+  " {\\n    %w_merged = stablehlo.co",
+  "nstant dense\\u003c[[1.2052188, 0",
+  ".010043491, 1.9082631, -0.005021",
+  "745], [0.9039141, 0.005021745, 1",
+  ".6069584, 0.0050217444], [1.0545",
+  "664, 0.015065234, 2.3100026, 0.0",
+  "15065234]]\\u003e : tensor\\u003c3",
+  "x4xf32\\u003e\\n    %out = stableh",
+  "lo.dot_general %x, %w_merged {lh",
+  "s_contracting_dimensions = array",
+  "\\u003ci64: 1\\u003e, rhs_contract",
+  "ing_dimensions = array\\u003ci64:",
+  " 0\\u003e} : (tensor\\u003c2x3xf32",
+  "\\u003e, tensor\\u003c3x4xf32\\u003",
+  "e) -\\u003e tensor\\u003c2x4xf32\\u",
+  "003e\\n    return %out : tensor\\u",
+  "003c2x4xf32\\u003e\\n  }\\n}\\n\",\"gr",
+  "aph\":{\"module_name\":\"weight_surg",
+  "ery_demo\",\"nodes\":[{\"id\":\"n1\",\"l",
+  "abel\":\"%x\",\"op_name\":\"input_arg\"",
+  ",\"category\":\"arg\",\"result_type\":",
+  "\"tensor\\u003c2x3xf32\\u003e\",\"att",
+  "ributes\":{}},{\"id\":\"n2\",\"label\":",
+  "\"stablehlo.constant\",\"op_name\":\"",
+  "stablehlo.constant\",\"category\":\"",
+  "constant\",\"result_type\":\"tensor\\",
+  "u003c3x4xf32\\u003e\",\"attributes\"",
+  ":{\"value\":\"dense\\u003c[[1.205218",
+  "8, 0.010043491, 1.9082631, -0.00",
+  "5021745], [0.9039141, 0.00502174",
+  "5, 1.6069584, 0.0050217444], [1.",
+  "0545664, 0.015065234, 2.3100026,",
+  " 0.015065234]]\\u003e : tensor\\u0",
+  "03c3x4xf32\\u003e\"}},{\"id\":\"n3\",\"",
+  "label\":\"stablehlo.dot_general\",\"",
+  "op_name\":\"stablehlo.dot_general\"",
+  ",\"category\":\"compute\",\"result_ty",
+  "pe\":\"tensor\\u003c2x4xf32\\u003e\",",
+  "\"attributes\":{\"lhs_contracting_d",
+  "imensions\":\"array\\u003ci64: 1\\u0",
+  "03e\",\"rhs_contracting_dimensions",
+  "\":\"array\\u003ci64: 0\\u003e\"}},{\"",
+  "id\":\"n4\",\"label\":\"func.return\",\"",
+  "op_name\":\"func.return\",\"category",
+  "\":\"return\",\"result_type\":\"()\",\"a",
+  "ttributes\":{}}],\"edges\":[{\"from\"",
+  ":\"n1\",\"to\":\"n3\",\"ssa_name\":\"x\",\"",
+  "tensor_type\":\"tensor\\u003c2x3xf3",
+  "2\\u003e\"},{\"from\":\"n2\",\"to\":\"n3\"",
+  ",\"ssa_name\":\"w_merged\",\"tensor_t",
+  "ype\":\"tensor\\u003c3x4xf32\\u003e\"",
+  "},{\"from\":\"n3\",\"to\":\"n4\",\"ssa_na",
+  "me\":\"out\",\"tensor_type\":\"tensor\\",
+  "u003c2x4xf32\\u003e\"}]},\"memory_p",
+  "lan\":{\"allocations\":[{\"value_id\"",
+  ":{\"idx\":1,\"version\":1},\"name\":\"x",
+  "\",\"num_elements\":6,\"byte_size\":2",
+  "4,\"is_constant\":false,\"first_def",
+  "\":0,\"last_use\":2,\"arena_offset\":",
+  "null,\"arena_slot\":null,\"inplace_",
+  "from\":null},{\"value_id\":{\"idx\":4",
+  ",\"version\":1},\"name\":\"w_merged\",",
+  "\"num_elements\":12,\"byte_size\":48",
+  ",\"is_constant\":true,\"first_def\":",
+  "1,\"last_use\":2,\"arena_offset\":nu",
+  "ll,\"arena_slot\":null,\"inplace_fr",
+  "om\":null},{\"value_id\":{\"idx\":5,\"",
+  "version\":1},\"name\":\"out\",\"num_el",
+  "ements\":8,\"byte_size\":32,\"is_con",
+  "stant\":false,\"first_def\":2,\"last",
+  "_use\":4,\"arena_offset\":0,\"arena_",
+  "slot\":0,\"inplace_from\":null}],\"t",
+  "otal_constant_bytes\":48,\"total_a",
+  "ctivation_bytes\":56,\"naive_activ",
+  "ation_bytes\":56,\"reusable_slot_c",
+  "ount\":1,\"arena_workspace_bytes\":",
+  "32,\"inplace_reuse_count\":0}},{\"s",
+  "tep_index\":2,\"pass_name\":\"quanti",
+  "ze\",\"changed\":true,\"ops_removed\"",
+  ":0,\"ops_modified\":1,\"ops_created",
+  "\":1,\"mlir_text\":\"module @weight_",
+  "surgery_demo {\\n  func.func @for",
+  "ward(%x: tensor\\u003c2x3xf32\\u00",
+  "3e) -\\u003e tensor\\u003c2x4xf32\\",
+  "u003e {\\n    %w_merged = stableh",
+  "lo.constant dense\\u003c[[66, 1, ",
+  "105, 0], [50, 0, 88, 0], [58, 1,",
+  " 127, 1]]\\u003e : tensor\\u003c3x",
+  "4x!quant.uniform\\u003ci8:f32,0.0",
+  "18189:0\\u003e\\u003e\\n    %w_merg",
+  "ed_deq = stablehlo.uniform_dequa",
+  "ntize %w_merged : (tensor\\u003c3",
+  "x4x!quant.uniform\\u003ci8:f32,0.",
+  "018189:0\\u003e\\u003e) -\\u003e te",
+  "nsor\\u003c3x4xf32\\u003e\\n    %ou",
+  "t = stablehlo.dot_general %x, %w",
+  "_merged_deq {lhs_contracting_dim",
+  "ensions = array\\u003ci64: 1\\u003",
+  "e, rhs_contracting_dimensions = ",
+  "array\\u003ci64: 0\\u003e} : (tens",
+  "or\\u003c2x3xf32\\u003e, tensor\\u0",
+  "03c3x4xf32\\u003e) -\\u003e tensor",
+  "\\u003c2x4xf32\\u003e\\n    return ",
+  "%out : tensor\\u003c2x4xf32\\u003e",
+  "\\n  }\\n}\\n\",\"graph\":{\"module_nam",
+  "e\":\"weight_surgery_demo\",\"nodes\"",
+  ":[{\"id\":\"n1\",\"label\":\"%x\",\"op_na",
+  "me\":\"input_arg\",\"category\":\"arg\"",
+  ",\"result_type\":\"tensor\\u003c2x3x",
+  "f32\\u003e\",\"attributes\":{}},{\"id",
+  "\":\"n2\",\"label\":\"stablehlo.consta",
+  "nt\",\"op_name\":\"stablehlo.constan",
+  "t\",\"category\":\"constant\",\"result",
+  "_type\":\"tensor\\u003c3x4x!quant.u",
+  "niform\\u003ci8:f32,0.018189:0\\u0",
+  "03e\\u003e\",\"attributes\":{\"value\"",
+  ":\"dense\\u003c[[66, 1, 105, 0], [",
+  "50, 0, 88, 0], [58, 1, 127, 1]]\\",
+  "u003e : tensor\\u003c3x4x!quant.u",
+  "niform\\u003ci8:f32,0.018189:0\\u0",
+  "03e\\u003e\"}},{\"id\":\"n3\",\"label\":",
+  "\"stablehlo.uniform_dequantize\",\"",
+  "op_name\":\"stablehlo.uniform_dequ",
+  "antize\",\"category\":\"quant\",\"resu",
+  "lt_type\":\"tensor\\u003c3x4xf32\\u0",
+  "03e\",\"attributes\":{}},{\"id\":\"n4\"",
+  ",\"label\":\"stablehlo.dot_general\"",
+  ",\"op_name\":\"stablehlo.dot_genera",
+  "l\",\"category\":\"compute\",\"result_",
+  "type\":\"tensor\\u003c2x4xf32\\u003e",
+  "\",\"attributes\":{\"lhs_contracting",
+  "_dimensions\":\"array\\u003ci64: 1\\",
+  "u003e\",\"rhs_contracting_dimensio",
+  "ns\":\"array\\u003ci64: 0\\u003e\"}},",
+  "{\"id\":\"n5\",\"label\":\"func.return\"",
+  ",\"op_name\":\"func.return\",\"catego",
+  "ry\":\"return\",\"result_type\":\"()\",",
+  "\"attributes\":{}}],\"edges\":[{\"fro",
+  "m\":\"n2\",\"to\":\"n3\",\"ssa_name\":\"w_",
+  "merged\",\"tensor_type\":\"tensor\\u0",
+  "03c3x4x!quant.uniform\\u003ci8:f3",
+  "2,0.018189:0\\u003e\\u003e\"},{\"fro",
+  "m\":\"n1\",\"to\":\"n4\",\"ssa_name\":\"x\"",
+  ",\"tensor_type\":\"tensor\\u003c2x3x",
+  "f32\\u003e\"},{\"from\":\"n3\",\"to\":\"n",
+  "4\",\"ssa_name\":\"w_merged_deq\",\"te",
+  "nsor_type\":\"tensor\\u003c3x4xf32\\",
+  "u003e\"},{\"from\":\"n4\",\"to\":\"n5\",\"",
+  "ssa_name\":\"out\",\"tensor_type\":\"t",
+  "ensor\\u003c2x4xf32\\u003e\"}]},\"me",
+  "mory_plan\":{\"allocations\":[{\"val",
+  "ue_id\":{\"idx\":1,\"version\":1},\"na",
+  "me\":\"x\",\"num_elements\":6,\"byte_s",
+  "ize\":24,\"is_constant\":false,\"fir",
+  "st_def\":0,\"last_use\":3,\"arena_of",
+  "fset\":null,\"arena_slot\":null,\"in",
+  "place_from\":null},{\"value_id\":{\"",
+  "idx\":4,\"version\":1},\"name\":\"w_me",
+  "rged\",\"num_elements\":12,\"byte_si",
+  "ze\":12,\"is_constant\":true,\"first",
+  "_def\":1,\"last_use\":2,\"arena_offs",
+  "et\":null,\"arena_slot\":null,\"inpl",
+  "ace_from\":null},{\"value_id\":{\"id",
+  "x\":3,\"version\":3},\"name\":\"w_merg",
+  "ed_deq\",\"num_elements\":12,\"byte_",
+  "size\":48,\"is_constant\":false,\"fi",
+  "rst_def\":2,\"last_use\":3,\"arena_o",
+  "ffset\":0,\"arena_slot\":0,\"inplace",
+  "_from\":null},{\"value_id\":{\"idx\":",
+  "5,\"version\":1},\"name\":\"out\",\"num",
+  "_elements\":8,\"byte_size\":32,\"is_",
+  "constant\":false,\"first_def\":3,\"l",
+  "ast_use\":5,\"arena_offset\":48,\"ar",
+  "ena_slot\":1,\"inplace_from\":null}",
+  "],\"total_constant_bytes\":12,\"tot",
+  "al_activation_bytes\":104,\"naive_",
+  "activation_bytes\":104,\"reusable_",
+  "slot_count\":2,\"arena_workspace_b",
+  "ytes\":80,\"inplace_reuse_count\":0",
   "}}]"
 ].join(''));
-let currentIdx = FRAMES.length - 1;
+let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
 
 function selectStep(idx) {
+  if (FRAMES.length === 0) {
+    currentIdx = 0;
+    renderSidebar();
+    renderMain();
+    return;
+  }
   currentIdx = Math.max(0, Math.min(FRAMES.length - 1, idx));
   renderSidebar();
   renderMain();
@@ -311,7 +526,7 @@ function renderSidebar() {
     const statusTxt = f.changed ? 'CHANGED' : 'NO-OP';
     div.innerHTML = `
       <div class="step-title">
-        <span>#${f.step_index} ${f.pass_name}</span>
+        <span>#${f.step_index} ${esc(f.pass_name)}</span>
         <span>${f.graph.nodes.length} nodes</span>
       </div>
       <div class="badges">
@@ -326,11 +541,32 @@ function renderSidebar() {
 }
 
 function renderMain() {
+  const prevBtn = document.getElementById('prevBtn');
+  const nextBtn = document.getElementById('nextBtn');
+  if (FRAMES.length === 0) {
+    prevBtn.disabled = true;
+    nextBtn.disabled = true;
+    document.getElementById('stepIndicator').textContent = 'No frames';
+    document.getElementById('mlirCode').textContent = '';
+    document.getElementById('arenaPanel').textContent = '';
+    document.getElementById('canvasPane').textContent = 'No timeline frames.';
+    return;
+  }
+  prevBtn.disabled = currentIdx <= 0;
+  nextBtn.disabled = currentIdx >= FRAMES.length - 1;
   const f = FRAMES[currentIdx];
   const total = FRAMES.length - 1;
   const ind = document.getElementById('stepIndicator');
   ind.textContent = `Step ${f.step_index} / ${total}: ${f.pass_name}`;
   document.getElementById('mlirCode').textContent = f.mlir_text;
+  const mp = f.memory_plan || {};
+  const saved = (mp.naive_activation_bytes || 0) - (mp.total_activation_bytes || 0);
+  document.getElementById('arenaPanel').innerHTML = `
+    <div><b>Weights:</b> ${mp.total_constant_bytes || 0} B |
+    <b>Arena Workspace:</b> ${mp.total_activation_bytes || 0} B
+    (Naive: ${mp.naive_activation_bytes || 0} B, Saved: ${saved} B,
+    Slots: ${mp.reusable_slot_count || 0})</div>
+  `;
 
   const canvas = document.getElementById('canvasPane');
   canvas.innerHTML = '';
@@ -346,21 +582,23 @@ function renderMain() {
       canvas.appendChild(arrow);
     }
     const card = document.createElement('div');
-    card.className = `node-card cat-${n.category}`;
+    card.className = `node-card cat-${esc(n.category)}`;
     card.innerHTML = `
-      <div class="node-op">${n.label}</div>
-      <div class="node-ty">${n.result_type}</div>
+      <div class="node-op">${esc(n.label)}</div>
+      <div class="node-ty">${esc(n.result_type)}</div>
     `;
     card.onclick = () => {
       const attrs = Object.entries(n.attributes)
-        .map(([k, v]) => `<div><b>${k}</b>: <code>${v}</code></div>`)
+        .map(([k, v]) => `<div><b>${esc(k)}</b>: <code>${esc(v)}</code></div>`)
         .join('');
       const fallback = '<div style="color:var(--muted)">No attributes</div>';
       document.getElementById('inspector').innerHTML = `
         <div style="margin-bottom:6px;">
-          <b>Op:</b> <code>${n.op_name}</code> (${n.category})
+          <b>Op:</b> <code>${esc(n.op_name)}</code> (${esc(n.category)})
         </div>
-        <div style="margin-bottom:6px;"><b>Result Type:</b> <code>${n.result_type}</code></div>
+        <div style="margin-bottom:6px;">
+          <b>Result Type:</b> <code>${esc(n.result_type)}</code>
+        </div>
         ${attrs || fallback}
       `;
     };

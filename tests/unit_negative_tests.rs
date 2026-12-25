@@ -317,6 +317,20 @@ fn test_phase0_security_dos_and_escaping_hardening() {
     assert!(html.contains("JSON.parse("));
     let empty_html = render_timeline_html(&[]);
     assert!(empty_html.contains("FRAMES.length > 0"));
+    for rendered in [&html, &empty_html] {
+        assert!(rendered.contains("role=\"status\""));
+        assert!(rendered.contains("aria-live=\"polite\""));
+        assert!(rendered.contains("aria-atomic=\"true\""));
+        assert!(rendered.contains("id=\"inspector\" aria-live=\"polite\""));
+        assert!(rendered.contains("<button type=\"button\" id=\"prevBtn\">"));
+        assert!(rendered.contains("<button type=\"button\" id=\"nextBtn\">"));
+        assert!(rendered.contains("button:hover:not(:disabled)"));
+        assert!(rendered.contains("button:disabled"));
+        assert!(rendered.contains("prevBtn.disabled = true;"));
+        assert!(rendered.contains("nextBtn.disabled = true;"));
+        assert!(rendered.contains("prevBtn.disabled = currentIdx <= 0;"));
+        assert!(rendered.contains("nextBtn.disabled = currentIdx >= FRAMES.length - 1;"));
+    }
 
     inj_mod.name = Some("a\"]; evil [label=\"x".to_string());
     let dot = render_dot(&inj_mod);

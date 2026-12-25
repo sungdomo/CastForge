@@ -646,7 +646,8 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     cursor: pointer;
     font-size: 13px;
   }}
-  button:hover {{ border-color: var(--accent); }}
+  button:hover:not(:disabled) {{ border-color: var(--accent); }}
+  button:disabled {{ opacity: 0.45; cursor: not-allowed; }}
   .workspace {{
     flex: 1;
     display: grid;
@@ -755,9 +756,15 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
 <header>
   <h1>CastForge Pass Timeline & IR Debugger</h1>
   <div class="controls">
-    <button id="prevBtn">&#8592; Prev Pass</button>
-    <span id="stepIndicator" style="font-size:13px; color:var(--muted);">Step 0</span>
-    <button id="nextBtn">Next Pass &#8594;</button>
+    <button type="button" id="prevBtn">&#8592; Prev Pass</button>
+    <span
+      id="stepIndicator"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+      style="font-size:13px; color:var(--muted);"
+    >Step 0</span>
+    <button type="button" id="nextBtn">Next Pass &#8594;</button>
   </div>
 </header>
 <div class="workspace">
@@ -769,7 +776,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     <div class="pane-header">Arena Memory & Liveness Summary</div>
     <div id="arenaPanel" style="padding:10px 14px; font-size:12px;"></div>
     <div class="pane-header">Selected Operation Inspector</div>
-    <div class="inspector" id="inspector">
+    <div class="inspector" id="inspector" aria-live="polite">
       Click any node in the graph to inspect its tensor types and attributes.
     </div>
   </div>
@@ -824,13 +831,19 @@ function renderSidebar() {{
 }}
 
 function renderMain() {{
+  const prevBtn = document.getElementById('prevBtn');
+  const nextBtn = document.getElementById('nextBtn');
   if (FRAMES.length === 0) {{
+    prevBtn.disabled = true;
+    nextBtn.disabled = true;
     document.getElementById('stepIndicator').textContent = 'No frames';
     document.getElementById('mlirCode').textContent = '';
     document.getElementById('arenaPanel').textContent = '';
     document.getElementById('canvasPane').textContent = 'No timeline frames.';
     return;
   }}
+  prevBtn.disabled = currentIdx <= 0;
+  nextBtn.disabled = currentIdx >= FRAMES.length - 1;
   const f = FRAMES[currentIdx];
   const total = FRAMES.length - 1;
   const ind = document.getElementById('stepIndicator');
