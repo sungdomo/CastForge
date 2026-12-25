@@ -5,7 +5,7 @@
 **Zero-C++ MLIR & StableHLO compiler and model surgery engine in pure Rust.**
 
 [![CI][ci-badge]][ci-url]
-[![Rust 1.88+][rust-badge]][rust-url]
+[![Rust 2024][rust-badge]][rust-url]
 [![License][license-badge]][license-url]
 [![Unsafe Forbidden][safety-badge]][safety-url]
 
@@ -221,7 +221,7 @@ option.
 
 [ci-badge]: https://github.com/sungdomo/CastForge/actions/workflows/ci.yml/badge.svg
 [ci-url]: https://github.com/sungdomo/CastForge/actions/workflows/ci.yml
-[rust-badge]: https://img.shields.io/badge/Rust-1.88%2B-DEA584?logo=rust&logoColor=white
+[rust-badge]: https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white
 [rust-url]: https://www.rust-lang.org
 [license-badge]: https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue
 [license-url]: LICENSE-MIT

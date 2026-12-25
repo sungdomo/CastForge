@@ -2,7 +2,6 @@
 name = "castforge-serving"
 version = "1.0.0"
 edition = "2024"
-rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Optional pure-Rust KV-cache codecs and cryptographic framing utilities for CastForge"
 
