@@ -4,9 +4,10 @@
 #![cfg(feature = "serving")]
 
 use castforge::passes::serving::{
-    AESGCM_FRAME_OVERHEAD_BYTES, AesGcmFrameSerde, ApiKeyVerifier, ArcKvEvictionPolicy,
-    AsymK16V8Codec, BlendTokenRangeMatcher, CacheBlendRopeSpec, CacheGenCdfCodec,
-    EncodedAsymKvPage, HkdfTenantKeyProvider, KvScaleScope, re_rope_key_in_place,
+    AESGCM_FRAME_OVERHEAD_BYTES, AESGCM_IV_BYTES, AESGCM_WIRE_VERSION, AesGcmFrameSerde,
+    ApiKeyVerifier, ArcKvEvictionPolicy, AsymK16V8Codec, BlendTokenRangeMatcher,
+    CacheBlendRopeSpec, CacheGenCdfCodec, EncodedAsymKvPage, HkdfTenantKeyProvider, KvScaleScope,
+    MAX_CACHED_TENANTS, re_rope_key_in_place,
 };
 
 #[test]
@@ -487,4 +488,125 @@ fn test_aes_gcm_frame_serde_and_api_key_verifier() {
     let dbg = format!("{verifier:?}");
     assert!(!dbg.contains("sk-old-key"));
     assert!(!dbg.contains("sk-new-key"));
+}
+
+#[test]
+fn test_aes_gcm_frame_serde_cached_cipher_and_nonce_regressions() {
+    let master = vec![0x5Au8; 32];
+    let payload = b"cached cipher regression payload for kv frames";
+
+    // AES-128 and AES-256 roundtrips, distinct nonces, and cloned serde interoperability.
+    for aes_bits in [128usize, 256usize] {
+        let provider = HkdfTenantKeyProvider::new(master.clone(), aes_bits, b"cf-kv".to_vec())
+            .expect("key provider");
+        let mut serde = AesGcmFrameSerde::new(provider);
+
+        let frame1 = serde
+            .serialize_with_context(payload, "tenant-alpha", b"ctx-1")
+            .expect("encrypt frame1");
+        let frame2 = serde
+            .serialize_with_context(payload, "tenant-alpha", b"ctx-1")
+            .expect("encrypt frame2");
+        assert_eq!(frame1[0], AESGCM_WIRE_VERSION);
+        assert_eq!(frame2[0], AESGCM_WIRE_VERSION);
+        assert_ne!(
+            &frame1[1..1 + AESGCM_IV_BYTES],
+            &frame2[1..1 + AESGCM_IV_BYTES],
+            "consecutive nonces must be distinct"
+        );
+        assert_ne!(frame1, frame2);
+        assert_eq!(serde.key_provider().cached_tenant_count(), 1);
+
+        // Clone after caching shares cached cipher and interoperates in both directions.
+        let mut cloned = serde.clone();
+        let mut plain = vec![0u8; payload.len()];
+        cloned
+            .deserialize_with_context(&frame1, &mut plain, "tenant-alpha", b"ctx-1")
+            .expect("clone decrypts original frame");
+        assert_eq!(&plain, payload);
+
+        let clone_frame = cloned
+            .serialize(payload, "tenant-beta")
+            .expect("clone encrypts new tenant");
+        plain.fill(0);
+        serde
+            .deserialize(&clone_frame, &mut plain, "tenant-beta")
+            .expect("original decrypts clone frame");
+        assert_eq!(&plain, payload);
+
+        // Verify get_key still returns deterministic derived keys matching cached ciphers.
+        let k1 = serde
+            .key_provider_mut()
+            .get_key("tenant-alpha")
+            .expect("get_key cached");
+        let k2 = cloned
+            .key_provider_mut()
+            .get_key("tenant-alpha")
+            .expect("get_key cloned");
+        assert_eq!(k1.len(), aes_bits / 8);
+        assert_eq!(k1, k2);
+    }
+
+    // Error paths reject empty salt / malformed version and zeroize destination buffers.
+    let provider =
+        HkdfTenantKeyProvider::new(master.clone(), 256, b"cf-kv".to_vec()).expect("key provider");
+    let mut serde = AesGcmFrameSerde::new(provider);
+    assert!(serde.serialize(payload, "").is_err());
+
+    let valid_frame = serde
+        .serialize_with_context(payload, "tenant-err", b"aad")
+        .expect("encrypt");
+    let mut dst = vec![0xEEu8; payload.len()];
+    assert!(
+        serde
+            .deserialize_with_context(&valid_frame, &mut dst, "", b"aad")
+            .is_err()
+    );
+    assert!(dst.iter().all(|&b| b == 0));
+
+    let mut bad_version = valid_frame.clone();
+    bad_version[0] = AESGCM_WIRE_VERSION.wrapping_add(1);
+    dst.fill(0xDD);
+    assert!(
+        serde
+            .deserialize_with_context(&bad_version, &mut dst, "tenant-err", b"aad")
+            .is_err()
+    );
+    assert!(dst.iter().all(|&b| b == 0));
+
+    dst.fill(0xCC);
+    assert!(
+        serde
+            .deserialize_with_context(&valid_frame, &mut dst, "tenant-err", b"wrong-aad")
+            .is_err()
+    );
+    assert!(dst.iter().all(|&b| b == 0));
+
+    // Cache eviction past MAX_CACHED_TENANTS bounds memory and re-derives evicted tenants.
+    let mut evict_serde = AesGcmFrameSerde::new(
+        HkdfTenantKeyProvider::new(master, 128, b"cf-evict".to_vec()).expect("key provider"),
+    );
+    let first_frame = evict_serde
+        .serialize(payload, "tenant-0")
+        .expect("encrypt tenant-0");
+    for i in 1..=(MAX_CACHED_TENANTS + 16) {
+        let salt = format!("tenant-{i}");
+        let _ = evict_serde
+            .serialize(b"ok", &salt)
+            .expect("encrypt eviction tenant");
+    }
+    assert_eq!(
+        evict_serde.key_provider().cached_tenant_count(),
+        MAX_CACHED_TENANTS
+    );
+
+    let mut recovered = vec![0u8; payload.len()];
+    evict_serde
+        .deserialize(&first_frame, &mut recovered, "tenant-0")
+        .expect("re-derive evicted tenant-0");
+    assert_eq!(&recovered, payload);
+    assert_eq!(
+        evict_serde.key_provider().cached_tenant_count(),
+        MAX_CACHED_TENANTS
+    );
 }
