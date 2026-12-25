@@ -638,15 +638,30 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   header h1 {{ font-size: 16px; font-weight: 700; letter-spacing: 0.4px; color: var(--accent); }}
   .controls {{ display: flex; align-items: center; gap: 12px; }}
   button {{
+    appearance: none;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    border: 1px solid transparent;
+    cursor: pointer;
+  }}
+  .controls button {{
     background: var(--panel);
     color: var(--text);
     border: 1px solid var(--border);
     padding: 6px 12px;
     border-radius: 6px;
-    cursor: pointer;
     font-size: 13px;
   }}
-  button:hover {{ border-color: var(--accent); }}
+  .controls button:hover {{ border-color: var(--accent); }}
+  button:focus-visible,
+  .step-item:focus-visible,
+  .node-card:focus-visible,
+  #mlirCode:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }}
+  #mlirCode:focus-visible {{ outline-offset: -2px; }}
   .workspace {{
     flex: 1;
     display: grid;
@@ -660,11 +675,13 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     padding: 12px;
   }}
   .step-item {{
+    display: block;
+    width: 100%;
+    text-align: left;
     padding: 10px 12px;
     border-radius: 8px;
     border: 1px solid transparent;
     margin-bottom: 8px;
-    cursor: pointer;
     transition: 0.15s;
   }}
   .step-item:hover {{ background: rgba(255,255,255,0.04); }}
@@ -723,25 +740,29 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     min-height: 135px;
   }}
   .node-card {{
+    display: block;
     width: 280px;
     border-radius: 8px;
     padding: 10px 14px;
     margin: 6px 0;
     border: 1.5px solid var(--border);
     background: #1e293b;
-    cursor: pointer;
     text-align: center;
     box-shadow: 0 4px 12px rgba(0,0,0,0.25);
   }}
   .node-card:hover {{ border-color: var(--accent); }}
+  .node-card[aria-pressed="true"] {{
+    box-shadow: 0 0 0 2px var(--accent), 0 4px 12px rgba(0,0,0,0.25);
+  }}
   .node-card.cat-arg {{ border-color: #38bdf8; background: #0c2a40; }}
   .node-card.cat-constant {{ border-color: #a855f7; background: #2a1442; }}
   .node-card.cat-shape {{ border-color: #f59e0b; background: #382509; }}
   .node-card.cat-quant {{ border-color: #ec4899; background: #3d122b; }}
   .node-card.cat-composite {{ border-color: #10b981; background: #093527; }}
   .node-card.cat-return {{ border-color: #64748b; background: #1e293b; }}
-  .node-op {{ font-family: monospace; font-weight: 700; font-size: 13px; }}
+  .node-op {{ display: block; font-family: monospace; font-weight: 700; font-size: 13px; }}
   .node-ty {{
+    display: block;
     font-family: monospace;
     font-size: 11px;
     color: var(--muted);
@@ -755,9 +776,9 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
 <header>
   <h1>CastForge Pass Timeline & IR Debugger</h1>
   <div class="controls">
-    <button id="prevBtn">&#8592; Prev Pass</button>
+    <button type="button" id="prevBtn">&#8592; Prev Pass</button>
     <span id="stepIndicator" style="font-size:13px; color:var(--muted);">Step 0</span>
-    <button id="nextBtn">Next Pass &#8594;</button>
+    <button type="button" id="nextBtn">Next Pass &#8594;</button>
   </div>
 </header>
 <div class="workspace">
@@ -765,7 +786,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   <div class="canvas-pane" id="canvasPane"></div>
   <div class="code-pane">
     <div class="pane-header">MLIR IR Snapshot</div>
-    <pre id="mlirCode"></pre>
+    <pre id="mlirCode" tabindex="0"></pre>
     <div class="pane-header">Arena Memory & Liveness Summary</div>
     <div id="arenaPanel" style="padding:10px 14px; font-size:12px;"></div>
     <div class="pane-header">Selected Operation Inspector</div>
@@ -777,6 +798,9 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
 <script>
 const FRAMES = {frames_expr};
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
+const selectedNodes = {{}};
+const DEFAULT_INSPECTOR =
+  'Click any node in the graph to inspect its tensor types and attributes.';
 
 function esc(s) {{
   return String(s ?? '')
@@ -786,41 +810,72 @@ function esc(s) {{
     .replace(/"/g, '&quot;');
 }}
 
-function selectStep(idx) {{
+function renderInspector(n) {{
+  const inspector = document.getElementById('inspector');
+  if (!n) {{
+    inspector.textContent = DEFAULT_INSPECTOR;
+    return;
+  }}
+  const attrs = Object.entries(n.attributes)
+    .map(([k, v]) => `<div><b>${{esc(k)}}</b>: <code>${{esc(v)}}</code></div>`)
+    .join('');
+  const fallback = '<div style="color:var(--muted)">No attributes</div>';
+  inspector.innerHTML = `
+    <div style="margin-bottom:6px;">
+      <b>Op:</b> <code>${{esc(n.op_name)}}</code> (${{esc(n.category)}})
+    </div>
+    <div style="margin-bottom:6px;">
+      <b>Result Type:</b> <code>${{esc(n.result_type)}}</code>
+    </div>
+    ${{attrs || fallback}}
+  `;
+}}
+
+function selectStep(idx, focusActiveStep = false) {{
   if (FRAMES.length === 0) {{
     currentIdx = 0;
-    renderSidebar();
+    renderSidebar(false);
     renderMain();
     return;
   }}
   currentIdx = Math.max(0, Math.min(FRAMES.length - 1, idx));
-  renderSidebar();
+  renderSidebar(focusActiveStep);
   renderMain();
 }}
 
-function renderSidebar() {{
+function renderSidebar(focusActiveStep = false) {{
   const sb = document.getElementById('sidebar');
+  const preserveFocus = focusActiveStep || sb.contains(document.activeElement);
   sb.innerHTML = '';
+  let activeBtn = null;
   FRAMES.forEach((f, idx) => {{
-    const div = document.createElement('div');
-    div.className = 'step-item' + (idx === currentIdx ? ' active' : '');
-    div.onclick = () => selectStep(idx);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'step-item' + (idx === currentIdx ? ' active' : '');
+    if (idx === currentIdx) {{
+      btn.setAttribute('aria-current', 'step');
+      activeBtn = btn;
+    }}
+    btn.onclick = () => selectStep(idx, true);
     const statusCls = f.changed ? 'changed' : '';
     const statusTxt = f.changed ? 'CHANGED' : 'NO-OP';
-    div.innerHTML = `
-      <div class="step-title">
+    btn.innerHTML = `
+      <span class="step-title">
         <span>#${{f.step_index}} ${{esc(f.pass_name)}}</span>
         <span>${{f.graph.nodes.length}} nodes</span>
-      </div>
-      <div class="badges">
+      </span>
+      <span class="badges">
         <span class="badge ${{statusCls}}">${{statusTxt}}</span>
         <span class="badge">-${{f.ops_removed}}</span>
         <span class="badge">~${{f.ops_modified}}</span>
         <span class="badge">+${{f.ops_created}}</span>
-      </div>
+      </span>
     `;
-    sb.appendChild(div);
+    sb.appendChild(btn);
   }});
+  if (preserveFocus && activeBtn) {{
+    activeBtn.focus();
+  }}
 }}
 
 function renderMain() {{
@@ -829,6 +884,7 @@ function renderMain() {{
     document.getElementById('mlirCode').textContent = '';
     document.getElementById('arenaPanel').textContent = '';
     document.getElementById('canvasPane').textContent = 'No timeline frames.';
+    renderInspector(null);
     return;
   }}
   const f = FRAMES[currentIdx];
@@ -847,6 +903,8 @@ function renderMain() {{
 
   const canvas = document.getElementById('canvasPane');
   canvas.innerHTML = '';
+  const activeNodeIdx =
+    selectedNodes[currentIdx] !== undefined ? selectedNodes[currentIdx] : -1;
   f.graph.nodes.forEach((n, i) => {{
     if (i > 0) {{
       const incoming = f.graph.edges.filter(e => e.to === n.id);
@@ -858,34 +916,35 @@ function renderMain() {{
       arrow.textContent = '↓ ' + edgeLabel;
       canvas.appendChild(arrow);
     }}
-    const card = document.createElement('div');
+    const card = document.createElement('button');
+    card.type = 'button';
     card.className = `node-card cat-${{esc(n.category)}}`;
+    card.setAttribute('aria-pressed', i === activeNodeIdx ? 'true' : 'false');
     card.innerHTML = `
-      <div class="node-op">${{esc(n.label)}}</div>
-      <div class="node-ty">${{esc(n.result_type)}}</div>
+      <span class="node-op">${{esc(n.label)}}</span>
+      <span class="node-ty">${{esc(n.result_type)}}</span>
     `;
     card.onclick = () => {{
-      const attrs = Object.entries(n.attributes)
-        .map(([k, v]) => `<div><b>${{esc(k)}}</b>: <code>${{esc(v)}}</code></div>`)
-        .join('');
-      const fallback = '<div style="color:var(--muted)">No attributes</div>';
-      document.getElementById('inspector').innerHTML = `
-        <div style="margin-bottom:6px;">
-          <b>Op:</b> <code>${{esc(n.op_name)}}</code> (${{esc(n.category)}})
-        </div>
-        <div style="margin-bottom:6px;">
-          <b>Result Type:</b> <code>${{esc(n.result_type)}}</code>
-        </div>
-        ${{attrs || fallback}}
-      `;
+      selectedNodes[currentIdx] = i;
+      canvas.querySelectorAll('.node-card').forEach((el, idx) => {{
+        el.setAttribute('aria-pressed', idx === i ? 'true' : 'false');
+      }});
+      renderInspector(n);
     }};
     canvas.appendChild(card);
   }});
+  const activeNode =
+    activeNodeIdx >= 0 && activeNodeIdx < f.graph.nodes.length
+      ? f.graph.nodes[activeNodeIdx]
+      : null;
+  renderInspector(activeNode);
 }}
 
 document.getElementById('prevBtn').onclick = () => selectStep(currentIdx - 1);
 document.getElementById('nextBtn').onclick = () => selectStep(currentIdx + 1);
 window.addEventListener('keydown', e => {{
+  const mlir = document.getElementById('mlirCode');
+  if (mlir && (e.target === mlir || mlir.contains(document.activeElement))) return;
   if (e.key === 'ArrowLeft') selectStep(currentIdx - 1);
   if (e.key === 'ArrowRight') selectStep(currentIdx + 1);
 }});

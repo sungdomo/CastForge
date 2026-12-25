@@ -1382,3 +1382,58 @@ module @bad_comp {
         m.verify_strict().expect("verify_strict after O3");
     }
 }
+
+#[test]
+fn test_render_timeline_html_accessible_controls_and_keyboard_support() {
+    use castforge::codegen::build_memory_plan;
+    use castforge::ir::viz::{TimelineFrame, build_graph_json, render_timeline_html};
+
+    let mlir = r#"
+module @a11y_demo {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %y = stablehlo.add %x, %x : tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#;
+    let m = parse_mlir(mlir).expect("parse a11y demo");
+    let frame = TimelineFrame {
+        step_index: 0,
+        pass_name: "Initial IR".to_string(),
+        changed: false,
+        ops_removed: 0,
+        ops_modified: 0,
+        ops_created: 0,
+        mlir_text: print_mlir(&m),
+        graph: build_graph_json(&m),
+        memory_plan: build_memory_plan(&m),
+    };
+    let html = render_timeline_html(&[frame]);
+
+    // Native button controls with explicit type="button"
+    assert!(html.contains(r#"<button type="button" id="prevBtn">"#));
+    assert!(html.contains(r#"<button type="button" id="nextBtn">"#));
+    assert!(html.contains("document.createElement('button')"));
+    assert!(html.contains("btn.type = 'button';"));
+    assert!(html.contains("card.type = 'button';"));
+
+    // Valid phrasing content inside button controls (no <div> children)
+    assert!(html.contains(r#"<span class="step-title">"#));
+    assert!(html.contains(r#"<span class="badges">"#));
+    assert!(html.contains(r#"<span class="node-op">"#));
+    assert!(html.contains(r#"<span class="node-ty">"#));
+    assert!(!html.contains(r#"<div class="step-title">"#));
+    assert!(!html.contains(r#"<div class="node-op">"#));
+
+    // ARIA current/pressed states and focus management
+    assert!(html.contains("btn.setAttribute('aria-current', 'step');"));
+    assert!(html.contains("card.setAttribute('aria-pressed'"));
+    assert!(html.contains("activeBtn.focus();"));
+
+    // Focusable scrollable MLIR region, focus-visible styles, and arrow-key guard
+    assert!(html.contains(r#"<pre id="mlirCode" tabindex="0"></pre>"#));
+    assert!(html.contains("#mlirCode:focus-visible"));
+    assert!(html.contains(".step-item:focus-visible"));
+    assert!(html.contains(".node-card:focus-visible"));
+    assert!(html.contains("e.target === mlir || mlir.contains(document.activeElement)"));
+}
