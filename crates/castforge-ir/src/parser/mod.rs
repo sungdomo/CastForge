@@ -18,19 +18,86 @@ pub const MAX_REGION_NESTING_DEPTH: usize = 64;
 
 const MAX_TYPE_ATTR_DEPTH: usize = 64;
 
+pub(crate) fn extract_source_line(src: &str, line: usize) -> Option<String> {
+    let idx = line.checked_sub(1)?;
+    let raw = src.split('\n').nth(idx)?;
+    Some(raw.strip_suffix('\r').unwrap_or(raw).to_string())
+}
+
+fn format_parse_diagnostic(
+    line: usize,
+    col: usize,
+    span: Option<Span>,
+    source_line: Option<&str>,
+    message: &str,
+) -> String {
+    let mut out = format!("Line {line}:{col}: {message}");
+    let Some(src_line) = source_line else {
+        return out;
+    };
+    let line_num = line.to_string();
+    let gutter_pad = " ".repeat(line_num.len());
+    let display_line = src_line.replace('\t', "    ");
+    let prefix_chars = col.saturating_sub(1);
+    let mut indent = String::new();
+    let mut consumed = 0usize;
+    for ch in src_line.chars().take(prefix_chars) {
+        if ch == '\t' {
+            indent.push_str("    ");
+        } else {
+            indent.push(' ');
+        }
+        consumed += 1;
+    }
+    for _ in consumed..prefix_chars {
+        indent.push(' ');
+    }
+    let display_remaining: usize = src_line
+        .chars()
+        .skip(prefix_chars)
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum();
+    let raw_len = span
+        .map(|s| s.end.saturating_sub(s.start).max(1))
+        .unwrap_or(1);
+    let caret_len = if display_remaining == 0 {
+        1
+    } else {
+        raw_len.min(display_remaining).max(1)
+    };
+    let carets = "^".repeat(caret_len);
+    out.push_str(&format!(
+        "\n{gutter_pad} |\n{line_num} | {display_line}\n{gutter_pad} | {indent}{carets}"
+    ));
+    out
+}
+
 #[derive(Debug, Error)]
 pub enum ParseError {
-    #[error("Line {line}:{col}: {message}")]
+    #[error("{}", format_parse_diagnostic(*line, *col, *span, source_line.as_deref(), message))]
     Syntax {
         line: usize,
         col: usize,
+        span: Option<Span>,
+        source_line: Option<String>,
         message: String,
     },
 
-    #[error("Line {line}:{col}: Undefined SSA value `%{name}`")]
+    #[error(
+        "{}",
+        format_parse_diagnostic(
+            *line,
+            *col,
+            *span,
+            source_line.as_deref(),
+            &format!("Undefined SSA value `%{name}`")
+        )
+    )]
     UndefinedValue {
         line: usize,
         col: usize,
+        span: Option<Span>,
+        source_line: Option<String>,
         name: String,
     },
 }
@@ -84,9 +151,17 @@ impl MlirParser {
 /// Parses an MLIR type string (e.g. `tensor<2x4xf32>`, `(tensor<4xf32>) -> tensor<4xf32>`).
 pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
     let tokens = tokenize(s).map_err(|e| match e {
-        ParseError::Syntax { col, message, .. } => ParseError::Syntax {
+        ParseError::Syntax {
+            col,
+            span,
+            source_line,
+            message,
+            ..
+        } => ParseError::Syntax {
             line: line_no.max(1),
             col,
+            span,
+            source_line,
             message,
         },
         other => other,
@@ -170,6 +245,8 @@ impl<'a, 's> ParserCursor<'a, 's> {
         ParseError::Syntax {
             line: sp.line + self.line_offset,
             col: sp.col,
+            span: Some(sp),
+            source_line: extract_source_line(self.src, sp.line),
             message: message.into(),
         }
     }
@@ -178,6 +255,8 @@ impl<'a, 's> ParserCursor<'a, 's> {
         ParseError::UndefinedValue {
             line: sp.line + self.line_offset,
             col: sp.col,
+            span: Some(sp),
+            source_line: extract_source_line(self.src, sp.line),
             name: name.into(),
         }
     }
@@ -1617,7 +1696,14 @@ impl<'a, 's> ParserCursor<'a, 's> {
             {
                 self.bump();
                 let inner = self.slice_balanced(&TokenKind::LAngle, &TokenKind::RAngle, "<")?;
-                parse_tensor_inner_str(inner, sp, self.line_offset)
+                let end = self.tokens[self.pos.saturating_sub(1)].span.end;
+                let tensor_sp = Span {
+                    line: sp.line,
+                    col: sp.col,
+                    start: sp.start,
+                    end,
+                };
+                parse_tensor_inner_str(inner, tensor_sp, self.line_offset, self.src)
             }
             TokenKind::BangId(_) => {
                 let start = sp.start;
@@ -1650,16 +1736,23 @@ impl<'a, 's> ParserCursor<'a, 's> {
     }
 }
 
-fn parse_tensor_inner_str(inner: &str, sp: Span, line_offset: usize) -> Result<Type, ParseError> {
+fn parse_tensor_inner_str(
+    inner: &str,
+    sp: Span,
+    line_offset: usize,
+    src: &str,
+) -> Result<Type, ParseError> {
     let line = sp.line + line_offset;
     let col = sp.col;
+    let source_line = extract_source_line(src, sp.line);
     if let Some(q_idx) = inner.find("!quant.uniform<") {
         let dims_prefix = &inner[..q_idx];
         let quant_part = &inner[q_idx..];
         let shape = parse_type_dims(
             dims_prefix.trim_end_matches('x').split('x'),
+            sp,
             line,
-            col,
+            source_line.as_deref(),
             inner,
         )?;
         let dtype = parse_dtype(quant_part);
@@ -1679,12 +1772,15 @@ fn parse_tensor_inner_str(inner: &str, sp: Span, line_offset: usize) -> Result<T
     let dtype = try_parse_dtype(dtype_str).ok_or_else(|| ParseError::Syntax {
         line,
         col,
+        span: Some(sp),
+        source_line: source_line.clone(),
         message: format!("Unknown tensor element type `{dtype_str}` in `tensor<{inner}>`"),
     })?;
     let shape = parse_type_dims(
         tokens[..tokens.len().saturating_sub(1)].iter().copied(),
+        sp,
         line,
-        col,
+        source_line.as_deref(),
         inner,
     )?;
     Ok(Type::Tensor(TensorType {
@@ -1722,10 +1818,12 @@ fn split_first_top_level_comma(s: &str) -> Option<(&str, &str)> {
 
 fn parse_type_dims(
     dims: impl Iterator<Item = impl AsRef<str>>,
+    sp: Span,
     line: usize,
-    col: usize,
+    source_line: Option<&str>,
     full_type: &str,
 ) -> Result<Vec<Dim>, ParseError> {
+    let col = sp.col;
     let mut shape = Vec::new();
     let mut prod = 1i64;
     for dim_tok_raw in dims {
@@ -1740,6 +1838,8 @@ fn parse_type_dims(
                 return Err(ParseError::Syntax {
                     line,
                     col,
+                    span: Some(sp),
+                    source_line: source_line.map(str::to_string),
                     message: format!("Negative static dimension `{n}` in `tensor<{full_type}>`"),
                 });
             }
@@ -1748,6 +1848,8 @@ fn parse_type_dims(
                 .ok_or_else(|| ParseError::Syntax {
                     line,
                     col,
+                    span: Some(sp),
+                    source_line: source_line.map(str::to_string),
                     message: format!("Tensor dimension product overflow in `tensor<{full_type}>`"),
                 })?;
             let max_elems = TensorType::max_tensor_elements();
@@ -1755,6 +1857,8 @@ fn parse_type_dims(
                 return Err(ParseError::Syntax {
                     line,
                     col,
+                    span: Some(sp),
+                    source_line: source_line.map(str::to_string),
                     message: format!(
                         "Tensor element count {prod} exceeds limit ({max_elems}) in \
                          `tensor<{full_type}>`"
@@ -2019,5 +2123,70 @@ mod tests {
         }
         deep.push_str("return %x : tensor<4xf32> } }");
         assert!(matches!(parse_mlir(&deep), Err(ParseError::Syntax { .. })));
+    }
+
+    #[test]
+    fn test_parse_error_renders_source_snippets_and_carets() {
+        let stray = concat!(
+            "module @bad {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %y = stablehlo.add %x, %x, bogus_kw : tensor<4xf32>\n",
+            "    return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let err = parse_mlir(stray).expect_err("stray token fails");
+        let rendered = err.to_string();
+        assert!(rendered.contains("Line 3:32:"), "got:\n{rendered}");
+        assert!(
+            rendered.contains("3 |     %y = stablehlo.add %x, %x, bogus_kw : tensor<4xf32>"),
+            "got:\n{rendered}"
+        );
+        assert!(rendered.contains("^^^^^^^^"), "got:\n{rendered}");
+
+        let undef = concat!(
+            "module @u {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    return %missing : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let err_u = parse_mlir(undef).expect_err("undefined SSA fails");
+        let rendered_u = err_u.to_string();
+        assert!(rendered_u.contains("Undefined SSA value `%missing`"));
+        assert!(rendered_u.contains("3 |     return %missing : tensor<4xf32>"));
+        assert!(rendered_u.contains("^^^^^^^^"));
+
+        // Tab alignment expands tabs to 4 spaces so caret lines up with displayed text
+        let tabbed = concat!(
+            "module @t {\n",
+            "\tfunc.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "\t\treturn %nope : tensor<4xf32>\n",
+            "\t}\n",
+            "}\n",
+        );
+        let err_t = parse_mlir(tabbed).expect_err("tabbed undefined SSA fails");
+        let rendered_t = err_t.to_string();
+        assert!(
+            rendered_t.contains("3 |         return %nope : tensor<4xf32>"),
+            "got:\n{rendered_t}"
+        );
+        assert!(
+            rendered_t.contains("  |                ^^^^^"),
+            "got:\n{rendered_t}"
+        );
+
+        // EOF error falls back to a single caret
+        let eof_err = parse_mlir("module @eof {").expect_err("unclosed module fails");
+        let rendered_eof = eof_err.to_string();
+        assert!(rendered_eof.contains("1 | module @eof {"));
+        assert!(rendered_eof.contains('^'));
+
+        // Bad tensor element type includes source snippet and caret underline
+        let bad_ty = parse_type("tensor<4xbadtype>", 7).expect_err("bad dtype fails");
+        let rendered_ty = bad_ty.to_string();
+        assert!(rendered_ty.contains("Line 7:1:"));
+        assert!(rendered_ty.contains("7 | tensor<4xbadtype>"));
+        assert!(rendered_ty.contains("^^^^^^^^^^^^^^^^^"));
     }
 }

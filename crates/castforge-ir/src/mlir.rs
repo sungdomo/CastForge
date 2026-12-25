@@ -421,14 +421,14 @@ pub enum VerifyError {
     #[error("Module root_region does not exist in regions arena")]
     InvalidRootRegion,
 
-    #[error("Operation `{op_name}` references missing operand ValueId")]
-    DanglingOperand { op_name: String },
+    #[error("{location}: Operation `{op_name}` references missing operand ValueId")]
+    DanglingOperand { op_name: String, location: Location },
 
-    #[error("Operation `{op_name}` references missing result ValueId")]
-    DanglingResult { op_name: String },
+    #[error("{location}: Operation `{op_name}` references missing result ValueId")]
+    DanglingResult { op_name: String, location: Location },
 
-    #[error("Operation `{op_name}` references missing RegionId")]
-    DanglingRegion { op_name: String },
+    #[error("{location}: Operation `{op_name}` references missing RegionId")]
+    DanglingRegion { op_name: String, location: Location },
 
     #[error("Block references missing argument ValueId")]
     DanglingBlockArgument,
@@ -445,46 +445,57 @@ pub enum VerifyError {
     #[error("Block `{0:?}` is referenced by more than one Region")]
     DuplicateBlock(BlockId),
 
-    #[error("Operation `{op_name}` appears in more than one Block")]
-    DuplicateOp { op_name: String },
+    #[error("{location}: Operation `{op_name}` appears in more than one Block")]
+    DuplicateOp { op_name: String, location: Location },
 
     #[error("SlotMap key identity mismatch for `{kind}`")]
     ArenaKeyMismatch { kind: &'static str },
 
-    #[error("Terminator operation `{op_name}` is not the final operation in its block")]
-    TerminatorNotLast { op_name: String },
+    #[error("{location}: Terminator operation `{op_name}` is not the final operation in its block")]
+    TerminatorNotLast { op_name: String, location: Location },
 
-    #[error("Operation `{op_name}` uses operand before its definition in scope")]
-    UseBeforeDef { op_name: String },
+    #[error("{location}: Operation `{op_name}` uses operand before its definition in scope")]
+    UseBeforeDef { op_name: String, location: Location },
 
-    #[error("Call operation references undefined function `@{callee}`")]
-    UnresolvedCallee { callee: String },
+    #[error("{location}: Call operation `{op_name}` references undefined function `@{callee}`")]
+    UnresolvedCallee {
+        op_name: String,
+        callee: String,
+        location: Location,
+    },
 
-    #[error("Call to `@{callee}` passes {got} operand(s), expected {expected}")]
+    #[error(
+        "{location}: Call operation `{op_name}` to `@{callee}` passes {got} operand(s), \
+         expected {expected}"
+    )]
     CallArityMismatch {
+        op_name: String,
         callee: String,
         expected: usize,
         got: usize,
+        location: Location,
     },
 
-    #[error("Operation `{op_name}` has {got} operand(s), expected {expected}")]
+    #[error("{location}: Operation `{op_name}` has {got} operand(s), expected {expected}")]
     OpArityMismatch {
         op_name: String,
         expected: usize,
         got: usize,
+        location: Location,
     },
 
-    #[error("Operation `{op_name}` uses operand from a non-dominating sibling block")]
-    NonDominatingUse { op_name: String },
+    #[error("{location}: Operation `{op_name}` uses operand from a non-dominating sibling block")]
+    NonDominatingUse { op_name: String, location: Location },
 
     #[error(
-        "Operation `{op_name}` has mismatched operand shapes ({lhs_shape} vs {rhs_shape}); \
-         StableHLO forbids implicit broadcast"
+        "{location}: Operation `{op_name}` has mismatched operand shapes \
+         ({lhs_shape} vs {rhs_shape}); StableHLO forbids implicit broadcast"
     )]
     ImplicitBroadcast {
         op_name: String,
         lhs_shape: String,
         rhs_shape: String,
+        location: Location,
     },
 }
 
@@ -1314,12 +1325,14 @@ impl Module {
                     if !seen_ops.insert(op_id) {
                         return Err(VerifyError::DuplicateOp {
                             op_name: op.name.full_name(),
+                            location: op.location.clone(),
                         });
                     }
                     for &operand in &op.operands {
                         if !self.values.contains_key(operand) {
                             return Err(VerifyError::DanglingOperand {
                                 op_name: op.name.full_name(),
+                                location: op.location.clone(),
                             });
                         }
                     }
@@ -1327,6 +1340,7 @@ impl Module {
                         let Some(val) = self.values.get(result) else {
                             return Err(VerifyError::DanglingResult {
                                 op_name: op.name.full_name(),
+                                location: op.location.clone(),
                             });
                         };
                         if val.id != result {
@@ -1345,6 +1359,7 @@ impl Module {
                         if !self.regions.contains_key(reg_id) {
                             return Err(VerifyError::DanglingRegion {
                                 op_name: op.name.full_name(),
+                                location: op.location.clone(),
                             });
                         }
                     }
@@ -1418,6 +1433,7 @@ impl Module {
                 if op.is_terminator() && op_idx + 1 != num_ops {
                     return Err(VerifyError::TerminatorNotLast {
                         op_name: op.name.full_name(),
+                        location: op.location.clone(),
                     });
                 }
                 for &operand in &op.operands {
@@ -1425,10 +1441,12 @@ impl Module {
                         if prior_sibling_defs.contains(&operand) {
                             return Err(VerifyError::NonDominatingUse {
                                 op_name: op.name.full_name(),
+                                location: op.location.clone(),
                             });
                         }
                         return Err(VerifyError::UseBeforeDef {
                             op_name: op.name.full_name(),
+                            location: op.location.clone(),
                         });
                     }
                 }
@@ -1437,14 +1455,18 @@ impl Module {
                 {
                     let Some(&expected) = defined_funcs.get(callee) else {
                         return Err(VerifyError::UnresolvedCallee {
+                            op_name: op.name.full_name(),
                             callee: callee.to_string(),
+                            location: op.location.clone(),
                         });
                     };
                     if op.operands.len() != expected {
                         return Err(VerifyError::CallArityMismatch {
+                            op_name: op.name.full_name(),
                             callee: callee.to_string(),
                             expected,
                             got: op.operands.len(),
+                            location: op.location.clone(),
                         });
                     }
                 }
@@ -1464,6 +1486,7 @@ impl Module {
                             op_name: op.name.full_name(),
                             expected,
                             got: op.operands.len(),
+                            location: op.location.clone(),
                         });
                     }
                     if matches!(
@@ -1487,6 +1510,7 @@ impl Module {
                             op_name: op.name.full_name(),
                             lhs_shape: format!("{:?}", lhs_t.shape),
                             rhs_shape: format!("{:?}", rhs_t.shape),
+                            location: op.location.clone(),
                         });
                     }
                 }
@@ -1580,5 +1604,64 @@ mod tests {
         assert!(m.erase_op(op3));
         assert!(!m.erase_op(op3));
         assert_eq!(m.audit_orphans(), (0, 0));
+    }
+
+    #[test]
+    fn test_verify_error_includes_location_and_op_name() {
+        let bcast_with_loc = concat!(
+            "#loc1 = loc(\"model.py\":12:5)\n",
+            "module @loc_bcast {\n",
+            "  func.func @main(%a: tensor<2x4xf32>, %b: tensor<4xf32>) -> tensor<2x4xf32> {\n",
+            "    %y = stablehlo.add %a, %b : (tensor<2x4xf32>, tensor<4xf32>) ",
+            "-> tensor<2x4xf32> loc(#loc1)\n",
+            "    func.return %y : tensor<2x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let m = parse_mlir(bcast_with_loc).expect("parse loc_bcast");
+        let err = m.verify_strict().expect_err("implicit broadcast fails");
+        let msg = err.to_string();
+        assert!(msg.starts_with("loc(\"model.py\":12:5): "), "got: {msg}");
+        assert!(msg.contains("stablehlo.add"), "got: {msg}");
+
+        let call_missing = concat!(
+            "module @loc_call {\n",
+            "  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+            "    %y = func.call @does_not_exist(%x) : (tensor<2xf32>) -> tensor<2xf32>\n",
+            "    func.return %y : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let m_call = parse_mlir(call_missing).expect("parse loc_call");
+        let err_call = m_call.verify_strict().expect_err("unresolved callee fails");
+        let msg_call = err_call.to_string();
+        assert!(msg_call.starts_with("loc(unknown): "), "got: {msg_call}");
+        assert!(msg_call.contains("func.call"), "got: {msg_call}");
+        assert!(msg_call.contains("@does_not_exist"), "got: {msg_call}");
+
+        let call_arity = concat!(
+            "#loc_call = loc(\"caller.py\":9:3)\n",
+            "module @loc_arity {\n",
+            "  func.func @callee(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+            "    func.return %x : tensor<2xf32>\n",
+            "  }\n",
+            "  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+            "    %y = func.call @callee(%x, %x) : (tensor<2xf32>, tensor<2xf32>) ",
+            "-> tensor<2xf32> loc(#loc_call)\n",
+            "    func.return %y : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let m_arity = parse_mlir(call_arity).expect("parse loc_arity");
+        let err_arity = m_arity
+            .verify_strict()
+            .expect_err("call arity mismatch fails");
+        let msg_arity = err_arity.to_string();
+        assert!(
+            msg_arity.starts_with("loc(\"caller.py\":9:3): "),
+            "got: {msg_arity}"
+        );
+        assert!(msg_arity.contains("func.call"), "got: {msg_arity}");
+        assert!(msg_arity.contains("@callee"), "got: {msg_arity}");
     }
 }

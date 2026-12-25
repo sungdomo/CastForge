@@ -23,10 +23,11 @@ use crate::ir::{
     verify_stablehlo_shapes,
 };
 use crate::passes::{
-    ComposeFunctionsPass, Pass, PassManager, PassRegistry, PassResult, link_modules,
+    ComposeFunctionsPass, Pass, PassManager, PassRegistry, PassResult, levenshtein_distance,
+    link_modules, parse_pass_spec_item, split_pipeline_spec,
 };
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -1032,12 +1033,86 @@ fn run_pipeline_with_bisect_func(
     Ok(())
 }
 
+/// Finds the closest built-in CLI subcommand or alias for `query` using Levenshtein distance.
+fn suggest_subcommand(query: &str) -> Option<(String, usize)> {
+    let q = query.to_ascii_lowercase();
+    let q_len = q.chars().count();
+    if q_len == 0 {
+        return None;
+    }
+    let max_dist = if q_len <= 2 {
+        1
+    } else {
+        (q_len / 2).clamp(2, 3)
+    };
+    let cmd = Cli::command();
+    let mut best: Option<(String, usize)> = None;
+    for sub in cmd.get_subcommands() {
+        let names = std::iter::once(sub.get_name()).chain(sub.get_all_aliases());
+        for candidate in names {
+            if candidate.is_empty() {
+                continue;
+            }
+            let dist = levenshtein_distance(&q, &candidate.to_ascii_lowercase());
+            if dist <= max_dist {
+                let replace = match &best {
+                    None => true,
+                    Some((best_name, best_dist)) => {
+                        dist < *best_dist || (dist == *best_dist && candidate < best_name.as_str())
+                    }
+                };
+                if replace {
+                    best = Some((candidate.to_string(), dist));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Enhances an unknown direct-pass error with a built-in subcommand typo hint when a built-in
+/// subcommand or alias is at least as close as any registered pass.
+fn direct_pass_lookup_error(
+    registry: &PassRegistry,
+    pass_token: &str,
+    original_err: anyhow::Error,
+) -> anyhow::Error {
+    if !pass_token.contains('(') && !pass_token.contains(',') {
+        let best_sub = suggest_subcommand(pass_token);
+        let best_pass_dist = registry.suggest_passes(pass_token, 1).first().map(|p| {
+            levenshtein_distance(&pass_token.to_ascii_lowercase(), &p.to_ascii_lowercase())
+        });
+        if let Some((sub_name, sub_dist)) = best_sub
+            && best_pass_dist.is_none_or(|pd| sub_dist <= pd)
+        {
+            return anyhow::anyhow!(
+                "Unknown subcommand or pass `{pass_token}`. Did you mean subcommand \
+                 `{sub_name}`? Run `castforge --help` or `castforge list-passes` for usage."
+            );
+        }
+    }
+    original_err
+}
+
 /// Executes a pass invoked directly as a top-level subcommand
 /// (`castforge <pass-spec> [key=val ...] [input] [-o <output>] [-w <weights>]`).
 fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let Some(pass_name) = args.first() else {
         anyhow::bail!("Missing pass name for direct pass invocation");
     };
+    // Fail fast on mistyped subcommands or unknown passes before parsing direct-pass flags or
+    // reading stdin.
+    let items = split_pipeline_spec(pass_name);
+    for item in &items {
+        let (name, _) = parse_pass_spec_item(item)?;
+        if !registry.contains(&name) {
+            let err = registry
+                .create_pass(&name, &Default::default())
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("Unknown pass `{name}`"));
+            return Err(direct_pass_lookup_error(registry, pass_name, err));
+        }
+    }
     let mut input_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut weights_path: Option<PathBuf> = None;
@@ -1135,6 +1210,9 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
         format!("{pass_name}({})", extra_opts.join(","))
     };
 
+    let mut pm = PassManager::from_pipeline_str(registry, &full_spec)
+        .map_err(|err| direct_pass_lookup_error(registry, pass_name, err))?;
+
     let src = read_input_text(input_path.as_ref())?;
     let mut module = parse_mlir(&src)?;
     load_optional_weights(&mut module, weights_path.as_ref(), !quiet)?;
@@ -1146,7 +1224,6 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
         None
     };
 
-    let mut pm = PassManager::from_pipeline_str(registry, &full_spec)?;
     if bisect {
         let (inputs, out_before) = baseline_eval.as_ref().expect("baseline initialized");
         run_pipeline_with_bisect(&mut pm, &mut module, inputs, out_before, tolerance, !quiet)?;

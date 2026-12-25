@@ -189,10 +189,21 @@ impl<'a> Lexer<'a> {
         &self.src[id_start..self.pos]
     }
 
+    fn syntax_err(&self, span: Span, message: impl Into<String>) -> ParseError {
+        ParseError::Syntax {
+            line: span.line,
+            col: span.col,
+            span: Some(span),
+            source_line: super::extract_source_line(self.src, span.line),
+            message: message.into(),
+        }
+    }
+
     fn scan_string_literal(
         &mut self,
         start_line: usize,
         start_col: usize,
+        start_pos: usize,
     ) -> Result<String, ParseError> {
         // Opening `"` already verified at `self.pos`.
         self.advance_ascii(1);
@@ -233,11 +244,15 @@ impl<'a> Lexer<'a> {
                 self.col += 1;
             }
         }
-        Err(ParseError::Syntax {
-            line: start_line,
-            col: start_col,
-            message: "Unterminated string literal".to_string(),
-        })
+        Err(self.syntax_err(
+            Span {
+                line: start_line,
+                col: start_col,
+                start: start_pos,
+                end: self.pos,
+            },
+            "Unterminated string literal",
+        ))
     }
 
     fn scan_number(&mut self) -> &'a str {
@@ -367,32 +382,40 @@ impl<'a> Lexer<'a> {
                     TokenKind::Minus
                 }
             }
-            b'"' => TokenKind::StringLit(self.scan_string_literal(line, col)?),
+            b'"' => TokenKind::StringLit(self.scan_string_literal(line, col, start)?),
             b'%' => {
                 self.advance_ascii(1);
                 let id = self.scan_sigil_ident(line, col, '%');
                 if id.is_empty() {
-                    return Err(ParseError::Syntax {
-                        line,
-                        col,
-                        message: "Expected SSA identifier after `%`".to_string(),
-                    });
+                    return Err(self.syntax_err(
+                        Span {
+                            line,
+                            col,
+                            start,
+                            end: self.pos,
+                        },
+                        "Expected SSA identifier after `%`",
+                    ));
                 }
                 TokenKind::PercentId(id)
             }
             b'@' => {
                 self.advance_ascii(1);
                 if self.peek_byte(0) == Some(b'"') {
-                    let sym = self.scan_string_literal(line, col)?;
+                    let sym = self.scan_string_literal(line, col, start)?;
                     TokenKind::AtId(sym)
                 } else {
                     let id = self.scan_sigil_ident(line, col, '@');
                     if id.is_empty() {
-                        return Err(ParseError::Syntax {
-                            line,
-                            col,
-                            message: "Expected symbol identifier after `@`".to_string(),
-                        });
+                        return Err(self.syntax_err(
+                            Span {
+                                line,
+                                col,
+                                start,
+                                end: self.pos,
+                            },
+                            "Expected symbol identifier after `@`",
+                        ));
                     }
                     TokenKind::AtId(id.to_string())
                 }
@@ -401,11 +424,15 @@ impl<'a> Lexer<'a> {
                 self.advance_ascii(1);
                 let id = self.scan_sigil_ident(line, col, '^');
                 if id.is_empty() {
-                    return Err(ParseError::Syntax {
-                        line,
-                        col,
-                        message: "Expected block identifier after `^`".to_string(),
-                    });
+                    return Err(self.syntax_err(
+                        Span {
+                            line,
+                            col,
+                            start,
+                            end: self.pos,
+                        },
+                        "Expected block identifier after `^`",
+                    ));
                 }
                 TokenKind::CaretId(id)
             }
@@ -413,11 +440,15 @@ impl<'a> Lexer<'a> {
                 self.advance_ascii(1);
                 let id = self.scan_sigil_ident(line, col, '#');
                 if id.is_empty() {
-                    return Err(ParseError::Syntax {
-                        line,
-                        col,
-                        message: "Expected attribute/location alias after `#`".to_string(),
-                    });
+                    return Err(self.syntax_err(
+                        Span {
+                            line,
+                            col,
+                            start,
+                            end: self.pos,
+                        },
+                        "Expected attribute/location alias after `#`",
+                    ));
                 }
                 TokenKind::HashId(id)
             }
@@ -425,11 +456,15 @@ impl<'a> Lexer<'a> {
                 self.advance_ascii(1);
                 let id = self.scan_sigil_ident(line, col, '!');
                 if id.is_empty() {
-                    return Err(ParseError::Syntax {
-                        line,
-                        col,
-                        message: "Expected dialect type identifier after `!`".to_string(),
-                    });
+                    return Err(self.syntax_err(
+                        Span {
+                            line,
+                            col,
+                            start,
+                            end: self.pos,
+                        },
+                        "Expected dialect type identifier after `!`",
+                    ));
                 }
                 TokenKind::BangId(id)
             }
@@ -448,11 +483,15 @@ impl<'a> Lexer<'a> {
             }
             _ => {
                 let ch = self.src[self.pos..].chars().next().unwrap_or('?');
-                return Err(ParseError::Syntax {
-                    line,
-                    col,
-                    message: format!("Unexpected character `{ch}`"),
-                });
+                return Err(self.syntax_err(
+                    Span {
+                        line,
+                        col,
+                        start,
+                        end: start + ch.len_utf8(),
+                    },
+                    format!("Unexpected character `{ch}`"),
+                ));
             }
         };
 

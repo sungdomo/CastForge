@@ -533,10 +533,56 @@ impl PassRegistry {
         pass_catalog().pass.iter().find(|e| e.name == name)
     }
 
+    /// Returns `true` if a pass with `name` is registered in this registry.
+    pub fn contains(&self, name: &str) -> bool {
+        self.passes.contains_key(name)
+    }
+
+    /// Returns up to `max_suggestions` closest registered pass names for `query` using
+    /// case-insensitive Levenshtein distance.
+    pub fn suggest_passes(&self, query: &str, max_suggestions: usize) -> Vec<&'static str> {
+        if max_suggestions == 0 || query.is_empty() {
+            return Vec::new();
+        }
+        let q = query.to_ascii_lowercase();
+        let q_len = q.chars().count();
+        let max_dist = if q_len <= 2 {
+            1
+        } else {
+            (q_len / 2).clamp(2, 4)
+        };
+        let mut matches: Vec<(usize, &'static str)> = self
+            .passes
+            .keys()
+            .filter_map(|&candidate| {
+                let dist = levenshtein_distance(&q, &candidate.to_ascii_lowercase());
+                (dist <= max_dist).then_some((dist, candidate))
+            })
+            .collect();
+        matches.sort_unstable_by_key(|&(dist, name)| (dist, name));
+        matches
+            .into_iter()
+            .take(max_suggestions)
+            .map(|(_, name)| name)
+            .collect()
+    }
+
     /// Instantiates a registered pass by `name` with `opts`.
     pub fn create_pass(&self, name: &str, opts: &PassOptions) -> Result<Box<dyn Pass>> {
         let desc = self.passes.get(name).ok_or_else(|| {
-            anyhow!("Unknown pass `{name}`. Run `castforge list-passes` to see available passes.")
+            let suggestions = self.suggest_passes(name, 3);
+            if suggestions.is_empty() {
+                anyhow!(
+                    "Unknown pass `{name}`. Run `castforge list-passes` to see available passes."
+                )
+            } else {
+                let formatted: Vec<String> = suggestions.iter().map(|s| format!("`{s}`")).collect();
+                anyhow!(
+                    "Unknown pass `{name}`. Did you mean {}? \
+                     Run `castforge list-passes` to see available passes.",
+                    formatted.join(", ")
+                )
+            }
         })?;
         if !opts.is_empty()
             && let Some(cat) = self.catalog_entry(name)
@@ -568,6 +614,29 @@ impl PassRegistry {
     pub fn list(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
         self.passes.values().map(|d| (d.name, d.description))
     }
+}
+
+/// Computes the Levenshtein edit distance between two strings.
+pub fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
 }
 
 fn is_known_pass_option_alias(pass_name: &str, key: &str) -> bool {

@@ -1382,3 +1382,65 @@ module @bad_comp {
         m.verify_strict().expect("verify_strict after O3");
     }
 }
+
+#[test]
+fn test_diagnostics_source_snippets_verifier_locs_and_pass_typo_hints() {
+    use castforge::passes::{PassOptions, levenshtein_distance};
+
+    // 1. Levenshtein distance and PassRegistry typo suggestions
+    assert_eq!(levenshtein_distance("canonicalize", "canoniclize"), 1);
+    assert_eq!(levenshtein_distance("fuse-norm", "fuse-nrom"), 2);
+
+    let reg = PassRegistry::with_builtin_passes();
+    let suggestions = reg.suggest_passes("canoniclize", 3);
+    assert!(
+        suggestions.contains(&"canonicalize"),
+        "expected canonicalize in {suggestions:?}"
+    );
+
+    let err = reg
+        .create_pass("fuse-atention", &PassOptions::new())
+        .err()
+        .expect("unknown pass must error");
+    let err_msg = err.to_string();
+    assert!(err_msg.contains("Unknown pass `fuse-atention`"));
+    assert!(err_msg.contains("Did you mean"));
+    assert!(err_msg.contains("`fuse-attention`"));
+
+    let distant = reg
+        .create_pass("completely-unrelated-xyz", &PassOptions::new())
+        .err()
+        .expect("distant unknown pass must error");
+    assert!(!distant.to_string().contains("Did you mean"));
+
+    // 2. Parse error renders offending source line and caret underline
+    let bad_mlir = concat!(
+        "module @diag {\n",
+        "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %y = stablehlo.tanh %missing_val : tensor<4xf32>\n",
+        "    func.return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let parse_err = parse_mlir(bad_mlir).expect_err("undefined value fails");
+    let parse_msg = parse_err.to_string();
+    assert!(parse_msg.contains("3 |     %y = stablehlo.tanh %missing_val : tensor<4xf32>"));
+    assert!(parse_msg.contains("^^^^^^^^^^^^"));
+
+    // 3. VerifyError includes loc(...) and op_name
+    let bad_ir = concat!(
+        "#loc0 = loc(\"net.py\":88:4)\n",
+        "module @vdiag {\n",
+        "  func.func @f(%a: tensor<4xf32>, %b: tensor<2xf32>) -> tensor<4xf32> {\n",
+        "    %y = stablehlo.add %a, %b : (tensor<4xf32>, tensor<2xf32>) ",
+        "-> tensor<4xf32> loc(#loc0)\n",
+        "    func.return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let m = parse_mlir(bad_ir).expect("parse vdiag");
+    let ver_err = m.verify_strict().expect_err("broadcast fails");
+    let ver_msg = ver_err.to_string();
+    assert!(ver_msg.contains("loc(\"net.py\":88:4)"));
+    assert!(ver_msg.contains("stablehlo.add"));
+}

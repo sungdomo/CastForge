@@ -175,4 +175,39 @@ fn test_cli_negative_error_cases() {
 
     let missing_file = run_cli(&["opt", "/nonexistent/castforge_missing_model.mlir"], None);
     assert!(!missing_file.status.success());
+
+    // Mistyped built-in subcommands fail immediately without reading stdin and suggest closest
+    // subcommand.
+    let typo_sub = run_cli(&["codgen"], None);
+    assert!(!typo_sub.status.success());
+    let typo_sub_err = String::from_utf8_lossy(&typo_sub.stderr);
+    assert!(
+        typo_sub_err.contains("Did you mean subcommand `codegen`"),
+        "got stderr: {typo_sub_err}"
+    );
+
+    let typo_sub_flags = run_cli(&["codgen", llama_s, "-t", "rust"], None);
+    assert!(!typo_sub_flags.status.success());
+    let typo_sub_flags_err = String::from_utf8_lossy(&typo_sub_flags.stderr);
+    assert!(
+        typo_sub_flags_err.contains("Did you mean subcommand `codegen`"),
+        "got stderr: {typo_sub_flags_err}"
+    );
+
+    let typo_alias = run_cli(&["targetz"], None);
+    assert!(!typo_alias.status.success());
+    let typo_alias_err = String::from_utf8_lossy(&typo_alias.stderr);
+    assert!(
+        typo_alias_err.contains("Did you mean subcommand `targets`"),
+        "got stderr: {typo_alias_err}"
+    );
+
+    // Mistyped direct pass fails immediately without reading stdin and suggests closest pass.
+    let typo_pass = run_cli(&["canoniclize"], None);
+    assert!(!typo_pass.status.success());
+    let typo_pass_err = String::from_utf8_lossy(&typo_pass.stderr);
+    assert!(
+        typo_pass_err.contains("Did you mean") && typo_pass_err.contains("`canonicalize`"),
+        "got stderr: {typo_pass_err}"
+    );
 }
