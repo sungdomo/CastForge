@@ -8,8 +8,9 @@ pub mod onnx;
 pub mod safetensors;
 
 pub use gguf::{
-    GgmlType, GgufExportTranslator, GgufImportTranslator, export_gguf_bytes, export_gguf_file,
-    import_gguf_bytes, import_gguf_file,
+    GgmlType, GgufExportTranslator, GgufImportTranslator, GgufMetadataValue, GgufValueType,
+    decode_ggml_blocks, encode_ggml_blocks, export_gguf_bytes, export_gguf_bytes_with_target,
+    export_gguf_file, import_gguf_bytes, import_gguf_file,
 };
 pub use hf_config::{
     HfConfigImportTranslator, HfModelConfig, import_hf_config_json, import_hf_model_dir,

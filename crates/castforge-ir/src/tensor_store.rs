@@ -9,6 +9,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
 
+/// Raw byte storage for GGML block-quantized tensors (in-memory or lazy file slice).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GgmlBlockStorage {
+    /// Raw GGML block bytes held in memory without eager dequantization.
+    InMemory(Vec<u8>),
+    /// Lazy byte slice inside an external `.gguf` file on disk.
+    ExternalFile {
+        path: PathBuf,
+        offset: u64,
+        length: u64,
+    },
+}
+
 /// Backing storage for a weight/constant tensor in the Weight Plane (`TensorStore`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TensorBacking {
@@ -23,6 +36,13 @@ pub enum TensorBacking {
         data: Vec<i8>,
         scale: f32,
         zero_point: i64,
+    },
+    /// GGML block-quantized tensor payload (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`,
+    /// `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`), stored compressed in memory
+    /// or as a lazy external file slice.
+    QuantizedBlocks {
+        ggml_type: crate::GgmlType,
+        storage: GgmlBlockStorage,
     },
     /// External file slice (e.g., Safetensors, GGUF, or MLIR external resource).
     ExternalFile {
@@ -43,6 +63,10 @@ impl TensorBacking {
             Self::F32Data(vals) => vals.len().saturating_mul(std::mem::size_of::<f32>()),
             Self::SplatF32(_) => 0,
             Self::QuantizedI8 { data, .. } => data.len(),
+            Self::QuantizedBlocks { storage, .. } => match storage {
+                GgmlBlockStorage::InMemory(bytes) => bytes.len(),
+                GgmlBlockStorage::ExternalFile { .. } => 0,
+            },
             Self::ExternalFile { .. } | Self::Symbolic => 0,
         }
     }
@@ -125,6 +149,33 @@ impl TensorEntry {
                     ));
                 }
                 Ok(vec![*v; expected_len])
+            }
+            TensorBacking::QuantizedBlocks { ggml_type, storage } => {
+                let max_elems = TensorType::max_tensor_elements().max(0) as usize;
+                if expected_len > max_elems {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        format!(
+                            "Quantized tensor `{}` ({expected_len} elements) exceeds limit \
+                             ({max_elems})",
+                            self.name
+                        ),
+                    ));
+                }
+                let owned;
+                let raw = match storage {
+                    GgmlBlockStorage::InMemory(bytes) => bytes.as_slice(),
+                    GgmlBlockStorage::ExternalFile {
+                        path,
+                        offset,
+                        length,
+                    } => {
+                        owned = TensorStore::read_external_slice(path, *offset, *length)?;
+                        owned.as_slice()
+                    }
+                };
+                crate::formats::gguf::decode_ggml_blocks(raw, expected_len, *ggml_type)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
             }
             TensorBacking::F32Data(vals) => Ok(vals.clone()),
             TensorBacking::QuantizedI8 {
@@ -710,6 +761,29 @@ impl TensorStore {
                             .map(|&q| (q as i64 - *zero_point) as f32 * *scale)
                             .collect(),
                     ),
+                    TensorBacking::QuantizedBlocks { ggml_type, storage } => match storage {
+                        GgmlBlockStorage::InMemory(bytes) => {
+                            crate::formats::gguf::decode_ggml_blocks(
+                                bytes,
+                                expected_len,
+                                *ggml_type,
+                            )
+                            .ok()
+                        }
+                        GgmlBlockStorage::ExternalFile {
+                            path,
+                            offset,
+                            length,
+                        } => {
+                            let slice = Self::read_external_slice(path, *offset, *length).ok()?;
+                            crate::formats::gguf::decode_ggml_blocks(
+                                &slice,
+                                expected_len,
+                                *ggml_type,
+                            )
+                            .ok()
+                        }
+                    },
                     TensorBacking::InMemory(bytes) => {
                         Self::decode_raw_bytes_to_f32(bytes, &entry.ty.dtype, expected_len)
                     }
@@ -728,7 +802,7 @@ impl TensorStore {
         }
     }
 
-    fn read_external_slice(
+    pub(crate) fn read_external_slice(
         path: &std::path::Path,
         offset: u64,
         length: u64,
@@ -1059,6 +1133,42 @@ impl TensorStore {
                         name.clone(),
                         SafeTensorEntryHeader {
                             dtype: dtype_str.to_string(),
+                            shape,
+                            data_offsets: [start, end],
+                            scale: None,
+                            zero_point: None,
+                        },
+                    );
+                }
+                TensorBacking::QuantizedBlocks { ggml_type, storage } => {
+                    let num_elems = entry
+                        .ty
+                        .num_elements()
+                        .map(|n| n as usize)
+                        .unwrap_or(1)
+                        .max(1);
+                    let raw_owned;
+                    let raw: &[u8] = match storage {
+                        GgmlBlockStorage::InMemory(bytes) => bytes.as_slice(),
+                        GgmlBlockStorage::ExternalFile {
+                            path,
+                            offset,
+                            length,
+                        } => {
+                            raw_owned = Self::read_external_slice(path, *offset, *length)?;
+                            raw_owned.as_slice()
+                        }
+                    };
+                    let vals = crate::formats::gguf::decode_ggml_blocks(raw, num_elems, *ggml_type)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    for v in vals {
+                        data_buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    let end = data_buf.len();
+                    headers.insert(
+                        name.clone(),
+                        SafeTensorEntryHeader {
+                            dtype: "F32".to_string(),
                             shape,
                             data_offsets: [start, end],
                             scale: None,
