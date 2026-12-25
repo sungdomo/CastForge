@@ -11,6 +11,7 @@ use crate::mlir::DType;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::ops::{Add, Div, Mul, Rem, Sub};
 
 /// Scalar element storage/compute dtype inside [`LoopKernel`] and [`ConstFillValues`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -143,30 +144,34 @@ impl IndexExpr {
         }
     }
 
-    // Explicit AST node constructors parallel to `clamp` and `load_int`.
+    #[deprecated(note = "use the `+` operator (`std::ops::Add`) instead")]
     #[allow(clippy::should_implement_trait)]
     pub fn add(lhs: IndexExpr, rhs: IndexExpr) -> Self {
-        Self::Add(Box::new(lhs), Box::new(rhs))
+        lhs + rhs
     }
 
+    #[deprecated(note = "use the `-` operator (`std::ops::Sub`) instead")]
     #[allow(clippy::should_implement_trait)]
     pub fn sub(lhs: IndexExpr, rhs: IndexExpr) -> Self {
-        Self::Sub(Box::new(lhs), Box::new(rhs))
+        lhs - rhs
     }
 
+    #[deprecated(note = "use the `*` operator (`std::ops::Mul`) instead")]
     #[allow(clippy::should_implement_trait)]
     pub fn mul(lhs: IndexExpr, rhs: IndexExpr) -> Self {
-        Self::Mul(Box::new(lhs), Box::new(rhs))
+        lhs * rhs
     }
 
+    #[deprecated(note = "use the `/` operator (`std::ops::Div`) instead")]
     #[allow(clippy::should_implement_trait)]
     pub fn div(lhs: IndexExpr, rhs: IndexExpr) -> Self {
-        Self::Div(Box::new(lhs), Box::new(rhs))
+        lhs / rhs
     }
 
+    #[deprecated(note = "use the `%` operator (`std::ops::Rem`) instead")]
     #[allow(clippy::should_implement_trait)]
     pub fn rem(lhs: IndexExpr, rhs: IndexExpr) -> Self {
-        Self::Rem(Box::new(lhs), Box::new(rhs))
+        lhs % rhs
     }
 
     pub fn clamp(val: IndexExpr, lo: i64, hi: i64) -> Self {
@@ -224,6 +229,46 @@ impl IndexExpr {
             Self::Mul(_, _) | Self::Div(_, _) | Self::Rem(_, _) => 2,
             Self::Add(_, _) | Self::Sub(_, _) => 1,
         }
+    }
+}
+
+impl Add for IndexExpr {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        Self::Add(Box::new(self), Box::new(rhs))
+    }
+}
+
+impl Sub for IndexExpr {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self::Output {
+        Self::Sub(Box::new(self), Box::new(rhs))
+    }
+}
+
+impl Mul for IndexExpr {
+    type Output = Self;
+
+    fn mul(self, rhs: Self) -> Self::Output {
+        Self::Mul(Box::new(self), Box::new(rhs))
+    }
+}
+
+impl Div for IndexExpr {
+    type Output = Self;
+
+    fn div(self, rhs: Self) -> Self::Output {
+        Self::Div(Box::new(self), Box::new(rhs))
+    }
+}
+
+impl Rem for IndexExpr {
+    type Output = Self;
+
+    fn rem(self, rhs: Self) -> Self::Output {
+        Self::Rem(Box::new(self), Box::new(rhs))
     }
 }
 
@@ -1106,5 +1151,121 @@ fn fmt_stmt(
                 args.join(", ")
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IndexExpr;
+
+    #[test]
+    fn index_expr_ops_build_expected_ast_and_display() {
+        let a = IndexExpr::var("a");
+        let b = IndexExpr::u(4);
+
+        let add = a.clone() + b.clone();
+        assert_eq!(
+            add,
+            IndexExpr::Add(Box::new(a.clone()), Box::new(b.clone()))
+        );
+        assert_eq!(add.to_string(), "a + 4");
+
+        let sub = a.clone() - b.clone();
+        assert_eq!(
+            sub,
+            IndexExpr::Sub(Box::new(a.clone()), Box::new(b.clone()))
+        );
+        assert_eq!(sub.to_string(), "a - 4");
+
+        let mul = a.clone() * b.clone();
+        assert_eq!(
+            mul,
+            IndexExpr::Mul(Box::new(a.clone()), Box::new(b.clone()))
+        );
+        assert_eq!(mul.to_string(), "a * 4");
+
+        let div = a.clone() / b.clone();
+        assert_eq!(
+            div,
+            IndexExpr::Div(Box::new(a.clone()), Box::new(b.clone()))
+        );
+        assert_eq!(div.to_string(), "a / 4");
+
+        let rem = a.clone() % b.clone();
+        assert_eq!(rem, IndexExpr::Rem(Box::new(a), Box::new(b)));
+        assert_eq!(rem.to_string(), "a % 4");
+    }
+
+    #[test]
+    fn index_expr_ops_precedence_and_associativity() {
+        let a = IndexExpr::var("a");
+        let b = IndexExpr::var("b");
+        let c = IndexExpr::var("c");
+
+        let mul_add = a.clone() * b.clone() + c.clone();
+        assert_eq!(mul_add.to_string(), "a * b + c");
+
+        let add_mul = (a.clone() + b.clone()) * c.clone();
+        assert_eq!(add_mul.to_string(), "(a + b) * c");
+
+        let left_sub = a.clone() - b.clone() - c.clone();
+        assert_eq!(left_sub.to_string(), "a - b - c");
+
+        let right_sub = a.clone() - (b.clone() - c.clone());
+        assert_eq!(right_sub.to_string(), "a - (b - c)");
+        assert_ne!(left_sub, right_sub);
+
+        let left_div = a.clone() / b.clone() / c.clone();
+        assert_eq!(left_div.to_string(), "a / b / c");
+
+        let right_div = a.clone() / (b.clone() / c.clone());
+        assert_eq!(right_div.to_string(), "a / (b / c)");
+        assert_ne!(left_div, right_div);
+
+        let add_rem = (a.clone() + b.clone()) % c.clone();
+        assert_eq!(add_rem.to_string(), "(a + b) % c");
+
+        let left_add = (a.clone() + b.clone()) + c.clone();
+        let right_add = a + (b + c);
+        assert_ne!(left_add, right_add);
+        assert_eq!(left_add.to_string(), "a + b + c");
+        assert_eq!(right_add.to_string(), "a + b + c");
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn index_expr_deprecated_shims_match_operators() {
+        let a = IndexExpr::var("row");
+        let b = IndexExpr::u(8);
+
+        assert_eq!(IndexExpr::add(a.clone(), b.clone()), a.clone() + b.clone());
+        assert_eq!(
+            IndexExpr::add(a.clone(), b.clone()).to_string(),
+            (a.clone() + b.clone()).to_string()
+        );
+
+        assert_eq!(IndexExpr::sub(a.clone(), b.clone()), a.clone() - b.clone());
+        assert_eq!(
+            IndexExpr::sub(a.clone(), b.clone()).to_string(),
+            (a.clone() - b.clone()).to_string()
+        );
+
+        assert_eq!(IndexExpr::mul(a.clone(), b.clone()), a.clone() * b.clone());
+        assert_eq!(
+            IndexExpr::mul(a.clone(), b.clone()).to_string(),
+            (a.clone() * b.clone()).to_string()
+        );
+
+        assert_eq!(IndexExpr::div(a.clone(), b.clone()), a.clone() / b.clone());
+        assert_eq!(
+            IndexExpr::div(a.clone(), b.clone()).to_string(),
+            (a.clone() / b.clone()).to_string()
+        );
+
+        assert_eq!(IndexExpr::rem(a.clone(), b.clone()), a.clone() % b.clone());
+        assert_eq!(
+            IndexExpr::rem(a.clone(), b.clone()).to_string(),
+            (a % b).to_string()
+        );
     }
 }

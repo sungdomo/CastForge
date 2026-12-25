@@ -617,7 +617,7 @@ fn rewrite_index_arena(
             if let Some(&off) = offsets.get(buf) {
                 IndexExpr::LoadToInt {
                     buf: "cf_arena".to_string(),
-                    index: Box::new(IndexExpr::add(IndexExpr::u(off), inner)),
+                    index: Box::new(IndexExpr::u(off) + inner),
                 }
             } else {
                 IndexExpr::LoadToInt {
@@ -665,7 +665,7 @@ fn rewrite_expr_arena(
             if let Some(&off) = offsets.get(buf) {
                 LoopExpr::Load {
                     buf: "cf_arena".to_string(),
-                    index: IndexExpr::add(IndexExpr::u(off), inner),
+                    index: IndexExpr::u(off) + inner,
                 }
             } else {
                 LoopExpr::Load {
@@ -781,7 +781,7 @@ fn rewrite_loop_stmt_arena(
             if let Some(&off) = offsets.get(dst) {
                 LoopStmt::Assign {
                     dst: "cf_arena".to_string(),
-                    index: IndexExpr::add(IndexExpr::u(off), new_idx),
+                    index: IndexExpr::u(off) + new_idx,
                     expr: new_expr,
                 }
             } else {
