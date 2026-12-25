@@ -119,6 +119,31 @@ pub struct PassTraceStep {
     pub module: Module,
 }
 
+/// Outcome of checking a module after executing a pass prefix during binary bisection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixCheckResult {
+    /// Prefix succeeded with no failure detected.
+    Passed,
+    /// Prefix triggered a failure with a diagnostic message.
+    Failed { reason: String },
+}
+
+/// Output of executing a pass pipeline prefix: `(resulting_module, pass_results)`.
+pub type PrefixRunOutput = (Module, Vec<PassResult>);
+
+/// Summary of binary pass bisection over a [`PassManager`] pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryBisectReport {
+    /// Total number of passes in the pipeline (`N`).
+    pub total_passes: usize,
+    /// Number of prefix evaluations executed during bisection.
+    pub evaluations: usize,
+    /// First failing pass as `(1-based index, pass_name, failure_reason)`, if any.
+    pub first_failing_pass: Option<(usize, String, String)>,
+    /// True when the baseline (`k = 0`) itself failed before any pass executed.
+    pub baseline_failed: bool,
+}
+
 /// Structured telemetry record captured per pass invocation for enterprise observability.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PassTelemetry {
@@ -598,6 +623,16 @@ impl PassManager {
         self
     }
 
+    /// Returns the number of passes configured in this [`PassManager`].
+    pub fn len(&self) -> usize {
+        self.passes.len()
+    }
+
+    /// Returns `true` if this [`PassManager`] contains no passes.
+    pub fn is_empty(&self) -> bool {
+        self.passes.is_empty()
+    }
+
     /// Returns the registered names of all passes scheduled in this [`PassManager`].
     pub fn pass_names(&self) -> Vec<&'static str> {
         self.passes.iter().map(|p| Pass::name(p.as_ref())).collect()
@@ -692,6 +727,152 @@ impl PassManager {
             }
         }
         Ok(history)
+    }
+
+    /// Execute only the first `count` passes on a single cloned [`Module`] without retaining
+    /// intermediate `O(N)` snapshots.
+    pub fn run_prefix(
+        &mut self,
+        module: &Module,
+        count: usize,
+    ) -> Result<(Module, Vec<PassResult>)> {
+        let mut cloned = module.clone();
+        let limit = count.min(self.passes.len());
+        let mut history = Vec::with_capacity(limit);
+        if limit == 0 {
+            return Ok((cloned, history));
+        }
+        for _iter in 0..self.max_iterations.max(1) {
+            let mut any_changed = false;
+            for pass in &mut self.passes[..limit] {
+                let pass_name = pass.name().to_string();
+                let res = pass
+                    .run(&mut cloned)
+                    .with_context(|| format!("Pass `{pass_name}` failed"))?;
+                if self.verify_after_each_pass {
+                    cloned.verify_strict().with_context(|| {
+                        format!("IR verification failed after pass `{pass_name}`")
+                    })?;
+                }
+                any_changed |= res.changed;
+                history.push(res);
+            }
+            if !any_changed {
+                break;
+            }
+        }
+        Ok((cloned, history))
+    }
+
+    /// Binary-searches pass prefix lengths `1..=N` using [`PassManager::run_prefix`] to locate
+    /// the first failing pass in at most `ceil(log2(N)) + 2` evaluations.
+    ///
+    /// Pass execution errors and strict IR verifier errors (when `verify_after_each_pass` is
+    /// enabled) are treated as failures automatically; `check_module` is invoked on each
+    /// succeeding prefix module to check numeric drift, shape rules, or external predicates.
+    pub fn bisect_prefix<F>(
+        &mut self,
+        module: &Module,
+        mut check_module: F,
+    ) -> Result<(Option<PrefixRunOutput>, BinaryBisectReport)>
+    where
+        F: FnMut(usize, &Module) -> Result<PrefixCheckResult>,
+    {
+        let n = self.passes.len();
+        if n == 0 {
+            return Ok((
+                Some((module.clone(), Vec::new())),
+                BinaryBisectReport {
+                    total_passes: 0,
+                    evaluations: 0,
+                    first_failing_pass: None,
+                    baseline_failed: false,
+                },
+            ));
+        }
+
+        let mut evaluations = 0usize;
+        let mut fail_reasons = std::collections::HashMap::<usize, String>::new();
+
+        // 1. Evaluate the full pipeline (k = N) first.
+        evaluations += 1;
+        let full_eval = match self.run_prefix(module, n) {
+            Ok((cand, results)) => match check_module(n, &cand)? {
+                PrefixCheckResult::Passed => Ok((cand, results)),
+                PrefixCheckResult::Failed { reason } => Err(reason),
+            },
+            Err(err) => Err(format!("{err:#}")),
+        };
+
+        match full_eval {
+            Ok((final_mod, results)) => {
+                return Ok((
+                    Some((final_mod, results)),
+                    BinaryBisectReport {
+                        total_passes: n,
+                        evaluations,
+                        first_failing_pass: None,
+                        baseline_failed: false,
+                    },
+                ));
+            }
+            Err(reason) => {
+                fail_reasons.insert(n, reason);
+            }
+        }
+
+        // 2. Binary search over 1..=N for the smallest failing prefix.
+        let mut lo = 1usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            evaluations += 1;
+            let check = match self.run_prefix(module, mid) {
+                Ok((cand, _)) => check_module(mid, &cand)?,
+                Err(err) => PrefixCheckResult::Failed {
+                    reason: format!("{err:#}"),
+                },
+            };
+            match check {
+                PrefixCheckResult::Passed => {
+                    lo = mid + 1;
+                }
+                PrefixCheckResult::Failed { reason } => {
+                    fail_reasons.insert(mid, reason);
+                    hi = mid;
+                }
+            }
+        }
+
+        // 3. When pass #1 appears to fail, confirm baseline (k = 0) itself passes.
+        if lo == 1 {
+            evaluations += 1;
+            if let PrefixCheckResult::Failed { reason: _ } = check_module(0, module)? {
+                return Ok((
+                    None,
+                    BinaryBisectReport {
+                        total_passes: n,
+                        evaluations,
+                        first_failing_pass: None,
+                        baseline_failed: true,
+                    },
+                ));
+            }
+        }
+
+        let pass_name = self.passes[lo - 1].name().to_string();
+        let reason = fail_reasons
+            .remove(&lo)
+            .unwrap_or_else(|| "prefix check failed".to_string());
+        Ok((
+            None,
+            BinaryBisectReport {
+                total_passes: n,
+                evaluations,
+                first_failing_pass: Some((lo, pass_name, reason)),
+                baseline_failed: false,
+            },
+        ))
     }
 
     /// Execute the pipeline and capture a full step-by-step IR trace

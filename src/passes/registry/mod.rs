@@ -8,11 +8,12 @@ pub mod options;
 pub mod presets;
 
 pub use manager::{
-    IrPrintConfig, IrPrintingInstrumentation, Pass, PassCatalog, PassCatalogEntry, PassDescriptor,
-    PassFactory, PassInstrumentation, PassManager, PassOptionSpec, PassOptions, PassRegistry,
-    PassResult, PassStepConfig, PassTelemetry, PassTimingInstrumentation, PassTraceStep,
-    PassTranslator, PipelineConfig, PipelineSettings, format_pass_timing_table,
-    parse_pass_spec_item, pass_catalog, split_pipeline_spec,
+    BinaryBisectReport, IrPrintConfig, IrPrintingInstrumentation, Pass, PassCatalog,
+    PassCatalogEntry, PassDescriptor, PassFactory, PassInstrumentation, PassManager,
+    PassOptionSpec, PassOptions, PassRegistry, PassResult, PassStepConfig, PassTelemetry,
+    PassTimingInstrumentation, PassTraceStep, PassTranslator, PipelineConfig, PipelineSettings,
+    PrefixCheckResult, format_pass_timing_table, parse_pass_spec_item, pass_catalog,
+    split_pipeline_spec,
 };
 pub use options::OptionParser;
 pub use presets::{OptO1Pass, OptO2Pass, OptO3Pass, OptimizeServingPass};
