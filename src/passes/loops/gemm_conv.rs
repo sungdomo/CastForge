@@ -1,10 +1,7 @@
 //! Submodule `lowering` of `schedule_loops`.
 
-use crate::ir::{
-    Attribute, BlockId, DType, Dim, Location, Module, OpId, OpName, Operation, TensorType, Type,
-    Value, ValueDef, ValueId,
-};
-use crate::passes::{Pass, PassResult};
+use crate::ir::{Attribute, BlockId, DType, Dim, Module, OpName, TensorType, Type, ValueId};
+use crate::passes::{Pass, PassResult, insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -481,43 +478,4 @@ fn static_dims(module: &Module, val_id: ValueId) -> Vec<i64> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn insert_op_before(
-    module: &mut Module,
-    block_id: BlockId,
-    before_op: OpId,
-    name: OpName,
-    operands: &[ValueId],
-    attrs: IndexMap<String, Attribute>,
-    out_ty: Type,
-) -> ValueId {
-    let new_op_id = module.ops.insert_with_key(|id| Operation {
-        id,
-        name,
-        operands: SmallVec::from_slice(operands),
-        results: SmallVec::new(),
-        attributes: attrs,
-        regions: Vec::new(),
-        custom_syntax: true,
-        location: Location::Unknown,
-    });
-    let val_id = module.values.insert_with_key(|id| Value {
-        id,
-        ssa_name: None,
-        ty: out_ty,
-        def: ValueDef::OpResult {
-            op: new_op_id,
-            index: 0,
-        },
-    });
-    module.ops[new_op_id].results.push(val_id);
-
-    let block_ops = &mut module.blocks[block_id].ops;
-    if let Some(pos) = block_ops.iter().position(|&id| id == before_op) {
-        block_ops.insert(pos, new_op_id);
-    } else {
-        block_ops.push(new_op_id);
-    }
-    val_id
 }

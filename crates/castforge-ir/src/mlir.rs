@@ -769,9 +769,8 @@ impl Module {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn add_operation(
+    fn alloc_operation(
         &mut self,
-        block: BlockId,
         name: OpName,
         operands: SmallVec<[ValueId; 4]>,
         result_types: Vec<(Option<String>, Type)>,
@@ -805,7 +804,101 @@ impl Module {
             results.push(val_id);
         }
         self.ops[op_id].results = results;
+        op_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_operation(
+        &mut self,
+        block: BlockId,
+        name: OpName,
+        operands: SmallVec<[ValueId; 4]>,
+        result_types: Vec<(Option<String>, Type)>,
+        attributes: IndexMap<String, Attribute>,
+        regions: Vec<RegionId>,
+        custom_syntax: bool,
+        location: Location,
+    ) -> OpId {
+        let op_id = self.alloc_operation(
+            name,
+            operands,
+            result_types,
+            attributes,
+            regions,
+            custom_syntax,
+            location,
+        );
         self.blocks[block].ops.push(op_id);
+        self.op_parent_block.insert(op_id, block);
+        op_id
+    }
+
+    /// Allocates an operation and inserts it into `block` immediately before `before_op`.
+    ///
+    /// If `before_op` is not present in `block`, the operation is appended to the end of `block`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_operation_before(
+        &mut self,
+        block: BlockId,
+        before_op: OpId,
+        name: OpName,
+        operands: SmallVec<[ValueId; 4]>,
+        result_types: Vec<(Option<String>, Type)>,
+        attributes: IndexMap<String, Attribute>,
+        regions: Vec<RegionId>,
+        custom_syntax: bool,
+        location: Location,
+    ) -> OpId {
+        let op_id = self.alloc_operation(
+            name,
+            operands,
+            result_types,
+            attributes,
+            regions,
+            custom_syntax,
+            location,
+        );
+        let block_ops = &mut self.blocks[block].ops;
+        if let Some(pos) = block_ops.iter().position(|&id| id == before_op) {
+            block_ops.insert(pos, op_id);
+        } else {
+            block_ops.push(op_id);
+        }
+        self.op_parent_block.insert(op_id, block);
+        op_id
+    }
+
+    /// Allocates an operation and inserts it into `block` immediately after `after_op`.
+    ///
+    /// If `after_op` is not present in `block`, the operation is appended to the end of `block`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_operation_after(
+        &mut self,
+        block: BlockId,
+        after_op: OpId,
+        name: OpName,
+        operands: SmallVec<[ValueId; 4]>,
+        result_types: Vec<(Option<String>, Type)>,
+        attributes: IndexMap<String, Attribute>,
+        regions: Vec<RegionId>,
+        custom_syntax: bool,
+        location: Location,
+    ) -> OpId {
+        let op_id = self.alloc_operation(
+            name,
+            operands,
+            result_types,
+            attributes,
+            regions,
+            custom_syntax,
+            location,
+        );
+        let block_ops = &mut self.blocks[block].ops;
+        if let Some(pos) = block_ops.iter().position(|&id| id == after_op) {
+            block_ops.insert(pos + 1, op_id);
+        } else {
+            block_ops.push(op_id);
+        }
         self.op_parent_block.insert(op_id, block);
         op_id
     }
@@ -1579,6 +1672,108 @@ mod tests {
         assert!(!m.blocks[blk_id].ops.contains(&op2));
         assert!(m.erase_op(op3));
         assert!(!m.erase_op(op3));
+        assert_eq!(m.audit_orphans(), (0, 0));
+    }
+
+    #[test]
+    fn test_positional_insert_before_after_fallback_custom_syntax_and_parent_cache() {
+        let src = concat!(
+            "module @pos_insert {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %v1 = stablehlo.tanh %x : tensor<4xf32>\n",
+            "    %v2 = stablehlo.negate %v1 : tensor<4xf32>\n",
+            "    func.return %v2 : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut m = parse_mlir(src).expect("parse pos_insert");
+        let fn_id = m.functions()[0];
+        let blk_id = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let arg_x = m.blocks[blk_id].arguments[0];
+        let ty = m.values[arg_x].ty.clone();
+        let op1 = m.blocks[blk_id].ops[0];
+        let op2 = m.blocks[blk_id].ops[1];
+        let ret_op = m.blocks[blk_id].ops[2];
+
+        // 1. insert_operation_before splices immediately before anchor and propagates custom_syntax
+        let before_id = m.insert_operation_before(
+            blk_id,
+            op2,
+            OpName::new("stablehlo", "abs"),
+            SmallVec::from_slice(&[arg_x]),
+            vec![(None, ty.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        assert_eq!(m.blocks[blk_id].ops, vec![op1, before_id, op2, ret_op]);
+        assert!(!m.ops[before_id].custom_syntax);
+        assert_eq!(m.op_parent_block.get(&before_id), Some(&blk_id));
+        assert_eq!(m.parent_block(before_id), Some(blk_id));
+        assert_eq!(m.ops[before_id].results.len(), 1);
+
+        // 2. insert_operation_after splices immediately after anchor and propagates custom_syntax
+        let after_id = m.insert_operation_after(
+            blk_id,
+            op1,
+            OpName::new("stablehlo", "exponential"),
+            SmallVec::from_slice(&[arg_x]),
+            vec![(None, ty.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        assert_eq!(
+            m.blocks[blk_id].ops,
+            vec![op1, after_id, before_id, op2, ret_op]
+        );
+        assert!(m.ops[after_id].custom_syntax);
+        assert_eq!(m.op_parent_block.get(&after_id), Some(&blk_id));
+        assert_eq!(m.parent_block(after_id), Some(blk_id));
+
+        // 3. Missing anchor falls back to appending to the end of the block for both methods
+        let missing_anchor = fn_id; // belongs to root block, not blk_id
+        let fallback_before = m.insert_operation_before(
+            blk_id,
+            missing_anchor,
+            OpName::new("stablehlo", "sine"),
+            SmallVec::from_slice(&[arg_x]),
+            vec![(None, ty.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let fallback_after = m.insert_operation_after(
+            blk_id,
+            missing_anchor,
+            OpName::new("stablehlo", "cosine"),
+            SmallVec::from_slice(&[arg_x]),
+            vec![(None, ty)],
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        assert_eq!(
+            m.blocks[blk_id].ops,
+            vec![
+                op1,
+                after_id,
+                before_id,
+                op2,
+                ret_op,
+                fallback_before,
+                fallback_after
+            ]
+        );
+        assert_eq!(m.op_parent_block.get(&fallback_before), Some(&blk_id));
+        assert_eq!(m.op_parent_block.get(&fallback_after), Some(&blk_id));
+        assert_eq!(m.parent_block(fallback_before), Some(blk_id));
+        assert_eq!(m.parent_block(fallback_after), Some(blk_id));
+        assert!(!m.ops[fallback_after].custom_syntax);
         assert_eq!(m.audit_orphans(), (0, 0));
     }
 }
