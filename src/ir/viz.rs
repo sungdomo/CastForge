@@ -445,45 +445,187 @@ pub fn diff_modules(before: &Module, after: &Module) -> String {
     diff_mlir_strings(&before_txt, &after_txt)
 }
 
-/// Computes a unified diff between two MLIR text strings using Longest Common Subsequence (LCS).
+/// Maximum edit distance explored by the bounded Myers diff before falling back to linear output.
+///
+/// Storing only the `d + 1` active diagonals per step bounds trace heap usage to
+/// `(MAX_EDIT_DISTANCE + 1) * (MAX_EDIT_DISTANCE + 2) / 2` `usize` entries (~4.2 MiB on 64-bit).
+const MAX_DIFF_EDIT_DISTANCE: usize = 1024;
+
+#[derive(Clone, Copy)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+/// Computes a shortest edit script between `a` and `b` using Myers' O(ND) algorithm bounded by
+/// `max_edit_distance`. Returns `None` if the edit distance exceeds `max_edit_distance`.
+fn bounded_myers_diff<'a>(
+    a: &[&'a str],
+    b: &[&'a str],
+    max_edit_distance: usize,
+) -> Option<Vec<DiffOp<'a>>> {
+    let n = a.len();
+    let m = b.len();
+    let max_d = (n + m).min(max_edit_distance);
+
+    let mut x0 = 0usize;
+    while x0 < n && x0 < m && a[x0] == b[x0] {
+        x0 += 1;
+    }
+    if x0 == n && x0 == m {
+        return Some(a.iter().copied().map(DiffOp::Equal).collect());
+    }
+
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+    trace.push(vec![x0]);
+
+    let mut found: Option<(usize, usize)> = None;
+    for d in 1..=max_d {
+        let prev = &trace[d - 1];
+        let mut cur = vec![0usize; d + 1];
+        for idx in 0..=d {
+            let mut x = if idx == 0 {
+                prev[0]
+            } else if idx == d {
+                prev[d - 1] + 1
+            } else if prev[idx - 1] < prev[idx] {
+                prev[idx]
+            } else {
+                prev[idx - 1] + 1
+            };
+            let mut y = x + d - 2 * idx;
+            while x < n && y < m && a[x] == b[y] {
+                x += 1;
+                y += 1;
+            }
+            cur[idx] = x;
+            if x == n && y == m {
+                found = Some((d, idx));
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+        trace.push(cur);
+    }
+
+    let (final_d, mut idx) = found?;
+    let mut ops = Vec::with_capacity(n.max(m) + final_d);
+    let mut x = n;
+    let mut y = m;
+
+    for d in (1..=final_d).rev() {
+        let prev = &trace[d - 1];
+        let came_from_down = idx == 0 || (idx < d && prev[idx - 1] < prev[idx]);
+        if came_from_down {
+            let prev_idx = idx;
+            let prev_x = prev[prev_idx];
+            let mid_x = prev_x;
+            while x > mid_x {
+                x -= 1;
+                y -= 1;
+                ops.push(DiffOp::Equal(a[x]));
+            }
+            y -= 1;
+            ops.push(DiffOp::Insert(b[y]));
+            idx = prev_idx;
+        } else {
+            let prev_idx = idx - 1;
+            let prev_x = prev[prev_idx];
+            let mid_x = prev_x + 1;
+            while x > mid_x {
+                x -= 1;
+                y -= 1;
+                ops.push(DiffOp::Equal(a[x]));
+            }
+            x -= 1;
+            ops.push(DiffOp::Delete(a[x]));
+            idx = prev_idx;
+        }
+    }
+
+    while x > 0 {
+        x -= 1;
+        ops.push(DiffOp::Equal(a[x]));
+    }
+    ops.reverse();
+    Some(ops)
+}
+
+/// Computes a unified diff between two MLIR text strings using bounded-memory Myers diff
+/// with common prefix/suffix stripping and a linear-space fallback for large edit distances.
 pub fn diff_mlir_strings(before_txt: &str, after_txt: &str) -> String {
     let a: Vec<&str> = before_txt.lines().collect();
     let b: Vec<&str> = after_txt.lines().collect();
-    let n = a.len();
-    let m = b.len();
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            if a[i] == b[j] {
-                dp[i][j] = dp[i + 1][j + 1] + 1;
-            } else {
-                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
-            }
-        }
+
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
     }
+
+    let mut suffix = 0usize;
+    let max_suffix = (a.len() - prefix).min(b.len() - prefix);
+    while suffix < max_suffix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
 
     let mut out = String::new();
     let _ = writeln!(out, "--- a/module.mlir");
     let _ = writeln!(out, "+++ b/module.mlir");
-    let mut i = 0;
-    let mut j = 0;
+
+    for line in &a[..prefix] {
+        let _ = writeln!(out, "  {line}");
+    }
+
     let mut removed = 0usize;
     let mut added = 0usize;
-    while i < n || j < m {
-        if i < n && j < m && a[i] == b[j] {
-            let _ = writeln!(out, "  {}", a[i]);
-            i += 1;
-            j += 1;
-        } else if i < n && (j == m || dp[i + 1][j] >= dp[i][j + 1]) {
-            let _ = writeln!(out, "- {}", a[i]);
-            removed += 1;
-            i += 1;
-        } else {
-            let _ = writeln!(out, "+ {}", b[j]);
-            added += 1;
-            j += 1;
+
+    if a_mid.is_empty() {
+        for line in b_mid {
+            let _ = writeln!(out, "+ {line}");
         }
+        added += b_mid.len();
+    } else if b_mid.is_empty() {
+        for line in a_mid {
+            let _ = writeln!(out, "- {line}");
+        }
+        removed += a_mid.len();
+    } else if let Some(ops) = bounded_myers_diff(a_mid, b_mid, MAX_DIFF_EDIT_DISTANCE) {
+        for op in ops {
+            match op {
+                DiffOp::Equal(line) => {
+                    let _ = writeln!(out, "  {line}");
+                }
+                DiffOp::Delete(line) => {
+                    let _ = writeln!(out, "- {line}");
+                    removed += 1;
+                }
+                DiffOp::Insert(line) => {
+                    let _ = writeln!(out, "+ {line}");
+                    added += 1;
+                }
+            }
+        }
+    } else {
+        for line in a_mid {
+            let _ = writeln!(out, "- {line}");
+        }
+        for line in b_mid {
+            let _ = writeln!(out, "+ {line}");
+        }
+        removed += a_mid.len();
+        added += b_mid.len();
     }
+
+    for line in &a[a.len() - suffix..] {
+        let _ = writeln!(out, "  {line}");
+    }
+
     let _ = writeln!(out, "// Summary: -{removed} removed / +{added} added lines");
     out
 }
@@ -895,4 +1037,107 @@ selectStep(FRAMES.length - 1);
 </body>
 </html>"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_empty_and_identical_inputs() {
+        let empty = diff_mlir_strings("", "");
+        assert_eq!(
+            empty,
+            "--- a/module.mlir\n+++ b/module.mlir\n// Summary: -0 removed / +0 added lines\n"
+        );
+
+        let only_added = diff_mlir_strings("", "a\nb\n");
+        assert_eq!(
+            only_added,
+            concat!(
+                "--- a/module.mlir\n",
+                "+++ b/module.mlir\n",
+                "+ a\n",
+                "+ b\n",
+                "// Summary: -0 removed / +2 added lines\n",
+            )
+        );
+
+        let only_removed = diff_mlir_strings("a\nb\n", "");
+        assert_eq!(
+            only_removed,
+            concat!(
+                "--- a/module.mlir\n",
+                "+++ b/module.mlir\n",
+                "- a\n",
+                "- b\n",
+                "// Summary: -2 removed / +0 added lines\n",
+            )
+        );
+
+        let identical = diff_mlir_strings("a\nb\nc\n", "a\nb\nc\n");
+        assert_eq!(
+            identical,
+            concat!(
+                "--- a/module.mlir\n",
+                "+++ b/module.mlir\n",
+                "  a\n",
+                "  b\n",
+                "  c\n",
+                "// Summary: -0 removed / +0 added lines\n",
+            )
+        );
+    }
+
+    #[test]
+    fn diff_overlapping_prefix_suffix_and_lcs_alignment() {
+        let dup = diff_mlir_strings("x\n", "x\nx\n");
+        assert_eq!(
+            dup,
+            concat!(
+                "--- a/module.mlir\n",
+                "+++ b/module.mlir\n",
+                "  x\n",
+                "+ x\n",
+                "// Summary: -0 removed / +1 added lines\n",
+            )
+        );
+
+        let replaced = diff_mlir_strings("a\nold\nc\nd\n", "a\nnew\nc\nextra\nd\n");
+        assert_eq!(
+            replaced,
+            concat!(
+                "--- a/module.mlir\n",
+                "+++ b/module.mlir\n",
+                "  a\n",
+                "- old\n",
+                "+ new\n",
+                "  c\n",
+                "+ extra\n",
+                "  d\n",
+                "// Summary: -1 removed / +2 added lines\n",
+            )
+        );
+    }
+
+    #[test]
+    fn diff_falls_back_linearly_beyond_edit_distance_cap() {
+        let count = MAX_DIFF_EDIT_DISTANCE + 50;
+        let mut before = String::from("header\n");
+        let mut after = String::from("header\n");
+        for i in 0..count {
+            let _ = writeln!(before, "old_{i}");
+            let _ = writeln!(after, "new_{i}");
+        }
+        before.push_str("footer\n");
+        after.push_str("footer\n");
+
+        let diff = diff_mlir_strings(&before, &after);
+        assert!(diff.starts_with("--- a/module.mlir\n+++ b/module.mlir\n  header\n"));
+        assert!(diff.contains("- old_0\n"));
+        assert!(diff.contains("+ new_0\n"));
+        assert!(diff.ends_with(&format!(
+            "  footer\n// Summary: -{count} removed / +{count} added lines\n"
+        )));
+    }
 }
