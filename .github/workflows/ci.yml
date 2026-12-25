@@ -28,51 +28,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Check 100-column line length limit
-        run: |
-          git ls-files -z | xargs -0 awk 'length($0) > 100 {
-            print FILENAME ":" FNR ":" length($0) ":" $0; exit 1
-          }'
-      - name: Check zero unwrap in src
-        run: |
-          if grep -rn '\.unwrap()' \
-            src/ \
-            crates/castforge-ir/src/ \
-            crates/castforge-serving/src/ \
-            crates/castforge-capi/src/; then
-            echo "Found forbidden .unwrap() in workspace src/"
-            exit 1
-          fi
-      - name: Check mod.rs hygiene
-        run: |
-          git ls-files -z ':(glob)**/mod.rs' | xargs -0 awk '
-            BEGIN { bad = 0 }
-            {
-              line = $0
-              sub(/^[[:space:]]+/, "", line)
-              if (line ~ /^\/\//) next
-              sub(/^pub(\([^)]*\))?[[:space:]]+/, "", line)
-              while (sub(/^(unsafe|async)[[:space:]]+/, "", line)) {}
-              if (line ~ /^(fn|struct|enum|trait|const|static|type)[[:space:]]/ ||
-                  line ~ /^impl([[:space:]]|<)/ ||
-                  line ~ /^macro_rules!/ ||
-                  line ~ /^mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*\{/) {
-                print FILENAME ":" FNR ":" $0
-                bad = 1
-              }
-            }
-            END { exit bad }
-          '
-      - name: Run tests with --no-default-features
-        run: cargo test --locked --no-default-features
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-features --locked --all-targets -- -D warnings
-      - name: Check Rustdoc
-        run: cargo doc --workspace --all-features --locked --no-deps
-      - name: Run test suite
-        run: cargo test --workspace --all-features --locked
+      - name: Run workspace checks
+        run: ./scripts/check.sh --full --skip-deny
       - name: Check showcase HTML trace freshness
         run: |
           cargo run --locked --bin castforge -- viz examples/weight_surgery.mlir \
