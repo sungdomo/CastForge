@@ -13,6 +13,41 @@ use std::collections::HashMap;
 const MAX_EVAL_CALL_DEPTH: usize = 64;
 const MAX_WHILE_ITERS: usize = 1024;
 
+/// Classification of a non-finite numerical mismatch between expected and actual elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonFiniteKind {
+    /// One or both compared elements were `NaN`.
+    Nan,
+    /// One or both compared elements were infinite and did not match (`+Inf` vs `-Inf` or finite).
+    Inf,
+}
+
+impl std::fmt::Display for NonFiniteKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nan => f.write_str("NaN"),
+            Self::Inf => f.write_str("Inf"),
+        }
+    }
+}
+
+/// Pinpoint diagnostic details for a failing (or worst) element comparison.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NumericMismatchDetail {
+    /// Zero-based index of the output tensor containing the element.
+    pub output_index: usize,
+    /// Zero-based flat element index within that output tensor.
+    pub element_index: usize,
+    /// Expected (baseline) element value.
+    pub expected: f32,
+    /// Actual (transformed) element value.
+    pub actual: f32,
+    /// Absolute difference (`|expected - actual|`, or `f32::INFINITY` for non-finite mismatches).
+    pub abs_diff: f32,
+    /// Non-finite mismatch cause (`NaN` vs `Inf`), if applicable.
+    pub non_finite_kind: Option<NonFiniteKind>,
+}
+
 /// Numerical comparison report between two IR evaluations (e.g. before vs. after optimization).
 #[derive(Debug, Clone)]
 pub struct NumericVerificationReport {
@@ -20,6 +55,41 @@ pub struct NumericVerificationReport {
     pub max_abs_diff: f32,
     pub tolerance: f32,
     pub num_outputs_checked: usize,
+    /// Pinpoint details for the worst finite difference or first non-finite mismatch.
+    pub worst_mismatch: Option<NumericMismatchDetail>,
+}
+
+impl NumericVerificationReport {
+    /// Formats an actionable failure diagnostic message including tensor/element coordinates,
+    /// expected vs. actual values, absolute difference, and any `NaN`/`Inf` mismatch cause.
+    pub fn format_failure(&self) -> String {
+        if let Some(m) = self.worst_mismatch {
+            if let Some(kind) = m.non_finite_kind {
+                format!(
+                    "Numerical verification failed: non-finite {kind} mismatch at \
+                     output[{}][{}] (expected={}, actual={}, abs_diff={:.6e})",
+                    m.output_index, m.element_index, m.expected, m.actual, m.abs_diff
+                )
+            } else {
+                format!(
+                    "Numerical verification failed: max_abs_diff {:.6e} > tol {:.2e} at \
+                     output[{}][{}] (expected={}, actual={}, abs_diff={:.6e})",
+                    self.max_abs_diff,
+                    self.tolerance,
+                    m.output_index,
+                    m.element_index,
+                    m.expected,
+                    m.actual,
+                    m.abs_diff
+                )
+            }
+        } else {
+            format!(
+                "Numerical verification failed: max_abs_diff {:.6e} > tol {:.2e}",
+                self.max_abs_diff, self.tolerance
+            )
+        }
+    }
 }
 
 /// Generates deterministic synthetic inputs (`[-0.5, 0.5]` ramp) for a function's parameters.
@@ -80,46 +150,93 @@ pub fn compare_output_tensors(
         ));
     }
 
-    let (max_abs_diff, has_non_finite_mismatch, checked) =
-        compute_slice_max_abs_diff(out_before, out_after)?;
+    let summary = compute_slice_max_abs_diff(out_before, out_after)?;
 
     Ok(NumericVerificationReport {
-        passed: !has_non_finite_mismatch && max_abs_diff <= tolerance,
-        max_abs_diff,
+        passed: !summary.has_non_finite_mismatch && summary.max_abs_diff <= tolerance,
+        max_abs_diff: summary.max_abs_diff,
         tolerance,
-        num_outputs_checked: checked,
+        num_outputs_checked: summary.checked,
+        worst_mismatch: summary.worst_mismatch,
     })
+}
+
+/// Single-pass summary returned by [`compute_slice_max_abs_diff`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SliceDiffSummary {
+    pub(crate) max_abs_diff: f32,
+    pub(crate) has_non_finite_mismatch: bool,
+    pub(crate) checked: usize,
+    pub(crate) worst_mismatch: Option<NumericMismatchDetail>,
 }
 
 pub(crate) fn compute_slice_max_abs_diff(
     before_outputs: &[Vec<f32>],
     after_outputs: &[Vec<f32>],
-) -> Result<(f32, bool, usize)> {
+) -> Result<SliceDiffSummary> {
     let mut max_abs_diff = 0.0_f32;
     let mut has_non_finite_mismatch = false;
     let mut checked = 0usize;
-    for (a, b) in before_outputs.iter().zip(after_outputs.iter()) {
+    let mut worst_mismatch: Option<NumericMismatchDetail> = None;
+    for (out_idx, (a, b)) in before_outputs.iter().zip(after_outputs.iter()).enumerate() {
         if a.len() != b.len() {
             return Err(anyhow!(
-                "Output tensor shape mismatch: before len={} vs after len={}",
+                "Output tensor shape mismatch at output[{out_idx}]: \
+                 before len={} vs after len={}",
                 a.len(),
                 b.len()
             ));
         }
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            if x.is_nan() || y.is_nan() || ((!x.is_finite() || !y.is_finite()) && x != y) {
+        for (elem_idx, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            if x.is_nan() || y.is_nan() {
+                if !has_non_finite_mismatch {
+                    worst_mismatch = Some(NumericMismatchDetail {
+                        output_index: out_idx,
+                        element_index: elem_idx,
+                        expected: x,
+                        actual: y,
+                        abs_diff: f32::INFINITY,
+                        non_finite_kind: Some(NonFiniteKind::Nan),
+                    });
+                }
+                has_non_finite_mismatch = true;
+                max_abs_diff = f32::INFINITY;
+            } else if (!x.is_finite() || !y.is_finite()) && x != y {
+                if !has_non_finite_mismatch {
+                    worst_mismatch = Some(NumericMismatchDetail {
+                        output_index: out_idx,
+                        element_index: elem_idx,
+                        expected: x,
+                        actual: y,
+                        abs_diff: f32::INFINITY,
+                        non_finite_kind: Some(NonFiniteKind::Inf),
+                    });
+                }
                 has_non_finite_mismatch = true;
                 max_abs_diff = f32::INFINITY;
             } else if x.is_finite() && y.is_finite() {
                 let diff = (x - y).abs();
-                if diff > max_abs_diff {
+                if !has_non_finite_mismatch && (worst_mismatch.is_none() || diff > max_abs_diff) {
                     max_abs_diff = diff;
+                    worst_mismatch = Some(NumericMismatchDetail {
+                        output_index: out_idx,
+                        element_index: elem_idx,
+                        expected: x,
+                        actual: y,
+                        abs_diff: diff,
+                        non_finite_kind: None,
+                    });
                 }
             }
             checked += 1;
         }
     }
-    Ok((max_abs_diff, has_non_finite_mismatch, checked))
+    Ok(SliceDiffSummary {
+        max_abs_diff,
+        has_non_finite_mismatch,
+        checked,
+        worst_mismatch,
+    })
 }
 
 /// Numerical verification result for a single step in [`bisect_module_snapshots`].
@@ -2076,11 +2193,34 @@ mod tests {
         let rep_nan =
             compare_output_tensors(&[vec![1.0, f32::NAN]], &[vec![1.0, 2.0]], 1e-3).expect("nan");
         assert!(!rep_nan.passed);
+        let nan_detail = rep_nan.worst_mismatch.expect("nan mismatch detail");
+        assert_eq!(nan_detail.output_index, 0);
+        assert_eq!(nan_detail.element_index, 1);
+        assert!(nan_detail.expected.is_nan());
+        assert_eq!(nan_detail.actual, 2.0);
+        assert_eq!(nan_detail.non_finite_kind, Some(NonFiniteKind::Nan));
+        let nan_msg = rep_nan.format_failure();
+        assert!(nan_msg.contains("NaN"), "{nan_msg}");
+        assert!(nan_msg.contains("output[0][1]"), "{nan_msg}");
 
-        let rep_inf_mismatch =
-            compare_output_tensors(&[vec![f32::INFINITY]], &[vec![f32::NEG_INFINITY]], 1e-3)
-                .expect("inf mismatch");
+        let rep_inf_mismatch = compare_output_tensors(
+            &[vec![0.0], vec![1.0, f32::INFINITY]],
+            &[vec![0.0], vec![1.0, f32::NEG_INFINITY]],
+            1e-3,
+        )
+        .expect("inf mismatch");
         assert!(!rep_inf_mismatch.passed);
+        let inf_detail = rep_inf_mismatch
+            .worst_mismatch
+            .expect("inf mismatch detail");
+        assert_eq!(inf_detail.output_index, 1);
+        assert_eq!(inf_detail.element_index, 1);
+        assert_eq!(inf_detail.expected, f32::INFINITY);
+        assert_eq!(inf_detail.actual, f32::NEG_INFINITY);
+        assert_eq!(inf_detail.non_finite_kind, Some(NonFiniteKind::Inf));
+        let inf_msg = rep_inf_mismatch.format_failure();
+        assert!(inf_msg.contains("Inf"), "{inf_msg}");
+        assert!(inf_msg.contains("output[1][1]"), "{inf_msg}");
 
         let rep_inf_match =
             compare_output_tensors(&[vec![f32::INFINITY]], &[vec![f32::INFINITY]], 1e-3)
@@ -2089,7 +2229,23 @@ mod tests {
 
         assert!(compare_output_tensors(&[vec![1.0]], &[vec![1.0, 2.0]], 1e-3).is_err());
 
-        let rep_tol = compare_output_tensors(&[vec![1.0]], &[vec![1.005]], 1e-3).expect("tol fail");
+        let rep_tol = compare_output_tensors(
+            &[vec![1.0, 2.0], vec![3.0, 4.0, 5.0]],
+            &[vec![1.0, 2.001], vec![3.0, 4.0, 5.05]],
+            1e-3,
+        )
+        .expect("tol fail");
         assert!(!rep_tol.passed);
+        let tol_detail = rep_tol.worst_mismatch.expect("tol mismatch detail");
+        assert_eq!(tol_detail.output_index, 1);
+        assert_eq!(tol_detail.element_index, 2);
+        assert_eq!(tol_detail.expected, 5.0);
+        assert_eq!(tol_detail.actual, 5.05);
+        assert!((tol_detail.abs_diff - 0.05).abs() < 1e-5);
+        assert_eq!(tol_detail.non_finite_kind, None);
+        let tol_msg = rep_tol.format_failure();
+        assert!(tol_msg.contains("output[1][2]"), "{tol_msg}");
+        assert!(tol_msg.contains("expected=5"), "{tol_msg}");
+        assert!(tol_msg.contains("actual=5.05"), "{tol_msg}");
     }
 }

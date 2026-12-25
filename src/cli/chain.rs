@@ -111,6 +111,34 @@ pub(crate) fn parse_loop_order_strict(s: &str) -> Result<GemmLoopOrder> {
     }
 }
 
+/// Strictly validates and parses a register tile specification (`N` for `NxN`, or `MxN`).
+pub(crate) fn parse_reg_tile_strict(s: &str) -> Result<(usize, usize)> {
+    let trimmed = s.trim();
+    if let Some((m_str, n_str)) = trimmed.split_once(['x', 'X']) {
+        let mr = m_str.trim().parse::<usize>().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid register tile `{s}` (expected `N` for square NxN or `MxN`, e.g. `2` or \
+                 `2x4`)"
+            )
+        })?;
+        let nr = n_str.trim().parse::<usize>().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid register tile `{s}` (expected `N` for square NxN or `MxN`, e.g. `2` or \
+                 `2x4`)"
+            )
+        })?;
+        Ok((mr, nr))
+    } else {
+        let n = trimmed.parse::<usize>().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid register tile `{s}` (expected `N` for square NxN or `MxN`, e.g. `2` or \
+                 `2x4`)"
+            )
+        })?;
+        Ok((n, n))
+    }
+}
+
 /// Strictly validates and parses a [`SimdIsa`] string.
 pub(crate) fn parse_simd_isa_strict(s: &str) -> Result<SimdIsa> {
     match s.trim().to_ascii_lowercase().as_str() {
@@ -433,9 +461,10 @@ pub(crate) fn parse_target_config_opts(p: &mut OptionParser<'_>) -> Result<Targe
     if let Some(v) = p.bool_opt(&["vectorize"])? {
         cfg.vectorize = v;
     }
-    if let Some(n) = p.usize_opt(&["reg_tile"])? {
-        cfg.reg_tile_m = n;
-        cfg.reg_tile_n = n;
+    if let Some(v) = p.string_opt(&["reg_tile"]) {
+        let (mr, nr) = parse_reg_tile_strict(&v)?;
+        cfg.reg_tile_m = mr;
+        cfg.reg_tile_n = nr;
     }
     if let Some(v) = p.bool_opt(&["collapse_loops"])? {
         cfg.collapse_loops = v;
@@ -772,6 +801,98 @@ mod tests {
         assert!(!aliased.is_null());
         unsafe {
             castforge_free_string(aliased);
+        }
+    }
+
+    #[test]
+    fn test_parse_reg_tile_strict_and_autotune_flags_roundtrip() {
+        use crate::cli::args::{Cli, Commands};
+        use clap::Parser;
+
+        assert_eq!(parse_reg_tile_strict("0").expect("0"), (0, 0));
+        assert_eq!(parse_reg_tile_strict("2").expect("2"), (2, 2));
+        assert_eq!(parse_reg_tile_strict("2x4").expect("2x4"), (2, 4));
+        assert_eq!(parse_reg_tile_strict("4X2").expect("4X2"), (4, 2));
+        assert!(parse_reg_tile_strict("abc").is_err());
+        assert!(parse_reg_tile_strict("2x").is_err());
+        assert!(parse_reg_tile_strict("2x4x4").is_err());
+
+        let mlir = concat!(
+            "module @m {\n",
+            "  func.func @f(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>) -> tensor<4x4xf32> {\n",
+            "    %c = stablehlo.dot_general %a, %b : ",
+            "(tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>\n",
+            "    func.return %c : tensor<4x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = crate::ir::parse_mlir(mlir).expect("parse mlir");
+        let rep = crate::codegen::autotune_module(&module, &HardwareRoofline::default());
+        for cand in &rep.candidates {
+            let flags = cand.cli_flags();
+            let mut argv = vec!["castforge".to_string(), "codegen".to_string()];
+            argv.extend(flags.split_whitespace().map(str::to_string));
+            let cli = Cli::try_parse_from(&argv).expect("codegen parses autotune flags");
+            let Commands::Codegen {
+                tile_size,
+                loop_order,
+                unroll,
+                vectorize,
+                reg_tile,
+                collapse_loops,
+                parallel,
+                l2_tile_size,
+                prefetch,
+                split_k,
+                loop_skew,
+                double_buffer,
+                ..
+            } = cli.command
+            else {
+                panic!("expected Commands::Codegen");
+            };
+            let mut parsed_cfg = TargetConfig::default();
+            if let Some(ts) = tile_size {
+                parsed_cfg.tile_m = ts;
+                parsed_cfg.tile_n = ts;
+                parsed_cfg.tile_k = ts;
+            }
+            if let Some(order) = loop_order {
+                parsed_cfg.loop_order = parse_loop_order_strict(&order).expect("loop order");
+            }
+            if let Some(uf) = unroll {
+                parsed_cfg.unroll_factor = uf.max(1);
+            }
+            if let Some(v) = vectorize {
+                parsed_cfg.vectorize = v;
+            }
+            if let Some(rt) = reg_tile {
+                let (mr, nr) = parse_reg_tile_strict(&rt).expect("reg tile");
+                parsed_cfg.reg_tile_m = mr;
+                parsed_cfg.reg_tile_n = nr;
+            }
+            if let Some(c) = collapse_loops {
+                parsed_cfg.collapse_loops = c;
+            }
+            if let Some(p) = parallel {
+                parsed_cfg.parallel = p;
+            }
+            if let Some(l2) = l2_tile_size {
+                parsed_cfg.l2_tile_size = l2;
+            }
+            if let Some(pf) = prefetch {
+                parsed_cfg.prefetch_distance = pf;
+            }
+            if let Some(sk) = split_k {
+                parsed_cfg.split_k = sk.max(1);
+            }
+            if let Some(s) = loop_skew {
+                parsed_cfg.loop_skew = s;
+            }
+            if let Some(db) = double_buffer {
+                parsed_cfg.double_buffer = db;
+            }
+            assert_eq!(parsed_cfg, cand.config, "mismatch for flags `{flags}`");
         }
     }
 }

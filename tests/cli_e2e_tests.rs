@@ -1134,3 +1134,164 @@ fn test_cli_strict_rewrites_guard() {
         );
     }
 }
+
+#[test]
+fn test_cli_autotune_flags_split_output_and_codegen_roundtrip() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. Default autotune output has lowercase --loop-order, rectangular --reg-tile MxN,
+    //    Status column, and divider matching header width.
+    let auto_out = run_cli(&["autotune", llama_s, "-p", "O3", "--arch", "h100"], None);
+    assert!(
+        auto_out.status.success(),
+        "autotune failed: {}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let table = String::from_utf8(auto_out.stdout).expect("utf8 autotune table");
+    let lines: Vec<&str> = table.lines().collect();
+    assert!(lines.len() >= 6, "unexpected table:\n{table}");
+    let rec_line = lines[2];
+    assert!(rec_line.contains("Recommended Schedule:"), "{rec_line}");
+    assert!(rec_line.contains("--loop-order mnk"), "{rec_line}");
+    assert!(!rec_line.contains("--loop-order Mnk"), "{rec_line}");
+    assert!(rec_line.contains("--reg-tile 2x4"), "{rec_line}");
+    assert!(rec_line.contains("--prefetch 4"), "{rec_line}");
+    let header_line = lines[3];
+    let divider_line = lines[4];
+    assert!(header_line.contains("Status"), "{header_line}");
+    assert_eq!(header_line.len(), divider_line.len());
+    assert!(divider_line.chars().all(|c| c == '-'));
+    assert!(lines[5].contains("analytical"), "{}", lines[5]);
+
+    // 2. Pass the exact emitted flag string directly into `castforge codegen`.
+    let start = rec_line.find('(').expect("open paren") + 1;
+    let end = rec_line.rfind(')').expect("close paren");
+    let emitted_flags: Vec<&str> = rec_line[start..end].split_whitespace().collect();
+    let mut cg_args = vec!["codegen", llama_s, "-p", "O3", "-t", "rust"];
+    cg_args.extend(emitted_flags);
+    let cg_out = run_cli(&cg_args, None);
+    assert!(
+        cg_out.status.success(),
+        "codegen with autotune flags failed: {}",
+        String::from_utf8_lossy(&cg_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&cg_out.stdout).contains("pub fn "));
+
+    // 3. Backward-compatible square `--reg-tile 2` still works, invalid value fails.
+    let sq_out = run_cli(&["codegen", llama_s, "-t", "rust", "--reg-tile", "2"], None);
+    assert!(
+        sq_out.status.success(),
+        "codegen --reg-tile 2 failed: {}",
+        String::from_utf8_lossy(&sq_out.stderr)
+    );
+    let bad_rt = run_cli(
+        &["codegen", llama_s, "-t", "rust", "--reg-tile", "2x"],
+        None,
+    );
+    assert!(!bad_rt.status.success());
+    assert!(String::from_utf8_lossy(&bad_rt.stderr).contains("Invalid register tile"));
+
+    // 4. `autotune --json -o out.mlir --report-out out.json` writes MLIR to -o and JSON to
+    //    --report-out, leaving stdout clean.
+    let tmp_mlir = unique_tmp_path("tuned", "mlir");
+    let tmp_json = unique_tmp_path("tuned", "json");
+    let tmp_mlir_s = tmp_mlir.to_str().expect("tmp_mlir utf8");
+    let tmp_json_s = tmp_json.to_str().expect("tmp_json utf8");
+    let split_out = run_cli(
+        &[
+            "autotune",
+            llama_s,
+            "-p",
+            "O3",
+            "--arch",
+            "h100",
+            "--json",
+            "-o",
+            tmp_mlir_s,
+            "--report-out",
+            tmp_json_s,
+        ],
+        None,
+    );
+    assert!(
+        split_out.status.success(),
+        "autotune split output failed: {}",
+        String::from_utf8_lossy(&split_out.stderr)
+    );
+    assert!(split_out.stdout.is_empty(), "expected empty stdout");
+    let mlir_text = fs::read_to_string(&tmp_mlir).expect("read stamped mlir");
+    let json_text = fs::read_to_string(&tmp_json).expect("read json report");
+    let _ = fs::remove_file(&tmp_mlir);
+    let _ = fs::remove_file(&tmp_json);
+
+    assert!(mlir_text.contains("module @"), "expected MLIR in -o");
+    assert!(
+        mlir_text.contains("loop_reg_m"),
+        "expected stamped schedule"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid JSON report");
+    assert_eq!(parsed["best"]["status"]["kind"], "analytical");
+}
+
+#[test]
+fn test_cli_opt_verify_numerics_diagnostics_and_quiet_flag() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. Passing --verify-numerics honors -q / --stats=false.
+    let quiet_out = run_cli(
+        &["opt", llama_s, "-p", "O3", "--verify-numerics", "-q"],
+        None,
+    );
+    assert!(quiet_out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&quiet_out.stderr).contains("[castforge:verify]"),
+        "quiet mode should suppress passing verify summary"
+    );
+
+    let verbose_out = run_cli(&["opt", llama_s, "-p", "O3", "--verify-numerics"], None);
+    assert!(verbose_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&verbose_out.stderr).contains("[castforge:verify] passed: true")
+    );
+
+    // 2. Failing --verify-numerics reports output index, element index, expected, and actual.
+    let quant_mlir = concat!(
+        "module @quant_err {\n",
+        "  func.func @forward(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+        "    %w = stablehlo.constant dense<[[0.13, -0.77], [0.41, 0.92]]> : tensor<2x2xf32>\n",
+        "    %y = stablehlo.dot_general %x, %w : ",
+        "(tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>\n",
+        "    func.return %y : tensor<2x2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let fail_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "quantize(bits=4)",
+            "--verify-numerics",
+            "--tolerance",
+            "1e-6",
+        ],
+        Some(quant_mlir),
+    );
+    assert!(
+        !fail_out.status.success(),
+        "quantize(bits=4) should exceed 1e-7 tol"
+    );
+    let stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        stderr.contains("output[0]["),
+        "missing output index: {stderr}"
+    );
+    assert!(
+        stderr.contains("expected="),
+        "missing expected value: {stderr}"
+    );
+    assert!(stderr.contains("actual="), "missing actual value: {stderr}");
+    assert!(stderr.contains("abs_diff="), "missing abs_diff: {stderr}");
+}

@@ -3,16 +3,17 @@
 use crate::cli::args::{Cli, Commands};
 use crate::cli::chain::{
     build_translator_chain_with_weights, parse_codegen_target_strict, parse_loop_order_strict,
-    parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
+    parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
 use crate::cli::inspect::{run_inspect, run_list_targets};
 use crate::cli::parse_mlir_with_diagnostics;
 use crate::codegen::{
     CodegenTarget, GemmLoopOrder, HardwareRoofline, ModuleCostReport, OptimizeLoopIrPass,
     TargetConfig, analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
-    autotune_module_jit, build_memory_plan, compare_output_tensors, compile_shared_lib,
-    emit_c_header, evaluate_function, evaluate_module, generate_code_with_config,
-    generate_synthetic_inputs, jit_execute_and_benchmark, lower_to_loop_ir,
+    autotune_module_jit_with_fallback, build_memory_plan, compare_output_tensors,
+    compile_shared_lib, emit_c_header, evaluate_function, evaluate_module,
+    generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark,
+    lower_to_loop_ir,
 };
 use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
@@ -159,17 +160,18 @@ pub fn run() -> Result<()> {
                 if let Some((inputs, out_before)) = &baseline_eval {
                     let out_after = evaluate_module(&module, inputs)?;
                     let rep = compare_output_tensors(out_before, &out_after, tolerance)?;
-                    eprintln!(
-                        "[castforge:verify] passed: {} | max_abs_diff: {:.6e} (tol: {:.2e}, \
-                         checked {} elements)",
-                        rep.passed, rep.max_abs_diff, rep.tolerance, rep.num_outputs_checked
-                    );
-                    if !rep.passed {
-                        anyhow::bail!(
-                            "Numerical verification failed: max_abs_diff {:.6e} > tol {:.2e}",
-                            rep.max_abs_diff,
-                            rep.tolerance
-                        );
+                    if rep.passed {
+                        if show_stats {
+                            eprintln!(
+                                "[castforge:verify] passed: true | max_abs_diff: {:.6e} \
+                                 (tol: {:.2e}, checked {} elements)",
+                                rep.max_abs_diff, rep.tolerance, rep.num_outputs_checked
+                            );
+                        }
+                    } else {
+                        let detail = rep.format_failure();
+                        eprintln!("[castforge:verify] {detail}");
+                        anyhow::bail!("{detail}");
                     }
                 }
             }
@@ -270,11 +272,7 @@ pub fn run() -> Result<()> {
                 };
                 write_text_output(output.as_ref(), &text)?;
                 if !rep.passed {
-                    anyhow::bail!(
-                        "Numerical verification failed: max_abs_diff {:.6e} > tol {:.2e}",
-                        rep.max_abs_diff,
-                        rep.tolerance
-                    );
+                    anyhow::bail!("{}", rep.format_failure());
                 }
             } else {
                 let text = if json {
@@ -448,8 +446,9 @@ pub fn run() -> Result<()> {
                 cfg.vectorize = vec_flag;
             }
             if let Some(rt) = reg_tile {
-                cfg.reg_tile_m = rt;
-                cfg.reg_tile_n = rt;
+                let (mr, nr) = parse_reg_tile_strict(&rt)?;
+                cfg.reg_tile_m = mr;
+                cfg.reg_tile_n = nr;
             }
             if let Some(col_flag) = collapse_loops {
                 cfg.collapse_loops = col_flag;
@@ -671,9 +670,11 @@ pub fn run() -> Result<()> {
             peak_bw_gbps,
             top_k,
             bench_jit,
+            allow_analytical_fallback,
             arch,
             json,
             output,
+            report_out,
         } => {
             let src = read_input_text(input.as_ref())?;
             let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
@@ -685,22 +686,26 @@ pub fn run() -> Result<()> {
             }
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let report = if bench_jit {
-                autotune_module_jit(&module, &roofline, top_k)?
+                autotune_module_jit_with_fallback(
+                    &module,
+                    &roofline,
+                    top_k,
+                    allow_analytical_fallback,
+                )?
             } else {
                 autotune_module(&module, &roofline)
             };
-            if json {
-                let formatted = serde_json::to_string_pretty(&report)?;
-                write_text_output(output.as_ref(), &format!("{formatted}\n"))?;
-            } else if let Some(out_path) = output {
-                eprint!("{}", report.summary_table(top_k));
+            if let Some(out_path) = output {
                 apply_schedule_to_module(&mut module, &report.best.config);
                 let mlir_out = print_mlir(&module);
-                fs::write(&out_path, mlir_out)
-                    .with_context(|| format!("Failed to write {}", out_path.display()))?;
-            } else {
-                print!("{}", report.summary_table(top_k));
+                write_text_output(Some(&out_path), &mlir_out)?;
             }
+            let report_text = if json {
+                format!("{}\n", serde_json::to_string_pretty(&report)?)
+            } else {
+                report.summary_table(top_k)
+            };
+            write_text_output(report_out.as_ref(), &report_text)?;
         }
 
         Commands::Diff {
@@ -1435,11 +1440,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
             let out_after = evaluate_module(&module, inputs)?;
             let rep = compare_output_tensors(out_before, &out_after, tolerance)?;
             if !rep.passed {
-                anyhow::bail!(
-                    "Numerical verification failed: max_abs_diff {:.6e} > tol {:.2e}",
-                    rep.max_abs_diff,
-                    rep.tolerance
-                );
+                anyhow::bail!("{}", rep.format_failure());
             }
         }
     }
