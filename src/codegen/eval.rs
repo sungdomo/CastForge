@@ -2,8 +2,8 @@
 //! pass bisection engine (`verify_module_numerics`, `bisect_module_snapshots`).
 
 use crate::codegen::{
-    compute_strides, conv2d_params, scatter_update_kind, splat_f32_attr, tensor_len,
-    tensor_shape_dims,
+    FusedLoopArg, compute_strides, conv2d_params, parse_fused_loop_chain_steps,
+    scatter_update_kind, splat_f32_attr, tensor_len, tensor_shape_dims,
 };
 use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -1865,38 +1865,27 @@ fn eval_fused_loop_chain(
     get_v: &dyn Fn(ValueId) -> Vec<f32>,
 ) -> Vec<f32> {
     let ext: Vec<Vec<f32>> = inputs.iter().map(|&v| get_v(v)).collect();
-    let specs: Vec<&str> = steps_str.split(';').filter(|s| !s.is_empty()).collect();
+    let steps = parse_fused_loop_chain_steps(steps_str, false);
     let mut out = vec![0.0_f32; res_len];
 
     for (i, out_elem) in out.iter_mut().enumerate() {
-        let mut regs: Vec<f32> = Vec::with_capacity(specs.len());
-        for spec in &specs {
-            let Some((op_name, rest)) = spec.split_once('(') else {
-                continue;
-            };
-            let args_part = rest.trim_end_matches(')');
-            let args: Vec<f32> = args_part
-                .split(',')
-                .filter(|s| !s.is_empty())
-                .map(|tok| {
-                    if let Some(step_idx) = tok.strip_prefix('s') {
-                        step_idx
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|k| regs.get(k).copied())
-                            .unwrap_or(0.0)
-                    } else {
-                        tok.parse::<usize>()
-                            .ok()
-                            .and_then(|k| ext.get(k))
-                            .and_then(|v| v.get(i % v.len().max(1)).copied())
-                            .unwrap_or(0.0)
-                    }
+        let mut regs: Vec<f32> = Vec::with_capacity(steps.len());
+        for step in &steps {
+            let args: Vec<f32> = step
+                .args
+                .iter()
+                .map(|&arg| match arg {
+                    FusedLoopArg::Step(k) => regs.get(k).copied().unwrap_or(0.0),
+                    FusedLoopArg::Input(k) => ext
+                        .get(k)
+                        .and_then(|v| v.get(i % v.len().max(1)).copied())
+                        .unwrap_or(0.0),
+                    FusedLoopArg::Invalid => 0.0,
                 })
                 .collect();
             let a0 = args.first().copied().unwrap_or(0.0);
             let a1 = args.get(1).copied().unwrap_or(0.0);
-            let val = match op_name.trim() {
+            let val = match step.op_name {
                 "add" => a0 + a1,
                 "subtract" => a0 - a1,
                 "multiply" => a0 * a1,
