@@ -1679,7 +1679,9 @@ module @simd_gemm {
     let r_simd =
         generate_code_with_config(&gemm_mod, CodegenTarget::Rust, &simd_cfg).expect("rust simd");
     assert!(c_simd.contains("castforge_avx2_fmadd_sv8("));
-    assert!(r_simd.contains("castforge_avx2_fma8("));
+    assert!(r_simd.contains("castforge_avx2_fmadd_sv8("));
+    assert!(!r_simd.contains("let a_v ="));
+    assert!(!r_simd.contains("let mut b_v ="));
 
     let c_jit = jit_execute_and_benchmark(&gemm_mod, CodegenTarget::C, &simd_cfg, 2, 5)
         .expect("jit c simd");
@@ -2139,4 +2141,67 @@ fn test_cost_model_diamond_call_graph_memoizes_flops() {
     let report = analyze_module_cost(&module);
     // 25 levels, each calling previous twice; @f0 performs 4 FLOPs (tensor<4xf32> add).
     assert_eq!(report.total_flops, (1u64 << 25) * 4);
+}
+
+#[test]
+fn test_rust_simd_gemm_contiguous_mkn_arena_and_tail_parity() {
+    use castforge::codegen::{
+        CodegenTarget, SimdIsa, TargetConfig, generate_code_with_config, jit_execute_and_benchmark,
+    };
+
+    // Multi-op graph with arena-resident LHS/RHS/output and non-multiple-of-8/4 N=13 tail.
+    let mlir_src = r#"
+module @arena_tail_gemm {
+  func.func @forward(
+    %a: tensor<4x6xf32>,
+    %b: tensor<6x13xf32>,
+    %bias: tensor<4x13xf32>
+  ) -> tensor<4x13xf32> {
+    %a1 = stablehlo.add %a, %a : tensor<4x6xf32>
+    %b1 = stablehlo.add %b, %b : tensor<6x13xf32>
+    %mm = stablehlo.dot_general %a1, %b1, contracting_dims = [1] x [0]
+      : (tensor<4x6xf32>, tensor<6x13xf32>) -> tensor<4x13xf32>
+    %out = stablehlo.add %mm, %bias : tensor<4x13xf32>
+    func.return %out : tensor<4x13xf32>
+  }
+}
+"#;
+    let module = parse_mlir(mlir_src).expect("parse arena_tail_gemm");
+
+    for (isa, helper, tail_range) in [
+        (SimdIsa::Avx2, "castforge_avx2_fmadd_sv8(", "for n in 8..13"),
+        (
+            SimdIsa::Neon,
+            "castforge_neon_fmadd_sv4(",
+            "for n in 12..13",
+        ),
+    ] {
+        let cfg = TargetConfig::default().with_simd_isa(isa);
+        let rust_code =
+            generate_code_with_config(&module, CodegenTarget::Rust, &cfg).expect("rust codegen");
+        assert!(
+            rust_code.contains(helper),
+            "expected {helper} in generated Rust for {isa:?}"
+        );
+        assert!(
+            rust_code.contains(tail_range),
+            "expected scalar tail loop `{tail_range}` for {isa:?}"
+        );
+        assert!(
+            rust_code.contains("arena.as_mut_ptr()"),
+            "expected arena raw pointer derivation for arena-resident operands"
+        );
+        assert!(
+            !rust_code.contains("let a_v =") && !rust_code.contains("let mut b_v ="),
+            "regression: found stack-gather a_v/b_v arrays in generated Rust for {isa:?}"
+        );
+
+        let jit = jit_execute_and_benchmark(&module, CodegenTarget::Rust, &cfg, 2, 5)
+            .expect("jit rust arena tail gemm");
+        assert!(
+            jit.numerics_verified,
+            "{isa:?} arena/tail max_abs_diff={}",
+            jit.max_abs_diff
+        );
+    }
 }
