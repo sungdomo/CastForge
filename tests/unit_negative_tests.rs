@@ -1489,7 +1489,7 @@ fn test_phase8_giant_splat_const_unresolved_resource_eval_guards_and_strict_arit
         fn_blk,
         OpName::new("stablehlo", "while"),
         smallvec::smallvec![x_arg],
-        vec![(None, ty_1.clone())],
+        vec![(None, ty_1)],
         indexmap::IndexMap::new(),
         vec![cond_reg, body_reg],
         true,
@@ -1503,7 +1503,7 @@ fn test_phase8_giant_splat_const_unresolved_resource_eval_guards_and_strict_arit
     assert!(while_err.to_string().contains("maximum iteration limit"));
 
     // 5. verify_strict checks CallArityMismatch and OpArityMismatch
-    let mut arity_mod = rec_mod.clone();
+    let mut arity_mod = rec_mod;
     let a_fn = arity_mod.functions()[0];
     let a_blk = arity_mod.regions[arity_mod.ops[a_fn].regions[0]].blocks[0];
     let a_call = arity_mod.blocks[a_blk].ops[0];
@@ -1599,7 +1599,7 @@ fn test_phase9_parent_block_erase_op_cfg_dominance_and_no_implicit_broadcast() {
     ));
 
     // 3. `parent_block`, `erase_op`, and wrong-block `remove_op` leave zero dangling ops
-    let mut m_rm = m_ok.clone();
+    let mut m_rm = m_ok;
     let fn_id = m_rm.functions()[0];
     let fn_reg = m_rm.ops[fn_id].regions[0];
     let bb0 = m_rm.regions[fn_reg].blocks[0];

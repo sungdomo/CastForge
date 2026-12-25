@@ -320,12 +320,10 @@ fn run_smoothquant(
             }
 
             let ssa = module.values[res_id].ssa_name.clone();
-            let new_val = module.tensor_store.update_f32_constant(
-                ssa.as_deref(),
-                &val_attr,
-                t_ty.clone(),
-                raw_f32,
-            );
+            let new_val =
+                module
+                    .tensor_store
+                    .update_f32_constant(ssa.as_deref(), &val_attr, t_ty, raw_f32);
 
             let op_mut = &mut module.ops[op_id];
             op_mut.attributes.insert("value".to_string(), new_val);

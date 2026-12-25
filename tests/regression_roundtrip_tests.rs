@@ -295,7 +295,7 @@ module @native_jit_parity {
 "#;
     let registry = PassRegistry::with_builtin_passes();
     let orig = parse_mlir(mlir).expect("parse mlir");
-    let mut opt = orig.clone();
+    let mut opt = orig;
     PassManager::from_pipeline_str(&registry, "O2")
         .unwrap()
         .run(&mut opt)

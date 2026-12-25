@@ -649,7 +649,7 @@ impl Pass for SanitizeNumericsPass {
                     attrs,
                     Vec::new(),
                     false,
-                    op.location.clone(),
+                    op.location,
                 );
                 let guard_res: ValueId = module.ops[guard_op_id].results[0];
 
@@ -989,7 +989,7 @@ impl Pass for InstrumentProfilingPass {
                     attrs,
                     Vec::new(),
                     false,
-                    op.location.clone(),
+                    op.location,
                 );
                 let prof_res = module.ops[prof_op_id].results[0];
 

@@ -367,7 +367,7 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                         ar_attrs,
                         Vec::new(),
                         l_op.custom_syntax,
-                        op.location.clone(),
+                        op.location,
                     );
                     let ar_res = module.ops[ar_id].results[0];
 

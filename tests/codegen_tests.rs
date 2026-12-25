@@ -227,7 +227,7 @@ module @inplace_demo {
     assert_eq!(baseline_plan.reusable_slot_count, 2);
     assert_eq!(baseline_plan.arena_workspace_bytes, 128);
 
-    let mut inplace_mod = baseline.clone();
+    let mut inplace_mod = baseline;
     let registry = PassRegistry::with_builtin_passes();
     let mut pm = PassManager::from_pipeline_str(&registry, "optimize-memory(mode=inplace)")
         .expect("inplace pipeline");

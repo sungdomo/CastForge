@@ -50,7 +50,7 @@ pub(super) fn try_fuse_dequant_at_op(
             let Some((w_q, scale, zp)) = match_uniform_dequantize(module, inputs[1]) else {
                 return 0;
             };
-            let mut new_operands = inputs.clone();
+            let mut new_operands = inputs;
             new_operands[1] = w_q;
 
             module.set_operands(op_id, SmallVec::from_vec(new_operands));
@@ -337,7 +337,7 @@ pub(super) fn try_fuse_epilogue_at_op(
                         );
                         new_attrs
                             .insert("castforge.has_residual".to_string(), Attribute::Bool(true));
-                        let mut new_operands = epi_op.operands.clone();
+                        let mut new_operands = epi_op.operands;
                         new_operands.push(cand_res);
 
                         module.set_operands(op_id, new_operands);

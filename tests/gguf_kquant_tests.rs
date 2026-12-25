@@ -640,7 +640,7 @@ fn test_kquant_lazy_file_import_metadata_roundtrip_and_safetensors() {
     );
 
     // 4. Modifying one tensor to F32Data while leaving others K-quant untouched.
-    let mut edited = rt_mod.clone();
+    let mut edited = rt_mod;
     let updated_vals: Vec<f32> = (0..256).map(|i| (i as f32) * 0.01 - 1.0).collect();
     let _ = edited.tensor_store.update_f32_constant(
         None,
@@ -648,8 +648,8 @@ fn test_kquant_lazy_file_import_metadata_roundtrip_and_safetensors() {
             key: "blk.0.attn_q.weight".to_string(),
             ty: shape_256.clone(),
         },
-        shape_256.clone(),
-        updated_vals.clone(),
+        shape_256,
+        updated_vals,
     );
     let mixed_bytes = export_gguf_bytes_with_target(&edited, GgmlType::Q8_0).unwrap();
     let mixed_rt = import_gguf_bytes(&mixed_bytes).expect("import mixed gguf");

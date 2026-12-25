@@ -55,9 +55,9 @@ cargo deny check --all-features --locked
 - **Module Hygiene (`mod.rs` Export-Only)**: All `mod.rs` files must contain only module
   declarations (`pub mod ...;`) and re-exports (`pub use ...;`), with no inline implementation
   logic.
-- **Workspace Lints**: `unsafe_op_in_unsafe_fn`, `clippy::dbg_macro`, `clippy::todo`, and
-  `clippy::unimplemented` are enabled at workspace level and treated as errors under Clippy
-  (`-D warnings`).
+- **Workspace Lints**: `unsafe_op_in_unsafe_fn`, `clippy::dbg_macro`, `clippy::redundant_clone`,
+  `clippy::todo`, and `clippy::unimplemented` are enabled at workspace level and treated as errors
+  under Clippy (`-D warnings`).
 
 ## MSRV Verification (Rust 1.88.0)
 
