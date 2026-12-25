@@ -352,6 +352,31 @@ pub fn parse_splat_f32_literal(raw_literal: &str) -> Option<f32> {
     inner.parse::<f32>().ok()
 }
 
+/// Trims surrounding `[`, `]`, and whitespace from a comma-separated dense literal slice without
+/// allocating.
+#[inline]
+pub(crate) fn trim_dense_element(tok: &str) -> &str {
+    let bytes = tok.as_bytes();
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end
+        && (bytes[start].is_ascii_whitespace() || matches!(bytes[start], b'[' | b']' | 0x0b))
+    {
+        start += 1;
+    }
+    while end > start
+        && (bytes[end - 1].is_ascii_whitespace() || matches!(bytes[end - 1], b'[' | b']' | 0x0b))
+    {
+        end -= 1;
+    }
+    let slice = &tok[start..end];
+    if start < end && (bytes[start] >= 0x80 || bytes[end - 1] >= 0x80) {
+        slice.trim_matches(|c: char| c == '[' || c == ']' || c.is_whitespace())
+    } else {
+        slice
+    }
+}
+
 /// Parse a flat or nested MLIR dense literal without eagerly expanding splats.
 ///
 /// Returns `ParsedDenseF32::Splat(val)` for scalar literals (`0.0`) or single-element
@@ -368,13 +393,12 @@ pub fn parse_dense_f32_literal_lazy(
         return Some(ParsedDenseF32::Splat(val));
     }
     let trimmed = raw_literal.trim();
-    let mut vals = Vec::new();
-    let cleaned: String = trimmed
-        .chars()
-        .map(|c| if c == '[' || c == ']' { ' ' } else { c })
-        .collect();
-    for tok in cleaned.split(',') {
-        let tok = tok.trim();
+    let cap = expected_len
+        .min(MAX_INLINE_DENSE_ELEMENTS)
+        .min(trimmed.len() / 2 + 1);
+    let mut vals = Vec::with_capacity(cap);
+    for tok in trimmed.split(',') {
+        let tok = trim_dense_element(tok);
         if !tok.is_empty() {
             if vals.len() >= MAX_INLINE_DENSE_ELEMENTS {
                 return None;
@@ -2978,5 +3002,40 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_dense_f32_literal_nested_splats_and_errors() {
+        assert_eq!(
+            parse_dense_f32_literal("[[1.0, -2.5], [3.25e1, 0.0]]", 4),
+            Some(vec![1.0, -2.5, 32.5, 0.0])
+        );
+        assert_eq!(
+            parse_dense_f32_literal("  [\n  [ 1.0 , 2.0 ] ,\n  [ 3.0 , 4.0 ]\n]  ", 4),
+            Some(vec![1.0, 2.0, 3.0, 4.0])
+        );
+        assert_eq!(
+            parse_dense_f32_literal("0.5", 4),
+            Some(vec![0.5, 0.5, 0.5, 0.5])
+        );
+        assert_eq!(parse_dense_f32_literal("[2.0]", 3), Some(vec![2.0; 3]));
+        assert_eq!(parse_dense_f32_literal("[]", 0), Some(Vec::new()));
+        assert_eq!(parse_dense_f32_literal("[[1.0, bad]]", 2), None);
+        assert_eq!(
+            parse_dense_f32_literal("0.0", MAX_INLINE_DENSE_ELEMENTS + 1),
+            None
+        );
+
+        let splat_attr = Attribute::DenseElements {
+            ty: TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+            raw_literal: "[[1.5, 1.5], [1.5, 1.5]]".to_string(),
+        };
+        assert_eq!(splat_attr.as_splat_f64(), Some(1.5));
+
+        let non_splat_attr = Attribute::DenseElements {
+            ty: TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+            raw_literal: "[[1.5, 2.5], [1.5, 1.5]]".to_string(),
+        };
+        assert_eq!(non_splat_attr.as_splat_f64(), None);
     }
 }

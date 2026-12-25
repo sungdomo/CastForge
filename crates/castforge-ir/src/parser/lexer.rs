@@ -30,6 +30,8 @@ pub enum TokenKind<'a> {
     StringLit(String),
     /// Unsigned integer or decimal/scientific float literal (`42`, `1.5`, `1e-5`).
     Number(&'a str),
+    /// Trimmed raw payload inside `<...>` immediately following `dense` or `dense_resource`.
+    DensePayload(&'a str),
     LParen,
     RParen,
     LBrace,
@@ -115,16 +117,180 @@ impl<'a> Lexer<'a> {
 
     /// Tokenizes the entire input stream, ending with [`TokenKind::Eof`].
     pub fn tokenize_all(mut self) -> Result<Vec<Token<'a>>, ParseError> {
-        let mut tokens = Vec::new();
+        let initial_cap = (self.bytes.len() / 16).clamp(16, 4096);
+        let mut tokens = Vec::with_capacity(initial_cap);
         loop {
             let tok = self.next_token()?;
+            let is_dense = matches!(tok.kind, TokenKind::BareId("dense" | "dense_resource"));
             let is_eof = matches!(tok.kind, TokenKind::Eof);
             tokens.push(tok);
             if is_eof {
                 break;
             }
+            if is_dense {
+                self.skip_ws_and_comments();
+                if self.peek_byte(0) == Some(b'<') {
+                    tokens.push(self.scan_raw_angle_payload()?);
+                }
+            }
         }
         Ok(tokens)
+    }
+
+    /// Scans a balanced `<...>` payload (tracking nested `<...>` and quoted strings with escapes)
+    /// into a single borrowed [`TokenKind::DensePayload`] slice while maintaining exact `(line,
+    /// col)` coordinates.
+    fn scan_raw_angle_payload(&mut self) -> Result<Token<'a>, ParseError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let open_line = self.line;
+        let open_col = self.col;
+        let open_start = self.pos;
+
+        // Opening `<` already verified by caller.
+        let mut pos = self.pos + 1;
+        let mut line = self.line;
+        let mut col = self.col + 1;
+        let content_start = pos;
+        let mut depth = 1usize;
+
+        while pos < len {
+            let b = bytes[pos];
+            if b == b'<' {
+                depth += 1;
+                pos += 1;
+                col += 1;
+            } else if b == b'>' {
+                depth -= 1;
+                if depth == 0 {
+                    let content_end = pos;
+                    pos += 1;
+                    col += 1;
+                    self.pos = pos;
+                    self.line = line;
+                    self.col = col;
+                    return Ok(Token {
+                        kind: TokenKind::DensePayload(self.src[content_start..content_end].trim()),
+                        span: Span {
+                            line: open_line,
+                            col: open_col,
+                            start: open_start,
+                            end: pos,
+                        },
+                    });
+                }
+                pos += 1;
+                col += 1;
+            } else if b == b'/' && pos + 1 < len && bytes[pos + 1] == b'/' {
+                pos += 2;
+                col += 2;
+                while pos < len && bytes[pos] != b'\n' {
+                    if bytes[pos] < 0x80 {
+                        pos += 1;
+                        col += 1;
+                    } else if let Some(ch) = self.src[pos..].chars().next() {
+                        pos += ch.len_utf8();
+                        col += 1;
+                    } else {
+                        pos += 1;
+                        col += 1;
+                    }
+                }
+            } else if b == b'"' {
+                let q_line = line;
+                let q_col = col;
+                let q_start = pos;
+                let mut closed = false;
+                pos += 1;
+                col += 1;
+                while pos < len {
+                    let sb = bytes[pos];
+                    if sb == b'\\' {
+                        pos += 1;
+                        col += 1;
+                        if pos < len {
+                            let eb = bytes[pos];
+                            if eb == b'\n' {
+                                pos += 1;
+                                line += 1;
+                                col = 1;
+                            } else if eb < 0x80 {
+                                pos += 1;
+                                col += 1;
+                            } else if let Some(ch) = self.src[pos..].chars().next() {
+                                pos += ch.len_utf8();
+                                col += 1;
+                            } else {
+                                pos += 1;
+                                col += 1;
+                            }
+                        }
+                    } else if sb == b'"' {
+                        pos += 1;
+                        col += 1;
+                        closed = true;
+                        break;
+                    } else if sb == b'\n' {
+                        pos += 1;
+                        line += 1;
+                        col = 1;
+                    } else if sb < 0x80 {
+                        pos += 1;
+                        col += 1;
+                    } else if let Some(ch) = self.src[pos..].chars().next() {
+                        pos += ch.len_utf8();
+                        col += 1;
+                    } else {
+                        pos += 1;
+                        col += 1;
+                    }
+                }
+                if !closed {
+                    self.pos = pos;
+                    self.line = line;
+                    self.col = col;
+                    return Err(ParseError::Syntax {
+                        line: q_line,
+                        col: q_col,
+                        span: Span {
+                            line: q_line,
+                            col: q_col,
+                            start: q_start,
+                            end: pos,
+                        },
+                        message: "Unterminated string literal".to_string(),
+                    });
+                }
+            } else if b == b'\n' {
+                pos += 1;
+                line += 1;
+                col = 1;
+            } else if b < 0x80 {
+                pos += 1;
+                col += 1;
+            } else if let Some(ch) = self.src[pos..].chars().next() {
+                pos += ch.len_utf8();
+                col += 1;
+            } else {
+                pos += 1;
+                col += 1;
+            }
+        }
+
+        self.pos = pos;
+        self.line = line;
+        self.col = col;
+        Err(ParseError::Syntax {
+            line: open_line,
+            col: open_col,
+            span: Span {
+                line: open_line,
+                col: open_col,
+                start: open_start,
+                end: pos,
+            },
+            message: "Unclosed `<` delimiter".to_string(),
+        })
     }
 
     fn peek_byte(&self, offset: usize) -> Option<u8> {
@@ -146,26 +312,49 @@ impl<'a> Lexer<'a> {
     }
 
     fn skip_ws_and_comments(&mut self) {
+        let bytes = self.bytes;
+        let len = bytes.len();
         loop {
-            while let Some(ch) = self.src[self.pos..].chars().next() {
-                if ch.is_whitespace() {
-                    self.pos += ch.len_utf8();
-                    if ch == '\n' {
-                        self.line += 1;
-                        self.col = 1;
-                    } else {
+            while self.pos < len {
+                let b = bytes[self.pos];
+                if b == b'\n' {
+                    self.pos += 1;
+                    self.line += 1;
+                    self.col = 1;
+                } else if b.is_ascii_whitespace() || b == 0x0b {
+                    self.pos += 1;
+                    self.col += 1;
+                } else if b < 0x80 {
+                    break;
+                } else if let Some(ch) = self.src[self.pos..].chars().next() {
+                    if ch.is_whitespace() {
+                        self.pos += ch.len_utf8();
                         self.col += 1;
+                    } else {
+                        break;
                     }
                 } else {
                     break;
                 }
             }
-            if self.peek_byte(0) == Some(b'/') && self.peek_byte(1) == Some(b'/') {
-                self.advance_ascii(2);
-                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
-                    let ch = self.src[self.pos..].chars().next().unwrap_or(' ');
-                    self.pos += ch.len_utf8();
-                    self.col += 1;
+            if self.pos + 1 < len && bytes[self.pos] == b'/' && bytes[self.pos + 1] == b'/' {
+                self.pos += 2;
+                self.col += 2;
+                while self.pos < len {
+                    let b = bytes[self.pos];
+                    if b == b'\n' {
+                        break;
+                    }
+                    if b < 0x80 {
+                        self.pos += 1;
+                        self.col += 1;
+                    } else if let Some(ch) = self.src[self.pos..].chars().next() {
+                        self.pos += ch.len_utf8();
+                        self.col += 1;
+                    } else {
+                        self.pos += 1;
+                        self.col += 1;
+                    }
                 }
                 continue;
             }
@@ -248,34 +437,35 @@ impl<'a> Lexer<'a> {
     }
 
     fn scan_number(&mut self) -> &'a str {
+        let bytes = self.bytes;
+        let len = bytes.len();
         let start = self.pos;
-        while self.peek_byte(0).is_some_and(|b| b.is_ascii_digit()) {
-            self.advance_ascii(1);
+        let mut pos = start;
+        while pos < len && bytes[pos].is_ascii_digit() {
+            pos += 1;
         }
-        if self.peek_byte(0) == Some(b'.') && self.peek_byte(1).is_some_and(|b| b.is_ascii_digit())
-        {
-            self.advance_ascii(1);
-            while self.peek_byte(0).is_some_and(|b| b.is_ascii_digit()) {
-                self.advance_ascii(1);
+        if pos + 1 < len && bytes[pos] == b'.' && bytes[pos + 1].is_ascii_digit() {
+            pos += 2;
+            while pos < len && bytes[pos].is_ascii_digit() {
+                pos += 1;
             }
         }
-        if matches!(self.peek_byte(0), Some(b'e' | b'E')) {
-            let exp_has_digits = match self.peek_byte(1) {
-                Some(b'+' | b'-') => self.peek_byte(2).is_some_and(|b| b.is_ascii_digit()),
-                Some(b) => b.is_ascii_digit(),
-                None => false,
+        if pos < len && matches!(bytes[pos], b'e' | b'E') {
+            let exp_digits = if pos + 1 < len && matches!(bytes[pos + 1], b'+' | b'-') {
+                pos + 2
+            } else {
+                pos + 1
             };
-            if exp_has_digits {
-                self.advance_ascii(1);
-                if matches!(self.peek_byte(0), Some(b'+' | b'-')) {
-                    self.advance_ascii(1);
-                }
-                while self.peek_byte(0).is_some_and(|b| b.is_ascii_digit()) {
-                    self.advance_ascii(1);
+            if exp_digits < len && bytes[exp_digits].is_ascii_digit() {
+                pos = exp_digits + 1;
+                while pos < len && bytes[pos].is_ascii_digit() {
+                    pos += 1;
                 }
             }
         }
-        &self.src[start..self.pos]
+        self.col += pos - start;
+        self.pos = pos;
+        &self.src[start..pos]
     }
 
     fn next_token(&mut self) -> Result<Token<'a>, ParseError> {
@@ -580,6 +770,121 @@ mod tests {
             ParseError::Syntax {
                 line: 1,
                 col: 13,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_lexer_dense_payload_constant_token_count() {
+        let small = "dense<[[1.0, 2.0], [3.0, 4.0]]>";
+        let small_tokens = tokenize(small).expect("tokenize small dense");
+        assert_eq!(small_tokens.len(), 3); // BareId("dense"), DensePayload, Eof
+        assert_eq!(small_tokens[0].kind, TokenKind::BareId("dense"));
+        assert_eq!(
+            small_tokens[1].kind,
+            TokenKind::DensePayload("[[1.0, 2.0], [3.0, 4.0]]")
+        );
+        assert_eq!(small_tokens[1].slice(small), "<[[1.0, 2.0], [3.0, 4.0]]>");
+
+        let large_elems = (0..1024)
+            .map(|i| format!("{:.2}", i as f32 * 0.25))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let large = format!("dense<[{large_elems}]>");
+        let large_tokens = tokenize(&large).expect("tokenize large dense");
+        assert_eq!(large_tokens.len(), small_tokens.len());
+        assert_eq!(large_tokens[0].kind, TokenKind::BareId("dense"));
+        assert!(matches!(large_tokens[1].kind, TokenKind::DensePayload(_)));
+    }
+
+    #[test]
+    fn test_lexer_dense_splat_resource_hex_and_quoted_escapes() {
+        let splat_tokens = tokenize("dense<0.5>").expect("tokenize splat");
+        assert_eq!(splat_tokens.len(), 3);
+        assert_eq!(splat_tokens[1].kind, TokenKind::DensePayload("0.5"));
+
+        let res_tokens = tokenize("dense_resource<weight_0>").expect("tokenize dense_resource");
+        assert_eq!(res_tokens.len(), 3);
+        assert_eq!(res_tokens[0].kind, TokenKind::BareId("dense_resource"));
+        assert_eq!(res_tokens[1].kind, TokenKind::DensePayload("weight_0"));
+
+        let hex_src = r#"dense<"0x3F800000"> : tensor<1xf32>"#;
+        let hex_tokens = tokenize(hex_src).expect("tokenize hex dense");
+        assert_eq!(
+            hex_tokens[1].kind,
+            TokenKind::DensePayload(r#""0x3F800000""#)
+        );
+
+        // Quoted strings containing `>` and escaped quotes must not close the outer `<...>`.
+        let quoted_src = r#"dense<"a>b\"c\\"> : tensor<1x!str>"#;
+        let quoted_tokens = tokenize(quoted_src).expect("tokenize quoted dense");
+        assert_eq!(
+            quoted_tokens[1].kind,
+            TokenKind::DensePayload(r#""a>b\"c\\""#)
+        );
+        assert_eq!(quoted_tokens[2].kind, TokenKind::Colon);
+
+        // Nested `<...>` inside payload must stay balanced.
+        let nested_src = "dense<foo<bar>> : tensor<1xf32>";
+        let nested_tokens = tokenize(nested_src).expect("tokenize nested angles");
+        assert_eq!(nested_tokens[1].kind, TokenKind::DensePayload("foo<bar>"));
+        assert_eq!(nested_tokens[2].kind, TokenKind::Colon);
+    }
+
+    #[test]
+    fn test_lexer_dense_multiline_spans_and_unclosed_error() {
+        let multiline = concat!(
+            "  %c = stablehlo.constant dense<[\n",
+            "    [1.0, 2.0],\n",
+            "    [3.0, 4.0]\n",
+            "  ]> : tensor<2x2xf32>\n",
+        );
+        let tokens = tokenize(multiline).expect("tokenize multiline dense");
+        let colon = tokens
+            .iter()
+            .find(|t| t.kind == TokenKind::Colon)
+            .expect("colon token after dense payload");
+        assert_eq!(colon.span.line, 4);
+        assert_eq!(colon.span.col, 6);
+
+        let unclosed = "module @m {\n  %c = stablehlo.constant dense<[1.0, 2.0]\n";
+        let err = tokenize(unclosed).expect_err("unclosed dense< must fail");
+        assert!(matches!(
+            err,
+            ParseError::Syntax {
+                line: 2,
+                col: 32,
+                span: Span {
+                    line: 2,
+                    col: 32,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Line comments inside `<...>` containing `>` must not prematurely close the payload.
+        let with_comment = "dense<[ // ignore > \"unclosed\n  1.0, 2.0\n]> : tensor<2xf32>";
+        let c_tokens = tokenize(with_comment).expect("tokenize dense with line comment");
+        assert_eq!(c_tokens[0].kind, TokenKind::BareId("dense"));
+        assert!(matches!(c_tokens[1].kind, TokenKind::DensePayload(_)));
+        assert_eq!(c_tokens[2].kind, TokenKind::Colon);
+
+        // Unterminated string literal inside `<...>` reports the exact opening quote span.
+        let bad_str = "dense<\"unterminated> : tensor<1xf32>";
+        let str_err = tokenize(bad_str).expect_err("unterminated string in dense< must fail");
+        assert!(matches!(
+            str_err,
+            ParseError::Syntax {
+                line: 1,
+                col: 7,
+                span: Span {
+                    line: 1,
+                    col: 7,
+                    start: 6,
+                    ..
+                },
                 ..
             }
         ));
