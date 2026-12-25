@@ -54,12 +54,15 @@ pub use memory::{
     RematerializePass,
 };
 pub use normalize::{
-    BisectPassesPass, ComposeFunctionsPass, DedupFunctionsPass, ExtractSubgraphPass,
-    FreezeInputsPass, HashIrPass, InlineCallsPass, InstrumentProfilingPass, NormalizeIrPass,
-    NormalizeSsaPass, OutlineKernelsPass, OutlineSubgraphsPass, ParameterizeConstantsPass,
-    PrintOpStatsPass, ReduceIrPass, RooflineSummary, SanitizeNumericsPass, StripAttributesPass,
-    StripDebugInfoPass, TapIntermediatesPass, UnrollCallsPass, VerifyEquivPass, VerifyIrPass,
-    VerifyShapesPass, analyze_roofline, compute_structural_hash, link_modules,
+    BisectPassesPass, ComposeFunctionsPass, DedupFunctionsPass, ExternalCmdStatus,
+    ExtractSubgraphPass, FreezeInputsPass, HashIrPass, InlineCallsPass, InstrumentProfilingPass,
+    NormalizeIrPass, NormalizeSsaPass, OutlineKernelsPass, OutlineSubgraphsPass,
+    ParameterizeConstantsPass, PrintOpStatsPass, ReduceConfig, ReduceIrPass, ReduceReport,
+    RooflineSummary, SanitizeNumericsPass, StripAttributesPass, StripDebugInfoPass,
+    TapIntermediatesPass, TempMlirFile, UnrollCallsPass, VerifyEquivPass, VerifyIrPass,
+    VerifyShapesPass, analyze_roofline, build_reduced_block_candidate,
+    build_reduced_functions_candidate, compute_structural_hash, count_compute_ops,
+    ddmin_reduce_module, link_modules, run_external_command_on_mlir, run_external_command_on_path,
 };
 pub use quantize::{
     CalibrateQuantizePass, InsertQatStePass, LowerMixedPrecisionPass,
@@ -68,12 +71,12 @@ pub use quantize::{
     promote_narrow_accumulators, quantize_symmetric_f32,
 };
 pub use registry::{
-    IrPrintConfig, IrPrintingInstrumentation, OptO1Pass, OptO2Pass, OptO3Pass, OptimizeServingPass,
-    OptionParser, Pass, PassCatalog, PassCatalogEntry, PassDescriptor, PassFactory,
-    PassInstrumentation, PassManager, PassOptionSpec, PassOptions, PassRegistry, PassResult,
-    PassStepConfig, PassTelemetry, PassTimingInstrumentation, PassTraceStep, PassTranslator,
-    PipelineConfig, PipelineSettings, format_pass_timing_table, parse_pass_spec_item, pass_catalog,
-    split_pipeline_spec,
+    BinaryBisectReport, IrPrintConfig, IrPrintingInstrumentation, OptO1Pass, OptO2Pass, OptO3Pass,
+    OptimizeServingPass, OptionParser, Pass, PassCatalog, PassCatalogEntry, PassDescriptor,
+    PassFactory, PassInstrumentation, PassManager, PassOptionSpec, PassOptions, PassRegistry,
+    PassResult, PassStepConfig, PassTelemetry, PassTimingInstrumentation, PassTraceStep,
+    PassTranslator, PipelineConfig, PipelineSettings, PrefixCheckResult, format_pass_timing_table,
+    parse_pass_spec_item, pass_catalog, split_pipeline_spec,
 };
 #[cfg(feature = "serving")]
 pub use serving::*;

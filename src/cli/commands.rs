@@ -25,8 +25,10 @@ use crate::ir::{
     print_mlir, print_mlir_with_options, verify_module_stablehlo_shapes,
 };
 use crate::passes::{
-    ComposeFunctionsPass, IrPrintConfig, IrPrintingInstrumentation, Pass, PassManager,
-    PassRegistry, PassResult, PassTimingInstrumentation, format_pass_timing_table, link_modules,
+    ComposeFunctionsPass, ExternalCmdStatus, IrPrintConfig, IrPrintingInstrumentation, Pass,
+    PassManager, PassRegistry, PassResult, PassTimingInstrumentation, PrefixCheckResult,
+    ReduceConfig, ddmin_reduce_module, format_pass_timing_table, link_modules,
+    run_external_command_on_mlir,
 };
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
@@ -34,6 +36,7 @@ use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Parses CLI arguments and executes the requested `castforge` subcommand.
 pub fn run() -> Result<()> {
@@ -54,6 +57,7 @@ pub fn run() -> Result<()> {
             quiet,
             verify_numerics,
             bisect,
+            bisect_cmd,
             tolerance,
             print_ir_before,
             print_ir_before_all,
@@ -141,26 +145,49 @@ pub fn run() -> Result<()> {
                 None
             };
 
-            let need_verify = verify_numerics || bisect;
-            let baseline_eval = if need_verify {
+            let baseline_eval = if verify_numerics {
                 let inputs =
                     resolve_eval_inputs(&module, None, raw_inputs.as_deref(), &input_files)?;
                 let out_before = evaluate_module(&module, &inputs)?;
                 Some((inputs, out_before))
+            } else if bisect && bisect_cmd.is_none() {
+                if raw_inputs.is_some() || !input_files.is_empty() {
+                    let inputs =
+                        resolve_eval_inputs(&module, None, raw_inputs.as_deref(), &input_files)?;
+                    let out_before = evaluate_module(&module, &inputs)?;
+                    Some((inputs, out_before))
+                } else {
+                    match generate_synthetic_inputs(&module, None).and_then(|inputs| {
+                        evaluate_module(&module, &inputs).map(|out| (inputs, out))
+                    }) {
+                        Ok(pair) => Some(pair),
+                        Err(err) => {
+                            eprintln!(
+                                "[castforge:bisect] note: skipping numeric baseline ({err}); \
+                                 bisecting pass/verifier errors only"
+                            );
+                            None
+                        }
+                    }
+                }
             } else {
                 None
             };
 
             if bisect {
-                let (inputs, out_before) = baseline_eval.as_ref().expect("baseline initialized");
-                run_pipeline_with_bisect(
+                let numeric_baseline = baseline_eval
+                    .as_ref()
+                    .map(|(inputs, out)| (inputs.as_slice(), out.as_slice()));
+                run_pipeline_with_bisect_func(
                     &registry,
                     &mut pm,
                     &mut module,
-                    inputs,
-                    out_before,
+                    None,
+                    numeric_baseline,
                     atol_val,
                     rtol_val,
+                    verify_shapes,
+                    bisect_cmd.as_deref(),
                     show_stats,
                 )?;
             } else {
@@ -240,6 +267,7 @@ pub fn run() -> Result<()> {
             inputs: raw_inputs,
             input_files,
             bisect,
+            bisect_cmd,
             tolerance,
             atol,
             rtol,
@@ -263,10 +291,11 @@ pub fn run() -> Result<()> {
                         &mut pm,
                         &mut module,
                         func.as_deref(),
-                        &inputs,
-                        &baseline,
+                        Some((&inputs, &baseline)),
                         atol_val,
                         rtol_val,
+                        false,
+                        bisect_cmd.as_deref(),
                         true,
                     )?;
                 } else {
@@ -1142,6 +1171,38 @@ pub fn run() -> Result<()> {
             run_list_targets(filter.as_deref(), json, output.as_ref())?;
         }
 
+        Commands::Reduce {
+            input,
+            test,
+            output,
+            weights,
+            timeout,
+            max_steps,
+            verify_shapes,
+        } => {
+            let src = read_input_text(input.as_ref())?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+            load_optional_weights(&mut module, weights.as_ref(), true)?;
+            let timeout_dur = Duration::from_secs(timeout.max(1));
+            let cfg = ReduceConfig {
+                max_steps,
+                verify_shapes,
+                log_progress: true,
+            };
+            let (reduced, _report) = ddmin_reduce_module(&module, &cfg, |cand| {
+                let status = run_external_command_on_mlir(&test, cand, timeout_dur)?;
+                if status == ExternalCmdStatus::TimedOut {
+                    eprintln!(
+                        "[castforge:reduce] warning: test command timed out after {}s",
+                        timeout_dur.as_secs()
+                    );
+                }
+                Ok(status.is_success())
+            })?;
+            let formatted = print_mlir(&reduced);
+            write_text_output(output.as_ref(), &formatted)?;
+        }
+
         Commands::DirectPass(args) => {
             let registry = PassRegistry::with_builtin_passes();
             run_direct_pass(&registry, &args)?;
@@ -1151,57 +1212,99 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+type NumericBaseline<'a> = (&'a [Vec<f32>], &'a [Vec<f32>]);
+
 #[allow(clippy::too_many_arguments)]
 fn run_pipeline_with_bisect_func(
     registry: &PassRegistry,
     pm: &mut PassManager,
     module: &mut Module,
     func_name: Option<&str>,
-    inputs: &[Vec<f32>],
-    out_before: &[Vec<f32>],
+    numeric_baseline: Option<NumericBaseline<'_>>,
     atol: f32,
     rtol: f32,
+    verify_shapes: bool,
+    bisect_cmd: Option<&str>,
     show_stats: bool,
 ) -> Result<()> {
-    let trace_steps = pm.run_with_trace(module)?;
-    let mut first_failing: Option<(usize, String, f32, f32)> = None;
-    let mut executed_results: Vec<PassResult> = Vec::new();
-    for step in &trace_steps {
-        if let Some(r) = &step.result {
-            executed_results.push(r.clone());
-            if show_stats {
-                log_single_pass_result(registry, r);
+    let (final_out, report) = pm.bisect_prefix(module, |k, cand| {
+        if let Err(err) = cand.verify_strict() {
+            return Ok(PrefixCheckResult::Failed {
+                reason: format!("IR verification failed: {err}"),
+            });
+        }
+        if verify_shapes && let Err(err) = verify_all_stablehlo_shapes(cand) {
+            return Ok(PrefixCheckResult::Failed {
+                reason: format!("Shape verification failed: {err}"),
+            });
+        }
+        if let Some(cmd) = bisect_cmd {
+            let status = run_external_command_on_mlir(cmd, cand, Duration::from_secs(30))?;
+            return Ok(match status {
+                ExternalCmdStatus::Exited(0) => PrefixCheckResult::Passed,
+                ExternalCmdStatus::Exited(code) => PrefixCheckResult::Failed {
+                    reason: format!("external command `{cmd}` exited with status {code}"),
+                },
+                ExternalCmdStatus::Signal => PrefixCheckResult::Failed {
+                    reason: format!("external command `{cmd}` terminated by signal"),
+                },
+                ExternalCmdStatus::TimedOut => PrefixCheckResult::Failed {
+                    reason: format!("external command `{cmd}` timed out"),
+                },
+            });
+        }
+        if k > 0
+            && let Some((inputs, out_before)) = numeric_baseline
+        {
+            let step_fn_id = match resolve_target_func(cand, func_name) {
+                Ok(id) => id,
+                Err(err) => {
+                    return Ok(PrefixCheckResult::Failed {
+                        reason: format!("target function resolution failed: {err}"),
+                    });
+                }
+            };
+            let out_step = match evaluate_function(cand, step_fn_id, inputs) {
+                Ok(out) => out,
+                Err(err) => {
+                    return Ok(PrefixCheckResult::Failed {
+                        reason: format!("interpreter evaluation failed: {err}"),
+                    });
+                }
+            };
+            let rep = match compare_output_tensors_with_tol(out_before, &out_step, atol, rtol) {
+                Ok(r) => r,
+                Err(err) => {
+                    return Ok(PrefixCheckResult::Failed {
+                        reason: format!("output comparison failed: {err}"),
+                    });
+                }
+            };
+            if !rep.passed {
+                return Ok(PrefixCheckResult::Failed {
+                    reason: rep.format_failure(),
+                });
             }
         }
-        if step.step_index == 0 {
-            continue;
-        }
-        let step_fn_id = resolve_target_func(&step.module, func_name)?;
-        let out_step = evaluate_function(&step.module, step_fn_id, inputs)?;
-        let rep = compare_output_tensors_with_tol(out_before, &out_step, atol, rtol)?;
-        eprintln!(
-            "[castforge:bisect] step #{:<2} {:<22} | passed: {:<5} | \
-             max_abs_diff: {:.6e} | max_rel_diff: {:.6e}",
-            step.step_index, step.label, rep.passed, rep.max_abs_diff, rep.max_rel_diff
-        );
-        if !rep.passed && first_failing.is_none() {
-            first_failing = Some((
-                step.step_index,
-                step.label.clone(),
-                rep.max_abs_diff,
-                rep.max_rel_diff,
-            ));
-        }
+        Ok(PrefixCheckResult::Passed)
+    })?;
+
+    if report.baseline_failed {
+        anyhow::bail!("Pass bisection aborted: baseline module (0 passes) already failed");
     }
-    if show_stats {
-        warn_non_rewrite_tiers(registry, &executed_results);
-    }
-    if let Some((idx, name, abs_diff, rel_diff)) = first_failing {
+    if let Some((idx, name, reason)) = report.first_failing_pass {
         anyhow::bail!(
-            "Pass bisection identified numerical failure at step #{idx} (`{name}`): \
-             max_abs_diff {abs_diff:.6e}, max_rel_diff {rel_diff:.6e} \
-             (atol {atol:.2e}, rtol {rtol:.2e})"
+            "Pass bisection identified failure at step #{idx} (`{name}`) \
+             after {} evaluation(s): {reason}",
+            report.evaluations
         );
+    }
+    if let Some((final_mod, results)) = final_out {
+        if show_stats {
+            log_pass_results(registry, &results);
+            warn_non_rewrite_tiers(registry, &results);
+        }
+        *module = final_mod;
     }
     Ok(())
 }
@@ -1335,6 +1438,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let mut verify_shapes = false;
     let mut verify_numerics = false;
     let mut bisect = false;
+    let mut bisect_cmd: Option<String> = None;
     let mut tolerance = 1e-4_f32;
     let mut atol: Option<f32> = None;
     let mut rtol: Option<f32> = None;
@@ -1452,6 +1556,13 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
             "--bisect" => {
                 bisect = true;
             }
+            "--bisect-cmd" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing command after `--bisect-cmd`"))?;
+                bisect_cmd = Some(val.clone());
+            }
             "--stats=false" => {
                 quiet = true;
             }
@@ -1493,25 +1604,48 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let src = read_input_text(input_path.as_ref())?;
     let mut module = parse_mlir_with_diagnostics(&src, input_path.as_ref())?;
     load_optional_weights(&mut module, weights_path.as_ref(), !quiet)?;
-    let baseline_eval = if verify_numerics || bisect {
+    let baseline_eval = if verify_numerics {
         let inputs = resolve_eval_inputs(&module, None, raw_inputs.as_deref(), &input_files)?;
         let out_before = evaluate_module(&module, &inputs)?;
         Some((inputs, out_before))
+    } else if bisect && bisect_cmd.is_none() {
+        if raw_inputs.is_some() || !input_files.is_empty() {
+            let inputs = resolve_eval_inputs(&module, None, raw_inputs.as_deref(), &input_files)?;
+            let out_before = evaluate_module(&module, &inputs)?;
+            Some((inputs, out_before))
+        } else {
+            match generate_synthetic_inputs(&module, None)
+                .and_then(|inputs| evaluate_module(&module, &inputs).map(|out| (inputs, out)))
+            {
+                Ok(pair) => Some(pair),
+                Err(err) => {
+                    eprintln!(
+                        "[castforge:bisect] note: skipping numeric baseline ({err}); \
+                         bisecting pass/verifier errors only"
+                    );
+                    None
+                }
+            }
+        }
     } else {
         None
     };
 
     let mut pm = PassManager::from_pipeline_str(registry, &full_spec)?;
     if bisect {
-        let (inputs, out_before) = baseline_eval.as_ref().expect("baseline initialized");
-        run_pipeline_with_bisect(
+        let numeric_baseline = baseline_eval
+            .as_ref()
+            .map(|(inputs, out)| (inputs.as_slice(), out.as_slice()));
+        run_pipeline_with_bisect_func(
             registry,
             &mut pm,
             &mut module,
-            inputs,
-            out_before,
+            None,
+            numeric_baseline,
             atol_val,
             rtol_val,
+            verify_shapes,
+            bisect_cmd.as_deref(),
             !quiet,
         )?;
     } else {
@@ -1902,22 +2036,6 @@ fn validate_ir_print_pass_names(
         validated.push(name.to_string());
     }
     Ok(validated)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_pipeline_with_bisect(
-    registry: &PassRegistry,
-    pm: &mut PassManager,
-    module: &mut Module,
-    inputs: &[Vec<f32>],
-    out_before: &[Vec<f32>],
-    atol: f32,
-    rtol: f32,
-    show_stats: bool,
-) -> Result<()> {
-    run_pipeline_with_bisect_func(
-        registry, pm, module, None, inputs, out_before, atol, rtol, show_stats,
-    )
 }
 
 fn build_roofline(

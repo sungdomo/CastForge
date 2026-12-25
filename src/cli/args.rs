@@ -73,9 +73,13 @@ pub enum Commands {
         #[arg(long = "verify-numerics")]
         verify_numerics: bool,
 
-        /// Bisect the pass pipeline step-by-step to pinpoint numerical drift
+        /// Binary-search the pass pipeline to pinpoint pass, verifier, external, or numeric bugs
         #[arg(long = "bisect")]
         bisect: bool,
+
+        /// Optional external command predicate for `--bisect` (non-zero exit marks failure)
+        #[arg(long = "bisect-cmd")]
+        bisect_cmd: Option<String>,
 
         /// Maximum allowed absolute difference when --verify-numerics or --bisect is enabled
         #[arg(long = "tolerance", default_value_t = 1e-4, allow_hyphen_values = true)]
@@ -168,9 +172,13 @@ pub enum Commands {
         #[arg(long = "input-file")]
         input_files: Vec<PathBuf>,
 
-        /// Bisect the pass pipeline step-by-step to pinpoint numerical drift
+        /// Binary-search the pass pipeline to pinpoint pass, verifier, external, or numeric bugs
         #[arg(long = "bisect")]
         bisect: bool,
+
+        /// Optional external command predicate for `--bisect` (non-zero exit marks failure)
+        #[arg(long = "bisect-cmd")]
+        bisect_cmd: Option<String>,
 
         /// Numerical verification tolerance when -p/--passes or --bisect is used
         #[arg(long = "tolerance", default_value_t = 1e-4, allow_hyphen_values = true)]
@@ -628,6 +636,36 @@ pub enum Commands {
         /// Optional output file path (defaults to stdout)
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
+    },
+
+    /// Delta-reduce an MLIR module to a minimal valid reproducer using `ddmin`
+    Reduce {
+        /// Input MLIR file path (reads from stdin if omitted or "-")
+        input: Option<PathBuf>,
+
+        /// External interestingness command (exits 0 when candidate reproduces the failure)
+        #[arg(long = "test")]
+        test: String,
+
+        /// Output MLIR file path (defaults to stdout)
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+
+        /// Optional input `.safetensors` file to load into TensorStore before reduction
+        #[arg(short = 'w', long = "weights")]
+        weights: Option<PathBuf>,
+
+        /// Per-invocation timeout in seconds for `--test` (default: 30)
+        #[arg(long = "timeout", default_value_t = 30)]
+        timeout: u64,
+
+        /// Maximum number of candidate evaluations during reduction (default: 500)
+        #[arg(long = "max-steps", default_value_t = 500)]
+        max_steps: usize,
+
+        /// Verify StableHLO shape & type inference rules on every candidate
+        #[arg(long = "verify-shapes")]
+        verify_shapes: bool,
     },
 
     /// Dynamically invoke a single pass or preset directly by subcommand name
