@@ -364,7 +364,7 @@ impl Pass for RotateHadamardPass {
                     "value".to_string(),
                     Attribute::DenseElements {
                         ty: h_ty.clone(),
-                        raw_literal: h_lit,
+                        raw_literal: std::sync::Arc::from(h_lit),
                     },
                 );
                 h_attrs.insert(

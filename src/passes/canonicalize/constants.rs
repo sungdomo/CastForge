@@ -123,7 +123,7 @@ pub(crate) fn try_fold_constant_op(
                             "value".to_string(),
                             Attribute::DenseElements {
                                 ty: res_ty,
-                                raw_literal: lit.to_string(),
+                                raw_literal: std::sync::Arc::from(lit),
                             },
                         );
                         module.clear_operands(op_id);
@@ -285,7 +285,7 @@ pub(crate) fn try_fold_constant_op(
             "value".to_string(),
             Attribute::DenseElements {
                 ty: tensor_ty,
-                raw_literal,
+                raw_literal: std::sync::Arc::from(raw_literal),
             },
         );
         module.clear_operands(op_id);

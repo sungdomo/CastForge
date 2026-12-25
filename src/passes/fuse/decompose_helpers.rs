@@ -50,7 +50,7 @@ pub(super) fn insert_silu_denom_before(
         "value".to_string(),
         Attribute::DenseElements {
             ty: t_ty.clone(),
-            raw_literal: "0.0".to_string(),
+            raw_literal: std::sync::Arc::from("0.0"),
         },
     );
     let zero_val = insert_op_before(
@@ -67,7 +67,7 @@ pub(super) fn insert_silu_denom_before(
         "value".to_string(),
         Attribute::DenseElements {
             ty: t_ty,
-            raw_literal: "1.0".to_string(),
+            raw_literal: std::sync::Arc::from("1.0"),
         },
     );
     let one_val = insert_op_before(
@@ -124,7 +124,7 @@ pub(super) fn insert_scalar_const_before(
         "value".to_string(),
         Attribute::DenseElements {
             ty: s_ty.clone(),
-            raw_literal: format!("{val:.1}"),
+            raw_literal: std::sync::Arc::from(format!("{val:.1}")),
         },
     );
     insert_op_before(
@@ -209,7 +209,7 @@ pub(super) fn insert_zero_tensor_before(
         "value".to_string(),
         Attribute::DenseElements {
             ty: t_ty,
-            raw_literal: "0.0".to_string(),
+            raw_literal: std::sync::Arc::from("0.0"),
         },
     );
     insert_op_before(
@@ -240,7 +240,7 @@ pub(super) fn insert_splat_tensor_before(
         "value".to_string(),
         Attribute::DenseElements {
             ty: t_ty,
-            raw_literal: format!("{val}"),
+            raw_literal: std::sync::Arc::from(format!("{val}")),
         },
     );
     insert_op_before(

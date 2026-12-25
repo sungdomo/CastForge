@@ -311,7 +311,7 @@ impl Pass for FreezeInputsPass {
                 };
                 Attribute::DenseElements {
                     ty: t_ty,
-                    raw_literal,
+                    raw_literal: std::sync::Arc::from(raw_literal),
                 }
             };
             let mut attrs = IndexMap::new();

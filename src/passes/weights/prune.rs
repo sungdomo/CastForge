@@ -91,7 +91,7 @@ impl Pass for ExternalizeWeightsPass {
                             "value".to_string(),
                             Attribute::DenseElements {
                                 ty: tensor_ty,
-                                raw_literal,
+                                raw_literal: std::sync::Arc::from(raw_literal),
                             },
                         );
                         modified += 1;
@@ -403,7 +403,7 @@ impl Pass for PruneStructuredPass {
                 } else {
                     Attribute::DenseElements {
                         ty: new_w_ty.clone(),
-                        raw_literal: new_literal,
+                        raw_literal: std::sync::Arc::from(new_literal),
                     }
                 };
                 module.ops[weight_op_id]
