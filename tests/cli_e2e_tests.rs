@@ -353,3 +353,52 @@ module @bad_verify {
             .contains("Pass `cse` specified in --print-ir-after is not scheduled")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn test_cli_opt_output_resists_predictable_temp_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let run_dir = unique_tmp_path("symlink_e2e", "dir");
+    fs::create_dir_all(&run_dir).expect("create e2e temp dir");
+    let canary = run_dir.join("target_marker.txt");
+    let out_file = run_dir.join("marker_out.mlir");
+    let input_mlir = repo_file("examples/mlp_redundant.mlir");
+
+    fs::write(&canary, b"CANARY_SECRET").expect("write canary");
+
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(
+            r#"set -eu
+PID="$$"
+ln -s "$1" "$2/.marker_out.mlir.castforge_tmp.${PID}.0"
+exec "$3" opt "$4" -o "$5""#,
+        )
+        .arg("sh")
+        .arg(&canary)
+        .arg(&run_dir)
+        .arg(bin_path())
+        .arg(&input_mlir)
+        .arg(&out_file)
+        .output()
+        .expect("run sh symlink test");
+
+    assert!(
+        output.status.success(),
+        "castforge opt failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(&canary).expect("read canary"),
+        b"CANARY_SECRET",
+        "canary file must not be overwritten"
+    );
+    let out_meta = fs::symlink_metadata(&out_file).expect("stat output file");
+    assert!(out_meta.file_type().is_file());
+    assert_eq!(out_meta.permissions().mode() & 0o777, 0o600);
+    let out_content = fs::read_to_string(&out_file).expect("read output mlir");
+    assert!(out_content.contains("module "));
+
+    let _ = fs::remove_dir_all(&run_dir);
+}
