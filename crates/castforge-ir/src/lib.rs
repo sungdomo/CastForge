@@ -47,8 +47,9 @@ pub use printer::{
 };
 pub use stablehlo::{DotDimensionNumbers, FuncView, StableHloOp, verify_stablehlo_shapes};
 pub use tensor_store::{
-    MAX_INLINE_DENSE_ELEMENTS, TensorBacking, TensorEntry, TensorStore, bf16_bits_to_f32,
-    f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, format_dense_f32_literal,
-    format_dense_i8_literal, parse_dense_f32_literal,
+    DEFAULT_MAX_TENSOR_STORE_BYTES, MAX_INLINE_DENSE_ELEMENTS, ParsedDenseF32, TensorBacking,
+    TensorEntry, TensorStore, TensorStoreBudgetError, bf16_bits_to_f32, f16_bits_to_f32,
+    f32_to_bf16_bits, f32_to_f16_bits, format_dense_f32_literal, format_dense_i8_literal,
+    parse_dense_f32_literal, parse_dense_f32_literal_lazy, parse_splat_f32_literal,
 };
 pub use translator::{Payload, Translator, TranslatorChain};

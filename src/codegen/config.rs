@@ -178,12 +178,7 @@ pub(crate) const MAX_INLINE_CONST_ELEMS: usize = 65_536;
 pub(crate) fn splat_f32_attr(attr: &Attribute) -> Option<f32> {
     match attr {
         Attribute::DenseElements { raw_literal, .. } => {
-            let trimmed = raw_literal.trim();
-            if !trimmed.contains('[') {
-                trimmed.parse::<f32>().ok()
-            } else {
-                None
-            }
+            crate::ir::parse_splat_f32_literal(raw_literal)
         }
         Attribute::Float(f) => Some(*f as f32),
         Attribute::Int(i) => Some(*i as f32),

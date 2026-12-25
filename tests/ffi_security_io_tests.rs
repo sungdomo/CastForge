@@ -459,3 +459,83 @@ fn test_c_header_matches_capi_exports() {
         "include/castforge.h missing matching `{expected_abi}`"
     );
 }
+
+#[test]
+fn test_lazy_splats_end_to_end_ffi_passes_and_loop_lowering() {
+    use castforge::codegen::TargetConfig;
+    use castforge::ir::{ConstFillValues, LoopStmt};
+    use castforge::passes::Pass;
+    use castforge::passes::loops::lower_to_loop_ir;
+    use castforge::passes::weights::ExternalizeWeightsPass;
+    use std::ffi::{CStr, CString};
+
+    let mut splat_mlir =
+        String::from("module @splat10 {\n  func.func @main() -> tensor<16777216xf32> {\n");
+    for i in 0..10 {
+        let lit = if i % 2 == 0 { "0.0" } else { "[0.0]" };
+        splat_mlir.push_str(&format!(
+            "    %c{i} = stablehlo.constant dense<{lit}> : tensor<16777216xf32>\n"
+        ));
+    }
+    splat_mlir.push_str("    func.return %c0 : tensor<16777216xf32>\n  }\n}\n");
+
+    let mut module = parse_mlir(&splat_mlir).unwrap();
+    assert_eq!(module.tensor_store.len(), 10);
+    assert_eq!(module.tensor_store.materialized_bytes(), 0);
+
+    // Externalize and re-inline large splats without materializing 64 MiB vectors.
+    let mut ext_pass = ExternalizeWeightsPass {
+        min_elements: 2,
+        inline: false,
+    };
+    let ext_res = ext_pass.run(&mut module).unwrap();
+    assert!(ext_res.changed);
+    assert_eq!(module.tensor_store.materialized_bytes(), 0);
+
+    // Lower externalized lazy splat to LoopIR and verify it stays ConstFillValues::Splat.
+    let loop_mod = lower_to_loop_ir(&module, &TargetConfig::default());
+    let has_splat_fill = loop_mod.kernels.iter().any(|k| {
+        k.body.iter().any(|s| {
+            matches!(
+                s,
+                LoopStmt::ConstFill {
+                    values: ConstFillValues::Splat {
+                        len: 16_777_216,
+                        ..
+                    },
+                    ..
+                }
+            )
+        })
+    });
+    assert!(has_splat_fill);
+
+    let mut inl_pass = ExternalizeWeightsPass {
+        min_elements: 2,
+        inline: true,
+    };
+    let inl_res = inl_pass.run(&mut module).unwrap();
+    assert!(inl_res.changed);
+    assert_eq!(module.tensor_store.materialized_bytes(), 0);
+
+    // Verify C FFI handles 10 large splats cleanly without OOM.
+    let c_mlir = CString::new(splat_mlir).unwrap();
+    let c_pipe = CString::new("dce").unwrap();
+    let mut out_mlir: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mut out_err: *mut std::ffi::c_char = std::ptr::null_mut();
+    let status = unsafe {
+        castforge::ffi::castforge_optimize_mlir(
+            c_mlir.as_ptr(),
+            c_pipe.as_ptr(),
+            &mut out_mlir,
+            std::ptr::null_mut(),
+            &mut out_err,
+        )
+    };
+    assert_eq!(status, 0);
+    assert!(out_err.is_null());
+    assert!(!out_mlir.is_null());
+    let out_str = unsafe { CStr::from_ptr(out_mlir) }.to_str().unwrap();
+    assert!(out_str.contains("stablehlo.constant"));
+    unsafe { castforge::ffi::castforge_free_string(out_mlir) };
+}
