@@ -19,7 +19,7 @@
 ---
 
 **CastForge** is a self-contained AI compiler and model surgery engine written in pure Rust for
-Unix hosts (`Linux` / `macOS`). It pairs an arena-allocated **MLIR / StableHLO compute graph**
+Linux hosts. It pairs an arena-allocated **MLIR / StableHLO compute graph**
 (`Module`) with an on-demand **binary weight store** (`TensorStore`) so you can import models,
 compose optimization pipelines, inspect transformations visually, and emit standalone CPU/GPU
 kernels—without linking LLVM or C++.

@@ -58,7 +58,7 @@ description = "Imperative LoopIR middle-end dump after progressive lowering"
 [[target]]
 target = "lib"
 aliases = ["shared-lib", "so", "dylib"]
-output_kind = "bytes (.so/.dylib)"
+output_kind = "bytes (.so)"
 description = "Compiled native shared library via host C compiler (`cc -O3 -shared`)"
 
 [[arch_profile]]
@@ -255,7 +255,7 @@ description = "Emit target code (rust, c, wgsl, cuda, msl, hip, opencl, header)"
 [[translator]]
 stage = "compile-lib"
 signature = "ir -> bytes"
-description = "Compile Module into a native shared library (.so/.dylib)"
+description = "Compile Module into a native shared library (.so)"
 
 [[translator]]
 stage = "export-onnx"

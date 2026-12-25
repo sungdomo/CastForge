@@ -40,12 +40,8 @@ def _read_project_meta() -> Dict[str, str]:
 
 def _default_lib_name() -> str:
     sys_name = platform.system().lower()
-    if sys_name == "windows":
-        raise RuntimeError(
-            "Windows/MSVC wheels are not supported; CastForge supports Unix hosts only"
-        )
-    if sys_name == "darwin":
-        return "libcastforge.dylib"
+    if sys_name != "linux":
+        raise RuntimeError(f"Unsupported host `{sys_name}`; CastForge supports Linux only")
     return "libcastforge.so"
 
 
@@ -55,10 +51,6 @@ def _default_platform_tag() -> str:
         return override
     sys_name = platform.system().lower()
     machine = platform.machine().lower()
-    if sys_name == "darwin":
-        if machine in ("arm64", "aarch64"):
-            return "macosx_11_0_arm64"
-        return f"macosx_10_15_{machine}"
     if sys_name == "linux":
         if machine in ("amd64", "x86_64"):
             return "linux_x86_64"
@@ -66,7 +58,7 @@ def _default_platform_tag() -> str:
             return "linux_aarch64"
         return f"linux_{machine}"
     raise RuntimeError(
-        f"Unsupported wheel build host `{sys_name}`; CastForge supports Linux and macOS only"
+        f"Unsupported wheel build host `{sys_name}`; CastForge supports Linux only"
     )
 
 
@@ -237,7 +229,7 @@ def build_wheel(
         raise RuntimeError(
             "Could not find libcastforge shared library to bundle in wheel. "
             "Build it with `cargo build -p castforge-capi --release` or set "
-            "CASTFORGE_LIB_PATH=/path/to/libcastforge.{so,dylib}."
+            "CASTFORGE_LIB_PATH=/path/to/libcastforge.so."
         )
 
     plat_tag = "any" if native_lib is None else _default_platform_tag()

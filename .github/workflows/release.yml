@@ -20,10 +20,6 @@ jobs:
             target: x86_64-unknown-linux-gnu
             lib_name: libcastforge.so
             wheel_plat: linux_x86_64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            lib_name: libcastforge.dylib
-            wheel_plat: macosx_11_0_arm64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -37,13 +33,13 @@ jobs:
         run: cargo test --locked --release --target ${{ matrix.target }}
       - name: Build release artifacts
         run: cargo build --locked --release --workspace --target ${{ matrix.target }}
-      - name: Package Unix archive
+      - name: Package Linux archive
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/castforge dist/
-          for lib in libcastforge.so libcastforge.dylib libcastforge.a; do
+          for lib in libcastforge.so libcastforge.a; do
             if [ -f "target/${{ matrix.target }}/release/$lib" ]; then
               cp "target/${{ matrix.target }}/release/$lib" dist/
             fi

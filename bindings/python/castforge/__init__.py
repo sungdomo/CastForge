@@ -74,12 +74,10 @@ class TargetConfig:
 
 def _default_lib_name() -> str:
     sys_name = platform.system().lower()
-    if sys_name == "windows":
+    if sys_name != "linux":
         raise CastForgeError(
-            "Windows/MSVC is not supported; CastForge supports Unix hosts (Linux/macOS) only."
+            f"Unsupported host `{sys_name}`; CastForge supports Linux only."
         )
-    if sys_name == "darwin":
-        return "libcastforge.dylib"
     return "libcastforge.so"
 
 
@@ -128,7 +126,7 @@ def _format_load_error(resolved: str, searched: List[str], exc: OSError) -> str:
         "  1. Install a prebuilt platform wheel: `pip install castforge`\n"
         "  2. Or build from source: `cargo build -p castforge-capi --release`\n"
         "  3. Or point to an existing library: "
-        "`export CASTFORGE_LIB_PATH=/path/to/libcastforge.{so,dylib}`"
+        "`export CASTFORGE_LIB_PATH=/path/to/libcastforge.so`"
     )
 
 

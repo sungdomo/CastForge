@@ -465,7 +465,7 @@ pub fn emit_c_header(module: &Module) -> Result<String> {
     Ok(out)
 }
 
-/// Compiles `module` into a native shared library (`.so` / `.dylib`) byte vector.
+/// Compiles `module` into a native shared library (`.so`) byte vector.
 pub fn compile_shared_lib(module: &Module, config: &TargetConfig) -> Result<Vec<u8>> {
     let c_src = generate_code_with_config(module, CodegenTarget::C, config)?;
     let tmp_dir = create_secure_temp_dir("castforge_shlib")?;
@@ -477,9 +477,6 @@ pub fn compile_shared_lib(module: &Module, config: &TargetConfig) -> Result<Vec<
     }
     let _tmp_guard = TempDirGuard(tmp_dir.clone());
     let src_path = tmp_dir.join("kernel.c");
-    #[cfg(target_os = "macos")]
-    let (lib_name, shared_flag) = ("libcastforge_kernel.dylib", "-dynamiclib");
-    #[cfg(not(target_os = "macos"))]
     let (lib_name, shared_flag) = ("libcastforge_kernel.so", "-shared");
     let lib_path = tmp_dir.join(lib_name);
     fs::write(&src_path, &c_src)?;
@@ -638,7 +635,7 @@ impl Translator for CHeaderTranslator {
     }
 }
 
-/// Native Shared Library Translator (`Ir(Module) -> Bytes(.so/.dylib)`).
+/// Native Shared Library Translator (`Ir(Module) -> Bytes(.so)`).
 #[derive(Default)]
 pub struct SharedLibTranslator {
     pub config: TargetConfig,
