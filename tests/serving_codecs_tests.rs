@@ -9,6 +9,7 @@ use castforge::passes::serving::{
     CacheBlendRopeSpec, CacheGenCdfCodec, EncodedAsymKvPage, HkdfTenantKeyProvider, KvScaleScope,
     MAX_CACHED_TENANTS, re_rope_key_in_place,
 };
+use std::time::Instant;
 
 #[test]
 fn test_asym_k16v8_codec_roundtrip_all_scopes() {
@@ -68,6 +69,221 @@ fn test_re_rope_key_in_place_is_invertible() {
     for (&a, &b) in orig.iter().zip(&buf) {
         assert!((a - b).abs() < 1e-5, "rope roundtrip diff: {a} vs {b}");
     }
+}
+
+/// Baseline un-hoisted reference implementation matching the original per-head/per-dim algorithm.
+fn naive_re_rope_key_in_place(
+    key_buf: &mut [f32],
+    old_positions: &[i64],
+    new_positions: &[i64],
+    spec: &CacheBlendRopeSpec,
+) {
+    let num_tokens = old_positions.len();
+    let tok_stride = spec.num_kv_heads * spec.head_stride;
+    let half = spec.rot_dim / 2;
+    let inv_freq: Vec<f32> = (0..half)
+        .map(|i| 1.0f32 / spec.rope_theta.powf((2 * i) as f32 / spec.rot_dim as f32))
+        .collect();
+    for t in 0..num_tokens {
+        let delta_pos = (new_positions[t] - old_positions[t]) as f32;
+        if delta_pos == 0.0 {
+            continue;
+        }
+        for h in 0..spec.num_kv_heads {
+            let base = t * tok_stride + h * spec.head_stride + spec.rope_base_offset;
+            for (i, &freq) in inv_freq.iter().enumerate() {
+                let angle = delta_pos * freq;
+                let (sin_a, cos_a) = angle.sin_cos();
+                let (idx0, idx1) = if spec.is_neox {
+                    (base + i, base + i + half)
+                } else {
+                    (base + 2 * i, base + 2 * i + 1)
+                };
+                let k0 = key_buf[idx0];
+                let k1 = key_buf[idx1];
+                key_buf[idx0] = k0 * cos_a - k1 * sin_a;
+                key_buf[idx1] = k0 * sin_a + k1 * cos_a;
+            }
+        }
+    }
+}
+
+#[test]
+fn test_re_rope_key_in_place_layouts_deltas_and_base_offset() {
+    let cases: &[(&str, &[i64], &[i64])] = &[
+        (
+            "constant_delta",
+            &[10, 11, 12, 13, 14, 15],
+            &[42, 43, 44, 45, 46, 47],
+        ),
+        (
+            "varying_deltas",
+            &[0, 5, 10, 20, 30, 40],
+            &[7, 2, 17, 20, 37, 15],
+        ),
+        ("zero_delta_skips", &[4, 5, 6, 7, 8, 9], &[4, 5, 6, 7, 8, 9]),
+        (
+            "mixed_zero_and_repeated",
+            &[0, 1, 2, 3, 4, 5],
+            &[12, 1, 14, 3, 16, 17],
+        ),
+    ];
+
+    for is_neox in [true, false] {
+        for &(rope_base_offset, head_stride, rot_dim) in &[(0usize, 8usize, 8usize), (4, 16, 8)] {
+            let spec = CacheBlendRopeSpec {
+                num_kv_heads: 3,
+                head_stride,
+                rope_base_offset,
+                rot_dim,
+                rope_theta: 10_000.0,
+                is_neox,
+            };
+            let num_tokens = 6;
+            let total = num_tokens * spec.num_kv_heads * spec.head_stride;
+            let orig: Vec<f32> = (0..total)
+                .map(|i| ((i as f32) * 0.17 - 1.3).sin())
+                .collect();
+
+            for &(label, old_pos, new_pos) in cases {
+                let mut opt_buf = orig.clone();
+                let mut ref_buf = orig.clone();
+
+                re_rope_key_in_place(&mut opt_buf, old_pos, new_pos, &spec)
+                    .expect("optimized re_rope");
+                naive_re_rope_key_in_place(&mut ref_buf, old_pos, new_pos, &spec);
+
+                for (idx, (&a, &b)) in opt_buf.iter().zip(&ref_buf).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "bit mismatch at idx={idx} case={label} neox={is_neox} \
+                         offset={rope_base_offset}: opt={a} ref={b}"
+                    );
+                }
+
+                // Prefix and suffix outside [rope_base_offset..rope_base_offset + rot_dim]
+                // must remain bit-for-bit untouched.
+                let tok_stride = spec.num_kv_heads * spec.head_stride;
+                for t in 0..num_tokens {
+                    for h in 0..spec.num_kv_heads {
+                        let head_base = t * tok_stride + h * spec.head_stride;
+                        for d in 0..spec.head_stride {
+                            if d < rope_base_offset || d >= rope_base_offset + rot_dim {
+                                assert_eq!(
+                                    opt_buf[head_base + d].to_bits(),
+                                    orig[head_base + d].to_bits(),
+                                    "untouched dim {d} modified for case={label}"
+                                );
+                            }
+                        }
+                    }
+                    if old_pos[t] == new_pos[t] {
+                        let tok_slice_opt = &opt_buf[t * tok_stride..(t + 1) * tok_stride];
+                        let tok_slice_orig = &orig[t * tok_stride..(t + 1) * tok_stride];
+                        for (&a, &b) in tok_slice_opt.iter().zip(tok_slice_orig) {
+                            assert_eq!(a.to_bits(), b.to_bits(), "zero-delta token {t} mutated");
+                        }
+                    }
+                }
+
+                // Verify invertibility for all cases and layouts.
+                re_rope_key_in_place(&mut opt_buf, new_pos, old_pos, &spec)
+                    .expect("inverse re_rope");
+                for (&a, &b) in orig.iter().zip(&opt_buf) {
+                    assert!(
+                        (a - b).abs() < 1e-5,
+                        "inverse diff for case={label} neox={is_neox}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_re_rope_key_in_place_empty_and_validation_edge_cases() {
+    let valid_spec = CacheBlendRopeSpec {
+        num_kv_heads: 4,
+        head_stride: 8,
+        rope_base_offset: 2,
+        rot_dim: 4,
+        rope_theta: 10_000.0,
+        is_neox: true,
+    };
+
+    // Zero tokens returns Ok(()) early without touching buffer.
+    let mut untouched = vec![1.5_f32; 8];
+    re_rope_key_in_place(&mut untouched, &[], &[], &valid_spec).expect("zero tokens");
+    assert_eq!(untouched, vec![1.5_f32; 8]);
+
+    // Zero KV heads returns Ok(()) early without touching buffer.
+    let zero_heads_spec = CacheBlendRopeSpec {
+        num_kv_heads: 0,
+        ..valid_spec
+    };
+    re_rope_key_in_place(&mut untouched, &[0, 1], &[10, 11], &zero_heads_spec)
+        .expect("zero kv heads");
+    assert_eq!(untouched, vec![1.5_f32; 8]);
+
+    // Validation still runs even when num_tokens == 0 or num_kv_heads == 0.
+    assert!(re_rope_key_in_place(&mut untouched, &[0], &[], &valid_spec).is_err());
+    let odd_rot = CacheBlendRopeSpec {
+        rot_dim: 3,
+        ..zero_heads_spec
+    };
+    assert!(re_rope_key_in_place(&mut untouched, &[], &[], &odd_rot).is_err());
+    let bad_offset = CacheBlendRopeSpec {
+        rope_base_offset: 6,
+        rot_dim: 4,
+        head_stride: 8,
+        ..zero_heads_spec
+    };
+    assert!(re_rope_key_in_place(&mut untouched, &[], &[], &bad_offset).is_err());
+    let mut too_small = vec![0.0_f32; 4];
+    assert!(re_rope_key_in_place(&mut too_small, &[0], &[1], &valid_spec).is_err());
+}
+
+#[test]
+fn test_re_rope_key_in_place_2048_chunk_latency_benchmark() {
+    let num_tokens = 2_048;
+    let num_kv_heads = 8;
+    let head_dim = 128;
+    let spec = CacheBlendRopeSpec {
+        num_kv_heads,
+        head_stride: head_dim,
+        rope_base_offset: 0,
+        rot_dim: head_dim,
+        rope_theta: 10_000.0,
+        is_neox: true,
+    };
+
+    let total = num_tokens * num_kv_heads * head_dim;
+    let orig: Vec<f32> = (0..total)
+        .map(|i| ((i % 997) as f32 - 498.0) * 0.01)
+        .collect();
+    let old_pos: Vec<i64> = (0..num_tokens as i64).collect();
+    let new_pos: Vec<i64> = (0..num_tokens as i64).map(|p| p + 512).collect();
+
+    let mut ref_buf = orig.clone();
+    let t_ref = Instant::now();
+    naive_re_rope_key_in_place(&mut ref_buf, &old_pos, &new_pos, &spec);
+    let ref_dur = t_ref.elapsed();
+
+    let mut opt_buf = orig;
+    let t_opt = Instant::now();
+    re_rope_key_in_place(&mut opt_buf, &old_pos, &new_pos, &spec).expect("optimized 2048 chunk");
+    let opt_dur = t_opt.elapsed();
+
+    for (i, (&a, &b)) in opt_buf.iter().zip(&ref_buf).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "2048 chunk bit mismatch at {i}");
+    }
+
+    let speedup = ref_dur.as_secs_f64() / opt_dur.as_secs_f64().max(1e-9);
+    eprintln!(
+        "re_rope_key_in_place (2048 tokens x 8 heads x 128 dim): \
+         before={ref_dur:?}, after={opt_dur:?}, speedup={speedup:.2}x"
+    );
 }
 
 #[test]

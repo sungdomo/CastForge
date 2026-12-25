@@ -289,7 +289,11 @@ pub fn re_rope_key_in_place(
             spec.rot_dim
         );
     }
-    if spec.rope_base_offset + spec.rot_dim > spec.head_stride {
+    if spec
+        .rope_base_offset
+        .checked_add(spec.rot_dim)
+        .is_none_or(|end| end > spec.head_stride)
+    {
         anyhow::bail!(
             "re_rope_key_in_place rope_base_offset ({}) + rot_dim ({}) exceeds head_stride ({})",
             spec.rope_base_offset,
@@ -305,31 +309,55 @@ pub fn re_rope_key_in_place(
             key_buf.len()
         );
     }
+    if num_tokens == 0 || spec.num_kv_heads == 0 {
+        return Ok(());
+    }
 
     let half = spec.rot_dim / 2;
     let inv_freq: Vec<f32> = (0..half)
         .map(|i| 1.0f32 / spec.rope_theta.powf((2 * i) as f32 / spec.rot_dim as f32))
         .collect();
+    let mut sin_cos_table = vec![(0.0f32, 0.0f32); half];
+    let mut last_delta: Option<i128> = None;
 
-    for t in 0..num_tokens {
-        let delta_pos = (new_positions[t] - old_positions[t]) as f32;
-        if delta_pos == 0.0 {
+    for (t, (&old_pos, &new_pos)) in old_positions.iter().zip(new_positions).enumerate() {
+        let delta = i128::from(new_pos) - i128::from(old_pos);
+        if delta == 0 {
             continue;
         }
-        for h in 0..spec.num_kv_heads {
-            let base = t * tok_stride + h * spec.head_stride + spec.rope_base_offset;
-            for (i, &freq) in inv_freq.iter().enumerate() {
-                let angle = delta_pos * freq;
-                let (sin_a, cos_a) = angle.sin_cos();
-                let (idx0, idx1) = if spec.is_neox {
-                    (base + i, base + i + half)
-                } else {
-                    (base + 2 * i, base + 2 * i + 1)
-                };
-                let k0 = key_buf[idx0];
-                let k1 = key_buf[idx1];
-                key_buf[idx0] = k0 * cos_a - k1 * sin_a;
-                key_buf[idx1] = k0 * sin_a + k1 * cos_a;
+        if last_delta != Some(delta) {
+            let delta_pos = delta as f32;
+            for (slot, &freq) in sin_cos_table.iter_mut().zip(&inv_freq) {
+                *slot = (delta_pos * freq).sin_cos();
+            }
+            last_delta = Some(delta);
+        }
+        let tok_base = t * tok_stride;
+        if spec.is_neox {
+            for h in 0..spec.num_kv_heads {
+                let base = tok_base + h * spec.head_stride + spec.rope_base_offset;
+                let rot_slice = &mut key_buf[base..base + spec.rot_dim];
+                let (lo, hi) = rot_slice.split_at_mut(half);
+                for ((k0, k1), &(sin_a, cos_a)) in
+                    lo.iter_mut().zip(hi.iter_mut()).zip(&sin_cos_table)
+                {
+                    let v0 = *k0;
+                    let v1 = *k1;
+                    *k0 = v0 * cos_a - v1 * sin_a;
+                    *k1 = v0 * sin_a + v1 * cos_a;
+                }
+            }
+        } else {
+            for h in 0..spec.num_kv_heads {
+                let base = tok_base + h * spec.head_stride + spec.rope_base_offset;
+                let rot_slice = &mut key_buf[base..base + spec.rot_dim];
+                let (pairs, _) = rot_slice.as_chunks_mut::<2>();
+                for (pair, &(sin_a, cos_a)) in pairs.iter_mut().zip(&sin_cos_table) {
+                    let v0 = pair[0];
+                    let v1 = pair[1];
+                    pair[0] = v0 * cos_a - v1 * sin_a;
+                    pair[1] = v0 * sin_a + v1 * cos_a;
+                }
             }
         }
     }
