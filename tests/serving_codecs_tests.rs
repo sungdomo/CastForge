@@ -242,6 +242,205 @@ fn test_arc_eviction_policy_and_blend_matcher() {
 }
 
 #[test]
+fn test_arc_eviction_policy_lru_order_and_duplicate_admission() {
+    let mut policy = ArcKvEvictionPolicy::new();
+    // Keys are admitted in reverse slice order, so t1 LRU -> MRU is [4, 3, 2, 1].
+    policy.on_keys_created(&[1, 2, 3, 4]);
+    assert_eq!(policy.t1_len(), 4);
+    assert_eq!(policy.t2_len(), 0);
+    assert_eq!(policy.capacity(), 4);
+
+    let victims = policy.select_and_evict_victims(0.5);
+    assert_eq!(victims, vec![4, 3]);
+    assert_eq!(policy.t1_len(), 2);
+    assert_eq!(policy.b1_len(), 2);
+
+    // Reverse admission: 5 is new (t1 = [2, 1, 5]), then 2 is duplicate in t1 (promoted to t2).
+    policy.on_keys_created(&[2, 5]);
+    assert_eq!(policy.t1_len(), 2);
+    assert_eq!(policy.t2_len(), 1);
+
+    // Touching [1, 2] in reverse refreshes 2 in t2, then promotes 1 to t2 tail => t2 = [2, 1].
+    policy.on_keys_touched(&[1, 2]);
+    assert_eq!(policy.t1_len(), 1);
+    assert_eq!(policy.t2_len(), 2);
+
+    // Re-admitting 2 moves it to the MRU tail of t2 => t2 = [1, 2].
+    policy.on_keys_created(&[2]);
+    assert_eq!(policy.t1_len(), 1);
+    assert_eq!(policy.t2_len(), 2);
+
+    // Evicting all drains t1 ([5]) then t2 ([1, 2]) in LRU order.
+    let all_victims = policy.select_and_evict_victims(1.0);
+    assert_eq!(all_victims, vec![5, 1, 2]);
+    assert_eq!(policy.resident_len(), 0);
+}
+
+#[test]
+fn test_arc_eviction_policy_ghost_hits_adaptation_and_trimming() {
+    let mut policy = ArcKvEvictionPolicy::new();
+    policy.on_keys_created(&[1, 2, 3, 4]);
+    policy.on_keys_touched(&[1, 2]);
+    let evicted = policy.select_and_evict_victims(1.0);
+    assert_eq!(evicted, vec![4, 3, 2, 1]);
+    assert_eq!(policy.b1_len(), 2);
+    assert_eq!(policy.b2_len(), 2);
+    assert!((policy.target_t1_size() - 0.0).abs() < 1e-12);
+
+    // b1 hit on 4: delta = max(2 / 2, 1.0) = 1.0 -> target_t1_size = 1.0.
+    policy.on_keys_created(&[4]);
+    assert!((policy.target_t1_size() - 1.0).abs() < 1e-12);
+    assert_eq!(policy.b1_len(), 1);
+    assert_eq!(policy.t2_len(), 1);
+
+    // b1 hit on 3: delta = max(2 / 1, 1.0) = 2.0 -> target_t1_size = 3.0.
+    policy.on_keys_created(&[3]);
+    assert!((policy.target_t1_size() - 3.0).abs() < 1e-12);
+    assert_eq!(policy.b1_len(), 0);
+    assert_eq!(policy.t2_len(), 2);
+
+    // b2 hit on 2: delta = max(0 / 2, 1.0) = 1.0 -> target_t1_size = 2.0.
+    policy.on_keys_created(&[2]);
+    assert!((policy.target_t1_size() - 2.0).abs() < 1e-12);
+    assert_eq!(policy.b2_len(), 1);
+    assert_eq!(policy.t2_len(), 3);
+
+    // b2 hit on 1: delta = max(0 / 1, 1.0) = 1.0 -> target_t1_size = 1.0.
+    policy.on_keys_created(&[1]);
+    assert!((policy.target_t1_size() - 1.0).abs() < 1e-12);
+    assert_eq!(policy.b2_len(), 0);
+    assert_eq!(policy.t2_len(), 4);
+
+    // Repeated evictions trim b1 and b2 to capacity (4).
+    let _ = policy.select_and_evict_victims(1.0);
+    assert_eq!(policy.b2_len(), 4);
+    policy.on_keys_created(&[10, 11, 12, 13]);
+    let _ = policy.select_and_evict_victims(1.0);
+    assert_eq!(policy.b1_len(), 4);
+    assert_eq!(policy.b2_len(), 4);
+
+    policy.on_keys_created(&[20, 21, 22, 23]);
+    let _ = policy.select_and_evict_victims(1.0);
+    assert_eq!(policy.b1_len(), 4);
+    assert!(policy.b1_len() + policy.b2_len() <= 2 * policy.capacity());
+
+    // Old b1 keys (10..=13) were trimmed out; re-admitting 13 is a cold miss into t1.
+    policy.on_keys_created(&[13]);
+    assert_eq!(policy.t1_len(), 1);
+    assert_eq!(policy.t2_len(), 0);
+}
+
+#[test]
+fn test_arc_eviction_policy_edge_cases() {
+    let mut policy = ArcKvEvictionPolicy::new();
+    assert!(policy.select_and_evict_victims(0.5).is_empty());
+
+    policy.on_keys_created(&[1, 2, 3, 4]);
+    assert!(policy.select_and_evict_victims(0.0).is_empty());
+    assert!(policy.select_and_evict_victims(-0.25).is_empty());
+    assert_eq!(policy.resident_len(), 4);
+
+    // Tiny positive ratio evicts at least 1 resident.
+    let one = policy.select_and_evict_victims(1e-9);
+    assert_eq!(one, vec![4]);
+    assert_eq!(policy.resident_len(), 3);
+
+    // Ratio > 1.0 clamps to 1.0 and evicts all remaining residents.
+    let rest = policy.select_and_evict_victims(2.5);
+    assert_eq!(rest, vec![3, 2, 1]);
+    assert_eq!(policy.resident_len(), 0);
+
+    // Preferred list fallback when t2 is empty while target_t1_size > t1.len().
+    policy.on_keys_created(&[4]); // b1 hit raises target_t1_size to 1.0, moves 4 to t2.
+    policy.on_keys_created(&[3]); // b1 hit raises target_t1_size to 2.0, moves 3 to t2.
+    let _ = policy.select_and_evict_victims(1.0); // drains t2, target_t1_size = 2.0.
+    policy.on_keys_created(&[99]); // t1 = [99], t2 = [], prefer_t1 is false (1 < 2).
+    let fallback_t1 = policy.select_and_evict_victims(1.0);
+    assert_eq!(fallback_t1, vec![99]);
+
+    // Preferred list fallback when t1 is empty and prefer_t1 is true.
+    let mut p2 = ArcKvEvictionPolicy::new();
+    p2.on_keys_created(&[10, 20]);
+    p2.on_keys_touched(&[10, 20]);
+    assert_eq!(p2.t1_len(), 0);
+    assert_eq!(p2.t2_len(), 2);
+    let fallback_t2 = p2.select_and_evict_victims(0.5);
+    assert_eq!(fallback_t2, vec![20]);
+
+    // Repeated cycles verify free-list stability and ghost bounds.
+    let mut churn = ArcKvEvictionPolicy::new();
+    for round in 0..100u64 {
+        let batch: Vec<u64> = (0..32).map(|i| round * 16 + i).collect();
+        churn.on_keys_created(&batch);
+        churn.on_keys_touched(&batch[..8]);
+        let evicted = churn.select_and_evict_victims(0.5);
+        assert!(!evicted.is_empty());
+        assert!(churn.b1_len() <= churn.capacity());
+        assert!(churn.b2_len() <= churn.capacity());
+    }
+}
+
+#[test]
+fn test_arc_eviction_policy_scaling_regression() {
+    use std::time::Instant;
+
+    let run_scale = |n: usize| -> (f64, f64, f64) {
+        let keys: Vec<u64> = (0..n as u64).collect();
+        let batch_1k: Vec<u64> = ((n - 1_000) as u64..n as u64).collect();
+
+        // 1. Touch 1,000 resident keys.
+        let mut p_touch = ArcKvEvictionPolicy::new();
+        p_touch.on_keys_created(&keys);
+        let t0 = Instant::now();
+        p_touch.on_keys_touched(&batch_1k);
+        let touch_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(p_touch.t2_len(), 1_000);
+
+        // 2. Re-admit 1,000 existing t1 keys.
+        let mut p_readmit = ArcKvEvictionPolicy::new();
+        p_readmit.on_keys_created(&keys);
+        let t1 = Instant::now();
+        p_readmit.on_keys_created(&batch_1k);
+        let readmit_ms = t1.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(p_readmit.t2_len(), 1_000);
+
+        // 3. Evict 10% of resident keys.
+        let mut p_evict = ArcKvEvictionPolicy::new();
+        p_evict.on_keys_created(&keys);
+        let t2 = Instant::now();
+        let victims = p_evict.select_and_evict_victims(0.10);
+        let evict_ms = t2.elapsed().as_secs_f64() * 1_000.0;
+
+        assert_eq!(victims.len(), n / 10);
+        assert_eq!(p_evict.resident_len(), n - n / 10);
+        (touch_ms, readmit_ms, evict_ms)
+    };
+
+    let (touch_1k, readmit_1k, evict_1k) = run_scale(1_000);
+    let (touch_50k, readmit_50k, evict_50k) = run_scale(50_000);
+
+    eprintln!(
+        "ARC scaling: 1k(touch={touch_1k:.3}ms, readmit={readmit_1k:.3}ms, \
+         evict10%={evict_1k:.3}ms) | 50k(touch={touch_50k:.3}ms, \
+         readmit={readmit_50k:.3}ms, evict10%={evict_50k:.3}ms)"
+    );
+
+    let max_ms = if cfg!(debug_assertions) { 500.0 } else { 50.0 };
+    assert!(
+        touch_50k < max_ms,
+        "50k touch regression: {touch_50k:.3}ms >= {max_ms:.1}ms"
+    );
+    assert!(
+        readmit_50k < max_ms,
+        "50k readmit regression: {readmit_50k:.3}ms >= {max_ms:.1}ms"
+    );
+    assert!(
+        evict_50k < max_ms,
+        "50k 10% eviction regression: {evict_50k:.3}ms >= {max_ms:.1}ms"
+    );
+}
+
+#[test]
 fn test_aes_gcm_frame_serde_and_api_key_verifier() {
     let master = vec![0x42u8; 32];
     let provider =
