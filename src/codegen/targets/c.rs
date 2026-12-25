@@ -9,10 +9,12 @@ use super::c_composites::{
     emit_c_qmatmul, emit_c_residual_rmsnorm,
 };
 use crate::codegen::{
-    GemmLoopOrder, MAX_INLINE_CONST_ELEMS, STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig,
-    build_function_memory_plan, build_memory_plan, compute_strides, conv2d_params, format_c_f32,
-    matmul_dims_ex, sanitize_ident, scatter_update_kind, splat_f32_attr, tensor_len,
-    tensor_shape_dims, value_ident,
+    DotGeneralPlan, GemmLoopOrder, Im2ColParams, MAX_INLINE_CONST_ELEMS, MatmulEpilogue,
+    STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig, broadcast_in_dim_index_expr,
+    build_function_memory_plan, build_memory_plan, compute_strides, conv2d_params,
+    dot_general_plan, format_c_f32, im2col_params, matmul_dims_ex, packed_rhs_index_expr,
+    parse_matmul_epilogue, reduce_non_trailing_index_expr, reverse_index_expr, sanitize_ident,
+    scatter_update_kind, tensor_len, tensor_shape_dims, value_ident,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -325,7 +327,8 @@ fn emit_c_func(
             let val_attr = op.attributes.get("value");
             if res_len > MAX_INLINE_CONST_ELEMS {
                 if !matches!(t_ty.dtype, DType::QuantUniform { .. })
-                    && let Some(splat) = val_attr.and_then(splat_f32_attr)
+                    && let Some(splat) =
+                        val_attr.and_then(|a| module.tensor_store.resolve_f32_splat(a))
                 {
                     writeln!(
                         out,
@@ -752,58 +755,17 @@ fn emit_c_hlo_op(
             ..
         } => {
             let x = value_ident(module, operand, names, counter);
-            let in_dims = module.values[operand]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![tensor_len(module, operand).max(1)]);
-            let out_dims = module.values[result]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
-            if !broadcast_dimensions.is_empty()
-                && broadcast_dimensions.len() == in_dims.len()
-                && out_dims.len() >= in_dims.len()
-            {
-                let out_rank = out_dims.len();
-                let in_rank = in_dims.len();
-                let mut out_strides = vec![1usize; out_rank];
-                for d in (0..out_rank.saturating_sub(1)).rev() {
-                    out_strides[d] = out_strides[d + 1] * out_dims[d + 1].max(1);
-                }
-                let mut in_strides = vec![1usize; in_rank];
-                for d in (0..in_rank.saturating_sub(1)).rev() {
-                    in_strides[d] = in_strides[d + 1] * in_dims[d + 1].max(1);
-                }
-                let mut terms = Vec::new();
-                for (in_axis, &out_axis) in broadcast_dimensions.iter().enumerate() {
-                    if in_dims[in_axis] > 1
-                        && let Some(&ost) = out_strides.get(out_axis as usize)
-                    {
-                        let odim = out_dims.get(out_axis as usize).copied().unwrap_or(1).max(1);
-                        let ist = in_strides[in_axis];
-                        terms.push(format!("((i / {ost}) % {odim}) * {ist}"));
-                    }
-                }
-                let idx_expr = if terms.is_empty() {
-                    "0".to_string()
-                } else {
-                    terms.join(" + ")
-                };
-                writeln!(
-                    out,
-                    "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {x}[{idx_expr}];"
-                )?;
-            } else {
-                let in_len = tensor_len(module, operand).max(1);
-                let stride = (res_len / in_len).max(1);
-                writeln!(
-                    out,
-                    "    for (int i = 0; i < {res_len}; ++i) \
-                     {res_name}[i] = {x}[(i / {stride}) % {in_len}];"
-                )?;
-            }
+            let idx_expr = broadcast_in_dim_index_expr(
+                module,
+                operand,
+                result,
+                res_len,
+                &broadcast_dimensions,
+            );
+            writeln!(
+                out,
+                "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {x}[{idx_expr}];"
+            )?;
         }
         StableHloOp::Reduce {
             inputs,
@@ -838,42 +800,8 @@ fn emit_c_hlo_op(
                     };
                     (inner, e)
                 } else {
-                    let kept_axes: Vec<usize> = (0..in_dims.len())
-                        .filter(|d| !dimensions.contains(&(*d as i64)))
-                        .collect();
-                    let red_axes: Vec<usize> = (0..in_dims.len())
-                        .filter(|d| dimensions.contains(&(*d as i64)))
-                        .collect();
-                    let in_strides = compute_strides(&in_dims);
-                    let kept_dims: Vec<usize> = kept_axes.iter().map(|&d| in_dims[d]).collect();
-                    let out_strides = compute_strides(&kept_dims);
-                    let red_dims: Vec<usize> = red_axes.iter().map(|&d| in_dims[d]).collect();
-                    let red_strides = compute_strides(&red_dims);
-                    let red_total: usize = red_dims.iter().product::<usize>().max(1);
-                    let mut terms = Vec::new();
-                    for (pos, &ax) in kept_axes.iter().enumerate() {
-                        let dim = in_dims[ax].max(1);
-                        if dim > 1 {
-                            terms.push(format!(
-                                "((o / {}) % {dim}) * {}",
-                                out_strides[pos], in_strides[ax]
-                            ));
-                        }
-                    }
-                    for (pos, &ax) in red_axes.iter().enumerate() {
-                        let dim = in_dims[ax].max(1);
-                        if dim > 1 {
-                            terms.push(format!(
-                                "((k / {}) % {dim}) * {}",
-                                red_strides[pos], in_strides[ax]
-                            ));
-                        }
-                    }
-                    let idx_expr = if terms.is_empty() {
-                        "0".to_string()
-                    } else {
-                        terms.join(" + ")
-                    };
+                    let (red_total, idx_expr) =
+                        reduce_non_trailing_index_expr(&in_dims, &dimensions);
                     (red_total, format!("{inp}[{idx_expr}]"))
                 };
             let step_stmt = if red_op.contains("maximum") || red_op.contains("max") {
@@ -900,433 +828,263 @@ fn emit_c_hlo_op(
             dimension_numbers: dims,
             ..
         } => {
-            let batch_count: usize = dims
-                .lhs_batching_dimensions
-                .iter()
-                .filter_map(|&ax| {
-                    module.values[lhs]
-                        .ty
-                        .as_tensor()
-                        .and_then(|t| tensor_shape_dims(t).get(ax as usize).copied())
-                })
-                .product::<usize>()
-                .max(1);
             let a = value_ident(module, lhs, names, counter);
             let b = value_ident(module, rhs, names, counter);
-            let lhs_dims = module.values[lhs]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![1, 1]);
-            let rhs_dims = module.values[rhs]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![1, 1]);
-            if batch_count > 1 || !dims.lhs_batching_dimensions.is_empty() {
-                let k: usize = dims
-                    .lhs_contracting_dimensions
-                    .iter()
-                    .filter_map(|&ax| lhs_dims.get(ax as usize).copied())
-                    .product::<usize>()
-                    .max(1);
-                let lhs_total: usize = lhs_dims.iter().product::<usize>().max(1);
-                let rhs_total: usize = rhs_dims.iter().product::<usize>().max(1);
-                let m = (lhs_total / (batch_count * k).max(1)).max(1);
-                let n = (rhs_total / (batch_count * k).max(1)).max(1);
-                let lhs_contract_first = dims
-                    .lhs_contracting_dimensions
-                    .last()
-                    .copied()
-                    .is_some_and(|d| !lhs_dims.is_empty() && (d as usize) + 2 == lhs_dims.len());
-                let rhs_contract_last = dims
-                    .rhs_contracting_dimensions
-                    .last()
-                    .copied()
-                    .is_some_and(|d| (d as usize) + 1 == rhs_dims.len());
-                let a_bs = m * k;
-                let b_bs = k * n;
-                let c_bs = m * n;
-                let a_idx = if lhs_contract_first {
-                    format!("batch * {a_bs} + k * {m} + m")
-                } else {
-                    format!("batch * {a_bs} + m * {k} + k")
-                };
-                let b_idx = if rhs_contract_last {
-                    format!("batch * {b_bs} + n * {k} + k")
-                } else {
-                    format!("batch * {b_bs} + k * {n} + n")
-                };
-                writeln!(
-                    out,
-                    "    for (int batch = 0; batch < {batch_count}; ++batch) {{"
-                )?;
-                writeln!(out, "        for (int m = 0; m < {m}; ++m) {{")?;
-                writeln!(out, "            for (int n = 0; n < {n}; ++n) {{")?;
-                writeln!(out, "                float acc = 0.0f;")?;
-                writeln!(
-                    out,
-                    "                for (int k = 0; k < {k}; ++k) \
+            match dot_general_plan(module, lhs, rhs, &dims) {
+                DotGeneralPlan::Batched {
+                    batch_count,
+                    m,
+                    k,
+                    n,
+                    a_idx,
+                    b_idx,
+                    c_bs,
+                } => {
+                    writeln!(
+                        out,
+                        "    for (int batch = 0; batch < {batch_count}; ++batch) {{"
+                    )?;
+                    writeln!(out, "        for (int m = 0; m < {m}; ++m) {{")?;
+                    writeln!(out, "            for (int n = 0; n < {n}; ++n) {{")?;
+                    writeln!(out, "                float acc = 0.0f;")?;
+                    writeln!(
+                        out,
+                        "                for (int k = 0; k < {k}; ++k) \
                      acc += {a}[{a_idx}] * {b}[{b_idx}];"
-                )?;
-                writeln!(
-                    out,
-                    "                {res_name}[batch * {c_bs} + m * {n} + n] = acc;"
-                )?;
-                writeln!(out, "            }}")?;
-                writeln!(out, "        }}")?;
-                writeln!(out, "    }}")?;
-            } else if dims.lhs_contracting_dimensions == [0] {
-                let packed = dims.rhs_contracting_dimensions == [1];
-                let k = *lhs_dims.first().unwrap_or(&1);
-                let m = *lhs_dims.get(1).unwrap_or(&1);
-                let n = if packed {
-                    *rhs_dims.first().unwrap_or(&1)
-                } else {
-                    *rhs_dims.get(1).unwrap_or(&1)
-                };
-                let b_idx = if packed {
-                    format!("n * {k} + k")
-                } else {
-                    format!("k * {n} + n")
-                };
-                writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
-                writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
-                writeln!(out, "            float acc = 0.0f;")?;
-                writeln!(
-                    out,
-                    "            for (int k = 0; k < {k}; ++k) \
-                     acc += {a}[k * {m} + m] * {b}[{b_idx}];"
-                )?;
-                writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
-                writeln!(out, "        }}")?;
-                writeln!(out, "    }}")?;
-            } else {
-                let packed = dims.rhs_contracting_dimensions == [1];
-                let m = *lhs_dims.first().unwrap_or(&1);
-                let k = *lhs_dims.get(1).unwrap_or(&1);
-                let n = if packed {
-                    *rhs_dims.first().unwrap_or(&1)
-                } else {
-                    *rhs_dims.get(1).unwrap_or(&1)
-                };
-                let b_idx = if packed {
-                    format!("n * {k} + k")
-                } else {
-                    format!("k * {n} + n")
-                };
-                if config.l2_tile_size > 0 {
-                    let l2 = config.l2_tile_size;
-                    let l1 = config.tile_m.max(1);
-                    writeln!(out, "    /* [loop:l2_tile(L2={l2}, L1={l1})] */")?;
-                }
-                if config.prefetch_distance > 0 {
-                    let pd = config.prefetch_distance;
-                    writeln!(
-                        out,
-                        "    /* [loop:software_pipeline(prefetch_dist={pd})] __builtin_prefetch */"
-                    )?;
-                }
-                if config.split_k > 1 {
-                    let sk = config.split_k;
-                    let chunk = k.div_ceil(sk).max(1);
-                    writeln!(out, "    /* [loop:split_k(splits={sk}, chunk={chunk})] */")?;
-                    if config.parallel {
-                        writeln!(
-                            out,
-                            "    #pragma omp parallel for collapse(2) schedule(static)"
-                        )?;
-                    }
-                    writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
-                    writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
-                    writeln!(out, "            float acc_parts[{sk}] = {{0}};")?;
-                    writeln!(out, "            for (int s = 0; s < {sk}; ++s) {{")?;
-                    writeln!(
-                        out,
-                        "                int k_start = (s * {chunk} < {k}) ? s * {chunk} : {k};"
                     )?;
                     writeln!(
                         out,
-                        "                int k_end = ((s + 1) * {chunk} < {k}) \
-                     ? (s + 1) * {chunk} : {k};"
-                    )?;
-                    writeln!(
-                        out,
-                        "                for (int k = k_start; k < k_end; ++k) \
-                     acc_parts[s] += {a}[m * {k} + k] * {b}[{b_idx}];"
+                        "                {res_name}[batch * {c_bs} + m * {n} + n] = acc;"
                     )?;
                     writeln!(out, "            }}")?;
-                    writeln!(out, "            float total = 0.0f;")?;
-                    writeln!(
-                        out,
-                        "            for (int s = 0; s < {sk}; ++s) total += acc_parts[s];"
-                    )?;
-                    writeln!(out, "            {res_name}[m * {n} + n] = total;")?;
                     writeln!(out, "        }}")?;
                     writeln!(out, "    }}")?;
-                } else if config.loop_skew {
-                    let waves = (m + n).saturating_sub(1).max(1);
-                    writeln!(out, "    /* [loop:skew(wavefront=\"w = m + n\")] */")?;
-                    if config.parallel {
-                        writeln!(out, "    #pragma omp parallel for schedule(static)")?;
-                    }
-                    writeln!(out, "    for (int w = 0; w < {waves}; ++w) {{")?;
-                    writeln!(out, "        int m_min = (w >= {n}) ? (w - {n} + 1) : 0;")?;
-                    writeln!(out, "        int m_max = (w + 1 < {m}) ? (w + 1) : {m};")?;
-                    writeln!(out, "        for (int m = m_min; m < m_max; ++m) {{")?;
-                    writeln!(out, "            int n = w - m;")?;
+                }
+                DotGeneralPlan::TwoD {
+                    m,
+                    k,
+                    n,
+                    lhs_transposed: true,
+                    b_idx,
+                    ..
+                } => {
+                    writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
+                    writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
                     writeln!(out, "            float acc = 0.0f;")?;
                     writeln!(
                         out,
                         "            for (int k = 0; k < {k}; ++k) \
-                     acc += {a}[m * {k} + k] * {b}[{b_idx}];"
+                     acc += {a}[k * {m} + m] * {b}[{b_idx}];"
                     )?;
                     writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
                     writeln!(out, "        }}")?;
                     writeln!(out, "    }}")?;
-                } else if config.is_register_tiled() {
-                    let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
-                    let (m_main, n_main) = ((m / mr) * mr, (n / nr) * nr);
-                    writeln!(out, "    /* [loop:unroll_and_jam(mr={mr}, nr={nr})] */")?;
-                    if config.parallel {
-                        if n_main == n {
+                }
+                DotGeneralPlan::TwoD {
+                    m,
+                    k,
+                    n,
+                    lhs_transposed: false,
+                    packed,
+                    b_idx,
+                } => {
+                    if config.l2_tile_size > 0 {
+                        let l2 = config.l2_tile_size;
+                        let l1 = config.tile_m.max(1);
+                        writeln!(out, "    /* [loop:l2_tile(L2={l2}, L1={l1})] */")?;
+                    }
+                    if config.prefetch_distance > 0 {
+                        let pd = config.prefetch_distance;
+                        writeln!(
+                            out,
+                            "    /* [loop:software_pipeline(prefetch_dist={pd})] \
+                             __builtin_prefetch */"
+                        )?;
+                    }
+                    if config.split_k > 1 {
+                        let sk = config.split_k;
+                        let chunk = k.div_ceil(sk).max(1);
+                        writeln!(out, "    /* [loop:split_k(splits={sk}, chunk={chunk})] */")?;
+                        if config.parallel {
                             writeln!(
                                 out,
                                 "    #pragma omp parallel for collapse(2) schedule(static)"
                             )?;
-                        } else {
+                        }
+                        writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
+                        writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
+                        writeln!(out, "            float acc_parts[{sk}] = {{0}};")?;
+                        writeln!(out, "            for (int s = 0; s < {sk}; ++s) {{")?;
+                        writeln!(
+                            out,
+                            "                int k_start = (s * {chunk} < {k}) ? s * {chunk} : {k};"
+                        )?;
+                        writeln!(
+                            out,
+                            "                int k_end = ((s + 1) * {chunk} < {k}) \
+                     ? (s + 1) * {chunk} : {k};"
+                        )?;
+                        writeln!(
+                            out,
+                            "                for (int k = k_start; k < k_end; ++k) \
+                     acc_parts[s] += {a}[m * {k} + k] * {b}[{b_idx}];"
+                        )?;
+                        writeln!(out, "            }}")?;
+                        writeln!(out, "            float total = 0.0f;")?;
+                        writeln!(
+                            out,
+                            "            for (int s = 0; s < {sk}; ++s) total += acc_parts[s];"
+                        )?;
+                        writeln!(out, "            {res_name}[m * {n} + n] = total;")?;
+                        writeln!(out, "        }}")?;
+                        writeln!(out, "    }}")?;
+                    } else if config.loop_skew {
+                        let waves = (m + n).saturating_sub(1).max(1);
+                        writeln!(out, "    /* [loop:skew(wavefront=\"w = m + n\")] */")?;
+                        if config.parallel {
                             writeln!(out, "    #pragma omp parallel for schedule(static)")?;
                         }
-                    }
-                    writeln!(out, "    for (int m0 = 0; m0 < {m_main}; m0 += {mr}) {{")?;
-                    writeln!(
-                        out,
-                        "        for (int n0 = 0; n0 < {n_main}; n0 += {nr}) {{"
-                    )?;
-                    writeln!(out, "            float acc[{mr}][{nr}] = {{0}};")?;
-                    writeln!(out, "            for (int k = 0; k < {k}; ++k) {{")?;
-                    for mi in 0..mr {
-                        for nj in 0..nr {
-                            let b_nj_idx = if packed {
-                                format!("(n0 + {nj}) * {k} + k")
-                            } else {
-                                format!("k * {n} + n0 + {nj}")
-                            };
-                            writeln!(
-                                out,
-                                "                acc[{mi}][{nj}] += \
-                             {a}[(m0 + {mi}) * {k} + k] * {b}[{b_nj_idx}];"
-                            )?;
-                        }
-                    }
-                    writeln!(out, "            }}")?;
-                    for mi in 0..mr {
-                        for nj in 0..nr {
-                            writeln!(
-                                out,
-                                "            {res_name}[(m0 + {mi}) * {n} + n0 + {nj}] = \
-                             acc[{mi}][{nj}];"
-                            )?;
-                        }
-                    }
-                    writeln!(out, "        }}")?;
-                    if n_main < n {
-                        writeln!(out, "        for (int n = {n_main}; n < {n}; ++n) {{")?;
-                        for mi in 0..mr {
-                            writeln!(out, "            float acc = 0.0f;")?;
-                            writeln!(
-                                out,
-                                "            for (int k = 0; k < {k}; ++k) \
-                             acc += {a}[(m0 + {mi}) * {k} + k] * {b}[{b_idx}];"
-                            )?;
-                            writeln!(out, "            {res_name}[(m0 + {mi}) * {n} + n] = acc;")?;
-                        }
-                        writeln!(out, "        }}")?;
-                    }
-                    writeln!(out, "    }}")?;
-                    if m_main < m {
-                        writeln!(out, "    for (int m = {m_main}; m < {m}; ++m) {{")?;
-                        writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
+                        writeln!(out, "    for (int w = 0; w < {waves}; ++w) {{")?;
+                        writeln!(out, "        int m_min = (w >= {n}) ? (w - {n} + 1) : 0;")?;
+                        writeln!(out, "        int m_max = (w + 1 < {m}) ? (w + 1) : {m};")?;
+                        writeln!(out, "        for (int m = m_min; m < m_max; ++m) {{")?;
+                        writeln!(out, "            int n = w - m;")?;
                         writeln!(out, "            float acc = 0.0f;")?;
                         writeln!(
                             out,
                             "            for (int k = 0; k < {k}; ++k) \
-                         acc += {a}[m * {k} + k] * {b}[{b_idx}];"
+                     acc += {a}[m * {k} + k] * {b}[{b_idx}];"
                         )?;
                         writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
                         writeln!(out, "        }}")?;
                         writeln!(out, "    }}")?;
-                    }
-                } else if config.is_tiled() {
-                    let (tm, tn, tk) = (config.tile_m, config.tile_n, config.tile_k);
-                    if config.double_buffer {
-                        writeln!(
-                            out,
-                            "    /* [loop:double_buffer(stages=2, ping_pong, tile_k={tk})] */"
-                        )?;
-                    }
-                    if config.parallel {
-                        writeln!(
-                            out,
-                            "    #pragma omp parallel for collapse(2) schedule(static)"
-                        )?;
-                    }
-                    writeln!(out, "    for (int m0 = 0; m0 < {m}; m0 += {tm}) {{")?;
-                    writeln!(out, "        for (int n0 = 0; n0 < {n}; n0 += {tn}) {{")?;
-                    writeln!(
-                        out,
-                        "            for (int m = m0; m < m0 + {tm} && m < {m}; ++m) {{"
-                    )?;
-                    writeln!(
-                        out,
-                        "                for (int n = n0; n < n0 + {tn} && n < {n}; ++n) {{"
-                    )?;
-                    writeln!(out, "                    float acc = 0.0f;")?;
-                    if config.double_buffer {
-                        writeln!(out, "                    int stage = 0;")?;
-                    }
-                    writeln!(
-                        out,
-                        "                    for (int k0 = 0; k0 < {k}; k0 += {tk}) {{"
-                    )?;
-                    if config.double_buffer {
-                        writeln!(out, "                        stage ^= 1;")?;
-                    }
-                    writeln!(
-                        out,
-                        "                        for (int k = k0; k < k0 + {tk} && k < {k}; ++k) \
-                     acc += {a}[m * {k} + k] * {b}[{b_idx}];"
-                    )?;
-                    writeln!(out, "                    }}")?;
-                    writeln!(out, "                    {res_name}[m * {n} + n] = acc;")?;
-                    writeln!(out, "                }}")?;
-                    writeln!(out, "            }}")?;
-                    writeln!(out, "        }}")?;
-                    writeln!(out, "    }}")?;
-                } else if config.loop_order == GemmLoopOrder::Mkn {
-                    writeln!(
-                        out,
-                        "    /* [loop:interchange(MKN)] Broadcast-A row-streaming */"
-                    )?;
-                    if config.parallel {
-                        writeln!(out, "    #pragma omp parallel for schedule(static)")?;
-                    }
-                    writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
-                    writeln!(
-                        out,
-                        "        for (int n = 0; n < {n}; ++n) {res_name}[m * {n} + n] = 0.0f;"
-                    )?;
-                    writeln!(out, "        for (int k = 0; k < {k}; ++k) {{")?;
-                    writeln!(out, "            float a_val = {a}[m * {k} + k];")?;
-                    if config.vectorize {
-                        writeln!(out, "            #pragma omp simd")?;
-                    }
-                    writeln!(
-                        out,
-                        "            for (int n = 0; n < {n}; ++n) \
-                     {res_name}[m * {n} + n] += a_val * {b}[{b_idx}];"
-                    )?;
-                    writeln!(out, "        }}")?;
-                    writeln!(out, "    }}")?;
-                } else if config.loop_order == GemmLoopOrder::Nkm {
-                    writeln!(out, "    /* [loop:interchange(NKM)] Column-stationary */")?;
-                    if config.parallel {
-                        writeln!(out, "    #pragma omp parallel for schedule(static)")?;
-                    }
-                    writeln!(out, "    for (int n = 0; n < {n}; ++n) {{")?;
-                    writeln!(
-                        out,
-                        "        for (int m = 0; m < {m}; ++m) {res_name}[m * {n} + n] = 0.0f;"
-                    )?;
-                    writeln!(out, "        for (int k = 0; k < {k}; ++k) {{")?;
-                    writeln!(
-                        out,
-                        "            for (int m = 0; m < {m}; ++m) \
-                     {res_name}[m * {n} + n] += {a}[m * {k} + k] * {b}[{b_idx}];"
-                    )?;
-                    writeln!(out, "        }}")?;
-                    writeln!(out, "    }}")?;
-                } else if config.unroll_factor > 1 {
-                    let uf = config.unroll_factor;
-                    let k_main = (k / uf) * uf;
-                    writeln!(out, "    /* [loop:unroll(factor={uf})] */")?;
-                    if config.parallel {
-                        writeln!(
-                            out,
-                            "    #pragma omp parallel for collapse(2) schedule(static)"
-                        )?;
-                    }
-                    writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
-                    writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
-                    writeln!(out, "            float acc = 0.0f;")?;
-                    writeln!(
-                        out,
-                        "            for (int k_base = 0; k_base < {k_main}; k_base += {uf}) {{"
-                    )?;
-                    for u in 0..uf {
-                        let b_u_idx = if packed {
-                            format!("n * {k} + k_base + {u}")
-                        } else {
-                            format!("(k_base + {u}) * {n} + n")
-                        };
-                        writeln!(
-                            out,
-                            "                acc += {a}[m * {k} + k_base + {u}] * {b}[{b_u_idx}];"
-                        )?;
-                    }
-                    writeln!(out, "            }}")?;
-                    writeln!(
-                        out,
-                        "            for (int k = {k_main}; k < {k}; ++k) \
-                     acc += {a}[m * {k} + k] * {b}[{b_idx}];"
-                    )?;
-                    writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
-                    writeln!(out, "        }}")?;
-                    writeln!(out, "    }}")?;
-                } else {
-                    match config.simd_isa {
-                        SimdIsa::Avx2 => {
-                            writeln!(
-                                out,
-                                "    /* [simd:isa(avx2, intrinsic=\"_mm256_fmadd_ps\", width=8)] */"
-                            )?;
-                        }
-                        SimdIsa::Neon => {
-                            writeln!(
-                                out,
-                                "    /* [simd:isa(neon, intrinsic=\"vfmaq_f32\", width=4)] */"
-                            )?;
-                        }
-                        SimdIsa::Avx512 | SimdIsa::Sve | SimdIsa::Rvv | SimdIsa::WasmSimd128 => {
-                            writeln!(
-                                out,
-                                "    /* [simd:isa({}, intrinsic=\"{}\", width={})] */",
-                                config.simd_isa.as_str(),
-                                config.simd_isa.intrinsic_name(),
-                                config.simd_isa.default_lanes()
-                            )?;
-                        }
-                        SimdIsa::Scalar => {}
-                    }
-                    if !packed
-                        && let Some((guard, helper, lanes)) = match config.simd_isa {
-                            SimdIsa::Avx2 if n >= 8 => Some((
-                                "defined(__AVX2__) && defined(__FMA__)",
-                                "castforge_avx2_fmadd_sv8",
-                                8usize,
-                            )),
-                            SimdIsa::Neon if n >= 4 => {
-                                Some(("defined(__ARM_NEON)", "castforge_neon_fmadd_sv4", 4usize))
+                    } else if config.is_register_tiled() {
+                        let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
+                        let (m_main, n_main) = ((m / mr) * mr, (n / nr) * nr);
+                        writeln!(out, "    /* [loop:unroll_and_jam(mr={mr}, nr={nr})] */")?;
+                        if config.parallel {
+                            if n_main == n {
+                                writeln!(
+                                    out,
+                                    "    #pragma omp parallel for collapse(2) schedule(static)"
+                                )?;
+                            } else {
+                                writeln!(out, "    #pragma omp parallel for schedule(static)")?;
                             }
-                            SimdIsa::Avx512 if n >= 16 => Some((
-                                "defined(__AVX512F__)",
-                                "castforge_avx512_fmadd_sv16",
-                                16usize,
-                            )),
-                            _ => None,
                         }
-                    {
-                        let n_vec = (n / lanes) * lanes;
+                        writeln!(out, "    for (int m0 = 0; m0 < {m_main}; m0 += {mr}) {{")?;
+                        writeln!(
+                            out,
+                            "        for (int n0 = 0; n0 < {n_main}; n0 += {nr}) {{"
+                        )?;
+                        writeln!(out, "            float acc[{mr}][{nr}] = {{0}};")?;
+                        writeln!(out, "            for (int k = 0; k < {k}; ++k) {{")?;
+                        for mi in 0..mr {
+                            for nj in 0..nr {
+                                let b_nj_idx = if packed {
+                                    format!("(n0 + {nj}) * {k} + k")
+                                } else {
+                                    format!("k * {n} + n0 + {nj}")
+                                };
+                                writeln!(
+                                    out,
+                                    "                acc[{mi}][{nj}] += \
+                             {a}[(m0 + {mi}) * {k} + k] * {b}[{b_nj_idx}];"
+                                )?;
+                            }
+                        }
+                        writeln!(out, "            }}")?;
+                        for mi in 0..mr {
+                            for nj in 0..nr {
+                                writeln!(
+                                    out,
+                                    "            {res_name}[(m0 + {mi}) * {n} + n0 + {nj}] = \
+                             acc[{mi}][{nj}];"
+                                )?;
+                            }
+                        }
+                        writeln!(out, "        }}")?;
+                        if n_main < n {
+                            writeln!(out, "        for (int n = {n_main}; n < {n}; ++n) {{")?;
+                            for mi in 0..mr {
+                                writeln!(out, "            float acc = 0.0f;")?;
+                                writeln!(
+                                    out,
+                                    "            for (int k = 0; k < {k}; ++k) \
+                             acc += {a}[(m0 + {mi}) * {k} + k] * {b}[{b_idx}];"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "            {res_name}[(m0 + {mi}) * {n} + n] = acc;"
+                                )?;
+                            }
+                            writeln!(out, "        }}")?;
+                        }
+                        writeln!(out, "    }}")?;
+                        if m_main < m {
+                            writeln!(out, "    for (int m = {m_main}; m < {m}; ++m) {{")?;
+                            writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
+                            writeln!(out, "            float acc = 0.0f;")?;
+                            writeln!(
+                                out,
+                                "            for (int k = 0; k < {k}; ++k) \
+                         acc += {a}[m * {k} + k] * {b}[{b_idx}];"
+                            )?;
+                            writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
+                            writeln!(out, "        }}")?;
+                            writeln!(out, "    }}")?;
+                        }
+                    } else if config.is_tiled() {
+                        let (tm, tn, tk) = (config.tile_m, config.tile_n, config.tile_k);
+                        if config.double_buffer {
+                            writeln!(
+                                out,
+                                "    /* [loop:double_buffer(stages=2, ping_pong, tile_k={tk})] */"
+                            )?;
+                        }
+                        if config.parallel {
+                            writeln!(
+                                out,
+                                "    #pragma omp parallel for collapse(2) schedule(static)"
+                            )?;
+                        }
+                        writeln!(out, "    for (int m0 = 0; m0 < {m}; m0 += {tm}) {{")?;
+                        writeln!(out, "        for (int n0 = 0; n0 < {n}; n0 += {tn}) {{")?;
+                        writeln!(
+                            out,
+                            "            for (int m = m0; m < m0 + {tm} && m < {m}; ++m) {{"
+                        )?;
+                        writeln!(
+                            out,
+                            "                for (int n = n0; n < n0 + {tn} && n < {n}; ++n) {{"
+                        )?;
+                        writeln!(out, "                    float acc = 0.0f;")?;
+                        if config.double_buffer {
+                            writeln!(out, "                    int stage = 0;")?;
+                        }
+                        writeln!(
+                            out,
+                            "                    for (int k0 = 0; k0 < {k}; k0 += {tk}) {{"
+                        )?;
+                        if config.double_buffer {
+                            writeln!(out, "                        stage ^= 1;")?;
+                        }
+                        writeln!(
+                            out,
+                            "                        for (int k = k0; k < k0 + {tk} \
+                             && k < {k}; ++k) acc += {a}[m * {k} + k] * {b}[{b_idx}];"
+                        )?;
+                        writeln!(out, "                    }}")?;
+                        writeln!(out, "                    {res_name}[m * {n} + n] = acc;")?;
+                        writeln!(out, "                }}")?;
+                        writeln!(out, "            }}")?;
+                        writeln!(out, "        }}")?;
+                        writeln!(out, "    }}")?;
+                    } else if config.loop_order == GemmLoopOrder::Mkn {
+                        writeln!(
+                            out,
+                            "    /* [loop:interchange(MKN)] Broadcast-A row-streaming */"
+                        )?;
                         if config.parallel {
                             writeln!(out, "    #pragma omp parallel for schedule(static)")?;
                         }
@@ -1336,30 +1094,39 @@ fn emit_c_hlo_op(
                             "        for (int n = 0; n < {n}; ++n) {res_name}[m * {n} + n] = 0.0f;"
                         )?;
                         writeln!(out, "        for (int k = 0; k < {k}; ++k) {{")?;
-                        writeln!(out, "            const float a_s = {a}[m * {k} + k];")?;
-                        writeln!(out, "#if {guard}")?;
-                        writeln!(
-                            out,
-                            "            for (int n = 0; n < {n_vec}; n += {lanes}) \
-                             {helper}(&{res_name}[m * {n} + n], a_s, &{b}[k * {n} + n]);"
-                        )?;
-                        if n_vec < n {
-                            writeln!(
-                                out,
-                                "            for (int n = {n_vec}; n < {n}; ++n) \
-                                 {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
-                            )?;
+                        writeln!(out, "            float a_val = {a}[m * {k} + k];")?;
+                        if config.vectorize {
+                            writeln!(out, "            #pragma omp simd")?;
                         }
-                        writeln!(out, "#else")?;
                         writeln!(
                             out,
                             "            for (int n = 0; n < {n}; ++n) \
-                             {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
+                     {res_name}[m * {n} + n] += a_val * {b}[{b_idx}];"
                         )?;
-                        writeln!(out, "#endif")?;
                         writeln!(out, "        }}")?;
                         writeln!(out, "    }}")?;
-                    } else {
+                    } else if config.loop_order == GemmLoopOrder::Nkm {
+                        writeln!(out, "    /* [loop:interchange(NKM)] Column-stationary */")?;
+                        if config.parallel {
+                            writeln!(out, "    #pragma omp parallel for schedule(static)")?;
+                        }
+                        writeln!(out, "    for (int n = 0; n < {n}; ++n) {{")?;
+                        writeln!(
+                            out,
+                            "        for (int m = 0; m < {m}; ++m) {res_name}[m * {n} + n] = 0.0f;"
+                        )?;
+                        writeln!(out, "        for (int k = 0; k < {k}; ++k) {{")?;
+                        writeln!(
+                            out,
+                            "            for (int m = 0; m < {m}; ++m) \
+                     {res_name}[m * {n} + n] += {a}[m * {k} + k] * {b}[{b_idx}];"
+                        )?;
+                        writeln!(out, "        }}")?;
+                        writeln!(out, "    }}")?;
+                    } else if config.unroll_factor > 1 {
+                        let uf = config.unroll_factor;
+                        let k_main = (k / uf) * uf;
+                        writeln!(out, "    /* [loop:unroll(factor={uf})] */")?;
                         if config.parallel {
                             writeln!(
                                 out,
@@ -1369,17 +1136,136 @@ fn emit_c_hlo_op(
                         writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                         writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
                         writeln!(out, "            float acc = 0.0f;")?;
-                        if config.vectorize {
-                            writeln!(out, "            #pragma omp simd reduction(+:acc)")?;
-                        }
                         writeln!(
                             out,
-                            "            for (int k = 0; k < {k}; ++k) \
-                         acc += {a}[m * {k} + k] * {b}[{b_idx}];"
+                            "            for (int k_base = 0; k_base < {k_main}; k_base += {uf}) {{"
+                        )?;
+                        for u in 0..uf {
+                            let b_u_idx = if packed {
+                                format!("n * {k} + k_base + {u}")
+                            } else {
+                                format!("(k_base + {u}) * {n} + n")
+                            };
+                            writeln!(
+                                out,
+                                "                acc += {a}[m * {k} + k_base + {u}] \
+                                 * {b}[{b_u_idx}];"
+                            )?;
+                        }
+                        writeln!(out, "            }}")?;
+                        writeln!(
+                            out,
+                            "            for (int k = {k_main}; k < {k}; ++k) \
+                     acc += {a}[m * {k} + k] * {b}[{b_idx}];"
                         )?;
                         writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
                         writeln!(out, "        }}")?;
                         writeln!(out, "    }}")?;
+                    } else {
+                        match config.simd_isa {
+                            SimdIsa::Avx2 => {
+                                writeln!(
+                                    out,
+                                    "    /* [simd:isa(avx2, intrinsic=\"_mm256_fmadd_ps\", \
+                                     width=8)] */"
+                                )?;
+                            }
+                            SimdIsa::Neon => {
+                                writeln!(
+                                    out,
+                                    "    /* [simd:isa(neon, intrinsic=\"vfmaq_f32\", width=4)] */"
+                                )?;
+                            }
+                            SimdIsa::Avx512
+                            | SimdIsa::Sve
+                            | SimdIsa::Rvv
+                            | SimdIsa::WasmSimd128 => {
+                                writeln!(
+                                    out,
+                                    "    /* [simd:isa({}, intrinsic=\"{}\", width={})] */",
+                                    config.simd_isa.as_str(),
+                                    config.simd_isa.intrinsic_name(),
+                                    config.simd_isa.default_lanes()
+                                )?;
+                            }
+                            SimdIsa::Scalar => {}
+                        }
+                        if !packed
+                            && let Some((guard, helper, lanes)) = match config.simd_isa {
+                                SimdIsa::Avx2 if n >= 8 => Some((
+                                    "defined(__AVX2__) && defined(__FMA__)",
+                                    "castforge_avx2_fmadd_sv8",
+                                    8usize,
+                                )),
+                                SimdIsa::Neon if n >= 4 => Some((
+                                    "defined(__ARM_NEON)",
+                                    "castforge_neon_fmadd_sv4",
+                                    4usize,
+                                )),
+                                SimdIsa::Avx512 if n >= 16 => Some((
+                                    "defined(__AVX512F__)",
+                                    "castforge_avx512_fmadd_sv16",
+                                    16usize,
+                                )),
+                                _ => None,
+                            }
+                        {
+                            let n_vec = (n / lanes) * lanes;
+                            if config.parallel {
+                                writeln!(out, "    #pragma omp parallel for schedule(static)")?;
+                            }
+                            writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
+                            writeln!(
+                                out,
+                                "        for (int n = 0; n < {n}; ++n) \
+                                 {res_name}[m * {n} + n] = 0.0f;"
+                            )?;
+                            writeln!(out, "        for (int k = 0; k < {k}; ++k) {{")?;
+                            writeln!(out, "            const float a_s = {a}[m * {k} + k];")?;
+                            writeln!(out, "#if {guard}")?;
+                            writeln!(
+                                out,
+                                "            for (int n = 0; n < {n_vec}; n += {lanes}) \
+                             {helper}(&{res_name}[m * {n} + n], a_s, &{b}[k * {n} + n]);"
+                            )?;
+                            if n_vec < n {
+                                writeln!(
+                                    out,
+                                    "            for (int n = {n_vec}; n < {n}; ++n) \
+                                 {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
+                                )?;
+                            }
+                            writeln!(out, "#else")?;
+                            writeln!(
+                                out,
+                                "            for (int n = 0; n < {n}; ++n) \
+                             {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
+                            )?;
+                            writeln!(out, "#endif")?;
+                            writeln!(out, "        }}")?;
+                            writeln!(out, "    }}")?;
+                        } else {
+                            if config.parallel {
+                                writeln!(
+                                    out,
+                                    "    #pragma omp parallel for collapse(2) schedule(static)"
+                                )?;
+                            }
+                            writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
+                            writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
+                            writeln!(out, "            float acc = 0.0f;")?;
+                            if config.vectorize {
+                                writeln!(out, "            #pragma omp simd reduction(+:acc)")?;
+                            }
+                            writeln!(
+                                out,
+                                "            for (int k = 0; k < {k}; ++k) \
+                         acc += {a}[m * {k} + k] * {b}[{b_idx}];"
+                            )?;
+                            writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
+                            writeln!(out, "        }}")?;
+                            writeln!(out, "    }}")?;
+                        }
                     }
                 }
             }
@@ -1402,39 +1288,12 @@ fn emit_c_hlo_op(
                 let a = value_ident(module, inputs[0], names, counter);
                 let b = value_ident(module, inputs[1], names, counter);
                 let bias = value_ident(module, inputs[2], names, counter);
-                let lhs_dims = module.values[inputs[0]]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, 1]);
-                let rhs_dims = module.values[inputs[1]]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, 1]);
-                let m = *lhs_dims.first().unwrap_or(&1);
-                let k = *lhs_dims.get(1).unwrap_or(&1);
-                let n = if packed {
-                    *rhs_dims.first().unwrap_or(&1)
-                } else {
-                    *rhs_dims.get(1).unwrap_or(&1)
-                };
-                let b_idx = if packed {
-                    format!("n * {k} + k")
-                } else {
-                    format!("k * {n} + n")
-                };
-                let epilogue = op
-                    .attributes
-                    .get("epilogue")
-                    .and_then(|attr| attr.as_str())
-                    .unwrap_or("bias");
-                let (base_ep, has_res) = if let Some(stripped) = epilogue.strip_suffix("_residual")
-                {
-                    (stripped, true)
-                } else {
-                    (epilogue, false)
-                };
+                let (m, k, n) = matmul_dims_ex(module, inputs[0], inputs[1], packed);
+                let b_idx = packed_rhs_index_expr(packed, k, n);
+                let MatmulEpilogue {
+                    base: base_ep,
+                    has_residual: has_res,
+                } = parse_matmul_epilogue(op);
                 writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                 writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
                 writeln!(out, "            float acc = 0.0f;")?;
@@ -1713,48 +1572,21 @@ fn emit_c_hlo_op(
                 writeln!(out, "    }}")?;
             } else if name == "castforge.im2col" && !inputs.is_empty() {
                 let src = value_ident(module, inputs[0], names, counter);
-                let in_dims = module.values[inputs[0]]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, 1, 1, 1]);
-                let n = *in_dims.first().unwrap_or(&1);
-                let h = *in_dims.get(1).unwrap_or(&1);
-                let w = *in_dims.get(2).unwrap_or(&1);
-                let c = *in_dims.get(3).unwrap_or(&1);
-                let kh = match op.attributes.get("kh") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
-                };
-                let kw = match op.attributes.get("kw") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
-                };
-                let sh = match op.attributes.get("stride_h") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
-                };
-                let sw = match op.attributes.get("stride_w") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
-                };
-                let ph = match op.attributes.get("pad_h") {
-                    Some(Attribute::Int(v)) => (*v).max(0) as usize,
-                    _ => 0,
-                };
-                let pw = match op.attributes.get("pad_w") {
-                    Some(Attribute::Int(v)) => (*v).max(0) as usize,
-                    _ => 0,
-                };
-                let oh = match op.attributes.get("oh") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
-                };
-                let ow = match op.attributes.get("ow") {
-                    Some(Attribute::Int(v)) => (*v).max(1) as usize,
-                    _ => 1,
-                };
-                let k_dim = kh * kw * c;
+                let Im2ColParams {
+                    n,
+                    h,
+                    w,
+                    c,
+                    kh,
+                    kw,
+                    sh,
+                    sw,
+                    ph,
+                    pw,
+                    oh,
+                    ow,
+                    k_dim,
+                } = im2col_params(module, op, inputs[0]);
                 writeln!(out, "    for (int b = 0; b < {n}; ++b) {{")?;
                 writeln!(out, "        for (int y = 0; y < {oh}; ++y) {{")?;
                 writeln!(out, "            for (int ox = 0; ox < {ow}; ++ox) {{")?;
@@ -2305,40 +2137,7 @@ fn emit_c_hlo_op(
         StableHloOp::Other { op_name } => match op_name.as_str() {
             "reverse" if !op.operands.is_empty() => {
                 let src = value_ident(module, op.operands[0], names, counter);
-                let src_len = tensor_len(module, op.operands[0]).max(1);
-                let in_dims = module.values[op.operands[0]]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![src_len]);
-                let rev_dims: Vec<usize> = op
-                    .attributes
-                    .get("dimensions")
-                    .and_then(|a| a.as_int_slice())
-                    .map(|s| s.iter().filter_map(|&d| usize::try_from(d).ok()).collect())
-                    .unwrap_or_default();
-                let idx_expr = if in_dims.len() >= 2 && !rev_dims.is_empty() {
-                    let strides = compute_strides(&in_dims);
-                    let mut terms = Vec::with_capacity(in_dims.len());
-                    for (ax, (&dim, &st)) in in_dims.iter().zip(&strides).enumerate() {
-                        let d_len = dim.max(1);
-                        if d_len > 1 {
-                            if rev_dims.contains(&ax) {
-                                terms
-                                    .push(format!("({d_len} - 1 - ((i / {st}) % {d_len})) * {st}"));
-                            } else {
-                                terms.push(format!("((i / {st}) % {d_len}) * {st}"));
-                            }
-                        }
-                    }
-                    if terms.is_empty() {
-                        "0".to_string()
-                    } else {
-                        terms.join(" + ")
-                    }
-                } else {
-                    format!("({src_len} - 1 - (i % {src_len}))")
-                };
+                let idx_expr = reverse_index_expr(module, op, op.operands[0], true);
                 writeln!(
                     out,
                     "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {src}[{idx_expr}];"

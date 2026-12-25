@@ -68,10 +68,12 @@ pub use quantize::{
     promote_narrow_accumulators, quantize_symmetric_f32,
 };
 pub use registry::{
-    OptO1Pass, OptO2Pass, OptO3Pass, OptimizeServingPass, Pass, PassCatalog, PassCatalogEntry,
-    PassDescriptor, PassFactory, PassManager, PassOptionSpec, PassOptions, PassRegistry,
-    PassResult, PassStepConfig, PassTelemetry, PassTraceStep, PassTranslator, PipelineConfig,
-    PipelineSettings, parse_pass_spec_item, pass_catalog, split_pipeline_spec,
+    IrPrintConfig, IrPrintingInstrumentation, OptO1Pass, OptO2Pass, OptO3Pass, OptimizeServingPass,
+    Pass, PassCatalog, PassCatalogEntry, PassDescriptor, PassFactory, PassInstrumentation,
+    PassManager, PassOptionSpec, PassOptions, PassRegistry, PassResult, PassStepConfig,
+    PassTelemetry, PassTimingInstrumentation, PassTraceStep, PassTranslator, PipelineConfig,
+    PipelineSettings, format_pass_timing_table, parse_pass_spec_item, pass_catalog,
+    split_pipeline_spec,
 };
 #[cfg(feature = "serving")]
 pub use serving::*;
@@ -82,3 +84,28 @@ pub use weights::{
     PairwiseMergeWeightsPass, Prune2To4Pass, PruneActivationsPass, PruneStructuredPass,
     PruneWeightsPass, apply_2to4_mask, merge_f32_tensors, prune_2d_columns_by_l1,
 };
+
+/// Allocates a single-result operation with `custom_syntax = true` and `Location::Unknown`,
+/// splices it into `block_id` immediately before `before_op`, and returns its result `ValueId`.
+pub(crate) fn insert_op_before(
+    module: &mut crate::ir::Module,
+    block_id: crate::ir::BlockId,
+    before_op: crate::ir::OpId,
+    name: crate::ir::OpName,
+    operands: &[crate::ir::ValueId],
+    attrs: indexmap::IndexMap<String, crate::ir::Attribute>,
+    out_ty: crate::ir::Type,
+) -> crate::ir::ValueId {
+    let op_id = module.insert_operation_before(
+        block_id,
+        before_op,
+        name,
+        smallvec::SmallVec::from_slice(operands),
+        vec![(None, out_ty)],
+        attrs,
+        Vec::new(),
+        true,
+        crate::ir::Location::Unknown,
+    );
+    module.ops[op_id].results[0]
+}

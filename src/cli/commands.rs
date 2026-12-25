@@ -6,6 +6,7 @@ use crate::cli::chain::{
     parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
 use crate::cli::inspect::{run_inspect, run_list_targets};
+use crate::cli::parse_mlir_with_diagnostics;
 use crate::codegen::{
     CodegenTarget, GemmLoopOrder, HardwareRoofline, OptimizeLoopIrPass, TargetConfig,
     analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
@@ -18,18 +19,20 @@ use crate::ir::viz::{
 };
 use crate::ir::{
     Module, OpId, Payload, PrintOptions, collect_module_tensors, export_gguf_file,
-    export_onnx_file, import_gguf_file, import_hf_model_dir, import_onnx_file,
-    import_safetensors_file, parse_mlir, print_mlir, print_mlir_with_options,
-    verify_stablehlo_shapes,
+    export_onnx_file, format_shape_verify_errors, import_gguf_file, import_hf_model_dir,
+    import_onnx_file, import_safetensors_file, print_mlir, print_mlir_with_options,
+    verify_module_stablehlo_shapes,
 };
 use crate::passes::{
-    ComposeFunctionsPass, Pass, PassManager, PassRegistry, PassResult, link_modules,
+    ComposeFunctionsPass, IrPrintConfig, IrPrintingInstrumentation, Pass, PassManager,
+    PassRegistry, PassResult, PassTimingInstrumentation, format_pass_timing_table, link_modules,
 };
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 /// Parses CLI arguments and executes the requested `castforge` subcommand.
 pub fn run() -> Result<()> {
@@ -51,11 +54,19 @@ pub fn run() -> Result<()> {
             verify_numerics,
             bisect,
             tolerance,
+            print_ir_before,
+            print_ir_before_all,
+            print_ir_after,
+            print_ir_after_all,
+            print_ir_after_change,
+            pass_timing,
+            telemetry_json,
+            verify_each,
         } => {
             let show_stats = stats && !quiet;
             let registry = PassRegistry::with_builtin_passes();
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), show_stats)?;
 
             let need_verify = verify_numerics || bisect;
@@ -75,6 +86,52 @@ pub fn run() -> Result<()> {
                 PassManager::from_pipeline_str(&registry, &spec)?
             } else {
                 PassManager::from_pipeline_str(&registry, "canonicalize")?
+            };
+
+            if let Some(verify) = verify_each {
+                pm.verify_after_each_pass = verify;
+            }
+
+            let scheduled = pm.pass_names();
+            let validated_before = validate_ir_print_pass_names(
+                &registry,
+                &scheduled,
+                "--print-ir-before",
+                &print_ir_before,
+            )?;
+            let validated_after = validate_ir_print_pass_names(
+                &registry,
+                &scheduled,
+                "--print-ir-after",
+                &print_ir_after,
+            )?;
+
+            let print_opts = PrintOptions {
+                generic_form: generic,
+                print_locations: locations,
+            };
+            let enable_ir_print = print_ir_before_all
+                || print_ir_after_all
+                || print_ir_after_change
+                || !validated_before.is_empty()
+                || !validated_after.is_empty();
+            if enable_ir_print {
+                pm.add_instrumentation(IrPrintingInstrumentation::to_stderr(IrPrintConfig {
+                    print_before_all: print_ir_before_all,
+                    print_after_all: print_ir_after_all,
+                    print_after_change: print_ir_after_change,
+                    print_before: validated_before,
+                    print_after: validated_after,
+                    print_options: print_opts,
+                }));
+            }
+
+            let telemetry_records = if pass_timing || telemetry_json.is_some() {
+                let records = Arc::new(Mutex::new(Vec::new()));
+                pm.add_instrumentation(PassTimingInstrumentation::new(Arc::clone(&records)));
+                Some(records)
+            } else {
+                None
             };
 
             if bisect {
@@ -110,6 +167,20 @@ pub fn run() -> Result<()> {
                 }
             }
 
+            if let Some(records_lock) = telemetry_records {
+                let records = records_lock
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Failed to lock pass telemetry buffer"))?
+                    .clone();
+                if pass_timing {
+                    eprint!("{}", format_pass_timing_table(&records));
+                }
+                if let Some(json_path) = telemetry_json {
+                    let json = PassManager::telemetry_to_json(&records)?;
+                    atomic_write_bytes(&json_path, json.as_bytes())?;
+                }
+            }
+
             if verify_shapes {
                 module.verify()?;
                 verify_all_stablehlo_shapes(&module)?;
@@ -129,13 +200,7 @@ pub fn run() -> Result<()> {
                 }
             }
 
-            let formatted = print_mlir_with_options(
-                &module,
-                PrintOptions {
-                    generic_form: generic,
-                    print_locations: locations,
-                },
-            );
+            let formatted = print_mlir_with_options(&module, print_opts);
             write_text_output(output.as_ref(), &formatted)?;
         }
 
@@ -151,7 +216,7 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             let fn_id = resolve_target_func(&module, func.as_deref())?;
             let inputs = match raw_inputs {
@@ -222,7 +287,7 @@ pub fn run() -> Result<()> {
             verify_shapes,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let module = parse_mlir(&src)?;
+            let module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             module.verify()?;
             if verify_shapes {
                 verify_all_stablehlo_shapes(&module)?;
@@ -246,7 +311,7 @@ pub fn run() -> Result<()> {
         } => {
             let fmt = parse_viz_format_strict(&format)?;
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
 
             let rendered = if fmt == VizFormat::Html {
@@ -324,7 +389,7 @@ pub fn run() -> Result<()> {
             arch,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
 
             if let Some(spec) = passes {
@@ -431,7 +496,22 @@ pub fn run() -> Result<()> {
                     write_binary_output(output.as_ref(), &bytes)?;
                 }
                 _ => {
-                    let tgt = parse_codegen_target_strict(&target)?;
+                    let tgt = match parse_codegen_target_strict(&target) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            let all_targets = [
+                                "rust", "c", "wgsl", "cuda", "msl", "hip", "opencl", "header",
+                                "loop-ir", "lib",
+                            ];
+                            let suggestions =
+                                crate::suggest::closest_matches(&target_lower, all_targets, 3);
+                            let hint = crate::suggest::format_did_you_mean(&suggestions);
+                            anyhow::bail!(
+                                "Unknown codegen target `{target}` (expected: rust, c, wgsl, \
+                                 cuda, msl, hip, opencl, header, loop-ir, or lib).{hint}"
+                            );
+                        }
+                    };
                     eprintln!(
                         "[castforge:codegen] Target: {:?} | Constant Weights: {} B | \
                          Activation Workspace: {} B (Naive: {} B, Saved: {} B across {} slots)",
@@ -461,7 +541,7 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -536,7 +616,7 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let before = analyze_module_cost_with_roofline(&module, &roofline);
@@ -601,7 +681,7 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -636,11 +716,11 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src_a = read_input_text(input.as_ref())?;
-            let mut mod_a = parse_mlir(&src_a)?;
+            let mut mod_a = parse_mlir_with_diagnostics(&src_a, input.as_ref())?;
             load_optional_weights(&mut mod_a, weights.as_ref(), false)?;
             let mod_b = if let Some(sec_path) = second {
                 let src_b = read_input_text(Some(&sec_path))?;
-                let mut parsed_b = parse_mlir(&src_b)?;
+                let mut parsed_b = parse_mlir_with_diagnostics(&src_b, Some(&sec_path))?;
                 load_optional_weights(&mut parsed_b, weights.as_ref(), false)?;
                 if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
@@ -730,7 +810,7 @@ pub fn run() -> Result<()> {
             weights,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -814,10 +894,10 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let first_src = read_input_text(inputs.first())?;
-            let mut base = parse_mlir(&first_src)?;
+            let mut base = parse_mlir_with_diagnostics(&first_src, inputs.first())?;
             for path in inputs.iter().skip(1) {
                 let src = read_input_text(Some(path))?;
-                let other = parse_mlir(&src)?;
+                let other = parse_mlir_with_diagnostics(&src, Some(path))?;
                 link_modules(&mut base, &other)?;
             }
             load_optional_weights(&mut base, weights.as_ref(), false)?;
@@ -1032,12 +1112,124 @@ fn run_pipeline_with_bisect_func(
     Ok(())
 }
 
+/// Prints usage, pass metadata, documented pass options, and direct-pass flags for a valid pass.
+fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) {
+    let cat = registry.catalog_entry(pass_name);
+    let desc = cat
+        .map(|c| c.description.as_str())
+        .or_else(|| registry.description(pass_name))
+        .unwrap_or("Direct IR transformation pass");
+    println!("castforge {pass_name} — {desc}");
+    if let Some(entry) = cat {
+        println!("Family: {} | Tier: {}", entry.family, entry.tier);
+    }
+    println!();
+    println!("Usage:");
+    println!("  castforge {pass_name} [key=val ...] [INPUT] [OPTIONS]");
+    println!("  castforge \"{pass_name}(key=val,...)\" [INPUT] [OPTIONS]");
+    println!();
+    println!("Pass Options (key=val):");
+    if let Some(entry) = cat
+        && !entry.options.is_empty()
+    {
+        for opt in &entry.options {
+            let def = if opt.default.is_empty() {
+                "\"\""
+            } else {
+                opt.default.as_str()
+            };
+            println!("  {}=<val> (default: {}) — {}", opt.name, def, opt.desc);
+        }
+    } else {
+        println!("  (none)");
+    }
+    if let Some(entry) = cat
+        && !entry.child_passes.is_empty()
+    {
+        println!();
+        println!("Child Passes: {}", entry.child_passes.join(", "));
+    }
+    println!();
+    println!("Direct-Pass Flags:");
+    println!("  -o, --output <PATH>        Output MLIR file path (defaults to stdout)");
+    println!("  -w, --weights <PATH>       Input `.safetensors` file to load into TensorStore");
+    println!("      --save-weights <PATH>  Output `.safetensors` file to save weights");
+    println!("      --generic              Emit canonical MLIR Generic Form");
+    println!("      --locations            Emit source location annotations (`loc(...)`)");
+    println!("      --verify-shapes        Verify StableHLO shape & type inference rules");
+    println!("      --verify-numerics      Verify numerical equivalence before vs. after pass");
+    println!("      --bisect               Bisect pipeline to pinpoint numerical drift");
+    println!("      --tolerance <FLOAT>    Max abs diff for numeric check (default: 1e-4)");
+    println!("      --stats[=true|false]   Print pass statistics to stderr");
+    println!("  -q, --quiet                Suppress pass statistics logging to stderr");
+    println!("  -h, --help                 Print help for this pass");
+}
+
 /// Executes a pass invoked directly as a top-level subcommand
 /// (`castforge <pass-spec> [key=val ...] [input] [-o <output>] [-w <weights>]`).
 fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let Some(pass_name) = args.first() else {
         anyhow::bail!("Missing pass name for direct pass invocation");
     };
+    let is_bare_single =
+        !pass_name.contains(',') && !pass_name.contains('|') && !pass_name.contains('(');
+    let items: Vec<&str> = crate::passes::split_pipeline_spec(pass_name)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        anyhow::bail!("Missing pass name for direct pass invocation");
+    }
+    let mut base_name = String::new();
+    if is_bare_single {
+        let single = pass_name.trim();
+        if !registry.contains(single) {
+            let cmd = Cli::command();
+            let mut candidates: Vec<String> = Vec::new();
+            for sub in cmd.get_subcommands() {
+                candidates.push(sub.get_name().to_string());
+                for alias in sub.get_visible_aliases() {
+                    candidates.push(alias.to_string());
+                }
+            }
+            for (name, _) in registry.list() {
+                candidates.push(name.to_string());
+            }
+            let cand_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let suggestions = crate::suggest::closest_matches(single, cand_refs, 3);
+            let hint = crate::suggest::format_did_you_mean(&suggestions);
+            anyhow::bail!(
+                "Unknown subcommand or pass `{single}`.{hint} \
+                 Run `castforge --help` or `castforge list-passes` to see available commands \
+                 and passes."
+            );
+        }
+        base_name = single.to_string();
+    } else {
+        for item in &items {
+            let (name, _) = crate::passes::parse_pass_spec_item(item)?;
+            if !registry.contains(&name) {
+                let pass_cands: Vec<&str> = registry.list().map(|(n, _)| n).collect();
+                let suggestions = crate::suggest::closest_matches(&name, pass_cands, 3);
+                let hint = crate::suggest::format_did_you_mean(&suggestions);
+                anyhow::bail!(
+                    "Unknown pass `{name}`.{hint} \
+                     Run `castforge list-passes` to see available passes."
+                );
+            }
+            if base_name.is_empty() {
+                base_name = name;
+            }
+        }
+    }
+    let base_name = base_name.as_str();
+
+    if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+        print_direct_pass_help(registry, base_name);
+        return Ok(());
+    }
+
     let mut input_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut weights_path: Option<PathBuf> = None;
@@ -1061,11 +1253,23 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("Missing file path after `-o`/`--output`"))?;
                 output_path = Some(PathBuf::from(val));
             }
+            arg if let Some(val) = arg.strip_prefix("--output=") => {
+                if val.is_empty() {
+                    anyhow::bail!("Missing file path after `--output=`");
+                }
+                output_path = Some(PathBuf::from(val));
+            }
             "-w" | "--weights" => {
                 idx += 1;
                 let val = args
                     .get(idx)
                     .ok_or_else(|| anyhow::anyhow!("Missing file path after `-w`/`--weights`"))?;
+                weights_path = Some(PathBuf::from(val));
+            }
+            arg if let Some(val) = arg.strip_prefix("--weights=") => {
+                if val.is_empty() {
+                    anyhow::bail!("Missing file path after `--weights=`");
+                }
                 weights_path = Some(PathBuf::from(val));
             }
             "--save-weights" => {
@@ -1075,11 +1279,25 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("Missing file path after `--save-weights`"))?;
                 save_weights_path = Some(PathBuf::from(val));
             }
+            arg if let Some(val) = arg.strip_prefix("--save-weights=") => {
+                if val.is_empty() {
+                    anyhow::bail!("Missing file path after `--save-weights=`");
+                }
+                save_weights_path = Some(PathBuf::from(val));
+            }
             "--tolerance" => {
                 idx += 1;
                 let val = args
                     .get(idx)
                     .ok_or_else(|| anyhow::anyhow!("Missing float value after `--tolerance`"))?;
+                tolerance = val
+                    .parse()
+                    .with_context(|| format!("Invalid tolerance `{val}`"))?;
+            }
+            arg if let Some(val) = arg.strip_prefix("--tolerance=") => {
+                if val.is_empty() {
+                    anyhow::bail!("Missing float value after `--tolerance=`");
+                }
                 tolerance = val
                     .parse()
                     .with_context(|| format!("Invalid tolerance `{val}`"))?;
@@ -1136,7 +1354,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     };
 
     let src = read_input_text(input_path.as_ref())?;
-    let mut module = parse_mlir(&src)?;
+    let mut module = parse_mlir_with_diagnostics(&src, input_path.as_ref())?;
     load_optional_weights(&mut module, weights_path.as_ref(), !quiet)?;
     let baseline_eval = if verify_numerics || bisect {
         let inputs = generate_synthetic_inputs(&module, None)?;
@@ -1196,17 +1414,43 @@ fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<OpId>
             .ok_or_else(|| anyhow::anyhow!("Module contains no `func.func` operations"));
     };
     let clean = target.trim().trim_start_matches('@');
+    let mut available: Vec<&str> = Vec::with_capacity(fns.len());
     for fn_id in fns {
-        if module.ops[fn_id]
+        if let Some(sym) = module.ops[fn_id]
             .attributes
             .get("sym_name")
             .and_then(|a| a.as_str())
-            .is_some_and(|s| s == clean)
         {
-            return Ok(fn_id);
+            if sym == clean {
+                return Ok(fn_id);
+            }
+            available.push(sym);
         }
     }
-    anyhow::bail!("Function `@{clean}` not found in module")
+    if available.is_empty() {
+        anyhow::bail!(
+            "Function `@{clean}` not found in module (module contains no named functions)"
+        );
+    }
+    let suggestions = crate::suggest::closest_matches(clean, available.iter().copied(), 3);
+    let hint = crate::suggest::format_did_you_mean_with_prefix(&suggestions, "@");
+    const MAX_SHOWN: usize = 10;
+    let shown: Vec<String> = available
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|s| format!("@{s}"))
+        .collect();
+    let avail_str = if available.len() > MAX_SHOWN {
+        format!(
+            "{} (and {} more; {} total)",
+            shown.join(", "),
+            available.len() - MAX_SHOWN,
+            available.len()
+        )
+    } else {
+        shown.join(", ")
+    };
+    anyhow::bail!("Function `@{clean}` not found in module.{hint} Available functions: {avail_str}")
 }
 
 fn parse_cli_inputs(spec: &str) -> Result<Vec<Vec<f32>>> {
@@ -1261,6 +1505,35 @@ fn log_pass_results(results: &[PassResult]) {
             r.pass_name, r.changed, r.ops_removed, r.ops_modified, r.ops_created
         );
     }
+}
+
+fn validate_ir_print_pass_names(
+    registry: &PassRegistry,
+    scheduled: &[&str],
+    flag: &str,
+    raw_names: &[String],
+) -> Result<Vec<String>> {
+    let mut validated = Vec::with_capacity(raw_names.len());
+    for raw in raw_names {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !registry.has_pass(name) {
+            anyhow::bail!(
+                "Unknown pass `{name}` in {flag}. \
+                 Run `castforge list-passes` to see available passes."
+            );
+        }
+        if !scheduled.contains(&name) {
+            eprintln!(
+                "[castforge:warn] Pass `{name}` specified in {flag} \
+                 is not scheduled in the active pipeline"
+            );
+        }
+        validated.push(name.to_string());
+    }
+    Ok(validated)
 }
 
 fn run_pipeline_with_bisect(
@@ -1318,9 +1591,19 @@ fn read_input_text(input: Option<&PathBuf>) -> Result<String> {
     }
 }
 
+fn open_exclusive_temp(path: &std::path::Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    const MAX_TMP_ATTEMPTS: usize = 64;
 
     let parent = path
         .parent()
@@ -1330,16 +1613,31 @@ fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".{fname}.castforge_tmp.{}.{seq}",
-        std::process::id()
-    ));
+
+    let (tmp_path, mut file) = (|| -> std::io::Result<(PathBuf, fs::File)> {
+        for _ in 0..MAX_TMP_ATTEMPTS {
+            let mut rand_bytes = [0u8; 16];
+            getrandom::getrandom(&mut rand_bytes)
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
+            let rand_id = u128::from_ne_bytes(rand_bytes);
+            let candidate = parent.join(format!(".{fname}.castforge_tmp.{rand_id:032x}"));
+            match open_exclusive_temp(&candidate) {
+                Ok(file) => return Ok((candidate, file)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique temporary file",
+        ))
+    })()
+    .with_context(|| format!("Failed to write {}", path.display()))?;
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();
@@ -1364,8 +1662,9 @@ fn write_text_output(output: Option<&PathBuf>, content: &str) -> Result<()> {
 }
 
 fn verify_all_stablehlo_shapes(module: &Module) -> Result<()> {
-    for op_id in module.live_ops() {
-        verify_stablehlo_shapes(module, op_id).map_err(|e| anyhow::anyhow!(e))?;
+    let errors = verify_module_stablehlo_shapes(module);
+    if !errors.is_empty() {
+        anyhow::bail!("{}", format_shape_verify_errors(&errors));
     }
     Ok(())
 }
@@ -1395,4 +1694,122 @@ fn write_binary_output(output: Option<&PathBuf>, bytes: &[u8]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{atomic_write_bytes, open_exclusive_temp};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn make_test_dir(tag: &str) -> PathBuf {
+        let mut rand_bytes = [0u8; 8];
+        getrandom::getrandom(&mut rand_bytes).expect("generate test dir entropy");
+        let suffix = u64::from_ne_bytes(rand_bytes);
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_atomic_write_{tag}_{}_{suffix:016x}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create test directory");
+        dir
+    }
+
+    #[test]
+    fn test_atomic_write_bytes_replaces_existing_file_cleanly() {
+        let dir = make_test_dir("replace");
+        let out_path = dir.join("model.mlir");
+
+        atomic_write_bytes(&out_path, b"first payload").expect("first atomic write");
+        assert_eq!(fs::read(&out_path).expect("read first"), b"first payload");
+
+        atomic_write_bytes(&out_path, b"second payload").expect("second atomic write");
+        assert_eq!(fs::read(&out_path).expect("read second"), b"second payload");
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read test dir")
+            .map(|e| e.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], "model.mlir");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_bytes_ignores_predictable_temp_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = make_test_dir("symlink");
+        let canary = dir.join("canary.txt");
+        let out_path = dir.join("marker_out.mlir");
+        fs::write(&canary, b"CANARY_UNTOUCHED").expect("write canary");
+
+        let pid = std::process::id();
+        let mut links = Vec::new();
+        for seq in 0..3 {
+            let link = dir.join(format!(".marker_out.mlir.castforge_tmp.{pid}.{seq}"));
+            symlink(&canary, &link).expect("create predictable symlink");
+            links.push(link);
+        }
+
+        atomic_write_bytes(&out_path, b"compiled output").expect("atomic write should succeed");
+
+        let meta = fs::symlink_metadata(&out_path).expect("stat output file");
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::read(&out_path).expect("read output"),
+            b"compiled output"
+        );
+        assert_eq!(fs::read(&canary).expect("read canary"), b"CANARY_UNTOUCHED");
+        for link in &links {
+            assert!(
+                fs::symlink_metadata(link)
+                    .expect("stat pre-existing symlink")
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_open_exclusive_temp_rejects_live_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = make_test_dir("excl_symlink");
+        let canary = dir.join("canary.txt");
+        fs::write(&canary, b"ORIGINAL").expect("write canary");
+
+        let live_link = dir.join("live_link");
+        symlink(&canary, &live_link).expect("create live symlink");
+        let err = open_exclusive_temp(&live_link).expect_err("live symlink must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&canary).expect("read canary"), b"ORIGINAL");
+        assert!(
+            fs::symlink_metadata(&live_link)
+                .expect("live symlink preserved")
+                .file_type()
+                .is_symlink()
+        );
+
+        let dangling_target = dir.join("does_not_exist.txt");
+        let dangling_link = dir.join("dangling_link");
+        symlink(&dangling_target, &dangling_link).expect("create dangling symlink");
+        let err =
+            open_exclusive_temp(&dangling_link).expect_err("dangling symlink must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!dangling_target.exists());
+        assert!(
+            fs::symlink_metadata(&dangling_link)
+                .expect("dangling symlink preserved")
+                .file_type()
+                .is_symlink()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

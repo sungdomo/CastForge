@@ -1,10 +1,10 @@
 //! Unified IR Verification, Numerical Sanitizer, Structural Hashing, Bisection & Roofline
 //! Profiling (`verify-ir`).
 
-use crate::ir::verify_stablehlo_shapes;
 use crate::ir::{Attribute, Dim, Module, OpName, Operation, ValueId};
+use crate::ir::{format_shape_verify_errors, verify_module_stablehlo_shapes};
 use crate::passes::{Pass, PassResult};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use indexmap::IndexMap;
 use smallvec::smallvec;
 use std::collections::HashMap;
@@ -23,10 +23,9 @@ impl Pass for VerifyShapesPass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         module.verify()?;
-        for op_id in module.live_ops() {
-            if let Err(msg) = verify_stablehlo_shapes(module, op_id) {
-                return Err(anyhow!(msg));
-            }
+        let errors = verify_module_stablehlo_shapes(module);
+        if !errors.is_empty() {
+            bail!("{}", format_shape_verify_errors(&errors));
         }
         Ok(PassResult {
             pass_name: self.name().to_string(),
@@ -213,6 +212,10 @@ pub fn compute_structural_hash(module: &Module) -> u64 {
                 for &v in vals {
                     mix(&v.to_bits().to_le_bytes());
                 }
+            }
+            crate::ir::TensorBacking::SplatF32(val) => {
+                mix(b"splat_f32");
+                mix(&val.to_bits().to_le_bytes());
             }
             crate::ir::TensorBacking::QuantizedI8 {
                 data,

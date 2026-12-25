@@ -42,6 +42,9 @@ impl FoldConstantsPass {
                 if let Some(v) = attr.as_splat_f64() {
                     return Some(v);
                 }
+                if let Some(v) = module.tensor_store.resolve_f32_splat(attr) {
+                    return Some(v as f64);
+                }
                 let n = module.values[val_id]
                     .ty
                     .as_tensor()

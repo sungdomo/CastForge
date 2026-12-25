@@ -80,6 +80,42 @@ pub enum Commands {
         /// Maximum allowed absolute difference when --verify-numerics or --bisect is enabled
         #[arg(long = "tolerance", default_value_t = 1e-4)]
         tolerance: f32,
+
+        /// Print IR to stderr before the specified pass(es) (comma-separated or repeatable)
+        #[arg(long = "print-ir-before", value_name = "PASS", value_delimiter = ',')]
+        print_ir_before: Vec<String>,
+
+        /// Print IR to stderr before every executed pass
+        #[arg(long = "print-ir-before-all")]
+        print_ir_before_all: bool,
+
+        /// Print IR to stderr after the specified pass(es) (comma-separated or repeatable)
+        #[arg(long = "print-ir-after", value_name = "PASS", value_delimiter = ',')]
+        print_ir_after: Vec<String>,
+
+        /// Print IR to stderr after every executed pass
+        #[arg(long = "print-ir-after-all")]
+        print_ir_after_all: bool,
+
+        /// Print IR to stderr only after passes that modify the IR
+        #[arg(long = "print-ir-after-change")]
+        print_ir_after_change: bool,
+
+        /// Print a per-pass execution timing table to stderr
+        #[arg(long = "pass-timing")]
+        pass_timing: bool,
+
+        /// Write structured per-pass PassTelemetry JSON to the specified file path
+        #[arg(long = "telemetry-json", value_name = "PATH")]
+        telemetry_json: Option<PathBuf>,
+
+        /// Run strict IR verification after each pass (--verify-each=false to disable)
+        #[arg(
+            long = "verify-each",
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        verify_each: Option<bool>,
     },
 
     /// Execute an MLIR module directly in the reference interpreter and verify/print outputs

@@ -110,11 +110,13 @@ dependencies = [
  "castforge-ir",
  "castforge-serving",
  "clap",
+ "getrandom",
  "indexmap",
  "serde",
  "serde_json",
  "sha2",
  "smallvec",
+ "strsim",
  "toml",
 ]
 

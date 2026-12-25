@@ -3,10 +3,8 @@
 //! dataflow traversal.
 
 use super::constants::{ConstFoldOutcome, FoldConstantsPass, try_fold_constant_op};
-use crate::ir::{
-    Attribute, BlockId, Dim, Location, Module, OpId, OpName, Operation, Value, ValueDef, ValueId,
-};
-use crate::passes::{DeadCodeEliminationPass, Pass, PassResult};
+use crate::ir::{Attribute, BlockId, Dim, Module, OpId, OpName, ValueDef, ValueId};
+use crate::passes::{DeadCodeEliminationPass, Pass, PassResult, insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -370,6 +368,7 @@ fn try_egraph_and_fma_op(
                 op_id,
                 inner_op_name,
                 &[b_val, c_val],
+                IndexMap::new(),
                 out_ty,
             );
             let op_mut = &mut module.ops[op_id];
@@ -465,6 +464,7 @@ fn update_or_clone_reassoc_const(
             op_id,
             OpName::new("stablehlo", "constant"),
             &[],
+            IndexMap::new(),
             crate::ir::Type::Tensor(c2_ty.clone()),
         );
         if let ValueDef::OpResult { op: new_c_op, .. } = module.values[new_c_val].def {
@@ -498,42 +498,4 @@ fn match_mul_operands(module: &Module, val_id: ValueId) -> Option<(ValueId, Valu
         return None;
     };
     Some((lhs, rhs))
-}
-
-fn insert_op_before(
-    module: &mut Module,
-    block_id: BlockId,
-    before_op: OpId,
-    name: OpName,
-    operands: &[ValueId],
-    out_ty: crate::ir::Type,
-) -> ValueId {
-    let new_op_id = module.ops.insert_with_key(|id| Operation {
-        id,
-        name,
-        operands: SmallVec::from_slice(operands),
-        results: SmallVec::new(),
-        attributes: IndexMap::new(),
-        regions: Vec::new(),
-        custom_syntax: true,
-        location: Location::Unknown,
-    });
-    let val_id = module.values.insert_with_key(|id| Value {
-        id,
-        ssa_name: None,
-        ty: out_ty,
-        def: ValueDef::OpResult {
-            op: new_op_id,
-            index: 0,
-        },
-    });
-    module.ops[new_op_id].results.push(val_id);
-
-    let block_ops = &mut module.blocks[block_id].ops;
-    if let Some(pos) = block_ops.iter().position(|&id| id == before_op) {
-        block_ops.insert(pos, new_op_id);
-    } else {
-        block_ops.push(new_op_id);
-    }
-    val_id
 }

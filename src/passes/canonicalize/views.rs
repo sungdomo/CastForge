@@ -2,11 +2,8 @@
 //! forward block traversal after transpose sinking.
 
 use super::ConvertLayoutPass;
-use crate::ir::{
-    Attribute, BlockId, DType, Dim, Location, Module, OpId, OpName, Operation, Value, ValueDef,
-    ValueId,
-};
-use crate::passes::{DeadCodeEliminationPass, Pass, PassResult};
+use crate::ir::{Attribute, BlockId, DType, Dim, Module, OpId, OpName, ValueDef, ValueId};
+use crate::passes::{DeadCodeEliminationPass, Pass, PassResult, insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -676,32 +673,13 @@ fn insert_transpose_before(
         "permutation".to_string(),
         Attribute::DenseIntArray(perm.to_vec()),
     );
-    let new_op_id = module.ops.insert_with_key(|id| Operation {
-        id,
-        name: OpName::new("stablehlo", "transpose"),
-        operands: SmallVec::from_slice(&[input]),
-        results: SmallVec::new(),
-        attributes: attrs,
-        regions: Vec::new(),
-        custom_syntax: true,
-        location: Location::Unknown,
-    });
-    let val_id = module.values.insert_with_key(|id| Value {
-        id,
-        ssa_name: None,
-        ty: out_ty,
-        def: ValueDef::OpResult {
-            op: new_op_id,
-            index: 0,
-        },
-    });
-    module.ops[new_op_id].results.push(val_id);
-
-    let block_ops = &mut module.blocks[block_id].ops;
-    if let Some(pos) = block_ops.iter().position(|&id| id == before_op) {
-        block_ops.insert(pos, new_op_id);
-    } else {
-        block_ops.push(new_op_id);
-    }
-    val_id
+    insert_op_before(
+        module,
+        block_id,
+        before_op,
+        OpName::new("stablehlo", "transpose"),
+        &[input],
+        attrs,
+        out_ty,
+    )
 }
