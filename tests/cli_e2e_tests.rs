@@ -1295,3 +1295,295 @@ fn test_cli_opt_verify_numerics_diagnostics_and_quiet_flag() {
     assert!(stderr.contains("actual="), "missing actual value: {stderr}");
     assert!(stderr.contains("abs_diff="), "missing abs_diff: {stderr}");
 }
+
+fn make_npy_f32(shape: &[usize], vals: &[f32], fortran_order: bool) -> Vec<u8> {
+    let shape_str = match shape.len() {
+        0 => "()".to_string(),
+        1 => format!("({},)", shape[0]),
+        _ => {
+            let parts: Vec<String> = shape.iter().map(usize::to_string).collect();
+            format!("({})", parts.join(", "))
+        }
+    };
+    let fo = if fortran_order { "True" } else { "False" };
+    let hdr = format!("{{'descr': '<f4', 'fortran_order': {fo}, 'shape': {shape_str}, }}\n");
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x93NUMPY");
+    out.push(1);
+    out.push(0);
+    out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+    out.extend_from_slice(hdr.as_bytes());
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn test_cli_run_and_opt_with_tensor_files_and_rtol_atol() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let mlir = r#"module @add_mod {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %z = stablehlo.constant dense<0.0> : tensor<4xf32>
+    %a0 = stablehlo.add %a, %z : tensor<4xf32>
+    %out = stablehlo.add %a0, %b : tensor<4xf32>
+    func.return %out : tensor<4xf32>
+  }
+}
+"#;
+    let mlir_path = unique_tmp_path("add_mod", "mlir");
+    fs::write(&mlir_path, mlir).expect("write mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir path utf8");
+
+    let npy_a_path = unique_tmp_path("input_a", "npy");
+    fs::write(
+        &npy_a_path,
+        make_npy_f32(&[4], &[1.0, 2.0, 3.0, 4.0], false),
+    )
+    .expect("write npy");
+    let npy_a_s = npy_a_path.to_str().expect("npy_a utf8");
+
+    let mut st_b = TensorStore::new();
+    st_b.insert(TensorEntry::from_f32(
+        "b",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![10.0, 20.0, 30.0, 40.0],
+    ));
+    let st_b_path = unique_tmp_path("input_b", "safetensors");
+    st_b.save_safetensors_file(&st_b_path)
+        .expect("write safetensors b");
+    let st_b_s = st_b_path.to_str().expect("st_b utf8");
+
+    let mut st_ab = TensorStore::new();
+    st_ab.insert(TensorEntry::from_f32(
+        "a",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![1.0, 2.0, 3.0, 4.0],
+    ));
+    st_ab.insert(TensorEntry::from_f32(
+        "b",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![10.0, 20.0, 30.0, 40.0],
+    ));
+    let st_ab_path = unique_tmp_path("input_ab", "safetensors");
+    st_ab
+        .save_safetensors_file(&st_ab_path)
+        .expect("write safetensors ab");
+    let st_ab_s = st_ab_path.to_str().expect("st_ab utf8");
+
+    // 1. castforge run with repeatable --input-file (.npy + .safetensors) and --json
+    let run_files = run_cli(
+        &[
+            "run",
+            mlir_s,
+            "-p",
+            "canonicalize",
+            "--input-file",
+            npy_a_s,
+            "--input-file",
+            st_b_s,
+            "--atol",
+            "1e-5",
+            "--rtol",
+            "1e-3",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        run_files.status.success(),
+        "run --input-file failed: {}",
+        String::from_utf8_lossy(&run_files.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&run_files.stdout).expect("parse run --json");
+    assert_eq!(parsed["passed"], serde_json::json!(true));
+    assert_eq!(
+        parsed["outputs"],
+        serde_json::json!([[11.0, 22.0, 33.0, 44.0]])
+    );
+    assert!(parsed.get("max_abs_diff").is_some());
+    assert!(parsed.get("max_rel_diff").is_some());
+    assert!(parsed.get("tolerance").is_some());
+    assert!(parsed.get("atol").is_some());
+    assert!(parsed.get("rtol").is_some());
+
+    // 2. castforge run with --inputs "@a.npy;@b.safetensors" and legacy --tolerance
+    let at_spec = format!("@{npy_a_s};@{st_b_s}");
+    let run_at = run_cli(
+        &[
+            "run",
+            mlir_s,
+            "-p",
+            "canonicalize",
+            "--inputs",
+            &at_spec,
+            "--tolerance",
+            "1e-4",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        run_at.status.success(),
+        "run --inputs @file failed: {}",
+        String::from_utf8_lossy(&run_at.stderr)
+    );
+    let parsed_at: serde_json::Value =
+        serde_json::from_slice(&run_at.stdout).expect("parse run @file --json");
+    assert_eq!(parsed_at["passed"], serde_json::json!(true));
+    assert_eq!(
+        parsed_at["outputs"],
+        serde_json::json!([[11.0, 22.0, 33.0, 44.0]])
+    );
+
+    // 3. castforge opt --verify-numerics with single multi-tensor .safetensors and --atol/--rtol
+    let opt_st = run_cli(
+        &[
+            "opt",
+            mlir_s,
+            "-p",
+            "canonicalize",
+            "--verify-numerics",
+            "--input-file",
+            st_ab_s,
+            "--atol",
+            "1e-5",
+            "--rtol",
+            "1e-3",
+        ],
+        None,
+    );
+    assert!(
+        opt_st.status.success(),
+        "opt --verify-numerics --input-file failed: {}",
+        String::from_utf8_lossy(&opt_st.stderr)
+    );
+    let opt_stderr = String::from_utf8_lossy(&opt_st.stderr);
+    assert!(opt_stderr.contains("[castforge:verify] passed: true"));
+
+    // 4. castforge opt --verify-numerics with --inputs @a.npy;10,20,30,40 and legacy --tolerance
+    let mixed_spec = format!("@{npy_a_s};10,20,30,40");
+    let opt_mixed = run_cli(
+        &[
+            "opt",
+            mlir_s,
+            "-p",
+            "canonicalize",
+            "--verify-numerics",
+            "--inputs",
+            &mixed_spec,
+            "--tolerance",
+            "1e-4",
+        ],
+        None,
+    );
+    assert!(
+        opt_mixed.status.success(),
+        "opt mixed --inputs failed: {}",
+        String::from_utf8_lossy(&opt_mixed.stderr)
+    );
+
+    let _ = fs::remove_file(&mlir_path);
+    let _ = fs::remove_file(&npy_a_path);
+    let _ = fs::remove_file(&st_b_path);
+    let _ = fs::remove_file(&st_ab_path);
+}
+
+#[test]
+fn test_cli_tensor_input_and_tolerance_negative_cases() {
+    let mlir = r#"module @add_err {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %out = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %out : tensor<4xf32>
+  }
+}
+"#;
+    let mlir_path = unique_tmp_path("add_err", "mlir");
+    fs::write(&mlir_path, mlir).expect("write mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir path utf8");
+
+    let npy_ok = unique_tmp_path("ok", "npy");
+    fs::write(&npy_ok, make_npy_f32(&[4], &[1.0, 2.0, 3.0, 4.0], false)).expect("write npy");
+    let npy_ok_s = npy_ok.to_str().expect("npy_ok utf8");
+
+    let npy_short = unique_tmp_path("short", "npy");
+    fs::write(&npy_short, make_npy_f32(&[3], &[1.0, 2.0, 3.0], false)).expect("write short npy");
+    let npy_short_s = npy_short.to_str().expect("npy_short utf8");
+
+    let npy_fortran = unique_tmp_path("fortran", "npy");
+    fs::write(
+        &npy_fortran,
+        make_npy_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0], true),
+    )
+    .expect("write fortran npy");
+    let npy_fortran_s = npy_fortran.to_str().expect("npy_fortran utf8");
+
+    // Conflicting --inputs and --input-file
+    let conflict = run_cli(
+        &[
+            "run",
+            mlir_s,
+            "--inputs",
+            "1,2,3,4;5,6,7,8",
+            "--input-file",
+            npy_ok_s,
+        ],
+        None,
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("Conflicting flags"));
+
+    // Negative --atol and --rtol
+    let neg_atol = run_cli(
+        &["opt", mlir_s, "--verify-numerics", "--atol", "-1e-4"],
+        None,
+    );
+    assert!(!neg_atol.status.success());
+    assert!(String::from_utf8_lossy(&neg_atol.stderr).contains("Invalid --atol"));
+
+    let nan_rtol = run_cli(&["run", mlir_s, "--rtol", "NaN"], None);
+    assert!(!nan_rtol.status.success());
+    assert!(String::from_utf8_lossy(&nan_rtol.stderr).contains("Invalid --rtol"));
+
+    // Fortran-order .npy rejected
+    let fortran_err = run_cli(
+        &[
+            "run",
+            mlir_s,
+            "--input-file",
+            npy_fortran_s,
+            "--input-file",
+            npy_ok_s,
+        ],
+        None,
+    );
+    assert!(!fortran_err.status.success());
+    assert!(String::from_utf8_lossy(&fortran_err.stderr).contains("Fortran-order"));
+
+    // Tensor count mismatch (1 input provided for 2-arg function)
+    let count_err = run_cli(&["run", mlir_s, "--input-file", npy_ok_s], None);
+    assert!(!count_err.status.success());
+    assert!(String::from_utf8_lossy(&count_err.stderr).contains("count mismatch"));
+
+    // Tensor length mismatch (3 elements for tensor<4xf32>)
+    let len_err = run_cli(
+        &[
+            "run",
+            mlir_s,
+            "--input-file",
+            npy_short_s,
+            "--input-file",
+            npy_ok_s,
+        ],
+        None,
+    );
+    assert!(!len_err.status.success());
+    assert!(String::from_utf8_lossy(&len_err.stderr).contains("length mismatch"));
+
+    let _ = fs::remove_file(&mlir_path);
+    let _ = fs::remove_file(&npy_ok);
+    let _ = fs::remove_file(&npy_short);
+    let _ = fs::remove_file(&npy_fortran);
+}

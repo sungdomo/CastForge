@@ -78,7 +78,7 @@ pub enum Commands {
         bisect: bool,
 
         /// Maximum allowed absolute difference when --verify-numerics or --bisect is enabled
-        #[arg(long = "tolerance", default_value_t = 1e-4)]
+        #[arg(long = "tolerance", default_value_t = 1e-4, allow_hyphen_values = true)]
         tolerance: f32,
 
         /// Print IR to stderr before the specified pass(es) (comma-separated or repeatable)
@@ -120,6 +120,25 @@ pub enum Commands {
         /// Fail before execution if any configured pass has tier `hint` or `simulation`
         #[arg(long = "strict-rewrites")]
         strict_rewrites: bool,
+
+        /// Absolute tolerance when --verify-numerics or --bisect is enabled (defaults to
+        /// --tolerance)
+        #[arg(long = "atol", allow_hyphen_values = true)]
+        atol: Option<f32>,
+
+        /// Relative tolerance when --verify-numerics or --bisect is enabled (defaults to 0.0)
+        #[arg(long = "rtol", allow_hyphen_values = true)]
+        rtol: Option<f32>,
+
+        /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
+        /// overriding synthetic inputs
+        #[arg(long = "inputs")]
+        inputs: Option<String>,
+
+        /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
+        /// inputs
+        #[arg(long = "input-file")]
+        input_files: Vec<PathBuf>,
     },
 
     /// Execute an MLIR module directly in the reference interpreter and verify/print outputs
@@ -139,17 +158,31 @@ pub enum Commands {
         #[arg(long = "func")]
         func: Option<String>,
 
-        /// Optional explicit input tensors (`"v1,v2;v3,v4"`), overriding synthetic inputs
+        /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
+        /// overriding synthetic inputs
         #[arg(long = "inputs")]
         inputs: Option<String>,
+
+        /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
+        /// inputs
+        #[arg(long = "input-file")]
+        input_files: Vec<PathBuf>,
 
         /// Bisect the pass pipeline step-by-step to pinpoint numerical drift
         #[arg(long = "bisect")]
         bisect: bool,
 
         /// Numerical verification tolerance when -p/--passes or --bisect is used
-        #[arg(long = "tolerance", default_value_t = 1e-4)]
+        #[arg(long = "tolerance", default_value_t = 1e-4, allow_hyphen_values = true)]
         tolerance: f32,
+
+        /// Absolute tolerance when -p/--passes or --bisect is used (defaults to --tolerance)
+        #[arg(long = "atol", allow_hyphen_values = true)]
+        atol: Option<f32>,
+
+        /// Relative tolerance when -p/--passes or --bisect is used (defaults to 0.0)
+        #[arg(long = "rtol", allow_hyphen_values = true)]
+        rtol: Option<f32>,
 
         /// Emit evaluation outputs and verification metrics as JSON
         #[arg(long = "json")]
