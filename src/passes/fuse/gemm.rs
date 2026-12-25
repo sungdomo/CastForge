@@ -4,8 +4,8 @@
 use super::epilogue::{try_fuse_dequant_at_op, try_fuse_epilogue_at_op};
 
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, Location, Module, OpId, OpName, TensorType, Type, ValueDef,
-    ValueId, format_dense_f32_literal,
+    Attribute, BlockId, DType, Dim, Location, MAX_INLINE_DENSE_ELEMENTS, Module, OpId, OpName,
+    TensorType, Type, ValueDef, ValueId, format_dense_f32_literal,
 };
 use crate::passes::{DeadCodeEliminationPass, Pass, PassResult};
 use crate::stablehlo::StableHloOp;
@@ -67,9 +67,11 @@ pub struct FuseHorizontalDotPass;
 
 pub(crate) struct DotCandidate {
     pub(crate) dot_op_id: OpId,
+    pub(crate) weight_op_id: OpId,
     pub(crate) result_val: ValueId,
+    pub(crate) m_rows: usize,
+    pub(crate) k_dim: usize,
     pub(crate) n_cols: usize,
-    pub(crate) w_vals: Vec<f32>,
 }
 
 impl Pass for FuseHorizontalDotPass {
@@ -295,22 +297,18 @@ pub(crate) fn try_collect_horizontal_candidate(
         return None;
     };
     let w_op = module.ops.get(w_op_id)?;
-    let StableHloOp::Constant { value, .. } = StableHloOp::from_op(w_op)? else {
-        return None;
-    };
-    let w_vals = module
-        .tensor_store
-        .resolve_f32_attr(&value, k_usize * n_usize)?;
-    if w_vals.len() != k_usize * n_usize {
+    if !w_op.is_op("stablehlo", "constant") || !w_op.attributes.contains_key("value") {
         return None;
     }
     Some((
         (lhs, m_usize, k_usize),
         DotCandidate {
             dot_op_id: op.id,
+            weight_op_id: w_op_id,
             result_val: result,
+            m_rows: m_usize,
+            k_dim: k_usize,
             n_cols: n_usize,
-            w_vals,
         },
     ))
 }
@@ -323,18 +321,77 @@ pub(crate) fn emit_horizontal_dot_group(
     k: usize,
     cands: &[DotCandidate],
 ) -> (usize, usize) {
-    let total_n: usize = cands.iter().map(|c| c.n_cols).sum();
-    let mut fused_w = vec![0.0f32; k * total_n];
-    for row in 0..k {
-        let mut col_off = 0usize;
-        for cand in cands {
-            let src_start = row * cand.n_cols;
-            let dst_start = row * total_n + col_off;
-            fused_w[dst_start..dst_start + cand.n_cols]
-                .copy_from_slice(&cand.w_vals[src_start..src_start + cand.n_cols]);
-            col_off += cand.n_cols;
-        }
+    let est_total_n = cands
+        .iter()
+        .try_fold(0usize, |acc, c| acc.checked_add(c.n_cols));
+    let est_fused_bytes = est_total_n
+        .and_then(|tn| k.checked_mul(tn))
+        .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()));
+    if est_fused_bytes.is_none_or(|b| b > module.tensor_store.remaining_bytes()) {
+        return (0, 0);
     }
+    let (resolved_indices, fused_w, total_n, any_tensor_ref) = {
+        let mut resolved: Vec<(usize, std::borrow::Cow<'_, [f32]>)> =
+            Vec::with_capacity(cands.len());
+        let mut any_ref = false;
+        for (idx, cand) in cands.iter().enumerate() {
+            let Some(w_op) = module.ops.get(cand.weight_op_id) else {
+                continue;
+            };
+            if !w_op.is_op("stablehlo", "constant") {
+                continue;
+            }
+            let Some(w_attr) = w_op.attributes.get("value") else {
+                continue;
+            };
+            let Some(expected_len) = cand.k_dim.checked_mul(cand.n_cols) else {
+                continue;
+            };
+            let Some(w_vals) =
+                module
+                    .tensor_store
+                    .resolve_f32_constant_cow(None, w_attr, expected_len)
+            else {
+                continue;
+            };
+            if w_vals.len() != expected_len {
+                continue;
+            }
+            if matches!(w_attr, Attribute::TensorRef { .. }) {
+                any_ref = true;
+            }
+            resolved.push((idx, w_vals));
+        }
+        if resolved.len() < 2 {
+            return (0, 0);
+        }
+        let total_n: usize = resolved.iter().map(|(i, _)| cands[*i].n_cols).sum();
+        let Some(fused_elems) = k.checked_mul(total_n) else {
+            return (0, 0);
+        };
+        let Some(fused_bytes) = fused_elems.checked_mul(std::mem::size_of::<f32>()) else {
+            return (0, 0);
+        };
+        if (any_ref || fused_elems > MAX_INLINE_DENSE_ELEMENTS)
+            && fused_bytes > module.tensor_store.remaining_bytes()
+        {
+            return (0, 0);
+        }
+        let mut fused_w = vec![0.0f32; fused_elems];
+        for row in 0..k {
+            let mut col_off = 0usize;
+            for (idx, w_vals) in &resolved {
+                let n_cols = cands[*idx].n_cols;
+                let src_start = row * n_cols;
+                let dst_start = row * total_n + col_off;
+                fused_w[dst_start..dst_start + n_cols]
+                    .copy_from_slice(&w_vals[src_start..src_start + n_cols]);
+                col_off += n_cols;
+            }
+        }
+        let indices: Vec<usize> = resolved.into_iter().map(|(i, _)| i).collect();
+        (indices, fused_w, total_n, any_ref)
+    };
 
     let w_fused_ty = TensorType {
         shape: vec![Dim::Static(k as i64), Dim::Static(total_n as i64)],
@@ -348,16 +405,25 @@ pub(crate) fn emit_horizontal_dot_group(
     };
 
     let mut w_attrs = IndexMap::new();
-    let raw_literal = format_dense_f32_literal(&fused_w, &w_fused_ty.shape);
-    w_attrs.insert(
-        "value".to_string(),
+    let w_val_attr = if any_tensor_ref || fused_w.len() > MAX_INLINE_DENSE_ELEMENTS {
+        match module.tensor_store.insert_f32_tensor_ref(
+            "fused_horiz_w",
+            w_fused_ty.clone(),
+            fused_w,
+        ) {
+            Ok(attr) => attr,
+            Err(_) => return (0, 0),
+        }
+    } else {
+        let raw_literal = format_dense_f32_literal(&fused_w, &w_fused_ty.shape);
         Attribute::DenseElements {
             ty: w_fused_ty.clone(),
             raw_literal,
-        },
-    );
+        }
+    };
+    w_attrs.insert("value".to_string(), w_val_attr);
 
-    let first_dot_id = cands[0].dot_op_id;
+    let first_dot_id = cands[resolved_indices[0]].dot_op_id;
     let mut dot_attrs = module.ops[first_dot_id].attributes.clone();
     dot_attrs.insert(
         "castforge.horizontal_weights_folded".to_string(),
@@ -365,7 +431,7 @@ pub(crate) fn emit_horizontal_dot_group(
     );
     dot_attrs.insert(
         "castforge.horizontal_fused_count".to_string(),
-        Attribute::Int(cands.len() as i64),
+        Attribute::Int(resolved_indices.len() as i64),
     );
 
     let w_fused_op = module.add_operation(
@@ -403,7 +469,8 @@ pub(crate) fn emit_horizontal_dot_group(
 
     let mut col_off = 0i64;
     let mut modified = 0usize;
-    for cand in cands {
+    for idx in resolved_indices {
+        let cand = &cands[idx];
         let n_i64 = cand.n_cols as i64;
         let mut slice_attrs = IndexMap::new();
         slice_attrs.insert(
@@ -412,7 +479,7 @@ pub(crate) fn emit_horizontal_dot_group(
         );
         slice_attrs.insert(
             "limit_indices".to_string(),
-            Attribute::DenseIntArray(vec![m as i64, col_off + n_i64]),
+            Attribute::DenseIntArray(vec![cand.m_rows as i64, col_off + n_i64]),
         );
         slice_attrs.insert("strides".to_string(), Attribute::DenseIntArray(vec![1, 1]));
 

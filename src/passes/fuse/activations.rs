@@ -193,8 +193,17 @@ fn flush_horizontal_groups(
     modified: &mut usize,
 ) {
     for ((lhs_val, m, k), group) in horiz_groups.drain(..) {
-        if group.len() >= 2 {
-            let (c, mo) = emit_horizontal_dot_group(module, block_id, lhs_val, m, k, &group);
+        let live_cands: Vec<DotCandidate> = group
+            .into_iter()
+            .filter(|c| {
+                module
+                    .ops
+                    .get(c.dot_op_id)
+                    .is_some_and(|op| op.is_op("stablehlo", "dot_general"))
+            })
+            .collect();
+        if live_cands.len() >= 2 {
+            let (c, mo) = emit_horizontal_dot_group(module, block_id, lhs_val, m, k, &live_cands);
             *created += c;
             *modified += mo;
         }

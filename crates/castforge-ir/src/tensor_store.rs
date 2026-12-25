@@ -5,6 +5,7 @@
 use crate::{Attribute, DType, Dim, TensorType};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
@@ -664,6 +665,76 @@ impl TensorStore {
         }
     }
 
+    /// Allocates a unique key in this `TensorStore` starting from `base`.
+    pub fn unique_key(&self, base: &str) -> String {
+        if self.get(base).is_none() {
+            return base.to_string();
+        }
+        let mut idx = self.len();
+        loop {
+            let candidate = format!("{base}_{idx}");
+            if self.get(&candidate).is_none() {
+                return candidate;
+            }
+            idx += 1;
+        }
+    }
+
+    /// Inserts `values` as `TensorBacking::F32Data` under a unique key derived from `base_key`
+    /// and returns an `Attribute::TensorRef` referencing the new entry, enforcing the store's
+    /// materialized byte budget.
+    pub fn insert_f32_tensor_ref(
+        &mut self,
+        base_key: &str,
+        ty: TensorType,
+        values: Vec<f32>,
+    ) -> Result<Attribute, TensorStoreBudgetError> {
+        let key = self.unique_key(base_key);
+        self.try_insert(TensorEntry::from_f32(key.clone(), ty.clone(), values))?;
+        Ok(Attribute::TensorRef { key, ty })
+    }
+
+    /// Stores `new_vals` in `TensorStore` as `TensorBacking::F32Data` and returns an
+    /// `Attribute::TensorRef`, avoiding ASCII serialization of `Attribute::DenseElements`.
+    ///
+    /// Overwrites `existing_ref_key` in place only when `allow_overwrite_existing` is `true` and
+    /// the existing entry is neither `ExternalFile`-backed nor `QuantizedBlocks`-backed;
+    /// otherwise allocates a fresh unique key. Enforces the store's materialized byte budget.
+    pub fn promote_f32_constant(
+        &mut self,
+        ssa_name: Option<&str>,
+        existing_ref_key: Option<&str>,
+        new_ty: TensorType,
+        new_vals: Vec<f32>,
+        allow_overwrite_existing: bool,
+    ) -> Result<Attribute, TensorStoreBudgetError> {
+        if allow_overwrite_existing && let Some(key) = existing_ref_key {
+            let can_overwrite = self.get(key).is_some_and(|e| {
+                !matches!(
+                    e.backing,
+                    TensorBacking::ExternalFile { .. } | TensorBacking::QuantizedBlocks { .. }
+                )
+            });
+            if can_overwrite {
+                self.try_insert(TensorEntry::from_f32(
+                    key.to_string(),
+                    new_ty.clone(),
+                    new_vals,
+                ))?;
+                return Ok(Attribute::TensorRef {
+                    key: key.to_string(),
+                    ty: new_ty,
+                });
+            }
+        }
+        let raw_base = ssa_name
+            .map(|s| s.trim_start_matches('%'))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("packed_weight");
+        let base_key = format!("{raw_base}_packed");
+        self.insert_f32_tensor_ref(&base_key, new_ty, new_vals)
+    }
+
     /// Updates a constant's `f32` data in both its operation `Attribute` (`TensorRef` or
     /// `DenseElements`) and any corresponding `TensorStore` entry (keyed by `TensorRef` or
     /// `ssa_name`).
@@ -754,6 +825,48 @@ impl TensorStore {
         }
     }
 
+    /// Resolve `f32` values from an inline `DenseElements` literal or `TensorRef`.
+    ///
+    /// Keeps `Attribute::DenseElements` authoritative (never overridden by `TensorStore` keys
+    /// matching `ssa_name`) and borrows `TensorBacking::F32Data` slices only for
+    /// `Attribute::TensorRef` entries whose length equals `expected_len`.
+    pub fn resolve_f32_constant_cow<'a>(
+        &'a self,
+        _ssa_name: Option<&str>,
+        attr: &Attribute,
+        expected_len: usize,
+    ) -> Option<Cow<'a, [f32]>> {
+        match attr {
+            Attribute::DenseElements { raw_literal, .. } => {
+                let byte_len = expected_len.saturating_mul(std::mem::size_of::<f32>());
+                if byte_len > self.max_bytes {
+                    return None;
+                }
+                parse_dense_f32_literal(raw_literal, expected_len).map(Cow::Owned)
+            }
+            Attribute::TensorRef { key, .. } => {
+                let entry = self.get(key)?;
+                if let TensorBacking::F32Data(vals) = &entry.backing
+                    && vals.len() == expected_len
+                {
+                    return Some(Cow::Borrowed(vals.as_slice()));
+                }
+                self.resolve_f32_attr(attr, expected_len).map(Cow::Owned)
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve owned `f32` values from a constant's `Attribute`.
+    pub fn resolve_f32_constant(
+        &self,
+        ssa_name: Option<&str>,
+        attr: &Attribute,
+        expected_len: usize,
+    ) -> Option<Vec<f32>> {
+        self.resolve_f32_constant_cow(ssa_name, attr, expected_len)
+            .map(Cow::into_owned)
+    }
     /// Resolve `f32` values from either an inline `DenseElements` literal or a `TensorRef`
     /// (`dense_resource<key>`) stored inside this `TensorStore`.
     pub fn resolve_f32_attr(&self, attr: &Attribute, expected_len: usize) -> Option<Vec<f32>> {
@@ -3037,5 +3150,133 @@ mod tests {
             raw_literal: "[[1.5, 2.5], [1.5, 1.5]]".to_string(),
         };
         assert_eq!(non_splat_attr.as_splat_f64(), None);
+    }
+
+    #[test]
+    fn test_promote_f32_constant_and_resolve_f32_constant_cow_authoritative() {
+        let mut store = TensorStore::new();
+        let ty = TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32);
+        store.insert(TensorEntry::from_f32(
+            "%w0",
+            ty.clone(),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+
+        // Attribute::DenseElements stays authoritative; ssa_name must not override it.
+        let dense_attr = Attribute::DenseElements {
+            ty: ty.clone(),
+            raw_literal: "NOT_A_FLOAT_LITERAL".to_string(),
+        };
+        assert!(
+            store
+                .resolve_f32_constant_cow(Some("%w0"), &dense_attr, 4)
+                .is_none()
+        );
+
+        // Promoting allocates unique TensorRef keys without colliding.
+        let promoted_1 = store
+            .promote_f32_constant(
+                Some("%w0"),
+                None,
+                ty.clone(),
+                vec![1.0, 3.0, 2.0, 4.0],
+                false,
+            )
+            .expect("promote 1");
+        let promoted_2 = store
+            .promote_f32_constant(
+                Some("%w0"),
+                None,
+                ty.clone(),
+                vec![5.0, 6.0, 7.0, 8.0],
+                false,
+            )
+            .expect("promote 2");
+        let (k1, k2) = match (&promoted_1, &promoted_2) {
+            (Attribute::TensorRef { key: a, .. }, Attribute::TensorRef { key: b, .. }) => (a, b),
+            _ => panic!("expected TensorRef attributes"),
+        };
+        assert_ne!(k1, k2);
+        // TensorRef with matching length borrows directly without copying.
+        let borrowed = store
+            .resolve_f32_constant_cow(None, &promoted_1, 4)
+            .expect("borrow k1");
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ref(), &[1.0, 3.0, 2.0, 4.0]);
+
+        // Shared TensorRef (allow_overwrite_existing = false) must allocate a fresh key.
+        let forked = store
+            .promote_f32_constant(
+                Some("%w0"),
+                Some(k1.as_str()),
+                ty.clone(),
+                vec![0.0, 1.0, 2.0, 3.0],
+                false,
+            )
+            .expect("fork shared");
+        if let Attribute::TensorRef { key, .. } = &forked {
+            assert_ne!(key, k1);
+        } else {
+            panic!("expected TensorRef");
+        }
+        assert_eq!(
+            store
+                .resolve_f32_constant(None, &promoted_1, 4)
+                .expect("k1 intact"),
+            vec![1.0, 3.0, 2.0, 4.0]
+        );
+
+        // Unique in-memory F32Data TensorRef may be updated in place.
+        let updated = store
+            .promote_f32_constant(
+                Some("%w0"),
+                Some(k1.as_str()),
+                ty.clone(),
+                vec![9.0, 8.0, 7.0, 6.0],
+                true,
+            )
+            .expect("update unique");
+        assert_eq!(
+            store.resolve_f32_constant(None, &updated, 4).expect("upd"),
+            vec![9.0, 8.0, 7.0, 6.0]
+        );
+        if let Attribute::TensorRef { key, .. } = updated {
+            assert_eq!(&key, k1);
+        } else {
+            panic!("expected TensorRef");
+        }
+
+        // ExternalFile-backed TensorRef must never be overwritten in place.
+        store.insert(TensorEntry {
+            name: "ext_w".to_string(),
+            ty: ty.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: PathBuf::from("weights.safetensors"),
+                offset: 0,
+                length: 16,
+            },
+        });
+        let ext_promoted = store
+            .promote_f32_constant(
+                Some("ext_w"),
+                Some("ext_w"),
+                ty.clone(),
+                vec![4.0, 3.0, 2.0, 1.0],
+                true,
+            )
+            .expect("promote ext");
+        if let Attribute::TensorRef { key, .. } = ext_promoted {
+            assert_ne!(key, "ext_w");
+        } else {
+            panic!("expected TensorRef");
+        }
+        assert!(matches!(
+            store.get("ext_w").map(|e| &e.backing),
+            Some(TensorBacking::ExternalFile { .. })
+        ));
+
+        // Budget enforcement rejects oversized insertion.
+        let mut tiny = TensorStore::with_max_bytes(8);
+        assert!(tiny.insert_f32_tensor_ref("big", ty, vec![1.0; 4]).is_err());
     }
 }

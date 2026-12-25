@@ -6,7 +6,7 @@
 use super::formats::*;
 use crate::ir::{
     Attribute, BlockId, DType, Location, Module, OpName, TensorBacking, TensorEntry, TensorType,
-    Type, format_dense_f32_literal, format_dense_i8_literal,
+    Type, format_dense_i8_literal,
 };
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
@@ -330,18 +330,13 @@ fn run_smoothquant(
                 }
             }
 
-            let new_val = match val_attr {
-                Attribute::TensorRef { key, ty } => {
-                    if let Some(entry) = module.tensor_store.get_mut(&key) {
-                        entry.backing = TensorBacking::F32Data(raw_f32);
-                    }
-                    Attribute::TensorRef { key, ty }
-                }
-                _ => Attribute::DenseElements {
-                    ty: t_ty.clone(),
-                    raw_literal: format_dense_f32_literal(&raw_f32, &t_ty.shape),
-                },
-            };
+            let ssa = module.values[res_id].ssa_name.clone();
+            let new_val = module.tensor_store.update_f32_constant(
+                ssa.as_deref(),
+                &val_attr,
+                t_ty.clone(),
+                raw_f32,
+            );
 
             let op_mut = &mut module.ops[op_id];
             op_mut.attributes.insert("value".to_string(), new_val);

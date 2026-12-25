@@ -5,7 +5,8 @@
 
 use super::PruneWeightsPass;
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, Module, OpId, TensorType, Type, ValueDef, ValueId,
+    Attribute, BlockId, DType, Dim, MAX_INLINE_DENSE_ELEMENTS, Module, OpId, TensorBacking,
+    TensorType, Type, ValueDef, ValueId,
 };
 use crate::passes::{DeadCodeEliminationPass, Pass, PassResult};
 use crate::stablehlo::StableHloOp;
@@ -588,19 +589,70 @@ fn try_pack_weight_at_op(
             return 0;
         };
         let (k, n) = (*k_i64 as usize, *n_i64 as usize);
-        let Some(w_attr) = w_op.attributes.get("value").cloned() else {
+        let Some(expected_len) = k.checked_mul(n) else {
             return 0;
         };
-        let Some(w_vals) = module.tensor_store.resolve_f32_attr(&w_attr, k * n) else {
+        let Some(packed_bytes) = expected_len.checked_mul(std::mem::size_of::<f32>()) else {
             return 0;
         };
-
-        let mut packed_vals = vec![0.0_f32; n * k];
-        for row_k in 0..k {
-            for col_n in 0..n {
-                packed_vals[col_n * k + row_k] = w_vals[row_k * n + col_n];
-            }
+        let existing_ref_key = match w_op.attributes.get("value") {
+            Some(Attribute::TensorRef { key, .. }) => Some(key.clone()),
+            _ => None,
+        };
+        let allow_overwrite = existing_ref_key.as_deref().is_some_and(|key| {
+            let ref_count = module
+                .ops
+                .values()
+                .filter(|other| {
+                    other.is_op("stablehlo", "constant")
+                        && matches!(
+                            other.attributes.get("value"),
+                            Some(Attribute::TensorRef { key: k_ref, .. }) if k_ref == key
+                        )
+                })
+                .count();
+            let in_mem_f32 = module.tensor_store.get(key).is_some_and(|e| {
+                !matches!(
+                    e.backing,
+                    TensorBacking::ExternalFile { .. } | TensorBacking::QuantizedBlocks { .. }
+                )
+            });
+            ref_count <= 1 && in_mem_f32
+        });
+        let needs_new_store_entry = (existing_ref_key.is_some() && !allow_overwrite)
+            || expected_len > MAX_INLINE_DENSE_ELEMENTS;
+        if needs_new_store_entry && packed_bytes > module.tensor_store.remaining_bytes() {
+            return 0;
         }
+        let ssa = module.values[rhs_val].ssa_name.clone();
+        let (packed_vals, old_w_attr) = {
+            let Some(w_attr) = module.ops[w_op_id].attributes.get("value") else {
+                return 0;
+            };
+            let Some(w_vals) =
+                module
+                    .tensor_store
+                    .resolve_f32_constant_cow(ssa.as_deref(), w_attr, expected_len)
+            else {
+                return 0;
+            };
+            if w_vals.len() != expected_len {
+                return 0;
+            }
+            let mut packed_vals = vec![0.0_f32; expected_len];
+            for row_k in 0..k {
+                for col_n in 0..n {
+                    packed_vals[col_n * k + row_k] = w_vals[row_k * n + col_n];
+                }
+            }
+            let old_attr =
+                if existing_ref_key.is_none() && expected_len <= MAX_INLINE_DENSE_ELEMENTS {
+                    Some(w_attr.clone())
+                } else {
+                    None
+                };
+            (packed_vals, old_attr)
+        };
 
         let packed_ty = TensorType {
             shape: vec![Dim::Static(n as i64), Dim::Static(k as i64)],
@@ -608,13 +660,25 @@ fn try_pack_weight_at_op(
             encoding: w_ty.encoding.clone(),
         };
 
-        let ssa = module.values[rhs_val].ssa_name.clone();
-        let new_w_attr = module.tensor_store.update_f32_constant(
-            ssa.as_deref(),
-            &w_attr,
-            packed_ty.clone(),
-            packed_vals,
-        );
+        let new_w_attr = if let Some(ref old_attr) = old_w_attr {
+            module.tensor_store.update_f32_constant(
+                ssa.as_deref(),
+                old_attr,
+                packed_ty.clone(),
+                packed_vals,
+            )
+        } else {
+            match module.tensor_store.promote_f32_constant(
+                ssa.as_deref(),
+                existing_ref_key.as_deref(),
+                packed_ty.clone(),
+                packed_vals,
+                allow_overwrite,
+            ) {
+                Ok(attr) => attr,
+                Err(_) => return 0,
+            }
+        };
         module.ops[w_op_id]
             .attributes
             .insert("value".to_string(), new_w_attr);
