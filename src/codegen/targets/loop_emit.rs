@@ -28,15 +28,6 @@ pub enum LoopDialect {
     Wgsl,
 }
 
-impl LoopDialect {
-    pub fn is_c_family(self) -> bool {
-        matches!(
-            self,
-            Self::C99 | Self::Cuda | Self::Hip | Self::Msl | Self::OpenCl
-        )
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ComputeMode {
     F32,
@@ -558,11 +549,6 @@ fn render_index_expr_typed(
         render_unsigned_index_typed(expr, dialect, buf_dtypes)
     };
     unwrap_outer_parens(&raw).to_string()
-}
-
-/// Renders an [`IndexExpr`] for buffer subscripting in `dialect`.
-pub fn render_index_expr(expr: &IndexExpr, dialect: LoopDialect) -> String {
-    render_index_expr_typed(expr, dialect, &IndexMap::new())
 }
 
 fn expr_supports_int(expr: &LoopExpr, buf_dtypes: &IndexMap<String, LoopDType>, top: bool) -> bool {
@@ -1199,11 +1185,6 @@ fn render_expr_mode(
     }
 }
 
-/// Renders a typed [`LoopExpr`] as a standalone statement RHS without redundant outer parens.
-pub fn render_top_loop_expr(expr: &LoopExpr, dialect: LoopDialect) -> String {
-    unwrap_outer_parens(&render_loop_expr(expr, dialect)).to_string()
-}
-
 fn render_top_loop_expr_for_dst(
     expr: &LoopExpr,
     dst_dt: LoopDType,
@@ -1214,11 +1195,6 @@ fn render_top_loop_expr_for_dst(
     let raw = render_expr_mode(expr, dialect, mode, buf_dtypes);
     let conv = cast_mode_for_store(raw, mode, dst_dt, dialect);
     unwrap_outer_parens(&conv).to_string()
-}
-
-/// Renders a typed [`LoopExpr`] in the target `dialect` (default `f32` buffer types).
-pub fn render_loop_expr(expr: &LoopExpr, dialect: LoopDialect) -> String {
-    render_expr_mode(expr, dialect, ComputeMode::F32, &IndexMap::new())
 }
 
 fn render_loop_cond_typed(
@@ -1243,11 +1219,6 @@ fn render_loop_cond_typed(
             render_bool_expr_typed(expr, dialect, ComputeMode::F32, buf_dtypes)
         }
     }
-}
-
-/// Renders a [`LoopCond`] boolean expression in `dialect`.
-pub fn render_loop_cond(cond: &LoopCond, dialect: LoopDialect) -> String {
-    render_loop_cond_typed(cond, dialect, &IndexMap::new())
 }
 
 /// Checks whether a slice of statements allocates any heap buffer (`len > STACK_ARENA_MAX_ELEMS`).
