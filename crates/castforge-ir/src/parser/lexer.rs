@@ -193,6 +193,7 @@ impl<'a> Lexer<'a> {
         &mut self,
         start_line: usize,
         start_col: usize,
+        start_pos: usize,
     ) -> Result<String, ParseError> {
         // Opening `"` already verified at `self.pos`.
         self.advance_ascii(1);
@@ -236,6 +237,12 @@ impl<'a> Lexer<'a> {
         Err(ParseError::Syntax {
             line: start_line,
             col: start_col,
+            span: Span {
+                line: start_line,
+                col: start_col,
+                start: start_pos,
+                end: self.pos,
+            },
             message: "Unterminated string literal".to_string(),
         })
     }
@@ -367,7 +374,7 @@ impl<'a> Lexer<'a> {
                     TokenKind::Minus
                 }
             }
-            b'"' => TokenKind::StringLit(self.scan_string_literal(line, col)?),
+            b'"' => TokenKind::StringLit(self.scan_string_literal(line, col, start)?),
             b'%' => {
                 self.advance_ascii(1);
                 let id = self.scan_sigil_ident(line, col, '%');
@@ -375,6 +382,12 @@ impl<'a> Lexer<'a> {
                     return Err(ParseError::Syntax {
                         line,
                         col,
+                        span: Span {
+                            line,
+                            col,
+                            start,
+                            end: self.pos,
+                        },
                         message: "Expected SSA identifier after `%`".to_string(),
                     });
                 }
@@ -383,7 +396,7 @@ impl<'a> Lexer<'a> {
             b'@' => {
                 self.advance_ascii(1);
                 if self.peek_byte(0) == Some(b'"') {
-                    let sym = self.scan_string_literal(line, col)?;
+                    let sym = self.scan_string_literal(line, col, start)?;
                     TokenKind::AtId(sym)
                 } else {
                     let id = self.scan_sigil_ident(line, col, '@');
@@ -391,6 +404,12 @@ impl<'a> Lexer<'a> {
                         return Err(ParseError::Syntax {
                             line,
                             col,
+                            span: Span {
+                                line,
+                                col,
+                                start,
+                                end: self.pos,
+                            },
                             message: "Expected symbol identifier after `@`".to_string(),
                         });
                     }
@@ -404,6 +423,12 @@ impl<'a> Lexer<'a> {
                     return Err(ParseError::Syntax {
                         line,
                         col,
+                        span: Span {
+                            line,
+                            col,
+                            start,
+                            end: self.pos,
+                        },
                         message: "Expected block identifier after `^`".to_string(),
                     });
                 }
@@ -416,6 +441,12 @@ impl<'a> Lexer<'a> {
                     return Err(ParseError::Syntax {
                         line,
                         col,
+                        span: Span {
+                            line,
+                            col,
+                            start,
+                            end: self.pos,
+                        },
                         message: "Expected attribute/location alias after `#`".to_string(),
                     });
                 }
@@ -428,6 +459,12 @@ impl<'a> Lexer<'a> {
                     return Err(ParseError::Syntax {
                         line,
                         col,
+                        span: Span {
+                            line,
+                            col,
+                            start,
+                            end: self.pos,
+                        },
                         message: "Expected dialect type identifier after `!`".to_string(),
                     });
                 }
@@ -451,6 +488,12 @@ impl<'a> Lexer<'a> {
                 return Err(ParseError::Syntax {
                     line,
                     col,
+                    span: Span {
+                        line,
+                        col,
+                        start,
+                        end: (start + ch.len_utf8()).min(self.src.len()),
+                    },
                     message: format!("Unexpected character `{ch}`"),
                 });
             }

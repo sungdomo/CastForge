@@ -1,10 +1,11 @@
 //! Model, IR, weight (`TensorStore`), and hardware target inspection (`castforge inspect` &
 //! `castforge list-targets`).
 
+use crate::cli::parse_mlir_with_diagnostics;
 use crate::codegen::{HardwareRoofline, analyze_module_cost, build_memory_plan};
 use crate::ir::{
     Attribute, BlockId, Module, TensorStore, import_gguf_file, import_hf_model_dir,
-    import_onnx_file, import_safetensors_file, parse_mlir,
+    import_onnx_file, import_safetensors_file,
 };
 use crate::passes::{PassManager, PassRegistry};
 use anyhow::{Context, Result};
@@ -417,13 +418,13 @@ fn load_any_module(input: Option<&PathBuf>) -> Result<Module> {
         }
         let src = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
-        return Ok(parse_mlir(&src)?);
+        return parse_mlir_with_diagnostics(&src, Some(path));
     }
     let mut buf = String::new();
     std::io::stdin()
         .read_to_string(&mut buf)
         .context("Failed to read from stdin")?;
-    Ok(parse_mlir(&buf)?)
+    parse_mlir_with_diagnostics(&buf, None)
 }
 
 /// Lists all codegen targets, hardware `--arch` profiles, and composable translator stages.
