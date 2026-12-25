@@ -1,13 +1,10 @@
 //! Autoregressive KV-cache, PagedAttention, Flash-Decoding, and Tree-Attention passes.
 
-use crate::ir::{
-    Attribute, BlockId, Location, Module, OpId, OpName, Operation, Value, ValueDef, ValueId,
-};
+use crate::ir::{Attribute, BlockId, Module, OpId, OpName, ValueId};
 use crate::passes::fuse::attention::FuseAttentionPass;
-use crate::passes::{Pass, PassResult};
+use crate::passes::{Pass, PassResult, insert_op_before};
 use anyhow::Result;
 use indexmap::IndexMap;
-use smallvec::SmallVec;
 
 /// Autoregressive KV-Cache Injection Pass (`inject-kv-cache`).
 pub struct InjectKvCachePass {
@@ -65,34 +62,15 @@ pub(crate) fn insert_kv_cache_op(
     );
     attrs.insert("max_seq_len".to_string(), Attribute::Int(max_seq));
 
-    let kv_op_id = module.ops.insert_with_key(|id| Operation {
-        id,
-        name: OpName::new("stablehlo", "composite"),
-        operands: SmallVec::from_slice(&[src_val]),
-        results: SmallVec::new(),
-        attributes: attrs,
-        regions: Vec::new(),
-        custom_syntax: true,
-        location: Location::Unknown,
-    });
-    let kv_val = module.values.insert_with_key(|id| Value {
-        id,
-        ssa_name: None,
-        ty: out_ty,
-        def: ValueDef::OpResult {
-            op: kv_op_id,
-            index: 0,
-        },
-    });
-    module.ops[kv_op_id].results.push(kv_val);
-
-    let block_ops = &mut module.blocks[block_id].ops;
-    if let Some(pos) = block_ops.iter().position(|&id| id == before_op) {
-        block_ops.insert(pos, kv_op_id);
-    } else {
-        block_ops.push(kv_op_id);
-    }
-    kv_val
+    insert_op_before(
+        module,
+        block_id,
+        before_op,
+        OpName::new("stablehlo", "composite"),
+        &[src_val],
+        attrs,
+        out_ty,
+    )
 }
 
 pub use crate::ir::{EngineKvFormat, checked_lcm_u64};

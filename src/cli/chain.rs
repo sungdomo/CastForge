@@ -11,9 +11,8 @@ use crate::ir::{
     MlirPrintTranslator, OnnxExportTranslator, OnnxImportTranslator, Payload, PrintOptions,
     SafetensorsExportTranslator, SafetensorsImportTranslator, Translator, TranslatorChain,
 };
-use crate::passes::{PassRegistry, parse_pass_spec_item, split_pipeline_spec};
+use crate::passes::{OptionParser, PassRegistry, parse_pass_spec_item, split_pipeline_spec};
 use anyhow::{Context, Result};
-use indexmap::IndexMap;
 use std::path::PathBuf;
 
 /// Translator stage that loads a `.safetensors` file into `Module::tensor_store` (`Ir -> Ir`).
@@ -56,9 +55,15 @@ pub(crate) fn parse_viz_format_strict(s: &str) -> Result<VizFormat> {
         "dot" | "graphviz" => Ok(VizFormat::Dot),
         "json" => Ok(VizFormat::Json),
         "html" | "timeline" => Ok(VizFormat::Html),
-        other => anyhow::bail!(
-            "Unknown visualization format `{other}` (expected: mermaid, dot, json, or html)"
-        ),
+        other => {
+            let suggestions =
+                crate::suggest::closest_matches(other, ["mermaid", "dot", "json", "html"], 3);
+            let hint = crate::suggest::format_did_you_mean(&suggestions);
+            anyhow::bail!(
+                "Unknown visualization format `{other}` \
+                 (expected: mermaid, dot, json, or html).{hint}"
+            );
+        }
     }
 }
 
@@ -68,15 +73,25 @@ pub(crate) fn validate_arch_profile(arch: &str) -> Result<()> {
     if matches!(lower.as_str(), "scalar" | "generic" | "default" | "host") {
         return Ok(());
     }
-    let found = crate::cli::target_catalog()
+    let catalog = crate::cli::target_catalog();
+    let found = catalog
         .arch_profile
         .iter()
         .any(|p| p.arch == lower || p.aliases.iter().any(|a| a == &lower));
     if found {
         Ok(())
     } else {
+        let mut candidates: Vec<&str> = vec!["scalar", "generic", "default", "host"];
+        for p in &catalog.arch_profile {
+            candidates.push(p.arch.as_str());
+            for alias in &p.aliases {
+                candidates.push(alias.as_str());
+            }
+        }
+        let suggestions = crate::suggest::closest_matches(&lower, candidates, 3);
+        let hint = crate::suggest::format_did_you_mean(&suggestions);
         anyhow::bail!(
-            "Unknown hardware architecture profile `{arch}`. \
+            "Unknown hardware architecture profile `{arch}`.{hint} \
              Run `castforge list-targets` to see valid `--arch` profiles."
         )
     }
@@ -88,7 +103,39 @@ pub(crate) fn parse_loop_order_strict(s: &str) -> Result<GemmLoopOrder> {
         "mnk" | "ijk" => Ok(GemmLoopOrder::Mnk),
         "mkn" | "ikj" | "broadcast-a" | "broadcast_a" => Ok(GemmLoopOrder::Mkn),
         "nkm" | "jki" => Ok(GemmLoopOrder::Nkm),
-        other => anyhow::bail!("Unknown loop order `{other}` (expected: mnk, mkn, or nkm)"),
+        other => {
+            let suggestions = crate::suggest::closest_matches(other, ["mnk", "mkn", "nkm"], 3);
+            let hint = crate::suggest::format_did_you_mean(&suggestions);
+            anyhow::bail!("Unknown loop order `{other}` (expected: mnk, mkn, or nkm).{hint}");
+        }
+    }
+}
+
+/// Strictly validates and parses a register tile specification (`N` for `NxN`, or `MxN`).
+pub(crate) fn parse_reg_tile_strict(s: &str) -> Result<(usize, usize)> {
+    let trimmed = s.trim();
+    if let Some((m_str, n_str)) = trimmed.split_once(['x', 'X']) {
+        let mr = m_str.trim().parse::<usize>().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid register tile `{s}` (expected `N` for square NxN or `MxN`, e.g. `2` or \
+                 `2x4`)"
+            )
+        })?;
+        let nr = n_str.trim().parse::<usize>().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid register tile `{s}` (expected `N` for square NxN or `MxN`, e.g. `2` or \
+                 `2x4`)"
+            )
+        })?;
+        Ok((mr, nr))
+    } else {
+        let n = trimmed.parse::<usize>().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid register tile `{s}` (expected `N` for square NxN or `MxN`, e.g. `2` or \
+                 `2x4`)"
+            )
+        })?;
+        Ok((n, n))
     }
 }
 
@@ -102,9 +149,18 @@ pub(crate) fn parse_simd_isa_strict(s: &str) -> Result<SimdIsa> {
         "sve" | "sve2" | "aarch64-sve" => Ok(SimdIsa::Sve),
         "rvv" | "riscv-v" | "riscv64-rvv" => Ok(SimdIsa::Rvv),
         "wasm" | "simd128" | "wasm-simd128" | "wasm32-simd128" => Ok(SimdIsa::WasmSimd128),
-        other => anyhow::bail!(
-            "Unknown SIMD ISA `{other}` (expected: scalar, avx2, avx512, neon, sve, rvv, or wasm)"
-        ),
+        other => {
+            let suggestions = crate::suggest::closest_matches(
+                other,
+                ["scalar", "avx2", "avx512", "neon", "sve", "rvv", "wasm"],
+                3,
+            );
+            let hint = crate::suggest::format_did_you_mean(&suggestions);
+            anyhow::bail!(
+                "Unknown SIMD ISA `{other}` \
+                 (expected: scalar, avx2, avx512, neon, sve, rvv, or wasm).{hint}"
+            );
+        }
     }
 }
 
@@ -157,6 +213,7 @@ pub fn build_translator_chain_with_weights(
         let (name, opts) = parse_pass_spec_item(item)?;
         match name.as_str() {
             "parse-mlir" | "parse" => {
+                OptionParser::new(&name, &opts).finish()?;
                 if idx == 0 {
                     first_in = "text";
                 }
@@ -169,6 +226,7 @@ pub fn build_translator_chain_with_weights(
                 last_out = "ir";
             }
             "import-onnx" => {
+                OptionParser::new(&name, &opts).finish()?;
                 if idx == 0 {
                     first_in = "text";
                 }
@@ -181,6 +239,7 @@ pub fn build_translator_chain_with_weights(
                 last_out = "ir";
             }
             "import-hf-config" => {
+                OptionParser::new(&name, &opts).finish()?;
                 if idx == 0 {
                     first_in = "text";
                 }
@@ -193,6 +252,7 @@ pub fn build_translator_chain_with_weights(
                 last_out = "ir";
             }
             "import-gguf" => {
+                OptionParser::new(&name, &opts).finish()?;
                 if idx == 0 {
                     first_in = "bytes";
                 }
@@ -205,6 +265,7 @@ pub fn build_translator_chain_with_weights(
                 last_out = "ir";
             }
             "import-safetensors" => {
+                OptionParser::new(&name, &opts).finish()?;
                 if idx == 0 {
                     first_in = "bytes";
                 }
@@ -217,31 +278,34 @@ pub fn build_translator_chain_with_weights(
                 last_out = "ir";
             }
             "load-weights" => {
-                let path_str = opts
-                    .get("path")
-                    .or_else(|| opts.get("file"))
-                    .ok_or_else(|| anyhow::anyhow!("`load-weights` requires `path=<file>`"))?;
+                let mut p = OptionParser::new(&name, &opts);
+                let path_str = p.required_string(&["path", "file"])?;
+                p.finish()?;
                 chain.push(Box::new(LoadWeightsTranslator {
                     path: PathBuf::from(path_str),
                 }));
                 last_out = "ir";
             }
             "export-onnx" => {
+                OptionParser::new(&name, &opts).finish()?;
                 chain.push(Box::new(OnnxExportTranslator));
                 last_out = "text";
             }
             "export-gguf" => {
+                OptionParser::new(&name, &opts).finish()?;
                 chain.push(Box::new(GgufExportTranslator));
                 last_out = "bytes";
             }
             "export-safetensors" => {
+                OptionParser::new(&name, &opts).finish()?;
                 chain.push(Box::new(SafetensorsExportTranslator));
                 last_out = "bytes";
             }
             "print-mlir" | "print" => {
-                let generic = parse_bool_opt(&opts, "generic", false);
-                let locations = parse_bool_opt(&opts, "locations", false)
-                    || parse_bool_opt(&opts, "print_locations", false);
+                let mut p = OptionParser::new(&name, &opts);
+                let generic = p.bool_or(&["generic"], false)?;
+                let locations = p.bool_or(&["locations", "print_locations"], false)?;
+                p.finish()?;
                 chain.push(Box::new(MlirPrintTranslator {
                     options: PrintOptions {
                         generic_form: generic,
@@ -251,100 +315,107 @@ pub fn build_translator_chain_with_weights(
                 last_out = "text";
             }
             "lower-to-loops" => {
-                let config = parse_target_config_opts(&opts)?;
+                let mut p = OptionParser::new(&name, &opts);
+                let config = parse_target_config_opts(&mut p)?;
+                p.finish()?;
                 chain.push(Box::new(TensorToLoopTranslator { config }));
                 last_out = "text";
             }
             "optimize-loop-ir" => {
-                let config = parse_target_config_opts(&opts)?;
+                let mut p = OptionParser::new(&name, &opts);
+                let config = parse_target_config_opts(&mut p)?;
                 let mut pass = OptimizeLoopIrPass::default();
-                if opts.contains_key("fuse") || opts.contains_key("fuse_loops") {
-                    let key = if opts.contains_key("fuse") {
-                        "fuse"
-                    } else {
-                        "fuse_loops"
-                    };
-                    pass.fuse_loops = parse_bool_opt(&opts, key, pass.fuse_loops);
+                if let Some(v) = p.bool_opt(&["fuse", "fuse_loops"])? {
+                    pass.fuse_loops = v;
                 }
-                if opts.contains_key("vectorize") {
-                    pass.vectorize = parse_bool_opt(&opts, "vectorize", pass.vectorize);
+                if let Some(v) = p.bool_opt(&["vectorize"])? {
+                    pass.vectorize = v;
                 }
-                if let Some(v) = opts.get("unroll").or_else(|| opts.get("unroll_factor"))
-                    && let Ok(n) = v.parse::<usize>()
-                {
+                if let Some(n) = p.usize_opt(&["unroll", "unroll_factor"])? {
                     pass.unroll_factor = n.max(1);
                 }
-                if opts.contains_key("parallel") {
-                    pass.parallel = parse_bool_opt(&opts, "parallel", pass.parallel);
+                if let Some(v) = p.bool_opt(&["parallel"])? {
+                    pass.parallel = v;
                 }
-                if opts.contains_key("interchange") {
-                    pass.interchange = parse_bool_opt(&opts, "interchange", pass.interchange);
+                if let Some(v) = p.bool_opt(&["interchange"])? {
+                    pass.interchange = v;
                 }
+                p.finish()?;
                 chain.push(Box::new(OptimizeLoopIrTranslator { config, pass }));
                 last_out = "text";
             }
             "codegen-header" | "c-header" | "emit-header" => {
+                OptionParser::new(&name, &opts).finish()?;
                 chain.push(Box::new(CHeaderTranslator));
                 last_out = "text";
             }
             "compile-lib" | "shared-lib" => {
-                let config = parse_target_config_opts(&opts)?;
+                let mut p = OptionParser::new(&name, &opts);
+                let config = parse_target_config_opts(&mut p)?;
+                p.finish()?;
                 chain.push(Box::new(SharedLibTranslator { config }));
                 last_out = "bytes";
             }
             "autotune-schedule" => {
-                let roofline = parse_roofline_opts(&opts)?;
+                let mut p = OptionParser::new(&name, &opts);
+                let roofline = parse_roofline_opts(&mut p)?;
+                p.finish()?;
                 chain.push(Box::new(AutotuneScheduleTranslator { roofline }));
                 last_out = "ir";
             }
             "roofline-report" => {
-                let roofline = parse_roofline_opts(&opts)?;
+                let mut p = OptionParser::new(&name, &opts);
+                let roofline = parse_roofline_opts(&mut p)?;
+                p.finish()?;
                 chain.push(Box::new(RooflineReportTranslator { roofline }));
                 last_out = "text";
             }
             "memory-plan" => {
+                OptionParser::new(&name, &opts).finish()?;
                 chain.push(Box::new(MemoryPlanTranslator));
                 last_out = "text";
             }
             "snapshot-ir" => {
+                OptionParser::new(&name, &opts).finish()?;
                 chain.push(Box::new(SnapshotIrTranslator));
                 last_out = "ir";
             }
             "ir-diff" => {
+                OptionParser::new(&name, &opts).finish()?;
                 chain.push(Box::new(IrDiffTranslator::default()));
                 last_out = "text";
             }
             "codegen" | "codegen-rust" | "codegen-c" | "codegen-wgsl" | "codegen-cuda"
             | "codegen-msl" | "codegen-metal" | "codegen-hip" | "codegen-rocm"
             | "codegen-opencl" | "codegen-cl" => {
-                let tgt_str =
-                    opts.get("target")
-                        .map(String::as_str)
-                        .unwrap_or(match name.as_str() {
-                            "codegen-c" => "c",
-                            "codegen-wgsl" => "wgsl",
-                            "codegen-cuda" => "cuda",
-                            "codegen-msl" | "codegen-metal" => "msl",
-                            "codegen-hip" | "codegen-rocm" => "hip",
-                            "codegen-opencl" | "codegen-cl" => "opencl",
-                            _ => "rust",
-                        });
-                let tgt = parse_codegen_target_strict(tgt_str)?;
-                let cfg = parse_target_config_opts(&opts)?;
+                let mut p = OptionParser::new(&name, &opts);
+                let default_tgt = match name.as_str() {
+                    "codegen-c" => "c",
+                    "codegen-wgsl" => "wgsl",
+                    "codegen-cuda" => "cuda",
+                    "codegen-msl" | "codegen-metal" => "msl",
+                    "codegen-hip" | "codegen-rocm" => "hip",
+                    "codegen-opencl" | "codegen-cl" => "opencl",
+                    _ => "rust",
+                };
+                let tgt_str = p.string_or(&["target"], default_tgt);
+                let tgt = parse_codegen_target_strict(&tgt_str)?;
+                let cfg = parse_target_config_opts(&mut p)?;
+                p.finish()?;
                 chain.push(Box::new(CodegenTranslator::with_config(tgt, cfg)));
                 last_out = "text";
             }
             "viz" | "viz-mermaid" | "viz-dot" | "viz-json" | "viz-html" => {
-                let fmt_str =
-                    opts.get("format")
-                        .map(String::as_str)
-                        .unwrap_or(match name.as_str() {
-                            "viz-dot" => "dot",
-                            "viz-json" => "json",
-                            "viz-html" => "html",
-                            _ => "mermaid",
-                        });
-                let fmt = parse_viz_format_strict(fmt_str)?;
+                let mut p = OptionParser::new(&name, &opts);
+                let default_fmt = match name.as_str() {
+                    "viz-dot" => "dot",
+                    "viz-json" => "json",
+                    "viz-html" => "html",
+                    _ => "mermaid",
+                };
+                let fmt_str = p.string_or(&["format"], default_fmt);
+                let fmt = parse_viz_format_strict(&fmt_str)?;
+                p.finish()?;
                 chain.push(Box::new(VizTranslator { format: fmt }));
                 last_out = "text";
             }
@@ -364,79 +435,59 @@ pub fn build_translator_chain_with_weights(
     Ok((chain, first_in, last_out))
 }
 
-fn parse_bool_opt(opts: &IndexMap<String, String>, key: &str, default: bool) -> bool {
-    opts.get(key)
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
-        .unwrap_or(default)
-}
-
 /// Builds a [`TargetConfig`] from translator stage options (`arch`, `tile_size`, `unroll`, etc.).
-pub(crate) fn parse_target_config_opts(opts: &IndexMap<String, String>) -> Result<TargetConfig> {
-    let mut cfg = match opts.get("arch") {
+pub(crate) fn parse_target_config_opts(p: &mut OptionParser<'_>) -> Result<TargetConfig> {
+    let mut cfg = match p.string_opt(&["arch"]) {
         Some(arch) => {
-            validate_arch_profile(arch)?;
-            TargetConfig::for_arch(arch)
+            validate_arch_profile(&arch)?;
+            TargetConfig::for_arch(&arch)
         }
         None => TargetConfig::default(),
     };
-    if let Some(v) = opts.get("tile_size").or_else(|| opts.get("size"))
-        && let Ok(n) = v.parse::<usize>()
-    {
+    if let Some(n) = p.usize_opt(&["tile_size", "size"])? {
         cfg.tile_m = n;
         cfg.tile_n = n;
         cfg.tile_k = n;
     }
-    if let Some(v) = opts.get("workgroup_size")
-        && let Ok(n) = v.parse::<u32>()
-    {
+    if let Some(n) = p.u32_opt(&["workgroup_size"])? {
         cfg.wgsl_workgroup_size = n.max(1);
     }
-    if let Some(order) = opts.get("loop_order").or_else(|| opts.get("order")) {
-        cfg.loop_order = parse_loop_order_strict(order)?;
+    if let Some(order) = p.parse_opt(&["loop_order", "order"], parse_loop_order_strict)? {
+        cfg.loop_order = order;
     }
-    if let Some(v) = opts.get("unroll").or_else(|| opts.get("unroll_factor"))
-        && let Ok(n) = v.parse::<usize>()
-    {
+    if let Some(n) = p.usize_opt(&["unroll", "unroll_factor"])? {
         cfg.unroll_factor = n.max(1);
     }
-    if opts.contains_key("vectorize") {
-        cfg.vectorize = parse_bool_opt(opts, "vectorize", cfg.vectorize);
+    if let Some(v) = p.bool_opt(&["vectorize"])? {
+        cfg.vectorize = v;
     }
-    if let Some(v) = opts.get("reg_tile")
-        && let Ok(n) = v.parse::<usize>()
-    {
-        cfg.reg_tile_m = n;
-        cfg.reg_tile_n = n;
+    if let Some(v) = p.string_opt(&["reg_tile"]) {
+        let (mr, nr) = parse_reg_tile_strict(&v)?;
+        cfg.reg_tile_m = mr;
+        cfg.reg_tile_n = nr;
     }
-    if opts.contains_key("collapse_loops") {
-        cfg.collapse_loops = parse_bool_opt(opts, "collapse_loops", cfg.collapse_loops);
+    if let Some(v) = p.bool_opt(&["collapse_loops"])? {
+        cfg.collapse_loops = v;
     }
-    if opts.contains_key("parallel") {
-        cfg.parallel = parse_bool_opt(opts, "parallel", cfg.parallel);
+    if let Some(v) = p.bool_opt(&["parallel"])? {
+        cfg.parallel = v;
     }
-    if let Some(v) = opts.get("l2_tile_size")
-        && let Ok(n) = v.parse::<usize>()
-    {
+    if let Some(n) = p.usize_opt(&["l2_tile_size"])? {
         cfg.l2_tile_size = n;
     }
-    if let Some(v) = opts.get("prefetch")
-        && let Ok(n) = v.parse::<usize>()
-    {
+    if let Some(n) = p.usize_opt(&["prefetch"])? {
         cfg.prefetch_distance = n;
     }
-    if let Some(v) = opts.get("split_k")
-        && let Ok(n) = v.parse::<usize>()
-    {
+    if let Some(n) = p.usize_opt(&["split_k"])? {
         cfg.split_k = n.max(1);
     }
-    if opts.contains_key("loop_skew") {
-        cfg.loop_skew = parse_bool_opt(opts, "loop_skew", cfg.loop_skew);
+    if let Some(v) = p.bool_opt(&["loop_skew"])? {
+        cfg.loop_skew = v;
     }
-    if opts.contains_key("double_buffer") {
-        cfg.double_buffer = parse_bool_opt(opts, "double_buffer", cfg.double_buffer);
+    if let Some(v) = p.bool_opt(&["double_buffer"])? {
+        cfg.double_buffer = v;
     }
-    if let Some(isa) = opts.get("simd_isa").or_else(|| opts.get("isa")) {
-        let parsed = parse_simd_isa_strict(isa)?;
+    if let Some(parsed) = p.parse_opt(&["simd_isa", "isa"], parse_simd_isa_strict)? {
         cfg.simd_isa = parsed;
         cfg.simd_width = parsed.default_lanes().max(1);
     }
@@ -444,24 +495,18 @@ pub(crate) fn parse_target_config_opts(opts: &IndexMap<String, String>) -> Resul
 }
 
 /// Builds a [`HardwareRoofline`] from translator stage options (`arch`, `peak_gflops`, etc.).
-pub(crate) fn parse_roofline_opts(opts: &IndexMap<String, String>) -> Result<HardwareRoofline> {
-    let mut roofline = match opts.get("arch") {
+pub(crate) fn parse_roofline_opts(p: &mut OptionParser<'_>) -> Result<HardwareRoofline> {
+    let mut roofline = match p.string_opt(&["arch"]) {
         Some(arch) => {
-            validate_arch_profile(arch)?;
-            HardwareRoofline::for_arch(arch)
+            validate_arch_profile(&arch)?;
+            HardwareRoofline::for_arch(&arch)
         }
         None => HardwareRoofline::default(),
     };
-    if let Some(v) = opts.get("peak_gflops")
-        && let Ok(g) = v.parse::<f64>()
-    {
+    if let Some(g) = p.f64_opt(&["peak_gflops"])? {
         roofline.peak_gflops = g.max(1e-3);
     }
-    if let Some(v) = opts
-        .get("peak_bw_gbps")
-        .or_else(|| opts.get("peak_bandwidth_gbps"))
-        && let Ok(bw) = v.parse::<f64>()
-    {
+    if let Some(bw) = p.f64_opt(&["peak_bw_gbps", "peak_bandwidth_gbps"])? {
         roofline.peak_bandwidth_gbps = bw.max(1e-3);
     }
     Ok(roofline)
@@ -537,6 +582,28 @@ mod tests {
         assert!(build_translator_chain(&reg, "codegen-c(loop_order=bad_order)").is_err());
         assert!(build_translator_chain(&reg, "codegen-c(simd_isa=bad_isa)").is_err());
         assert!(build_translator_chain(&reg, "fold-constants(bad_opt=1)").is_err());
+        assert!(build_translator_chain(&reg, "codegen-rust(tile_size=abc)").is_err());
+        assert!(build_translator_chain(&reg, "codegen-rust(parallel=invalid)").is_err());
+        assert!(build_translator_chain(&reg, "codegen-rust(unknown_key=99)").is_err());
+        assert!(build_translator_chain(&reg, "print-mlir(generic=flase)").is_err());
+        assert!(build_translator_chain(&reg, "print-mlir(extra=1)").is_err());
+        assert!(build_translator_chain(&reg, "autotune-schedule(peak_gflops=abc)").is_err());
+        assert!(build_translator_chain(&reg, "autotune-schedule(bad=1)").is_err());
+        assert!(build_translator_chain(&reg, "optimize-loop-ir(unroll=abc)").is_err());
+        assert!(build_translator_chain(&reg, "optimize-loop-ir(fuse=maybe)").is_err());
+        assert!(build_translator_chain(&reg, "export-onnx(foo=bar)").is_err());
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "opt",
+                "model.mlir",
+                "-c",
+                "examples/pipeline.toml",
+                "-p",
+                "dce",
+            ])
+            .is_err()
+        );
 
         let cli_bench = Cli::try_parse_from([
             "castforge",
@@ -734,6 +801,98 @@ mod tests {
         assert!(!aliased.is_null());
         unsafe {
             castforge_free_string(aliased);
+        }
+    }
+
+    #[test]
+    fn test_parse_reg_tile_strict_and_autotune_flags_roundtrip() {
+        use crate::cli::args::{Cli, Commands};
+        use clap::Parser;
+
+        assert_eq!(parse_reg_tile_strict("0").expect("0"), (0, 0));
+        assert_eq!(parse_reg_tile_strict("2").expect("2"), (2, 2));
+        assert_eq!(parse_reg_tile_strict("2x4").expect("2x4"), (2, 4));
+        assert_eq!(parse_reg_tile_strict("4X2").expect("4X2"), (4, 2));
+        assert!(parse_reg_tile_strict("abc").is_err());
+        assert!(parse_reg_tile_strict("2x").is_err());
+        assert!(parse_reg_tile_strict("2x4x4").is_err());
+
+        let mlir = concat!(
+            "module @m {\n",
+            "  func.func @f(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>) -> tensor<4x4xf32> {\n",
+            "    %c = stablehlo.dot_general %a, %b : ",
+            "(tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>\n",
+            "    func.return %c : tensor<4x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = crate::ir::parse_mlir(mlir).expect("parse mlir");
+        let rep = crate::codegen::autotune_module(&module, &HardwareRoofline::default());
+        for cand in &rep.candidates {
+            let flags = cand.cli_flags();
+            let mut argv = vec!["castforge".to_string(), "codegen".to_string()];
+            argv.extend(flags.split_whitespace().map(str::to_string));
+            let cli = Cli::try_parse_from(&argv).expect("codegen parses autotune flags");
+            let Commands::Codegen {
+                tile_size,
+                loop_order,
+                unroll,
+                vectorize,
+                reg_tile,
+                collapse_loops,
+                parallel,
+                l2_tile_size,
+                prefetch,
+                split_k,
+                loop_skew,
+                double_buffer,
+                ..
+            } = cli.command
+            else {
+                panic!("expected Commands::Codegen");
+            };
+            let mut parsed_cfg = TargetConfig::default();
+            if let Some(ts) = tile_size {
+                parsed_cfg.tile_m = ts;
+                parsed_cfg.tile_n = ts;
+                parsed_cfg.tile_k = ts;
+            }
+            if let Some(order) = loop_order {
+                parsed_cfg.loop_order = parse_loop_order_strict(&order).expect("loop order");
+            }
+            if let Some(uf) = unroll {
+                parsed_cfg.unroll_factor = uf.max(1);
+            }
+            if let Some(v) = vectorize {
+                parsed_cfg.vectorize = v;
+            }
+            if let Some(rt) = reg_tile {
+                let (mr, nr) = parse_reg_tile_strict(&rt).expect("reg tile");
+                parsed_cfg.reg_tile_m = mr;
+                parsed_cfg.reg_tile_n = nr;
+            }
+            if let Some(c) = collapse_loops {
+                parsed_cfg.collapse_loops = c;
+            }
+            if let Some(p) = parallel {
+                parsed_cfg.parallel = p;
+            }
+            if let Some(l2) = l2_tile_size {
+                parsed_cfg.l2_tile_size = l2;
+            }
+            if let Some(pf) = prefetch {
+                parsed_cfg.prefetch_distance = pf;
+            }
+            if let Some(sk) = split_k {
+                parsed_cfg.split_k = sk.max(1);
+            }
+            if let Some(s) = loop_skew {
+                parsed_cfg.loop_skew = s;
+            }
+            if let Some(db) = double_buffer {
+                parsed_cfg.double_buffer = db;
+            }
+            assert_eq!(parsed_cfg, cand.config, "mismatch for flags `{flags}`");
         }
     }
 }

@@ -1,11 +1,15 @@
 //! Core [`Pass`] trait, [`PassManager`], [`PassRegistry`], [`PipelineConfig`], and [`PassResult`]
 //! infrastructure (`src/ir/pass_manager.rs`).
 
-use crate::ir::{Module, Payload, Translator, TranslatorChain};
+use crate::ir::{
+    Module, Payload, PrintOptions, Translator, TranslatorChain, print_mlir_with_options,
+};
 use anyhow::{Context, Result, anyhow};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::fmt::Write as _;
+use std::io::Write;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Declarative specification of a single `key=value` option accepted by a pass in
 /// `config/passes.toml`.
@@ -120,6 +124,8 @@ pub struct PassTraceStep {
 pub struct PassTelemetry {
     pub iteration: usize,
     pub pass_name: String,
+    #[serde(default = "default_pass_tier")]
+    pub tier: String,
     pub changed: bool,
     pub elapsed_us: u64,
     pub live_ops_before: usize,
@@ -127,6 +133,314 @@ pub struct PassTelemetry {
     pub ops_created: usize,
     pub ops_modified: usize,
     pub ops_removed: usize,
+}
+
+/// Callback interface for observing [`PassManager`] execution without cloning the [`Module`].
+///
+/// Multiple instrumentations may be registered on a [`PassManager`] via
+/// [`PassManager::add_instrumentation`]. `run_before_pass` callbacks execute in registration
+/// order, while `run_after_pass` and `run_after_pass_failed` execute in reverse (LIFO) order so
+/// inner instrumentations (such as timing) exclude outer instrumentations (such as IR printing).
+pub trait PassInstrumentation: Send {
+    /// Invoked at the start of each fixpoint iteration (0-indexed).
+    fn run_before_iteration(&mut self, _iteration: usize) {}
+
+    /// Invoked immediately before `pass_name` executes on `module`.
+    fn run_before_pass(&mut self, _pass_name: &str, _module: &Module) {}
+
+    /// Invoked immediately after `pass_name` succeeds (and passes verification if enabled).
+    fn run_after_pass(&mut self, _pass_name: &str, _module: &Module, _result: &PassResult) {}
+
+    /// Invoked when `pass_name` returns an error or post-pass `module.verify_strict()` fails.
+    fn run_after_pass_failed(&mut self, _pass_name: &str, _module: &Module, _err: &anyhow::Error) {}
+}
+
+/// Configuration controlling which passes trigger streaming IR dumps in
+/// [`IrPrintingInstrumentation`].
+#[derive(Debug, Clone, Default)]
+pub struct IrPrintConfig {
+    /// Print IR before every executed pass.
+    pub print_before_all: bool,
+    /// Print IR after every executed pass.
+    pub print_after_all: bool,
+    /// Print IR after passes only when [`PassResult::changed`] is `true`.
+    pub print_after_change: bool,
+    /// Print IR before any pass whose name is in this list.
+    pub print_before: Vec<String>,
+    /// Print IR after any pass whose name is in this list.
+    pub print_after: Vec<String>,
+    /// Formatting options forwarded to [`print_mlir_with_options`].
+    pub print_options: PrintOptions,
+}
+
+/// Built-in [`PassInstrumentation`] that streams formatted MLIR snapshots to a writer without
+/// cloning the [`Module`].
+pub struct IrPrintingInstrumentation<W: Write + Send> {
+    writer: W,
+    config: IrPrintConfig,
+}
+
+impl<W: Write + Send> IrPrintingInstrumentation<W> {
+    /// Creates a new streaming IR printing instrumentation writing to `writer`.
+    pub fn new(writer: W, config: IrPrintConfig) -> Self {
+        Self { writer, config }
+    }
+
+    fn should_print_before(&self, pass_name: &str) -> bool {
+        self.config.print_before_all || self.config.print_before.iter().any(|p| p == pass_name)
+    }
+
+    fn should_print_after(&self, pass_name: &str, result: &PassResult) -> bool {
+        let matches_pass = if self.config.print_after_all {
+            true
+        } else if !self.config.print_after.is_empty() {
+            self.config.print_after.iter().any(|p| p == pass_name)
+        } else {
+            self.config.print_after_change
+        };
+        if !matches_pass {
+            return false;
+        }
+        if self.config.print_after_change {
+            result.changed
+        } else {
+            true
+        }
+    }
+
+    fn write_dump(&mut self, banner: &str, module: &Module) {
+        let ir = print_mlir_with_options(module, self.config.print_options);
+        let _ = writeln!(self.writer, "{banner}");
+        let _ = write!(self.writer, "{ir}");
+        if !ir.ends_with('\n') {
+            let _ = writeln!(self.writer);
+        }
+        let _ = self.writer.flush();
+    }
+}
+
+impl IrPrintingInstrumentation<std::io::Stderr> {
+    /// Creates a streaming IR printing instrumentation that writes directly to `stderr`.
+    pub fn to_stderr(config: IrPrintConfig) -> Self {
+        Self::new(std::io::stderr(), config)
+    }
+}
+
+impl<W: Write + Send> PassInstrumentation for IrPrintingInstrumentation<W> {
+    fn run_before_pass(&mut self, pass_name: &str, module: &Module) {
+        if self.should_print_before(pass_name) {
+            let banner = format!("// -----// IR Dump Before {pass_name} //----- //");
+            self.write_dump(&banner, module);
+        }
+    }
+
+    fn run_after_pass(&mut self, pass_name: &str, module: &Module, result: &PassResult) {
+        if self.should_print_after(pass_name, result) {
+            let banner = format!("// -----// IR Dump After {pass_name} //----- //");
+            self.write_dump(&banner, module);
+        }
+    }
+
+    fn run_after_pass_failed(&mut self, _pass_name: &str, _module: &Module, _err: &anyhow::Error) {
+        let _ = self.writer.flush();
+    }
+}
+
+/// Built-in [`PassInstrumentation`] that collects per-pass wall-clock timing and [`PassTelemetry`]
+/// into a shared buffer.
+pub struct PassTimingInstrumentation {
+    iteration: usize,
+    current_start: Option<std::time::Instant>,
+    current_live_ops_before: usize,
+    records: Arc<Mutex<Vec<PassTelemetry>>>,
+}
+
+impl PassTimingInstrumentation {
+    /// Creates a new timing instrumentation appending [`PassTelemetry`] entries into `records`.
+    pub fn new(records: Arc<Mutex<Vec<PassTelemetry>>>) -> Self {
+        Self {
+            iteration: 0,
+            current_start: None,
+            current_live_ops_before: 0,
+            records,
+        }
+    }
+
+    /// Returns a cloned handle to the shared [`PassTelemetry`] buffer.
+    pub fn records(&self) -> Arc<Mutex<Vec<PassTelemetry>>> {
+        Arc::clone(&self.records)
+    }
+}
+
+impl PassInstrumentation for PassTimingInstrumentation {
+    fn run_before_iteration(&mut self, iteration: usize) {
+        self.iteration = iteration;
+    }
+
+    fn run_before_pass(&mut self, _pass_name: &str, module: &Module) {
+        self.current_live_ops_before = module.live_ops().len();
+        self.current_start = Some(std::time::Instant::now());
+    }
+
+    fn run_after_pass(&mut self, _pass_name: &str, module: &Module, result: &PassResult) {
+        let elapsed_us = self
+            .current_start
+            .take()
+            .map_or(0, |t| t.elapsed().as_micros() as u64);
+        let live_ops_after = module.live_ops().len();
+        if let Ok(mut guard) = self.records.lock() {
+            guard.push(PassTelemetry {
+                iteration: self.iteration,
+                pass_name: result.pass_name.clone(),
+                tier: pass_tier(&result.pass_name).to_string(),
+                changed: result.changed,
+                elapsed_us,
+                live_ops_before: self.current_live_ops_before,
+                live_ops_after,
+                ops_created: result.ops_created,
+                ops_modified: result.ops_modified,
+                ops_removed: result.ops_removed,
+            });
+        }
+    }
+
+    fn run_after_pass_failed(&mut self, _pass_name: &str, _module: &Module, _err: &anyhow::Error) {
+        self.current_start = None;
+    }
+}
+
+/// Formats a slice of [`PassTelemetry`] records into a human-readable ASCII timing table.
+pub fn format_pass_timing_table(telemetry: &[PassTelemetry]) -> String {
+    let total_us: u64 = telemetry.iter().map(|t| t.elapsed_us).sum();
+    let total_ms = total_us as f64 / 1_000.0;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "===-------------------------------------------------------------------------==="
+    );
+    let _ = writeln!(
+        out,
+        "                       CastForge Pass Execution Timing"
+    );
+    let _ = writeln!(
+        out,
+        "===-------------------------------------------------------------------------==="
+    );
+    let _ = writeln!(
+        out,
+        "  {:<24} {:>12} {:>8} {:>16}  {:<7}",
+        "Pass", "Wall Time", "Pct", "Ops (bef->aft)", "Changed"
+    );
+    let _ = writeln!(
+        out,
+        "  {:-<24} {:-<12} {:-<8} {:-<16}  {:-<7}",
+        "", "", "", "", ""
+    );
+
+    for rec in telemetry {
+        let ms = rec.elapsed_us as f64 / 1_000.0;
+        let pct = if total_us > 0 {
+            (rec.elapsed_us as f64 / total_us as f64) * 100.0
+        } else {
+            0.0
+        };
+        let ops_col = format!("{} -> {}", rec.live_ops_before, rec.live_ops_after);
+        let _ = writeln!(
+            out,
+            "  {:<24} {:>9.3} ms {:>7.1}% {:>16}  {:<7}",
+            rec.pass_name, ms, pct, ops_col, rec.changed
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "  {:-<24} {:-<12} {:-<8} {:-<16}  {:-<7}",
+        "", "", "", "", ""
+    );
+    let total_pct = if total_us > 0 { 100.0 } else { 0.0 };
+    let _ = writeln!(
+        out,
+        "  {:<24} {:>9.3} ms {:>7.1}%",
+        "Total", total_ms, total_pct
+    );
+    out
+}
+
+/// Resolves the execution tier of `pass_name` from `config/passes.toml`, defaulting to `"rewrite"`.
+pub fn pass_tier(pass_name: &str) -> &'static str {
+    pass_catalog()
+        .pass
+        .iter()
+        .find(|e| e.name == pass_name)
+        .map(|e| e.tier.as_str())
+        .unwrap_or("rewrite")
+}
+
+/// Resolves the effective tier of a pass invocation, accounting for composite and preset passes
+/// that dispatch to `hint` or `simulation` child passes depending on their options.
+pub fn effective_tier_for_pass_spec(pass_name: &str, opts: &PassOptions) -> &'static str {
+    match pass_name {
+        "optimize-serving" | "schedule-loops" => "hint",
+        "quantize" => {
+            let scheme = opts.get("scheme").map(|s| s.trim().to_ascii_lowercase());
+            let bits = opts.get("bits").and_then(|s| s.trim().parse::<u8>().ok());
+            if matches!(
+                scheme.as_deref(),
+                Some("fp8" | "nvfp4" | "fp4" | "mxfp4" | "awq" | "gptq" | "smoothquant" | "fake")
+            ) || opts.contains_key("salient_ratio")
+                || opts.contains_key("format")
+                || opts.contains_key("mxfp8")
+                || bits == Some(4)
+            {
+                "simulation"
+            } else {
+                pass_tier(pass_name)
+            }
+        }
+        "fuse-attention" => {
+            let kind = opts
+                .get("kind")
+                .or_else(|| opts.get("mode"))
+                .map(|s| s.trim().to_ascii_lowercase());
+            if matches!(
+                kind.as_deref(),
+                Some("paged" | "mla" | "flash_decoding" | "tree")
+            ) || opts.contains_key("kv_lora_rank")
+                || opts.contains_key("latent_rank")
+                || opts.contains_key("split_kv")
+                || opts.contains_key("draft_tokens")
+            {
+                "hint"
+            } else {
+                pass_tier(pass_name)
+            }
+        }
+        "shard-distributed" => {
+            let mode = opts.get("mode").map(|s| s.trim().to_ascii_lowercase());
+            if matches!(mode.as_deref(), Some("pp" | "fsdp" | "ring_cp" | "ep")) {
+                "hint"
+            } else {
+                pass_tier(pass_name)
+            }
+        }
+        "prune-weights" => {
+            let mode = opts.get("mode").map(|s| s.trim().to_ascii_lowercase());
+            if mode.as_deref() == Some("activation_sparse") {
+                "hint"
+            } else {
+                pass_tier(pass_name)
+            }
+        }
+        "specialize-shapes" => {
+            if opts.contains_key("token_prune_ratio") {
+                "hint"
+            } else {
+                pass_tier(pass_name)
+            }
+        }
+        _ => pass_tier(pass_name),
+    }
 }
 
 /// Key-value options passed to a Pass via CLI (`pass(k=v)`) or config file (`TOML`/`JSON`).
@@ -243,6 +557,7 @@ pub struct PassStepConfig {
 /// Orchestrates static, CLI-driven, or config-file-driven pass execution.
 pub struct PassManager {
     passes: Vec<Box<dyn Pass>>,
+    instrumentations: Vec<Box<dyn PassInstrumentation>>,
     pub verify_after_each_pass: bool,
     pub max_iterations: usize,
 }
@@ -257,6 +572,7 @@ impl PassManager {
     pub fn new() -> Self {
         Self {
             passes: Vec::new(),
+            instrumentations: Vec::new(),
             verify_after_each_pass: true,
             max_iterations: 1,
         }
@@ -271,6 +587,20 @@ impl PassManager {
     /// Add a boxed pass dynamically.
     pub fn push_boxed(&mut self, pass: Box<dyn Pass>) {
         self.passes.push(pass);
+    }
+
+    /// Registers a [`PassInstrumentation`] hook on this [`PassManager`].
+    ///
+    /// Multiple instrumentations can be registered. `run_before_pass` hooks run in registration
+    /// order; `run_after_pass` and `run_after_pass_failed` hooks run in reverse registration order.
+    pub fn add_instrumentation<I: PassInstrumentation + 'static>(&mut self, inst: I) -> &mut Self {
+        self.instrumentations.push(Box::new(inst));
+        self
+    }
+
+    /// Returns the registered names of all passes scheduled in this [`PassManager`].
+    pub fn pass_names(&self) -> Vec<&'static str> {
+        self.passes.iter().map(|p| Pass::name(p.as_ref())).collect()
     }
 
     /// Converts this [`PassManager`] into a [`TranslatorChain`] of `ir -> ir` stages.
@@ -319,17 +649,40 @@ impl PassManager {
     /// Execute the configured pipeline on `module` and return execution logs per pass.
     pub fn run(&mut self, module: &mut Module) -> Result<Vec<PassResult>> {
         let mut history = Vec::new();
-        for _iter in 0..self.max_iterations.max(1) {
+        for iter in 0..self.max_iterations.max(1) {
+            for inst in &mut self.instrumentations {
+                inst.run_before_iteration(iter);
+            }
             let mut any_changed = false;
             for pass in &mut self.passes {
                 let pass_name = pass.name().to_string();
-                let res = pass
+                for inst in &mut self.instrumentations {
+                    inst.run_before_pass(&pass_name, module);
+                }
+                let res = match pass
                     .run(module)
-                    .with_context(|| format!("Pass `{pass_name}` failed"))?;
-                if self.verify_after_each_pass {
-                    module.verify_strict().with_context(|| {
-                        format!("IR verification failed after pass `{pass_name}`")
-                    })?;
+                    .with_context(|| format!("Pass `{pass_name}` failed"))
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        for inst in self.instrumentations.iter_mut().rev() {
+                            inst.run_after_pass_failed(&pass_name, module, &err);
+                        }
+                        return Err(err);
+                    }
+                };
+                if self.verify_after_each_pass
+                    && let Err(err) = module
+                        .verify_strict()
+                        .with_context(|| format!("IR verification failed after pass `{pass_name}`"))
+                {
+                    for inst in self.instrumentations.iter_mut().rev() {
+                        inst.run_after_pass_failed(&pass_name, module, &err);
+                    }
+                    return Err(err);
+                }
+                for inst in self.instrumentations.iter_mut().rev() {
+                    inst.run_after_pass(&pass_name, module, &res);
                 }
                 any_changed |= res.changed;
                 history.push(res);
@@ -353,17 +706,40 @@ impl PassManager {
         });
 
         let mut step_idx = 1usize;
-        for _iter in 0..self.max_iterations.max(1) {
+        for iter in 0..self.max_iterations.max(1) {
+            for inst in &mut self.instrumentations {
+                inst.run_before_iteration(iter);
+            }
             let mut any_changed = false;
             for pass in &mut self.passes {
                 let pass_name = pass.name().to_string();
-                let res = pass
+                for inst in &mut self.instrumentations {
+                    inst.run_before_pass(&pass_name, module);
+                }
+                let res = match pass
                     .run(module)
-                    .with_context(|| format!("Pass `{pass_name}` failed"))?;
-                if self.verify_after_each_pass {
-                    module.verify_strict().with_context(|| {
-                        format!("IR verification failed after pass `{pass_name}`")
-                    })?;
+                    .with_context(|| format!("Pass `{pass_name}` failed"))
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        for inst in self.instrumentations.iter_mut().rev() {
+                            inst.run_after_pass_failed(&pass_name, module, &err);
+                        }
+                        return Err(err);
+                    }
+                };
+                if self.verify_after_each_pass
+                    && let Err(err) = module
+                        .verify_strict()
+                        .with_context(|| format!("IR verification failed after pass `{pass_name}`"))
+                {
+                    for inst in self.instrumentations.iter_mut().rev() {
+                        inst.run_after_pass_failed(&pass_name, module, &err);
+                    }
+                    return Err(err);
+                }
+                for inst in self.instrumentations.iter_mut().rev() {
+                    inst.run_after_pass(&pass_name, module, &res);
                 }
                 any_changed |= res.changed;
                 steps.push(PassTraceStep {
@@ -386,25 +762,50 @@ impl PassManager {
     pub fn run_with_telemetry(&mut self, module: &mut Module) -> Result<Vec<PassTelemetry>> {
         let mut telemetry = Vec::new();
         for iter in 0..self.max_iterations.max(1) {
+            for inst in &mut self.instrumentations {
+                inst.run_before_iteration(iter);
+            }
             let mut any_changed = false;
             for pass in &mut self.passes {
                 let pass_name = pass.name().to_string();
+                for inst in &mut self.instrumentations {
+                    inst.run_before_pass(&pass_name, module);
+                }
                 let live_ops_before = module.live_ops().len();
                 let t0 = std::time::Instant::now();
-                let res = pass
+                let res = match pass
                     .run(module)
-                    .with_context(|| format!("Pass `{pass_name}` failed"))?;
+                    .with_context(|| format!("Pass `{pass_name}` failed"))
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        for inst in self.instrumentations.iter_mut().rev() {
+                            inst.run_after_pass_failed(&pass_name, module, &err);
+                        }
+                        return Err(err);
+                    }
+                };
                 let elapsed_us = t0.elapsed().as_micros() as u64;
-                if self.verify_after_each_pass {
-                    module.verify_strict().with_context(|| {
-                        format!("IR verification failed after pass `{pass_name}`")
-                    })?;
+                if self.verify_after_each_pass
+                    && let Err(err) = module
+                        .verify_strict()
+                        .with_context(|| format!("IR verification failed after pass `{pass_name}`"))
+                {
+                    for inst in self.instrumentations.iter_mut().rev() {
+                        inst.run_after_pass_failed(&pass_name, module, &err);
+                    }
+                    return Err(err);
+                }
+                for inst in self.instrumentations.iter_mut().rev() {
+                    inst.run_after_pass(&pass_name, module, &res);
                 }
                 let live_ops_after = module.live_ops().len();
+                let tier = pass_tier(&res.pass_name).to_string();
                 any_changed |= res.changed;
                 telemetry.push(PassTelemetry {
                     iteration: iter,
                     pass_name: res.pass_name,
+                    tier,
                     changed: res.changed,
                     elapsed_us,
                     live_ops_before,
@@ -528,6 +929,16 @@ impl PassRegistry {
         );
     }
 
+    /// Returns `true` if a pass named `name` is registered.
+    pub fn contains(&self, name: &str) -> bool {
+        self.has_pass(name)
+    }
+
+    /// Returns the registered description for `name`, if present.
+    pub fn description(&self, name: &str) -> Option<&'static str> {
+        self.passes.get(name).map(|d| d.description)
+    }
+
     /// Looks up the declarative [`PassCatalogEntry`] for `name` from `config/passes.toml`.
     pub fn catalog_entry(&self, name: &str) -> Option<&'static PassCatalogEntry> {
         pass_catalog().pass.iter().find(|e| e.name == name)
@@ -536,7 +947,11 @@ impl PassRegistry {
     /// Instantiates a registered pass by `name` with `opts`.
     pub fn create_pass(&self, name: &str, opts: &PassOptions) -> Result<Box<dyn Pass>> {
         let desc = self.passes.get(name).ok_or_else(|| {
-            anyhow!("Unknown pass `{name}`. Run `castforge list-passes` to see available passes.")
+            let suggestions = crate::suggest::closest_matches(name, self.passes.keys().copied(), 3);
+            let hint = crate::suggest::format_did_you_mean(&suggestions);
+            anyhow!(
+                "Unknown pass `{name}`.{hint} Run `castforge list-passes` to see available passes."
+            )
         })?;
         if !opts.is_empty()
             && let Some(cat) = self.catalog_entry(name)
@@ -549,19 +964,31 @@ impl PassRegistry {
                 ));
             }
             let accepts_dim_bindings = matches!(name, "specialize-shapes" | "O3");
-            for (k, v) in opts {
+            for k in opts.keys() {
                 let in_catalog = cat.options.iter().any(|o| o.name == *k);
-                let is_dim_binding = accepts_dim_bindings && v.parse::<i64>().is_ok();
+                let is_dim_binding =
+                    accepts_dim_bindings && k.strip_prefix("dim.").is_some_and(|d| !d.is_empty());
                 if !in_catalog && !is_known_pass_option_alias(name, k) && !is_dim_binding {
                     let valid: Vec<&str> = cat.options.iter().map(|o| o.name.as_str()).collect();
+                    let hint = if accepts_dim_bindings {
+                        " or dim.<name>=<int>"
+                    } else {
+                        ""
+                    };
                     return Err(anyhow!(
-                        "Pass `{name}`: unrecognized option `{k}` (documented options: {})",
+                        "Pass `{name}`: unrecognized option `{k}` \
+                         (documented options: {}{hint})",
                         valid.join(", ")
                     ));
                 }
             }
         }
         (desc.factory)(opts)
+    }
+
+    /// Returns `true` if a pass named `name` is registered in this registry.
+    pub fn has_pass(&self, name: &str) -> bool {
+        self.passes.contains_key(name)
     }
 
     /// Iterates over `(name, description)` pairs of all registered passes.
@@ -646,7 +1073,8 @@ fn is_known_pass_option_alias(pass_name: &str, key: &str) -> bool {
         "verify-equiv" => key == "tolerance",
         "bisect-passes" => key == "bisect",
         "sanitize-numerics" => matches!(key, "all" | "stride"),
-        "specialize-shapes" => matches!(key, "prune_ratio" | "size"),
+        "specialize-shapes" => matches!(key, "?" | "prune_ratio" | "size"),
+        "O3" => key == "?",
         "offload-activations" => key == "min_distance",
         "shard-distributed" => matches!(
             key,
@@ -734,5 +1162,71 @@ fn is_known_pass_option_alias(pass_name: &str, key: &str) -> bool {
         ),
         "instrument-profiling" => key == "ops",
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::parse_mlir;
+
+    struct CustomTestPass;
+
+    impl Pass for CustomTestPass {
+        fn name(&self) -> &'static str {
+            "custom-uncataloged-pass"
+        }
+
+        fn description(&self) -> &'static str {
+            "Test pass not present in config/passes.toml"
+        }
+
+        fn run(&mut self, _module: &mut Module) -> Result<PassResult> {
+            Ok(PassResult::unchanged(self.name()))
+        }
+    }
+
+    #[test]
+    fn test_run_with_telemetry_populates_pass_tiers() {
+        let src = r#"
+module @tier_tel {
+  func.func @main(%x: tensor<2x2xf32>, %w: tensor<2x2xf32>) -> tensor<2x2xf32> {
+    %y = stablehlo.dot %x, %w : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+    func.return %y : tensor<2x2xf32>
+  }
+}
+"#;
+        let mut module = parse_mlir(src).expect("parse mlir");
+        let reg = PassRegistry::with_builtin_passes();
+        let mut pm = PassManager::from_pipeline_str(&reg, "dce,lower-tensor-cores,quantize-fp8,O1")
+            .expect("build pass manager");
+        pm.push_boxed(Box::new(CustomTestPass));
+
+        let telemetry = pm
+            .run_with_telemetry(&mut module)
+            .expect("run_with_telemetry");
+        assert_eq!(telemetry.len(), 5);
+        assert_eq!(telemetry[0].pass_name, "dce");
+        assert_eq!(telemetry[0].tier, "rewrite");
+        assert_eq!(telemetry[1].pass_name, "lower-tensor-cores");
+        assert_eq!(telemetry[1].tier, "hint");
+        assert_eq!(telemetry[2].pass_name, "quantize-fp8");
+        assert_eq!(telemetry[2].tier, "simulation");
+        assert_eq!(telemetry[3].pass_name, "O1");
+        assert_eq!(telemetry[3].tier, "preset");
+        assert_eq!(telemetry[4].pass_name, "custom-uncataloged-pass");
+        assert_eq!(telemetry[4].tier, "rewrite");
+
+        let json = PassManager::telemetry_to_json(&telemetry).expect("serialize telemetry");
+        let parsed: Vec<serde_json::Value> =
+            serde_json::from_str(&json).expect("parse telemetry json");
+        let tiers: Vec<&str> = parsed
+            .iter()
+            .filter_map(|v| v.get("tier").and_then(|t| t.as_str()))
+            .collect();
+        assert_eq!(
+            tiers,
+            vec!["rewrite", "hint", "simulation", "preset", "rewrite"]
+        );
     }
 }

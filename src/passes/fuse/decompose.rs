@@ -2,13 +2,12 @@
 //! into primitive `stablehlo` operations for targets without specialized composite kernels.
 
 use super::decompose_helpers::{
-    half_col_type, insert_gelu_before, insert_layernorm_core_before, insert_op_before,
-    insert_rmsnorm_core_before, insert_scalar_const_before, insert_silu_denom_before,
-    insert_slice_2d_before, insert_splat_tensor_before, insert_zero_tensor_before,
-    reduced_row_type,
+    half_col_type, insert_gelu_before, insert_layernorm_core_before, insert_rmsnorm_core_before,
+    insert_scalar_const_before, insert_silu_denom_before, insert_slice_2d_before,
+    insert_splat_tensor_before, insert_zero_tensor_before, reduced_row_type,
 };
 use crate::ir::{Attribute, BlockId, DType, Dim, Module, OpName, TensorType, Type};
-use crate::passes::{Pass, PassResult};
+use crate::passes::{Pass, PassResult, insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;

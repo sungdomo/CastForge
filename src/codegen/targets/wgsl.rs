@@ -3,7 +3,8 @@
 use crate::codegen::targets::loop_emit::{LoopDialect, emit_wgsl_loop_stmt, target_type_name};
 use crate::codegen::{
     LoopModule, MAX_INLINE_CONST_ELEMS, TargetConfig, build_memory_plan, format_wgsl_f32,
-    matmul_dims_ex, sanitize_ident, tensor_len, tensor_shape_dims, value_ident,
+    matmul_dims_ex, parse_fused_loop_chain_steps, resolve_fused_loop_args, sanitize_ident,
+    tensor_len, tensor_shape_dims, value_ident,
 };
 use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -1482,36 +1483,15 @@ fn emit_wgsl_composite(
                 wgsl_idx(module, v, res_len, &n, "i")
             })
             .collect();
-        let specs: Vec<&str> = steps_str.split(';').filter(|s| !s.is_empty()).collect();
+        let steps = parse_fused_loop_chain_steps(steps_str, true);
         writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
         writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-        for (idx, spec) in specs.iter().enumerate() {
-            let Some((op_name, rest)) = spec.split_once('(') else {
-                continue;
-            };
-            let args: Vec<String> = rest
-                .trim_end_matches(')')
-                .split(',')
-                .filter(|s| !s.is_empty())
-                .map(|tok| {
-                    let tok = tok.trim();
-                    if let Some(step_idx) = tok
-                        .strip_prefix('s')
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .filter(|&k| k < idx)
-                    {
-                        format!("s{step_idx}")
-                    } else {
-                        tok.parse::<usize>()
-                            .ok()
-                            .and_then(|k| ext_exprs.get(k).cloned())
-                            .unwrap_or_else(|| "0.0".to_string())
-                    }
-                })
-                .collect();
+        for step in &steps {
+            let idx = step.index;
+            let args = resolve_fused_loop_args(&step.args, &ext_exprs, "0.0");
             let a0 = args.first().map(String::as_str).unwrap_or("0.0");
             let a1 = args.get(1).map(String::as_str).unwrap_or("0.0");
-            let expr = match op_name.trim() {
+            let expr = match step.op_name {
                 "add" => format!("({a0}) + ({a1})"),
                 "subtract" => format!("({a0}) - ({a1})"),
                 "multiply" => format!("({a0}) * ({a1})"),
@@ -1525,7 +1505,7 @@ fn emit_wgsl_composite(
             };
             writeln!(out, "        let s{idx}: f32 = {expr};")?;
         }
-        let last_idx = specs.len().saturating_sub(1);
+        let last_idx = steps.last().map(|s| s.index).unwrap_or(0);
         writeln!(out, "        {res_name}[i] = s{last_idx};")?;
         writeln!(out, "    }}")?;
     } else if name == "castforge.static_quantize" && !inputs.is_empty() {

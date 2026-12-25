@@ -3,10 +3,12 @@
 
 pub mod lexer;
 
-use self::lexer::{Span, Token, TokenKind, tokenize};
+pub use self::lexer::Span;
+use self::lexer::{Token, TokenKind, tokenize};
 use crate::{
-    Attribute, BlockId, DType, Dim, Location, Module, OpName, RegionId, TensorEntry, TensorType,
-    Type, ValueId, parse_dense_f32_literal,
+    Attribute, BlockId, DEFAULT_MAX_TENSOR_STORE_BYTES, DType, Dim, Location,
+    MAX_INLINE_DENSE_ELEMENTS, Module, OpName, ParsedDenseF32, RegionId, TensorEntry, TensorStore,
+    TensorType, Type, ValueId, parse_splat_f32_literal,
 };
 use indexmap::IndexMap;
 use smallvec::SmallVec;
@@ -24,6 +26,7 @@ pub enum ParseError {
     Syntax {
         line: usize,
         col: usize,
+        span: Span,
         message: String,
     },
 
@@ -31,8 +34,37 @@ pub enum ParseError {
     UndefinedValue {
         line: usize,
         col: usize,
+        span: Span,
         name: String,
     },
+
+    #[error("Line {line}:{col}: {message}")]
+    MemoryBudgetExceeded {
+        line: usize,
+        col: usize,
+        span: Span,
+        message: String,
+    },
+}
+
+impl ParseError {
+    /// Returns the full byte-range and line/column [`Span`] of this parse error.
+    pub fn span(&self) -> Span {
+        match self {
+            ParseError::Syntax { span, .. }
+            | ParseError::UndefinedValue { span, .. }
+            | ParseError::MemoryBudgetExceeded { span, .. } => *span,
+        }
+    }
+
+    /// Returns the human-readable diagnostic message without a line/column prefix.
+    pub fn message(&self) -> String {
+        match self {
+            ParseError::Syntax { message, .. }
+            | ParseError::MemoryBudgetExceeded { message, .. } => message.clone(),
+            ParseError::UndefinedValue { name, .. } => format!("Undefined SSA value `%{name}`"),
+        }
+    }
 }
 
 /// Recursive-descent MLIR and StableHLO parser.
@@ -40,6 +72,7 @@ pub struct MlirParser {
     pub(crate) value_map: HashMap<String, ValueId>,
     loc_aliases: HashMap<String, Location>,
     attr_aliases: HashMap<String, Attribute>,
+    max_tensor_store_bytes: usize,
 }
 
 impl Default for MlirParser {
@@ -50,10 +83,17 @@ impl Default for MlirParser {
 
 impl MlirParser {
     pub fn new() -> Self {
+        Self::with_max_tensor_store_bytes(DEFAULT_MAX_TENSOR_STORE_BYTES)
+    }
+
+    /// Creates a parser whose resulting [`Module::tensor_store`] enforces a custom aggregate
+    /// materialized byte budget.
+    pub fn with_max_tensor_store_bytes(max_tensor_store_bytes: usize) -> Self {
         Self {
             value_map: HashMap::new(),
             loc_aliases: HashMap::new(),
             attr_aliases: HashMap::new(),
+            max_tensor_store_bytes,
         }
     }
 
@@ -75,6 +115,7 @@ impl MlirParser {
         };
 
         let mut module = Module::new(None);
+        module.tensor_store = TensorStore::with_max_bytes(self.max_tensor_store_bytes);
         let root_blk = module.body_block();
         cursor.parse_top_level(&mut module, root_blk)?;
         Ok(module)
@@ -84,11 +125,21 @@ impl MlirParser {
 /// Parses an MLIR type string (e.g. `tensor<2x4xf32>`, `(tensor<4xf32>) -> tensor<4xf32>`).
 pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
     let tokens = tokenize(s).map_err(|e| match e {
-        ParseError::Syntax { col, message, .. } => ParseError::Syntax {
-            line: line_no.max(1),
+        ParseError::Syntax {
             col,
+            mut span,
             message,
-        },
+            ..
+        } => {
+            let line = line_no.max(1);
+            span.line = line;
+            ParseError::Syntax {
+                line,
+                col,
+                span,
+                message,
+            }
+        }
         other => other,
     })?;
     let mut vm = HashMap::new();
@@ -167,18 +218,32 @@ impl<'a, 's> ParserCursor<'a, 's> {
     }
 
     fn syntax_err(&self, sp: Span, message: impl Into<String>) -> ParseError {
+        let line = sp.line + self.line_offset;
         ParseError::Syntax {
-            line: sp.line + self.line_offset,
+            line,
             col: sp.col,
+            span: Span { line, ..sp },
             message: message.into(),
         }
     }
 
     fn undefined_err(&self, sp: Span, name: impl Into<String>) -> ParseError {
+        let line = sp.line + self.line_offset;
         ParseError::UndefinedValue {
-            line: sp.line + self.line_offset,
+            line,
             col: sp.col,
+            span: Span { line, ..sp },
             name: name.into(),
+        }
+    }
+
+    fn budget_err(&self, sp: Span, message: impl Into<String>) -> ParseError {
+        let line = sp.line + self.line_offset;
+        ParseError::MemoryBudgetExceeded {
+            line,
+            col: sp.col,
+            span: Span { line, ..sp },
+            message: message.into(),
         }
     }
 
@@ -865,12 +930,46 @@ impl<'a, 's> ParserCursor<'a, 's> {
                     base_key
                 };
                 let num_elems = tensor_ty.num_elements().unwrap_or(1) as usize;
-                if let Some(f32_vals) = parse_dense_f32_literal(inner, num_elems) {
-                    module.tensor_store.insert(TensorEntry::from_f32(
-                        res_key,
-                        tensor_ty.clone(),
-                        f32_vals,
-                    ));
+                if num_elems <= MAX_INLINE_DENSE_ELEMENTS {
+                    let remaining_bytes = module.tensor_store.remaining_bytes();
+                    let max_budget_elems = remaining_bytes / std::mem::size_of::<f32>();
+                    match parse_dense_f32_within_budget(inner, max_budget_elems) {
+                        Ok(Some(ParsedDenseF32::Splat(val))) => {
+                            module
+                                .tensor_store
+                                .try_insert(TensorEntry::from_splat_f32(
+                                    res_key,
+                                    tensor_ty.clone(),
+                                    val,
+                                ))
+                                .map_err(|e| self.budget_err(lit_sp, e.to_string()))?;
+                        }
+                        Ok(Some(ParsedDenseF32::Dense(f32_vals))) => {
+                            module
+                                .tensor_store
+                                .try_insert(TensorEntry::from_f32(
+                                    res_key,
+                                    tensor_ty.clone(),
+                                    f32_vals,
+                                ))
+                                .map_err(|e| self.budget_err(lit_sp, e.to_string()))?;
+                        }
+                        Ok(None) => {}
+                        Err(attempted_elems) => {
+                            let requested_bytes =
+                                attempted_elems.saturating_mul(std::mem::size_of::<f32>());
+                            return Err(self.budget_err(
+                                lit_sp,
+                                format!(
+                                    "TensorStore memory budget exceeded while parsing `{res_key}`: \
+                                     requested at least {requested_bytes} bytes with {} bytes \
+                                     used (limit: {} bytes)",
+                                    module.tensor_store.materialized_bytes(),
+                                    module.tensor_store.max_bytes()
+                                ),
+                            ));
+                        }
+                    }
                 }
                 Attribute::DenseElements {
                     ty: tensor_ty,
@@ -880,7 +979,6 @@ impl<'a, 's> ParserCursor<'a, 's> {
             ConstLit::Resource(key) => Attribute::TensorRef { key, ty: tensor_ty },
             ConstLit::Attr(attr) => attr,
         };
-        let _ = lit_sp;
 
         let mut attrs = IndexMap::new();
         attrs.insert("value".to_string(), val_attr);
@@ -1652,14 +1750,13 @@ impl<'a, 's> ParserCursor<'a, 's> {
 
 fn parse_tensor_inner_str(inner: &str, sp: Span, line_offset: usize) -> Result<Type, ParseError> {
     let line = sp.line + line_offset;
-    let col = sp.col;
+    let adj_span = Span { line, ..sp };
     if let Some(q_idx) = inner.find("!quant.uniform<") {
         let dims_prefix = &inner[..q_idx];
         let quant_part = &inner[q_idx..];
         let shape = parse_type_dims(
             dims_prefix.trim_end_matches('x').split('x'),
-            line,
-            col,
+            adj_span,
             inner,
         )?;
         let dtype = parse_dtype(quant_part);
@@ -1677,14 +1774,14 @@ fn parse_tensor_inner_str(inner: &str, sp: Span, line_offset: usize) -> Result<T
     let tokens: Vec<&str> = shape_dtype.split('x').collect();
     let dtype_str = tokens.last().copied().unwrap_or("");
     let dtype = try_parse_dtype(dtype_str).ok_or_else(|| ParseError::Syntax {
-        line,
-        col,
+        line: adj_span.line,
+        col: adj_span.col,
+        span: adj_span,
         message: format!("Unknown tensor element type `{dtype_str}` in `tensor<{inner}>`"),
     })?;
     let shape = parse_type_dims(
         tokens[..tokens.len().saturating_sub(1)].iter().copied(),
-        line,
-        col,
+        adj_span,
         inner,
     )?;
     Ok(Type::Tensor(TensorType {
@@ -1722,8 +1819,7 @@ fn split_first_top_level_comma(s: &str) -> Option<(&str, &str)> {
 
 fn parse_type_dims(
     dims: impl Iterator<Item = impl AsRef<str>>,
-    line: usize,
-    col: usize,
+    span: Span,
     full_type: &str,
 ) -> Result<Vec<Dim>, ParseError> {
     let mut shape = Vec::new();
@@ -1738,23 +1834,26 @@ fn parse_type_dims(
         } else if let Ok(n) = dim_tok.parse::<i64>() {
             if n < 0 {
                 return Err(ParseError::Syntax {
-                    line,
-                    col,
+                    line: span.line,
+                    col: span.col,
+                    span,
                     message: format!("Negative static dimension `{n}` in `tensor<{full_type}>`"),
                 });
             }
             prod = prod
                 .checked_mul(n.max(1))
                 .ok_or_else(|| ParseError::Syntax {
-                    line,
-                    col,
+                    line: span.line,
+                    col: span.col,
+                    span,
                     message: format!("Tensor dimension product overflow in `tensor<{full_type}>`"),
                 })?;
             let max_elems = TensorType::max_tensor_elements();
             if prod > max_elems {
                 return Err(ParseError::Syntax {
-                    line,
-                    col,
+                    line: span.line,
+                    col: span.col,
+                    span,
                     message: format!(
                         "Tensor element count {prod} exceeds limit ({max_elems}) in \
                          `tensor<{full_type}>`"
@@ -1833,6 +1932,44 @@ pub(crate) fn try_parse_dtype(s: &str) -> Option<DType> {
         "index" => Some(DType::Index),
         _ => None,
     }
+}
+
+fn parse_dense_f32_within_budget(
+    raw_literal: &str,
+    max_budget_elems: usize,
+) -> Result<Option<ParsedDenseF32>, usize> {
+    if let Some(val) = parse_splat_f32_literal(raw_literal) {
+        return Ok(Some(ParsedDenseF32::Splat(val)));
+    }
+    let trimmed = raw_literal.trim();
+    if !trimmed.starts_with('[') {
+        return Ok(None);
+    }
+    let mut vals = Vec::new();
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| if c == '[' || c == ']' { ' ' } else { c })
+        .collect();
+    for tok in cleaned.split(',') {
+        let tok = tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let Ok(v) = tok.parse::<f32>() else {
+            return Ok(None);
+        };
+        if vals.len() >= MAX_INLINE_DENSE_ELEMENTS {
+            return Ok(None);
+        }
+        if vals.len() >= max_budget_elems {
+            return Err(vals.len().saturating_add(1));
+        }
+        vals.push(v);
+    }
+    if vals.len() == 1 {
+        return Ok(Some(ParsedDenseF32::Splat(vals[0])));
+    }
+    Ok(Some(ParsedDenseF32::Dense(vals)))
 }
 
 /// Parse an MLIR text string into a CastForge `Module`.
@@ -2019,5 +2156,64 @@ mod tests {
         }
         deep.push_str("return %x : tensor<4xf32> } }");
         assert!(matches!(parse_mlir(&deep), Err(ParseError::Syntax { .. })));
+    }
+
+    #[test]
+    fn test_parser_lazy_splats_and_tensor_store_budget() {
+        // 12 repeated 64 MiB splats (scalar and bracketed) must store lazily with 0 heap bytes.
+        let mut splat_mlir =
+            String::from("module @splat_many {\n  func.func @main() -> tensor<16777216xf32> {\n");
+        for i in 0..12 {
+            let lit = if i % 2 == 0 { "0.0" } else { "[1.5]" };
+            splat_mlir.push_str(&format!(
+                "    %c{i} = stablehlo.constant dense<{lit}> : tensor<16777216xf32>\n"
+            ));
+        }
+        splat_mlir.push_str("    func.return %c0 : tensor<16777216xf32>\n  }\n}\n");
+
+        let module = parse_mlir(&splat_mlir).expect("parse 12 large splats lazily");
+        assert_eq!(module.tensor_store.len(), 12);
+        assert_eq!(module.tensor_store.materialized_bytes(), 0);
+        for i in 0..12 {
+            let entry = module
+                .tensor_store
+                .get(&format!("c{i}"))
+                .expect("splat entry present");
+            let expected = if i % 2 == 0 { 0.0 } else { 1.5 };
+            assert_eq!(entry.as_f32_splat(), Some(expected));
+            assert!(entry.as_f32_slice().is_none());
+        }
+
+        // Aggregate non-splat dense constants exceeding the configured budget return ParseError.
+        let dense_ok = concat!(
+            "module @dense_cap {\n",
+            "  func.func @main() -> tensor<4xf32> {\n",
+            "    %a = stablehlo.constant dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>\n",
+            "    %b = stablehlo.constant dense<[5.0, 6.0, 7.0, 8.0]> : tensor<4xf32>\n",
+            "    func.return %b : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut parser_ok = MlirParser::with_max_tensor_store_bytes(32);
+        let parsed_ok = parser_ok
+            .parse_module(dense_ok)
+            .expect("32 bytes fits in 32-byte budget");
+        assert_eq!(parsed_ok.tensor_store.materialized_bytes(), 32);
+
+        let dense_over = concat!(
+            "module @dense_cap {\n",
+            "  func.func @main() -> tensor<4xf32> {\n",
+            "    %a = stablehlo.constant dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>\n",
+            "    %b = stablehlo.constant dense<[5.0, 6.0, 7.0, 8.0]> : tensor<4xf32>\n",
+            "    %c = stablehlo.constant dense<[9.0, 10.0, 11.0, 12.0]> : tensor<4xf32>\n",
+            "    func.return %c : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut parser_over = MlirParser::with_max_tensor_store_bytes(32);
+        let err = parser_over
+            .parse_module(dense_over)
+            .expect_err("48 bytes must exceed 32-byte budget");
+        assert!(matches!(err, ParseError::MemoryBudgetExceeded { .. }));
     }
 }

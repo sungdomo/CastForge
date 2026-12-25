@@ -18,14 +18,21 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            lib_name: libcastforge.so
+            wheel_plat: linux_x86_64
           - os: macos-latest
             target: aarch64-apple-darwin
+            lib_name: libcastforge.dylib
+            wheel_plat: macosx_11_0_arm64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Run release test suite
         run: cargo test --locked --release --target ${{ matrix.target }}
       - name: Build release artifacts
@@ -42,11 +49,31 @@ jobs:
             fi
           done
           cp include/castforge.h dist/
-          cp bindings/python/castforge.py dist/
+          cp -r bindings/python dist/python
           cp README.md LICENSE-MIT LICENSE-APACHE dist/
           ARCHIVE="castforge-${RELEASE_TAG}-${{ matrix.target }}.tar.gz"
           tar -czf "$ARCHIVE" -C dist .
           shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+      - name: Build Python wheel
+        env:
+          CASTFORGE_LIB_PATH: target/${{ matrix.target }}/release/${{ matrix.lib_name }}
+          CASTFORGE_WHEEL_PLAT_NAME: ${{ matrix.wheel_plat }}
+        run: |
+          mkdir -p wheelhouse
+          python3 -m pip wheel --no-build-isolation --no-deps bindings/python -w wheelhouse
+          for whl in wheelhouse/*.whl; do
+            shasum -a 256 "$whl" > "$whl.sha256"
+          done
+      - name: Smoke test Python wheel
+        run: |
+          python3 -m venv /tmp/wheel-smoke
+          /tmp/wheel-smoke/bin/pip install --no-deps wheelhouse/*.whl
+          (
+            cd /tmp
+            unset CASTFORGE_LIB_PATH
+            /tmp/wheel-smoke/bin/python -c \
+              "from castforge import CastForge; cf = CastForge(); print(cf.version())"
+          )
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -54,6 +81,8 @@ jobs:
           path: |
             castforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
             castforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
+            wheelhouse/*.whl
+            wheelhouse/*.whl.sha256
 
   publish-release:
     name: Publish GitHub Release
@@ -61,13 +90,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify tag matches Cargo.toml version
+      - name: Verify tag matches Cargo.toml and pyproject.toml versions
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           PKG_VER=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          PY_VER=$(awk -F'"' '/^version = / { print $2; exit }' bindings/python/pyproject.toml)
           if [ "v${PKG_VER}" != "$RELEASE_TAG" ]; then
             printf 'Tag %s does not match Cargo.toml v%s\n' "$RELEASE_TAG" "$PKG_VER"
+            exit 1
+          fi
+          if [ "v${PY_VER}" != "$RELEASE_TAG" ]; then
+            printf 'Tag %s does not match pyproject.toml v%s\n' "$RELEASE_TAG" "$PY_VER"
             exit 1
           fi
       - name: Download release artifacts
@@ -81,3 +115,32 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/*.tar.gz.sha256
+            artifacts/*.whl
+            artifacts/*.whl.sha256
+
+  publish-pypi:
+    # Note: PyPI rejects plain `linux_x86_64` wheel tags; run `auditwheel repair` (or build in a
+    # manylinux container) to produce manylinux-tagged wheels before setting ENABLE_PYPI_PUBLISH.
+    name: Publish Python Wheels to PyPI (Optional)
+    needs: publish-release
+    if: vars.ENABLE_PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/castforge
+    permissions:
+      id-token: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: artifacts
+      - name: Collect wheels
+        run: |
+          mkdir -p dist
+          cp artifacts/*.whl dist/
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

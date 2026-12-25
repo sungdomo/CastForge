@@ -8,7 +8,9 @@ pub mod backend;
 pub mod config;
 pub mod cost_model;
 pub mod eval;
+pub mod inspect;
 pub mod memory_plan;
+mod op_helpers;
 pub mod targets;
 
 pub use crate::ir::loops::{
@@ -20,8 +22,9 @@ pub use crate::passes::loops::{
     lower_to_loop_ir, try_lower_to_loop_ir,
 };
 pub use autotune::{
-    AutotuneCandidate, AutotuneReport, AutotuneScheduleTranslator, JitBenchmarkResult,
-    apply_schedule_to_module, autotune_module, autotune_module_jit, jit_execute_and_benchmark,
+    AutotuneCandidate, AutotuneCandidateStatus, AutotuneReport, AutotuneScheduleTranslator,
+    JitBenchmarkResult, apply_schedule_to_module, autotune_module, autotune_module_jit,
+    autotune_module_jit_with_fallback, jit_execute_and_benchmark,
 };
 pub use backend::{
     BackendRegistry, C99Backend, CodegenBackend, CompilationCache, CudaBackend,
@@ -44,13 +47,24 @@ pub use cost_model::{
     TargetConfig, analyze_module_cost, analyze_module_cost_with_roofline,
 };
 pub use eval::{
-    BisectReport, BisectStep, NumericVerificationReport, bisect_module_snapshots,
-    compare_output_tensors, evaluate_function, evaluate_module, generate_synthetic_inputs,
-    verify_module_numerics,
+    BisectReport, BisectStep, NonFiniteKind, NumericMismatchDetail, NumericVerificationReport,
+    bisect_module_snapshots, compare_output_tensors, compare_output_tensors_with_tol,
+    evaluate_function, evaluate_module, generate_synthetic_inputs, verify_module_numerics,
+};
+pub use inspect::{
+    FunctionSummary, ModuleInspectionReport, WeightTensorSummary, inspect_module,
+    inspect_tensor_store_only,
 };
 pub use memory_plan::{
     BufferAllocation, LiveInterval, MemoryPlan, build_function_memory_plan, build_memory_plan,
     compute_block_liveness, compute_module_liveness,
+};
+pub(crate) use op_helpers::{
+    DotGeneralPlan, FusedAttentionParams, FusedGatedMlpParams, FusedLoopArg, Im2ColParams,
+    MatmulEpilogue, broadcast_in_dim_index_expr, dot_general_plan, fused_attention_params,
+    fused_gated_mlp_params, im2col_params, packed_rhs_index_expr, parse_fused_loop_chain_steps,
+    parse_matmul_epilogue, reduce_non_trailing_index_expr, resolve_fused_loop_args,
+    reverse_index_expr,
 };
 pub use targets::{
     CHeaderTranslator, SharedLibTranslator, compile_shared_lib, emit_c_from_loop_ir, emit_c_header,

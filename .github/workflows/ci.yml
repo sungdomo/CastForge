@@ -45,6 +45,12 @@ jobs:
         run: cargo doc --workspace --all-features --locked --no-deps
       - name: Run test suite
         run: cargo test --workspace --all-features --locked
+      - name: Check showcase HTML trace freshness
+        run: |
+          cargo run --locked --bin castforge -- viz examples/weight_surgery.mlir \
+            -p "merge-weights(method=slerp,t=0.5),quantize(bits=8)" \
+            --format html -o /tmp/weight_surgery_trace.html
+          diff -u examples/weight_surgery_trace.html /tmp/weight_surgery_trace.html
       - name: Smoke test C header, C FFI, and Python SDK
         run: |
           cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
@@ -66,6 +72,8 @@ jobs:
           assert 'func.func @f' in opt_mlir
           assert 'void f(' in cf.compile(src, 'c', 'O1')
           "
+          CASTFORGE_LIB_PATH=target/debug/libcastforge.so \
+            python3 -m unittest discover -s bindings/python/tests -v
 
   macos-smoke:
     name: macOS Smoke Test
@@ -98,6 +106,8 @@ jobs:
           assert 'func.func @f' in opt_mlir
           assert 'void f(' in cf.compile(src, 'c', 'O1')
           "
+          CASTFORGE_LIB_PATH=target/debug/libcastforge.dylib \
+            python3 -m unittest discover -s bindings/python/tests -v
 
   deny:
     name: Advisories & License Policy

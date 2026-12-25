@@ -2,8 +2,9 @@
 //! (`prune-2to4`, `prune-weights`).
 
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, Module, TensorEntry, TensorType, Type, ValueDef, ValueId,
-    format_dense_f32_literal, format_dense_i8_literal, parse_dense_f32_literal,
+    Attribute, BlockId, DType, Dim, Module, ParsedDenseF32, TensorEntry, TensorType, Type,
+    ValueDef, ValueId, format_dense_f32_literal, format_dense_i8_literal,
+    parse_dense_f32_literal_lazy,
 };
 use crate::passes::{Pass, PassResult};
 use crate::stablehlo::StableHloOp;
@@ -75,6 +76,9 @@ impl Pass for ExternalizeWeightsPass {
                                 continue;
                             };
                             format_dense_i8_literal(&q_vals, &tensor_ty.shape)
+                        } else if let Some(splat) = module.tensor_store.resolve_f32_splat(&val_attr)
+                        {
+                            format!("{splat:?}")
                         } else {
                             let Some(f_vals) =
                                 module.tensor_store.resolve_f32_attr(&val_attr, num_elems)
@@ -96,7 +100,7 @@ impl Pass for ExternalizeWeightsPass {
                     if num_elems < self.min_elements {
                         continue;
                     }
-                    let Some(vals) = parse_dense_f32_literal(raw_literal, num_elems) else {
+                    let Some(parsed) = parse_dense_f32_literal_lazy(raw_literal, num_elems) else {
                         continue;
                     };
                     let base_key = module.values[val_id]
@@ -110,11 +114,15 @@ impl Pass for ExternalizeWeightsPass {
                         suffix += 1;
                     }
                     claimed_keys.insert(key.clone());
-                    module.tensor_store.insert(TensorEntry::from_f32(
-                        key.clone(),
-                        tensor_ty.clone(),
-                        vals,
-                    ));
+                    let entry = match parsed {
+                        ParsedDenseF32::Splat(val) => {
+                            TensorEntry::from_splat_f32(key.clone(), tensor_ty.clone(), val)
+                        }
+                        ParsedDenseF32::Dense(vals) => {
+                            TensorEntry::from_f32(key.clone(), tensor_ty.clone(), vals)
+                        }
+                    };
+                    module.tensor_store.try_insert(entry)?;
                     module.ops[op_id].attributes.insert(
                         "value".to_string(),
                         Attribute::TensorRef { key, ty: tensor_ty },

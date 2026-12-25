@@ -40,7 +40,7 @@ kernels—without linking LLVM or C++.
 - **Symmetric Formats & FFI**: Importers and exporters for MLIR/StableHLO, ONNX-JSON, GGUF v2/v3,
   SafeTensors, and HF `config.json`, plus a panic-safe C ABI
   ([`include/castforge.h`](include/castforge.h)) and zero-dependency Python SDK
-  ([`bindings/python/castforge.py`](bindings/python/castforge.py)).
+  ([`bindings/python/`](bindings/python/)).
 
 ## Architecture
 
@@ -96,20 +96,22 @@ cargo run --bin castforge -- list-passes --tree
 <details>
 <summary><strong>Python SDK & C ABI Example</strong></summary>
 
-Build the C-ABI library with `cargo build -p castforge-capi --release`, then call it from Python
-using [`bindings/python/castforge.py`](bindings/python/castforge.py) or link directly against
+Install a release wheel with `pip install castforge`, or build locally with
+`cargo build -p castforge-capi --release && pip install --no-build-isolation bindings/python`,
+using [`bindings/python/`](bindings/python/) or linking directly against
 [`include/castforge.h`](include/castforge.h):
 
 ```python
 from pathlib import Path
-from castforge import CastForge
+from castforge import CastForge, TargetConfig
 
-cf = CastForge()  # loads libcastforge.so / libcastforge.dylib or CASTFORGE_LIB_PATH
+cf = CastForge()  # loads bundled libcastforge or CASTFORGE_LIB_PATH
 mlir = Path("examples/llama_block.mlir").read_text()
 
 optimized_mlir, telemetry = cf.optimize(mlir, pipeline="O2")
-rust_code = cf.compile(mlir, target="rust", pipeline="O3")
-print(f"ABI v{cf.abi_version()} | passes run: {len(telemetry)} | emitted {len(rust_code)} bytes")
+c_code = cf.compile(mlir, target="c", pipeline="O3", arch="x86_64-avx2")
+report = cf.inspect(mlir, pipeline="O2")
+print(f"ABI v{cf.abi_version()} | ops: {report['total_ops']} | emitted {len(c_code)} bytes")
 ```
 
 </details>
@@ -193,7 +195,7 @@ CastForge/
 │   ├── castforge-serving/ # Forbids unsafe; opt-in KV-cache codecs & AES-GCM/HKDF utils
 │   └── castforge-capi/    # Standalone C-ABI shared/static library (`cdylib` / `staticlib`)
 ├── include/               # C/C++ header (`castforge.h`)
-├── bindings/python/       # Zero-dependency Python ctypes SDK (`castforge.py`)
+├── bindings/python/       # Installable zero-dependency Python ctypes SDK (`castforge`)
 ├── config/                # Pass catalog (`passes.toml`) & hardware profiles (`targets.toml`)
 ├── docs/                  # Architecture (`DESIGN.md`) and pass reference (`PASSES.md`)
 ├── examples/              # Sample `.mlir` workloads and pipeline configs

@@ -7,9 +7,11 @@ use crate::codegen::targets::loop_emit::{
     target_type_name,
 };
 use crate::codegen::{
-    CodegenTarget, LoopDType, TargetConfig, create_secure_temp_dir, format_c_f32,
-    generate_code_with_config, lower_to_loop_ir, matmul_dims_ex, run_command_with_timeout,
-    sanitize_ident, tensor_len, tensor_shape_dims, value_ident,
+    CodegenTarget, FusedAttentionParams, FusedGatedMlpParams, LoopDType, TargetConfig,
+    create_secure_temp_dir, format_c_f32, fused_attention_params, fused_gated_mlp_params,
+    generate_code_with_config, lower_to_loop_ir, matmul_dims_ex, parse_fused_loop_chain_steps,
+    resolve_fused_loop_args, run_command_with_timeout, sanitize_ident, tensor_len,
+    tensor_shape_dims, value_ident,
 };
 use crate::ir::{LoopModule, Module, Payload, Translator, ValueId};
 use anyhow::{Context, Result, bail};
@@ -34,33 +36,14 @@ pub(super) fn emit_c_fused_attention(
     let q = value_ident(module, q_id, names, counter);
     let k = value_ident(module, k_id, names, counter);
     let v = value_ident(module, v_id, names, counter);
-    let q_dims = module.values[q_id]
-        .ty
-        .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
-    let v_dims = module.values[v_id]
-        .ty
-        .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
-    let seq_q = *q_dims.first().unwrap_or(&1);
-    let d_k = *q_dims.get(1).unwrap_or(&1);
-    let seq_kv = *v_dims.first().unwrap_or(&1);
-    let d_v = *v_dims.get(1).unwrap_or(&1);
-    let scale = match op.attributes.get("scale") {
-        Some(crate::ir::Attribute::Float(f)) => *f as f32,
-        _ => 1.0_f32,
-    };
-    let k_transposed = op
-        .attributes
-        .get("k_transposed")
-        .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
-    let k_idx = if k_transposed {
-        format!("c * {d_k} + kd")
-    } else {
-        format!("kd * {seq_kv} + c")
-    };
+    let FusedAttentionParams {
+        seq_q,
+        d_k,
+        seq_kv,
+        d_v,
+        scale,
+        k_idx,
+    } = fused_attention_params(module, op, q_id, v_id);
     let mask_info = op.operands.get(3).map(|&mask_id| {
         let m_ident = value_ident(module, mask_id, names, counter);
         let m_len = tensor_len(module, mask_id).max(1);
@@ -131,35 +114,14 @@ pub(super) fn emit_c_fused_loop_chain(
             c_idx(module, v, res_len, &n, "i")
         })
         .collect();
-    let specs: Vec<&str> = steps_str.split(';').filter(|s| !s.is_empty()).collect();
+    let steps = parse_fused_loop_chain_steps(steps_str, true);
     writeln!(out, "    for (int i = 0; i < {res_len}; ++i) {{")?;
-    for (idx, spec) in specs.iter().enumerate() {
-        let Some((op_name, rest)) = spec.split_once('(') else {
-            continue;
-        };
-        let args: Vec<String> = rest
-            .trim_end_matches(')')
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(|tok| {
-                let tok = tok.trim();
-                if let Some(step_idx) = tok
-                    .strip_prefix('s')
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|&k| k < idx)
-                {
-                    format!("s{step_idx}")
-                } else {
-                    tok.parse::<usize>()
-                        .ok()
-                        .and_then(|k| ext_exprs.get(k).cloned())
-                        .unwrap_or_else(|| "0.0f".to_string())
-                }
-            })
-            .collect();
+    for step in &steps {
+        let idx = step.index;
+        let args = resolve_fused_loop_args(&step.args, &ext_exprs, "0.0f");
         let a0 = args.first().map(String::as_str).unwrap_or("0.0f");
         let a1 = args.get(1).map(String::as_str).unwrap_or("0.0f");
-        let expr = match op_name.trim() {
+        let expr = match step.op_name {
             "add" => format!("({a0}) + ({a1})"),
             "subtract" => format!("({a0}) - ({a1})"),
             "multiply" => format!("({a0}) * ({a1})"),
@@ -173,7 +135,7 @@ pub(super) fn emit_c_fused_loop_chain(
         };
         writeln!(out, "        float s{idx} = {expr};")?;
     }
-    let last_idx = specs.len().saturating_sub(1);
+    let last_idx = steps.last().map(|s| s.index).unwrap_or(0);
     writeln!(out, "        {res_name}[i] = s{last_idx};")?;
     writeln!(out, "    }}")?;
     Ok(())
@@ -417,29 +379,16 @@ pub(super) fn emit_c_gated_mlp(
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
-    let packed = op
-        .attributes
-        .get("packed_rhs")
-        .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
-    let act = op
-        .attributes
-        .get("activation")
-        .and_then(|a| a.as_str())
-        .unwrap_or("swiglu");
-    let (m, k, wide_n) = matmul_dims_ex(module, x_id, w_id, packed);
-    let n = (wide_n / 2).max(1);
+    let FusedGatedMlpParams {
+        m,
+        k,
+        n,
+        activation: act,
+        w_gate_idx: wg_idx,
+        w_up_idx: wu_idx,
+    } = fused_gated_mlp_params(module, op, x_id, w_id);
     let a = value_ident(module, x_id, names, counter);
     let w = value_ident(module, w_id, names, counter);
-    let wg_idx = if packed {
-        format!("n * {k} + k")
-    } else {
-        format!("k * {wide_n} + n")
-    };
-    let wu_idx = if packed {
-        format!("(n + {n}) * {k} + k")
-    } else {
-        format!("k * {wide_n} + n + {n}")
-    };
     writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
     writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
     writeln!(out, "            float gate = 0.0f;")?;

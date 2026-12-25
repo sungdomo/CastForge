@@ -7,6 +7,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
+use thiserror::Error;
 
 /// Backing storage for a weight/constant tensor in the Weight Plane (`TensorStore`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -15,6 +16,8 @@ pub enum TensorBacking {
     InMemory(Vec<u8>),
     /// In-memory typed F32 values (convenient for pruning, merging, and PTQ quantization).
     F32Data(Vec<f32>),
+    /// Lazy scalar F32 splat stored in O(1) memory regardless of tensor shape.
+    SplatF32(f32),
     /// In-memory quantized I8 values with scale and zero_point.
     QuantizedI8 {
         data: Vec<i8>,
@@ -29,6 +32,20 @@ pub enum TensorBacking {
     },
     /// Unallocated symbolic placeholder (graph-only mode).
     Symbolic,
+}
+
+impl TensorBacking {
+    /// Returns the number of materialized heap bytes held by this backing.
+    /// Lazy backings (`SplatF32`, `ExternalFile`, `Symbolic`) consume `0` budget bytes.
+    pub fn materialized_bytes(&self) -> usize {
+        match self {
+            Self::InMemory(bytes) => bytes.len(),
+            Self::F32Data(vals) => vals.len().saturating_mul(std::mem::size_of::<f32>()),
+            Self::SplatF32(_) => 0,
+            Self::QuantizedI8 { data, .. } => data.len(),
+            Self::ExternalFile { .. } | Self::Symbolic => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,10 +64,112 @@ impl TensorEntry {
         }
     }
 
+    pub fn from_splat_f32(name: impl Into<String>, ty: TensorType, value: f32) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+            backing: TensorBacking::SplatF32(value),
+        }
+    }
+
     pub fn as_f32_slice(&self) -> Option<&[f32]> {
         match &self.backing {
             TensorBacking::F32Data(v) => Some(v.as_slice()),
+            TensorBacking::SplatF32(v) if self.ty.num_elements() == Some(1) => {
+                Some(std::slice::from_ref(v))
+            }
             _ => None,
+        }
+    }
+
+    pub fn as_f32_splat(&self) -> Option<f32> {
+        match &self.backing {
+            TensorBacking::SplatF32(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Decode this tensor entry into a flat `Vec<f32>` according to its backing and dtype.
+    pub fn to_f32_vec(&self) -> Result<Vec<f32>, std::io::Error> {
+        use std::io;
+        let mut expected_len = 1usize;
+        for dim in &self.ty.shape {
+            match dim {
+                Dim::Static(n) if *n >= 0 => {
+                    expected_len = expected_len.checked_mul(*n as usize).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Element count overflow for tensor `{}`", self.name),
+                        )
+                    })?;
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Dynamic or negative shape in tensor `{}`", self.name),
+                    ));
+                }
+            }
+        }
+        match &self.backing {
+            TensorBacking::SplatF32(v) => {
+                let max_elems = TensorType::max_tensor_elements().max(0) as usize;
+                if expected_len > max_elems {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        format!(
+                            "Splat tensor `{}` ({expected_len} elements) exceeds limit \
+                             ({max_elems})",
+                            self.name
+                        ),
+                    ));
+                }
+                Ok(vec![*v; expected_len])
+            }
+            TensorBacking::F32Data(vals) => Ok(vals.clone()),
+            TensorBacking::QuantizedI8 {
+                data,
+                scale,
+                zero_point,
+            } => Ok(data
+                .iter()
+                .map(|&q| (q as i64 - *zero_point) as f32 * *scale)
+                .collect()),
+            TensorBacking::InMemory(bytes) => {
+                TensorStore::decode_raw_bytes_to_f32(bytes, &self.ty.dtype, expected_len)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "Failed to decode tensor `{}` ({:?}, {} bytes) to f32",
+                                self.name,
+                                self.ty.dtype,
+                                bytes.len()
+                            ),
+                        )
+                    })
+            }
+            TensorBacking::ExternalFile {
+                path,
+                offset,
+                length,
+            } => {
+                let slice = TensorStore::read_external_slice(path, *offset, *length)?;
+                TensorStore::decode_raw_bytes_to_f32(&slice, &self.ty.dtype, expected_len)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "Failed to decode external tensor `{}` ({:?}) to f32",
+                                self.name, self.ty.dtype
+                            ),
+                        )
+                    })
+            }
+            TensorBacking::Symbolic => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Cannot decode symbolic tensor `{}` to f32", self.name),
+            )),
         }
     }
 }
@@ -135,17 +254,69 @@ pub fn f32_to_bf16_bits(val: f32) -> u16 {
 /// Maximum number of elements allowed when materializing an inline dense literal.
 pub const MAX_INLINE_DENSE_ELEMENTS: usize = 16_777_216;
 
-/// Parse a flat or nested MLIR dense literal (e.g., `[[1.0, 2.0], [3.0, 4.0]]` or `0.5`)
-/// into a vector of `f32` of length `expected_len` (expanding splats automatically).
-pub fn parse_dense_f32_literal(raw_literal: &str, expected_len: usize) -> Option<Vec<f32>> {
+/// Default cumulative materialized byte budget across all in-memory tensors in a [`TensorStore`]
+/// (256 MiB). Lazy backings (`SplatF32`, `ExternalFile`, `Symbolic`) consume 0 budget bytes.
+pub const DEFAULT_MAX_TENSOR_STORE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Error returned when a [`TensorStore`] insertion would exceed its materialized byte budget.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "TensorStore memory budget exceeded while inserting `{name}`: \
+     requested {requested_bytes} bytes with {current_bytes} bytes used \
+     (limit: {max_bytes} bytes)"
+)]
+pub struct TensorStoreBudgetError {
+    pub name: String,
+    pub current_bytes: usize,
+    pub requested_bytes: usize,
+    pub max_bytes: usize,
+}
+
+/// Result of parsing an inline MLIR `dense<...>` literal without eagerly expanding splats.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedDenseF32 {
+    /// A scalar or single-element splat literal (e.g., `0.0` or `[0.0]`), stored in O(1) memory.
+    Splat(f32),
+    /// An explicit multi-element dense literal.
+    Dense(Vec<f32>),
+}
+
+/// Returns `Some(val)` if `raw_literal` is a scalar splat (`0.0`) or a single-element
+/// bracketed splat (`[0.0]`, `[[0.0]]`).
+pub fn parse_splat_f32_literal(raw_literal: &str) -> Option<f32> {
+    let trimmed = raw_literal.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with('[') {
+        return trimmed.parse::<f32>().ok();
+    }
+    if trimmed.contains(',') {
+        return None;
+    }
+    let inner = trimmed.trim_matches(|c: char| c == '[' || c == ']' || c.is_whitespace());
+    if inner.is_empty() {
+        return None;
+    }
+    inner.parse::<f32>().ok()
+}
+
+/// Parse a flat or nested MLIR dense literal without eagerly expanding splats.
+///
+/// Returns `ParsedDenseF32::Splat(val)` for scalar literals (`0.0`) or single-element
+/// bracketed literals (`[0.0]`), and `ParsedDenseF32::Dense(vals)` for explicit multi-element
+/// literals. Returns `None` if `expected_len > MAX_INLINE_DENSE_ELEMENTS` or parsing fails.
+pub fn parse_dense_f32_literal_lazy(
+    raw_literal: &str,
+    expected_len: usize,
+) -> Option<ParsedDenseF32> {
     if expected_len > MAX_INLINE_DENSE_ELEMENTS {
         return None;
     }
-    let trimmed = raw_literal.trim();
-    if !trimmed.starts_with('[') {
-        let val = trimmed.parse::<f32>().ok()?;
-        return Some(vec![val; expected_len.max(1)]);
+    if let Some(val) = parse_splat_f32_literal(raw_literal) {
+        return Some(ParsedDenseF32::Splat(val));
     }
+    let trimmed = raw_literal.trim();
     let mut vals = Vec::new();
     let cleaned: String = trimmed
         .chars()
@@ -154,13 +325,25 @@ pub fn parse_dense_f32_literal(raw_literal: &str, expected_len: usize) -> Option
     for tok in cleaned.split(',') {
         let tok = tok.trim();
         if !tok.is_empty() {
+            if vals.len() >= MAX_INLINE_DENSE_ELEMENTS {
+                return None;
+            }
             vals.push(tok.parse::<f32>().ok()?);
         }
     }
-    if vals.len() == 1 && expected_len > 1 {
-        return Some(vec![vals[0]; expected_len]);
+    if vals.len() == 1 {
+        return Some(ParsedDenseF32::Splat(vals[0]));
     }
-    Some(vals)
+    Some(ParsedDenseF32::Dense(vals))
+}
+
+/// Parse a flat or nested MLIR dense literal (e.g., `[[1.0, 2.0], [3.0, 4.0]]` or `0.5`)
+/// into a vector of `f32` of length `expected_len` (expanding splats automatically).
+pub fn parse_dense_f32_literal(raw_literal: &str, expected_len: usize) -> Option<Vec<f32>> {
+    match parse_dense_f32_literal_lazy(raw_literal, expected_len)? {
+        ParsedDenseF32::Splat(val) => Some(vec![val; expected_len.max(1)]),
+        ParsedDenseF32::Dense(vals) => Some(vals),
+    }
 }
 
 fn format_nd_slice<T, F>(values: &[T], dims: &[usize], fmt_elem: &F) -> String
@@ -236,11 +419,44 @@ pub fn format_dense_i8_literal(values: &[i8], shape: &[Dim]) -> String {
     }
 }
 
+fn default_max_tensor_store_bytes() -> usize {
+    DEFAULT_MAX_TENSOR_STORE_BYTES
+}
+
+fn is_default_max_tensor_store_bytes(val: &usize) -> bool {
+    *val == DEFAULT_MAX_TENSOR_STORE_BYTES
+}
+
+fn default_bytes_dirty() -> bool {
+    true
+}
+
 /// The Weight Plane of CastForge's Dual-Plane IR.
 /// Holds weight buffers or lazy external file references alongside the SSA Compute Graph.
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TensorStore {
     pub(crate) entries: Arc<IndexMap<String, TensorEntry>>,
+    #[serde(
+        default = "default_max_tensor_store_bytes",
+        skip_serializing_if = "is_default_max_tensor_store_bytes"
+    )]
+    max_bytes: usize,
+    #[serde(skip)]
+    materialized_bytes: usize,
+    #[serde(skip, default = "default_bytes_dirty")]
+    bytes_dirty: bool,
+}
+
+impl Default for TensorStore {
+    fn default() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_TENSOR_STORE_BYTES)
+    }
+}
+
+impl PartialEq for TensorStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries && self.max_bytes == other.max_bytes
+    }
 }
 
 impl TensorStore {
@@ -248,8 +464,90 @@ impl TensorStore {
         Self::default()
     }
 
-    pub fn insert(&mut self, entry: TensorEntry) {
+    /// Creates an empty [`TensorStore`] with a custom aggregate materialized byte budget.
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            entries: Arc::new(IndexMap::new()),
+            max_bytes,
+            materialized_bytes: 0,
+            bytes_dirty: false,
+        }
+    }
+
+    /// Returns the configured aggregate materialized byte budget.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Updates the aggregate materialized byte budget.
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+    }
+
+    fn compute_materialized_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .map(|e| e.backing.materialized_bytes())
+            .fold(0usize, usize::saturating_add)
+    }
+
+    fn refresh_materialized_bytes(&mut self) {
+        if self.bytes_dirty {
+            self.materialized_bytes = self.compute_materialized_bytes();
+            self.bytes_dirty = false;
+        }
+    }
+
+    /// Returns the total materialized heap bytes currently stored across all entries.
+    pub fn materialized_bytes(&self) -> usize {
+        if self.bytes_dirty {
+            self.compute_materialized_bytes()
+        } else {
+            self.materialized_bytes
+        }
+    }
+
+    /// Returns the remaining materialized byte budget before insertions fail.
+    pub fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.materialized_bytes())
+    }
+
+    /// Inserts `entry` if doing so stays within [`Self::max_bytes`], returning a
+    /// [`TensorStoreBudgetError`] without mutating the store if the budget would be exceeded.
+    pub fn try_insert(&mut self, entry: TensorEntry) -> Result<(), TensorStoreBudgetError> {
+        self.refresh_materialized_bytes();
+        let old_bytes = self
+            .entries
+            .get(&entry.name)
+            .map_or(0, |e| e.backing.materialized_bytes());
+        let new_bytes = entry.backing.materialized_bytes();
+        let projected = self
+            .materialized_bytes
+            .saturating_sub(old_bytes)
+            .checked_add(new_bytes);
+        let Some(next_total) = projected.filter(|&total| total <= self.max_bytes) else {
+            return Err(TensorStoreBudgetError {
+                name: entry.name,
+                current_bytes: self.materialized_bytes,
+                requested_bytes: new_bytes,
+                max_bytes: self.max_bytes,
+            });
+        };
         Arc::make_mut(&mut self.entries).insert(entry.name.clone(), entry);
+        self.materialized_bytes = next_total;
+        Ok(())
+    }
+
+    pub fn insert(&mut self, entry: TensorEntry) {
+        let new_bytes = entry.backing.materialized_bytes();
+        let old = Arc::make_mut(&mut self.entries).insert(entry.name.clone(), entry);
+        if !self.bytes_dirty {
+            let old_bytes = old.map_or(0, |e| e.backing.materialized_bytes());
+            self.materialized_bytes = self
+                .materialized_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&TensorEntry> {
@@ -257,11 +555,20 @@ impl TensorStore {
     }
 
     pub fn get_mut(&mut self, name: &str) -> Option<&mut TensorEntry> {
+        self.bytes_dirty = true;
         Arc::make_mut(&mut self.entries).get_mut(name)
     }
 
     pub fn remove(&mut self, name: &str) -> Option<TensorEntry> {
-        Arc::make_mut(&mut self.entries).shift_remove(name)
+        let removed = Arc::make_mut(&mut self.entries).shift_remove(name);
+        if !self.bytes_dirty
+            && let Some(ref entry) = removed
+        {
+            self.materialized_bytes = self
+                .materialized_bytes
+                .saturating_sub(entry.backing.materialized_bytes());
+        }
+        removed
     }
 
     pub fn rename_key(&mut self, old_name: &str, new_name: String) {
@@ -271,7 +578,14 @@ impl TensorStore {
         let entries = Arc::make_mut(&mut self.entries);
         if let Some(mut entry) = entries.shift_remove(old_name) {
             entry.name = new_name.clone();
-            entries.insert(new_name, entry);
+            let replaced = entries.insert(new_name, entry);
+            if !self.bytes_dirty
+                && let Some(old_target) = replaced
+            {
+                self.materialized_bytes = self
+                    .materialized_bytes
+                    .saturating_sub(old_target.backing.materialized_bytes());
+            }
         }
     }
 
@@ -288,8 +602,16 @@ impl TensorStore {
         match old_attr {
             Attribute::TensorRef { key, .. } => {
                 if let Some(entry) = Arc::make_mut(&mut self.entries).get_mut(key) {
+                    let old_bytes = entry.backing.materialized_bytes();
                     entry.ty = new_ty.clone();
                     entry.backing = TensorBacking::F32Data(new_vals);
+                    let new_bytes = entry.backing.materialized_bytes();
+                    if !self.bytes_dirty {
+                        self.materialized_bytes = self
+                            .materialized_bytes
+                            .saturating_sub(old_bytes)
+                            .saturating_add(new_bytes);
+                    }
                 }
                 Attribute::TensorRef {
                     key: key.clone(),
@@ -301,8 +623,16 @@ impl TensorStore {
                 if let Some(name) = ssa_name
                     && let Some(entry) = Arc::make_mut(&mut self.entries).get_mut(name)
                 {
+                    let old_bytes = entry.backing.materialized_bytes();
                     entry.ty = new_ty.clone();
                     entry.backing = TensorBacking::F32Data(new_vals);
+                    let new_bytes = entry.backing.materialized_bytes();
+                    if !self.bytes_dirty {
+                        self.materialized_bytes = self
+                            .materialized_bytes
+                            .saturating_sub(old_bytes)
+                            .saturating_add(new_bytes);
+                    }
                 }
                 Attribute::DenseElements {
                     ty: new_ty,
@@ -337,17 +667,40 @@ struct SafeTensorEntryHeader {
 }
 
 impl TensorStore {
+    /// Returns `Some(val)` if `attr` resolves to a scalar/lazy splat `f32` without materializing
+    /// a dense vector.
+    pub fn resolve_f32_splat(&self, attr: &Attribute) -> Option<f32> {
+        match attr {
+            Attribute::DenseElements { raw_literal, .. } => parse_splat_f32_literal(raw_literal),
+            Attribute::TensorRef { key, .. } => self.get(key).and_then(TensorEntry::as_f32_splat),
+            Attribute::Float(f) => Some(*f as f32),
+            Attribute::Int(i) => Some(*i as f32),
+            _ => None,
+        }
+    }
+
     /// Resolve `f32` values from either an inline `DenseElements` literal or a `TensorRef`
     /// (`dense_resource<key>`) stored inside this `TensorStore`.
     pub fn resolve_f32_attr(&self, attr: &Attribute, expected_len: usize) -> Option<Vec<f32>> {
         match attr {
             Attribute::DenseElements { raw_literal, .. } => {
+                let byte_len = expected_len.saturating_mul(std::mem::size_of::<f32>());
+                if byte_len > self.max_bytes {
+                    return None;
+                }
                 parse_dense_f32_literal(raw_literal, expected_len)
             }
             Attribute::TensorRef { key, .. } => {
                 let entry = self.get(key)?;
                 match &entry.backing {
                     TensorBacking::F32Data(vals) => Some(vals.clone()),
+                    TensorBacking::SplatF32(val) => {
+                        let byte_len = expected_len.saturating_mul(std::mem::size_of::<f32>());
+                        if expected_len > MAX_INLINE_DENSE_ELEMENTS || byte_len > self.max_bytes {
+                            return None;
+                        }
+                        Some(vec![*val; expected_len.max(1)])
+                    }
                     TensorBacking::QuantizedI8 {
                         data,
                         scale,
@@ -502,6 +855,13 @@ impl TensorStore {
                 let entry = self.get(key)?;
                 match &entry.backing {
                     TensorBacking::QuantizedI8 { data, .. } => Some(data.clone()),
+                    TensorBacking::SplatF32(val) => {
+                        if expected_len > MAX_INLINE_DENSE_ELEMENTS || expected_len > self.max_bytes
+                        {
+                            return None;
+                        }
+                        Some(vec![*val as i8; expected_len.max(1)])
+                    }
                     TensorBacking::InMemory(bytes) if bytes.len() == expected_len => {
                         Some(bytes.iter().map(|&b| b as i8).collect())
                     }
@@ -509,6 +869,9 @@ impl TensorStore {
                 }
             }
             Attribute::DenseElements { raw_literal, .. } => {
+                if expected_len > self.max_bytes {
+                    return None;
+                }
                 parse_dense_f32_literal(raw_literal, expected_len)
                     .map(|v| v.into_iter().map(|x| x as i8).collect())
             }
@@ -635,6 +998,74 @@ impl TensorStore {
                         },
                     );
                 }
+                TensorBacking::SplatF32(val) => {
+                    let count = shape
+                        .iter()
+                        .copied()
+                        .try_fold(1usize, usize::checked_mul)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("Splat tensor `{name}` shape overflows element count"),
+                            )
+                        })?;
+                    let elem_bytes = match entry.ty.dtype {
+                        DType::F16 | DType::BF16 => 2usize,
+                        _ => 4usize,
+                    };
+                    let needed_bytes = count.checked_mul(elem_bytes).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("Splat tensor `{name}` byte size overflow"),
+                        )
+                    })?;
+                    if count > MAX_INLINE_DENSE_ELEMENTS
+                        || data_buf.len().saturating_add(needed_bytes) > self.max_bytes
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            format!(
+                                "Splat tensor `{name}` ({needed_bytes} bytes) exceeds \
+                                 TensorStore serialization budget ({} bytes)",
+                                self.max_bytes
+                            ),
+                        ));
+                    }
+                    let dtype_str = match entry.ty.dtype {
+                        DType::F16 => {
+                            let bytes = f32_to_f16_bits(*val).to_le_bytes();
+                            for _ in 0..count {
+                                data_buf.extend_from_slice(&bytes);
+                            }
+                            "F16"
+                        }
+                        DType::BF16 => {
+                            let bytes = f32_to_bf16_bits(*val).to_le_bytes();
+                            for _ in 0..count {
+                                data_buf.extend_from_slice(&bytes);
+                            }
+                            "BF16"
+                        }
+                        _ => {
+                            let bytes = val.to_le_bytes();
+                            for _ in 0..count {
+                                data_buf.extend_from_slice(&bytes);
+                            }
+                            "F32"
+                        }
+                    };
+                    let end = data_buf.len();
+                    headers.insert(
+                        name.clone(),
+                        SafeTensorEntryHeader {
+                            dtype: dtype_str.to_string(),
+                            shape,
+                            data_offsets: [start, end],
+                            scale: None,
+                            zero_point: None,
+                        },
+                    );
+                }
                 TensorBacking::Symbolic => {}
             }
         }
@@ -739,10 +1170,32 @@ impl TensorStore {
                         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                         .collect();
                     let ty = TensorType::new(shape, DType::F32);
-                    self.insert(TensorEntry::from_f32(name, ty, vals));
+                    self.try_insert(TensorEntry::from_f32(name, ty, vals))
+                        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
                     loaded += 1;
                 }
                 "F16" => {
+                    let out_bytes = (slice.len() / 2).checked_mul(4).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            format!("Decoded F16 tensor `{name}` size overflows usize"),
+                        )
+                    })?;
+                    let old_bytes = self
+                        .entries
+                        .get(&name)
+                        .map_or(0, |e| e.backing.materialized_bytes());
+                    let used = self.materialized_bytes();
+                    if used.saturating_sub(old_bytes).saturating_add(out_bytes) > self.max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            format!(
+                                "TensorStore memory budget exceeded loading F16 `{name}` \
+                                 ({out_bytes} B > {} B remaining)",
+                                self.remaining_bytes().saturating_add(old_bytes)
+                            ),
+                        ));
+                    }
                     let vals: Vec<f32> = slice
                         .as_chunks::<2>()
                         .0
@@ -750,10 +1203,32 @@ impl TensorStore {
                         .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
                         .collect();
                     let ty = TensorType::new(shape, DType::F16);
-                    self.insert(TensorEntry::from_f32(name, ty, vals));
+                    self.try_insert(TensorEntry::from_f32(name, ty, vals))
+                        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
                     loaded += 1;
                 }
                 "BF16" => {
+                    let out_bytes = (slice.len() / 2).checked_mul(4).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            format!("Decoded BF16 tensor `{name}` size overflows usize"),
+                        )
+                    })?;
+                    let old_bytes = self
+                        .entries
+                        .get(&name)
+                        .map_or(0, |e| e.backing.materialized_bytes());
+                    let used = self.materialized_bytes();
+                    if used.saturating_sub(old_bytes).saturating_add(out_bytes) > self.max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            format!(
+                                "TensorStore memory budget exceeded loading BF16 `{name}` \
+                                 ({out_bytes} B > {} B remaining)",
+                                self.remaining_bytes().saturating_add(old_bytes)
+                            ),
+                        ));
+                    }
                     let vals: Vec<f32> = slice
                         .as_chunks::<2>()
                         .0
@@ -761,7 +1236,8 @@ impl TensorStore {
                         .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
                         .collect();
                     let ty = TensorType::new(shape, DType::BF16);
-                    self.insert(TensorEntry::from_f32(name, ty, vals));
+                    self.try_insert(TensorEntry::from_f32(name, ty, vals))
+                        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
                     loaded += 1;
                 }
                 "I8" => {
@@ -782,7 +1258,7 @@ impl TensorStore {
                         DType::I8
                     };
                     let ty = TensorType::new(shape, dtype);
-                    self.insert(TensorEntry {
+                    self.try_insert(TensorEntry {
                         name,
                         ty,
                         backing: TensorBacking::QuantizedI8 {
@@ -790,17 +1266,19 @@ impl TensorStore {
                             scale,
                             zero_point: zp,
                         },
-                    });
+                    })
+                    .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
                     loaded += 1;
                 }
                 _ => {
                     let parsed_dtype = parse_safetensors_dtype(&hdr.dtype)?;
                     let ty = TensorType::new(shape, parsed_dtype);
-                    self.insert(TensorEntry {
+                    self.try_insert(TensorEntry {
                         name,
                         ty,
                         backing: TensorBacking::InMemory(slice.to_vec()),
-                    });
+                    })
+                    .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
                     loaded += 1;
                 }
             }
@@ -911,6 +1389,185 @@ impl TensorStore {
         }
         Ok(count)
     }
+
+    /// Returns `true` if `path` refers to a HuggingFace sharded SafeTensors index manifest
+    /// (`*.safetensors.index.json`, case-insensitive).
+    pub fn is_safetensors_index_path(path: impl AsRef<std::path::Path>) -> bool {
+        path.as_ref()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".safetensors.index.json")
+    }
+
+    /// Lazily indexes a HuggingFace `model.safetensors.index.json` manifest by deduplicating
+    /// shard filenames from `weight_map`, validating every shard resolves inside the checkpoint
+    /// directory, verifying every mapped tensor key exists in its declared shard header, and
+    /// registering `TensorBacking::ExternalFile` descriptors without reading weight payloads.
+    pub fn load_safetensors_index_lazy_file(
+        &mut self,
+        index_path: impl AsRef<std::path::Path>,
+    ) -> Result<usize, std::io::Error> {
+        use std::io;
+        let index_ref = index_path.as_ref();
+        let raw_json = std::fs::read_to_string(index_ref).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "Failed to read SafeTensors index `{}`: {e}",
+                    index_ref.display()
+                ),
+            )
+        })?;
+        let manifest: SafeTensorsIndexFile = serde_json::from_str(&raw_json).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Failed to parse SafeTensors index `{}`: {e}",
+                    index_ref.display()
+                ),
+            )
+        })?;
+
+        let raw_base = index_ref
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let canonical_base = std::fs::canonicalize(raw_base).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "Failed to resolve checkpoint directory `{}`: {e}",
+                    raw_base.display()
+                ),
+            )
+        })?;
+
+        if manifest.weight_map.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "SafeTensors index `{}` has an empty `weight_map`",
+                    index_ref.display()
+                ),
+            ));
+        }
+
+        let mut shards: IndexMap<String, (PathBuf, Vec<String>)> = IndexMap::new();
+        for (tensor_key, shard_name) in manifest.weight_map {
+            if let Some((_, keys)) = shards.get_mut(&shard_name) {
+                keys.push(tensor_key);
+            } else {
+                let resolved = resolve_shard_path(&canonical_base, &shard_name)?;
+                shards.insert(shard_name, (resolved, vec![tensor_key]));
+            }
+        }
+
+        let mut staged: Vec<TensorEntry> = Vec::new();
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (shard_name, (shard_path, expected_keys)) in shards {
+            let mut shard_store = TensorStore::new();
+            shard_store
+                .load_safetensors_lazy_file(&shard_path)
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("Failed to index SafeTensors shard `{shard_name}`: {e}"),
+                    )
+                })?;
+            for key in expected_keys {
+                if !seen_keys.insert(key.clone()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Duplicate tensor `{key}` mapped across multiple SafeTensors shards"
+                        ),
+                    ));
+                }
+                let Some(entry) = shard_store.get(&key) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Tensor `{key}` mapped to shard `{shard_name}` \
+                             was not found in shard header"
+                        ),
+                    ));
+                };
+                staged.push(entry.clone());
+            }
+        }
+
+        let count = staged.len();
+        for entry in staged {
+            self.insert(entry);
+        }
+        Ok(count)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SafeTensorsIndexFile {
+    weight_map: IndexMap<String, String>,
+}
+
+fn resolve_shard_path(
+    canonical_base: &std::path::Path,
+    shard_name: &str,
+) -> std::io::Result<PathBuf> {
+    use std::io;
+    use std::path::{Component, Path};
+
+    if shard_name.is_empty() || shard_name.contains('\\') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid shard path `{shard_name}` in SafeTensors index"),
+        ));
+    }
+    let rel = Path::new(shard_name);
+    if rel.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Shard path `{shard_name}` must be relative to the checkpoint directory"),
+        ));
+    }
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Shard path `{shard_name}` escapes checkpoint directory via traversal"),
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid shard path `{shard_name}` in SafeTensors index"),
+        ));
+    }
+    let candidate = canonical_base.join(rel);
+    let canonical_shard = std::fs::canonicalize(&candidate).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("Missing or unreadable SafeTensors shard `{shard_name}`: {e}"),
+        )
+    })?;
+    if !canonical_shard.starts_with(canonical_base) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Shard path `{shard_name}` resolves outside checkpoint directory"),
+        ));
+    }
+    if !canonical_shard.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Shard path `{shard_name}` is not a regular file"),
+        ));
+    }
+    Ok(canonical_shard)
 }
 
 fn check_no_overlapping_ranges(ranges: &mut [(usize, usize, String)]) -> std::io::Result<()> {
@@ -1075,6 +1732,576 @@ fn parse_safetensors_header_map(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Decoded numeric tensor `(name, shape, values)` loaded from a `.safetensors` container.
+pub type NamedF32Tensor = (String, Vec<usize>, Vec<f32>);
+
+/// Decodes all tensors from raw `.safetensors` bytes into `(name, shape, values)` tuples in
+/// header order.
+pub fn load_safetensors_f32_bytes(bytes: &[u8]) -> Result<Vec<NamedF32Tensor>, std::io::Error> {
+    let store = TensorStore::from_safetensors_bytes(bytes)?;
+    extract_safetensors_inputs(&store)
+}
+
+/// Loads a `.safetensors` file via [`TensorStore::load_safetensors_file`] and decodes each
+/// tensor into `(name, shape, values)` tuples in header order.
+pub fn load_safetensors_f32_file(
+    path: impl AsRef<std::path::Path>,
+) -> Result<Vec<NamedF32Tensor>, std::io::Error> {
+    let mut store = TensorStore::new();
+    store.load_safetensors_file(path)?;
+    extract_safetensors_inputs(&store)
+}
+
+fn extract_safetensors_inputs(store: &TensorStore) -> Result<Vec<NamedF32Tensor>, std::io::Error> {
+    let mut out = Vec::with_capacity(store.len());
+    for (name, entry) in store.iter() {
+        let mut shape = Vec::with_capacity(entry.ty.shape.len());
+        for dim in &entry.ty.shape {
+            match dim {
+                Dim::Static(n) if *n >= 0 => shape.push(*n as usize),
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Non-static shape in SafeTensors tensor `{name}`"),
+                    ));
+                }
+            }
+        }
+        let vals = entry.to_f32_vec()?;
+        out.push((name.clone(), shape, vals));
+    }
+    Ok(out)
+}
+
+const NPY_MAGIC: &[u8; 6] = b"\x93NUMPY";
+const MAX_NPY_HEADER_LEN: usize = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NpyEndian {
+    Little,
+    Big,
+    Native,
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NpyScalarKind {
+    F16,
+    F32,
+    F64,
+    I8,
+    U8,
+    Bool,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+}
+
+impl NpyScalarKind {
+    fn elem_bytes(self) -> usize {
+        match self {
+            Self::I8 | Self::U8 | Self::Bool => 1,
+            Self::F16 | Self::I16 | Self::U16 => 2,
+            Self::F32 | Self::I32 | Self::U32 => 4,
+            Self::F64 | Self::I64 | Self::U64 => 8,
+        }
+    }
+}
+
+struct NpyHeader {
+    endian: NpyEndian,
+    kind: NpyScalarKind,
+    fortran_order: bool,
+    shape: Vec<usize>,
+}
+
+/// Loads a NumPy `.npy` (v1.0 or v2.0) file from disk and decodes numeric elements to `Vec<f32>`.
+pub fn load_npy_f32_file(
+    path: impl AsRef<std::path::Path>,
+) -> Result<(Vec<usize>, Vec<f32>), std::io::Error> {
+    use std::io;
+    let path_ref = path.as_ref();
+    let max_file_bytes =
+        (DEFAULT_MAX_TENSOR_STORE_BYTES as u64).saturating_add(MAX_NPY_HEADER_LEN as u64 + 16);
+    let file_len = std::fs::metadata(path_ref)?.len();
+    if file_len > max_file_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!(
+                ".npy file `{}` ({file_len} B) exceeds maximum allowed size ({max_file_bytes} B)",
+                path_ref.display()
+            ),
+        ));
+    }
+    let bytes = std::fs::read(path_ref)?;
+    load_npy_f32_bytes(&bytes)
+}
+
+/// Parses a NumPy `.npy` (v1.0 or v2.0) byte buffer and decodes numeric elements to `Vec<f32>`.
+///
+/// Rejects unsupported `.npy` versions, malformed headers, Fortran-order arrays, unsupported
+/// dtypes, oversized shapes, and payload length mismatches.
+pub fn load_npy_f32_bytes(bytes: &[u8]) -> Result<(Vec<usize>, Vec<f32>), std::io::Error> {
+    use std::io;
+    if bytes.len() < 10 || &bytes[0..6] != NPY_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid .npy file: missing \\x93NUMPY magic header",
+        ));
+    }
+    let major = bytes[6];
+    let minor = bytes[7];
+    let (header_start, header_len) = match (major, minor) {
+        (1, 0) => {
+            let len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+            (10usize, len)
+        }
+        (2, 0) => {
+            if bytes.len() < 12 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Truncated .npy v2.0 header",
+                ));
+            }
+            let len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            (12usize, len)
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported .npy version {major}.{minor} (expected 1.0 or 2.0)"),
+            ));
+        }
+    };
+    if header_len == 0 || header_len > MAX_NPY_HEADER_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid .npy header length {header_len}"),
+        ));
+    }
+    let data_start = header_start
+        .checked_add(header_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, ".npy header length overflow"))?;
+    if data_start > bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Truncated .npy header payload",
+        ));
+    }
+    let header_str = std::str::from_utf8(&bytes[header_start..data_start]).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid UTF-8 in .npy header: {e}"),
+        )
+    })?;
+    let header = parse_npy_header_dict(header_str)?;
+    if header.fortran_order {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Fortran-order .npy arrays are not supported",
+        ));
+    }
+    let mut elem_prod_i64 = 1i64;
+    let mut total_elems = 1usize;
+    for &d in &header.shape {
+        let di = i64::try_from(d).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Dimension {d} overflows i64 in .npy header"),
+            )
+        })?;
+        elem_prod_i64 = elem_prod_i64.checked_mul(di.max(1)).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, ".npy shape product overflow")
+        })?;
+        if elem_prod_i64 > TensorType::max_tensor_elements() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ".npy tensor exceeds max element limit",
+            ));
+        }
+        total_elems = total_elems.checked_mul(d).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, ".npy element count overflow")
+        })?;
+    }
+    let expected_bytes = total_elems
+        .checked_mul(header.kind.elem_bytes())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, ".npy byte length overflow"))?;
+    let payload = &bytes[data_start..];
+    if payload.len() != expected_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                ".npy payload byte length {} does not match expected {}",
+                payload.len(),
+                expected_bytes
+            ),
+        ));
+    }
+    let vals = decode_npy_payload(payload, header.kind, header.endian);
+    Ok((header.shape, vals))
+}
+
+fn parse_npy_header_dict(raw: &str) -> Result<NpyHeader, std::io::Error> {
+    use std::io;
+    let s = raw.trim();
+    if !s.starts_with('{') || !s.ends_with('}') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Malformed .npy header: expected Python dict literal",
+        ));
+    }
+    let mut cur = &s[1..s.len() - 1];
+    let mut descr: Option<String> = None;
+    let mut fortran_order: Option<bool> = None;
+    let mut shape: Option<Vec<usize>> = None;
+
+    loop {
+        cur = cur.trim_start();
+        if cur.is_empty() {
+            break;
+        }
+        let (key, rest) = parse_py_quoted_str(cur)?;
+        cur = rest.trim_start();
+        cur = cur.strip_prefix(':').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Malformed .npy header: missing `:` after key `{key}`"),
+            )
+        })?;
+        cur = cur.trim_start();
+        match key.as_str() {
+            "descr" => {
+                if descr.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Duplicate `descr` key in .npy header",
+                    ));
+                }
+                let (val, rest) = parse_py_quoted_str(cur)?;
+                descr = Some(val);
+                cur = rest;
+            }
+            "fortran_order" => {
+                if fortran_order.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Duplicate `fortran_order` key in .npy header",
+                    ));
+                }
+                if let Some(rest) = cur.strip_prefix("True") {
+                    fortran_order = Some(true);
+                    cur = rest;
+                } else if let Some(rest) = cur.strip_prefix("False") {
+                    fortran_order = Some(false);
+                    cur = rest;
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Malformed .npy header: expected True/False for `fortran_order`",
+                    ));
+                }
+            }
+            "shape" => {
+                if shape.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Duplicate `shape` key in .npy header",
+                    ));
+                }
+                let (dims, rest) = parse_py_shape_tuple(cur)?;
+                shape = Some(dims);
+                cur = rest;
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Unsupported key `{other}` in .npy header"),
+                ));
+            }
+        }
+        cur = cur.trim_start();
+        if let Some(rest) = cur.strip_prefix(',') {
+            cur = rest;
+        } else if !cur.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Malformed .npy header: expected `,` between dict entries",
+            ));
+        }
+    }
+
+    let descr_str = descr.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "Missing `descr` in .npy header")
+    })?;
+    let fortran_val = fortran_order.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Missing `fortran_order` in .npy header",
+        )
+    })?;
+    let shape_val = shape.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "Missing `shape` in .npy header")
+    })?;
+    let (endian, kind) = parse_npy_descr(&descr_str)?;
+    Ok(NpyHeader {
+        endian,
+        kind,
+        fortran_order: fortran_val,
+        shape: shape_val,
+    })
+}
+
+fn parse_py_quoted_str(s: &str) -> Result<(String, &str), std::io::Error> {
+    use std::io;
+    let mut chars = s.char_indices();
+    let Some((_, quote)) = chars.next() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Malformed .npy header: expected quoted string",
+        ));
+    };
+    if quote != '\'' && quote != '"' {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Malformed .npy header: expected single or double quote",
+        ));
+    }
+    let start = quote.len_utf8();
+    for (idx, ch) in chars {
+        if ch == quote {
+            return Ok((s[start..idx].to_string(), &s[idx + ch.len_utf8()..]));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Malformed .npy header: unterminated string literal",
+    ))
+}
+
+fn parse_py_shape_tuple(s: &str) -> Result<(Vec<usize>, &str), std::io::Error> {
+    use std::io;
+    let Some(mut cur) = s.strip_prefix('(') else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Malformed .npy header: `shape` must be a tuple",
+        ));
+    };
+    let mut dims = Vec::new();
+    loop {
+        cur = cur.trim_start();
+        if let Some(rest) = cur.strip_prefix(')') {
+            return Ok((dims, rest));
+        }
+        let end = cur.find(|c: char| !c.is_ascii_digit()).unwrap_or(cur.len());
+        if end == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Malformed .npy header: expected non-negative integer in `shape`",
+            ));
+        }
+        let dim: usize = cur[..end].parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid dimension in .npy `shape`: {e}"),
+            )
+        })?;
+        dims.push(dim);
+        cur = cur[end..].trim_start();
+        if let Some(rest) = cur.strip_prefix(',') {
+            cur = rest;
+        } else if let Some(rest) = cur.strip_prefix(')') {
+            return Ok((dims, rest));
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Malformed .npy header: expected `,` or `)` in `shape`",
+            ));
+        }
+    }
+}
+
+fn parse_npy_descr(descr: &str) -> Result<(NpyEndian, NpyScalarKind), std::io::Error> {
+    use std::io;
+    let mut chars = descr.chars();
+    let first = chars
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Empty .npy `descr` string"))?;
+    let (endian, type_str) = match first {
+        '<' => (NpyEndian::Little, chars.as_str()),
+        '>' => (NpyEndian::Big, chars.as_str()),
+        '=' => (NpyEndian::Native, chars.as_str()),
+        '|' => (NpyEndian::NotApplicable, chars.as_str()),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported .npy dtype descriptor `{descr}`"),
+            ));
+        }
+    };
+    let kind = match type_str {
+        "f2" => NpyScalarKind::F16,
+        "f4" => NpyScalarKind::F32,
+        "f8" => NpyScalarKind::F64,
+        "i1" => NpyScalarKind::I8,
+        "u1" => NpyScalarKind::U8,
+        "b1" => NpyScalarKind::Bool,
+        "i2" => NpyScalarKind::I16,
+        "u2" => NpyScalarKind::U16,
+        "i4" => NpyScalarKind::I32,
+        "u4" => NpyScalarKind::U32,
+        "i8" => NpyScalarKind::I64,
+        "u8" => NpyScalarKind::U64,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported .npy numeric dtype `{descr}`"),
+            ));
+        }
+    };
+    if endian == NpyEndian::NotApplicable && kind.elem_bytes() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid byte order `|` for multi-byte .npy dtype `{descr}`"),
+        ));
+    }
+    Ok((endian, kind))
+}
+
+fn decode_npy_payload(bytes: &[u8], kind: NpyScalarKind, endian: NpyEndian) -> Vec<f32> {
+    let is_be = match endian {
+        NpyEndian::Big => true,
+        NpyEndian::Little | NpyEndian::NotApplicable => false,
+        NpyEndian::Native => cfg!(target_endian = "big"),
+    };
+    match kind {
+        NpyScalarKind::I8 => bytes.iter().map(|&b| (b as i8) as f32).collect(),
+        NpyScalarKind::U8 => bytes.iter().map(|&b| b as f32).collect(),
+        NpyScalarKind::Bool => bytes
+            .iter()
+            .map(|&b| if b != 0 { 1.0 } else { 0.0 })
+            .collect(),
+        NpyScalarKind::F16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                let bits = if is_be {
+                    u16::from_be_bytes(*c)
+                } else {
+                    u16::from_le_bytes(*c)
+                };
+                f16_bits_to_f32(bits)
+            })
+            .collect(),
+        NpyScalarKind::I16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    i16::from_be_bytes(*c)
+                } else {
+                    i16::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+        NpyScalarKind::U16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    u16::from_be_bytes(*c)
+                } else {
+                    u16::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+        NpyScalarKind::F32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                if is_be {
+                    f32::from_be_bytes(*c)
+                } else {
+                    f32::from_le_bytes(*c)
+                }
+            })
+            .collect(),
+        NpyScalarKind::I32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    i32::from_be_bytes(*c)
+                } else {
+                    i32::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+        NpyScalarKind::U32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    u32::from_be_bytes(*c)
+                } else {
+                    u32::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+        NpyScalarKind::F64 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    f64::from_be_bytes(*c)
+                } else {
+                    f64::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+        NpyScalarKind::I64 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    i64::from_be_bytes(*c)
+                } else {
+                    i64::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+        NpyScalarKind::U64 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if is_be {
+                    u64::from_be_bytes(*c)
+                } else {
+                    u64::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1192,5 +2419,454 @@ mod tests {
             )
             .expect("resolve quantized");
         assert_eq!(vals, vec![0.0, 1.0, -1.0, 2.0]);
+    }
+
+    #[test]
+    fn test_lazy_splat_backing_and_budget_enforcement() {
+        let big_ty = TensorType::new(
+            vec![Dim::Static(MAX_INLINE_DENSE_ELEMENTS as i64)],
+            DType::F32,
+        );
+        let scalar_ty = TensorType::new(vec![Dim::Static(1)], DType::F32);
+        let small_ty = TensorType::new(vec![Dim::Static(4)], DType::F32);
+
+        let big_splat = TensorEntry::from_splat_f32("big", big_ty.clone(), 0.25);
+        assert_eq!(big_splat.backing.materialized_bytes(), 0);
+        assert_eq!(big_splat.as_f32_splat(), Some(0.25));
+        assert!(big_splat.as_f32_slice().is_none());
+
+        let scalar_splat = TensorEntry::from_splat_f32("one", scalar_ty, 3.5);
+        assert_eq!(scalar_splat.as_f32_slice(), Some(&[3.5][..]));
+        assert_eq!(scalar_splat.as_f32_splat(), Some(3.5));
+
+        let mut store = TensorStore::with_max_bytes(16);
+        for i in 0..16 {
+            store
+                .try_insert(TensorEntry::from_splat_f32(
+                    format!("s{i}"),
+                    big_ty.clone(),
+                    0.0,
+                ))
+                .expect("lazy splats consume 0 budget bytes");
+        }
+        assert_eq!(store.materialized_bytes(), 0);
+
+        let small_pair_ty = TensorType::new(vec![Dim::Static(2)], DType::F32);
+        store
+            .try_insert(TensorEntry::from_f32(
+                "d0",
+                small_pair_ty.clone(),
+                vec![1.0, 2.0],
+            ))
+            .expect("first 8 bytes fit");
+        store
+            .try_insert(TensorEntry::from_f32(
+                "d1",
+                small_pair_ty.clone(),
+                vec![3.0, 4.0],
+            ))
+            .expect("second 8 bytes fill 16-byte budget");
+        assert_eq!(store.materialized_bytes(), 16);
+        assert_eq!(store.remaining_bytes(), 0);
+
+        let err = store
+            .try_insert(TensorEntry::from_f32(
+                "d2",
+                small_pair_ty.clone(),
+                vec![5.0, 6.0],
+            ))
+            .expect_err("exceeding 16-byte cap must fail");
+        assert_eq!(err.name, "d2");
+        assert_eq!(err.current_bytes, 16);
+        assert_eq!(err.requested_bytes, 8);
+        assert_eq!(err.max_bytes, 16);
+        assert!(store.get("d2").is_none());
+
+        // Replacing an existing key accounts for its prior bytes.
+        store
+            .try_insert(TensorEntry::from_f32(
+                "d1",
+                small_pair_ty.clone(),
+                vec![7.0, 8.0],
+            ))
+            .expect("in-place replacement stays at 16 bytes");
+        assert_eq!(store.materialized_bytes(), 16);
+
+        // Removing frees budget for a new insertion.
+        assert!(store.remove("d0").is_some());
+        assert_eq!(store.materialized_bytes(), 8);
+        store
+            .try_insert(TensorEntry::from_f32("d2", small_pair_ty, vec![5.0, 6.0]))
+            .expect("insert succeeds after freeing bytes");
+        assert_eq!(store.materialized_bytes(), 16);
+
+        // Splat resolution respects budget bounds.
+        let big_ref = Attribute::TensorRef {
+            key: "s0".to_string(),
+            ty: big_ty,
+        };
+        assert_eq!(store.resolve_f32_splat(&big_ref), Some(0.0));
+        assert!(
+            store
+                .resolve_f32_attr(&big_ref, MAX_INLINE_DENSE_ELEMENTS)
+                .is_none()
+        );
+        // Oversized splat cannot be serialized into safetensors beyond budget.
+        assert!(store.to_safetensors_bytes().is_err());
+
+        // Small splat resolves and roundtrips cleanly through safetensors and serde.
+        let mut small_store = TensorStore::with_max_bytes(64);
+        small_store
+            .try_insert(TensorEntry::from_splat_f32("sp", small_ty.clone(), -1.25))
+            .expect("insert small splat");
+        let sp_ref = Attribute::TensorRef {
+            key: "sp".to_string(),
+            ty: small_ty,
+        };
+        assert_eq!(small_store.resolve_f32_splat(&sp_ref), Some(-1.25));
+        assert_eq!(
+            small_store.resolve_f32_attr(&sp_ref, 4),
+            Some(vec![-1.25; 4])
+        );
+        let st_bytes = small_store
+            .to_safetensors_bytes()
+            .expect("serialize small splat");
+        let st_rt = TensorStore::from_safetensors_bytes(&st_bytes).expect("reload small splat");
+        assert_eq!(
+            st_rt
+                .get("sp")
+                .expect("sp")
+                .as_f32_slice()
+                .expect("f32 slice"),
+            &[-1.25; 4]
+        );
+
+        let json = serde_json::to_string(&small_store).expect("serialize store");
+        let de: TensorStore = serde_json::from_str(&json).expect("deserialize store");
+        assert_eq!(de.materialized_bytes(), 0);
+        assert_eq!(
+            de.get("sp").and_then(TensorEntry::as_f32_splat),
+            Some(-1.25)
+        );
+    }
+
+    fn build_npy_bytes(version: (u8, u8), header: &str, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(NPY_MAGIC);
+        out.push(version.0);
+        out.push(version.1);
+        let hdr_bytes = header.as_bytes();
+        if version == (1, 0) {
+            out.extend_from_slice(&(hdr_bytes.len() as u16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(hdr_bytes);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn test_npy_v1_v2_dtypes_and_validation() {
+        // v1.0 little-endian f32 2x2
+        let f32_payload: Vec<u8> = [1.5_f32, -2.25, 0.0, 4.5]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let npy_v1 = build_npy_bytes(
+            (1, 0),
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 2), }\n",
+            &f32_payload,
+        );
+        let (shape, vals) = load_npy_f32_bytes(&npy_v1).expect("load npy v1 f32");
+        assert_eq!(shape, vec![2, 2]);
+        assert_eq!(vals, vec![1.5, -2.25, 0.0, 4.5]);
+
+        // v2.0 big-endian f64 1D
+        let f64_payload: Vec<u8> = [3.25_f64, -7.5]
+            .into_iter()
+            .flat_map(f64::to_be_bytes)
+            .collect();
+        let npy_v2 = build_npy_bytes(
+            (2, 0),
+            "{\"shape\": (2,), \"fortran_order\": False, \"descr\": \">f8\"}\n",
+            &f64_payload,
+        );
+        let (shape2, vals2) = load_npy_f32_bytes(&npy_v2).expect("load npy v2 f64");
+        assert_eq!(shape2, vec![2]);
+        assert_eq!(vals2, vec![3.25, -7.5]);
+
+        // f16, i32, i8, bool, 0D scalar
+        let f16_payload: Vec<u8> = [f32_to_f16_bits(2.0), f32_to_f16_bits(-0.5)]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let npy_f16 = build_npy_bytes(
+            (1, 0),
+            "{'descr': '<f2', 'fortran_order': False, 'shape': (2,)}\n",
+            &f16_payload,
+        );
+        let (_, vals_f16) = load_npy_f32_bytes(&npy_f16).expect("load npy f16");
+        assert_eq!(vals_f16, vec![2.0, -0.5]);
+
+        let i32_payload: Vec<u8> = [-5_i32, 42]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let npy_i32 = build_npy_bytes(
+            (1, 0),
+            "{'descr': '<i4', 'fortran_order': False, 'shape': (2,)}\n",
+            &i32_payload,
+        );
+        let (_, vals_i32) = load_npy_f32_bytes(&npy_i32).expect("load npy i32");
+        assert_eq!(vals_i32, vec![-5.0, 42.0]);
+
+        let npy_scalar = build_npy_bytes(
+            (1, 0),
+            "{'descr': '|i1', 'fortran_order': False, 'shape': ()}\n",
+            &[(-9_i8) as u8],
+        );
+        let (sc_shape, sc_vals) = load_npy_f32_bytes(&npy_scalar).expect("load npy scalar");
+        assert!(sc_shape.is_empty());
+        assert_eq!(sc_vals, vec![-9.0]);
+
+        let npy_bool = build_npy_bytes(
+            (1, 0),
+            "{'descr': '|b1', 'fortran_order': False, 'shape': (3,)}\n",
+            &[0, 1, 2],
+        );
+        let (_, bool_vals) = load_npy_f32_bytes(&npy_bool).expect("load npy bool");
+        assert_eq!(bool_vals, vec![0.0, 1.0, 1.0]);
+
+        // Reject Fortran-order arrays
+        let npy_fortran = build_npy_bytes(
+            (1, 0),
+            "{'descr': '<f4', 'fortran_order': True, 'shape': (2, 2)}\n",
+            &f32_payload,
+        );
+        assert!(load_npy_f32_bytes(&npy_fortran).is_err());
+
+        // Reject unsupported version, payload mismatch, and unsupported dtype
+        let npy_v3 = build_npy_bytes(
+            (3, 0),
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (1,)}\n",
+            &[0u8; 4],
+        );
+        assert!(load_npy_f32_bytes(&npy_v3).is_err());
+
+        let npy_short = build_npy_bytes(
+            (1, 0),
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (2,)}\n",
+            &[0u8; 4],
+        );
+        assert!(load_npy_f32_bytes(&npy_short).is_err());
+
+        let npy_complex = build_npy_bytes(
+            (1, 0),
+            "{'descr': '<c8', 'fortran_order': False, 'shape': (1,)}\n",
+            &[0u8; 8],
+        );
+        assert!(load_npy_f32_bytes(&npy_complex).is_err());
+    }
+
+    #[test]
+    fn test_load_safetensors_f32_inputs_multi_dtype() {
+        let mut store = TensorStore::new();
+        store.insert(TensorEntry::from_f32(
+            "a_f32",
+            TensorType::new(vec![Dim::Static(2)], DType::F32),
+            vec![1.0, -2.5],
+        ));
+        store.insert(TensorEntry {
+            name: "b_i32".to_string(),
+            ty: TensorType::new(vec![Dim::Static(3)], DType::I32),
+            backing: TensorBacking::InMemory(
+                [10_i32, -20, 30]
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect(),
+            ),
+        });
+        store.insert(TensorEntry {
+            name: "c_f16".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2)], DType::F16),
+            backing: TensorBacking::InMemory(
+                [f32_to_f16_bits(0.5), f32_to_f16_bits(3.0)]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            ),
+        });
+        let bytes = store.to_safetensors_bytes().expect("serialize safetensors");
+        let extracted = load_safetensors_f32_bytes(&bytes).expect("extract safetensors inputs");
+        assert_eq!(extracted.len(), 3);
+        assert_eq!(
+            extracted[0],
+            ("a_f32".to_string(), vec![2], vec![1.0, -2.5])
+        );
+        assert_eq!(
+            extracted[1],
+            ("b_i32".to_string(), vec![3], vec![10.0, -20.0, 30.0])
+        );
+        assert_eq!(extracted[2], ("c_f16".to_string(), vec![2], vec![0.5, 3.0]));
+    }
+
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("castforge_ts_{tag}_{}_{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn test_load_safetensors_index_lazy_file_valid_and_on_demand_resolve() {
+        let dir = make_temp_test_dir("sharded_ok");
+        let mut s1 = TensorStore::new();
+        s1.insert(TensorEntry::from_f32(
+            "layer0.w1",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+        s1.insert(TensorEntry::from_f32(
+            "layer0.w2",
+            TensorType::new(vec![Dim::Static(2)], DType::F32),
+            vec![5.0, 6.0],
+        ));
+        let shard1_path = dir.join("model-00001-of-00002.safetensors");
+        s1.save_safetensors_file(&shard1_path)
+            .expect("write shard1");
+
+        let mut s2 = TensorStore::new();
+        s2.insert(TensorEntry::from_f32(
+            "layer1.w1",
+            TensorType::new(vec![Dim::Static(3)], DType::F32),
+            vec![-1.5, 0.25, 2.5],
+        ));
+        let shard2_path = dir.join("model-00002-of-00002.safetensors");
+        s2.save_safetensors_file(&shard2_path)
+            .expect("write shard2");
+
+        let index_json = r#"{
+            "metadata": { "total_size": 36 },
+            "weight_map": {
+                "layer0.w1": "model-00001-of-00002.safetensors",
+                "layer0.w2": "model-00001-of-00002.safetensors",
+                "layer1.w1": "model-00002-of-00002.safetensors"
+            }
+        }"#;
+        let index_path = dir.join("model.safetensors.index.json");
+        std::fs::write(&index_path, index_json).expect("write index");
+        assert!(TensorStore::is_safetensors_index_path(&index_path));
+
+        let mut loaded = TensorStore::new();
+        let count = loaded
+            .load_safetensors_index_lazy_file(&index_path)
+            .expect("load sharded index lazily");
+        assert_eq!(count, 3);
+        assert_eq!(loaded.len(), 3);
+        for (_, entry) in loaded.iter() {
+            assert!(
+                matches!(entry.backing, TensorBacking::ExternalFile { .. }),
+                "expected ExternalFile backing for {}",
+                entry.name
+            );
+        }
+
+        let w1_vals = loaded
+            .resolve_f32_attr(
+                &Attribute::TensorRef {
+                    key: "layer0.w1".to_string(),
+                    ty: TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+                },
+                4,
+            )
+            .expect("resolve layer0.w1");
+        assert_eq!(w1_vals, vec![1.0, 2.0, 3.0, 4.0]);
+
+        let w3_vals = loaded
+            .resolve_f32_attr(
+                &Attribute::TensorRef {
+                    key: "layer1.w1".to_string(),
+                    ty: TensorType::new(vec![Dim::Static(3)], DType::F32),
+                },
+                3,
+            )
+            .expect("resolve layer1.w1");
+        assert_eq!(w3_vals, vec![-1.5, 0.25, 2.5]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_safetensors_index_lazy_file_error_cases() {
+        let dir = make_temp_test_dir("sharded_err");
+        let mut s1 = TensorStore::new();
+        s1.insert(TensorEntry::from_f32(
+            "present.weight",
+            TensorType::new(vec![Dim::Static(2)], DType::F32),
+            vec![1.0, 2.0],
+        ));
+        let shard1_path = dir.join("model-00001-of-00002.safetensors");
+        s1.save_safetensors_file(&shard1_path)
+            .expect("write shard1");
+
+        // 1. Parent directory traversal rejected
+        let trav_idx = dir.join("trav.safetensors.index.json");
+        std::fs::write(
+            &trav_idx,
+            r#"{"weight_map":{"w":"../outside.safetensors"}}"#,
+        )
+        .expect("write trav index");
+        let err = TensorStore::new()
+            .load_safetensors_index_lazy_file(&trav_idx)
+            .expect_err("parent traversal must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // 2. Absolute path outside checkpoint dir rejected
+        let abs_idx = dir.join("abs.safetensors.index.json");
+        std::fs::write(
+            &abs_idx,
+            r#"{"weight_map":{"w":"/tmp/outside.safetensors"}}"#,
+        )
+        .expect("write abs index");
+        let err = TensorStore::new()
+            .load_safetensors_index_lazy_file(&abs_idx)
+            .expect_err("absolute shard path must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // 3. Missing shard names the missing file
+        let missing_shard_idx = dir.join("missing_shard.safetensors.index.json");
+        std::fs::write(
+            &missing_shard_idx,
+            r#"{"weight_map":{"w":"model-00002-of-00002.safetensors"}}"#,
+        )
+        .expect("write missing shard index");
+        let err = TensorStore::new()
+            .load_safetensors_index_lazy_file(&missing_shard_idx)
+            .expect_err("missing shard must fail");
+        assert!(
+            err.to_string().contains("model-00002-of-00002.safetensors"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Missing tensor key in declared shard names the key
+        let missing_key_idx = dir.join("missing_key.safetensors.index.json");
+        std::fs::write(
+            &missing_key_idx,
+            r#"{"weight_map":{"absent.weight":"model-00001-of-00002.safetensors"}}"#,
+        )
+        .expect("write missing key index");
+        let err = TensorStore::new()
+            .load_safetensors_index_lazy_file(&missing_key_idx)
+            .expect_err("missing key in shard must fail");
+        assert!(
+            err.to_string().contains("absent.weight"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
