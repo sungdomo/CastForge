@@ -1411,9 +1411,19 @@ fn read_input_text(input: Option<&PathBuf>) -> Result<String> {
     }
 }
 
+fn open_exclusive_temp(path: &std::path::Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    const MAX_TMP_ATTEMPTS: usize = 64;
 
     let parent = path
         .parent()
@@ -1423,16 +1433,31 @@ fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".{fname}.castforge_tmp.{}.{seq}",
-        std::process::id()
-    ));
+
+    let (tmp_path, mut file) = (|| -> std::io::Result<(PathBuf, fs::File)> {
+        for _ in 0..MAX_TMP_ATTEMPTS {
+            let mut rand_bytes = [0u8; 16];
+            getrandom::getrandom(&mut rand_bytes)
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
+            let rand_id = u128::from_ne_bytes(rand_bytes);
+            let candidate = parent.join(format!(".{fname}.castforge_tmp.{rand_id:032x}"));
+            match open_exclusive_temp(&candidate) {
+                Ok(file) => return Ok((candidate, file)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique temporary file",
+        ))
+    })()
+    .with_context(|| format!("Failed to write {}", path.display()))?;
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();
@@ -1488,4 +1513,122 @@ fn write_binary_output(output: Option<&PathBuf>, bytes: &[u8]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{atomic_write_bytes, open_exclusive_temp};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn make_test_dir(tag: &str) -> PathBuf {
+        let mut rand_bytes = [0u8; 8];
+        getrandom::getrandom(&mut rand_bytes).expect("generate test dir entropy");
+        let suffix = u64::from_ne_bytes(rand_bytes);
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_atomic_write_{tag}_{}_{suffix:016x}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create test directory");
+        dir
+    }
+
+    #[test]
+    fn test_atomic_write_bytes_replaces_existing_file_cleanly() {
+        let dir = make_test_dir("replace");
+        let out_path = dir.join("model.mlir");
+
+        atomic_write_bytes(&out_path, b"first payload").expect("first atomic write");
+        assert_eq!(fs::read(&out_path).expect("read first"), b"first payload");
+
+        atomic_write_bytes(&out_path, b"second payload").expect("second atomic write");
+        assert_eq!(fs::read(&out_path).expect("read second"), b"second payload");
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read test dir")
+            .map(|e| e.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], "model.mlir");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_bytes_ignores_predictable_temp_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = make_test_dir("symlink");
+        let canary = dir.join("canary.txt");
+        let out_path = dir.join("marker_out.mlir");
+        fs::write(&canary, b"CANARY_UNTOUCHED").expect("write canary");
+
+        let pid = std::process::id();
+        let mut links = Vec::new();
+        for seq in 0..3 {
+            let link = dir.join(format!(".marker_out.mlir.castforge_tmp.{pid}.{seq}"));
+            symlink(&canary, &link).expect("create predictable symlink");
+            links.push(link);
+        }
+
+        atomic_write_bytes(&out_path, b"compiled output").expect("atomic write should succeed");
+
+        let meta = fs::symlink_metadata(&out_path).expect("stat output file");
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::read(&out_path).expect("read output"),
+            b"compiled output"
+        );
+        assert_eq!(fs::read(&canary).expect("read canary"), b"CANARY_UNTOUCHED");
+        for link in &links {
+            assert!(
+                fs::symlink_metadata(link)
+                    .expect("stat pre-existing symlink")
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_open_exclusive_temp_rejects_live_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = make_test_dir("excl_symlink");
+        let canary = dir.join("canary.txt");
+        fs::write(&canary, b"ORIGINAL").expect("write canary");
+
+        let live_link = dir.join("live_link");
+        symlink(&canary, &live_link).expect("create live symlink");
+        let err = open_exclusive_temp(&live_link).expect_err("live symlink must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&canary).expect("read canary"), b"ORIGINAL");
+        assert!(
+            fs::symlink_metadata(&live_link)
+                .expect("live symlink preserved")
+                .file_type()
+                .is_symlink()
+        );
+
+        let dangling_target = dir.join("does_not_exist.txt");
+        let dangling_link = dir.join("dangling_link");
+        symlink(&dangling_target, &dangling_link).expect("create dangling symlink");
+        let err =
+            open_exclusive_temp(&dangling_link).expect_err("dangling symlink must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!dangling_target.exists());
+        assert!(
+            fs::symlink_metadata(&dangling_link)
+                .expect("dangling symlink preserved")
+                .file_type()
+                .is_symlink()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
