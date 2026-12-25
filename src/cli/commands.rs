@@ -8,8 +8,8 @@ use crate::cli::chain::{
 use crate::cli::inspect::{run_inspect, run_list_targets};
 use crate::cli::parse_mlir_with_diagnostics;
 use crate::codegen::{
-    CodegenTarget, GemmLoopOrder, HardwareRoofline, OptimizeLoopIrPass, TargetConfig,
-    analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
+    CodegenTarget, GemmLoopOrder, HardwareRoofline, ModuleCostReport, OptimizeLoopIrPass,
+    TargetConfig, analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
     autotune_module_jit, build_memory_plan, compare_output_tensors, compile_shared_lib,
     emit_c_header, evaluate_function, evaluate_module, generate_code_with_config,
     generate_synthetic_inputs, jit_execute_and_benchmark, lower_to_loop_ir,
@@ -639,25 +639,7 @@ pub fn run() -> Result<()> {
                     report.push_str(&before.summary_table());
                     let _ = writeln!(report, "\n=== Optimized Cost Profile ({spec}) ===");
                     report.push_str(&after.summary_table());
-                    let traffic_saved = before
-                        .total_memory_traffic_bytes
-                        .saturating_sub(after.total_memory_traffic_bytes);
-                    let _ = writeln!(
-                        report,
-                        "\nMemory Traffic Saved: {} B ({:.1}% reduction) | \
-                         Est. Speedup: {:.2}x",
-                        traffic_saved,
-                        if before.total_memory_traffic_bytes > 0 {
-                            100.0 * traffic_saved as f64 / before.total_memory_traffic_bytes as f64
-                        } else {
-                            0.0
-                        },
-                        if after.estimated_latency_ns > 0.0 {
-                            before.estimated_latency_ns / after.estimated_latency_ns
-                        } else {
-                            1.0
-                        }
-                    );
+                    let _ = writeln!(report, "\n{}", format_profile_comparison(&before, &after));
                     write_text_output(output.as_ref(), &report)?;
                 }
             } else if json {
@@ -1659,6 +1641,43 @@ fn write_text_output(output: Option<&PathBuf>, content: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn format_profile_comparison(before: &ModuleCostReport, after: &ModuleCostReport) -> String {
+    let delta_bytes =
+        after.total_memory_traffic_bytes as i128 - before.total_memory_traffic_bytes as i128;
+    let traffic_str = if delta_bytes < 0 {
+        let saved = (-delta_bytes) as u64;
+        let pct = if before.total_memory_traffic_bytes > 0 {
+            100.0 * saved as f64 / before.total_memory_traffic_bytes as f64
+        } else {
+            0.0
+        };
+        format!("Memory Traffic Saved: {saved} B ({pct:.1}% reduction)")
+    } else if delta_bytes > 0 {
+        let increase = delta_bytes as u64;
+        if before.total_memory_traffic_bytes > 0 {
+            let pct = 100.0 * increase as f64 / before.total_memory_traffic_bytes as f64;
+            format!("Memory Traffic Increase: +{increase} B (+{pct:.1}% regression)")
+        } else {
+            format!("Memory Traffic Increase: +{increase} B (regression)")
+        }
+    } else {
+        "Memory Traffic Delta: 0 B (0.0% change)".to_string()
+    };
+
+    let speedup_str = if after.estimated_latency_ns > 0.0 {
+        format!(
+            "{:.2}x",
+            before.estimated_latency_ns / after.estimated_latency_ns
+        )
+    } else if before.estimated_latency_ns > 0.0 {
+        "inf (all compute eliminated)".to_string()
+    } else {
+        "1.00x".to_string()
+    };
+
+    format!("{traffic_str} | Est. Speedup: {speedup_str}")
 }
 
 fn verify_all_stablehlo_shapes(module: &Module) -> Result<()> {

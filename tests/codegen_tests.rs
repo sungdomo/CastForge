@@ -1923,3 +1923,220 @@ module @prof_mod {
     assert!(hip_prof.contains("#include <roctx.h>"));
     assert!(hip_prof.contains("roctxRangePushA(\"main:stablehlo.add\");"));
 }
+
+#[test]
+fn test_cost_model_and_viz_multiblock_nested_regions_cycles_and_escaping() {
+    use castforge::codegen::analyze_module_cost;
+    use castforge::ir::{build_graph_json, render_dot, render_mermaid};
+
+    // 1. Nested-region `stablehlo.while` coverage in profiler, Mermaid, DOT, and GraphJson
+    let while_mlir = concat!(
+        "module @while_cov {\n",
+        "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %w = stablehlo.while %x : (tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    ^bb0(%arg0: tensor<4xf32>):\n",
+        "      %lim = stablehlo.constant dense<10.0> : tensor<4xf32>\n",
+        "      %cond = stablehlo.compare %arg0, %lim, LT\n",
+        "        : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>\n",
+        "      stablehlo.return %cond : tensor<4xi1>\n",
+        "    } {\n",
+        "    ^bb0(%arg1: tensor<4xf32>):\n",
+        "      %one = stablehlo.constant dense<1.0> : tensor<4xf32>\n",
+        "      %next = stablehlo.add %arg1, %one : tensor<4xf32>\n",
+        "      stablehlo.return %next : tensor<4xf32>\n",
+        "    }\n",
+        "    func.return %w : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let while_mod = parse_mlir(while_mlir).expect("parse while module");
+    let while_cost = analyze_module_cost(&while_mod);
+    assert!(
+        while_cost
+            .ops
+            .iter()
+            .any(|o| o.op_name == "stablehlo.compare"),
+        "missing inner compare in cost report: {:?}",
+        while_cost.ops
+    );
+    assert!(
+        while_cost.ops.iter().any(|o| o.op_name == "stablehlo.add"),
+        "missing inner add in cost report: {:?}",
+        while_cost.ops
+    );
+    assert_eq!(while_cost.total_flops, 8);
+
+    let while_json = build_graph_json(&while_mod);
+    let while_mmd = render_mermaid(&while_mod);
+    let while_dot = render_dot(&while_mod);
+    assert!(
+        while_json
+            .nodes
+            .iter()
+            .any(|n| n.op_name == "stablehlo.add")
+    );
+    assert!(while_mmd.contains("%next = stablehlo.add"));
+    assert!(while_mmd.contains("%cond = stablehlo.compare"));
+    assert!(while_dot.contains("%next = stablehlo.add"));
+    assert!(while_dot.contains("%cond = stablehlo.compare"));
+
+    // 2. Multi-block (^bb1 / ^bb2) coverage in profiler, Mermaid, DOT, and GraphJson
+    let mb_mlir = concat!(
+        "module @multi_block {\n",
+        "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    \"cf.br\"(%x) : (tensor<4xf32>) -> ()\n",
+        "  ^bb1(%a: tensor<4xf32>):\n",
+        "    %b = stablehlo.multiply %a, %a : tensor<4xf32>\n",
+        "    \"cf.br\"(%b) : (tensor<4xf32>) -> ()\n",
+        "  ^bb2(%c: tensor<4xf32>):\n",
+        "    %d = stablehlo.add %c, %c : tensor<4xf32>\n",
+        "    func.return %d : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let mb_mod = parse_mlir(mb_mlir).expect("parse multi-block module");
+    let mb_cost = analyze_module_cost(&mb_mod);
+    assert!(
+        mb_cost
+            .ops
+            .iter()
+            .any(|o| o.op_name == "stablehlo.multiply")
+    );
+    assert!(mb_cost.ops.iter().any(|o| o.op_name == "stablehlo.add"));
+    assert_eq!(mb_cost.total_flops, 8);
+
+    let mb_json = build_graph_json(&mb_mod);
+    let mb_mmd = render_mermaid(&mb_mod);
+    let mb_dot = render_dot(&mb_mod);
+    assert!(mb_json.nodes.iter().any(|n| n.op_name == "stablehlo.add"));
+    assert!(mb_mmd.contains("^bb1"));
+    assert!(mb_mmd.contains("^bb2"));
+    assert!(mb_mmd.contains("%b = stablehlo.multiply"));
+    assert!(mb_mmd.contains("%d = stablehlo.add"));
+    assert!(mb_dot.contains("^bb1"));
+    assert!(mb_dot.contains("^bb2"));
+    assert!(mb_dot.contains("%b = stablehlo.multiply"));
+    assert!(mb_dot.contains("%d = stablehlo.add"));
+
+    // 3. Direct & mutual recursive call cycles terminate cleanly without infinite recursion
+    let cycle_mlir = concat!(
+        "module @call_cycles {\n",
+        "  func.func private @ping(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %p = stablehlo.add %x, %x : tensor<4xf32>\n",
+        "    %r = func.call @pong(%p) : (tensor<4xf32>) -> tensor<4xf32>\n",
+        "    func.return %r : tensor<4xf32>\n",
+        "  }\n",
+        "  func.func private @pong(%y: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %q = stablehlo.multiply %y, %y : tensor<4xf32>\n",
+        "    %r = func.call @ping(%q) : (tensor<4xf32>) -> tensor<4xf32>\n",
+        "    func.return %r : tensor<4xf32>\n",
+        "  }\n",
+        "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %res = func.call @ping(%x) : (tensor<4xf32>) -> tensor<4xf32>\n",
+        "    func.return %res : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let cycle_mod = parse_mlir(cycle_mlir).expect("parse cycle module");
+    let cycle_cost = analyze_module_cost(&cycle_mod);
+    // ping (4) + pong (4) + cycle back-edge (0) = 8 FLOPs
+    assert_eq!(cycle_cost.total_flops, 8);
+    assert!(
+        cycle_cost
+            .ops
+            .iter()
+            .any(|o| o.op_name == "func.call(@ping)")
+    );
+
+    // 4. All-private functions fallback
+    let priv_mlir = concat!(
+        "module @all_private {\n",
+        "  func.func private @helper(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %y = stablehlo.add %x, %x : tensor<4xf32>\n",
+        "    func.return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let priv_mod = parse_mlir(priv_mlir).expect("parse all-private module");
+    let priv_cost = analyze_module_cost(&priv_mod);
+    assert_eq!(priv_cost.total_flops, 4);
+
+    // 5. sanitize_graph_id collision disambiguation + Mermaid `|` escaping
+    let mut col_mod = parse_mlir(concat!(
+        "module @collisions {\n",
+        "  func.func @a(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    %y = stablehlo.add %x, %x : tensor<2xf32>\n",
+        "    func.return %y : tensor<2xf32>\n",
+        "  }\n",
+        "  func.func @b(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    %y = stablehlo.multiply %x, %x : tensor<2xf32>\n",
+        "    func.return %y : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+    ))
+    .expect("parse collision module");
+    let fns = col_mod.functions();
+    col_mod.ops[fns[0]].attributes.insert(
+        "sym_name".to_string(),
+        castforge::ir::Attribute::String("foo-bar".to_string()),
+    );
+    col_mod.ops[fns[1]].attributes.insert(
+        "sym_name".to_string(),
+        castforge::ir::Attribute::String("foo_bar|pipe".to_string()),
+    );
+    // Also test exact collision after sanitization: "foo-bar" vs "foo_bar"
+    let mmd_pipe = render_mermaid(&col_mod);
+    assert!(mmd_pipe.contains("foo_bar#124;pipe"), "got:\n{mmd_pipe}");
+
+    col_mod.ops[fns[1]].attributes.insert(
+        "sym_name".to_string(),
+        castforge::ir::Attribute::String("foo_bar".to_string()),
+    );
+    let mmd_col = render_mermaid(&col_mod);
+    assert!(mmd_col.contains("subgraph fn_foo_bar["), "got:\n{mmd_col}");
+    assert!(
+        mmd_col.contains("subgraph fn_foo_bar_2["),
+        "got:\n{mmd_col}"
+    );
+    let dot_col = render_dot(&col_mod);
+    assert!(
+        dot_col.contains("subgraph cluster_foo_bar {"),
+        "got:\n{dot_col}"
+    );
+    assert!(
+        dot_col.contains("subgraph cluster_foo_bar_2 {"),
+        "got:\n{dot_col}"
+    );
+}
+
+#[test]
+fn test_cost_model_diamond_call_graph_memoizes_flops() {
+    use castforge::codegen::analyze_module_cost;
+    use std::fmt::Write;
+
+    let mut mlir = String::from(
+        "module @diamond {\n\
+         \x20 func.func private @f0(%x: tensor<4xf32>) -> tensor<4xf32> {\n\
+         \x20   %y = stablehlo.add %x, %x : tensor<4xf32>\n\
+         \x20   func.return %y : tensor<4xf32>\n\
+         \x20 }\n",
+    );
+    for i in 1..=25usize {
+        let prev = i - 1;
+        let vis = if i == 25 { "" } else { "private " };
+        let _ = writeln!(
+            mlir,
+            "  func.func {vis}@f{i}(%x: tensor<4xf32>) -> tensor<4xf32> {{\n\
+             \x20   %a = func.call @f{prev}(%x) : (tensor<4xf32>) -> tensor<4xf32>\n\
+             \x20   %b = func.call @f{prev}(%a) : (tensor<4xf32>) -> tensor<4xf32>\n\
+             \x20   func.return %b : tensor<4xf32>\n\
+             \x20 }}"
+        );
+    }
+    mlir.push_str("}\n");
+
+    let module = parse_mlir(&mlir).expect("parse diamond module");
+    let report = analyze_module_cost(&module);
+    // 25 levels, each calling previous twice; @f0 performs 4 FLOPs (tensor<4xf32> add).
+    assert_eq!(report.total_flops, (1u64 << 25) * 4);
+}
