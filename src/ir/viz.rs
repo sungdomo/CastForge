@@ -166,8 +166,7 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
             let res_ty = op
                 .results
                 .first()
-                .map(|&r| module.values[r].ty.to_string())
-                .unwrap_or_else(|| "()".to_string());
+                .map_or_else(|| "()".to_string(), |&r| module.values[r].ty.to_string());
             let mut attrs = HashMap::new();
             for (k, v) in &op.attributes {
                 attrs.insert(k.clone(), v.to_string());

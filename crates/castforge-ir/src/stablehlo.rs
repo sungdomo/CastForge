@@ -462,8 +462,7 @@ impl StableHloOp {
                     .attributes
                     .get("strides")
                     .and_then(|a| a.as_int_slice())
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|| vec![1; start_indices.len()]);
+                    .map_or_else(|| vec![1; start_indices.len()], |s| s.to_vec());
                 Some(StableHloOp::Slice {
                     operand: *op.operands.first()?,
                     start_indices,
@@ -524,14 +523,12 @@ impl StableHloOp {
                     .attributes
                     .get("lhs_contracting_dimensions")
                     .and_then(|a| a.as_int_slice())
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|| vec![1]);
+                    .map_or_else(|| vec![1], |s| s.to_vec());
                 let rhs_contracting_dimensions = op
                     .attributes
                     .get("rhs_contracting_dimensions")
                     .and_then(|a| a.as_int_slice())
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|| vec![0]);
+                    .map_or_else(|| vec![0], |s| s.to_vec());
 
                 Some(StableHloOp::DotGeneral {
                     lhs: *op.operands.first()?,

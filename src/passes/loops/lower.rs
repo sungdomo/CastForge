@@ -80,8 +80,7 @@ fn lower_to_loop_ir_inner(
             let dt = module.values[arg_id]
                 .ty
                 .as_tensor()
-                .map(|t| LoopDType::from_ir_dtype(&t.dtype))
-                .unwrap_or(LoopDType::F32);
+                .map_or(LoopDType::F32, |t| LoopDType::from_ir_dtype(&t.dtype));
             if dt != LoopDType::F32 {
                 buffer_dtypes.insert(name.clone(), dt);
             }
@@ -109,8 +108,7 @@ fn lower_to_loop_ir_inner(
                     let r_dt = module.values[ret_val]
                         .ty
                         .as_tensor()
-                        .map(|t| LoopDType::from_ir_dtype(&t.dtype))
-                        .unwrap_or(LoopDType::F32);
+                        .map_or(LoopDType::F32, |t| LoopDType::from_ir_dtype(&t.dtype));
                     if params.iter().any(|(p, _)| p == &r_name) {
                         let mut out_buf = "out".to_string();
                         let mut suffix = 0usize;
@@ -153,16 +151,14 @@ fn lower_to_loop_ir_inner(
             let dst_dtype = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(|t| LoopDType::from_ir_dtype(&t.dtype))
-                .unwrap_or(LoopDType::F32);
+                .map_or(LoopDType::F32, |t| LoopDType::from_ir_dtype(&t.dtype));
             if dst_dtype != LoopDType::F32 {
                 buffer_dtypes.insert(dst.clone(), dst_dtype);
             }
             let res_dims = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![len]);
+                .map_or_else(|| vec![len], tensor_shape_dims);
             let cfg = fn_config.with_op_attributes(op);
 
             if let Some(alloc) = mem_plan.allocation_for(res_val) {
@@ -283,8 +279,7 @@ impl<'a> LowerCtx<'a> {
         self.module.values[val]
             .ty
             .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![tensor_len(self.module, val)])
+            .map_or_else(|| vec![tensor_len(self.module, val)], tensor_shape_dims)
     }
 }
 
@@ -942,15 +937,19 @@ fn lower_slice(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
         .attributes
         .get("start_indices")
         .and_then(|a| a.as_int_slice())
-        .map(|s| s.iter().map(|&v| v.max(0) as usize).collect())
-        .unwrap_or_else(|| vec![0; ctx.res_dims.len()]);
+        .map_or_else(
+            || vec![0; ctx.res_dims.len()],
+            |s| s.iter().map(|&v| v.max(0) as usize).collect(),
+        );
     let strides: Vec<usize> = ctx
         .op
         .attributes
         .get("strides")
         .and_then(|a| a.as_int_slice())
-        .map(|s| s.iter().map(|&v| v.max(1) as usize).collect())
-        .unwrap_or_else(|| vec![1; ctx.res_dims.len()]);
+        .map_or_else(
+            || vec![1; ctx.res_dims.len()],
+            |s| s.iter().map(|&v| v.max(1) as usize).collect(),
+        );
     let out_strides = compute_strides(ctx.res_dims);
     let in_strides = compute_strides(&in_dims);
     let mut src_idx: Option<IndexExpr> = None;
@@ -1051,15 +1050,13 @@ fn lower_pad(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
         .attributes
         .get("edge_padding_low")
         .and_then(|a| a.as_int_slice())
-        .map(|s| s.to_vec())
-        .unwrap_or_else(|| vec![0; ctx.res_dims.len()]);
+        .map_or_else(|| vec![0; ctx.res_dims.len()], |s| s.to_vec());
     let ints: Vec<i64> = ctx
         .op
         .attributes
         .get("interior_padding")
         .and_then(|a| a.as_int_slice())
-        .map(|s| s.to_vec())
-        .unwrap_or_else(|| vec![0; ctx.res_dims.len()]);
+        .map_or_else(|| vec![0; ctx.res_dims.len()], |s| s.to_vec());
     let out_strides = compute_strides(ctx.res_dims);
     let in_strides = compute_strides(&in_dims);
 
@@ -2190,8 +2187,7 @@ fn lower_fused_attention(
         .attributes
         .get("scale")
         .and_then(|a| a.as_float())
-        .map(|s| s as f32)
-        .unwrap_or(1.0);
+        .map_or(1.0, |s| s as f32);
 
     body.push(LoopStmt::Comment(format!(
         "Fused scaled dot-product attention ({op_name}) seq={seq_q} d_head={d_v}"
@@ -3000,12 +2996,14 @@ fn lower_reduce(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> 
         .attributes
         .get("dimensions")
         .and_then(|a| a.as_int_slice())
-        .map(|s| {
-            s.iter()
-                .map(|&d| (d.max(0) as usize).min(src_dims.len().saturating_sub(1)))
-                .collect()
-        })
-        .unwrap_or_else(|| vec![src_dims.len().saturating_sub(1)]);
+        .map_or_else(
+            || vec![src_dims.len().saturating_sub(1)],
+            |s| {
+                s.iter()
+                    .map(|&d| (d.max(0) as usize).min(src_dims.len().saturating_sub(1)))
+                    .collect()
+            },
+        );
 
     let kept_dims: Vec<usize> = (0..src_dims.len())
         .filter(|d| !red_dims.contains(d))

@@ -711,14 +711,8 @@ impl Pass for AutodiffPass {
                         let lhs_dims = tensor_dims(&lhs_ty);
                         let rhs_dims = tensor_dims(&rhs_ty);
                         if lhs_dims.len() == 2 && rhs_dims.len() == 2 {
-                            let lhs_dt = lhs_ty
-                                .as_tensor()
-                                .map(|t| t.dtype.clone())
-                                .unwrap_or(DType::F32);
-                            let rhs_dt = rhs_ty
-                                .as_tensor()
-                                .map(|t| t.dtype.clone())
-                                .unwrap_or(DType::F32);
+                            let lhs_dt = lhs_ty.as_tensor().map_or(DType::F32, |t| t.dtype.clone());
+                            let rhs_dt = rhs_ty.as_tensor().map_or(DType::F32, |t| t.dtype.clone());
                             let mut t_attrs = IndexMap::new();
                             t_attrs.insert(
                                 "permutation".to_string(),
@@ -841,7 +835,7 @@ impl Pass for AutodiffPass {
                         && let Some(&operand) = inputs.first() =>
                     {
                         let opnd_ty = module.values[operand].ty.clone();
-                        let rank = opnd_ty.as_tensor().map(|t| t.rank()).unwrap_or(0);
+                        let rank = opnd_ty.as_tensor().map_or(0, |t| t.rank());
                         let bcast_dims: Vec<i64> = (0..rank as i64)
                             .filter(|ax| !dimensions.contains(ax))
                             .collect();

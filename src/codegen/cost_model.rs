@@ -282,8 +282,7 @@ fn profile_single_op(module: &Module, op_id: OpId, roofline: &HardwareRoofline) 
         if let Some(Attribute::String(comp_name)) = op.attributes.get("name") {
             let short = comp_name
                 .rsplit_once('.')
-                .map(|(_, s)| s.to_string())
-                .unwrap_or_else(|| comp_name.clone());
+                .map_or_else(|| comp_name.clone(), |(_, s)| s.to_string());
             (comp_name.clone(), short)
         } else {
             (op.name.full_name(), op.name.name.clone())
@@ -337,11 +336,7 @@ fn profile_single_op(module: &Module, op_id: OpId, roofline: &HardwareRoofline) 
         .map(|&v| value_bytes(module, v))
         .sum();
     let bytes_written: u64 = op.results.iter().map(|&v| value_bytes(module, v)).sum();
-    let out_elems = op
-        .results
-        .first()
-        .map(|&r| value_elems(module, r))
-        .unwrap_or(0);
+    let out_elems = op.results.first().map_or(0, |&r| value_elems(module, r));
 
     let flops = match short {
         "call" => {
@@ -479,8 +474,7 @@ fn profile_single_op(module: &Module, op_id: OpId, roofline: &HardwareRoofline) 
             2 * op
                 .operands
                 .first()
-                .map(|&v| value_elems(module, v))
-                .unwrap_or(out_elems)
+                .map_or(out_elems, |&v| value_elems(module, v))
         }
         "add" | "subtract" | "multiply" | "divide" | "maximum" | "minimum" | "power" | "negate"
         | "abs" | "relu" | "clamp" | "compare" | "select" | "nan_guard" | "dequantize_int8"
@@ -489,8 +483,7 @@ fn profile_single_op(module: &Module, op_id: OpId, roofline: &HardwareRoofline) 
         "reduce" | "reduce_sum" | "reduce_max" => op
             .operands
             .first()
-            .map(|&v| value_elems(module, v))
-            .unwrap_or(out_elems),
+            .map_or(out_elems, |&v| value_elems(module, v)),
         "convolution" => {
             let rhs_dims = op
                 .operands

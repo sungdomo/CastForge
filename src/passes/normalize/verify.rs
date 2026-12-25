@@ -721,14 +721,10 @@ pub fn analyze_roofline(module: &Module, ridge_flops_per_byte: f64) -> RooflineS
 }
 
 fn val_bytes(module: &Module, vid: ValueId) -> i64 {
-    module.values[vid]
-        .ty
-        .as_tensor()
-        .map(|t| {
-            let elems = t.num_elements().unwrap_or(1).max(1);
-            (elems * (t.dtype.bit_width() as i64) + 7) / 8
-        })
-        .unwrap_or(0)
+    module.values[vid].ty.as_tensor().map_or(0, |t| {
+        let elems = t.num_elements().unwrap_or(1).max(1);
+        (elems * (t.dtype.bit_width() as i64) + 7) / 8
+    })
 }
 
 fn op_flops_and_bytes(module: &Module, op: &Operation) -> (i64, i64) {

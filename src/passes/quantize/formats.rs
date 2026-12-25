@@ -143,12 +143,11 @@ pub(super) fn calibrate_value_ranges(module: &Module, num_samples: usize) -> Has
                     .attributes
                     .get("value")
                     .and_then(|a| module.tensor_store.resolve_f32_attr(a, n))
-                    .map(|vals| {
+                    .map_or(1.0, |vals| {
                         vals.into_iter()
                             .map(|x| (x as f64).abs())
                             .fold(1e-5_f64, f64::max)
-                    })
-                    .unwrap_or(1.0);
+                    });
                 max_abs.insert(res, peak);
                 continue;
             }

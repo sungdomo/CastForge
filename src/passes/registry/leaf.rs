@@ -123,10 +123,7 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                 .or_else(|| opts.get("group"))
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(32);
-            let awq_salient = opts
-                .get("awq_salient")
-                .map(|s| s != "false")
-                .unwrap_or(true);
+            let awq_salient = opts.get("awq_salient").is_none_or(|s| s != "false");
             let salient_ratio = opts
                 .get("salient_ratio")
                 .and_then(|s| s.parse::<f32>().ok())
@@ -148,7 +145,7 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                 .or_else(|| opts.get("dtype"))
                 .cloned()
                 .unwrap_or_else(|| "e4m3".to_string());
-            let mxfp8 = opts.get("mxfp8").map(|s| s != "false").unwrap_or(true);
+            let mxfp8 = opts.get("mxfp8").is_none_or(|s| s != "false");
             let block_size = opts
                 .get("block_size")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -716,12 +713,8 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                 .unwrap_or_else(|| "mkn".to_string());
             let collapse = opts
                 .get("collapse")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
-            let skew = opts
-                .get("skew")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
+                .is_some_and(|s| s == "true" || s == "1");
+            let skew = opts.get("skew").is_some_and(|s| s == "true" || s == "1");
             Ok(Box::new(PermuteLoopsPass {
                 order,
                 collapse,
@@ -748,8 +741,7 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                 .unwrap_or(1);
             let double_buffer = opts
                 .get("double_buffer")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
+                .is_some_and(|s| s == "true" || s == "1");
             Ok(Box::new(UnrollLoopsPass {
                 factor,
                 prefetch,
@@ -770,10 +762,7 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                 .get("width")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(8);
-            let parallel = opts
-                .get("parallel")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(true);
+            let parallel = opts.get("parallel").is_none_or(|s| s == "true" || s == "1");
             Ok(Box::new(VectorizeLoopsPass {
                 width,
                 isa,
@@ -806,8 +795,7 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
             }
             let warp_specialized = opts
                 .get("warp_specialized")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
+                .is_some_and(|s| s == "true" || s == "1");
             let tmem_columns = opts
                 .get("tmem_columns")
                 .and_then(|s| s.parse::<usize>().ok())

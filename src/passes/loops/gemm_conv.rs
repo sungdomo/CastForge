@@ -316,8 +316,7 @@ impl Pass for LowerConvToGemmPass {
                 let dtype = module.values[result]
                     .ty
                     .as_tensor()
-                    .map(|t| t.dtype.clone())
-                    .unwrap_or(DType::F32);
+                    .map_or(DType::F32, |t| t.dtype.clone());
 
                 let is_pointwise_2d =
                     lhs_dims.len() == 2 && rhs_dims.len() == 2 && lhs_dims[1] == rhs_dims[0];

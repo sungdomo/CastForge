@@ -247,13 +247,11 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
                 let lo = node
                     .inputs
                     .get(1)
-                    .map(|s| sanitize_name(s))
-                    .unwrap_or_else(|| in0.clone());
+                    .map_or_else(|| in0.clone(), |s| sanitize_name(s));
                 let hi = node
                     .inputs
                     .get(2)
-                    .map(|s| sanitize_name(s))
-                    .unwrap_or_else(|| in0.clone());
+                    .map_or_else(|| in0.clone(), |s| sanitize_name(s));
                 writeln!(
                     mlir,
                     "    %{out_name} = \"stablehlo.clamp\"(%{lo}, %{in0}, %{hi}) \
@@ -468,8 +466,10 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
                     .attrs
                     .get("perm")
                     .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
-                    .unwrap_or_else(|| vec![1, 0]);
+                    .map_or_else(
+                        || vec![1, 0],
+                        |arr| arr.iter().filter_map(|x| x.as_i64()).collect(),
+                    );
                 let perm_str = perm
                     .iter()
                     .map(|d| d.to_string())
@@ -493,25 +493,29 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
                     .get("strides")
                     .or_else(|| node.attrs.get("window_strides"))
                     .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_i64())
-                            .map(|d| d.to_string())
-                            .collect()
-                    })
-                    .unwrap_or_else(|| vec!["1".to_string(), "1".to_string()]);
+                    .map_or_else(
+                        || vec!["1".to_string(), "1".to_string()],
+                        |arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_i64())
+                                .map(|d| d.to_string())
+                                .collect()
+                        },
+                    );
                 let pads: Vec<String> = node
                     .attrs
                     .get("pads")
                     .or_else(|| node.attrs.get("padding"))
                     .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_i64())
-                            .map(|d| d.to_string())
-                            .collect()
-                    })
-                    .unwrap_or_else(|| vec!["0".to_string(), "0".to_string()]);
+                    .map_or_else(
+                        || vec!["0".to_string(), "0".to_string()],
+                        |arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_i64())
+                                .map(|d| d.to_string())
+                                .collect()
+                        },
+                    );
                 writeln!(
                     mlir,
                     "    %{out_name} = stablehlo.convolution %{in0}, %{in1} \
@@ -573,27 +577,33 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
                     .get("start_indices")
                     .or_else(|| node.attrs.get("starts"))
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
-                    .unwrap_or_else(|| vec![0; node.output_shape.len().max(1)]);
+                    .map_or_else(
+                        || vec![0; node.output_shape.len().max(1)],
+                        |a| a.iter().filter_map(|x| x.as_i64()).collect(),
+                    );
                 let limits: Vec<i64> = node
                     .attrs
                     .get("limit_indices")
                     .or_else(|| node.attrs.get("ends"))
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
-                    .unwrap_or_else(|| {
-                        starts
-                            .iter()
-                            .zip(node.output_shape.iter())
-                            .map(|(&s, &d)| s + d)
-                            .collect()
-                    });
+                    .map_or_else(
+                        || {
+                            starts
+                                .iter()
+                                .zip(node.output_shape.iter())
+                                .map(|(&s, &d)| s + d)
+                                .collect()
+                        },
+                        |a| a.iter().filter_map(|x| x.as_i64()).collect(),
+                    );
                 let strides: Vec<i64> = node
                     .attrs
                     .get("strides")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
-                    .unwrap_or_else(|| vec![1; starts.len()]);
+                    .map_or_else(
+                        || vec![1; starts.len()],
+                        |a| a.iter().filter_map(|x| x.as_i64()).collect(),
+                    );
                 let fmt_i64 = |v: &[i64]| {
                     v.iter()
                         .map(|d| d.to_string())
@@ -622,17 +632,16 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
                     pv
                 };
                 let fmt_arr = |key: &str, rank: usize| -> String {
-                    node.attrs
-                        .get(key)
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
+                    node.attrs.get(key).and_then(|v| v.as_array()).map_or_else(
+                        || vec!["0"; rank].join(", "),
+                        |a| {
                             a.iter()
                                 .filter_map(|x| x.as_i64())
                                 .map(|d| d.to_string())
                                 .collect::<Vec<_>>()
                                 .join(", ")
-                        })
-                        .unwrap_or_else(|| vec!["0"; rank].join(", "))
+                        },
+                    )
                 };
                 let rank = node.output_shape.len().max(1);
                 let low = fmt_arr("edge_padding_low", rank);
@@ -851,10 +860,9 @@ fn build_onnx_model(module: &Module) -> OnnxJsonModel {
 }
 
 fn value_shape(module: &Module, vid: crate::ValueId) -> Vec<i64> {
-    module.values[vid]
-        .ty
-        .as_tensor()
-        .map(|t| {
+    module.values[vid].ty.as_tensor().map_or_else(
+        || vec![1],
+        |t| {
             let s: Vec<i64> = t
                 .shape
                 .iter()
@@ -864,16 +872,15 @@ fn value_shape(module: &Module, vid: crate::ValueId) -> Vec<i64> {
                 })
                 .collect();
             if s.is_empty() { vec![1] } else { s }
-        })
-        .unwrap_or_else(|| vec![1])
+        },
+    )
 }
 
 fn value_dtype(module: &Module, vid: crate::ValueId) -> String {
     module.values[vid]
         .ty
         .as_tensor()
-        .map(|t| t.dtype.to_string())
-        .unwrap_or_else(|| "f32".to_string())
+        .map_or_else(|| "f32".to_string(), |t| t.dtype.to_string())
 }
 
 fn map_stablehlo_to_onnx_op(hlo_name: &str) -> String {

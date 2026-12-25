@@ -885,8 +885,8 @@ pub fn run() -> Result<()> {
                     .iter()
                     .map(|&(name, desc)| {
                         let cat = registry.catalog_entry(name);
-                        let children: Vec<String> =
-                            cat.map(|c| c.child_passes.clone()).unwrap_or_else(|| {
+                        let children: Vec<String> = cat.map_or_else(
+                            || {
                                 registry
                                     .create_pass(name, &Default::default())
                                     .ok()
@@ -894,10 +894,12 @@ pub fn run() -> Result<()> {
                                         p.child_passes().iter().map(|s| (*s).to_string()).collect()
                                     })
                                     .unwrap_or_default()
-                            });
-                        let family = cat.map(|c| c.family.as_str()).unwrap_or("custom");
-                        let tier = cat.map(|c| c.tier.as_str()).unwrap_or("rewrite");
-                        let pass_opts = cat.map(|c| c.options.as_slice()).unwrap_or(&[]);
+                            },
+                            |c| c.child_passes.clone(),
+                        );
+                        let family = cat.map_or("custom", |c| c.family.as_str());
+                        let tier = cat.map_or("rewrite", |c| c.tier.as_str());
+                        let pass_opts = cat.map_or(&[][..], |c| c.options.as_slice());
                         serde_json::json!({
                             "name": name,
                             "family": family,
@@ -925,12 +927,12 @@ pub fn run() -> Result<()> {
                 let _ = writeln!(out, "{}", "-".repeat(96));
                 for (name, desc) in entries {
                     let cat = registry.catalog_entry(name);
-                    let family = cat.map(|c| c.family.as_str()).unwrap_or("custom");
-                    let tier = cat.map(|c| c.tier.as_str()).unwrap_or("rewrite");
+                    let family = cat.map_or("custom", |c| c.family.as_str());
+                    let tier = cat.map_or("rewrite", |c| c.tier.as_str());
                     let _ = writeln!(out, "{:<26} {:<15} {:<11} {}", name, family, tier, desc);
                     if tree {
-                        let children: Vec<String> =
-                            cat.map(|c| c.child_passes.clone()).unwrap_or_else(|| {
+                        let children: Vec<String> = cat.map_or_else(
+                            || {
                                 registry
                                     .create_pass(name, &Default::default())
                                     .ok()
@@ -938,7 +940,9 @@ pub fn run() -> Result<()> {
                                         p.child_passes().iter().map(|s| (*s).to_string()).collect()
                                     })
                                     .unwrap_or_default()
-                            });
+                            },
+                            |c| c.child_passes.clone(),
+                        );
                         for (idx, child) in children.iter().enumerate() {
                             let branch = if idx + 1 == children.len() {
                                 "└─"

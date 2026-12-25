@@ -134,8 +134,9 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                 .unwrap_or(4);
             let coalesce = opts
                 .get("coalesce")
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or(!matches!(mode.as_str(), "autodiff" | "vjp" | "sgd"));
+                .map_or(!matches!(mode.as_str(), "autodiff" | "vjp" | "sgd"), |s| {
+                    s != "false" && s != "0"
+                });
             let stages = opts
                 .get("stages")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -222,12 +223,8 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                 .unwrap_or_else(|| "mkn".to_string());
             let collapse = opts
                 .get("collapse")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
-            let skew = opts
-                .get("skew")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
+                .is_some_and(|s| s == "true" || s == "1");
+            let skew = opts.get("skew").is_some_and(|s| s == "true" || s == "1");
             let unroll_factor = opts
                 .get("factor")
                 .or_else(|| opts.get("unroll"))
@@ -243,8 +240,7 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                 .unwrap_or(1);
             let double_buffer = opts
                 .get("double_buffer")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
+                .is_some_and(|s| s == "true" || s == "1");
             let isa = opts
                 .get("isa")
                 .cloned()
@@ -258,10 +254,7 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                 .get("width")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(default_w);
-            let parallel = opts
-                .get("parallel")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(true);
+            let parallel = opts.get("parallel").is_none_or(|s| s == "true" || s == "1");
             let align = opts
                 .get("align")
                 .or_else(|| opts.get("multiple"))
@@ -275,7 +268,7 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
             let mma_tile = opts
                 .get("mma_tile")
                 .or_else(|| opts.get("tile").filter(|t| t.contains('x')))
-                .map(|t| {
+                .map_or((16, 16, 16), |t| {
                     let parts: Vec<i64> =
                         t.split('x').filter_map(|p| p.parse::<i64>().ok()).collect();
                     if parts.len() == 3 {
@@ -283,20 +276,17 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                     } else {
                         (16, 16, 16)
                     }
-                })
-                .unwrap_or((16, 16, 16));
+                });
             let max_n = opts
                 .get("max_n")
                 .or_else(|| opts.get("limit"))
                 .and_then(|s| s.parse::<i64>().ok());
             let lower_conv = opts
                 .get("lower_conv")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
+                .is_some_and(|s| s == "true" || s == "1");
             let warp_specialized = opts
                 .get("warp_specialized")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
+                .is_some_and(|s| s == "true" || s == "1");
             let tmem_columns = opts
                 .get("tmem_columns")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -371,15 +361,15 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                     None
                 }
             });
-            let dedup = opts
-                .get("dedup")
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or_else(|| {
+            let dedup = opts.get("dedup").map_or_else(
+                || {
                     matches!(
                         mode.as_deref(),
                         Some("outline" | "all" | "gemm" | "composites" | "dedup")
                     )
-                });
+                },
+                |s| s != "false" && s != "0",
+            );
             let first = opts.get("first").cloned().unwrap_or_default();
             let second = opts.get("second").cloned().unwrap_or_default();
             let entry_name = opts
@@ -421,20 +411,17 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                 .cloned();
             let ssa = opts
                 .get("ssa")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or_else(|| opts.contains_key("prefix"));
+                .map_or_else(|| opts.contains_key("prefix"), |s| s == "true" || s == "1");
             let prefix = opts
                 .get("prefix")
                 .cloned()
                 .unwrap_or_else(|| "v".to_string());
             let debuginfo = opts
                 .get("debuginfo")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
+                .is_some_and(|s| s == "true" || s == "1");
             let attributes = opts
                 .get("attributes")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
+                .is_some_and(|s| s == "true" || s == "1");
             Ok(Box::new(NormalizeIrPass {
                 mode,
                 dedup,
@@ -474,10 +461,7 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                 .get("mode")
                 .cloned()
                 .unwrap_or_else(|| "all".to_string());
-            let dedup = opts
-                .get("dedup")
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or(true);
+            let dedup = opts.get("dedup").is_none_or(|s| s != "false" && s != "0");
             let first = opts.get("first").cloned().unwrap_or_default();
             let second = opts.get("second").cloned().unwrap_or_default();
             let entry_name = opts
@@ -556,10 +540,10 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "verify-ir",
         "Unified IR verifier, structural hasher, equivalence, sanitizer, bisection & profiling",
         |opts| {
-            let sanitize = opts
-                .get("sanitize")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or_else(|| opts.contains_key("clamp_max") || opts.contains_key("eps"));
+            let sanitize = opts.get("sanitize").map_or_else(
+                || opts.contains_key("clamp_max") || opts.contains_key("eps"),
+                |s| s == "true" || s == "1",
+            );
             let clamp_max = opts
                 .get("clamp_max")
                 .and_then(|s| s.parse::<f64>().ok())
@@ -568,15 +552,14 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                 .get("eps")
                 .and_then(|s| s.parse::<f64>().ok())
                 .unwrap_or(1e-6);
-            let instrument = opts
-                .get("instrument")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or_else(|| opts.contains_key("filter") || opts.contains_key("ops"));
+            let instrument = opts.get("instrument").map_or_else(
+                || opts.contains_key("filter") || opts.contains_key("ops"),
+                |s| s == "true" || s == "1",
+            );
             let profile = opts
                 .get("profile")
                 .or_else(|| opts.get("stats"))
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or_else(|| opts.contains_key("ridge"));
+                .map_or_else(|| opts.contains_key("ridge"), |s| s != "false" && s != "0");
             let filter = opts
                 .get("filter")
                 .or_else(|| opts.get("ops"))
@@ -586,14 +569,10 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                 .get("ridge")
                 .and_then(|s| s.parse::<f64>().ok())
                 .unwrap_or(10.0);
-            let shapes = opts
-                .get("shapes")
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or(true);
+            let shapes = opts.get("shapes").is_none_or(|s| s != "false" && s != "0");
             let equiv = opts
                 .get("equiv")
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or(!sanitize && !instrument);
+                .map_or(!sanitize && !instrument, |s| s != "false" && s != "0");
             let tolerance = opts
                 .get("tol")
                 .or_else(|| opts.get("tolerance"))
@@ -601,8 +580,7 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                 .unwrap_or(1e-4);
             let hash = opts
                 .get("hash")
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or(!sanitize && !instrument);
+                .map_or(!sanitize && !instrument, |s| s != "false" && s != "0");
             let bisect_limit = opts
                 .get("bisect")
                 .or_else(|| opts.get("limit"))

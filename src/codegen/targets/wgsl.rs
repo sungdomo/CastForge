@@ -523,16 +523,14 @@ fn emit_wgsl_op_stmt(
                 ..
             } => {
                 let x = value_ident(module, operand, names, counter);
-                let in_dims = module.values[operand]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![tensor_len(module, operand).max(1)]);
+                let in_dims = module.values[operand].ty.as_tensor().map_or_else(
+                    || vec![tensor_len(module, operand).max(1)],
+                    tensor_shape_dims,
+                );
                 let out_dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![res_len]);
+                    .map_or_else(|| vec![res_len], tensor_shape_dims);
                 if in_dims.len() == 2 && out_dims.len() == 2 {
                     let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
                     let s1 = (*start_indices.get(1).unwrap_or(&0)).max(0) as usize;
@@ -579,8 +577,7 @@ fn emit_wgsl_op_stmt(
                 let out_dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![res_len]);
+                    .map_or_else(|| vec![res_len], tensor_shape_dims);
                 let dim = (dimension.max(0) as usize).min(out_dims.len().saturating_sub(1));
                 let outer: usize = out_dims.iter().take(dim).product::<usize>().max(1);
                 let out_cat_stride: usize = out_dims.iter().skip(dim).product::<usize>().max(1);
@@ -592,8 +589,7 @@ fn emit_wgsl_op_stmt(
                     let in_dims = module.values[inp]
                         .ty
                         .as_tensor()
-                        .map(tensor_shape_dims)
-                        .unwrap_or_else(|| vec![tensor_len(module, inp).max(1)]);
+                        .map_or_else(|| vec![tensor_len(module, inp).max(1)], tensor_shape_dims);
                     let in_cat = (*in_dims.get(dim).unwrap_or(&1)).max(1);
                     let chunk = in_cat * inner;
                     writeln!(out, "    for (var o = 0u; o < {outer}u; o = o + 1u) {{")?;
@@ -622,13 +618,13 @@ fn emit_wgsl_op_stmt(
                     .as_tensor()
                     .map(tensor_shape_dims)
                     .unwrap_or_default();
-                let init_expr = init_values
-                    .first()
-                    .map(|&v| {
+                let init_expr = init_values.first().map_or_else(
+                    || "0.0".to_string(),
+                    |&v| {
                         let n = value_ident(module, v, names, counter);
                         format!("{n}[0u]")
-                    })
-                    .unwrap_or_else(|| "0.0".to_string());
+                    },
+                );
                 let x_len = tensor_len(module, operand);
                 let red_ext = (x_len / res_len.max(1)).max(1);
                 let elem = if in_dims.len() == 2 && dimensions.as_slice() == [0] {
@@ -709,8 +705,7 @@ fn emit_wgsl_op_stmt(
                 let dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![res_len]);
+                    .map_or_else(|| vec![res_len], tensor_shape_dims);
                 let d = (iota_dimension.max(0) as usize).min(dims.len().saturating_sub(1));
                 let dim_size = (*dims.get(d).unwrap_or(&res_len)).max(1);
                 let inner: usize = dims.iter().skip(d + 1).product::<usize>().max(1);
@@ -850,11 +845,10 @@ fn emit_wgsl_op_stmt(
                 )?;
             }
             _ => {
-                let a = op
-                    .operands
-                    .first()
-                    .map(|&v| value_ident(module, v, names, counter))
-                    .unwrap_or_else(|| "input_0".to_string());
+                let a = op.operands.first().map_or_else(
+                    || "input_0".to_string(),
+                    |&v| value_ident(module, v, names, counter),
+                );
                 writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
                 writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
                 writeln!(out, "        {res_name}[i] = {a}[i];")?;
@@ -1050,8 +1044,7 @@ fn emit_wgsl_composite(
         let dims = module.values[res_val]
             .ty
             .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
+            .map_or_else(|| vec![1, res_len], tensor_shape_dims);
         let cols = (*dims.last().unwrap_or(&res_len)).max(1);
         let rows = (res_len / cols).max(1);
         let eps = match op.attributes.get("eps") {
@@ -1092,8 +1085,7 @@ fn emit_wgsl_composite(
         let dims = module.values[res_val]
             .ty
             .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
+            .map_or_else(|| vec![1, res_len], tensor_shape_dims);
         let cols = (*dims.last().unwrap_or(&res_len)).max(1);
         let rows = (res_len / cols).max(1);
         let eps = match op.attributes.get("eps") {
@@ -1137,8 +1129,7 @@ fn emit_wgsl_composite(
         let dims = module.values[res_val]
             .ty
             .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
+            .map_or_else(|| vec![1, res_len], tensor_shape_dims);
         let cols = (*dims.last().unwrap_or(&res_len)).max(1);
         let rows = (res_len / cols).max(1);
         let eps = match op.attributes.get("eps") {
@@ -1185,8 +1176,7 @@ fn emit_wgsl_composite(
         let dims = module.values[res_val]
             .ty
             .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
+            .map_or_else(|| vec![1, res_len], tensor_shape_dims);
         let cols = (*dims.last().unwrap_or(&res_len)).max(1);
         let rows = (res_len / cols).max(1);
         writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
@@ -1231,13 +1221,11 @@ fn emit_wgsl_composite(
         let q_dims = module.values[inputs[0]]
             .ty
             .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
+            .map_or_else(|| vec![1, res_len], tensor_shape_dims);
         let v_dims = module.values[inputs[2]]
             .ty
             .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
+            .map_or_else(|| vec![1, res_len], tensor_shape_dims);
         let seq_q = (*q_dims.first().unwrap_or(&1)).max(1);
         let d_k = (*q_dims.get(1).unwrap_or(&1)).max(1);
         let seq_kv = (*v_dims.first().unwrap_or(&1)).max(1);
@@ -1509,8 +1497,8 @@ fn emit_wgsl_composite(
                     }
                 })
                 .collect();
-            let a0 = args.first().map(String::as_str).unwrap_or("0.0");
-            let a1 = args.get(1).map(String::as_str).unwrap_or("0.0");
+            let a0 = args.first().map_or("0.0", String::as_str);
+            let a1 = args.get(1).map_or("0.0", String::as_str);
             let expr = match op_name.trim() {
                 "add" => format!("({a0}) + ({a1})"),
                 "subtract" => format!("({a0}) - ({a1})"),
@@ -1571,8 +1559,7 @@ fn emit_wgsl_composite(
         let dims = module.values[res_val]
             .ty
             .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
+            .map_or_else(|| vec![1, res_len], tensor_shape_dims);
         let cols = *dims.last().unwrap_or(&res_len).max(&2);
         let rows = (res_len / cols).max(1);
         let half = cols / 2;

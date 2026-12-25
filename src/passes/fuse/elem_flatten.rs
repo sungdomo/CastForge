@@ -90,8 +90,7 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
                 let opnd_dt = module.values[opnd]
                     .ty
                     .as_tensor()
-                    .map(|t| t.dtype.clone())
-                    .unwrap_or(DType::F32);
+                    .map_or(DType::F32, |t| t.dtype.clone());
                 let flat_in_ty =
                     Type::Tensor(TensorType::new(vec![Dim::Static(num_elems)], opnd_dt));
                 if module.values[opnd].ty == flat_in_ty {

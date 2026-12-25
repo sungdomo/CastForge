@@ -763,8 +763,7 @@ pub fn jit_execute_and_benchmark(
             std::slice::from_ref(&outputs),
             std::slice::from_ref(&ref_out),
         )
-        .map(|(d, nf, _)| (d, nf))
-        .unwrap_or((f32::INFINITY, true))
+        .map_or((f32::INFINITY, true), |(d, nf, _)| (d, nf))
     } else {
         (f32::INFINITY, true)
     };

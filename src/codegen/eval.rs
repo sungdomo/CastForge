@@ -535,13 +535,11 @@ fn eval_stablehlo_op(
             let raw_in = module.values[operand]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![x.len()]);
+                .map_or_else(|| vec![x.len()], tensor_shape_dims);
             let raw_out = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             let (in_dims, out_dims) = if !raw_in.is_empty() && raw_in.len() == raw_out.len() {
                 (raw_in, raw_out)
             } else {
@@ -580,8 +578,7 @@ fn eval_stablehlo_op(
             let tbl_dims = module.values[operand]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![table.len(), 1]);
+                .map_or_else(|| vec![table.len(), 1], tensor_shape_dims);
             let num_rows = (*tbl_dims.first().unwrap_or(&1)).max(1);
             let row_width = (table.len() / num_rows).max(1);
             let mut out_v = Vec::with_capacity(res_len);
@@ -610,8 +607,7 @@ fn eval_stablehlo_op(
             let dst_dims = module.values[operand]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len, 1]);
+                .map_or_else(|| vec![res_len, 1], tensor_shape_dims);
             let num_rows = (*dst_dims.first().unwrap_or(&1)).max(1);
             let row_width = (res_len / num_rows).max(1);
             let kind = scatter_update_kind(module, op);
@@ -645,8 +641,7 @@ fn eval_stablehlo_op(
             let in_dims = module.values[operand]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![x.len()]);
+                .map_or_else(|| vec![x.len()], tensor_shape_dims);
             let starts: Vec<usize> = start_indices
                 .iter()
                 .enumerate()
@@ -688,13 +683,11 @@ fn eval_stablehlo_op(
             let in_dims = module.values[operand]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             let upd_dims = module.values[update]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![upd.len()]);
+                .map_or_else(|| vec![upd.len()], tensor_shape_dims);
             let starts: Vec<usize> = start_indices
                 .iter()
                 .enumerate()
@@ -768,13 +761,11 @@ fn eval_stablehlo_op(
             let in_dims = module.values[operand]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             let out_dims = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             let rank = in_dims.len();
             if rank >= 2 && permutation.len() == rank && out_dims.len() == rank {
                 let mut in_strides = vec![1usize; rank];
@@ -810,13 +801,11 @@ fn eval_stablehlo_op(
             let in_dims = module.values[operand]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![x.len().max(1)]);
+                .map_or_else(|| vec![x.len().max(1)], tensor_shape_dims);
             let out_dims = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             if !broadcast_dimensions.is_empty()
                 && broadcast_dimensions.len() == in_dims.len()
                 && out_dims.len() >= in_dims.len()
@@ -866,8 +855,7 @@ fn eval_stablehlo_op(
             let in_dims = module.values[operand]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![x.len()]);
+                .map_or_else(|| vec![x.len()], tensor_shape_dims);
             if in_dims.len() == 2 && start_indices.len() == 2 {
                 let (s0, s1) = (start_indices[0] as usize, start_indices[1] as usize);
                 let (l0, l1) = (limit_indices[0] as usize, limit_indices[1] as usize);
@@ -895,8 +883,7 @@ fn eval_stablehlo_op(
             let out_dims = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             let dim = (dimension.max(0) as usize).min(out_dims.len().saturating_sub(1));
             let outer: usize = out_dims.iter().take(dim).product::<usize>().max(1);
             let out_cat_stride: usize = out_dims.iter().skip(dim).product::<usize>().max(1);
@@ -908,8 +895,7 @@ fn eval_stablehlo_op(
                 let in_dims = module.values[inp]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![v.len().max(1)]);
+                    .map_or_else(|| vec![v.len().max(1)], tensor_shape_dims);
                 let in_cat = (*in_dims.get(dim).unwrap_or(&1)).max(1);
                 let chunk = in_cat * inner;
                 for o in 0..outer {
@@ -983,8 +969,7 @@ fn eval_stablehlo_op(
             let in_dims = module.values[inputs[0]]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![inp.len().max(1)]);
+                .map_or_else(|| vec![inp.len().max(1)], tensor_shape_dims);
             let init = init_values
                 .first()
                 .and_then(|&v| get_v(v).first().copied())
@@ -1069,11 +1054,7 @@ fn eval_stablehlo_op(
                 .last()
                 .copied()
                 .is_some_and(|d| {
-                    let rank = module.values[rhs]
-                        .ty
-                        .as_tensor()
-                        .map(|t| t.rank())
-                        .unwrap_or(2);
+                    let rank = module.values[rhs].ty.as_tensor().map_or(2, |t| t.rank());
                     d as usize == rank.saturating_sub(1) && rank == 2
                 });
             eval_dot_general(module, lhs, rhs, res_val, &dims, packed, &get_v)
@@ -1105,8 +1086,7 @@ fn eval_stablehlo_op(
                 };
                 let z = inputs
                     .get(3)
-                    .map(|&v| get_v(v))
-                    .unwrap_or_else(|| vec![0.0; res_len]);
+                    .map_or_else(|| vec![0.0; res_len], |&v| get_v(v));
                 let res_vec = if has_residual {
                     inputs.last().map(|&v| get_v(v))
                 } else {
@@ -1137,8 +1117,7 @@ fn eval_stablehlo_op(
                 let dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
+                    .map_or_else(|| vec![1, res_len], tensor_shape_dims);
                 let cols = *dims.last().unwrap_or(&res_len).max(&1);
                 let rows = (res_len / cols).max(1);
                 let mut out = vec![0.0_f32; res_len];
@@ -1161,14 +1140,12 @@ fn eval_stablehlo_op(
                 let in_dims = module.values[inputs[0]]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, x.len().max(1)]);
+                    .map_or_else(|| vec![1, x.len().max(1)], tensor_shape_dims);
                 let in_cols = *in_dims.last().unwrap_or(&x.len().max(1)).max(&1);
                 let out_dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
+                    .map_or_else(|| vec![1, res_len], tensor_shape_dims);
                 let k = *out_dims.last().unwrap_or(&1).max(&1);
                 let rows = (res_len / k).max(1);
                 let mut out = vec![0.0_f32; res_len];
@@ -1192,8 +1169,7 @@ fn eval_stablehlo_op(
                 let dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
+                    .map_or_else(|| vec![1, res_len], tensor_shape_dims);
                 let cols = *dims.last().unwrap_or(&res_len).max(&1);
                 let rows = (res_len / cols).max(1);
                 let mut out = vec![0.0_f32; res_len];
@@ -1225,8 +1201,7 @@ fn eval_stablehlo_op(
                 let dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
+                    .map_or_else(|| vec![1, res_len], tensor_shape_dims);
                 let cols = *dims.last().unwrap_or(&res_len).max(&2);
                 let rows = (res_len / cols).max(1);
                 let half = cols / 2;
@@ -1284,8 +1259,7 @@ fn eval_stablehlo_op(
                         .unwrap_or("bias");
                     let z = inputs
                         .get(3)
-                        .map(|&v| get_v(v))
-                        .unwrap_or_else(|| vec![0.0; res_len]);
+                        .map_or_else(|| vec![0.0; res_len], |&v| get_v(v));
                     let b_len = bias.len().max(1);
                     let z_len = z.len().max(1);
                     (0..res_len)
@@ -1314,8 +1288,7 @@ fn eval_stablehlo_op(
                 let dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
+                    .map_or_else(|| vec![1, res_len], tensor_shape_dims);
                 let cols = *dims.last().unwrap_or(&res_len).max(&1);
                 let rows = (res_len / cols).max(1);
                 let mut out = vec![0.0_f32; res_len];
@@ -1349,8 +1322,7 @@ fn eval_stablehlo_op(
                 let dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
+                    .map_or_else(|| vec![1, res_len], tensor_shape_dims);
                 let cols = *dims.last().unwrap_or(&res_len).max(&1);
                 let rows = (res_len / cols).max(1);
                 let mut out = vec![0.0_f32; res_len];
@@ -1402,8 +1374,7 @@ fn eval_stablehlo_op(
                 let out_dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
+                    .map_or_else(|| vec![1, res_len], tensor_shape_dims);
                 let n = *out_dims.last().unwrap_or(&res_len).max(&1);
                 let m = (res_len / n).max(1);
                 let mut out = vec![0.0_f32; res_len];
@@ -1451,8 +1422,7 @@ fn eval_stablehlo_op(
                 let dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
+                    .map_or_else(|| vec![1, res_len], tensor_shape_dims);
                 let cols = *dims.last().unwrap_or(&res_len).max(&1);
                 let rows = (res_len / cols).max(1);
                 let mut out = vec![0.0_f32; res_len];
@@ -1550,8 +1520,7 @@ fn eval_stablehlo_op(
             let dims = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             let d = (iota_dimension.max(0) as usize).min(dims.len().saturating_sub(1));
             let dim_size = (*dims.get(d).unwrap_or(&res_len)).max(1);
             let inner: usize = dims.iter().skip(d + 1).product::<usize>().max(1);
@@ -1594,8 +1563,7 @@ fn eval_stablehlo_op(
                 let in_dims = module.values[op.operands[0]]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![v.len().max(1)]);
+                    .map_or_else(|| vec![v.len().max(1)], tensor_shape_dims);
                 let rev_dims: Vec<usize> = op
                     .attributes
                     .get("dimensions")
@@ -1654,13 +1622,11 @@ fn eval_matmul_2d(
     let lhs_dims = module.values[lhs]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
     let rhs_dims = module.values[rhs]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
     let m = *lhs_dims.first().unwrap_or(&1);
     let k = *lhs_dims.get(1).unwrap_or(&1);
     let n = if packed_rhs {
@@ -1696,16 +1662,8 @@ fn eval_dot_general(
     get_v: &dyn Fn(ValueId) -> Vec<f32>,
 ) -> Vec<f32> {
     if dims.lhs_batching_dimensions.is_empty() && dims.rhs_batching_dimensions.is_empty() {
-        let lhs_rank = module.values[lhs]
-            .ty
-            .as_tensor()
-            .map(|t| t.rank())
-            .unwrap_or(2);
-        let rhs_rank = module.values[rhs]
-            .ty
-            .as_tensor()
-            .map(|t| t.rank())
-            .unwrap_or(2);
+        let lhs_rank = module.values[lhs].ty.as_tensor().map_or(2, |t| t.rank());
+        let rhs_rank = module.values[rhs].ty.as_tensor().map_or(2, |t| t.rank());
         let lhs_transposed = dims.lhs_contracting_dimensions == [0];
         if lhs_rank <= 2 && rhs_rank <= 2 && !lhs_transposed {
             return eval_matmul_2d(module, lhs, rhs, packed_rhs_2d, get_v);
@@ -1717,18 +1675,15 @@ fn eval_dot_general(
     let lhs_dims = module.values[lhs]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
     let rhs_dims = module.values[rhs]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
     let out_dims = module.values[res_val]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
 
     let batch_count: usize = dims
         .lhs_batching_dimensions
@@ -1808,13 +1763,11 @@ fn eval_fused_attention_2d(
     let q_dims = module.values[q_id]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
     let v_dims = module.values[v_id]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
     let seq_q = *q_dims.first().unwrap_or(&1);
     let seq_kv = *v_dims.first().unwrap_or(&1);
     let d_v = *v_dims.get(1).unwrap_or(&1);
@@ -1969,18 +1922,15 @@ fn eval_conv_2d(
     let lhs_dims = module.values[lhs]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
     let rhs_dims = module.values[rhs]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
     let out_dims = module.values[res_val]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![res_len]);
+        .map_or_else(|| vec![res_len], tensor_shape_dims);
     if lhs_dims.len() == 2 && rhs_dims.len() == 2 && lhs_dims[1] == rhs_dims[0] {
         return eval_matmul_2d(module, lhs, rhs, false, get_v);
     }

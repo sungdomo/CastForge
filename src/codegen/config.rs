@@ -714,13 +714,11 @@ pub(crate) fn matmul_dims_ex(
     let lhs_dims = module.values[lhs]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
     let rhs_dims = module.values[rhs]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
     let m = *lhs_dims.first().unwrap_or(&1);
     let k = *lhs_dims.get(1).unwrap_or(&1);
     let n = if packed {

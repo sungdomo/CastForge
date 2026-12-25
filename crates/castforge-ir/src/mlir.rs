@@ -332,13 +332,12 @@ impl Attribute {
     }
 
     pub fn is_splat_zero(&self) -> bool {
-        self.as_splat_f64().map(|v| v == 0.0).unwrap_or(false)
+        self.as_splat_f64().is_some_and(|v| v == 0.0)
     }
 
     pub fn is_splat_one(&self) -> bool {
         self.as_splat_f64()
-            .map(|v| (v - 1.0).abs() < f64::EPSILON)
-            .unwrap_or(false)
+            .is_some_and(|v| (v - 1.0).abs() < f64::EPSILON)
     }
 
     pub fn as_bool(&self) -> Option<bool> {
@@ -1096,8 +1095,7 @@ impl Module {
             .filter(|&op_id| {
                 self.ops
                     .get(op_id)
-                    .map(|op| op.is_op("func", "func"))
-                    .unwrap_or(false)
+                    .is_some_and(|op| op.is_op("func", "func"))
             })
             .collect()
     }
@@ -1371,8 +1369,7 @@ impl Module {
                     .and_then(|&rid| self.regions.get(rid))
                     .and_then(|r| r.blocks.first())
                     .and_then(|&bid| self.blocks.get(bid))
-                    .map(|b| b.arguments.len())
-                    .unwrap_or(0);
+                    .map_or(0, |b| b.arguments.len());
                 Some((name, arg_count))
             })
             .collect();

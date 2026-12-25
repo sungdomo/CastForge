@@ -30,13 +30,11 @@ pub(super) fn emit_rust_fused_attention(
     let q_dims = module.values[q_id]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
     let v_dims = module.values[v_id]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
+        .map_or_else(|| vec![1, 1], tensor_shape_dims);
     let seq_q = *q_dims.first().unwrap_or(&1);
     let d_k = *q_dims.get(1).unwrap_or(&1);
     let seq_kv = *v_dims.first().unwrap_or(&1);
@@ -169,8 +167,8 @@ pub(super) fn emit_rust_fused_loop_chain(
                 }
             })
             .collect();
-        let a0 = args.first().map(String::as_str).unwrap_or("0.0_f32");
-        let a1 = args.get(1).map(String::as_str).unwrap_or("0.0_f32");
+        let a0 = args.first().map_or("0.0_f32", String::as_str);
+        let a1 = args.get(1).map_or("0.0_f32", String::as_str);
         let expr = match op_name.trim() {
             "add" => format!("({a0}) + ({a1})"),
             "subtract" => format!("({a0}) - ({a1})"),
@@ -312,8 +310,7 @@ pub(super) fn emit_rust_residual_rmsnorm(
     let dims = module.values[res_val]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, res_len]);
+        .map_or_else(|| vec![1, res_len], tensor_shape_dims);
     let cols = *dims.last().unwrap_or(&res_len).max(&1);
     let rows = (res_len / cols).max(1);
     let eps = match op.attributes.get("eps") {
@@ -369,8 +366,7 @@ pub(super) fn emit_rust_layernorm(
     let dims = module.values[res_val]
         .ty
         .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, res_len]);
+        .map_or_else(|| vec![1, res_len], tensor_shape_dims);
     let cols = *dims.last().unwrap_or(&res_len).max(&1);
     let rows = (res_len / cols).max(1);
     let eps = match op.attributes.get("eps") {

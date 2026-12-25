@@ -516,8 +516,7 @@ impl PassRegistry {
             .pass
             .iter()
             .find(|e| e.name == name)
-            .map(|e| e.description.as_str())
-            .unwrap_or(description);
+            .map_or(description, |e| e.description.as_str());
         self.passes.insert(
             name,
             PassDescriptor {

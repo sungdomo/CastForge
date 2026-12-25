@@ -317,33 +317,33 @@ pub fn build_translator_chain_with_weights(
             "codegen" | "codegen-rust" | "codegen-c" | "codegen-wgsl" | "codegen-cuda"
             | "codegen-msl" | "codegen-metal" | "codegen-hip" | "codegen-rocm"
             | "codegen-opencl" | "codegen-cl" => {
-                let tgt_str =
-                    opts.get("target")
-                        .map(String::as_str)
-                        .unwrap_or(match name.as_str() {
-                            "codegen-c" => "c",
-                            "codegen-wgsl" => "wgsl",
-                            "codegen-cuda" => "cuda",
-                            "codegen-msl" | "codegen-metal" => "msl",
-                            "codegen-hip" | "codegen-rocm" => "hip",
-                            "codegen-opencl" | "codegen-cl" => "opencl",
-                            _ => "rust",
-                        });
+                let tgt_str = opts.get("target").map_or(
+                    match name.as_str() {
+                        "codegen-c" => "c",
+                        "codegen-wgsl" => "wgsl",
+                        "codegen-cuda" => "cuda",
+                        "codegen-msl" | "codegen-metal" => "msl",
+                        "codegen-hip" | "codegen-rocm" => "hip",
+                        "codegen-opencl" | "codegen-cl" => "opencl",
+                        _ => "rust",
+                    },
+                    String::as_str,
+                );
                 let tgt = parse_codegen_target_strict(tgt_str)?;
                 let cfg = parse_target_config_opts(&opts)?;
                 chain.push(Box::new(CodegenTranslator::with_config(tgt, cfg)));
                 last_out = "text";
             }
             "viz" | "viz-mermaid" | "viz-dot" | "viz-json" | "viz-html" => {
-                let fmt_str =
-                    opts.get("format")
-                        .map(String::as_str)
-                        .unwrap_or(match name.as_str() {
-                            "viz-dot" => "dot",
-                            "viz-json" => "json",
-                            "viz-html" => "html",
-                            _ => "mermaid",
-                        });
+                let fmt_str = opts.get("format").map_or(
+                    match name.as_str() {
+                        "viz-dot" => "dot",
+                        "viz-json" => "json",
+                        "viz-html" => "html",
+                        _ => "mermaid",
+                    },
+                    String::as_str,
+                );
                 let fmt = parse_viz_format_strict(fmt_str)?;
                 chain.push(Box::new(VizTranslator { format: fmt }));
                 last_out = "text";
@@ -365,9 +365,9 @@ pub fn build_translator_chain_with_weights(
 }
 
 fn parse_bool_opt(opts: &IndexMap<String, String>, key: &str, default: bool) -> bool {
-    opts.get(key)
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
-        .unwrap_or(default)
+    opts.get(key).map_or(default, |v| {
+        matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+    })
 }
 
 /// Builds a [`TargetConfig`] from translator stage options (`arch`, `tile_size`, `unroll`, etc.).

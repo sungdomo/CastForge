@@ -320,12 +320,7 @@ pub fn export_gguf_bytes(module: &Module) -> Vec<u8> {
                 (GgmlType::F32, b)
             }
             _ => {
-                let expected_len = tensor
-                    .ty
-                    .num_elements()
-                    .map(|n| n as usize)
-                    .unwrap_or(1)
-                    .max(1);
+                let expected_len = tensor.ty.num_elements().map_or(1, |n| n as usize).max(1);
                 let attr = crate::Attribute::TensorRef {
                     key: name.clone(),
                     ty: tensor.ty.clone(),

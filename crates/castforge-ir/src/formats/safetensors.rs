@@ -24,14 +24,13 @@ pub fn collect_module_tensors(module: &Module) -> TensorStore {
             continue;
         };
         let n = tensor_ty.num_elements().unwrap_or(1).max(1) as usize;
-        let name = module.values[res_val]
-            .ssa_name
-            .as_deref()
-            .map(|s| s.trim_start_matches('%').to_string())
-            .unwrap_or_else(|| {
+        let name = module.values[res_val].ssa_name.as_deref().map_or_else(
+            || {
                 idx += 1;
                 format!("const_{idx}.weight")
-            });
+            },
+            |s| s.trim_start_matches('%').to_string(),
+        );
         if let DType::QuantUniform {
             scale, zero_point, ..
         } = &tensor_ty.dtype

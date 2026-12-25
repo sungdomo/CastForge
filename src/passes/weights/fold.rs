@@ -410,8 +410,7 @@ fn try_fold_bn_scale(
             let out_rank = module.values[linear_val]
                 .ty
                 .as_tensor()
-                .map(|t| t.shape.len() as i64)
-                .unwrap_or(2);
+                .map_or(2, |t| t.shape.len() as i64);
             let target_axis = if packed_rhs {
                 expected_axis
             } else {

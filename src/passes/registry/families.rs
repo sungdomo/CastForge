@@ -18,7 +18,7 @@ impl PassRegistry {
             "dce",
             "Dead Code Elimination (removes unused pure SSA ops and dead private symbols)",
             |opts| {
-                let include_symbols = opts.get("symbols").map(|v| v != "false").unwrap_or(true);
+                let include_symbols = opts.get("symbols").is_none_or(|v| v != "false");
                 Ok(Box::new(DeadCodeEliminationPass { include_symbols }))
             },
         );
@@ -26,15 +26,12 @@ impl PassRegistry {
             "cse",
             "Unified CSE, dominator-aware GVN, LICM, and entry constant hoisting",
             |opts| {
-                let gvn = opts.get("gvn").map(|v| v != "false").unwrap_or(true);
+                let gvn = opts.get("gvn").is_none_or(|v| v != "false");
                 let hoist_constants = opts
                     .get("hoist_constants")
                     .or_else(|| opts.get("hoist"))
                     .is_some_and(|v| v == "true" || v == "1");
-                let licm = opts
-                    .get("licm")
-                    .map(|v| v != "false" && v != "0")
-                    .unwrap_or(true);
+                let licm = opts.get("licm").is_none_or(|v| v != "false" && v != "0");
                 Ok(Box::new(CsePass {
                     gvn,
                     hoist_constants,
@@ -49,8 +46,7 @@ impl PassRegistry {
                 let layout = opts.get("layout").or_else(|| opts.get("target")).cloned();
                 let propagate = opts
                     .get("propagate")
-                    .map(|s| s == "true" || s == "1")
-                    .unwrap_or(false);
+                    .is_some_and(|s| s == "true" || s == "1");
                 Ok(Box::new(FoldViewsPass { layout, propagate }))
             },
         );
@@ -61,23 +57,19 @@ impl PassRegistry {
                 let fold_constants = opts
                     .get("fold_constants")
                     .or_else(|| opts.get("constants"))
-                    .map(|v| v != "false" && v != "0")
-                    .unwrap_or(true);
+                    .is_none_or(|v| v != "false" && v != "0");
                 let include_conditional = opts
                     .get("conditional")
-                    .map(|v| v != "false" && v != "0")
-                    .unwrap_or(true);
+                    .is_none_or(|v| v != "false" && v != "0");
                 let const_only = opts
                     .get("mode")
                     .is_some_and(|m| m == "constants" || m == "fold");
                 let egraph = opts
                     .get("egraph")
-                    .map(|v| v != "false" && v != "0")
-                    .unwrap_or(!const_only);
+                    .map_or(!const_only, |v| v != "false" && v != "0");
                 let fuse_fma = opts
                     .get("fuse_fma")
-                    .map(|s| s != "false" && s != "0")
-                    .unwrap_or(!const_only);
+                    .map_or(!const_only, |s| s != "false" && s != "0");
                 Ok(Box::new(SimplifyAlgebraicPass {
                     fold_constants,
                     include_conditional,
@@ -135,10 +127,7 @@ impl PassRegistry {
                     .or_else(|| opts.get("group"))
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(32);
-                let awq_salient = opts
-                    .get("awq_salient")
-                    .map(|s| s != "false")
-                    .unwrap_or(true);
+                let awq_salient = opts.get("awq_salient").is_none_or(|s| s != "false");
                 let salient_ratio = opts
                     .get("salient_ratio")
                     .and_then(|s| s.parse::<f32>().ok())
@@ -148,7 +137,7 @@ impl PassRegistry {
                     .or_else(|| opts.get("dtype"))
                     .cloned()
                     .unwrap_or_else(|| "e4m3".to_string());
-                let mxfp8 = opts.get("mxfp8").map(|s| s != "false").unwrap_or(true);
+                let mxfp8 = opts.get("mxfp8").is_none_or(|s| s != "false");
                 let block_size = opts
                     .get("block_size")
                     .or_else(|| opts.get("size"))
@@ -165,8 +154,7 @@ impl PassRegistry {
                     .unwrap_or(0.5);
                 let hadamard = opts
                     .get("hadamard")
-                    .map(|s| s == "true" || s == "1")
-                    .unwrap_or(false);
+                    .is_some_and(|s| s == "true" || s == "1");
                 Ok(Box::new(QuantizePass {
                     scheme,
                     bits,

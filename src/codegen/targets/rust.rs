@@ -521,8 +521,7 @@ fn emit_rust_hlo_op(
             let tbl_dims = module.values[operand]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len, 1]);
+                .map_or_else(|| vec![res_len, 1], tensor_shape_dims);
             let num_rows = (*tbl_dims.first().unwrap_or(&1)).max(1);
             let row_width = (tensor_len(module, operand) / num_rows).max(1);
             let num_idx = (res_len / row_width).max(1);
@@ -565,8 +564,7 @@ fn emit_rust_hlo_op(
             let dst_dims = module.values[operand]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len, 1]);
+                .map_or_else(|| vec![res_len, 1], tensor_shape_dims);
             let num_rows = (*dst_dims.first().unwrap_or(&1)).max(1);
             let row_width = (res_len / num_rows).max(1);
             let num_idx = tensor_len(module, scatter_indices).max(1);
@@ -616,13 +614,11 @@ fn emit_rust_hlo_op(
             let in_dims = module.values[operand]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             let out_dims = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             let rank = in_dims.len();
             if rank == 2 && permutation == vec![1, 0] {
                 let (r, c) = (in_dims[0], in_dims[1]);
@@ -680,16 +676,14 @@ fn emit_rust_hlo_op(
             broadcast_dimensions,
             ..
         } => {
-            let in_dims = module.values[operand]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![tensor_len(module, operand).max(1)]);
+            let in_dims = module.values[operand].ty.as_tensor().map_or_else(
+                || vec![tensor_len(module, operand).max(1)],
+                tensor_shape_dims,
+            );
             let out_dims = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             let idx_expr = if !broadcast_dimensions.is_empty()
                 && broadcast_dimensions.len() == in_dims.len()
                 && out_dims.len() >= in_dims.len()
@@ -828,13 +822,11 @@ fn emit_rust_hlo_op(
             let lhs_dims = module.values[lhs]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![1, 1]);
+                .map_or_else(|| vec![1, 1], tensor_shape_dims);
             let rhs_dims = module.values[rhs]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![1, 1]);
+                .map_or_else(|| vec![1, 1], tensor_shape_dims);
             let batch_count: usize = dims
                 .lhs_batching_dimensions
                 .iter()
@@ -1297,13 +1289,11 @@ fn emit_rust_hlo_op(
                 let lhs_dims = module.values[inputs[0]]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, 1]);
+                    .map_or_else(|| vec![1, 1], tensor_shape_dims);
                 let rhs_dims = module.values[inputs[1]]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, 1]);
+                    .map_or_else(|| vec![1, 1], tensor_shape_dims);
                 let m = *lhs_dims.first().unwrap_or(&1);
                 let k = *lhs_dims.get(1).unwrap_or(&1);
                 let n = if packed {
@@ -1393,8 +1383,7 @@ fn emit_rust_hlo_op(
                 let dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
+                    .map_or_else(|| vec![1, res_len], tensor_shape_dims);
                 let cols = *dims.last().unwrap_or(&res_len).max(&1);
                 let rows = (res_len / cols).max(1);
                 let src0 = r_idx(
@@ -1441,8 +1430,7 @@ fn emit_rust_hlo_op(
                 let dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
+                    .map_or_else(|| vec![1, res_len], tensor_shape_dims);
                 let cols = *dims.last().unwrap_or(&res_len).max(&1);
                 let rows = (res_len / cols).max(1);
                 let eps = match op.attributes.get("eps") {
@@ -1506,8 +1494,7 @@ fn emit_rust_hlo_op(
                 let dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
+                    .map_or_else(|| vec![1, res_len], tensor_shape_dims);
                 let cols = *dims.last().unwrap_or(&res_len).max(&2);
                 let rows = (res_len / cols).max(1);
                 let half = cols / 2;
@@ -1641,8 +1628,7 @@ fn emit_rust_hlo_op(
                 let dims = module.values[res_val]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
+                    .map_or_else(|| vec![1, res_len], tensor_shape_dims);
                 let cols = *dims.last().unwrap_or(&res_len).max(&1);
                 let rows = (res_len / cols).max(1);
                 let src0 = r_idx(
@@ -1690,8 +1676,7 @@ fn emit_rust_hlo_op(
                 let in_dims = module.values[inputs[0]]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, 1, 1, 1]);
+                    .map_or_else(|| vec![1, 1, 1, 1], tensor_shape_dims);
                 let n = *in_dims.first().unwrap_or(&1);
                 let h = *in_dims.get(1).unwrap_or(&1);
                 let w = *in_dims.get(2).unwrap_or(&1);
@@ -1984,8 +1969,7 @@ fn emit_rust_hlo_op(
             let dims = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             let d = (iota_dimension.max(0) as usize).min(dims.len().saturating_sub(1));
             let dim_size = (*dims.get(d).unwrap_or(&res_len)).max(1);
             let inner: usize = dims.iter().skip(d + 1).product::<usize>().max(1);
@@ -2000,16 +1984,14 @@ fn emit_rust_hlo_op(
             strides,
             ..
         } => {
-            let in_dims = module.values[operand]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![tensor_len(module, operand).max(1)]);
+            let in_dims = module.values[operand].ty.as_tensor().map_or_else(
+                || vec![tensor_len(module, operand).max(1)],
+                tensor_shape_dims,
+            );
             let out_dims = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             if in_dims.len() == 2 && out_dims.len() == 2 {
                 let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
                 let s1 = (*start_indices.get(1).unwrap_or(&0)).max(0) as usize;
@@ -2103,13 +2085,11 @@ fn emit_rust_hlo_op(
             let raw_in = module.values[operand]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![in_len]);
+                .map_or_else(|| vec![in_len], tensor_shape_dims);
             let raw_out = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             let (in_dims, out_dims) = if !raw_in.is_empty() && raw_in.len() == raw_out.len() {
                 (raw_in, raw_out)
             } else {
@@ -2153,8 +2133,7 @@ fn emit_rust_hlo_op(
             let out_dims = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+                .map_or_else(|| vec![res_len], tensor_shape_dims);
             let dim = (dimension.max(0) as usize).min(out_dims.len().saturating_sub(1));
             let outer: usize = out_dims.iter().take(dim).product::<usize>().max(1);
             let out_cat_stride: usize = out_dims.iter().skip(dim).product::<usize>().max(1);
@@ -2164,8 +2143,7 @@ fn emit_rust_hlo_op(
                 let in_dims = module.values[inp]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![tensor_len(module, inp)]);
+                    .map_or_else(|| vec![tensor_len(module, inp)], tensor_shape_dims);
                 let in_cat = (*in_dims.get(dim).unwrap_or(&1)).max(1);
                 let chunk = in_cat * inner;
                 let src = r_idx(
@@ -2194,18 +2172,15 @@ fn emit_rust_hlo_op(
             let in_dims = module.values[lhs]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![1, 1, 1, 1]);
+                .map_or_else(|| vec![1, 1, 1, 1], tensor_shape_dims);
             let w_dims = module.values[rhs]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![1, 1, 1, 1]);
+                .map_or_else(|| vec![1, 1, 1, 1], tensor_shape_dims);
             let out_dims = module.values[res_val]
                 .ty
                 .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![1, 1, 1, 1]);
+                .map_or_else(|| vec![1, 1, 1, 1], tensor_shape_dims);
             if in_dims.len() == 4 && w_dims.len() == 4 && out_dims.len() == 4 {
                 let (b_sz, ih, iw, ic) = (in_dims[0], in_dims[1], in_dims[2], in_dims[3]);
                 let (kh, kw, w_ic, oc) = (w_dims[0], w_dims[1], w_dims[2], w_dims[3]);
@@ -2303,8 +2278,7 @@ fn emit_rust_hlo_op(
                 let in_dims = module.values[op.operands[0]]
                     .ty
                     .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![src_len]);
+                    .map_or_else(|| vec![src_len], tensor_shape_dims);
                 let rev_dims: Vec<usize> = op
                     .attributes
                     .get("dimensions")

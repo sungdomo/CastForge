@@ -13,6 +13,7 @@ unsafe_op_in_unsafe_fn = "warn"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
+map_unwrap_or = "warn"
 todo = "warn"
 unimplemented = "warn"
 

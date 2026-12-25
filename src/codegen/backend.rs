@@ -468,10 +468,7 @@ impl CompilationCache {
         module: &Module,
         config: &TargetConfig,
     ) -> Result<(String, bool)> {
-        let canonical_target = registry
-            .get(target_name)
-            .map(|b| b.name())
-            .unwrap_or(target_name);
+        let canonical_target = registry.get(target_name).map_or(target_name, |b| b.name());
         let target_key = if self.preserve_symbol_names {
             let mut sym_hash = fnv1a_bytes(
                 FNV_OFFSET_BASIS,
