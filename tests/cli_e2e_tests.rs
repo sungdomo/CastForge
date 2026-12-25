@@ -367,22 +367,22 @@ fn test_cli_opt_output_resists_predictable_temp_symlink() {
 
     fs::write(&canary, b"CANARY_SECRET").expect("write canary");
 
-    let output = Command::new("bash")
+    let output = Command::new("sh")
         .arg("-c")
         .arg(
-            r#"set -euo pipefail
+            r#"set -eu
 PID="$$"
 ln -s "$1" "$2/.marker_out.mlir.castforge_tmp.${PID}.0"
 exec "$3" opt "$4" -o "$5""#,
         )
-        .arg("--")
+        .arg("sh")
         .arg(&canary)
         .arg(&run_dir)
         .arg(bin_path())
         .arg(&input_mlir)
         .arg(&out_file)
         .output()
-        .expect("run bash symlink test");
+        .expect("run sh symlink test");
 
     assert!(
         output.status.success(),
