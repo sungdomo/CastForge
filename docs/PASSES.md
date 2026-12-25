@@ -31,15 +31,15 @@ Optional pure-Rust KV-cache codecs and AEAD/HKDF framing utilities live in `cast
 
 | # | Package (`src/passes/`) | Representative Composite Passes | Leaf Passes |
 | :-: | :--- | :--- | :---: |
-| 1 | **`canonicalize/`** | `dce`, `cse`, `simplify-algebraic`, `canonicalize`, `fold-views` | 7 |
+| 1 | **`canonicalize/`** | `dce`, `cse`, `simplify-algebraic`, `canonicalize`, `fold-views` | 8 |
 | 2 | **`shapes/`** | `specialize-shapes` | 3 |
-| 3 | **`weights/`** | `merge-weights`, `fold-weights`, `prune-weights`, `externalize-weights` | 9 |
-| 4 | **`quantize/`** | `quantize` | 11 |
-| 5 | **`fuse/`** | `fuse-elementwise`, `fuse-gemm`, `fuse-norm`, `fuse-attention` | 28 |
-| 6 | **`memory/`** | `optimize-memory`, `rematerialize`, `offload-activations` | 2 |
-| 7 | **`distributed/`** | `shard-distributed`, `autodiff`, `coalesce-all-reduce` | 6 |
-| 8 | **`loops/`** | `schedule-loops`, `lower-conv-to-gemm`, `split-large-gemm` | 6 |
-| 9 | **`normalize/`** | `normalize-ir`, `inline-calls`, `outline-subgraphs`, `verify-ir` | 15 |
+| 3 | **`weights/`** | `merge-weights`, `fold-weights`, `prune-weights` | 10 |
+| 4 | **`quantize/`** | `quantize` | 10 |
+| 5 | **`fuse/`** | `fuse-elementwise`, `fuse-gemm`, `fuse-norm`, `fuse-attention` | 25 |
+| 6 | **`memory/`** | `optimize-memory`, `rematerialize`, `offload-activations` | 4 |
+| 7 | **`distributed/`** | `shard-distributed`, `autodiff`, `coalesce-all-reduce` | 8 |
+| 8 | **`loops/`** | `schedule-loops`, `lower-conv-to-gemm`, `split-large-gemm` | 8 |
+| 9 | **`normalize/`** | `normalize-ir`, `inline-calls`, `outline-subgraphs`, `verify-ir` | 20 |
 | 10 | **`serving/`** | `optimize-serving` (core + opt-in `--features serving` codecs) | — |
 | 11 | **`registry/`** | `O1`, `O2`, `O3` (Optimization Presets) | — |
 
@@ -72,8 +72,7 @@ Optional pure-Rust KV-cache codecs and AEAD/HKDF framing utilities live in `cast
 
 ### Leaf Passes
 `hoist-loop-invariants`, `hoist-constants`, `fold-constants`, `fuse-fma`, `topological-sort`,
-`convert-layout`, `sink-transposes`, `flatten-elementwise`, `fuse-reshape-epilogue`,
-`promote-narrow-accumulators`.
+`convert-layout`, `sink-transposes`.
 
 ---
 
@@ -133,8 +132,8 @@ Optional pure-Rust KV-cache codecs and AEAD/HKDF framing utilities live in `cast
 
 ### Leaf Passes
 `quantize-weights`, `quantize-groupwise`, `quantize-fp8`, `quantize-fp4`,
-`lower-mixed-precision`, `calibrate-quantize`, `quantize-dynamic`, `smooth-quantize`,
-`rotate-hadamard`, `insert-qat-ste`.
+`lower-mixed-precision`, `calibrate-quantize`, `smooth-quantize`, `rotate-hadamard`,
+`insert-qat-ste`, `promote-narrow-accumulators`.
 
 ---
 
@@ -172,12 +171,11 @@ Optional pure-Rust KV-cache codecs and AEAD/HKDF framing utilities live in `cast
     operations.
 
 ### Leaf Passes
-`fuse-add-max`, `fuse-activations`, `fuse-swiglu`, `fuse-gelu`, `fuse-gated-mlp`, `fuse-moe`,
-`fuse-map-reduce`, `fuse-megakernel`, `fuse-horizontal-dot`, `fuse-dequant-matmul`,
-`fuse-matmul-epilogue`, `fuse-rmsnorm`, `fuse-residual-norm`, `fuse-layernorm`, `fuse-softmax`,
-`fuse-linear-cross-entropy`, `fuse-rope`, `fuse-sdpa`, `fuse-mla`, `fuse-ssm`, `inject-kv-cache`,
-`lower-paged-attention`, `lower-flash-decoding`, `lower-tree-attention`,
-`fuse-sliding-window`, `share-kv-cache`.
+`fuse-activations`, `fuse-swiglu`, `fuse-gelu`, `fuse-gated-mlp`, `fuse-moe`, `fuse-map-reduce`,
+`fuse-megakernel`, `flatten-elementwise`, `fuse-reshape-epilogue`, `fuse-horizontal-dot`,
+`fuse-dequant-matmul`, `fuse-matmul-epilogue`, `fuse-rmsnorm`, `fuse-residual-norm`,
+`fuse-layernorm`, `fuse-softmax`, `fuse-linear-cross-entropy`, `fuse-rope`, `fuse-mla`,
+`inject-kv-cache`, `lower-paged-attention`, `lower-flash-decoding`, `lower-tree-attention`.
 
 ---
 
@@ -213,7 +211,7 @@ Optional pure-Rust KV-cache codecs and AEAD/HKDF framing utilities live in `cast
     Expert Parallelism (`ep`), FSDP/ZeRO-3 weight sharding (`fsdp`/`zero3`), 1F1B pipeline
     parallelism (`pp`), and multi-stream overlap (`streams`).
 - **`autodiff` (`AutodiffPass` — `autodiff.rs`)**
-  - *Options*: `optimizer=sgd|adamw`, `lr=0.01`, `beta1=0.9`, `beta2=0.999`, `weight_decay=0.01`
+  - *Options*: `optimizer=sgd|adamw`, `lr=0.01`, `weight_decay=0.01`
   - *Effect*: Synthesizes reverse-mode VJP backward graphs and in-place SGD/AdamW optimizer steps.
 - **`coalesce-all-reduce` (`CoalesceAllReducePass` — `spmd.rs`)**
   - *Effect*: Fuses adjacent `all_reduce` collectives and schedules compute-communication overlap.
@@ -282,10 +280,9 @@ Optional pure-Rust KV-cache codecs and AEAD/HKDF framing utilities live in `cast
   - *Effect*: Wraps target operations in `castforge.profile_region` timing markers.
 
 ### Leaf Passes
-`rename-ops`, `annotate-ops`, `freeze-inputs`, `parameterize-constants`, `tap-intermediates`,
-`normalize-ssa`, `strip-debuginfo`, `strip-attributes`, `outline-kernels`, `dedup-functions`,
-`compose-functions`, `unroll-calls`, `verify-shapes`, `verify-equiv`, `bisect-passes`, `hash-ir`,
-`print-op-stats`, `profile-roofline`.
+`freeze-inputs`, `parameterize-constants`, `tap-intermediates`, `normalize-ssa`,
+`strip-debuginfo`, `strip-attributes`, `outline-kernels`, `dedup-functions`, `compose-functions`,
+`unroll-calls`, `verify-shapes`, `verify-equiv`, `bisect-passes`, `hash-ir`, `print-op-stats`.
 
 ---
 
@@ -304,3 +301,8 @@ Optional pure-Rust KV-cache codecs and AEAD/HKDF framing utilities live in `cast
     `simplify-algebraic(egraph,fma)` + `shard-distributed(coalesce)` + `fold-weights(pack)` +
     `optimize-memory(all)` + `topological-sort`.
   - *Use Case*: Maximum performance for LLM and production deployment.
+- **`optimize-serving` (`OptimizeServingPass`)**:
+  - *Options*: `mode=all|layout|precision|kv`
+  - *Pipeline*: `sink-transposes`, `flatten-elementwise`, `fuse-reshape-epilogue`,
+    `promote-narrow-accumulators`, `inject-kv-cache`, `lower-paged-attention`.
+  - *Use Case*: Serving-focused layout, narrow-precision accumulation, and KV-cache optimization.
