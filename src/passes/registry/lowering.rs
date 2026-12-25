@@ -12,15 +12,9 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         |opts| {
             let mut default_dim = 1i64;
             let mut bindings = IndexMap::new();
-            let batch = opts
-                .get("batch")
-                .or_else(|| opts.get("size"))
-                .and_then(|s| s.parse::<i64>().ok());
-            let buckets = opts.get("buckets").cloned();
-            let token_prune_ratio = opts
-                .get("token_prune_ratio")
-                .or_else(|| opts.get("prune_ratio"))
-                .and_then(|s| s.parse::<f32>().ok());
+            let batch = options::opt_parse(opts, &["batch", "size"]);
+            let buckets = options::opt_string(opts, &["buckets"]);
+            let token_prune_ratio = options::opt_parse(opts, &["token_prune_ratio", "prune_ratio"]);
             for (k, v) in opts {
                 if matches!(
                     k.as_str(),
@@ -49,7 +43,7 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "optimize-memory",
         "Unified memory pass (mode=all|inplace|zero_copy|remat|offload, min_distance)",
         |opts| {
-            let mode = opts.get("mode").cloned().unwrap_or_else(|| {
+            let mode = options::string_or_else(opts, &["mode"], || {
                 if opts.contains_key("min_distance") {
                     "remat".to_string()
                 } else if opts.contains_key("min_span") {
@@ -58,15 +52,8 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                     "all".to_string()
                 }
             });
-            let min_distance = opts
-                .get("min_distance")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(3);
-            let min_span = opts
-                .get("min_span")
-                .or_else(|| opts.get("min_distance"))
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(2);
+            let min_distance = options::parse_or(opts, &["min_distance"], 3);
+            let min_span = options::parse_or(opts, &["min_span", "min_distance"], 2);
             Ok(Box::new(OptimizeMemoryPass {
                 mode,
                 min_distance,
@@ -78,10 +65,7 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "rematerialize",
         "Activation rematerialization / checkpointing for long-lived intermediates",
         |opts| {
-            let min_distance = opts
-                .get("min_distance")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(3);
+            let min_distance = options::parse_or(opts, &["min_distance"], 3);
             Ok(Box::new(RematerializePass { min_distance }))
         },
     );
@@ -89,11 +73,7 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "offload-activations",
         "Inserts host-device DRAM offload markers on long-lived activations",
         |opts| {
-            let min_span = opts
-                .get("min_span")
-                .or_else(|| opts.get("min_distance"))
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(2);
+            let min_span = options::parse_or(opts, &["min_span", "min_distance"], 2);
             Ok(Box::new(OffloadActivationsPass { min_span }))
         },
     );
@@ -101,12 +81,8 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "shard-distributed",
         "Unified distributed parallelism (TP, Ring-CP, PP, FSDP, EP, streams, & reverse VJP)",
         |opts| {
-            let learning_rate = opts
-                .get("lr")
-                .or_else(|| opts.get("learning_rate"))
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.0);
-            let mode = opts.get("mode").cloned().unwrap_or_else(|| {
+            let learning_rate = options::parse_or(opts, &["lr", "learning_rate"], 0.0);
+            let mode = options::string_or_else(opts, &["mode"], || {
                 if opts.contains_key("lr") || opts.contains_key("learning_rate") {
                     "autodiff".to_string()
                 } else if opts.contains_key("ring_size") {
@@ -122,37 +98,17 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                     "tp".to_string()
                 }
             });
-            let devices = opts
-                .get("devices")
-                .or_else(|| opts.get("num_devices"))
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(2);
-            let ring_size = opts
-                .get("ring_size")
-                .or_else(|| opts.get("devices"))
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(4);
-            let coalesce = opts
-                .get("coalesce")
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or(!matches!(mode.as_str(), "autodiff" | "vjp" | "sgd"));
-            let stages = opts
-                .get("stages")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(2);
-            let microbatches = opts
-                .get("microbatches")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(4);
-            let schedule = opts
-                .get("schedule")
-                .cloned()
-                .unwrap_or_else(|| "1f1b".to_string());
-            let streams = opts
-                .get("streams")
-                .or_else(|| opts.get("num_streams"))
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(2);
+            let devices = options::parse_or(opts, &["devices", "num_devices"], 2);
+            let ring_size = options::parse_or(opts, &["ring_size", "devices"], 4);
+            let coalesce = options::bool_not_false_or_0(
+                opts,
+                &["coalesce"],
+                !matches!(mode.as_str(), "autodiff" | "vjp" | "sgd"),
+            );
+            let stages = options::parse_or(opts, &["stages"], 2);
+            let microbatches = options::parse_or(opts, &["microbatches"], 4);
+            let schedule = options::string_or(opts, &["schedule"], "1f1b");
+            let streams = options::parse_or(opts, &["streams", "num_streams"], 2);
             Ok(Box::new(ShardDistributedPass {
                 mode,
                 devices,
@@ -170,21 +126,9 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "autodiff",
         "Reverse-mode automatic differentiation (VJP backward graph + SGD/AdamW update)",
         |opts| {
-            let learning_rate = opts
-                .get("lr")
-                .or_else(|| opts.get("learning_rate"))
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.0);
-            let optimizer = opts
-                .get("optimizer")
-                .or_else(|| opts.get("opt"))
-                .cloned()
-                .unwrap_or_else(|| "sgd".to_string());
-            let weight_decay = opts
-                .get("weight_decay")
-                .or_else(|| opts.get("wd"))
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(0.01);
+            let learning_rate = options::parse_or(opts, &["lr", "learning_rate"], 0.0);
+            let optimizer = options::string_or(opts, &["optimizer", "opt"], "sgd");
+            let weight_decay = options::parse_or(opts, &["weight_decay", "wd"], 0.01);
             Ok(Box::new(AutodiffPass {
                 learning_rate,
                 optimizer,
@@ -201,80 +145,32 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "schedule-loops",
         "Unified loop schedule, conv-to-gemm & tensor-core pass (tile, permute, unroll, max_n)",
         |opts| {
-            let tile_size = opts
-                .get("size")
-                .or_else(|| opts.get("tile_size"))
-                .or_else(|| opts.get("tile").filter(|t| !t.contains('x')))
+            let tile_size = options::raw(opts, &["size", "tile_size"])
+                .or_else(|| options::raw(opts, &["tile"]).filter(|t| !t.contains('x')))
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(16);
-            let l2_tile = opts
-                .get("l2_size")
-                .or_else(|| opts.get("l2_tile"))
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            let reg_tile = opts
-                .get("reg_tile")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            let order = opts
-                .get("order")
-                .cloned()
-                .unwrap_or_else(|| "mkn".to_string());
-            let collapse = opts
-                .get("collapse")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
-            let skew = opts
-                .get("skew")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
-            let unroll_factor = opts
-                .get("factor")
-                .or_else(|| opts.get("unroll"))
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(4);
-            let prefetch = opts
-                .get("prefetch")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            let split_k = opts
-                .get("split_k")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1);
-            let double_buffer = opts
-                .get("double_buffer")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
-            let isa = opts
-                .get("isa")
-                .cloned()
-                .unwrap_or_else(|| "avx2".to_string());
+            let l2_tile = options::parse_or(opts, &["l2_size", "l2_tile"], 0);
+            let reg_tile = options::parse_or(opts, &["reg_tile"], 0);
+            let order = options::string_or(opts, &["order"], "mkn");
+            let collapse = options::bool_true_or_1(opts, &["collapse"], false);
+            let skew = options::bool_true_or_1(opts, &["skew"], false);
+            let unroll_factor = options::parse_or(opts, &["factor", "unroll"], 4);
+            let prefetch = options::parse_or(opts, &["prefetch"], 0);
+            let split_k = options::parse_or(opts, &["split_k"], 1);
+            let double_buffer = options::bool_true_or_1(opts, &["double_buffer"], false);
+            let isa = options::string_or(opts, &["isa"], "avx2");
             let default_w = match isa.to_ascii_lowercase().as_str() {
                 "avx512" | "avx-512" | "avx512f" => 16,
                 "neon" | "aarch64" | "arm64" | "wasm" | "wasm32" | "simd128" => 4,
                 _ => 8,
             };
-            let vector_width = opts
-                .get("width")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(default_w);
-            let parallel = opts
-                .get("parallel")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(true);
-            let align = opts
-                .get("align")
-                .or_else(|| opts.get("multiple"))
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(8);
-            let tensor_cores = opts
-                .get("tensor_cores")
-                .or_else(|| opts.get("arch"))
-                .map(|s| s.to_string())
+            let vector_width = options::parse_or(opts, &["width"], default_w);
+            let parallel = options::bool_true_or_1(opts, &["parallel"], true);
+            let align = options::parse_or(opts, &["align", "multiple"], 8);
+            let tensor_cores = options::opt_string(opts, &["tensor_cores", "arch"])
                 .filter(|s| s != "none" && !s.is_empty());
-            let mma_tile = opts
-                .get("mma_tile")
-                .or_else(|| opts.get("tile").filter(|t| t.contains('x')))
+            let mma_tile = options::raw(opts, &["mma_tile"])
+                .or_else(|| options::raw(opts, &["tile"]).filter(|t| t.contains('x')))
                 .map(|t| {
                     let parts: Vec<i64> =
                         t.split('x').filter_map(|p| p.parse::<i64>().ok()).collect();
@@ -285,22 +181,10 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                     }
                 })
                 .unwrap_or((16, 16, 16));
-            let max_n = opts
-                .get("max_n")
-                .or_else(|| opts.get("limit"))
-                .and_then(|s| s.parse::<i64>().ok());
-            let lower_conv = opts
-                .get("lower_conv")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
-            let warp_specialized = opts
-                .get("warp_specialized")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
-            let tmem_columns = opts
-                .get("tmem_columns")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(512);
+            let max_n = options::opt_parse(opts, &["max_n", "limit"]);
+            let lower_conv = options::bool_true_or_1(opts, &["lower_conv"], false);
+            let warp_specialized = options::bool_true_or_1(opts, &["warp_specialized"], false);
+            let tmem_columns = options::parse_or(opts, &["tmem_columns"], 512);
             Ok(Box::new(ScheduleLoopsPass {
                 tile_size,
                 l2_tile,
@@ -334,11 +218,7 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "split-large-gemm",
         "Splits wide dot_general RHS weights along N into cache-friendly chunks",
         |opts| {
-            let max_n = opts
-                .get("max_n")
-                .or_else(|| opts.get("limit"))
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(2);
+            let max_n = options::parse_or(opts, &["max_n", "limit"], 2);
             Ok(Box::new(SplitLargeGemmPass { max_n }))
         },
     );
@@ -346,22 +226,16 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "normalize-ir",
         "Unified IR normalization, subgraph outlining/inlining/extraction, freezing & tapping",
         |opts| {
-            let target = opts
-                .get("target")
-                .or_else(|| opts.get("output"))
-                .cloned()
-                .unwrap_or_default();
-            let stop_at = opts
-                .get("stop_at")
-                .or_else(|| opts.get("inputs"))
-                .cloned()
-                .unwrap_or_default();
-            let max_ops = opts.get("max_ops").and_then(|s| s.parse::<usize>().ok());
-            let keep_op = opts.get("keep_op").cloned().unwrap_or_default();
-            let mode = opts.get("mode").cloned().or_else(|| {
-                if opts.get("inline").is_some_and(|v| v == "true" || v == "1") {
+            let options::SubgraphOptions {
+                target,
+                stop_at,
+                max_ops,
+                keep_op,
+            } = options::subgraph_options(opts);
+            let mode = options::opt_string(opts, &["mode"]).or_else(|| {
+                if options::bool_true_or_1(opts, &["inline"], false) {
                     Some("inline".to_string())
-                } else if opts.get("outline").is_some_and(|v| v == "true" || v == "1") {
+                } else if options::bool_true_or_1(opts, &["outline"], false) {
                     Some("outline".to_string())
                 } else if max_ops.is_some() || !keep_op.is_empty() {
                     Some("reduce".to_string())
@@ -371,70 +245,33 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                     None
                 }
             });
-            let dedup = opts
-                .get("dedup")
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or_else(|| {
-                    matches!(
-                        mode.as_deref(),
-                        Some("outline" | "all" | "gemm" | "composites" | "dedup")
-                    )
-                });
-            let first = opts.get("first").cloned().unwrap_or_default();
-            let second = opts.get("second").cloned().unwrap_or_default();
-            let entry_name = opts
-                .get("entry")
-                .or_else(|| opts.get("name"))
-                .cloned()
-                .unwrap_or_else(|| "composed_main".to_string());
-            let repeat = opts
-                .get("repeat")
-                .or_else(|| opts.get("count"))
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            let rename_op = opts.get("rename_op").cloned();
-            let annotate_op = opts
-                .get("annotate_op")
-                .or_else(|| opts.get("set_attr"))
-                .cloned();
-            let unfreeze = opts
-                .get("unfreeze")
-                .or_else(|| opts.get("parameterize"))
-                .is_some_and(|v| v == "true" || v == "1")
+            let dedup = options::bool_not_false_or_0(
+                opts,
+                &["dedup"],
+                matches!(
+                    mode.as_deref(),
+                    Some("outline" | "all" | "gemm" | "composites" | "dedup")
+                ),
+            );
+            let first = options::string_or_empty(opts, &["first"]);
+            let second = options::string_or_empty(opts, &["second"]);
+            let entry_name = options::string_or(opts, &["entry", "name"], "composed_main");
+            let repeat = options::parse_or(opts, &["repeat", "count"], 0);
+            let rename_op = options::opt_string(opts, &["rename_op"]);
+            let annotate_op = options::opt_string(opts, &["annotate_op", "set_attr"]);
+            let unfreeze = options::bool_true_or_1(opts, &["unfreeze", "parameterize"], false)
                 || opts.contains_key("min_elements");
-            let freeze = opts.get("freeze").is_some_and(|v| v == "true" || v == "1")
+            let freeze = options::bool_true_or_1(opts, &["freeze"], false)
                 || opts.contains_key("args")
                 || opts.contains_key("value");
-            let args = opts.get("args").cloned().unwrap_or_default();
-            let value = opts
-                .get("value")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.5);
-            let min_elements = opts
-                .get("min_elements")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(2);
-            let tap = opts
-                .get("tap")
-                .or_else(|| opts.get("values"))
-                .or_else(|| opts.get("targets"))
-                .cloned();
-            let ssa = opts
-                .get("ssa")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or_else(|| opts.contains_key("prefix"));
-            let prefix = opts
-                .get("prefix")
-                .cloned()
-                .unwrap_or_else(|| "v".to_string());
-            let debuginfo = opts
-                .get("debuginfo")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
-            let attributes = opts
-                .get("attributes")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
+            let args = options::string_or_empty(opts, &["args"]);
+            let value = options::parse_or(opts, &["value"], 0.5);
+            let min_elements = options::parse_or(opts, &["min_elements"], 2);
+            let tap = options::opt_string(opts, &["tap", "values", "targets"]);
+            let ssa = options::bool_true_or_1(opts, &["ssa"], opts.contains_key("prefix"));
+            let prefix = options::string_or(opts, &["prefix"], "v");
+            let debuginfo = options::bool_true_or_1(opts, &["debuginfo"], false);
+            let attributes = options::bool_true_or_1(opts, &["attributes"], false);
             Ok(Box::new(NormalizeIrPass {
                 mode,
                 dedup,
@@ -470,38 +307,18 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "outline-subgraphs",
         "Outlines composite/GEMM ops into reusable private functions and deduplicates",
         |opts| {
-            let mode = opts
-                .get("mode")
-                .cloned()
-                .unwrap_or_else(|| "all".to_string());
-            let dedup = opts
-                .get("dedup")
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or(true);
-            let first = opts.get("first").cloned().unwrap_or_default();
-            let second = opts.get("second").cloned().unwrap_or_default();
-            let entry_name = opts
-                .get("entry")
-                .or_else(|| opts.get("name"))
-                .cloned()
-                .unwrap_or_else(|| "composed_main".to_string());
-            let repeat = opts
-                .get("repeat")
-                .or_else(|| opts.get("count"))
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1);
-            let target = opts
-                .get("target")
-                .or_else(|| opts.get("output"))
-                .cloned()
-                .unwrap_or_default();
-            let stop_at = opts
-                .get("stop_at")
-                .or_else(|| opts.get("inputs"))
-                .cloned()
-                .unwrap_or_default();
-            let max_ops = opts.get("max_ops").and_then(|s| s.parse::<usize>().ok());
-            let keep_op = opts.get("keep_op").cloned().unwrap_or_default();
+            let mode = options::string_or(opts, &["mode"], "all");
+            let dedup = options::bool_not_false_or_0(opts, &["dedup"], true);
+            let first = options::string_or_empty(opts, &["first"]);
+            let second = options::string_or_empty(opts, &["second"]);
+            let entry_name = options::string_or(opts, &["entry", "name"], "composed_main");
+            let repeat = options::parse_or(opts, &["repeat", "count"], 1);
+            let options::SubgraphOptions {
+                target,
+                stop_at,
+                max_ops,
+                keep_op,
+            } = options::subgraph_options(opts);
             Ok(Box::new(OutlineSubgraphsPass {
                 mode,
                 dedup,
@@ -520,18 +337,12 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "extract-subgraph",
         "Slices the backward dependency cone of target SSA values",
         |opts| {
-            let target = opts
-                .get("target")
-                .or_else(|| opts.get("output"))
-                .cloned()
-                .unwrap_or_default();
-            let stop_at = opts
-                .get("stop_at")
-                .or_else(|| opts.get("inputs"))
-                .cloned()
-                .unwrap_or_default();
-            let max_ops = opts.get("max_ops").and_then(|s| s.parse::<usize>().ok());
-            let keep_op = opts.get("keep_op").cloned().unwrap_or_default();
+            let options::SubgraphOptions {
+                target,
+                stop_at,
+                max_ops,
+                keep_op,
+            } = options::subgraph_options(opts);
             Ok(Box::new(ExtractSubgraphPass {
                 target,
                 stop_at,
@@ -544,11 +355,8 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "reduce-ir",
         "Delta-debugging IR reducer (truncates function body to max_ops or keep_op)",
         |opts| {
-            let max_ops = opts
-                .get("max_ops")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(2);
-            let keep_op = opts.get("keep_op").cloned().unwrap_or_default();
+            let max_ops = options::parse_or(opts, &["max_ops"], 2);
+            let keep_op = options::string_or_empty(opts, &["keep_op"]);
             Ok(Box::new(ReduceIrPass { max_ops, keep_op }))
         },
     );
@@ -556,57 +364,30 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "verify-ir",
         "Unified IR verifier, structural hasher, equivalence, sanitizer, bisection & profiling",
         |opts| {
-            let sanitize = opts
-                .get("sanitize")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or_else(|| opts.contains_key("clamp_max") || opts.contains_key("eps"));
-            let clamp_max = opts
-                .get("clamp_max")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(65504.0);
-            let eps = opts
-                .get("eps")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(1e-6);
-            let instrument = opts
-                .get("instrument")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or_else(|| opts.contains_key("filter") || opts.contains_key("ops"));
-            let profile = opts
-                .get("profile")
-                .or_else(|| opts.get("stats"))
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or_else(|| opts.contains_key("ridge"));
-            let filter = opts
-                .get("filter")
-                .or_else(|| opts.get("ops"))
-                .cloned()
-                .unwrap_or_else(|| "gemm".to_string());
-            let ridge_flops_per_byte = opts
-                .get("ridge")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(10.0);
-            let shapes = opts
-                .get("shapes")
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or(true);
-            let equiv = opts
-                .get("equiv")
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or(!sanitize && !instrument);
-            let tolerance = opts
-                .get("tol")
-                .or_else(|| opts.get("tolerance"))
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(1e-4);
-            let hash = opts
-                .get("hash")
-                .map(|s| s != "false" && s != "0")
-                .unwrap_or(!sanitize && !instrument);
-            let bisect_limit = opts
-                .get("bisect")
-                .or_else(|| opts.get("limit"))
-                .and_then(|s| s.parse::<usize>().ok());
+            let sanitize = options::bool_true_or_1(
+                opts,
+                &["sanitize"],
+                opts.contains_key("clamp_max") || opts.contains_key("eps"),
+            );
+            let clamp_max = options::parse_or(opts, &["clamp_max"], 65504.0);
+            let eps = options::parse_or(opts, &["eps"], 1e-6);
+            let instrument = options::bool_true_or_1(
+                opts,
+                &["instrument"],
+                opts.contains_key("filter") || opts.contains_key("ops"),
+            );
+            let profile = options::bool_not_false_or_0(
+                opts,
+                &["profile", "stats"],
+                opts.contains_key("ridge"),
+            );
+            let filter = options::string_or(opts, &["filter", "ops"], "gemm");
+            let ridge_flops_per_byte = options::parse_or(opts, &["ridge"], 10.0);
+            let shapes = options::bool_not_false_or_0(opts, &["shapes"], true);
+            let equiv = options::bool_not_false_or_0(opts, &["equiv"], !sanitize && !instrument);
+            let tolerance = options::parse_or(opts, &["tol", "tolerance"], 1e-4);
+            let hash = options::bool_not_false_or_0(opts, &["hash"], !sanitize && !instrument);
+            let bisect_limit = options::opt_parse(opts, &["bisect", "limit"]);
             Ok(Box::new(VerifyIrPass {
                 shapes,
                 equiv,
@@ -627,22 +408,10 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "sanitize-numerics",
         "Inserts FP16/BF16 finite clamps and non-zero division guards",
         |opts| {
-            let clamp_max = opts
-                .get("clamp_max")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(65504.0);
-            let eps = opts
-                .get("eps")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(1e-6);
-            let stride = opts
-                .get("stride")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1)
-                .max(1);
-            let check_all_floats = opts
-                .get("all")
-                .is_some_and(|s| matches!(s.as_str(), "true" | "1" | "yes"));
+            let clamp_max = options::parse_or(opts, &["clamp_max"], 65504.0);
+            let eps = options::parse_or(opts, &["eps"], 1e-6);
+            let stride = options::parse_or(opts, &["stride"], 1usize).max(1);
+            let check_all_floats = options::bool_true_1_or_yes(opts, &["all"], false);
             Ok(Box::new(SanitizeNumericsPass {
                 clamp_max,
                 eps,
@@ -655,11 +424,7 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "instrument-profiling",
         "Wraps target ops in castforge.profile_region timing markers",
         |opts| {
-            let filter = opts
-                .get("filter")
-                .or_else(|| opts.get("ops"))
-                .cloned()
-                .unwrap_or_else(|| "gemm".to_string());
+            let filter = options::string_or(opts, &["filter", "ops"], "gemm");
             Ok(Box::new(InstrumentProfilingPass { filter }))
         },
     );
@@ -702,10 +467,7 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
         "optimize-serving",
         "Unified serving pass (mode=all|layout|precision|kv)",
         |opts| {
-            let mode = opts
-                .get("mode")
-                .cloned()
-                .unwrap_or_else(|| "all".to_string());
+            let mode = options::string_or(opts, &["mode"], "all");
             Ok(Box::new(OptimizeServingPass { mode }))
         },
     );

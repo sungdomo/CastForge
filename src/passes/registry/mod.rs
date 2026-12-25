@@ -4,6 +4,7 @@ pub mod families;
 mod leaf;
 mod lowering;
 pub mod manager;
+mod options;
 pub mod presets;
 
 pub use manager::{
