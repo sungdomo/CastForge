@@ -205,9 +205,9 @@ pub(crate) fn try_fuse_map_reduce_at_op(module: &mut Module, op_id: OpId) -> boo
         Attribute::DenseIntArray(dimensions),
     );
 
+    module.set_operands(op_id, SmallVec::from_slice(&[src_x, init_val]));
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.operands = SmallVec::from_slice(&[src_x, init_val]);
     op_mut.attributes = attrs;
     true
 }
@@ -306,9 +306,9 @@ pub(crate) fn try_fuse_add_max_at_op(module: &mut Module, block_id: BlockId, op_
         Attribute::SymbolRef("fused_add_max_impl".to_string()),
     );
 
+    module.set_operands(op_id, SmallVec::from_slice(&[add_a, add_b, clamp_opnd]));
     let max_op_mut = &mut module.ops[op_id];
     max_op_mut.name = OpName::new("stablehlo", "composite");
-    max_op_mut.operands = SmallVec::from_slice(&[add_a, add_b, clamp_opnd]);
     max_op_mut.attributes = attrs;
     let _ = max_res;
 

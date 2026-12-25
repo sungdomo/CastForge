@@ -126,9 +126,7 @@ impl Pass for DeadCodeEliminationPass {
 
         if !dead_fns.is_empty() {
             removed += dead_fns.len();
-            module.blocks[root_block]
-                .ops
-                .retain(|id| !dead_fns.contains(id));
+            module.retain_block_ops(root_block, |id| !dead_fns.contains(&id));
             for fn_id in dead_fns {
                 if let Some(op) = module.ops.get(fn_id) {
                     mark_regions_visited(module, &op.regions.clone(), &mut visited_blocks);
@@ -248,9 +246,7 @@ fn sweep_block_reverse(
 
     if !dead_in_block.is_empty() {
         removed += dead_in_block.len();
-        module.blocks[block_id]
-            .ops
-            .retain(|id| !dead_in_block.contains(id));
+        module.retain_block_ops(block_id, |id| !dead_in_block.contains(&id));
         for dead_id in dead_in_block {
             module.remove_op_unlinked(dead_id);
         }

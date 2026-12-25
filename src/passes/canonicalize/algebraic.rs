@@ -108,9 +108,7 @@ impl Pass for SimplifyAlgebraicPass {
             }
 
             if !dead_ops.is_empty() {
-                module.blocks[block_id]
-                    .ops
-                    .retain(|id| !dead_ops.contains(id));
+                module.retain_block_ops(block_id, |id| !dead_ops.contains(&id));
                 for dead_id in dead_ops {
                     module.remove_op_unlinked(dead_id);
                 }
@@ -156,7 +154,7 @@ fn try_simplify_algebraic_op(module: &mut Module, block_id: BlockId, op_id: OpId
             if is_constant(module, *lhs) && !is_constant(module, *rhs) =>
         {
             std::mem::swap(lhs, rhs);
-            module.ops[op_id].operands.swap(0, 1);
+            module.swap_operands(op_id, 0, 1);
             swapped = true;
         }
         _ => {}
@@ -214,9 +212,9 @@ fn try_simplify_algebraic_op(module: &mut Module, block_id: BlockId, op_id: OpId
         && let Some(res_ty) = module.values[result].ty.as_tensor().cloned()
     {
         let zero_lit = if res_ty.dtype.is_float() { "0.0" } else { "0" };
+        module.clear_operands(op_id);
         let op_mut = &mut module.ops[op_id];
         op_mut.name = OpName::new("stablehlo", "constant");
-        op_mut.operands.clear();
         op_mut.attributes.clear();
         op_mut.attributes.insert(
             "value".to_string(),
@@ -371,9 +369,9 @@ fn try_egraph_and_fma_op(
                 IndexMap::new(),
                 out_ty,
             );
+            module.set_operands(op_id, SmallVec::from_slice(&[common, bc_val]));
             let op_mut = &mut module.ops[op_id];
             op_mut.name = OpName::new("stablehlo", "multiply");
-            op_mut.operands = SmallVec::from_slice(&[common, bc_val]);
             op_mut.attributes.clear();
             return (1, 1);
         }
@@ -393,9 +391,9 @@ fn try_egraph_and_fma_op(
                 "decomposition".to_string(),
                 Attribute::SymbolRef("fma_impl".to_string()),
             );
+            module.set_operands(op_id, SmallVec::from_slice(&[a_val, b_val, c_val]));
             let op_mut = &mut module.ops[op_id];
             op_mut.name = OpName::new("stablehlo", "composite");
-            op_mut.operands = SmallVec::from_slice(&[a_val, b_val, c_val]);
             op_mut.attributes = attrs;
             return (0, 1);
         }
@@ -455,7 +453,7 @@ fn update_or_clone_reassoc_const(
                 raw_literal,
             },
         );
-        module.ops[op_id].operands[0] = x;
+        module.set_operand(op_id, 0, x);
         0
     } else {
         let new_c_val = insert_op_before(
@@ -476,7 +474,7 @@ fn update_or_clone_reassoc_const(
                 },
             );
         }
-        module.ops[op_id].operands = SmallVec::from_slice(&[x, new_c_val]);
+        module.set_operands(op_id, SmallVec::from_slice(&[x, new_c_val]));
         1
     }
 }

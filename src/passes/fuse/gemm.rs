@@ -458,14 +458,7 @@ pub(crate) fn emit_horizontal_dot_group(
     );
     let dot_fused_val = module.ops[dot_fused_op].results[0];
 
-    let block_ops = &mut module.blocks[block_id].ops;
-    block_ops.retain(|&id| id != w_fused_op && id != dot_fused_op);
-    let insert_pos = block_ops
-        .iter()
-        .position(|&id| id == first_dot_id)
-        .unwrap_or(0);
-    block_ops.insert(insert_pos, w_fused_op);
-    block_ops.insert(insert_pos + 1, dot_fused_op);
+    module.move_ops_before(block_id, &[w_fused_op, dot_fused_op], first_dot_id);
 
     let mut col_off = 0i64;
     let mut modified = 0usize;
@@ -483,9 +476,9 @@ pub(crate) fn emit_horizontal_dot_group(
         );
         slice_attrs.insert("strides".to_string(), Attribute::DenseIntArray(vec![1, 1]));
 
+        module.set_operands(cand.dot_op_id, SmallVec::from_slice(&[dot_fused_val]));
         let op_mut = &mut module.ops[cand.dot_op_id];
         op_mut.name = OpName::new("stablehlo", "slice");
-        op_mut.operands = SmallVec::from_slice(&[dot_fused_val]);
         op_mut.attributes = slice_attrs;
         op_mut.custom_syntax = true;
         let _ = cand.result_val;

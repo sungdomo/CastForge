@@ -633,8 +633,16 @@ impl Pass for SanitizeNumericsPass {
                     Attribute::Int(effective_stride as i64),
                 );
 
-                let guard_op_id = module.add_operation(
+                let downstream: Vec<_> = module.blocks[block_id]
+                    .ops
+                    .iter()
+                    .position(|&id| id == op_id)
+                    .map(|pos| module.blocks[block_id].ops[pos + 1..].to_vec())
+                    .unwrap_or_default();
+
+                let guard_op_id = module.insert_operation_after(
                     block_id,
+                    op_id,
                     OpName::new("stablehlo", "composite"),
                     smallvec![orig_res],
                     vec![(Some(format!("{base_ssa}_san")), res_ty)],
@@ -643,25 +651,10 @@ impl Pass for SanitizeNumericsPass {
                     false,
                     op.location.clone(),
                 );
-                module.blocks[block_id].ops.pop();
                 let guard_res: ValueId = module.ops[guard_op_id].results[0];
 
-                if let Some(pos) = module.blocks[block_id]
-                    .ops
-                    .iter()
-                    .position(|&id| id == op_id)
-                {
-                    let downstream: Vec<_> = module.blocks[block_id].ops[pos + 1..].to_vec();
-                    for other_id in downstream {
-                        if let Some(other_op) = module.ops.get_mut(other_id) {
-                            for opnd in &mut other_op.operands {
-                                if *opnd == orig_res {
-                                    *opnd = guard_res;
-                                }
-                            }
-                        }
-                    }
-                    module.blocks[block_id].ops.insert(pos + 1, guard_op_id);
+                for other_id in downstream {
+                    module.replace_operand_in_op(other_id, orig_res, guard_res);
                 }
                 created += 1;
             }
@@ -980,8 +973,16 @@ impl Pass for InstrumentProfilingPass {
                     Attribute::String(op.name.to_string()),
                 );
 
-                let prof_op_id = module.add_operation(
+                let downstream: Vec<_> = module.blocks[block_id]
+                    .ops
+                    .iter()
+                    .position(|&id| id == op_id)
+                    .map(|pos| module.blocks[block_id].ops[pos + 1..].to_vec())
+                    .unwrap_or_default();
+
+                let prof_op_id = module.insert_operation_after(
                     block_id,
+                    op_id,
                     OpName::new("stablehlo", "composite"),
                     smallvec![orig_res],
                     vec![(Some(format!("prof_{created}")), res_ty)],
@@ -990,25 +991,10 @@ impl Pass for InstrumentProfilingPass {
                     false,
                     op.location.clone(),
                 );
-                module.blocks[block_id].ops.pop();
                 let prof_res = module.ops[prof_op_id].results[0];
 
-                if let Some(pos) = module.blocks[block_id]
-                    .ops
-                    .iter()
-                    .position(|&id| id == op_id)
-                {
-                    let downstream: Vec<_> = module.blocks[block_id].ops[pos + 1..].to_vec();
-                    for other_id in downstream {
-                        if let Some(other_op) = module.ops.get_mut(other_id) {
-                            for opnd in &mut other_op.operands {
-                                if *opnd == orig_res {
-                                    *opnd = prof_res;
-                                }
-                            }
-                        }
-                    }
-                    module.blocks[block_id].ops.insert(pos + 1, prof_op_id);
+                for other_id in downstream {
+                    module.replace_operand_in_op(other_id, orig_res, prof_res);
                 }
                 created += 1;
             }

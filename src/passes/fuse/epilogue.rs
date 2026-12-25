@@ -38,9 +38,9 @@ pub(super) fn try_fuse_dequant_at_op(
                 attrs.insert("packed_rhs".to_string(), Attribute::Bool(true));
             }
 
+            module.set_operands(op_id, SmallVec::from_slice(&[lhs, w_q]));
             let op_mut = &mut module.ops[op_id];
             op_mut.name = OpName::new("stablehlo", "composite");
-            op_mut.operands = SmallVec::from_slice(&[lhs, w_q]);
             op_mut.attributes = attrs;
             1
         }
@@ -53,8 +53,8 @@ pub(super) fn try_fuse_dequant_at_op(
             let mut new_operands = inputs.clone();
             new_operands[1] = w_q;
 
+            module.set_operands(op_id, SmallVec::from_vec(new_operands));
             let op_mut = &mut module.ops[op_id];
-            op_mut.operands = SmallVec::from_vec(new_operands);
             op_mut.attributes.insert(
                 "name".to_string(),
                 Attribute::String("castforge.fused_qmatmul".to_string()),
@@ -129,9 +129,9 @@ pub(super) fn try_fuse_epilogue_at_op(
             Attribute::String("bias_silu".to_string()),
         );
 
+        module.set_operands(op_id, SmallVec::from_slice(&[lhs, rhs, bias]));
         let op_mut = &mut module.ops[op_id];
         op_mut.name = OpName::new("stablehlo", "composite");
-        op_mut.operands = SmallVec::from_slice(&[lhs, rhs, bias]);
         op_mut.attributes = attrs;
         return (1, 0);
     }
@@ -161,9 +161,9 @@ pub(super) fn try_fuse_epilogue_at_op(
             Attribute::String("bias_gelu".to_string()),
         );
 
+        module.set_operands(op_id, SmallVec::from_slice(&[lhs, rhs, bias]));
         let op_mut = &mut module.ops[op_id];
         op_mut.name = OpName::new("stablehlo", "composite");
-        op_mut.operands = SmallVec::from_slice(&[lhs, rhs, bias]);
         op_mut.attributes = attrs;
         return (1, 0);
     }
@@ -210,9 +210,9 @@ pub(super) fn try_fuse_epilogue_at_op(
                 Attribute::String("bias_relu".to_string()),
             );
 
+            module.set_operands(op_id, SmallVec::from_slice(&[lhs, rhs, bias, zero_val]));
             let op_mut = &mut module.ops[op_id];
             op_mut.name = OpName::new("stablehlo", "composite");
-            op_mut.operands = SmallVec::from_slice(&[lhs, rhs, bias, zero_val]);
             op_mut.attributes = attrs;
             module.remove_op(block_id, add_op_id);
             if let Some(d_id) = dot_op_id {
@@ -250,9 +250,9 @@ pub(super) fn try_fuse_epilogue_at_op(
                 Attribute::String("bias_tanh".to_string()),
             );
 
+            module.set_operands(op_id, SmallVec::from_slice(&[lhs, rhs, bias]));
             let op_mut = &mut module.ops[op_id];
             op_mut.name = OpName::new("stablehlo", "composite");
-            op_mut.operands = SmallVec::from_slice(&[lhs, rhs, bias]);
             op_mut.attributes = attrs;
             module.remove_op(block_id, add_op_id);
             if let Some(d_id) = dot_op_id {
@@ -298,9 +298,9 @@ pub(super) fn try_fuse_epilogue_at_op(
                 Attribute::String("bias_scale".to_string()),
             );
 
+            module.set_operands(op_id, SmallVec::from_slice(&[lhs, rhs, bias, scale_val]));
             let op_mut = &mut module.ops[op_id];
             op_mut.name = OpName::new("stablehlo", "composite");
-            op_mut.operands = SmallVec::from_slice(&[lhs, rhs, bias, scale_val]);
             op_mut.attributes = attrs;
             module.remove_op(block_id, add_op_id);
             if let Some(d_id) = dot_op_id {
@@ -340,9 +340,9 @@ pub(super) fn try_fuse_epilogue_at_op(
                         let mut new_operands = epi_op.operands.clone();
                         new_operands.push(cand_res);
 
+                        module.set_operands(op_id, new_operands);
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "composite");
-                        op_mut.operands = new_operands;
                         op_mut.attributes = new_attrs;
                         module.remove_op(block_id, epi_id);
                         return (0, 1);
@@ -376,9 +376,9 @@ pub(super) fn try_fuse_epilogue_at_op(
                 Attribute::String("bias".to_string()),
             );
 
+            module.set_operands(op_id, SmallVec::from_slice(&[dot_lhs, dot_rhs, bias]));
             let op_mut = &mut module.ops[op_id];
             op_mut.name = OpName::new("stablehlo", "composite");
-            op_mut.operands = SmallVec::from_slice(&[dot_lhs, dot_rhs, bias]);
             op_mut.attributes = attrs;
             module.remove_op(block_id, dot_op_id);
             (1, 1)

@@ -153,7 +153,7 @@ impl Pass for TopologicalSortPass {
             }
 
             if sorted != orig_ops || attr_added {
-                module.blocks[block_id].ops = sorted;
+                module.set_block_ops(block_id, sorted);
                 modified += 1;
             }
         }

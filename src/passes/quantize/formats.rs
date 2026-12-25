@@ -81,8 +81,8 @@ impl Pass for CalibrateQuantizePass {
                     lhs_scale,
                     eff_bits as i64,
                 );
+                module.set_operand(op_id, 0, lhs_q);
                 let op_mut = &mut module.ops[op_id];
-                op_mut.operands[0] = lhs_q;
                 op_mut.attributes.insert(
                     "quant_mode".to_string(),
                     Attribute::String(format!("w{eff_bits}a{eff_bits}_static")),
@@ -381,15 +381,8 @@ impl Pass for RotateHadamardPass {
                     true,
                     op.location.clone(),
                 );
-                module.blocks[block_id].ops.pop();
                 let h_val = module.ops[h_const_id].results[0];
-                if let Some(pos) = module.blocks[block_id]
-                    .ops
-                    .iter()
-                    .position(|&id| id == op_id)
-                {
-                    module.blocks[block_id].ops.insert(pos + 1, h_const_id);
-                }
+                module.move_op_after(block_id, h_const_id, op_id);
                 created += 1;
 
                 let ssa = module.values[res_id].ssa_name.clone();
@@ -418,8 +411,9 @@ impl Pass for RotateHadamardPass {
                         "rhs_contracting_dimensions".to_string(),
                         Attribute::DenseIntArray(vec![0]),
                     );
-                    let x_rot_id = module.add_operation(
+                    let x_rot_id = module.insert_operation_before(
                         block_id,
+                        user_id,
                         OpName::new("stablehlo", "dot_general"),
                         SmallVec::from_slice(&[lhs_id, h_val]),
                         vec![(Some("x_hadamard".to_string()), lhs_ty)],
@@ -428,17 +422,9 @@ impl Pass for RotateHadamardPass {
                         true,
                         module.ops[user_id].location.clone(),
                     );
-                    module.blocks[block_id].ops.pop();
                     let x_rot_val = module.ops[x_rot_id].results[0];
-                    if let Some(pos) = module.blocks[block_id]
-                        .ops
-                        .iter()
-                        .position(|&id| id == user_id)
-                    {
-                        module.blocks[block_id].ops.insert(pos, x_rot_id);
-                    }
+                    module.set_operand(user_id, 0, x_rot_val);
                     let user_op = &mut module.ops[user_id];
-                    user_op.operands[0] = x_rot_val;
                     user_op.attributes.insert(
                         "castforge.hadamard_rotated".to_string(),
                         Attribute::Bool(true),
@@ -704,8 +690,8 @@ impl Pass for LowerMixedPrecisionPass {
                     created += 2;
                 }
 
+                module.set_operands(op_id, new_operands);
                 let op_mut = &mut module.ops[op_id];
-                op_mut.operands = new_operands;
                 op_mut.attributes.insert(
                     "compute_precision".to_string(),
                     Attribute::String(prec_label.to_string()),

@@ -111,8 +111,8 @@ pub(super) fn fuse_norm_single_traversal(
                 for &extra in inputs.iter().skip(1) {
                     new_operands.push(extra);
                 }
+                module.set_operands(op_id, new_operands);
                 let op_mut = &mut module.ops[op_id];
-                op_mut.operands = new_operands;
                 op_mut.attributes.insert(
                     "name".to_string(),
                     Attribute::String("castforge.fused_residual_rmsnorm".to_string()),
@@ -305,9 +305,9 @@ fn try_upgrade_unscaled_rmsnorm(
     }
     let mut new_operands = norm_op.operands.clone();
     new_operands.push(weight_val);
+    module.set_operands(op_id, new_operands);
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.operands = new_operands;
     op_mut.attributes = norm_op.attributes;
     true
 }
@@ -335,9 +335,9 @@ fn try_upgrade_layernorm_gamma(
     }
     let mut new_operands = ln_op.operands.clone();
     new_operands.push(gamma_val);
+    module.set_operands(op_id, new_operands);
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.operands = new_operands;
     op_mut.attributes = ln_op.attributes;
     true
 }
@@ -365,9 +365,9 @@ fn try_upgrade_layernorm_beta(
     }
     let mut new_operands = ln_op.operands.clone();
     new_operands.push(beta_val);
+    module.set_operands(op_id, new_operands);
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.operands = new_operands;
     op_mut.attributes = ln_op.attributes;
     true
 }
@@ -423,9 +423,9 @@ fn rewrite_rmsnorm_or_residual(
     }
     attrs.insert("eps".to_string(), Attribute::Float(eps_f64));
 
+    module.set_operands(op_id, operands);
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.operands = operands;
     op_mut.attributes = attrs;
     (modified, created)
 }

@@ -995,7 +995,7 @@ impl Pass for AutodiffPass {
                 } else {
                     grad_val
                 };
-                module.ops[ret_op_id].operands[0] = new_ret;
+                module.set_operand(ret_op_id, 0, new_ret);
                 if grad_ty != ret_ty
                     && let Some(Attribute::Type(crate::ir::Type::Function { inputs, .. })) =
                         module.ops[fn_id].attributes.get("function_type").cloned()

@@ -150,7 +150,7 @@ impl CsePass {
                 if !gvn.rewrites.is_empty() {
                     module.batch_replace_uses(&gvn.rewrites);
                 }
-                module.blocks[block_id].ops = new_order;
+                module.set_block_ops(block_id, new_order);
                 for dead_id in gvn.dead_ops {
                     module.remove_op_unlinked(dead_id);
                 }
@@ -252,9 +252,7 @@ fn extract_region_invariant_ops(module: &mut Module, regions: &[RegionId]) -> Ve
 
     let mut out = Vec::with_capacity(hoisted_ops.len());
     for (from_blk, hoisted_op_id) in hoisted_ops {
-        module.blocks[from_blk]
-            .ops
-            .retain(|&id| id != hoisted_op_id);
+        module.retain_block_ops(from_blk, |id| id != hoisted_op_id);
         out.push(hoisted_op_id);
     }
     out

@@ -350,16 +350,17 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                     let raw_b = r_op.operands[0];
                     let add_res = op.results[0];
 
-                    module.ops[op_id].operands[0] = raw_a;
-                    module.ops[op_id].operands[1] = raw_b;
+                    module.set_operand(op_id, 0, raw_a);
+                    module.set_operand(op_id, 1, raw_b);
 
                     let mut ar_attrs = l_op.attributes.clone();
                     ar_attrs.insert("async_overlap".to_string(), Attribute::Bool(true));
                     ar_attrs.insert("coalesced_collectives".to_string(), Attribute::Int(2));
                     let out_ty = module.values[add_res].ty.clone();
 
-                    let ar_id = module.add_operation(
+                    let ar_id = module.insert_operation_after(
                         block_id,
+                        op_id,
                         l_op.name.clone(),
                         SmallVec::from_slice(&[add_res]),
                         vec![(Some("ar_coalesced".to_string()), out_ty)],
@@ -368,7 +369,6 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                         l_op.custom_syntax,
                         op.location.clone(),
                     );
-                    module.blocks[block_id].ops.pop();
                     let ar_res = module.ops[ar_id].results[0];
 
                     let blk_ops: Vec<OpId> = module.blocks[block_id].ops.clone();
@@ -376,20 +376,7 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                         if other_id == op_id || other_id == ar_id {
                             continue;
                         }
-                        if let Some(other_op) = module.ops.get_mut(other_id) {
-                            for opnd in &mut other_op.operands {
-                                if *opnd == add_res {
-                                    *opnd = ar_res;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(pos) = module.blocks[block_id]
-                        .ops
-                        .iter()
-                        .position(|&id| id == op_id)
-                    {
-                        module.blocks[block_id].ops.insert(pos + 1, ar_id);
+                        module.replace_operand_in_op(other_id, add_res, ar_res);
                     }
                     modified += 1;
                 }
@@ -479,11 +466,7 @@ fn insert_all_reduce_after(
     let all_ops: Vec<OpId> = module.blocks[block_id].ops.clone();
     for op_id in all_ops {
         if op_id != after_op && op_id != ar_op_id {
-            for opnd in &mut module.ops[op_id].operands {
-                if *opnd == src_val {
-                    *opnd = ar_val;
-                }
-            }
+            module.replace_operand_in_op(op_id, src_val, ar_val);
         }
     }
     ar_op_id
@@ -700,8 +683,8 @@ impl Pass for ScheduleStreamsPass {
 
                 let synced_rhs =
                     insert_stream_wait_before(module, block_id, op_id, rhs, rhs_stream);
+                module.set_operand(op_id, 1, synced_rhs);
                 let op_mut = &mut module.ops[op_id];
-                op_mut.operands[1] = synced_rhs;
                 op_mut
                     .attributes
                     .insert("stream_id".to_string(), Attribute::Int(0));

@@ -280,9 +280,9 @@ fn try_fuse_swiglu_at_op(module: &mut Module, op_id: OpId) -> bool {
         Attribute::SymbolRef("fused_swiglu_impl".to_string()),
     );
 
+    module.set_operands(op_id, SmallVec::from_slice(&[gate_val, up_val]));
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.operands = SmallVec::from_slice(&[gate_val, up_val]);
     op_mut.attributes = attrs;
     true
 }
@@ -412,9 +412,9 @@ fn try_fuse_gelu_or_geglu_at_op(module: &mut Module, op_id: OpId) -> bool {
             Attribute::SymbolRef("fused_gelu_impl".to_string()),
         );
 
+        module.set_operands(op_id, SmallVec::from_slice(&[x_val]));
         let op_mut = &mut module.ops[op_id];
         op_mut.name = OpName::new("stablehlo", "composite");
-        op_mut.operands = SmallVec::from_slice(&[x_val]);
         op_mut.attributes = attrs;
         return true;
     }
@@ -436,9 +436,9 @@ fn try_fuse_gelu_or_geglu_at_op(module: &mut Module, op_id: OpId) -> bool {
         Attribute::SymbolRef("fused_geglu_impl".to_string()),
     );
 
+    module.set_operands(op_id, SmallVec::from_slice(&[gate_val, up_val]));
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.operands = SmallVec::from_slice(&[gate_val, up_val]);
     op_mut.attributes = attrs;
     true
 }
@@ -686,9 +686,9 @@ fn try_fuse_gated_mlp_at_op(module: &mut Module, op_id: OpId) -> bool {
         attrs.insert("packed_rhs".to_string(), Attribute::Bool(true));
     }
 
+    module.set_operands(op_id, SmallVec::from_slice(&[x_val, w_gate_up]));
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.operands = SmallVec::from_slice(&[x_val, w_gate_up]);
     op_mut.attributes = attrs;
     true
 }
@@ -813,9 +813,9 @@ fn try_fuse_moe_at_op(
         );
     }
 
+    module.set_operands(op_id, SmallVec::from_slice(&[x0, w0, w1, g0, g1]));
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.operands = SmallVec::from_slice(&[x0, w0, w1, g0, g1]);
     op_mut.attributes = attrs;
     true
 }
