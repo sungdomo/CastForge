@@ -1,7 +1,10 @@
+#[cfg(feature = "cli")]
+use castforge::ir::TensorStore;
 use castforge::ir::{
-    DType, OnnxBinaryImportTranslator, Payload, TensorBacking, TensorStore, TranslatorChain,
-    import_onnx_bytes, import_onnx_file, parse_mlir, print_mlir,
+    DType, OnnxBinaryImportTranslator, Payload, TensorBacking, TranslatorChain, import_onnx_bytes,
+    import_onnx_file, parse_mlir, print_mlir,
 };
+#[cfg(feature = "cli")]
 use std::process::Command;
 
 // ---------------------------------------------------------------------------
@@ -476,6 +479,7 @@ fn test_binary_onnx_mixed_precision_dtypes_and_translator_chain() {
     assert_eq!(b_entry.backing, TensorBacking::InMemory(bf16_raw));
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn test_cli_import_binary_onnx_and_save_weights_and_legacy_json() {
     let tmp_dir =
@@ -554,6 +558,32 @@ fn test_cli_import_binary_onnx_and_save_weights_and_legacy_json() {
 }
 
 #[test]
+fn test_import_onnx_file_auto_detects_binary_and_legacy_json() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("castforge_onnx_autodetect_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+    let mlp_path = tmp_dir.join("mlp.onnx");
+    std::fs::write(&mlp_path, build_mlp_onnx_bytes()).expect("write mlp.onnx");
+    let bin_mod = import_onnx_file(&mlp_path).expect("auto-detect binary ONNX");
+    assert!(print_mlir(&bin_mod).contains("stablehlo.dot_general"));
+
+    let json_path = tmp_dir.join("legacy.onnx");
+    let legacy_json = r#"{
+      "name": "legacy_json",
+      "inputs": [{ "name": "x", "shape": [2, 2], "dtype": "f32" }],
+      "initializers": [],
+      "nodes": [{ "op_type": "Relu", "inputs": ["x"], "outputs": ["y"], "output_shape": [2, 2] }],
+      "outputs": [{ "name": "y", "shape": [2, 2], "dtype": "f32" }]
+    }"#;
+    std::fs::write(&json_path, legacy_json).expect("write legacy.onnx");
+    let legacy_mod = import_onnx_file(&json_path).expect("auto-detect ONNX-JSON");
+    assert!(print_mlir(&legacy_mod).contains("module @legacy_json"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
 fn test_binary_onnx_error_reporting() {
     // Unsupported operator names the offending op_type
     let bad_op_node = enc_node("CustomUnsupportedOp", "bad0", &["x"], &["y"], &[]);
@@ -573,4 +603,118 @@ fn test_binary_onnx_error_reporting() {
     // Malformed / truncated bytes return error instead of panicking
     assert!(import_onnx_bytes(&[0x3a, 0xff, 0xff, 0x01]).is_err());
     assert!(import_onnx_bytes(&[]).is_err());
+}
+
+#[test]
+fn test_binary_onnx_hardening_softmax_gemm_and_rejections() {
+    // 1. Softmax subtracts axis max so large logits do not overflow to NaN
+    let sm_node = enc_node(
+        "Softmax",
+        "sm0",
+        &["x"],
+        &["y"],
+        &[enc_attr_i64("axis", -1)],
+    );
+    let sm_bytes = enc_model(
+        "sm_stable",
+        &[enc_value_info("x", 1, &[1, 3])],
+        &[enc_value_info("y", 1, &[1, 3])],
+        &[],
+        &[sm_node],
+    );
+    let sm_mod = import_onnx_bytes(&sm_bytes).expect("import softmax");
+    assert!(sm_mod.verify_strict().is_ok());
+    let sm_out = castforge::codegen::evaluate_module(&sm_mod, &[vec![1000.0, 1001.0, 1000.0]])
+        .expect("eval softmax");
+    assert!(sm_out[0].iter().all(|v| v.is_finite()));
+    let sum: f32 = sm_out[0].iter().sum();
+    assert!((sum - 1.0).abs() < 1e-4, "expected sum ~1.0, got {sum}");
+    assert!(sm_out[0][1] > sm_out[0][0]);
+
+    // 2. Gemm honors alpha and beta
+    let w = enc_tensor_f32("w", &[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+    let b = enc_tensor_f32("b", &[2], &[10.0, 20.0]);
+    let gemm_node = enc_node(
+        "Gemm",
+        "g0",
+        &["x", "w", "b"],
+        &["y"],
+        &[enc_attr_f32("alpha", 2.0), enc_attr_f32("beta", 0.5)],
+    );
+    let gemm_bytes = enc_model(
+        "gemm_ab",
+        &[enc_value_info("x", 1, &[1, 2])],
+        &[enc_value_info("y", 1, &[1, 2])],
+        &[w, b],
+        &[gemm_node],
+    );
+    let gemm_mod = import_onnx_bytes(&gemm_bytes).expect("import gemm");
+    let gemm_out =
+        castforge::codegen::evaluate_module(&gemm_mod, &[vec![3.0, 4.0]]).expect("eval gemm");
+    assert!(
+        (gemm_out[0][0] - 11.0).abs() < 1e-5,
+        "got {:?}",
+        gemm_out[0]
+    );
+    assert!(
+        (gemm_out[0][1] - 18.0).abs() < 1e-5,
+        "got {:?}",
+        gemm_out[0]
+    );
+
+    // 3. Slice negative step rejected explicitly
+    let starts = enc_tensor_i64("starts", &[1], &[3]);
+    let ends = enc_tensor_i64("ends", &[1], &[0]);
+    let axes = enc_tensor_i64("axes", &[1], &[0]);
+    let steps = enc_tensor_i64("steps", &[1], &[-1]);
+    let slice_node = enc_node(
+        "Slice",
+        "sl0",
+        &["x", "starts", "ends", "axes", "steps"],
+        &["y"],
+        &[],
+    );
+    let slice_bytes = enc_model(
+        "slice_neg_step",
+        &[enc_value_info("x", 1, &[4])],
+        &[enc_value_info("y", 1, &[3])],
+        &[starts, ends, axes, steps],
+        &[slice_node],
+    );
+    let err = import_onnx_bytes(&slice_bytes).expect_err("negative slice step must fail");
+    assert!(err.to_string().contains("non-positive step"));
+
+    // 4. Conv group > 1 rejected explicitly
+    let cw = enc_tensor_f32("cw", &[4, 2, 3, 3], &[0.1; 72]);
+    let conv_node = enc_node(
+        "Conv",
+        "c0",
+        &["x", "cw"],
+        &["y"],
+        &[enc_attr_i64("group", 2)],
+    );
+    let conv_bytes = enc_model(
+        "conv_grouped",
+        &[enc_value_info("x", 1, &[1, 4, 5, 5])],
+        &[enc_value_info("y", 1, &[1, 4, 3, 3])],
+        &[cw],
+        &[conv_node],
+    );
+    let err = import_onnx_bytes(&conv_bytes).expect_err("grouped conv must fail");
+    assert!(err.to_string().contains("group=2"));
+
+    // 5. Expand rank shrink rejected explicitly (dynamic shape falls back to output hint [4])
+    let exp_node = enc_node("Expand", "e0", &["x", "sh"], &["y"], &[]);
+    let exp_bytes = enc_model(
+        "exp_shrink",
+        &[
+            enc_value_info("x", 1, &[2, 4]),
+            enc_value_info("sh", 7, &[1]),
+        ],
+        &[enc_value_info("y", 1, &[4])],
+        &[],
+        &[exp_node],
+    );
+    let err = import_onnx_bytes(&exp_bytes).expect_err("expand rank shrink must fail");
+    assert!(err.to_string().contains("cannot shrink rank"));
 }

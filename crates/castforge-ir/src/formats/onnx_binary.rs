@@ -380,7 +380,9 @@ fn lower_onnx_graph(graph: &OnnxGraphProto) -> Result<Module> {
         if let Some(iv) = ints {
             ctx.const_ints.insert(init.name.clone(), iv);
         }
-        ctx.store.insert(entry);
+        ctx.store
+            .try_insert(entry)
+            .context("ONNX initializer exceeds TensorStore memory budget")?;
         ctx.types.insert(init.name.clone(), ty.clone());
         writeln!(
             ctx.mlir,
@@ -435,8 +437,8 @@ fn lower_onnx_graph(graph: &OnnxGraphProto) -> Result<Module> {
     let mut module = parse_mlir(&full_mlir).context("Failed to parse imported binary ONNX MLIR")?;
     module.tensor_store = ctx.store;
     module
-        .verify()
-        .map_err(|e| anyhow!("Imported binary ONNX module failed IR verification: {e}"))?;
+        .verify_strict()
+        .map_err(|e| anyhow!("Imported binary ONNX module failed strict IR verification: {e}"))?;
     Ok(module)
 }
 
@@ -521,7 +523,9 @@ fn lower_constant(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Resul
         if let Some(iv) = ints {
             ctx.const_ints.insert(out_orig.to_string(), iv);
         }
-        ctx.store.insert(entry);
+        ctx.store
+            .try_insert(entry)
+            .context("ONNX Constant node exceeds TensorStore memory budget")?;
         ctx.types.insert(out_orig.to_string(), ty.clone());
         writeln!(
             ctx.mlir,
@@ -534,7 +538,9 @@ fn lower_constant(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Resul
         let entry = TensorEntry::from_f32(out_ssa.clone(), ty.clone(), vec![v]);
         ctx.const_floats
             .insert(out_orig.to_string(), vec![f64::from(v)]);
-        ctx.store.insert(entry);
+        ctx.store
+            .try_insert(entry)
+            .context("ONNX Constant node exceeds TensorStore memory budget")?;
         ctx.types.insert(out_orig.to_string(), ty.clone());
         writeln!(
             ctx.mlir,
@@ -550,7 +556,9 @@ fn lower_constant(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Resul
             backing: TensorBacking::InMemory(v.to_le_bytes().to_vec()),
         };
         ctx.const_ints.insert(out_orig.to_string(), vec![v]);
-        ctx.store.insert(entry);
+        ctx.store
+            .try_insert(entry)
+            .context("ONNX Constant node exceeds TensorStore memory budget")?;
         ctx.types.insert(out_orig.to_string(), ty.clone());
         writeln!(
             ctx.mlir,
@@ -570,7 +578,9 @@ fn lower_constant(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Resul
             backing: TensorBacking::InMemory(raw),
         };
         ctx.const_ints.insert(out_orig.to_string(), ints.to_vec());
-        ctx.store.insert(entry);
+        ctx.store
+            .try_insert(entry)
+            .context("ONNX Constant node exceeds TensorStore memory budget")?;
         ctx.types.insert(out_orig.to_string(), ty.clone());
         writeln!(
             ctx.mlir,
@@ -581,7 +591,9 @@ fn lower_constant(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Resul
     if let Some(attr) = node.attribute.iter().find(|a| a.name == "value_floats") {
         let ty = TensorType::static_shape(&[attr.floats.len() as i64], DType::F32);
         let entry = TensorEntry::from_f32(out_ssa.clone(), ty.clone(), attr.floats.clone());
-        ctx.store.insert(entry);
+        ctx.store
+            .try_insert(entry)
+            .context("ONNX Constant node exceeds TensorStore memory budget")?;
         ctx.types.insert(out_orig.to_string(), ty.clone());
         writeln!(
             ctx.mlir,
@@ -668,11 +680,13 @@ fn lower_shape(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<(
             raw.extend_from_slice(&d.to_le_bytes());
         }
         ctx.const_ints.insert(out_orig.to_string(), static_vals);
-        ctx.store.insert(TensorEntry {
-            name: out_ssa.clone(),
-            ty: out_ty.clone(),
-            backing: TensorBacking::InMemory(raw),
-        });
+        ctx.store
+            .try_insert(TensorEntry {
+                name: out_ssa.clone(),
+                ty: out_ty.clone(),
+                backing: TensorBacking::InMemory(raw),
+            })
+            .context("ONNX Shape node exceeds TensorStore memory budget")?;
         writeln!(
             ctx.mlir,
             "    %{out_ssa} = stablehlo.constant dense_resource<{out_ssa}> : {out_ty}"
@@ -807,7 +821,10 @@ fn lower_expand(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
 
     let in_rank = in0_ty.shape.len();
     let out_rank = out_shape.len();
-    let offset = out_rank.saturating_sub(in_rank);
+    if in_rank > out_rank {
+        bail!("ONNX Expand node {idx} cannot shrink rank from {in_rank} to {out_rank}");
+    }
+    let offset = out_rank - in_rank;
     let dims_str = (offset..out_rank)
         .map(|d| d.to_string())
         .collect::<Vec<_>>()
@@ -1042,9 +1059,26 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
 
     let x_ssa = ctx.ssa_of(x_name)?;
     let x_ty = ctx.type_of(x_name)?;
+    if !x_ty.dtype.is_float() {
+        bail!(
+            "ONNX QuantizeLinear node {idx} requires floating-point input, got {}",
+            x_ty.dtype
+        );
+    }
+    if attr_i64(node, "block_size").unwrap_or(0) != 0 {
+        bail!("ONNX QuantizeLinear node {idx} does not support blocked quantization");
+    }
     let scale_ssa = ctx.ssa_of(scale_name)?;
     let scale_ty = ctx.type_of(scale_name)?;
+    if scale_ty.dtype != x_ty.dtype {
+        bail!(
+            "ONNX QuantizeLinear node {idx} scale dtype {} does not match input dtype {}",
+            scale_ty.dtype,
+            x_ty.dtype
+        );
+    }
     let axis = norm_axis(attr_i64(node, "axis").unwrap_or(1), x_ty.shape.len());
+    validate_quant_param_shape(&scale_ty.shape, &x_ty.shape, axis, "y_scale", idx)?;
     let scale_bc = ctx.emit_broadcast_channel(&scale_ssa, &scale_ty, &x_ty.shape, axis)?;
 
     let out_dtype = if let Some(hint) = ctx.hint_types.get(out_orig) {
@@ -1054,7 +1088,14 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
     } else {
         DType::U8
     };
-    let out_ty = TensorType::new(x_ty.shape.clone(), out_dtype);
+    let (q_min, q_max) = match out_dtype {
+        DType::U8 => (0.0, 255.0),
+        DType::I8 => (-128.0, 127.0),
+        DType::U16 => (0.0, 65535.0),
+        DType::I16 => (-32768.0, 32767.0),
+        other => bail!("ONNX QuantizeLinear node {idx} unsupported output dtype {other}"),
+    };
+    let out_ty = TensorType::new(x_ty.shape.clone(), out_dtype.clone());
 
     let scaled = ctx.fresh_tmp("ql_div");
     writeln!(
@@ -1064,6 +1105,14 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
     let shifted = if let Some(zp_name) = zp_opt {
         let zp_ssa = ctx.ssa_of(zp_name)?;
         let zp_ty = ctx.type_of(zp_name)?;
+        if zp_ty.dtype != out_dtype {
+            bail!(
+                "ONNX QuantizeLinear node {idx} zero-point dtype {} does not match output {}",
+                zp_ty.dtype,
+                out_dtype
+            );
+        }
+        validate_quant_param_shape(&zp_ty.shape, &x_ty.shape, axis, "y_zero_point", idx)?;
         let zp_f = ctx.fresh_tmp("ql_zpf");
         let zp_f_ty = TensorType::new(zp_ty.shape.clone(), x_ty.dtype.clone());
         writeln!(
@@ -1080,9 +1129,17 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
     } else {
         scaled
     };
+    let lo_c = ctx.emit_scalar_const(q_min, &x_ty.dtype, &x_ty.shape)?;
+    let hi_c = ctx.emit_scalar_const(q_max, &x_ty.dtype, &x_ty.shape)?;
+    let clamped = ctx.fresh_tmp("ql_clamp");
     writeln!(
         ctx.mlir,
-        "    %{out_ssa} = stablehlo.convert %{shifted} : ({x_ty}) -> {out_ty}"
+        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{shifted}, %{hi_c}) \
+         : ({x_ty}, {x_ty}, {x_ty}) -> {x_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.convert %{clamped} : ({x_ty}) -> {out_ty}"
     )?;
     ctx.types.insert(out_orig.to_string(), out_ty);
     Ok(())
@@ -1252,7 +1309,10 @@ fn lower_range(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<(
         if *d == 0 {
             bail!("ONNX Range node {idx} has zero delta");
         }
-        let num = (*l - *s) as f64 / (*d as f64);
+        let span = l
+            .checked_sub(*s)
+            .ok_or_else(|| anyhow!("ONNX Range node {idx} (limit - start) overflow"))?;
+        let num = span as f64 / (*d as f64);
         num.ceil().max(0.0) as i64
     } else if let (Some(s), Some(l), Some(d)) = (
         ctx.const_floats.get(start_name).and_then(|v| v.first()),
@@ -1298,11 +1358,26 @@ fn lower_matmul_or_gemm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
 
     let trans_a = attr_i64(node, "transA").unwrap_or(0) != 0;
     let trans_b = attr_i64(node, "transB").unwrap_or(0) != 0;
+    let alpha = f64::from(attr_f32(node, "alpha").unwrap_or(1.0));
+    let beta = f64::from(attr_f32(node, "beta").unwrap_or(1.0));
     let a_rank = a_ty.shape.len();
     let b_rank = b_ty.shape.len();
+    let is_gemm = node.op_type == "Gemm";
+
+    if is_gemm && (a_rank != 2 || b_rank != 2) {
+        bail!("ONNX Gemm node {idx} requires 2D inputs, got ranks {a_rank} and {b_rank}");
+    }
 
     let (lhs_c, rhs_c, batch_clause, out_shape) = if a_rank >= 3 && b_rank >= 3 && a_rank == b_rank
     {
+        if a_ty.shape[..a_rank - 2] != b_ty.shape[..b_rank - 2] {
+            bail!(
+                "ONNX {} node {idx} does not support broadcasted batch dimensions ({:?} vs {:?})",
+                node.op_type,
+                &a_ty.shape[..a_rank - 2],
+                &b_ty.shape[..b_rank - 2]
+            );
+        }
         let batch_dims: Vec<String> = (0..a_rank - 2).map(|d| d.to_string()).collect();
         let b_str = batch_dims.join(", ");
         let mut sh = a_ty.shape[..a_rank - 2].to_vec();
@@ -1328,44 +1403,61 @@ fn lower_matmul_or_gemm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
             b_ty.shape[1].clone()
         });
         (lhs_c, rhs_c, String::new(), sh)
-    } else if let Some(hint) = ctx.hint_types.get(out_orig) {
-        let lhs_c = (a_rank.saturating_sub(1)) as i64;
-        let rhs_c = (b_rank.saturating_sub(2)) as i64;
-        (lhs_c, rhs_c, String::new(), hint.shape.clone())
     } else {
-        let lhs_c = (a_rank.saturating_sub(1)) as i64;
-        let rhs_c = (b_rank.saturating_sub(2)) as i64;
-        let mut sh = a_ty.shape[..a_rank.saturating_sub(1)].to_vec();
-        if let Some(last) = b_ty.shape.last() {
-            sh.push(last.clone());
-        }
-        (lhs_c, rhs_c, String::new(), sh)
+        bail!(
+            "ONNX {} node {idx} unsupported input ranks {a_rank} and {b_rank} \
+             (broadcast MatMul with rank mismatch is not supported)",
+            node.op_type
+        );
     };
 
     let out_ty = TensorType::new(out_shape, a_ty.dtype.clone());
-    if node.op_type == "Gemm"
-        && let Some(c_name) = optional_input(node, 2)
-    {
-        let mm = ctx.fresh_tmp("gemm_mm");
+    let has_c = is_gemm && optional_input(node, 2).is_some();
+    let need_alpha = is_gemm && alpha != 1.0;
+    let mm_target = if has_c || need_alpha {
+        ctx.fresh_tmp("gemm_mm")
+    } else {
+        out_ssa.clone()
+    };
+    writeln!(
+        ctx.mlir,
+        "    %{mm_target} = stablehlo.dot_general %{a_ssa}, %{b_ssa}, \
+         {batch_clause}contracting_dims = [{lhs_c}] x [{rhs_c}] \
+         : ({a_ty}, {b_ty}) -> {out_ty}"
+    )?;
+    let prod_ssa = if need_alpha {
+        let alpha_c = ctx.emit_scalar_const(alpha, &out_ty.dtype, &out_ty.shape)?;
+        let dst = if has_c {
+            ctx.fresh_tmp("gemm_scaled")
+        } else {
+            out_ssa.clone()
+        };
+        writeln!(
+            ctx.mlir,
+            "    %{dst} = stablehlo.multiply %{mm_target}, %{alpha_c} : {out_ty}"
+        )?;
+        dst
+    } else {
+        mm_target
+    };
+    if is_gemm && let Some(c_name) = optional_input(node, 2) {
         let c_ssa = ctx.ssa_of(c_name)?;
         let c_ty = ctx.type_of(c_name)?;
         let c_bc = ctx.emit_broadcast(&c_ssa, &c_ty, &out_ty.shape)?;
+        let c_term = if beta != 1.0 {
+            let beta_c = ctx.emit_scalar_const(beta, &out_ty.dtype, &out_ty.shape)?;
+            let cb = ctx.fresh_tmp("gemm_c_scaled");
+            writeln!(
+                ctx.mlir,
+                "    %{cb} = stablehlo.multiply %{c_bc}, %{beta_c} : {out_ty}"
+            )?;
+            cb
+        } else {
+            c_bc
+        };
         writeln!(
             ctx.mlir,
-            "    %{mm} = stablehlo.dot_general %{a_ssa}, %{b_ssa}, \
-             {batch_clause}contracting_dims = [{lhs_c}] x [{rhs_c}] \
-             : ({a_ty}, {b_ty}) -> {out_ty}"
-        )?;
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.add %{mm}, %{c_bc} : {out_ty}"
-        )?;
-    } else {
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.dot_general %{a_ssa}, %{b_ssa}, \
-             {batch_clause}contracting_dims = [{lhs_c}] x [{rhs_c}] \
-             : ({a_ty}, {b_ty}) -> {out_ty}"
+            "    %{out_ssa} = stablehlo.add %{prod_ssa}, %{c_term} : {out_ty}"
         )?;
     }
     ctx.types.insert(out_orig.to_string(), out_ty);
@@ -1486,7 +1578,15 @@ fn lower_gather(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
     let idx_ssa = ctx.ssa_of(indices)?;
     let data_ty = ctx.type_of(data)?;
     let idx_ty = ctx.type_of(indices)?;
-    let axis = norm_axis(attr_i64(node, "axis").unwrap_or(0), data_ty.shape.len());
+    let raw_axis = attr_i64(node, "axis").unwrap_or(0);
+    let axis = norm_axis(raw_axis, data_ty.shape.len());
+    if data_ty.shape.len() != 2 || axis != 0 {
+        bail!(
+            "ONNX Gather node {idx} only supports 2D data with axis=0 \
+             (got rank {} and axis={raw_axis})",
+            data_ty.shape.len()
+        );
+    }
 
     let out_shape = if let Some(hint) = ctx.hint_types.get(out_orig) {
         hint.shape.clone()
@@ -1696,7 +1796,7 @@ fn lower_shape_view(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Res
     let in0_ssa = ctx.ssa_of(in0)?;
     let in0_ty = ctx.type_of(in0)?;
 
-    let out_shape = infer_shape_view(ctx, node, &in0_ty.shape, out_orig)?;
+    let out_shape = infer_shape_view(ctx, node, &in0_ty.shape, out_orig, idx)?;
     validate_ir_shape(&out_shape, &format!("{} node {idx}", node.op_type))?;
     let out_ty = TensorType::new(out_shape, in0_ty.dtype.clone());
     writeln!(
@@ -1715,6 +1815,7 @@ fn infer_shape_view(
     node: &OnnxNodeProto,
     in_shape: &[Dim],
     out_orig: &str,
+    idx: usize,
 ) -> Result<Vec<Dim>> {
     if let Some(hint) = ctx.hint_types.get(out_orig)
         && !hint.shape.is_empty()
@@ -1726,8 +1827,16 @@ fn infer_shape_view(
             if let Some(sh_in) = optional_input(node, 1)
                 && let Some(raw) = ctx.const_ints.get(sh_in)
             {
-                let in_elems: Option<i64> =
-                    static_dims_of(in_shape).map(|ds| ds.iter().copied().product());
+                let in_elems: Option<i64> = static_dims_of(in_shape)
+                    .map(|ds| {
+                        ds.iter().try_fold(
+                            1i64,
+                            |acc, &d| {
+                                if d < 0 { None } else { acc.checked_mul(d) }
+                            },
+                        )
+                    })
+                    .unwrap_or(None);
                 let mut resolved = Vec::with_capacity(raw.len());
                 let mut neg_idx = None;
                 let mut known_prod = 1i64;
@@ -1735,20 +1844,33 @@ fn infer_shape_view(
                     if d == 0 {
                         let inherited = in_shape.get(i).cloned().unwrap_or(Dim::Static(1));
                         if let Dim::Static(v) = inherited {
-                            known_prod = known_prod.saturating_mul(v.max(1));
+                            known_prod = known_prod
+                                .checked_mul(v)
+                                .ok_or_else(|| anyhow!("ONNX Reshape node {idx} dim overflow"))?;
                         }
                         resolved.push(inherited);
                     } else if d == -1 {
+                        if neg_idx.is_some() {
+                            bail!("ONNX Reshape node {idx} has multiple -1 dimensions");
+                        }
                         neg_idx = Some(i);
                         resolved.push(Dim::Dynamic);
+                    } else if d < -1 {
+                        bail!("ONNX Reshape node {idx} has invalid negative dimension {d}");
                     } else {
-                        known_prod = known_prod.saturating_mul(d.max(1));
+                        known_prod = known_prod
+                            .checked_mul(d)
+                            .ok_or_else(|| anyhow!("ONNX Reshape node {idx} dim overflow"))?;
                         resolved.push(Dim::Static(d));
                     }
                 }
-                if let (Some(ni), Some(total)) = (neg_idx, in_elems)
-                    && known_prod > 0
-                {
+                if let (Some(ni), Some(total)) = (neg_idx, in_elems) {
+                    if known_prod <= 0 || total % known_prod != 0 {
+                        bail!(
+                            "ONNX Reshape node {idx} cannot infer -1 dim: \
+                             total={total}, known_prod={known_prod}"
+                        );
+                    }
                     resolved[ni] = Dim::Static(total / known_prod);
                 }
                 return Ok(resolved);
@@ -1798,8 +1920,14 @@ fn infer_shape_view(
         "Flatten" => {
             let axis = norm_axis(attr_i64(node, "axis").unwrap_or(1), in_shape.len());
             if let Some(ds) = static_dims_of(in_shape) {
-                let d0: i64 = ds[..axis].iter().copied().product();
-                let d1: i64 = ds[axis..].iter().copied().product();
+                let d0 = ds[..axis]
+                    .iter()
+                    .try_fold(1i64, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| anyhow!("ONNX Flatten node {idx} dim overflow"))?;
+                let d1 = ds[axis..]
+                    .iter()
+                    .try_fold(1i64, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| anyhow!("ONNX Flatten node {idx} dim overflow"))?;
                 Ok(vec![Dim::Static(d0), Dim::Static(d1)])
             } else {
                 Ok(vec![Dim::Dynamic, Dim::Dynamic])
@@ -1850,6 +1978,18 @@ fn lower_conv(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     let x_ty = ctx.type_of(x_name)?;
     let w_ty = ctx.type_of(w_name)?;
 
+    let group = attr_i64(node, "group").unwrap_or(1);
+    if group != 1 {
+        bail!("ONNX Conv node {idx} does not support group={group} (only group=1 is supported)");
+    }
+    if let Some(auto_pad) = attr_str(node, "auto_pad")
+        && auto_pad != "NOTSET"
+    {
+        bail!(
+            "ONNX Conv node {idx} does not support auto_pad=`{auto_pad}` \
+             (only NOTSET is supported)"
+        );
+    }
     let spatial_rank = x_ty.shape.len().saturating_sub(2);
     let strides: Vec<i64> = attr_ints(node, "strides")
         .map(<[i64]>::to_vec)
@@ -1860,6 +2000,15 @@ fn lower_conv(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     let dilations: Vec<i64> = attr_ints(node, "dilations")
         .map(<[i64]>::to_vec)
         .unwrap_or_else(|| vec![1; spatial_rank.max(1)]);
+    if dilations.iter().any(|&d| d != 1) {
+        bail!("ONNX Conv node {idx} does not support non-unit dilations ({dilations:?})");
+    }
+    if strides.iter().any(|&s| s <= 0) {
+        bail!("ONNX Conv node {idx} has non-positive stride in {strides:?}");
+    }
+    if pads.iter().any(|&p| p < 0) {
+        bail!("ONNX Conv node {idx} has negative padding in {pads:?}");
+    }
 
     let out_shape = if let Some(hint) = ctx.hint_types.get(out_orig) {
         hint.shape.clone()
@@ -1870,10 +2019,23 @@ fn lower_conv(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
                 (Dim::Static(in_d), Dim::Static(k_d)) => {
                     let pad_lo = pads.get(s).copied().unwrap_or(0);
                     let pad_hi = pads.get(s + spatial_rank).copied().unwrap_or(pad_lo);
-                    let stride = strides.get(s).copied().unwrap_or(1).max(1);
-                    let dil = dilations.get(s).copied().unwrap_or(1).max(1);
-                    let eff_k = (k_d - 1) * dil + 1;
-                    Dim::Static(((in_d + pad_lo + pad_hi - eff_k) / stride) + 1)
+                    let stride = strides.get(s).copied().unwrap_or(1);
+                    let padded = in_d
+                        .checked_add(pad_lo)
+                        .and_then(|v| v.checked_add(pad_hi))
+                        .ok_or_else(|| anyhow!("ONNX Conv node {idx} padded extent overflow"))?;
+                    let numer = padded.checked_sub(*k_d).ok_or_else(|| {
+                        anyhow!("ONNX Conv node {idx} kernel larger than padded input")
+                    })?;
+                    if numer < 0 {
+                        bail!(
+                            "ONNX Conv node {idx} kernel {k_d} larger than padded input {padded}"
+                        );
+                    }
+                    let out_d = (numer / stride)
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow!("ONNX Conv node {idx} output extent overflow"))?;
+                    Dim::Static(out_d)
                 }
                 _ => Dim::Dynamic,
             };
@@ -1935,13 +2097,32 @@ fn lower_softmax(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result
         .collect::<Vec<_>>()
         .join(", ");
 
+    let neg_inf = ctx.emit_scalar_const(-3.402823e38_f64, &in0_ty.dtype, &[])?;
     let z = ctx.emit_scalar_const(0.0, &in0_ty.dtype, &[])?;
+    let max_v = ctx.fresh_tmp("sm_max");
+    let max_bc = ctx.fresh_tmp("sm_max_bc");
+    let shifted = ctx.fresh_tmp("sm_shifted");
     let ex = ctx.fresh_tmp("sm_ex");
     let sum = ctx.fresh_tmp("sm_sum");
     let bc = ctx.fresh_tmp("sm_bc");
     writeln!(
         ctx.mlir,
-        "    %{ex} = stablehlo.exponential %{in0_ssa} : {in0_ty}"
+        "    %{max_v} = stablehlo.reduce %{in0_ssa}, %{neg_inf} \
+         {{dimensions = [{axis}], reducer = \"stablehlo.maximum\"}} \
+         : ({in0_ty}, {scalar_ty}) -> {reduced_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{max_bc} = stablehlo.broadcast_in_dim %{max_v}, dims = [{bc_dims}] \
+         : ({reduced_ty}) -> {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{shifted} = stablehlo.subtract %{in0_ssa}, %{max_bc} : {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{ex} = stablehlo.exponential %{shifted} : {in0_ty}"
     )?;
     writeln!(
         ctx.mlir,
@@ -2005,17 +2186,29 @@ fn lower_slice(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<(
         } else {
             raw_ends[i].clamp(0, d)
         };
+        let step = raw_steps.get(i).copied().unwrap_or(1);
+        if step <= 0 {
+            bail!(
+                "ONNX Slice node {idx} does not support non-positive step {step} along axis {ax}"
+            );
+        }
         starts[ax] = s;
         limits[ax] = e;
-        strides[ax] = raw_steps.get(i).copied().unwrap_or(1).max(1);
+        strides[ax] = step;
     }
 
-    let out_shape: Vec<Dim> = (0..rank)
-        .map(|i| {
-            let len = (limits[i] - starts[i]).max(0);
-            Dim::Static((len + strides[i] - 1) / strides[i])
-        })
-        .collect();
+    let mut out_shape = Vec::with_capacity(rank);
+    for i in 0..rank {
+        let len = limits[i]
+            .checked_sub(starts[i])
+            .ok_or_else(|| anyhow!("ONNX Slice node {idx} span overflow on axis {i}"))?
+            .max(0);
+        let dim = len
+            .checked_add(strides[i] - 1)
+            .ok_or_else(|| anyhow!("ONNX Slice node {idx} output dim overflow on axis {i}"))?
+            / strides[i];
+        out_shape.push(Dim::Static(dim));
+    }
     let out_ty = TensorType::new(out_shape, in0_ty.dtype.clone());
     writeln!(
         ctx.mlir,
@@ -2050,21 +2243,34 @@ fn lower_pad(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()>
         .collect();
     let inter = vec![0i64; rank];
 
+    if let Some(mode) = attr_str(node, "mode")
+        && mode != "constant"
+    {
+        bail!("ONNX Pad node {idx} does not support mode=`{mode}` (only `constant` is supported)");
+    }
     let pv_ssa = if let Some(pv_name) = optional_input(node, 2) {
         ctx.ssa_of(pv_name)?
     } else {
         ctx.emit_scalar_const(0.0, &in0_ty.dtype, &[])?
     };
     let scalar_ty = TensorType::new(Vec::new(), in0_ty.dtype.clone());
-    let out_shape: Vec<Dim> = in0_ty
-        .shape
-        .iter()
-        .enumerate()
-        .map(|(i, d)| match d {
-            Dim::Static(n) => Dim::Static(*n + low[i] + high[i]),
+    let mut out_shape = Vec::with_capacity(rank);
+    for (i, d) in in0_ty.shape.iter().enumerate() {
+        if low[i] < 0 || high[i] < 0 {
+            bail!("ONNX Pad node {idx} has negative padding on axis {i}");
+        }
+        let dim = match d {
+            Dim::Static(n) => Dim::Static(
+                n.checked_add(low[i])
+                    .and_then(|v| v.checked_add(high[i]))
+                    .ok_or_else(|| {
+                        anyhow!("ONNX Pad node {idx} output dim overflow on axis {i}")
+                    })?,
+            ),
             other => other.clone(),
-        })
-        .collect();
+        };
+        out_shape.push(dim);
+    }
     let out_ty = TensorType::new(out_shape, in0_ty.dtype.clone());
     writeln!(
         ctx.mlir,
@@ -2111,7 +2317,9 @@ fn lower_tile(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     for (step, &(ax, rep)) in active_axes.iter().enumerate() {
         let mut next_shape = cur_ty.shape.clone();
         if let Some(Dim::Static(d)) = next_shape.get_mut(ax) {
-            *d *= rep as i64;
+            *d = d
+                .checked_mul(rep as i64)
+                .ok_or_else(|| anyhow!("ONNX Tile node {idx} output dim overflow on axis {ax}"))?;
         }
         let next_ty = TensorType::new(next_shape, cur_ty.dtype.clone());
         let target = if step + 1 == active_axes.len() {
@@ -2139,12 +2347,21 @@ fn lower_topk(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     let in0 = input_at(node, 0, "X")?;
     let in0_ssa = ctx.ssa_of(in0)?;
     let in0_ty = ctx.type_of(in0)?;
+    if attr_i64(node, "largest").unwrap_or(1) == 0 {
+        bail!("ONNX TopK node {idx} does not support largest=0");
+    }
+    if attr_i64(node, "sorted").unwrap_or(1) == 0 {
+        bail!("ONNX TopK node {idx} does not support sorted=0");
+    }
     let axis = norm_axis(attr_i64(node, "axis").unwrap_or(-1), in0_ty.shape.len());
     let k = optional_input(node, 1)
         .and_then(|s| ctx.const_ints.get(s))
         .and_then(|v| v.first().copied())
         .or_else(|| attr_i64(node, "k"))
         .unwrap_or(1);
+    if k < 0 {
+        bail!("ONNX TopK node {idx} has negative k={k}");
+    }
     let mut out_shape = in0_ty.shape.clone();
     if axis < out_shape.len() {
         out_shape[axis] = Dim::Static(k);
@@ -2181,19 +2398,24 @@ fn lower_einsum(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
     if let Some(in1) = optional_input(node, 1) {
         let in1_ssa = ctx.ssa_of(in1)?;
         let in1_ty = ctx.type_of(in1)?;
-        let (lhs_c, rhs_c) = if eq.ends_with("->ij") && eq.starts_with("ik,jk") {
-            (1, 1)
-        } else {
-            (
-                (in0_ty.shape.len().saturating_sub(1)) as i64,
-                (in1_ty.shape.len().saturating_sub(2)) as i64,
-            )
+        let (lhs_c, rhs_c) = match eq.as_str() {
+            "ij,jk->ik" => (1, 0),
+            "ik,jk->ij" => (1, 1),
+            other => bail!("ONNX Einsum node {idx} unsupported equation `{other}`"),
         };
-        let out_shape = ctx
-            .hint_types
-            .get(out_orig)
-            .map(|t| t.shape.clone())
-            .unwrap_or_else(|| in0_ty.shape.clone());
+        if in0_ty.shape.len() != 2 || in1_ty.shape.len() != 2 {
+            bail!(
+                "ONNX Einsum node {idx} equation `{eq}` requires 2D inputs, got {} and {}",
+                in0_ty.shape.len(),
+                in1_ty.shape.len()
+            );
+        }
+        let out_n = if rhs_c == 0 {
+            in1_ty.shape[1].clone()
+        } else {
+            in1_ty.shape[0].clone()
+        };
+        let out_shape = vec![in0_ty.shape[0].clone(), out_n];
         let out_ty = TensorType::new(out_shape, in0_ty.dtype.clone());
         writeln!(
             ctx.mlir,
@@ -2201,9 +2423,12 @@ fn lower_einsum(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
              contracting_dims = [{lhs_c}] x [{rhs_c}] : ({in0_ty}, {in1_ty}) -> {out_ty}"
         )?;
         ctx.types.insert(out_orig.to_string(), out_ty);
-    } else {
-        let perm: Vec<i64> = (0..in0_ty.shape.len() as i64).rev().collect();
-        let out_shape: Vec<Dim> = in0_ty.shape.iter().rev().cloned().collect();
+    } else if eq == "ij->ji" || eq == "ji->ij" {
+        if in0_ty.shape.len() != 2 {
+            bail!("ONNX Einsum node {idx} equation `{eq}` requires a 2D input");
+        }
+        let perm = [1i64, 0i64];
+        let out_shape = vec![in0_ty.shape[1].clone(), in0_ty.shape[0].clone()];
         let out_ty = TensorType::new(out_shape, in0_ty.dtype.clone());
         writeln!(
             ctx.mlir,
@@ -2212,6 +2437,8 @@ fn lower_einsum(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
             fmt_i64_list(&perm)
         )?;
         ctx.types.insert(out_orig.to_string(), out_ty);
+    } else {
+        bail!("ONNX Einsum node {idx} unsupported equation `{eq}`");
     }
     Ok(())
 }
@@ -2240,6 +2467,12 @@ fn lower_broadcast_in_dim(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) 
 }
 
 fn lower_scatter(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    if node.op_type != "scatter" {
+        bail!(
+            "ONNX {} node {idx} is not supported (only direct `scatter` lowering is supported)",
+            node.op_type
+        );
+    }
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
     let data = input_at(node, 0, "data")?;
@@ -2257,6 +2490,26 @@ fn lower_scatter(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result
          : ({data_ty}, {idx_ty}, {upd_ty}) -> {data_ty}"
     )?;
     ctx.types.insert(out_orig.to_string(), data_ty);
+    Ok(())
+}
+
+fn validate_quant_param_shape(
+    param_shape: &[Dim],
+    x_shape: &[Dim],
+    axis: usize,
+    param_name: &str,
+    idx: usize,
+) -> Result<()> {
+    let ok = param_shape.is_empty()
+        || (param_shape.len() == 1
+            && (param_shape[0] == Dim::Static(1)
+                || x_shape.get(axis).is_some_and(|d| *d == param_shape[0])));
+    if !ok {
+        bail!(
+            "ONNX QuantizeLinear node {idx} `{param_name}` shape {param_shape:?} is incompatible \
+             with input shape {x_shape:?} at axis {axis}"
+        );
+    }
     Ok(())
 }
 
