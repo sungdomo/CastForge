@@ -99,7 +99,7 @@ optimizer, and multi-target code generator written in pure Rust.
 - **CLI ([`src/cli/`](../src/cli))**: Command-line interface (`opt`, `chain`, `codegen`,
   `autotune`, `viz`, `profile`, `import`, `export`, `link`, `run`, `list-passes`).
 - **FFI & SDK ([`src/ffi.rs`](../src/ffi.rs))**: Panic-safe `extern "C"` ABI
-  (`include/castforge.h`) and Python `ctypes` wrapper (`bindings/python/castforge.py`).
+  (`include/castforge.h`) and Python `ctypes` wrapper (`bindings/python/castforge/__init__.py`).
 
 ---
 

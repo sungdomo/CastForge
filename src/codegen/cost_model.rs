@@ -1097,7 +1097,7 @@ impl TargetConfig {
     /// `"wasm32-simd128"`, `"cuda-sm80"`, `"rocm-gfx90a"`, `"metal-apple"`, `"webgpu"`).
     pub fn for_arch(arch: &str) -> Self {
         match arch.trim().to_ascii_lowercase().as_str() {
-            "x86_64-avx512" | "avx512" => Self::cpu_tiled(32)
+            "x86_64-avx512" | "avx512" | "avx-512" => Self::cpu_tiled(32)
                 .with_simd_isa(SimdIsa::Avx512)
                 .with_loop_order(GemmLoopOrder::Mkn)
                 .with_unroll(4)
@@ -1107,7 +1107,7 @@ impl TargetConfig {
                 .with_loop_order(GemmLoopOrder::Mkn)
                 .with_unroll(4)
                 .with_parallel(true),
-            "aarch64-sve" | "sve" => Self::cpu_tiled(16)
+            "aarch64-sve" | "sve" | "sve2" | "armv9" => Self::cpu_tiled(16)
                 .with_simd_isa(SimdIsa::Sve)
                 .with_loop_order(GemmLoopOrder::Mkn)
                 .with_unroll(4)
