@@ -7,6 +7,7 @@ pub mod codegen;
 pub mod ffi;
 pub mod ir;
 pub mod passes;
+pub(crate) mod suggest;
 
 pub use ir::{formats, parser, printer, stablehlo, viz};
 pub use passes::normalize::verify;

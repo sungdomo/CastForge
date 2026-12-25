@@ -848,6 +848,16 @@ impl PassRegistry {
         );
     }
 
+    /// Returns `true` if a pass named `name` is registered.
+    pub fn contains(&self, name: &str) -> bool {
+        self.has_pass(name)
+    }
+
+    /// Returns the registered description for `name`, if present.
+    pub fn description(&self, name: &str) -> Option<&'static str> {
+        self.passes.get(name).map(|d| d.description)
+    }
+
     /// Looks up the declarative [`PassCatalogEntry`] for `name` from `config/passes.toml`.
     pub fn catalog_entry(&self, name: &str) -> Option<&'static PassCatalogEntry> {
         pass_catalog().pass.iter().find(|e| e.name == name)
@@ -856,7 +866,11 @@ impl PassRegistry {
     /// Instantiates a registered pass by `name` with `opts`.
     pub fn create_pass(&self, name: &str, opts: &PassOptions) -> Result<Box<dyn Pass>> {
         let desc = self.passes.get(name).ok_or_else(|| {
-            anyhow!("Unknown pass `{name}`. Run `castforge list-passes` to see available passes.")
+            let suggestions = crate::suggest::closest_matches(name, self.passes.keys().copied(), 3);
+            let hint = crate::suggest::format_did_you_mean(&suggestions);
+            anyhow!(
+                "Unknown pass `{name}`.{hint} Run `castforge list-passes` to see available passes."
+            )
         })?;
         if !opts.is_empty()
             && let Some(cat) = self.catalog_entry(name)

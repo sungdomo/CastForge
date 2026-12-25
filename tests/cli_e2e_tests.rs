@@ -541,3 +541,180 @@ fn test_cli_parse_and_verification_diagnostics() {
         "missing second shape error in: {shapes_err}"
     );
 }
+
+#[test]
+fn test_cli_direct_pass_validation_help_and_equals_flags() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. Mistyped top-level subcommand with flags fails early and suggests `codegen`
+    let typo = run_cli(&["codegne", llama_s, "-t", "rust"], None);
+    assert!(!typo.status.success());
+    let typo_err = String::from_utf8_lossy(&typo.stderr);
+    assert!(
+        typo_err.contains("Unknown subcommand or pass `codegne`"),
+        "unexpected stderr: {typo_err}"
+    );
+    assert!(
+        typo_err.contains("`codegen`"),
+        "expected `codegen` suggestion in stderr: {typo_err}"
+    );
+    assert!(
+        !typo_err.contains("Unrecognized argument `-t`"),
+        "should not complain about `-t` before validating subcommand: {typo_err}"
+    );
+
+    // 2. Mistyped pass name as DirectPass suggests closest pass
+    let pass_typo = run_cli(&["fuse-normm", llama_s], None);
+    assert!(!pass_typo.status.success());
+    let pass_typo_err = String::from_utf8_lossy(&pass_typo.stderr);
+    assert!(
+        pass_typo_err.contains("`fuse-norm`"),
+        "expected `fuse-norm` suggestion: {pass_typo_err}"
+    );
+
+    // 3. Valid direct pass with --help and -h exits 0 with description, options, and flags
+    for flag in ["--help", "-h"] {
+        let help_out = run_cli(&["cse", flag], None);
+        assert!(
+            help_out.status.success(),
+            "cse {flag} failed: {}",
+            String::from_utf8_lossy(&help_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&help_out.stdout);
+        assert!(stdout.contains("castforge cse"));
+        assert!(stdout.contains("gvn=<val>"));
+        assert!(stdout.contains("--output"));
+    }
+
+    // 4. Direct pass with --output=<path> and --tolerance=<float> succeeds
+    let tmp_out = unique_tmp_path("direct_cse", "mlir");
+    let out_arg = format!("--output={}", tmp_out.display());
+    let eq_out = run_cli(
+        &[
+            "cse",
+            llama_s,
+            &out_arg,
+            "--verify-numerics",
+            "--tolerance=1e-3",
+        ],
+        None,
+    );
+    assert!(
+        eq_out.status.success(),
+        "cse --output=... failed: {}",
+        String::from_utf8_lossy(&eq_out.stderr)
+    );
+    let written = fs::read_to_string(&tmp_out).expect("read direct pass output");
+    let _ = fs::remove_file(&tmp_out);
+    assert!(written.contains("func.func @forward"));
+}
+
+#[test]
+fn test_cli_fuzzy_suggestions_and_function_listing() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. opt -p fuse-normm suggests fuse-norm
+    let bad_pass = run_cli(&["opt", llama_s, "-p", "fuse-normm"], None);
+    assert!(!bad_pass.status.success());
+    let pass_err = String::from_utf8_lossy(&bad_pass.stderr);
+    assert!(
+        pass_err.contains("`fuse-norm`"),
+        "expected `fuse-norm` suggestion: {pass_err}"
+    );
+
+    // 2. codegen -t invalid lists all 10 targets including header, loop-ir, lib
+    let bad_tgt = run_cli(&["codegen", llama_s, "-t", "invalid"], None);
+    assert!(!bad_tgt.status.success());
+    let tgt_err = String::from_utf8_lossy(&bad_tgt.stderr);
+    for expected in [
+        "rust", "c", "wgsl", "cuda", "msl", "hip", "opencl", "header", "loop-ir", "lib",
+    ] {
+        assert!(
+            tgt_err.contains(expected),
+            "missing target `{expected}` in: {tgt_err}"
+        );
+    }
+
+    // 3. codegen -t hedaer suggests header
+    let typo_tgt = run_cli(&["codegen", llama_s, "-t", "hedaer"], None);
+    assert!(!typo_tgt.status.success());
+    let typo_tgt_err = String::from_utf8_lossy(&typo_tgt.stderr);
+    assert!(
+        typo_tgt_err.contains("`header`"),
+        "expected `header` suggestion: {typo_tgt_err}"
+    );
+
+    // 4. chain with arch=h10 suggests h100
+    let bad_arch = run_cli(
+        &["chain", llama_s, "--stages", "codegen-rust(arch=h10)"],
+        None,
+    );
+    assert!(!bad_arch.status.success());
+    let arch_err = String::from_utf8_lossy(&bad_arch.stderr);
+    assert!(
+        arch_err.contains("`h100`"),
+        "expected `h100` suggestion: {arch_err}"
+    );
+
+    // 5. viz -f mrmaid suggests mermaid; codegen --loop-order mkk suggests mkn/mnk;
+    //    codegen --simd-isa avx51 suggests avx512
+    let bad_viz = run_cli(&["viz", llama_s, "-f", "mrmaid"], None);
+    assert!(!bad_viz.status.success());
+    assert!(String::from_utf8_lossy(&bad_viz.stderr).contains("`mermaid`"));
+
+    let bad_order = run_cli(&["codegen", llama_s, "--loop-order", "mkk"], None);
+    assert!(!bad_order.status.success());
+    let order_err = String::from_utf8_lossy(&bad_order.stderr);
+    assert!(order_err.contains("`mkn`") || order_err.contains("`mnk`"));
+
+    let bad_isa = run_cli(&["codegen", llama_s, "--simd-isa", "avx51"], None);
+    assert!(!bad_isa.status.success());
+    assert!(String::from_utf8_lossy(&bad_isa.stderr).contains("`avx512`"));
+
+    // 6. run --func missing lists available module functions; --func forwrad suggests @forward
+    let missing_fn = run_cli(&["run", llama_s, "--func", "missing"], None);
+    assert!(!missing_fn.status.success());
+    let missing_fn_err = String::from_utf8_lossy(&missing_fn.stderr);
+    assert!(
+        missing_fn_err.contains("Available functions: @forward"),
+        "expected available functions list: {missing_fn_err}"
+    );
+
+    let typo_fn = run_cli(&["run", llama_s, "--func", "forwrad"], None);
+    assert!(!typo_fn.status.success());
+    let typo_fn_err = String::from_utf8_lossy(&typo_fn.stderr);
+    assert!(
+        typo_fn_err.contains("Did you mean `@forward`?"),
+        "expected `@forward` suggestion: {typo_fn_err}"
+    );
+
+    // 7. Large module with >10 functions caps displayed list with remaining count
+    let mut many_fns = String::from("module @many {\n");
+    for i in 0..12 {
+        many_fns.push_str(&format!(
+            "  func.func @fn_{i}(%x: tensor<2xf32>) -> tensor<2xf32> {{\n\
+             \x20   func.return %x : tensor<2xf32>\n\
+             \x20 }}\n"
+        ));
+    }
+    many_fns.push_str("}\n");
+    let capped = run_cli(&["run", "-", "--func", "missing"], Some(&many_fns));
+    assert!(!capped.status.success());
+    let capped_err = String::from_utf8_lossy(&capped.stderr);
+    assert!(
+        capped_err.contains("(and 2 more; 12 total)"),
+        "expected capped function list: {capped_err}"
+    );
+
+    // Multi-pass direct invocation must remain valid.
+    let mlp = repo_file("examples/mlp_redundant.mlir");
+    let mlp_s = mlp.to_str().expect("mlp path utf8");
+    let multi = run_cli(&["dce,cse", mlp_s, "-q"], None);
+    assert!(
+        multi.status.success(),
+        "multi-pass direct invocation failed: {}",
+        String::from_utf8_lossy(&multi.stderr)
+    );
+}
