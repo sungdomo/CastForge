@@ -116,6 +116,10 @@ pub enum Commands {
             default_missing_value = "true"
         )]
         verify_each: Option<bool>,
+
+        /// Fail before execution if any configured pass has tier `hint` or `simulation`
+        #[arg(long = "strict-rewrites")]
+        strict_rewrites: bool,
     },
 
     /// Execute an MLIR module directly in the reference interpreter and verify/print outputs
@@ -288,6 +292,10 @@ pub enum Commands {
         /// Optional hardware architecture profile (e.g. x86_64-avx2, apple-m-series, cuda-sm80)
         #[arg(long = "arch")]
         arch: Option<String>,
+
+        /// Fail before execution if any configured pass has tier `hint` or `simulation`
+        #[arg(long = "strict-rewrites")]
+        strict_rewrites: bool,
     },
 
     /// Compile and benchmark generated Rust/C99 code natively on the host CPU with numeric check
@@ -541,8 +549,12 @@ pub enum Commands {
 
     /// List all registered transformation and optimization passes (from `config/passes.toml`)
     ListPasses {
-        /// Optional substring filter to match pass names, families, options, or descriptions
+        /// Optional substring filter to match pass names, families, tiers, options, or descriptions
         filter: Option<String>,
+
+        /// Filter passes by execution tier: rewrite, hint, simulation, or preset
+        #[arg(long = "tier")]
+        tier: Option<String>,
 
         /// Display composite pass hierarchy (`child_passes`) as a tree
         #[arg(short = 't', long = "tree")]

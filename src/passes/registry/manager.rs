@@ -124,6 +124,8 @@ pub struct PassTraceStep {
 pub struct PassTelemetry {
     pub iteration: usize,
     pub pass_name: String,
+    #[serde(default = "default_pass_tier")]
+    pub tier: String,
     pub changed: bool,
     pub elapsed_us: u64,
     pub live_ops_before: usize,
@@ -290,6 +292,7 @@ impl PassInstrumentation for PassTimingInstrumentation {
             guard.push(PassTelemetry {
                 iteration: self.iteration,
                 pass_name: result.pass_name.clone(),
+                tier: pass_tier(&result.pass_name).to_string(),
                 changed: result.changed,
                 elapsed_us,
                 live_ops_before: self.current_live_ops_before,
@@ -362,6 +365,82 @@ pub fn format_pass_timing_table(telemetry: &[PassTelemetry]) -> String {
         "Total", total_ms, total_pct
     );
     out
+}
+
+/// Resolves the execution tier of `pass_name` from `config/passes.toml`, defaulting to `"rewrite"`.
+pub fn pass_tier(pass_name: &str) -> &'static str {
+    pass_catalog()
+        .pass
+        .iter()
+        .find(|e| e.name == pass_name)
+        .map(|e| e.tier.as_str())
+        .unwrap_or("rewrite")
+}
+
+/// Resolves the effective tier of a pass invocation, accounting for composite and preset passes
+/// that dispatch to `hint` or `simulation` child passes depending on their options.
+pub fn effective_tier_for_pass_spec(pass_name: &str, opts: &PassOptions) -> &'static str {
+    match pass_name {
+        "optimize-serving" | "schedule-loops" => "hint",
+        "quantize" => {
+            let scheme = opts.get("scheme").map(|s| s.trim().to_ascii_lowercase());
+            let bits = opts.get("bits").and_then(|s| s.trim().parse::<u8>().ok());
+            if matches!(
+                scheme.as_deref(),
+                Some("fp8" | "nvfp4" | "fp4" | "mxfp4" | "awq" | "gptq" | "smoothquant" | "fake")
+            ) || opts.contains_key("salient_ratio")
+                || opts.contains_key("format")
+                || opts.contains_key("mxfp8")
+                || bits == Some(4)
+            {
+                "simulation"
+            } else {
+                pass_tier(pass_name)
+            }
+        }
+        "fuse-attention" => {
+            let kind = opts
+                .get("kind")
+                .or_else(|| opts.get("mode"))
+                .map(|s| s.trim().to_ascii_lowercase());
+            if matches!(
+                kind.as_deref(),
+                Some("paged" | "mla" | "flash_decoding" | "tree")
+            ) || opts.contains_key("kv_lora_rank")
+                || opts.contains_key("latent_rank")
+                || opts.contains_key("split_kv")
+                || opts.contains_key("draft_tokens")
+            {
+                "hint"
+            } else {
+                pass_tier(pass_name)
+            }
+        }
+        "shard-distributed" => {
+            let mode = opts.get("mode").map(|s| s.trim().to_ascii_lowercase());
+            if matches!(mode.as_deref(), Some("pp" | "fsdp" | "ring_cp" | "ep")) {
+                "hint"
+            } else {
+                pass_tier(pass_name)
+            }
+        }
+        "prune-weights" => {
+            let mode = opts.get("mode").map(|s| s.trim().to_ascii_lowercase());
+            if mode.as_deref() == Some("activation_sparse") {
+                "hint"
+            } else {
+                pass_tier(pass_name)
+            }
+        }
+        "specialize-shapes" => {
+            if opts.contains_key("token_prune_ratio") {
+                "hint"
+            } else {
+                pass_tier(pass_name)
+            }
+        }
+        _ => pass_tier(pass_name),
+    }
 }
 
 /// Key-value options passed to a Pass via CLI (`pass(k=v)`) or config file (`TOML`/`JSON`).
@@ -519,7 +598,7 @@ impl PassManager {
         self
     }
 
-    /// Returns the names of all passes currently scheduled in this [`PassManager`].
+    /// Returns the registered names of all passes scheduled in this [`PassManager`].
     pub fn pass_names(&self) -> Vec<&'static str> {
         self.passes.iter().map(|p| Pass::name(p.as_ref())).collect()
     }
@@ -721,10 +800,12 @@ impl PassManager {
                     inst.run_after_pass(&pass_name, module, &res);
                 }
                 let live_ops_after = module.live_ops().len();
+                let tier = pass_tier(&res.pass_name).to_string();
                 any_changed |= res.changed;
                 telemetry.push(PassTelemetry {
                     iteration: iter,
                     pass_name: res.pass_name,
+                    tier,
                     changed: res.changed,
                     elapsed_us,
                     live_ops_before,
@@ -1081,5 +1162,71 @@ fn is_known_pass_option_alias(pass_name: &str, key: &str) -> bool {
         ),
         "instrument-profiling" => key == "ops",
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::parse_mlir;
+
+    struct CustomTestPass;
+
+    impl Pass for CustomTestPass {
+        fn name(&self) -> &'static str {
+            "custom-uncataloged-pass"
+        }
+
+        fn description(&self) -> &'static str {
+            "Test pass not present in config/passes.toml"
+        }
+
+        fn run(&mut self, _module: &mut Module) -> Result<PassResult> {
+            Ok(PassResult::unchanged(self.name()))
+        }
+    }
+
+    #[test]
+    fn test_run_with_telemetry_populates_pass_tiers() {
+        let src = r#"
+module @tier_tel {
+  func.func @main(%x: tensor<2x2xf32>, %w: tensor<2x2xf32>) -> tensor<2x2xf32> {
+    %y = stablehlo.dot %x, %w : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+    func.return %y : tensor<2x2xf32>
+  }
+}
+"#;
+        let mut module = parse_mlir(src).expect("parse mlir");
+        let reg = PassRegistry::with_builtin_passes();
+        let mut pm = PassManager::from_pipeline_str(&reg, "dce,lower-tensor-cores,quantize-fp8,O1")
+            .expect("build pass manager");
+        pm.push_boxed(Box::new(CustomTestPass));
+
+        let telemetry = pm
+            .run_with_telemetry(&mut module)
+            .expect("run_with_telemetry");
+        assert_eq!(telemetry.len(), 5);
+        assert_eq!(telemetry[0].pass_name, "dce");
+        assert_eq!(telemetry[0].tier, "rewrite");
+        assert_eq!(telemetry[1].pass_name, "lower-tensor-cores");
+        assert_eq!(telemetry[1].tier, "hint");
+        assert_eq!(telemetry[2].pass_name, "quantize-fp8");
+        assert_eq!(telemetry[2].tier, "simulation");
+        assert_eq!(telemetry[3].pass_name, "O1");
+        assert_eq!(telemetry[3].tier, "preset");
+        assert_eq!(telemetry[4].pass_name, "custom-uncataloged-pass");
+        assert_eq!(telemetry[4].tier, "rewrite");
+
+        let json = PassManager::telemetry_to_json(&telemetry).expect("serialize telemetry");
+        let parsed: Vec<serde_json::Value> =
+            serde_json::from_str(&json).expect("parse telemetry json");
+        let tiers: Vec<&str> = parsed
+            .iter()
+            .filter_map(|v| v.get("tier").and_then(|t| t.as_str()))
+            .collect();
+        assert_eq!(
+            tiers,
+            vec!["rewrite", "hint", "simulation", "preset", "rewrite"]
+        );
     }
 }

@@ -919,3 +919,218 @@ fn test_cli_profile_and_viz_reports_accuracy() {
         assert!(dot.contains(expected), "missing {expected} in:\n{dot}");
     }
 }
+
+#[test]
+fn test_cli_pass_tier_logging_and_warnings() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. opt with hint + simulation passes prints [hint], [simulation], and both warnings
+    let opt_out = run_cli(
+        &["opt", llama_s, "-p", "lower-tensor-cores,quantize-fp8"],
+        None,
+    );
+    assert!(
+        opt_out.status.success(),
+        "opt failed: {}",
+        String::from_utf8_lossy(&opt_out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&opt_out.stderr);
+    let tc_line = stderr
+        .lines()
+        .find(|l| l.contains("[castforge:pass]") && l.contains("lower-tensor-cores"))
+        .expect("lower-tensor-cores log line");
+    assert!(tc_line.contains("[hint]"), "missing [hint]: {tc_line}");
+    let fp8_line = stderr
+        .lines()
+        .find(|l| l.contains("[castforge:pass]") && l.contains("quantize-fp8"))
+        .expect("quantize-fp8 log line");
+    assert!(
+        fp8_line.contains("[simulation]"),
+        "missing [simulation]: {fp8_line}"
+    );
+    assert!(
+        stderr.contains("src/codegen/"),
+        "missing hint codegen warning: {stderr}"
+    );
+    assert!(
+        stderr.contains("fake-quantization") || stderr.contains("packed hardware types"),
+        "missing simulation warning: {stderr}"
+    );
+
+    // 2. --quiet and --stats=false suppress both pass logs and tier warnings
+    for quiet_flag in ["-q", "--stats=false"] {
+        let q_out = run_cli(
+            &[
+                "opt",
+                llama_s,
+                "-p",
+                "lower-tensor-cores,quantize-fp8",
+                quiet_flag,
+            ],
+            None,
+        );
+        assert!(q_out.status.success());
+        let q_stderr = String::from_utf8_lossy(&q_out.stderr);
+        assert!(
+            !q_stderr.contains("[castforge:pass]") && !q_stderr.contains("[castforge:warn]"),
+            "expected quiet stderr for {quiet_flag}, got: {q_stderr}"
+        );
+    }
+
+    // 3. Direct pass invocation discloses tier and warning on stderr
+    let direct_out = run_cli(&["lower-tensor-cores", llama_s], None);
+    assert!(direct_out.status.success());
+    let direct_stderr = String::from_utf8_lossy(&direct_out.stderr);
+    assert!(direct_stderr.contains("[hint]"));
+    assert!(direct_stderr.contains("src/codegen/"));
+
+    // 4. codegen with hint pass emits stderr disclosure warning without polluting stdout
+    let cg_out = run_cli(
+        &["codegen", llama_s, "-p", "lower-tensor-cores", "-t", "rust"],
+        None,
+    );
+    assert!(cg_out.status.success());
+    let cg_stderr = String::from_utf8_lossy(&cg_out.stderr);
+    assert!(cg_stderr.contains("src/codegen/"));
+    let cg_stdout = String::from_utf8_lossy(&cg_out.stdout);
+    assert!(cg_stdout.contains("pub fn "));
+    assert!(!cg_stdout.contains("[castforge:warn]"));
+
+    // 5. opt --bisect with hint pass prints [hint] tag and disclosure warning on stderr
+    let bisect_out = run_cli(
+        &["opt", llama_s, "-p", "lower-tensor-cores", "--bisect"],
+        None,
+    );
+    assert!(
+        bisect_out.status.success(),
+        "opt --bisect failed: {}",
+        String::from_utf8_lossy(&bisect_out.stderr)
+    );
+    let bisect_stderr = String::from_utf8_lossy(&bisect_out.stderr);
+    assert!(bisect_stderr.contains("[hint]"));
+    assert!(bisect_stderr.contains("src/codegen/"));
+}
+
+#[test]
+fn test_cli_list_passes_tier_filter_and_legend() {
+    // 1. --tier hint returns all 19 hint passes as valid JSON
+    let hint_json = run_cli(&["list-passes", "--tier", "hint", "--json"], None);
+    assert!(hint_json.status.success());
+    let hint_stdout = String::from_utf8_lossy(&hint_json.stdout);
+    assert!(!hint_stdout.contains("Tier Legend:"));
+    let hint_items: Vec<serde_json::Value> =
+        serde_json::from_str(&hint_stdout).expect("valid hint json");
+    assert_eq!(hint_items.len(), 19);
+    assert!(hint_items.iter().all(|v| v["tier"] == "hint"));
+
+    // 2. --tier simulation returns all 5 simulation passes
+    let sim_json = run_cli(&["list-passes", "--tier", "simulation", "--json"], None);
+    assert!(sim_json.status.success());
+    let sim_items: Vec<serde_json::Value> =
+        serde_json::from_str(&String::from_utf8_lossy(&sim_json.stdout)).expect("valid sim json");
+    assert_eq!(sim_items.len(), 5);
+    assert!(sim_items.iter().all(|v| v["tier"] == "simulation"));
+
+    // 3. Unknown --tier is rejected with a clear error
+    let bad_tier = run_cli(&["list-passes", "--tier", "unknown-tier"], None);
+    assert!(!bad_tier.status.success());
+    assert!(String::from_utf8_lossy(&bad_tier.stderr).contains("Unknown pass tier"));
+
+    // 4. Positional `list-passes hint` matches hint passes (non-zero matches)
+    let pos_hint = run_cli(&["list-passes", "hint", "--json"], None);
+    assert!(pos_hint.status.success());
+    let pos_items: Vec<serde_json::Value> =
+        serde_json::from_str(&String::from_utf8_lossy(&pos_hint.stdout)).expect("valid json");
+    assert!(pos_items.len() >= 19);
+    assert!(pos_items.iter().any(|v| v["name"] == "lower-tensor-cores"));
+
+    // 5. Text mode displays tier legend defining all four tiers
+    let text_out = run_cli(&["list-passes"], None);
+    assert!(text_out.status.success());
+    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text_stdout.contains("Tier Legend:"));
+    assert!(text_stdout.contains("rewrite"));
+    assert!(text_stdout.contains("hint"));
+    assert!(text_stdout.contains("simulation"));
+    assert!(text_stdout.contains("preset"));
+}
+
+#[test]
+fn test_cli_strict_rewrites_guard() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. opt --strict-rewrites rejects hint pass
+    let opt_hint = run_cli(
+        &[
+            "opt",
+            llama_s,
+            "-p",
+            "lower-tensor-cores",
+            "--strict-rewrites",
+        ],
+        None,
+    );
+    assert!(!opt_hint.status.success());
+    let opt_hint_err = String::from_utf8_lossy(&opt_hint.stderr);
+    assert!(opt_hint_err.contains("lower-tensor-cores"));
+    assert!(opt_hint_err.contains("hint"));
+
+    // 2. codegen --strict-rewrites rejects simulation pass
+    let cg_sim = run_cli(
+        &[
+            "codegen",
+            llama_s,
+            "-p",
+            "quantize-fp8",
+            "-t",
+            "rust",
+            "--strict-rewrites",
+        ],
+        None,
+    );
+    assert!(!cg_sim.status.success());
+    let cg_sim_err = String::from_utf8_lossy(&cg_sim.stderr);
+    assert!(cg_sim_err.contains("quantize-fp8"));
+    assert!(cg_sim_err.contains("simulation"));
+
+    // 3. opt --strict-rewrites allows rewrite and preset passes
+    let opt_ok = run_cli(
+        &["opt", llama_s, "-p", "O1,dce", "--strict-rewrites", "-q"],
+        None,
+    );
+    assert!(
+        opt_ok.status.success(),
+        "opt --strict-rewrites failed on rewrite/preset: {}",
+        String::from_utf8_lossy(&opt_ok.stderr)
+    );
+
+    // 4. codegen --strict-rewrites allows rewrite passes
+    let cg_ok = run_cli(
+        &[
+            "codegen",
+            llama_s,
+            "-p",
+            "canonicalize",
+            "-t",
+            "rust",
+            "--strict-rewrites",
+        ],
+        None,
+    );
+    assert!(
+        cg_ok.status.success(),
+        "codegen --strict-rewrites failed on rewrite: {}",
+        String::from_utf8_lossy(&cg_ok.stderr)
+    );
+
+    // 5. Composite & preset passes dispatching to simulation/hint children must also be rejected
+    for spec in ["quantize(scheme=fp8)", "schedule-loops", "optimize-serving"] {
+        let rej = run_cli(&["opt", llama_s, "-p", spec, "--strict-rewrites"], None);
+        assert!(
+            !rej.status.success(),
+            "expected --strict-rewrites to reject `{spec}`"
+        );
+    }
+}

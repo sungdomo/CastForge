@@ -62,6 +62,7 @@ pub fn run() -> Result<()> {
             pass_timing,
             telemetry_json,
             verify_each,
+            strict_rewrites,
         } => {
             let show_stats = stats && !quiet;
             let registry = PassRegistry::with_builtin_passes();
@@ -69,21 +70,12 @@ pub fn run() -> Result<()> {
             let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), show_stats)?;
 
-            let need_verify = verify_numerics || bisect;
-            let baseline_eval = if need_verify {
-                let inputs = generate_synthetic_inputs(&module, None)?;
-                let out_before = evaluate_module(&module, &inputs)?;
-                Some((inputs, out_before))
-            } else {
-                None
-            };
-
             let mut pm = if let Some(cfg_path) = config {
                 let toml_str = fs::read_to_string(&cfg_path)
                     .with_context(|| format!("Failed to read config {}", cfg_path.display()))?;
                 PassManager::from_toml_str(&registry, &toml_str)?
-            } else if let Some(spec) = passes {
-                PassManager::from_pipeline_str(&registry, &spec)?
+            } else if let Some(ref spec) = passes {
+                PassManager::from_pipeline_str(&registry, spec)?
             } else {
                 PassManager::from_pipeline_str(&registry, "canonicalize")?
             };
@@ -105,6 +97,10 @@ pub fn run() -> Result<()> {
                 "--print-ir-after",
                 &print_ir_after,
             )?;
+
+            if strict_rewrites {
+                validate_strict_rewrites(&registry, &pm, passes.as_deref())?;
+            }
 
             let print_opts = PrintOptions {
                 generic_form: generic,
@@ -134,9 +130,19 @@ pub fn run() -> Result<()> {
                 None
             };
 
+            let need_verify = verify_numerics || bisect;
+            let baseline_eval = if need_verify {
+                let inputs = generate_synthetic_inputs(&module, None)?;
+                let out_before = evaluate_module(&module, &inputs)?;
+                Some((inputs, out_before))
+            } else {
+                None
+            };
+
             if bisect {
                 let (inputs, out_before) = baseline_eval.as_ref().expect("baseline initialized");
                 run_pipeline_with_bisect(
+                    &registry,
                     &mut pm,
                     &mut module,
                     inputs,
@@ -147,7 +153,8 @@ pub fn run() -> Result<()> {
             } else {
                 let results = pm.run(&mut module)?;
                 if show_stats {
-                    log_pass_results(&results);
+                    log_pass_results(&registry, &results);
+                    warn_non_rewrite_tiers(&registry, &results);
                 }
                 if let Some((inputs, out_before)) = &baseline_eval {
                     let out_after = evaluate_module(&module, inputs)?;
@@ -229,6 +236,7 @@ pub fn run() -> Result<()> {
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
                 if bisect {
                     run_pipeline_with_bisect_func(
+                        &registry,
                         &mut pm,
                         &mut module,
                         func.as_deref(),
@@ -387,6 +395,7 @@ pub fn run() -> Result<()> {
             double_buffer,
             simd_isa,
             arch,
+            strict_rewrites,
         } => {
             let src = read_input_text(input.as_ref())?;
             let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
@@ -395,7 +404,11 @@ pub fn run() -> Result<()> {
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
-                pm.run(&mut module)?;
+                if strict_rewrites {
+                    validate_strict_rewrites(&registry, &pm, Some(&spec))?;
+                }
+                let results = pm.run(&mut module)?;
+                warn_non_rewrite_tiers(&registry, &results);
             }
 
             let mut cfg = match &arch {
@@ -938,6 +951,7 @@ pub fn run() -> Result<()> {
 
         Commands::ListPasses {
             filter,
+            tier,
             tree,
             options,
             json,
@@ -945,22 +959,31 @@ pub fn run() -> Result<()> {
         } => {
             use std::fmt::Write as _;
             let registry = PassRegistry::with_builtin_passes();
+            let tier_filter = tier.as_deref().map(parse_pass_tier_strict).transpose()?;
             let q = filter.as_deref().unwrap_or("").to_ascii_lowercase();
             let entries: Vec<(&str, &str)> = registry
                 .list()
                 .filter(|(n, d)| {
+                    let cat = registry.catalog_entry(n);
+                    let entry_tier = cat.map(|c| c.tier.as_str()).unwrap_or("rewrite");
+                    if let Some(req_tier) = tier_filter
+                        && entry_tier != req_tier
+                    {
+                        return false;
+                    }
                     if q.is_empty() {
                         return true;
                     }
-                    let in_meta = registry.catalog_entry(n).is_some_and(|cat| {
-                        cat.family.to_ascii_lowercase().contains(&q)
-                            || cat
-                                .options
+                    let in_meta = cat.is_some_and(|c| {
+                        c.family.to_ascii_lowercase().contains(&q)
+                            || c.tier.to_ascii_lowercase().contains(&q)
+                            || c.options
                                 .iter()
                                 .any(|o| o.name.to_ascii_lowercase().contains(&q))
                     });
                     n.to_ascii_lowercase().contains(&q)
                         || d.to_ascii_lowercase().contains(&q)
+                        || entry_tier.to_ascii_lowercase().contains(&q)
                         || in_meta
                 })
                 .collect();
@@ -1051,6 +1074,24 @@ pub fn run() -> Result<()> {
                         }
                     }
                 }
+                let _ = writeln!(out);
+                let _ = writeln!(out, "Tier Legend:");
+                let _ = writeln!(
+                    out,
+                    "  rewrite    - Transforms IR structure or weights into executable operations"
+                );
+                let _ = writeln!(
+                    out,
+                    "  hint       - Stamps metadata attributes only (not lowered by src/codegen/)"
+                );
+                let _ = writeln!(
+                    out,
+                    "  simulation - Emulates fake quantization without packed hardware types"
+                );
+                let _ = writeln!(
+                    out,
+                    "  preset     - Composite optimization pipeline bundling multiple passes"
+                );
                 out
             };
             write_text_output(output.as_ref(), &text)?;
@@ -1073,7 +1114,9 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_pipeline_with_bisect_func(
+    registry: &PassRegistry,
     pm: &mut PassManager,
     module: &mut Module,
     func_name: Option<&str>,
@@ -1084,15 +1127,13 @@ fn run_pipeline_with_bisect_func(
 ) -> Result<()> {
     let trace_steps = pm.run_with_trace(module)?;
     let mut first_failing: Option<(usize, String, f32)> = None;
+    let mut executed_results: Vec<PassResult> = Vec::new();
     for step in &trace_steps {
-        if let Some(r) = &step.result
-            && show_stats
-        {
-            eprintln!(
-                "[castforge:pass] {:<18} | changed: {:<5} | \
-                 removed: {:<3} | modified: {:<3} | created: {:<3}",
-                r.pass_name, r.changed, r.ops_removed, r.ops_modified, r.ops_created
-            );
+        if let Some(r) = &step.result {
+            executed_results.push(r.clone());
+            if show_stats {
+                log_single_pass_result(registry, r);
+            }
         }
         if step.step_index == 0 {
             continue;
@@ -1107,6 +1148,9 @@ fn run_pipeline_with_bisect_func(
         if !rep.passed && first_failing.is_none() {
             first_failing = Some((step.step_index, step.label.clone(), rep.max_abs_diff));
         }
+    }
+    if show_stats {
+        warn_non_rewrite_tiers(registry, &executed_results);
     }
     if let Some((idx, name, diff)) = first_failing {
         anyhow::bail!(
@@ -1372,11 +1416,20 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let mut pm = PassManager::from_pipeline_str(registry, &full_spec)?;
     if bisect {
         let (inputs, out_before) = baseline_eval.as_ref().expect("baseline initialized");
-        run_pipeline_with_bisect(&mut pm, &mut module, inputs, out_before, tolerance, !quiet)?;
+        run_pipeline_with_bisect(
+            registry,
+            &mut pm,
+            &mut module,
+            inputs,
+            out_before,
+            tolerance,
+            !quiet,
+        )?;
     } else {
         let results = pm.run(&mut module)?;
         if !quiet {
-            log_pass_results(&results);
+            log_pass_results(registry, &results);
+            warn_non_rewrite_tiers(registry, &results);
         }
         if let Some((inputs, out_before)) = &baseline_eval {
             let out_after = evaluate_module(&module, inputs)?;
@@ -1502,12 +1555,115 @@ fn load_optional_weights(
     Ok(())
 }
 
-fn log_pass_results(results: &[PassResult]) {
+fn parse_pass_tier_strict(s: &str) -> Result<&'static str> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "rewrite" => Ok("rewrite"),
+        "hint" => Ok("hint"),
+        "simulation" => Ok("simulation"),
+        "preset" => Ok("preset"),
+        other => anyhow::bail!(
+            "Unknown pass tier `{other}` (expected: rewrite, hint, simulation, or preset)"
+        ),
+    }
+}
+
+fn resolve_pass_tier(registry: &PassRegistry, pass_name: &str) -> &'static str {
+    registry
+        .catalog_entry(pass_name)
+        .map(|c| c.tier.as_str())
+        .unwrap_or("rewrite")
+}
+
+fn validate_strict_rewrites(
+    registry: &PassRegistry,
+    pm: &PassManager,
+    pipeline_spec: Option<&str>,
+) -> Result<()> {
+    let mut disallowed = Vec::new();
+    for name in pm.pass_names() {
+        let tier = if matches!(name, "optimize-serving" | "schedule-loops") {
+            "hint"
+        } else {
+            resolve_pass_tier(registry, name)
+        };
+        if matches!(tier, "hint" | "simulation") {
+            let entry = format!("{name} ({tier})");
+            if !disallowed.contains(&entry) {
+                disallowed.push(entry);
+            }
+        }
+    }
+    if let Some(spec) = pipeline_spec {
+        for item in crate::passes::split_pipeline_spec(spec) {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (name, opts) = crate::passes::parse_pass_spec_item(trimmed)?;
+            let eff_tier =
+                crate::passes::registry::manager::effective_tier_for_pass_spec(&name, &opts);
+            if matches!(eff_tier, "hint" | "simulation") {
+                let entry = format!("{name} ({eff_tier})");
+                if !disallowed.contains(&entry) {
+                    disallowed.push(entry);
+                }
+            }
+        }
+    }
+    if !disallowed.is_empty() {
+        anyhow::bail!(
+            "--strict-rewrites rejected non-executable pass(es): {}",
+            disallowed.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn log_single_pass_result(registry: &PassRegistry, r: &PassResult) {
+    let tier = resolve_pass_tier(registry, &r.pass_name);
+    let tier_tag = match tier {
+        "hint" | "simulation" => format!(" [{tier}]"),
+        _ => String::new(),
+    };
+    eprintln!(
+        "[castforge:pass] {:<18}{} | changed: {:<5} | \
+         removed: {:<3} | modified: {:<3} | created: {:<3}",
+        r.pass_name, tier_tag, r.changed, r.ops_removed, r.ops_modified, r.ops_created
+    );
+}
+
+fn log_pass_results(registry: &PassRegistry, results: &[PassResult]) {
     for r in results {
+        log_single_pass_result(registry, r);
+    }
+}
+
+fn warn_non_rewrite_tiers(registry: &PassRegistry, results: &[PassResult]) {
+    let mut hint_passes: Vec<&str> = Vec::new();
+    let mut sim_passes: Vec<&str> = Vec::new();
+    for r in results {
+        match resolve_pass_tier(registry, &r.pass_name) {
+            "hint" if !hint_passes.contains(&r.pass_name.as_str()) => {
+                hint_passes.push(&r.pass_name);
+            }
+            "simulation" if !sim_passes.contains(&r.pass_name.as_str()) => {
+                sim_passes.push(&r.pass_name);
+            }
+            _ => {}
+        }
+    }
+    if !hint_passes.is_empty() {
         eprintln!(
-            "[castforge:pass] {:<18} | changed: {:<5} | \
-             removed: {:<3} | modified: {:<3} | created: {:<3}",
-            r.pass_name, r.changed, r.ops_removed, r.ops_modified, r.ops_created
+            "[castforge:warn] Executed `hint` pass(es) ({}): metadata attributes stamped by \
+             hint passes are not lowered by `src/codegen/`.",
+            hint_passes.join(", ")
+        );
+    }
+    if !sim_passes.is_empty() {
+        eprintln!(
+            "[castforge:warn] Executed `simulation` pass(es) ({}): fake-quantization passes \
+             emulate precision loss without emitting packed hardware types.",
+            sim_passes.join(", ")
         );
     }
 }
@@ -1542,6 +1698,7 @@ fn validate_ir_print_pass_names(
 }
 
 fn run_pipeline_with_bisect(
+    registry: &PassRegistry,
     pm: &mut PassManager,
     module: &mut Module,
     inputs: &[Vec<f32>],
@@ -1549,7 +1706,9 @@ fn run_pipeline_with_bisect(
     tolerance: f32,
     show_stats: bool,
 ) -> Result<()> {
-    run_pipeline_with_bisect_func(pm, module, None, inputs, out_before, tolerance, show_stats)
+    run_pipeline_with_bisect_func(
+        registry, pm, module, None, inputs, out_before, tolerance, show_stats,
+    )
 }
 
 fn build_roofline(
