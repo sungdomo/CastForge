@@ -836,38 +836,38 @@ impl Pass for AutodiffPass {
                         dimensions,
                         reducer_op,
                         ..
-                    } if reducer_op.as_deref() == Some("stablehlo.add")
-                        && let Some(&operand) = inputs.first() =>
-                    {
-                        let opnd_ty = module.values[operand].ty.clone();
-                        let rank = opnd_ty.as_tensor().map(|t| t.rank()).unwrap_or(0);
-                        let bcast_dims: Vec<i64> = (0..rank as i64)
-                            .filter(|ax| !dimensions.contains(ax))
-                            .collect();
-                        let mut b_attrs = IndexMap::new();
-                        b_attrs.insert(
-                            "broadcast_dimensions".to_string(),
-                            Attribute::DenseIntArray(bcast_dims),
-                        );
-                        let grad_in = insert_vjp_op(
-                            module,
-                            block_id,
-                            ret_op_id,
-                            OpName::new("stablehlo", "broadcast_in_dim"),
-                            &[dy],
-                            b_attrs,
-                            opnd_ty,
-                        );
-                        created += 1;
-                        accumulate_grad(
-                            module,
-                            block_id,
-                            ret_op_id,
-                            &mut grads,
-                            operand,
-                            grad_in,
-                            &mut created,
-                        );
+                    } if reducer_op.as_deref() == Some("stablehlo.add") => {
+                        if let Some(&operand) = inputs.first() {
+                            let opnd_ty = module.values[operand].ty.clone();
+                            let rank = opnd_ty.as_tensor().map(|t| t.rank()).unwrap_or(0);
+                            let bcast_dims: Vec<i64> = (0..rank as i64)
+                                .filter(|ax| !dimensions.contains(ax))
+                                .collect();
+                            let mut b_attrs = IndexMap::new();
+                            b_attrs.insert(
+                                "broadcast_dimensions".to_string(),
+                                Attribute::DenseIntArray(bcast_dims),
+                            );
+                            let grad_in = insert_vjp_op(
+                                module,
+                                block_id,
+                                ret_op_id,
+                                OpName::new("stablehlo", "broadcast_in_dim"),
+                                &[dy],
+                                b_attrs,
+                                opnd_ty,
+                            );
+                            created += 1;
+                            accumulate_grad(
+                                module,
+                                block_id,
+                                ret_op_id,
+                                &mut grads,
+                                operand,
+                                grad_in,
+                                &mut created,
+                            );
+                        }
                     }
                     _ => {}
                 }

@@ -58,3 +58,14 @@ cargo deny check --all-features --locked
 - **Workspace Lints**: `unsafe_op_in_unsafe_fn`, `clippy::dbg_macro`, `clippy::todo`, and
   `clippy::unimplemented` are enabled at workspace level and treated as errors under Clippy
   (`-D warnings`).
+
+## MSRV Verification (Rust 1.88.0)
+
+All workspace crates declare `rust-version = "1.88"`. Install Rust `1.88.0` once and run both
+MSRV check commands locally before opening a pull request:
+
+```sh
+rustup toolchain install 1.88.0 --profile minimal
+cargo +1.88.0 check --locked --no-default-features
+cargo +1.88.0 check --workspace --all-features --all-targets --locked
+```
