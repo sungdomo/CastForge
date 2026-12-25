@@ -69,9 +69,15 @@ pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) ->
     let h = cfg.hidden_size.max(2);
     let inter = cfg.intermediate_size.max(2);
     let seq = cfg.seq_len.max(1);
+    let has_external_weights = weights.is_some();
+    let max_elements = if has_external_weights {
+        TensorType::max_tensor_elements() as usize
+    } else {
+        crate::MAX_INLINE_DENSE_ELEMENTS
+    };
     let _ = h
         .checked_mul(inter)
-        .filter(|&n| (n as usize) <= crate::MAX_INLINE_DENSE_ELEMENTS)
+        .filter(|&n| (n as usize) <= max_elements)
         .ok_or_else(|| anyhow::anyhow!("HF weight matrix {h}x{inter} exceeds element limit"))?;
     if cfg.num_hidden_layers == 0 || cfg.num_hidden_layers > 256 {
         anyhow::bail!(
@@ -86,28 +92,35 @@ pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) ->
     let mod_name = sanitize_name(&format!("hf_{}", cfg.model_type));
     let mut store = weights.unwrap_or_default();
 
-    let mut get_or_init = |key: &str, rows: i64, cols: i64, seed: usize| -> String {
+    let mut resolve_weight = |key: &str, rows: i64, cols: i64, seed: usize| -> Result<String> {
         let dims = vec![Dim::Static(rows), Dim::Static(cols)];
+        if has_external_weights {
+            let entry = store.get(key).ok_or_else(|| {
+                anyhow::anyhow!("Missing required HuggingFace weight tensor `{key}`")
+            })?;
+            if entry.ty.shape != dims {
+                anyhow::bail!(
+                    "HuggingFace weight tensor `{key}` has incompatible shape {:?}, \
+                     expected [{rows}, {cols}]",
+                    entry.ty.shape
+                );
+            }
+            return Ok(format!("dense_resource<{key}>"));
+        }
         let num = rows
             .max(1)
             .checked_mul(cols.max(1))
             .unwrap_or(1)
             .min(crate::MAX_INLINE_DENSE_ELEMENTS as i64) as usize;
-        let has_matching = store
-            .get(key)
-            .and_then(|entry| entry.as_f32_slice())
-            .is_some_and(|slice| slice.len() == num);
-        if !has_matching {
-            let v: Vec<f32> = (0..num)
-                .map(|i| (((i * 5 + seed * 11 + 1) % 17) as f32 - 8.0) * 0.05)
-                .collect();
-            store.insert(TensorEntry::from_f32(
-                key.to_string(),
-                TensorType::new(dims, DType::F32),
-                v,
-            ));
-        }
-        key.to_string()
+        let v: Vec<f32> = (0..num)
+            .map(|i| (((i * 5 + seed * 11 + 1) % 17) as f32 - 8.0) * 0.05)
+            .collect();
+        store.insert(TensorEntry::from_f32(
+            key.to_string(),
+            TensorType::new(dims, DType::F32),
+            v,
+        ));
+        Ok(format!("dense_resource<{key}>"))
     };
 
     let mut mlir = String::new();
@@ -119,64 +132,64 @@ pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) ->
     let mut cur = "%x".to_string();
 
     for l in 0..layers {
-        let wq_key = get_or_init(
+        let wq_val = resolve_weight(
             &format!("model.layers.{l}.self_attn.q_proj.weight"),
             h,
             h,
             l * 7 + 1,
-        );
-        let wk_key = get_or_init(
+        )?;
+        let wk_val = resolve_weight(
             &format!("model.layers.{l}.self_attn.k_proj.weight"),
             h,
             h,
             l * 7 + 2,
-        );
-        let wv_key = get_or_init(
+        )?;
+        let wv_val = resolve_weight(
             &format!("model.layers.{l}.self_attn.v_proj.weight"),
             h,
             h,
             l * 7 + 3,
-        );
-        let wo_key = get_or_init(
+        )?;
+        let wo_val = resolve_weight(
             &format!("model.layers.{l}.self_attn.o_proj.weight"),
             h,
             h,
             l * 7 + 4,
-        );
-        let wg_key = get_or_init(
+        )?;
+        let wg_val = resolve_weight(
             &format!("model.layers.{l}.mlp.gate_proj.weight"),
             h,
             inter,
             l * 7 + 5,
-        );
-        let wu_key = get_or_init(
+        )?;
+        let wu_val = resolve_weight(
             &format!("model.layers.{l}.mlp.up_proj.weight"),
             h,
             inter,
             l * 7 + 6,
-        );
-        let wd_key = get_or_init(
+        )?;
+        let wd_val = resolve_weight(
             &format!("model.layers.{l}.mlp.down_proj.weight"),
             inter,
             h,
             l * 7 + 7,
-        );
+        )?;
 
         writeln!(
             mlir,
-            "    %wq{l} = stablehlo.constant dense_resource<{wq_key}> : tensor<{h}x{h}xf32>"
+            "    %wq{l} = stablehlo.constant {wq_val} : tensor<{h}x{h}xf32>"
         )?;
         writeln!(
             mlir,
-            "    %wk{l} = stablehlo.constant dense_resource<{wk_key}> : tensor<{h}x{h}xf32>"
+            "    %wk{l} = stablehlo.constant {wk_val} : tensor<{h}x{h}xf32>"
         )?;
         writeln!(
             mlir,
-            "    %wv{l} = stablehlo.constant dense_resource<{wv_key}> : tensor<{h}x{h}xf32>"
+            "    %wv{l} = stablehlo.constant {wv_val} : tensor<{h}x{h}xf32>"
         )?;
         writeln!(
             mlir,
-            "    %wo{l} = stablehlo.constant dense_resource<{wo_key}> : tensor<{h}x{h}xf32>"
+            "    %wo{l} = stablehlo.constant {wo_val} : tensor<{h}x{h}xf32>"
         )?;
         writeln!(
             mlir,
@@ -271,15 +284,15 @@ pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) ->
         )?;
         writeln!(
             mlir,
-            "    %wg{l} = stablehlo.constant dense_resource<{wg_key}> : tensor<{h}x{inter}xf32>"
+            "    %wg{l} = stablehlo.constant {wg_val} : tensor<{h}x{inter}xf32>"
         )?;
         writeln!(
             mlir,
-            "    %wu{l} = stablehlo.constant dense_resource<{wu_key}> : tensor<{h}x{inter}xf32>"
+            "    %wu{l} = stablehlo.constant {wu_val} : tensor<{h}x{inter}xf32>"
         )?;
         writeln!(
             mlir,
-            "    %wd{l} = stablehlo.constant dense_resource<{wd_key}> : tensor<{inter}x{h}xf32>"
+            "    %wd{l} = stablehlo.constant {wd_val} : tensor<{inter}x{h}xf32>"
         )?;
         writeln!(
             mlir,
@@ -329,7 +342,8 @@ pub fn import_hf_config_json(config_json: &str, weights: Option<TensorStore>) ->
 }
 
 /// Imports a HuggingFace model directory containing `config.json` and optional
-/// `model.safetensors` into a CastForge [`Module`] + [`TensorStore`].
+/// `model.safetensors.index.json` (sharded) or `model.safetensors` (single-file) weights
+/// into a CastForge [`Module`] + lazily indexed [`TensorStore`].
 pub fn import_hf_model_dir(dir: impl AsRef<Path>) -> Result<Module> {
     let dir = dir.as_ref();
     let cfg_path = if dir.is_file() {
@@ -344,10 +358,24 @@ pub fn import_hf_model_dir(dir: impl AsRef<Path>) -> Result<Module> {
     } else {
         dir
     };
+    let index_path = parent_dir.join("model.safetensors.index.json");
     let st_path = parent_dir.join("model.safetensors");
-    let weights = if st_path.is_file() {
+    let weights = if index_path.is_file() {
         let mut store = TensorStore::default();
-        store.load_safetensors_file(&st_path)?;
+        store
+            .load_safetensors_index_lazy_file(&index_path)
+            .with_context(|| {
+                format!(
+                    "Failed to load sharded SafeTensors index {}",
+                    index_path.display()
+                )
+            })?;
+        Some(store)
+    } else if st_path.is_file() {
+        let mut store = TensorStore::default();
+        store
+            .load_safetensors_lazy_file(&st_path)
+            .with_context(|| format!("Failed to load SafeTensors weights {}", st_path.display()))?;
         Some(store)
     } else {
         None

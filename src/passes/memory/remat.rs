@@ -1,13 +1,11 @@
 //! Activation Rematerialization (`rematerialize`), Selective Rematerialization,
 //! and Host-Device DRAM Offloading (`offload-activations`).
 
-use crate::ir::{
-    Attribute, BlockId, Location, Module, OpId, OpName, Operation, Value, ValueDef, ValueId,
-};
+use crate::ir::{Attribute, BlockId, Location, Module, OpId, OpName, Operation, ValueId};
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
 use indexmap::IndexMap;
-use smallvec::{SmallVec, smallvec};
+use smallvec::smallvec;
 use std::collections::HashMap;
 
 /// Activation Rematerialization / Gradient Checkpointing Pass (`rematerialize`).
@@ -81,33 +79,18 @@ impl Pass for RematerializePass {
                 let mut new_attrs = orig_op.attributes.clone();
                 new_attrs.insert("rematerialized".to_string(), Attribute::Bool(true));
 
-                let new_op_id = module.ops.insert_with_key(|id| Operation {
-                    id,
-                    name: orig_op.name.clone(),
-                    operands: orig_op.operands.clone(),
-                    results: SmallVec::new(),
-                    attributes: new_attrs,
-                    regions: Vec::new(),
-                    custom_syntax: orig_op.custom_syntax,
-                    location: Location::Unknown,
-                });
-                let new_val = module.values.insert_with_key(|id| Value {
-                    id,
-                    ssa_name: None,
-                    ty: out_ty,
-                    def: ValueDef::OpResult {
-                        op: new_op_id,
-                        index: 0,
-                    },
-                });
-                module.ops[new_op_id].results.push(new_val);
-
-                let block_ops = &mut module.blocks[block_id].ops;
-                if let Some(pos) = block_ops.iter().position(|&id| id == user_op_id) {
-                    block_ops.insert(pos, new_op_id);
-                } else {
-                    block_ops.push(new_op_id);
-                }
+                let new_op_id = module.insert_operation_before(
+                    block_id,
+                    user_op_id,
+                    orig_op.name.clone(),
+                    orig_op.operands.clone(),
+                    vec![(None, out_ty)],
+                    new_attrs,
+                    Vec::new(),
+                    orig_op.custom_syntax,
+                    Location::Unknown,
+                );
+                let new_val = module.ops[new_op_id].results[0];
 
                 for opnd in &mut module.ops[user_op_id].operands {
                     if *opnd == old_val {

@@ -8,8 +8,8 @@ use crate::codegen::{
 };
 use crate::ir::{
     Attribute, BinaryLoopOp, CmpLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopDType, LoopExpr,
-    LoopKernel, LoopModule, LoopStmt, Module, Operation, Payload, Translator, UnaryLoopOp, ValueId,
-    parse_dense_f32_literal,
+    LoopKernel, LoopModule, LoopStmt, Module, Operation, ParsedDenseF32, Payload, Translator,
+    UnaryLoopOp, ValueId, parse_dense_f32_literal_lazy,
 };
 use anyhow::{Result, bail};
 use indexmap::IndexMap;
@@ -733,13 +733,18 @@ fn lower_constant(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()
         }
     }
 
-    if let Some(Attribute::TensorRef { key, .. }) = ctx.op.attributes.get("value") {
-        if let Some(vals) = ctx
-            .module
-            .tensor_store
-            .get(key)
-            .and_then(|e| e.as_f32_slice().map(|s| s.to_vec()))
-        {
+    if let Some(val_attr @ Attribute::TensorRef { key, .. }) = ctx.op.attributes.get("value") {
+        if let Some(splat) = ctx.module.tensor_store.resolve_f32_splat(val_attr) {
+            body.push(LoopStmt::ConstFill {
+                dst: ctx.dst.to_string(),
+                values: ConstFillValues::Splat {
+                    value: splat,
+                    len: ctx.len,
+                },
+            });
+            return Ok(());
+        }
+        if let Some(vals) = ctx.module.tensor_store.resolve_f32_attr(val_attr, ctx.len) {
             body.push(LoopStmt::ConstFill {
                 dst: ctx.dst.to_string(),
                 values: ConstFillValues::Dense(vals),
@@ -781,31 +786,55 @@ fn lower_constant(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()
                 MAX_INLINE_CONST_ELEMS
             );
         }
-        if let Some(vals) = parse_dense_f32_literal(raw_literal, ctx.len) {
-            body.push(LoopStmt::ConstFill {
-                dst: ctx.dst.to_string(),
-                values: ConstFillValues::Dense(vals),
-            });
-            return Ok(());
+        match parse_dense_f32_literal_lazy(raw_literal, ctx.len) {
+            Some(ParsedDenseF32::Splat(value)) => {
+                body.push(LoopStmt::ConstFill {
+                    dst: ctx.dst.to_string(),
+                    values: ConstFillValues::Splat {
+                        value,
+                        len: ctx.len,
+                    },
+                });
+                return Ok(());
+            }
+            Some(ParsedDenseF32::Dense(vals)) => {
+                body.push(LoopStmt::ConstFill {
+                    dst: ctx.dst.to_string(),
+                    values: ConstFillValues::Dense(vals),
+                });
+                return Ok(());
+            }
+            None => {}
         }
     }
 
-    let ts_key = ctx.op.results.first().and_then(|&vid| {
+    let ts_entry = ctx.op.results.first().and_then(|&vid| {
         let base = ctx.module.values[vid]
             .ssa_name
             .as_deref()
             .unwrap_or(ctx.dst);
-        ctx.module
-            .tensor_store
-            .get(base)
-            .and_then(|e| e.as_f32_slice().map(|s| s.to_vec()))
+        ctx.module.tensor_store.get(base)
     });
-    if let Some(vals) = ts_key {
-        body.push(LoopStmt::ConstFill {
-            dst: ctx.dst.to_string(),
-            values: ConstFillValues::Dense(vals),
-        });
-    } else if ctx.strict {
+    if let Some(entry) = ts_entry {
+        if let Some(value) = entry.as_f32_splat() {
+            body.push(LoopStmt::ConstFill {
+                dst: ctx.dst.to_string(),
+                values: ConstFillValues::Splat {
+                    value,
+                    len: ctx.len,
+                },
+            });
+            return Ok(());
+        }
+        if let Some(vals) = entry.as_f32_slice() {
+            body.push(LoopStmt::ConstFill {
+                dst: ctx.dst.to_string(),
+                values: ConstFillValues::Dense(vals.to_vec()),
+            });
+            return Ok(());
+        }
+    }
+    if ctx.strict {
         bail!("Unable to materialize constant `{}`", ctx.dst);
     } else {
         body.push(LoopStmt::ConstFill {

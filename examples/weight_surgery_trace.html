@@ -2,17 +2,30 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<title>CastForge — Interactive Pass Timeline & Graph Debugger</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>CastForge — Interactive Pass Timeline &amp; Graph Debugger</title>
 <style>
   :root {
     --bg: #0f172a;
     --panel: #1e293b;
     --border: #334155;
+    --border-interactive: #64748b;
     --text: #f8fafc;
     --muted: #94a3b8;
     --accent: #38bdf8;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
   body {
     font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
     background: var(--bg);
@@ -29,23 +42,53 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
   }
   header h1 { font-size: 16px; font-weight: 700; letter-spacing: 0.4px; color: var(--accent); }
-  .controls { display: flex; align-items: center; gap: 12px; }
+  .controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   button {
     background: var(--panel);
     color: var(--text);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-interactive);
     padding: 6px 12px;
     border-radius: 6px;
     cursor: pointer;
     font-size: 13px;
   }
-  button:hover { border-color: var(--accent); }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    border-color: var(--border);
+  }
+  button:focus-visible,
+  .step-item:focus-visible,
+  .node-card:focus-visible,
+  #mlirCode:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  #stepIndicator {
+    font-size: 13px;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .mini-btn {
+    padding: 3px 8px;
+    font-size: 11px;
+    text-transform: none;
+    letter-spacing: 0;
+  }
+  .mini-btn[aria-pressed="true"] {
+    border-color: var(--accent);
+    background: rgba(56, 189, 248, 0.18);
+    color: var(--text);
+  }
   .workspace {
     flex: 1;
     display: grid;
-    grid-template-columns: 270px 1fr 460px;
+    grid-template-columns: minmax(220px, 270px) minmax(0, 1fr) minmax(320px, 460px);
     min-height: 0;
   }
   .sidebar {
@@ -53,8 +96,15 @@
     border-right: 1px solid var(--border);
     overflow-y: auto;
     padding: 12px;
+    min-width: 0;
   }
   .step-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    color: inherit;
+    font: inherit;
+    background: transparent;
     padding: 10px 12px;
     border-radius: 8px;
     border: 1px solid transparent;
@@ -72,8 +122,17 @@
     font-weight: 600;
     display: flex;
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
   }
-  .badges { display: flex; gap: 6px; margin-top: 6px; font-size: 11px; color: var(--muted); }
+  .badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--muted);
+  }
   .badge { padding: 2px 6px; border-radius: 4px; background: #0f172a; }
   .badge.changed { color: #4ade80; }
   .canvas-pane {
@@ -81,10 +140,83 @@
     overflow: auto;
     background: radial-gradient(#1e293b 1px, transparent 1px);
     background-size: 20px 20px;
+    padding: 18px 24px 28px;
+    min-width: 0;
+  }
+  #canvasContent {
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 24px;
+    gap: 16px;
+    width: 100%;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px 12px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.9);
+    font-size: 11px;
+    color: var(--muted);
+    max-width: 100%;
+    flex-shrink: 0;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .legend-swatch {
+    width: 12px;
+    height: 12px;
+    border-radius: 3px;
+    border: 1.5px solid var(--border);
+    display: inline-block;
+  }
+  .fn-section {
+    width: min(560px, 100%);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.72);
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .fn-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 14px;
+    background: rgba(30, 41, 59, 0.9);
+    border-bottom: 1px solid var(--border);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--accent);
+  }
+  .fn-count {
+    font-weight: 500;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .fn-body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 14px 16px;
+  }
+  .empty-state {
+    margin: 32px auto;
+    padding: 18px 22px;
+    border-radius: 8px;
+    border: 1px dashed var(--border);
+    background: rgba(30, 41, 59, 0.6);
+    color: var(--muted);
+    font-size: 13px;
+    text-align: center;
   }
   .code-pane {
     background: #0b1120;
@@ -92,33 +224,61 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
+    min-width: 0;
   }
   .pane-header {
-    padding: 10px 14px;
+    padding: 8px 14px;
     font-size: 12px;
     font-weight: 600;
     text-transform: uppercase;
     color: var(--muted);
     border-bottom: 1px solid var(--border);
     background: var(--panel);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
   }
   pre {
     flex: 1;
+    min-height: 180px;
+    max-width: 100%;
     padding: 14px;
     overflow: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 12.5px;
     line-height: 1.55;
   }
+  .diff-add { color: #4ade80; display: block; background: rgba(74, 222, 128, 0.08); }
+  .diff-del { color: #f87171; display: block; background: rgba(248, 113, 113, 0.08); }
+  .diff-meta { color: var(--accent); display: block; }
+  .diff-ctx { color: var(--text); display: block; }
+  .arena-panel {
+    padding: 10px 14px;
+    font-size: 12px;
+    flex-shrink: 0;
+    border-bottom: 1px solid var(--border);
+  }
   .inspector {
-    border-top: 1px solid var(--border);
     padding: 12px 14px;
     font-size: 12.5px;
     background: var(--panel);
     min-height: 135px;
+    max-height: 240px;
+    overflow-y: auto;
+    flex-shrink: 0;
+    word-break: break-word;
+  }
+  .inspector code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
   }
   .node-card {
-    width: 280px;
+    display: block;
+    color: inherit;
+    font: inherit;
+    width: min(300px, 100%);
     border-radius: 8px;
     padding: 10px 14px;
     margin: 6px 0;
@@ -127,250 +287,737 @@
     cursor: pointer;
     text-align: center;
     box-shadow: 0 4px 12px rgba(0,0,0,0.25);
+    transition: border-color 0.15s, box-shadow 0.15s;
   }
   .node-card:hover { border-color: var(--accent); }
-  .node-card.cat-arg { border-color: #38bdf8; background: #0c2a40; }
-  .node-card.cat-constant { border-color: #a855f7; background: #2a1442; }
-  .node-card.cat-shape { border-color: #f59e0b; background: #382509; }
-  .node-card.cat-quant { border-color: #ec4899; background: #3d122b; }
-  .node-card.cat-composite { border-color: #10b981; background: #093527; }
-  .node-card.cat-return { border-color: #64748b; background: #1e293b; }
-  .node-op { font-family: monospace; font-weight: 700; font-size: 13px; }
+  .node-card.selected {
+    border-color: #7dd3fc;
+    box-shadow: 0 0 0 2px var(--accent), 0 6px 16px rgba(56, 189, 248, 0.28);
+  }
+  .cat-arg { border-color: #38bdf8; background: #0c2a40; }
+  .cat-constant { border-color: #a855f7; background: #2a1442; }
+  .cat-shape { border-color: #f59e0b; background: #382509; }
+  .cat-quant { border-color: #ec4899; background: #3d122b; }
+  .cat-composite { border-color: #10b981; background: #093527; }
+  .cat-return { border-color: #64748b; background: #1e293b; }
+  .cat-compute { border-color: #60a5fa; background: #172554; }
+  .node-op { display: block; font-family: monospace; font-weight: 700; font-size: 13px; }
   .node-ty {
+    display: block;
     font-family: monospace;
     font-size: 11px;
     color: var(--muted);
     margin-top: 4px;
     word-break: break-all;
   }
-  .edge-arrow { color: #64748b; font-size: 11px; font-family: monospace; margin: 2px 0; }
+  .edge-arrow {
+    color: #94a3b8;
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    margin: 2px 0;
+    text-align: center;
+    word-break: break-word;
+    max-width: 100%;
+  }
+  @media (max-width: 1024px) {
+    body {
+      height: auto;
+      min-height: 100vh;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }
+    .workspace {
+      display: flex;
+      flex-direction: column;
+    }
+    .sidebar {
+      max-height: 220px;
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+    }
+    .canvas-pane {
+      min-height: 320px;
+      overflow: visible;
+    }
+    .code-pane {
+      border-left: none;
+      border-top: 1px solid var(--border);
+    }
+    pre {
+      max-height: 360px;
+    }
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>CastForge Pass Timeline & IR Debugger</h1>
+  <h1>CastForge Pass Timeline &amp; IR Debugger</h1>
   <div class="controls">
-    <button id="prevBtn">&#8592; Prev Pass</button>
-    <span id="stepIndicator" style="font-size:13px; color:var(--muted);">Step 0</span>
-    <button id="nextBtn">Next Pass &#8594;</button>
+    <button id="prevBtn" type="button">&#8592; Prev Pass</button>
+    <span id="stepIndicator" role="status" aria-live="polite" aria-atomic="true">Step 0</span>
+    <button id="nextBtn" type="button">Next Pass &#8594;</button>
   </div>
 </header>
 <div class="workspace">
-  <div class="sidebar" id="sidebar"></div>
-  <div class="canvas-pane" id="canvasPane"></div>
-  <div class="code-pane">
-    <div class="pane-header">MLIR IR Snapshot</div>
-    <pre id="mlirCode"></pre>
-    <div class="pane-header">Selected Operation Inspector</div>
-    <div class="inspector" id="inspector">
+  <nav class="sidebar" id="sidebar" aria-label="Pass timeline">
+    <h2 class="sr-only">Pass Timeline</h2>
+    <div id="sidebarList"></div>
+  </nav>
+  <main class="canvas-pane" id="canvasPane" aria-label="Computation graph">
+    <h2 class="sr-only">Computation Graph</h2>
+    <div id="canvasContent"></div>
+  </main>
+  <aside class="code-pane" aria-label="IR and operation inspector">
+    <h2 class="pane-header">
+      <span id="mlirHeaderTitle">MLIR IR Snapshot</span>
+      <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
+        Show Diff
+      </button>
+    </h2>
+    <pre id="mlirCode" tabindex="0"></pre>
+    <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
+    <div id="arenaPanel" class="arena-panel"></div>
+    <h2 class="pane-header">Selected Operation Inspector</h2>
+    <div class="inspector" id="inspector" aria-live="polite">
       Click any node in the graph to inspect its tensor types and attributes.
     </div>
-  </div>
+  </aside>
 </div>
 <script>
 const FRAMES = JSON.parse([
-  "[{\"step_index\":0,\"pass_name\":\"Initial IR\",\"changed\":false,\"ops_",
-  "removed\":0,\"ops_modified\":0,\"ops_created\":0,\"mlir_text\":\"module ",
-  "@weight_surgery_demo {\\n  func.func @forward(%x: tensor<2x3xf32>) -> te",
-  "nsor<2x4xf32> {\\n    %w_expert_a = stablehlo.constant dense<[ [1.0, 0.0",
-  "5, 2.0, -0.02], [0.8, -0.01, 1.5, 0.03], [1.2, 0.02, 2.5, -0.01] ]> : te",
-  "nsor<3x4xf32>\\n    %w_expert_b = stablehlo.constant dense<[ [1.4, -0.03",
-  ", 1.8, 0.01], [1.0, 0.02, 1.7, -0.02], [0.9, 0.01, 2.1, 0.04] ]> : tenso",
-  "r<3x4xf32>\\n    %w_merged = stablehlo.custom_call %w_expert_a, %w_exper",
-  "t_b {call_target_name = \\\"castforge.merge\\\"} : (tensor<3x4xf32>, ten",
-  "sor<3x4xf32>) -> tensor<3x4xf32>\\n    %out = stablehlo.dot_general %x, ",
-  "%w_merged {lhs_contracting_dimensions = array<i64: 1>, rhs_contracting_d",
-  "imensions = array<i64: 0>} : (tensor<2x3xf32>, tensor<3x4xf32>) -> tenso",
-  "r<2x4xf32>\\n    return %out : tensor<2x4xf32>\\n  }\\n}\\n\",\"graph\":",
-  "{\"module_name\":\"weight_surgery_demo\",\"nodes\":[{\"id\":\"n1\",\"lab",
-  "el\":\"%x\",\"op_name\":\"input_arg\",\"category\":\"arg\",\"result_type",
-  "\":\"tensor<2x3xf32>\",\"attributes\":{}},{\"id\":\"n2\",\"label\":\"sta",
-  "blehlo.constant\",\"op_name\":\"stablehlo.constant\",\"category\":\"cons",
-  "tant\",\"result_type\":\"tensor<3x4xf32>\",\"attributes\":{\"value\":\"d",
-  "ense<[ [1.0, 0.05, 2.0, -0.02], [0.8, -0.01, 1.5, 0.03], [1.2, 0.02, 2.5",
-  ", -0.01] ]> : tensor<3x4xf32>\"}},{\"id\":\"n3\",\"label\":\"stablehlo.c",
-  "onstant\",\"op_name\":\"stablehlo.constant\",\"category\":\"constant\",",
-  "\"result_type\":\"tensor<3x4xf32>\",\"attributes\":{\"value\":\"dense<[ ",
-  "[1.4, -0.03, 1.8, 0.01], [1.0, 0.02, 1.7, -0.02], [0.9, 0.01, 2.1, 0.04]",
-  " ]> : tensor<3x4xf32>\"}},{\"id\":\"n4\",\"label\":\"stablehlo.custom_ca",
-  "ll\",\"op_name\":\"stablehlo.custom_call\",\"category\":\"compute\",\"re",
-  "sult_type\":\"tensor<3x4xf32>\",\"attributes\":{\"call_target_name\":\"",
-  "\\\"castforge.merge\\\"\"}},{\"id\":\"n5\",\"label\":\"stablehlo.dot_gen",
-  "eral\",\"op_name\":\"stablehlo.dot_general\",\"category\":\"compute\",\"",
-  "result_type\":\"tensor<2x4xf32>\",\"attributes\":{\"lhs_contracting_dime",
-  "nsions\":\"array<i64: 1>\",\"rhs_contracting_dimensions\":\"array<i64: 0",
-  ">\"}},{\"id\":\"n6\",\"label\":\"func.return\",\"op_name\":\"func.return",
-  "\",\"category\":\"return\",\"result_type\":\"()\",\"attributes\":{}}],\"",
-  "edges\":[{\"from\":\"n2\",\"to\":\"n4\",\"ssa_name\":\"w_expert_a\",\"te",
-  "nsor_type\":\"tensor<3x4xf32>\"},{\"from\":\"n3\",\"to\":\"n4\",\"ssa_na",
-  "me\":\"w_expert_b\",\"tensor_type\":\"tensor<3x4xf32>\"},{\"from\":\"n1",
-  "\",\"to\":\"n5\",\"ssa_name\":\"x\",\"tensor_type\":\"tensor<2x3xf32>\"}",
-  ",{\"from\":\"n4\",\"to\":\"n5\",\"ssa_name\":\"w_merged\",\"tensor_type",
-  "\":\"tensor<3x4xf32>\"},{\"from\":\"n5\",\"to\":\"n6\",\"ssa_name\":\"ou",
-  "t\",\"tensor_type\":\"tensor<2x4xf32>\"}]}},{\"step_index\":1,\"pass_nam",
-  "e\":\"merge-weights\",\"changed\":true,\"ops_removed\":2,\"ops_modified",
-  "\":1,\"ops_created\":0,\"mlir_text\":\"module @weight_surgery_demo {\\n ",
-  " func.func @forward(%x: tensor<2x3xf32>) -> tensor<2x4xf32> {\\n    %w_m",
-  "erged = stablehlo.constant dense<[[1.2052188, 0.010043491, 1.9082631, -0",
-  ".005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.05456",
-  "64, 0.015065234, 2.3100026, 0.015065234]]> : tensor<3x4xf32>\\n    %out ",
-  "= stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = arra",
-  "y<i64: 1>, rhs_contracting_dimensions = array<i64: 0>} : (tensor<2x3xf32",
-  ">, tensor<3x4xf32>) -> tensor<2x4xf32>\\n    return %out : tensor<2x4xf3",
-  "2>\\n  }\\n}\\n\",\"graph\":{\"module_name\":\"weight_surgery_demo\",\"n",
-  "odes\":[{\"id\":\"n1\",\"label\":\"%x\",\"op_name\":\"input_arg\",\"cate",
-  "gory\":\"arg\",\"result_type\":\"tensor<2x3xf32>\",\"attributes\":{}},{",
-  "\"id\":\"n2\",\"label\":\"stablehlo.constant\",\"op_name\":\"stablehlo.c",
-  "onstant\",\"category\":\"constant\",\"result_type\":\"tensor<3x4xf32>\",",
-  "\"attributes\":{\"value\":\"dense<[[1.2052188, 0.010043491, 1.9082631, -",
-  "0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545",
-  "664, 0.015065234, 2.3100026, 0.015065234]]> : tensor<3x4xf32>\"}},{\"id",
-  "\":\"n3\",\"label\":\"stablehlo.dot_general\",\"op_name\":\"stablehlo.do",
-  "t_general\",\"category\":\"compute\",\"result_type\":\"tensor<2x4xf32>\"",
-  ",\"attributes\":{\"lhs_contracting_dimensions\":\"array<i64: 1>\",\"rhs_",
-  "contracting_dimensions\":\"array<i64: 0>\"}},{\"id\":\"n4\",\"label\":\"",
-  "func.return\",\"op_name\":\"func.return\",\"category\":\"return\",\"resu",
-  "lt_type\":\"()\",\"attributes\":{}}],\"edges\":[{\"from\":\"n1\",\"to\":",
-  "\"n3\",\"ssa_name\":\"x\",\"tensor_type\":\"tensor<2x3xf32>\"},{\"from\"",
-  ":\"n2\",\"to\":\"n3\",\"ssa_name\":\"w_merged\",\"tensor_type\":\"tensor",
-  "<3x4xf32>\"},{\"from\":\"n3\",\"to\":\"n4\",\"ssa_name\":\"out\",\"tenso",
-  "r_type\":\"tensor<2x4xf32>\"}]}},{\"step_index\":2,\"pass_name\":\"prune",
-  "-structured\",\"changed\":true,\"ops_removed\":0,\"ops_modified\":1,\"op",
-  "s_created\":0,\"mlir_text\":\"module @weight_surgery_demo {\\n  func.fun",
-  "c @forward(%x: tensor<2x3xf32>) -> tensor<2x2xf32> {\\n    %w_merged = s",
-  "tablehlo.constant dense<[[1.2052188, 1.9082631], [0.9039141, 1.6069584],",
-  " [1.0545664, 2.3100026]]> : tensor<3x2xf32>\\n    %out = stablehlo.dot_g",
-  "eneral %x, %w_merged {lhs_contracting_dimensions = array<i64: 1>, rhs_co",
-  "ntracting_dimensions = array<i64: 0>} : (tensor<2x3xf32>, tensor<3x2xf32",
-  ">) -> tensor<2x2xf32>\\n    return %out : tensor<2x2xf32>\\n  }\\n}\\n\"",
-  ",\"graph\":{\"module_name\":\"weight_surgery_demo\",\"nodes\":[{\"id\":",
-  "\"n1\",\"label\":\"%x\",\"op_name\":\"input_arg\",\"category\":\"arg\",",
-  "\"result_type\":\"tensor<2x3xf32>\",\"attributes\":{}},{\"id\":\"n2\",\"",
-  "label\":\"stablehlo.constant\",\"op_name\":\"stablehlo.constant\",\"cate",
-  "gory\":\"constant\",\"result_type\":\"tensor<3x2xf32>\",\"attributes\":{",
-  "\"value\":\"dense<[[1.2052188, 1.9082631], [0.9039141, 1.6069584], [1.05",
-  "45664, 2.3100026]]> : tensor<3x2xf32>\"}},{\"id\":\"n3\",\"label\":\"sta",
-  "blehlo.dot_general\",\"op_name\":\"stablehlo.dot_general\",\"category\":",
-  "\"compute\",\"result_type\":\"tensor<2x2xf32>\",\"attributes\":{\"rhs_co",
-  "ntracting_dimensions\":\"array<i64: 0>\",\"lhs_contracting_dimensions\":",
-  "\"array<i64: 1>\"}},{\"id\":\"n4\",\"label\":\"func.return\",\"op_name\"",
-  ":\"func.return\",\"category\":\"return\",\"result_type\":\"()\",\"attrib",
-  "utes\":{}}],\"edges\":[{\"from\":\"n1\",\"to\":\"n3\",\"ssa_name\":\"x\"",
-  ",\"tensor_type\":\"tensor<2x3xf32>\"},{\"from\":\"n2\",\"to\":\"n3\",\"s",
-  "sa_name\":\"w_merged\",\"tensor_type\":\"tensor<3x2xf32>\"},{\"from\":\"",
-  "n3\",\"to\":\"n4\",\"ssa_name\":\"out\",\"tensor_type\":\"tensor<2x2xf32",
-  ">\"}]}},{\"step_index\":3,\"pass_name\":\"quantize-weights\",\"changed\"",
-  ":true,\"ops_removed\":0,\"ops_modified\":1,\"ops_created\":1,\"mlir_text",
-  "\":\"module @weight_surgery_demo {\\n  func.func @forward(%x: tensor<2x3",
-  "xf32>) -> tensor<2x2xf32> {\\n    %w_merged = stablehlo.constant dense<[",
-  "[66, 105], [50, 88], [58, 127]]> : tensor<3x2x!quant.uniform<i8:f32,0.01",
-  "8189:0>>\\n    %w_merged_deq = stablehlo.uniform_dequantize %w_merged : ",
-  "(tensor<3x2x!quant.uniform<i8:f32,0.018189:0>>) -> tensor<3x2xf32>\\n   ",
-  " %out = stablehlo.dot_general %x, %w_merged_deq {lhs_contracting_dimensi",
-  "ons = array<i64: 1>, rhs_contracting_dimensions = array<i64: 0>} : (tens",
-  "or<2x3xf32>, tensor<3x2xf32>) -> tensor<2x2xf32>\\n    return %out : ten",
-  "sor<2x2xf32>\\n  }\\n}\\n\",\"graph\":{\"module_name\":\"weight_surgery_",
-  "demo\",\"nodes\":[{\"id\":\"n1\",\"label\":\"%x\",\"op_name\":\"input_ar",
-  "g\",\"category\":\"arg\",\"result_type\":\"tensor<2x3xf32>\",\"attribute",
-  "s\":{}},{\"id\":\"n2\",\"label\":\"stablehlo.constant\",\"op_name\":\"st",
-  "ablehlo.constant\",\"category\":\"constant\",\"result_type\":\"tensor<3x",
-  "2x!quant.uniform<i8:f32,0.018189:0>>\",\"attributes\":{\"value\":\"dense",
-  "<[[66, 105], [50, 88], [58, 127]]> : tensor<3x2x!quant.uniform<i8:f32,0.",
-  "018189:0>>\"}},{\"id\":\"n3\",\"label\":\"stablehlo.uniform_dequantize\"",
-  ",\"op_name\":\"stablehlo.uniform_dequantize\",\"category\":\"quant\",\"r",
-  "esult_type\":\"tensor<3x2xf32>\",\"attributes\":{}},{\"id\":\"n4\",\"lab",
-  "el\":\"stablehlo.dot_general\",\"op_name\":\"stablehlo.dot_general\",\"c",
-  "ategory\":\"compute\",\"result_type\":\"tensor<2x2xf32>\",\"attributes\"",
-  ":{\"lhs_contracting_dimensions\":\"array<i64: 1>\",\"rhs_contracting_dim",
-  "ensions\":\"array<i64: 0>\"}},{\"id\":\"n5\",\"label\":\"func.return\",",
-  "\"op_name\":\"func.return\",\"category\":\"return\",\"result_type\":\"()",
-  "\",\"attributes\":{}}],\"edges\":[{\"from\":\"n2\",\"to\":\"n3\",\"ssa_n",
-  "ame\":\"w_merged\",\"tensor_type\":\"tensor<3x2x!quant.uniform<i8:f32,0.",
-  "018189:0>>\"},{\"from\":\"n1\",\"to\":\"n4\",\"ssa_name\":\"x\",\"tensor",
-  "_type\":\"tensor<2x3xf32>\"},{\"from\":\"n3\",\"to\":\"n4\",\"ssa_name\"",
-  ":\"w_merged_deq\",\"tensor_type\":\"tensor<3x2xf32>\"},{\"from\":\"n4\",",
-  "\"to\":\"n5\",\"ssa_name\":\"out\",\"tensor_type\":\"tensor<2x2xf32>\"}]",
-  "}}]"
+  "[{\"step_index\":0,\"pass_name\":\"In",
+  "itial IR\",\"changed\":false,\"ops_r",
+  "emoved\":0,\"ops_modified\":0,\"ops_",
+  "created\":0,\"mlir_text\":\"module @",
+  "weight_surgery_demo {\\n  func.fu",
+  "nc @forward(%x: tensor\\u003c2x3x",
+  "f32\\u003e) -\\u003e tensor\\u003c2",
+  "x4xf32\\u003e {\\n    %w_expert_a ",
+  "= stablehlo.constant dense\\u003c",
+  "[\\n      [1.0, 0.05, 2.0, -0.02]",
+  ",\\n      [0.8, -0.01, 1.5, 0.03]",
+  ",\\n      [1.2, 0.02, 2.5, -0.01]",
+  "\\n    ]\\u003e : tensor\\u003c3x4x",
+  "f32\\u003e\\n    %w_expert_b = sta",
+  "blehlo.constant dense\\u003c[\\n  ",
+  "    [1.4, -0.03, 1.8, 0.01],\\n  ",
+  "    [1.0, 0.02, 1.7, -0.02],\\n  ",
+  "    [0.9, 0.01, 2.1, 0.04]\\n    ",
+  "]\\u003e : tensor\\u003c3x4xf32\\u0",
+  "03e\\n    %w_merged = stablehlo.c",
+  "ustom_call %w_expert_a, %w_exper",
+  "t_b {call_target_name = \\\"castfo",
+  "rge.merge\\\"} : (tensor\\u003c3x4x",
+  "f32\\u003e, tensor\\u003c3x4xf32\\u",
+  "003e) -\\u003e tensor\\u003c3x4xf3",
+  "2\\u003e\\n    %out = stablehlo.do",
+  "t_general %x, %w_merged {lhs_con",
+  "tracting_dimensions = array\\u003",
+  "ci64: 1\\u003e, rhs_contracting_d",
+  "imensions = array\\u003ci64: 0\\u0",
+  "03e} : (tensor\\u003c2x3xf32\\u003",
+  "e, tensor\\u003c3x4xf32\\u003e) -\\",
+  "u003e tensor\\u003c2x4xf32\\u003e\\",
+  "n    return %out : tensor\\u003c2",
+  "x4xf32\\u003e\\n  }\\n}\\n\",\"mlir_di",
+  "ff\":null,\"graph\":{\"module_name\":",
+  "\"weight_surgery_demo\",\"nodes\":[{",
+  "\"id\":\"n1\",\"label\":\"%x\",\"op_name\"",
+  ":\"input_arg\",\"category\":\"arg\",\"r",
+  "esult_type\":\"tensor\\u003c2x3xf32",
+  "\\u003e\",\"attributes\":{},\"functio",
+  "n_name\":\"forward\"},{\"id\":\"n2\",\"l",
+  "abel\":\"stablehlo.constant\",\"op_n",
+  "ame\":\"stablehlo.constant\",\"categ",
+  "ory\":\"constant\",\"result_type\":\"t",
+  "ensor\\u003c3x4xf32\\u003e\",\"attri",
+  "butes\":{\"value\":\"dense\\u003c[\\n ",
+  "     [1.0, 0.05, 2.0, -0.02],\\n ",
+  "     [0.8, -0.01, 1.5, 0.03],\\n ",
+  "     [1.2, 0.02, 2.5, -0.01]\\n  ",
+  "  ]\\u003e : tensor\\u003c3x4xf32\\",
+  "u003e\"},\"function_name\":\"forward",
+  "\"},{\"id\":\"n3\",\"label\":\"stablehlo",
+  ".constant\",\"op_name\":\"stablehlo.",
+  "constant\",\"category\":\"constant\",",
+  "\"result_type\":\"tensor\\u003c3x4xf",
+  "32\\u003e\",\"attributes\":{\"value\":",
+  "\"dense\\u003c[\\n      [1.4, -0.03",
+  ", 1.8, 0.01],\\n      [1.0, 0.02,",
+  " 1.7, -0.02],\\n      [0.9, 0.01,",
+  " 2.1, 0.04]\\n    ]\\u003e : tenso",
+  "r\\u003c3x4xf32\\u003e\"},\"function",
+  "_name\":\"forward\"},{\"id\":\"n4\",\"la",
+  "bel\":\"stablehlo.custom_call\",\"op",
+  "_name\":\"stablehlo.custom_call\",\"",
+  "category\":\"compute\",\"result_type",
+  "\":\"tensor\\u003c3x4xf32\\u003e\",\"a",
+  "ttributes\":{\"call_target_name\":\"",
+  "\\\"castforge.merge\\\"\"},\"function_",
+  "name\":\"forward\"},{\"id\":\"n5\",\"lab",
+  "el\":\"stablehlo.dot_general\",\"op_",
+  "name\":\"stablehlo.dot_general\",\"c",
+  "ategory\":\"compute\",\"result_type\"",
+  ":\"tensor\\u003c2x4xf32\\u003e\",\"at",
+  "tributes\":{\"lhs_contracting_dime",
+  "nsions\":\"array\\u003ci64: 1\\u003e",
+  "\",\"rhs_contracting_dimensions\":\"",
+  "array\\u003ci64: 0\\u003e\"},\"funct",
+  "ion_name\":\"forward\"},{\"id\":\"n6\",",
+  "\"label\":\"func.return\",\"op_name\":",
+  "\"func.return\",\"category\":\"return",
+  "\",\"result_type\":\"()\",\"attributes",
+  "\":{},\"function_name\":\"forward\"}]",
+  ",\"edges\":[{\"from\":\"n2\",\"to\":\"n4\"",
+  ",\"ssa_name\":\"w_expert_a\",\"tensor",
+  "_type\":\"tensor\\u003c3x4xf32\\u003",
+  "e\"},{\"from\":\"n3\",\"to\":\"n4\",\"ssa_",
+  "name\":\"w_expert_b\",\"tensor_type\"",
+  ":\"tensor\\u003c3x4xf32\\u003e\"},{\"",
+  "from\":\"n1\",\"to\":\"n5\",\"ssa_name\":",
+  "\"x\",\"tensor_type\":\"tensor\\u003c2",
+  "x3xf32\\u003e\"},{\"from\":\"n4\",\"to\"",
+  ":\"n5\",\"ssa_name\":\"w_merged\",\"ten",
+  "sor_type\":\"tensor\\u003c3x4xf32\\u",
+  "003e\"},{\"from\":\"n5\",\"to\":\"n6\",\"s",
+  "sa_name\":\"out\",\"tensor_type\":\"te",
+  "nsor\\u003c2x4xf32\\u003e\"}]},\"mem",
+  "ory_plan\":{\"total_constant_bytes",
+  "\":96,\"total_activation_bytes\":10",
+  "4,\"naive_activation_bytes\":104,\"",
+  "reusable_slot_count\":2,\"arena_wo",
+  "rkspace_bytes\":80,\"inplace_reuse",
+  "_count\":0}},{\"step_index\":1,\"pas",
+  "s_name\":\"merge-weights\",\"changed",
+  "\":true,\"ops_removed\":2,\"ops_modi",
+  "fied\":1,\"ops_created\":0,\"mlir_te",
+  "xt\":\"module @weight_surgery_demo",
+  " {\\n  func.func @forward(%x: ten",
+  "sor\\u003c2x3xf32\\u003e) -\\u003e ",
+  "tensor\\u003c2x4xf32\\u003e {\\n   ",
+  " %w_merged = stablehlo.constant ",
+  "dense\\u003c[[1.2052188, 0.010043",
+  "491, 1.9082631, -0.005021745], [",
+  "0.9039141, 0.005021745, 1.606958",
+  "4, 0.0050217444], [1.0545664, 0.",
+  "015065234, 2.3100026, 0.01506523",
+  "4]]\\u003e : tensor\\u003c3x4xf32\\",
+  "u003e\\n    %out = stablehlo.dot_",
+  "general %x, %w_merged {lhs_contr",
+  "acting_dimensions = array\\u003ci",
+  "64: 1\\u003e, rhs_contracting_dim",
+  "ensions = array\\u003ci64: 0\\u003",
+  "e} : (tensor\\u003c2x3xf32\\u003e,",
+  " tensor\\u003c3x4xf32\\u003e) -\\u0",
+  "03e tensor\\u003c2x4xf32\\u003e\\n ",
+  "   return %out : tensor\\u003c2x4",
+  "xf32\\u003e\\n  }\\n}\\n\",\"mlir_diff",
+  "\":\"--- a/module.mlir\\n+++ b/modu",
+  "le.mlir\\n  module @weight_surger",
+  "y_demo {\\n    func.func @forward",
+  "(%x: tensor\\u003c2x3xf32\\u003e) ",
+  "-\\u003e tensor\\u003c2x4xf32\\u003",
+  "e {\\n-     %w_expert_a = stableh",
+  "lo.constant dense\\u003c[\\n-     ",
+  "  [1.0, 0.05, 2.0, -0.02],\\n-   ",
+  "    [0.8, -0.01, 1.5, 0.03],\\n- ",
+  "      [1.2, 0.02, 2.5, -0.01]\\n-",
+  "     ]\\u003e : tensor\\u003c3x4xf",
+  "32\\u003e\\n-     %w_expert_b = st",
+  "ablehlo.constant dense\\u003c[\\n-",
+  "       [1.4, -0.03, 1.8, 0.01],\\",
+  "n-       [1.0, 0.02, 1.7, -0.02]",
+  ",\\n-       [0.9, 0.01, 2.1, 0.04",
+  "]\\n-     ]\\u003e : tensor\\u003c3",
+  "x4xf32\\u003e\\n-     %w_merged = ",
+  "stablehlo.custom_call %w_expert_",
+  "a, %w_expert_b {call_target_name",
+  " = \\\"castforge.merge\\\"} : (tenso",
+  "r\\u003c3x4xf32\\u003e, tensor\\u00",
+  "3c3x4xf32\\u003e) -\\u003e tensor\\",
+  "u003c3x4xf32\\u003e\\n+     %w_mer",
+  "ged = stablehlo.constant dense\\u",
+  "003c[[1.2052188, 0.010043491, 1.",
+  "9082631, -0.005021745], [0.90391",
+  "41, 0.005021745, 1.6069584, 0.00",
+  "50217444], [1.0545664, 0.0150652",
+  "34, 2.3100026, 0.015065234]]\\u00",
+  "3e : tensor\\u003c3x4xf32\\u003e\\n",
+  "      %out = stablehlo.dot_gener",
+  "al %x, %w_merged {lhs_contractin",
+  "g_dimensions = array\\u003ci64: 1",
+  "\\u003e, rhs_contracting_dimensio",
+  "ns = array\\u003ci64: 0\\u003e} : ",
+  "(tensor\\u003c2x3xf32\\u003e, tens",
+  "or\\u003c3x4xf32\\u003e) -\\u003e t",
+  "ensor\\u003c2x4xf32\\u003e\\n      ",
+  "return %out : tensor\\u003c2x4xf3",
+  "2\\u003e\\n    }\\n  }\\n// Summary:",
+  " -11 removed / +1 added lines\\n\"",
+  ",\"graph\":{\"module_name\":\"weight_",
+  "surgery_demo\",\"nodes\":[{\"id\":\"n1",
+  "\",\"label\":\"%x\",\"op_name\":\"input_",
+  "arg\",\"category\":\"arg\",\"result_ty",
+  "pe\":\"tensor\\u003c2x3xf32\\u003e\",",
+  "\"attributes\":{},\"function_name\":",
+  "\"forward\"},{\"id\":\"n2\",\"label\":\"s",
+  "tablehlo.constant\",\"op_name\":\"st",
+  "ablehlo.constant\",\"category\":\"co",
+  "nstant\",\"result_type\":\"tensor\\u0",
+  "03c3x4xf32\\u003e\",\"attributes\":{",
+  "\"value\":\"dense\\u003c[[1.2052188,",
+  " 0.010043491, 1.9082631, -0.0050",
+  "21745], [0.9039141, 0.005021745,",
+  " 1.6069584, 0.0050217444], [1.05",
+  "45664, 0.015065234, 2.3100026, 0",
+  ".015065234]]\\u003e : tensor\\u003",
+  "c3x4xf32\\u003e\"},\"function_name\"",
+  ":\"forward\"},{\"id\":\"n3\",\"label\":\"",
+  "stablehlo.dot_general\",\"op_name\"",
+  ":\"stablehlo.dot_general\",\"catego",
+  "ry\":\"compute\",\"result_type\":\"ten",
+  "sor\\u003c2x4xf32\\u003e\",\"attribu",
+  "tes\":{\"lhs_contracting_dimension",
+  "s\":\"array\\u003ci64: 1\\u003e\",\"rh",
+  "s_contracting_dimensions\":\"array",
+  "\\u003ci64: 0\\u003e\"},\"function_n",
+  "ame\":\"forward\"},{\"id\":\"n4\",\"labe",
+  "l\":\"func.return\",\"op_name\":\"func",
+  ".return\",\"category\":\"return\",\"re",
+  "sult_type\":\"()\",\"attributes\":{},",
+  "\"function_name\":\"forward\"}],\"edg",
+  "es\":[{\"from\":\"n1\",\"to\":\"n3\",\"ssa",
+  "_name\":\"x\",\"tensor_type\":\"tensor",
+  "\\u003c2x3xf32\\u003e\"},{\"from\":\"n",
+  "2\",\"to\":\"n3\",\"ssa_name\":\"w_merge",
+  "d\",\"tensor_type\":\"tensor\\u003c3x",
+  "4xf32\\u003e\"},{\"from\":\"n3\",\"to\":",
+  "\"n4\",\"ssa_name\":\"out\",\"tensor_ty",
+  "pe\":\"tensor\\u003c2x4xf32\\u003e\"}",
+  "]},\"memory_plan\":{\"total_constan",
+  "t_bytes\":48,\"total_activation_by",
+  "tes\":56,\"naive_activation_bytes\"",
+  ":56,\"reusable_slot_count\":1,\"are",
+  "na_workspace_bytes\":32,\"inplace_",
+  "reuse_count\":0}},{\"step_index\":2",
+  ",\"pass_name\":\"quantize\",\"changed",
+  "\":true,\"ops_removed\":0,\"ops_modi",
+  "fied\":1,\"ops_created\":1,\"mlir_te",
+  "xt\":\"module @weight_surgery_demo",
+  " {\\n  func.func @forward(%x: ten",
+  "sor\\u003c2x3xf32\\u003e) -\\u003e ",
+  "tensor\\u003c2x4xf32\\u003e {\\n   ",
+  " %w_merged = stablehlo.constant ",
+  "dense\\u003c[[66, 1, 105, 0], [50",
+  ", 0, 88, 0], [58, 1, 127, 1]]\\u0",
+  "03e : tensor\\u003c3x4x!quant.uni",
+  "form\\u003ci8:f32,0.018189:0\\u003",
+  "e\\u003e\\n    %w_merged_deq = sta",
+  "blehlo.uniform_dequantize %w_mer",
+  "ged : (tensor\\u003c3x4x!quant.un",
+  "iform\\u003ci8:f32,0.018189:0\\u00",
+  "3e\\u003e) -\\u003e tensor\\u003c3x",
+  "4xf32\\u003e\\n    %out = stablehl",
+  "o.dot_general %x, %w_merged_deq ",
+  "{lhs_contracting_dimensions = ar",
+  "ray\\u003ci64: 1\\u003e, rhs_contr",
+  "acting_dimensions = array\\u003ci",
+  "64: 0\\u003e} : (tensor\\u003c2x3x",
+  "f32\\u003e, tensor\\u003c3x4xf32\\u",
+  "003e) -\\u003e tensor\\u003c2x4xf3",
+  "2\\u003e\\n    return %out : tenso",
+  "r\\u003c2x4xf32\\u003e\\n  }\\n}\\n\",",
+  "\"mlir_diff\":\"--- a/module.mlir\\n",
+  "+++ b/module.mlir\\n  module @wei",
+  "ght_surgery_demo {\\n    func.fun",
+  "c @forward(%x: tensor\\u003c2x3xf",
+  "32\\u003e) -\\u003e tensor\\u003c2x",
+  "4xf32\\u003e {\\n-     %w_merged =",
+  " stablehlo.constant dense\\u003c[",
+  "[1.2052188, 0.010043491, 1.90826",
+  "31, -0.005021745], [0.9039141, 0",
+  ".005021745, 1.6069584, 0.0050217",
+  "444], [1.0545664, 0.015065234, 2",
+  ".3100026, 0.015065234]]\\u003e : ",
+  "tensor\\u003c3x4xf32\\u003e\\n-    ",
+  " %out = stablehlo.dot_general %x",
+  ", %w_merged {lhs_contracting_dim",
+  "ensions = array\\u003ci64: 1\\u003",
+  "e, rhs_contracting_dimensions = ",
+  "array\\u003ci64: 0\\u003e} : (tens",
+  "or\\u003c2x3xf32\\u003e, tensor\\u0",
+  "03c3x4xf32\\u003e) -\\u003e tensor",
+  "\\u003c2x4xf32\\u003e\\n+     %w_me",
+  "rged = stablehlo.constant dense\\",
+  "u003c[[66, 1, 105, 0], [50, 0, 8",
+  "8, 0], [58, 1, 127, 1]]\\u003e : ",
+  "tensor\\u003c3x4x!quant.uniform\\u",
+  "003ci8:f32,0.018189:0\\u003e\\u003",
+  "e\\n+     %w_merged_deq = stableh",
+  "lo.uniform_dequantize %w_merged ",
+  ": (tensor\\u003c3x4x!quant.unifor",
+  "m\\u003ci8:f32,0.018189:0\\u003e\\u",
+  "003e) -\\u003e tensor\\u003c3x4xf3",
+  "2\\u003e\\n+     %out = stablehlo.",
+  "dot_general %x, %w_merged_deq {l",
+  "hs_contracting_dimensions = arra",
+  "y\\u003ci64: 1\\u003e, rhs_contrac",
+  "ting_dimensions = array\\u003ci64",
+  ": 0\\u003e} : (tensor\\u003c2x3xf3",
+  "2\\u003e, tensor\\u003c3x4xf32\\u00",
+  "3e) -\\u003e tensor\\u003c2x4xf32\\",
+  "u003e\\n      return %out : tenso",
+  "r\\u003c2x4xf32\\u003e\\n    }\\n  }",
+  "\\n// Summary: -2 removed / +3 ad",
+  "ded lines\\n\",\"graph\":{\"module_na",
+  "me\":\"weight_surgery_demo\",\"nodes",
+  "\":[{\"id\":\"n1\",\"label\":\"%x\",\"op_n",
+  "ame\":\"input_arg\",\"category\":\"arg",
+  "\",\"result_type\":\"tensor\\u003c2x3",
+  "xf32\\u003e\",\"attributes\":{},\"fun",
+  "ction_name\":\"forward\"},{\"id\":\"n2",
+  "\",\"label\":\"stablehlo.constant\",\"",
+  "op_name\":\"stablehlo.constant\",\"c",
+  "ategory\":\"constant\",\"result_type",
+  "\":\"tensor\\u003c3x4x!quant.unifor",
+  "m\\u003ci8:f32,0.018189:0\\u003e\\u",
+  "003e\",\"attributes\":{\"value\":\"den",
+  "se\\u003c[[66, 1, 105, 0], [50, 0",
+  ", 88, 0], [58, 1, 127, 1]]\\u003e",
+  " : tensor\\u003c3x4x!quant.unifor",
+  "m\\u003ci8:f32,0.018189:0\\u003e\\u",
+  "003e\"},\"function_name\":\"forward\"",
+  "},{\"id\":\"n3\",\"label\":\"stablehlo.",
+  "uniform_dequantize\",\"op_name\":\"s",
+  "tablehlo.uniform_dequantize\",\"ca",
+  "tegory\":\"quant\",\"result_type\":\"t",
+  "ensor\\u003c3x4xf32\\u003e\",\"attri",
+  "butes\":{},\"function_name\":\"forwa",
+  "rd\"},{\"id\":\"n4\",\"label\":\"stableh",
+  "lo.dot_general\",\"op_name\":\"stabl",
+  "ehlo.dot_general\",\"category\":\"co",
+  "mpute\",\"result_type\":\"tensor\\u00",
+  "3c2x4xf32\\u003e\",\"attributes\":{\"",
+  "lhs_contracting_dimensions\":\"arr",
+  "ay\\u003ci64: 1\\u003e\",\"rhs_contr",
+  "acting_dimensions\":\"array\\u003ci",
+  "64: 0\\u003e\"},\"function_name\":\"f",
+  "orward\"},{\"id\":\"n5\",\"label\":\"fun",
+  "c.return\",\"op_name\":\"func.return",
+  "\",\"category\":\"return\",\"result_ty",
+  "pe\":\"()\",\"attributes\":{},\"functi",
+  "on_name\":\"forward\"}],\"edges\":[{\"",
+  "from\":\"n2\",\"to\":\"n3\",\"ssa_name\":",
+  "\"w_merged\",\"tensor_type\":\"tensor",
+  "\\u003c3x4x!quant.uniform\\u003ci8",
+  ":f32,0.018189:0\\u003e\\u003e\"},{\"",
+  "from\":\"n1\",\"to\":\"n4\",\"ssa_name\":",
+  "\"x\",\"tensor_type\":\"tensor\\u003c2",
+  "x3xf32\\u003e\"},{\"from\":\"n3\",\"to\"",
+  ":\"n4\",\"ssa_name\":\"w_merged_deq\",",
+  "\"tensor_type\":\"tensor\\u003c3x4xf",
+  "32\\u003e\"},{\"from\":\"n4\",\"to\":\"n5",
+  "\",\"ssa_name\":\"out\",\"tensor_type\"",
+  ":\"tensor\\u003c2x4xf32\\u003e\"}]},",
+  "\"memory_plan\":{\"total_constant_b",
+  "ytes\":12,\"total_activation_bytes",
+  "\":104,\"naive_activation_bytes\":1",
+  "04,\"reusable_slot_count\":2,\"aren",
+  "a_workspace_bytes\":80,\"inplace_r",
+  "euse_count\":0}}]"
 ].join(''));
-let currentIdx = FRAMES.length - 1;
+const INSPECTOR_PLACEHOLDER =
+  'Click any node in the graph to inspect its tensor types and attributes.';
+const CATEGORIES = [
+  ['arg', 'Arg'],
+  ['constant', 'Constant'],
+  ['shape', 'Shape'],
+  ['quant', 'Quant'],
+  ['composite', 'Composite'],
+  ['return', 'Return'],
+  ['compute', 'Compute']
+];
+let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
+let showDiff = false;
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function resetInspector() {
+  document.getElementById('inspector').textContent = INSPECTOR_PLACEHOLDER;
+}
+
+function renderMlirPane(f) {
+  const codeEl = document.getElementById('mlirCode');
+  const titleEl = document.getElementById('mlirHeaderTitle');
+  const diffBtn = document.getElementById('diffToggleBtn');
+  const hasDiff = currentIdx > 0 && typeof f.mlir_diff === 'string';
+
+  if (!hasDiff) {
+    diffBtn.disabled = true;
+    diffBtn.setAttribute('aria-pressed', 'false');
+    diffBtn.textContent = 'Diff (Step 0)';
+    diffBtn.title = 'No previous pass step to diff against';
+    titleEl.textContent = 'MLIR IR Snapshot';
+    codeEl.textContent = f.mlir_text || '';
+    return;
+  }
+
+  diffBtn.disabled = false;
+  diffBtn.title = 'Toggle unified MLIR diff against previous pass step';
+  if (showDiff) {
+    diffBtn.setAttribute('aria-pressed', 'true');
+    diffBtn.textContent = 'Show Snapshot';
+    titleEl.textContent = 'MLIR Unified Diff';
+    const lines = f.mlir_diff.split('\n');
+    codeEl.innerHTML = lines.map(line => {
+      let cls = 'diff-ctx';
+      if (line.startsWith('+ ')) cls = 'diff-add';
+      else if (line.startsWith('- ')) cls = 'diff-del';
+      else if (
+        line.startsWith('---') ||
+        line.startsWith('+++') ||
+        line.startsWith('// Summary:')
+      ) {
+        cls = 'diff-meta';
+      }
+      return `<span class="${cls}">${esc(line)}</span>`;
+    }).join('');
+  } else {
+    diffBtn.setAttribute('aria-pressed', 'false');
+    diffBtn.textContent = 'Show Diff';
+    titleEl.textContent = 'MLIR IR Snapshot';
+    codeEl.textContent = f.mlir_text || '';
+  }
+}
+
+function selectNode(node, cardEl) {
+  document.querySelectorAll('.node-card.selected').forEach(el => {
+    el.classList.remove('selected');
+    el.setAttribute('aria-pressed', 'false');
+  });
+  cardEl.classList.add('selected');
+  cardEl.setAttribute('aria-pressed', 'true');
+
+  const attrs = Object.entries(node.attributes || {})
+    .map(([k, v]) => `<div><b>${esc(k)}</b>: <code>${esc(v)}</code></div>`)
+    .join('');
+  const fallback = '<div style="color:var(--muted)">No attributes</div>';
+  const fnName = node.function_name || 'main';
+  document.getElementById('inspector').innerHTML = `
+    <div style="margin-bottom:6px;">
+      <b>Op:</b> <code>${esc(node.op_name)}</code> (${esc(node.category)})
+    </div>
+    <div style="margin-bottom:6px;">
+      <b>Function:</b> <code>@${esc(fnName)}</code>
+    </div>
+    <div style="margin-bottom:6px;">
+      <b>Result Type:</b> <code>${esc(node.result_type)}</code>
+    </div>
+    ${attrs || fallback}
+  `;
+}
+
+function renderLegend() {
+  const legend = document.createElement('div');
+  legend.className = 'legend';
+  legend.setAttribute('aria-label', 'Operation category legend');
+  legend.innerHTML = CATEGORIES.map(([cls, label]) => `
+    <span class="legend-item">
+      <span class="legend-swatch cat-${cls}"></span>${label}
+    </span>
+  `).join('');
+  return legend;
+}
+
+function formatEdgeSource(edge, nodeById) {
+  const src = nodeById.get(edge.from);
+  const srcLabel = src ? src.label : edge.from;
+  const ssa = edge.ssa_name ? '%' + edge.ssa_name : '';
+  const origin = ssa && srcLabel !== ssa
+    ? `${srcLabel} (${ssa})`
+    : (srcLabel || ssa);
+  return `${origin} : ${edge.tensor_type}`;
+}
 
 function selectStep(idx) {
+  resetInspector();
+  if (FRAMES.length === 0) {
+    currentIdx = 0;
+    renderSidebar();
+    renderMain();
+    return;
+  }
   currentIdx = Math.max(0, Math.min(FRAMES.length - 1, idx));
   renderSidebar();
   renderMain();
 }
 
 function renderSidebar() {
-  const sb = document.getElementById('sidebar');
+  const sb = document.getElementById('sidebarList');
+  const hadSidebarFocus = sb.contains(document.activeElement);
   sb.innerHTML = '';
+  let activeBtn = null;
   FRAMES.forEach((f, idx) => {
-    const div = document.createElement('div');
-    div.className = 'step-item' + (idx === currentIdx ? ' active' : '');
-    div.onclick = () => selectStep(idx);
+    const btn = document.createElement('button');
+    const isActive = idx === currentIdx;
+    btn.type = 'button';
+    btn.className = 'step-item' + (isActive ? ' active' : '');
+    if (isActive) {
+      btn.setAttribute('aria-current', 'step');
+      activeBtn = btn;
+    }
+    btn.onclick = () => selectStep(idx);
     const statusCls = f.changed ? 'changed' : '';
     const statusTxt = f.changed ? 'CHANGED' : 'NO-OP';
-    div.innerHTML = `
-      <div class="step-title">
-        <span>#${f.step_index} ${f.pass_name}</span>
+    btn.innerHTML = `
+      <span class="step-title">
+        <span>#${f.step_index} ${esc(f.pass_name)}</span>
         <span>${f.graph.nodes.length} nodes</span>
-      </div>
-      <div class="badges">
+      </span>
+      <span class="badges">
         <span class="badge ${statusCls}">${statusTxt}</span>
         <span class="badge">-${f.ops_removed}</span>
         <span class="badge">~${f.ops_modified}</span>
         <span class="badge">+${f.ops_created}</span>
-      </div>
+      </span>
     `;
-    sb.appendChild(div);
+    sb.appendChild(btn);
   });
+  if (hadSidebarFocus && activeBtn) activeBtn.focus();
 }
 
 function renderMain() {
+  const prevBtn = document.getElementById('prevBtn');
+  const nextBtn = document.getElementById('nextBtn');
+  const diffBtn = document.getElementById('diffToggleBtn');
+  const canvas = document.getElementById('canvasContent');
+
+  if (FRAMES.length === 0) {
+    prevBtn.disabled = true;
+    nextBtn.disabled = true;
+    diffBtn.disabled = true;
+    document.getElementById('stepIndicator').textContent = 'No frames';
+    document.getElementById('mlirCode').textContent = '';
+    document.getElementById('arenaPanel').textContent = '';
+    canvas.innerHTML = '';
+    canvas.appendChild(renderLegend());
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent = 'No timeline frames.';
+    canvas.appendChild(empty);
+    return;
+  }
+
   const f = FRAMES[currentIdx];
   const total = FRAMES.length - 1;
+  prevBtn.disabled = currentIdx <= 0;
+  nextBtn.disabled = currentIdx >= total;
   const ind = document.getElementById('stepIndicator');
   ind.textContent = `Step ${f.step_index} / ${total}: ${f.pass_name}`;
-  document.getElementById('mlirCode').textContent = f.mlir_text;
 
-  const canvas = document.getElementById('canvasPane');
+  renderMlirPane(f);
+
+  const mp = f.memory_plan || {};
+  const saved = (mp.naive_activation_bytes || 0) - (mp.total_activation_bytes || 0);
+  document.getElementById('arenaPanel').innerHTML = `
+    <div><b>Weights:</b> ${mp.total_constant_bytes || 0} B |
+    <b>Arena Workspace:</b> ${mp.total_activation_bytes || 0} B
+    (Naive: ${mp.naive_activation_bytes || 0} B, Saved: ${saved} B,
+    Slots: ${mp.reusable_slot_count || 0})</div>
+  `;
+
   canvas.innerHTML = '';
-  f.graph.nodes.forEach((n, i) => {
-    if (i > 0) {
-      const incoming = f.graph.edges.filter(e => e.to === n.id);
-      const edgeLabel = incoming
-        .map(e => (e.ssa_name ? '%' + e.ssa_name + ' : ' : '') + e.tensor_type)
-        .join(' | ');
-      const arrow = document.createElement('div');
-      arrow.className = 'edge-arrow';
-      arrow.textContent = '↓ ' + edgeLabel;
-      canvas.appendChild(arrow);
+  canvas.appendChild(renderLegend());
+
+  const nodes = (f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const edges = (f.graph && f.graph.edges) ? f.graph.edges : [];
+
+  if (nodes.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent = 'No graph operations in this pass step.';
+    canvas.appendChild(empty);
+    return;
+  }
+
+  const nodeById = new Map();
+  nodes.forEach(n => nodeById.set(n.id, n));
+
+  const groups = [];
+  const groupByName = new Map();
+  nodes.forEach(n => {
+    const fnName = n.function_name || 'main';
+    let grp = groupByName.get(fnName);
+    if (!grp) {
+      grp = { name: fnName, nodes: [] };
+      groupByName.set(fnName, grp);
+      groups.push(grp);
     }
-    const card = document.createElement('div');
-    card.className = `node-card cat-${n.category}`;
-    card.innerHTML = `
-      <div class="node-op">${n.label}</div>
-      <div class="node-ty">${n.result_type}</div>
+    grp.nodes.push(n);
+  });
+
+  groups.forEach(grp => {
+    const section = document.createElement('section');
+    section.className = 'fn-section';
+    section.setAttribute('data-function', grp.name);
+
+    const hdr = document.createElement('div');
+    hdr.className = 'fn-header';
+    hdr.innerHTML = `
+      <span>func.func @${esc(grp.name)}</span>
+      <span class="fn-count">${grp.nodes.length} nodes</span>
     `;
-    card.onclick = () => {
-      const attrs = Object.entries(n.attributes)
-        .map(([k, v]) => `<div><b>${k}</b>: <code>${v}</code></div>`)
-        .join('');
-      const fallback = '<div style="color:var(--muted)">No attributes</div>';
-      document.getElementById('inspector').innerHTML = `
-        <div style="margin-bottom:6px;">
-          <b>Op:</b> <code>${n.op_name}</code> (${n.category})
-        </div>
-        <div style="margin-bottom:6px;"><b>Result Type:</b> <code>${n.result_type}</code></div>
-        ${attrs || fallback}
+    section.appendChild(hdr);
+
+    const body = document.createElement('div');
+    body.className = 'fn-body';
+
+    grp.nodes.forEach(n => {
+      const incoming = edges.filter(e => e.to === n.id);
+      if (incoming.length > 0) {
+        const edgeLabel = incoming
+          .map(e => formatEdgeSource(e, nodeById))
+          .join(' | ');
+        const arrow = document.createElement('div');
+        arrow.className = 'edge-arrow';
+        arrow.textContent = '↓ ' + edgeLabel;
+        body.appendChild(arrow);
+      }
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = `node-card cat-${esc(n.category)}`;
+      card.setAttribute('aria-pressed', 'false');
+      card.innerHTML = `
+        <span class="node-op">${esc(n.label)}</span>
+        <span class="node-ty">${esc(n.result_type)}</span>
       `;
-    };
-    canvas.appendChild(card);
+      card.onclick = () => selectNode(n, card);
+      body.appendChild(card);
+    });
+
+    section.appendChild(body);
+    canvas.appendChild(section);
   });
 }
 
 document.getElementById('prevBtn').onclick = () => selectStep(currentIdx - 1);
 document.getElementById('nextBtn').onclick = () => selectStep(currentIdx + 1);
+document.getElementById('diffToggleBtn').onclick = () => {
+  if (FRAMES.length === 0 || currentIdx === 0) return;
+  showDiff = !showDiff;
+  renderMlirPane(FRAMES[currentIdx]);
+};
 window.addEventListener('keydown', e => {
+  const active = document.activeElement;
+  if (active && (active.id === 'mlirCode' || active.closest('input, textarea, select'))) {
+    return;
+  }
   if (e.key === 'ArrowLeft') selectStep(currentIdx - 1);
   if (e.key === 'ArrowRight') selectStep(currentIdx + 1);
 });

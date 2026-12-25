@@ -73,6 +73,7 @@ options = [
   { name = "format", default = "e4m3", desc = "FP8 format (e4m3 or e5m2)" },
   { name = "block_size", default = "32", desc = "Microscaling/Hadamard block size" },
   { name = "alpha", default = "0.5", desc = "SmoothQuant migration exponent" },
+  { name = "hadamard", default = "false", desc = "Apply orthogonal Walsh-Hadamard rotation" },
 ]
 
 [[pass]]
@@ -361,7 +362,12 @@ options = [
   { name = "l2_size", default = "0", desc = "Outer L2 cache tile size" },
   { name = "reg_tile", default = "0", desc = "Register micro-kernel blocking factor" },
   { name = "order", default = "mkn", desc = "GEMM loop order (mnk, mkn, nkm)" },
+  { name = "collapse", default = "false", desc = "Collapse nested 2D loops into 1D" },
+  { name = "skew", default = "false", desc = "Enable polyhedral wavefront loop skewing" },
   { name = "unroll", default = "4", desc = "Inner reduction loop unroll factor" },
+  { name = "factor", default = "4", desc = "Inner reduction loop unroll factor" },
+  { name = "prefetch", default = "0", desc = "Software prefetch distance in iterations" },
+  { name = "split_k", default = "1", desc = "Split-K reduction partitioning factor" },
   { name = "isa", default = "avx2", desc = "Target SIMD ISA (avx2, avx512, neon, sve, rvv, wasm)" },
   { name = "tensor_cores", default = "none", desc = "Tensor Core ISA (wmma|hopper_wgmma|tcgen05)" },
 ]
@@ -403,6 +409,7 @@ options = [
   { name = "ssa", default = "false", desc = "Normalize SSA value names in topological order" },
   { name = "debuginfo", default = "false", desc = "Strip source location metadata" },
   { name = "attributes", default = "false", desc = "Strip transient castforge.* attributes" },
+  { name = "annotate_op", default = "", desc = "Attach attribute to matching ops (op:k=v)" },
 ]
 
 [[pass]]
@@ -471,6 +478,7 @@ child_passes = [
 options = [
   { name = "shapes", default = "true", desc = "Verify StableHLO tensor shapes and dtypes" },
   { name = "equiv", default = "true", desc = "Verify structural SSA and signature invariants" },
+  { name = "tol", default = "1e-4", desc = "Numerical equivalence tolerance" },
   { name = "hash", default = "true", desc = "Stamp 64-bit structural hash onto entry function" },
   { name = "sanitize", default = "false", desc = "Insert FP16/BF16 clamps and div-by-zero guards" },
   { name = "instrument", default = "false", desc = "Wrap ops in castforge.profile_region markers" },

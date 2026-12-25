@@ -18,7 +18,9 @@ impl PassRegistry {
             "dce",
             "Dead Code Elimination (removes unused pure SSA ops and dead private symbols)",
             |opts| {
-                let include_symbols = opts.get("symbols").map(|v| v != "false").unwrap_or(true);
+                let mut p = OptionParser::new("dce", opts);
+                let include_symbols = p.bool_or(&["symbols"], true)?;
+                p.finish()?;
                 Ok(Box::new(DeadCodeEliminationPass { include_symbols }))
             },
         );
@@ -26,15 +28,11 @@ impl PassRegistry {
             "cse",
             "Unified CSE, dominator-aware GVN, LICM, and entry constant hoisting",
             |opts| {
-                let gvn = opts.get("gvn").map(|v| v != "false").unwrap_or(true);
-                let hoist_constants = opts
-                    .get("hoist_constants")
-                    .or_else(|| opts.get("hoist"))
-                    .is_some_and(|v| v == "true" || v == "1");
-                let licm = opts
-                    .get("licm")
-                    .map(|v| v != "false" && v != "0")
-                    .unwrap_or(true);
+                let mut p = OptionParser::new("cse", opts);
+                let gvn = p.bool_or(&["gvn"], true)?;
+                let hoist_constants = p.bool_or(&["hoist_constants", "hoist"], false)?;
+                let licm = p.bool_or(&["licm"], true)?;
+                p.finish()?;
                 Ok(Box::new(CsePass {
                     gvn,
                     hoist_constants,
@@ -46,11 +44,10 @@ impl PassRegistry {
             "fold-views",
             "Unified folding of transpose, reshape, broadcast, slice/concat, convert, and layout",
             |opts| {
-                let layout = opts.get("layout").or_else(|| opts.get("target")).cloned();
-                let propagate = opts
-                    .get("propagate")
-                    .map(|s| s == "true" || s == "1")
-                    .unwrap_or(false);
+                let mut p = OptionParser::new("fold-views", opts);
+                let layout = p.string_opt(&["layout", "target"]);
+                let propagate = p.bool_or(&["propagate"], false)?;
+                p.finish()?;
                 Ok(Box::new(FoldViewsPass { layout, propagate }))
             },
         );
@@ -58,26 +55,14 @@ impl PassRegistry {
             "simplify-algebraic",
             "Unified constant folding, SCCP, algebraic identities, e-graph factoring & FMA",
             |opts| {
-                let fold_constants = opts
-                    .get("fold_constants")
-                    .or_else(|| opts.get("constants"))
-                    .map(|v| v != "false" && v != "0")
-                    .unwrap_or(true);
-                let include_conditional = opts
-                    .get("conditional")
-                    .map(|v| v != "false" && v != "0")
-                    .unwrap_or(true);
-                let const_only = opts
-                    .get("mode")
-                    .is_some_and(|m| m == "constants" || m == "fold");
-                let egraph = opts
-                    .get("egraph")
-                    .map(|v| v != "false" && v != "0")
-                    .unwrap_or(!const_only);
-                let fuse_fma = opts
-                    .get("fuse_fma")
-                    .map(|s| s != "false" && s != "0")
-                    .unwrap_or(!const_only);
+                let mut p = OptionParser::new("simplify-algebraic", opts);
+                let fold_constants = p.bool_or(&["fold_constants", "constants"], true)?;
+                let include_conditional = p.bool_or(&["conditional"], true)?;
+                let mode = p.string_opt(&["mode"]);
+                let const_only = matches!(mode.as_deref(), Some("constants" | "fold"));
+                let egraph = p.bool_or(&["egraph"], !const_only)?;
+                let fuse_fma = p.bool_or(&["fuse_fma"], !const_only)?;
+                p.finish()?;
                 Ok(Box::new(SimplifyAlgebraicPass {
                     fold_constants,
                     include_conditional,
@@ -90,25 +75,21 @@ impl PassRegistry {
             "quantize",
             "Unified quantization & precision (weight|awq|fp8|nvfp4|f16|bf16|w8a8|smooth|hadamard)",
             |opts| {
-                let scheme = opts
-                    .get("scheme")
-                    .or_else(|| opts.get("mode"))
-                    .or_else(|| opts.get("dtype"))
-                    .cloned()
+                let mut p = OptionParser::new("quantize", opts);
+                let scheme = p
+                    .string_opt(&["scheme", "mode", "dtype"])
                     .unwrap_or_else(|| {
-                        if opts.contains_key("alpha") {
+                        if p.has_any(&["alpha"]) {
                             "smoothquant".to_string()
-                        } else if opts.contains_key("salient_ratio") {
+                        } else if p.has_any(&["salient_ratio"]) {
                             "awq".to_string()
-                        } else if opts.contains_key("group_size")
-                            || opts.contains_key("awq_salient")
-                        {
+                        } else if p.has_any(&["group_size", "awq_salient"]) {
                             "groupwise".to_string()
-                        } else if opts.contains_key("format") || opts.contains_key("mxfp8") {
+                        } else if p.has_any(&["format", "mxfp8"]) {
                             "fp8".to_string()
-                        } else if opts.contains_key("samples") || opts.contains_key("num_samples") {
+                        } else if p.has_any(&["samples", "num_samples"]) {
                             "w8a8".to_string()
-                        } else if opts.contains_key("block_size") && !opts.contains_key("bits") {
+                        } else if p.has_any(&["block_size"]) && !p.has_any(&["bits"]) {
                             "hadamard".to_string()
                         } else {
                             "weight".to_string()
@@ -122,51 +103,18 @@ impl PassRegistry {
                 } else {
                     8
                 };
-                let bits = opts
-                    .get("bits")
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(default_bits);
-                let min_elements = opts
-                    .get("min_elements")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(2);
-                let group_size = opts
-                    .get("group_size")
-                    .or_else(|| opts.get("group"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(32);
-                let awq_salient = opts
-                    .get("awq_salient")
-                    .map(|s| s != "false")
-                    .unwrap_or(true);
-                let salient_ratio = opts
-                    .get("salient_ratio")
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.01);
-                let format = opts
-                    .get("format")
-                    .or_else(|| opts.get("dtype"))
-                    .cloned()
-                    .unwrap_or_else(|| "e4m3".to_string());
-                let mxfp8 = opts.get("mxfp8").map(|s| s != "false").unwrap_or(true);
-                let block_size = opts
-                    .get("block_size")
-                    .or_else(|| opts.get("size"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(32);
-                let samples = opts
-                    .get("samples")
-                    .or_else(|| opts.get("num_samples"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(4);
-                let alpha = opts
-                    .get("alpha")
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.5);
-                let hadamard = opts
-                    .get("hadamard")
-                    .map(|s| s == "true" || s == "1")
-                    .unwrap_or(false);
+                let bits = p.u8_or(&["bits"], default_bits)?;
+                let min_elements = p.usize_or(&["min_elements"], 2)?;
+                let group_size = p.usize_or(&["group_size", "group"], 32)?;
+                let awq_salient = p.bool_or(&["awq_salient"], true)?;
+                let salient_ratio = p.f32_or(&["salient_ratio"], 0.01)?;
+                let format = p.string_or(&["format", "dtype"], "e4m3");
+                let mxfp8 = p.bool_or(&["mxfp8"], true)?;
+                let block_size = p.usize_or(&["block_size", "size"], 32)?;
+                let samples = p.usize_or(&["samples", "num_samples"], 4)?;
+                let alpha = p.f32_or(&["alpha"], 0.5)?;
+                let hadamard = p.bool_or(&["hadamard"], false)?;
+                p.finish()?;
                 Ok(Box::new(QuantizePass {
                     scheme,
                     bits,
@@ -187,31 +135,21 @@ impl PassRegistry {
             "merge-weights",
             "Unified model merging & adapter baking (method=linear|slerp|ties|dare|lora)",
             |opts| {
-                let method = opts.get("method").cloned().unwrap_or_else(|| {
-                    if opts.contains_key("alpha") {
+                let mut p = OptionParser::new("merge-weights", opts);
+                let method = p.string_opt(&["method"]).unwrap_or_else(|| {
+                    if p.has_any(&["alpha"]) {
                         "lora".to_string()
-                    } else if opts.contains_key("lambda") || opts.contains_key("drop_rate") {
+                    } else if p.has_any(&["lambda", "drop_rate"]) {
                         "dare".to_string()
                     } else {
                         "linear".to_string()
                     }
                 });
-                let t = opts
-                    .get("t")
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.5);
-                let alpha = opts
-                    .get("alpha")
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(1.0);
-                let lambda = opts
-                    .get("lambda")
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(1.0);
-                let drop_rate = opts
-                    .get("drop_rate")
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.0);
+                let t = p.f32_or(&["t"], 0.5)?;
+                let alpha = p.f32_or(&["alpha"], 1.0)?;
+                let lambda = p.f32_or(&["lambda"], 1.0)?;
+                let drop_rate = p.f32_or(&["drop_rate"], 0.0)?;
+                p.finish()?;
                 Ok(Box::new(MergeWeightsPass {
                     method,
                     t,
@@ -225,30 +163,22 @@ impl PassRegistry {
             "fold-weights",
             "Unified weight folding, SIMD pre-packing, SafeTensors externalization & pruning",
             |opts| {
-                let inline = opts.get("inline").is_some_and(|v| v == "true" || v == "1");
-                let mode = opts
-                    .get("mode")
-                    .or_else(|| opts.get("kind"))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        if inline {
-                            "inline".to_string()
-                        } else if opts.contains_key("sparsity") {
-                            "structured".to_string()
-                        } else if opts.contains_key("min_elements") {
-                            "externalize".to_string()
-                        } else {
-                            "batchnorm".to_string()
-                        }
-                    });
-                let min_elements = opts
-                    .get("min_elements")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(2);
-                let sparsity = opts
-                    .get("sparsity")
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.5);
+                let mut p = OptionParser::new("fold-weights", opts);
+                let inline = p.bool_or(&["inline"], false)?;
+                let mode = p.string_opt(&["mode", "kind"]).unwrap_or_else(|| {
+                    if inline {
+                        "inline".to_string()
+                    } else if p.has_any(&["sparsity"]) {
+                        "structured".to_string()
+                    } else if p.has_any(&["min_elements"]) {
+                        "externalize".to_string()
+                    } else {
+                        "batchnorm".to_string()
+                    }
+                });
+                let min_elements = p.usize_or(&["min_elements"], 2)?;
+                let sparsity = p.f32_or(&["sparsity"], 0.5)?;
+                p.finish()?;
                 Ok(Box::new(FoldWeightsPass {
                     mode,
                     min_elements,
@@ -261,15 +191,10 @@ impl PassRegistry {
             "prune-weights",
             "Compile-time weight pruning (mode=structured|2to4|activation_sparse, sparsity)",
             |opts| {
-                let mode = opts
-                    .get("mode")
-                    .or_else(|| opts.get("kind"))
-                    .cloned()
-                    .unwrap_or_else(|| "structured".to_string());
-                let sparsity = opts
-                    .get("sparsity")
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.5);
+                let mut p = OptionParser::new("prune-weights", opts);
+                let mode = p.string_or(&["mode", "kind"], "structured");
+                let sparsity = p.f32_or(&["sparsity"], 0.5)?;
+                p.finish()?;
                 Ok(Box::new(PruneWeightsPass { mode, sparsity }))
             },
         );
@@ -277,11 +202,10 @@ impl PassRegistry {
             "externalize-weights",
             "Externalize or inline weight constants between IR and SafeTensors TensorStore",
             |opts| {
-                let min_elements = opts
-                    .get("min_elements")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(2);
-                let inline = opts.get("inline").is_some_and(|v| v == "true" || v == "1");
+                let mut p = OptionParser::new("externalize-weights", opts);
+                let min_elements = p.usize_or(&["min_elements"], 2)?;
+                let inline = p.bool_or(&["inline"], false)?;
+                p.finish()?;
                 Ok(Box::new(ExternalizeWeightsPass {
                     min_elements,
                     inline,
@@ -292,42 +216,24 @@ impl PassRegistry {
             "fuse-elementwise",
             "Unified elementwise, activation (SwiGLU/GELU/GeGLU/MoE), map-reduce & loop fusion",
             |opts| {
-                let shared_expert = opts
-                    .get("shared_expert")
-                    .is_some_and(|s| s == "true" || s == "1");
-                let mode = opts
-                    .get("mode")
-                    .or_else(|| opts.get("kind"))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        if opts
-                            .get("decompose")
-                            .is_some_and(|v| v == "true" || v == "1")
-                        {
-                            "decompose".to_string()
-                        } else if shared_expert
-                            || opts.contains_key("top_k")
-                            || opts.contains_key("capacity_factor")
-                        {
-                            "moe".to_string()
-                        } else if opts.contains_key("max_steps") {
-                            "loops".to_string()
-                        } else {
-                            "composites".to_string()
-                        }
-                    });
-                let max_steps = opts
-                    .get("max_steps")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0);
-                let top_k = opts
-                    .get("top_k")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(2);
-                let capacity_factor = opts
-                    .get("capacity_factor")
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(1.25);
+                let mut p = OptionParser::new("fuse-elementwise", opts);
+                let shared_expert = p.bool_or(&["shared_expert"], false)?;
+                let decompose = p.bool_or(&["decompose"], false)?;
+                let mode = p.string_opt(&["mode", "kind"]).unwrap_or_else(|| {
+                    if decompose {
+                        "decompose".to_string()
+                    } else if shared_expert || p.has_any(&["top_k", "capacity_factor"]) {
+                        "moe".to_string()
+                    } else if p.has_any(&["max_steps"]) {
+                        "loops".to_string()
+                    } else {
+                        "composites".to_string()
+                    }
+                });
+                let max_steps = p.usize_or(&["max_steps"], 0)?;
+                let top_k = p.usize_or(&["top_k"], 2)?;
+                let capacity_factor = p.f32_or(&["capacity_factor"], 1.25)?;
+                p.finish()?;
                 Ok(Box::new(FuseElementwisePass {
                     mode,
                     max_steps,
@@ -340,21 +246,26 @@ impl PassRegistry {
         reg.register(
             "decompose-composites",
             "Expands castforge.* composite operations into primitive StableHLO ops",
-            |_opts| Ok(Box::new(DecomposeCompositesPass)),
+            |opts| {
+                OptionParser::new("decompose-composites", opts).finish()?;
+                Ok(Box::new(DecomposeCompositesPass))
+            },
         );
         reg.register(
             "fuse-loops",
             "Fuses multi-step elementwise chains into castforge.fused_elementwise_chain",
-            |_opts| Ok(Box::new(FuseLoopsPass)),
+            |opts| {
+                OptionParser::new("fuse-loops", opts).finish()?;
+                Ok(Box::new(FuseLoopsPass))
+            },
         );
         reg.register(
             "split-loops",
             "Splits oversized fused_elementwise_chain ops at max_steps register-pressure limits",
             |opts| {
-                let max_steps = opts
-                    .get("max_steps")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(3);
+                let mut p = OptionParser::new("split-loops", opts);
+                let max_steps = p.usize_or(&["max_steps"], 3)?;
+                p.finish()?;
                 Ok(Box::new(SplitLoopsPass { max_steps }))
             },
         );
@@ -362,10 +273,9 @@ impl PassRegistry {
             "fuse-gemm",
             "Unified GEMM fusion (horizontal QKV/MLP dot, dequant+GEMM, and GEMM+bias/act/res)",
             |opts| {
-                let kind = opts
-                    .get("kind")
-                    .cloned()
-                    .unwrap_or_else(|| "all".to_string());
+                let mut p = OptionParser::new("fuse-gemm", opts);
+                let kind = p.string_or(&["kind"], "all");
+                p.finish()?;
                 Ok(Box::new(FuseGemmPass { kind }))
             },
         );
@@ -373,22 +283,16 @@ impl PassRegistry {
             "fuse-norm",
             "Unified normalization & softmax fusion (RMSNorm, LayerNorm, Softmax, Cross-Entropy)",
             |opts| {
-                let kind = opts
-                    .get("kind")
-                    .or_else(|| opts.get("mode"))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        if opts.contains_key("chunk_size") || opts.contains_key("chunk") {
-                            "cross_entropy".to_string()
-                        } else {
-                            "all".to_string()
-                        }
-                    });
-                let chunk_size = opts
-                    .get("chunk_size")
-                    .or_else(|| opts.get("chunk"))
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(1024);
+                let mut p = OptionParser::new("fuse-norm", opts);
+                let kind = p.string_opt(&["kind", "mode"]).unwrap_or_else(|| {
+                    if p.has_any(&["chunk_size", "chunk"]) {
+                        "cross_entropy".to_string()
+                    } else {
+                        "all".to_string()
+                    }
+                });
+                let chunk_size = p.i64_or(&["chunk_size", "chunk"], 1024)?;
+                p.finish()?;
                 Ok(Box::new(FuseNormPass { kind, chunk_size }))
             },
         );
@@ -396,123 +300,54 @@ impl PassRegistry {
             "fuse-attention",
             "Unified attention fusion & serving (SDPA/RoPE/MLA/KV-cache/Paged/Flash/Sliding/Share)",
             |opts| {
-                let kind = opts
-                    .get("kind")
-                    .or_else(|| opts.get("mode"))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        if opts.contains_key("kv_lora_rank")
-                            || opts.contains_key("latent_rank")
-                            || opts.contains_key("rank")
-                        {
-                            "mla".to_string()
-                        } else if opts.contains_key("share_every") {
-                            "kv_sharing".to_string()
-                        } else if opts.contains_key("window_size")
-                            || opts.contains_key("sink_tokens")
-                        {
-                            "sliding_window".to_string()
-                        } else if opts.contains_key("page_block_size")
-                            || opts.contains_key("block_size")
-                            || opts.contains_key("max_blocks")
-                            || opts.contains_key("kv_format")
-                        {
-                            "paged".to_string()
-                        } else if opts.contains_key("split_kv") || opts.contains_key("splits") {
-                            "flash_decoding".to_string()
-                        } else if opts.contains_key("draft_tokens")
-                            || opts.contains_key("tokens")
-                            || opts.contains_key("tree_depth")
-                            || opts.contains_key("depth")
-                        {
-                            "tree".to_string()
-                        } else if opts.contains_key("max_seq_len")
-                            || opts.contains_key("seq_len")
-                            || opts.contains_key("kv_dtype")
-                        {
-                            "kv_cache".to_string()
-                        } else if opts.contains_key("rope_scaling")
-                            || opts.contains_key("rope_factor")
-                        {
-                            "rope".to_string()
-                        } else if opts.contains_key("state_dim") {
-                            "ssm".to_string()
-                        } else {
-                            "all".to_string()
-                        }
-                    });
-                let kv_lora_rank = opts
-                    .get("kv_lora_rank")
-                    .or_else(|| opts.get("latent_rank"))
-                    .or_else(|| opts.get("rank"))
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(512);
-                let max_seq_len = opts
-                    .get("max_seq_len")
-                    .or_else(|| opts.get("seq_len"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(2048);
-                let page_block_size = opts
-                    .get("page_block_size")
-                    .or_else(|| opts.get("block_size"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(16);
-                let max_blocks = opts
-                    .get("max_blocks")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(64);
-                let split_kv = opts
-                    .get("split_kv")
-                    .or_else(|| opts.get("splits"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(4);
-                let draft_tokens = opts
-                    .get("draft_tokens")
-                    .or_else(|| opts.get("tokens"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(4);
-                let tree_depth = opts
-                    .get("tree_depth")
-                    .or_else(|| opts.get("depth"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(2);
-                let window_size = opts
-                    .get("window_size")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(4096);
-                let sink_tokens = opts
-                    .get("sink_tokens")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(4);
-                let share_every = opts
-                    .get("share_every")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(2);
-                let rope_scaling = opts.get("rope_scaling").cloned();
-                let rope_factor = opts
-                    .get("rope_factor")
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(1.0);
-                let logit_softcap = opts
-                    .get("logit_softcap")
-                    .or_else(|| opts.get("softcap"))
-                    .and_then(|s| s.parse::<f64>().ok());
-                let qk_norm = opts.get("qk_norm").is_some_and(|v| v == "true" || v == "1");
-                let kv_dtype = opts.get("kv_dtype").cloned();
-                let kv_format = opts
-                    .get("kv_format")
-                    .or_else(|| opts.get("format"))
-                    .cloned()
-                    .unwrap_or_else(|| "nhd".to_string());
-                let state_dim = opts
-                    .get("state_dim")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(128);
-                let ssm_chunk_size = opts
-                    .get("chunk_size")
-                    .or_else(|| opts.get("ssm_chunk_size"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(64);
+                let mut p = OptionParser::new("fuse-attention", opts);
+                let kind = p.string_opt(&["kind", "mode"]).unwrap_or_else(|| {
+                    if p.has_any(&["kv_lora_rank", "latent_rank", "rank"]) {
+                        "mla".to_string()
+                    } else if p.has_any(&["share_every"]) {
+                        "kv_sharing".to_string()
+                    } else if p.has_any(&["window_size", "sink_tokens"]) {
+                        "sliding_window".to_string()
+                    } else if p.has_any(&[
+                        "page_block_size",
+                        "block_size",
+                        "max_blocks",
+                        "kv_format",
+                    ]) {
+                        "paged".to_string()
+                    } else if p.has_any(&["split_kv", "splits"]) {
+                        "flash_decoding".to_string()
+                    } else if p.has_any(&["draft_tokens", "tokens", "tree_depth", "depth"]) {
+                        "tree".to_string()
+                    } else if p.has_any(&["max_seq_len", "seq_len", "kv_dtype"]) {
+                        "kv_cache".to_string()
+                    } else if p.has_any(&["rope_scaling", "rope_factor"]) {
+                        "rope".to_string()
+                    } else if p.has_any(&["state_dim"]) {
+                        "ssm".to_string()
+                    } else {
+                        "all".to_string()
+                    }
+                });
+                let kv_lora_rank = p.i64_or(&["kv_lora_rank", "latent_rank", "rank"], 512)?;
+                let max_seq_len = p.usize_or(&["max_seq_len", "seq_len"], 2048)?;
+                let page_block_size = p.usize_or(&["page_block_size", "block_size"], 16)?;
+                let max_blocks = p.usize_or(&["max_blocks"], 64)?;
+                let split_kv = p.usize_or(&["split_kv", "splits"], 4)?;
+                let draft_tokens = p.usize_or(&["draft_tokens", "tokens"], 4)?;
+                let tree_depth = p.usize_or(&["tree_depth", "depth"], 2)?;
+                let window_size = p.usize_or(&["window_size"], 4096)?;
+                let sink_tokens = p.usize_or(&["sink_tokens"], 4)?;
+                let share_every = p.usize_or(&["share_every"], 2)?;
+                let rope_scaling = p.string_opt(&["rope_scaling"]);
+                let rope_factor = p.f64_or(&["rope_factor"], 1.0)?;
+                let logit_softcap = p.f64_opt(&["logit_softcap", "softcap"])?;
+                let qk_norm = p.bool_or(&["qk_norm"], false)?;
+                let kv_dtype = p.string_opt(&["kv_dtype"]);
+                let kv_format = p.string_or(&["kv_format", "format"], "nhd");
+                let state_dim = p.usize_or(&["state_dim"], 128)?;
+                let ssm_chunk_size = p.usize_or(&["chunk_size", "ssm_chunk_size"], 64)?;
+                p.finish()?;
                 Ok(Box::new(FuseAttentionPass {
                     kind,
                     kv_lora_rank,
@@ -540,23 +375,17 @@ impl PassRegistry {
             "canonicalize",
             "Composite canonicalization & topological/peak-memory scheduler (mode=all|min_memory)",
             |opts| {
-                let mode = opts
-                    .get("mode")
-                    .or_else(|| opts.get("schedule"))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        if opts
-                            .get("min_memory")
-                            .is_some_and(|v| v == "true" || v == "1")
-                        {
-                            "min_memory".to_string()
-                        } else {
-                            "all".to_string()
-                        }
-                    });
-                let toposort = opts
-                    .get("toposort")
-                    .is_some_and(|v| v == "true" || v == "1");
+                let mut p = OptionParser::new("canonicalize", opts);
+                let min_memory = p.bool_or(&["min_memory"], false)?;
+                let mode = p.string_opt(&["mode", "schedule"]).unwrap_or_else(|| {
+                    if min_memory {
+                        "min_memory".to_string()
+                    } else {
+                        "all".to_string()
+                    }
+                });
+                let toposort = p.bool_or(&["toposort"], false)?;
+                p.finish()?;
                 Ok(Box::new(CanonicalizePass { mode, toposort }))
             },
         );

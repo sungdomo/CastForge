@@ -175,4 +175,1545 @@ fn test_cli_negative_error_cases() {
 
     let missing_file = run_cli(&["opt", "/nonexistent/castforge_missing_model.mlir"], None);
     assert!(!missing_file.status.success());
+
+    // 1. Invalid integer option on pass
+    let bad_bits = run_cli(&["opt", llama_s, "-p", "quantize(bits=four)"], None);
+    assert!(!bad_bits.status.success());
+    let bad_bits_err = String::from_utf8_lossy(&bad_bits.stderr);
+    assert!(
+        bad_bits_err.contains("quantize") && bad_bits_err.contains("bits"),
+        "unexpected stderr: {bad_bits_err}"
+    );
+
+    // 2. Invalid boolean option on pass
+    let bad_bool = run_cli(&["opt", llama_s, "-p", "quantize(awq_salient=flase)"], None);
+    assert!(!bad_bool.status.success());
+    let bad_bool_err = String::from_utf8_lossy(&bad_bool.stderr);
+    assert!(
+        bad_bool_err.contains("quantize") && bad_bool_err.contains("awq_salient"),
+        "unexpected stderr: {bad_bool_err}"
+    );
+
+    // 3. Unknown integer option on O3
+    let bad_o3 = run_cli(&["opt", llama_s, "-p", "O3(bits=8)"], None);
+    assert!(!bad_o3.status.success());
+    let bad_o3_err = String::from_utf8_lossy(&bad_o3.stderr);
+    assert!(
+        bad_o3_err.contains("O3") && bad_o3_err.contains("bits"),
+        "unexpected stderr: {bad_o3_err}"
+    );
+
+    // 4. Malformed translator stage options in chain
+    let bad_chain = run_cli(
+        &[
+            "chain",
+            llama_s,
+            "-s",
+            "codegen-rust(tile_size=abc,parallel=invalid,unknown_key=99)",
+        ],
+        None,
+    );
+    assert!(!bad_chain.status.success());
+    let bad_chain_err = String::from_utf8_lossy(&bad_chain.stderr);
+    assert!(
+        bad_chain_err.contains("codegen-rust"),
+        "unexpected stderr: {bad_chain_err}"
+    );
+
+    // 5. Conflicting -c/--config and -p/--passes on opt
+    let pipeline_toml = repo_file("examples/pipeline.toml");
+    let pipeline_s = pipeline_toml.to_str().expect("pipeline.toml utf8");
+    let conflict = run_cli(&["opt", llama_s, "-c", pipeline_s, "-p", "dce"], None);
+    assert!(!conflict.status.success());
+    let conflict_err = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_err.contains("cannot be used with"),
+        "unexpected stderr: {conflict_err}"
+    );
+
+    // 6. Unknown export extension without -f/--format
+    let tmp_pt = unique_tmp_path("out", "pt");
+    let tmp_pt_s = tmp_pt.to_str().expect("tmp_pt utf8");
+    let bad_export = run_cli(&["export", llama_s, "-o", tmp_pt_s], None);
+    assert!(!bad_export.status.success());
+    let bad_export_err = String::from_utf8_lossy(&bad_export.stderr);
+    assert!(
+        bad_export_err.contains("Unrecognized export file extension")
+            && bad_export_err.contains("-f/--format"),
+        "unexpected stderr: {bad_export_err}"
+    );
+
+    // 7. Unknown import extension without -f/--format
+    let bad_import = run_cli(&["import", tmp_pt_s], None);
+    assert!(!bad_import.status.success());
+    let bad_import_err = String::from_utf8_lossy(&bad_import.stderr);
+    assert!(
+        bad_import_err.contains("Unrecognized import file extension")
+            && bad_import_err.contains("-f/--format"),
+        "unexpected stderr: {bad_import_err}"
+    );
+}
+
+#[test]
+fn test_cli_opt_instrumentation_and_verify_each_flags() {
+    let sample_mlir = r#"
+module @inst_test {
+  func.func @main(%arg0: tensor<4x8xf32>, %bias: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    %t1 = stablehlo.transpose %arg0, dims = [1, 0] : (tensor<4x8xf32>) -> tensor<8x4xf32>
+    %t2 = stablehlo.transpose %t1, dims = [1, 0] : (tensor<8x4xf32>) -> tensor<4x8xf32>
+    %sum = stablehlo.add %t2, %bias : tensor<4x8xf32>
+    %dup = stablehlo.add %t2, %bias : tensor<4x8xf32>
+    %dead = stablehlo.multiply %dup, %bias : tensor<4x8xf32>
+    return %sum : tensor<4x8xf32>
+  }
+}
+"#;
+
+    // 1. --print-ir-before-all and --print-ir-after-all stream to stderr while stdout stays clean.
+    let all_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "fold-views,cse,dce",
+            "--print-ir-before-all",
+            "--print-ir-after-all",
+        ],
+        Some(sample_mlir),
+    );
+    assert!(
+        all_out.status.success(),
+        "opt failed: {}",
+        String::from_utf8_lossy(&all_out.stderr)
+    );
+    let all_stdout = String::from_utf8_lossy(&all_out.stdout);
+    let all_stderr = String::from_utf8_lossy(&all_out.stderr);
+    assert!(all_stdout.contains("module @inst_test"));
+    assert!(!all_stdout.contains("IR Dump"));
+    for pass in ["fold-views", "cse", "dce"] {
+        assert!(all_stderr.contains(&format!("// -----// IR Dump Before {pass} //----- //")));
+        assert!(all_stderr.contains(&format!("// -----// IR Dump After {pass} //----- //")));
+    }
+
+    // 2. --print-ir-after-change prints IR only for passes where changed == true.
+    let change_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "fold-views,fold-views",
+            "--print-ir-after-change",
+        ],
+        Some(sample_mlir),
+    );
+    assert!(change_out.status.success());
+    let change_stderr = String::from_utf8_lossy(&change_out.stderr);
+    assert_eq!(
+        change_stderr
+            .matches("// -----// IR Dump After fold-views //----- //")
+            .count(),
+        1
+    );
+
+    // 3. Combined --print-ir-before=cse, --pass-timing, --telemetry-json, and --generic.
+    let tmp_tel = unique_tmp_path("telemetry", "json");
+    let tmp_tel_s = tmp_tel.to_str().expect("tmp_tel utf8");
+    let combo_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "fold-views,cse,dce",
+            "--print-ir-before=cse",
+            "--pass-timing",
+            "--telemetry-json",
+            tmp_tel_s,
+            "--generic",
+        ],
+        Some(sample_mlir),
+    );
+    assert!(
+        combo_out.status.success(),
+        "combo opt failed: {}",
+        String::from_utf8_lossy(&combo_out.stderr)
+    );
+    let combo_stderr = String::from_utf8_lossy(&combo_out.stderr);
+    let combo_stdout = String::from_utf8_lossy(&combo_out.stdout);
+    assert!(combo_stderr.contains("// -----// IR Dump Before cse //----- //"));
+    assert!(combo_stderr.contains("\"stablehlo.add\""));
+    assert!(combo_stderr.contains("CastForge Pass Execution Timing"));
+    assert!(!combo_stdout.contains("IR Dump"));
+    assert!(!combo_stdout.contains("CastForge Pass Execution Timing"));
+
+    let tel_str = fs::read_to_string(&tmp_tel).expect("read telemetry json");
+    let _ = fs::remove_file(&tmp_tel);
+    let tel_val: serde_json::Value = serde_json::from_str(&tel_str).expect("valid telemetry json");
+    let tel_arr = tel_val.as_array().expect("telemetry json array");
+    assert_eq!(tel_arr.len(), 3);
+    assert_eq!(tel_arr[0]["pass_name"], "fold-views");
+    assert_eq!(tel_arr[1]["pass_name"], "cse");
+    assert_eq!(tel_arr[2]["pass_name"], "dce");
+
+    // 4. --verify-each precedence and flushing --print-ir-before on verification failure.
+    let bad_call_mlir = r#"
+module @bad_verify {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %y = func.call @missing_callee(%x) : (tensor<4xf32>) -> tensor<4xf32>
+    return %y : tensor<4xf32>
+  }
+}
+"#;
+    let fail_verify = run_cli(
+        &["opt", "-", "-p", "dce", "--print-ir-before=dce"],
+        Some(bad_call_mlir),
+    );
+    assert!(!fail_verify.status.success());
+    let fail_stderr = String::from_utf8_lossy(&fail_verify.stderr);
+    assert!(fail_stderr.contains("// -----// IR Dump Before dce //----- //"));
+    assert!(fail_stderr.contains("IR verification failed after pass `dce`"));
+
+    let skip_verify = run_cli(
+        &["opt", "-", "-p", "dce", "--verify-each=false"],
+        Some(bad_call_mlir),
+    );
+    assert!(
+        skip_verify.status.success(),
+        "--verify-each=false failed: {}",
+        String::from_utf8_lossy(&skip_verify.stderr)
+    );
+
+    // TOML config with verify_after_each_pass = false remains authoritative without --verify-each.
+    let tmp_cfg = unique_tmp_path("pipeline", "toml");
+    let tmp_cfg_s = tmp_cfg.to_str().expect("tmp_cfg utf8");
+    fs::write(
+        &tmp_cfg,
+        "[settings]\nverify_after_each_pass = false\n\n[[pipeline]]\npass = \"dce\"\n",
+    )
+    .expect("write pipeline toml");
+
+    let cfg_ok = run_cli(&["opt", "-", "--config", tmp_cfg_s], Some(bad_call_mlir));
+    assert!(
+        cfg_ok.status.success(),
+        "config with verify_after_each_pass=false failed: {}",
+        String::from_utf8_lossy(&cfg_ok.stderr)
+    );
+
+    let cfg_override = run_cli(
+        &["opt", "-", "--config", tmp_cfg_s, "--verify-each=true"],
+        Some(bad_call_mlir),
+    );
+    let _ = fs::remove_file(&tmp_cfg);
+    assert!(!cfg_override.status.success());
+    assert!(
+        String::from_utf8_lossy(&cfg_override.stderr)
+            .contains("IR verification failed after pass `dce`")
+    );
+
+    // 5. Pass name validation: unknown pass errors; valid unscheduled pass warns.
+    let bad_flag_pass = run_cli(
+        &["opt", "-", "-p", "dce", "--print-ir-before=not-a-pass"],
+        Some(sample_mlir),
+    );
+    assert!(!bad_flag_pass.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_flag_pass.stderr)
+            .contains("Unknown pass `not-a-pass` in --print-ir-before")
+    );
+
+    let unsched_pass = run_cli(
+        &["opt", "-", "-p", "dce", "--print-ir-after=cse"],
+        Some(sample_mlir),
+    );
+    assert!(unsched_pass.status.success());
+    assert!(
+        String::from_utf8_lossy(&unsched_pass.stderr)
+            .contains("Pass `cse` specified in --print-ir-after is not scheduled")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_opt_output_resists_predictable_temp_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let run_dir = unique_tmp_path("symlink_e2e", "dir");
+    fs::create_dir_all(&run_dir).expect("create e2e temp dir");
+    let canary = run_dir.join("target_marker.txt");
+    let out_file = run_dir.join("marker_out.mlir");
+    let input_mlir = repo_file("examples/mlp_redundant.mlir");
+
+    fs::write(&canary, b"CANARY_SECRET").expect("write canary");
+
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(
+            r#"set -eu
+PID="$$"
+ln -s "$1" "$2/.marker_out.mlir.castforge_tmp.${PID}.0"
+exec "$3" opt "$4" -o "$5""#,
+        )
+        .arg("sh")
+        .arg(&canary)
+        .arg(&run_dir)
+        .arg(bin_path())
+        .arg(&input_mlir)
+        .arg(&out_file)
+        .output()
+        .expect("run sh symlink test");
+
+    assert!(
+        output.status.success(),
+        "castforge opt failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(&canary).expect("read canary"),
+        b"CANARY_SECRET",
+        "canary file must not be overwritten"
+    );
+    let out_meta = fs::symlink_metadata(&out_file).expect("stat output file");
+    assert!(out_meta.file_type().is_file());
+    assert_eq!(out_meta.permissions().mode() & 0o777, 0o600);
+    let out_content = fs::read_to_string(&out_file).expect("read output mlir");
+    assert!(out_content.contains("module "));
+
+    let _ = fs::remove_dir_all(&run_dir);
+}
+
+#[test]
+fn test_cli_parse_and_verification_diagnostics() {
+    let valid_mlir = concat!(
+        "module @good {\n",
+        "  func.func @ok(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    func.return %x : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let bad_syntax_mlir = concat!(
+        "module @bad {\n",
+        "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %y = stablehlo.add %x, %x, bogus_kw : tensor<4xf32>\n",
+        "    func.return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    let good_path = unique_tmp_path("diag_good", "mlir");
+    let bad_path = unique_tmp_path("diag_bad", "mlir");
+    fs::write(&good_path, valid_mlir).expect("write good_path");
+    fs::write(&bad_path, bad_syntax_mlir).expect("write bad_path");
+    let good_s = good_path.to_str().expect("good path utf8");
+    let bad_s = bad_path.to_str().expect("bad path utf8");
+
+    // 1. `castforge parse` on malformed file prints filename, line:col, source line, and caret
+    let parse_out = run_cli(&["parse", bad_s], None);
+    assert!(!parse_out.status.success());
+    let parse_err = String::from_utf8_lossy(&parse_out.stderr);
+    assert!(
+        parse_err.contains(&format!("{bad_s}:3:32")),
+        "missing file:line:col in: {parse_err}"
+    );
+    assert!(
+        parse_err.contains("3 |     %y = stablehlo.add %x, %x, bogus_kw : tensor<4xf32>"),
+        "missing source line in: {parse_err}"
+    );
+    assert!(
+        parse_err.contains("^^^^^^^^"),
+        "missing caret underline in: {parse_err}"
+    );
+    assert!(
+        !parse_err.contains("\x1b["),
+        "unexpected ANSI escape in non-tty stderr: {parse_err}"
+    );
+
+    // 2. `castforge diff` with two files reports the exact failing file path
+    let diff_out = run_cli(&["diff", good_s, bad_s], None);
+    assert!(!diff_out.status.success());
+    let diff_err = String::from_utf8_lossy(&diff_out.stderr);
+    assert!(
+        diff_err.contains(&format!("{bad_s}:3:32")),
+        "diff must report failing second file: {diff_err}"
+    );
+    assert!(diff_err.contains("^^^^^^^^"));
+
+    // 3. `castforge link` with two files reports the exact failing file path
+    let link_out = run_cli(&["link", good_s, bad_s], None);
+    assert!(!link_out.status.success());
+    let link_err = String::from_utf8_lossy(&link_out.stderr);
+    assert!(
+        link_err.contains(&format!("{bad_s}:3:32")),
+        "link must report failing second file: {link_err}"
+    );
+    assert!(link_err.contains("^^^^^^^^"));
+
+    let _ = fs::remove_file(&good_path);
+    let _ = fs::remove_file(&bad_path);
+
+    // 4. `castforge parse` and `castforge inspect` on malformed stdin print `<stdin>:line:col`
+    let parse_stdin = run_cli(&["parse", "-"], Some(bad_syntax_mlir));
+    assert!(!parse_stdin.status.success());
+    let parse_stdin_err = String::from_utf8_lossy(&parse_stdin.stderr);
+    assert!(
+        parse_stdin_err.contains("<stdin>:3:32"),
+        "parse stdin missing <stdin>:3:32 in: {parse_stdin_err}"
+    );
+    assert!(parse_stdin_err.contains("^^^^^^^^"));
+
+    let inspect_stdin = run_cli(&["inspect", "-"], Some(bad_syntax_mlir));
+    assert!(!inspect_stdin.status.success());
+    let inspect_stdin_err = String::from_utf8_lossy(&inspect_stdin.stderr);
+    assert!(
+        inspect_stdin_err.contains("<stdin>:3:32"),
+        "inspect stdin missing <stdin>:3:32 in: {inspect_stdin_err}"
+    );
+    assert!(inspect_stdin_err.contains("^^^^^^^^"));
+
+    // 5. `castforge opt` on ImplicitBroadcast with loc("model.py":42:8)
+    let bcast_mlir = concat!(
+        "module @bcast {\n",
+        "  func.func @main(%a: tensor<2x4xf32>, %b: tensor<4xf32>) -> tensor<2x4xf32> {\n",
+        "    %y = stablehlo.add %a, %b : (tensor<2x4xf32>, tensor<4xf32>) -> tensor<2x4xf32> ",
+        "loc(\"model.py\":42:8)\n",
+        "    func.return %y : tensor<2x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let opt_out = run_cli(&["opt", "-"], Some(bcast_mlir));
+    assert!(!opt_out.status.success());
+    let opt_err = String::from_utf8_lossy(&opt_out.stderr);
+    assert!(opt_err.contains("@main"), "missing @main in: {opt_err}");
+    assert!(opt_err.contains("%y"), "missing %y in: {opt_err}");
+    assert!(
+        opt_err.contains("loc(\"model.py\":42:8)"),
+        "missing loc in: {opt_err}"
+    );
+    assert!(
+        opt_err.contains("tensor<2x4xf32> vs tensor<4xf32>"),
+        "missing readable tensor shapes in: {opt_err}"
+    );
+
+    // 6. `castforge parse --verify-shapes` reports both shape mismatches in one run
+    let two_shapes_mlir = concat!(
+        "module @shapes {\n",
+        "  func.func @main(%x: tensor<2x4xf32>) -> tensor<3x3xf32> {\n",
+        "    %y1 = stablehlo.reshape %x : (tensor<2x4xf32>) -> tensor<3x3xf32> ",
+        "loc(\"model.py\":99:4)\n",
+        "    %y2 = stablehlo.reshape %x : (tensor<2x4xf32>) -> tensor<5x5xf32> ",
+        "loc(\"model.py\":104:4)\n",
+        "    func.return %y1 : tensor<3x3xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let shapes_out = run_cli(&["parse", "-", "--verify-shapes"], Some(two_shapes_mlir));
+    assert!(!shapes_out.status.success());
+    let shapes_err = String::from_utf8_lossy(&shapes_out.stderr);
+    assert!(
+        shapes_err.contains("@main")
+            && shapes_err.contains("%y1")
+            && shapes_err.contains("loc(\"model.py\":99:4)"),
+        "missing first shape error in: {shapes_err}"
+    );
+    assert!(
+        shapes_err.contains("%y2") && shapes_err.contains("loc(\"model.py\":104:4)"),
+        "missing second shape error in: {shapes_err}"
+    );
+}
+
+#[test]
+fn test_cli_direct_pass_validation_help_and_equals_flags() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. Mistyped top-level subcommand with flags fails early and suggests `codegen`
+    let typo = run_cli(&["codegne", llama_s, "-t", "rust"], None);
+    assert!(!typo.status.success());
+    let typo_err = String::from_utf8_lossy(&typo.stderr);
+    assert!(
+        typo_err.contains("Unknown subcommand or pass `codegne`"),
+        "unexpected stderr: {typo_err}"
+    );
+    assert!(
+        typo_err.contains("`codegen`"),
+        "expected `codegen` suggestion in stderr: {typo_err}"
+    );
+    assert!(
+        !typo_err.contains("Unrecognized argument `-t`"),
+        "should not complain about `-t` before validating subcommand: {typo_err}"
+    );
+
+    // 2. Mistyped pass name as DirectPass suggests closest pass
+    let pass_typo = run_cli(&["fuse-normm", llama_s], None);
+    assert!(!pass_typo.status.success());
+    let pass_typo_err = String::from_utf8_lossy(&pass_typo.stderr);
+    assert!(
+        pass_typo_err.contains("`fuse-norm`"),
+        "expected `fuse-norm` suggestion: {pass_typo_err}"
+    );
+
+    // 3. Valid direct pass with --help and -h exits 0 with description, options, and flags
+    for flag in ["--help", "-h"] {
+        let help_out = run_cli(&["cse", flag], None);
+        assert!(
+            help_out.status.success(),
+            "cse {flag} failed: {}",
+            String::from_utf8_lossy(&help_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&help_out.stdout);
+        assert!(stdout.contains("castforge cse"));
+        assert!(stdout.contains("gvn=<val>"));
+        assert!(stdout.contains("--output"));
+    }
+
+    // 4. Direct pass with --output=<path> and --tolerance=<float> succeeds
+    let tmp_out = unique_tmp_path("direct_cse", "mlir");
+    let out_arg = format!("--output={}", tmp_out.display());
+    let eq_out = run_cli(
+        &[
+            "cse",
+            llama_s,
+            &out_arg,
+            "--verify-numerics",
+            "--tolerance=1e-3",
+        ],
+        None,
+    );
+    assert!(
+        eq_out.status.success(),
+        "cse --output=... failed: {}",
+        String::from_utf8_lossy(&eq_out.stderr)
+    );
+    let written = fs::read_to_string(&tmp_out).expect("read direct pass output");
+    let _ = fs::remove_file(&tmp_out);
+    assert!(written.contains("func.func @forward"));
+}
+
+#[test]
+fn test_cli_fuzzy_suggestions_and_function_listing() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. opt -p fuse-normm suggests fuse-norm
+    let bad_pass = run_cli(&["opt", llama_s, "-p", "fuse-normm"], None);
+    assert!(!bad_pass.status.success());
+    let pass_err = String::from_utf8_lossy(&bad_pass.stderr);
+    assert!(
+        pass_err.contains("`fuse-norm`"),
+        "expected `fuse-norm` suggestion: {pass_err}"
+    );
+
+    // 2. codegen -t invalid lists all 10 targets including header, loop-ir, lib
+    let bad_tgt = run_cli(&["codegen", llama_s, "-t", "invalid"], None);
+    assert!(!bad_tgt.status.success());
+    let tgt_err = String::from_utf8_lossy(&bad_tgt.stderr);
+    for expected in [
+        "rust", "c", "wgsl", "cuda", "msl", "hip", "opencl", "header", "loop-ir", "lib",
+    ] {
+        assert!(
+            tgt_err.contains(expected),
+            "missing target `{expected}` in: {tgt_err}"
+        );
+    }
+
+    // 3. codegen -t hedaer suggests header
+    let typo_tgt = run_cli(&["codegen", llama_s, "-t", "hedaer"], None);
+    assert!(!typo_tgt.status.success());
+    let typo_tgt_err = String::from_utf8_lossy(&typo_tgt.stderr);
+    assert!(
+        typo_tgt_err.contains("`header`"),
+        "expected `header` suggestion: {typo_tgt_err}"
+    );
+
+    // 4. chain with arch=h10 suggests h100
+    let bad_arch = run_cli(
+        &["chain", llama_s, "--stages", "codegen-rust(arch=h10)"],
+        None,
+    );
+    assert!(!bad_arch.status.success());
+    let arch_err = String::from_utf8_lossy(&bad_arch.stderr);
+    assert!(
+        arch_err.contains("`h100`"),
+        "expected `h100` suggestion: {arch_err}"
+    );
+
+    // 5. viz -f mrmaid suggests mermaid; codegen --loop-order mkk suggests mkn/mnk;
+    //    codegen --simd-isa avx51 suggests avx512
+    let bad_viz = run_cli(&["viz", llama_s, "-f", "mrmaid"], None);
+    assert!(!bad_viz.status.success());
+    assert!(String::from_utf8_lossy(&bad_viz.stderr).contains("`mermaid`"));
+
+    let bad_order = run_cli(&["codegen", llama_s, "--loop-order", "mkk"], None);
+    assert!(!bad_order.status.success());
+    let order_err = String::from_utf8_lossy(&bad_order.stderr);
+    assert!(order_err.contains("`mkn`") || order_err.contains("`mnk`"));
+
+    let bad_isa = run_cli(&["codegen", llama_s, "--simd-isa", "avx51"], None);
+    assert!(!bad_isa.status.success());
+    assert!(String::from_utf8_lossy(&bad_isa.stderr).contains("`avx512`"));
+
+    // 6. run --func missing lists available module functions; --func forwrad suggests @forward
+    let missing_fn = run_cli(&["run", llama_s, "--func", "missing"], None);
+    assert!(!missing_fn.status.success());
+    let missing_fn_err = String::from_utf8_lossy(&missing_fn.stderr);
+    assert!(
+        missing_fn_err.contains("Available functions: @forward"),
+        "expected available functions list: {missing_fn_err}"
+    );
+
+    let typo_fn = run_cli(&["run", llama_s, "--func", "forwrad"], None);
+    assert!(!typo_fn.status.success());
+    let typo_fn_err = String::from_utf8_lossy(&typo_fn.stderr);
+    assert!(
+        typo_fn_err.contains("Did you mean `@forward`?"),
+        "expected `@forward` suggestion: {typo_fn_err}"
+    );
+
+    // 7. Large module with >10 functions caps displayed list with remaining count
+    let mut many_fns = String::from("module @many {\n");
+    for i in 0..12 {
+        many_fns.push_str(&format!(
+            "  func.func @fn_{i}(%x: tensor<2xf32>) -> tensor<2xf32> {{\n\
+             \x20   func.return %x : tensor<2xf32>\n\
+             \x20 }}\n"
+        ));
+    }
+    many_fns.push_str("}\n");
+    let capped = run_cli(&["run", "-", "--func", "missing"], Some(&many_fns));
+    assert!(!capped.status.success());
+    let capped_err = String::from_utf8_lossy(&capped.stderr);
+    assert!(
+        capped_err.contains("(and 2 more; 12 total)"),
+        "expected capped function list: {capped_err}"
+    );
+
+    // Multi-pass direct invocation must remain valid.
+    let mlp = repo_file("examples/mlp_redundant.mlir");
+    let mlp_s = mlp.to_str().expect("mlp path utf8");
+    let multi = run_cli(&["dce,cse", mlp_s, "-q"], None);
+    assert!(
+        multi.status.success(),
+        "multi-pass direct invocation failed: {}",
+        String::from_utf8_lossy(&multi.stderr)
+    );
+}
+
+#[test]
+fn test_cli_profile_and_viz_reports_accuracy() {
+    let call_sccp = repo_file("examples/call_and_sccp.mlir");
+    let call_sccp_s = call_sccp.to_str().expect("call_and_sccp path utf8");
+    let surgery = repo_file("examples/weight_surgery.mlir");
+    let surgery_s = surgery.to_str().expect("weight_surgery path utf8");
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama_block path utf8");
+
+    // 1. call_and_sccp.mlir: 128 FLOPs (no double counting) + func.call(@scale_and_bias) row
+    let prof_call = run_cli(&["profile", call_sccp_s], None);
+    assert!(
+        prof_call.status.success(),
+        "profile call_and_sccp failed: {}",
+        String::from_utf8_lossy(&prof_call.stderr)
+    );
+    let call_out = String::from_utf8_lossy(&prof_call.stdout);
+    assert!(call_out.contains("Total FLOPs: 128"), "got:\n{call_out}");
+    assert!(!call_out.contains("Total FLOPs: 192"), "got:\n{call_out}");
+    assert!(
+        call_out.contains("func.call(@scale_and_bias)"),
+        "got:\n{call_out}"
+    );
+    assert!(call_out.contains("%called"), "got:\n{call_out}");
+    assert!(call_out.contains("Latency"), "got:\n{call_out}");
+
+    // 2. weight_surgery.mlir -p quantize-weights: +120 B traffic regression
+    let prof_surg = run_cli(&["profile", surgery_s, "-p", "quantize-weights"], None);
+    assert!(
+        prof_surg.status.success(),
+        "profile weight_surgery failed: {}",
+        String::from_utf8_lossy(&prof_surg.stderr)
+    );
+    let surg_out = String::from_utf8_lossy(&prof_surg.stdout);
+    assert!(
+        surg_out.contains("Memory Traffic Increase: +120 B"),
+        "got:\n{surg_out}"
+    );
+    assert!(surg_out.contains("regression"), "got:\n{surg_out}");
+    assert!(
+        !surg_out.contains("0 B (0.0% reduction)"),
+        "got:\n{surg_out}"
+    );
+
+    // 3. Constant-foldable module with -p fold-constants,dce -> empty-state note, not 1.00x
+    let foldable = concat!(
+        "module @fold_all {\n",
+        "  func.func @main() -> tensor<4xf32> {\n",
+        "    %a = stablehlo.constant dense<2.0> : tensor<4xf32>\n",
+        "    %b = stablehlo.constant dense<3.0> : tensor<4xf32>\n",
+        "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+        "    func.return %c : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let prof_fold = run_cli(
+        &["profile", "-", "-p", "fold-constants,dce"],
+        Some(foldable),
+    );
+    assert!(
+        prof_fold.status.success(),
+        "profile fold_all failed: {}",
+        String::from_utf8_lossy(&prof_fold.stderr)
+    );
+    let fold_out = String::from_utf8_lossy(&prof_fold.stdout);
+    assert!(
+        fold_out.contains("no runtime compute or memory operations"),
+        "got:\n{fold_out}"
+    );
+    assert!(
+        fold_out.contains("all compute eliminated"),
+        "got:\n{fold_out}"
+    );
+    assert!(
+        !fold_out.contains("Est. Speedup: 1.00x"),
+        "got:\n{fold_out}"
+    );
+
+    // 4. Already metadata-only module (0 -> 0 latency) reports 1.00x speedup and 0 B change
+    let meta_only = concat!(
+        "module @meta_only {\n",
+        "  func.func @main() -> tensor<4xf32> {\n",
+        "    %a = stablehlo.constant dense<5.0> : tensor<4xf32>\n",
+        "    func.return %a : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let prof_meta = run_cli(&["profile", "-", "-p", "dce"], Some(meta_only));
+    assert!(prof_meta.status.success());
+    let meta_out = String::from_utf8_lossy(&prof_meta.stdout);
+    assert!(
+        meta_out.contains("Memory Traffic Delta: 0 B (0.0% change)"),
+        "got:\n{meta_out}"
+    );
+    assert!(meta_out.contains("Est. Speedup: 1.00x"), "got:\n{meta_out}");
+
+    // 5. llama_block.mlir -p O2 Mermaid & DOT distinguish all 4 composites + category styles
+    let mmd_res = run_cli(&["viz", llama_s, "-p", "O2", "--format", "mermaid"], None);
+    assert!(mmd_res.status.success());
+    let mmd = String::from_utf8_lossy(&mmd_res.stdout);
+    for expected in [
+        "%norm = stablehlo.composite (castforge.fused_residual_rmsnorm)",
+        "%q = stablehlo.composite (castforge.fused_rope)",
+        "%attn = stablehlo.composite (castforge.fused_attention)",
+        "%ffn = stablehlo.composite (castforge.fused_gated_mlp)",
+        "classDef composite",
+    ] {
+        assert!(mmd.contains(expected), "missing {expected} in:\n{mmd}");
+    }
+
+    let dot_res = run_cli(&["viz", llama_s, "-p", "O2", "--format", "dot"], None);
+    assert!(dot_res.status.success());
+    let dot = String::from_utf8_lossy(&dot_res.stdout);
+    for expected in [
+        "%norm = stablehlo.composite (castforge.fused_residual_rmsnorm)",
+        "%q = stablehlo.composite (castforge.fused_rope)",
+        "%attn = stablehlo.composite (castforge.fused_attention)",
+        "%ffn = stablehlo.composite (castforge.fused_gated_mlp)",
+        "fillcolor=\"#dcfce7\"",
+    ] {
+        assert!(dot.contains(expected), "missing {expected} in:\n{dot}");
+    }
+}
+
+#[test]
+fn test_cli_pass_tier_logging_and_warnings() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. opt with hint + simulation passes prints [hint], [simulation], and both warnings
+    let opt_out = run_cli(
+        &["opt", llama_s, "-p", "lower-tensor-cores,quantize-fp8"],
+        None,
+    );
+    assert!(
+        opt_out.status.success(),
+        "opt failed: {}",
+        String::from_utf8_lossy(&opt_out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&opt_out.stderr);
+    let tc_line = stderr
+        .lines()
+        .find(|l| l.contains("[castforge:pass]") && l.contains("lower-tensor-cores"))
+        .expect("lower-tensor-cores log line");
+    assert!(tc_line.contains("[hint]"), "missing [hint]: {tc_line}");
+    let fp8_line = stderr
+        .lines()
+        .find(|l| l.contains("[castforge:pass]") && l.contains("quantize-fp8"))
+        .expect("quantize-fp8 log line");
+    assert!(
+        fp8_line.contains("[simulation]"),
+        "missing [simulation]: {fp8_line}"
+    );
+    assert!(
+        stderr.contains("src/codegen/"),
+        "missing hint codegen warning: {stderr}"
+    );
+    assert!(
+        stderr.contains("fake-quantization") || stderr.contains("packed hardware types"),
+        "missing simulation warning: {stderr}"
+    );
+
+    // 2. --quiet and --stats=false suppress both pass logs and tier warnings
+    for quiet_flag in ["-q", "--stats=false"] {
+        let q_out = run_cli(
+            &[
+                "opt",
+                llama_s,
+                "-p",
+                "lower-tensor-cores,quantize-fp8",
+                quiet_flag,
+            ],
+            None,
+        );
+        assert!(q_out.status.success());
+        let q_stderr = String::from_utf8_lossy(&q_out.stderr);
+        assert!(
+            !q_stderr.contains("[castforge:pass]") && !q_stderr.contains("[castforge:warn]"),
+            "expected quiet stderr for {quiet_flag}, got: {q_stderr}"
+        );
+    }
+
+    // 3. Direct pass invocation discloses tier and warning on stderr
+    let direct_out = run_cli(&["lower-tensor-cores", llama_s], None);
+    assert!(direct_out.status.success());
+    let direct_stderr = String::from_utf8_lossy(&direct_out.stderr);
+    assert!(direct_stderr.contains("[hint]"));
+    assert!(direct_stderr.contains("src/codegen/"));
+
+    // 4. codegen with hint pass emits stderr disclosure warning without polluting stdout
+    let cg_out = run_cli(
+        &["codegen", llama_s, "-p", "lower-tensor-cores", "-t", "rust"],
+        None,
+    );
+    assert!(cg_out.status.success());
+    let cg_stderr = String::from_utf8_lossy(&cg_out.stderr);
+    assert!(cg_stderr.contains("src/codegen/"));
+    let cg_stdout = String::from_utf8_lossy(&cg_out.stdout);
+    assert!(cg_stdout.contains("pub fn "));
+    assert!(!cg_stdout.contains("[castforge:warn]"));
+
+    // 5. opt --bisect with hint pass prints [hint] tag and disclosure warning on stderr
+    let bisect_out = run_cli(
+        &["opt", llama_s, "-p", "lower-tensor-cores", "--bisect"],
+        None,
+    );
+    assert!(
+        bisect_out.status.success(),
+        "opt --bisect failed: {}",
+        String::from_utf8_lossy(&bisect_out.stderr)
+    );
+    let bisect_stderr = String::from_utf8_lossy(&bisect_out.stderr);
+    assert!(bisect_stderr.contains("[hint]"));
+    assert!(bisect_stderr.contains("src/codegen/"));
+}
+
+#[test]
+fn test_cli_list_passes_tier_filter_and_legend() {
+    // 1. --tier hint returns all 19 hint passes as valid JSON
+    let hint_json = run_cli(&["list-passes", "--tier", "hint", "--json"], None);
+    assert!(hint_json.status.success());
+    let hint_stdout = String::from_utf8_lossy(&hint_json.stdout);
+    assert!(!hint_stdout.contains("Tier Legend:"));
+    let hint_items: Vec<serde_json::Value> =
+        serde_json::from_str(&hint_stdout).expect("valid hint json");
+    assert_eq!(hint_items.len(), 19);
+    assert!(hint_items.iter().all(|v| v["tier"] == "hint"));
+
+    // 2. --tier simulation returns all 5 simulation passes
+    let sim_json = run_cli(&["list-passes", "--tier", "simulation", "--json"], None);
+    assert!(sim_json.status.success());
+    let sim_items: Vec<serde_json::Value> =
+        serde_json::from_str(&String::from_utf8_lossy(&sim_json.stdout)).expect("valid sim json");
+    assert_eq!(sim_items.len(), 5);
+    assert!(sim_items.iter().all(|v| v["tier"] == "simulation"));
+
+    // 3. Unknown --tier is rejected with a clear error
+    let bad_tier = run_cli(&["list-passes", "--tier", "unknown-tier"], None);
+    assert!(!bad_tier.status.success());
+    assert!(String::from_utf8_lossy(&bad_tier.stderr).contains("Unknown pass tier"));
+
+    // 4. Positional `list-passes hint` matches hint passes (non-zero matches)
+    let pos_hint = run_cli(&["list-passes", "hint", "--json"], None);
+    assert!(pos_hint.status.success());
+    let pos_items: Vec<serde_json::Value> =
+        serde_json::from_str(&String::from_utf8_lossy(&pos_hint.stdout)).expect("valid json");
+    assert!(pos_items.len() >= 19);
+    assert!(pos_items.iter().any(|v| v["name"] == "lower-tensor-cores"));
+
+    // 5. Text mode displays tier legend defining all four tiers
+    let text_out = run_cli(&["list-passes"], None);
+    assert!(text_out.status.success());
+    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text_stdout.contains("Tier Legend:"));
+    assert!(text_stdout.contains("rewrite"));
+    assert!(text_stdout.contains("hint"));
+    assert!(text_stdout.contains("simulation"));
+    assert!(text_stdout.contains("preset"));
+}
+
+#[test]
+fn test_cli_strict_rewrites_guard() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. opt --strict-rewrites rejects hint pass
+    let opt_hint = run_cli(
+        &[
+            "opt",
+            llama_s,
+            "-p",
+            "lower-tensor-cores",
+            "--strict-rewrites",
+        ],
+        None,
+    );
+    assert!(!opt_hint.status.success());
+    let opt_hint_err = String::from_utf8_lossy(&opt_hint.stderr);
+    assert!(opt_hint_err.contains("lower-tensor-cores"));
+    assert!(opt_hint_err.contains("hint"));
+
+    // 2. codegen --strict-rewrites rejects simulation pass
+    let cg_sim = run_cli(
+        &[
+            "codegen",
+            llama_s,
+            "-p",
+            "quantize-fp8",
+            "-t",
+            "rust",
+            "--strict-rewrites",
+        ],
+        None,
+    );
+    assert!(!cg_sim.status.success());
+    let cg_sim_err = String::from_utf8_lossy(&cg_sim.stderr);
+    assert!(cg_sim_err.contains("quantize-fp8"));
+    assert!(cg_sim_err.contains("simulation"));
+
+    // 3. opt --strict-rewrites allows rewrite and preset passes
+    let opt_ok = run_cli(
+        &["opt", llama_s, "-p", "O1,dce", "--strict-rewrites", "-q"],
+        None,
+    );
+    assert!(
+        opt_ok.status.success(),
+        "opt --strict-rewrites failed on rewrite/preset: {}",
+        String::from_utf8_lossy(&opt_ok.stderr)
+    );
+
+    // 4. codegen --strict-rewrites allows rewrite passes
+    let cg_ok = run_cli(
+        &[
+            "codegen",
+            llama_s,
+            "-p",
+            "canonicalize",
+            "-t",
+            "rust",
+            "--strict-rewrites",
+        ],
+        None,
+    );
+    assert!(
+        cg_ok.status.success(),
+        "codegen --strict-rewrites failed on rewrite: {}",
+        String::from_utf8_lossy(&cg_ok.stderr)
+    );
+
+    // 5. Composite & preset passes dispatching to simulation/hint children must also be rejected
+    for spec in ["quantize(scheme=fp8)", "schedule-loops", "optimize-serving"] {
+        let rej = run_cli(&["opt", llama_s, "-p", spec, "--strict-rewrites"], None);
+        assert!(
+            !rej.status.success(),
+            "expected --strict-rewrites to reject `{spec}`"
+        );
+    }
+}
+
+#[test]
+fn test_cli_autotune_flags_split_output_and_codegen_roundtrip() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. Default autotune output has lowercase --loop-order, rectangular --reg-tile MxN,
+    //    Status column, and divider matching header width.
+    let auto_out = run_cli(&["autotune", llama_s, "-p", "O3", "--arch", "h100"], None);
+    assert!(
+        auto_out.status.success(),
+        "autotune failed: {}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let table = String::from_utf8(auto_out.stdout).expect("utf8 autotune table");
+    let lines: Vec<&str> = table.lines().collect();
+    assert!(lines.len() >= 6, "unexpected table:\n{table}");
+    let rec_line = lines[2];
+    assert!(rec_line.contains("Recommended Schedule:"), "{rec_line}");
+    assert!(rec_line.contains("--loop-order mnk"), "{rec_line}");
+    assert!(!rec_line.contains("--loop-order Mnk"), "{rec_line}");
+    assert!(rec_line.contains("--reg-tile 2x4"), "{rec_line}");
+    assert!(rec_line.contains("--prefetch 4"), "{rec_line}");
+    let header_line = lines[3];
+    let divider_line = lines[4];
+    assert!(header_line.contains("Status"), "{header_line}");
+    assert_eq!(header_line.len(), divider_line.len());
+    assert!(divider_line.chars().all(|c| c == '-'));
+    assert!(lines[5].contains("analytical"), "{}", lines[5]);
+
+    // 2. Pass the exact emitted flag string directly into `castforge codegen`.
+    let start = rec_line.find('(').expect("open paren") + 1;
+    let end = rec_line.rfind(')').expect("close paren");
+    let emitted_flags: Vec<&str> = rec_line[start..end].split_whitespace().collect();
+    let mut cg_args = vec!["codegen", llama_s, "-p", "O3", "-t", "rust"];
+    cg_args.extend(emitted_flags);
+    let cg_out = run_cli(&cg_args, None);
+    assert!(
+        cg_out.status.success(),
+        "codegen with autotune flags failed: {}",
+        String::from_utf8_lossy(&cg_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&cg_out.stdout).contains("pub fn "));
+
+    // 3. Backward-compatible square `--reg-tile 2` still works, invalid value fails.
+    let sq_out = run_cli(&["codegen", llama_s, "-t", "rust", "--reg-tile", "2"], None);
+    assert!(
+        sq_out.status.success(),
+        "codegen --reg-tile 2 failed: {}",
+        String::from_utf8_lossy(&sq_out.stderr)
+    );
+    let bad_rt = run_cli(
+        &["codegen", llama_s, "-t", "rust", "--reg-tile", "2x"],
+        None,
+    );
+    assert!(!bad_rt.status.success());
+    assert!(String::from_utf8_lossy(&bad_rt.stderr).contains("Invalid register tile"));
+
+    // 4. `autotune --json -o out.mlir --report-out out.json` writes MLIR to -o and JSON to
+    //    --report-out, leaving stdout clean.
+    let tmp_mlir = unique_tmp_path("tuned", "mlir");
+    let tmp_json = unique_tmp_path("tuned", "json");
+    let tmp_mlir_s = tmp_mlir.to_str().expect("tmp_mlir utf8");
+    let tmp_json_s = tmp_json.to_str().expect("tmp_json utf8");
+    let split_out = run_cli(
+        &[
+            "autotune",
+            llama_s,
+            "-p",
+            "O3",
+            "--arch",
+            "h100",
+            "--json",
+            "-o",
+            tmp_mlir_s,
+            "--report-out",
+            tmp_json_s,
+        ],
+        None,
+    );
+    assert!(
+        split_out.status.success(),
+        "autotune split output failed: {}",
+        String::from_utf8_lossy(&split_out.stderr)
+    );
+    assert!(split_out.stdout.is_empty(), "expected empty stdout");
+    let mlir_text = fs::read_to_string(&tmp_mlir).expect("read stamped mlir");
+    let json_text = fs::read_to_string(&tmp_json).expect("read json report");
+    let _ = fs::remove_file(&tmp_mlir);
+    let _ = fs::remove_file(&tmp_json);
+
+    assert!(mlir_text.contains("module @"), "expected MLIR in -o");
+    assert!(
+        mlir_text.contains("loop_reg_m"),
+        "expected stamped schedule"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid JSON report");
+    assert_eq!(parsed["best"]["status"]["kind"], "analytical");
+}
+
+#[test]
+fn test_cli_opt_verify_numerics_diagnostics_and_quiet_flag() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. Passing --verify-numerics honors -q / --stats=false.
+    let quiet_out = run_cli(
+        &["opt", llama_s, "-p", "O3", "--verify-numerics", "-q"],
+        None,
+    );
+    assert!(quiet_out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&quiet_out.stderr).contains("[castforge:verify]"),
+        "quiet mode should suppress passing verify summary"
+    );
+
+    let verbose_out = run_cli(&["opt", llama_s, "-p", "O3", "--verify-numerics"], None);
+    assert!(verbose_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&verbose_out.stderr).contains("[castforge:verify] passed: true")
+    );
+
+    // 2. Failing --verify-numerics reports output index, element index, expected, and actual.
+    let quant_mlir = concat!(
+        "module @quant_err {\n",
+        "  func.func @forward(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+        "    %w = stablehlo.constant dense<[[0.13, -0.77], [0.41, 0.92]]> : tensor<2x2xf32>\n",
+        "    %y = stablehlo.dot_general %x, %w : ",
+        "(tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>\n",
+        "    func.return %y : tensor<2x2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let fail_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "quantize(bits=4)",
+            "--verify-numerics",
+            "--tolerance",
+            "1e-6",
+        ],
+        Some(quant_mlir),
+    );
+    assert!(
+        !fail_out.status.success(),
+        "quantize(bits=4) should exceed 1e-7 tol"
+    );
+    let stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        stderr.contains("output[0]["),
+        "missing output index: {stderr}"
+    );
+    assert!(
+        stderr.contains("expected="),
+        "missing expected value: {stderr}"
+    );
+    assert!(stderr.contains("actual="), "missing actual value: {stderr}");
+    assert!(stderr.contains("abs_diff="), "missing abs_diff: {stderr}");
+}
+
+fn make_npy_f32(shape: &[usize], vals: &[f32], fortran_order: bool) -> Vec<u8> {
+    let shape_str = match shape.len() {
+        0 => "()".to_string(),
+        1 => format!("({},)", shape[0]),
+        _ => {
+            let parts: Vec<String> = shape.iter().map(usize::to_string).collect();
+            format!("({})", parts.join(", "))
+        }
+    };
+    let fo = if fortran_order { "True" } else { "False" };
+    let hdr = format!("{{'descr': '<f4', 'fortran_order': {fo}, 'shape': {shape_str}, }}\n");
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x93NUMPY");
+    out.push(1);
+    out.push(0);
+    out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+    out.extend_from_slice(hdr.as_bytes());
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn test_cli_run_and_opt_with_tensor_files_and_rtol_atol() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let mlir = r#"module @add_mod {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %z = stablehlo.constant dense<0.0> : tensor<4xf32>
+    %a0 = stablehlo.add %a, %z : tensor<4xf32>
+    %out = stablehlo.add %a0, %b : tensor<4xf32>
+    func.return %out : tensor<4xf32>
+  }
+}
+"#;
+    let mlir_path = unique_tmp_path("add_mod", "mlir");
+    fs::write(&mlir_path, mlir).expect("write mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir path utf8");
+
+    let npy_a_path = unique_tmp_path("input_a", "npy");
+    fs::write(
+        &npy_a_path,
+        make_npy_f32(&[4], &[1.0, 2.0, 3.0, 4.0], false),
+    )
+    .expect("write npy");
+    let npy_a_s = npy_a_path.to_str().expect("npy_a utf8");
+
+    let mut st_b = TensorStore::new();
+    st_b.insert(TensorEntry::from_f32(
+        "b",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![10.0, 20.0, 30.0, 40.0],
+    ));
+    let st_b_path = unique_tmp_path("input_b", "safetensors");
+    st_b.save_safetensors_file(&st_b_path)
+        .expect("write safetensors b");
+    let st_b_s = st_b_path.to_str().expect("st_b utf8");
+
+    let mut st_ab = TensorStore::new();
+    st_ab.insert(TensorEntry::from_f32(
+        "a",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![1.0, 2.0, 3.0, 4.0],
+    ));
+    st_ab.insert(TensorEntry::from_f32(
+        "b",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![10.0, 20.0, 30.0, 40.0],
+    ));
+    let st_ab_path = unique_tmp_path("input_ab", "safetensors");
+    st_ab
+        .save_safetensors_file(&st_ab_path)
+        .expect("write safetensors ab");
+    let st_ab_s = st_ab_path.to_str().expect("st_ab utf8");
+
+    // 1. castforge run with repeatable --input-file (.npy + .safetensors) and --json
+    let run_files = run_cli(
+        &[
+            "run",
+            mlir_s,
+            "-p",
+            "canonicalize",
+            "--input-file",
+            npy_a_s,
+            "--input-file",
+            st_b_s,
+            "--atol",
+            "1e-5",
+            "--rtol",
+            "1e-3",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        run_files.status.success(),
+        "run --input-file failed: {}",
+        String::from_utf8_lossy(&run_files.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&run_files.stdout).expect("parse run --json");
+    assert_eq!(parsed["passed"], serde_json::json!(true));
+    assert_eq!(
+        parsed["outputs"],
+        serde_json::json!([[11.0, 22.0, 33.0, 44.0]])
+    );
+    assert!(parsed.get("max_abs_diff").is_some());
+    assert!(parsed.get("max_rel_diff").is_some());
+    assert!(parsed.get("tolerance").is_some());
+    assert!(parsed.get("atol").is_some());
+    assert!(parsed.get("rtol").is_some());
+
+    // 2. castforge run with --inputs "@a.npy;@b.safetensors" and legacy --tolerance
+    let at_spec = format!("@{npy_a_s};@{st_b_s}");
+    let run_at = run_cli(
+        &[
+            "run",
+            mlir_s,
+            "-p",
+            "canonicalize",
+            "--inputs",
+            &at_spec,
+            "--tolerance",
+            "1e-4",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        run_at.status.success(),
+        "run --inputs @file failed: {}",
+        String::from_utf8_lossy(&run_at.stderr)
+    );
+    let parsed_at: serde_json::Value =
+        serde_json::from_slice(&run_at.stdout).expect("parse run @file --json");
+    assert_eq!(parsed_at["passed"], serde_json::json!(true));
+    assert_eq!(
+        parsed_at["outputs"],
+        serde_json::json!([[11.0, 22.0, 33.0, 44.0]])
+    );
+
+    // 3. castforge opt --verify-numerics with single multi-tensor .safetensors and --atol/--rtol
+    let opt_st = run_cli(
+        &[
+            "opt",
+            mlir_s,
+            "-p",
+            "canonicalize",
+            "--verify-numerics",
+            "--input-file",
+            st_ab_s,
+            "--atol",
+            "1e-5",
+            "--rtol",
+            "1e-3",
+        ],
+        None,
+    );
+    assert!(
+        opt_st.status.success(),
+        "opt --verify-numerics --input-file failed: {}",
+        String::from_utf8_lossy(&opt_st.stderr)
+    );
+    let opt_stderr = String::from_utf8_lossy(&opt_st.stderr);
+    assert!(opt_stderr.contains("[castforge:verify] passed: true"));
+
+    // 4. castforge opt --verify-numerics with --inputs @a.npy;10,20,30,40 and legacy --tolerance
+    let mixed_spec = format!("@{npy_a_s};10,20,30,40");
+    let opt_mixed = run_cli(
+        &[
+            "opt",
+            mlir_s,
+            "-p",
+            "canonicalize",
+            "--verify-numerics",
+            "--inputs",
+            &mixed_spec,
+            "--tolerance",
+            "1e-4",
+        ],
+        None,
+    );
+    assert!(
+        opt_mixed.status.success(),
+        "opt mixed --inputs failed: {}",
+        String::from_utf8_lossy(&opt_mixed.stderr)
+    );
+
+    let _ = fs::remove_file(&mlir_path);
+    let _ = fs::remove_file(&npy_a_path);
+    let _ = fs::remove_file(&st_b_path);
+    let _ = fs::remove_file(&st_ab_path);
+}
+
+#[test]
+fn test_cli_tensor_input_and_tolerance_negative_cases() {
+    let mlir = r#"module @add_err {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %out = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %out : tensor<4xf32>
+  }
+}
+"#;
+    let mlir_path = unique_tmp_path("add_err", "mlir");
+    fs::write(&mlir_path, mlir).expect("write mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir path utf8");
+
+    let npy_ok = unique_tmp_path("ok", "npy");
+    fs::write(&npy_ok, make_npy_f32(&[4], &[1.0, 2.0, 3.0, 4.0], false)).expect("write npy");
+    let npy_ok_s = npy_ok.to_str().expect("npy_ok utf8");
+
+    let npy_short = unique_tmp_path("short", "npy");
+    fs::write(&npy_short, make_npy_f32(&[3], &[1.0, 2.0, 3.0], false)).expect("write short npy");
+    let npy_short_s = npy_short.to_str().expect("npy_short utf8");
+
+    let npy_fortran = unique_tmp_path("fortran", "npy");
+    fs::write(
+        &npy_fortran,
+        make_npy_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0], true),
+    )
+    .expect("write fortran npy");
+    let npy_fortran_s = npy_fortran.to_str().expect("npy_fortran utf8");
+
+    // Conflicting --inputs and --input-file
+    let conflict = run_cli(
+        &[
+            "run",
+            mlir_s,
+            "--inputs",
+            "1,2,3,4;5,6,7,8",
+            "--input-file",
+            npy_ok_s,
+        ],
+        None,
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("Conflicting flags"));
+
+    // Negative --atol and --rtol
+    let neg_atol = run_cli(
+        &["opt", mlir_s, "--verify-numerics", "--atol", "-1e-4"],
+        None,
+    );
+    assert!(!neg_atol.status.success());
+    assert!(String::from_utf8_lossy(&neg_atol.stderr).contains("Invalid --atol"));
+
+    let nan_rtol = run_cli(&["run", mlir_s, "--rtol", "NaN"], None);
+    assert!(!nan_rtol.status.success());
+    assert!(String::from_utf8_lossy(&nan_rtol.stderr).contains("Invalid --rtol"));
+
+    // Fortran-order .npy rejected
+    let fortran_err = run_cli(
+        &[
+            "run",
+            mlir_s,
+            "--input-file",
+            npy_fortran_s,
+            "--input-file",
+            npy_ok_s,
+        ],
+        None,
+    );
+    assert!(!fortran_err.status.success());
+    assert!(String::from_utf8_lossy(&fortran_err.stderr).contains("Fortran-order"));
+
+    // Tensor count mismatch (1 input provided for 2-arg function)
+    let count_err = run_cli(&["run", mlir_s, "--input-file", npy_ok_s], None);
+    assert!(!count_err.status.success());
+    assert!(String::from_utf8_lossy(&count_err.stderr).contains("count mismatch"));
+
+    // Tensor length mismatch (3 elements for tensor<4xf32>)
+    let len_err = run_cli(
+        &[
+            "run",
+            mlir_s,
+            "--input-file",
+            npy_short_s,
+            "--input-file",
+            npy_ok_s,
+        ],
+        None,
+    );
+    assert!(!len_err.status.success());
+    assert!(String::from_utf8_lossy(&len_err.stderr).contains("length mismatch"));
+
+    let _ = fs::remove_file(&mlir_path);
+    let _ = fs::remove_file(&npy_ok);
+    let _ = fs::remove_file(&npy_short);
+    let _ = fs::remove_file(&npy_fortran);
+}
+
+#[test]
+fn test_cli_import_sharded_hf_and_safetensors_index() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let dir = std::env::temp_dir().join(format!("castforge_cli_sharded_hf_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create cli sharded dir");
+
+    let cfg = r#"{
+        "model_type": "llama",
+        "hidden_size": 4,
+        "intermediate_size": 8,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "seq_len": 2
+    }"#;
+    fs::write(dir.join("config.json"), cfg).expect("write config.json");
+
+    let mut shard1 = TensorStore::new();
+    for suffix in [
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+    ] {
+        shard1.insert(TensorEntry::from_f32(
+            format!("model.layers.0.{suffix}"),
+            TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32),
+            vec![0.1; 16],
+        ));
+    }
+    shard1
+        .save_safetensors_file(dir.join("model-00001-of-00002.safetensors"))
+        .expect("write shard1");
+
+    let mut shard2 = TensorStore::new();
+    shard2.insert(TensorEntry::from_f32(
+        "model.layers.0.mlp.gate_proj.weight",
+        TensorType::new(vec![Dim::Static(4), Dim::Static(8)], DType::F32),
+        vec![0.2; 32],
+    ));
+    shard2.insert(TensorEntry::from_f32(
+        "model.layers.0.mlp.up_proj.weight",
+        TensorType::new(vec![Dim::Static(4), Dim::Static(8)], DType::F32),
+        vec![0.3; 32],
+    ));
+    shard2.insert(TensorEntry::from_f32(
+        "model.layers.0.mlp.down_proj.weight",
+        TensorType::new(vec![Dim::Static(8), Dim::Static(4)], DType::F32),
+        vec![0.4; 32],
+    ));
+    shard2
+        .save_safetensors_file(dir.join("model-00002-of-00002.safetensors"))
+        .expect("write shard2");
+
+    let index_path = dir.join("model.safetensors.index.json");
+    let index_json = r#"{
+        "weight_map": {
+            "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.self_attn.k_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.self_attn.v_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.self_attn.o_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.mlp.gate_proj.weight": "model-00002-of-00002.safetensors",
+            "model.layers.0.mlp.up_proj.weight": "model-00002-of-00002.safetensors",
+            "model.layers.0.mlp.down_proj.weight": "model-00002-of-00002.safetensors"
+        }
+    }"#;
+    fs::write(&index_path, index_json).expect("write index.json");
+
+    let dir_s = dir.to_str().expect("dir utf8");
+    let idx_s = index_path.to_str().expect("index utf8");
+
+    // 1. castforge import <hf_dir>
+    let hf_out = run_cli(&["import", dir_s], None);
+    assert!(
+        hf_out.status.success(),
+        "import sharded hf dir failed: {}",
+        String::from_utf8_lossy(&hf_out.stderr)
+    );
+    let hf_mlir = String::from_utf8_lossy(&hf_out.stdout);
+    assert!(hf_mlir.contains("dense_resource<model.layers.0.self_attn.q_proj.weight>"));
+    assert!(hf_mlir.contains("dense_resource<model.layers.0.mlp.down_proj.weight>"));
+
+    // 2. castforge import <model.safetensors.index.json>
+    let idx_out = run_cli(&["import", idx_s], None);
+    assert!(
+        idx_out.status.success(),
+        "import index.json failed: {}",
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    let idx_mlir = String::from_utf8_lossy(&idx_out.stdout);
+    assert!(idx_mlir.contains("dense_resource<model.layers.0.self_attn.q_proj.weight>"));
+
+    // 3. castforge export with --weights <model.safetensors.index.json>
+    let tmp_mlir = dir.join("imported.mlir");
+    fs::write(&tmp_mlir, hf_mlir.as_ref()).expect("write imported.mlir");
+    let tmp_out_st = dir.join("exported.safetensors");
+    let exp_out = run_cli(
+        &[
+            "export",
+            tmp_mlir.to_str().expect("mlir utf8"),
+            "--weights",
+            idx_s,
+            "--format",
+            "safetensors",
+            "-o",
+            tmp_out_st.to_str().expect("out st utf8"),
+        ],
+        None,
+    );
+    assert!(
+        exp_out.status.success(),
+        "export with --weights index.json failed: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    assert!(tmp_out_st.is_file());
+
+    // 4. Missing shard returns clear error naming the missing shard
+    fs::remove_file(dir.join("model-00002-of-00002.safetensors")).expect("remove shard2");
+    let missing_out = run_cli(&["import", dir_s], None);
+    assert!(!missing_out.status.success());
+    let missing_err = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_err.contains("model-00002-of-00002.safetensors"),
+        "expected missing shard name in stderr, got: {missing_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

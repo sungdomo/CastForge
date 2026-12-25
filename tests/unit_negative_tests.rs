@@ -790,8 +790,9 @@ module @xss {
 
 #[test]
 fn test_phase3_catalog_registry_and_docs_parity() {
-    use castforge::passes::pass_catalog;
-    use std::collections::BTreeSet;
+    use castforge::passes::{PassOptions, pass_catalog};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
 
     let reg = PassRegistry::with_builtin_passes();
     let reg_names: BTreeSet<String> = reg.list().map(|(n, _)| n.to_string()).collect();
@@ -800,13 +801,271 @@ fn test_phase3_catalog_registry_and_docs_parity() {
     assert_eq!(reg_names, cat_names);
 
     let passes_md = include_str!("../docs/PASSES.md");
-    for name in &cat_names {
-        let needle = format!("`{name}`");
+    let design_md = include_str!("../docs/DESIGN.md");
+
+    // 1. Bidirectional pass parity between PassRegistry and docs/PASSES.md sections.
+    let mut doc_passes = BTreeSet::new();
+    let mut doc_options: Vec<(String, String, String)> = Vec::new();
+    let lines: Vec<&str> = passes_md.lines().collect();
+    let mut i = 0;
+    let mut current_passes: Vec<String> = Vec::new();
+    let mut in_pass_sections = false;
+    let mut in_leaf_section = false;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if line.starts_with("## 1.") {
+            in_pass_sections = true;
+        }
+        if !in_pass_sections {
+            i += 1;
+            continue;
+        }
+        if trimmed == "### Leaf Passes" {
+            in_leaf_section = true;
+            current_passes.clear();
+            i += 1;
+            continue;
+        }
+        if in_leaf_section {
+            if trimmed.is_empty() || trimmed == "---" || trimmed.starts_with('#') {
+                in_leaf_section = false;
+            } else {
+                for tok in extract_backtick_tokens(trimmed) {
+                    doc_passes.insert(tok);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("- **")
+            && let Some(bold_end) = rest.find("**")
+        {
+            let bold = &rest[..bold_end];
+            let head = bold.split('(').next().unwrap_or(bold);
+            let names = extract_backtick_tokens(head);
+            if !names.is_empty() {
+                for n in &names {
+                    doc_passes.insert(n.clone());
+                }
+                current_passes = names;
+            }
+        } else if let Some(opts_start) = line.strip_prefix("  - *Options*:") {
+            let mut full = opts_start.trim().to_string();
+            while i + 1 < lines.len()
+                && lines[i + 1].starts_with("    ")
+                && !lines[i + 1].trim_start().starts_with("- *")
+            {
+                i += 1;
+                full.push(' ');
+                full.push_str(lines[i].trim());
+            }
+            let (target_pass, opts_body) = if let Some((before, after)) = full.split_once("(for ") {
+                let target = extract_backtick_tokens(after)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                (target, before)
+            } else {
+                (
+                    current_passes.first().cloned().unwrap_or_default(),
+                    full.as_str(),
+                )
+            };
+            if !target_pass.is_empty() && target_pass != "optimize-loop-ir" {
+                for span in extract_backtick_tokens(opts_body) {
+                    for part in span.split(',') {
+                        if let Some((k, raw_v)) = part.split_once('=') {
+                            let sample = sample_option_value(raw_v);
+                            doc_options.push((target_pass.clone(), k.trim().to_string(), sample));
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // `optimize-loop-ir` is the standalone Loop IR optimizer, not a graph pass in PassRegistry.
+    doc_passes.remove("optimize-loop-ir");
+    assert_eq!(
+        doc_passes, reg_names,
+        "docs/PASSES.md pass listings drifted from PassRegistry"
+    );
+
+    // 2. Validate every documented pass option through PassRegistry::create_pass.
+    assert!(
+        doc_options.len() >= 60,
+        "expected >= 60 documented pass options, parsed {}",
+        doc_options.len()
+    );
+    for (pass_name, key, val) in &doc_options {
+        let mut opts = PassOptions::new();
+        opts.insert(key.clone(), val.clone());
         assert!(
-            passes_md.contains(&needle),
-            "docs/PASSES.md missing catalog pass {needle}"
+            reg.create_pass(pass_name, &opts).is_ok(),
+            "PassRegistry::create_pass rejected documented option `{pass_name}({key}={val})`"
         );
     }
+    let newly_cataloged = [
+        ("quantize", "hadamard", "true"),
+        ("schedule-loops", "collapse", "true"),
+        ("schedule-loops", "skew", "true"),
+        ("schedule-loops", "factor", "4"),
+        ("schedule-loops", "prefetch", "2"),
+        ("schedule-loops", "split_k", "2"),
+        ("verify-ir", "tol", "1e-4"),
+        ("normalize-ir", "annotate_op", "add:k=v"),
+    ];
+    for (pass_name, key, val) in newly_cataloged {
+        let mut opts = PassOptions::new();
+        opts.insert(key.to_string(), val.to_string());
+        assert!(
+            reg.create_pass(pass_name, &opts).is_ok(),
+            "expected `{pass_name}({key}={val})` to be accepted"
+        );
+    }
+
+    // 3. Verify Domain Overview leaf pass counts match registered leaf passes.
+    let mut expected_by_pkg: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut registered_leaf_total = 0usize;
+    for entry in &pass_catalog().pass {
+        if entry.tier == "preset" {
+            continue;
+        }
+        let pass = reg
+            .create_pass(&entry.name, &PassOptions::new())
+            .expect("create builtin pass");
+        if !pass.is_composite() {
+            registered_leaf_total += 1;
+            let pkg = match entry.family.as_str() {
+                "canonicalize" | "cse" | "dce" | "fold_views" | "simplify_algebraic" => {
+                    "canonicalize/"
+                }
+                "specialize_shapes" => "shapes/",
+                "fold_weights" | "merge_weights" => "weights/",
+                "quantize" => "quantize/",
+                "fuse" | "fuse_attention" | "fuse_elementwise" | "fuse_gemm" | "fuse_norm" => {
+                    "fuse/"
+                }
+                "optimize_memory" => "memory/",
+                "shard_distributed" => "distributed/",
+                "schedule_loops" => "loops/",
+                "normalize_ir" | "verify_ir" => "normalize/",
+                other => panic!("unexpected leaf pass family `{other}` for `{}`", entry.name),
+            };
+            *expected_by_pkg.entry(pkg).or_default() += 1;
+        }
+    }
+
+    let mut table_leaf_total = 0usize;
+    let mut table_rows = 0usize;
+    let mut in_overview = false;
+    for line in passes_md.lines() {
+        let t = line.trim();
+        if t == "## Domain Overview" {
+            in_overview = true;
+            continue;
+        }
+        if in_overview && t == "---" {
+            break;
+        }
+        if in_overview && t.starts_with('|') {
+            let cols: Vec<&str> = t.split('|').map(str::trim).collect();
+            if cols.len() >= 5 && cols[1].parse::<usize>().is_ok() {
+                table_rows += 1;
+                let pkg = extract_backtick_tokens(cols[2])
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let count = if cols[4] == "—" || cols[4] == "-" {
+                    0
+                } else {
+                    cols[4]
+                        .parse::<usize>()
+                        .unwrap_or_else(|e| panic!("invalid leaf count `{}`: {e}", cols[4]))
+                };
+                let expected = expected_by_pkg.get(pkg.as_str()).copied().unwrap_or(0);
+                assert_eq!(
+                    count, expected,
+                    "Domain Overview leaf count mismatch for `{pkg}`"
+                );
+                table_leaf_total += count;
+            }
+        }
+    }
+    assert_eq!(table_rows, 11, "expected 11 rows in Domain Overview table");
+    assert_eq!(table_leaf_total, registered_leaf_total);
+
+    // 4. Verify every relative link in docs/PASSES.md and docs/DESIGN.md resolves.
+    let docs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    for (doc_name, content, min_links) in [
+        ("docs/PASSES.md", passes_md, 2usize),
+        ("docs/DESIGN.md", design_md, 6usize),
+    ] {
+        let links = extract_relative_md_links(content);
+        assert!(
+            links.len() >= min_links,
+            "expected >= {min_links} relative links in {doc_name}, found {}",
+            links.len()
+        );
+        for rel in links {
+            let resolved = docs_dir.join(&rel);
+            assert!(
+                resolved.exists(),
+                "broken relative link `{rel}` in {doc_name} (resolved: {})",
+                resolved.display()
+            );
+        }
+    }
+}
+
+fn extract_backtick_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('`') {
+        rest = &rest[start + 1..];
+        if let Some(end) = rest.find('`') {
+            out.push(rest[..end].to_string());
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn sample_option_value(raw: &str) -> String {
+    let first = raw.split('|').next().unwrap_or(raw).trim();
+    match first {
+        "val" | "N" => "1".to_string(),
+        "..." => "add".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn extract_relative_md_links(md: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = md;
+    while let Some(idx) = rest.find("](") {
+        rest = &rest[idx + 2..];
+        if let Some(end) = rest.find(')') {
+            let target = rest[..end].trim();
+            let path_part = target.split('#').next().unwrap_or("").trim();
+            if !path_part.is_empty()
+                && !path_part.starts_with("http://")
+                && !path_part.starts_with("https://")
+                && !path_part.starts_with("mailto:")
+            {
+                out.push(path_part.to_string());
+            }
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 #[test]
@@ -1381,4 +1640,293 @@ module @bad_comp {
         pm.run(&mut m).expect("run O3 with verify_strict");
         m.verify_strict().expect("verify_strict after O3");
     }
+}
+
+#[test]
+fn test_html_debugger_graph_grouping_ui_and_xss_invariants() {
+    use castforge::codegen::build_memory_plan;
+    use castforge::ir::viz::{
+        GraphJson, TimelineFrame, build_graph_json, render_json, render_timeline_html,
+    };
+    use std::collections::{BTreeSet, HashMap};
+
+    // 1. Multi-function module records function_name per node and emits zero cross-function edges
+    let multi_src = include_str!("../examples/call_and_sccp.mlir");
+    let multi_mod = parse_mlir(multi_src).expect("parse call_and_sccp");
+    let graph = build_graph_json(&multi_mod);
+    let fn_names: BTreeSet<&str> = graph
+        .nodes
+        .iter()
+        .map(|n| n.function_name.as_str())
+        .collect();
+    assert_eq!(
+        fn_names,
+        BTreeSet::from(["dead_helper", "main", "scale_and_bias"])
+    );
+    let node_fn: HashMap<&str, &str> = graph
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.function_name.as_str()))
+        .collect();
+    for edge in &graph.edges {
+        assert_eq!(
+            node_fn.get(edge.from.as_str()),
+            node_fn.get(edge.to.as_str()),
+            "edge {:?} crossed function boundary",
+            edge
+        );
+    }
+
+    // `render_json` preserves all existing fields plus `function_name`
+    let json_txt = render_json(&multi_mod);
+    for key in [
+        "\"id\"",
+        "\"label\"",
+        "\"op_name\"",
+        "\"category\"",
+        "\"result_type\"",
+        "\"attributes\"",
+        "\"function_name\"",
+    ] {
+        assert!(json_txt.contains(key), "render_json missing {key}");
+    }
+
+    // 2. Multi-step timeline with XSS payload in diff & pass name keeps single </script> tag
+    let xss_before = r#"
+module @xss_diff {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %y = stablehlo.add %x, %x {note = "</script><img src=x>"} : tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#;
+    let xss_after = r#"
+module @xss_diff {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %y = stablehlo.multiply %x, %x {note = "</script><svg onload=alert(1)>"} : tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#;
+    let m0 = parse_mlir(xss_before).expect("parse xss_before");
+    let m1 = parse_mlir(xss_after).expect("parse xss_after");
+    let frames = vec![
+        TimelineFrame {
+            step_index: 0,
+            pass_name: "Initial IR".to_string(),
+            changed: false,
+            ops_removed: 0,
+            ops_modified: 0,
+            ops_created: 0,
+            mlir_text: print_mlir(&m0),
+            graph: build_graph_json(&m0),
+            memory_plan: build_memory_plan(&m0),
+        },
+        TimelineFrame {
+            step_index: 1,
+            pass_name: "</script><b>rewrite</b>".to_string(),
+            changed: true,
+            ops_removed: 1,
+            ops_modified: 0,
+            ops_created: 1,
+            mlir_text: print_mlir(&m1),
+            graph: build_graph_json(&m1),
+            memory_plan: build_memory_plan(&m1),
+        },
+        TimelineFrame {
+            step_index: 2,
+            pass_name: "empty-step".to_string(),
+            changed: true,
+            ops_removed: 2,
+            ops_modified: 0,
+            ops_created: 0,
+            mlir_text: "module @empty {}".to_string(),
+            graph: GraphJson {
+                module_name: Some("empty".to_string()),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            memory_plan: Default::default(),
+        },
+    ];
+
+    let html = render_timeline_html(&frames);
+    let html_repeat = render_timeline_html(&frames);
+    assert_eq!(
+        html, html_repeat,
+        "render_timeline_html must be deterministic"
+    );
+    assert_eq!(html.matches("</script>").count(), 1);
+
+    // 3. Key HTML, CSS, and JS invariants
+    for needle in [
+        "legend-swatch",
+        "cat-arg",
+        "cat-constant",
+        "cat-shape",
+        "cat-quant",
+        "cat-composite",
+        "cat-return",
+        "cat-compute",
+        "fn-section",
+        "empty-state",
+        "diffToggleBtn",
+        "mlir_diff",
+        "resetInspector()",
+        "max-height: 240px",
+        "@media (max-width: 1024px)",
+        "<nav ",
+        "<main ",
+        "<aside ",
+        "<h2 class=\"pane-header\">",
+        "id=\"sidebarList\"",
+        "id=\"canvasContent\"",
+        "document.createElement('button')",
+        "btn.type = 'button'",
+        "card.type = 'button'",
+        "hadSidebarFocus && activeBtn",
+        "role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"",
+        "id=\"inspector\" aria-live=\"polite\"",
+        "--border-interactive: #64748b",
+        "overflow-wrap: anywhere",
+        "<pre id=\"mlirCode\" tabindex=\"0\"></pre>",
+        "active.id === 'mlirCode'",
+        "aria-pressed",
+        "prevBtn.disabled",
+        "nextBtn.disabled",
+        "if (incoming.length > 0)",
+    ] {
+        assert!(html.contains(needle), "rendered HTML missing `{needle}`");
+    }
+
+    // 4. Zero-frame timeline stays valid and safe
+    let empty_html = render_timeline_html(&[]);
+    assert_eq!(empty_html.matches("</script>").count(), 1);
+    assert!(empty_html.contains("FRAMES.length > 0"));
+    assert!(empty_html.contains("No timeline frames."));
+}
+
+#[test]
+fn test_strict_pass_option_parsing_and_dim_bindings() {
+    let reg = PassRegistry::with_builtin_passes();
+
+    // Invalid numeric values in family, leaf, and lowering passes
+    for (spec, expected_pass, expected_key) in [
+        ("quantize(bits=four)", "quantize", "bits"),
+        (
+            "quantize(salient_ratio=not_a_float)",
+            "quantize",
+            "salient_ratio",
+        ),
+        ("quantize-weights(bits=999)", "quantize-weights", "bits"),
+        ("tile-loops(tile_m=abc)", "tile-loops", "tile_m"),
+        (
+            "schedule-loops(mma_tile=16xabcx16)",
+            "schedule-loops",
+            "mma_tile",
+        ),
+        (
+            "lower-tensor-cores(mma_tile=16x16)",
+            "lower-tensor-cores",
+            "mma_tile",
+        ),
+        ("specialize-shapes(batch=abc)", "specialize-shapes", "batch"),
+        (
+            "specialize-shapes(dim.B=four)",
+            "specialize-shapes",
+            "dim.B",
+        ),
+        ("O3(default=abc)", "O3", "default"),
+        ("O3(dim.B=four)", "O3", "dim.B"),
+    ] {
+        let err = PassManager::from_pipeline_str(&reg, spec)
+            .err()
+            .unwrap_or_else(|| panic!("expected error for `{spec}`"))
+            .to_string();
+        assert!(
+            err.contains(expected_pass) && err.contains(expected_key),
+            "unexpected error for `{spec}`: {err}"
+        );
+    }
+
+    // Invalid boolean values must not fall back to defaults
+    for (spec, expected_pass, expected_key) in [
+        ("quantize(awq_salient=flase)", "quantize", "awq_salient"),
+        ("dce(symbols=maybe)", "dce", "symbols"),
+        ("cse(gvn=nope)", "cse", "gvn"),
+        (
+            "canonicalize(min_memory=flase)",
+            "canonicalize",
+            "min_memory",
+        ),
+        ("sanitize-numerics(all=invalid)", "sanitize-numerics", "all"),
+        ("permute-loops(collapse=tru)", "permute-loops", "collapse"),
+    ] {
+        let err = PassManager::from_pipeline_str(&reg, spec)
+            .err()
+            .unwrap_or_else(|| panic!("expected bool error for `{spec}`"))
+            .to_string();
+        assert!(
+            err.contains(expected_pass) && err.contains(expected_key),
+            "unexpected bool error for `{spec}`: {err}"
+        );
+    }
+
+    // Invalid enum value for lower-mixed-precision
+    let bad_mp = PassManager::from_pipeline_str(&reg, "lower-mixed-precision(dtype=fp8)")
+        .err()
+        .expect("invalid mixed precision dtype")
+        .to_string();
+    assert!(bad_mp.contains("lower-mixed-precision") && bad_mp.contains("dtype"));
+
+    // Arbitrary integer keys on O3 and specialize-shapes must fail without dim. prefix
+    for spec in [
+        "O3(bits=8)",
+        "O3(B=4)",
+        "specialize-shapes(bits=8)",
+        "O3(dim.=4)",
+    ] {
+        let err = PassManager::from_pipeline_str(&reg, spec)
+            .err()
+            .unwrap_or_else(|| panic!("expected unrecognized option for `{spec}`"))
+            .to_string();
+        assert!(
+            err.contains("unrecognized option"),
+            "unexpected error for `{spec}`: {err}"
+        );
+    }
+
+    // Valid booleans (true/false/1/0/yes/no, case-insensitive) and dim.<name>=<int> succeed
+    for spec in [
+        "quantize(bits=4,awq_salient=YES,mxfp8=NO)",
+        "dce(symbols=0)",
+        "cse(gvn=false,licm=true,hoist=1)",
+        "O3(default=2,dim.B=4,dim.T=16)",
+        "specialize-shapes(default=1,dim.B=8)",
+        "lower-mixed-precision(dtype=BF16)",
+        "schedule-loops(tile=16x16x16)",
+        "schedule-loops(tile=32)",
+    ] {
+        PassManager::from_pipeline_str(&reg, spec)
+            .unwrap_or_else(|e| panic!("expected `{spec}` to succeed, got: {e}"));
+    }
+
+    // Co-supplied aliases report a conflict error instead of unrecognized option
+    let alias_err = PassManager::from_pipeline_str(&reg, "cse(hoist_constants=true,hoist=true)")
+        .err()
+        .expect("co-supplied aliases must fail");
+    let alias_msg = format!("{alias_err:#}");
+    assert!(
+        alias_msg.contains("conflicting option aliases"),
+        "expected alias conflict message, got: {alias_msg}"
+    );
+
+    // Non-positive symbolic dim bindings must fail
+    let dim_err = PassManager::from_pipeline_str(&reg, "specialize-shapes(dim.B=0)")
+        .err()
+        .expect("dim.B=0 must fail");
+    assert!(
+        format!("{dim_err:#}").contains("must be positive"),
+        "expected positive dim error, got: {dim_err:#}"
+    );
 }

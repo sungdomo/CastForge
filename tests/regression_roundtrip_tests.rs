@@ -539,3 +539,32 @@ module @scalar_loss {
     assert!(ad_res.changed);
     assert!(print_mlir(&ad_mod).contains("-> tensor<2x2xf32>"));
 }
+
+#[test]
+fn test_diff_mlir_strings_large_bounded_memory() {
+    use std::fmt::Write as _;
+
+    fn gen_large_mlir(n: usize, tag: &str) -> String {
+        let mut s = String::new();
+        s.push_str("module {\n");
+        s.push_str("  func.func @main(%arg0: tensor<1xf32>) -> tensor<1xf32> {\n");
+        let _ = writeln!(s, "    %v0 = stablehlo.{tag} %arg0 : tensor<1xf32>");
+        for i in 1..n {
+            let _ = writeln!(s, "    %v{i} = stablehlo.abs %v{} : tensor<1xf32>", i - 1);
+        }
+        let _ = writeln!(s, "    %vend = stablehlo.{tag} %v{} : tensor<1xf32>", n - 1);
+        s.push_str("    func.return %vend : tensor<1xf32>\n  }\n}\n");
+        s
+    }
+
+    let before = gen_large_mlir(10_000, "negate");
+    let after = gen_large_mlir(10_000, "abs");
+    let diff = castforge::ir::diff_mlir_strings(&before, &after);
+
+    assert!(diff.starts_with("--- a/module.mlir\n+++ b/module.mlir\n"));
+    assert!(diff.contains("-     %v0 = stablehlo.negate %arg0 : tensor<1xf32>\n"));
+    assert!(diff.contains("+     %v0 = stablehlo.abs %arg0 : tensor<1xf32>\n"));
+    assert!(diff.contains("-     %vend = stablehlo.negate %v9999 : tensor<1xf32>\n"));
+    assert!(diff.contains("+     %vend = stablehlo.abs %v9999 : tensor<1xf32>\n"));
+    assert!(diff.ends_with("// Summary: -2 removed / +2 added lines\n"));
+}

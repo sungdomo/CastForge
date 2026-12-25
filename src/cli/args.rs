@@ -24,11 +24,11 @@ pub enum Commands {
         input: Option<PathBuf>,
 
         /// Comma- or pipe-separated pass pipeline (e.g. "fold-views | cse | dce")
-        #[arg(short = 'p', long = "passes")]
+        #[arg(short = 'p', long = "passes", conflicts_with = "config")]
         passes: Option<String>,
 
         /// Path to TOML pipeline configuration file
-        #[arg(short = 'c', long = "config")]
+        #[arg(short = 'c', long = "config", conflicts_with = "passes")]
         config: Option<PathBuf>,
 
         /// Output MLIR file path (defaults to stdout)
@@ -78,8 +78,67 @@ pub enum Commands {
         bisect: bool,
 
         /// Maximum allowed absolute difference when --verify-numerics or --bisect is enabled
-        #[arg(long = "tolerance", default_value_t = 1e-4)]
+        #[arg(long = "tolerance", default_value_t = 1e-4, allow_hyphen_values = true)]
         tolerance: f32,
+
+        /// Print IR to stderr before the specified pass(es) (comma-separated or repeatable)
+        #[arg(long = "print-ir-before", value_name = "PASS", value_delimiter = ',')]
+        print_ir_before: Vec<String>,
+
+        /// Print IR to stderr before every executed pass
+        #[arg(long = "print-ir-before-all")]
+        print_ir_before_all: bool,
+
+        /// Print IR to stderr after the specified pass(es) (comma-separated or repeatable)
+        #[arg(long = "print-ir-after", value_name = "PASS", value_delimiter = ',')]
+        print_ir_after: Vec<String>,
+
+        /// Print IR to stderr after every executed pass
+        #[arg(long = "print-ir-after-all")]
+        print_ir_after_all: bool,
+
+        /// Print IR to stderr only after passes that modify the IR
+        #[arg(long = "print-ir-after-change")]
+        print_ir_after_change: bool,
+
+        /// Print a per-pass execution timing table to stderr
+        #[arg(long = "pass-timing")]
+        pass_timing: bool,
+
+        /// Write structured per-pass PassTelemetry JSON to the specified file path
+        #[arg(long = "telemetry-json", value_name = "PATH")]
+        telemetry_json: Option<PathBuf>,
+
+        /// Run strict IR verification after each pass (--verify-each=false to disable)
+        #[arg(
+            long = "verify-each",
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        verify_each: Option<bool>,
+
+        /// Fail before execution if any configured pass has tier `hint` or `simulation`
+        #[arg(long = "strict-rewrites")]
+        strict_rewrites: bool,
+
+        /// Absolute tolerance when --verify-numerics or --bisect is enabled (defaults to
+        /// --tolerance)
+        #[arg(long = "atol", allow_hyphen_values = true)]
+        atol: Option<f32>,
+
+        /// Relative tolerance when --verify-numerics or --bisect is enabled (defaults to 0.0)
+        #[arg(long = "rtol", allow_hyphen_values = true)]
+        rtol: Option<f32>,
+
+        /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
+        /// overriding synthetic inputs
+        #[arg(long = "inputs")]
+        inputs: Option<String>,
+
+        /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
+        /// inputs
+        #[arg(long = "input-file")]
+        input_files: Vec<PathBuf>,
     },
 
     /// Execute an MLIR module directly in the reference interpreter and verify/print outputs
@@ -99,17 +158,31 @@ pub enum Commands {
         #[arg(long = "func")]
         func: Option<String>,
 
-        /// Optional explicit input tensors (`"v1,v2;v3,v4"`), overriding synthetic inputs
+        /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
+        /// overriding synthetic inputs
         #[arg(long = "inputs")]
         inputs: Option<String>,
+
+        /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
+        /// inputs
+        #[arg(long = "input-file")]
+        input_files: Vec<PathBuf>,
 
         /// Bisect the pass pipeline step-by-step to pinpoint numerical drift
         #[arg(long = "bisect")]
         bisect: bool,
 
         /// Numerical verification tolerance when -p/--passes or --bisect is used
-        #[arg(long = "tolerance", default_value_t = 1e-4)]
+        #[arg(long = "tolerance", default_value_t = 1e-4, allow_hyphen_values = true)]
         tolerance: f32,
+
+        /// Absolute tolerance when -p/--passes or --bisect is used (defaults to --tolerance)
+        #[arg(long = "atol", allow_hyphen_values = true)]
+        atol: Option<f32>,
+
+        /// Relative tolerance when -p/--passes or --bisect is used (defaults to 0.0)
+        #[arg(long = "rtol", allow_hyphen_values = true)]
+        rtol: Option<f32>,
 
         /// Emit evaluation outputs and verification metrics as JSON
         #[arg(long = "json")]
@@ -213,9 +286,9 @@ pub enum Commands {
         #[arg(long = "vectorize", num_args = 0..=1, default_missing_value = "true")]
         vectorize: Option<bool>,
 
-        /// Register micro-kernel Unroll-and-Jam tile size (0 = disabled, e.g. 2 for 2x2)
+        /// Register micro-kernel Unroll-and-Jam tile size (0 = disabled, N for NxN, or MxN)
         #[arg(long = "reg-tile")]
-        reg_tile: Option<usize>,
+        reg_tile: Option<String>,
 
         /// Collapse/coalesce nested 2D loops into 1D loops
         #[arg(long = "collapse-loops", num_args = 0..=1, default_missing_value = "true")]
@@ -252,6 +325,10 @@ pub enum Commands {
         /// Optional hardware architecture profile (e.g. x86_64-avx2, apple-m-series, cuda-sm80)
         #[arg(long = "arch")]
         arch: Option<String>,
+
+        /// Fail before execution if any configured pass has tier `hint` or `simulation`
+        #[arg(long = "strict-rewrites")]
+        strict_rewrites: bool,
     },
 
     /// Compile and benchmark generated Rust/C99 code natively on the host CPU with numeric check
@@ -359,6 +436,10 @@ pub enum Commands {
         #[arg(long = "bench-jit")]
         bench_jit: bool,
 
+        /// Fall back to the analytical Roofline winner if all --bench-jit candidates fail
+        #[arg(long = "allow-analytical-fallback")]
+        allow_analytical_fallback: bool,
+
         /// Optional hardware architecture Roofline preset (e.g. x86_64-avx512, nvidia-hopper)
         #[arg(long = "arch")]
         arch: Option<String>,
@@ -367,9 +448,14 @@ pub enum Commands {
         #[arg(long = "json")]
         json: bool,
 
-        /// Optional output file path to write the schedule-stamped MLIR module (or JSON if --json)
+        /// Optional output file path for the schedule-stamped MLIR module (always MLIR, even
+        /// with --json; use --report-out to write the ASCII or JSON report to a file)
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
+
+        /// Optional output file path for the ASCII table or JSON report (defaults to stdout)
+        #[arg(long = "report-out")]
+        report_out: Option<PathBuf>,
     },
 
     /// Compute a unified MLIR diff between two files or before vs. after a pass pipeline
@@ -505,8 +591,12 @@ pub enum Commands {
 
     /// List all registered transformation and optimization passes (from `config/passes.toml`)
     ListPasses {
-        /// Optional substring filter to match pass names, families, options, or descriptions
+        /// Optional substring filter to match pass names, families, tiers, options, or descriptions
         filter: Option<String>,
+
+        /// Filter passes by execution tier: rewrite, hint, simulation, or preset
+        #[arg(long = "tier")]
+        tier: Option<String>,
 
         /// Display composite pass hierarchy (`child_passes`) as a tree
         #[arg(short = 't', long = "tree")]

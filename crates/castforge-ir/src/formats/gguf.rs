@@ -13,6 +13,9 @@ use std::path::Path;
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const GGUF_DEFAULT_ALIGNMENT: usize = 32;
 
+/// Maximum aggregate decoded elements allowed across all tensors in a single GGUF import.
+pub const MAX_GGUF_TOTAL_ELEMENTS: usize = crate::MAX_INLINE_DENSE_ELEMENTS;
+
 /// GGML tensor element encoding supported by the GGUF reader/writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GgmlType {
@@ -40,6 +43,7 @@ impl GgmlType {
 struct GgufTensorInfo {
     name: String,
     shape: Vec<i64>,
+    num_elems: usize,
     ggml_type: GgmlType,
     offset: usize,
 }
@@ -94,6 +98,7 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
     }
 
     let mut infos = Vec::with_capacity(tensor_count);
+    let mut total_elems = 0usize;
     for _ in 0..tensor_count {
         let name = read_gguf_string(bytes, &mut cursor)?;
         let n_dims_u32 = read_u32(bytes, &mut cursor)?;
@@ -117,6 +122,15 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
             }
             raw_dims.push(di);
         }
+        total_elems = total_elems
+            .checked_add(checked_elems)
+            .ok_or_else(|| anyhow!("GGUF aggregate tensor element count overflow"))?;
+        if total_elems > MAX_GGUF_TOTAL_ELEMENTS {
+            bail!(
+                "GGUF aggregate decoded elements ({total_elems}) exceed safety limit \
+                 ({MAX_GGUF_TOTAL_ELEMENTS})"
+            );
+        }
         // GGUF stores dimensions inner-most first; reverse into row-major [M, N]
         raw_dims.reverse();
         if raw_dims.is_empty() {
@@ -128,6 +142,7 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
         infos.push(GgufTensorInfo {
             name,
             shape: raw_dims,
+            num_elems: checked_elems,
             ggml_type,
             offset,
         });
@@ -136,18 +151,24 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
     let data_base = cursor
         .checked_next_multiple_of(alignment)
         .ok_or_else(|| anyhow!("GGUF alignment overflow"))?;
-    let mut decoded_tensors: Vec<(GgufTensorInfo, Vec<f32>)> = Vec::with_capacity(infos.len());
-    for info in infos {
-        let mut num_elems: usize = 1;
-        for &d in &info.shape {
-            num_elems = num_elems
-                .checked_mul(d.max(1) as usize)
-                .ok_or_else(|| anyhow!("GGUF tensor `{}` element count overflow", info.name))?;
-        }
+    let mut tensor_starts = Vec::with_capacity(infos.len());
+    let mut byte_ranges = Vec::with_capacity(infos.len());
+    for info in &infos {
         let start = data_base
             .checked_add(info.offset)
             .ok_or_else(|| anyhow!("GGUF tensor `{}` offset overflow", info.name))?;
-        let vals = decode_ggml_tensor(bytes, start, num_elems, info.ggml_type)?;
+        let byte_len = ggml_tensor_byte_len(info.num_elems, info.ggml_type)?;
+        let end = checked_gguf_end(start, byte_len)?;
+        if start < end {
+            byte_ranges.push((start, end, info.name.as_str()));
+        }
+        tensor_starts.push(start);
+    }
+    check_no_overlapping_gguf_ranges(&mut byte_ranges)?;
+
+    let mut decoded_tensors: Vec<(GgufTensorInfo, Vec<f32>)> = Vec::with_capacity(infos.len());
+    for (info, start) in infos.into_iter().zip(tensor_starts) {
+        let vals = decode_ggml_tensor(bytes, start, info.num_elems, info.ggml_type)?;
         decoded_tensors.push((info, vals));
     }
 
@@ -541,18 +562,53 @@ fn checked_gguf_end(start: usize, byte_len: usize) -> Result<usize> {
         .ok_or_else(|| anyhow!("GGUF tensor slice end overflows usize"))
 }
 
+fn ggml_tensor_byte_len(num_elems: usize, ggml_type: GgmlType) -> Result<usize> {
+    match ggml_type {
+        GgmlType::F32 => num_elems
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("GGUF F32 tensor byte length overflow")),
+        GgmlType::F16 => num_elems
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("GGUF F16 tensor byte length overflow")),
+        GgmlType::BF16 => num_elems
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("GGUF BF16 tensor byte length overflow")),
+        GgmlType::Q4_0 => num_elems
+            .div_ceil(32)
+            .checked_mul(18)
+            .ok_or_else(|| anyhow!("GGUF Q4_0 tensor byte length overflow")),
+        GgmlType::Q8_0 => num_elems
+            .div_ceil(32)
+            .checked_mul(34)
+            .ok_or_else(|| anyhow!("GGUF Q8_0 tensor byte length overflow")),
+    }
+}
+
+fn check_no_overlapping_gguf_ranges(ranges: &mut [(usize, usize, &str)]) -> Result<()> {
+    ranges.sort_unstable_by_key(|(s, e, _)| (*s, *e));
+    for pair in ranges.windows(2) {
+        let (_, prev_end, prev_name) = pair[0];
+        let (curr_start, curr_end, curr_name) = pair[1];
+        if prev_end > curr_start {
+            bail!(
+                "Overlapping GGUF tensor data range [{curr_start}, {curr_end}) for tensor \
+                 `{curr_name}` overlaps `{prev_name}`"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn decode_ggml_tensor(
     bytes: &[u8],
     start: usize,
     num_elems: usize,
     ggml_type: GgmlType,
 ) -> Result<Vec<f32>> {
+    let byte_len = ggml_tensor_byte_len(num_elems, ggml_type)?;
+    let end = checked_gguf_end(start, byte_len)?;
     match ggml_type {
         GgmlType::F32 => {
-            let byte_len = num_elems
-                .checked_mul(4)
-                .ok_or_else(|| anyhow!("GGUF F32 tensor byte length overflow"))?;
-            let end = checked_gguf_end(start, byte_len)?;
             let raw = bytes
                 .get(start..end)
                 .ok_or_else(|| anyhow!("GGUF F32 tensor data out of bounds"))?;
@@ -564,10 +620,6 @@ fn decode_ggml_tensor(
                 .collect())
         }
         GgmlType::F16 => {
-            let byte_len = num_elems
-                .checked_mul(2)
-                .ok_or_else(|| anyhow!("GGUF F16 tensor byte length overflow"))?;
-            let end = checked_gguf_end(start, byte_len)?;
             let raw = bytes
                 .get(start..end)
                 .ok_or_else(|| anyhow!("GGUF F16 tensor data out of bounds"))?;
@@ -579,10 +631,6 @@ fn decode_ggml_tensor(
                 .collect())
         }
         GgmlType::BF16 => {
-            let byte_len = num_elems
-                .checked_mul(2)
-                .ok_or_else(|| anyhow!("GGUF BF16 tensor byte length overflow"))?;
-            let end = checked_gguf_end(start, byte_len)?;
             let raw = bytes
                 .get(start..end)
                 .ok_or_else(|| anyhow!("GGUF BF16 tensor data out of bounds"))?;
@@ -595,11 +643,6 @@ fn decode_ggml_tensor(
         }
         GgmlType::Q4_0 => {
             // Q4_0 block: 2-byte f16 scale + 16 packed nibble-pair bytes = 18 bytes per 32 elems
-            let blocks = num_elems.div_ceil(32);
-            let byte_len = blocks
-                .checked_mul(18)
-                .ok_or_else(|| anyhow!("GGUF Q4_0 tensor byte length overflow"))?;
-            let end = checked_gguf_end(start, byte_len)?;
             let raw = bytes
                 .get(start..end)
                 .ok_or_else(|| anyhow!("GGUF Q4_0 tensor data out of bounds"))?;
@@ -621,11 +664,6 @@ fn decode_ggml_tensor(
         }
         GgmlType::Q8_0 => {
             // Q8_0 block: 2-byte f16 scale + 32 x i8 quants = 34 bytes per 32 elements
-            let blocks = num_elems.div_ceil(32);
-            let byte_len = blocks
-                .checked_mul(34)
-                .ok_or_else(|| anyhow!("GGUF Q8_0 tensor byte length overflow"))?;
-            let end = checked_gguf_end(start, byte_len)?;
             let raw = bytes
                 .get(start..end)
                 .ok_or_else(|| anyhow!("GGUF Q8_0 tensor data out of bounds"))?;
@@ -641,5 +679,144 @@ fn decode_ggml_tensor(
             let _ = DType::F32;
             Ok(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_gguf_v3(tensors: &[(&str, &[u64], GgmlType, u64)], payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        for &(name, dims, ggml_type, offset) in tensors {
+            write_gguf_string(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&(ggml_type as u32).to_le_bytes());
+            buf.extend_from_slice(&offset.to_le_bytes());
+        }
+        let aligned = buf.len().div_ceil(GGUF_DEFAULT_ALIGNMENT) * GGUF_DEFAULT_ALIGNMENT;
+        buf.resize(aligned, 0);
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    #[test]
+    fn rejects_identical_overlapping_q4_0_offsets() {
+        let names: Vec<String> = (0..256).map(|i| format!("t{i}")).collect();
+        let specs: Vec<(&str, &[u64], GgmlType, u64)> = names
+            .iter()
+            .map(|n| (n.as_str(), &[1024u64][..], GgmlType::Q4_0, 0u64))
+            .collect();
+        let mut block = Vec::with_capacity(18);
+        block.extend_from_slice(&0x3C00u16.to_le_bytes());
+        block.extend_from_slice(&[0x97u8; 16]);
+        let mut payload = Vec::with_capacity(block.len() * 32);
+        for _ in 0..32 {
+            payload.extend_from_slice(&block);
+        }
+        let gguf = build_gguf_v3(&specs, &payload);
+        let err = import_gguf_bytes(&gguf).expect_err("overlapping Q4_0 offsets must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Overlapping GGUF tensor data range"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn rejects_partially_overlapping_offsets_in_any_order() {
+        let payload = vec![0u8; 64];
+        // Ordered partial overlap: [0, 16) and [8, 24)
+        let gguf_fwd = build_gguf_v3(
+            &[("a", &[4], GgmlType::F32, 0), ("b", &[4], GgmlType::F32, 8)],
+            &payload,
+        );
+        let err = import_gguf_bytes(&gguf_fwd).expect_err("partial overlap must fail");
+        assert!(
+            err.to_string()
+                .contains("Overlapping GGUF tensor data range")
+        );
+
+        // Reverse-ordered unaligned partial overlap: [13, 29) and [3, 19)
+        let gguf_rev = build_gguf_v3(
+            &[
+                ("b", &[4], GgmlType::F32, 13),
+                ("a", &[4], GgmlType::F32, 3),
+            ],
+            &payload,
+        );
+        let err = import_gguf_bytes(&gguf_rev).expect_err("reverse partial overlap must fail");
+        assert!(
+            err.to_string()
+                .contains("Overlapping GGUF tensor data range")
+        );
+    }
+
+    #[test]
+    fn rejects_aggregate_decoded_element_budget_exceeded() {
+        // Two disjoint F32 tensors whose individual counts are valid, but sum exceeds budget.
+        let half_plus_one = (MAX_GGUF_TOTAL_ELEMENTS / 2 + 1) as u64;
+        let second_offset = half_plus_one * 4;
+        let gguf = build_gguf_v3(
+            &[
+                ("w0", &[half_plus_one], GgmlType::F32, 0),
+                ("w1", &[half_plus_one], GgmlType::F32, second_offset),
+            ],
+            &[],
+        );
+        let err = import_gguf_bytes(&gguf).expect_err("exceeding aggregate budget must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("aggregate decoded elements"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn accepts_valid_non_overlapping_and_adjacent_tensors() {
+        let mut payload = Vec::new();
+        for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        // Adjacent non-overlapping ranges: [0, 16) and [16, 32)
+        let gguf = build_gguf_v3(
+            &[
+                ("w0", &[4], GgmlType::F32, 0),
+                ("w1", &[4], GgmlType::F32, 16),
+            ],
+            &payload,
+        );
+        let module = import_gguf_bytes(&gguf).expect("valid non-overlapping GGUF should import");
+        assert_eq!(module.tensor_store.len(), 2);
+
+        // Roundtrip through export_gguf_bytes must also succeed.
+        let exported = export_gguf_bytes(&module);
+        let reimported = import_gguf_bytes(&exported).expect("re-import exported GGUF");
+        assert_eq!(reimported.tensor_store.len(), 2);
+    }
+
+    #[test]
+    fn handles_zero_length_and_offset_overflow_safely() {
+        assert_eq!(
+            ggml_tensor_byte_len(0, GgmlType::F32).expect("zero f32 len"),
+            0
+        );
+        assert_eq!(
+            ggml_tensor_byte_len(0, GgmlType::Q4_0).expect("zero q4_0 len"),
+            0
+        );
+        let mut empty_ranges: Vec<(usize, usize, &str)> = Vec::new();
+        check_no_overlapping_gguf_ranges(&mut empty_ranges).expect("empty ranges ok");
+
+        // Offset overflow: data_base + u64::MAX overflows usize.
+        let gguf_overflow = build_gguf_v3(&[("bad", &[4], GgmlType::F32, u64::MAX)], &[]);
+        assert!(import_gguf_bytes(&gguf_overflow).is_err());
     }
 }

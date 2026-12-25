@@ -187,18 +187,57 @@ impl AsymK16V8Codec {
     }
 
     /// Decodes an [`EncodedAsymKvPage`] back into `(k_f32, v_f32)`.
-    pub fn decode(encoded: &EncodedAsymKvPage) -> (Vec<f32>, Vec<f32>) {
+    pub fn decode(encoded: &EncodedAsymKvPage) -> Result<(Vec<f32>, Vec<f32>)> {
+        let head_stride = encoded.head_dim;
+        let tok_stride = encoded
+            .num_kv_heads
+            .checked_mul(head_stride)
+            .ok_or_else(|| {
+                anyhow::anyhow!("AsymK16V8Codec::decode dimension overflow in tok_stride")
+            })?;
+        let page_stride = encoded.page_tokens.checked_mul(tok_stride).ok_or_else(|| {
+            anyhow::anyhow!("AsymK16V8Codec::decode dimension overflow in page_stride")
+        })?;
+        let expected = encoded.num_pages.checked_mul(page_stride).ok_or_else(|| {
+            anyhow::anyhow!("AsymK16V8Codec::decode dimension overflow in total elements")
+        })?;
+        if expected == 0
+            || encoded.k_fp16_bits.len() != expected
+            || encoded.v_int8_codes.len() != expected
+        {
+            anyhow::bail!(
+                "AsymK16V8Codec::decode shape mismatch: expected {expected} elems, \
+                 got k={} v={}",
+                encoded.k_fp16_bits.len(),
+                encoded.v_int8_codes.len()
+            );
+        }
+
+        let expected_scales = match encoded.scope {
+            KvScaleScope::PerTensor => 1,
+            KvScaleScope::PerLayerHead => encoded.num_kv_heads,
+            KvScaleScope::PerPageHead => encoded
+                .num_pages
+                .checked_mul(encoded.num_kv_heads)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("AsymK16V8Codec::decode dimension overflow in v_scales")
+                })?,
+        };
+        if encoded.v_scales.len() != expected_scales {
+            anyhow::bail!(
+                "AsymK16V8Codec::decode v_scales length mismatch for {:?}: \
+                 expected {expected_scales}, got {}",
+                encoded.scope,
+                encoded.v_scales.len()
+            );
+        }
+
         let k_f32: Vec<f32> = encoded
             .k_fp16_bits
             .iter()
             .map(|&bits| f16_bits_to_f32(bits))
             .collect();
-        let total = encoded.v_int8_codes.len();
-        let mut v_f32 = vec![0.0f32; total];
-
-        let head_stride = encoded.head_dim;
-        let tok_stride = encoded.num_kv_heads * head_stride;
-        let page_stride = encoded.page_tokens * tok_stride;
+        let mut v_f32 = vec![0.0f32; expected];
 
         for p in 0..encoded.num_pages {
             for t in 0..encoded.page_tokens {
@@ -215,7 +254,7 @@ impl AsymK16V8Codec {
                 }
             }
         }
-        (k_f32, v_f32)
+        Ok((k_f32, v_f32))
     }
 }
 
@@ -305,9 +344,30 @@ pub struct CacheGenCdfCodec {
     pub max_bins: usize,
 }
 
+fn validate_cdf(cdf: &[u16]) -> Result<()> {
+    let max_len = CacheGenCdfCodec::MAX_BINS_SUPPORTED + 1;
+    if cdf.len() < 2 || cdf.len() > max_len {
+        anyhow::bail!(
+            "CacheGenCdfCodec invalid CDF length {}: expected 2..={max_len}",
+            cdf.len()
+        );
+    }
+    if cdf[0] != 0 {
+        anyhow::bail!(
+            "CacheGenCdfCodec invalid CDF: cdf[0] must be 0, got {}",
+            cdf[0]
+        );
+    }
+    if !cdf.windows(2).all(|w| w[0] < w[1]) {
+        anyhow::bail!("CacheGenCdfCodec invalid CDF: entries must be strictly monotonic");
+    }
+    Ok(())
+}
+
 impl CacheGenCdfCodec {
     pub const MAX_BINS_SUPPORTED: usize = 64;
     pub const PRECISION_BITS: u32 = 16;
+    pub const MAX_DECODE_TOKENS: usize = 16 * 1024 * 1024;
 
     pub fn new(max_bins: usize) -> Self {
         Self {
@@ -339,7 +399,9 @@ impl CacheGenCdfCodec {
     }
 
     /// Encodes `symbols` (`0..max_bins`) into a compact byte stream using 16-bit arithmetic coding.
-    pub fn encode_channel(&self, cdf: &[u16], symbols: &[u8]) -> Vec<u8> {
+    pub fn encode_channel(&self, cdf: &[u16], symbols: &[u8]) -> Result<Vec<u8>> {
+        validate_cdf(cdf)?;
+
         struct BitWriter {
             out_bytes: Vec<u8>,
             cur_byte: u8,
@@ -365,7 +427,7 @@ impl CacheGenCdfCodec {
             }
         }
 
-        let max_sym = cdf.len().saturating_sub(2);
+        let max_sym = cdf.len() - 2;
         let mut low: u32 = 0;
         let mut high: u32 = 0xFFFF_FFFF;
         let mut pending_bits: u64 = 0;
@@ -377,7 +439,15 @@ impl CacheGenCdfCodec {
 
         for &raw_sym in symbols {
             let sym = (raw_sym as usize).min(max_sym);
-            let span = (high as u64) - (low as u64) + 1;
+            let span = (high as u64)
+                .checked_sub(low as u64)
+                .map(|d| d + 1)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "CacheGenCdfCodec::encode_channel arithmetic underflow: \
+                         high ({high}) < low ({low})"
+                    )
+                })?;
             let c_low = cdf[sym] as u64;
             let c_high = if sym == max_sym {
                 0x10000u64
@@ -418,12 +488,35 @@ impl CacheGenCdfCodec {
             writer.cur_byte <<= 8 - writer.bit_count;
             writer.out_bytes.push(writer.cur_byte);
         }
-        writer.out_bytes
+        Ok(writer.out_bytes)
     }
 
     /// Decodes `num_tokens` quantized symbols from an arithmetic-coded `bitstream`.
-    pub fn decode_channel(&self, cdf: &[u16], bitstream: &[u8], num_tokens: usize) -> Vec<u8> {
-        let max_sym = cdf.len().saturating_sub(2);
+    pub fn decode_channel(
+        &self,
+        cdf: &[u16],
+        bitstream: &[u8],
+        num_tokens: usize,
+    ) -> Result<Vec<u8>> {
+        validate_cdf(cdf)?;
+        if num_tokens == 0 {
+            return Ok(Vec::new());
+        }
+        if num_tokens > Self::MAX_DECODE_TOKENS {
+            anyhow::bail!(
+                "CacheGenCdfCodec::decode_channel num_tokens ({num_tokens}) exceeds maximum ({})",
+                Self::MAX_DECODE_TOKENS
+            );
+        }
+
+        let mut decoded = Vec::new();
+        decoded.try_reserve_exact(num_tokens).map_err(|e| {
+            anyhow::anyhow!(
+                "CacheGenCdfCodec::decode_channel failed to allocate {num_tokens} tokens: {e}"
+            )
+        })?;
+
+        let max_sym = cdf.len() - 2;
         let mut low: u32 = 0;
         let mut high: u32 = 0xFFFF_FFFF;
         let mut value: u32 = 0;
@@ -444,10 +537,35 @@ impl CacheGenCdfCodec {
             value = (value << 1) | read_bit(&mut bit_cursor);
         }
 
-        let mut decoded = Vec::with_capacity(num_tokens);
         for tok_idx in 0..num_tokens {
-            let span = (high as u64) - (low as u64) + 1;
-            let count = ((((value as u64) - (low as u64) + 1) * 0x10000u64 - 1) / span) as u16;
+            let range_diff = (high as u64).checked_sub(low as u64).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "CacheGenCdfCodec::decode_channel arithmetic underflow: \
+                     high ({high}) < low ({low})"
+                )
+            })?;
+            let span = range_diff + 1;
+            if span == 0 {
+                anyhow::bail!("CacheGenCdfCodec::decode_channel zero range span");
+            }
+            let val_diff = (value as u64).checked_sub(low as u64).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "CacheGenCdfCodec::decode_channel arithmetic underflow: \
+                     value ({value}) < low ({low})"
+                )
+            })?;
+            if val_diff > range_diff {
+                anyhow::bail!(
+                    "CacheGenCdfCodec::decode_channel value ({value}) outside [{low}, {high}]"
+                );
+            }
+            let scaled = (val_diff + 1)
+                .checked_mul(0x10000u64)
+                .and_then(|v| v.checked_sub(1))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("CacheGenCdfCodec::decode_channel arithmetic overflow")
+                })?;
+            let count = (scaled / span) as u16;
 
             let mut left = 0usize;
             let mut right = max_sym + 1;
@@ -496,7 +614,7 @@ impl CacheGenCdfCodec {
                 }
             }
         }
-        decoded
+        Ok(decoded)
     }
 }
 

@@ -2,8 +2,8 @@
 //! pass bisection engine (`verify_module_numerics`, `bisect_module_snapshots`).
 
 use crate::codegen::{
-    compute_strides, conv2d_params, scatter_update_kind, splat_f32_attr, tensor_len,
-    tensor_shape_dims,
+    FusedLoopArg, compute_strides, conv2d_params, parse_fused_loop_chain_steps,
+    scatter_update_kind, splat_f32_attr, tensor_len, tensor_shape_dims,
 };
 use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -13,13 +13,89 @@ use std::collections::HashMap;
 const MAX_EVAL_CALL_DEPTH: usize = 64;
 const MAX_WHILE_ITERS: usize = 1024;
 
+/// Classification of a non-finite numerical mismatch between expected and actual elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonFiniteKind {
+    /// One or both compared elements were `NaN`.
+    Nan,
+    /// One or both compared elements were infinite and did not match (`+Inf` vs `-Inf` or finite).
+    Inf,
+}
+
+impl std::fmt::Display for NonFiniteKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nan => f.write_str("NaN"),
+            Self::Inf => f.write_str("Inf"),
+        }
+    }
+}
+
+/// Pinpoint diagnostic details for a failing (or worst) element comparison.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NumericMismatchDetail {
+    /// Zero-based index of the output tensor containing the element.
+    pub output_index: usize,
+    /// Zero-based flat element index within that output tensor.
+    pub element_index: usize,
+    /// Expected (baseline) element value.
+    pub expected: f32,
+    /// Actual (transformed) element value.
+    pub actual: f32,
+    /// Absolute difference (`|expected - actual|`, or `f32::INFINITY` for non-finite mismatches).
+    pub abs_diff: f32,
+    /// Non-finite mismatch cause (`NaN` vs `Inf`), if applicable.
+    pub non_finite_kind: Option<NonFiniteKind>,
+}
+
 /// Numerical comparison report between two IR evaluations (e.g. before vs. after optimization).
 #[derive(Debug, Clone)]
 pub struct NumericVerificationReport {
     pub passed: bool,
     pub max_abs_diff: f32,
+    pub max_rel_diff: f32,
     pub tolerance: f32,
+    pub atol: f32,
+    pub rtol: f32,
     pub num_outputs_checked: usize,
+    /// Pinpoint details for the worst finite difference or first non-finite mismatch.
+    pub worst_mismatch: Option<NumericMismatchDetail>,
+}
+
+impl NumericVerificationReport {
+    /// Formats an actionable failure diagnostic message including tensor/element coordinates,
+    /// expected vs. actual values, absolute difference, and any `NaN`/`Inf` mismatch cause.
+    pub fn format_failure(&self) -> String {
+        if let Some(m) = self.worst_mismatch {
+            if let Some(kind) = m.non_finite_kind {
+                format!(
+                    "Numerical verification failed: non-finite {kind} mismatch at \
+                     output[{}][{}] (expected={}, actual={}, abs_diff={:.6e})",
+                    m.output_index, m.element_index, m.expected, m.actual, m.abs_diff
+                )
+            } else {
+                format!(
+                    "Numerical verification failed: max_abs_diff {:.6e} \
+                     (max_rel_diff {:.6e}, atol {:.2e}, rtol {:.2e}) at \
+                     output[{}][{}] (expected={}, actual={}, abs_diff={:.6e})",
+                    self.max_abs_diff,
+                    self.max_rel_diff,
+                    self.atol,
+                    self.rtol,
+                    m.output_index,
+                    m.element_index,
+                    m.expected,
+                    m.actual,
+                    m.abs_diff
+                )
+            }
+        } else {
+            format!(
+                "Numerical verification failed: max_abs_diff {:.6e} > tol {:.2e}",
+                self.max_abs_diff, self.tolerance
+            )
+        }
+    }
 }
 
 /// Generates deterministic synthetic inputs (`[-0.5, 0.5]` ramp) for a function's parameters.
@@ -66,12 +142,31 @@ pub fn verify_module_numerics(
     compare_output_tensors(&out_before, &out_after, tolerance)
 }
 
-/// Compares two sets of evaluated output tensors and returns a [`NumericVerificationReport`].
+/// Compares two sets of evaluated output tensors using a single absolute tolerance and returns a
+/// [`NumericVerificationReport`].
 pub fn compare_output_tensors(
     out_before: &[Vec<f32>],
     out_after: &[Vec<f32>],
     tolerance: f32,
 ) -> Result<NumericVerificationReport> {
+    compare_output_tensors_with_tol(out_before, out_after, tolerance, 0.0)
+}
+
+/// Compares two sets of evaluated output tensors using combined absolute (`atol`) and relative
+/// (`rtol`) tolerances, checking `|a - b| <= atol + rtol * |b|` for every finite element pair
+/// where `b` is the reference (`out_before`) and `a` is the candidate (`out_after`).
+pub fn compare_output_tensors_with_tol(
+    out_before: &[Vec<f32>],
+    out_after: &[Vec<f32>],
+    atol: f32,
+    rtol: f32,
+) -> Result<NumericVerificationReport> {
+    if !atol.is_finite() || atol < 0.0 {
+        bail!("Invalid absolute tolerance `atol`: {atol} (must be finite and >= 0)");
+    }
+    if !rtol.is_finite() || rtol < 0.0 {
+        bail!("Invalid relative tolerance `rtol`: {rtol} (must be finite and >= 0)");
+    }
     if out_before.len() != out_after.len() {
         return Err(anyhow!(
             "Output count mismatch: before={} vs after={}",
@@ -80,28 +175,130 @@ pub fn compare_output_tensors(
         ));
     }
 
-    let (max_abs_diff, has_non_finite_mismatch, checked) =
-        compute_slice_max_abs_diff(out_before, out_after)?;
+    let mut max_abs_diff = 0.0_f32;
+    let mut max_rel_diff = 0.0_f32;
+    let mut has_non_finite_mismatch = false;
+    let mut within_tol = true;
+    let mut checked = 0usize;
+    let mut worst_mismatch: Option<NumericMismatchDetail> = None;
+    let mut worst_violation_diff = -1.0_f32;
+
+    for (out_idx, (before, after)) in out_before.iter().zip(out_after.iter()).enumerate() {
+        if before.len() != after.len() {
+            return Err(anyhow!(
+                "Output tensor shape mismatch at output[{out_idx}]: \
+                 before len={} vs after len={}",
+                before.len(),
+                after.len()
+            ));
+        }
+        for (elem_idx, (&b, &a)) in before.iter().zip(after.iter()).enumerate() {
+            if b.is_nan() || a.is_nan() {
+                if !has_non_finite_mismatch {
+                    worst_mismatch = Some(NumericMismatchDetail {
+                        output_index: out_idx,
+                        element_index: elem_idx,
+                        expected: b,
+                        actual: a,
+                        abs_diff: f32::INFINITY,
+                        non_finite_kind: Some(NonFiniteKind::Nan),
+                    });
+                }
+                has_non_finite_mismatch = true;
+                max_abs_diff = f32::INFINITY;
+                max_rel_diff = f32::INFINITY;
+            } else if (!b.is_finite() || !a.is_finite()) && b != a {
+                if !has_non_finite_mismatch {
+                    worst_mismatch = Some(NumericMismatchDetail {
+                        output_index: out_idx,
+                        element_index: elem_idx,
+                        expected: b,
+                        actual: a,
+                        abs_diff: f32::INFINITY,
+                        non_finite_kind: Some(NonFiniteKind::Inf),
+                    });
+                }
+                has_non_finite_mismatch = true;
+                max_abs_diff = f32::INFINITY;
+                max_rel_diff = f32::INFINITY;
+            } else if b.is_finite() && a.is_finite() {
+                let abs_diff = (a - b).abs();
+                let diff_f64 = (a as f64 - b as f64).abs();
+                let limit_f64 = atol as f64 + (rtol as f64) * (b as f64).abs();
+                let elem_ok = diff_f64 <= limit_f64;
+                if !elem_ok {
+                    within_tol = false;
+                }
+                if !has_non_finite_mismatch {
+                    if abs_diff > max_abs_diff {
+                        max_abs_diff = abs_diff;
+                    }
+                    if b != 0.0 {
+                        let rel_diff = abs_diff / b.abs();
+                        if rel_diff > max_rel_diff {
+                            max_rel_diff = rel_diff;
+                        }
+                    } else if !elem_ok {
+                        max_rel_diff = f32::INFINITY;
+                    }
+                    if !elem_ok && abs_diff > worst_violation_diff {
+                        worst_violation_diff = abs_diff;
+                        worst_mismatch = Some(NumericMismatchDetail {
+                            output_index: out_idx,
+                            element_index: elem_idx,
+                            expected: b,
+                            actual: a,
+                            abs_diff,
+                            non_finite_kind: None,
+                        });
+                    } else if worst_violation_diff < 0.0
+                        && (worst_mismatch.is_none() || abs_diff >= max_abs_diff)
+                    {
+                        worst_mismatch = Some(NumericMismatchDetail {
+                            output_index: out_idx,
+                            element_index: elem_idx,
+                            expected: b,
+                            actual: a,
+                            abs_diff,
+                            non_finite_kind: None,
+                        });
+                    }
+                }
+            }
+            checked += 1;
+        }
+    }
 
     Ok(NumericVerificationReport {
-        passed: !has_non_finite_mismatch && max_abs_diff <= tolerance,
+        passed: !has_non_finite_mismatch && within_tol,
         max_abs_diff,
-        tolerance,
+        max_rel_diff,
+        tolerance: atol,
+        atol,
+        rtol,
         num_outputs_checked: checked,
+        worst_mismatch,
     })
+}
+
+/// Single-pass summary returned by [`compute_slice_max_abs_diff`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SliceDiffSummary {
+    pub(crate) max_abs_diff: f32,
+    pub(crate) has_non_finite_mismatch: bool,
 }
 
 pub(crate) fn compute_slice_max_abs_diff(
     before_outputs: &[Vec<f32>],
     after_outputs: &[Vec<f32>],
-) -> Result<(f32, bool, usize)> {
+) -> Result<SliceDiffSummary> {
     let mut max_abs_diff = 0.0_f32;
     let mut has_non_finite_mismatch = false;
-    let mut checked = 0usize;
-    for (a, b) in before_outputs.iter().zip(after_outputs.iter()) {
+    for (out_idx, (a, b)) in before_outputs.iter().zip(after_outputs.iter()).enumerate() {
         if a.len() != b.len() {
             return Err(anyhow!(
-                "Output tensor shape mismatch: before len={} vs after len={}",
+                "Output tensor shape mismatch at output[{out_idx}]: \
+                 before len={} vs after len={}",
                 a.len(),
                 b.len()
             ));
@@ -112,14 +309,16 @@ pub(crate) fn compute_slice_max_abs_diff(
                 max_abs_diff = f32::INFINITY;
             } else if x.is_finite() && y.is_finite() {
                 let diff = (x - y).abs();
-                if diff > max_abs_diff {
+                if !has_non_finite_mismatch && diff > max_abs_diff {
                     max_abs_diff = diff;
                 }
             }
-            checked += 1;
         }
     }
-    Ok((max_abs_diff, has_non_finite_mismatch, checked))
+    Ok(SliceDiffSummary {
+        max_abs_diff,
+        has_non_finite_mismatch,
+    })
 }
 
 /// Numerical verification result for a single step in [`bisect_module_snapshots`].
@@ -1865,38 +2064,27 @@ fn eval_fused_loop_chain(
     get_v: &dyn Fn(ValueId) -> Vec<f32>,
 ) -> Vec<f32> {
     let ext: Vec<Vec<f32>> = inputs.iter().map(|&v| get_v(v)).collect();
-    let specs: Vec<&str> = steps_str.split(';').filter(|s| !s.is_empty()).collect();
+    let steps = parse_fused_loop_chain_steps(steps_str, false);
     let mut out = vec![0.0_f32; res_len];
 
     for (i, out_elem) in out.iter_mut().enumerate() {
-        let mut regs: Vec<f32> = Vec::with_capacity(specs.len());
-        for spec in &specs {
-            let Some((op_name, rest)) = spec.split_once('(') else {
-                continue;
-            };
-            let args_part = rest.trim_end_matches(')');
-            let args: Vec<f32> = args_part
-                .split(',')
-                .filter(|s| !s.is_empty())
-                .map(|tok| {
-                    if let Some(step_idx) = tok.strip_prefix('s') {
-                        step_idx
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|k| regs.get(k).copied())
-                            .unwrap_or(0.0)
-                    } else {
-                        tok.parse::<usize>()
-                            .ok()
-                            .and_then(|k| ext.get(k))
-                            .and_then(|v| v.get(i % v.len().max(1)).copied())
-                            .unwrap_or(0.0)
-                    }
+        let mut regs: Vec<f32> = Vec::with_capacity(steps.len());
+        for step in &steps {
+            let args: Vec<f32> = step
+                .args
+                .iter()
+                .map(|&arg| match arg {
+                    FusedLoopArg::Step(k) => regs.get(k).copied().unwrap_or(0.0),
+                    FusedLoopArg::Input(k) => ext
+                        .get(k)
+                        .and_then(|v| v.get(i % v.len().max(1)).copied())
+                        .unwrap_or(0.0),
+                    FusedLoopArg::Invalid => 0.0,
                 })
                 .collect();
             let a0 = args.first().copied().unwrap_or(0.0);
             let a1 = args.get(1).copied().unwrap_or(0.0);
-            let val = match op_name.trim() {
+            let val = match step.op_name {
                 "add" => a0 + a1,
                 "subtract" => a0 - a1,
                 "multiply" => a0 * a1,
@@ -2087,11 +2275,34 @@ mod tests {
         let rep_nan =
             compare_output_tensors(&[vec![1.0, f32::NAN]], &[vec![1.0, 2.0]], 1e-3).expect("nan");
         assert!(!rep_nan.passed);
+        let nan_detail = rep_nan.worst_mismatch.expect("nan mismatch detail");
+        assert_eq!(nan_detail.output_index, 0);
+        assert_eq!(nan_detail.element_index, 1);
+        assert!(nan_detail.expected.is_nan());
+        assert_eq!(nan_detail.actual, 2.0);
+        assert_eq!(nan_detail.non_finite_kind, Some(NonFiniteKind::Nan));
+        let nan_msg = rep_nan.format_failure();
+        assert!(nan_msg.contains("NaN"), "{nan_msg}");
+        assert!(nan_msg.contains("output[0][1]"), "{nan_msg}");
 
-        let rep_inf_mismatch =
-            compare_output_tensors(&[vec![f32::INFINITY]], &[vec![f32::NEG_INFINITY]], 1e-3)
-                .expect("inf mismatch");
+        let rep_inf_mismatch = compare_output_tensors(
+            &[vec![0.0], vec![1.0, f32::INFINITY]],
+            &[vec![0.0], vec![1.0, f32::NEG_INFINITY]],
+            1e-3,
+        )
+        .expect("inf mismatch");
         assert!(!rep_inf_mismatch.passed);
+        let inf_detail = rep_inf_mismatch
+            .worst_mismatch
+            .expect("inf mismatch detail");
+        assert_eq!(inf_detail.output_index, 1);
+        assert_eq!(inf_detail.element_index, 1);
+        assert_eq!(inf_detail.expected, f32::INFINITY);
+        assert_eq!(inf_detail.actual, f32::NEG_INFINITY);
+        assert_eq!(inf_detail.non_finite_kind, Some(NonFiniteKind::Inf));
+        let inf_msg = rep_inf_mismatch.format_failure();
+        assert!(inf_msg.contains("Inf"), "{inf_msg}");
+        assert!(inf_msg.contains("output[1][1]"), "{inf_msg}");
 
         let rep_inf_match =
             compare_output_tensors(&[vec![f32::INFINITY]], &[vec![f32::INFINITY]], 1e-3)
@@ -2100,7 +2311,67 @@ mod tests {
 
         assert!(compare_output_tensors(&[vec![1.0]], &[vec![1.0, 2.0]], 1e-3).is_err());
 
-        let rep_tol = compare_output_tensors(&[vec![1.0]], &[vec![1.005]], 1e-3).expect("tol fail");
+        let rep_tol = compare_output_tensors(
+            &[vec![1.0, 2.0], vec![3.0, 4.0, 5.0]],
+            &[vec![1.0, 2.001], vec![3.0, 4.0, 5.05]],
+            1e-3,
+        )
+        .expect("tol fail");
         assert!(!rep_tol.passed);
+        let tol_detail = rep_tol.worst_mismatch.expect("tol mismatch detail");
+        assert_eq!(tol_detail.output_index, 1);
+        assert_eq!(tol_detail.element_index, 2);
+        assert_eq!(tol_detail.expected, 5.0);
+        assert_eq!(tol_detail.actual, 5.05);
+        assert!((tol_detail.abs_diff - 0.05).abs() < 1e-5);
+        assert_eq!(tol_detail.non_finite_kind, None);
+        let tol_msg = rep_tol.format_failure();
+        assert!(tol_msg.contains("output[1][2]"), "{tol_msg}");
+        assert!(tol_msg.contains("expected=5"), "{tol_msg}");
+        assert!(tol_msg.contains("actual=5.05"), "{tol_msg}");
+    }
+
+    #[test]
+    fn test_compare_output_tensors_with_rtol_atol_boundaries() {
+        // Large magnitude: |100.5 - 100.0| = 0.5 <= 0.0 + 0.01 * 100.0 = 1.0 -> passes
+        let rep_pass = compare_output_tensors_with_tol(&[vec![100.0]], &[vec![100.5]], 0.0, 0.01)
+            .expect("rtol pass");
+        assert!(rep_pass.passed);
+        assert_eq!(rep_pass.atol, 0.0);
+        assert_eq!(rep_pass.rtol, 0.01);
+        assert_eq!(rep_pass.tolerance, 0.0);
+        assert!((rep_pass.max_abs_diff - 0.5).abs() < 1e-6);
+        assert!((rep_pass.max_rel_diff - 0.005).abs() < 1e-6);
+
+        // Fails when absolute tolerance alone is used
+        let rep_abs_fail =
+            compare_output_tensors(&[vec![100.0]], &[vec![100.5]], 1e-3).expect("abs fail");
+        assert!(!rep_abs_fail.passed);
+
+        // Combined atol + rtol: |10.15 - 10.0| = 0.15 <= 0.1 + 0.01 * 10.0 = 0.2 -> passes
+        let rep_combo = compare_output_tensors_with_tol(&[vec![10.0]], &[vec![10.15]], 0.1, 0.01)
+            .expect("combo pass");
+        assert!(rep_combo.passed);
+
+        // Just over boundary: |10.25 - 10.0| = 0.25 > 0.1 + 0.01 * 10.0 = 0.2 -> fails
+        let rep_over = compare_output_tensors_with_tol(&[vec![10.0]], &[vec![10.25]], 0.1, 0.01)
+            .expect("combo fail");
+        assert!(!rep_over.passed);
+
+        // Zero reference with non-zero candidate within atol passes
+        let rep_zero = compare_output_tensors_with_tol(&[vec![0.0]], &[vec![1e-5]], 1e-4, 0.0)
+            .expect("zero ref");
+        assert!(rep_zero.passed);
+
+        // Negative or non-finite tolerances are rejected
+        assert!(compare_output_tensors_with_tol(&[vec![1.0]], &[vec![1.0]], -1e-4, 0.0).is_err());
+        assert!(compare_output_tensors_with_tol(&[vec![1.0]], &[vec![1.0]], 0.0, -1e-4).is_err());
+        assert!(
+            compare_output_tensors_with_tol(&[vec![1.0]], &[vec![1.0]], f32::NAN, 0.0).is_err()
+        );
+        assert!(
+            compare_output_tensors_with_tol(&[vec![1.0]], &[vec![1.0]], 0.0, f32::INFINITY)
+                .is_err()
+        );
     }
 }

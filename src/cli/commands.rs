@@ -3,33 +3,37 @@
 use crate::cli::args::{Cli, Commands};
 use crate::cli::chain::{
     build_translator_chain_with_weights, parse_codegen_target_strict, parse_loop_order_strict,
-    parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
+    parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
 use crate::cli::inspect::{run_inspect, run_list_targets};
+use crate::cli::parse_mlir_with_diagnostics;
 use crate::codegen::{
-    CodegenTarget, GemmLoopOrder, HardwareRoofline, OptimizeLoopIrPass, TargetConfig,
-    analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
-    autotune_module_jit, build_memory_plan, compare_output_tensors, compile_shared_lib,
-    emit_c_header, evaluate_function, evaluate_module, generate_code_with_config,
-    generate_synthetic_inputs, jit_execute_and_benchmark, lower_to_loop_ir,
+    CodegenTarget, GemmLoopOrder, HardwareRoofline, ModuleCostReport, OptimizeLoopIrPass,
+    TargetConfig, analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
+    autotune_module_jit_with_fallback, build_memory_plan, compare_output_tensors_with_tol,
+    compile_shared_lib, emit_c_header, evaluate_function, evaluate_module,
+    generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark,
+    lower_to_loop_ir, tensor_len,
 };
 use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
 };
 use crate::ir::{
-    Module, OpId, Payload, PrintOptions, collect_module_tensors, export_gguf_file,
-    export_onnx_file, import_gguf_file, import_hf_model_dir, import_onnx_file,
-    import_safetensors_file, parse_mlir, print_mlir, print_mlir_with_options,
-    verify_stablehlo_shapes,
+    Module, OpId, Payload, PrintOptions, TensorStore, collect_module_tensors, export_gguf_file,
+    export_onnx_file, format_shape_verify_errors, import_gguf_file, import_hf_model_dir,
+    import_onnx_file, import_safetensors_file, load_npy_f32_file, load_safetensors_f32_file,
+    print_mlir, print_mlir_with_options, verify_module_stablehlo_shapes,
 };
 use crate::passes::{
-    ComposeFunctionsPass, Pass, PassManager, PassRegistry, PassResult, link_modules,
+    ComposeFunctionsPass, IrPrintConfig, IrPrintingInstrumentation, Pass, PassManager,
+    PassRegistry, PassResult, PassTimingInstrumentation, format_pass_timing_table, link_modules,
 };
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Parses CLI arguments and executes the requested `castforge` subcommand.
 pub fn run() -> Result<()> {
@@ -51,62 +55,157 @@ pub fn run() -> Result<()> {
             verify_numerics,
             bisect,
             tolerance,
+            print_ir_before,
+            print_ir_before_all,
+            print_ir_after,
+            print_ir_after_all,
+            print_ir_after_change,
+            pass_timing,
+            telemetry_json,
+            verify_each,
+            strict_rewrites,
+            atol,
+            rtol,
+            inputs: raw_inputs,
+            input_files,
         } => {
             let show_stats = stats && !quiet;
+            let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
+            if raw_inputs.is_some() && !input_files.is_empty() {
+                anyhow::bail!(
+                    "Conflicting flags: specify either --inputs or --input-file, not both"
+                );
+            }
             let registry = PassRegistry::with_builtin_passes();
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), show_stats)?;
+
+            let mut pm = if let Some(cfg_path) = config {
+                let toml_str = fs::read_to_string(&cfg_path)
+                    .with_context(|| format!("Failed to read config {}", cfg_path.display()))?;
+                PassManager::from_toml_str(&registry, &toml_str)?
+            } else if let Some(ref spec) = passes {
+                PassManager::from_pipeline_str(&registry, spec)?
+            } else {
+                PassManager::from_pipeline_str(&registry, "canonicalize")?
+            };
+
+            if let Some(verify) = verify_each {
+                pm.verify_after_each_pass = verify;
+            }
+
+            let scheduled = pm.pass_names();
+            let validated_before = validate_ir_print_pass_names(
+                &registry,
+                &scheduled,
+                "--print-ir-before",
+                &print_ir_before,
+            )?;
+            let validated_after = validate_ir_print_pass_names(
+                &registry,
+                &scheduled,
+                "--print-ir-after",
+                &print_ir_after,
+            )?;
+
+            if strict_rewrites {
+                validate_strict_rewrites(&registry, &pm, passes.as_deref())?;
+            }
+
+            let print_opts = PrintOptions {
+                generic_form: generic,
+                print_locations: locations,
+            };
+            let enable_ir_print = print_ir_before_all
+                || print_ir_after_all
+                || print_ir_after_change
+                || !validated_before.is_empty()
+                || !validated_after.is_empty();
+            if enable_ir_print {
+                pm.add_instrumentation(IrPrintingInstrumentation::to_stderr(IrPrintConfig {
+                    print_before_all: print_ir_before_all,
+                    print_after_all: print_ir_after_all,
+                    print_after_change: print_ir_after_change,
+                    print_before: validated_before,
+                    print_after: validated_after,
+                    print_options: print_opts,
+                }));
+            }
+
+            let telemetry_records = if pass_timing || telemetry_json.is_some() {
+                let records = Arc::new(Mutex::new(Vec::new()));
+                pm.add_instrumentation(PassTimingInstrumentation::new(Arc::clone(&records)));
+                Some(records)
+            } else {
+                None
+            };
 
             let need_verify = verify_numerics || bisect;
             let baseline_eval = if need_verify {
-                let inputs = generate_synthetic_inputs(&module, None)?;
+                let inputs =
+                    resolve_eval_inputs(&module, None, raw_inputs.as_deref(), &input_files)?;
                 let out_before = evaluate_module(&module, &inputs)?;
                 Some((inputs, out_before))
             } else {
                 None
             };
 
-            let mut pm = if let Some(cfg_path) = config {
-                let toml_str = fs::read_to_string(&cfg_path)
-                    .with_context(|| format!("Failed to read config {}", cfg_path.display()))?;
-                PassManager::from_toml_str(&registry, &toml_str)?
-            } else if let Some(spec) = passes {
-                PassManager::from_pipeline_str(&registry, &spec)?
-            } else {
-                PassManager::from_pipeline_str(&registry, "canonicalize")?
-            };
-
             if bisect {
                 let (inputs, out_before) = baseline_eval.as_ref().expect("baseline initialized");
                 run_pipeline_with_bisect(
+                    &registry,
                     &mut pm,
                     &mut module,
                     inputs,
                     out_before,
-                    tolerance,
+                    atol_val,
+                    rtol_val,
                     show_stats,
                 )?;
             } else {
                 let results = pm.run(&mut module)?;
                 if show_stats {
-                    log_pass_results(&results);
+                    log_pass_results(&registry, &results);
+                    warn_non_rewrite_tiers(&registry, &results);
                 }
                 if let Some((inputs, out_before)) = &baseline_eval {
                     let out_after = evaluate_module(&module, inputs)?;
-                    let rep = compare_output_tensors(out_before, &out_after, tolerance)?;
-                    eprintln!(
-                        "[castforge:verify] passed: {} | max_abs_diff: {:.6e} (tol: {:.2e}, \
-                         checked {} elements)",
-                        rep.passed, rep.max_abs_diff, rep.tolerance, rep.num_outputs_checked
-                    );
-                    if !rep.passed {
-                        anyhow::bail!(
-                            "Numerical verification failed: max_abs_diff {:.6e} > tol {:.2e}",
-                            rep.max_abs_diff,
-                            rep.tolerance
-                        );
+                    let rep = compare_output_tensors_with_tol(
+                        out_before, &out_after, atol_val, rtol_val,
+                    )?;
+                    if rep.passed {
+                        if show_stats {
+                            eprintln!(
+                                "[castforge:verify] passed: true | max_abs_diff: {:.6e} | \
+                                 max_rel_diff: {:.6e} (atol: {:.2e}, rtol: {:.2e}, \
+                                 checked {} elements)",
+                                rep.max_abs_diff,
+                                rep.max_rel_diff,
+                                rep.atol,
+                                rep.rtol,
+                                rep.num_outputs_checked
+                            );
+                        }
+                    } else {
+                        let detail = rep.format_failure();
+                        eprintln!("[castforge:verify] {detail}");
+                        anyhow::bail!("{detail}");
                     }
+                }
+            }
+
+            if let Some(records_lock) = telemetry_records {
+                let records = records_lock
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Failed to lock pass telemetry buffer"))?
+                    .clone();
+                if pass_timing {
+                    eprint!("{}", format_pass_timing_table(&records));
+                }
+                if let Some(json_path) = telemetry_json {
+                    let json = PassManager::telemetry_to_json(&records)?;
+                    atomic_write_bytes(&json_path, json.as_bytes())?;
                 }
             }
 
@@ -129,13 +228,7 @@ pub fn run() -> Result<()> {
                 }
             }
 
-            let formatted = print_mlir_with_options(
-                &module,
-                PrintOptions {
-                    generic_form: generic,
-                    print_locations: locations,
-                },
-            );
+            let formatted = print_mlir_with_options(&module, print_opts);
             write_text_output(output.as_ref(), &formatted)?;
         }
 
@@ -145,31 +238,35 @@ pub fn run() -> Result<()> {
             weights,
             func,
             inputs: raw_inputs,
+            input_files,
             bisect,
             tolerance,
+            atol,
+            rtol,
             json,
             output,
         } => {
+            let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             let fn_id = resolve_target_func(&module, func.as_deref())?;
-            let inputs = match raw_inputs {
-                Some(spec) => parse_cli_inputs(&spec)?,
-                None => generate_synthetic_inputs(&module, Some(fn_id))?,
-            };
+            let inputs =
+                resolve_eval_inputs(&module, Some(fn_id), raw_inputs.as_deref(), &input_files)?;
             let baseline = evaluate_function(&module, fn_id, &inputs)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
                 if bisect {
                     run_pipeline_with_bisect_func(
+                        &registry,
                         &mut pm,
                         &mut module,
                         func.as_deref(),
                         &inputs,
                         &baseline,
-                        tolerance,
+                        atol_val,
+                        rtol_val,
                         true,
                     )?;
                 } else {
@@ -177,31 +274,34 @@ pub fn run() -> Result<()> {
                 }
                 let opt_fn_id = resolve_target_func(&module, func.as_deref())?;
                 let optimized_out = evaluate_function(&module, opt_fn_id, &inputs)?;
-                let rep = compare_output_tensors(&baseline, &optimized_out, tolerance)?;
+                let rep =
+                    compare_output_tensors_with_tol(&baseline, &optimized_out, atol_val, rtol_val)?;
                 let text = if json {
                     let payload = serde_json::json!({
                         "passed": rep.passed,
                         "max_abs_diff": rep.max_abs_diff,
+                        "max_rel_diff": rep.max_rel_diff,
                         "tolerance": rep.tolerance,
+                        "atol": rep.atol,
+                        "rtol": rep.rtol,
                         "outputs": optimized_out,
                     });
                     format!("{}\n", serde_json::to_string_pretty(&payload)?)
                 } else {
                     format!(
-                        "Numerical verification: {} (max_abs_diff = {:.6e}, tol = {:.2e})\n\
+                        "Numerical verification: {} (max_abs_diff = {:.6e}, \
+                         max_rel_diff = {:.6e}, atol = {:.2e}, rtol = {:.2e})\n\
                          Outputs: {optimized_out:?}\n",
                         if rep.passed { "PASSED" } else { "FAILED" },
                         rep.max_abs_diff,
-                        rep.tolerance
+                        rep.max_rel_diff,
+                        rep.atol,
+                        rep.rtol
                     )
                 };
                 write_text_output(output.as_ref(), &text)?;
                 if !rep.passed {
-                    anyhow::bail!(
-                        "Numerical verification failed: max_abs_diff {:.6e} > tol {:.2e}",
-                        rep.max_abs_diff,
-                        rep.tolerance
-                    );
+                    anyhow::bail!("{}", rep.format_failure());
                 }
             } else {
                 let text = if json {
@@ -222,7 +322,7 @@ pub fn run() -> Result<()> {
             verify_shapes,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let module = parse_mlir(&src)?;
+            let module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             module.verify()?;
             if verify_shapes {
                 verify_all_stablehlo_shapes(&module)?;
@@ -246,7 +346,7 @@ pub fn run() -> Result<()> {
         } => {
             let fmt = parse_viz_format_strict(&format)?;
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
 
             let rendered = if fmt == VizFormat::Html {
@@ -322,15 +422,20 @@ pub fn run() -> Result<()> {
             double_buffer,
             simd_isa,
             arch,
+            strict_rewrites,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
 
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
-                pm.run(&mut module)?;
+                if strict_rewrites {
+                    validate_strict_rewrites(&registry, &pm, Some(&spec))?;
+                }
+                let results = pm.run(&mut module)?;
+                warn_non_rewrite_tiers(&registry, &results);
             }
 
             let mut cfg = match &arch {
@@ -370,8 +475,9 @@ pub fn run() -> Result<()> {
                 cfg.vectorize = vec_flag;
             }
             if let Some(rt) = reg_tile {
-                cfg.reg_tile_m = rt;
-                cfg.reg_tile_n = rt;
+                let (mr, nr) = parse_reg_tile_strict(&rt)?;
+                cfg.reg_tile_m = mr;
+                cfg.reg_tile_n = nr;
             }
             if let Some(col_flag) = collapse_loops {
                 cfg.collapse_loops = col_flag;
@@ -431,7 +537,22 @@ pub fn run() -> Result<()> {
                     write_binary_output(output.as_ref(), &bytes)?;
                 }
                 _ => {
-                    let tgt = parse_codegen_target_strict(&target)?;
+                    let tgt = match parse_codegen_target_strict(&target) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            let all_targets = [
+                                "rust", "c", "wgsl", "cuda", "msl", "hip", "opencl", "header",
+                                "loop-ir", "lib",
+                            ];
+                            let suggestions =
+                                crate::suggest::closest_matches(&target_lower, all_targets, 3);
+                            let hint = crate::suggest::format_did_you_mean(&suggestions);
+                            anyhow::bail!(
+                                "Unknown codegen target `{target}` (expected: rust, c, wgsl, \
+                                 cuda, msl, hip, opencl, header, loop-ir, or lib).{hint}"
+                            );
+                        }
+                    };
                     eprintln!(
                         "[castforge:codegen] Target: {:?} | Constant Weights: {} B | \
                          Activation Workspace: {} B (Naive: {} B, Saved: {} B across {} slots)",
@@ -461,7 +582,7 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -536,7 +657,7 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let before = analyze_module_cost_with_roofline(&module, &roofline);
@@ -559,25 +680,7 @@ pub fn run() -> Result<()> {
                     report.push_str(&before.summary_table());
                     let _ = writeln!(report, "\n=== Optimized Cost Profile ({spec}) ===");
                     report.push_str(&after.summary_table());
-                    let traffic_saved = before
-                        .total_memory_traffic_bytes
-                        .saturating_sub(after.total_memory_traffic_bytes);
-                    let _ = writeln!(
-                        report,
-                        "\nMemory Traffic Saved: {} B ({:.1}% reduction) | \
-                         Est. Speedup: {:.2}x",
-                        traffic_saved,
-                        if before.total_memory_traffic_bytes > 0 {
-                            100.0 * traffic_saved as f64 / before.total_memory_traffic_bytes as f64
-                        } else {
-                            0.0
-                        },
-                        if after.estimated_latency_ns > 0.0 {
-                            before.estimated_latency_ns / after.estimated_latency_ns
-                        } else {
-                            1.0
-                        }
-                    );
+                    let _ = writeln!(report, "\n{}", format_profile_comparison(&before, &after));
                     write_text_output(output.as_ref(), &report)?;
                 }
             } else if json {
@@ -596,12 +699,14 @@ pub fn run() -> Result<()> {
             peak_bw_gbps,
             top_k,
             bench_jit,
+            allow_analytical_fallback,
             arch,
             json,
             output,
+            report_out,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -610,22 +715,26 @@ pub fn run() -> Result<()> {
             }
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let report = if bench_jit {
-                autotune_module_jit(&module, &roofline, top_k)?
+                autotune_module_jit_with_fallback(
+                    &module,
+                    &roofline,
+                    top_k,
+                    allow_analytical_fallback,
+                )?
             } else {
                 autotune_module(&module, &roofline)
             };
-            if json {
-                let formatted = serde_json::to_string_pretty(&report)?;
-                write_text_output(output.as_ref(), &format!("{formatted}\n"))?;
-            } else if let Some(out_path) = output {
-                eprint!("{}", report.summary_table(top_k));
+            if let Some(out_path) = output {
                 apply_schedule_to_module(&mut module, &report.best.config);
                 let mlir_out = print_mlir(&module);
-                fs::write(&out_path, mlir_out)
-                    .with_context(|| format!("Failed to write {}", out_path.display()))?;
-            } else {
-                print!("{}", report.summary_table(top_k));
+                write_text_output(Some(&out_path), &mlir_out)?;
             }
+            let report_text = if json {
+                format!("{}\n", serde_json::to_string_pretty(&report)?)
+            } else {
+                report.summary_table(top_k)
+            };
+            write_text_output(report_out.as_ref(), &report_text)?;
         }
 
         Commands::Diff {
@@ -636,11 +745,11 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let src_a = read_input_text(input.as_ref())?;
-            let mut mod_a = parse_mlir(&src_a)?;
+            let mut mod_a = parse_mlir_with_diagnostics(&src_a, input.as_ref())?;
             load_optional_weights(&mut mod_a, weights.as_ref(), false)?;
             let mod_b = if let Some(sec_path) = second {
                 let src_b = read_input_text(Some(&sec_path))?;
-                let mut parsed_b = parse_mlir(&src_b)?;
+                let mut parsed_b = parse_mlir_with_diagnostics(&src_b, Some(&sec_path))?;
                 load_optional_weights(&mut parsed_b, weights.as_ref(), false)?;
                 if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
@@ -689,12 +798,27 @@ pub fn run() -> Result<()> {
                     let s = input.to_string_lossy().to_ascii_lowercase();
                     if s.ends_with(".gguf") {
                         "gguf".to_string()
-                    } else if s.ends_with(".safetensors") {
+                    } else if s.ends_with(".safetensors")
+                        || s.ends_with(".st")
+                        || TensorStore::is_safetensors_index_path(&input)
+                    {
                         "safetensors".to_string()
                     } else if input.is_dir() || s.ends_with("config.json") {
                         "hf".to_string()
-                    } else {
+                    } else if s.ends_with(".onnx")
+                        || s.ends_with(".onnx.json")
+                        || s.ends_with(".json")
+                    {
                         "onnx".to_string()
+                    } else {
+                        anyhow::bail!(
+                            "Unrecognized import file extension for `{}`. \
+                             Supported formats: onnx (.onnx, .onnx.json, .json), \
+                             gguf (.gguf), safetensors (.safetensors, .st), \
+                             hf (directory or config.json). \
+                             Pass `-f/--format <format>` to specify explicitly.",
+                            input.display()
+                        );
                     }
                 }
             };
@@ -730,7 +854,7 @@ pub fn run() -> Result<()> {
             weights,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir(&src)?;
+            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -743,10 +867,21 @@ pub fn run() -> Result<()> {
                     let s = output.to_string_lossy().to_ascii_lowercase();
                     if s.ends_with(".gguf") {
                         "gguf".to_string()
-                    } else if s.ends_with(".safetensors") {
+                    } else if s.ends_with(".safetensors") || s.ends_with(".st") {
                         "safetensors".to_string()
-                    } else {
+                    } else if s.ends_with(".onnx")
+                        || s.ends_with(".onnx.json")
+                        || s.ends_with(".json")
+                    {
                         "onnx".to_string()
+                    } else {
+                        anyhow::bail!(
+                            "Unrecognized export file extension for `{}`. \
+                             Supported formats: onnx (.onnx, .onnx.json, .json), \
+                             gguf (.gguf), safetensors (.safetensors, .st). \
+                             Pass `-f/--format <format>` to specify explicitly.",
+                            output.display()
+                        );
                     }
                 }
             };
@@ -814,10 +949,10 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let first_src = read_input_text(inputs.first())?;
-            let mut base = parse_mlir(&first_src)?;
+            let mut base = parse_mlir_with_diagnostics(&first_src, inputs.first())?;
             for path in inputs.iter().skip(1) {
                 let src = read_input_text(Some(path))?;
-                let other = parse_mlir(&src)?;
+                let other = parse_mlir_with_diagnostics(&src, Some(path))?;
                 link_modules(&mut base, &other)?;
             }
             load_optional_weights(&mut base, weights.as_ref(), false)?;
@@ -853,6 +988,7 @@ pub fn run() -> Result<()> {
 
         Commands::ListPasses {
             filter,
+            tier,
             tree,
             options,
             json,
@@ -860,22 +996,31 @@ pub fn run() -> Result<()> {
         } => {
             use std::fmt::Write as _;
             let registry = PassRegistry::with_builtin_passes();
+            let tier_filter = tier.as_deref().map(parse_pass_tier_strict).transpose()?;
             let q = filter.as_deref().unwrap_or("").to_ascii_lowercase();
             let entries: Vec<(&str, &str)> = registry
                 .list()
                 .filter(|(n, d)| {
+                    let cat = registry.catalog_entry(n);
+                    let entry_tier = cat.map(|c| c.tier.as_str()).unwrap_or("rewrite");
+                    if let Some(req_tier) = tier_filter
+                        && entry_tier != req_tier
+                    {
+                        return false;
+                    }
                     if q.is_empty() {
                         return true;
                     }
-                    let in_meta = registry.catalog_entry(n).is_some_and(|cat| {
-                        cat.family.to_ascii_lowercase().contains(&q)
-                            || cat
-                                .options
+                    let in_meta = cat.is_some_and(|c| {
+                        c.family.to_ascii_lowercase().contains(&q)
+                            || c.tier.to_ascii_lowercase().contains(&q)
+                            || c.options
                                 .iter()
                                 .any(|o| o.name.to_ascii_lowercase().contains(&q))
                     });
                     n.to_ascii_lowercase().contains(&q)
                         || d.to_ascii_lowercase().contains(&q)
+                        || entry_tier.to_ascii_lowercase().contains(&q)
                         || in_meta
                 })
                 .collect();
@@ -966,6 +1111,24 @@ pub fn run() -> Result<()> {
                         }
                     }
                 }
+                let _ = writeln!(out);
+                let _ = writeln!(out, "Tier Legend:");
+                let _ = writeln!(
+                    out,
+                    "  rewrite    - Transforms IR structure or weights into executable operations"
+                );
+                let _ = writeln!(
+                    out,
+                    "  hint       - Stamps metadata attributes only (not lowered by src/codegen/)"
+                );
+                let _ = writeln!(
+                    out,
+                    "  simulation - Emulates fake quantization without packed hardware types"
+                );
+                let _ = writeln!(
+                    out,
+                    "  preset     - Composite optimization pipeline bundling multiple passes"
+                );
                 out
             };
             write_text_output(output.as_ref(), &text)?;
@@ -988,48 +1151,112 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_pipeline_with_bisect_func(
+    registry: &PassRegistry,
     pm: &mut PassManager,
     module: &mut Module,
     func_name: Option<&str>,
     inputs: &[Vec<f32>],
     out_before: &[Vec<f32>],
-    tolerance: f32,
+    atol: f32,
+    rtol: f32,
     show_stats: bool,
 ) -> Result<()> {
     let trace_steps = pm.run_with_trace(module)?;
-    let mut first_failing: Option<(usize, String, f32)> = None;
+    let mut first_failing: Option<(usize, String, f32, f32)> = None;
+    let mut executed_results: Vec<PassResult> = Vec::new();
     for step in &trace_steps {
-        if let Some(r) = &step.result
-            && show_stats
-        {
-            eprintln!(
-                "[castforge:pass] {:<18} | changed: {:<5} | \
-                 removed: {:<3} | modified: {:<3} | created: {:<3}",
-                r.pass_name, r.changed, r.ops_removed, r.ops_modified, r.ops_created
-            );
+        if let Some(r) = &step.result {
+            executed_results.push(r.clone());
+            if show_stats {
+                log_single_pass_result(registry, r);
+            }
         }
         if step.step_index == 0 {
             continue;
         }
         let step_fn_id = resolve_target_func(&step.module, func_name)?;
         let out_step = evaluate_function(&step.module, step_fn_id, inputs)?;
-        let rep = compare_output_tensors(out_before, &out_step, tolerance)?;
+        let rep = compare_output_tensors_with_tol(out_before, &out_step, atol, rtol)?;
         eprintln!(
-            "[castforge:bisect] step #{:<2} {:<22} | passed: {:<5} | max_abs_diff: {:.6e}",
-            step.step_index, step.label, rep.passed, rep.max_abs_diff
+            "[castforge:bisect] step #{:<2} {:<22} | passed: {:<5} | \
+             max_abs_diff: {:.6e} | max_rel_diff: {:.6e}",
+            step.step_index, step.label, rep.passed, rep.max_abs_diff, rep.max_rel_diff
         );
         if !rep.passed && first_failing.is_none() {
-            first_failing = Some((step.step_index, step.label.clone(), rep.max_abs_diff));
+            first_failing = Some((
+                step.step_index,
+                step.label.clone(),
+                rep.max_abs_diff,
+                rep.max_rel_diff,
+            ));
         }
     }
-    if let Some((idx, name, diff)) = first_failing {
+    if show_stats {
+        warn_non_rewrite_tiers(registry, &executed_results);
+    }
+    if let Some((idx, name, abs_diff, rel_diff)) = first_failing {
         anyhow::bail!(
             "Pass bisection identified numerical failure at step #{idx} (`{name}`): \
-             max_abs_diff {diff:.6e} > tol {tolerance:.2e}"
+             max_abs_diff {abs_diff:.6e}, max_rel_diff {rel_diff:.6e} \
+             (atol {atol:.2e}, rtol {rtol:.2e})"
         );
     }
     Ok(())
+}
+
+/// Prints usage, pass metadata, documented pass options, and direct-pass flags for a valid pass.
+fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) {
+    let cat = registry.catalog_entry(pass_name);
+    let desc = cat
+        .map(|c| c.description.as_str())
+        .or_else(|| registry.description(pass_name))
+        .unwrap_or("Direct IR transformation pass");
+    println!("castforge {pass_name} — {desc}");
+    if let Some(entry) = cat {
+        println!("Family: {} | Tier: {}", entry.family, entry.tier);
+    }
+    println!();
+    println!("Usage:");
+    println!("  castforge {pass_name} [key=val ...] [INPUT] [OPTIONS]");
+    println!("  castforge \"{pass_name}(key=val,...)\" [INPUT] [OPTIONS]");
+    println!();
+    println!("Pass Options (key=val):");
+    if let Some(entry) = cat
+        && !entry.options.is_empty()
+    {
+        for opt in &entry.options {
+            let def = if opt.default.is_empty() {
+                "\"\""
+            } else {
+                opt.default.as_str()
+            };
+            println!("  {}=<val> (default: {}) — {}", opt.name, def, opt.desc);
+        }
+    } else {
+        println!("  (none)");
+    }
+    if let Some(entry) = cat
+        && !entry.child_passes.is_empty()
+    {
+        println!();
+        println!("Child Passes: {}", entry.child_passes.join(", "));
+    }
+    println!();
+    println!("Direct-Pass Flags:");
+    println!("  -o, --output <PATH>        Output MLIR file path (defaults to stdout)");
+    println!("  -w, --weights <PATH>       Input `.safetensors` file to load into TensorStore");
+    println!("      --save-weights <PATH>  Output `.safetensors` file to save weights");
+    println!("      --generic              Emit canonical MLIR Generic Form");
+    println!("      --locations            Emit source location annotations (`loc(...)`)");
+    println!("      --verify-shapes        Verify StableHLO shape & type inference rules");
+    println!("      --verify-numerics      Verify numerical equivalence before vs. after pass");
+    println!("      --bisect               Bisect pipeline to pinpoint numerical drift");
+    println!("      --tolerance <FLOAT>    Max abs diff for numeric check (default: 1e-4)");
+    println!("      --stats[=true|false]   Print pass statistics to stderr");
+    println!("  -q, --quiet                Suppress pass statistics logging to stderr");
+    println!("  -h, --help                 Print help for this pass");
 }
 
 /// Executes a pass invoked directly as a top-level subcommand
@@ -1038,6 +1265,65 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let Some(pass_name) = args.first() else {
         anyhow::bail!("Missing pass name for direct pass invocation");
     };
+    let is_bare_single =
+        !pass_name.contains(',') && !pass_name.contains('|') && !pass_name.contains('(');
+    let items: Vec<&str> = crate::passes::split_pipeline_spec(pass_name)
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        anyhow::bail!("Missing pass name for direct pass invocation");
+    }
+    let mut base_name = String::new();
+    if is_bare_single {
+        let single = pass_name.trim();
+        if !registry.contains(single) {
+            let cmd = Cli::command();
+            let mut candidates: Vec<String> = Vec::new();
+            for sub in cmd.get_subcommands() {
+                candidates.push(sub.get_name().to_string());
+                for alias in sub.get_visible_aliases() {
+                    candidates.push(alias.to_string());
+                }
+            }
+            for (name, _) in registry.list() {
+                candidates.push(name.to_string());
+            }
+            let cand_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let suggestions = crate::suggest::closest_matches(single, cand_refs, 3);
+            let hint = crate::suggest::format_did_you_mean(&suggestions);
+            anyhow::bail!(
+                "Unknown subcommand or pass `{single}`.{hint} \
+                 Run `castforge --help` or `castforge list-passes` to see available commands \
+                 and passes."
+            );
+        }
+        base_name = single.to_string();
+    } else {
+        for item in &items {
+            let (name, _) = crate::passes::parse_pass_spec_item(item)?;
+            if !registry.contains(&name) {
+                let pass_cands: Vec<&str> = registry.list().map(|(n, _)| n).collect();
+                let suggestions = crate::suggest::closest_matches(&name, pass_cands, 3);
+                let hint = crate::suggest::format_did_you_mean(&suggestions);
+                anyhow::bail!(
+                    "Unknown pass `{name}`.{hint} \
+                     Run `castforge list-passes` to see available passes."
+                );
+            }
+            if base_name.is_empty() {
+                base_name = name;
+            }
+        }
+    }
+    let base_name = base_name.as_str();
+
+    if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+        print_direct_pass_help(registry, base_name);
+        return Ok(());
+    }
+
     let mut input_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut weights_path: Option<PathBuf> = None;
@@ -1050,6 +1336,10 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let mut verify_numerics = false;
     let mut bisect = false;
     let mut tolerance = 1e-4_f32;
+    let mut atol: Option<f32> = None;
+    let mut rtol: Option<f32> = None;
+    let mut raw_inputs: Option<String> = None;
+    let mut input_files: Vec<PathBuf> = Vec::new();
 
     let mut idx = 1usize;
     while idx < args.len() {
@@ -1061,6 +1351,12 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("Missing file path after `-o`/`--output`"))?;
                 output_path = Some(PathBuf::from(val));
             }
+            arg if let Some(val) = arg.strip_prefix("--output=") => {
+                if val.is_empty() {
+                    anyhow::bail!("Missing file path after `--output=`");
+                }
+                output_path = Some(PathBuf::from(val));
+            }
             "-w" | "--weights" => {
                 idx += 1;
                 let val = args
@@ -1068,11 +1364,23 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("Missing file path after `-w`/`--weights`"))?;
                 weights_path = Some(PathBuf::from(val));
             }
+            arg if let Some(val) = arg.strip_prefix("--weights=") => {
+                if val.is_empty() {
+                    anyhow::bail!("Missing file path after `--weights=`");
+                }
+                weights_path = Some(PathBuf::from(val));
+            }
             "--save-weights" => {
                 idx += 1;
                 let val = args
                     .get(idx)
                     .ok_or_else(|| anyhow::anyhow!("Missing file path after `--save-weights`"))?;
+                save_weights_path = Some(PathBuf::from(val));
+            }
+            arg if let Some(val) = arg.strip_prefix("--save-weights=") => {
+                if val.is_empty() {
+                    anyhow::bail!("Missing file path after `--save-weights=`");
+                }
                 save_weights_path = Some(PathBuf::from(val));
             }
             "--tolerance" => {
@@ -1083,6 +1391,48 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                 tolerance = val
                     .parse()
                     .with_context(|| format!("Invalid tolerance `{val}`"))?;
+            }
+            arg if let Some(val) = arg.strip_prefix("--tolerance=") => {
+                if val.is_empty() {
+                    anyhow::bail!("Missing float value after `--tolerance=`");
+                }
+                tolerance = val
+                    .parse()
+                    .with_context(|| format!("Invalid tolerance `{val}`"))?;
+            }
+            "--atol" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing float value after `--atol`"))?;
+                atol = Some(
+                    val.parse()
+                        .with_context(|| format!("Invalid atol `{val}`"))?,
+                );
+            }
+            "--rtol" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing float value after `--rtol`"))?;
+                rtol = Some(
+                    val.parse()
+                        .with_context(|| format!("Invalid rtol `{val}`"))?,
+                );
+            }
+            "--inputs" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing tensor spec after `--inputs`"))?;
+                raw_inputs = Some(val.clone());
+            }
+            "--input-file" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing file path after `--input-file`"))?;
+                input_files.push(PathBuf::from(val));
             }
             "--generic" => {
                 generic = true;
@@ -1127,6 +1477,11 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
         idx += 1;
     }
 
+    let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
+    if raw_inputs.is_some() && !input_files.is_empty() {
+        anyhow::bail!("Conflicting flags: specify either --inputs or --input-file, not both");
+    }
+
     let full_spec = if extra_opts.is_empty() {
         pass_name.clone()
     } else if let Some(prefix) = pass_name.strip_suffix(')') {
@@ -1136,10 +1491,10 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     };
 
     let src = read_input_text(input_path.as_ref())?;
-    let mut module = parse_mlir(&src)?;
+    let mut module = parse_mlir_with_diagnostics(&src, input_path.as_ref())?;
     load_optional_weights(&mut module, weights_path.as_ref(), !quiet)?;
     let baseline_eval = if verify_numerics || bisect {
-        let inputs = generate_synthetic_inputs(&module, None)?;
+        let inputs = resolve_eval_inputs(&module, None, raw_inputs.as_deref(), &input_files)?;
         let out_before = evaluate_module(&module, &inputs)?;
         Some((inputs, out_before))
     } else {
@@ -1149,21 +1504,27 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let mut pm = PassManager::from_pipeline_str(registry, &full_spec)?;
     if bisect {
         let (inputs, out_before) = baseline_eval.as_ref().expect("baseline initialized");
-        run_pipeline_with_bisect(&mut pm, &mut module, inputs, out_before, tolerance, !quiet)?;
+        run_pipeline_with_bisect(
+            registry,
+            &mut pm,
+            &mut module,
+            inputs,
+            out_before,
+            atol_val,
+            rtol_val,
+            !quiet,
+        )?;
     } else {
         let results = pm.run(&mut module)?;
         if !quiet {
-            log_pass_results(&results);
+            log_pass_results(registry, &results);
+            warn_non_rewrite_tiers(registry, &results);
         }
         if let Some((inputs, out_before)) = &baseline_eval {
             let out_after = evaluate_module(&module, inputs)?;
-            let rep = compare_output_tensors(out_before, &out_after, tolerance)?;
+            let rep = compare_output_tensors_with_tol(out_before, &out_after, atol_val, rtol_val)?;
             if !rep.passed {
-                anyhow::bail!(
-                    "Numerical verification failed: max_abs_diff {:.6e} > tol {:.2e}",
-                    rep.max_abs_diff,
-                    rep.tolerance
-                );
+                anyhow::bail!("{}", rep.format_failure());
             }
         }
     }
@@ -1196,17 +1557,87 @@ fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<OpId>
             .ok_or_else(|| anyhow::anyhow!("Module contains no `func.func` operations"));
     };
     let clean = target.trim().trim_start_matches('@');
+    let mut available: Vec<&str> = Vec::with_capacity(fns.len());
     for fn_id in fns {
-        if module.ops[fn_id]
+        if let Some(sym) = module.ops[fn_id]
             .attributes
             .get("sym_name")
             .and_then(|a| a.as_str())
-            .is_some_and(|s| s == clean)
         {
-            return Ok(fn_id);
+            if sym == clean {
+                return Ok(fn_id);
+            }
+            available.push(sym);
         }
     }
-    anyhow::bail!("Function `@{clean}` not found in module")
+    if available.is_empty() {
+        anyhow::bail!(
+            "Function `@{clean}` not found in module (module contains no named functions)"
+        );
+    }
+    let suggestions = crate::suggest::closest_matches(clean, available.iter().copied(), 3);
+    let hint = crate::suggest::format_did_you_mean_with_prefix(&suggestions, "@");
+    const MAX_SHOWN: usize = 10;
+    let shown: Vec<String> = available
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|s| format!("@{s}"))
+        .collect();
+    let avail_str = if available.len() > MAX_SHOWN {
+        format!(
+            "{} (and {} more; {} total)",
+            shown.join(", "),
+            available.len() - MAX_SHOWN,
+            available.len()
+        )
+    } else {
+        shown.join(", ")
+    };
+    anyhow::bail!("Function `@{clean}` not found in module.{hint} Available functions: {avail_str}")
+}
+
+fn resolve_tolerances(tolerance: f32, atol: Option<f32>, rtol: Option<f32>) -> Result<(f32, f32)> {
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        anyhow::bail!("Invalid --tolerance `{tolerance}`: must be finite and >= 0");
+    }
+    let atol_val = atol.unwrap_or(tolerance);
+    let rtol_val = rtol.unwrap_or(0.0);
+    if !atol_val.is_finite() || atol_val < 0.0 {
+        anyhow::bail!("Invalid --atol `{atol_val}`: must be finite and >= 0");
+    }
+    if !rtol_val.is_finite() || rtol_val < 0.0 {
+        anyhow::bail!("Invalid --rtol `{rtol_val}`: must be finite and >= 0");
+    }
+    Ok((atol_val, rtol_val))
+}
+
+fn load_input_tensor_file(path: &Path) -> Result<Vec<Vec<f32>>> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("npy") => {
+            let (_shape, vals) = load_npy_f32_file(path)
+                .with_context(|| format!("Failed to load .npy input {}", path.display()))?;
+            Ok(vec![vals])
+        }
+        Some("safetensors") => {
+            let loaded = load_safetensors_f32_file(path)
+                .with_context(|| format!("Failed to load .safetensors input {}", path.display()))?;
+            if loaded.is_empty() {
+                anyhow::bail!(
+                    "SafeTensors input file {} contains no tensors",
+                    path.display()
+                );
+            }
+            Ok(loaded.into_iter().map(|(_, _, vals)| vals).collect())
+        }
+        _ => anyhow::bail!(
+            "Unsupported input tensor file extension for {} (expected .npy or .safetensors)",
+            path.display()
+        ),
+    }
 }
 
 fn parse_cli_inputs(spec: &str) -> Result<Vec<Vec<f32>>> {
@@ -1214,6 +1645,14 @@ fn parse_cli_inputs(spec: &str) -> Result<Vec<Vec<f32>>> {
     for group in spec.split(';') {
         let g = group.trim();
         if g.is_empty() {
+            continue;
+        }
+        if let Some(raw_path) = g.strip_prefix('@') {
+            let p = raw_path.trim();
+            if p.is_empty() {
+                anyhow::bail!("Empty file path after `@` in --inputs");
+            }
+            tensors.extend(load_input_tensor_file(Path::new(p))?);
             continue;
         }
         let mut vals = Vec::new();
@@ -1232,16 +1671,86 @@ fn parse_cli_inputs(spec: &str) -> Result<Vec<Vec<f32>>> {
     Ok(tensors)
 }
 
+fn resolve_eval_inputs(
+    module: &Module,
+    fn_op_id: Option<OpId>,
+    raw_inputs: Option<&str>,
+    input_files: &[PathBuf],
+) -> Result<Vec<Vec<f32>>> {
+    if raw_inputs.is_some() && !input_files.is_empty() {
+        anyhow::bail!("Conflicting flags: specify either --inputs or --input-file, not both");
+    }
+    let tensors = if let Some(spec) = raw_inputs {
+        parse_cli_inputs(spec)?
+    } else if !input_files.is_empty() {
+        let mut loaded = Vec::new();
+        for path in input_files {
+            loaded.extend(load_input_tensor_file(path)?);
+        }
+        loaded
+    } else {
+        return generate_synthetic_inputs(module, fn_op_id);
+    };
+    validate_eval_inputs(module, fn_op_id, &tensors)?;
+    Ok(tensors)
+}
+
+fn validate_eval_inputs(
+    module: &Module,
+    fn_op_id: Option<OpId>,
+    tensors: &[Vec<f32>],
+) -> Result<()> {
+    let target_fn = match fn_op_id {
+        Some(id) => id,
+        None => resolve_target_func(module, None)?,
+    };
+    let fn_op = &module.ops[target_fn];
+    let reg_id = *fn_op
+        .regions
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("Function has no body region"))?;
+    let blk_id = *module.regions[reg_id]
+        .blocks
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("Function region has no entry block"))?;
+    let block = &module.blocks[blk_id];
+
+    if tensors.len() != block.arguments.len() {
+        anyhow::bail!(
+            "Input tensor count mismatch: function expects {} input(s), got {}",
+            block.arguments.len(),
+            tensors.len()
+        );
+    }
+    for (idx, (&arg_id, tensor)) in block.arguments.iter().zip(tensors.iter()).enumerate() {
+        let expected_len = tensor_len(module, arg_id);
+        if tensor.len() != expected_len {
+            anyhow::bail!(
+                "Input tensor #{idx} length mismatch: expected {expected_len} element(s), got {}",
+                tensor.len()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn load_optional_weights(
     module: &mut Module,
     weights: Option<&PathBuf>,
     log_stats: bool,
 ) -> Result<()> {
     if let Some(w_path) = weights {
-        let count = module
-            .tensor_store
-            .load_safetensors_file(w_path)
-            .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
+        let count = if TensorStore::is_safetensors_index_path(w_path) {
+            module
+                .tensor_store
+                .load_safetensors_index_lazy_file(w_path)
+                .with_context(|| format!("Failed to load sharded weights {}", w_path.display()))?
+        } else {
+            module
+                .tensor_store
+                .load_safetensors_file(w_path)
+                .with_context(|| format!("Failed to load weights {}", w_path.display()))?
+        };
         if log_stats {
             eprintln!(
                 "[castforge:weights] Loaded {} tensors from {}",
@@ -1253,25 +1762,162 @@ fn load_optional_weights(
     Ok(())
 }
 
-fn log_pass_results(results: &[PassResult]) {
+fn parse_pass_tier_strict(s: &str) -> Result<&'static str> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "rewrite" => Ok("rewrite"),
+        "hint" => Ok("hint"),
+        "simulation" => Ok("simulation"),
+        "preset" => Ok("preset"),
+        other => anyhow::bail!(
+            "Unknown pass tier `{other}` (expected: rewrite, hint, simulation, or preset)"
+        ),
+    }
+}
+
+fn resolve_pass_tier(registry: &PassRegistry, pass_name: &str) -> &'static str {
+    registry
+        .catalog_entry(pass_name)
+        .map(|c| c.tier.as_str())
+        .unwrap_or("rewrite")
+}
+
+fn validate_strict_rewrites(
+    registry: &PassRegistry,
+    pm: &PassManager,
+    pipeline_spec: Option<&str>,
+) -> Result<()> {
+    let mut disallowed = Vec::new();
+    for name in pm.pass_names() {
+        let tier = if matches!(name, "optimize-serving" | "schedule-loops") {
+            "hint"
+        } else {
+            resolve_pass_tier(registry, name)
+        };
+        if matches!(tier, "hint" | "simulation") {
+            let entry = format!("{name} ({tier})");
+            if !disallowed.contains(&entry) {
+                disallowed.push(entry);
+            }
+        }
+    }
+    if let Some(spec) = pipeline_spec {
+        for item in crate::passes::split_pipeline_spec(spec) {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (name, opts) = crate::passes::parse_pass_spec_item(trimmed)?;
+            let eff_tier =
+                crate::passes::registry::manager::effective_tier_for_pass_spec(&name, &opts);
+            if matches!(eff_tier, "hint" | "simulation") {
+                let entry = format!("{name} ({eff_tier})");
+                if !disallowed.contains(&entry) {
+                    disallowed.push(entry);
+                }
+            }
+        }
+    }
+    if !disallowed.is_empty() {
+        anyhow::bail!(
+            "--strict-rewrites rejected non-executable pass(es): {}",
+            disallowed.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn log_single_pass_result(registry: &PassRegistry, r: &PassResult) {
+    let tier = resolve_pass_tier(registry, &r.pass_name);
+    let tier_tag = match tier {
+        "hint" | "simulation" => format!(" [{tier}]"),
+        _ => String::new(),
+    };
+    eprintln!(
+        "[castforge:pass] {:<18}{} | changed: {:<5} | \
+         removed: {:<3} | modified: {:<3} | created: {:<3}",
+        r.pass_name, tier_tag, r.changed, r.ops_removed, r.ops_modified, r.ops_created
+    );
+}
+
+fn log_pass_results(registry: &PassRegistry, results: &[PassResult]) {
     for r in results {
+        log_single_pass_result(registry, r);
+    }
+}
+
+fn warn_non_rewrite_tiers(registry: &PassRegistry, results: &[PassResult]) {
+    let mut hint_passes: Vec<&str> = Vec::new();
+    let mut sim_passes: Vec<&str> = Vec::new();
+    for r in results {
+        match resolve_pass_tier(registry, &r.pass_name) {
+            "hint" if !hint_passes.contains(&r.pass_name.as_str()) => {
+                hint_passes.push(&r.pass_name);
+            }
+            "simulation" if !sim_passes.contains(&r.pass_name.as_str()) => {
+                sim_passes.push(&r.pass_name);
+            }
+            _ => {}
+        }
+    }
+    if !hint_passes.is_empty() {
         eprintln!(
-            "[castforge:pass] {:<18} | changed: {:<5} | \
-             removed: {:<3} | modified: {:<3} | created: {:<3}",
-            r.pass_name, r.changed, r.ops_removed, r.ops_modified, r.ops_created
+            "[castforge:warn] Executed `hint` pass(es) ({}): metadata attributes stamped by \
+             hint passes are not lowered by `src/codegen/`.",
+            hint_passes.join(", ")
+        );
+    }
+    if !sim_passes.is_empty() {
+        eprintln!(
+            "[castforge:warn] Executed `simulation` pass(es) ({}): fake-quantization passes \
+             emulate precision loss without emitting packed hardware types.",
+            sim_passes.join(", ")
         );
     }
 }
 
+fn validate_ir_print_pass_names(
+    registry: &PassRegistry,
+    scheduled: &[&str],
+    flag: &str,
+    raw_names: &[String],
+) -> Result<Vec<String>> {
+    let mut validated = Vec::with_capacity(raw_names.len());
+    for raw in raw_names {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !registry.has_pass(name) {
+            anyhow::bail!(
+                "Unknown pass `{name}` in {flag}. \
+                 Run `castforge list-passes` to see available passes."
+            );
+        }
+        if !scheduled.contains(&name) {
+            eprintln!(
+                "[castforge:warn] Pass `{name}` specified in {flag} \
+                 is not scheduled in the active pipeline"
+            );
+        }
+        validated.push(name.to_string());
+    }
+    Ok(validated)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_pipeline_with_bisect(
+    registry: &PassRegistry,
     pm: &mut PassManager,
     module: &mut Module,
     inputs: &[Vec<f32>],
     out_before: &[Vec<f32>],
-    tolerance: f32,
+    atol: f32,
+    rtol: f32,
     show_stats: bool,
 ) -> Result<()> {
-    run_pipeline_with_bisect_func(pm, module, None, inputs, out_before, tolerance, show_stats)
+    run_pipeline_with_bisect_func(
+        registry, pm, module, None, inputs, out_before, atol, rtol, show_stats,
+    )
 }
 
 fn build_roofline(
@@ -1318,9 +1964,19 @@ fn read_input_text(input: Option<&PathBuf>) -> Result<String> {
     }
 }
 
+fn open_exclusive_temp(path: &std::path::Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    const MAX_TMP_ATTEMPTS: usize = 64;
 
     let parent = path
         .parent()
@@ -1330,16 +1986,31 @@ fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".{fname}.castforge_tmp.{}.{seq}",
-        std::process::id()
-    ));
+
+    let (tmp_path, mut file) = (|| -> std::io::Result<(PathBuf, fs::File)> {
+        for _ in 0..MAX_TMP_ATTEMPTS {
+            let mut rand_bytes = [0u8; 16];
+            getrandom::getrandom(&mut rand_bytes)
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
+            let rand_id = u128::from_ne_bytes(rand_bytes);
+            let candidate = parent.join(format!(".{fname}.castforge_tmp.{rand_id:032x}"));
+            match open_exclusive_temp(&candidate) {
+                Ok(file) => return Ok((candidate, file)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique temporary file",
+        ))
+    })()
+    .with_context(|| format!("Failed to write {}", path.display()))?;
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();
@@ -1363,9 +2034,47 @@ fn write_text_output(output: Option<&PathBuf>, content: &str) -> Result<()> {
     Ok(())
 }
 
+fn format_profile_comparison(before: &ModuleCostReport, after: &ModuleCostReport) -> String {
+    let delta_bytes =
+        after.total_memory_traffic_bytes as i128 - before.total_memory_traffic_bytes as i128;
+    let traffic_str = if delta_bytes < 0 {
+        let saved = (-delta_bytes) as u64;
+        let pct = if before.total_memory_traffic_bytes > 0 {
+            100.0 * saved as f64 / before.total_memory_traffic_bytes as f64
+        } else {
+            0.0
+        };
+        format!("Memory Traffic Saved: {saved} B ({pct:.1}% reduction)")
+    } else if delta_bytes > 0 {
+        let increase = delta_bytes as u64;
+        if before.total_memory_traffic_bytes > 0 {
+            let pct = 100.0 * increase as f64 / before.total_memory_traffic_bytes as f64;
+            format!("Memory Traffic Increase: +{increase} B (+{pct:.1}% regression)")
+        } else {
+            format!("Memory Traffic Increase: +{increase} B (regression)")
+        }
+    } else {
+        "Memory Traffic Delta: 0 B (0.0% change)".to_string()
+    };
+
+    let speedup_str = if after.estimated_latency_ns > 0.0 {
+        format!(
+            "{:.2}x",
+            before.estimated_latency_ns / after.estimated_latency_ns
+        )
+    } else if before.estimated_latency_ns > 0.0 {
+        "inf (all compute eliminated)".to_string()
+    } else {
+        "1.00x".to_string()
+    };
+
+    format!("{traffic_str} | Est. Speedup: {speedup_str}")
+}
+
 fn verify_all_stablehlo_shapes(module: &Module) -> Result<()> {
-    for op_id in module.live_ops() {
-        verify_stablehlo_shapes(module, op_id).map_err(|e| anyhow::anyhow!(e))?;
+    let errors = verify_module_stablehlo_shapes(module);
+    if !errors.is_empty() {
+        anyhow::bail!("{}", format_shape_verify_errors(&errors));
     }
     Ok(())
 }
@@ -1395,4 +2104,122 @@ fn write_binary_output(output: Option<&PathBuf>, bytes: &[u8]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{atomic_write_bytes, open_exclusive_temp};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn make_test_dir(tag: &str) -> PathBuf {
+        let mut rand_bytes = [0u8; 8];
+        getrandom::getrandom(&mut rand_bytes).expect("generate test dir entropy");
+        let suffix = u64::from_ne_bytes(rand_bytes);
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_atomic_write_{tag}_{}_{suffix:016x}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create test directory");
+        dir
+    }
+
+    #[test]
+    fn test_atomic_write_bytes_replaces_existing_file_cleanly() {
+        let dir = make_test_dir("replace");
+        let out_path = dir.join("model.mlir");
+
+        atomic_write_bytes(&out_path, b"first payload").expect("first atomic write");
+        assert_eq!(fs::read(&out_path).expect("read first"), b"first payload");
+
+        atomic_write_bytes(&out_path, b"second payload").expect("second atomic write");
+        assert_eq!(fs::read(&out_path).expect("read second"), b"second payload");
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read test dir")
+            .map(|e| e.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], "model.mlir");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_bytes_ignores_predictable_temp_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = make_test_dir("symlink");
+        let canary = dir.join("canary.txt");
+        let out_path = dir.join("marker_out.mlir");
+        fs::write(&canary, b"CANARY_UNTOUCHED").expect("write canary");
+
+        let pid = std::process::id();
+        let mut links = Vec::new();
+        for seq in 0..3 {
+            let link = dir.join(format!(".marker_out.mlir.castforge_tmp.{pid}.{seq}"));
+            symlink(&canary, &link).expect("create predictable symlink");
+            links.push(link);
+        }
+
+        atomic_write_bytes(&out_path, b"compiled output").expect("atomic write should succeed");
+
+        let meta = fs::symlink_metadata(&out_path).expect("stat output file");
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::read(&out_path).expect("read output"),
+            b"compiled output"
+        );
+        assert_eq!(fs::read(&canary).expect("read canary"), b"CANARY_UNTOUCHED");
+        for link in &links {
+            assert!(
+                fs::symlink_metadata(link)
+                    .expect("stat pre-existing symlink")
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_open_exclusive_temp_rejects_live_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = make_test_dir("excl_symlink");
+        let canary = dir.join("canary.txt");
+        fs::write(&canary, b"ORIGINAL").expect("write canary");
+
+        let live_link = dir.join("live_link");
+        symlink(&canary, &live_link).expect("create live symlink");
+        let err = open_exclusive_temp(&live_link).expect_err("live symlink must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&canary).expect("read canary"), b"ORIGINAL");
+        assert!(
+            fs::symlink_metadata(&live_link)
+                .expect("live symlink preserved")
+                .file_type()
+                .is_symlink()
+        );
+
+        let dangling_target = dir.join("does_not_exist.txt");
+        let dangling_link = dir.join("dangling_link");
+        symlink(&dangling_target, &dangling_link).expect("create dangling symlink");
+        let err =
+            open_exclusive_temp(&dangling_link).expect_err("dangling symlink must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!dangling_target.exists());
+        assert!(
+            fs::symlink_metadata(&dangling_link)
+                .expect("dangling symlink preserved")
+                .file_type()
+                .is_symlink()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

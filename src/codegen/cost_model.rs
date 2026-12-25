@@ -1,8 +1,9 @@
 //! Roofline, FLOPs, and memory bandwidth cost model for CastForge IR modules.
 
 use crate::codegen::memory_plan::build_memory_plan;
-use crate::ir::{Attribute, Dim, Module, OpId, ValueId};
+use crate::ir::{Attribute, BlockId, Dim, Module, OpId, ValueId};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 /// Hardware Roofline parameters used to classify operations as compute- or memory-bound.
@@ -119,6 +120,52 @@ pub struct ModuleCostReport {
     pub memory_bound_ops: usize,
 }
 
+fn format_scaled_count(val: u64) -> String {
+    if val >= 1_000_000_000 {
+        format!("{:.2}G", val as f64 / 1e9)
+    } else if val >= 1_000_000 {
+        format!("{:.2}M", val as f64 / 1e6)
+    } else if val >= 1_000 {
+        format!("{:.2}K", val as f64 / 1e3)
+    } else {
+        val.to_string()
+    }
+}
+
+fn format_scaled_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.2} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_scaled_ns(ns: f64) -> String {
+    if ns >= 1e9 {
+        format!("{:.2} s", ns / 1e9)
+    } else if ns >= 1e6 {
+        format!("{:.2} ms", ns / 1e6)
+    } else if ns >= 1e3 {
+        format!("{:.2} us", ns / 1e3)
+    } else {
+        format!("{ns:.2} ns")
+    }
+}
+
+fn format_result_cell(result_name: &str) -> String {
+    if result_name == "()" || result_name.is_empty() {
+        "()".to_string()
+    } else if result_name.starts_with('%') {
+        result_name.to_string()
+    } else {
+        format!("%{result_name}")
+    }
+}
+
 impl ModuleCostReport {
     /// Renders a human-readable Roofline & cost summary table.
     pub fn summary_table(&self) -> String {
@@ -130,35 +177,105 @@ impl ModuleCostReport {
             self.roofline.peak_bandwidth_gbps,
             self.roofline.ridge_point()
         );
+
+        let headers = [
+            "Result",
+            "Operation",
+            "FLOPs",
+            "Traffic",
+            "AI (F/B)",
+            "Latency",
+            "Bottleneck",
+        ];
+        let rows: Vec<[String; 7]> = self
+            .ops
+            .iter()
+            .filter(|op| op.bottleneck != BottleneckKind::MetadataOnly)
+            .map(|op| {
+                [
+                    format_result_cell(&op.result_name),
+                    op.op_name.clone(),
+                    format_scaled_count(op.flops),
+                    format_scaled_bytes(op.total_bytes()),
+                    format!("{:.2}", op.arithmetic_intensity),
+                    format_scaled_ns(op.estimated_ns),
+                    op.bottleneck.to_string(),
+                ]
+            })
+            .collect();
+
+        let mut widths = [
+            headers[0].len(),
+            headers[1].len(),
+            headers[2].len(),
+            headers[3].len(),
+            headers[4].len(),
+            headers[5].len(),
+            headers[6].len(),
+        ];
+        for row in &rows {
+            for (idx, cell) in row.iter().enumerate() {
+                widths[idx] = widths[idx].max(cell.len());
+            }
+        }
+        let divider_width = widths.iter().sum::<usize>() + (widths.len() - 1) * 2;
+        let divider = "-".repeat(divider_width);
+
         let _ = writeln!(
             out,
-            "{:<34} {:>10} {:>12} {:>10} {:>15}",
-            "Operation", "FLOPs", "Traffic (B)", "AI (F/B)", "Bottleneck"
+            "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}  {:>w5$}  {:>w6$}",
+            headers[0],
+            headers[1],
+            headers[2],
+            headers[3],
+            headers[4],
+            headers[5],
+            headers[6],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+            w4 = widths[4],
+            w5 = widths[5],
+            w6 = widths[6],
         );
-        let _ = writeln!(out, "{}", "-".repeat(85));
-        for op in &self.ops {
-            if op.bottleneck == BottleneckKind::MetadataOnly {
-                continue;
-            }
+        let _ = writeln!(out, "{divider}");
+        if rows.is_empty() {
             let _ = writeln!(
                 out,
-                "{:<34} {:>10} {:>12} {:>10.2} {:>15}",
-                op.op_name,
-                op.flops,
-                op.total_bytes(),
-                op.arithmetic_intensity,
-                op.bottleneck.to_string()
+                "(no runtime compute or memory operations; all operations are metadata-only)"
             );
+        } else {
+            for row in &rows {
+                let _ = writeln!(
+                    out,
+                    "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}  {:>w5$}  {:>w6$}",
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    row[5],
+                    row[6],
+                    w0 = widths[0],
+                    w1 = widths[1],
+                    w2 = widths[2],
+                    w3 = widths[3],
+                    w4 = widths[4],
+                    w5 = widths[5],
+                    w6 = widths[6],
+                );
+            }
         }
-        let _ = writeln!(out, "{}", "-".repeat(85));
+        let _ = writeln!(out, "{divider}");
         let _ = writeln!(
             out,
-            "Total FLOPs: {} | Traffic: {} B | AI: {:.2} FLOP/B | {} | Est: {:.2} ns",
+            "Total FLOPs: {} | Traffic: {} B | AI: {:.2} FLOP/B | {} | Est: {}",
             self.total_flops,
             self.total_memory_traffic_bytes,
             self.arithmetic_intensity,
             self.overall_bottleneck,
-            self.estimated_latency_ns
+            format_scaled_ns(self.estimated_latency_ns)
         );
         let _ = writeln!(
             out,
@@ -167,6 +284,100 @@ impl ModuleCostReport {
         );
         out
     }
+}
+
+fn is_private_func(module: &Module, func_id: OpId) -> bool {
+    module.ops[func_id]
+        .attributes
+        .get("sym_visibility")
+        .and_then(|a| a.as_str())
+        == Some("private")
+}
+
+fn func_sym_name(module: &Module, func_id: OpId) -> &str {
+    match module.ops[func_id].attributes.get("sym_name") {
+        Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => s.trim_start_matches('@'),
+        _ => "",
+    }
+}
+
+fn collect_block_op_profiles(
+    module: &Module,
+    block_id: BlockId,
+    roofline: &HardwareRoofline,
+    visited_funcs: &mut HashSet<OpId>,
+    callee_flops_cache: &mut HashMap<OpId, u64>,
+    ops: &mut Vec<OpCostProfile>,
+) {
+    let op_ids = module.blocks[block_id].ops.clone();
+    for op_id in op_ids {
+        let mut saw_cycle = false;
+        let profile = profile_single_op_with_visited(
+            module,
+            op_id,
+            roofline,
+            visited_funcs,
+            callee_flops_cache,
+            &mut saw_cycle,
+        );
+        ops.push(profile);
+        let sub_regions = module.ops[op_id].regions.clone();
+        for sub_reg in sub_regions {
+            if let Some(reg) = module.regions.get(sub_reg) {
+                let sub_blocks = reg.blocks.clone();
+                for sub_blk in sub_blocks {
+                    collect_block_op_profiles(
+                        module,
+                        sub_blk,
+                        roofline,
+                        visited_funcs,
+                        callee_flops_cache,
+                        ops,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn sum_block_flops(
+    module: &Module,
+    block_id: BlockId,
+    roofline: &HardwareRoofline,
+    visited_funcs: &mut HashSet<OpId>,
+    callee_flops_cache: &mut HashMap<OpId, u64>,
+    saw_cycle: &mut bool,
+) -> u64 {
+    let mut flops = 0u64;
+    let op_ids = module.blocks[block_id].ops.clone();
+    for op_id in op_ids {
+        let profile = profile_single_op_with_visited(
+            module,
+            op_id,
+            roofline,
+            visited_funcs,
+            callee_flops_cache,
+            saw_cycle,
+        );
+        flops = flops.saturating_add(profile.flops);
+        let sub_regions = module.ops[op_id].regions.clone();
+        for sub_reg in sub_regions {
+            if let Some(reg) = module.regions.get(sub_reg) {
+                let sub_blocks = reg.blocks.clone();
+                for sub_blk in sub_blocks {
+                    flops = flops.saturating_add(sum_block_flops(
+                        module,
+                        sub_blk,
+                        roofline,
+                        visited_funcs,
+                        callee_flops_cache,
+                        saw_cycle,
+                    ));
+                }
+            }
+        }
+    }
+    flops
 }
 
 /// Analyzes `module` using the default [`HardwareRoofline`].
@@ -188,26 +399,49 @@ pub fn analyze_module_cost_with_roofline(
     let mut compute_bound_ops = 0usize;
     let mut memory_bound_ops = 0usize;
 
-    for func_id in module.functions() {
-        let Some(body_reg) = module.ops[func_id].regions.first().copied() else {
-            continue;
-        };
-        let Some(entry_blk) = module.regions[body_reg].blocks.first().copied() else {
-            continue;
-        };
-        let op_ids = module.blocks[entry_blk].ops.clone();
-        for op_id in op_ids {
-            let profile = profile_single_op(module, op_id, roofline);
-            total_flops += profile.flops;
-            total_bytes_read += profile.bytes_read;
-            total_bytes_written += profile.bytes_written;
-            estimated_latency_ns += profile.estimated_ns;
-            match profile.bottleneck {
-                BottleneckKind::ComputeBound => compute_bound_ops += 1,
-                BottleneckKind::MemoryBound => memory_bound_ops += 1,
-                BottleneckKind::MetadataOnly => {}
+    let all_funcs = module.functions();
+    let entry_funcs: Vec<OpId> = all_funcs
+        .iter()
+        .copied()
+        .filter(|&fid| !is_private_func(module, fid))
+        .collect();
+    let top_level_funcs = if entry_funcs.is_empty() {
+        all_funcs
+    } else {
+        entry_funcs
+    };
+
+    let mut callee_flops_cache: HashMap<OpId, u64> = HashMap::new();
+    for func_id in top_level_funcs {
+        let mut visited_funcs = HashSet::new();
+        visited_funcs.insert(func_id);
+        let regions = module.ops[func_id].regions.clone();
+        for reg_id in regions {
+            if let Some(reg) = module.regions.get(reg_id) {
+                let blocks = reg.blocks.clone();
+                for block_id in blocks {
+                    collect_block_op_profiles(
+                        module,
+                        block_id,
+                        roofline,
+                        &mut visited_funcs,
+                        &mut callee_flops_cache,
+                        &mut ops,
+                    );
+                }
             }
-            ops.push(profile);
+        }
+    }
+
+    for profile in &ops {
+        total_flops = total_flops.saturating_add(profile.flops);
+        total_bytes_read += profile.bytes_read;
+        total_bytes_written += profile.bytes_written;
+        estimated_latency_ns += profile.estimated_ns;
+        match profile.bottleneck {
+            BottleneckKind::ComputeBound => compute_bound_ops += 1,
+            BottleneckKind::MemoryBound => memory_bound_ops += 1,
+            BottleneckKind::MetadataOnly => {}
         }
     }
 
@@ -276,7 +510,14 @@ fn static_dims(module: &Module, val_id: ValueId) -> Vec<u64> {
         .unwrap_or_default()
 }
 
-fn profile_single_op(module: &Module, op_id: OpId, roofline: &HardwareRoofline) -> OpCostProfile {
+fn profile_single_op_with_visited(
+    module: &Module,
+    op_id: OpId,
+    roofline: &HardwareRoofline,
+    visited_funcs: &mut HashSet<OpId>,
+    callee_flops_cache: &mut HashMap<OpId, u64>,
+    saw_cycle: &mut bool,
+) -> OpCostProfile {
     let op = &module.ops[op_id];
     let (full_name, short_str) = if op.name.name == "composite" {
         if let Some(Attribute::String(comp_name)) = op.attributes.get("name") {
@@ -352,25 +593,60 @@ fn profile_single_op(module: &Module, op_id: OpId, roofline: &HardwareRoofline) 
                 _ => "",
             };
             let mut callee_flops = 0u64;
+            let mut found_body = false;
+            let mut cycle_detected = false;
             for fn_id in module.functions() {
-                let sym = match module.ops[fn_id].attributes.get("sym_name") {
-                    Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => {
-                        s.trim_start_matches('@')
+                if func_sym_name(module, fn_id) == callee_sym {
+                    let has_body = module.ops[fn_id].regions.iter().any(|&r| {
+                        module
+                            .regions
+                            .get(r)
+                            .is_some_and(|reg| !reg.blocks.is_empty())
+                    });
+                    if !has_body {
+                        continue;
                     }
-                    _ => "",
-                };
-                if sym == callee_sym
-                    && let Some(&reg) = module.ops[fn_id].regions.first()
-                    && let Some(&blk) = module.regions[reg].blocks.first()
-                {
-                    for &inner_id in &module.blocks[blk].ops {
-                        if inner_id != op_id && !module.ops[inner_id].is_op("func", "call") {
-                            callee_flops += profile_single_op(module, inner_id, roofline).flops;
+                    found_body = true;
+                    if let Some(&cached) = callee_flops_cache.get(&fn_id) {
+                        callee_flops = cached;
+                        break;
+                    }
+                    if !visited_funcs.insert(fn_id) {
+                        cycle_detected = true;
+                        *saw_cycle = true;
+                        break;
+                    }
+                    let mut sub_cycle = false;
+                    let regions = module.ops[fn_id].regions.clone();
+                    for reg_id in regions {
+                        if let Some(reg) = module.regions.get(reg_id) {
+                            let blocks = reg.blocks.clone();
+                            for blk in blocks {
+                                callee_flops = callee_flops.saturating_add(sum_block_flops(
+                                    module,
+                                    blk,
+                                    roofline,
+                                    visited_funcs,
+                                    callee_flops_cache,
+                                    &mut sub_cycle,
+                                ));
+                            }
                         }
                     }
+                    visited_funcs.remove(&fn_id);
+                    if sub_cycle {
+                        *saw_cycle = true;
+                    } else {
+                        callee_flops_cache.insert(fn_id, callee_flops);
+                    }
+                    break;
                 }
             }
-            callee_flops.max(out_elems)
+            if found_body || cycle_detected {
+                callee_flops
+            } else {
+                out_elems
+            }
         }
         "dot_general" | "fused_matmul_bias" | "fused_matmul_epilogue" | "fused_qmatmul" => {
             let lhs_dims = op

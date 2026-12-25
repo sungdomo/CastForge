@@ -6,8 +6,9 @@ use crate::codegen::targets::loop_emit::{
     target_zero_lit,
 };
 use crate::codegen::{
-    LoopDType, LoopModule, MemoryPlan, format_rust_f32, matmul_dims_ex, tensor_len,
-    tensor_shape_dims,
+    FusedAttentionParams, FusedGatedMlpParams, LoopDType, LoopModule, MemoryPlan, format_rust_f32,
+    fused_attention_params, fused_gated_mlp_params, matmul_dims_ex, parse_fused_loop_chain_steps,
+    resolve_fused_loop_args, tensor_len, tensor_shape_dims,
 };
 use crate::ir::{Module, ValueId};
 use anyhow::Result;
@@ -27,28 +28,14 @@ pub(super) fn emit_rust_fused_attention(
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
-    let q_dims = module.values[q_id]
-        .ty
-        .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
-    let v_dims = module.values[v_id]
-        .ty
-        .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
-    let seq_q = *q_dims.first().unwrap_or(&1);
-    let d_k = *q_dims.get(1).unwrap_or(&1);
-    let seq_kv = *v_dims.first().unwrap_or(&1);
-    let d_v = *v_dims.get(1).unwrap_or(&1);
-    let scale = match op.attributes.get("scale") {
-        Some(crate::ir::Attribute::Float(f)) => *f as f32,
-        _ => 1.0_f32,
-    };
-    let k_transposed = op
-        .attributes
-        .get("k_transposed")
-        .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
+    let FusedAttentionParams {
+        seq_q,
+        d_k,
+        seq_kv,
+        d_v,
+        scale,
+        k_idx: k_idx_str,
+    } = fused_attention_params(module, op, q_id, v_id);
     let q_idx = r_idx(
         module,
         plan,
@@ -57,11 +44,6 @@ pub(super) fn emit_rust_fused_attention(
         names,
         counter,
     );
-    let k_idx_str = if k_transposed {
-        format!("c * {d_k} + kd")
-    } else {
-        format!("kd * {seq_kv} + c")
-    };
     let k_idx = r_idx(module, plan, k_id, &k_idx_str, names, counter);
     let v_idx = r_idx(
         module,
@@ -143,35 +125,14 @@ pub(super) fn emit_rust_fused_loop_chain(
         .map(|&v| r_bcast_idx(module, plan, v, "i", res_len, names, counter))
         .collect();
     let dst = r_idx(module, plan, res_val, "i", names, counter);
-    let specs: Vec<&str> = steps_str.split(';').filter(|s| !s.is_empty()).collect();
+    let steps = parse_fused_loop_chain_steps(steps_str, true);
     writeln!(out, "    for i in 0..{res_len} {{")?;
-    for (idx, spec) in specs.iter().enumerate() {
-        let Some((op_name, rest)) = spec.split_once('(') else {
-            continue;
-        };
-        let args: Vec<String> = rest
-            .trim_end_matches(')')
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(|tok| {
-                let tok = tok.trim();
-                if let Some(step_idx) = tok
-                    .strip_prefix('s')
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|&k| k < idx)
-                {
-                    format!("s{step_idx}")
-                } else {
-                    tok.parse::<usize>()
-                        .ok()
-                        .and_then(|k| ext_exprs.get(k).cloned())
-                        .unwrap_or_else(|| "0.0_f32".to_string())
-                }
-            })
-            .collect();
+    for step in &steps {
+        let idx = step.index;
+        let args = resolve_fused_loop_args(&step.args, &ext_exprs, "0.0_f32");
         let a0 = args.first().map(String::as_str).unwrap_or("0.0_f32");
         let a1 = args.get(1).map(String::as_str).unwrap_or("0.0_f32");
-        let expr = match op_name.trim() {
+        let expr = match step.op_name {
             "add" => format!("({a0}) + ({a1})"),
             "subtract" => format!("({a0}) - ({a1})"),
             "multiply" => format!("({a0}) * ({a1})"),
@@ -185,7 +146,7 @@ pub(super) fn emit_rust_fused_loop_chain(
         };
         writeln!(out, "        let s{idx} = {expr};")?;
     }
-    let last_idx = specs.len().saturating_sub(1);
+    let last_idx = steps.last().map(|s| s.index).unwrap_or(0);
     writeln!(out, "        {dst} = s{last_idx};")?;
     writeln!(out, "    }}")?;
     Ok(())
@@ -435,29 +396,16 @@ pub(super) fn emit_rust_gated_mlp(
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
-    let packed = op
-        .attributes
-        .get("packed_rhs")
-        .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
-    let act = op
-        .attributes
-        .get("activation")
-        .and_then(|a| a.as_str())
-        .unwrap_or("swiglu");
-    let (m, k, wide_n) = matmul_dims_ex(module, x_id, w_id, packed);
-    let n = (wide_n / 2).max(1);
+    let FusedGatedMlpParams {
+        m,
+        k,
+        n,
+        activation: act,
+        w_gate_idx,
+        w_up_idx,
+    } = fused_gated_mlp_params(module, op, x_id, w_id);
     let _ = res_len;
     let a = r_idx(module, plan, x_id, &format!("m * {k} + k"), names, counter);
-    let w_gate_idx = if packed {
-        format!("n * {k} + k")
-    } else {
-        format!("k * {wide_n} + n")
-    };
-    let w_up_idx = if packed {
-        format!("(n + {n}) * {k} + k")
-    } else {
-        format!("k * {wide_n} + n + {n}")
-    };
     let wg = r_idx(module, plan, w_id, &w_gate_idx, names, counter);
     let wu = r_idx(module, plan, w_id, &w_up_idx, names, counter);
     let dst = r_idx(

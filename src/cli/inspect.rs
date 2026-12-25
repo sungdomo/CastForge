@@ -1,10 +1,11 @@
 //! Model, IR, weight (`TensorStore`), and hardware target inspection (`castforge inspect` &
 //! `castforge list-targets`).
 
+use crate::cli::parse_mlir_with_diagnostics;
 use crate::codegen::{HardwareRoofline, analyze_module_cost, build_memory_plan};
 use crate::ir::{
     Attribute, BlockId, Module, TensorStore, import_gguf_file, import_hf_model_dir,
-    import_onnx_file, import_safetensors_file, parse_mlir,
+    import_onnx_file, import_safetensors_file,
 };
 use crate::passes::{PassManager, PassRegistry};
 use anyhow::{Context, Result};
@@ -129,24 +130,39 @@ pub fn run_inspect(
     output: Option<&PathBuf>,
 ) -> Result<()> {
     if let Some(p) = input
-        && p.to_string_lossy()
+        && (p
+            .to_string_lossy()
             .to_ascii_lowercase()
             .ends_with(".safetensors")
+            || TensorStore::is_safetensors_index_path(p))
     {
         let mut store = TensorStore::new();
-        store
-            .load_safetensors_file(p)
-            .with_context(|| format!("Failed to load {}", p.display()))?;
+        if TensorStore::is_safetensors_index_path(p) {
+            store
+                .load_safetensors_index_lazy_file(p)
+                .with_context(|| format!("Failed to load {}", p.display()))?;
+        } else {
+            store
+                .load_safetensors_file(p)
+                .with_context(|| format!("Failed to load {}", p.display()))?;
+        }
         let report = inspect_tensor_store_only(&p.display().to_string(), &store);
         return emit_inspection_report(&report, json, output);
     }
 
     let mut module = load_any_module(input)?;
     if let Some(w_path) = weights {
-        module
-            .tensor_store
-            .load_safetensors_file(w_path)
-            .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
+        if TensorStore::is_safetensors_index_path(w_path) {
+            module
+                .tensor_store
+                .load_safetensors_index_lazy_file(w_path)
+                .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
+        } else {
+            module
+                .tensor_store
+                .load_safetensors_file(w_path)
+                .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
+        }
     }
     if let Some(spec) = passes {
         let registry = PassRegistry::with_builtin_passes();
@@ -408,7 +424,7 @@ fn load_any_module(input: Option<&PathBuf>) -> Result<Module> {
         let lower = path.to_string_lossy().to_ascii_lowercase();
         if lower.ends_with(".gguf") {
             return import_gguf_file(path);
-        } else if lower.ends_with(".safetensors") {
+        } else if lower.ends_with(".safetensors") || TensorStore::is_safetensors_index_path(path) {
             return import_safetensors_file(path);
         } else if path.is_dir() || lower.ends_with("config.json") {
             return import_hf_model_dir(path);
@@ -417,13 +433,13 @@ fn load_any_module(input: Option<&PathBuf>) -> Result<Module> {
         }
         let src = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
-        return Ok(parse_mlir(&src)?);
+        return parse_mlir_with_diagnostics(&src, Some(path));
     }
     let mut buf = String::new();
     std::io::stdin()
         .read_to_string(&mut buf)
         .context("Failed to read from stdin")?;
-    Ok(parse_mlir(&buf)?)
+    parse_mlir_with_diagnostics(&buf, None)
 }
 
 /// Lists all codegen targets, hardware `--arch` profiles, and composable translator stages.
