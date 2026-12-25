@@ -2,7 +2,6 @@
 
 use anyhow::Result;
 use castforge_ir::{f16_bits_to_f32, f32_to_f16_bits};
-use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
 
 /// Sentinel scale used when a V tensor, head, or page is identically zero, keeping
@@ -500,13 +499,113 @@ impl CacheGenCdfCodec {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LruNode {
+    key: u64,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Safe arena-backed doubly-linked LRU list with O(1) lookup, removal, and head/tail updates.
+#[derive(Debug, Clone, Default)]
+struct IndexedLruList {
+    nodes: Vec<Option<LruNode>>,
+    free_list: Vec<usize>,
+    index: HashMap<u64, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl IndexedLruList {
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    fn contains(&self, key: u64) -> bool {
+        self.index.contains_key(&key)
+    }
+
+    fn push_back(&mut self, key: u64) {
+        if self.index.contains_key(&key) {
+            self.remove(key);
+        }
+        let prev = self.tail;
+        let node = LruNode {
+            key,
+            prev,
+            next: None,
+        };
+        let idx = if let Some(free_idx) = self.free_list.pop() {
+            if let Some(slot) = self.nodes.get_mut(free_idx) {
+                *slot = Some(node);
+                free_idx
+            } else {
+                let new_idx = self.nodes.len();
+                self.nodes.push(Some(node));
+                new_idx
+            }
+        } else {
+            let new_idx = self.nodes.len();
+            self.nodes.push(Some(node));
+            new_idx
+        };
+        if let Some(tail_idx) = prev {
+            if let Some(Some(tail_node)) = self.nodes.get_mut(tail_idx) {
+                tail_node.next = Some(idx);
+            }
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+        self.index.insert(key, idx);
+    }
+
+    fn unlink_node(&mut self, idx: usize) -> Option<u64> {
+        let node = self.nodes.get_mut(idx)?.take()?;
+        if let Some(prev_idx) = node.prev {
+            if let Some(Some(prev_node)) = self.nodes.get_mut(prev_idx) {
+                prev_node.next = node.next;
+            }
+        } else {
+            self.head = node.next;
+        }
+        if let Some(next_idx) = node.next {
+            if let Some(Some(next_node)) = self.nodes.get_mut(next_idx) {
+                next_node.prev = node.prev;
+            }
+        } else {
+            self.tail = node.prev;
+        }
+        self.free_list.push(idx);
+        Some(node.key)
+    }
+
+    fn remove(&mut self, key: u64) -> bool {
+        let Some(idx) = self.index.remove(&key) else {
+            return false;
+        };
+        self.unlink_node(idx).is_some()
+    }
+
+    fn pop_front(&mut self) -> Option<u64> {
+        let head_idx = self.head?;
+        let key = self.unlink_node(head_idx)?;
+        self.index.remove(&key);
+        Some(key)
+    }
+}
+
 /// Adaptive Replacement Cache (ARC) KV eviction policy with `T1`, `T2`, `B1`, and `B2` lists.
 #[derive(Debug, Clone, Default)]
 pub struct ArcKvEvictionPolicy {
-    t1: IndexMap<u64, ()>,
-    t2: IndexMap<u64, ()>,
-    b1: IndexMap<u64, ()>,
-    b2: IndexMap<u64, ()>,
+    t1: IndexedLruList,
+    t2: IndexedLruList,
+    b1: IndexedLruList,
+    b2: IndexedLruList,
     target_t1_size: f64,
     capacity: usize,
 }
@@ -553,16 +652,16 @@ impl ArcKvEvictionPolicy {
             return;
         }
         while self.b1.len() > self.capacity {
-            self.b1.shift_remove_index(0);
+            self.b1.pop_front();
         }
         while self.b2.len() > self.capacity {
-            self.b2.shift_remove_index(0);
+            self.b2.pop_front();
         }
         while self.b1.len() + self.b2.len() > 2 * self.capacity {
             if !self.b2.is_empty() {
-                self.b2.shift_remove_index(0);
+                self.b2.pop_front();
             } else if !self.b1.is_empty() {
-                self.b1.shift_remove_index(0);
+                self.b1.pop_front();
             } else {
                 break;
             }
@@ -572,20 +671,20 @@ impl ArcKvEvictionPolicy {
     /// Admits newly created KV block keys in reverse request order.
     pub fn on_keys_created(&mut self, keys: &[u64]) {
         for &key in keys.iter().rev() {
-            if self.t1.shift_remove(&key).is_some() || self.t2.shift_remove(&key).is_some() {
-                self.t2.insert(key, ());
-            } else if self.b1.contains_key(&key) {
+            if self.t1.remove(key) || self.t2.remove(key) {
+                self.t2.push_back(key);
+            } else if self.b1.contains(key) {
                 let delta = Self::adaptation_delta(self.b1.len(), self.b2.len());
                 self.target_t1_size = (self.target_t1_size + delta).min(self.capacity as f64);
-                self.b1.shift_remove(&key);
-                self.t2.insert(key, ());
-            } else if self.b2.contains_key(&key) {
+                self.b1.remove(key);
+                self.t2.push_back(key);
+            } else if self.b2.contains(key) {
                 let delta = Self::adaptation_delta(self.b2.len(), self.b1.len());
                 self.target_t1_size = (self.target_t1_size - delta).max(0.0);
-                self.b2.shift_remove(&key);
-                self.t2.insert(key, ());
+                self.b2.remove(key);
+                self.t2.push_back(key);
             } else {
-                self.t1.insert(key, ());
+                self.t1.push_back(key);
             }
             self.capacity = self.capacity.max(self.resident_len());
             self.trim_ghost_lists();
@@ -595,8 +694,8 @@ impl ArcKvEvictionPolicy {
     /// Promotes touched resident keys from `T1` to the MRU tail of `T2`.
     pub fn on_keys_touched(&mut self, keys: &[u64]) {
         for &key in keys.iter().rev() {
-            if self.t1.shift_remove(&key).is_some() || self.t2.shift_remove(&key).is_some() {
-                self.t2.insert(key, ());
+            if self.t1.remove(key) || self.t2.remove(key) {
+                self.t2.push_back(key);
             }
         }
     }
@@ -618,18 +717,18 @@ impl ArcKvEvictionPolicy {
         let mut victims = Vec::with_capacity(target_count);
         while victims.len() < target_count {
             let prefer_t1 = self.t1.len() >= (self.target_t1_size as usize);
-            if prefer_t1 && let Some((k, _)) = self.t1.shift_remove_index(0) {
-                self.b1.insert(k, ());
+            if prefer_t1 && let Some(k) = self.t1.pop_front() {
+                self.b1.push_back(k);
                 victims.push(k);
                 continue;
             }
-            if let Some((k, _)) = self.t2.shift_remove_index(0) {
-                self.b2.insert(k, ());
+            if let Some(k) = self.t2.pop_front() {
+                self.b2.push_back(k);
                 victims.push(k);
                 continue;
             }
-            if let Some((k, _)) = self.t1.shift_remove_index(0) {
-                self.b1.insert(k, ());
+            if let Some(k) = self.t1.pop_front() {
+                self.b1.push_back(k);
                 victims.push(k);
                 continue;
             }
@@ -835,5 +934,66 @@ impl BlendTokenRangeMatcher {
             });
         }
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IndexedLruList;
+
+    #[test]
+    fn indexed_lru_list_handles_head_tail_middle_and_sole_removals() {
+        let mut list = IndexedLruList::default();
+        assert!(list.is_empty());
+        assert_eq!(list.pop_front(), None);
+        assert!(!list.remove(42));
+
+        // Sole node removal.
+        list.push_back(10);
+        assert_eq!(list.len(), 1);
+        assert!(list.contains(10));
+        assert!(list.remove(10));
+        assert!(list.is_empty());
+        assert_eq!(list.head, None);
+        assert_eq!(list.tail, None);
+        assert_eq!(list.pop_front(), None);
+
+        // Head, middle, and tail removals.
+        for k in [1, 2, 3, 4, 5] {
+            list.push_back(k);
+        }
+        assert!(list.remove(1)); // head
+        assert!(list.remove(3)); // middle
+        assert!(list.remove(5)); // tail
+        assert!(!list.remove(3)); // already removed
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.pop_front(), Some(2));
+        assert_eq!(list.pop_front(), Some(4));
+        assert_eq!(list.pop_front(), None);
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn indexed_lru_list_reuses_free_slots_and_handles_duplicates() {
+        let mut list = IndexedLruList::default();
+        for round in 0..50u64 {
+            for i in 0..10u64 {
+                list.push_back(round * 10 + i);
+            }
+            for _ in 0..10 {
+                assert!(list.pop_front().is_some());
+            }
+        }
+        assert!(list.is_empty());
+        assert_eq!(list.nodes.len(), 10);
+
+        // Duplicate push_back moves existing key to the tail without leaking slots.
+        list.push_back(1);
+        list.push_back(2);
+        list.push_back(1);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.pop_front(), Some(2));
+        assert_eq!(list.pop_front(), Some(1));
+        assert_eq!(list.nodes.len(), 10);
     }
 }
