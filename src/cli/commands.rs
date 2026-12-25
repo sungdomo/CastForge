@@ -751,12 +751,24 @@ pub fn run() -> Result<()> {
                     let s = input.to_string_lossy().to_ascii_lowercase();
                     if s.ends_with(".gguf") {
                         "gguf".to_string()
-                    } else if s.ends_with(".safetensors") {
+                    } else if s.ends_with(".safetensors") || s.ends_with(".st") {
                         "safetensors".to_string()
                     } else if input.is_dir() || s.ends_with("config.json") {
                         "hf".to_string()
-                    } else {
+                    } else if s.ends_with(".onnx")
+                        || s.ends_with(".onnx.json")
+                        || s.ends_with(".json")
+                    {
                         "onnx".to_string()
+                    } else {
+                        anyhow::bail!(
+                            "Unrecognized import file extension for `{}`. \
+                             Supported formats: onnx (.onnx, .onnx.json, .json), \
+                             gguf (.gguf), safetensors (.safetensors, .st), \
+                             hf (directory or config.json). \
+                             Pass `-f/--format <format>` to specify explicitly.",
+                            input.display()
+                        );
                     }
                 }
             };
@@ -805,10 +817,21 @@ pub fn run() -> Result<()> {
                     let s = output.to_string_lossy().to_ascii_lowercase();
                     if s.ends_with(".gguf") {
                         "gguf".to_string()
-                    } else if s.ends_with(".safetensors") {
+                    } else if s.ends_with(".safetensors") || s.ends_with(".st") {
                         "safetensors".to_string()
-                    } else {
+                    } else if s.ends_with(".onnx")
+                        || s.ends_with(".onnx.json")
+                        || s.ends_with(".json")
+                    {
                         "onnx".to_string()
+                    } else {
+                        anyhow::bail!(
+                            "Unrecognized export file extension for `{}`. \
+                             Supported formats: onnx (.onnx, .onnx.json, .json), \
+                             gguf (.gguf), safetensors (.safetensors, .st). \
+                             Pass `-f/--format <format>` to specify explicitly.",
+                            output.display()
+                        );
                     }
                 }
             };

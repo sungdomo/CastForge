@@ -175,6 +175,83 @@ fn test_cli_negative_error_cases() {
 
     let missing_file = run_cli(&["opt", "/nonexistent/castforge_missing_model.mlir"], None);
     assert!(!missing_file.status.success());
+
+    // 1. Invalid integer option on pass
+    let bad_bits = run_cli(&["opt", llama_s, "-p", "quantize(bits=four)"], None);
+    assert!(!bad_bits.status.success());
+    let bad_bits_err = String::from_utf8_lossy(&bad_bits.stderr);
+    assert!(
+        bad_bits_err.contains("quantize") && bad_bits_err.contains("bits"),
+        "unexpected stderr: {bad_bits_err}"
+    );
+
+    // 2. Invalid boolean option on pass
+    let bad_bool = run_cli(&["opt", llama_s, "-p", "quantize(awq_salient=flase)"], None);
+    assert!(!bad_bool.status.success());
+    let bad_bool_err = String::from_utf8_lossy(&bad_bool.stderr);
+    assert!(
+        bad_bool_err.contains("quantize") && bad_bool_err.contains("awq_salient"),
+        "unexpected stderr: {bad_bool_err}"
+    );
+
+    // 3. Unknown integer option on O3
+    let bad_o3 = run_cli(&["opt", llama_s, "-p", "O3(bits=8)"], None);
+    assert!(!bad_o3.status.success());
+    let bad_o3_err = String::from_utf8_lossy(&bad_o3.stderr);
+    assert!(
+        bad_o3_err.contains("O3") && bad_o3_err.contains("bits"),
+        "unexpected stderr: {bad_o3_err}"
+    );
+
+    // 4. Malformed translator stage options in chain
+    let bad_chain = run_cli(
+        &[
+            "chain",
+            llama_s,
+            "-s",
+            "codegen-rust(tile_size=abc,parallel=invalid,unknown_key=99)",
+        ],
+        None,
+    );
+    assert!(!bad_chain.status.success());
+    let bad_chain_err = String::from_utf8_lossy(&bad_chain.stderr);
+    assert!(
+        bad_chain_err.contains("codegen-rust"),
+        "unexpected stderr: {bad_chain_err}"
+    );
+
+    // 5. Conflicting -c/--config and -p/--passes on opt
+    let pipeline_toml = repo_file("examples/pipeline.toml");
+    let pipeline_s = pipeline_toml.to_str().expect("pipeline.toml utf8");
+    let conflict = run_cli(&["opt", llama_s, "-c", pipeline_s, "-p", "dce"], None);
+    assert!(!conflict.status.success());
+    let conflict_err = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_err.contains("cannot be used with"),
+        "unexpected stderr: {conflict_err}"
+    );
+
+    // 6. Unknown export extension without -f/--format
+    let tmp_pt = unique_tmp_path("out", "pt");
+    let tmp_pt_s = tmp_pt.to_str().expect("tmp_pt utf8");
+    let bad_export = run_cli(&["export", llama_s, "-o", tmp_pt_s], None);
+    assert!(!bad_export.status.success());
+    let bad_export_err = String::from_utf8_lossy(&bad_export.stderr);
+    assert!(
+        bad_export_err.contains("Unrecognized export file extension")
+            && bad_export_err.contains("-f/--format"),
+        "unexpected stderr: {bad_export_err}"
+    );
+
+    // 7. Unknown import extension without -f/--format
+    let bad_import = run_cli(&["import", tmp_pt_s], None);
+    assert!(!bad_import.status.success());
+    let bad_import_err = String::from_utf8_lossy(&bad_import.stderr);
+    assert!(
+        bad_import_err.contains("Unrecognized import file extension")
+            && bad_import_err.contains("-f/--format"),
+        "unexpected stderr: {bad_import_err}"
+    );
 }
 
 #[test]

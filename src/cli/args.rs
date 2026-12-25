@@ -24,11 +24,11 @@ pub enum Commands {
         input: Option<PathBuf>,
 
         /// Comma- or pipe-separated pass pipeline (e.g. "fold-views | cse | dce")
-        #[arg(short = 'p', long = "passes")]
+        #[arg(short = 'p', long = "passes", conflicts_with = "config")]
         passes: Option<String>,
 
         /// Path to TOML pipeline configuration file
-        #[arg(short = 'c', long = "config")]
+        #[arg(short = 'c', long = "config", conflicts_with = "passes")]
         config: Option<PathBuf>,
 
         /// Output MLIR file path (defaults to stdout)

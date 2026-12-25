@@ -463,9 +463,9 @@ fn test_specialize_symbolic_and_dynamic_shapes() {
     let mut module = parse_mlir(SYMBOLIC_DYNAMIC_SHAPES_MLIR).expect("parse symbolic/dynamic MLIR");
     let registry = PassRegistry::with_builtin_passes();
 
-    // Bind B=4: `%x` becomes `tensor<4x6xf32>` (24 elements), `%reshaped` (`tensor<?x3xf32>`)
+    // Bind dim.B=4: `%x` becomes `tensor<4x6xf32>` (24 elements), `%reshaped` (`tensor<?x3xf32>`)
     // infers `? = 24 / 3 = 8` (`tensor<8x3xf32>`), and `%out` becomes `tensor<8x2xf32>`!
-    let mut pm = PassManager::from_pipeline_str(&registry, "specialize-shapes(B=4),verify-ir")
+    let mut pm = PassManager::from_pipeline_str(&registry, "specialize-shapes(dim.B=4),verify-ir")
         .expect("specialize-shapes pipeline");
     let res = pm.run(&mut module).expect("run specialize-shapes");
     assert!(res[0].changed);
@@ -633,10 +633,10 @@ fn test_o1_o2_o3_and_llm_opt_presets() {
     let rep_o3 = verify_module_numerics(&before_o3, &mod_o3, 1e-5).expect("verify O3");
     assert!(rep_o3.passed);
 
-    // 4. Test O3(B=4) with symbolic shape specialization
+    // 4. Test O3(dim.B=4) with symbolic shape specialization
     let mut mod_sym = parse_mlir(SYMBOLIC_DYNAMIC_SHAPES_MLIR).expect("parse sym mlir");
-    let mut pm_sym = PassManager::from_pipeline_str(&registry, "O3(B=4)").expect("O3(B=4)");
-    let res_sym = pm_sym.run(&mut mod_sym).expect("run O3(B=4)");
+    let mut pm_sym = PassManager::from_pipeline_str(&registry, "O3(dim.B=4)").expect("O3(dim.B=4)");
+    let res_sym = pm_sym.run(&mut mod_sym).expect("run O3(dim.B=4)");
     assert!(res_sym[0].changed);
     let printed_sym = print_mlir(&mod_sym);
     assert!(!printed_sym.contains('?'));

@@ -69,10 +69,10 @@ pub use quantize::{
 };
 pub use registry::{
     IrPrintConfig, IrPrintingInstrumentation, OptO1Pass, OptO2Pass, OptO3Pass, OptimizeServingPass,
-    Pass, PassCatalog, PassCatalogEntry, PassDescriptor, PassFactory, PassInstrumentation,
-    PassManager, PassOptionSpec, PassOptions, PassRegistry, PassResult, PassStepConfig,
-    PassTelemetry, PassTimingInstrumentation, PassTraceStep, PassTranslator, PipelineConfig,
-    PipelineSettings, format_pass_timing_table, parse_pass_spec_item, pass_catalog,
+    OptionParser, Pass, PassCatalog, PassCatalogEntry, PassDescriptor, PassFactory,
+    PassInstrumentation, PassManager, PassOptionSpec, PassOptions, PassRegistry, PassResult,
+    PassStepConfig, PassTelemetry, PassTimingInstrumentation, PassTraceStep, PassTranslator,
+    PipelineConfig, PipelineSettings, format_pass_timing_table, parse_pass_spec_item, pass_catalog,
     split_pipeline_spec,
 };
 #[cfg(feature = "serving")]
