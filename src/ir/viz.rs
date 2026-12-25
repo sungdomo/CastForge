@@ -613,6 +613,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     --bg: #0f172a;
     --panel: #1e293b;
     --border: #334155;
+    --border-interactive: #64748b;
     --text: #f8fafc;
     --muted: #94a3b8;
     --accent: #38bdf8;
@@ -640,13 +641,14 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   button {{
     background: var(--panel);
     color: var(--text);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-interactive);
     padding: 6px 12px;
     border-radius: 6px;
     cursor: pointer;
     font-size: 13px;
   }}
   button:hover {{ border-color: var(--accent); }}
+  button:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
   .workspace {{
     flex: 1;
     display: grid;
@@ -668,6 +670,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     transition: 0.15s;
   }}
   .step-item:hover {{ background: rgba(255,255,255,0.04); }}
+  .step-item:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
   .step-item.active {{
     background: rgba(56, 189, 248, 0.12);
     border-color: var(--accent);
@@ -727,19 +730,20 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     border-radius: 8px;
     padding: 10px 14px;
     margin: 6px 0;
-    border: 1.5px solid var(--border);
+    border: 1.5px solid var(--border-interactive);
     background: #1e293b;
     cursor: pointer;
     text-align: center;
     box-shadow: 0 4px 12px rgba(0,0,0,0.25);
   }}
   .node-card:hover {{ border-color: var(--accent); }}
+  .node-card:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
   .node-card.cat-arg {{ border-color: #38bdf8; background: #0c2a40; }}
   .node-card.cat-constant {{ border-color: #a855f7; background: #2a1442; }}
   .node-card.cat-shape {{ border-color: #f59e0b; background: #382509; }}
   .node-card.cat-quant {{ border-color: #ec4899; background: #3d122b; }}
   .node-card.cat-composite {{ border-color: #10b981; background: #093527; }}
-  .node-card.cat-return {{ border-color: #64748b; background: #1e293b; }}
+  .node-card.cat-return {{ border-color: var(--border-interactive); background: #1e293b; }}
   .node-op {{ font-family: monospace; font-weight: 700; font-size: 13px; }}
   .node-ty {{
     font-family: monospace;
@@ -748,7 +752,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     margin-top: 4px;
     word-break: break-all;
   }}
-  .edge-arrow {{ color: #64748b; font-size: 11px; font-family: monospace; margin: 2px 0; }}
+  .edge-arrow {{ color: var(--muted); font-size: 11px; font-family: monospace; margin: 2px 0; }}
 </style>
 </head>
 <body>

@@ -1382,3 +1382,36 @@ module @bad_comp {
         m.verify_strict().expect("verify_strict after O3");
     }
 }
+
+#[test]
+fn test_render_timeline_html_contrast_tokens_and_focus_visible() {
+    use castforge::ir::render_timeline_html;
+
+    let html = render_timeline_html(&[]);
+
+    // Shared interactive border token alongside structural --border
+    assert!(html.contains("--border: #334155;"));
+    assert!(html.contains("--border-interactive: #64748b;"));
+
+    // .edge-arrow uses var(--muted) (#94a3b8) instead of low-contrast #64748b
+    assert!(html.contains(".edge-arrow { color: var(--muted);"));
+    assert!(!html.contains(".edge-arrow { color: #64748b;"));
+
+    // Interactive controls use var(--border-interactive)
+    assert!(html.contains("border: 1px solid var(--border-interactive);"));
+    assert!(html.contains("border: 1.5px solid var(--border-interactive);"));
+    assert!(html.contains(
+        ".node-card.cat-return { border-color: var(--border-interactive); background: #1e293b; }"
+    ));
+
+    // High-contrast :focus-visible indicators for keyboard navigation
+    assert!(html.contains(
+        "button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }"
+    ));
+    assert!(html.contains(
+        ".step-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }"
+    ));
+    assert!(html.contains(
+        ".node-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }"
+    ));
+}
