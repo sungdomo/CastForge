@@ -189,9 +189,9 @@ impl Pass for FuseAttentionPass {
                         if let Some(m_val) = mask {
                             operands.push(m_val);
                         }
+                        module.set_operands(op_id, operands);
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "composite");
-                        op_mut.operands = operands;
                         op_mut.attributes = attrs;
                         created += 1;
                     }
@@ -280,10 +280,9 @@ impl Pass for FuseAttentionPass {
                             }
                         }
                     }
-                    let op_mut = &mut module.ops[op_id];
-                    op_mut.operands[1] = k_cached;
-                    op_mut.operands[2] = v_cached;
-                    op_mut
+                    module.set_operand(op_id, 1, k_cached);
+                    module.set_operand(op_id, 2, v_cached);
+                    module.ops[op_id]
                         .attributes
                         .insert("kv_cached".to_string(), Attribute::Bool(true));
                     created += 2;
@@ -341,8 +340,8 @@ impl Pass for FuseAttentionPass {
                         && (module.ops[op_id].operands[1] != dk
                             || module.ops[op_id].operands[2] != dv)
                     {
-                        module.ops[op_id].operands[1] = dk;
-                        module.ops[op_id].operands[2] = dv;
+                        module.set_operand(op_id, 1, dk);
+                        module.set_operand(op_id, 2, dv);
                         ch = true;
                     }
                     let attrs = &mut module.ops[op_id].attributes;
@@ -649,9 +648,9 @@ impl Pass for FuseRopePass {
                     Attribute::SymbolRef("fused_rope_impl".to_string()),
                 );
 
+                module.set_operands(op_id, SmallVec::from_slice(&[x, cos, sin]));
                 let op_mut = &mut module.ops[op_id];
                 op_mut.name = OpName::new("stablehlo", "composite");
-                op_mut.operands = SmallVec::from_slice(&[x, cos, sin]);
                 op_mut.attributes = attrs;
                 created += 1;
             }

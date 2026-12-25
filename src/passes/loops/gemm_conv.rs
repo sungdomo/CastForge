@@ -174,7 +174,6 @@ impl Pass for SplitLargeGemmPass {
                     true,
                     op.location.clone(),
                 );
-                module.blocks[block_id].ops.pop();
                 let w_l_val = module.ops[sl_l_op].results[0];
 
                 let mut sl_r_attrs = IndexMap::new();
@@ -201,7 +200,6 @@ impl Pass for SplitLargeGemmPass {
                     true,
                     op.location.clone(),
                 );
-                module.blocks[block_id].ops.pop();
                 let w_r_val = module.ops[sl_r_op].results[0];
 
                 let out_l_ty = Type::Tensor(TensorType::new(
@@ -218,7 +216,6 @@ impl Pass for SplitLargeGemmPass {
                     true,
                     op.location.clone(),
                 );
-                module.blocks[block_id].ops.pop();
                 let dot_l_val = module.ops[dot_l_op].results[0];
 
                 let out_r_ty = Type::Tensor(TensorType::new(
@@ -235,7 +232,6 @@ impl Pass for SplitLargeGemmPass {
                     true,
                     op.location.clone(),
                 );
-                module.blocks[block_id].ops.pop();
                 let dot_r_val = module.ops[dot_r_op].results[0];
 
                 let mut cat_attrs = IndexMap::new();
@@ -251,19 +247,15 @@ impl Pass for SplitLargeGemmPass {
                     true,
                     op.location.clone(),
                 );
-                module.blocks[block_id].ops.pop();
                 let cat_val = module.ops[cat_op].results[0];
 
                 module.replace_all_uses(orig_res, cat_val);
-                if let Some(pos) = module.blocks[block_id]
-                    .ops
-                    .iter()
-                    .position(|&id| id == op_id)
-                {
-                    module.blocks[block_id]
-                        .ops
-                        .splice(pos..=pos, [sl_l_op, sl_r_op, dot_l_op, dot_r_op, cat_op]);
-                }
+                module.move_ops_before(
+                    block_id,
+                    &[sl_l_op, sl_r_op, dot_l_op, dot_r_op, cat_op],
+                    op_id,
+                );
+                module.remove_op(block_id, op_id);
                 created += 5;
                 removed += 1;
             }
@@ -328,9 +320,9 @@ impl Pass for LowerConvToGemmPass {
                         "rhs_contracting_dimensions".to_string(),
                         Attribute::DenseIntArray(vec![0]),
                     );
+                    module.set_operands(op_id, SmallVec::from_slice(&[lhs, rhs]));
                     let op_mut = &mut module.ops[op_id];
                     op_mut.name = OpName::new("stablehlo", "dot_general");
-                    op_mut.operands = SmallVec::from_slice(&[lhs, rhs]);
                     op_mut.attributes = dot_attrs;
                     modified += 1;
                     continue;
@@ -423,9 +415,9 @@ impl Pass for LowerConvToGemmPass {
                 );
 
                 if out_dims.len() == 2 {
+                    module.set_operands(op_id, SmallVec::from_slice(&[patches_val, rhs_2d]));
                     let op_mut = &mut module.ops[op_id];
                     op_mut.name = OpName::new("stablehlo", "dot_general");
-                    op_mut.operands = SmallVec::from_slice(&[patches_val, rhs_2d]);
                     op_mut.attributes = dot_attrs;
                     modified += 1;
                 } else {
@@ -445,9 +437,9 @@ impl Pass for LowerConvToGemmPass {
                     );
                     created += 1;
 
+                    module.set_operands(op_id, SmallVec::from_slice(&[dot_2d_val]));
                     let op_mut = &mut module.ops[op_id];
                     op_mut.name = OpName::new("stablehlo", "reshape");
-                    op_mut.operands = SmallVec::from_slice(&[dot_2d_val]);
                     op_mut.attributes.clear();
                     modified += 1;
                 }

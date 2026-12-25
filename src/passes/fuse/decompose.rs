@@ -64,9 +64,9 @@ impl Pass for DecomposeCompositesPass {
                             IndexMap::new(),
                             out_ty,
                         );
+                        module.set_operands(op_id, SmallVec::from_slice(&[add_val, inputs[2]]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "maximum");
-                        op_mut.operands = SmallVec::from_slice(&[add_val, inputs[2]]);
                         op_mut.attributes.clear();
                         created += 1;
                         modified += 1;
@@ -118,9 +118,12 @@ impl Pass for DecomposeCompositesPass {
                                         IndexMap::new(),
                                         out_ty,
                                     );
+                                    module.set_operands(
+                                        op_id,
+                                        SmallVec::from_slice(&[add_val, inputs[3]]),
+                                    );
                                     let op_mut = &mut module.ops[op_id];
                                     op_mut.name = OpName::new("stablehlo", "maximum");
-                                    op_mut.operands = SmallVec::from_slice(&[add_val, inputs[3]]);
                                     op_mut.attributes.clear();
                                     created += 1;
                                     modified += 1;
@@ -135,9 +138,9 @@ impl Pass for DecomposeCompositesPass {
                                         IndexMap::new(),
                                         out_ty,
                                     );
+                                    module.set_operands(op_id, SmallVec::from_slice(&[add_val]));
                                     let op_mut = &mut module.ops[op_id];
                                     op_mut.name = OpName::new("stablehlo", "tanh");
-                                    op_mut.operands = SmallVec::from_slice(&[add_val]);
                                     op_mut.attributes.clear();
                                     created += 1;
                                     modified += 1;
@@ -155,9 +158,12 @@ impl Pass for DecomposeCompositesPass {
                                     let denom_val = insert_silu_denom_before(
                                         module, block_id, op_id, add_val, &out_ty,
                                     );
+                                    module.set_operands(
+                                        op_id,
+                                        SmallVec::from_slice(&[add_val, denom_val]),
+                                    );
                                     let op_mut = &mut module.ops[op_id];
                                     op_mut.name = OpName::new("stablehlo", "divide");
-                                    op_mut.operands = SmallVec::from_slice(&[add_val, denom_val]);
                                     op_mut.attributes.clear();
                                     created += 6;
                                     modified += 1;
@@ -177,9 +183,12 @@ impl Pass for DecomposeCompositesPass {
                                     );
                                     let zero_t =
                                         insert_zero_tensor_before(module, block_id, op_id, &out_ty);
+                                    module.set_operands(
+                                        op_id,
+                                        SmallVec::from_slice(&[gelu_val, zero_t]),
+                                    );
                                     let op_mut = &mut module.ops[op_id];
                                     op_mut.name = OpName::new("stablehlo", "add");
-                                    op_mut.operands = SmallVec::from_slice(&[gelu_val, zero_t]);
                                     op_mut.attributes.clear();
                                     created += 10;
                                     modified += 1;
@@ -194,17 +203,23 @@ impl Pass for DecomposeCompositesPass {
                                         IndexMap::new(),
                                         out_ty,
                                     );
+                                    module.set_operands(
+                                        op_id,
+                                        SmallVec::from_slice(&[add_val, inputs[3]]),
+                                    );
                                     let op_mut = &mut module.ops[op_id];
                                     op_mut.name = OpName::new("stablehlo", "multiply");
-                                    op_mut.operands = SmallVec::from_slice(&[add_val, inputs[3]]);
                                     op_mut.attributes.clear();
                                     created += 1;
                                     modified += 1;
                                 }
                                 _ => {
+                                    module.set_operands(
+                                        op_id,
+                                        SmallVec::from_slice(&[dot_val, inputs[2]]),
+                                    );
                                     let op_mut = &mut module.ops[op_id];
                                     op_mut.name = OpName::new("stablehlo", "add");
-                                    op_mut.operands = SmallVec::from_slice(&[dot_val, inputs[2]]);
                                     op_mut.attributes.clear();
                                     modified += 1;
                                 }
@@ -278,9 +293,9 @@ impl Pass for DecomposeCompositesPass {
                                 }
                                 _ => add_val,
                             };
+                            module.set_operands(op_id, SmallVec::from_slice(&[act_val, res_in]));
                             let op_mut = &mut module.ops[op_id];
                             op_mut.name = OpName::new("stablehlo", "add");
-                            op_mut.operands = SmallVec::from_slice(&[act_val, res_in]);
                             op_mut.attributes.clear();
                             modified += 1;
                         }
@@ -299,9 +314,9 @@ impl Pass for DecomposeCompositesPass {
                             IndexMap::new(),
                             out_ty,
                         );
+                        module.set_operands(op_id, SmallVec::from_slice(&[silu_val, up]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "multiply");
-                        op_mut.operands = SmallVec::from_slice(&[silu_val, up]);
                         op_mut.attributes.clear();
                         created += 6;
                         modified += 1;
@@ -389,9 +404,9 @@ impl Pass for DecomposeCompositesPass {
                             bcast_attrs,
                             out_ty,
                         );
+                        module.set_operands(op_id, SmallVec::from_slice(&[exp_val, denom_val]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "divide");
-                        op_mut.operands = SmallVec::from_slice(&[exp_val, denom_val]);
                         op_mut.attributes.clear();
                         created += 8;
                         modified += 1;
@@ -497,9 +512,9 @@ impl Pass for DecomposeCompositesPass {
                             IndexMap::new(),
                             out_ty,
                         );
+                        module.set_operands(op_id, SmallVec::from_slice(&[mul_cos, mul_sin]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "add");
-                        op_mut.operands = SmallVec::from_slice(&[mul_cos, mul_sin]);
                         op_mut.attributes.clear();
                         created += 7;
                         modified += 1;
@@ -514,17 +529,17 @@ impl Pass for DecomposeCompositesPass {
                         );
                         created += c_cnt;
                         if let Some(&w_val) = inputs.get(1) {
+                            module.set_operands(op_id, SmallVec::from_slice(&[norm_val, w_val]));
                             let op_mut = &mut module.ops[op_id];
                             op_mut.name = OpName::new("stablehlo", "multiply");
-                            op_mut.operands = SmallVec::from_slice(&[norm_val, w_val]);
                             op_mut.attributes.clear();
                             modified += 1;
                         } else {
                             let one_t =
                                 insert_splat_tensor_before(module, block_id, op_id, &out_ty, 1.0);
+                            module.set_operands(op_id, SmallVec::from_slice(&[norm_val, one_t]));
                             let op_mut = &mut module.ops[op_id];
                             op_mut.name = OpName::new("stablehlo", "multiply");
-                            op_mut.operands = SmallVec::from_slice(&[norm_val, one_t]);
                             op_mut.attributes.clear();
                             created += 1;
                             modified += 1;
@@ -551,9 +566,9 @@ impl Pass for DecomposeCompositesPass {
                         let w_val = inputs.get(2).copied().unwrap_or_else(|| {
                             insert_splat_tensor_before(module, block_id, op_id, &out_ty, 1.0)
                         });
+                        module.set_operands(op_id, SmallVec::from_slice(&[norm_val, w_val]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "multiply");
-                        op_mut.operands = SmallVec::from_slice(&[norm_val, w_val]);
                         op_mut.attributes.clear();
                         modified += 1;
                     }
@@ -581,15 +596,15 @@ impl Pass for DecomposeCompositesPass {
                                 out_ty,
                             );
                             created += 1;
+                            module.set_operands(op_id, SmallVec::from_slice(&[scaled, b_val]));
                             let op_mut = &mut module.ops[op_id];
                             op_mut.name = OpName::new("stablehlo", "add");
-                            op_mut.operands = SmallVec::from_slice(&[scaled, b_val]);
                             op_mut.attributes.clear();
                             modified += 1;
                         } else {
+                            module.set_operands(op_id, SmallVec::from_slice(&[norm_val, w_val]));
                             let op_mut = &mut module.ops[op_id];
                             op_mut.name = OpName::new("stablehlo", "multiply");
-                            op_mut.operands = SmallVec::from_slice(&[norm_val, w_val]);
                             op_mut.attributes.clear();
                             modified += 1;
                         }
@@ -681,9 +696,9 @@ impl Pass for DecomposeCompositesPass {
                                 out_ty.clone(),
                             )
                         };
+                        module.set_operands(op_id, SmallVec::from_slice(&[act_val, up]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "multiply");
-                        op_mut.operands = SmallVec::from_slice(&[act_val, up]);
                         op_mut.attributes.clear();
                         modified += 1;
                     }
@@ -764,9 +779,9 @@ impl Pass for DecomposeCompositesPass {
                             hid_ty,
                         );
                         created += 1;
+                        module.set_operands(op_id, SmallVec::from_slice(&[hidden, w_down]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "dot_general");
-                        op_mut.operands = SmallVec::from_slice(&[hidden, w_down]);
                         op_mut.attributes = dot_attrs;
                         modified += 1;
                     }
@@ -774,9 +789,9 @@ impl Pass for DecomposeCompositesPass {
                         let gelu_val =
                             insert_gelu_before(module, block_id, op_id, inputs[0], &out_ty);
                         let zero_t = insert_zero_tensor_before(module, block_id, op_id, &out_ty);
+                        module.set_operands(op_id, SmallVec::from_slice(&[gelu_val, zero_t]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "add");
-                        op_mut.operands = SmallVec::from_slice(&[gelu_val, zero_t]);
                         op_mut.attributes.clear();
                         created += 9;
                         modified += 1;
@@ -784,9 +799,9 @@ impl Pass for DecomposeCompositesPass {
                     "castforge.fused_geglu" if inputs.len() >= 2 => {
                         let gelu_val =
                             insert_gelu_before(module, block_id, op_id, inputs[0], &out_ty);
+                        module.set_operands(op_id, SmallVec::from_slice(&[gelu_val, inputs[1]]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "multiply");
-                        op_mut.operands = SmallVec::from_slice(&[gelu_val, inputs[1]]);
                         op_mut.attributes.clear();
                         created += 8;
                         modified += 1;
@@ -824,9 +839,9 @@ impl Pass for DecomposeCompositesPass {
                             "rhs_contracting_dimensions".to_string(),
                             Attribute::DenseIntArray(vec![if packed { 1 } else { 0 }]),
                         );
+                        module.set_operands(op_id, SmallVec::from_slice(&[inputs[0], deq_val]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "dot_general");
-                        op_mut.operands = SmallVec::from_slice(&[inputs[0], deq_val]);
                         op_mut.attributes = dot_attrs;
                         created += 1;
                         modified += 1;
@@ -867,9 +882,9 @@ impl Pass for DecomposeCompositesPass {
                         if let Some(r) = op.attributes.get("reducer") {
                             red_attrs.insert("reducer".to_string(), r.clone());
                         }
+                        module.set_operands(op_id, SmallVec::from_slice(&[mapped_val, inputs[1]]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "reduce");
-                        op_mut.operands = SmallVec::from_slice(&[mapped_val, inputs[1]]);
                         op_mut.attributes = red_attrs;
                         created += 1;
                         modified += 1;
@@ -966,9 +981,9 @@ impl Pass for DecomposeCompositesPass {
                             bcast_attrs,
                             out_ty,
                         );
+                        module.set_operands(op_id, SmallVec::from_slice(&[shifted, lse_bcast]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "subtract");
-                        op_mut.operands = SmallVec::from_slice(&[shifted, lse_bcast]);
                         op_mut.attributes.clear();
                         created += 9;
                         modified += 1;
@@ -984,9 +999,9 @@ impl Pass for DecomposeCompositesPass {
                             IndexMap::new(),
                             out_ty,
                         );
+                        module.set_operands(op_id, SmallVec::from_slice(&[prod, c]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "add");
-                        op_mut.operands = SmallVec::from_slice(&[prod, c]);
                         op_mut.attributes.clear();
                         created += 1;
                         modified += 1;
@@ -1039,9 +1054,9 @@ impl Pass for DecomposeCompositesPass {
                             IndexMap::new(),
                             out_ty,
                         );
+                        module.set_operands(op_id, SmallVec::from_slice(&[m0, m1]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "add");
-                        op_mut.operands = SmallVec::from_slice(&[m0, m1]);
                         op_mut.attributes.clear();
                         created += 4;
                         modified += 1;
@@ -1236,9 +1251,9 @@ impl Pass for DecomposeCompositesPass {
                                 "rhs_contracting_dimensions".to_string(),
                                 Attribute::Array(vec![Attribute::Int(0)]),
                             );
+                            module.set_operands(op_id, SmallVec::from_slice(&[probs, v]));
                             let op_mut = &mut module.ops[op_id];
                             op_mut.name = OpName::new("stablehlo", "dot_general");
-                            op_mut.operands = SmallVec::from_slice(&[probs, v]);
                             op_mut.attributes = pv_attrs;
                             created += 9;
                             modified += 1;
@@ -1290,9 +1305,9 @@ impl Pass for DecomposeCompositesPass {
                                         break;
                                     }
                                     if idx + 1 == parsed.len() {
+                                        module.set_operands(op_id, SmallVec::from_slice(&ops_in));
                                         let op_mut = &mut module.ops[op_id];
                                         op_mut.name = OpName::new("stablehlo", *short);
-                                        op_mut.operands = SmallVec::from_slice(&ops_in);
                                         op_mut.attributes.clear();
                                         modified += 1;
                                     } else {
@@ -1319,9 +1334,9 @@ impl Pass for DecomposeCompositesPass {
                     | "castforge.profile_region"
                         if !inputs.is_empty() =>
                     {
+                        module.set_operands(op_id, SmallVec::from_slice(&[inputs[0]]));
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "convert");
-                        op_mut.operands = SmallVec::from_slice(&[inputs[0]]);
                         op_mut.attributes.clear();
                         modified += 1;
                     }

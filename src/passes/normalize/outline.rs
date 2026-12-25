@@ -284,8 +284,9 @@ impl Pass for OutlineKernelsPass {
             let mut call_attrs = IndexMap::new();
             call_attrs.insert("callee".to_string(), Attribute::String(kernel_sym));
 
-            let call_op_id = module.add_operation(
+            let call_op_id = module.insert_operation_before(
                 caller_block,
+                op_id,
                 OpName::new("func", "call"),
                 op.operands.clone(),
                 call_res_specs,
@@ -294,17 +295,9 @@ impl Pass for OutlineKernelsPass {
                 true,
                 op.location.clone(),
             );
-            module.blocks[caller_block].ops.pop();
             let call_results = module.ops[call_op_id].results.clone();
             for (&old_r, &new_r) in op.results.iter().zip(call_results.iter()) {
                 module.replace_all_uses(old_r, new_r);
-            }
-            if let Some(pos) = module.blocks[caller_block]
-                .ops
-                .iter()
-                .position(|&id| id == op_id)
-            {
-                module.blocks[caller_block].ops.insert(pos, call_op_id);
             }
             module.remove_op(caller_block, op_id);
         }
@@ -685,32 +678,16 @@ impl Pass for UnrollCallsPass {
                         true,
                         op.location.clone(),
                     );
-                    module.blocks[block_id].ops.pop();
                     cur_val = module.ops[call_id].results[0];
                     new_call_ids.push(call_id);
                     created += 1;
                 }
 
-                for (other_id, other_op) in module.ops.iter_mut() {
-                    if other_id == op_id || new_call_ids.contains(&other_id) {
-                        continue;
-                    }
-                    for opnd in &mut other_op.operands {
-                        if *opnd == orig_res {
-                            *opnd = cur_val;
-                        }
-                    }
-                }
+                module.replace_all_uses_if(orig_res, cur_val, |id| {
+                    id != op_id && !new_call_ids.contains(&id)
+                });
 
-                if let Some(pos) = module.blocks[block_id]
-                    .ops
-                    .iter()
-                    .position(|&id| id == op_id)
-                {
-                    module.blocks[block_id]
-                        .ops
-                        .splice((pos + 1)..(pos + 1), new_call_ids);
-                }
+                module.move_ops_after(block_id, &new_call_ids, op_id);
             }
         }
 

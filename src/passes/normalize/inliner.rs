@@ -324,7 +324,6 @@ impl Pass for InlineCallsPass {
                         src_op.custom_syntax,
                         src_op.location.clone(),
                     );
-                    module.blocks[block_id].ops.pop();
                     for (&old_res, &new_res) in src_op
                         .results
                         .iter()
@@ -340,13 +339,7 @@ impl Pass for InlineCallsPass {
                     module.replace_all_uses(call_res, ret_val);
                 }
 
-                if let Some(pos) = module.blocks[block_id]
-                    .ops
-                    .iter()
-                    .position(|&id| id == call_op_id)
-                {
-                    module.blocks[block_id].ops.splice(pos..pos, new_op_ids);
-                }
+                module.move_ops_before(block_id, &new_op_ids, call_op_id);
                 module.remove_op(block_id, call_op_id);
                 removed += 1;
             }
@@ -519,7 +512,7 @@ impl Pass for ExtractSubgraphPass {
         for &op_id in &ops {
             if module.ops[op_id].is_op("func", "return") {
                 if module.ops[op_id].operands.as_slice() != [target_vid] {
-                    module.ops[op_id].operands = smallvec![target_vid];
+                    module.set_operands(op_id, smallvec![target_vid]);
                     modified += 1;
                 }
                 continue;
@@ -655,7 +648,7 @@ impl Pass for ReduceIrPass {
         let mut removed = 0usize;
         for &op_id in &ops {
             if module.ops[op_id].is_op("func", "return") {
-                module.ops[op_id].operands = smallvec![ret_val];
+                module.set_operands(op_id, smallvec![ret_val]);
                 continue;
             }
             if !keep_set.contains(&op_id) {

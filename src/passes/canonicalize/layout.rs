@@ -100,8 +100,9 @@ pub(crate) fn run_convert_layout(
                     Attribute::DenseIntArray(vec![1, 0]),
                 );
 
-                let t1_id = module.add_operation(
+                let t1_id = module.insert_operation_before(
                     block_id,
+                    op_id,
                     OpName::new("stablehlo", "transpose"),
                     smallvec![in_val],
                     vec![(Some("layout_in".to_string()), mid_ty)],
@@ -110,11 +111,11 @@ pub(crate) fn run_convert_layout(
                     true,
                     op.location.clone(),
                 );
-                module.blocks[block_id].ops.pop();
                 let t1_res = module.ops[t1_id].results[0];
 
-                let t2_id = module.add_operation(
+                let t2_id = module.insert_operation_before(
                     block_id,
+                    op_id,
                     OpName::new("stablehlo", "transpose"),
                     smallvec![t1_res],
                     vec![(Some("layout_restored".to_string()), orig_ty)],
@@ -123,17 +124,9 @@ pub(crate) fn run_convert_layout(
                     true,
                     op.location.clone(),
                 );
-                module.blocks[block_id].ops.pop();
                 let t2_res = module.ops[t2_id].results[0];
 
-                module.ops[op_id].operands[0] = t2_res;
-                if let Some(pos) = module.blocks[block_id]
-                    .ops
-                    .iter()
-                    .position(|&id| id == op_id)
-                {
-                    module.blocks[block_id].ops.splice(pos..pos, [t1_id, t2_id]);
-                }
+                module.set_operand(op_id, 0, t2_res);
                 created += 2;
             }
         }

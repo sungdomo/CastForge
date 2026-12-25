@@ -248,7 +248,7 @@ fn try_fold_norm_weight_at_op(module: &mut Module, op_id: OpId) -> bool {
         .attributes
         .insert("value".to_string(), new_w_attr);
 
-    module.ops[op_id].operands[0] = x_val;
+    module.set_operand(op_id, 0, x_val);
     true
 }
 

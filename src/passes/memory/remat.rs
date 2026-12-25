@@ -91,12 +91,7 @@ impl Pass for RematerializePass {
                     Location::Unknown,
                 );
                 let new_val = module.ops[new_op_id].results[0];
-
-                for opnd in &mut module.ops[user_op_id].operands {
-                    if *opnd == old_val {
-                        *opnd = new_val;
-                    }
-                }
+                module.replace_operand_in_op(user_op_id, old_val, new_val);
                 created += 1;
                 modified += 1;
             }
@@ -234,27 +229,13 @@ impl Pass for OffloadActivationsPass {
                     false,
                     loc,
                 );
-                module.blocks[block_id].ops.pop();
                 let offload_res = module.ops[offload_op_id].results[0];
 
-                for (other_id, other_op) in module.ops.iter_mut() {
-                    if other_id == prod_op || other_id == offload_op_id {
-                        continue;
-                    }
-                    for opnd in &mut other_op.operands {
-                        if *opnd == orig_res {
-                            *opnd = offload_res;
-                        }
-                    }
-                }
+                module.replace_all_uses_if(orig_res, offload_res, |id| {
+                    id != prod_op && id != offload_op_id
+                });
 
-                if let Some(pos) = module.blocks[block_id]
-                    .ops
-                    .iter()
-                    .position(|&id| id == prod_op)
-                {
-                    module.blocks[block_id].ops.insert(pos + 1, offload_op_id);
-                }
+                module.move_op_after(block_id, offload_op_id, prod_op);
                 created += 1;
             }
         }

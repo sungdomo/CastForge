@@ -8,7 +8,23 @@ use castforge::ir::{import_hf_config_json_with_options, parse_mlir, print_mlir};
 use castforge::passes::{PassManager, PassRegistry};
 use std::time::Instant;
 
-fn bench_op<F: FnMut()>(name: &str, iters: usize, mut f: F) {
+fn llama_config_json(num_layers: usize) -> String {
+    format!(
+        r#"{{
+  "architectures": ["LlamaForCausalLM"],
+  "model_type": "llama",
+  "hidden_size": 64,
+  "intermediate_size": 128,
+  "num_hidden_layers": {num_layers},
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "vocab_size": 128,
+  "rms_norm_eps": 1e-5
+}}"#
+    )
+}
+
+fn bench_op<F: FnMut()>(name: &str, iters: usize, mut f: F) -> f64 {
     // Warmup
     f();
     let start = Instant::now();
@@ -18,6 +34,7 @@ fn bench_op<F: FnMut()>(name: &str, iters: usize, mut f: F) {
     let elapsed = start.elapsed();
     let per_iter_us = elapsed.as_secs_f64() * 1e6 / (iters as f64);
     println!("{name:<48} | {iters:>4} iters | {per_iter_us:>9.2} us/iter");
+    per_iter_us
 }
 
 fn main() {
@@ -25,20 +42,9 @@ fn main() {
     println!("CastForge Compiler & Codegen Benchmark Suite");
     println!("============================================================================");
 
-    let llama_8l_cfg = r#"{
-  "architectures": ["LlamaForCausalLM"],
-  "model_type": "llama",
-  "hidden_size": 64,
-  "intermediate_size": 128,
-  "num_hidden_layers": 8,
-  "num_attention_heads": 4,
-  "num_key_value_heads": 2,
-  "vocab_size": 128,
-  "rms_norm_eps": 1e-5
-}"#;
-
+    let llama_8l_cfg = llama_config_json(8);
     let base_mod =
-        import_hf_config_json_with_options(llama_8l_cfg, None, true).expect("import 8L LLaMA");
+        import_hf_config_json_with_options(&llama_8l_cfg, None, true).expect("import 8L LLaMA");
     let mlir_text = print_mlir(&base_mod);
     let registry = PassRegistry::with_builtin_passes();
 
@@ -124,6 +130,46 @@ module @gemm_bench {
             }
             Err(e) => println!("{label:<48} | skipped: {e}"),
         }
+    }
+
+    // 7. O3 Pipeline Compile-Time Scaling (8L / 32L / 64L LLaMA)
+    println!("----------------------------------------------------------------------------");
+    let mut us_8l = 0.0f64;
+    let mut us_64l = 0.0f64;
+    for (layers, iters) in [(8usize, 10usize), (32usize, 4usize), (64usize, 2usize)] {
+        let cfg_json = llama_config_json(layers);
+        let layer_mod = import_hf_config_json_with_options(&cfg_json, None, true)
+            .expect("import LLaMA scaling");
+        let label = format!("7. O3 Pipeline Scaling ({layers:>2}L LLaMA)");
+        let us = bench_op(&label, iters, || {
+            let mut m = layer_mod.clone();
+            let mut pm = PassManager::from_pipeline_str(&registry, "O3").unwrap();
+            pm.run(&mut m).unwrap();
+            std::hint::black_box(m.live_ops().len());
+        });
+        let mut verified_mod = layer_mod.clone();
+        PassManager::from_pipeline_str(&registry, "O3")
+            .unwrap()
+            .run(&mut verified_mod)
+            .unwrap();
+        assert!(verified_mod.verify_strict().is_ok());
+        assert_eq!(verified_mod.audit_orphans(), (0, 0));
+        println!(
+            "   -> {layers:>2}L: {:>8.2} us/layer ({} live ops)",
+            us / (layers as f64),
+            verified_mod.live_ops().len()
+        );
+        if layers == 8 {
+            us_8l = us;
+        } else if layers == 64 {
+            us_64l = us;
+        }
+    }
+    if us_8l > 0.0 {
+        println!(
+            "   -> 64L / 8L scaling ratio: {:.2}x (ideal linear = 8.00x, quadratic = 64.00x)",
+            us_64l / us_8l
+        );
     }
 
     println!("============================================================================");

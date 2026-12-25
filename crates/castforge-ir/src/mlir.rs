@@ -5,7 +5,7 @@ use crate::TensorStore;
 use anyhow::Result;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use slotmap::{SlotMap, new_key_type};
+use slotmap::{SecondaryMap, SlotMap, new_key_type};
 use smallvec::SmallVec;
 use std::fmt;
 
@@ -515,6 +515,17 @@ pub enum VerifyError {
         detail: String,
         ctx: Box<VerifyContext>,
     },
+    ParentBlockIndexMismatch {
+        op_name: String,
+    },
+    UseDefIndexMismatch {
+        expected: usize,
+        tracked: usize,
+    },
+    RegionRefCountMismatch {
+        expected: usize,
+        tracked: usize,
+    },
     Multiple(Vec<VerifyError>),
 }
 
@@ -657,6 +668,23 @@ impl fmt::Display for VerifyError {
                     "{}Operation `{op_name}` has mismatched operand shapes \
                      ({lhs_shape} vs {rhs_shape}); StableHLO forbids implicit broadcast",
                     ctx.format_prefix()
+                )
+            }
+            VerifyError::ParentBlockIndexMismatch { op_name } => {
+                write!(f, "Parent-block index mismatch for operation `{op_name}`")
+            }
+            VerifyError::UseDefIndexMismatch { expected, tracked } => {
+                write!(
+                    f,
+                    "Use-def index mismatch for value: expected {expected} use(s), \
+                     tracked {tracked}"
+                )
+            }
+            VerifyError::RegionRefCountMismatch { expected, tracked } => {
+                write!(
+                    f,
+                    "Region ownership index mismatch: expected {expected} owner(s), \
+                     tracked {tracked}"
                 )
             }
             VerifyError::Multiple(errors) => {
@@ -884,8 +912,106 @@ pub struct Region {
     pub blocks: Vec<BlockId>,
 }
 
+/// Adaptive per-value user list: inline `SmallVec` for low fanout, promoted to `HashMap` for
+/// high fanout so insertion, removal, and lookup stay $O(1)$ even on heavily shared values.
+#[derive(Debug, Clone)]
+pub(crate) enum UseList {
+    Inline(SmallVec<[(OpId, u32); 4]>),
+    Hashed(std::collections::HashMap<OpId, u32>),
+}
+
+impl Default for UseList {
+    fn default() -> Self {
+        Self::Inline(SmallVec::new())
+    }
+}
+
+impl UseList {
+    const PROMOTE_THRESHOLD: usize = 8;
+
+    fn add(&mut self, op_id: OpId, delta: u32) {
+        if delta == 0 {
+            return;
+        }
+        match self {
+            Self::Inline(vec) => {
+                for (id, cnt) in vec.iter_mut() {
+                    if *id == op_id {
+                        *cnt = cnt.saturating_add(delta);
+                        return;
+                    }
+                }
+                if vec.len() >= Self::PROMOTE_THRESHOLD {
+                    let mut map = std::collections::HashMap::with_capacity(vec.len() + 4);
+                    for (id, cnt) in vec.drain(..) {
+                        map.insert(id, cnt);
+                    }
+                    map.insert(op_id, delta);
+                    *self = Self::Hashed(map);
+                } else {
+                    vec.push((op_id, delta));
+                }
+            }
+            Self::Hashed(map) => {
+                let entry = map.entry(op_id).or_insert(0);
+                *entry = entry.saturating_add(delta);
+            }
+        }
+    }
+
+    fn remove(&mut self, op_id: OpId, delta: u32) {
+        if delta == 0 {
+            return;
+        }
+        match self {
+            Self::Inline(vec) => {
+                if let Some(pos) = vec.iter().position(|(id, _)| *id == op_id) {
+                    if vec[pos].1 <= delta {
+                        vec.swap_remove(pos);
+                    } else {
+                        vec[pos].1 -= delta;
+                    }
+                }
+            }
+            Self::Hashed(map) => {
+                if let Some(cnt) = map.get_mut(&op_id) {
+                    if *cnt <= delta {
+                        map.remove(&op_id);
+                    } else {
+                        *cnt -= delta;
+                    }
+                }
+            }
+        }
+    }
+
+    fn count_for(&self, op_id: OpId) -> u32 {
+        match self {
+            Self::Inline(vec) => vec
+                .iter()
+                .find_map(|&(id, cnt)| (id == op_id).then_some(cnt))
+                .unwrap_or(0),
+            Self::Hashed(map) => map.get(&op_id).copied().unwrap_or(0),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(vec) => vec.len(),
+            Self::Hashed(map) => map.len(),
+        }
+    }
+}
+
+/// Per-`ValueId` incremental use-def tracking entry.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ValueUseEntry {
+    pub(crate) total_uses: usize,
+    pub(crate) users: UseList,
+}
+
 /// Top-level CastForge Dual-Plane IR Module (SSA Compute Graph + Weight TensorStore).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Module {
     pub name: Option<String>,
     pub ops: SlotMap<OpId, Operation>,
@@ -899,7 +1025,53 @@ pub struct Module {
     #[serde(default)]
     pub gguf_metadata: IndexMap<String, crate::GgufMetadataValue>,
     #[serde(skip)]
-    pub(crate) op_parent_block: std::collections::HashMap<OpId, BlockId>,
+    pub(crate) op_parent_block: SecondaryMap<OpId, BlockId>,
+    #[serde(skip)]
+    pub(crate) op_block_pos: SecondaryMap<OpId, isize>,
+    #[serde(skip)]
+    pub(crate) block_shift_hint: SecondaryMap<BlockId, isize>,
+    #[serde(skip)]
+    pub(crate) value_uses: SecondaryMap<ValueId, ValueUseEntry>,
+    #[serde(skip)]
+    pub(crate) region_ref_counts: SecondaryMap<RegionId, usize>,
+}
+
+impl<'de> Deserialize<'de> for Module {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct ModuleData {
+            name: Option<String>,
+            ops: SlotMap<OpId, Operation>,
+            values: SlotMap<ValueId, Value>,
+            blocks: SlotMap<BlockId, Block>,
+            regions: SlotMap<RegionId, Region>,
+            root_region: RegionId,
+            tensor_store: TensorStore,
+            #[serde(default)]
+            gguf_metadata: IndexMap<String, crate::GgufMetadataValue>,
+        }
+        let data = ModuleData::deserialize(deserializer)?;
+        let mut module = Self {
+            name: data.name,
+            ops: data.ops,
+            values: data.values,
+            blocks: data.blocks,
+            regions: data.regions,
+            root_region: data.root_region,
+            tensor_store: data.tensor_store,
+            gguf_metadata: data.gguf_metadata,
+            op_parent_block: SecondaryMap::new(),
+            op_block_pos: SecondaryMap::new(),
+            block_shift_hint: SecondaryMap::new(),
+            value_uses: SecondaryMap::new(),
+            region_ref_counts: SecondaryMap::new(),
+        };
+        module.rebuild_indices();
+        Ok(module)
+    }
 }
 
 impl Default for Module {
@@ -919,12 +1091,180 @@ impl Module {
             root_region: RegionId::default(),
             tensor_store: TensorStore::default(),
             gguf_metadata: IndexMap::new(),
-            op_parent_block: std::collections::HashMap::new(),
+            op_parent_block: SecondaryMap::new(),
+            op_block_pos: SecondaryMap::new(),
+            block_shift_hint: SecondaryMap::new(),
+            value_uses: SecondaryMap::new(),
+            region_ref_counts: SecondaryMap::new(),
         };
         let entry_block = module.create_block(None);
         let root_region = module.create_region(vec![entry_block]);
         module.root_region = root_region;
         module
+    }
+
+    /// Rebuilds all derived incremental indices (`op_parent_block`, block position hints,
+    /// `value_uses`, and `region_ref_counts`) from the IR arenas.
+    pub fn rebuild_indices(&mut self) {
+        self.op_parent_block.clear();
+        self.op_block_pos.clear();
+        self.block_shift_hint.clear();
+        self.value_uses.clear();
+        self.region_ref_counts.clear();
+
+        for (block_id, block) in &self.blocks {
+            for (pos, &op_id) in block.ops.iter().enumerate() {
+                self.op_parent_block.insert(op_id, block_id);
+                self.op_block_pos.insert(op_id, pos as isize);
+            }
+        }
+        for (op_id, op) in &self.ops {
+            for &operand in &op.operands {
+                Self::record_use_in(&mut self.value_uses, operand, op_id, 1);
+            }
+            for &reg_id in &op.regions {
+                if let Some(cnt) = self.region_ref_counts.get_mut(reg_id) {
+                    *cnt += 1;
+                } else {
+                    self.region_ref_counts.insert(reg_id, 1);
+                }
+            }
+        }
+    }
+
+    fn record_use_in(
+        value_uses: &mut SecondaryMap<ValueId, ValueUseEntry>,
+        val: ValueId,
+        op_id: OpId,
+        delta: u32,
+    ) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(entry) = value_uses.get_mut(val) {
+            entry.total_uses = entry.total_uses.saturating_add(delta as usize);
+            entry.users.add(op_id, delta);
+        } else {
+            let mut entry = ValueUseEntry {
+                total_uses: delta as usize,
+                users: UseList::default(),
+            };
+            entry.users.add(op_id, delta);
+            value_uses.insert(val, entry);
+        }
+    }
+
+    fn remove_use_in(
+        value_uses: &mut SecondaryMap<ValueId, ValueUseEntry>,
+        val: ValueId,
+        op_id: OpId,
+        delta: u32,
+    ) {
+        if delta == 0 {
+            return;
+        }
+        let empty = if let Some(entry) = value_uses.get_mut(val) {
+            entry.total_uses = entry.total_uses.saturating_sub(delta as usize);
+            entry.users.remove(op_id, delta);
+            entry.total_uses == 0
+        } else {
+            false
+        };
+        if empty {
+            value_uses.remove(val);
+        }
+    }
+
+    fn register_op_operands(&mut self, op_id: OpId, operands: &[ValueId]) {
+        for &val in operands {
+            Self::record_use_in(&mut self.value_uses, val, op_id, 1);
+        }
+    }
+
+    fn unregister_op_operands(&mut self, op_id: OpId, operands: &[ValueId]) {
+        for &val in operands {
+            Self::remove_use_in(&mut self.value_uses, val, op_id, 1);
+        }
+    }
+
+    fn register_op_regions(&mut self, regions: &[RegionId]) {
+        for &reg_id in regions {
+            if let Some(cnt) = self.region_ref_counts.get_mut(reg_id) {
+                *cnt += 1;
+            } else {
+                self.region_ref_counts.insert(reg_id, 1);
+            }
+        }
+    }
+
+    fn locate_op_in_block(&self, block: BlockId, op_id: OpId) -> Option<usize> {
+        let blk = self.blocks.get(block)?;
+        let len = blk.ops.len();
+        if len == 0 {
+            return None;
+        }
+        if let Some(&hint) = self.op_block_pos.get(op_id) {
+            let delta = self.block_shift_hint.get(block).copied().unwrap_or(0);
+            let est = (hint + delta).clamp(0, (len - 1) as isize) as usize;
+            if blk.ops[est] == op_id {
+                return Some(est);
+            }
+            let max_dist = est.max(len - 1 - est);
+            for d in 1..=max_dist {
+                if est >= d && blk.ops[est - d] == op_id {
+                    return Some(est - d);
+                }
+                if est + d < len && blk.ops[est + d] == op_id {
+                    return Some(est + d);
+                }
+            }
+            return None;
+        }
+        blk.ops.iter().position(|&id| id == op_id)
+    }
+
+    fn unlink_op_from_block_fast(&mut self, block: BlockId, op_id: OpId) -> bool {
+        let Some(pos) = self.locate_op_in_block(block, op_id) else {
+            return false;
+        };
+        let need_reindex = if let Some(blk) = self.blocks.get_mut(block) {
+            let half = blk.ops.len() / 2;
+            blk.ops.remove(pos);
+            self.op_parent_block.remove(op_id);
+            self.op_block_pos.remove(op_id);
+            if pos < half {
+                let new_delta = self
+                    .block_shift_hint
+                    .get(block)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(1);
+                if new_delta.unsigned_abs() > 16 {
+                    true
+                } else {
+                    self.block_shift_hint.insert(block, new_delta);
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            return false;
+        };
+        if need_reindex {
+            self.reindex_block_positions(block);
+        }
+        true
+    }
+
+    fn reindex_block_positions(&mut self, block: BlockId) {
+        self.block_shift_hint.remove(block);
+        if let Some(blk) = self.blocks.get(block) {
+            for (pos, &op_id) in blk.ops.iter().enumerate() {
+                self.op_parent_block.insert(op_id, block);
+                self.op_block_pos.insert(op_id, pos as isize);
+            }
+        }
     }
 
     pub fn body_block(&self) -> BlockId {
@@ -962,8 +1302,38 @@ impl Module {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn alloc_operation(
+    pub fn add_operation(
         &mut self,
+        block: BlockId,
+        name: OpName,
+        operands: SmallVec<[ValueId; 4]>,
+        result_types: Vec<(Option<String>, Type)>,
+        attributes: IndexMap<String, Attribute>,
+        regions: Vec<RegionId>,
+        custom_syntax: bool,
+        location: Location,
+    ) -> OpId {
+        let pos = self.blocks[block].ops.len();
+        self.insert_operation_at(
+            block,
+            pos,
+            name,
+            operands,
+            result_types,
+            attributes,
+            regions,
+            custom_syntax,
+            location,
+        )
+    }
+
+    /// Creates a new operation and inserts it at `index` (clamped to `block.ops.len()`) in
+    /// `block`, updating parent-block, position, use-def, and region ownership indices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_operation_at(
+        &mut self,
+        block: BlockId,
+        index: usize,
         name: OpName,
         operands: SmallVec<[ValueId; 4]>,
         result_types: Vec<(Option<String>, Type)>,
@@ -997,38 +1367,46 @@ impl Module {
             results.push(val_id);
         }
         self.ops[op_id].results = results;
-        op_id
-    }
+        let operands_copy = self.ops[op_id].operands.clone();
+        let regions_copy = self.ops[op_id].regions.clone();
+        self.register_op_operands(op_id, &operands_copy);
+        self.register_op_regions(&regions_copy);
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_operation(
-        &mut self,
-        block: BlockId,
-        name: OpName,
-        operands: SmallVec<[ValueId; 4]>,
-        result_types: Vec<(Option<String>, Type)>,
-        attributes: IndexMap<String, Attribute>,
-        regions: Vec<RegionId>,
-        custom_syntax: bool,
-        location: Location,
-    ) -> OpId {
-        let op_id = self.alloc_operation(
-            name,
-            operands,
-            result_types,
-            attributes,
-            regions,
-            custom_syntax,
-            location,
-        );
-        self.blocks[block].ops.push(op_id);
+        let delta = self.block_shift_hint.get(block).copied().unwrap_or(0);
+        let blk_ops = &mut self.blocks[block].ops;
+        let clamped = index.min(blk_ops.len());
+        let is_append = clamped == blk_ops.len();
+        let mut need_reindex = false;
+        if is_append {
+            blk_ops.push(op_id);
+            self.op_block_pos
+                .insert(op_id, (clamped as isize).saturating_sub(delta));
+        } else {
+            let half = blk_ops.len() / 2;
+            blk_ops.insert(clamped, op_id);
+            if clamped < half {
+                let new_delta = delta.saturating_add(1);
+                if new_delta.unsigned_abs() > 16 {
+                    need_reindex = true;
+                } else {
+                    self.block_shift_hint.insert(block, new_delta);
+                    self.op_block_pos
+                        .insert(op_id, (clamped as isize).saturating_sub(new_delta));
+                }
+            } else {
+                self.op_block_pos
+                    .insert(op_id, (clamped as isize).saturating_sub(delta));
+            }
+        }
         self.op_parent_block.insert(op_id, block);
+        if need_reindex {
+            self.reindex_block_positions(block);
+        }
         op_id
     }
 
-    /// Allocates an operation and inserts it into `block` immediately before `before_op`.
-    ///
-    /// If `before_op` is not present in `block`, the operation is appended to the end of `block`.
+    /// Creates a new operation and inserts it immediately before `before_op` in `block`
+    /// (or appends it to `block` if `before_op` is not found).
     #[allow(clippy::too_many_arguments)]
     pub fn insert_operation_before(
         &mut self,
@@ -1042,7 +1420,12 @@ impl Module {
         custom_syntax: bool,
         location: Location,
     ) -> OpId {
-        let op_id = self.alloc_operation(
+        let pos = self
+            .locate_op_in_block(block, before_op)
+            .unwrap_or_else(|| self.blocks[block].ops.len());
+        self.insert_operation_at(
+            block,
+            pos,
             name,
             operands,
             result_types,
@@ -1050,20 +1433,11 @@ impl Module {
             regions,
             custom_syntax,
             location,
-        );
-        let block_ops = &mut self.blocks[block].ops;
-        if let Some(pos) = block_ops.iter().position(|&id| id == before_op) {
-            block_ops.insert(pos, op_id);
-        } else {
-            block_ops.push(op_id);
-        }
-        self.op_parent_block.insert(op_id, block);
-        op_id
+        )
     }
 
-    /// Allocates an operation and inserts it into `block` immediately after `after_op`.
-    ///
-    /// If `after_op` is not present in `block`, the operation is appended to the end of `block`.
+    /// Creates a new operation and inserts it immediately after `after_op` in `block`
+    /// (or appends it to `block` if `after_op` is not found).
     #[allow(clippy::too_many_arguments)]
     pub fn insert_operation_after(
         &mut self,
@@ -1077,7 +1451,13 @@ impl Module {
         custom_syntax: bool,
         location: Location,
     ) -> OpId {
-        let op_id = self.alloc_operation(
+        let pos = self
+            .locate_op_in_block(block, after_op)
+            .map(|p| p + 1)
+            .unwrap_or_else(|| self.blocks[block].ops.len());
+        self.insert_operation_at(
+            block,
+            pos,
             name,
             operands,
             result_types,
@@ -1085,44 +1465,343 @@ impl Module {
             regions,
             custom_syntax,
             location,
-        );
-        let block_ops = &mut self.blocks[block].ops;
-        if let Some(pos) = block_ops.iter().position(|&id| id == after_op) {
-            block_ops.insert(pos + 1, op_id);
-        } else {
-            block_ops.push(op_id);
-        }
-        self.op_parent_block.insert(op_id, block);
-        op_id
+        )
     }
 
-    /// Builds an $O(N)$ reverse use-list map (`ValueId -> [OpId]`) across all live operations in
-    /// the module.
+    /// Replaces the full operand list of `op_id` while keeping incremental use-def indices in sync.
+    pub fn set_operands(&mut self, op_id: OpId, operands: impl Into<SmallVec<[ValueId; 4]>>) {
+        let new_operands = operands.into();
+        let Some(old_operands) = self
+            .ops
+            .get_mut(op_id)
+            .map(|op| std::mem::replace(&mut op.operands, new_operands))
+        else {
+            return;
+        };
+        let new_copy = self.ops[op_id].operands.clone();
+        self.unregister_op_operands(op_id, &old_operands);
+        self.register_op_operands(op_id, &new_copy);
+    }
+
+    /// Updates operand at `index` of `op_id` to `value` while keeping use-def indices in sync.
+    /// Returns `true` if `op_id` existed and `index` was in bounds.
+    pub fn set_operand(&mut self, op_id: OpId, index: usize, value: ValueId) -> bool {
+        let Some(old) = self
+            .ops
+            .get_mut(op_id)
+            .and_then(|op| op.operands.get_mut(index))
+            .map(|slot| std::mem::replace(slot, value))
+        else {
+            return false;
+        };
+        if old != value {
+            Self::remove_use_in(&mut self.value_uses, old, op_id, 1);
+            Self::record_use_in(&mut self.value_uses, value, op_id, 1);
+        }
+        true
+    }
+
+    /// Clears all operands of `op_id` while keeping incremental use-def indices in sync.
+    pub fn clear_operands(&mut self, op_id: OpId) {
+        let Some(old_operands) = self
+            .ops
+            .get_mut(op_id)
+            .map(|op| std::mem::take(&mut op.operands))
+        else {
+            return;
+        };
+        self.unregister_op_operands(op_id, &old_operands);
+    }
+
+    /// Appends `value` to `op_id`'s operands while keeping incremental use-def indices in sync.
+    pub fn push_operand(&mut self, op_id: OpId, value: ValueId) {
+        if let Some(op) = self.ops.get_mut(op_id) {
+            op.operands.push(value);
+            Self::record_use_in(&mut self.value_uses, value, op_id, 1);
+        }
+    }
+
+    /// Swaps operands at indices `a` and `b` of `op_id` if both indices are in bounds.
+    pub fn swap_operands(&mut self, op_id: OpId, a: usize, b: usize) {
+        if let Some(op) = self.ops.get_mut(op_id)
+            && a < op.operands.len()
+            && b < op.operands.len()
+        {
+            op.operands.swap(a, b);
+        }
+    }
+
+    /// Replaces all occurrences of `from` with `to` in `op_id`'s operands, updating use-def
+    /// indices and returning the number of replaced operand slots.
+    pub fn replace_operand_in_op(&mut self, op_id: OpId, from: ValueId, to: ValueId) -> usize {
+        if from == to {
+            return 0;
+        }
+        let Some(op) = self.ops.get_mut(op_id) else {
+            return 0;
+        };
+        let mut count = 0u32;
+        for slot in &mut op.operands {
+            if *slot == from {
+                *slot = to;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            Self::remove_use_in(&mut self.value_uses, from, op_id, count);
+            Self::record_use_in(&mut self.value_uses, to, op_id, count);
+        }
+        count as usize
+    }
+
+    /// Replaces the entire operation list of `block`, synchronizing `op_parent_block` and
+    /// position hints for both removed and retained operations.
+    pub fn set_block_ops(&mut self, block: BlockId, new_ops: Vec<OpId>) {
+        if let Some(blk) = self.blocks.get_mut(block) {
+            for &old_id in &blk.ops {
+                if self.op_parent_block.get(old_id) == Some(&block) {
+                    self.op_parent_block.remove(old_id);
+                    self.op_block_pos.remove(old_id);
+                }
+            }
+            blk.ops = new_ops;
+            self.reindex_block_positions(block);
+        }
+    }
+
+    /// Retains only operations in `block` matching `predicate`, clearing `op_parent_block` for
+    /// unlinked operations and refreshing block position hints.
+    pub fn retain_block_ops<F: FnMut(OpId) -> bool>(&mut self, block: BlockId, mut predicate: F) {
+        if let Some(blk) = self.blocks.get_mut(block) {
+            blk.ops.retain(|&id| {
+                let keep = predicate(id);
+                if !keep {
+                    self.op_parent_block.remove(id);
+                    self.op_block_pos.remove(id);
+                }
+                keep
+            });
+            self.reindex_block_positions(block);
+        }
+    }
+
+    /// Moves `op_id` within `block` (or from its current block into `block`) to immediately
+    /// before `before_op`.
+    pub fn move_op_before(&mut self, block: BlockId, op_id: OpId, before_op: OpId) {
+        if op_id == before_op {
+            return;
+        }
+        if let Some(owner) = self.op_parent_block.get(op_id).copied() {
+            self.unlink_op_from_block_fast(owner, op_id);
+        }
+        let pos = self
+            .locate_op_in_block(block, before_op)
+            .unwrap_or_else(|| self.blocks[block].ops.len());
+        self.insert_existing_op_at(block, pos, op_id);
+    }
+
+    /// Moves `op_id` within `block` (or from its current block into `block`) to immediately
+    /// after `after_op`.
+    pub fn move_op_after(&mut self, block: BlockId, op_id: OpId, after_op: OpId) {
+        if op_id == after_op {
+            return;
+        }
+        if let Some(owner) = self.op_parent_block.get(op_id).copied() {
+            self.unlink_op_from_block_fast(owner, op_id);
+        }
+        let pos = self
+            .locate_op_in_block(block, after_op)
+            .map(|p| p + 1)
+            .unwrap_or_else(|| self.blocks[block].ops.len());
+        self.insert_existing_op_at(block, pos, op_id);
+    }
+
+    /// Moves `op_id` to `index` (clamped to `block.ops.len()`) in `block`.
+    pub fn move_op_to(&mut self, block: BlockId, op_id: OpId, index: usize) {
+        if let Some(owner) = self.op_parent_block.get(op_id).copied() {
+            self.unlink_op_from_block_fast(owner, op_id);
+        }
+        self.insert_existing_op_at(block, index, op_id);
+    }
+
+    /// Moves a slice of operations in order to immediately before `before_op` in `block`.
+    pub fn move_ops_before(&mut self, block: BlockId, ops: &[OpId], before_op: OpId) {
+        if ops.is_empty() || !self.blocks.contains_key(block) {
+            return;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(ops.len());
+        let unique_ops: Vec<OpId> = ops
+            .iter()
+            .copied()
+            .filter(|&id| id != before_op && seen.insert(id))
+            .collect();
+        if unique_ops.is_empty() {
+            return;
+        }
+        for &op_id in &unique_ops {
+            if let Some(owner) = self.op_parent_block.get(op_id).copied() {
+                self.unlink_op_from_block_fast(owner, op_id);
+            }
+        }
+        let pos = self
+            .locate_op_in_block(block, before_op)
+            .unwrap_or_else(|| self.blocks[block].ops.len());
+        if let Some(blk) = self.blocks.get_mut(block) {
+            blk.ops.splice(pos..pos, unique_ops);
+            self.reindex_block_positions(block);
+        }
+    }
+
+    /// Moves a slice of operations in order to immediately after `after_op` in `block`.
+    pub fn move_ops_after(&mut self, block: BlockId, ops: &[OpId], after_op: OpId) {
+        if ops.is_empty() || !self.blocks.contains_key(block) {
+            return;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(ops.len());
+        let unique_ops: Vec<OpId> = ops
+            .iter()
+            .copied()
+            .filter(|&id| id != after_op && seen.insert(id))
+            .collect();
+        if unique_ops.is_empty() {
+            return;
+        }
+        for &op_id in &unique_ops {
+            if let Some(owner) = self.op_parent_block.get(op_id).copied() {
+                self.unlink_op_from_block_fast(owner, op_id);
+            }
+        }
+        let pos = self
+            .locate_op_in_block(block, after_op)
+            .map(|p| p + 1)
+            .unwrap_or_else(|| self.blocks[block].ops.len());
+        if let Some(blk) = self.blocks.get_mut(block) {
+            blk.ops.splice(pos..pos, unique_ops);
+            self.reindex_block_positions(block);
+        }
+    }
+
+    /// Moves a slice of operations in order to the front (index 0) of `block`.
+    pub fn move_ops_to_front(&mut self, block: BlockId, ops: &[OpId]) {
+        if ops.is_empty() || !self.blocks.contains_key(block) {
+            return;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(ops.len());
+        let unique_ops: Vec<OpId> = ops.iter().copied().filter(|&id| seen.insert(id)).collect();
+        for &op_id in &unique_ops {
+            if let Some(owner) = self.op_parent_block.get(op_id).copied() {
+                self.unlink_op_from_block_fast(owner, op_id);
+            }
+        }
+        if let Some(blk) = self.blocks.get_mut(block) {
+            blk.ops.splice(0..0, unique_ops);
+            self.reindex_block_positions(block);
+        }
+    }
+
+    /// Replaces `target_op` in `block` with `replacement_ops` in place (unlinking `target_op`
+    /// from `block` without deleting it from `self.ops`, and moving `replacement_ops` into its
+    /// position).
+    pub fn replace_block_op_with(
+        &mut self,
+        block: BlockId,
+        target_op: OpId,
+        replacement_ops: &[OpId],
+    ) {
+        if self.locate_op_in_block(block, target_op).is_none()
+            || replacement_ops.contains(&target_op)
+        {
+            return;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(replacement_ops.len());
+        let unique_repls: Vec<OpId> = replacement_ops
+            .iter()
+            .copied()
+            .filter(|&id| seen.insert(id))
+            .collect();
+        for &op_id in &unique_repls {
+            if let Some(owner) = self.op_parent_block.get(op_id).copied() {
+                self.unlink_op_from_block_fast(owner, op_id);
+            }
+        }
+        let Some(pos) = self.locate_op_in_block(block, target_op) else {
+            return;
+        };
+        if let Some(blk) = self.blocks.get_mut(block) {
+            blk.ops.splice(pos..=pos, unique_repls);
+            self.op_parent_block.remove(target_op);
+            self.op_block_pos.remove(target_op);
+            self.reindex_block_positions(block);
+        }
+    }
+
+    fn insert_existing_op_at(&mut self, block: BlockId, index: usize, op_id: OpId) {
+        let delta = self.block_shift_hint.get(block).copied().unwrap_or(0);
+        let mut need_reindex = false;
+        if let Some(blk) = self.blocks.get_mut(block) {
+            let clamped = index.min(blk.ops.len());
+            if clamped == blk.ops.len() {
+                blk.ops.push(op_id);
+                self.op_block_pos
+                    .insert(op_id, (clamped as isize).saturating_sub(delta));
+            } else {
+                let half = blk.ops.len() / 2;
+                blk.ops.insert(clamped, op_id);
+                if clamped < half {
+                    let new_delta = delta.saturating_add(1);
+                    if new_delta.unsigned_abs() > 16 {
+                        need_reindex = true;
+                    } else {
+                        self.block_shift_hint.insert(block, new_delta);
+                        self.op_block_pos
+                            .insert(op_id, (clamped as isize).saturating_sub(new_delta));
+                    }
+                } else {
+                    self.op_block_pos
+                        .insert(op_id, (clamped as isize).saturating_sub(delta));
+                }
+            }
+            self.op_parent_block.insert(op_id, block);
+        }
+        if need_reindex {
+            self.reindex_block_positions(block);
+        }
+    }
+
+    /// Builds a reverse use-list map (`ValueId -> [OpId]`) from the incremental use-def index.
     pub fn build_use_map(&self) -> std::collections::HashMap<ValueId, SmallVec<[OpId; 4]>> {
         let mut uses: std::collections::HashMap<ValueId, SmallVec<[OpId; 4]>> =
-            std::collections::HashMap::with_capacity(self.values.len());
-        for (_, region) in &self.regions {
-            for &block_id in &region.blocks {
-                let Some(block) = self.blocks.get(block_id) else {
-                    continue;
-                };
-                for &op_id in &block.ops {
-                    if let Some(op) = self.ops.get(op_id) {
-                        for &operand in &op.operands {
-                            let list = uses.entry(operand).or_default();
-                            if !list.contains(&op_id) {
-                                list.push(op_id);
-                            }
+            std::collections::HashMap::with_capacity(self.value_uses.len());
+        for (val_id, entry) in &self.value_uses {
+            if entry.total_uses == 0 {
+                continue;
+            }
+            let list = uses.entry(val_id).or_default();
+            match &entry.users {
+                UseList::Inline(vec) => {
+                    for &(op_id, cnt) in vec {
+                        if cnt > 0 && self.ops.contains_key(op_id) && !list.contains(&op_id) {
+                            list.push(op_id);
                         }
                     }
                 }
+                UseList::Hashed(map) => {
+                    for (&op_id, &cnt) in map {
+                        if cnt > 0 && self.ops.contains_key(op_id) && !list.contains(&op_id) {
+                            list.push(op_id);
+                        }
+                    }
+                }
+            }
+            if list.is_empty() {
+                uses.remove(&val_id);
             }
         }
         uses
     }
 
-    /// Rewrites all operand uses in a single $O(N)$ pass according to `rewrites` (following
-    /// chains transitively with cycle protection).
+    /// Rewrites all operand uses according to `rewrites` (following chains transitively with
+    /// cycle protection) in $O(\sum \text{uses})$ time using the incremental use-def index.
     pub fn batch_replace_uses(
         &mut self,
         rewrites: &std::collections::HashMap<ValueId, ValueId>,
@@ -1130,21 +1809,58 @@ impl Module {
         if rewrites.is_empty() {
             return 0;
         }
-        let mut count = 0usize;
-        for (_, op) in &mut self.ops {
-            for operand in &mut op.operands {
-                let orig = *operand;
-                let mut cur = orig;
-                for _ in 0..rewrites.len().min(64) {
-                    match rewrites.get(&cur) {
-                        Some(&next) if next != cur => cur = next,
-                        _ => break,
+        let max_hops = rewrites.len().min(64);
+        let mut resolved: std::collections::HashMap<ValueId, ValueId> =
+            std::collections::HashMap::with_capacity(rewrites.len());
+        for &orig in rewrites.keys() {
+            let mut cur = orig;
+            for _ in 0..max_hops {
+                match rewrites.get(&cur) {
+                    Some(&next) if next != cur => cur = next,
+                    _ => break,
+                }
+            }
+            if cur != orig {
+                resolved.insert(orig, cur);
+            }
+        }
+        if resolved.is_empty() {
+            return 0;
+        }
+        let mut affected_ops: std::collections::HashSet<OpId> = std::collections::HashSet::new();
+        for &from in resolved.keys() {
+            if let Some(entry) = self.value_uses.get(from) {
+                match &entry.users {
+                    UseList::Inline(vec) => {
+                        for &(op_id, _) in vec {
+                            affected_ops.insert(op_id);
+                        }
+                    }
+                    UseList::Hashed(map) => {
+                        for &op_id in map.keys() {
+                            affected_ops.insert(op_id);
+                        }
                     }
                 }
-                if cur != orig {
-                    *operand = cur;
+            }
+        }
+        let mut count = 0usize;
+        for op_id in affected_ops {
+            let Some(op) = self.ops.get_mut(op_id) else {
+                continue;
+            };
+            let mut changes: SmallVec<[(ValueId, ValueId); 4]> = SmallVec::new();
+            for operand in &mut op.operands {
+                let orig = *operand;
+                if let Some(&target) = resolved.get(&orig) {
+                    *operand = target;
+                    changes.push((orig, target));
                     count += 1;
                 }
+            }
+            for (orig, target) in changes {
+                Self::remove_use_in(&mut self.value_uses, orig, op_id, 1);
+                Self::record_use_in(&mut self.value_uses, target, op_id, 1);
             }
         }
         count
@@ -1188,51 +1904,92 @@ impl Module {
         (orphan_ops, orphan_vals)
     }
 
-    /// Replace all uses of `from` with `to` across all operations in the module.
+    /// Replace uses of `from` with `to` in operations matching `predicate` in
+    /// $O(\text{uses})$ time using the incremental use-def index.
+    pub fn replace_all_uses_if<F: FnMut(OpId) -> bool>(
+        &mut self,
+        from: ValueId,
+        to: ValueId,
+        mut predicate: F,
+    ) -> usize {
+        if from == to {
+            return 0;
+        }
+        let user_ops: Vec<OpId> = match self.value_uses.get(from) {
+            Some(entry) if entry.total_uses > 0 => match &entry.users {
+                UseList::Inline(vec) => vec.iter().map(|&(id, _)| id).collect(),
+                UseList::Hashed(map) => map.keys().copied().collect(),
+            },
+            _ => return 0,
+        };
+        let mut total_replaced = 0usize;
+        for op_id in user_ops {
+            if predicate(op_id) {
+                total_replaced += self.replace_operand_in_op(op_id, from, to);
+            }
+        }
+        total_replaced
+    }
+
+    /// Replace all uses of `from` with `to` in $O(\text{uses})$ time using the incremental
+    /// use-def index.
     pub fn replace_all_uses(&mut self, from: ValueId, to: ValueId) -> usize {
         if from == to {
             return 0;
         }
-        let mut count = 0;
-        for (_, op) in &mut self.ops {
+        let Some(entry) = self.value_uses.remove(from) else {
+            return 0;
+        };
+        if entry.total_uses == 0 {
+            return 0;
+        }
+        let mut total_replaced = 0usize;
+        let rewrite_op = |ops: &mut SlotMap<OpId, Operation>,
+                          value_uses: &mut SecondaryMap<ValueId, ValueUseEntry>,
+                          op_id: OpId|
+         -> usize {
+            let Some(op) = ops.get_mut(op_id) else {
+                return 0;
+            };
+            let mut op_count = 0u32;
             for operand in &mut op.operands {
                 if *operand == from {
                     *operand = to;
-                    count += 1;
+                    op_count += 1;
+                }
+            }
+            if op_count > 0 {
+                Self::record_use_in(value_uses, to, op_id, op_count);
+            }
+            op_count as usize
+        };
+        match entry.users {
+            UseList::Inline(vec) => {
+                for (op_id, _) in vec {
+                    total_replaced += rewrite_op(&mut self.ops, &mut self.value_uses, op_id);
+                }
+            }
+            UseList::Hashed(map) => {
+                for (op_id, _) in map {
+                    total_replaced += rewrite_op(&mut self.ops, &mut self.value_uses, op_id);
                 }
             }
         }
-        count
+        total_replaced
     }
 
-    /// Count how many operation operands reference `val`.
+    /// Count how many operation operands reference `val` in $O(1)$ time.
     pub fn use_count(&self, val: ValueId) -> usize {
-        let mut count = 0;
-        for (_, region) in &self.regions {
-            for &block_id in &region.blocks {
-                for &op_id in &self.blocks[block_id].ops {
-                    if let Some(op) = self.ops.get(op_id) {
-                        count += op.operands.iter().filter(|&&v| v == val).count();
-                    }
-                }
-            }
-        }
-        count
+        self.value_uses.get(val).map_or(0, |entry| entry.total_uses)
     }
 
-    /// Computes a reference-count map (`ValueId -> use_count`) across all active operations
-    /// in the module in a single $O(N)$ pass.
+    /// Returns a reference-count map (`ValueId -> use_count`) across all active operations
+    /// from the incremental use-def index.
     pub fn compute_use_counts(&self) -> std::collections::HashMap<ValueId, usize> {
-        let mut counts = std::collections::HashMap::with_capacity(self.values.len());
-        for (_, region) in &self.regions {
-            for &block_id in &region.blocks {
-                for &op_id in &self.blocks[block_id].ops {
-                    if let Some(op) = self.ops.get(op_id) {
-                        for &operand in &op.operands {
-                            *counts.entry(operand).or_insert(0) += 1;
-                        }
-                    }
-                }
+        let mut counts = std::collections::HashMap::with_capacity(self.value_uses.len());
+        for (val, entry) in &self.value_uses {
+            if entry.total_uses > 0 {
+                counts.insert(val, entry.total_uses);
             }
         }
         counts
@@ -1283,19 +2040,14 @@ impl Module {
         self.blocks[block].ops.clone()
     }
 
-    /// Returns the owning [`BlockId`] of `op_id` if it belongs to a block in this module.
+    /// Returns the owning [`BlockId`] of `op_id` in $O(1)$ time if it belongs to a block in
+    /// this module.
     pub fn parent_block(&self, op_id: OpId) -> Option<BlockId> {
-        if let Some(&bid) = self.op_parent_block.get(&op_id)
-            && self.blocks.get(bid).is_some_and(|b| b.ops.contains(&op_id))
-        {
-            return Some(bid);
+        if !self.ops.contains_key(op_id) {
+            return None;
         }
-        for (bid, blk) in &self.blocks {
-            if blk.ops.contains(&op_id) {
-                return Some(bid);
-            }
-        }
-        None
+        let &bid = self.op_parent_block.get(op_id)?;
+        self.blocks.contains_key(bid).then_some(bid)
     }
 
     /// Removes `op_id` from its actual owning block (if any) and deletes it and owned
@@ -1304,10 +2056,8 @@ impl Module {
         if !self.ops.contains_key(op_id) {
             return false;
         }
-        if let Some(owner_blk) = self.parent_block(op_id)
-            && let Some(blk) = self.blocks.get_mut(owner_blk)
-        {
-            blk.ops.retain(|&id| id != op_id);
+        if let Some(owner_blk) = self.parent_block(op_id) {
+            self.unlink_op_from_block_fast(owner_blk, op_id);
         }
         self.remove_op_unlinked(op_id);
         true
@@ -1316,17 +2066,20 @@ impl Module {
     /// Removes `op_id` from `block` (or its actual owning block if `block` does not contain it)
     /// and deletes it (and any nested regions) from the arena.
     pub fn remove_op(&mut self, block: BlockId, op_id: OpId) {
-        let mut removed_from_block = false;
-        if let Some(blk) = self.blocks.get_mut(block) {
-            let before = blk.ops.len();
-            blk.ops.retain(|&id| id != op_id);
-            removed_from_block = blk.ops.len() != before;
+        let mut unlinked = false;
+        if let Some(owner_blk) = self.parent_block(op_id) {
+            unlinked = self.unlink_op_from_block_fast(owner_blk, op_id);
         }
-        if !removed_from_block
-            && let Some(owner_blk) = self.parent_block(op_id)
-            && let Some(blk) = self.blocks.get_mut(owner_blk)
-        {
-            blk.ops.retain(|&id| id != op_id);
+        if !unlinked {
+            unlinked = self.unlink_op_from_block_fast(block, op_id);
+        }
+        if !unlinked {
+            let block_ids: Vec<BlockId> = self.blocks.keys().collect();
+            for bid in block_ids {
+                if self.unlink_op_from_block_fast(bid, op_id) {
+                    break;
+                }
+            }
         }
         self.remove_op_unlinked(op_id);
     }
@@ -1334,21 +2087,30 @@ impl Module {
     /// Removes `op_id` (and its owned results and unshared nested regions) from the module arenas
     /// assuming it has already been unlinked from its parent block.
     pub fn remove_op_unlinked(&mut self, op_id: OpId) {
-        self.op_parent_block.remove(&op_id);
+        self.op_parent_block.remove(op_id);
+        self.op_block_pos.remove(op_id);
         if let Some(op) = self.ops.remove(op_id) {
+            self.unregister_op_operands(op_id, &op.operands);
             for res in op.results {
                 if self.values.get(res).is_some_and(
                     |v| matches!(v.def, ValueDef::OpResult { op: owner, .. } if owner == op_id),
                 ) {
                     self.values.remove(res);
+                    self.value_uses.remove(res);
                 }
             }
             for reg_id in op.regions {
-                if !self
-                    .ops
-                    .values()
-                    .any(|other| other.regions.contains(&reg_id))
-                {
+                let should_remove = match self.region_ref_counts.get_mut(reg_id) {
+                    Some(cnt) if *cnt > 1 => {
+                        *cnt -= 1;
+                        false
+                    }
+                    _ => {
+                        self.region_ref_counts.remove(reg_id);
+                        true
+                    }
+                };
+                if should_remove {
                     self.remove_region(reg_id);
                 }
             }
@@ -1358,11 +2120,14 @@ impl Module {
     /// Removes `region_id` (and all blocks, block arguments, and operations inside it) from the
     /// module arenas.
     pub fn remove_region(&mut self, region_id: RegionId) {
+        self.region_ref_counts.remove(region_id);
         if let Some(region) = self.regions.remove(region_id) {
             for blk_id in region.blocks {
+                self.block_shift_hint.remove(blk_id);
                 if let Some(blk) = self.blocks.remove(blk_id) {
                     for arg in blk.arguments {
                         self.values.remove(arg);
+                        self.value_uses.remove(arg);
                     }
                     for op_id in blk.ops {
                         self.remove_op_unlinked(op_id);
@@ -1640,8 +2405,13 @@ impl Module {
     }
 
     /// Verifies structural integrity of the IR (all SSA ValueIds, OpIds, BlockIds, and RegionIds
-    /// resolve).
+    /// resolve) as well as incremental parent-block, use-def, and region-ownership indices.
     pub fn verify(&self) -> Result<(), VerifyError> {
+        self.verify_structural()?;
+        self.verify_indices()
+    }
+
+    fn verify_structural(&self) -> Result<(), VerifyError> {
         let Some(root_reg) = self.regions.get(self.root_region) else {
             return Err(VerifyError::InvalidRootRegion);
         };
@@ -1737,6 +2507,123 @@ impl Module {
                 }
             }
         }
+
+        Ok(())
+    }
+
+    fn verify_indices(&self) -> Result<(), VerifyError> {
+        // Verify incremental parent-block, use-def, and region-ownership indices match the arenas.
+        for (block_id, block) in &self.blocks {
+            for &op_id in &block.ops {
+                if let Some(op) = self.ops.get(op_id)
+                    && self.op_parent_block.get(op_id) != Some(&block_id)
+                {
+                    return Err(VerifyError::ParentBlockIndexMismatch {
+                        op_name: op.name.full_name(),
+                    });
+                }
+            }
+        }
+        for (op_id, &block_id) in &self.op_parent_block {
+            let Some(op) = self.ops.get(op_id) else {
+                return Err(VerifyError::ParentBlockIndexMismatch {
+                    op_name: "<deleted>".to_string(),
+                });
+            };
+            let present = self
+                .blocks
+                .get(block_id)
+                .is_some_and(|blk| blk.ops.contains(&op_id));
+            if !present {
+                return Err(VerifyError::ParentBlockIndexMismatch {
+                    op_name: op.name.full_name(),
+                });
+            }
+        }
+        let mut expected_uses: std::collections::HashMap<ValueId, usize> =
+            std::collections::HashMap::with_capacity(self.values.len());
+        let mut expected_op_uses: std::collections::HashMap<(ValueId, OpId), u32> =
+            std::collections::HashMap::new();
+        let mut expected_reg_refs: std::collections::HashMap<RegionId, usize> =
+            std::collections::HashMap::new();
+        for (op_id, op) in &self.ops {
+            for &operand in &op.operands {
+                *expected_uses.entry(operand).or_insert(0) += 1;
+                *expected_op_uses.entry((operand, op_id)).or_insert(0) += 1;
+            }
+            for &reg_id in &op.regions {
+                *expected_reg_refs.entry(reg_id).or_insert(0) += 1;
+            }
+        }
+        for (&val_id, &expected) in &expected_uses {
+            let tracked = self.use_count(val_id);
+            if tracked != expected {
+                return Err(VerifyError::UseDefIndexMismatch { expected, tracked });
+            }
+        }
+        for (val_id, entry) in &self.value_uses {
+            let expected = expected_uses.get(&val_id).copied().unwrap_or(0);
+            if entry.total_uses != expected {
+                return Err(VerifyError::UseDefIndexMismatch {
+                    expected,
+                    tracked: entry.total_uses,
+                });
+            }
+            if entry.total_uses == 0 && entry.users.len() != 0 {
+                return Err(VerifyError::UseDefIndexMismatch {
+                    expected: 0,
+                    tracked: entry.users.len(),
+                });
+            }
+            match &entry.users {
+                UseList::Inline(vec) => {
+                    for &(op_id, cnt) in vec {
+                        let exp = expected_op_uses.get(&(val_id, op_id)).copied().unwrap_or(0);
+                        if exp != cnt {
+                            return Err(VerifyError::UseDefIndexMismatch {
+                                expected: exp as usize,
+                                tracked: cnt as usize,
+                            });
+                        }
+                    }
+                }
+                UseList::Hashed(map) => {
+                    for (&op_id, &cnt) in map {
+                        let exp = expected_op_uses.get(&(val_id, op_id)).copied().unwrap_or(0);
+                        if exp != cnt {
+                            return Err(VerifyError::UseDefIndexMismatch {
+                                expected: exp as usize,
+                                tracked: cnt as usize,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for (&(val_id, op_id), &expected_op_cnt) in &expected_op_uses {
+            let tracked_op_cnt = self
+                .value_uses
+                .get(val_id)
+                .map_or(0, |entry| entry.users.count_for(op_id));
+            if tracked_op_cnt != expected_op_cnt {
+                return Err(VerifyError::UseDefIndexMismatch {
+                    expected: expected_op_cnt as usize,
+                    tracked: tracked_op_cnt as usize,
+                });
+            }
+        }
+        for (&reg_id, &expected) in &expected_reg_refs {
+            let tracked = self.region_ref_counts.get(reg_id).copied().unwrap_or(0);
+            if tracked != expected {
+                return Err(VerifyError::RegionRefCountMismatch { expected, tracked });
+            }
+        }
+        for (reg_id, &tracked) in &self.region_ref_counts {
+            let expected = expected_reg_refs.get(&reg_id).copied().unwrap_or(0);
+            if tracked != expected {
+                return Err(VerifyError::RegionRefCountMismatch { expected, tracked });
+            }
+        }
         Ok(())
     }
 
@@ -1754,7 +2641,7 @@ impl Module {
 
     /// Collects all strict verification violations in the module in a single pass.
     pub fn verify_strict_all(&self) -> Vec<VerifyError> {
-        if let Err(err) = self.verify() {
+        if let Err(err) = self.verify_structural() {
             return vec![err];
         }
         let defined_funcs: std::collections::HashMap<&str, usize> = self
@@ -1783,6 +2670,9 @@ impl Module {
             None,
             &mut errors,
         );
+        if let Err(err) = self.verify_indices() {
+            errors.push(err);
+        }
         errors
     }
 
@@ -2598,7 +3488,7 @@ mod tests {
         );
         assert_eq!(m.blocks[blk_id].ops, vec![op1, before_id, op2, ret_op]);
         assert!(!m.ops[before_id].custom_syntax);
-        assert_eq!(m.op_parent_block.get(&before_id), Some(&blk_id));
+        assert_eq!(m.op_parent_block.get(before_id), Some(&blk_id));
         assert_eq!(m.parent_block(before_id), Some(blk_id));
         assert_eq!(m.ops[before_id].results.len(), 1);
 
@@ -2619,7 +3509,7 @@ mod tests {
             vec![op1, after_id, before_id, op2, ret_op]
         );
         assert!(m.ops[after_id].custom_syntax);
-        assert_eq!(m.op_parent_block.get(&after_id), Some(&blk_id));
+        assert_eq!(m.op_parent_block.get(after_id), Some(&blk_id));
         assert_eq!(m.parent_block(after_id), Some(blk_id));
 
         // 3. Missing anchor falls back to appending to the end of the block for both methods
@@ -2658,8 +3548,8 @@ mod tests {
                 fallback_after
             ]
         );
-        assert_eq!(m.op_parent_block.get(&fallback_before), Some(&blk_id));
-        assert_eq!(m.op_parent_block.get(&fallback_after), Some(&blk_id));
+        assert_eq!(m.op_parent_block.get(fallback_before), Some(&blk_id));
+        assert_eq!(m.op_parent_block.get(fallback_after), Some(&blk_id));
         assert_eq!(m.parent_block(fallback_before), Some(blk_id));
         assert_eq!(m.parent_block(fallback_after), Some(blk_id));
         assert!(!m.ops[fallback_after].custom_syntax);
@@ -2731,5 +3621,205 @@ mod tests {
             dup_msg.contains("^bb1") || dup_msg.contains("index 1"),
             "expected readable block index in: {dup_msg}"
         );
+    }
+
+    #[test]
+    fn test_incremental_indices_edits_replacements_clones_serde_and_verify() {
+        let src = concat!(
+            "module @inc_idx_test {\n",
+            "  func.func @f(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %sq = stablehlo.multiply %x, %x : tensor<4xf32>\n",
+            "    %sum = stablehlo.add %sq, %y : tensor<4xf32>\n",
+            "    func.return %sum : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut m = parse_mlir(src).expect("parse inc_idx_test");
+        assert!(m.verify_strict().is_ok());
+
+        let fn_id = m.functions()[0];
+        let fn_reg = m.ops[fn_id].regions[0];
+        let blk = m.regions[fn_reg].blocks[0];
+        let x = m.blocks[blk].arguments[0];
+        let y = m.blocks[blk].arguments[1];
+        let sq_op = m.blocks[blk].ops[0];
+        let sum_op = m.blocks[blk].ops[1];
+        let ret_op = m.blocks[blk].ops[2];
+        let sq_val = m.ops[sq_op].results[0];
+        let sum_val = m.ops[sum_op].results[0];
+        let f32_4 = m.values[x].ty.clone();
+
+        // Duplicate operand counting: %x is used twice in %sq.
+        assert_eq!(m.use_count(x), 2);
+        assert_eq!(m.use_count(y), 1);
+        assert_eq!(m.use_count(sq_val), 1);
+        assert_eq!(m.parent_block(sq_op), Some(blk));
+        assert_eq!(m.parent_block(sum_op), Some(blk));
+
+        // Operand edit helpers: swap_operands, set_operand, set_operands, replace_operand_in_op.
+        m.swap_operands(sum_op, 0, 1);
+        assert_eq!(m.ops[sum_op].operands.as_slice(), &[y, sq_val]);
+        assert!(m.verify_strict().is_ok());
+
+        m.set_operand(sq_op, 1, y);
+        assert_eq!(m.use_count(x), 1);
+        assert_eq!(m.use_count(y), 2);
+        assert!(m.verify_strict().is_ok());
+
+        m.replace_operand_in_op(sq_op, y, x);
+        assert_eq!(m.use_count(x), 2);
+        assert_eq!(m.use_count(y), 1);
+
+        // High-fanout (>8 users) exercises Inline -> Hashed UseList promotion.
+        let mut fanout_ops = Vec::new();
+        for i in 0..12 {
+            let op_id = m.insert_operation_before(
+                blk,
+                ret_op,
+                OpName::new("stablehlo", "tanh"),
+                smallvec::smallvec![sq_val],
+                vec![(Some(format!("fan_{i}")), f32_4.clone())],
+                IndexMap::new(),
+                Vec::new(),
+                true,
+                Location::Unknown,
+            );
+            fanout_ops.push(op_id);
+        }
+        assert_eq!(m.use_count(sq_val), 13);
+        assert!(m.verify_strict().is_ok());
+
+        // Chained replacements via replace_all_uses and batch_replace_uses.
+        let chain_a = m.insert_operation_after(
+            blk,
+            sq_op,
+            OpName::new("stablehlo", "negate"),
+            smallvec::smallvec![x],
+            vec![(Some("chain_a".to_string()), f32_4.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let chain_a_val = m.ops[chain_a].results[0];
+        let chain_b = m.insert_operation_after(
+            blk,
+            chain_a,
+            OpName::new("stablehlo", "cosine"),
+            smallvec::smallvec![y],
+            vec![(Some("chain_b".to_string()), f32_4.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let chain_b_val = m.ops[chain_b].results[0];
+
+        assert_eq!(m.replace_all_uses(sq_val, chain_a_val), 13);
+        assert_eq!(m.use_count(sq_val), 0);
+        assert_eq!(m.use_count(chain_a_val), 13);
+        assert!(m.verify_strict().is_ok());
+
+        let rewrites = HashMap::from([(chain_a_val, chain_b_val), (sum_val, chain_b_val)]);
+        let replaced = m.batch_replace_uses(&rewrites);
+        assert_eq!(replaced, 14);
+        assert_eq!(m.use_count(chain_a_val), 0);
+        assert_eq!(m.use_count(chain_b_val), 14);
+        assert!(m.verify_strict().is_ok());
+
+        // Remove dead fanout ops and verify O(1) hint-based removals preserve indices.
+        for &op_id in &fanout_ops {
+            m.clear_operands(op_id);
+            assert!(m.erase_op(op_id));
+        }
+        assert_eq!(m.use_count(chain_b_val), 2);
+        m.remove_op(blk, sq_op);
+        m.remove_op(blk, chain_a);
+        assert!(m.parent_block(sq_op).is_none());
+        assert_eq!(m.audit_orphans(), (0, 0));
+        assert!(m.verify_strict().is_ok());
+
+        // Region cloning (local & cross-module) and shared-region reference counting.
+        let mut local_map = HashMap::new();
+        let cloned_regs = m.clone_regions_local(&[fn_reg], &mut local_map);
+        assert_eq!(cloned_regs.len(), 1);
+        let cloned_reg = cloned_regs[0];
+        let root_blk = m.body_block();
+        let mut fn2_attrs = IndexMap::new();
+        fn2_attrs.insert(
+            "sym_name".to_string(),
+            Attribute::String("f_clone".to_string()),
+        );
+        let fn2_op = m.add_operation(
+            root_blk,
+            OpName::new("func", "func"),
+            SmallVec::new(),
+            Vec::new(),
+            fn2_attrs,
+            vec![cloned_reg],
+            true,
+            Location::Unknown,
+        );
+        assert!(m.verify_strict().is_ok());
+
+        // Cross-module clone_regions_from keeps indices consistent in destination module.
+        let mut dst = Module::new(Some("dst".to_string()));
+        let mut xmap = HashMap::new();
+        let dst_regs = dst.clone_regions_from(&m, &[fn_reg], &mut xmap);
+        let mut dst_attrs = IndexMap::new();
+        dst_attrs.insert(
+            "sym_name".to_string(),
+            Attribute::String("f_dst".to_string()),
+        );
+        let dst_root = dst.body_block();
+        dst.add_operation(
+            dst_root,
+            OpName::new("func", "func"),
+            SmallVec::new(),
+            Vec::new(),
+            dst_attrs,
+            dst_regs,
+            true,
+            Location::Unknown,
+        );
+        assert!(dst.verify_strict().is_ok());
+
+        // Serde JSON round-trip rebuilds all skipped indices automatically.
+        let json = serde_json::to_string(&m).expect("serialize module");
+        let rt: Module = serde_json::from_str(&json).expect("deserialize module");
+        assert!(rt.verify_strict().is_ok());
+        assert_eq!(rt.use_count(chain_b_val), m.use_count(chain_b_val));
+        assert_eq!(rt.parent_block(fn2_op), Some(root_blk));
+
+        // Verify catches induced parent-block, use-def, and region-refcount index drift.
+        let mut bad_parent = rt.clone();
+        bad_parent.op_parent_block.remove(sum_op);
+        assert!(matches!(
+            bad_parent.verify(),
+            Err(VerifyError::ParentBlockIndexMismatch { .. })
+        ));
+
+        let mut bad_uses = rt.clone();
+        bad_uses.ops[sum_op].operands.push(x);
+        assert!(matches!(
+            bad_uses.verify(),
+            Err(VerifyError::UseDefIndexMismatch { .. })
+        ));
+
+        let mut bad_reg = rt.clone();
+        bad_reg.region_ref_counts.insert(fn_reg, 99);
+        assert!(matches!(
+            bad_reg.verify(),
+            Err(VerifyError::RegionRefCountMismatch {
+                expected: 1,
+                tracked: 99,
+            })
+        ));
+
+        // Removing cloned function cleans up its unshared region cleanly.
+        m.erase_op(fn2_op);
+        assert!(!m.regions.contains_key(cloned_reg));
+        assert_eq!(m.audit_orphans(), (0, 0));
+        assert!(m.verify_strict().is_ok());
     }
 }

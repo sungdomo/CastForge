@@ -122,9 +122,8 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                         current_operand = base_input;
                         current_perm = composed;
 
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.operands[0] = current_operand;
-                        op_mut.attributes.insert(
+                        module.set_operand(op_id, 0, current_operand);
+                        module.ops[op_id].attributes.insert(
                             "permutation".to_string(),
                             Attribute::DenseIntArray(current_perm.clone()),
                         );
@@ -151,7 +150,7 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                         }) = StableHloOp::from_op(prod_op)
                     {
                         current_operand = base_input;
-                        module.ops[op_id].operands[0] = current_operand;
+                        module.set_operand(op_id, 0, current_operand);
                         modified += 1;
                     }
 
@@ -185,9 +184,8 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                         cur_operand = base_in;
                         cur_dims = composed;
 
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.operands[0] = cur_operand;
-                        op_mut.attributes.insert(
+                        module.set_operand(op_id, 0, cur_operand);
+                        module.ops[op_id].attributes.insert(
                             "broadcast_dimensions".to_string(),
                             Attribute::DenseIntArray(cur_dims.clone()),
                         );
@@ -204,9 +202,9 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                         && let Some(res_ty) = module.values[result].ty.as_tensor().cloned()
                     {
                         let lit = raw_literal.clone();
+                        module.clear_operands(op_id);
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "constant");
-                        op_mut.operands.clear();
                         op_mut.attributes.clear();
                         op_mut.attributes.insert(
                             "value".to_string(),
@@ -260,16 +258,16 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                         continue;
                     }
 
+                    module.set_operands(bcast_id, SmallVec::from_slice(&[small_x]));
                     let bcast_mut = &mut module.ops[bcast_id];
                     bcast_mut.name = unary_name;
-                    bcast_mut.operands = SmallVec::from_slice(&[small_x]);
                     bcast_mut.attributes.clear();
                     bcast_mut.custom_syntax = unary_custom;
                     module.values[operand].ty = small_ty;
 
+                    module.set_operands(op_id, SmallVec::from_slice(&[operand]));
                     let unary_mut = &mut module.ops[op_id];
                     unary_mut.name = OpName::new("stablehlo", "broadcast_in_dim");
-                    unary_mut.operands = SmallVec::from_slice(&[operand]);
                     unary_mut.attributes.clear();
                     unary_mut.attributes.insert(
                         "broadcast_dimensions".to_string(),
@@ -316,8 +314,8 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                             limits[i] += s1[i];
                         }
                         cur_operand = base_in;
+                        module.set_operand(op_id, 0, cur_operand);
                         let op_mut = &mut module.ops[op_id];
-                        op_mut.operands[0] = cur_operand;
                         op_mut.attributes.insert(
                             "start_indices".to_string(),
                             Attribute::DenseIntArray(starts.clone()),
@@ -384,8 +382,8 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                                     continue;
                                 }
 
+                                module.set_operand(op_id, 0, cur_operand);
                                 let op_mut = &mut module.ops[op_id];
-                                op_mut.operands[0] = cur_operand;
                                 op_mut.attributes.insert(
                                     "start_indices".to_string(),
                                     Attribute::DenseIntArray(starts),
@@ -416,7 +414,7 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                         && is_lossless_intermediate(t0, t1, t2)
                     {
                         cur_operand = base_in;
-                        module.ops[op_id].operands[0] = cur_operand;
+                        module.set_operand(op_id, 0, cur_operand);
                         modified += 1;
                     }
 
@@ -452,9 +450,9 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                         } else {
                             format!("{}", val as i64)
                         };
+                        module.clear_operands(op_id);
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "constant");
-                        op_mut.operands.clear();
                         op_mut.attributes.clear();
                         op_mut.attributes.insert(
                             "value".to_string(),
@@ -472,9 +470,7 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
         }
 
         if !dead_ops.is_empty() {
-            module.blocks[block_id]
-                .ops
-                .retain(|id| !dead_ops.contains(id));
+            module.retain_block_ops(block_id, |id| !dead_ops.contains(&id));
             for dead_id in dead_ops {
                 module.remove_op_unlinked(dead_id);
             }
@@ -536,9 +532,9 @@ fn try_sink_transpose_through_elementwise(
             let tx = insert_folded_transpose_before(
                 module, block_id, op_id, x, perm, sunk_ty, dead_ops, created, modified,
             );
+            module.set_operands(op_id, SmallVec::from_slice(&[tx]));
             let op_mut = &mut module.ops[op_id];
             op_mut.name = prod_op.name;
-            op_mut.operands = SmallVec::from_slice(&[tx]);
             op_mut.attributes = prod_op.attributes;
             op_mut.custom_syntax = prod_op.custom_syntax;
             dead_ops.insert(prod_op_id);
@@ -570,9 +566,9 @@ fn try_sink_transpose_through_elementwise(
                     module, block_id, op_id, rhs, perm, trans_ty, dead_ops, created, modified,
                 )
             };
+            module.set_operands(op_id, SmallVec::from_slice(&[tlhs, trhs]));
             let op_mut = &mut module.ops[op_id];
             op_mut.name = prod_op.name;
-            op_mut.operands = SmallVec::from_slice(&[tlhs, trhs]);
             op_mut.attributes = prod_op.attributes;
             op_mut.custom_syntax = prod_op.custom_syntax;
             dead_ops.insert(prod_op_id);

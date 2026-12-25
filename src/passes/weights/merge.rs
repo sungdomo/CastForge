@@ -180,9 +180,9 @@ impl Pass for PairwiseMergeWeightsPass {
                 };
                 attrs.insert("value".to_string(), new_val_attr);
 
+                module.clear_operands(op_id);
                 let op_mut = &mut module.ops[op_id];
                 op_mut.name = OpName::new("stablehlo", "constant");
-                op_mut.operands.clear();
                 op_mut.attributes = attrs;
                 modified += 1;
             }
@@ -313,9 +313,9 @@ impl Pass for MergeTaskVectorsPass {
                 };
                 attrs.insert("value".to_string(), new_val_attr);
 
+                module.clear_operands(op_id);
                 let op_mut = &mut module.ops[op_id];
                 op_mut.name = OpName::new("stablehlo", "constant");
-                op_mut.operands.clear();
                 op_mut.attributes = attrs;
                 modified += 1;
             }

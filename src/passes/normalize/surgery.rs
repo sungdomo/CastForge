@@ -326,14 +326,13 @@ impl Pass for FreezeInputsPass {
                 true,
                 Location::Unknown,
             );
-            module.blocks[block_id].ops.pop();
             let const_res = module.ops[const_op_id].results[0];
             module.replace_all_uses(arg_id, const_res);
             module.values.remove(arg_id);
             new_const_ops.push(const_op_id);
         }
 
-        module.blocks[block_id].ops.splice(0..0, new_const_ops);
+        module.move_ops_to_front(block_id, &new_const_ops);
         for (new_idx, &arg_id) in kept_args.iter().enumerate() {
             module.values[arg_id].def = ValueDef::BlockArgument {
                 block: block_id,
@@ -510,7 +509,7 @@ impl Pass for TapIntermediatesPass {
         }
 
         for &vid in &tapped {
-            module.ops[ret_op_id].operands.push(vid);
+            module.push_operand(ret_op_id, vid);
         }
 
         update_func_signature(module, fn_op_id, block_id);

@@ -488,7 +488,7 @@ pub fn build_reduced_block_candidate(
             term_promoted.insert(opnd, new_arg);
             new_operands[slot_idx] = new_arg;
         }
-        candidate.ops[term_id].operands = new_operands;
+        candidate.set_operands(term_id, new_operands);
     }
 
     // 4. Remove eliminated compute operations.

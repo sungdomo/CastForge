@@ -71,9 +71,9 @@ pub(super) fn rewrite_to_layernorm(
         operands.push(b);
     }
 
+    module.set_operands(op_id, operands);
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.operands = operands;
     op_mut.attributes = attrs;
 }
 
@@ -359,9 +359,9 @@ pub(crate) fn try_fuse_softmax_at_op(
         );
         attrs.insert("axis".to_string(), Attribute::Int(reduce_axis));
 
+        module.set_operands(op_id, SmallVec::from_slice(&[x_input]));
         let op_mut = &mut module.ops[op_id];
         op_mut.name = OpName::new("stablehlo", "composite");
-        op_mut.operands = SmallVec::from_slice(&[x_input]);
         op_mut.attributes = attrs;
         return true;
     }
@@ -385,9 +385,9 @@ pub(super) fn rewrite_to_log_softmax(
     );
     attrs.insert("axis".to_string(), Attribute::Int(axis));
 
+    module.set_operands(op_id, SmallVec::from_slice(&[x_val]));
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.operands = SmallVec::from_slice(&[x_val]);
     op_mut.attributes = attrs;
 }
 

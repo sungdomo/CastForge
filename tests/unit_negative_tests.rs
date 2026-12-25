@@ -1508,7 +1508,7 @@ fn test_phase8_giant_splat_const_unresolved_resource_eval_guards_and_strict_arit
     let a_blk = arity_mod.regions[arity_mod.ops[a_fn].regions[0]].blocks[0];
     let a_call = arity_mod.blocks[a_blk].ops[0];
     let a_x = arity_mod.blocks[a_blk].arguments[0];
-    arity_mod.ops[a_call].operands.push(a_x);
+    arity_mod.push_operand(a_call, a_x);
     assert!(matches!(
         arity_mod.verify_strict(),
         Err(VerifyError::CallArityMismatch {
@@ -1530,7 +1530,9 @@ fn test_phase8_giant_splat_const_unresolved_resource_eval_guards_and_strict_arit
     let o_fn = bad_op_mod.functions()[0];
     let o_blk = bad_op_mod.regions[bad_op_mod.ops[o_fn].regions[0]].blocks[0];
     let add_op = bad_op_mod.blocks[o_blk].ops[0];
-    bad_op_mod.ops[add_op].operands.pop();
+    let mut add_ops = bad_op_mod.ops[add_op].operands.clone();
+    add_ops.pop();
+    bad_op_mod.set_operands(add_op, add_ops);
     assert!(matches!(
         bad_op_mod.verify_strict(),
         Err(VerifyError::OpArityMismatch {

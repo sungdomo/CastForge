@@ -317,14 +317,14 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                             index: 0,
                         },
                     });
+                    module.set_operand(op_id, 0, in1);
+                    module.set_operand(op_id, 1, in2);
                     if let Some(b_mut) = module.ops.get_mut(op_id) {
-                        b_mut.operands[0] = in1;
-                        b_mut.operands[1] = in2;
                         b_mut.results[0] = inter_val;
                     }
                     let locs = vec![t1_op.location.clone(), t2_op.location.clone()];
+                    module.set_operand(t1_op.id, 0, inter_val);
                     if let Some(t1_mut) = module.ops.get_mut(t1_op.id) {
-                        t1_mut.operands[0] = inter_val;
                         t1_mut.results[0] = orig_res_val;
                         stamp_fused_provenance(t1_mut, &locs);
                     }
@@ -400,13 +400,13 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                             index: 0,
                         },
                     });
+                    module.set_operand(op_id, 0, raw_in);
                     if let Some(b_mut) = module.ops.get_mut(op_id) {
-                        b_mut.operands[0] = raw_in;
                         b_mut.results[0] = inter_val;
                     }
                     let new_perm_i64: Vec<i64> = padded_perm.iter().map(|&p| p as i64).collect();
+                    module.set_operand(trans_op.id, 0, inter_val);
                     if let Some(t_mut) = module.ops.get_mut(trans_op.id) {
-                        t_mut.operands[0] = inter_val;
                         t_mut.results[0] = orig_res_val;
                         let key = if t_mut.attributes.contains_key("perm") {
                             "perm"
@@ -451,12 +451,12 @@ fn rewrite_unary_sink(
     inter_val: ValueId,
     orig_res_val: ValueId,
 ) {
+    module.set_operand(op_id, 0, raw_in);
     if let Some(u_mut) = module.ops.get_mut(op_id) {
-        u_mut.operands[0] = raw_in;
         u_mut.results[0] = inter_val;
     }
+    module.set_operand(trans_id, 0, inter_val);
     if let Some(t_mut) = module.ops.get_mut(trans_id) {
-        t_mut.operands[0] = inter_val;
         t_mut.results[0] = orig_res_val;
     }
     if let Some(v_mut) = module.values.get_mut(orig_res_val) {
@@ -475,11 +475,7 @@ fn move_op_after(
     move_id: OpId,
     anchor_id: OpId,
 ) {
-    let blk = &mut module.blocks[block_id].ops;
-    blk.retain(|&id| id != move_id);
-    if let Some(pos) = blk.iter().position(|&id| id == anchor_id) {
-        blk.insert(pos + 1, move_id);
-    }
+    module.move_op_after(block_id, move_id, anchor_id);
 }
 
 /// Pass wrapper for [`sink_transpose_through_elementwise_and_broadcast`] (`sink-transposes`).

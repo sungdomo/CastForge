@@ -129,9 +129,9 @@ fn fuse_block_elementwise_chains(module: &mut Module, block_id: BlockId) -> usiz
         );
         attrs.insert("steps".to_string(), Attribute::String(step_specs.join(";")));
 
+        module.set_operands(root_op_id, SmallVec::from_slice(&ext_inputs));
         let root_mut = &mut module.ops[root_op_id];
         root_mut.name = OpName::new("stablehlo", "composite");
-        root_mut.operands = SmallVec::from_slice(&ext_inputs);
         root_mut.attributes = attrs;
         fused_count += 1;
     }
@@ -259,9 +259,8 @@ impl Pass for SplitLoopsPass {
                         step_val_map[last_global_in_chunk] = Some(inter_val);
                         created += 1;
                     } else {
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.operands = SmallVec::from_slice(&chunk_inputs);
-                        op_mut
+                        module.set_operands(op_id, SmallVec::from_slice(&chunk_inputs));
+                        module.ops[op_id]
                             .attributes
                             .insert("steps".to_string(), Attribute::String(chunk_steps_str));
                         modified += 1;

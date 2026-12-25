@@ -126,9 +126,9 @@ pub(crate) fn try_fold_constant_op(
                                 raw_literal: lit.to_string(),
                             },
                         );
+                        module.clear_operands(op_id);
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "constant");
-                        op_mut.operands.clear();
                         op_mut.attributes = attrs;
                         return ConstFoldOutcome::Modified;
                     }
@@ -288,9 +288,9 @@ pub(crate) fn try_fold_constant_op(
                 raw_literal,
             },
         );
+        module.clear_operands(op_id);
         let op_mut = &mut module.ops[op_id];
         op_mut.name = OpName::new("stablehlo", "constant");
-        op_mut.operands.clear();
         op_mut.attributes = attrs;
         return ConstFoldOutcome::Modified;
     }

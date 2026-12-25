@@ -314,19 +314,8 @@ fn run_smoothquant(
                         op.location.clone(),
                     );
                     let scaled_act = module.ops[mul_op].results[0];
-                    module.blocks[block_id].ops.pop();
-                    module.blocks[block_id].ops.pop();
-                    if let Some(pos) = module.blocks[block_id]
-                        .ops
-                        .iter()
-                        .position(|&id| id == dot_id)
-                    {
-                        module.blocks[block_id].ops.insert(pos, mul_op);
-                        module.blocks[block_id].ops.insert(pos, c_op);
-                    }
-                    if let Some(d_mut) = module.ops.get_mut(dot_id) {
-                        d_mut.operands[0] = scaled_act;
-                    }
+                    module.move_ops_before(block_id, &[c_op, mul_op], dot_id);
+                    module.set_operand(dot_id, 0, scaled_act);
                 }
             }
 
@@ -492,8 +481,9 @@ impl Pass for QuantizeWeightsPass {
                     .ssa_name
                     .as_ref()
                     .map(|s| format!("{s}_deq"));
-                let deq_op_id = module.add_operation(
+                let deq_op_id = module.insert_operation_after(
                     block_id,
+                    op_id,
                     OpName::new("stablehlo", "uniform_dequantize"),
                     SmallVec::from_slice(&[const_val_id]),
                     vec![(deq_ssa, orig_ty)],
@@ -504,25 +494,7 @@ impl Pass for QuantizeWeightsPass {
                 );
                 let deq_val_id = module.ops[deq_op_id].results[0];
 
-                let block_ops = &mut module.blocks[block_id].ops;
-                if let Some(last) = block_ops.pop() {
-                    if let Some(pos) = block_ops.iter().position(|&id| id == op_id) {
-                        block_ops.insert(pos + 1, last);
-                    } else {
-                        block_ops.push(last);
-                    }
-                }
-
-                for (other_op_id, other_op) in &mut module.ops {
-                    if other_op_id == deq_op_id {
-                        continue;
-                    }
-                    for operand in &mut other_op.operands {
-                        if *operand == const_val_id {
-                            *operand = deq_val_id;
-                        }
-                    }
-                }
+                module.replace_all_uses_if(const_val_id, deq_val_id, |id| id != deq_op_id);
                 created += 1;
             }
         }
