@@ -238,7 +238,7 @@ mod tests {
         // 7. Bracketed uniform splat detection
         let splat_attr = Attribute::DenseElements {
             ty: TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
-            raw_literal: "[[1.0, 1.0], [1.0, 1.0]]".to_string(),
+            raw_literal: std::sync::Arc::from("[[1.0, 1.0], [1.0, 1.0]]"),
         };
         assert!(splat_attr.is_splat_one());
         assert!(!splat_attr.is_splat_zero());

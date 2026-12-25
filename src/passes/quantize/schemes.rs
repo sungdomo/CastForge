@@ -285,7 +285,7 @@ fn run_smoothquant(
                         "value".to_string(),
                         Attribute::DenseElements {
                             ty: act_tt,
-                            raw_literal: format!("{inv_s:.8}"),
+                            raw_literal: std::sync::Arc::from(format!("{inv_s:.8}")),
                         },
                     );
                     c_attrs.insert(
@@ -467,7 +467,7 @@ impl Pass for QuantizeWeightsPass {
                 } else {
                     Attribute::DenseElements {
                         ty: q_tensor_ty,
-                        raw_literal: q_literal,
+                        raw_literal: std::sync::Arc::from(q_literal),
                     }
                 };
                 module.ops[op_id]

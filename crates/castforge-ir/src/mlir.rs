@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use slotmap::{SecondaryMap, SlotMap, new_key_type};
 use smallvec::SmallVec;
 use std::fmt;
+use std::sync::Arc;
 
 /// Element data types supported in tensor and scalar types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -269,7 +270,7 @@ pub enum Attribute {
     DenseF64Array(Vec<f64>),
     DenseElements {
         ty: TensorType,
-        raw_literal: String,
+        raw_literal: Arc<str>,
     },
     /// Reference to a weight tensor stored in the Module's `TensorStore`
     TensorRef {
@@ -712,6 +713,15 @@ new_key_type! {
     pub struct ValueId;
     pub struct BlockId;
     pub struct RegionId;
+}
+
+impl ValueId {
+    /// Returns the opaque 64-bit representation of this arena key for fast non-cryptographic
+    /// hashing (e.g., GVN).
+    #[inline]
+    pub fn as_raw_u64(self) -> u64 {
+        slotmap::Key::data(&self).as_ffi()
+    }
 }
 
 /// Source location metadata (mirrors MLIR `loc(...)`).

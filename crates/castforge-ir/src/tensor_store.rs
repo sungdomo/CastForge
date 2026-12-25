@@ -782,7 +782,7 @@ impl TensorStore {
                 }
                 Attribute::DenseElements {
                     ty: new_ty,
-                    raw_literal,
+                    raw_literal: Arc::from(raw_literal),
                 }
             }
         }
@@ -3141,13 +3141,13 @@ mod tests {
 
         let splat_attr = Attribute::DenseElements {
             ty: TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
-            raw_literal: "[[1.5, 1.5], [1.5, 1.5]]".to_string(),
+            raw_literal: Arc::from("[[1.5, 1.5], [1.5, 1.5]]"),
         };
         assert_eq!(splat_attr.as_splat_f64(), Some(1.5));
 
         let non_splat_attr = Attribute::DenseElements {
             ty: TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
-            raw_literal: "[[1.5, 2.5], [1.5, 1.5]]".to_string(),
+            raw_literal: Arc::from("[[1.5, 2.5], [1.5, 1.5]]"),
         };
         assert_eq!(non_splat_attr.as_splat_f64(), None);
     }
@@ -3165,7 +3165,7 @@ mod tests {
         // Attribute::DenseElements stays authoritative; ssa_name must not override it.
         let dense_attr = Attribute::DenseElements {
             ty: ty.clone(),
-            raw_literal: "NOT_A_FLOAT_LITERAL".to_string(),
+            raw_literal: Arc::from("NOT_A_FLOAT_LITERAL"),
         };
         assert!(
             store

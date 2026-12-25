@@ -220,7 +220,7 @@ fn try_simplify_algebraic_op(module: &mut Module, block_id: BlockId, op_id: OpId
             "value".to_string(),
             Attribute::DenseElements {
                 ty: res_ty,
-                raw_literal: zero_lit.to_string(),
+                raw_literal: std::sync::Arc::from(zero_lit),
             },
         );
         return AlgOutcome::ModifiedAndDone(0);
@@ -450,7 +450,7 @@ fn update_or_clone_reassoc_const(
             "value".to_string(),
             Attribute::DenseElements {
                 ty: c2_ty,
-                raw_literal,
+                raw_literal: std::sync::Arc::from(raw_literal),
             },
         );
         module.set_operand(op_id, 0, x);
@@ -470,7 +470,7 @@ fn update_or_clone_reassoc_const(
                 "value".to_string(),
                 Attribute::DenseElements {
                     ty: c2_ty,
-                    raw_literal,
+                    raw_literal: std::sync::Arc::from(raw_literal),
                 },
             );
         }

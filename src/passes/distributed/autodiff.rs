@@ -1178,7 +1178,7 @@ fn insert_splat_const_before(
         "value".to_string(),
         Attribute::DenseElements {
             ty: tensor_ty,
-            raw_literal: lit,
+            raw_literal: std::sync::Arc::from(lit),
         },
     );
     insert_vjp_op(

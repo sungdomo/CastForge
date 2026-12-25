@@ -1425,7 +1425,7 @@ fn test_phase8_giant_splat_const_unresolved_resource_eval_guards_and_strict_arit
         "value".to_string(),
         Attribute::DenseElements {
             ty: TensorType::new(vec![Dim::Static(1)], DType::F32),
-            raw_literal: "1.0".to_string(),
+            raw_literal: std::sync::Arc::from("1.0"),
         },
     );
     let c_true = while_mod.add_operation(

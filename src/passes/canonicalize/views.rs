@@ -201,7 +201,7 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                         && !raw_literal.trim().starts_with('[')
                         && let Some(res_ty) = module.values[result].ty.as_tensor().cloned()
                     {
-                        let lit = raw_literal.clone();
+                        let lit = std::sync::Arc::clone(raw_literal);
                         module.clear_operands(op_id);
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "constant");
@@ -435,20 +435,20 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                         && let Some(res_ty) = module.values[result].ty.as_tensor().cloned()
                         && let Ok(val) = raw_literal.trim().parse::<f64>()
                     {
-                        let lit = if res_ty.dtype.is_float() {
+                        let lit: std::sync::Arc<str> = if res_ty.dtype.is_float() {
                             if raw_literal.contains('.') || raw_literal.contains('e') {
-                                raw_literal.clone()
+                                std::sync::Arc::clone(raw_literal)
                             } else {
-                                format!("{val:.1}")
+                                std::sync::Arc::from(format!("{val:.1}"))
                             }
                         } else if res_ty.dtype == DType::I1 {
                             if val != 0.0 {
-                                "true".to_string()
+                                std::sync::Arc::from("true")
                             } else {
-                                "false".to_string()
+                                std::sync::Arc::from("false")
                             }
                         } else {
-                            format!("{}", val as i64)
+                            std::sync::Arc::from(format!("{}", val as i64))
                         };
                         module.clear_operands(op_id);
                         let op_mut = &mut module.ops[op_id];

@@ -982,7 +982,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 }
                 Attribute::DenseElements {
                     ty: tensor_ty,
-                    raw_literal: inner.to_string(),
+                    raw_literal: std::sync::Arc::from(inner),
                 }
             }
             ConstLit::Resource(key) => Attribute::TensorRef { key, ty: tensor_ty },
@@ -1549,7 +1549,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 };
                 Ok(Attribute::DenseElements {
                     ty,
-                    raw_literal: inner.to_string(),
+                    raw_literal: std::sync::Arc::from(inner),
                 })
             }
             TokenKind::LBrace => Ok(Attribute::Dictionary(

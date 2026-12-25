@@ -175,7 +175,7 @@ impl Pass for PairwiseMergeWeightsPass {
                 } else {
                     Attribute::DenseElements {
                         ty: tensor_ty,
-                        raw_literal: merged_lit,
+                        raw_literal: std::sync::Arc::from(merged_lit),
                     }
                 };
                 attrs.insert("value".to_string(), new_val_attr);
@@ -308,7 +308,7 @@ impl Pass for MergeTaskVectorsPass {
                 } else {
                     Attribute::DenseElements {
                         ty: tensor_ty,
-                        raw_literal: merged_lit,
+                        raw_literal: std::sync::Arc::from(merged_lit),
                     }
                 };
                 attrs.insert("value".to_string(), new_val_attr);

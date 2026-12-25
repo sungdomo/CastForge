@@ -418,7 +418,7 @@ pub(crate) fn emit_horizontal_dot_group(
         let raw_literal = format_dense_f32_literal(&fused_w, &w_fused_ty.shape);
         Attribute::DenseElements {
             ty: w_fused_ty.clone(),
-            raw_literal,
+            raw_literal: std::sync::Arc::from(raw_literal),
         }
     };
     w_attrs.insert("value".to_string(), w_val_attr);
