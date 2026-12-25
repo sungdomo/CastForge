@@ -1,0 +1,720 @@
+#[cfg(feature = "cli")]
+use castforge::ir::TensorStore;
+use castforge::ir::{
+    DType, OnnxBinaryImportTranslator, Payload, TensorBacking, TranslatorChain, import_onnx_bytes,
+    import_onnx_file, parse_mlir, print_mlir,
+};
+#[cfg(feature = "cli")]
+use std::process::Command;
+
+// ---------------------------------------------------------------------------
+// Minimal protobuf v3 wire encoder helpers for constructing standard .onnx
+// binary fixtures in tests (no external protobuf crate required).
+// ---------------------------------------------------------------------------
+
+fn pb_varint(buf: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut b = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        buf.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_tag(buf: &mut Vec<u8>, field: u32, wire: u32) {
+    pb_varint(buf, u64::from((field << 3) | wire));
+}
+
+fn pb_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+    pb_tag(buf, field, 2);
+    pb_varint(buf, data.len() as u64);
+    buf.extend_from_slice(data);
+}
+
+fn pb_str(buf: &mut Vec<u8>, field: u32, s: &str) {
+    pb_bytes(buf, field, s.as_bytes());
+}
+
+fn pb_i64(buf: &mut Vec<u8>, field: u32, v: i64) {
+    pb_tag(buf, field, 0);
+    pb_varint(buf, v as u64);
+}
+
+fn pb_f32(buf: &mut Vec<u8>, field: u32, v: f32) {
+    pb_tag(buf, field, 5);
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn enc_value_info(name: &str, elem_type: i32, dims: &[i64]) -> Vec<u8> {
+    let mut shape = Vec::new();
+    for &d in dims {
+        let mut dim = Vec::new();
+        pb_i64(&mut dim, 1, d);
+        pb_bytes(&mut shape, 1, &dim);
+    }
+    let mut tensor_ty = Vec::new();
+    pb_i64(&mut tensor_ty, 1, i64::from(elem_type));
+    pb_bytes(&mut tensor_ty, 2, &shape);
+    let mut ty = Vec::new();
+    pb_bytes(&mut ty, 1, &tensor_ty);
+    let mut vi = Vec::new();
+    pb_str(&mut vi, 1, name);
+    pb_bytes(&mut vi, 2, &ty);
+    vi
+}
+
+fn enc_tensor_raw(name: &str, elem_type: i32, dims: &[i64], raw: &[u8]) -> Vec<u8> {
+    let mut t = Vec::new();
+    let mut packed_dims = Vec::new();
+    for &d in dims {
+        pb_varint(&mut packed_dims, d as u64);
+    }
+    if !packed_dims.is_empty() {
+        pb_bytes(&mut t, 1, &packed_dims);
+    }
+    pb_i64(&mut t, 2, i64::from(elem_type));
+    if !name.is_empty() {
+        pb_str(&mut t, 8, name);
+    }
+    pb_bytes(&mut t, 9, raw);
+    t
+}
+
+fn enc_tensor_f32(name: &str, dims: &[i64], vals: &[f32]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    enc_tensor_raw(name, 1, dims, &raw)
+}
+
+fn enc_tensor_i64(name: &str, dims: &[i64], vals: &[i64]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(vals.len() * 8);
+    for &v in vals {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    enc_tensor_raw(name, 7, dims, &raw)
+}
+
+fn enc_attr_i64(name: &str, val: i64) -> Vec<u8> {
+    let mut a = Vec::new();
+    pb_str(&mut a, 1, name);
+    pb_i64(&mut a, 3, val);
+    pb_i64(&mut a, 20, 2); // INT
+    a
+}
+
+fn enc_attr_f32(name: &str, val: f32) -> Vec<u8> {
+    let mut a = Vec::new();
+    pb_str(&mut a, 1, name);
+    pb_f32(&mut a, 2, val);
+    pb_i64(&mut a, 20, 1); // FLOAT
+    a
+}
+
+fn enc_attr_str(name: &str, val: &str) -> Vec<u8> {
+    let mut a = Vec::new();
+    pb_str(&mut a, 1, name);
+    pb_str(&mut a, 4, val);
+    pb_i64(&mut a, 20, 3); // STRING
+    a
+}
+
+fn enc_attr_ints(name: &str, vals: &[i64]) -> Vec<u8> {
+    let mut a = Vec::new();
+    pb_str(&mut a, 1, name);
+    let mut packed = Vec::new();
+    for &v in vals {
+        pb_varint(&mut packed, v as u64);
+    }
+    pb_bytes(&mut a, 8, &packed);
+    pb_i64(&mut a, 20, 7); // INTS
+    a
+}
+
+fn enc_attr_tensor(name: &str, tensor_bytes: &[u8]) -> Vec<u8> {
+    let mut a = Vec::new();
+    pb_str(&mut a, 1, name);
+    pb_bytes(&mut a, 5, tensor_bytes);
+    pb_i64(&mut a, 20, 4); // TENSOR
+    a
+}
+
+fn enc_node(
+    op_type: &str,
+    name: &str,
+    inputs: &[&str],
+    outputs: &[&str],
+    attrs: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut n = Vec::new();
+    for &i in inputs {
+        pb_str(&mut n, 1, i);
+    }
+    for &o in outputs {
+        pb_str(&mut n, 2, o);
+    }
+    pb_str(&mut n, 3, name);
+    pb_str(&mut n, 4, op_type);
+    for attr in attrs {
+        pb_bytes(&mut n, 5, attr);
+    }
+    n
+}
+
+fn enc_model(
+    graph_name: &str,
+    inputs: &[Vec<u8>],
+    outputs: &[Vec<u8>],
+    initializers: &[Vec<u8>],
+    nodes: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut g = Vec::new();
+    for n in nodes {
+        pb_bytes(&mut g, 1, n);
+    }
+    pb_str(&mut g, 2, graph_name);
+    for init in initializers {
+        pb_bytes(&mut g, 5, init);
+    }
+    for inp in inputs {
+        pb_bytes(&mut g, 11, inp);
+    }
+    for out in outputs {
+        pb_bytes(&mut g, 12, out);
+    }
+    let mut opset = Vec::new();
+    pb_str(&mut opset, 1, "");
+    pb_i64(&mut opset, 2, 18);
+
+    let mut m = Vec::new();
+    pb_i64(&mut m, 1, 9); // ir_version
+    pb_str(&mut m, 2, "castforge-test");
+    pb_bytes(&mut m, 7, &g);
+    pb_bytes(&mut m, 8, &opset);
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Fixture builders: MLP, CNN, and Transformer block
+// ---------------------------------------------------------------------------
+
+fn build_mlp_onnx_bytes() -> Vec<u8> {
+    // x: [2, 4] f32 -> Gemm(w1: [4, 4] f32, b1: [4] f32) -> Relu -> y: [2, 4] f32
+    let w1 = enc_tensor_f32("fc1.weight", &[4, 4], &[0.25; 16]);
+    let b1 = enc_tensor_f32("fc1.bias", &[4], &[0.1, 0.2, 0.3, 0.4]);
+    let n_gemm = enc_node(
+        "Gemm",
+        "gemm0",
+        &["x", "fc1.weight", "fc1.bias"],
+        &["h1"],
+        &[],
+    );
+    let n_relu = enc_node("Relu", "relu0", &["h1"], &["y"], &[]);
+    enc_model(
+        "mlp_model",
+        &[enc_value_info("x", 1, &[2, 4])],
+        &[enc_value_info("y", 1, &[2, 4])],
+        &[w1, b1],
+        &[n_gemm, n_relu],
+    )
+}
+
+fn build_cnn_onnx_bytes() -> Vec<u8> {
+    // x: [1, 3, 8, 8] -> Conv(W:[4,3,3,3], B:[4], strides=[1,1], pads=[0,0,0,0])
+    // -> [1, 4, 6, 6] -> BatchNormalization -> Relu -> y: [1, 4, 6, 6]
+    let w = enc_tensor_f32("conv.weight", &[4, 3, 3, 3], &[0.1; 108]);
+    let b = enc_tensor_f32("conv.bias", &[4], &[0.0, 0.1, 0.2, 0.3]);
+    let bn_scale = enc_tensor_f32("bn.scale", &[4], &[1.0; 4]);
+    let bn_bias = enc_tensor_f32("bn.bias", &[4], &[0.0; 4]);
+    let bn_mean = enc_tensor_f32("bn.mean", &[4], &[0.0; 4]);
+    let bn_var = enc_tensor_f32("bn.var", &[4], &[1.0; 4]);
+
+    let n_conv = enc_node(
+        "Conv",
+        "conv0",
+        &["x", "conv.weight", "conv.bias"],
+        &["c0"],
+        &[
+            enc_attr_ints("strides", &[1, 1]),
+            enc_attr_ints("pads", &[0, 0, 0, 0]),
+        ],
+    );
+    let n_bn = enc_node(
+        "BatchNormalization",
+        "bn0",
+        &["c0", "bn.scale", "bn.bias", "bn.mean", "bn.var"],
+        &["b0"],
+        &[enc_attr_f32("epsilon", 1e-5)],
+    );
+    let n_relu = enc_node("Relu", "relu0", &["b0"], &["y"], &[]);
+
+    enc_model(
+        "cnn_model",
+        &[enc_value_info("x", 1, &[1, 3, 8, 8])],
+        &[enc_value_info("y", 1, &[1, 4, 6, 6])],
+        &[w, b, bn_scale, bn_bias, bn_mean, bn_var],
+        &[n_conv, n_bn, n_relu],
+    )
+}
+
+fn build_transformer_onnx_bytes() -> Vec<u8> {
+    // Transformer block exercising:
+    // LayerNormalization -> Cast(f32->f16->f32) -> Split(axis=-1, [4, 4])
+    // -> branch0: Gelu(tanh) + Erf
+    // -> branch1: Constant + Shape + ConstantOfShape + Expand + Range + QuantizeLinear +
+    //             DequantizeLinear
+    // Multi-output graph returning (y_gelu, y_dq)
+    let ln_scale = enc_tensor_f32("ln.weight", &[8], &[1.0; 8]);
+    let ln_bias = enc_tensor_f32("ln.bias", &[8], &[0.0; 8]);
+    let q_scale = enc_tensor_f32("q.scale", &[], &[0.05]);
+    let q_zp = enc_tensor_raw("q.zp", 3, &[], &[0u8]); // I8 scalar 0
+    let start_c = enc_tensor_i64("r.start", &[], &[0]);
+    let limit_c = enc_tensor_i64("r.limit", &[], &[4]);
+    let delta_c = enc_tensor_i64("r.delta", &[], &[1]);
+    let split_sizes = enc_tensor_i64("split_sz", &[2], &[4, 4]);
+
+    let n_ln = enc_node(
+        "LayerNormalization",
+        "ln0",
+        &["x", "ln.weight", "ln.bias"],
+        &["h_ln"],
+        &[enc_attr_i64("axis", -1), enc_attr_f32("epsilon", 1e-5)],
+    );
+    let n_cast_f16 = enc_node(
+        "Cast",
+        "cast_f16",
+        &["h_ln"],
+        &["h_f16"],
+        &[enc_attr_i64("to", 10)], // FLOAT16
+    );
+    let n_cast_f32 = enc_node(
+        "Cast",
+        "cast_f32",
+        &["h_f16"],
+        &["h_f32"],
+        &[enc_attr_i64("to", 1)], // FLOAT
+    );
+    let n_split = enc_node(
+        "Split",
+        "split0",
+        &["h_f32", "split_sz"],
+        &["s0", "s1"],
+        &[enc_attr_i64("axis", -1)],
+    );
+    let n_gelu = enc_node(
+        "Gelu",
+        "gelu0",
+        &["s0"],
+        &["g0"],
+        &[enc_attr_str("approximate", "tanh")],
+    );
+    let n_erf = enc_node("Erf", "erf0", &["g0"], &["y_gelu"], &[]);
+
+    // Shape + Constant + ConstantOfShape + Expand + Range + QuantizeLinear + DequantizeLinear
+    let n_shape = enc_node("Shape", "shape0", &["s1"], &["s1_shape"], &[]);
+    let n_cos = enc_node(
+        "ConstantOfShape",
+        "cos0",
+        &["s1_shape"],
+        &["ones_s1"],
+        &[enc_attr_tensor("value", &enc_tensor_f32("", &[1], &[1.0]))],
+    );
+    let n_const = enc_node(
+        "Constant",
+        "const_row",
+        &[],
+        &["row_bias"],
+        &[enc_attr_tensor(
+            "value",
+            &enc_tensor_f32("", &[1, 4], &[0.1, 0.2, 0.3, 0.4]),
+        )],
+    );
+    let n_expand = enc_node(
+        "Expand",
+        "exp0",
+        &["row_bias", "s1_shape"],
+        &["exp_bias"],
+        &[],
+    );
+    let n_range = enc_node(
+        "Range",
+        "range0",
+        &["r.start", "r.limit", "r.delta"],
+        &["pos_ids"],
+        &[],
+    );
+    let n_pos_f32 = enc_node(
+        "Cast",
+        "pos_f32",
+        &["pos_ids"],
+        &["pos_f"],
+        &[enc_attr_i64("to", 1)],
+    );
+    let n_add0 = enc_node("Add", "add0", &["s1", "ones_s1"], &["t0"], &[]);
+    let n_add1 = enc_node("Add", "add1", &["t0", "exp_bias"], &["t1"], &[]);
+    let n_add2 = enc_node("Add", "add2", &["t1", "pos_f"], &["t2"], &[]);
+    let n_ql = enc_node(
+        "QuantizeLinear",
+        "ql0",
+        &["t2", "q.scale", "q.zp"],
+        &["t_q"],
+        &[],
+    );
+    let n_dql = enc_node(
+        "DequantizeLinear",
+        "dql0",
+        &["t_q", "q.scale", "q.zp"],
+        &["y_dq"],
+        &[],
+    );
+
+    enc_model(
+        "transformer_block",
+        &[enc_value_info("x", 1, &[2, 8])],
+        &[
+            enc_value_info("y_gelu", 1, &[2, 4]),
+            enc_value_info("y_dq", 1, &[2, 4]),
+        ],
+        &[
+            ln_scale,
+            ln_bias,
+            q_scale,
+            q_zp,
+            start_c,
+            limit_c,
+            delta_c,
+            split_sizes,
+        ],
+        &[
+            n_ln, n_cast_f16, n_cast_f32, n_split, n_gelu, n_erf, n_shape, n_cos, n_const,
+            n_expand, n_range, n_pos_f32, n_add0, n_add1, n_add2, n_ql, n_dql,
+        ],
+    )
+}
+
+#[test]
+fn test_binary_onnx_mlp_cnn_and_transformer_import() {
+    // 1. MLP
+    let mlp_bytes = build_mlp_onnx_bytes();
+    let mlp_mod = import_onnx_bytes(&mlp_bytes).expect("import binary MLP");
+    assert!(mlp_mod.verify().is_ok());
+    assert_eq!(mlp_mod.tensor_store.len(), 2);
+    let mlp_mlir = print_mlir(&mlp_mod);
+    assert!(mlp_mlir.contains("dense_resource<"));
+    assert!(mlp_mlir.contains("stablehlo.dot_general"));
+    assert!(mlp_mlir.contains("stablehlo.maximum"));
+    assert!(parse_mlir(&mlp_mlir).is_ok());
+
+    // 2. CNN (Conv + BatchNormalization + Relu)
+    let cnn_bytes = build_cnn_onnx_bytes();
+    let cnn_mod = import_onnx_bytes(&cnn_bytes).expect("import binary CNN");
+    assert!(cnn_mod.verify().is_ok());
+    assert_eq!(cnn_mod.tensor_store.len(), 6);
+    let cnn_mlir = print_mlir(&cnn_mod);
+    assert!(cnn_mlir.contains("stablehlo.convolution"));
+    assert!(cnn_mlir.contains("tensor<1x4x6x6xf32>"));
+    assert!(cnn_mlir.contains("stablehlo.rsqrt"));
+    assert!(parse_mlir(&cnn_mlir).is_ok());
+
+    // 3. Transformer block (LayerNorm, Cast, Split, Gelu, Erf, Shape, Constant,
+    //    ConstantOfShape, Expand, Range, QuantizeLinear, DequantizeLinear, multi-output)
+    let tx_bytes = build_transformer_onnx_bytes();
+    let tx_mod = import_onnx_bytes(&tx_bytes).expect("import binary Transformer");
+    assert!(tx_mod.verify().is_ok());
+    assert!(tx_mod.tensor_store.len() >= 8);
+    let tx_mlir = print_mlir(&tx_mod);
+    assert!(tx_mlir.contains("stablehlo.convert"));
+    assert!(tx_mlir.contains("stablehlo.slice"));
+    assert!(tx_mlir.contains("chlo.erf"));
+    assert!(tx_mlir.contains("stablehlo.iota"));
+    assert!(tx_mlir.contains("tensor<2x8xf16>"));
+    assert!(tx_mlir.contains("tensor<2x4xi8>"));
+    assert!(parse_mlir(&tx_mlir).is_ok());
+}
+
+#[test]
+fn test_binary_onnx_mixed_precision_dtypes_and_translator_chain() {
+    // Mixed-precision model with f16 weights, bf16 bias, and i64 index tensor
+    let f16_raw: Vec<u8> = [0x3c00u16, 0x4000, 0x3c00, 0x4000]
+        .iter()
+        .flat_map(|b| b.to_le_bytes())
+        .collect();
+    let bf16_raw: Vec<u8> = [0x3f80u16, 0x4000]
+        .iter()
+        .flat_map(|b| b.to_le_bytes())
+        .collect();
+    let w_f16 = enc_tensor_raw("w_f16", 10, &[2, 2], &f16_raw);
+    let b_bf16 = enc_tensor_raw("b_bf16", 16, &[2], &bf16_raw);
+    let n_mm = enc_node("MatMul", "mm0", &["x", "w_f16"], &["h0"], &[]);
+    let n_cast = enc_node("Cast", "c0", &["h0"], &["h1"], &[enc_attr_i64("to", 16)]);
+    let n_add = enc_node("Add", "a0", &["h1", "b_bf16"], &["y"], &[]);
+    let bytes = enc_model(
+        "mixed_prec",
+        &[enc_value_info("x", 10, &[2, 2])],
+        &[enc_value_info("y", 16, &[2, 2])],
+        &[w_f16, b_bf16],
+        &[n_mm, n_cast, n_add],
+    );
+
+    let mut chain = TranslatorChain::new().then(OnnxBinaryImportTranslator);
+    let module = chain
+        .execute(Payload::Bytes(bytes))
+        .expect("TranslatorChain binary ONNX")
+        .into_ir()
+        .expect("IR payload");
+    assert!(module.verify().is_ok());
+
+    let w_entry = module.tensor_store.get("w_f16").expect("w_f16 entry");
+    assert_eq!(w_entry.ty.dtype, DType::F16);
+    assert_eq!(w_entry.backing, TensorBacking::InMemory(f16_raw));
+
+    let b_entry = module.tensor_store.get("b_bf16").expect("b_bf16 entry");
+    assert_eq!(b_entry.ty.dtype, DType::BF16);
+    assert_eq!(b_entry.backing, TensorBacking::InMemory(bf16_raw));
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_cli_import_binary_onnx_and_save_weights_and_legacy_json() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("castforge_onnx_bin_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // 1. CLI import MLP with --save-weights
+    let mlp_path = tmp_dir.join("mlp.onnx");
+    let weights_path = tmp_dir.join("mlp_weights.safetensors");
+    std::fs::write(&mlp_path, build_mlp_onnx_bytes()).expect("write mlp.onnx");
+    let out = Command::new(bin)
+        .args([
+            "import",
+            mlp_path.to_str().expect("path"),
+            "--save-weights",
+            weights_path.to_str().expect("weights path"),
+        ])
+        .output()
+        .expect("run castforge import mlp.onnx");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mlir_out = String::from_utf8_lossy(&out.stdout);
+    assert!(mlir_out.contains("stablehlo.dot_general"));
+    assert!(parse_mlir(&mlir_out).is_ok());
+    let st_bytes = std::fs::read(&weights_path).expect("read safetensors");
+    let loaded_store = TensorStore::from_safetensors_bytes(&st_bytes).expect("parse safetensors");
+    assert_eq!(loaded_store.len(), 2);
+
+    // 2. CLI import CNN and Transformer
+    let cnn_path = tmp_dir.join("cnn.onnx");
+    std::fs::write(&cnn_path, build_cnn_onnx_bytes()).expect("write cnn.onnx");
+    let cnn_out = Command::new(bin)
+        .args(["import", cnn_path.to_str().expect("path")])
+        .output()
+        .expect("run castforge import cnn.onnx");
+    assert!(
+        cnn_out.status.success(),
+        "cnn stderr: {}",
+        String::from_utf8_lossy(&cnn_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&cnn_out.stdout).contains("stablehlo.convolution"));
+
+    let tx_path = tmp_dir.join("transformer.onnx");
+    std::fs::write(&tx_path, build_transformer_onnx_bytes()).expect("write transformer.onnx");
+    let tx_out = Command::new(bin)
+        .args(["import", tx_path.to_str().expect("path")])
+        .output()
+        .expect("run castforge import transformer.onnx");
+    assert!(
+        tx_out.status.success(),
+        "tx stderr: {}",
+        String::from_utf8_lossy(&tx_out.stderr)
+    );
+    let tx_mlir = String::from_utf8_lossy(&tx_out.stdout);
+    assert!(tx_mlir.contains("stablehlo.convert"));
+    assert!(tx_mlir.contains("stablehlo.slice"));
+
+    // 3. Legacy ONNX-JSON file auto-detected by import_onnx_file
+    let json_path = tmp_dir.join("legacy.onnx");
+    let legacy_json = r#"{
+      "name": "legacy_json",
+      "inputs": [{ "name": "x", "shape": [2, 2], "dtype": "f32" }],
+      "initializers": [],
+      "nodes": [{ "op_type": "Relu", "inputs": ["x"], "outputs": ["y"], "output_shape": [2, 2] }],
+      "outputs": [{ "name": "y", "shape": [2, 2], "dtype": "f32" }]
+    }"#;
+    std::fs::write(&json_path, legacy_json).expect("write legacy.onnx");
+    let legacy_mod = import_onnx_file(&json_path).expect("auto-detect ONNX-JSON");
+    assert!(print_mlir(&legacy_mod).contains("module @legacy_json"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_import_onnx_file_auto_detects_binary_and_legacy_json() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("castforge_onnx_autodetect_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+    let mlp_path = tmp_dir.join("mlp.onnx");
+    std::fs::write(&mlp_path, build_mlp_onnx_bytes()).expect("write mlp.onnx");
+    let bin_mod = import_onnx_file(&mlp_path).expect("auto-detect binary ONNX");
+    assert!(print_mlir(&bin_mod).contains("stablehlo.dot_general"));
+
+    let json_path = tmp_dir.join("legacy.onnx");
+    let legacy_json = r#"{
+      "name": "legacy_json",
+      "inputs": [{ "name": "x", "shape": [2, 2], "dtype": "f32" }],
+      "initializers": [],
+      "nodes": [{ "op_type": "Relu", "inputs": ["x"], "outputs": ["y"], "output_shape": [2, 2] }],
+      "outputs": [{ "name": "y", "shape": [2, 2], "dtype": "f32" }]
+    }"#;
+    std::fs::write(&json_path, legacy_json).expect("write legacy.onnx");
+    let legacy_mod = import_onnx_file(&json_path).expect("auto-detect ONNX-JSON");
+    assert!(print_mlir(&legacy_mod).contains("module @legacy_json"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_binary_onnx_error_reporting() {
+    // Unsupported operator names the offending op_type
+    let bad_op_node = enc_node("CustomUnsupportedOp", "bad0", &["x"], &["y"], &[]);
+    let bad_op_bytes = enc_model(
+        "bad_op",
+        &[enc_value_info("x", 1, &[2, 2])],
+        &[enc_value_info("y", 1, &[2, 2])],
+        &[],
+        &[bad_op_node],
+    );
+    let err = import_onnx_bytes(&bad_op_bytes).expect_err("unsupported op must fail");
+    assert!(
+        err.to_string().contains("CustomUnsupportedOp"),
+        "expected op_type in error, got: {err}"
+    );
+
+    // Malformed / truncated bytes return error instead of panicking
+    assert!(import_onnx_bytes(&[0x3a, 0xff, 0xff, 0x01]).is_err());
+    assert!(import_onnx_bytes(&[]).is_err());
+}
+
+#[test]
+fn test_binary_onnx_hardening_softmax_gemm_and_rejections() {
+    // 1. Softmax subtracts axis max so large logits do not overflow to NaN
+    let sm_node = enc_node(
+        "Softmax",
+        "sm0",
+        &["x"],
+        &["y"],
+        &[enc_attr_i64("axis", -1)],
+    );
+    let sm_bytes = enc_model(
+        "sm_stable",
+        &[enc_value_info("x", 1, &[1, 3])],
+        &[enc_value_info("y", 1, &[1, 3])],
+        &[],
+        &[sm_node],
+    );
+    let sm_mod = import_onnx_bytes(&sm_bytes).expect("import softmax");
+    assert!(sm_mod.verify_strict().is_ok());
+    let sm_out = castforge::codegen::evaluate_module(&sm_mod, &[vec![1000.0, 1001.0, 1000.0]])
+        .expect("eval softmax");
+    assert!(sm_out[0].iter().all(|v| v.is_finite()));
+    let sum: f32 = sm_out[0].iter().sum();
+    assert!((sum - 1.0).abs() < 1e-4, "expected sum ~1.0, got {sum}");
+    assert!(sm_out[0][1] > sm_out[0][0]);
+
+    // 2. Gemm honors alpha and beta
+    let w = enc_tensor_f32("w", &[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+    let b = enc_tensor_f32("b", &[2], &[10.0, 20.0]);
+    let gemm_node = enc_node(
+        "Gemm",
+        "g0",
+        &["x", "w", "b"],
+        &["y"],
+        &[enc_attr_f32("alpha", 2.0), enc_attr_f32("beta", 0.5)],
+    );
+    let gemm_bytes = enc_model(
+        "gemm_ab",
+        &[enc_value_info("x", 1, &[1, 2])],
+        &[enc_value_info("y", 1, &[1, 2])],
+        &[w, b],
+        &[gemm_node],
+    );
+    let gemm_mod = import_onnx_bytes(&gemm_bytes).expect("import gemm");
+    let gemm_out =
+        castforge::codegen::evaluate_module(&gemm_mod, &[vec![3.0, 4.0]]).expect("eval gemm");
+    assert!(
+        (gemm_out[0][0] - 11.0).abs() < 1e-5,
+        "got {:?}",
+        gemm_out[0]
+    );
+    assert!(
+        (gemm_out[0][1] - 18.0).abs() < 1e-5,
+        "got {:?}",
+        gemm_out[0]
+    );
+
+    // 3. Slice negative step rejected explicitly
+    let starts = enc_tensor_i64("starts", &[1], &[3]);
+    let ends = enc_tensor_i64("ends", &[1], &[0]);
+    let axes = enc_tensor_i64("axes", &[1], &[0]);
+    let steps = enc_tensor_i64("steps", &[1], &[-1]);
+    let slice_node = enc_node(
+        "Slice",
+        "sl0",
+        &["x", "starts", "ends", "axes", "steps"],
+        &["y"],
+        &[],
+    );
+    let slice_bytes = enc_model(
+        "slice_neg_step",
+        &[enc_value_info("x", 1, &[4])],
+        &[enc_value_info("y", 1, &[3])],
+        &[starts, ends, axes, steps],
+        &[slice_node],
+    );
+    let err = import_onnx_bytes(&slice_bytes).expect_err("negative slice step must fail");
+    assert!(err.to_string().contains("non-positive step"));
+
+    // 4. Conv group > 1 rejected explicitly
+    let cw = enc_tensor_f32("cw", &[4, 2, 3, 3], &[0.1; 72]);
+    let conv_node = enc_node(
+        "Conv",
+        "c0",
+        &["x", "cw"],
+        &["y"],
+        &[enc_attr_i64("group", 2)],
+    );
+    let conv_bytes = enc_model(
+        "conv_grouped",
+        &[enc_value_info("x", 1, &[1, 4, 5, 5])],
+        &[enc_value_info("y", 1, &[1, 4, 3, 3])],
+        &[cw],
+        &[conv_node],
+    );
+    let err = import_onnx_bytes(&conv_bytes).expect_err("grouped conv must fail");
+    assert!(err.to_string().contains("group=2"));
+
+    // 5. Expand rank shrink rejected explicitly (dynamic shape falls back to output hint [4])
+    let exp_node = enc_node("Expand", "e0", &["x", "sh"], &["y"], &[]);
+    let exp_bytes = enc_model(
+        "exp_shrink",
+        &[
+            enc_value_info("x", 1, &[2, 4]),
+            enc_value_info("sh", 7, &[1]),
+        ],
+        &[enc_value_info("y", 1, &[4])],
+        &[],
+        &[exp_node],
+    );
+    let err = import_onnx_bytes(&exp_bytes).expect_err("expand rank shrink must fail");
+    assert!(err.to_string().contains("cannot shrink rank"));
+}

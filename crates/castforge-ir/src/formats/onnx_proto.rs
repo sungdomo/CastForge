@@ -1,0 +1,1373 @@
+//! Zero-dependency pure-Rust protobuf v3 wire decoder and ONNX schema message parsers.
+
+use crate::{DType, Dim, TensorBacking, TensorEntry, TensorType};
+use anyhow::{Result, anyhow, bail};
+
+/// Maximum nested protobuf message depth allowed to prevent stack overflow on crafted inputs.
+pub(crate) const MAX_PROTO_DEPTH: usize = 64;
+
+/// Maximum number of repeated items in a single ONNX collection to guard against OOM.
+const MAX_REPEATED_ITEMS: usize = 1_048_576;
+
+fn push_capped<T>(out: &mut Vec<T>, val: T, ctx: &str) -> Result<()> {
+    if out.len() >= MAX_REPEATED_ITEMS {
+        bail!("ONNX {ctx} exceeds maximum repeated item limit ({MAX_REPEATED_ITEMS})");
+    }
+    out.push(val);
+    Ok(())
+}
+
+/// Protobuf v3 wire types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WireType {
+    Varint = 0,
+    Fixed64 = 1,
+    LengthDelimited = 2,
+    Fixed32 = 5,
+}
+
+impl WireType {
+    fn from_u64(v: u64) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Varint),
+            1 => Ok(Self::Fixed64),
+            2 => Ok(Self::LengthDelimited),
+            5 => Ok(Self::Fixed32),
+            other => bail!("Unsupported or invalid protobuf wire type {other}"),
+        }
+    }
+}
+
+/// Safe, bounds-checked protobuf v3 wire reader operating on a byte slice.
+pub(crate) struct WireReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireReader<'a> {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    pub(crate) fn is_eof(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    pub(crate) fn read_varint(&mut self) -> Result<u64> {
+        let mut result: u64 = 0;
+        let mut shift: u32 = 0;
+        for _ in 0..10 {
+            let byte = *self
+                .buf
+                .get(self.pos)
+                .ok_or_else(|| anyhow!("Truncated protobuf varint at byte offset {}", self.pos))?;
+            self.pos += 1;
+            let low = u64::from(byte & 0x7f);
+            if shift == 63 && low > 1 {
+                bail!("Protobuf varint overflows 64 bits at offset {}", self.pos);
+            }
+            result |= low << shift;
+            if (byte & 0x80) == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+        }
+        bail!("Protobuf varint exceeds 10 bytes at offset {}", self.pos)
+    }
+
+    pub(crate) fn read_tag(&mut self) -> Result<(u32, WireType)> {
+        let raw = self.read_varint()?;
+        let wire = WireType::from_u64(raw & 0x07)?;
+        let field_u64 = raw >> 3;
+        if field_u64 == 0 || field_u64 > u64::from(u32::MAX) {
+            bail!("Invalid protobuf field number {field_u64}");
+        }
+        Ok((field_u64 as u32, wire))
+    }
+
+    pub(crate) fn read_fixed32(&mut self) -> Result<[u8; 4]> {
+        let end = self
+            .pos
+            .checked_add(4)
+            .ok_or_else(|| anyhow!("Protobuf fixed32 offset overflow"))?;
+        let slice = self
+            .buf
+            .get(self.pos..end)
+            .ok_or_else(|| anyhow!("Truncated protobuf fixed32 at offset {}", self.pos))?;
+        self.pos = end;
+        Ok([slice[0], slice[1], slice[2], slice[3]])
+    }
+
+    pub(crate) fn read_fixed64(&mut self) -> Result<[u8; 8]> {
+        let end = self
+            .pos
+            .checked_add(8)
+            .ok_or_else(|| anyhow!("Protobuf fixed64 offset overflow"))?;
+        let slice = self
+            .buf
+            .get(self.pos..end)
+            .ok_or_else(|| anyhow!("Truncated protobuf fixed64 at offset {}", self.pos))?;
+        self.pos = end;
+        Ok([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ])
+    }
+
+    pub(crate) fn read_f32(&mut self) -> Result<f32> {
+        Ok(f32::from_le_bytes(self.read_fixed32()?))
+    }
+
+    pub(crate) fn read_f64(&mut self) -> Result<f64> {
+        Ok(f64::from_le_bytes(self.read_fixed64()?))
+    }
+
+    pub(crate) fn read_bytes(&mut self) -> Result<&'a [u8]> {
+        let len_u64 = self.read_varint()?;
+        let len = usize::try_from(len_u64)
+            .map_err(|_| anyhow!("Protobuf length-delimited size {len_u64} overflows usize"))?;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| anyhow!("Protobuf length-delimited offset overflow"))?;
+        let slice = self.buf.get(self.pos..end).ok_or_else(|| {
+            anyhow!(
+                "Truncated protobuf length-delimited field: need {len} bytes at offset {}, \
+                 buffer len is {}",
+                self.pos,
+                self.buf.len()
+            )
+        })?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    pub(crate) fn read_string(&mut self) -> Result<String> {
+        let bytes = self.read_bytes()?;
+        let s = std::str::from_utf8(bytes)
+            .map_err(|e| anyhow!("Invalid UTF-8 in protobuf string field: {e}"))?;
+        Ok(s.to_string())
+    }
+
+    pub(crate) fn skip_field(&mut self, wire: WireType) -> Result<()> {
+        match wire {
+            WireType::Varint => {
+                let _ = self.read_varint()?;
+            }
+            WireType::Fixed64 => {
+                let _ = self.read_fixed64()?;
+            }
+            WireType::LengthDelimited => {
+                let _ = self.read_bytes()?;
+            }
+            WireType::Fixed32 => {
+                let _ = self.read_fixed32()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_depth(depth: usize) -> Result<()> {
+    if depth > MAX_PROTO_DEPTH {
+        bail!("Protobuf message nesting depth exceeds safety limit ({MAX_PROTO_DEPTH})");
+    }
+    Ok(())
+}
+
+fn expect_wire(actual: WireType, expected: WireType, ctx: &str) -> Result<()> {
+    if actual != expected {
+        bail!("Unexpected protobuf wire type {actual:?} for {ctx} (expected {expected:?})");
+    }
+    Ok(())
+}
+
+fn read_packed_varints(bytes: &[u8], out: &mut Vec<u64>, ctx: &str) -> Result<()> {
+    let mut r = WireReader::new(bytes);
+    while !r.is_eof() {
+        if out.len() >= MAX_REPEATED_ITEMS {
+            bail!("ONNX {ctx} exceeds maximum repeated item limit ({MAX_REPEATED_ITEMS})");
+        }
+        out.push(r.read_varint()?);
+    }
+    Ok(())
+}
+
+fn read_packed_i64(bytes: &[u8], out: &mut Vec<i64>, ctx: &str) -> Result<()> {
+    let mut r = WireReader::new(bytes);
+    while !r.is_eof() {
+        if out.len() >= MAX_REPEATED_ITEMS {
+            bail!("ONNX {ctx} exceeds maximum repeated item limit ({MAX_REPEATED_ITEMS})");
+        }
+        out.push(r.read_varint()? as i64);
+    }
+    Ok(())
+}
+
+fn read_packed_i32(bytes: &[u8], out: &mut Vec<i32>, ctx: &str) -> Result<()> {
+    let mut r = WireReader::new(bytes);
+    while !r.is_eof() {
+        if out.len() >= MAX_REPEATED_ITEMS {
+            bail!("ONNX {ctx} exceeds maximum repeated item limit ({MAX_REPEATED_ITEMS})");
+        }
+        out.push(r.read_varint()? as i32);
+    }
+    Ok(())
+}
+
+fn read_packed_f32(bytes: &[u8], out: &mut Vec<f32>, ctx: &str) -> Result<()> {
+    if !bytes.len().is_multiple_of(4) {
+        bail!(
+            "ONNX packed float field `{ctx}` byte length {} is not divisible by 4",
+            bytes.len()
+        );
+    }
+    let count = bytes.len() / 4;
+    if out.len().saturating_add(count) > MAX_REPEATED_ITEMS {
+        bail!("ONNX {ctx} exceeds maximum repeated item limit ({MAX_REPEATED_ITEMS})");
+    }
+    out.reserve(count);
+    for chunk in bytes.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*chunk));
+    }
+    Ok(())
+}
+
+fn read_packed_f64(bytes: &[u8], out: &mut Vec<f64>, ctx: &str) -> Result<()> {
+    if !bytes.len().is_multiple_of(8) {
+        bail!(
+            "ONNX packed double field `{ctx}` byte length {} is not divisible by 8",
+            bytes.len()
+        );
+    }
+    let count = bytes.len() / 8;
+    if out.len().saturating_add(count) > MAX_REPEATED_ITEMS {
+        bail!("ONNX {ctx} exceeds maximum repeated item limit ({MAX_REPEATED_ITEMS})");
+    }
+    out.reserve(count);
+    for chunk in bytes.as_chunks::<8>().0 {
+        out.push(f64::from_le_bytes(*chunk));
+    }
+    Ok(())
+}
+
+/// Decoded ONNX `OperatorSetIdProto`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OnnxOpsetIdProto {
+    pub(crate) domain: String,
+    pub(crate) version: i64,
+}
+
+/// Decoded ONNX `TensorShapeProto.Dimension`.
+#[derive(Debug, Clone)]
+pub(crate) enum OnnxDim {
+    Value(i64),
+    Param(String),
+    Unknown,
+}
+
+/// Decoded ONNX `ValueInfoProto`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OnnxValueInfoProto {
+    pub(crate) name: String,
+    pub(crate) elem_type: i32,
+    pub(crate) dims: Option<Vec<OnnxDim>>,
+}
+
+/// Decoded ONNX `TensorProto`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OnnxTensorProto {
+    pub(crate) dims: Vec<i64>,
+    pub(crate) data_type: i32,
+    pub(crate) float_data: Vec<f32>,
+    pub(crate) int32_data: Vec<i32>,
+    pub(crate) int64_data: Vec<i64>,
+    pub(crate) double_data: Vec<f64>,
+    pub(crate) uint64_data: Vec<u64>,
+    pub(crate) raw_data: Vec<u8>,
+    pub(crate) name: String,
+    pub(crate) data_location: i32,
+    pub(crate) has_segment: bool,
+}
+
+/// Decoded ONNX `AttributeProto`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OnnxAttributeProto {
+    pub(crate) name: String,
+    pub(crate) attr_type: i32,
+    pub(crate) f: Option<f32>,
+    pub(crate) i: Option<i64>,
+    pub(crate) s: Option<Vec<u8>>,
+    pub(crate) t: Option<OnnxTensorProto>,
+    pub(crate) floats: Vec<f32>,
+    pub(crate) ints: Vec<i64>,
+    pub(crate) strings: Vec<Vec<u8>>,
+}
+
+/// Decoded ONNX `NodeProto`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OnnxNodeProto {
+    pub(crate) input: Vec<String>,
+    pub(crate) output: Vec<String>,
+    pub(crate) name: String,
+    pub(crate) op_type: String,
+    pub(crate) domain: String,
+    pub(crate) attribute: Vec<OnnxAttributeProto>,
+}
+
+/// Decoded ONNX `GraphProto`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OnnxGraphProto {
+    pub(crate) node: Vec<OnnxNodeProto>,
+    pub(crate) name: String,
+    pub(crate) initializer: Vec<OnnxTensorProto>,
+    pub(crate) input: Vec<OnnxValueInfoProto>,
+    pub(crate) output: Vec<OnnxValueInfoProto>,
+    pub(crate) value_info: Vec<OnnxValueInfoProto>,
+}
+
+/// Decoded ONNX `ModelProto`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OnnxModelProto {
+    pub(crate) ir_version: i64,
+    pub(crate) producer_name: String,
+    pub(crate) domain: String,
+    pub(crate) model_version: i64,
+    pub(crate) graph: Option<OnnxGraphProto>,
+    pub(crate) opset_import: Vec<OnnxOpsetIdProto>,
+}
+
+/// Decodes a binary ONNX `ModelProto` from raw protobuf bytes.
+pub(crate) fn decode_model_proto(bytes: &[u8]) -> Result<OnnxModelProto> {
+    if bytes.is_empty() {
+        bail!("Empty ONNX protobuf payload");
+    }
+    decode_model_proto_depth(bytes, 0)
+}
+
+fn decode_model_proto_depth(bytes: &[u8], depth: usize) -> Result<OnnxModelProto> {
+    check_depth(depth)?;
+    let mut r = WireReader::new(bytes);
+    let mut model = OnnxModelProto::default();
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?;
+        match field {
+            1 => {
+                expect_wire(wire, WireType::Varint, "ModelProto.ir_version")?;
+                model.ir_version = r.read_varint()? as i64;
+            }
+            2 => {
+                expect_wire(wire, WireType::LengthDelimited, "ModelProto.producer_name")?;
+                model.producer_name = r.read_string()?;
+            }
+            4 => {
+                expect_wire(wire, WireType::LengthDelimited, "ModelProto.domain")?;
+                model.domain = r.read_string()?;
+            }
+            5 => {
+                expect_wire(wire, WireType::Varint, "ModelProto.model_version")?;
+                model.model_version = r.read_varint()? as i64;
+            }
+            7 => {
+                expect_wire(wire, WireType::LengthDelimited, "ModelProto.graph")?;
+                let sub = r.read_bytes()?;
+                model.graph = Some(decode_graph_proto(sub, depth + 1)?);
+            }
+            8 => {
+                expect_wire(wire, WireType::LengthDelimited, "ModelProto.opset_import")?;
+                let sub = r.read_bytes()?;
+                push_capped(
+                    &mut model.opset_import,
+                    decode_opset_id(sub, depth + 1)?,
+                    "ModelProto.opset_import",
+                )?;
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    Ok(model)
+}
+
+fn decode_opset_id(bytes: &[u8], depth: usize) -> Result<OnnxOpsetIdProto> {
+    check_depth(depth)?;
+    let mut r = WireReader::new(bytes);
+    let mut opset = OnnxOpsetIdProto::default();
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?;
+        match field {
+            1 => {
+                expect_wire(wire, WireType::LengthDelimited, "OperatorSetIdProto.domain")?;
+                opset.domain = r.read_string()?;
+            }
+            2 => {
+                expect_wire(wire, WireType::Varint, "OperatorSetIdProto.version")?;
+                opset.version = r.read_varint()? as i64;
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    Ok(opset)
+}
+
+fn decode_graph_proto(bytes: &[u8], depth: usize) -> Result<OnnxGraphProto> {
+    check_depth(depth)?;
+    let mut r = WireReader::new(bytes);
+    let mut graph = OnnxGraphProto::default();
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?;
+        match field {
+            1 => {
+                expect_wire(wire, WireType::LengthDelimited, "GraphProto.node")?;
+                let sub = r.read_bytes()?;
+                push_capped(
+                    &mut graph.node,
+                    decode_node_proto(sub, depth + 1)?,
+                    "GraphProto.node",
+                )?;
+            }
+            2 => {
+                expect_wire(wire, WireType::LengthDelimited, "GraphProto.name")?;
+                graph.name = r.read_string()?;
+            }
+            5 => {
+                expect_wire(wire, WireType::LengthDelimited, "GraphProto.initializer")?;
+                let sub = r.read_bytes()?;
+                push_capped(
+                    &mut graph.initializer,
+                    decode_tensor_proto(sub, depth + 1)?,
+                    "GraphProto.initializer",
+                )?;
+            }
+            11 => {
+                expect_wire(wire, WireType::LengthDelimited, "GraphProto.input")?;
+                let sub = r.read_bytes()?;
+                push_capped(
+                    &mut graph.input,
+                    decode_value_info(sub, depth + 1)?,
+                    "GraphProto.input",
+                )?;
+            }
+            12 => {
+                expect_wire(wire, WireType::LengthDelimited, "GraphProto.output")?;
+                let sub = r.read_bytes()?;
+                push_capped(
+                    &mut graph.output,
+                    decode_value_info(sub, depth + 1)?,
+                    "GraphProto.output",
+                )?;
+            }
+            13 => {
+                expect_wire(wire, WireType::LengthDelimited, "GraphProto.value_info")?;
+                let sub = r.read_bytes()?;
+                push_capped(
+                    &mut graph.value_info,
+                    decode_value_info(sub, depth + 1)?,
+                    "GraphProto.value_info",
+                )?;
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    Ok(graph)
+}
+
+fn decode_node_proto(bytes: &[u8], depth: usize) -> Result<OnnxNodeProto> {
+    check_depth(depth)?;
+    let mut r = WireReader::new(bytes);
+    let mut node = OnnxNodeProto::default();
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?;
+        match field {
+            1 => {
+                expect_wire(wire, WireType::LengthDelimited, "NodeProto.input")?;
+                push_capped(&mut node.input, r.read_string()?, "NodeProto.input")?;
+            }
+            2 => {
+                expect_wire(wire, WireType::LengthDelimited, "NodeProto.output")?;
+                push_capped(&mut node.output, r.read_string()?, "NodeProto.output")?;
+            }
+            3 => {
+                expect_wire(wire, WireType::LengthDelimited, "NodeProto.name")?;
+                node.name = r.read_string()?;
+            }
+            4 => {
+                expect_wire(wire, WireType::LengthDelimited, "NodeProto.op_type")?;
+                node.op_type = r.read_string()?;
+            }
+            5 => {
+                expect_wire(wire, WireType::LengthDelimited, "NodeProto.attribute")?;
+                let sub = r.read_bytes()?;
+                push_capped(
+                    &mut node.attribute,
+                    decode_attribute_proto(sub, depth + 1)?,
+                    "NodeProto.attribute",
+                )?;
+            }
+            7 => {
+                expect_wire(wire, WireType::LengthDelimited, "NodeProto.domain")?;
+                node.domain = r.read_string()?;
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    Ok(node)
+}
+
+fn decode_attribute_proto(bytes: &[u8], depth: usize) -> Result<OnnxAttributeProto> {
+    check_depth(depth)?;
+    let mut r = WireReader::new(bytes);
+    let mut attr = OnnxAttributeProto::default();
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?;
+        match field {
+            1 => {
+                expect_wire(wire, WireType::LengthDelimited, "AttributeProto.name")?;
+                attr.name = r.read_string()?;
+            }
+            2 => {
+                expect_wire(wire, WireType::Fixed32, "AttributeProto.f")?;
+                attr.f = Some(r.read_f32()?);
+            }
+            3 => {
+                expect_wire(wire, WireType::Varint, "AttributeProto.i")?;
+                attr.i = Some(r.read_varint()? as i64);
+            }
+            4 => {
+                expect_wire(wire, WireType::LengthDelimited, "AttributeProto.s")?;
+                attr.s = Some(r.read_bytes()?.to_vec());
+            }
+            5 => {
+                expect_wire(wire, WireType::LengthDelimited, "AttributeProto.t")?;
+                let sub = r.read_bytes()?;
+                attr.t = Some(decode_tensor_proto(sub, depth + 1)?);
+            }
+            7 => match wire {
+                WireType::Fixed32 => {
+                    push_capped(&mut attr.floats, r.read_f32()?, "AttributeProto.floats")?;
+                }
+                WireType::LengthDelimited => {
+                    let sub = r.read_bytes()?;
+                    read_packed_f32(sub, &mut attr.floats, "AttributeProto.floats")?;
+                }
+                other => {
+                    bail!("Unexpected wire type {other:?} for AttributeProto.floats");
+                }
+            },
+            8 => match wire {
+                WireType::Varint => {
+                    push_capped(
+                        &mut attr.ints,
+                        r.read_varint()? as i64,
+                        "AttributeProto.ints",
+                    )?;
+                }
+                WireType::LengthDelimited => {
+                    let sub = r.read_bytes()?;
+                    read_packed_i64(sub, &mut attr.ints, "AttributeProto.ints")?;
+                }
+                other => {
+                    bail!("Unexpected wire type {other:?} for AttributeProto.ints");
+                }
+            },
+            9 => {
+                expect_wire(wire, WireType::LengthDelimited, "AttributeProto.strings")?;
+                push_capped(
+                    &mut attr.strings,
+                    r.read_bytes()?.to_vec(),
+                    "AttributeProto.strings",
+                )?;
+            }
+            20 => {
+                expect_wire(wire, WireType::Varint, "AttributeProto.type")?;
+                attr.attr_type = r.read_varint()? as i32;
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    Ok(attr)
+}
+
+fn decode_tensor_proto(bytes: &[u8], depth: usize) -> Result<OnnxTensorProto> {
+    check_depth(depth)?;
+    let mut r = WireReader::new(bytes);
+    let mut tensor = OnnxTensorProto::default();
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?;
+        match field {
+            1 => match wire {
+                WireType::Varint => {
+                    push_capped(
+                        &mut tensor.dims,
+                        r.read_varint()? as i64,
+                        "TensorProto.dims",
+                    )?;
+                }
+                WireType::LengthDelimited => {
+                    let sub = r.read_bytes()?;
+                    read_packed_i64(sub, &mut tensor.dims, "TensorProto.dims")?;
+                }
+                other => bail!("Unexpected wire type {other:?} for TensorProto.dims"),
+            },
+            2 => {
+                expect_wire(wire, WireType::Varint, "TensorProto.data_type")?;
+                tensor.data_type = r.read_varint()? as i32;
+            }
+            3 => {
+                expect_wire(wire, WireType::LengthDelimited, "TensorProto.segment")?;
+                let _ = r.read_bytes()?;
+                tensor.has_segment = true;
+            }
+            4 => match wire {
+                WireType::Fixed32 => {
+                    push_capped(
+                        &mut tensor.float_data,
+                        r.read_f32()?,
+                        "TensorProto.float_data",
+                    )?;
+                }
+                WireType::LengthDelimited => {
+                    let sub = r.read_bytes()?;
+                    read_packed_f32(sub, &mut tensor.float_data, "TensorProto.float_data")?;
+                }
+                other => bail!("Unexpected wire type {other:?} for TensorProto.float_data"),
+            },
+            5 => match wire {
+                WireType::Varint => {
+                    push_capped(
+                        &mut tensor.int32_data,
+                        r.read_varint()? as i32,
+                        "TensorProto.int32_data",
+                    )?;
+                }
+                WireType::LengthDelimited => {
+                    let sub = r.read_bytes()?;
+                    read_packed_i32(sub, &mut tensor.int32_data, "TensorProto.int32_data")?;
+                }
+                other => bail!("Unexpected wire type {other:?} for TensorProto.int32_data"),
+            },
+            7 => match wire {
+                WireType::Varint => {
+                    push_capped(
+                        &mut tensor.int64_data,
+                        r.read_varint()? as i64,
+                        "TensorProto.int64_data",
+                    )?;
+                }
+                WireType::LengthDelimited => {
+                    let sub = r.read_bytes()?;
+                    read_packed_i64(sub, &mut tensor.int64_data, "TensorProto.int64_data")?;
+                }
+                other => bail!("Unexpected wire type {other:?} for TensorProto.int64_data"),
+            },
+            8 => {
+                expect_wire(wire, WireType::LengthDelimited, "TensorProto.name")?;
+                tensor.name = r.read_string()?;
+            }
+            9 => {
+                expect_wire(wire, WireType::LengthDelimited, "TensorProto.raw_data")?;
+                tensor.raw_data = r.read_bytes()?.to_vec();
+            }
+            10 => match wire {
+                WireType::Fixed64 => {
+                    push_capped(
+                        &mut tensor.double_data,
+                        r.read_f64()?,
+                        "TensorProto.double_data",
+                    )?;
+                }
+                WireType::LengthDelimited => {
+                    let sub = r.read_bytes()?;
+                    read_packed_f64(sub, &mut tensor.double_data, "TensorProto.double_data")?;
+                }
+                other => bail!("Unexpected wire type {other:?} for TensorProto.double_data"),
+            },
+            11 => match wire {
+                WireType::Varint => {
+                    push_capped(
+                        &mut tensor.uint64_data,
+                        r.read_varint()?,
+                        "TensorProto.uint64_data",
+                    )?;
+                }
+                WireType::LengthDelimited => {
+                    let sub = r.read_bytes()?;
+                    read_packed_varints(sub, &mut tensor.uint64_data, "TensorProto.uint64_data")?;
+                }
+                other => bail!("Unexpected wire type {other:?} for TensorProto.uint64_data"),
+            },
+            14 => {
+                expect_wire(wire, WireType::Varint, "TensorProto.data_location")?;
+                tensor.data_location = r.read_varint()? as i32;
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    Ok(tensor)
+}
+
+fn decode_value_info(bytes: &[u8], depth: usize) -> Result<OnnxValueInfoProto> {
+    check_depth(depth)?;
+    let mut r = WireReader::new(bytes);
+    let mut vi = OnnxValueInfoProto::default();
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?;
+        match field {
+            1 => {
+                expect_wire(wire, WireType::LengthDelimited, "ValueInfoProto.name")?;
+                vi.name = r.read_string()?;
+            }
+            2 => {
+                expect_wire(wire, WireType::LengthDelimited, "ValueInfoProto.type")?;
+                let sub = r.read_bytes()?;
+                let (elem_type, dims) = decode_type_proto(sub, depth + 1)?;
+                vi.elem_type = elem_type;
+                vi.dims = dims;
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    Ok(vi)
+}
+
+fn decode_type_proto(bytes: &[u8], depth: usize) -> Result<(i32, Option<Vec<OnnxDim>>)> {
+    check_depth(depth)?;
+    let mut r = WireReader::new(bytes);
+    let mut elem_type = 0i32;
+    let mut dims = None;
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?;
+        match field {
+            1 => {
+                expect_wire(wire, WireType::LengthDelimited, "TypeProto.tensor_type")?;
+                let sub = r.read_bytes()?;
+                let (et, sh) = decode_tensor_type_proto(sub, depth + 1)?;
+                elem_type = et;
+                dims = sh;
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    Ok((elem_type, dims))
+}
+
+fn decode_tensor_type_proto(bytes: &[u8], depth: usize) -> Result<(i32, Option<Vec<OnnxDim>>)> {
+    check_depth(depth)?;
+    let mut r = WireReader::new(bytes);
+    let mut elem_type = 0i32;
+    let mut dims = None;
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?;
+        match field {
+            1 => {
+                expect_wire(wire, WireType::Varint, "TypeProto.Tensor.elem_type")?;
+                elem_type = r.read_varint()? as i32;
+            }
+            2 => {
+                expect_wire(wire, WireType::LengthDelimited, "TypeProto.Tensor.shape")?;
+                let sub = r.read_bytes()?;
+                dims = Some(decode_tensor_shape_proto(sub, depth + 1)?);
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    Ok((elem_type, dims))
+}
+
+fn decode_tensor_shape_proto(bytes: &[u8], depth: usize) -> Result<Vec<OnnxDim>> {
+    check_depth(depth)?;
+    let mut r = WireReader::new(bytes);
+    let mut dims = Vec::new();
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?;
+        match field {
+            1 => {
+                expect_wire(wire, WireType::LengthDelimited, "TensorShapeProto.dim")?;
+                let sub = r.read_bytes()?;
+                push_capped(
+                    &mut dims,
+                    decode_dimension(sub, depth + 1)?,
+                    "TensorShapeProto.dim",
+                )?;
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    Ok(dims)
+}
+
+fn decode_dimension(bytes: &[u8], depth: usize) -> Result<OnnxDim> {
+    check_depth(depth)?;
+    let mut r = WireReader::new(bytes);
+    let mut dim = OnnxDim::Unknown;
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?;
+        match field {
+            1 => {
+                expect_wire(wire, WireType::Varint, "Dimension.dim_value")?;
+                dim = OnnxDim::Value(r.read_varint()? as i64);
+            }
+            2 => {
+                expect_wire(wire, WireType::LengthDelimited, "Dimension.dim_param")?;
+                dim = OnnxDim::Param(r.read_string()?);
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    Ok(dim)
+}
+
+/// Maps an ONNX `TensorProto.DataType` integer enum to CastForge [`DType`].
+pub(crate) fn onnx_dtype_to_ir(code: i32) -> Result<DType> {
+    match code {
+        1 => Ok(DType::F32),
+        2 => Ok(DType::U8),
+        3 => Ok(DType::I8),
+        4 => Ok(DType::U16),
+        5 => Ok(DType::I16),
+        6 => Ok(DType::I32),
+        7 => Ok(DType::I64),
+        9 => Ok(DType::I1),
+        10 => Ok(DType::F16),
+        11 => Ok(DType::F64),
+        12 => Ok(DType::U32),
+        13 => Ok(DType::U64),
+        16 => Ok(DType::BF16),
+        17 => Ok(DType::F8E4M3FN),
+        19 => Ok(DType::F8E5M2),
+        other => bail!("Unsupported ONNX TensorProto.DataType code {other}"),
+    }
+}
+
+pub(crate) fn dtype_byte_width(dtype: &DType) -> usize {
+    match dtype {
+        DType::I1 | DType::I4 | DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 1,
+        DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
+        DType::I32 | DType::U32 | DType::F32 => 4,
+        DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
+        DType::QuantUniform { .. } => 1,
+    }
+}
+
+/// Validates static ONNX dimensions against `TensorType::max_tensor_elements()` and returns the
+/// exact element count (returning `1` for 0-D scalar tensors and `0` if any dim is `0`).
+pub(crate) fn validate_static_dims(dims: &[i64], context: &str) -> Result<usize> {
+    let max_elems = TensorType::max_tensor_elements();
+    let mut prod: i64 = 1;
+    let mut has_zero = false;
+    for &d in dims {
+        if d < 0 {
+            bail!("ONNX {context} has negative static dimension {d}");
+        }
+        if d == 0 {
+            has_zero = true;
+            continue;
+        }
+        prod = prod
+            .checked_mul(d)
+            .ok_or_else(|| anyhow!("ONNX {context} element count overflow"))?;
+        if prod > max_elems {
+            bail!(
+                "ONNX {context} element count ({prod}) exceeds MAX_TENSOR_ELEMENTS ({max_elems})"
+            );
+        }
+    }
+    if has_zero {
+        return Ok(0);
+    }
+    usize::try_from(prod).map_err(|_| anyhow!("ONNX {context} element count overflows usize"))
+}
+
+/// Decodes an [`OnnxTensorProto`] into a CastForge [`TensorEntry`] plus optional small-integer
+/// values (for shape/axis/split inference when the tensor is `I64` or `I32`).
+pub(crate) fn decode_tensor_entry(
+    tensor: &OnnxTensorProto,
+    store_key: String,
+) -> Result<(TensorEntry, Option<Vec<i64>>)> {
+    let label = if tensor.name.is_empty() {
+        store_key.as_str()
+    } else {
+        tensor.name.as_str()
+    };
+    if tensor.has_segment {
+        bail!("ONNX tensor `{label}` uses unsupported segmented storage (TensorProto.segment)");
+    }
+    if tensor.data_location != 0 {
+        let loc_hint = if tensor.data_location == 1 {
+            "EXTERNAL"
+        } else {
+            "non-DEFAULT"
+        };
+        bail!(
+            "ONNX tensor `{label}` uses unsupported external/non-default data \
+             (TensorProto.data_location == {} [{loc_hint}])",
+            tensor.data_location
+        );
+    }
+    let dtype =
+        onnx_dtype_to_ir(tensor.data_type).map_err(|e| anyhow!("ONNX tensor `{label}`: {e}"))?;
+    let num_elems = validate_static_dims(&tensor.dims, &format!("tensor `{label}`"))?;
+    let elem_bytes = dtype_byte_width(&dtype);
+    let expected_bytes = num_elems
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| anyhow!("ONNX tensor `{label}` byte length overflow"))?;
+    let shape: Vec<Dim> = tensor.dims.iter().copied().map(Dim::Static).collect();
+    let ty = TensorType::new(shape, dtype.clone());
+
+    let (backing, const_ints) = if !tensor.raw_data.is_empty() {
+        if tensor.raw_data.len() != expected_bytes {
+            bail!(
+                "ONNX tensor `{label}` raw_data byte length ({}) does not match shape {:?} \
+                 and dtype {} (expected {expected_bytes} bytes)",
+                tensor.raw_data.len(),
+                tensor.dims,
+                dtype
+            );
+        }
+        decode_from_raw_bytes(&tensor.raw_data, &dtype, num_elems)
+    } else {
+        decode_from_typed_fields(tensor, &dtype, num_elems, label)?
+    };
+
+    let entry = TensorEntry {
+        name: store_key,
+        ty,
+        backing,
+    };
+    Ok((entry, const_ints))
+}
+
+fn decode_from_raw_bytes(
+    raw: &[u8],
+    dtype: &DType,
+    num_elems: usize,
+) -> (TensorBacking, Option<Vec<i64>>) {
+    match dtype {
+        DType::F32 => {
+            let vals: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            (TensorBacking::F32Data(vals), None)
+        }
+        DType::I64 => {
+            let ints = if num_elems <= 64 {
+                Some(
+                    raw.as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| i64::from_le_bytes(*c))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            (TensorBacking::InMemory(raw.to_vec()), ints)
+        }
+        DType::I32 => {
+            let ints = if num_elems <= 64 {
+                Some(
+                    raw.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| i64::from(i32::from_le_bytes(*c)))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            (TensorBacking::InMemory(raw.to_vec()), ints)
+        }
+        _ => (TensorBacking::InMemory(raw.to_vec()), None),
+    }
+}
+
+fn decode_from_typed_fields(
+    tensor: &OnnxTensorProto,
+    dtype: &DType,
+    num_elems: usize,
+    label: &str,
+) -> Result<(TensorBacking, Option<Vec<i64>>)> {
+    if num_elems == 0 {
+        let backing = if *dtype == DType::F32 {
+            TensorBacking::F32Data(Vec::new())
+        } else {
+            TensorBacking::InMemory(Vec::new())
+        };
+        return Ok((backing, Some(Vec::new())));
+    }
+    match dtype {
+        DType::F32 => {
+            if tensor.float_data.len() != num_elems {
+                bail!(
+                    "ONNX tensor `{label}` float_data length ({}) != expected {num_elems}",
+                    tensor.float_data.len()
+                );
+            }
+            Ok((TensorBacking::F32Data(tensor.float_data.clone()), None))
+        }
+        DType::F64 => {
+            if tensor.double_data.len() != num_elems {
+                bail!(
+                    "ONNX tensor `{label}` double_data length ({}) != expected {num_elems}",
+                    tensor.double_data.len()
+                );
+            }
+            let mut raw = Vec::with_capacity(num_elems * 8);
+            for &v in &tensor.double_data {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok((TensorBacking::InMemory(raw), None))
+        }
+        DType::I64 => {
+            if tensor.int64_data.len() != num_elems {
+                bail!(
+                    "ONNX tensor `{label}` int64_data length ({}) != expected {num_elems}",
+                    tensor.int64_data.len()
+                );
+            }
+            let mut raw = Vec::with_capacity(num_elems * 8);
+            for &v in &tensor.int64_data {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let ints = (num_elems <= 64).then(|| tensor.int64_data.clone());
+            Ok((TensorBacking::InMemory(raw), ints))
+        }
+        DType::U64 => {
+            if tensor.uint64_data.len() != num_elems {
+                bail!(
+                    "ONNX tensor `{label}` uint64_data length ({}) != expected {num_elems}",
+                    tensor.uint64_data.len()
+                );
+            }
+            let mut raw = Vec::with_capacity(num_elems * 8);
+            for &v in &tensor.uint64_data {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok((TensorBacking::InMemory(raw), None))
+        }
+        DType::U32 => {
+            if tensor.uint64_data.len() != num_elems {
+                bail!(
+                    "ONNX tensor `{label}` uint64_data length ({}) != expected {num_elems}",
+                    tensor.uint64_data.len()
+                );
+            }
+            let mut raw = Vec::with_capacity(num_elems * 4);
+            for &v in &tensor.uint64_data {
+                raw.extend_from_slice(&(v as u32).to_le_bytes());
+            }
+            Ok((TensorBacking::InMemory(raw), None))
+        }
+        DType::I32 => {
+            if tensor.int32_data.len() != num_elems {
+                bail!(
+                    "ONNX tensor `{label}` int32_data length ({}) != expected {num_elems}",
+                    tensor.int32_data.len()
+                );
+            }
+            let mut raw = Vec::with_capacity(num_elems * 4);
+            for &v in &tensor.int32_data {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let ints = (num_elems <= 64)
+                .then(|| tensor.int32_data.iter().map(|&v| i64::from(v)).collect());
+            Ok((TensorBacking::InMemory(raw), ints))
+        }
+        DType::F16 | DType::BF16 | DType::U16 | DType::I16 => {
+            if tensor.int32_data.len() != num_elems {
+                bail!(
+                    "ONNX tensor `{label}` int32_data length ({}) != expected {num_elems}",
+                    tensor.int32_data.len()
+                );
+            }
+            let mut raw = Vec::with_capacity(num_elems * 2);
+            for &v in &tensor.int32_data {
+                raw.extend_from_slice(&(v as u16).to_le_bytes());
+            }
+            Ok((TensorBacking::InMemory(raw), None))
+        }
+        DType::I8 | DType::U8 | DType::I1 | DType::F8E4M3FN | DType::F8E5M2 => {
+            if tensor.int32_data.len() != num_elems {
+                bail!(
+                    "ONNX tensor `{label}` int32_data length ({}) != expected {num_elems}",
+                    tensor.int32_data.len()
+                );
+            }
+            let mut raw = Vec::with_capacity(num_elems);
+            for &v in &tensor.int32_data {
+                let b = if *dtype == DType::I1 {
+                    u8::from(v != 0)
+                } else {
+                    v as u8
+                };
+                raw.push(b);
+            }
+            Ok((TensorBacking::InMemory(raw), None))
+        }
+        other => bail!("ONNX tensor `{label}` has unsupported dtype {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits};
+
+    fn enc_varint(buf: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let mut b = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn enc_tag(buf: &mut Vec<u8>, field: u32, wire: u32) {
+        enc_varint(buf, u64::from((field << 3) | wire));
+    }
+
+    fn enc_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+        enc_tag(buf, field, 2);
+        enc_varint(buf, data.len() as u64);
+        buf.extend_from_slice(data);
+    }
+
+    fn enc_tensor(
+        name: &str,
+        dims: &[i64],
+        data_type: i32,
+        raw_data: Option<&[u8]>,
+        extra: impl FnOnce(&mut Vec<u8>),
+    ) -> Vec<u8> {
+        let mut t = Vec::new();
+        let mut packed_dims = Vec::new();
+        for &d in dims {
+            enc_varint(&mut packed_dims, d as u64);
+        }
+        if !packed_dims.is_empty() {
+            enc_bytes(&mut t, 1, &packed_dims);
+        }
+        enc_tag(&mut t, 2, 0);
+        enc_varint(&mut t, data_type as u64);
+        enc_bytes(&mut t, 8, name.as_bytes());
+        if let Some(raw) = raw_data {
+            enc_bytes(&mut t, 9, raw);
+        }
+        extra(&mut t);
+        t
+    }
+
+    #[test]
+    fn test_decode_raw_data_and_typed_fields_all_dtypes() {
+        // 1. F32 via raw_data and float_data
+        let f32_vals = [1.5_f32, -2.25, 0.0, 42.0];
+        let mut f32_raw = Vec::new();
+        for v in f32_vals {
+            f32_raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let tp_raw = decode_tensor_proto(
+            &enc_tensor("w_f32_raw", &[2, 2], 1, Some(&f32_raw), |_| {}),
+            0,
+        )
+        .expect("decode f32 raw");
+        let (entry, _) = decode_tensor_entry(&tp_raw, "w_f32_raw".into()).expect("entry");
+        assert_eq!(entry.ty.dtype, DType::F32);
+        assert_eq!(entry.as_f32_slice(), Some(&f32_vals[..]));
+
+        let tp_typed = decode_tensor_proto(
+            &enc_tensor("w_f32_typed", &[4], 1, None, |t| {
+                enc_bytes(t, 4, &f32_raw);
+            }),
+            0,
+        )
+        .expect("decode f32 float_data");
+        let (entry, _) = decode_tensor_entry(&tp_typed, "w_f32_typed".into()).expect("entry");
+        assert_eq!(entry.as_f32_slice(), Some(&f32_vals[..]));
+
+        // 2. F16 via raw_data and int32_data
+        let f16_bits = [f32_to_f16_bits(1.25), f32_to_f16_bits(-3.5)];
+        let mut f16_raw = Vec::new();
+        for b in f16_bits {
+            f16_raw.extend_from_slice(&b.to_le_bytes());
+        }
+        let tp_f16 = decode_tensor_proto(&enc_tensor("w_f16", &[2], 10, Some(&f16_raw), |_| {}), 0)
+            .expect("decode f16 raw");
+        let (entry, _) = decode_tensor_entry(&tp_f16, "w_f16".into()).expect("entry");
+        assert_eq!(entry.ty.dtype, DType::F16);
+        assert_eq!(entry.backing, TensorBacking::InMemory(f16_raw.clone()));
+        assert_eq!(f16_bits_to_f32(f16_bits[0]), 1.25);
+
+        let tp_f16_i32 = decode_tensor_proto(
+            &enc_tensor("w_f16_i32", &[2], 10, None, |t| {
+                let mut packed = Vec::new();
+                for b in f16_bits {
+                    enc_varint(&mut packed, u64::from(b));
+                }
+                enc_bytes(t, 5, &packed);
+            }),
+            0,
+        )
+        .expect("decode f16 int32_data");
+        let (entry, _) = decode_tensor_entry(&tp_f16_i32, "w_f16_i32".into()).expect("entry");
+        assert_eq!(entry.backing, TensorBacking::InMemory(f16_raw));
+
+        // 3. BF16 via raw_data
+        let bf16_bits = [f32_to_bf16_bits(2.0), f32_to_bf16_bits(-0.5)];
+        let mut bf16_raw = Vec::new();
+        for b in bf16_bits {
+            bf16_raw.extend_from_slice(&b.to_le_bytes());
+        }
+        let tp_bf16 =
+            decode_tensor_proto(&enc_tensor("w_bf16", &[2], 16, Some(&bf16_raw), |_| {}), 0)
+                .expect("decode bf16");
+        let (entry, _) = decode_tensor_entry(&tp_bf16, "w_bf16".into()).expect("entry");
+        assert_eq!(entry.ty.dtype, DType::BF16);
+        assert_eq!(entry.backing, TensorBacking::InMemory(bf16_raw));
+        assert_eq!(bf16_bits_to_f32(bf16_bits[1]), -0.5);
+
+        // 4. I8 via int32_data
+        let tp_i8 = decode_tensor_proto(
+            &enc_tensor("w_i8", &[3], 3, None, |t| {
+                for &v in &[-128_i32, 0, 127] {
+                    enc_tag(t, 5, 0);
+                    enc_varint(t, v as u64);
+                }
+            }),
+            0,
+        )
+        .expect("decode i8");
+        let (entry, _) = decode_tensor_entry(&tp_i8, "w_i8".into()).expect("entry");
+        assert_eq!(entry.ty.dtype, DType::I8);
+        assert_eq!(
+            entry.backing,
+            TensorBacking::InMemory(vec![0x80, 0x00, 0x7f])
+        );
+
+        // 5. I32 via int32_data (packed)
+        let tp_i32 = decode_tensor_proto(
+            &enc_tensor("w_i32", &[2], 6, None, |t| {
+                let mut packed = Vec::new();
+                enc_varint(&mut packed, (-7_i32) as u64);
+                enc_varint(&mut packed, 1024_u64);
+                enc_bytes(t, 5, &packed);
+            }),
+            0,
+        )
+        .expect("decode i32");
+        let (entry, ints) = decode_tensor_entry(&tp_i32, "w_i32".into()).expect("entry");
+        assert_eq!(entry.ty.dtype, DType::I32);
+        assert_eq!(ints, Some(vec![-7, 1024]));
+
+        // 6. I64 via int64_data (packed) and raw_data
+        let tp_i64 = decode_tensor_proto(
+            &enc_tensor("w_i64", &[3], 7, None, |t| {
+                let mut packed = Vec::new();
+                for &v in &[2_i64, -1, 8] {
+                    enc_varint(&mut packed, v as u64);
+                }
+                enc_bytes(t, 7, &packed);
+            }),
+            0,
+        )
+        .expect("decode i64");
+        let (entry, ints) = decode_tensor_entry(&tp_i64, "w_i64".into()).expect("entry");
+        assert_eq!(entry.ty.dtype, DType::I64);
+        assert_eq!(ints, Some(vec![2, -1, 8]));
+    }
+
+    #[test]
+    fn test_malformed_truncated_external_and_oversized_errors() {
+        // Empty payload
+        assert!(decode_model_proto(&[]).is_err());
+
+        // Truncated varint
+        assert!(decode_model_proto(&[0x08, 0x80]).is_err());
+
+        // Length-delimited field exceeding buffer
+        assert!(decode_model_proto(&[0x3a, 0x7f, 0x01, 0x02]).is_err());
+
+        // Invalid wire type (group start = 3)
+        assert!(decode_model_proto(&[(1 << 3) | 3]).is_err());
+
+        // External data_location == 1 returns descriptive error naming tensor
+        let ext_bytes = enc_tensor("huge_weight", &[4], 1, None, |t| {
+            enc_tag(t, 14, 0);
+            enc_varint(t, 1);
+        });
+        let tp_ext = decode_tensor_proto(&ext_bytes, 0).expect("proto decodes");
+        let err = decode_tensor_entry(&tp_ext, "huge_weight".into())
+            .expect_err("external data must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("huge_weight"),
+            "error should name tensor: {msg}"
+        );
+        assert!(
+            msg.contains("EXTERNAL"),
+            "error should mention EXTERNAL: {msg}"
+        );
+
+        // Oversized tensor shape rejected
+        let big_bytes = enc_tensor("oversized", &[100_000, 100_000], 1, None, |_| {});
+        let tp_big = decode_tensor_proto(&big_bytes, 0).expect("proto decodes");
+        let err = decode_tensor_entry(&tp_big, "oversized".into())
+            .expect_err("oversized tensor must fail");
+        assert!(err.to_string().contains("MAX_TENSOR_ELEMENTS"));
+
+        // Unknown fields are skipped safely
+        let mut model = Vec::new();
+        enc_tag(&mut model, 99, 0);
+        enc_varint(&mut model, 12345);
+        enc_tag(&mut model, 100, 1);
+        model.extend_from_slice(&42.0_f64.to_le_bytes());
+        enc_bytes(&mut model, 101, b"unknown_payload");
+        enc_tag(&mut model, 102, 5);
+        model.extend_from_slice(&1.0_f32.to_le_bytes());
+        enc_tag(&mut model, 1, 0);
+        enc_varint(&mut model, 9);
+        let decoded = decode_model_proto(&model).expect("unknown fields skipped");
+        assert_eq!(decoded.ir_version, 9);
+
+        // Non-DEFAULT data_location (e.g., 2) is rejected
+        let non_default_loc = enc_tensor("bad_loc", &[2], 1, None, |t| {
+            enc_tag(t, 14, 0);
+            enc_varint(t, 2);
+        });
+        let tp_loc = decode_tensor_proto(&non_default_loc, 0).expect("proto decodes");
+        let loc_err = decode_tensor_entry(&tp_loc, "bad_loc".into())
+            .expect_err("non-DEFAULT data_location must fail");
+        assert!(loc_err.to_string().contains("data_location"));
+
+        // Segmented tensor (field 3) is rejected
+        let seg_bytes = enc_tensor("segmented", &[4], 1, None, |t| {
+            let mut seg = Vec::new();
+            enc_tag(&mut seg, 1, 0);
+            enc_varint(&mut seg, 0);
+            enc_tag(&mut seg, 2, 0);
+            enc_varint(&mut seg, 3);
+            enc_bytes(t, 3, &seg);
+        });
+        let tp_seg = decode_tensor_proto(&seg_bytes, 0).expect("proto decodes");
+        let seg_err = decode_tensor_entry(&tp_seg, "segmented".into())
+            .expect_err("segmented tensor must fail");
+        assert!(seg_err.to_string().contains("segment"));
+
+        // Unpacked repeated field cap is enforced
+        let mut unpacked = Vec::new();
+        for _ in 0..=MAX_REPEATED_ITEMS {
+            unpacked.push((1 << 3) as u8);
+            unpacked.push(1);
+        }
+        let cap_err = decode_tensor_proto(&unpacked, 0).expect_err("unpacked cap must trigger");
+        assert!(
+            cap_err.to_string().contains("MAX_REPEATED_ITEMS")
+                || cap_err.to_string().contains("maximum repeated item limit")
+        );
+    }
+}

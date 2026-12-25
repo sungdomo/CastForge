@@ -5,6 +5,8 @@
 pub mod gguf;
 pub mod hf_config;
 pub mod onnx;
+pub(crate) mod onnx_binary;
+pub(crate) mod onnx_proto;
 pub mod safetensors;
 
 pub use gguf::{
@@ -16,8 +18,9 @@ pub use hf_config::{
     HfConfigImportTranslator, HfModelConfig, import_hf_config_json, import_hf_model_dir,
 };
 pub use onnx::{
-    OnnxExportTranslator, OnnxImportTranslator, OnnxJsonInitializer, OnnxJsonModel, OnnxJsonNode,
-    OnnxJsonValueInfo, export_onnx_file, export_onnx_json, import_onnx_file, import_onnx_json,
+    OnnxBinaryImportTranslator, OnnxExportTranslator, OnnxImportTranslator, OnnxJsonInitializer,
+    OnnxJsonModel, OnnxJsonNode, OnnxJsonValueInfo, export_onnx_file, export_onnx_json,
+    import_onnx_bytes, import_onnx_file, import_onnx_json,
 };
 pub use safetensors::{
     SafetensorsExportTranslator, SafetensorsImportTranslator, collect_module_tensors,
