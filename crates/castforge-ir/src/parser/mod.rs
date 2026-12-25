@@ -42,6 +42,7 @@ pub enum ParseError {
     MemoryBudgetExceeded {
         line: usize,
         col: usize,
+        span: Span,
         message: String,
     },
 }
@@ -50,14 +51,17 @@ impl ParseError {
     /// Returns the full byte-range and line/column [`Span`] of this parse error.
     pub fn span(&self) -> Span {
         match self {
-            ParseError::Syntax { span, .. } | ParseError::UndefinedValue { span, .. } => *span,
+            ParseError::Syntax { span, .. }
+            | ParseError::UndefinedValue { span, .. }
+            | ParseError::MemoryBudgetExceeded { span, .. } => *span,
         }
     }
 
     /// Returns the human-readable diagnostic message without a line/column prefix.
     pub fn message(&self) -> String {
         match self {
-            ParseError::Syntax { message, .. } => message.clone(),
+            ParseError::Syntax { message, .. }
+            | ParseError::MemoryBudgetExceeded { message, .. } => message.clone(),
             ParseError::UndefinedValue { name, .. } => format!("Undefined SSA value `%{name}`"),
         }
     }
@@ -234,9 +238,11 @@ impl<'a, 's> ParserCursor<'a, 's> {
     }
 
     fn budget_err(&self, sp: Span, message: impl Into<String>) -> ParseError {
+        let line = sp.line + self.line_offset;
         ParseError::MemoryBudgetExceeded {
-            line: sp.line + self.line_offset,
+            line,
             col: sp.col,
+            span: Span { line, ..sp },
             message: message.into(),
         }
     }
