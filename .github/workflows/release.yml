@@ -90,6 +90,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - name: Verify tag matches Cargo.toml and pyproject.toml versions
@@ -111,6 +113,12 @@ jobs:
         with:
           merge-multiple: true
           path: artifacts
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            artifacts/*.tar.gz
+            artifacts/*.whl
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
