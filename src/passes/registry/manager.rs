@@ -883,13 +883,20 @@ impl PassRegistry {
                 ));
             }
             let accepts_dim_bindings = matches!(name, "specialize-shapes" | "O3");
-            for (k, v) in opts {
+            for k in opts.keys() {
                 let in_catalog = cat.options.iter().any(|o| o.name == *k);
-                let is_dim_binding = accepts_dim_bindings && v.parse::<i64>().is_ok();
+                let is_dim_binding =
+                    accepts_dim_bindings && k.strip_prefix("dim.").is_some_and(|d| !d.is_empty());
                 if !in_catalog && !is_known_pass_option_alias(name, k) && !is_dim_binding {
                     let valid: Vec<&str> = cat.options.iter().map(|o| o.name.as_str()).collect();
+                    let hint = if accepts_dim_bindings {
+                        " or dim.<name>=<int>"
+                    } else {
+                        ""
+                    };
                     return Err(anyhow!(
-                        "Pass `{name}`: unrecognized option `{k}` (documented options: {})",
+                        "Pass `{name}`: unrecognized option `{k}` \
+                         (documented options: {}{hint})",
                         valid.join(", ")
                     ));
                 }
@@ -985,7 +992,8 @@ fn is_known_pass_option_alias(pass_name: &str, key: &str) -> bool {
         "verify-equiv" => key == "tolerance",
         "bisect-passes" => key == "bisect",
         "sanitize-numerics" => matches!(key, "all" | "stride"),
-        "specialize-shapes" => matches!(key, "prune_ratio" | "size"),
+        "specialize-shapes" => matches!(key, "?" | "prune_ratio" | "size"),
+        "O3" => key == "?",
         "offload-activations" => key == "min_distance",
         "shard-distributed" => matches!(
             key,

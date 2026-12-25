@@ -1805,3 +1805,128 @@ module @xss_diff {
     assert!(empty_html.contains("FRAMES.length > 0"));
     assert!(empty_html.contains("No timeline frames."));
 }
+
+#[test]
+fn test_strict_pass_option_parsing_and_dim_bindings() {
+    let reg = PassRegistry::with_builtin_passes();
+
+    // Invalid numeric values in family, leaf, and lowering passes
+    for (spec, expected_pass, expected_key) in [
+        ("quantize(bits=four)", "quantize", "bits"),
+        (
+            "quantize(salient_ratio=not_a_float)",
+            "quantize",
+            "salient_ratio",
+        ),
+        ("quantize-weights(bits=999)", "quantize-weights", "bits"),
+        ("tile-loops(tile_m=abc)", "tile-loops", "tile_m"),
+        (
+            "schedule-loops(mma_tile=16xabcx16)",
+            "schedule-loops",
+            "mma_tile",
+        ),
+        (
+            "lower-tensor-cores(mma_tile=16x16)",
+            "lower-tensor-cores",
+            "mma_tile",
+        ),
+        ("specialize-shapes(batch=abc)", "specialize-shapes", "batch"),
+        (
+            "specialize-shapes(dim.B=four)",
+            "specialize-shapes",
+            "dim.B",
+        ),
+        ("O3(default=abc)", "O3", "default"),
+        ("O3(dim.B=four)", "O3", "dim.B"),
+    ] {
+        let err = PassManager::from_pipeline_str(&reg, spec)
+            .err()
+            .unwrap_or_else(|| panic!("expected error for `{spec}`"))
+            .to_string();
+        assert!(
+            err.contains(expected_pass) && err.contains(expected_key),
+            "unexpected error for `{spec}`: {err}"
+        );
+    }
+
+    // Invalid boolean values must not fall back to defaults
+    for (spec, expected_pass, expected_key) in [
+        ("quantize(awq_salient=flase)", "quantize", "awq_salient"),
+        ("dce(symbols=maybe)", "dce", "symbols"),
+        ("cse(gvn=nope)", "cse", "gvn"),
+        (
+            "canonicalize(min_memory=flase)",
+            "canonicalize",
+            "min_memory",
+        ),
+        ("sanitize-numerics(all=invalid)", "sanitize-numerics", "all"),
+        ("permute-loops(collapse=tru)", "permute-loops", "collapse"),
+    ] {
+        let err = PassManager::from_pipeline_str(&reg, spec)
+            .err()
+            .unwrap_or_else(|| panic!("expected bool error for `{spec}`"))
+            .to_string();
+        assert!(
+            err.contains(expected_pass) && err.contains(expected_key),
+            "unexpected bool error for `{spec}`: {err}"
+        );
+    }
+
+    // Invalid enum value for lower-mixed-precision
+    let bad_mp = PassManager::from_pipeline_str(&reg, "lower-mixed-precision(dtype=fp8)")
+        .err()
+        .expect("invalid mixed precision dtype")
+        .to_string();
+    assert!(bad_mp.contains("lower-mixed-precision") && bad_mp.contains("dtype"));
+
+    // Arbitrary integer keys on O3 and specialize-shapes must fail without dim. prefix
+    for spec in [
+        "O3(bits=8)",
+        "O3(B=4)",
+        "specialize-shapes(bits=8)",
+        "O3(dim.=4)",
+    ] {
+        let err = PassManager::from_pipeline_str(&reg, spec)
+            .err()
+            .unwrap_or_else(|| panic!("expected unrecognized option for `{spec}`"))
+            .to_string();
+        assert!(
+            err.contains("unrecognized option"),
+            "unexpected error for `{spec}`: {err}"
+        );
+    }
+
+    // Valid booleans (true/false/1/0/yes/no, case-insensitive) and dim.<name>=<int> succeed
+    for spec in [
+        "quantize(bits=4,awq_salient=YES,mxfp8=NO)",
+        "dce(symbols=0)",
+        "cse(gvn=false,licm=true,hoist=1)",
+        "O3(default=2,dim.B=4,dim.T=16)",
+        "specialize-shapes(default=1,dim.B=8)",
+        "lower-mixed-precision(dtype=BF16)",
+        "schedule-loops(tile=16x16x16)",
+        "schedule-loops(tile=32)",
+    ] {
+        PassManager::from_pipeline_str(&reg, spec)
+            .unwrap_or_else(|e| panic!("expected `{spec}` to succeed, got: {e}"));
+    }
+
+    // Co-supplied aliases report a conflict error instead of unrecognized option
+    let alias_err = PassManager::from_pipeline_str(&reg, "cse(hoist_constants=true,hoist=true)")
+        .err()
+        .expect("co-supplied aliases must fail");
+    let alias_msg = format!("{alias_err:#}");
+    assert!(
+        alias_msg.contains("conflicting option aliases"),
+        "expected alias conflict message, got: {alias_msg}"
+    );
+
+    // Non-positive symbolic dim bindings must fail
+    let dim_err = PassManager::from_pipeline_str(&reg, "specialize-shapes(dim.B=0)")
+        .err()
+        .expect("dim.B=0 must fail");
+    assert!(
+        format!("{dim_err:#}").contains("must be positive"),
+        "expected positive dim error, got: {dim_err:#}"
+    );
+}

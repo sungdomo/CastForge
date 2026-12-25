@@ -80,7 +80,8 @@ Optional pure-Rust KV-cache codecs and AEAD/HKDF framing utilities live in `cast
 
 ### Composite Pass
 - **`specialize-shapes` (`SpecializeShapesPass` — `specialize.rs`)**
-  - *Options*: `B=val,S=val,default=val`, `batch=N`, `buckets=1;4;8`, `token_prune_ratio=0.5`
+  - *Options*: `dim.B=val,dim.S=val,default=val`, `batch=N`, `buckets=1;4;8`,
+    `token_prune_ratio=0.5`
   - *Effect*: Binds symbolic/dynamic dimensions (`?` or `B`) to static integers, resizes batch
     dimensions across activations, emits multi-bucket shape-specialized dispatchers, and performs
     ToMe/FastV bipartite sequence token merging (`token_prune_ratio`).

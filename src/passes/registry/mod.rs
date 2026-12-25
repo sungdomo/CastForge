@@ -4,6 +4,7 @@ pub mod families;
 mod leaf;
 mod lowering;
 pub mod manager;
+pub mod options;
 pub mod presets;
 
 pub use manager::{
@@ -13,4 +14,5 @@ pub use manager::{
     PassTranslator, PipelineConfig, PipelineSettings, format_pass_timing_table,
     parse_pass_spec_item, pass_catalog, split_pipeline_spec,
 };
+pub use options::OptionParser;
 pub use presets::{OptO1Pass, OptO2Pass, OptO3Pass, OptimizeServingPass};
