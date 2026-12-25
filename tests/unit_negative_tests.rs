@@ -315,6 +315,11 @@ fn test_phase0_security_dos_and_escaping_hardening() {
     };
     let html = render_timeline_html(&[slash_frame]);
     assert!(html.contains("JSON.parse("));
+    assert!(html.contains("<meta name=\"viewport\""));
+    assert!(html.contains("@media"));
+    assert!(html.contains("grid-template-columns: 1fr"));
+    assert!(!html.contains("user-scalable=no"));
+    assert!(!html.contains("maximum-scale=1"));
     let empty_html = render_timeline_html(&[]);
     assert!(empty_html.contains("FRAMES.length > 0"));
 

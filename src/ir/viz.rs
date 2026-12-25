@@ -607,6 +607,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>CastForge — Interactive Pass Timeline & Graph Debugger</title>
 <style>
   :root {{
@@ -632,11 +633,19 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     border-bottom: 1px solid var(--border);
     padding: 12px 20px;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
   }}
-  header h1 {{ font-size: 16px; font-weight: 700; letter-spacing: 0.4px; color: var(--accent); }}
-  .controls {{ display: flex; align-items: center; gap: 12px; }}
+  header h1 {{
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    color: var(--accent);
+  }}
+  .controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
+  #stepIndicator {{ overflow-wrap: anywhere; }}
   button {{
     background: var(--panel);
     color: var(--text);
@@ -658,6 +667,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     border-right: 1px solid var(--border);
     overflow-y: auto;
     padding: 12px;
+    min-width: 0;
   }}
   .step-item {{
     padding: 10px 12px;
@@ -676,9 +686,18 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     font-size: 13px;
     font-weight: 600;
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
+    gap: 6px;
   }}
-  .badges {{ display: flex; gap: 6px; margin-top: 6px; font-size: 11px; color: var(--muted); }}
+  .badges {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--muted);
+  }}
   .badge {{ padding: 2px 6px; border-radius: 4px; background: #0f172a; }}
   .badge.changed {{ color: #4ade80; }}
   .canvas-pane {{
@@ -690,6 +709,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     flex-direction: column;
     align-items: center;
     padding: 24px;
+    min-width: 0;
   }}
   .code-pane {{
     background: #0b1120;
@@ -697,6 +717,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     display: flex;
     flex-direction: column;
     min-height: 0;
+    min-width: 0;
   }}
   .pane-header {{
     padding: 10px 14px;
@@ -711,6 +732,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     flex: 1;
     padding: 14px;
     overflow: auto;
+    max-width: 100%;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 12.5px;
     line-height: 1.55;
@@ -721,9 +743,11 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     font-size: 12.5px;
     background: var(--panel);
     min-height: 135px;
+    overflow-wrap: anywhere;
   }}
   .node-card {{
-    width: 280px;
+    width: 100%;
+    max-width: 280px;
     border-radius: 8px;
     padding: 10px 14px;
     margin: 6px 0;
@@ -748,7 +772,49 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     margin-top: 4px;
     word-break: break-all;
   }}
-  .edge-arrow {{ color: #64748b; font-size: 11px; font-family: monospace; margin: 2px 0; }}
+  .edge-arrow {{
+    color: #64748b;
+    font-size: 11px;
+    font-family: monospace;
+    margin: 2px 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }}
+  @media (max-width: 1024px) {{
+    .workspace {{
+      grid-template-columns: 220px 1fr 340px;
+    }}
+  }}
+  @media (max-width: 900px) {{
+    body {{
+      height: auto;
+      min-height: 100vh;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }}
+    header {{
+      padding: 10px 12px;
+    }}
+    .workspace {{
+      grid-template-columns: 1fr;
+    }}
+    .sidebar {{
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+      max-height: 240px;
+    }}
+    .canvas-pane {{
+      padding: 12px;
+    }}
+    .code-pane {{
+      border-left: none;
+      border-top: 1px solid var(--border);
+    }}
+    pre {{
+      max-height: 360px;
+    }}
+  }}
 </style>
 </head>
 <body>
