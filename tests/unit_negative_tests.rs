@@ -1815,8 +1815,11 @@ module @xss_diff {
         "CATEGORY_LABELS",
         "formatCategoryLabel",
         "<span class=\"node-cat\">${esc(formatCategoryLabel(n.category))}</span>",
+        "document.activeElement === prevBtn",
+        "document.activeElement === nextBtn",
         "prevBtn.disabled",
         "nextBtn.disabled",
+        "document.querySelector('#sidebarList .step-item.active')",
         "if (incoming.length > 0)",
     ] {
         assert!(html.contains(needle), "rendered HTML missing `{needle}`");
