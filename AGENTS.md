@@ -12,7 +12,8 @@ Defined in `Cargo.toml` (Rust edition 2024):
   utilities (`#![forbid(unsafe_code)]`).
 - `crates/castforge-capi` (`castforge-capi`): Standalone C-ABI shared/static library (`cdylib` /
   `staticlib`).
-- Excluded from workspace: `fuzz/` (separate `libfuzzer-sys` targets).
+- Excluded from workspace: `fuzz/` (standalone `libfuzzer-sys` workspace with its own
+  `fuzz/Cargo.lock`, checked on stable Rust via `./scripts/check.sh --full`).
 
 ## Local Verification Commands
 
@@ -24,12 +25,16 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 ./scripts/check.sh --fast
 
 # Full pre-push / CI gates: all --fast checks plus --no-default-features tests,
-# Clippy (-D warnings), Rustdoc (-D warnings), full workspace tests, and cargo-deny
+# Clippy (-D warnings), Rustdoc (-D warnings), full workspace tests,
+# fuzz/Cargo.toml fmt & compile checks, and cargo-deny
 ./scripts/check.sh --full
 
 # Build C-ABI library and verify Python wheel packaging in a clean venv
 cargo build --locked -p castforge-capi
 CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
+
+# Direct local compile check for all fuzz targets (stable Rust)
+cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
 ```
 
 Enable the tracked Git hooks once per clone:
