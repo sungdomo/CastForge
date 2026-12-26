@@ -1788,9 +1788,16 @@ module @xss_diff {
         "<main ",
         "<aside ",
         "<h2 class=\"pane-header\">",
+        "<div class=\"pane-header\">",
+        "<h2 id=\"mlirHeaderTitle\" class=\"pane-header-title\">MLIR IR Snapshot</h2>",
         "id=\"sidebarList\"",
         "id=\"canvasContent\"",
         "document.createElement('button')",
+        "document.createElement('h3')",
+        "legend.setAttribute('role', 'group')",
+        "section.setAttribute('aria-labelledby', headingId)",
+        "diffBtn.textContent = 'Show Diff'",
+        "diffBtn.setAttribute('aria-pressed', 'false')",
         "btn.type = 'button'",
         "card.type = 'button'",
         "hadSidebarFocus && activeBtn",
@@ -1798,7 +1805,10 @@ module @xss_diff {
         "id=\"inspector\" aria-live=\"polite\"",
         "--border-interactive: #64748b",
         "overflow-wrap: anywhere",
-        "<pre id=\"mlirCode\" tabindex=\"0\"></pre>",
+        concat!(
+            "<pre id=\"mlirCode\" tabindex=\"0\" ",
+            "role=\"region\" aria-labelledby=\"mlirHeaderTitle\"></pre>"
+        ),
         "active.id === 'mlirCode'",
         "aria-pressed",
         "prevBtn.disabled",
@@ -1807,6 +1817,14 @@ module @xss_diff {
     ] {
         assert!(html.contains(needle), "rendered HTML missing `{needle}`");
     }
+    assert!(
+        !html.contains("Show Snapshot"),
+        "diff toggle button must keep a stable label"
+    );
+    assert!(
+        !html.contains("Diff (Step 0)"),
+        "diff toggle button must keep a stable label on Step 0"
+    );
 
     // 4. Zero-frame timeline stays valid and safe
     let empty_html = render_timeline_html(&[]);

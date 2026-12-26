@@ -1237,6 +1237,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     flex-shrink: 0;
   }}
   .fn-header {{
+    margin: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1291,6 +1292,12 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     justify-content: space-between;
     gap: 8px;
     flex-shrink: 0;
+  }}
+  .pane-header-title {{
+    margin: 0;
+    font-size: inherit;
+    font-weight: inherit;
+    color: inherit;
   }}
   pre {{
     flex: 1;
@@ -1420,13 +1427,13 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     <div id="canvasContent"></div>
   </main>
   <aside class="code-pane" aria-label="IR and operation inspector">
-    <h2 class="pane-header">
-      <span id="mlirHeaderTitle">MLIR IR Snapshot</span>
+    <div class="pane-header">
+      <h2 id="mlirHeaderTitle" class="pane-header-title">MLIR IR Snapshot</h2>
       <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
         Show Diff
       </button>
-    </h2>
-    <pre id="mlirCode" tabindex="0"></pre>
+    </div>
+    <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
     <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
     <div id="arenaPanel" class="arena-panel"></div>
     <h2 class="pane-header">Selected Operation Inspector</h2>
@@ -1472,7 +1479,7 @@ function renderMlirPane(f) {{
   if (!hasDiff) {{
     diffBtn.disabled = true;
     diffBtn.setAttribute('aria-pressed', 'false');
-    diffBtn.textContent = 'Diff (Step 0)';
+    diffBtn.textContent = 'Show Diff';
     diffBtn.title = 'No previous pass step to diff against';
     titleEl.textContent = 'MLIR IR Snapshot';
     codeEl.textContent = f.mlir_text || '';
@@ -1480,10 +1487,10 @@ function renderMlirPane(f) {{
   }}
 
   diffBtn.disabled = false;
+  diffBtn.textContent = 'Show Diff';
   diffBtn.title = 'Toggle unified MLIR diff against previous pass step';
   if (showDiff) {{
     diffBtn.setAttribute('aria-pressed', 'true');
-    diffBtn.textContent = 'Show Snapshot';
     titleEl.textContent = 'MLIR Unified Diff';
     const lines = f.mlir_diff.split('\n');
     codeEl.innerHTML = lines.map(line => {{
@@ -1501,7 +1508,6 @@ function renderMlirPane(f) {{
     }}).join('');
   }} else {{
     diffBtn.setAttribute('aria-pressed', 'false');
-    diffBtn.textContent = 'Show Diff';
     titleEl.textContent = 'MLIR IR Snapshot';
     codeEl.textContent = f.mlir_text || '';
   }}
@@ -1537,6 +1543,7 @@ function selectNode(node, cardEl) {{
 function renderLegend() {{
   const legend = document.createElement('div');
   legend.className = 'legend';
+  legend.setAttribute('role', 'group');
   legend.setAttribute('aria-label', 'Operation category legend');
   legend.innerHTML = CATEGORIES.map(([cls, label]) => `
     <span class="legend-item">
@@ -1613,6 +1620,7 @@ function renderMain() {{
     prevBtn.disabled = true;
     nextBtn.disabled = true;
     diffBtn.disabled = true;
+    diffBtn.setAttribute('aria-pressed', 'false');
     document.getElementById('stepIndicator').textContent = 'No frames';
     document.getElementById('mlirCode').textContent = '';
     document.getElementById('arenaPanel').textContent = '';
@@ -1673,12 +1681,15 @@ function renderMain() {{
     grp.nodes.push(n);
   }});
 
-  groups.forEach(grp => {{
+  groups.forEach((grp, idx) => {{
+    const headingId = `fn-heading-${{idx}}`;
     const section = document.createElement('section');
     section.className = 'fn-section';
     section.setAttribute('data-function', grp.name);
+    section.setAttribute('aria-labelledby', headingId);
 
-    const hdr = document.createElement('div');
+    const hdr = document.createElement('h3');
+    hdr.id = headingId;
     hdr.className = 'fn-header';
     hdr.innerHTML = `
       <span>func.func @${{esc(grp.name)}}</span>
