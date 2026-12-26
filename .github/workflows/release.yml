@@ -49,7 +49,6 @@ jobs:
           cp README.md LICENSE-MIT LICENSE-APACHE dist/
           ARCHIVE="castforge-${RELEASE_TAG}-${{ matrix.target }}.tar.gz"
           tar -czf "$ARCHIVE" -C dist .
-          shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
       - name: Build Python wheel
         env:
           CASTFORGE_LIB_PATH: target/${{ matrix.target }}/release/${{ matrix.lib_name }}
@@ -57,9 +56,6 @@ jobs:
         run: |
           mkdir -p wheelhouse
           python3 -m pip wheel --no-build-isolation --no-deps bindings/python -w wheelhouse
-          for whl in wheelhouse/*.whl; do
-            shasum -a 256 "$whl" > "$whl.sha256"
-          done
       - name: Smoke test Python wheel
         run: |
           python3 -m venv /tmp/wheel-smoke
@@ -70,15 +66,37 @@ jobs:
             /tmp/wheel-smoke/bin/python -c \
               "from castforge import CastForge; cf = CastForge(); print(cf.version())"
           )
+      - name: Stage release artifacts and checksums
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          ARCHIVE="castforge-${RELEASE_TAG}-${{ matrix.target }}.tar.gz"
+          wheels=(wheelhouse/*.whl)
+          if [ ! -f "$ARCHIVE" ]; then
+            echo "Expected archive $ARCHIVE not found" >&2
+            exit 1
+          fi
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "Expected at least one .whl file in wheelhouse/" >&2
+            exit 1
+          fi
+          rm -rf release-assets
+          mkdir -p release-assets
+          cp "$ARCHIVE" release-assets/
+          cp "${wheels[@]}" release-assets/
+          (
+            cd release-assets
+            for asset in *.tar.gz *.whl; do
+              shasum -a 256 "$asset" > "${asset}.sha256"
+            done
+          )
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: |
-            castforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
-            castforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
-            wheelhouse/*.whl
-            wheelhouse/*.whl.sha256
+          path: release-assets
+          if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
@@ -109,6 +127,34 @@ jobs:
         with:
           merge-multiple: true
           path: artifacts
+      - name: Verify staged release artifacts and checksums
+        run: |
+          shopt -s nullglob
+          tarballs=(artifacts/*.tar.gz)
+          wheels=(artifacts/*.whl)
+          checksums=(artifacts/*.sha256)
+          if [ "${#tarballs[@]}" -eq 0 ]; then
+            echo "Expected at least one .tar.gz archive in artifacts/" >&2
+            exit 1
+          fi
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "Expected at least one .whl package in artifacts/" >&2
+            exit 1
+          fi
+          if [ "${#checksums[@]}" -eq 0 ]; then
+            echo "Expected .sha256 checksum files in artifacts/" >&2
+            exit 1
+          fi
+          for asset in "${tarballs[@]}" "${wheels[@]}"; do
+            if [ ! -f "${asset}.sha256" ]; then
+              echo "Missing checksum file: ${asset}.sha256" >&2
+              exit 1
+            fi
+          done
+          (
+            cd artifacts
+            shasum -a 256 -c *.sha256
+          )
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
@@ -118,6 +164,7 @@ jobs:
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             artifacts/*.tar.gz
             artifacts/*.tar.gz.sha256
@@ -144,8 +191,14 @@ jobs:
           path: artifacts
       - name: Collect wheels
         run: |
+          shopt -s nullglob
+          wheels=(artifacts/*.whl)
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "Expected at least one .whl package in artifacts/" >&2
+            exit 1
+          fi
           mkdir -p dist
-          cp artifacts/*.whl dist/
+          cp "${wheels[@]}" dist/
       - name: Publish to PyPI via Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
