@@ -19,7 +19,8 @@ Defined in `Cargo.toml` (Rust edition 2024):
 Run the shared check script (also invoked by `.githooks/` and `.github/workflows/ci.yml`):
 
 ```sh
-# Fast pre-commit gates: fmt, 100-column line limit, zero .unwrap() in workspace src/
+# Fast pre-commit gates: fmt, 100-column line limit, zero .unwrap() in workspace src/,
+# mod.rs hygiene, and GitHub Actions SHA pinning
 ./scripts/check.sh --fast
 
 # Full pre-push / CI gates: all --fast checks plus --no-default-features tests,
@@ -55,6 +56,10 @@ cargo deny check --all-features --locked
 - **Module Hygiene (`mod.rs` Export-Only)**: All `mod.rs` files must contain only module
   declarations (`pub mod ...;`) and re-exports (`pub use ...;`), with no inline implementation
   logic.
+- **Workflow Action SHA Pinning**: Every external `uses:` reference in `.github/workflows/*.yml`
+  must be pinned to a full 40-character commit SHA with a concise inline version comment (keeping
+  each line `<= 100` characters). Enforced by `./scripts/check.sh --fast` and kept current via
+  `.github/dependabot.yml`.
 - **Workspace Lints**: `unsafe_op_in_unsafe_fn`, `clippy::dbg_macro`, `clippy::redundant_clone`,
   `clippy::todo`, and `clippy::unimplemented` are enabled at workspace level and treated as errors
   under Clippy (`-D warnings`).
