@@ -26,7 +26,8 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 
 # Full pre-push / CI gates: all --fast checks plus --no-default-features tests,
 # Clippy (-D warnings), Rustdoc (-D warnings), full workspace tests,
-# fuzz/Cargo.toml fmt & compile checks, and cargo-deny
+# fuzz/Cargo.toml fmt & compile checks, cargo-deny, and Python lint/format/typecheck
+# (ruff, mypy) when installed
 ./scripts/check.sh --full
 
 # Build C-ABI library and verify Python wheel packaging in a clean venv
@@ -54,6 +55,26 @@ warning if it is missing. To run it directly:
 
 ```sh
 cargo deny check --all-features --locked
+```
+
+### Python Static Analysis (`ruff` & `mypy`)
+
+CI runs Python linting, formatting, and strict typechecking in the `python-lint` job against
+`bindings/python/pyproject.toml`. `./scripts/check.sh --full` runs them automatically when `ruff`
+and `mypy` are installed, warns if either is missing, and skips them with `--skip-python`.
+
+Install the pinned tools:
+
+```sh
+python3 -m pip install ruff==0.17.6 mypy==2.4.1
+```
+
+To run the exact CI commands directly:
+
+```sh
+ruff check bindings/python/
+ruff format --check bindings/python/
+mypy --config-file bindings/python/pyproject.toml --strict bindings/python/
 ```
 
 ## Repository Coding Rules

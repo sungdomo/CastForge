@@ -3,19 +3,22 @@ set -eu
 
 usage() {
   cat <<'EOF' >&2
-Usage: scripts/check.sh [--fast | --full] [--skip-deny]
+Usage: scripts/check.sh [--fast | --full] [--skip-deny] [--skip-python]
 
 Modes:
-  --fast       Run formatting, 100-column line limit, zero-.unwrap(), mod.rs
-               hygiene, and GitHub Actions SHA-pinning checks.
-  --full       Run all --fast checks plus workspace tests, Clippy, Rustdoc, fuzz
-               target checks, and cargo-deny when installed (default).
-  --skip-deny  Skip the cargo-deny check (e.g., when CI runs it in a separate job).
+  --fast         Run formatting, 100-column line limit, zero-.unwrap(), mod.rs
+                 hygiene, and GitHub Actions SHA-pinning checks.
+  --full         Run all --fast checks plus workspace tests, Clippy, Rustdoc,
+                 fuzz target checks, cargo-deny, and Python lint/format/typecheck
+                 when installed (default).
+  --skip-deny    Skip the cargo-deny check (e.g., when CI runs it in a separate job).
+  --skip-python  Skip Python ruff/mypy checks (e.g., when CI runs them in a separate job).
 EOF
 }
 
 mode="full"
 skip_deny=0
+skip_python=0
 for arg in "$@"; do
   case "$arg" in
     --fast)
@@ -26,6 +29,9 @@ for arg in "$@"; do
       ;;
     --skip-deny)
       skip_deny=1
+      ;;
+    --skip-python)
+      skip_python=1
       ;;
     -h|--help)
       usage
@@ -143,5 +149,25 @@ if [ "$skip_deny" -eq 0 ]; then
   else
     echo "WARNING: cargo-deny is not installed; skipping cargo deny check." >&2
     echo "Install with: cargo install --locked cargo-deny" >&2
+  fi
+fi
+
+if [ "$skip_python" -eq 0 ]; then
+  if command -v ruff >/dev/null 2>&1; then
+    echo "==> Running ruff check"
+    ruff check bindings/python/
+    echo "==> Checking Python formatting (ruff)"
+    ruff format --check bindings/python/
+  else
+    echo "WARNING: ruff is not installed; skipping Python lint and format checks." >&2
+    echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
+  fi
+
+  if command -v mypy >/dev/null 2>&1; then
+    echo "==> Running mypy typecheck"
+    mypy --config-file bindings/python/pyproject.toml --strict bindings/python/
+  else
+    echo "WARNING: mypy is not installed; skipping Python typecheck." >&2
+    echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
   fi
 fi

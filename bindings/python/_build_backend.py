@@ -7,6 +7,7 @@ import hashlib
 import os
 import platform
 import re
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -18,8 +19,8 @@ PKG_NAME = "castforge"
 
 def _read_project_meta() -> Dict[str, str]:
     text = (PKG_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    try:
-        import tomllib  # Python 3.11+
+    if sys.version_info >= (3, 11):
+        import tomllib
 
         project = tomllib.loads(text).get("project", {})
         return {
@@ -27,15 +28,14 @@ def _read_project_meta() -> Dict[str, str]:
             for key in ("name", "version", "description", "requires-python")
             if key in project
         }
-    except ModuleNotFoundError:
-        proj_match = re.search(r"^\[project\]\s*(.*?)(?=^\[|\Z)", text, re.MULTILINE | re.DOTALL)
-        section = proj_match.group(1) if proj_match else text
-        meta: Dict[str, str] = {}
-        for key in ("name", "version", "description", "requires-python"):
-            match = re.search(rf'^{key}\s*=\s*"([^"]+)"', section, re.MULTILINE)
-            if match:
-                meta[key] = match.group(1)
-        return meta
+    proj_match = re.search(r"^\[project\]\s*(.*?)(?=^\[|\Z)", text, re.MULTILINE | re.DOTALL)
+    section = proj_match.group(1) if proj_match else text
+    meta: Dict[str, str] = {}
+    for key in ("name", "version", "description", "requires-python"):
+        match = re.search(rf'^{key}\s*=\s*"([^"]+)"', section, re.MULTILINE)
+        if match:
+            meta[key] = match.group(1)
+    return meta
 
 
 def _default_lib_name() -> str:
@@ -57,9 +57,7 @@ def _default_platform_tag() -> str:
         if machine in ("arm64", "aarch64"):
             return "linux_aarch64"
         return f"linux_{machine}"
-    raise RuntimeError(
-        f"Unsupported wheel build host `{sys_name}`; CastForge supports Linux only"
-    )
+    raise RuntimeError(f"Unsupported wheel build host `{sys_name}`; CastForge supports Linux only")
 
 
 def _find_native_library() -> Optional[Path]:
