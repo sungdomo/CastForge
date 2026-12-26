@@ -77,6 +77,31 @@ ruff format --check bindings/python/
 mypy --config-file bindings/python/pyproject.toml --strict bindings/python/
 ```
 
+### Workspace Coverage (`cargo-llvm-cov`)
+
+CI enforces a `75%` minimum workspace line coverage threshold across all features in the
+`Workspace Coverage Summary` job and uploads `lcov.info` as an artifact. Install the prerequisites
+once:
+
+```sh
+rustup component add llvm-tools-preview
+cargo install --locked cargo-llvm-cov
+```
+
+To run the matching local coverage check with the threshold gate:
+
+```sh
+cargo llvm-cov --workspace --all-features --locked --summary-only --fail-under-lines 75
+```
+
+To also export `lcov.info` from the same instrumented test run without running tests twice:
+
+```sh
+cargo llvm-cov --no-report --workspace --all-features --locked
+cargo llvm-cov report --workspace --lcov --output-path lcov.info
+cargo llvm-cov report --workspace --summary-only --fail-under-lines 75
+```
+
 ## Repository Coding Rules
 
 - **100-Column Line Limit**: Every tracked file (Rust, Markdown, YAML, TOML, shell, etc.) must
