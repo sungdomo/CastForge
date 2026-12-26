@@ -8,8 +8,8 @@ Usage: scripts/check.sh [--fast | --full] [--skip-deny]
 Modes:
   --fast       Run formatting, 100-column line limit, zero-.unwrap(), mod.rs
                hygiene, and GitHub Actions SHA-pinning checks.
-  --full       Run all --fast checks plus workspace tests, Clippy, Rustdoc, and
-               cargo-deny when installed (default).
+  --full       Run all --fast checks plus workspace tests, Clippy, Rustdoc, fuzz
+               target checks, and cargo-deny when installed (default).
   --skip-deny  Skip the cargo-deny check (e.g., when CI runs it in a separate job).
 EOF
 }
@@ -129,6 +129,12 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --locked --no-de
 
 echo "==> Running workspace test suite"
 cargo test --workspace --all-features --locked
+
+echo "==> Checking fuzz target formatting"
+cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+
+echo "==> Checking fuzz targets compile"
+cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
 
 if [ "$skip_deny" -eq 0 ]; then
   if command -v cargo-deny >/dev/null 2>&1; then

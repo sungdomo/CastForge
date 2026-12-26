@@ -30,3 +30,5 @@ doc = false
 name = "import_safetensors"
 path = "fuzz_targets/import_safetensors.rs"
 doc = false
+
+[workspace]
