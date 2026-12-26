@@ -102,6 +102,20 @@ cargo llvm-cov report --workspace --lcov --output-path lcov.info
 cargo llvm-cov report --workspace --summary-only --fail-under-lines 75
 ```
 
+### Release Preflight Checks
+
+Before pushing a release tag (`vX.Y.Z`), verify that the tag matches the workspace version, all
+workspace member manifests, internal crate dependency pins, and `bindings/python/pyproject.toml`,
+and run the release test suite (matching `.github/workflows/release.yml`):
+
+```sh
+# Verify release tag against all workspace manifests and Python package metadata
+./scripts/verify-release-version.sh v1.0.0
+
+# Run the full workspace test suite in release mode
+cargo test --locked --release --workspace --all-features
+```
+
 ## Repository Coding Rules
 
 - **100-Column Line Limit**: Every tracked file (Rust, Markdown, YAML, TOML, shell, etc.) must
