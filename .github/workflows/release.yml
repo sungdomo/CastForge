@@ -50,23 +50,12 @@ jobs:
           cp README.md LICENSE-MIT LICENSE-APACHE dist/
           ARCHIVE="castforge-${RELEASE_TAG}-${{ matrix.target }}.tar.gz"
           tar -czf "$ARCHIVE" -C dist .
-      - name: Build Python wheel
+      - name: Build and verify Python wheel
         env:
           CASTFORGE_LIB_PATH: target/${{ matrix.target }}/release/${{ matrix.lib_name }}
           CASTFORGE_WHEEL_PLAT_NAME: ${{ matrix.wheel_plat }}
         run: |
-          mkdir -p wheelhouse
-          python3 -m pip wheel --no-build-isolation --no-deps bindings/python -w wheelhouse
-      - name: Smoke test Python wheel
-        run: |
-          python3 -m venv /tmp/wheel-smoke
-          /tmp/wheel-smoke/bin/pip install --no-deps wheelhouse/*.whl
-          (
-            cd /tmp
-            unset CASTFORGE_LIB_PATH
-            /tmp/wheel-smoke/bin/python -c \
-              "from castforge import CastForge; cf = CastForge(); print(cf.version())"
-          )
+          ./scripts/verify_python_wheel.sh --wheel-dir wheelhouse
       - name: Stage release artifacts and checksums
         env:
           RELEASE_TAG: ${{ github.ref_name }}
