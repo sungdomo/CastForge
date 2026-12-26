@@ -6,8 +6,8 @@ usage() {
 Usage: scripts/check.sh [--fast | --full] [--skip-deny]
 
 Modes:
-  --fast       Run formatting, 100-column line limit, zero-.unwrap(), and mod.rs
-               hygiene checks.
+  --fast       Run formatting, 100-column line limit, zero-.unwrap(), mod.rs
+               hygiene, and GitHub Actions SHA-pinning checks.
   --full       Run all --fast checks plus workspace tests, Clippy, Rustdoc, and
                cargo-deny when installed (default).
   --skip-deny  Skip the cargo-deny check (e.g., when CI runs it in a separate job).
@@ -84,6 +84,31 @@ git ls-files -z ':(glob)**/mod.rs' | xargs -0 awk '
         line ~ /^mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*\{/) {
       print FILENAME ":" FNR ":" $0
       bad = 1
+    }
+  }
+  END { exit bad }
+'
+
+echo "==> Checking GitHub Actions SHA pinning"
+git ls-files -z '.github/workflows/*.yml' '.github/workflows/*.yaml' | xargs -0 awk '
+  BEGIN { bad = 0 }
+  {
+    line = $0
+    sub(/\r$/, "", line)
+    if (line ~ /^[[:space:]]*#/) next
+    if (line ~ /^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*/) {
+      val = line
+      sub(/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*/, "", val)
+      sub(/[[:space:]]+#.*$/, "", val)
+      sub(/[[:space:]]+$/, "", val)
+      gsub(/^["'\'']|["'\'']$/, "", val)
+      if (val ~ /^\.\//) next
+      at = index(val, "@")
+      ref = (at > 0) ? substr(val, at + 1) : ""
+      if (length(ref) != 40 || ref !~ /^[0-9a-fA-F]+$/) {
+        print FILENAME ":" FNR ":" $0
+        bad = 1
+      }
     }
   }
   END { exit bad }
