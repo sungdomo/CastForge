@@ -4,18 +4,18 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 # Allow running directly from the repository without pre-installing the wheel.
 _PY_ROOT = Path(__file__).resolve().parents[1]
 if str(_PY_ROOT) not in sys.path:
     sys.path.append(str(_PY_ROOT))
 
-from castforge import CastForge, CastForgeError, SUPPORTED_ABI_VERSION, TargetConfig  # noqa: E402
+from castforge import SUPPORTED_ABI_VERSION, CastForge, CastForgeError, TargetConfig  # noqa: E402
 
 GEMM_MLIR = """\
 module @gemm_mod {
@@ -60,6 +60,8 @@ def _find_cli_binary() -> Path | None:
 
 
 class CastForgeSdkTests(unittest.TestCase):
+    cf: CastForge
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.cf = CastForge()

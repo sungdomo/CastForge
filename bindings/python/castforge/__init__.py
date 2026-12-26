@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
-from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
 import platform
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SUPPORTED_ABI_VERSION: int = 1
@@ -75,9 +75,7 @@ class TargetConfig:
 def _default_lib_name() -> str:
     sys_name = platform.system().lower()
     if sys_name != "linux":
-        raise CastForgeError(
-            f"Unsupported host `{sys_name}`; CastForge supports Linux only."
-        )
+        raise CastForgeError(f"Unsupported host `{sys_name}`; CastForge supports Linux only.")
     return "libcastforge.so"
 
 
@@ -272,9 +270,7 @@ class CastForge:
         finally:
             self._free_ptr(ptr)
 
-    def optimize(
-        self, mlir_source: str, pipeline: str = "O2"
-    ) -> Tuple[str, List[Dict[str, Any]]]:
+    def optimize(self, mlir_source: str, pipeline: str = "O2") -> Tuple[str, List[Dict[str, Any]]]:
         """Optimize `mlir_source` with `pipeline` and return `(optimized_mlir, telemetry)`."""
         src_bytes = self._encode_c_str(mlir_source, "mlir_source")
         pipe_bytes = self._encode_c_str(pipeline, "pipeline")
@@ -327,9 +323,7 @@ class CastForge:
                 )
                 if rc != 0:
                     err_msg = self._take_string(out_err)
-                    raise CastForgeError(
-                        err_msg or f"castforge_compile_mlir failed (rc={rc})"
-                    )
+                    raise CastForgeError(err_msg or f"castforge_compile_mlir failed (rc={rc})")
                 return self._take_string(out_code)
             finally:
                 self._free_ptr(out_code)
@@ -343,9 +337,7 @@ class CastForge:
         if arch is not None:
             cfg_dict["arch"] = arch
 
-        cfg_bytes = (
-            self._encode_c_str(json.dumps(cfg_dict), "config") if cfg_dict else None
-        )
+        cfg_bytes = self._encode_c_str(json.dumps(cfg_dict), "config") if cfg_dict else None
         weights_bytes = self._encode_optional_c_str(weights_path, "weights_path")
         try:
             rc = self._lib.castforge_compile_mlir_with_config(

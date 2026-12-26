@@ -19,7 +19,7 @@ You can also run the shared check script manually at any time:
 
 ```sh
 ./scripts/check.sh --fast   # fmt, 100-column limit, zero .unwrap()
-./scripts/check.sh --full   # all --fast checks + tests, Clippy, Rustdoc, cargo-deny
+./scripts/check.sh --full   # all --fast checks + tests, Clippy, Rustdoc, cargo-deny, ruff/mypy
 ```
 
 ### Required Quality Gates
@@ -47,6 +47,13 @@ Every pull request is validated against strict repository checks:
    `cargo deny check --all-features --locked` must pass against `deny.toml`.
 9. **Module Hygiene**: All `mod.rs` files must contain only module declarations (`pub mod ...;`)
    and re-exports (`pub use ...;`), with no inline implementation logic.
+10. **Python Lint, Format & Typecheck** (when `ruff` and `mypy` are installed, and enforced in CI):
+    Install with `python3 -m pip install ruff==0.17.6 mypy==2.4.1`, then run:
+    ```sh
+    ruff check bindings/python/
+    ruff format --check bindings/python/
+    mypy --config-file bindings/python/pyproject.toml --strict bindings/python/
+    ```
 
 ## Adding a New Optimization Pass
 
