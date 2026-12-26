@@ -26,6 +26,10 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 # Full pre-push / CI gates: all --fast checks plus --no-default-features tests,
 # Clippy (-D warnings), Rustdoc (-D warnings), full workspace tests, and cargo-deny
 ./scripts/check.sh --full
+
+# Build C-ABI library and verify Python wheel packaging in a clean venv
+cargo build --locked -p castforge-capi
+CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 ```
 
 Enable the tracked Git hooks once per clone:
