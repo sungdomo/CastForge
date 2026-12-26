@@ -36,38 +36,10 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - name: Run workspace checks
-        run: ./scripts/check.sh --full --skip-deny --skip-python
-      - name: Check showcase HTML trace freshness
-        run: |
-          cargo run --locked --bin castforge -- viz examples/weight_surgery.mlir \
-            -p "merge-weights(method=slerp,t=0.5),quantize(bits=8)" \
-            --format html -o /tmp/weight_surgery_trace.html
-          diff -u examples/weight_surgery_trace.html /tmp/weight_surgery_trace.html
-      - name: Smoke test C header, C FFI, and Python SDK
-        run: |
-          cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
-          cargo build --locked -p castforge-capi
-          CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
-          CASTFORGE_LIB_PATH=target/debug/libcastforge.so python3 -c "
-          import sys
-          sys.path.insert(0, 'bindings/python')
-          from castforge import CastForge
-          cf = CastForge()
-          assert cf.abi_version() == 1
-          src = (
-              'module @m {\n'
-              '  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n'
-              '    func.return %x : tensor<4xf32>\n'
-              '  }\n'
-              '}\n'
-          )
-          opt_mlir, tel = cf.optimize(src, 'O1')
-          assert 'func.func @f' in opt_mlir
-          assert 'void f(' in cf.compile(src, 'c', 'O1')
-          "
-          CASTFORGE_LIB_PATH=target/debug/libcastforge.so \
-            python3 -m unittest discover -s bindings/python/tests -v
+      - name: Run workspace, trace, C99, and Python SDK checks
+        run: ./scripts/check.sh --full --skip-deny --skip-wgsl --skip-python
+      - name: Verify Python wheel packaging
+        run: CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 
   python-lint:
     name: Python Lint, Format & Typecheck
@@ -113,31 +85,7 @@ jobs:
       - name: Install naga-cli
         run: cargo install --locked naga-cli
       - name: Emit and validate WGSL shaders
-        run: |
-          cargo run --locked --bin castforge -- \
-            codegen examples/llama_block.mlir -t wgsl -o /tmp/llama.wgsl
-          naga /tmp/llama.wgsl
-          cargo run --locked --bin castforge -- \
-            opt examples/llama_block.mlir -p O3 -o /tmp/llama_o3.mlir
-          cargo run --locked --bin castforge -- \
-            codegen /tmp/llama_o3.mlir -t wgsl -o /tmp/llama_o3.wgsl
-          naga /tmp/llama_o3.wgsl
-          cargo run --locked --bin castforge -- \
-            opt examples/transformer_rmsnorm.mlir -p O3 -o /tmp/rmsnorm_o3.mlir
-          cargo run --locked --bin castforge -- \
-            codegen /tmp/rmsnorm_o3.mlir -t wgsl -o /tmp/rmsnorm_o3.wgsl
-          naga /tmp/rmsnorm_o3.wgsl
-          cat <<'EOF' > /tmp/i32_add.mlir
-          module @i32_add {
-            func.func @forward(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> {
-              %c = stablehlo.add %a, %b : tensor<4xi32>
-              func.return %c : tensor<4xi32>
-            }
-          }
-          EOF
-          cargo run --locked --bin castforge -- \
-            codegen /tmp/i32_add.mlir -t wgsl -o /tmp/i32_add.wgsl
-          naga /tmp/i32_add.wgsl
+        run: ./scripts/check.sh --wgsl-only
 
   coverage:
     name: Workspace Coverage Summary

@@ -24,11 +24,20 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 # mod.rs hygiene, and GitHub Actions SHA pinning
 ./scripts/check.sh --fast
 
-# Full pre-push / CI gates: all --fast checks plus --no-default-features tests,
-# Clippy (-D warnings), Rustdoc (-D warnings), full workspace tests,
-# fuzz/Cargo.toml fmt & compile checks, cargo-deny, and Python lint/format/typecheck
-# (ruff, mypy) when installed
+# Full pre-push / CI gates: all --fast checks plus --no-default-features tests, Clippy
+# (-D warnings), Rustdoc (-D warnings), workspace tests, fuzz/Cargo.toml fmt & compile checks,
+# showcase HTML trace freshness, C99 header lint, C FFI build, Python SDK tests, and optional
+# cargo-deny, ruff/mypy, and naga WGSL shader validation
 ./scripts/check.sh --full
+
+# Fail if optional tools (cargo-deny, ruff, mypy, naga) are missing
+./scripts/check.sh --full --strict
+
+# Run only the four WGSL shader emission and naga validation checks (requires naga)
+./scripts/check.sh --wgsl-only
+
+# CI-equivalent check job (skips tools run in dedicated CI jobs)
+./scripts/check.sh --full --skip-deny --skip-wgsl --skip-python
 
 # Build C-ABI library and verify Python wheel packaging in a clean venv
 cargo build --locked -p castforge-capi
@@ -47,15 +56,15 @@ git config core.hooksPath .githooks
 - `.githooks/pre-commit` runs `./scripts/check.sh --fast`.
 - `.githooks/pre-push` runs `./scripts/check.sh --full`.
 
-### Dependency & License Policy (`cargo-deny`)
+### Optional Tools & Separate CI Jobs (`cargo-deny`, `naga`)
 
-CI runs `cargo deny check --all-features --locked` against `deny.toml` in the `deny` job.
-`./scripts/check.sh --full` runs it automatically when `cargo-deny` is installed, and prints a
-warning if it is missing. To run it directly:
-
-```sh
-cargo deny check --all-features --locked
-```
+- **`cargo-deny` (`deny` job)**: CI runs `cargo deny check --all-features --locked` against
+  `deny.toml`. `./scripts/check.sh --full` runs it automatically when `cargo-deny` is installed,
+  warns if it is missing, and fails when `--strict` is set.
+- **`naga` (`wgsl-validate` job)**: CI installs `naga-cli` and runs
+  `./scripts/check.sh --wgsl-only`. `./scripts/check.sh --full` runs the four WGSL validation
+  checks when `naga` is installed, warns if it is missing, and fails when `--strict` or
+  `--wgsl-only` is set.
 
 ### Python Static Analysis (`ruff` & `mypy`)
 

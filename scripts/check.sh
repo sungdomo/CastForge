@@ -3,22 +3,33 @@ set -eu
 
 usage() {
   cat <<'EOF' >&2
-Usage: scripts/check.sh [--fast | --full] [--skip-deny] [--skip-python]
+Usage: scripts/check.sh [--fast | --full | --wgsl-only] [--skip-deny] [--skip-wgsl]
+                        [--skip-python] [--strict]
 
 Modes:
   --fast         Run formatting, 100-column line limit, zero-.unwrap(), mod.rs
                  hygiene, and GitHub Actions SHA-pinning checks.
   --full         Run all --fast checks plus workspace tests, Clippy, Rustdoc,
-                 fuzz target checks, cargo-deny, and Python lint/format/typecheck
-                 when installed (default).
-  --skip-deny    Skip the cargo-deny check (e.g., when CI runs it in a separate job).
-  --skip-python  Skip Python ruff/mypy checks (e.g., when CI runs them in a separate job).
+                 fuzz target checks, showcase HTML trace freshness, C99 header
+                 lint, C FFI/Python SDK tests, and optional cargo-deny, ruff,
+                 mypy, and naga WGSL validation (default).
+  --wgsl-only    Emit and validate all four WGSL shaders with naga (fails if
+                 naga is missing).
+
+Options:
+  --skip-deny    Skip the cargo-deny check (e.g., when CI runs it separately).
+  --skip-wgsl    Skip the naga WGSL shader validation check in --full mode.
+  --skip-python  Skip Python ruff/mypy checks in --full mode.
+  --strict       Fail instead of warning when optional tools (cargo-deny, ruff,
+                 mypy, naga) are not installed.
 EOF
 }
 
 mode="full"
 skip_deny=0
 skip_python=0
+skip_wgsl=0
+strict=0
 for arg in "$@"; do
   case "$arg" in
     --fast)
@@ -27,11 +38,20 @@ for arg in "$@"; do
     --full)
       mode="full"
       ;;
+    --wgsl-only)
+      mode="wgsl-only"
+      ;;
     --skip-deny)
       skip_deny=1
       ;;
     --skip-python)
       skip_python=1
+      ;;
+    --skip-wgsl)
+      skip_wgsl=1
+      ;;
+    --strict)
+      strict=1
       ;;
     -h|--help)
       usage
@@ -48,17 +68,84 @@ done
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo_root"
 
+tmp_dir=""
+cleanup() {
+  if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
+    rm -rf "$tmp_dir"
+  fi
+}
+trap cleanup EXIT HUP INT TERM
+
+ensure_tmp_dir() {
+  if [ -z "$tmp_dir" ]; then
+    tmp_base="${TMPDIR:-/tmp}"
+    tmp_dir=$(mktemp -d "${tmp_base%/}/castforge-check.XXXXXX")
+  fi
+}
+
+run_wgsl_validation() {
+  if ! command -v naga >/dev/null 2>&1; then
+    if [ "$mode" = "wgsl-only" ] || [ "$strict" -eq 1 ]; then
+      echo "ERROR: naga is not installed; WGSL shader validation is required." >&2
+      echo "Install with: cargo install --locked naga-cli" >&2
+      exit 1
+    fi
+    echo "WARNING: naga is not installed; skipping WGSL shader validation." >&2
+    echo "Install with: cargo install --locked naga-cli" >&2
+    return 0
+  fi
+
+  ensure_tmp_dir
+  echo "==> Emitting and validating WGSL shaders (naga)"
+  cargo run --locked --bin castforge -- \
+    codegen examples/llama_block.mlir -t wgsl -o "$tmp_dir/llama.wgsl"
+  naga "$tmp_dir/llama.wgsl"
+
+  cargo run --locked --bin castforge -- \
+    opt examples/llama_block.mlir -p O3 -o "$tmp_dir/llama_o3.mlir"
+  cargo run --locked --bin castforge -- \
+    codegen "$tmp_dir/llama_o3.mlir" -t wgsl -o "$tmp_dir/llama_o3.wgsl"
+  naga "$tmp_dir/llama_o3.wgsl"
+
+  cargo run --locked --bin castforge -- \
+    opt examples/transformer_rmsnorm.mlir -p O3 -o "$tmp_dir/rmsnorm_o3.mlir"
+  cargo run --locked --bin castforge -- \
+    codegen "$tmp_dir/rmsnorm_o3.mlir" -t wgsl -o "$tmp_dir/rmsnorm_o3.wgsl"
+  naga "$tmp_dir/rmsnorm_o3.wgsl"
+
+  cat <<'EOF' > "$tmp_dir/i32_add.mlir"
+module @i32_add {
+  func.func @forward(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> {
+    %c = stablehlo.add %a, %b : tensor<4xi32>
+    func.return %c : tensor<4xi32>
+  }
+}
+EOF
+  cargo run --locked --bin castforge -- \
+    codegen "$tmp_dir/i32_add.mlir" -t wgsl -o "$tmp_dir/i32_add.wgsl"
+  naga "$tmp_dir/i32_add.wgsl"
+}
+
+if [ "$mode" = "wgsl-only" ]; then
+  run_wgsl_validation
+  exit 0
+fi
+
 echo "==> Checking formatting (cargo fmt)"
 cargo fmt --all -- --check
 
 echo "==> Checking 100-column line length limit"
-git ls-files -z | xargs -0 awk '{
-  sub(/\r$/, "")
-  if (length($0) > 100) {
-    print FILENAME ":" FNR ":" length($0) ":" $0
-    exit 1
+git ls-files -z | xargs -0 awk '
+  BEGIN { bad = 0 }
+  {
+    sub(/\r$/, "")
+    if (length($0) > 100) {
+      print FILENAME ":" FNR ":" length($0) ":" $0
+      bad = 1
+    }
   }
-}'
+  END { exit bad }
+'
 
 echo "==> Checking zero .unwrap() in workspace src/"
 unwrap_status=0
@@ -142,10 +229,46 @@ cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
 echo "==> Checking fuzz targets compile"
 cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
 
+echo "==> Checking showcase HTML trace freshness"
+ensure_tmp_dir
+trace_html="$tmp_dir/weight_surgery_trace.html"
+cargo run --locked --bin castforge -- viz examples/weight_surgery.mlir \
+  -p "merge-weights(method=slerp,t=0.5),quantize(bits=8)" \
+  --format html -o "$trace_html"
+diff -u examples/weight_surgery_trace.html "$trace_html"
+
+echo "==> Checking C99 header, C FFI build, and Python SDK"
+cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
+cargo build --locked -p castforge-capi
+lib_path="${CARGO_TARGET_DIR:-target}/debug/libcastforge.so"
+CASTFORGE_LIB_PATH="$lib_path" python3 - <<'EOF'
+import sys
+sys.path.insert(0, "bindings/python")
+from castforge import CastForge
+cf = CastForge()
+assert cf.abi_version() == 1
+src = (
+    "module @m {\n"
+    "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n"
+    "    func.return %x : tensor<4xf32>\n"
+    "  }\n"
+    "}\n"
+)
+opt_mlir, tel = cf.optimize(src, "O1")
+assert "func.func @f" in opt_mlir
+assert "void f(" in cf.compile(src, "c", "O1")
+EOF
+CASTFORGE_LIB_PATH="$lib_path" \
+  python3 -m unittest discover -s bindings/python/tests -v
+
 if [ "$skip_deny" -eq 0 ]; then
   if command -v cargo-deny >/dev/null 2>&1; then
     echo "==> Running cargo deny check"
     cargo deny check --all-features --locked
+  elif [ "$strict" -eq 1 ]; then
+    echo "ERROR: cargo-deny is not installed; cargo deny check is required." >&2
+    echo "Install with: cargo install --locked cargo-deny" >&2
+    exit 1
   else
     echo "WARNING: cargo-deny is not installed; skipping cargo deny check." >&2
     echo "Install with: cargo install --locked cargo-deny" >&2
@@ -158,6 +281,10 @@ if [ "$skip_python" -eq 0 ]; then
     ruff check bindings/python/
     echo "==> Checking Python formatting (ruff)"
     ruff format --check bindings/python/
+  elif [ "$strict" -eq 1 ]; then
+    echo "ERROR: ruff is not installed; Python lint and format checks are required." >&2
+    echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
+    exit 1
   else
     echo "WARNING: ruff is not installed; skipping Python lint and format checks." >&2
     echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
@@ -166,8 +293,16 @@ if [ "$skip_python" -eq 0 ]; then
   if command -v mypy >/dev/null 2>&1; then
     echo "==> Running mypy typecheck"
     mypy --config-file bindings/python/pyproject.toml --strict bindings/python/
+  elif [ "$strict" -eq 1 ]; then
+    echo "ERROR: mypy is not installed; Python typecheck is required." >&2
+    echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
+    exit 1
   else
     echo "WARNING: mypy is not installed; skipping Python typecheck." >&2
     echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
   fi
+fi
+
+if [ "$skip_wgsl" -eq 0 ]; then
+  run_wgsl_validation
 fi
