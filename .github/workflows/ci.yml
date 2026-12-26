@@ -153,5 +153,32 @@ jobs:
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-llvm-cov
-      - name: Run cargo llvm-cov
-        run: cargo llvm-cov --workspace --locked --summary-only
+      - name: Run instrumented workspace tests
+        run: cargo llvm-cov --no-report --workspace --all-features --locked
+      - name: Export LCOV and check coverage threshold
+        run: |
+          cargo llvm-cov report --workspace --lcov --output-path lcov.info
+          status=0
+          cargo llvm-cov report --workspace --summary-only \
+            --fail-under-lines 75 | tee coverage-summary.txt || status=$?
+          {
+            echo "## Workspace Coverage Summary"
+            echo ""
+            if [ "$status" -eq 0 ]; then
+              echo 'Line coverage gate (`>= 75%`): **passed**'
+            else
+              echo 'Line coverage gate (`>= 75%`): **failed**'
+            fi
+            echo ""
+            echo '```text'
+            cat coverage-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Upload LCOV artifact
+        if: ${{ !cancelled() && hashFiles('lcov.info') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: workspace-lcov
+          path: lcov.info
+          retention-days: 14
