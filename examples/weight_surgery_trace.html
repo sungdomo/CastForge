@@ -944,10 +944,22 @@ function renderMain() {
 
   const f = FRAMES[currentIdx];
   const total = FRAMES.length - 1;
-  prevBtn.disabled = currentIdx <= 0;
-  nextBtn.disabled = currentIdx >= total;
+  const hadPrevFocus = document.activeElement === prevBtn;
+  const hadNextFocus = document.activeElement === nextBtn;
+  const disablePrev = currentIdx <= 0;
+  const disableNext = currentIdx >= total;
+  prevBtn.disabled = disablePrev;
+  nextBtn.disabled = disableNext;
   const ind = document.getElementById('stepIndicator');
   ind.textContent = `Step ${f.step_index} / ${total}: ${f.pass_name}`;
+  if ((hadPrevFocus && disablePrev) || (hadNextFocus && disableNext)) {
+    const target = (hadPrevFocus && !disableNext)
+      ? nextBtn
+      : (hadNextFocus && !disablePrev)
+        ? prevBtn
+        : document.querySelector('#sidebarList .step-item.active');
+    if (target) target.focus();
+  }
 
   renderMlirPane(f);
 
