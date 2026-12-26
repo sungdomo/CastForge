@@ -1,6 +1,6 @@
 [package]
 name = "castforge-capi"
-version = "1.0.0"
+version.workspace = true
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "C ABI shared/static library crate for CastForge (cdylib + staticlib)"

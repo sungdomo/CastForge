@@ -9,8 +9,21 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    name: Preflight Release Checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Verify release tag and package versions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: ./scripts/verify-release-version.sh "$RELEASE_TAG"
+
   build-release:
     name: Build Release (${{ matrix.target }})
+    needs: preflight
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -31,7 +44,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Run release test suite
-        run: cargo test --locked --release --target ${{ matrix.target }}
+        run: cargo test --locked --release --workspace --all-features --target ${{ matrix.target }}
       - name: Build release artifacts
         run: cargo build --locked --release --workspace --target ${{ matrix.target }}
       - name: Package Linux archive
@@ -98,20 +111,6 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Verify tag matches Cargo.toml and pyproject.toml versions
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          PKG_VER=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
-          PY_VER=$(awk -F'"' '/^version = / { print $2; exit }' bindings/python/pyproject.toml)
-          if [ "v${PKG_VER}" != "$RELEASE_TAG" ]; then
-            printf 'Tag %s does not match Cargo.toml v%s\n' "$RELEASE_TAG" "$PKG_VER"
-            exit 1
-          fi
-          if [ "v${PY_VER}" != "$RELEASE_TAG" ]; then
-            printf 'Tag %s does not match pyproject.toml v%s\n' "$RELEASE_TAG" "$PY_VER"
-            exit 1
-          fi
       - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
