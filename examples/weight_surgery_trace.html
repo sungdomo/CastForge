@@ -308,6 +308,19 @@
   .cat-composite { border-color: #10b981; background: #093527; }
   .cat-return { border-color: #64748b; background: #1e293b; }
   .cat-compute { border-color: #60a5fa; background: #172554; }
+  .node-cat {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text);
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(248, 250, 252, 0.25);
+    border-radius: 999px;
+    padding: 1px 8px;
+    margin-bottom: 6px;
+  }
   .node-op { display: block; font-family: monospace; font-weight: 700; font-size: 13px; }
   .node-ty {
     display: block;
@@ -744,6 +757,7 @@ const CATEGORIES = [
   ['return', 'Return'],
   ['compute', 'Compute']
 ];
+const CATEGORY_LABELS = new Map(CATEGORIES);
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
 let showDiff = false;
 
@@ -753,6 +767,12 @@ function esc(s) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function formatCategoryLabel(cat) {
+  const key = typeof cat === 'string' ? cat.trim() : '';
+  if (!key) return 'Unknown';
+  return CATEGORY_LABELS.get(key) || key;
 }
 
 function resetInspector() {
@@ -1005,6 +1025,7 @@ function renderMain() {
       card.className = `node-card cat-${esc(n.category)}`;
       card.setAttribute('aria-pressed', 'false');
       card.innerHTML = `
+        <span class="node-cat">${esc(formatCategoryLabel(n.category))}</span>
         <span class="node-op">${esc(n.label)}</span>
         <span class="node-ty">${esc(n.result_type)}</span>
       `;
