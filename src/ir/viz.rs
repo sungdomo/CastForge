@@ -1183,6 +1183,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     border-color: var(--border);
   }}
   button:focus-visible,
+  input:focus-visible,
   .step-item:focus-visible,
   .node-card:focus-visible,
   #mlirCode:focus-visible {{
@@ -1211,12 +1212,54 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     grid-template-columns: minmax(220px, 270px) minmax(0, 1fr) minmax(320px, 460px);
     min-height: 0;
   }}
+  .workspace.single-frame {{
+    grid-template-columns: minmax(0, 1fr) minmax(320px, 480px);
+  }}
+  .single-frame .sidebar {{
+    display: none;
+  }}
   .sidebar {{
     background: var(--panel);
     border-right: 1px solid var(--border);
     overflow-y: auto;
     padding: 12px;
     min-width: 0;
+  }}
+  .sidebar-header {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 10px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }}
+  .sidebar-title {{
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }}
+  .filter-dot {{
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
+    margin-right: 5px;
+    vertical-align: middle;
+  }}
+  .mini-btn[aria-pressed="true"] .filter-dot {{
+    background: #4ade80;
+  }}
+  .sidebar-empty {{
+    padding: 14px 10px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--muted);
+    border: 1px dashed var(--border);
+    border-radius: 8px;
   }}
   .step-item {{
     display: block;
@@ -1255,6 +1298,10 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   }}
   .badge {{ padding: 2px 6px; border-radius: 4px; background: #0f172a; }}
   .badge.changed {{ color: #4ade80; }}
+  .badge.baseline {{
+    color: #cbd5e1;
+    border: 1px solid var(--border);
+  }}
   .canvas-pane {{
     position: relative;
     overflow: auto;
@@ -1262,6 +1309,39 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     background-size: 20px 20px;
     padding: 18px 24px 28px;
     min-width: 0;
+  }}
+  .graph-toolbar {{
+    width: min(560px, 100%);
+    margin: 0 auto 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }}
+  .graph-search-row {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.92);
+  }}
+  .graph-search-input {{
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: none;
+    color: var(--text);
+    font-size: 12px;
+    outline: none;
+  }}
+  .graph-search-input::placeholder {{
+    color: var(--muted);
+  }}
+  .graph-match-count {{
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
   }}
   #canvasContent {{
     display: flex;
@@ -1274,8 +1354,8 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     display: flex;
     flex-wrap: wrap;
     justify-content: center;
-    gap: 8px 12px;
-    padding: 8px 12px;
+    gap: 6px 8px;
+    padding: 8px 10px;
     border-radius: 8px;
     border: 1px solid var(--border);
     background: rgba(15, 23, 42, 0.9);
@@ -1284,14 +1364,38 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     max-width: 100%;
     flex-shrink: 0;
   }}
-  .legend-item {{
+  .legend-chip {{
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(30, 41, 59, 0.75);
+    color: var(--text);
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s, opacity 0.15s;
+  }}
+  .legend-chip:hover {{
+    border-color: var(--accent);
+  }}
+  .legend-chip[aria-pressed="true"] {{
+    border-color: var(--accent);
+    background: rgba(56, 189, 248, 0.22);
+    color: var(--text);
+  }}
+  .legend-chip.dimmed {{
+    opacity: 0.45;
+  }}
+  .legend-chip-count {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10px;
+    color: var(--muted);
   }}
   .legend-swatch {{
-    width: 12px;
-    height: 12px;
+    width: 10px;
+    height: 10px;
     border-radius: 3px;
     border: 1.5px solid var(--border);
     display: inline-block;
@@ -1330,7 +1434,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     padding: 14px 16px;
   }}
   .empty-state {{
-    margin: 32px auto;
+    margin: 24px auto;
     padding: 18px 22px;
     border-radius: 8px;
     border: 1px dashed var(--border);
@@ -1338,6 +1442,8 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     color: var(--muted);
     font-size: 13px;
     text-align: center;
+    white-space: normal;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
   }}
   .code-pane {{
     background: #0b1120;
@@ -1367,20 +1473,96 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     font-weight: inherit;
     color: inherit;
   }}
+  .diff-summary-bar {{
+    padding: 6px 14px;
+    background: rgba(15, 23, 42, 0.92);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 11px;
+    flex-shrink: 0;
+  }}
+  .diff-summary-bar[hidden] {{ display: none; }}
+  .diff-counts {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    color: var(--muted);
+  }}
+  .diff-count-del {{ color: #f87171; font-weight: 600; }}
+  .diff-count-add {{ color: #4ade80; font-weight: 600; }}
+  .diff-nav {{
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }}
+  .diff-nav-pos {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    color: var(--muted);
+    font-size: 11px;
+  }}
   pre {{
     flex: 1;
     min-height: 180px;
     max-width: 100%;
-    padding: 14px;
+    padding: 12px 14px;
     overflow: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 12.5px;
+    font-size: 12px;
     line-height: 1.55;
   }}
-  .diff-add {{ color: #4ade80; display: block; background: rgba(74, 222, 128, 0.08); }}
-  .diff-del {{ color: #f87171; display: block; background: rgba(248, 113, 113, 0.08); }}
-  .diff-meta {{ color: var(--accent); display: block; }}
-  .diff-ctx {{ color: var(--text); display: block; }}
+  .code-line {{
+    display: block;
+    padding: 0 4px;
+    border-left: 2px solid transparent;
+  }}
+  .diff-add {{
+    color: #4ade80;
+    display: block;
+    padding: 0 4px;
+    border-left: 2px solid rgba(74, 222, 128, 0.7);
+    background: rgba(74, 222, 128, 0.08);
+  }}
+  .diff-del {{
+    color: #f87171;
+    display: block;
+    padding: 0 4px;
+    border-left: 2px solid rgba(248, 113, 113, 0.7);
+    background: rgba(248, 113, 113, 0.08);
+  }}
+  .diff-meta {{ color: var(--accent); display: block; padding: 0 4px; }}
+  .diff-ctx {{
+    color: var(--text);
+    display: block;
+    padding: 0 4px;
+    border-left: 2px solid transparent;
+  }}
+  .diff-fold-btn {{
+    display: block;
+    width: 100%;
+    text-align: left;
+    margin: 4px 0;
+    padding: 3px 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    background: rgba(30, 41, 59, 0.75);
+    border: 1px dashed var(--border);
+    border-radius: 4px;
+  }}
+  .diff-fold-btn:hover {{
+    color: var(--text);
+    border-color: var(--accent);
+  }}
+  .diff-active-change {{
+    box-shadow: inset 0 0 0 1px rgba(250, 204, 21, 0.55);
+  }}
+  .mlir-line-match {{
+    background: rgba(56, 189, 248, 0.22);
+    border-left-color: var(--accent);
+    box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
+  }}
   .arena-panel {{
     padding: 10px 14px;
     font-size: 12px;
@@ -1401,7 +1583,16 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 12px;
   }}
+  .inspector-notice {{
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(245, 158, 11, 0.55);
+    background: rgba(245, 158, 11, 0.12);
+    color: #fde68a;
+    font-size: 12px;
+  }}
   .node-card {{
+    position: relative;
     display: block;
     color: inherit;
     font: inherit;
@@ -1421,6 +1612,35 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   .node-card.selected {{
     border-color: #7dd3fc;
     box-shadow: 0 0 0 2px var(--accent), 0 6px 16px rgba(56, 189, 248, 0.28);
+  }}
+  .node-card.is-producer {{
+    outline: 2px dashed #f59e0b;
+    outline-offset: 3px;
+  }}
+  .node-card.is-consumer {{
+    outline: 2px dashed #10b981;
+    outline-offset: 3px;
+  }}
+  .rel-tag {{
+    position: absolute;
+    top: -10px;
+    right: 8px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }}
+  .rel-tag.producer {{
+    background: #451a03;
+    color: #fcd34d;
+    border: 1px solid rgba(245, 158, 11, 0.7);
+  }}
+  .rel-tag.consumer {{
+    background: #064e3b;
+    color: #6ee7b7;
+    border: 1px solid rgba(16, 185, 129, 0.7);
   }}
   .cat-arg {{ border-color: #38bdf8; background: #0c2a40; }}
   .cat-constant {{ border-color: #f59e0b; background: #382509; }}
@@ -1507,7 +1727,8 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
       overflow-y: auto;
       overflow-x: hidden;
     }}
-    .workspace {{
+    .workspace,
+    .workspace.single-frame {{
       display: flex;
       flex-direction: column;
     }}
@@ -1533,19 +1754,37 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
 <body>
 <header>
   <h1>CastForge Pass Timeline &amp; IR Debugger</h1>
-  <div class="controls">
+  <div class="controls" id="timelineControls">
     <button id="prevBtn" type="button">&#8592; Prev Pass</button>
     <span id="stepIndicator" role="status" aria-live="polite" aria-atomic="true">Step 0</span>
     <button id="nextBtn" type="button">Next Pass &#8594;</button>
   </div>
 </header>
-<div class="workspace">
+<div class="workspace" id="workspace">
   <nav class="sidebar" id="sidebar" aria-label="Pass timeline">
-    <h2 class="sr-only">Pass Timeline</h2>
+    <div class="sidebar-header">
+      <h2 class="sidebar-title">Pass Timeline</h2>
+      <button id="changedOnlyBtn" type="button" class="mini-btn" aria-pressed="false">
+        <span class="filter-dot" aria-hidden="true"></span>Changed only
+      </button>
+    </div>
     <div id="sidebarList"></div>
   </nav>
   <main class="canvas-pane" id="canvasPane" aria-label="Computation graph">
     <h2 class="sr-only">Computation Graph</h2>
+    <div class="graph-toolbar" id="graphToolbar">
+      <div class="graph-search-row">
+        <input
+          id="graphSearchInput"
+          class="graph-search-input"
+          type="search"
+          placeholder="Filter ops, SSA values, or types..."
+          aria-label="Filter graph nodes"
+        />
+        <span id="graphMatchCount" class="graph-match-count">0 / 0 nodes</span>
+      </div>
+      <div id="legendHost"></div>
+    </div>
     <div id="canvasContent"></div>
   </main>
   <aside class="code-pane" aria-label="IR and operation inspector">
@@ -1555,6 +1794,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
         Show Diff
       </button>
     </div>
+    <div id="diffSummaryBar" class="diff-summary-bar" hidden></div>
     <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
     <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
     <div id="arenaPanel" class="arena-panel"></div>
@@ -1588,8 +1828,16 @@ const CATEGORIES = [
   ['compute', 'Compute']
 ];
 const CATEGORY_LABELS = new Map(CATEGORIES);
+const DIFF_CONTEXT = 3;
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
 let showDiff = false;
+let changedOnly = false;
+let searchQuery = '';
+const activeCategories = new Set();
+let selectedNodeKey = null;
+let selectedNodeId = null;
+let diffChangeEls = [];
+let currentChangeIdx = -1;
 
 function esc(s) {{
   return String(s ?? '')
@@ -1609,11 +1857,165 @@ function resetInspector() {{
   document.getElementById('inspector').textContent = INSPECTOR_PLACEHOLDER;
 }}
 
-function renderMlirPane(f) {{
+function getPrimarySsa(node, edges) {{
+  if (node.category === 'arg') {{
+    return (node.label || '').replace(/^%/, '');
+  }}
+  const out = edges.find(e => e.from === node.id && e.ssa_name);
+  return out ? out.ssa_name : '';
+}}
+
+function getNodeOccurrence(node, nodes) {{
+  const fn = node.function_name || 'main';
+  let occ = 0;
+  for (const n of nodes) {{
+    if (n.id === node.id) return occ;
+    if ((n.function_name || 'main') === fn && n.op_name === node.op_name) occ++;
+  }}
+  return occ;
+}}
+
+function makeNodeKey(node, nodes, edges) {{
+  return {{
+    function_name: node.function_name || 'main',
+    ssa_name: getPrimarySsa(node, edges),
+    op_name: node.op_name,
+    label: node.label,
+    result_type: node.result_type,
+    occurrence: getNodeOccurrence(node, nodes)
+  }};
+}}
+
+function findMatchingNode(key, nodes, edges) {{
+  if (!key) return null;
+  const sameFn = nodes.filter(n => (n.function_name || 'main') === key.function_name);
+  if (key.ssa_name) {{
+    const bySsa = sameFn.filter(n => getPrimarySsa(n, edges) === key.ssa_name);
+    if (bySsa.length === 1) return bySsa[0];
+    const exact = bySsa.find(n => n.op_name === key.op_name);
+    if (exact) return exact;
+    if (bySsa.length > 0) return bySsa[0];
+  }}
+  const byOp = sameFn.filter(n => n.op_name === key.op_name);
+  if (byOp.length === 0) return null;
+  const byType = byOp.filter(n => n.result_type === key.result_type);
+  if (byType.length === 1) return byType[0];
+  if (key.occurrence < byOp.length) return byOp[key.occurrence];
+  return byType[0] || byOp[0];
+}}
+
+function scrollCodeElIntoView(codeEl, targetEl) {{
+  if (!codeEl || !targetEl) return;
+  const cRect = codeEl.getBoundingClientRect();
+  const tRect = targetEl.getBoundingClientRect();
+  const relTop = tRect.top - cRect.top + codeEl.scrollTop;
+  const targetScroll = Math.max(0, relTop - Math.floor(codeEl.clientHeight / 3));
+  codeEl.scrollTop = targetScroll;
+}}
+
+function parseUnifiedDiff(diffText) {{
+  const rawLines = diffText.split('\n');
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
+  const headers = [];
+  const body = [];
+  let removed = 0;
+  let added = 0;
+  for (const line of rawLines) {{
+    if (line.startsWith('---') || line.startsWith('+++')) {{
+      headers.push(line);
+    }} else if (line.startsWith('// Summary:')) {{
+      continue;
+    }} else if (line.startsWith('+ ')) {{
+      added++;
+      body.push({{ type: 'add', text: line }});
+    }} else if (line.startsWith('- ')) {{
+      removed++;
+      body.push({{ type: 'del', text: line }});
+    }} else {{
+      body.push({{ type: 'ctx', text: line }});
+    }}
+  }}
+  return {{ headers, body, removed, added }};
+}}
+
+function createDiffLineSpan(entry) {{
+  const span = document.createElement('span');
+  if (entry.type === 'add') span.className = 'diff-add';
+  else if (entry.type === 'del') span.className = 'diff-del';
+  else span.className = 'diff-ctx';
+  span.dataset.rawLine = entry.text.slice(2);
+  span.dataset.diffType = entry.type;
+  span.textContent = entry.text;
+  return span;
+}}
+
+function jumpToDiffChange(index) {{
+  const codeEl = document.getElementById('mlirCode');
+  if (diffChangeEls.length === 0) return;
+  const clamped = Math.max(0, Math.min(diffChangeEls.length - 1, index));
+  currentChangeIdx = clamped;
+  diffChangeEls.forEach((el, i) => {{
+    el.classList.toggle('diff-active-change', i === clamped);
+  }});
+  scrollCodeElIntoView(codeEl, diffChangeEls[clamped]);
+  updateDiffNavButtons();
+}}
+
+function updateDiffNavButtons() {{
+  const prevC = document.getElementById('prevChangeBtn');
+  const nextC = document.getElementById('nextChangeBtn');
+  const pos = document.getElementById('diffNavPos');
+  const total = diffChangeEls.length;
+  if (pos) {{
+    pos.textContent = total > 0 ? `${{currentChangeIdx + 1}} / ${{total}}` : '';
+  }}
+  if (prevC) prevC.disabled = total === 0 || currentChangeIdx <= 0;
+  if (nextC) nextC.disabled = total === 0 || currentChangeIdx >= total - 1;
+}}
+
+function renderSnapshotLines(codeEl, text) {{
+  codeEl.innerHTML = '';
+  const lines = (text || '').split('\n');
+  const frag = document.createDocumentFragment();
+  lines.forEach((line, idx) => {{
+    const span = document.createElement('span');
+    span.className = 'code-line';
+    span.dataset.lineIdx = String(idx);
+    span.dataset.rawLine = line;
+    span.textContent = line;
+    frag.appendChild(span);
+  }});
+  codeEl.appendChild(frag);
+}}
+
+function expandFoldButton(btn) {{
+  if (!btn || !btn._hiddenEntries || !btn.parentNode) return [];
+  const frag = document.createDocumentFragment();
+  const inserted = [];
+  btn._hiddenEntries.forEach(entry => {{
+    const sp = createDiffLineSpan(entry);
+    inserted.push(sp);
+    frag.appendChild(sp);
+  }});
+  btn.parentNode.replaceChild(frag, btn);
+  return inserted;
+}}
+
+function renderMlirPane(f, autoScrollDiff) {{
   const codeEl = document.getElementById('mlirCode');
   const titleEl = document.getElementById('mlirHeaderTitle');
   const diffBtn = document.getElementById('diffToggleBtn');
-  const hasDiff = currentIdx > 0 && typeof f.mlir_diff === 'string';
+  const summaryBar = document.getElementById('diffSummaryBar');
+  const isSingle = FRAMES.length <= 1;
+  const hasDiff = !isSingle && currentIdx > 0 && typeof f.mlir_diff === 'string';
+  diffChangeEls = [];
+  currentChangeIdx = -1;
+
+  if (isSingle) {{
+    diffBtn.hidden = true;
+  }} else {{
+    diffBtn.hidden = false;
+  }}
 
   if (!hasDiff) {{
     diffBtn.disabled = true;
@@ -1622,45 +2024,224 @@ function renderMlirPane(f) {{
     diffBtn.title = currentIdx === 0
       ? 'No previous pass step to diff against'
       : 'No IR changes in this pass step';
+    summaryBar.hidden = true;
     titleEl.textContent = 'MLIR IR Snapshot';
-    codeEl.textContent = f.mlir_text || '';
+    renderSnapshotLines(codeEl, f.mlir_text || '');
     return;
   }}
 
   diffBtn.disabled = false;
-  diffBtn.textContent = 'Show Diff';
   diffBtn.title = 'Toggle unified MLIR diff against previous pass step';
   if (showDiff) {{
     diffBtn.setAttribute('aria-pressed', 'true');
     titleEl.textContent = 'MLIR Unified Diff';
-    const lines = f.mlir_diff.split('\n');
-    codeEl.innerHTML = lines.map(line => {{
-      let cls = 'diff-ctx';
-      if (line.startsWith('+ ')) cls = 'diff-add';
-      else if (line.startsWith('- ')) cls = 'diff-del';
-      else if (
-        line.startsWith('---') ||
-        line.startsWith('+++') ||
-        line.startsWith('// Summary:')
-      ) {{
-        cls = 'diff-meta';
+    const parsed = parseUnifiedDiff(f.mlir_diff);
+    summaryBar.hidden = false;
+    summaryBar.innerHTML = `
+      <span class="diff-counts">
+        <span class="diff-count-del">-${{parsed.removed}} removed</span>
+        /
+        <span class="diff-count-add">+${{parsed.added}} added</span>
+      </span>
+      <span class="diff-nav">
+        <span id="diffNavPos" class="diff-nav-pos"></span>
+        <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
+        <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
+      </span>
+    `;
+    document.getElementById('prevChangeBtn').onclick = () => {{
+      jumpToDiffChange(currentChangeIdx - 1);
+    }};
+    document.getElementById('nextChangeBtn').onclick = () => {{
+      jumpToDiffChange(currentChangeIdx + 1);
+    }};
+
+    codeEl.innerHTML = '';
+    if (parsed.removed === 0 && parsed.added === 0) {{
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = 'No MLIR changes in this pass step.';
+      codeEl.appendChild(empty);
+      updateDiffNavButtons();
+      return;
+    }}
+
+    const visible = new Array(parsed.body.length).fill(false);
+    for (let i = 0; i < parsed.body.length; i++) {{
+      if (parsed.body[i].type !== 'ctx') {{
+        const lo = Math.max(0, i - DIFF_CONTEXT);
+        const hi = Math.min(parsed.body.length - 1, i + DIFF_CONTEXT);
+        for (let k = lo; k <= hi; k++) visible[k] = true;
       }}
-      return `<span class="${{cls}}">${{esc(line)}}</span>`;
-    }}).join('');
+    }}
+
+    const frag = document.createDocumentFragment();
+    parsed.headers.forEach(h => {{
+      const sp = document.createElement('span');
+      sp.className = 'diff-meta';
+      sp.textContent = h;
+      frag.appendChild(sp);
+    }});
+
+    let i = 0;
+    let inChangeBlock = false;
+    while (i < parsed.body.length) {{
+      if (visible[i]) {{
+        const entry = parsed.body[i];
+        const sp = createDiffLineSpan(entry);
+        if (entry.type !== 'ctx') {{
+          if (!inChangeBlock) {{
+            diffChangeEls.push(sp);
+            inChangeBlock = true;
+          }}
+        }} else {{
+          inChangeBlock = false;
+        }}
+        frag.appendChild(sp);
+        i++;
+      }} else {{
+        inChangeBlock = false;
+        const hidden = [];
+        while (i < parsed.body.length && !visible[i]) {{
+          hidden.push(parsed.body[i]);
+          i++;
+        }}
+        const foldBtn = document.createElement('button');
+        foldBtn.type = 'button';
+        foldBtn.className = 'diff-fold-btn';
+        const unit = hidden.length === 1 ? 'line' : 'lines';
+        foldBtn.textContent = `⋮ Show ${{hidden.length}} unchanged ${{unit}}`;
+        foldBtn._hiddenEntries = hidden;
+        foldBtn.onclick = () => expandFoldButton(foldBtn);
+        frag.appendChild(foldBtn);
+      }}
+    }}
+    codeEl.appendChild(frag);
+    if (diffChangeEls.length > 0) {{
+      currentChangeIdx = 0;
+      diffChangeEls[0].classList.add('diff-active-change');
+      updateDiffNavButtons();
+      if (autoScrollDiff) {{
+        scrollCodeElIntoView(codeEl, diffChangeEls[0]);
+      }}
+    }} else {{
+      updateDiffNavButtons();
+    }}
   }} else {{
     diffBtn.setAttribute('aria-pressed', 'false');
+    diffBtn.textContent = 'Show Diff';
+    summaryBar.hidden = true;
     titleEl.textContent = 'MLIR IR Snapshot';
-    codeEl.textContent = f.mlir_text || '';
+    renderSnapshotLines(codeEl, f.mlir_text || '');
   }}
 }}
 
-function selectNode(node, cardEl) {{
-  document.querySelectorAll('.node-card.selected').forEach(el => {{
-    el.classList.remove('selected');
-    el.setAttribute('aria-pressed', 'false');
+function lineMatchesNode(raw, node, ssa) {{
+  if (node.category === 'arg') {{
+    const tok = node.label || '';
+    return tok && (raw.includes(tok + ':') || raw.includes(tok + ' '));
+  }}
+  if (ssa) {{
+    const defTok = '%' + ssa;
+    if (raw.includes(defTok + ' =') || raw.includes(defTok + ',')) return true;
+  }}
+  if (node.op_name && raw.includes(node.op_name)) return true;
+  return false;
+}}
+
+function highlightMlirForNode(node, edges, shouldScroll) {{
+  const codeEl = document.getElementById('mlirCode');
+  codeEl.querySelectorAll('.mlir-line-match').forEach(el => {{
+    el.classList.remove('mlir-line-match');
   }});
-  cardEl.classList.add('selected');
-  cardEl.setAttribute('aria-pressed', 'true');
+  if (!node) return;
+  const ssa = getPrimarySsa(node, edges);
+  const targetFn = node.function_name || 'main';
+  const fnDeclRe = /\bfunc\.func\s+(?:private\s+|public\s+|nested\s+)?@([A-Za-z0-9_$.-]+)/;
+
+  const findInSpans = (spans) => {{
+    let inFn = false;
+    let sawAnyFn = false;
+    let preferred = null;
+    let fallback = null;
+    for (const sp of spans) {{
+      const raw = sp.dataset.rawLine || '';
+      const fnMatch = raw.match(fnDeclRe);
+      if (fnMatch) {{
+        sawAnyFn = true;
+        inFn = fnMatch[1] === targetFn;
+      }}
+      if (sawAnyFn && !inFn) continue;
+      if (!lineMatchesNode(raw, node, ssa)) continue;
+      const dt = sp.dataset.diffType || '';
+      if (dt === 'del') {{
+        if (!fallback) fallback = sp;
+      }} else {{
+        preferred = sp;
+        break;
+      }}
+    }}
+    return preferred || fallback;
+  }};
+
+  let match = findInSpans(Array.from(codeEl.querySelectorAll('[data-raw-line]')));
+  if (!match) {{
+    const folds = Array.from(codeEl.querySelectorAll('.diff-fold-btn'));
+    for (const fold of folds) {{
+      const entries = fold._hiddenEntries || [];
+      if (entries.some(e => lineMatchesNode(e.text.slice(2), node, ssa))) {{
+        const expanded = expandFoldButton(fold);
+        match = findInSpans(expanded);
+        if (match) break;
+      }}
+    }}
+  }}
+  if (match) {{
+    match.classList.add('mlir-line-match');
+    if (shouldScroll) scrollCodeElIntoView(codeEl, match);
+  }}
+}}
+
+function clearNodeHighlights() {{
+  document.querySelectorAll('.node-card').forEach(el => {{
+    el.classList.remove('selected', 'is-producer', 'is-consumer');
+    el.setAttribute('aria-pressed', 'false');
+    el.querySelectorAll('.rel-tag').forEach(tag => tag.remove());
+  }});
+}}
+
+function selectNode(node, cardEl, shouldScroll) {{
+  const f = FRAMES[currentIdx];
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
+  selectedNodeId = node.id;
+  selectedNodeKey = makeNodeKey(node, nodes, edges);
+
+  clearNodeHighlights();
+  if (cardEl) {{
+    cardEl.classList.add('selected');
+    cardEl.setAttribute('aria-pressed', 'true');
+  }}
+
+  const producerIds = new Set(edges.filter(e => e.to === node.id).map(e => e.from));
+  const consumerIds = new Set(edges.filter(e => e.from === node.id).map(e => e.to));
+  document.querySelectorAll('.node-card').forEach(el => {{
+    const nid = el.dataset.nodeId;
+    if (!nid || nid === node.id) return;
+    if (producerIds.has(nid)) {{
+      el.classList.add('is-producer');
+      const tag = document.createElement('span');
+      tag.className = 'rel-tag producer';
+      tag.textContent = 'Producer';
+      el.appendChild(tag);
+    }} else if (consumerIds.has(nid)) {{
+      el.classList.add('is-consumer');
+      const tag = document.createElement('span');
+      tag.className = 'rel-tag consumer';
+      tag.textContent = 'Consumer';
+      el.appendChild(tag);
+    }}
+  }});
 
   const attrs = Object.entries(node.attributes || {{}})
     .map(([k, v]) => `<div><b>${{esc(k)}}</b>: <code>${{esc(v)}}</code></div>`)
@@ -1673,9 +2254,9 @@ function selectNode(node, cardEl) {{
   const resItems = [];
   for (let i = 0; i < resCount; i++) {{
     const raw = resNames[i] || '';
-    const ssa = raw ? (raw.startsWith('%') ? raw : '%' + raw) : `%${{i}}`;
+    const ssaName = raw ? (raw.startsWith('%') ? raw : '%' + raw) : `%${{i}}`;
     const ty = resTypes[i] || node.result_type || '()';
-    resItems.push(`<code>${{esc(ssa)}} : ${{esc(ty)}}</code>`);
+    resItems.push(`<code>${{esc(ssaName)}} : ${{esc(ty)}}</code>`);
   }}
   const resultsRow = resItems.length > 0
     ? resItems.join(', ')
@@ -1685,11 +2266,16 @@ function selectNode(node, cardEl) {{
       <b>Target:</b> <code>${{esc(node.target_name)}}</code>
     </div>`
     : '';
+  const ssa = getPrimarySsa(node, edges);
+  const ssaRow = ssa
+    ? `<div style="margin-bottom:6px;"><b>SSA:</b> <code>%${{esc(ssa)}}</code></div>`
+    : '';
   document.getElementById('inspector').innerHTML = `
     <div style="margin-bottom:6px;">
       <b>Op:</b> <code>${{esc(node.op_name)}}</code> (${{esc(node.category)}})
     </div>
     ${{targetRow}}
+    ${{ssaRow}}
     <div style="margin-bottom:6px;">
       <b>Function:</b> <code>@${{esc(fnName)}}</code>
     </div>
@@ -1701,18 +2287,39 @@ function selectNode(node, cardEl) {{
     </div>
     ${{attrs || fallback}}
   `;
+  highlightMlirForNode(node, edges, shouldScroll !== false);
 }}
 
-function renderLegend() {{
+function renderLegend(counts) {{
   const legend = document.createElement('div');
   legend.className = 'legend';
   legend.setAttribute('role', 'group');
-  legend.setAttribute('aria-label', 'Operation category legend');
-  legend.innerHTML = CATEGORIES.map(([cls, label]) => `
-    <span class="legend-item">
-      <span class="legend-swatch cat-${{cls}}"></span>${{label}}
-    </span>
-  `).join('');
+  legend.setAttribute('aria-label', 'Operation category filters');
+  const hasActive = activeCategories.size > 0;
+  CATEGORIES.forEach(([cls, label]) => {{
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    const isSelected = activeCategories.has(cls);
+    const count = counts ? (counts.get(cls) || 0) : 0;
+    btn.className = 'legend-chip' + (hasActive && !isSelected ? ' dimmed' : '');
+    btn.dataset.cat = cls;
+    btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+    btn.innerHTML = `
+      <span class="legend-swatch cat-${{cls}}"></span>
+      <span>${{label}}</span>
+      <span class="legend-chip-count">${{count}}</span>
+    `;
+    btn.onclick = () => {{
+      if (activeCategories.has(cls)) activeCategories.delete(cls);
+      else activeCategories.add(cls);
+      renderGraph();
+      const nextChip = document.querySelector(
+        '#legendHost .legend-chip[data-cat="' + cls + '"]'
+      );
+      if (nextChip) nextChip.focus();
+    }};
+    legend.appendChild(btn);
+  }});
   return legend;
 }}
 
@@ -1727,9 +2334,10 @@ function formatEdgeSource(edge, nodeById) {{
 }}
 
 function selectStep(idx) {{
-  resetInspector();
   if (FRAMES.length === 0) {{
     currentIdx = 0;
+    selectedNodeId = null;
+    resetInspector();
     renderSidebar();
     renderMain();
     return;
@@ -1741,10 +2349,17 @@ function selectStep(idx) {{
 
 function renderSidebar() {{
   const sb = document.getElementById('sidebarList');
+  const changedBtn = document.getElementById('changedOnlyBtn');
+  if (changedBtn) {{
+    changedBtn.setAttribute('aria-pressed', changedOnly ? 'true' : 'false');
+  }}
   const hadSidebarFocus = sb.contains(document.activeElement);
   sb.innerHTML = '';
   let activeBtn = null;
+  let rendered = 0;
   FRAMES.forEach((f, idx) => {{
+    if (changedOnly && !f.changed) return;
+    rendered++;
     const btn = document.createElement('button');
     const isActive = idx === currentIdx;
     btn.type = 'button';
@@ -1754,84 +2369,78 @@ function renderSidebar() {{
       activeBtn = btn;
     }}
     btn.onclick = () => selectStep(idx);
-    const statusCls = f.changed ? 'changed' : '';
-    const statusTxt = f.changed ? 'CHANGED' : 'NO-OP';
+    const isBaseline = idx === 0;
+    let badgesHtml = '';
+    if (isBaseline) {{
+      badgesHtml = '<span class="badge baseline">BASELINE</span>';
+    }} else {{
+      const statusCls = f.changed ? 'changed' : '';
+      const statusTxt = f.changed ? 'CHANGED' : 'NO-OP';
+      badgesHtml = `
+        <span class="badge ${{statusCls}}">${{statusTxt}}</span>
+        <span class="badge">-${{f.ops_removed}}</span>
+        <span class="badge">~${{f.ops_modified}}</span>
+        <span class="badge">+${{f.ops_created}}</span>
+      `;
+    }}
     btn.innerHTML = `
       <span class="step-title">
         <span>#${{f.step_index}} ${{esc(f.pass_name)}}</span>
         <span>${{f.graph.nodes.length}} nodes</span>
       </span>
-      <span class="badges">
-        <span class="badge ${{statusCls}}">${{statusTxt}}</span>
-        <span class="badge">-${{f.ops_removed}}</span>
-        <span class="badge">~${{f.ops_modified}}</span>
-        <span class="badge">+${{f.ops_created}}</span>
-      </span>
+      <span class="badges">${{badgesHtml}}</span>
     `;
     sb.appendChild(btn);
   }});
+  if (rendered === 0 && FRAMES.length > 0) {{
+    const empty = document.createElement('div');
+    empty.className = 'sidebar-empty';
+    empty.textContent = 'No changed passes in this trace.';
+    sb.appendChild(empty);
+  }}
   if (hadSidebarFocus && activeBtn) activeBtn.focus();
 }}
 
-function renderMain() {{
-  const prevBtn = document.getElementById('prevBtn');
-  const nextBtn = document.getElementById('nextBtn');
-  const diffBtn = document.getElementById('diffToggleBtn');
+function nodeMatchesSearch(n, q, edges) {{
+  if (!q) return true;
+  const hay = [
+    n.op_name,
+    n.label,
+    n.category,
+    n.result_type,
+    n.function_name
+  ];
+  edges.forEach(e => {{
+    if (e.from === n.id || e.to === n.id) {{
+      if (e.ssa_name) hay.push('%' + e.ssa_name, e.ssa_name);
+    }}
+  }});
+  return hay.some(v => String(v || '').toLowerCase().includes(q));
+}}
+
+function renderGraph() {{
   const canvas = document.getElementById('canvasContent');
-
-  if (FRAMES.length === 0) {{
-    prevBtn.disabled = true;
-    nextBtn.disabled = true;
-    diffBtn.disabled = true;
-    diffBtn.setAttribute('aria-pressed', 'false');
-    document.getElementById('stepIndicator').textContent = 'No frames';
-    document.getElementById('mlirCode').textContent = '';
-    document.getElementById('arenaPanel').textContent = '';
-    canvas.innerHTML = '';
-    canvas.appendChild(renderLegend());
-    const empty = document.createElement('div');
-    empty.className = 'empty-state';
-    empty.textContent = 'No timeline frames.';
-    canvas.appendChild(empty);
-    return;
-  }}
-
+  const legendHost = document.getElementById('legendHost');
+  const matchCountEl = document.getElementById('graphMatchCount');
   const f = FRAMES[currentIdx];
-  const total = FRAMES.length - 1;
-  const hadPrevFocus = document.activeElement === prevBtn;
-  const hadNextFocus = document.activeElement === nextBtn;
-  const disablePrev = currentIdx <= 0;
-  const disableNext = currentIdx >= total;
-  prevBtn.disabled = disablePrev;
-  nextBtn.disabled = disableNext;
-  const ind = document.getElementById('stepIndicator');
-  ind.textContent = `Step ${{f.step_index}} / ${{total}}: ${{f.pass_name}}`;
-  if ((hadPrevFocus && disablePrev) || (hadNextFocus && disableNext)) {{
-    const target = (hadPrevFocus && !disableNext)
-      ? nextBtn
-      : (hadNextFocus && !disablePrev)
-        ? prevBtn
-        : document.querySelector('#sidebarList .step-item.active');
-    if (target) target.focus();
-  }}
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
 
-  renderMlirPane(f);
+  const q = searchQuery.trim().toLowerCase();
+  const searchMatched = nodes.filter(n => nodeMatchesSearch(n, q, edges));
+  const catCounts = new Map();
+  searchMatched.forEach(n => {{
+    catCounts.set(n.category, (catCounts.get(n.category) || 0) + 1);
+  }});
+  legendHost.innerHTML = '';
+  legendHost.appendChild(renderLegend(catCounts));
 
-  const mp = f.memory_plan || {{}};
-  const saved = (mp.naive_activation_bytes || 0) - (mp.total_activation_bytes || 0);
-  document.getElementById('arenaPanel').innerHTML = `
-    <div><b>Weights:</b> ${{mp.total_constant_bytes || 0}} B |
-    <b>Arena Workspace:</b> ${{mp.total_activation_bytes || 0}} B
-    (Naive: ${{mp.naive_activation_bytes || 0}} B, Saved: ${{saved}} B,
-    Slots: ${{mp.reusable_slot_count || 0}})</div>
-  `;
+  const filtered = searchMatched.filter(n => {{
+    return activeCategories.size === 0 || activeCategories.has(n.category);
+  }});
+  matchCountEl.textContent = `${{filtered.length}} / ${{nodes.length}} nodes`;
 
   canvas.innerHTML = '';
-  canvas.appendChild(renderLegend());
-
-  const nodes = (f.graph && f.graph.nodes) ? f.graph.nodes : [];
-  const edges = (f.graph && f.graph.edges) ? f.graph.edges : [];
-
   if (nodes.length === 0) {{
     const empty = document.createElement('div');
     empty.className = 'empty-state';
@@ -1840,12 +2449,35 @@ function renderMain() {{
     return;
   }}
 
+  if (filtered.length === 0) {{
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.innerHTML = '<div>No matching nodes for current filter.</div>';
+    const clr = document.createElement('button');
+    clr.id = 'clearFiltersBtn';
+    clr.type = 'button';
+    clr.className = 'mini-btn';
+    clr.style.marginTop = '10px';
+    clr.textContent = 'Clear filters';
+    clr.onclick = () => {{
+      searchQuery = '';
+      activeCategories.clear();
+      const inp = document.getElementById('graphSearchInput');
+      if (inp) inp.value = '';
+      renderGraph();
+    }};
+    empty.appendChild(clr);
+    canvas.appendChild(empty);
+    return;
+  }}
+
   const nodeById = new Map();
   nodes.forEach(n => nodeById.set(n.id, n));
+  const cardById = new Map();
 
   const groups = [];
   const groupByName = new Map();
-  nodes.forEach(n => {{
+  filtered.forEach(n => {{
     const fnName = n.function_name || 'main';
     let grp = groupByName.get(fnName);
     if (!grp) {{
@@ -1889,6 +2521,7 @@ function renderMain() {{
       const card = document.createElement('button');
       card.type = 'button';
       card.className = `node-card cat-${{esc(n.category)}}`;
+      card.dataset.nodeId = n.id;
       card.setAttribute('aria-pressed', 'false');
       const resNames = Array.isArray(n.result_names) ? n.result_names : [];
       const ssaHtml = resNames.length > 0
@@ -1914,23 +2547,129 @@ function renderMain() {{
           <span class="node-ty">${{esc(tyText)}}</span>
         </span>
       `;
-      card.onclick = () => selectNode(n, card);
+      card.onclick = () => selectNode(n, card, true);
+      cardById.set(n.id, card);
       body.appendChild(card);
     }});
 
     section.appendChild(body);
     canvas.appendChild(section);
   }});
+
+  if (selectedNodeKey) {{
+    const matched = findMatchingNode(selectedNodeKey, nodes, edges);
+    if (matched) {{
+      const card = cardById.get(matched.id) || null;
+      selectNode(matched, card, !showDiff);
+    }} else {{
+      selectedNodeId = null;
+      clearNodeHighlights();
+      const label = selectedNodeKey.ssa_name
+        ? '%' + selectedNodeKey.ssa_name
+        : selectedNodeKey.label;
+      document.getElementById('inspector').innerHTML = `
+        <div class="inspector-notice">
+          Selected node <code>${{esc(label)}}</code>
+          (<code>${{esc(selectedNodeKey.op_name)}}</code>) is not present in
+          step #${{f.step_index}} (<code>${{esc(f.pass_name)}}</code>).
+        </div>
+      `;
+    }}
+  }}
+}}
+
+function renderMain() {{
+  const ws = document.getElementById('workspace');
+  const prevBtn = document.getElementById('prevBtn');
+  const nextBtn = document.getElementById('nextBtn');
+  const diffBtn = document.getElementById('diffToggleBtn');
+  const canvas = document.getElementById('canvasContent');
+  const isSingle = FRAMES.length <= 1;
+
+  ws.classList.toggle('single-frame', isSingle);
+  prevBtn.hidden = isSingle;
+  nextBtn.hidden = isSingle;
+
+  if (FRAMES.length === 0) {{
+    prevBtn.disabled = true;
+    nextBtn.disabled = true;
+    diffBtn.disabled = true;
+    diffBtn.hidden = true;
+    diffBtn.setAttribute('aria-pressed', 'false');
+    document.getElementById('diffSummaryBar').hidden = true;
+    document.getElementById('stepIndicator').textContent = 'No frames';
+    document.getElementById('mlirCode').textContent = '';
+    document.getElementById('arenaPanel').textContent = '';
+    document.getElementById('graphMatchCount').textContent = '0 / 0 nodes';
+    const legendHost = document.getElementById('legendHost');
+    legendHost.innerHTML = '';
+    legendHost.appendChild(renderLegend(new Map()));
+    canvas.innerHTML = '';
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent = 'No timeline frames.';
+    canvas.appendChild(empty);
+    return;
+  }}
+
+  const f = FRAMES[currentIdx];
+  const total = FRAMES.length - 1;
+  const hadPrevFocus = document.activeElement === prevBtn;
+  const hadNextFocus = document.activeElement === nextBtn;
+  const disablePrev = currentIdx <= 0;
+  const disableNext = currentIdx >= total;
+  prevBtn.disabled = disablePrev;
+  nextBtn.disabled = disableNext;
+  const ind = document.getElementById('stepIndicator');
+  ind.textContent = isSingle
+    ? f.pass_name
+    : `Step ${{f.step_index}} / ${{total}}: ${{f.pass_name}}`;
+  if (!isSingle && ((hadPrevFocus && disablePrev) || (hadNextFocus && disableNext))) {{
+    const target = (hadPrevFocus && !disableNext)
+      ? nextBtn
+      : (hadNextFocus && !disablePrev)
+        ? prevBtn
+        : document.querySelector('#sidebarList .step-item.active');
+    if (target) target.focus();
+  }}
+
+  renderMlirPane(f, showDiff);
+
+  const mp = f.memory_plan || {{}};
+  const saved = (mp.naive_activation_bytes || 0) - (mp.total_activation_bytes || 0);
+  document.getElementById('arenaPanel').innerHTML = `
+    <div><b>Weights:</b> ${{mp.total_constant_bytes || 0}} B |
+    <b>Arena Workspace:</b> ${{mp.total_activation_bytes || 0}} B
+    (Naive: ${{mp.naive_activation_bytes || 0}} B, Saved: ${{saved}} B,
+    Slots: ${{mp.reusable_slot_count || 0}})</div>
+  `;
+
+  if (!selectedNodeKey) resetInspector();
+  renderGraph();
 }}
 
 document.getElementById('prevBtn').onclick = () => selectStep(currentIdx - 1);
 document.getElementById('nextBtn').onclick = () => selectStep(currentIdx + 1);
+document.getElementById('changedOnlyBtn').onclick = () => {{
+  changedOnly = !changedOnly;
+  renderSidebar();
+}};
+document.getElementById('graphSearchInput').addEventListener('input', e => {{
+  searchQuery = e.target.value || '';
+  renderGraph();
+}});
 document.getElementById('diffToggleBtn').onclick = () => {{
-  if (FRAMES.length === 0 || currentIdx === 0) return;
+  if (FRAMES.length <= 1 || currentIdx === 0) return;
   showDiff = !showDiff;
-  renderMlirPane(FRAMES[currentIdx]);
+  const f = FRAMES[currentIdx];
+  renderMlirPane(f, showDiff);
+  if (selectedNodeId && f && f.graph) {{
+    const node = f.graph.nodes.find(n => n.id === selectedNodeId);
+    if (node) highlightMlirForNode(node, f.graph.edges || [], !showDiff);
+  }}
 }};
 window.addEventListener('keydown', e => {{
+  if (FRAMES.length <= 1) return;
   const active = document.activeElement;
   if (active && (active.id === 'mlirCode' || active.closest('input, textarea, select'))) {{
     return;
