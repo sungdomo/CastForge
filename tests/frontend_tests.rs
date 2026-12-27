@@ -1458,3 +1458,172 @@ fn test_hf_lazy_gqa_pytorch_transpose_numerical_eval() {
         );
     }
 }
+
+#[test]
+fn test_link_three_modules_and_strict_compose_validation() {
+    use castforge::passes::{PassManager, PassRegistry, link_modules};
+    use std::collections::HashSet;
+
+    let mod_a = r#"
+module @mod_a {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %y = stablehlo.add %x, %x : tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let mod_b = r#"
+module @mod_b {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %y = stablehlo.tanh %x : tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let mod_c = r#"
+module @mod_c {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %y = stablehlo.exponential %x : tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+
+    // 1. Linking three modules with colliding @main produces unique sequential symbols
+    let mut linked = parse_mlir(mod_a).expect("parse mod_a");
+    let m_b = parse_mlir(mod_b).expect("parse mod_b");
+    let m_c = parse_mlir(mod_c).expect("parse mod_c");
+    assert_eq!(link_modules(&mut linked, &m_b).expect("link b"), 1);
+    assert_eq!(link_modules(&mut linked, &m_c).expect("link c"), 1);
+
+    let syms: Vec<String> = linked
+        .functions()
+        .into_iter()
+        .filter_map(|id| {
+            linked.ops[id]
+                .attributes
+                .get("sym_name")
+                .and_then(|a| a.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(syms, vec!["main", "main_linked_0", "main_linked_1"]);
+    let unique_syms: HashSet<&str> = syms.iter().map(String::as_str).collect();
+    assert_eq!(unique_syms.len(), 3, "expected 3 unique symbols: {syms:?}");
+
+    let reg = PassRegistry::with_builtin_passes();
+
+    // 2. normalize-ir(mode=compose,first=...,second=...) fails on missing symbol
+    let mut missing_mod = linked.clone();
+    let mut missing_pm = PassManager::from_pipeline_str(
+        &reg,
+        "normalize-ir(mode=compose,first=missing_a,second=main_linked_0)",
+    )
+    .expect("build normalize-ir compose");
+    let err = missing_pm
+        .run(&mut missing_mod)
+        .expect_err("missing compose symbol must fail");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("missing_a"), "expected missing_a in: {msg}");
+    assert!(msg.contains("@main"), "expected @main in: {msg}");
+    assert!(
+        msg.contains("@main_linked_0"),
+        "expected @main_linked_0 in: {msg}"
+    );
+    assert!(
+        msg.contains("@main_linked_1"),
+        "expected @main_linked_1 in: {msg}"
+    );
+
+    // 3. compose-functions(strict=true) errors on single-function module
+    let mut single = parse_mlir(mod_a).expect("parse single");
+    let mut strict_single_pm =
+        PassManager::from_pipeline_str(&reg, "compose-functions(strict=true)")
+            .expect("build strict compose");
+    let err_single = strict_single_pm
+        .run(&mut single)
+        .expect_err("strict compose on single-function module must fail");
+    let single_msg = format!("{err_single:#}");
+    assert!(
+        single_msg.contains("at least 2 functions"),
+        "unexpected single-fn error: {single_msg}"
+    );
+
+    // 4. compose-functions(strict=true) errors on colliding entry_name
+    let mut collide_mod = linked.clone();
+    let mut strict_collide_pm = PassManager::from_pipeline_str(
+        &reg,
+        "compose-functions(first=main,second=main_linked_0,entry=main,strict=true)",
+    )
+    .expect("build strict colliding compose");
+    let err_collide = strict_collide_pm
+        .run(&mut collide_mod)
+        .expect_err("strict compose with colliding entry_name must fail");
+    let collide_msg = format!("{err_collide:#}");
+    assert!(
+        collide_msg.contains("@main") && collide_msg.contains("already"),
+        "unexpected colliding entry error: {collide_msg}"
+    );
+
+    // 5. compose-functions(strict=true) errors on zero-output / zero-input signatures
+    let zero_out_mlir = r#"
+module @sig_mod {
+  func.func @void_fn(%x: tensor<2x4xf32>) {
+    func.return
+  }
+  func.func @consumer(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    func.return %x : tensor<2x4xf32>
+  }
+}
+"#;
+    let mut zero_out_mod = parse_mlir(zero_out_mlir).expect("parse zero_out");
+    let mut pm_zout = PassManager::from_pipeline_str(
+        &reg,
+        "compose-functions(first=void_fn,second=consumer,strict=true)",
+    )
+    .expect("build strict zero_out");
+    let err_zout = pm_zout
+        .run(&mut zero_out_mod)
+        .expect_err("strict compose with zero-output first fn must fail");
+    let zout_msg = format!("{err_zout:#}");
+    assert!(
+        zout_msg.contains("no return values"),
+        "unexpected zero-output error: {zout_msg}"
+    );
+
+    let zero_in_mlir = r#"
+module @sig_mod2 {
+  func.func @producer(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    func.return %x : tensor<2x4xf32>
+  }
+  func.func @no_args() -> tensor<2x4xf32> {
+    %c = stablehlo.constant dense<1.0> : tensor<2x4xf32>
+    func.return %c : tensor<2x4xf32>
+  }
+}
+"#;
+    let mut zero_in_mod = parse_mlir(zero_in_mlir).expect("parse zero_in");
+    let mut pm_zin = PassManager::from_pipeline_str(
+        &reg,
+        "compose-functions(first=producer,second=no_args,strict=true)",
+    )
+    .expect("build strict zero_in");
+    let err_zin = pm_zin
+        .run(&mut zero_in_mod)
+        .expect_err("strict compose with zero-input second fn must fail");
+    let zin_msg = format!("{err_zin:#}");
+    assert!(
+        zin_msg.contains("no input parameters"),
+        "unexpected zero-input error: {zin_msg}"
+    );
+
+    // 6. Default non-strict compose-functions stays idempotent on 2-function module
+    let mut conv_mod = parse_mlir(mod_a).expect("parse conv_mod");
+    link_modules(&mut conv_mod, &m_b).expect("link conv_mod");
+    let mut default_pm =
+        PassManager::from_pipeline_str(&reg, "compose-functions").expect("build default compose");
+    let first_run = default_pm.run(&mut conv_mod).expect("first compose run");
+    assert!(first_run[0].changed);
+    let second_run = default_pm.run(&mut conv_mod).expect("second compose run");
+    assert!(!second_run[0].changed);
+}

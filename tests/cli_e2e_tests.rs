@@ -1875,3 +1875,124 @@ fn test_cli_strict_hf_onnx_and_gguf_diagnostics() {
 
     let _ = fs::remove_dir_all(&base_dir);
 }
+
+#[test]
+fn test_cli_link_three_modules_and_strict_compose_errors() {
+    let base_dir =
+        std::env::temp_dir().join(format!("castforge_link_strict_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base_dir);
+    fs::create_dir_all(&base_dir).expect("create temp dir");
+
+    let m1_path = base_dir.join("m1.mlir");
+    let m2_path = base_dir.join("m2.mlir");
+    let m3_path = base_dir.join("m3.mlir");
+    let void_path = base_dir.join("void_fn.mlir");
+    let no_arg_path = base_dir.join("no_arg.mlir");
+
+    let m1_src = r#"
+module @m1 {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %y = stablehlo.add %x, %x : tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let m2_src = r#"
+module @m2 {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %y = stablehlo.tanh %x : tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let m3_src = r#"
+module @m3 {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %y = stablehlo.exponential %x : tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let void_src = r#"
+module @void_mod {
+  func.func @void_fn(%x: tensor<2x4xf32>) {
+    func.return
+  }
+}
+"#;
+    let no_arg_src = r#"
+module @no_arg_mod {
+  func.func @no_args() -> tensor<2x4xf32> {
+    %c = stablehlo.constant dense<1.0> : tensor<2x4xf32>
+    func.return %c : tensor<2x4xf32>
+  }
+}
+"#;
+
+    fs::write(&m1_path, m1_src).expect("write m1");
+    fs::write(&m2_path, m2_src).expect("write m2");
+    fs::write(&m3_path, m3_src).expect("write m3");
+    fs::write(&void_path, void_src).expect("write void");
+    fs::write(&no_arg_path, no_arg_src).expect("write no_arg");
+
+    let m1 = m1_path.to_str().expect("m1 str");
+    let m2 = m2_path.to_str().expect("m2 str");
+    let m3 = m3_path.to_str().expect("m3 str");
+    let void_s = void_path.to_str().expect("void str");
+    let no_arg_s = no_arg_path.to_str().expect("no_arg str");
+
+    // 1. Linking three modules with @main produces @main, @main_linked_0, @main_linked_1
+    let link3 = run_cli(&["link", m1, m2, m3], None);
+    assert!(
+        link3.status.success(),
+        "3-module link failed: {}",
+        String::from_utf8_lossy(&link3.stderr)
+    );
+    let link3_ir = String::from_utf8_lossy(&link3.stdout);
+    assert_eq!(link3_ir.matches("func.func @main(").count(), 1);
+    assert_eq!(link3_ir.matches("func.func @main_linked_0(").count(), 1);
+    assert_eq!(link3_ir.matches("func.func @main_linked_1(").count(), 1);
+
+    // 2. --compose with misspelled symbols exits non-zero with missing & available symbols
+    let typo_out = run_cli(&["link", m1, m2, "--compose", "missing_a,missing_b"], None);
+    assert!(!typo_out.status.success());
+    let typo_err = String::from_utf8_lossy(&typo_out.stderr);
+    assert!(typo_err.contains("missing_a"), "stderr: {typo_err}");
+    assert!(typo_err.contains("@main"), "stderr: {typo_err}");
+    assert!(typo_err.contains("@main_linked_0"), "stderr: {typo_err}");
+
+    // 3. --compose on single-function module exits non-zero
+    let single_out = run_cli(&["link", m1, "--compose", "main,other"], None);
+    assert!(!single_out.status.success());
+    let single_err = String::from_utf8_lossy(&single_out.stderr);
+    assert!(
+        single_err.contains("at least 2 functions"),
+        "stderr: {single_err}"
+    );
+
+    // 4. --compose with colliding entry_name exits non-zero
+    let collide_out = run_cli(
+        &["link", m1, m2, "--compose", "main,main_linked_0:main"],
+        None,
+    );
+    assert!(!collide_out.status.success());
+    let collide_err = String::from_utf8_lossy(&collide_out.stderr);
+    assert!(
+        collide_err.contains("@main") && collide_err.contains("already exists"),
+        "stderr: {collide_err}"
+    );
+
+    // 5. --compose with zero-output first function exits non-zero
+    let zout = run_cli(&["link", void_s, m2, "--compose", "void_fn,main"], None);
+    assert!(!zout.status.success());
+    let zout_err = String::from_utf8_lossy(&zout.stderr);
+    assert!(zout_err.contains("no return values"), "stderr: {zout_err}");
+
+    // 6. --compose with zero-input second function exits non-zero
+    let zin = run_cli(&["link", m1, no_arg_s, "--compose", "main,no_args"], None);
+    assert!(!zin.status.success());
+    let zin_err = String::from_utf8_lossy(&zin.stderr);
+    assert!(zin_err.contains("no input parameters"), "stderr: {zin_err}");
+
+    let _ = fs::remove_dir_all(&base_dir);
+}

@@ -779,11 +779,13 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
             let first = p.string_or(&["first"], "");
             let second = p.string_or(&["second"], "");
             let entry_name = p.string_or(&["entry", "name"], "composed_main");
+            let strict = p.bool_or(&["strict"], false)?;
             p.finish()?;
             Ok(Box::new(ComposeFunctionsPass {
                 first,
                 second,
                 entry_name,
+                strict,
             }))
         },
     );

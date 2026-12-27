@@ -967,13 +967,33 @@ pub fn run() -> Result<()> {
                     first: f1.trim().to_string(),
                     second: f2.to_string(),
                     entry_name: entry_name.to_string(),
+                    strict: true,
                 };
-                comp.run(&mut base)?;
+                let res = comp.run(&mut base)?;
+                if !res.changed {
+                    anyhow::bail!(
+                        "Failed to compose `{}` and `{}` into `{entry_name}`: \
+                         composition produced no changes",
+                        f1.trim(),
+                        f2
+                    );
+                }
             }
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
                 pm.run(&mut base)?;
+            }
+            let mut seen_syms = std::collections::HashSet::new();
+            for fn_id in base.functions() {
+                if let Some(sym) = base.ops[fn_id]
+                    .attributes
+                    .get("sym_name")
+                    .and_then(|a| a.as_str())
+                    && !seen_syms.insert(sym.to_string())
+                {
+                    anyhow::bail!("Linked module contains duplicate function symbol `@{sym}`");
+                }
             }
             let formatted = print_mlir(&base);
             write_text_output(output.as_ref(), &formatted)?;

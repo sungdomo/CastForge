@@ -88,6 +88,7 @@ impl Pass for OutlineSubgraphsPass {
                         first: self.first.clone(),
                         second: self.second.clone(),
                         entry_name: self.entry_name.clone(),
+                        strict: false,
                     }
                     .run(module)?,
                 );
@@ -319,7 +320,7 @@ pub fn link_modules(base: &mut Module, other: &Module) -> Result<usize> {
         base.tensor_store.insert(entry.clone());
     }
 
-    let existing_syms: HashSet<String> = base
+    let mut existing_syms: HashSet<String> = base
         .functions()
         .into_iter()
         .filter_map(|id| {
@@ -342,10 +343,18 @@ pub fn link_modules(base: &mut Module, other: &Module) -> Result<usize> {
             .unwrap_or("func")
             .to_string();
         let new_sym = if existing_syms.contains(&orig_sym) {
-            format!("{orig_sym}_linked_{}", fn_plans.len())
+            let mut k = 0usize;
+            loop {
+                let candidate = format!("{orig_sym}_linked_{k}");
+                if !existing_syms.contains(&candidate) {
+                    break candidate;
+                }
+                k += 1;
+            }
         } else {
             orig_sym.clone()
         };
+        existing_syms.insert(new_sym.clone());
         if new_sym != orig_sym {
             sym_renames.insert(orig_sym, new_sym.clone());
         }
@@ -422,6 +431,7 @@ pub struct ComposeFunctionsPass {
     pub first: String,
     pub second: String,
     pub entry_name: String,
+    pub strict: bool,
 }
 
 impl Default for ComposeFunctionsPass {
@@ -430,6 +440,7 @@ impl Default for ComposeFunctionsPass {
             first: String::new(),
             second: String::new(),
             entry_name: "composed_main".to_string(),
+            strict: false,
         }
     }
 }
@@ -445,6 +456,75 @@ impl Pass for ComposeFunctionsPass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let funcs = module.functions();
+        let available_syms: Vec<String> = funcs
+            .iter()
+            .filter_map(|&fid| {
+                module.ops[fid]
+                    .attributes
+                    .get("sym_name")
+                    .and_then(|a| a.as_str())
+                    .map(str::to_string)
+            })
+            .collect();
+        let available_desc = if available_syms.is_empty() {
+            "<none>".to_string()
+        } else {
+            available_syms
+                .iter()
+                .map(|s| format!("@{s}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        let first_req = self.first.trim().trim_start_matches('@');
+        let second_req = self.second.trim().trim_start_matches('@');
+
+        if funcs.len() < 2 {
+            if self.strict {
+                anyhow::bail!(
+                    "compose-functions requires at least 2 functions in module, \
+                     found {} (available: {available_desc})",
+                    funcs.len()
+                );
+            }
+            if first_req.is_empty() && second_req.is_empty() {
+                return Ok(PassResult::unchanged(self.name()));
+            }
+        }
+
+        let resolve_fn = |req: &str, role: &str, fallback_idx: usize| -> Result<Option<OpId>> {
+            if !req.is_empty() {
+                for &fid in &funcs {
+                    if module.ops[fid]
+                        .attributes
+                        .get("sym_name")
+                        .and_then(|a| a.as_str())
+                        == Some(req)
+                    {
+                        return Ok(Some(fid));
+                    }
+                }
+                anyhow::bail!(
+                    "compose-functions: {role} function `@{req}` not found in module \
+                     (available: {available_desc})"
+                );
+            }
+            Ok(funcs.get(fallback_idx).copied())
+        };
+
+        let f1_opt = resolve_fn(first_req, "first", 0)?;
+        let f2_opt = resolve_fn(second_req, "second", 1)?;
+        let (Some(f1_id), Some(f2_id)) = (f1_opt, f2_opt) else {
+            if self.strict {
+                anyhow::bail!(
+                    "compose-functions requires at least 2 functions in module, \
+                     found {} (available: {available_desc})",
+                    funcs.len()
+                );
+            }
+            return Ok(PassResult::unchanged(self.name()));
+        };
+
         if funcs.len() < 2 {
             return Ok(PassResult::unchanged(self.name()));
         }
@@ -452,7 +532,7 @@ impl Pass for ComposeFunctionsPass {
         let entry_sym = if self.entry_name.trim().is_empty() {
             "composed_main".to_string()
         } else {
-            self.entry_name.trim().to_string()
+            self.entry_name.trim().trim_start_matches('@').to_string()
         };
         if funcs.iter().any(|&fid| {
             module.ops[fid]
@@ -461,33 +541,36 @@ impl Pass for ComposeFunctionsPass {
                 .and_then(|a| a.as_str())
                 == Some(entry_sym.as_str())
         }) {
+            if self.strict {
+                anyhow::bail!(
+                    "compose-functions: entry function `@{entry_sym}` already exists in module \
+                     (available: {available_desc})"
+                );
+            }
             return Ok(PassResult::unchanged(self.name()));
         }
-
-        let find_fn = |name: &str, fallback_idx: usize| -> Option<OpId> {
-            let clean = name.trim().trim_start_matches('@');
-            if !clean.is_empty() {
-                for &fid in &funcs {
-                    if module.ops[fid]
-                        .attributes
-                        .get("sym_name")
-                        .and_then(|a| a.as_str())
-                        == Some(clean)
-                    {
-                        return Some(fid);
-                    }
-                }
-            }
-            funcs.get(fallback_idx).copied()
-        };
-
-        let (Some(f1_id), Some(f2_id)) = (find_fn(&self.first, 0), find_fn(&self.second, 1)) else {
-            return Ok(PassResult::unchanged(self.name()));
-        };
 
         let (sym1, in1, out1) = extract_fn_sig(module, f1_id);
         let (sym2, in2, out2) = extract_fn_sig(module, f2_id);
         if out1.is_empty() || in2.is_empty() || out2.is_empty() {
+            if self.strict {
+                if out1.is_empty() {
+                    anyhow::bail!(
+                        "compose-functions: first function `@{sym1}` has no return values \
+                         and cannot feed into `@{sym2}`"
+                    );
+                }
+                if in2.is_empty() {
+                    anyhow::bail!(
+                        "compose-functions: second function `@{sym2}` has no input parameters \
+                         and cannot accept output from `@{sym1}`"
+                    );
+                }
+                anyhow::bail!(
+                    "compose-functions: second function `@{sym2}` has no return values \
+                     for composed entry `@{entry_sym}`"
+                );
+            }
             return Ok(PassResult::unchanged(self.name()));
         }
 
@@ -550,11 +633,6 @@ impl Pass for ComposeFunctionsPass {
 
         let comp_reg = module.create_region(vec![comp_block]);
         let mut fn_attrs = IndexMap::new();
-        let entry_sym = if self.entry_name.trim().is_empty() {
-            "composed_main".to_string()
-        } else {
-            self.entry_name.trim().to_string()
-        };
         fn_attrs.insert("sym_name".to_string(), Attribute::String(entry_sym));
         fn_attrs.insert(
             "function_type".to_string(),
