@@ -162,6 +162,25 @@ pub enum Commands {
             conflicts_with = "inputs"
         )]
         input_files: Vec<PathBuf>,
+
+        /// Split the input buffer into independent MLIR chunks on lines matching MARKER
+        /// (defaults to `// -----`; use `--split-input-file=<MARKER>` for a custom delimiter)
+        #[arg(
+            long = "split-input-file",
+            value_name = "MARKER",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "// -----"
+        )]
+        split_input_file: Option<String>,
+
+        /// Delimiter line emitted between split outputs when `--split-input-file` is enabled
+        #[arg(
+            long = "output-split-marker",
+            value_name = "MARKER",
+            default_value = "// -----"
+        )]
+        output_split_marker: String,
     },
 
     /// Execute an MLIR module directly in the reference interpreter and verify/print outputs
@@ -220,6 +239,25 @@ pub enum Commands {
         /// Optional output file path (defaults to stdout)
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
+
+        /// Split the input buffer into independent MLIR chunks on lines matching MARKER
+        /// (defaults to `// -----`; use `--split-input-file=<MARKER>` for a custom delimiter)
+        #[arg(
+            long = "split-input-file",
+            value_name = "MARKER",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "// -----"
+        )]
+        split_input_file: Option<String>,
+
+        /// Delimiter line emitted between split outputs when `--split-input-file` is enabled
+        #[arg(
+            long = "output-split-marker",
+            value_name = "MARKER",
+            default_value = "// -----"
+        )]
+        output_split_marker: String,
     },
 
     /// Parse and round-trip an MLIR file (pretty or --generic form)
@@ -242,6 +280,25 @@ pub enum Commands {
         /// Verify StableHLO shape & type inference rules in addition to SSA dominance
         #[arg(long = "verify-shapes")]
         verify_shapes: bool,
+
+        /// Split the input buffer into independent MLIR chunks on lines matching MARKER
+        /// (defaults to `// -----`; use `--split-input-file=<MARKER>` for a custom delimiter)
+        #[arg(
+            long = "split-input-file",
+            value_name = "MARKER",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "// -----"
+        )]
+        split_input_file: Option<String>,
+
+        /// Delimiter line emitted between split outputs when `--split-input-file` is enabled
+        #[arg(
+            long = "output-split-marker",
+            value_name = "MARKER",
+            default_value = "// -----"
+        )]
+        output_split_marker: String,
     },
 
     /// Export the IR computation graph or interactive Pass Timeline Debugger

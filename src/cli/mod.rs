@@ -13,7 +13,9 @@ pub use chain::{
     LoadWeightsTranslator, build_translator_chain, build_translator_chain_with_weights,
 };
 pub use commands::run;
-pub(crate) use diagnostics::parse_mlir_with_diagnostics;
+pub(crate) use diagnostics::{
+    parse_mlir_with_diagnostics, parse_mlir_with_diagnostics_at_offset, split_input_chunks,
+};
 pub use inspect::{
     ArchProfileInfo, ArchProfileSpec, FunctionSummary, ModuleInspectionReport, TargetBackendInfo,
     TargetCatalog, TranslatorStageInfo, WeightTensorSummary, inspect_module, run_inspect,

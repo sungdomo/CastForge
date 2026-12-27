@@ -21,7 +21,8 @@ pub mod tensor_store;
 pub mod translator;
 
 pub use diagnostic::{
-    render_parse_error, render_parse_error_with_color, render_span_snippet, should_use_color,
+    render_parse_error, render_parse_error_with_color, render_parse_error_with_line_offset,
+    render_span_snippet, render_span_snippet_with_line_offset, should_use_color,
 };
 pub use formats::{
     GgmlType, GgufExportTranslator, GgufImportTranslator, GgufMetadataValue, GgufValueType,
