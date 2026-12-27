@@ -2313,3 +2313,143 @@ module @return_len_mismatch {
         );
     }
 }
+
+#[test]
+fn test_viz_ssa_identity_schema_two_band_cards_and_color_parity() {
+    use castforge::ir::{VizFormat, build_graph_json, parse_mlir, render_json, render_module};
+
+    let mlir = r#"
+module @ssa_identity_viz {
+  func.func private @helper(%a: tensor<2x3xf32>) -> tensor<2x3xf32> {
+    func.return %a : tensor<2x3xf32>
+  }
+  func.func @forward(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+    %w_a = stablehlo.constant dense<1.0> : tensor<2x3xf32>
+    %w_b = stablehlo.constant dense<2.0> : tensor<2x3xf32>
+    %w_t = stablehlo.transpose %w_a, dims = [1, 0] : (tensor<2x3xf32>) -> tensor<3x2xf32>
+    %w_merged = stablehlo.custom_call %w_a, %w_b
+      {call_target_name = "castforge.merge"}
+      : (tensor<2x3xf32>, tensor<2x3xf32>) -> tensor<2x3xf32>
+    %r0, %r1 = stablehlo.custom_call %w_merged
+      {call_target_name = "castforge.split"}
+      : (tensor<2x3xf32>) -> (tensor<2x3xf32>, tensor<2x4xi32>)
+    %norm = stablehlo.composite %r0 {name = "castforge.rmsnorm"}
+      : (tensor<2x3xf32>) -> tensor<2x3xf32>
+    %cal = func.call @helper(%norm) : (tensor<2x3xf32>) -> tensor<2x3xf32>
+    func.return %cal : tensor<2x3xf32>
+  }
+}
+"#;
+    let module = parse_mlir(mlir).expect("parse ssa_identity_viz");
+    let graph = build_graph_json(&module);
+
+    let find_node = |pred: &dyn Fn(&castforge::ir::GraphNodeJson) -> bool| {
+        graph
+            .nodes
+            .iter()
+            .find(|n| pred(n))
+            .expect("expected matching graph node")
+    };
+
+    let arg = find_node(&|n| n.function_name == "forward" && n.op_name == "input_arg");
+    assert_eq!(arg.result_names, vec!["%x"]);
+    assert_eq!(arg.result_types, vec!["tensor<2x3xf32>"]);
+    assert_eq!(arg.result_type, "tensor<2x3xf32>");
+    assert_eq!(arg.target_name, None);
+    assert_eq!(arg.label, "%x");
+
+    let const_a = find_node(&|n| n.result_names == vec!["%w_a"]);
+    assert_eq!(const_a.category, "constant");
+    assert_eq!(const_a.label, "%w_a = stablehlo.constant");
+    assert_eq!(const_a.target_name, None);
+
+    let shape_op = find_node(&|n| n.result_names == vec!["%w_t"]);
+    assert_eq!(shape_op.category, "shape");
+    assert_eq!(shape_op.result_types, vec!["tensor<3x2xf32>"]);
+
+    let custom_single = find_node(&|n| n.result_names == vec!["%w_merged"]);
+    assert_eq!(
+        custom_single.target_name.as_deref(),
+        Some("castforge.merge")
+    );
+    assert_eq!(
+        custom_single.label,
+        "%w_merged = stablehlo.custom_call (castforge.merge)"
+    );
+
+    let multi = find_node(&|n| n.result_names == vec!["%r0", "%r1"]);
+    assert_eq!(
+        multi.result_types,
+        vec!["tensor<2x3xf32>", "tensor<2x4xi32>"]
+    );
+    assert_eq!(multi.result_type, "(tensor<2x3xf32>, tensor<2x4xi32>)");
+    assert_eq!(multi.target_name.as_deref(), Some("castforge.split"));
+    assert_eq!(
+        multi.label,
+        "%r0, %r1 = stablehlo.custom_call (castforge.split)"
+    );
+
+    let comp = find_node(&|n| n.op_name == "stablehlo.composite");
+    assert_eq!(comp.result_names, vec!["%norm"]);
+    assert_eq!(comp.target_name.as_deref(), Some("castforge.rmsnorm"));
+    assert_eq!(
+        comp.label,
+        "%norm = stablehlo.composite (castforge.rmsnorm)"
+    );
+
+    let call = find_node(&|n| n.op_name == "func.call");
+    assert_eq!(call.result_names, vec!["%cal"]);
+    assert_eq!(call.target_name.as_deref(), Some("@helper"));
+    assert_eq!(call.label, "%cal = func.call (@helper)");
+
+    let ret = find_node(&|n| n.function_name == "forward" && n.op_name == "func.return");
+    assert!(ret.result_names.is_empty());
+    assert!(ret.result_types.is_empty());
+    assert_eq!(ret.result_type, "()");
+    assert_eq!(ret.target_name, None);
+
+    let json_txt = render_json(&module);
+    for key in [
+        "\"id\"",
+        "\"label\"",
+        "\"op_name\"",
+        "\"category\"",
+        "\"result_type\"",
+        "\"result_names\"",
+        "\"result_types\"",
+        "\"target_name\"",
+        "\"attributes\"",
+        "\"function_name\"",
+    ] {
+        assert!(json_txt.contains(key), "render_json missing {key}");
+    }
+
+    let html = render_module(&module, VizFormat::Html);
+    assert_eq!(html.matches("</script>").count(), 1);
+    for needle in [
+        ".cat-constant { border-color: #f59e0b; background: #382509; }",
+        ".cat-shape { border-color: #a855f7; background: #2a1442; }",
+        ".node-head {",
+        ".node-ssa {",
+        ".node-body {",
+        ".node-target {",
+        "<b>Target:</b>",
+        "<b>Results:</b>",
+        "if (edge.ssa_name)",
+    ] {
+        assert!(html.contains(needle), "rendered HTML missing `{needle}`");
+    }
+
+    // Weight surgery example Step 0 exposes %w_expert_a, %w_expert_b, %w_merged, castforge.merge
+    let ws_src = std::fs::read_to_string("examples/weight_surgery.mlir")
+        .expect("read examples/weight_surgery.mlir");
+    let ws_mod = parse_mlir(&ws_src).expect("parse weight_surgery.mlir");
+    let ws_graph = build_graph_json(&ws_mod);
+    let n2 = ws_graph.nodes.iter().find(|n| n.id == "n2").expect("n2");
+    let n3 = ws_graph.nodes.iter().find(|n| n.id == "n3").expect("n3");
+    let n4 = ws_graph.nodes.iter().find(|n| n.id == "n4").expect("n4");
+    assert_eq!(n2.result_names, vec!["%w_expert_a"]);
+    assert_eq!(n3.result_names, vec!["%w_expert_b"]);
+    assert_eq!(n4.result_names, vec!["%w_merged"]);
+    assert_eq!(n4.target_name.as_deref(), Some("castforge.merge"));
+}

@@ -37,6 +37,9 @@ pub struct GraphNodeJson {
     pub op_name: String,
     pub category: String,
     pub result_type: String,
+    pub result_names: Vec<String>,
+    pub result_types: Vec<String>,
+    pub target_name: Option<String>,
     #[serde(serialize_with = "serialize_sorted_map")]
     pub attributes: HashMap<String, String>,
     pub function_name: String,
@@ -156,13 +159,22 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
             *counter += 1;
             let nid = format!("n{counter}");
             let val = &module.values[arg_id];
-            let ssa = val.ssa_name.as_deref().unwrap_or("arg");
+            let ssa = val
+                .ssa_name
+                .as_deref()
+                .unwrap_or("arg")
+                .trim_start_matches('%');
+            let ssa_label = format!("%{ssa}");
+            let ty_str = val.ty.to_string();
             nodes.push(GraphNodeJson {
                 id: nid.clone(),
-                label: format!("%{ssa}"),
+                label: ssa_label.clone(),
                 op_name: "input_arg".to_string(),
                 category: "arg".to_string(),
-                result_type: val.ty.to_string(),
+                result_type: ty_str.clone(),
+                result_names: vec![ssa_label],
+                result_types: vec![ty_str],
+                target_name: None,
                 attributes: HashMap::new(),
                 function_name: fn_name.to_string(),
             });
@@ -174,21 +186,40 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
             let nid = format!("n{counter}");
             let op = &module.ops[op_id];
             let full_name = op.name.to_string();
-            let res_ty = op
+            let result_names: Vec<String> = op
                 .results
-                .first()
+                .iter()
+                .enumerate()
+                .map(|(idx, &r)| match module.values[r].ssa_name.as_deref() {
+                    Some(s) if !s.is_empty() => format!("%{}", s.trim_start_matches('%')),
+                    _ => format!("%{idx}"),
+                })
+                .collect();
+            let result_types: Vec<String> = op
+                .results
+                .iter()
                 .map(|&r| module.values[r].ty.to_string())
-                .unwrap_or_else(|| "()".to_string());
+                .collect();
+            let res_ty = match result_types.as_slice() {
+                [] => "()".to_string(),
+                [single] => single.clone(),
+                many => format!("({})", many.join(", ")),
+            };
+            let target_name = extract_op_target_name(module, op_id);
+            let display_label = format_op_display_label(module, op_id);
             let mut attrs = HashMap::new();
             for (k, v) in &op.attributes {
                 attrs.insert(k.clone(), v.to_string());
             }
             nodes.push(GraphNodeJson {
                 id: nid.clone(),
-                label: full_name.clone(),
+                label: display_label,
                 op_name: full_name.clone(),
                 category: classify_op_category(&full_name).to_string(),
                 result_type: res_ty,
+                result_names,
+                result_types,
+                target_name,
                 attributes: attrs,
                 function_name: fn_name.to_string(),
             });
@@ -295,31 +326,38 @@ fn unique_graph_id(s: &str, used: &mut HashSet<String>) -> String {
     }
 }
 
-fn format_op_display_label(module: &Module, op_id: OpId) -> String {
+fn extract_op_target_name(module: &Module, op_id: OpId) -> Option<String> {
     let op = &module.ops[op_id];
-    let op_part = if op.name.name == "composite" {
+    if op.name.name == "composite" {
         if let Some(Attribute::String(comp_name)) = op.attributes.get("name") {
-            format!("{} ({comp_name})", op.name)
-        } else {
-            op.name.to_string()
+            return Some(comp_name.clone());
         }
     } else if op.is_op("func", "call") {
-        match op.attributes.get("callee") {
-            Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => {
-                let callee = s.trim_start_matches('@');
-                format!("{} (@{callee})", op.name)
-            }
-            _ => op.name.to_string(),
+        if let Some(Attribute::SymbolRef(s) | Attribute::String(s)) = op.attributes.get("callee") {
+            let callee = s.trim_start_matches('@');
+            return Some(format!("@{callee}"));
         }
-    } else {
-        op.name.to_string()
+    } else if op.is_op("stablehlo", "custom_call")
+        && let Some(Attribute::String(s) | Attribute::SymbolRef(s)) =
+            op.attributes.get("call_target_name")
+    {
+        return Some(s.clone());
+    }
+    None
+}
+
+fn format_op_display_label(module: &Module, op_id: OpId) -> String {
+    let op = &module.ops[op_id];
+    let op_part = match extract_op_target_name(module, op_id) {
+        Some(target) => format!("{} ({target})", op.name),
+        None => op.name.to_string(),
     };
 
     let res_names: Vec<String> = op
         .results
         .iter()
         .filter_map(|&r| module.values[r].ssa_name.as_deref())
-        .map(|s| format!("%{s}"))
+        .map(|s| format!("%{}", s.trim_start_matches('%')))
         .collect();
 
     if res_names.is_empty() {
@@ -1337,14 +1375,15 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     display: block;
     color: inherit;
     font: inherit;
-    width: min(300px, 100%);
+    width: min(330px, 100%);
     border-radius: 8px;
-    padding: 10px 14px;
+    padding: 0;
     margin: 6px 0;
     border: 1.5px solid var(--border);
     background: #1e293b;
     cursor: pointer;
     text-align: center;
+    overflow: hidden;
     box-shadow: 0 4px 12px rgba(0,0,0,0.25);
     transition: border-color 0.15s, box-shadow 0.15s;
   }}
@@ -1354,12 +1393,21 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     box-shadow: 0 0 0 2px var(--accent), 0 6px 16px rgba(56, 189, 248, 0.28);
   }}
   .cat-arg {{ border-color: #38bdf8; background: #0c2a40; }}
-  .cat-constant {{ border-color: #a855f7; background: #2a1442; }}
-  .cat-shape {{ border-color: #f59e0b; background: #382509; }}
+  .cat-constant {{ border-color: #f59e0b; background: #382509; }}
+  .cat-shape {{ border-color: #a855f7; background: #2a1442; }}
   .cat-quant {{ border-color: #ec4899; background: #3d122b; }}
   .cat-composite {{ border-color: #10b981; background: #093527; }}
   .cat-return {{ border-color: #64748b; background: #1e293b; }}
   .cat-compute {{ border-color: #60a5fa; background: #172554; }}
+  .node-head {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    background: rgba(15, 23, 42, 0.55);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+  }}
   .node-cat {{
     display: inline-block;
     font-size: 10px;
@@ -1371,9 +1419,40 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     border: 1px solid rgba(248, 250, 252, 0.25);
     border-radius: 999px;
     padding: 1px 8px;
-    margin-bottom: 6px;
+    flex-shrink: 0;
   }}
-  .node-op {{ display: block; font-family: monospace; font-weight: 700; font-size: 13px; }}
+  .node-ssa {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text);
+    text-align: right;
+    word-break: break-all;
+  }}
+  .node-body {{
+    display: block;
+    padding: 8px 12px 10px;
+  }}
+  .node-op-row {{
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }}
+  .node-op {{ display: inline-block; font-family: monospace; font-weight: 700; font-size: 13px; }}
+  .node-target {{
+    display: inline-block;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #bae6fd;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(125, 211, 252, 0.35);
+    border-radius: 4px;
+    padding: 1px 6px;
+    word-break: break-all;
+  }}
   .node-ty {{
     display: block;
     font-family: monospace;
@@ -1546,12 +1625,34 @@ function selectNode(node, cardEl) {{
     .join('');
   const fallback = '<div style="color:var(--muted)">No attributes</div>';
   const fnName = node.function_name || 'main';
+  const resNames = Array.isArray(node.result_names) ? node.result_names : [];
+  const resTypes = Array.isArray(node.result_types) ? node.result_types : [];
+  const resCount = Math.max(resNames.length, resTypes.length);
+  const resItems = [];
+  for (let i = 0; i < resCount; i++) {{
+    const raw = resNames[i] || '';
+    const ssa = raw ? (raw.startsWith('%') ? raw : '%' + raw) : `%${{i}}`;
+    const ty = resTypes[i] || node.result_type || '()';
+    resItems.push(`<code>${{esc(ssa)}} : ${{esc(ty)}}</code>`);
+  }}
+  const resultsRow = resItems.length > 0
+    ? resItems.join(', ')
+    : `<code>${{esc(node.result_type || '()')}}</code>`;
+  const targetRow = node.target_name
+    ? `<div style="margin-bottom:6px;">
+      <b>Target:</b> <code>${{esc(node.target_name)}}</code>
+    </div>`
+    : '';
   document.getElementById('inspector').innerHTML = `
     <div style="margin-bottom:6px;">
       <b>Op:</b> <code>${{esc(node.op_name)}}</code> (${{esc(node.category)}})
     </div>
+    ${{targetRow}}
     <div style="margin-bottom:6px;">
       <b>Function:</b> <code>@${{esc(fnName)}}</code>
+    </div>
+    <div style="margin-bottom:6px;">
+      <b>Results:</b> ${{resultsRow}}
     </div>
     <div style="margin-bottom:6px;">
       <b>Result Type:</b> <code>${{esc(node.result_type)}}</code>
@@ -1574,12 +1675,12 @@ function renderLegend() {{
 }}
 
 function formatEdgeSource(edge, nodeById) {{
+  if (edge.ssa_name) {{
+    const ssa = edge.ssa_name.startsWith('%') ? edge.ssa_name : '%' + edge.ssa_name;
+    return `${{ssa}} : ${{edge.tensor_type}}`;
+  }}
   const src = nodeById.get(edge.from);
-  const srcLabel = src ? src.label : edge.from;
-  const ssa = edge.ssa_name ? '%' + edge.ssa_name : '';
-  const origin = ssa && srcLabel !== ssa
-    ? `${{srcLabel}} (${{ssa}})`
-    : (srcLabel || ssa);
+  const origin = src ? (src.label || src.op_name) : edge.from;
   return `${{origin}} : ${{edge.tensor_type}}`;
 }}
 
@@ -1747,10 +1848,29 @@ function renderMain() {{
       card.type = 'button';
       card.className = `node-card cat-${{esc(n.category)}}`;
       card.setAttribute('aria-pressed', 'false');
+      const resNames = Array.isArray(n.result_names) ? n.result_names : [];
+      const ssaHtml = resNames.length > 0
+        ? `<span class="node-ssa">${{esc(resNames.join(', '))}}</span>`
+        : '';
+      const targetHtml = n.target_name
+        ? `<span class="node-target">${{esc(n.target_name)}}</span>`
+        : '';
+      const resTypes = Array.isArray(n.result_types) ? n.result_types : [];
+      const tyText = resTypes.length > 1
+        ? `(${{resTypes.join(', ')}})`
+        : (resTypes[0] || n.result_type || '()');
       card.innerHTML = `
-        <span class="node-cat">${{esc(formatCategoryLabel(n.category))}}</span>
-        <span class="node-op">${{esc(n.label)}}</span>
-        <span class="node-ty">${{esc(n.result_type)}}</span>
+        <span class="node-head">
+          <span class="node-cat">${{esc(formatCategoryLabel(n.category))}}</span>
+          ${{ssaHtml}}
+        </span>
+        <span class="node-body">
+          <span class="node-op-row">
+            <span class="node-op">${{esc(n.op_name)}}</span>
+            ${{targetHtml}}
+          </span>
+          <span class="node-ty">${{esc(tyText)}}</span>
+        </span>
       `;
       card.onclick = () => selectNode(n, card);
       body.appendChild(card);
