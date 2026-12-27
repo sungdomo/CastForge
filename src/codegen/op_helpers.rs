@@ -521,6 +521,188 @@ pub(crate) fn parse_matmul_epilogue(op: &Operation) -> MatmulEpilogue<'_> {
     }
 }
 
+/// Lowering plan for `StableHloOp::Slice` shared across C, Rust, and WGSL backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlicePlan {
+    TwoD {
+        s0: usize,
+        s1: usize,
+        st0: usize,
+        st1: usize,
+        in_c: usize,
+        out_r: usize,
+        out_c: usize,
+    },
+    OneD {
+        x_len: usize,
+        s0: usize,
+        st0: usize,
+    },
+}
+
+/// Computes the 2D or 1D lowering parameters for `StableHloOp::Slice`.
+pub(crate) fn slice_plan(
+    module: &Module,
+    operand: ValueId,
+    result: ValueId,
+    res_len: usize,
+    start_indices: &[i64],
+    strides: &[i64],
+) -> SlicePlan {
+    let in_dims = tensor_dims_or(module, operand, vec![tensor_len(module, operand).max(1)]);
+    let out_dims = tensor_dims_or(module, result, vec![res_len]);
+    if in_dims.len() == 2 && out_dims.len() == 2 {
+        let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
+        let s1 = (*start_indices.get(1).unwrap_or(&0)).max(0) as usize;
+        let st0 = (*strides.first().unwrap_or(&1)).max(1) as usize;
+        let st1 = (*strides.get(1).unwrap_or(&1)).max(1) as usize;
+        let in_c = in_dims[1].max(1);
+        let (out_r, out_c) = (out_dims[0], out_dims[1]);
+        SlicePlan::TwoD {
+            s0,
+            s1,
+            st0,
+            st1,
+            in_c,
+            out_r,
+            out_c,
+        }
+    } else {
+        let x_len = tensor_len(module, operand).max(1);
+        let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
+        let st0 = (*strides.first().unwrap_or(&1)).max(1) as usize;
+        SlicePlan::OneD { x_len, s0, st0 }
+    }
+}
+
+/// Per-input chunk and offset metadata for `StableHloOp::Concatenate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConcatenateInput {
+    pub(crate) value: ValueId,
+    pub(crate) chunk: usize,
+    pub(crate) cat_offset: usize,
+}
+
+/// Lowering plan for `StableHloOp::Concatenate` shared across C, Rust, and WGSL backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConcatenatePlan {
+    #[allow(dead_code)]
+    pub(crate) dim: usize,
+    pub(crate) outer: usize,
+    pub(crate) out_cat_stride: usize,
+    #[allow(dead_code)]
+    pub(crate) inner: usize,
+    pub(crate) inputs: Vec<ConcatenateInput>,
+}
+
+/// Computes outer/inner strides and per-input chunks and offsets for `StableHloOp::Concatenate`.
+pub(crate) fn concatenate_plan(
+    module: &Module,
+    inputs: &[ValueId],
+    result: ValueId,
+    res_len: usize,
+    dimension: i64,
+) -> ConcatenatePlan {
+    let out_dims = tensor_dims_or(module, result, vec![res_len]);
+    let dim = (dimension.max(0) as usize).min(out_dims.len().saturating_sub(1));
+    let outer: usize = out_dims.iter().take(dim).product::<usize>().max(1);
+    let out_cat_stride: usize = out_dims.iter().skip(dim).product::<usize>().max(1);
+    let inner: usize = out_dims.iter().skip(dim + 1).product::<usize>().max(1);
+    let mut cat_offset = 0usize;
+    let mut plan_inputs = Vec::with_capacity(inputs.len());
+    for &inp in inputs {
+        let in_dims = tensor_dims_or(module, inp, vec![tensor_len(module, inp).max(1)]);
+        let in_cat = (*in_dims.get(dim).unwrap_or(&1)).max(1);
+        let chunk = in_cat * inner;
+        plan_inputs.push(ConcatenateInput {
+            value: inp,
+            chunk,
+            cat_offset,
+        });
+        cat_offset += chunk;
+    }
+    ConcatenatePlan {
+        dim,
+        outer,
+        out_cat_stride,
+        inner,
+        inputs: plan_inputs,
+    }
+}
+
+/// Builds the flat source-index expression (in loop variable `i`) for N-D `stablehlo.transpose`.
+pub(crate) fn transpose_nd_index_expr(
+    in_dims: &[usize],
+    out_dims: &[usize],
+    permutation: &[i64],
+) -> String {
+    let rank = in_dims.len();
+    let mut in_strides = vec![1usize; rank];
+    let mut out_strides = vec![1usize; rank];
+    for d in (0..rank.saturating_sub(1)).rev() {
+        in_strides[d] = in_strides[d + 1] * in_dims[d + 1].max(1);
+        out_strides[d] = out_strides[d + 1] * out_dims[d + 1].max(1);
+    }
+    let mut terms = Vec::with_capacity(rank);
+    for (out_axis, &in_axis) in permutation.iter().enumerate() {
+        let ost = out_strides[out_axis];
+        let odim = out_dims[out_axis].max(1);
+        let ist = in_strides.get(in_axis as usize).copied().unwrap_or(1);
+        terms.push(format!("((i / {ost}) % {odim}) * {ist}"));
+    }
+    terms.join(" + ")
+}
+
+/// Extracted matrix dimensions, quantization parameters, RHS index, and epilogue for
+/// `castforge.fused_qmatmul`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct QMatmulParams<'a> {
+    pub(crate) m: usize,
+    pub(crate) k: usize,
+    pub(crate) n: usize,
+    pub(crate) scale: f32,
+    pub(crate) zp: i32,
+    pub(crate) b_idx: String,
+    pub(crate) epilogue: &'a str,
+}
+
+/// Extracts dimensions, quantization attributes, RHS index expression, and epilogue for `qmatmul`.
+pub(crate) fn qmatmul_params<'a>(
+    module: &Module,
+    op: &'a Operation,
+    lhs: ValueId,
+    rhs: ValueId,
+) -> QMatmulParams<'a> {
+    let packed = op
+        .attributes
+        .get("packed_rhs")
+        .is_some_and(|a| matches!(a, Attribute::Bool(true)));
+    let scale = match op.attributes.get("scale") {
+        Some(Attribute::Float(f)) => *f as f32,
+        _ => 1.0_f32,
+    };
+    let zp = match op.attributes.get("zero_point") {
+        Some(Attribute::Int(z)) => *z as i32,
+        _ => 0,
+    };
+    let (m, k, n) = matmul_dims_ex(module, lhs, rhs, packed);
+    let b_idx = packed_rhs_index_expr(packed, k, n);
+    let epilogue = op
+        .attributes
+        .get("epilogue")
+        .and_then(|a| a.as_str())
+        .unwrap_or("bias");
+    QMatmulParams {
+        m,
+        k,
+        n,
+        scale,
+        zp,
+        b_idx,
+        epilogue,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -832,5 +1014,123 @@ mod tests {
                 has_residual: false,
             }
         );
+    }
+
+    #[test]
+    fn test_slice_plan_2d_and_1d() {
+        let mut module = Module::new(Some("m".to_string()));
+        let in_2d = make_tensor_val(&mut module, &[6, 8]);
+        let out_2d = make_tensor_val(&mut module, &[2, 3]);
+        assert_eq!(
+            slice_plan(&module, in_2d, out_2d, 6, &[1, -3], &[2, 0]),
+            SlicePlan::TwoD {
+                s0: 1,
+                s1: 0,
+                st0: 2,
+                st1: 1,
+                in_c: 8,
+                out_r: 2,
+                out_c: 3,
+            }
+        );
+
+        let in_1d = make_tensor_val(&mut module, &[10]);
+        let out_1d = make_tensor_val(&mut module, &[4]);
+        assert_eq!(
+            slice_plan(&module, in_1d, out_1d, 4, &[2], &[3]),
+            SlicePlan::OneD {
+                x_len: 10,
+                s0: 2,
+                st0: 3,
+            }
+        );
+        assert_eq!(
+            slice_plan(&module, in_1d, out_1d, 4, &[-5], &[-2]),
+            SlicePlan::OneD {
+                x_len: 10,
+                s0: 0,
+                st0: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn test_concatenate_plan_multi_input() {
+        let mut module = Module::new(Some("m".to_string()));
+        let a = make_tensor_val(&mut module, &[2, 3, 4]);
+        let b = make_tensor_val(&mut module, &[2, 5, 4]);
+        let c = make_tensor_val(&mut module, &[2, 1, 4]);
+        let out = make_tensor_val(&mut module, &[2, 9, 4]);
+        let plan = concatenate_plan(&module, &[a, b, c], out, 72, 1);
+        assert_eq!(
+            plan,
+            ConcatenatePlan {
+                dim: 1,
+                outer: 2,
+                out_cat_stride: 36,
+                inner: 4,
+                inputs: vec![
+                    ConcatenateInput {
+                        value: a,
+                        chunk: 12,
+                        cat_offset: 0,
+                    },
+                    ConcatenateInput {
+                        value: b,
+                        chunk: 20,
+                        cat_offset: 12,
+                    },
+                    ConcatenateInput {
+                        value: c,
+                        chunk: 4,
+                        cat_offset: 32,
+                    },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn test_transpose_nd_index_expr() {
+        let expr = transpose_nd_index_expr(&[2, 3, 4], &[4, 2, 3], &[2, 0, 1]);
+        assert_eq!(
+            expr,
+            "((i / 6) % 4) * 1 + ((i / 3) % 2) * 12 + ((i / 1) % 3) * 4"
+        );
+    }
+
+    #[test]
+    fn test_qmatmul_params_packed_and_unpacked() {
+        let mut module = Module::new(Some("m".to_string()));
+        let lhs = make_tensor_val(&mut module, &[2, 4]);
+        let rhs_packed = make_tensor_val(&mut module, &[6, 4]);
+        let op_packed = make_op(
+            &mut module,
+            vec![
+                ("packed_rhs", Attribute::Bool(true)),
+                ("scale", Attribute::Float(0.125)),
+                ("zero_point", Attribute::Int(-8)),
+                ("epilogue", Attribute::String("bias_silu".to_string())),
+            ],
+        );
+        let packed = qmatmul_params(&module, &op_packed, lhs, rhs_packed);
+        assert_eq!(packed.m, 2);
+        assert_eq!(packed.k, 4);
+        assert_eq!(packed.n, 6);
+        assert!((packed.scale - 0.125_f32).abs() < 1e-6);
+        assert_eq!(packed.zp, -8);
+        assert_eq!(packed.b_idx, "n * 4 + k");
+        assert_eq!(packed.epilogue, "bias_silu");
+
+        let rhs_unpacked = make_tensor_val(&mut module, &[4, 5]);
+        let op_default = make_op(&mut module, vec![]);
+        let unpacked = qmatmul_params(&module, &op_default, lhs, rhs_unpacked);
+        assert_eq!(unpacked.m, 2);
+        assert_eq!(unpacked.k, 4);
+        assert_eq!(unpacked.n, 5);
+        assert!((unpacked.scale - 1.0_f32).abs() < 1e-6);
+        assert_eq!(unpacked.zp, 0);
+        assert_eq!(unpacked.b_idx, "k * 5 + n");
+        assert_eq!(unpacked.epilogue, "bias");
     }
 }
