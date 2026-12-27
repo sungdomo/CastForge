@@ -2,7 +2,8 @@
 
 use super::{BakeDoraPass, BakeLoraPass};
 use crate::ir::{
-    Attribute, BlockId, Module, OpName, TensorEntry, ValueDef, ValueId, format_dense_f32_literal,
+    Attribute, BlockId, Module, OpId, OpName, TensorEntry, TensorType, ValueDef, ValueId,
+    format_dense_f32_literal,
 };
 use crate::passes::{DeadCodeEliminationPass, Pass, PassResult};
 use anyhow::Result;
@@ -89,7 +90,6 @@ impl Pass for PairwiseMergeWeightsPass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
-        let mut removed = 0usize;
         let blocks: Vec<BlockId> = module.blocks.keys().collect();
 
         for block_id in blocks {
@@ -113,93 +113,34 @@ impl Pass for PairwiseMergeWeightsPass {
                 let rhs = op.operands[1];
                 let res_val = op.results[0];
 
-                let (
-                    ValueDef::OpResult { op: lhs_op_id, .. },
-                    ValueDef::OpResult { op: rhs_op_id, .. },
-                ) = (module.values[lhs].def, module.values[rhs].def)
-                else {
-                    continue;
-                };
-
-                let (Some(lhs_op), Some(rhs_op)) =
-                    (module.ops.get(lhs_op_id), module.ops.get(rhs_op_id))
-                else {
-                    continue;
-                };
-                if !lhs_op.is_op("stablehlo", "constant") || !rhs_op.is_op("stablehlo", "constant")
-                {
-                    continue;
-                }
-
                 let Some(tensor_ty) = module.values[res_val].ty.as_tensor().cloned() else {
                     continue;
                 };
                 let num_elems = tensor_ty.num_elements().unwrap_or(1) as usize;
 
-                let (Some(attr_a), Some(attr_b)) = (
-                    lhs_op.attributes.get("value").cloned(),
-                    rhs_op.attributes.get("value").cloned(),
+                let (Some((vals_a, is_res_a)), Some((vals_b, is_res_b))) = (
+                    resolve_const_operand(module, lhs, num_elems),
+                    resolve_const_operand(module, rhs, num_elems),
                 ) else {
                     continue;
                 };
-
-                let is_resource = matches!(attr_a, Attribute::TensorRef { .. })
-                    || matches!(attr_b, Attribute::TensorRef { .. });
-
-                let (Some(vals_a), Some(vals_b)) = (
-                    module.tensor_store.resolve_f32_attr(&attr_a, num_elems),
-                    module.tensor_store.resolve_f32_attr(&attr_b, num_elems),
-                ) else {
-                    continue;
-                };
+                let is_resource = is_res_a || is_res_b;
 
                 let merged = merge_f32_tensors(&vals_a, &vals_b, self.method, self.t);
-                let merged_lit = format_dense_f32_literal(&merged, &tensor_ty.shape);
-
-                let store_key = module.values[res_val]
-                    .ssa_name
-                    .clone()
-                    .unwrap_or_else(|| "merged_weight".to_string());
-                module.tensor_store.insert(TensorEntry::from_f32(
-                    store_key.clone(),
-                    tensor_ty.clone(),
+                rewrite_op_as_f32_constant(
+                    module,
+                    op_id,
+                    res_val,
+                    tensor_ty,
                     merged,
-                ));
-
-                let mut attrs = IndexMap::new();
-                let new_val_attr = if is_resource {
-                    Attribute::TensorRef {
-                        key: store_key,
-                        ty: tensor_ty,
-                    }
-                } else {
-                    Attribute::DenseElements {
-                        ty: tensor_ty,
-                        raw_literal: std::sync::Arc::from(merged_lit),
-                    }
-                };
-                attrs.insert("value".to_string(), new_val_attr);
-
-                module.clear_operands(op_id);
-                let op_mut = &mut module.ops[op_id];
-                op_mut.name = OpName::new("stablehlo", "constant");
-                op_mut.attributes = attrs;
+                    is_resource,
+                    "merged_weight",
+                );
                 modified += 1;
             }
         }
 
-        if modified > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: modified > 0 || removed > 0,
-            ops_removed: removed,
-            ops_modified: modified,
-            ops_created: 0,
-        })
+        finalize_merge_pass(module, self.name(), modified)
     }
 }
 
@@ -229,7 +170,6 @@ impl Pass for MergeTaskVectorsPass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
-        let mut removed = 0usize;
         let blocks: Vec<BlockId> = module.blocks.keys().collect();
 
         for block_id in blocks {
@@ -288,52 +228,80 @@ impl Pass for MergeTaskVectorsPass {
                     }
                 }
 
-                let merged_lit = format_dense_f32_literal(&base_vals, &tensor_ty.shape);
-                let store_key = module.values[res_val]
-                    .ssa_name
-                    .clone()
-                    .unwrap_or_else(|| "task_weight".to_string());
-                module.tensor_store.insert(TensorEntry::from_f32(
-                    store_key.clone(),
-                    tensor_ty.clone(),
+                rewrite_op_as_f32_constant(
+                    module,
+                    op_id,
+                    res_val,
+                    tensor_ty,
                     base_vals,
-                ));
-
-                let mut attrs = IndexMap::new();
-                let new_val_attr = if any_resource {
-                    Attribute::TensorRef {
-                        key: store_key,
-                        ty: tensor_ty,
-                    }
-                } else {
-                    Attribute::DenseElements {
-                        ty: tensor_ty,
-                        raw_literal: std::sync::Arc::from(merged_lit),
-                    }
-                };
-                attrs.insert("value".to_string(), new_val_attr);
-
-                module.clear_operands(op_id);
-                let op_mut = &mut module.ops[op_id];
-                op_mut.name = OpName::new("stablehlo", "constant");
-                op_mut.attributes = attrs;
+                    any_resource,
+                    "task_weight",
+                );
                 modified += 1;
             }
         }
 
-        if modified > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: modified > 0 || removed > 0,
-            ops_removed: removed,
-            ops_modified: modified,
-            ops_created: 0,
-        })
+        finalize_merge_pass(module, self.name(), modified)
     }
+}
+
+fn rewrite_op_as_f32_constant(
+    module: &mut Module,
+    op_id: OpId,
+    res_val: ValueId,
+    tensor_ty: TensorType,
+    values: Vec<f32>,
+    is_resource: bool,
+    fallback_key: &str,
+) {
+    let store_key = module.values[res_val]
+        .ssa_name
+        .clone()
+        .unwrap_or_else(|| fallback_key.to_string());
+
+    let new_val_attr = if is_resource {
+        Attribute::TensorRef {
+            key: store_key.clone(),
+            ty: tensor_ty.clone(),
+        }
+    } else {
+        let merged_lit = format_dense_f32_literal(&values, &tensor_ty.shape);
+        Attribute::DenseElements {
+            ty: tensor_ty.clone(),
+            raw_literal: std::sync::Arc::from(merged_lit),
+        }
+    };
+    module
+        .tensor_store
+        .insert(TensorEntry::from_f32(store_key, tensor_ty, values));
+
+    let mut attrs = IndexMap::new();
+    attrs.insert("value".to_string(), new_val_attr);
+
+    module.clear_operands(op_id);
+    let op_mut = &mut module.ops[op_id];
+    op_mut.name = OpName::new("stablehlo", "constant");
+    op_mut.attributes = attrs;
+}
+
+fn finalize_merge_pass(
+    module: &mut Module,
+    pass_name: &str,
+    modified: usize,
+) -> Result<PassResult> {
+    let removed = if modified > 0 {
+        DeadCodeEliminationPass::ssa_only().run(module)?.ops_removed
+    } else {
+        0
+    };
+
+    Ok(PassResult {
+        pass_name: pass_name.to_string(),
+        changed: modified > 0 || removed > 0,
+        ops_removed: removed,
+        ops_modified: modified,
+        ops_created: 0,
+    })
 }
 
 fn resolve_const_operand(
@@ -436,5 +404,299 @@ pub fn merge_f32_tensors(a: &[f32], b: &[f32], method: MergeMethod, t: f32) -> V
                 }
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{DType, parse_mlir};
+
+    fn find_op_by_result_name(module: &Module, name: &str) -> (OpId, ValueId) {
+        for (op_id, op) in &module.ops {
+            if let Some(&res_val) = op.results.first()
+                && module.values[res_val].ssa_name.as_deref() == Some(name)
+            {
+                return (op_id, res_val);
+            }
+        }
+        panic!("expected op with result name %{name}");
+    }
+
+    fn stored_f32(module: &Module, key: &str) -> Vec<f32> {
+        module
+            .tensor_store
+            .get(key)
+            .and_then(|e| e.to_f32_vec().ok())
+            .unwrap_or_else(|| panic!("expected f32 tensor entry '{key}' in store"))
+    }
+
+    #[test]
+    fn pairwise_merge_rewrites_dense_constants_and_prunes_donors() {
+        let mlir = r#"
+module @pairwise_dense {
+  func.func @main() -> tensor<2xf32> {
+    %a = stablehlo.constant dense<[1.0, 3.0]> : tensor<2xf32>
+    %b = stablehlo.constant dense<[5.0, 7.0]> : tensor<2xf32>
+    %m = stablehlo.custom_call %a, %b {call_target_name = "castforge.merge"}
+      : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+    func.return %m : tensor<2xf32>
+  }
+}
+"#;
+        let mut module = parse_mlir(mlir).expect("parse pairwise_dense");
+        let res = PairwiseMergeWeightsPass {
+            method: MergeMethod::Linear,
+            t: 0.5,
+        }
+        .run(&mut module)
+        .expect("run PairwiseMergeWeightsPass");
+
+        assert_eq!(res.pass_name, "merge-weights");
+        assert!(res.changed);
+        assert_eq!(res.ops_modified, 1);
+        assert_eq!(res.ops_removed, 2);
+
+        let (op_id, _) = find_op_by_result_name(&module, "m");
+        let op = &module.ops[op_id];
+        assert!(op.is_op("stablehlo", "constant"));
+        assert!(op.operands.is_empty());
+        assert!(matches!(
+            op.attributes.get("value"),
+            Some(Attribute::DenseElements { .. })
+        ));
+
+        assert_eq!(stored_f32(&module, "m"), vec![3.0, 5.0]);
+    }
+
+    #[test]
+    fn task_vectors_rewrites_dense_constants_and_prunes_donors() {
+        let mlir = r#"
+module @task_dense {
+  func.func @main() -> tensor<2xf32> {
+    %base = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>
+    %ft = stablehlo.constant dense<[3.0, 6.0]> : tensor<2xf32>
+    %out = stablehlo.custom_call %base, %ft {call_target_name = "castforge.task_arithmetic"}
+      : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+    func.return %out : tensor<2xf32>
+  }
+}
+"#;
+        let mut module = parse_mlir(mlir).expect("parse task_dense");
+        let res = MergeTaskVectorsPass {
+            lambda: 0.5,
+            drop_rate: 0.0,
+        }
+        .run(&mut module)
+        .expect("run MergeTaskVectorsPass");
+
+        assert_eq!(res.pass_name, "merge-task-vectors");
+        assert!(res.changed);
+        assert_eq!(res.ops_modified, 1);
+        assert_eq!(res.ops_removed, 2);
+
+        let (op_id, _) = find_op_by_result_name(&module, "out");
+        let op = &module.ops[op_id];
+        assert!(op.is_op("stablehlo", "constant"));
+        assert!(matches!(
+            op.attributes.get("value"),
+            Some(Attribute::DenseElements { .. })
+        ));
+
+        assert_eq!(stored_f32(&module, "out"), vec![2.0, 4.0]);
+    }
+
+    #[test]
+    fn pairwise_and_task_passes_preserve_tensor_ref_when_any_operand_is_resource() {
+        let ty = TensorType::static_shape(&[2], DType::F32);
+
+        let pairwise_mlir = r#"
+module @pairwise_res {
+  func.func @main() -> tensor<2xf32> {
+    %a = stablehlo.constant dense<[0.0, 0.0]> : tensor<2xf32>
+    %b = stablehlo.constant dense<[4.0, 8.0]> : tensor<2xf32>
+    %m = stablehlo.custom_call %a, %b {call_target_name = "castforge.merge"}
+      : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+    func.return %m : tensor<2xf32>
+  }
+}
+"#;
+        let mut pairwise_mod = parse_mlir(pairwise_mlir).expect("parse pairwise_res");
+        pairwise_mod.tensor_store.insert(TensorEntry::from_f32(
+            "res_a".to_string(),
+            ty.clone(),
+            vec![2.0, 6.0],
+        ));
+        let (a_op, _) = find_op_by_result_name(&pairwise_mod, "a");
+        pairwise_mod.ops[a_op].attributes.insert(
+            "value".to_string(),
+            Attribute::TensorRef {
+                key: "res_a".to_string(),
+                ty: ty.clone(),
+            },
+        );
+
+        let res = PairwiseMergeWeightsPass {
+            method: MergeMethod::Linear,
+            t: 0.5,
+        }
+        .run(&mut pairwise_mod)
+        .expect("run pairwise on TensorRef");
+        assert!(res.changed);
+
+        let (m_op, _) = find_op_by_result_name(&pairwise_mod, "m");
+        match pairwise_mod.ops[m_op].attributes.get("value") {
+            Some(Attribute::TensorRef { key, .. }) => assert_eq!(key, "m"),
+            other => panic!("expected TensorRef for pairwise merge, got {other:?}"),
+        }
+        assert_eq!(stored_f32(&pairwise_mod, "m"), vec![3.0, 7.0]);
+
+        let task_mlir = r#"
+module @task_res {
+  func.func @main() -> tensor<2xf32> {
+    %base = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>
+    %ft = stablehlo.constant dense<[0.0, 0.0]> : tensor<2xf32>
+    %out = stablehlo.custom_call %base, %ft {call_target_name = "castforge.task_arithmetic"}
+      : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+    func.return %out : tensor<2xf32>
+  }
+}
+"#;
+        let mut task_mod = parse_mlir(task_mlir).expect("parse task_res");
+        task_mod.tensor_store.insert(TensorEntry::from_f32(
+            "res_ft".to_string(),
+            ty.clone(),
+            vec![5.0, 10.0],
+        ));
+        let (ft_op, _) = find_op_by_result_name(&task_mod, "ft");
+        task_mod.ops[ft_op].attributes.insert(
+            "value".to_string(),
+            Attribute::TensorRef {
+                key: "res_ft".to_string(),
+                ty,
+            },
+        );
+
+        let res = MergeTaskVectorsPass {
+            lambda: 0.5,
+            drop_rate: 0.0,
+        }
+        .run(&mut task_mod)
+        .expect("run task vectors on TensorRef");
+        assert!(res.changed);
+
+        let (out_op, _) = find_op_by_result_name(&task_mod, "out");
+        match task_mod.ops[out_op].attributes.get("value") {
+            Some(Attribute::TensorRef { key, .. }) => assert_eq!(key, "out"),
+            other => panic!("expected TensorRef for task merge, got {other:?}"),
+        }
+        assert_eq!(stored_f32(&task_mod, "out"), vec![3.0, 6.0]);
+    }
+
+    #[test]
+    fn unnamed_results_use_distinct_fallback_store_keys() {
+        let pairwise_mlir = r#"
+module @pairwise_unnamed {
+  func.func @main() -> tensor<2xf32> {
+    %a = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>
+    %b = stablehlo.constant dense<[3.0, 4.0]> : tensor<2xf32>
+    %m = stablehlo.custom_call %a, %b {call_target_name = "castforge.merge"}
+      : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+    func.return %m : tensor<2xf32>
+  }
+}
+"#;
+        let mut pairwise_mod = parse_mlir(pairwise_mlir).expect("parse pairwise_unnamed");
+        let (_, m_val) = find_op_by_result_name(&pairwise_mod, "m");
+        pairwise_mod.values[m_val].ssa_name = None;
+
+        PairwiseMergeWeightsPass {
+            method: MergeMethod::Linear,
+            t: 0.5,
+        }
+        .run(&mut pairwise_mod)
+        .expect("run pairwise unnamed");
+        assert_eq!(stored_f32(&pairwise_mod, "merged_weight"), vec![2.0, 3.0]);
+
+        let task_mlir = r#"
+module @task_unnamed {
+  func.func @main() -> tensor<2xf32> {
+    %base = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>
+    %ft = stablehlo.constant dense<[3.0, 6.0]> : tensor<2xf32>
+    %out = stablehlo.custom_call %base, %ft {call_target_name = "castforge.task_arithmetic"}
+      : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+    func.return %out : tensor<2xf32>
+  }
+}
+"#;
+        let mut task_mod = parse_mlir(task_mlir).expect("parse task_unnamed");
+        let (_, out_val) = find_op_by_result_name(&task_mod, "out");
+        task_mod.values[out_val].ssa_name = None;
+
+        MergeTaskVectorsPass {
+            lambda: 1.0,
+            drop_rate: 0.0,
+        }
+        .run(&mut task_mod)
+        .expect("run task unnamed");
+        assert_eq!(stored_f32(&task_mod, "task_weight"), vec![3.0, 6.0]);
+    }
+
+    #[test]
+    fn non_constant_operands_are_skipped_without_running_dce() {
+        let pairwise_mlir = r#"
+module @pairwise_skip {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %dead = stablehlo.constant dense<[9.0, 9.0]> : tensor<2xf32>
+    %w = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>
+    %m = stablehlo.custom_call %x, %w {call_target_name = "castforge.merge"}
+      : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+    func.return %m : tensor<2xf32>
+  }
+}
+"#;
+        let mut pairwise_mod = parse_mlir(pairwise_mlir).expect("parse pairwise_skip");
+        let res = PairwiseMergeWeightsPass {
+            method: MergeMethod::Linear,
+            t: 0.5,
+        }
+        .run(&mut pairwise_mod)
+        .expect("run pairwise skip");
+        assert!(!res.changed);
+        assert_eq!(res.ops_modified, 0);
+        assert_eq!(res.ops_removed, 0);
+        let (m_op, _) = find_op_by_result_name(&pairwise_mod, "m");
+        assert!(pairwise_mod.ops[m_op].is_op("stablehlo", "custom_call"));
+        assert!(
+            pairwise_mod
+                .ops
+                .contains_key(find_op_by_result_name(&pairwise_mod, "dead").0)
+        );
+
+        let task_mlir = r#"
+module @task_skip {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %dead = stablehlo.constant dense<[9.0, 9.0]> : tensor<2xf32>
+    %base = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>
+    %out = stablehlo.custom_call %base, %x {call_target_name = "castforge.task_arithmetic"}
+      : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+    func.return %out : tensor<2xf32>
+  }
+}
+"#;
+        let mut task_mod = parse_mlir(task_mlir).expect("parse task_skip");
+        let res = MergeTaskVectorsPass::default()
+            .run(&mut task_mod)
+            .expect("run task skip");
+        assert!(!res.changed);
+        assert_eq!(res.ops_modified, 0);
+        assert_eq!(res.ops_removed, 0);
+        let (out_op, _) = find_op_by_result_name(&task_mod, "out");
+        assert!(task_mod.ops[out_op].is_op("stablehlo", "custom_call"));
+        assert!(
+            task_mod
+                .ops
+                .contains_key(find_op_by_result_name(&task_mod, "dead").0)
+        );
     }
 }
