@@ -2,16 +2,16 @@
 //! (`CastForgeTensor`, `CastForgeDType`).
 
 use super::{
-    build_pass_manager, init_out_ptr, read_optional_c_str, read_required_c_str,
-    resolve_target_config, resolve_target_func, run_ffi_guarded, write_c_string,
+    WeightLoadMode, init_out_ptr, prepare_mlir_module, read_optional_c_str, read_required_c_str,
+    resolve_target_config, resolve_target_func, run_ffi_checked, write_c_string,
 };
 use crate::codegen::{
     compile_shared_lib, create_secure_temp_dir, evaluate_function, sanitize_ident,
 };
-use crate::ir::{DType, Dim, Module, OpId, Type, parse_mlir};
+use crate::ir::{DType, Dim, Module, OpId, Type};
 use serde::Serialize;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Element data type tag matching `CastForgeDType` in `include/castforge.h` and [`DType`].
 #[repr(i32)]
@@ -375,28 +375,24 @@ pub unsafe extern "C" fn castforge_session_create(
     out_error: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        init_generic_out_ptr(out_session);
+        init_out_ptr(out_session);
         init_out_ptr(out_error);
     }
-    if has_aliasing_raw_ptrs(&[out_session.cast::<()>(), out_error.cast::<()>()]) {
-        unsafe {
-            write_c_string(
-                out_error,
-                "Aliasing output pointers in castforge_session_create",
-            );
-        }
-        return 1;
-    }
-    run_ffi_guarded(out_error, || unsafe {
-        session_create_inner(
-            input_mlir,
-            func_name,
-            pipeline_spec,
-            weights_path,
-            config_json,
-            out_session,
-        )
-    })
+    run_ffi_checked(
+        "castforge_session_create",
+        &[out_session.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe {
+            session_create_inner(
+                input_mlir,
+                func_name,
+                pipeline_spec,
+                weights_path,
+                config_json,
+                out_session,
+            )
+        },
+    )
 }
 
 /// Destroys a [`CastForgeSession`] created by [`castforge_session_create`], freeing cached IR,
@@ -432,18 +428,12 @@ pub unsafe extern "C" fn castforge_session_metadata(
         init_out_ptr(out_metadata_json);
         init_out_ptr(out_error);
     }
-    if has_aliasing_raw_ptrs(&[out_metadata_json.cast::<()>(), out_error.cast::<()>()]) {
-        unsafe {
-            write_c_string(
-                out_error,
-                "Aliasing output pointers in castforge_session_metadata",
-            );
-        }
-        return 1;
-    }
-    run_ffi_guarded(out_error, || unsafe {
-        session_metadata_inner(session, out_metadata_json)
-    })
+    run_ffi_checked(
+        "castforge_session_metadata",
+        &[out_metadata_json.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe { session_metadata_inner(session, out_metadata_json) },
+    )
 }
 
 /// Executes `session` with `num_inputs` contiguous [`CastForgeTensor`] descriptors and writes an
@@ -466,28 +456,22 @@ pub unsafe extern "C" fn castforge_session_run(
     out_error: *mut *mut c_char,
 ) -> i32 {
     unsafe {
-        init_generic_out_ptr(out_outputs);
+        init_out_ptr(out_outputs);
         if !out_num_outputs.is_null() {
             *out_num_outputs = 0;
         }
         init_out_ptr(out_error);
     }
-    if has_aliasing_raw_ptrs(&[
-        out_outputs.cast::<()>(),
-        out_num_outputs.cast::<()>(),
-        out_error.cast::<()>(),
-    ]) {
-        unsafe {
-            write_c_string(
-                out_error,
-                "Aliasing output pointers in castforge_session_run",
-            );
-        }
-        return 1;
-    }
-    run_ffi_guarded(out_error, || unsafe {
-        session_run_inner(session, inputs, num_inputs, out_outputs, out_num_outputs)
-    })
+    run_ffi_checked(
+        "castforge_session_run",
+        &[
+            out_outputs.cast::<()>(),
+            out_num_outputs.cast::<()>(),
+            out_error.cast::<()>(),
+        ],
+        out_error,
+        || unsafe { session_run_inner(session, inputs, num_inputs, out_outputs, out_num_outputs) },
+    )
 }
 
 /// Frees an owned [`CastForgeTensor`] array and its inner `data` and `shape` buffers returned by
@@ -547,25 +531,7 @@ unsafe fn session_create_inner(
 
     let (execution_mode, target_cfg) = parse_session_config(cfg_str)?;
 
-    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
-    if let Some(w_path) = weights {
-        let p = Path::new(w_path);
-        if crate::ir::TensorStore::is_safetensors_index_path(p) {
-            module
-                .tensor_store
-                .load_safetensors_path(p)
-                .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
-        } else {
-            module
-                .tensor_store
-                .load_safetensors_file(p)
-                .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
-        }
-    }
-    if !spec.is_empty() {
-        let mut pm = build_pass_manager(spec)?;
-        pm.run(&mut module).map_err(|e| e.to_string())?;
-    }
+    let module = prepare_mlir_module(src, weights, spec, WeightLoadMode::EagerSingleFile)?;
 
     let (fn_id, function_name) = resolve_target_func(&module, fn_opt)?;
     let (inputs, outputs) = extract_function_specs(&module, fn_id)?;
@@ -1214,23 +1180,6 @@ fn f32_to_f16_bits(val: f32) -> u16 {
     sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
 }
 
-unsafe fn init_generic_out_ptr<T>(dst: *mut *mut T) {
-    if !dst.is_null() {
-        unsafe {
-            *dst = std::ptr::null_mut();
-        }
-    }
-}
-
-fn has_aliasing_raw_ptrs(ptrs: &[*const ()]) -> bool {
-    for (i, &p) in ptrs.iter().enumerate() {
-        if !p.is_null() && ptrs[i + 1..].contains(&p) {
-            return true;
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1746,6 +1695,84 @@ mod tests {
         unsafe {
             castforge_free_tensors(i8_out_ptr, i8_out_len);
             castforge_session_destroy(i8_sess);
+        }
+    }
+
+    #[test]
+    fn test_session_single_file_weights_survive_temp_file_deletion() {
+        let mlir = CString::new(
+            "module @cached_w {\n  func.func @add_bias(%x: tensor<4xf32>) -> tensor<4xf32> {\n    \
+             %w = stablehlo.constant dense_resource<bias> : tensor<4xf32>\n    \
+             %y = stablehlo.add %x, %w : tensor<4xf32>\n    \
+             func.return %y : tensor<4xf32>\n  }\n}\n",
+        )
+        .expect("mlir cstr");
+
+        let weights_path = temp_weights_path("ephemeral_bias.safetensors");
+        let mut store = TensorStore::new();
+        let ty = TensorType::static_shape(&[4], DType::F32);
+        store.insert(TensorEntry::from_f32(
+            "bias",
+            ty,
+            vec![5.0, 10.0, 15.0, 20.0],
+        ));
+        store
+            .save_safetensors_file(&weights_path)
+            .expect("save weights");
+        let w_cstr = CString::new(weights_path.to_string_lossy().as_ref()).expect("w_cstr");
+
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                w_cstr.as_ptr(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert!(err.is_null());
+        assert!(!sess.is_null());
+
+        // Delete the temporary .safetensors file before running inference.
+        std::fs::remove_file(&weights_path).expect("remove temp weights");
+        assert!(!weights_path.exists());
+
+        let mut in_bytes = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
+        let mut in_shape: [i64; 1] = [4];
+        let in_tensor = CastForgeTensor {
+            data: in_bytes.as_mut_ptr(),
+            byte_len: in_bytes.len(),
+            shape: in_shape.as_mut_ptr(),
+            rank: 1,
+            dtype: CastForgeDType::F32 as i32,
+        };
+        let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let mut run_err: *mut c_char = std::ptr::null_mut();
+        let rc_run = unsafe {
+            castforge_session_run(
+                sess,
+                &raw const in_tensor,
+                1,
+                &raw mut out_ptr,
+                &raw mut out_len,
+                &raw mut run_err,
+            )
+        };
+        assert_eq!(rc_run, 0);
+        assert!(run_err.is_null());
+        assert_eq!(out_len, 1);
+        let out_slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        assert_eq!(read_f32_tensor(&out_slice[0]), vec![6.0, 12.0, 18.0, 24.0]);
+
+        unsafe {
+            castforge_free_tensors(out_ptr, out_len);
+            castforge_session_destroy(sess);
         }
     }
 }
