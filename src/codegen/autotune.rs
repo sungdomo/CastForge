@@ -832,7 +832,7 @@ impl crate::ir::Translator for AutotuneScheduleTranslator {
         "ir"
     }
 
-    fn translate(&mut self, input: crate::ir::Payload) -> anyhow::Result<crate::ir::Payload> {
+    fn translate(&mut self, input: crate::ir::Payload) -> Result<crate::ir::Payload> {
         let mut module = input.into_ir()?;
         let config = if let Some(ref records_path) = self.tuning_records {
             let db = TuningDatabase::load_from_path(records_path)?;
@@ -1418,7 +1418,7 @@ pub fn jit_execute_and_benchmark_with_options(
     }
 
     let tmp_dir = create_secure_temp_dir("castforge_jit")?;
-    struct TempDirGuard(std::path::PathBuf);
+    struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);

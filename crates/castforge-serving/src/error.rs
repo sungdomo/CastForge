@@ -85,7 +85,7 @@ impl ServingError {
 }
 
 /// Convenience result alias returning [`ServingError`].
-pub type ServingResult<T> = std::result::Result<T, ServingError>;
+pub type ServingResult<T> = Result<T, ServingError>;
 
 #[cfg(test)]
 mod tests {

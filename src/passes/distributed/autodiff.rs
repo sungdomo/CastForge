@@ -416,15 +416,15 @@ impl Pass for AutodiffPass {
                 };
                 builder.module.set_operand(ret_op_id, 0, new_ret);
                 if grad_ty != ret_ty
-                    && let Some(Attribute::Type(crate::ir::Type::Function { inputs, .. })) =
-                        builder.module.ops[fn_id]
-                            .attributes
-                            .get("function_type")
-                            .cloned()
+                    && let Some(Attribute::Type(Type::Function { inputs, .. })) = builder.module.ops
+                        [fn_id]
+                        .attributes
+                        .get("function_type")
+                        .cloned()
                 {
                     builder.module.ops[fn_id].attributes.insert(
                         "function_type".to_string(),
-                        Attribute::Type(crate::ir::Type::Function {
+                        Attribute::Type(Type::Function {
                             inputs,
                             results: vec![grad_ty],
                         }),

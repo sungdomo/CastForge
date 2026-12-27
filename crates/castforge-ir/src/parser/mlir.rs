@@ -1281,7 +1281,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 let num_elems = tensor_ty.num_elements().unwrap_or(1) as usize;
                 if num_elems <= MAX_INLINE_DENSE_ELEMENTS {
                     let remaining_bytes = module.tensor_store.remaining_bytes();
-                    let max_budget_elems = remaining_bytes / std::mem::size_of::<f32>();
+                    let max_budget_elems = remaining_bytes / size_of::<f32>();
                     match parse_dense_f32_within_budget(inner, max_budget_elems) {
                         Ok(Some(ParsedDenseF32::Splat(val))) => {
                             module
@@ -1305,8 +1305,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
                         }
                         Ok(None) => {}
                         Err(attempted_elems) => {
-                            let requested_bytes =
-                                attempted_elems.saturating_mul(std::mem::size_of::<f32>());
+                            let requested_bytes = attempted_elems.saturating_mul(size_of::<f32>());
                             return Err(self.budget_err(
                                 lit_sp,
                                 format!(

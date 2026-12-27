@@ -89,7 +89,7 @@ pub fn compute_block_liveness(module: &Module, block_id: BlockId) -> Vec<LiveInt
 
 fn extend_region_liveness(
     module: &Module,
-    region_id: crate::ir::RegionId,
+    region_id: RegionId,
     step: usize,
     intervals: &mut HashMap<ValueId, LiveInterval>,
 ) {

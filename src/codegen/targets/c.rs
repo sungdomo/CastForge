@@ -1560,7 +1560,7 @@ fn emit_c_hlo_op(
                 let packed = op
                     .attributes
                     .get("packed_rhs")
-                    .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
+                    .is_some_and(|a| matches!(a, Attribute::Bool(true)));
                 let a = value_ident(module, inputs[0], names, counter);
                 let b = value_ident(module, inputs[1], names, counter);
                 let bias = value_ident(module, inputs[2], names, counter);
@@ -1659,7 +1659,7 @@ fn emit_c_hlo_op(
                 let cols = *dims.last().unwrap_or(&res_len).max(&1);
                 let rows = (res_len / cols).max(1);
                 let eps = match op.attributes.get("eps") {
-                    Some(crate::ir::Attribute::Float(f)) => *f as f32,
+                    Some(Attribute::Float(f)) => *f as f32,
                     _ => 1e-5_f32,
                 };
                 writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;

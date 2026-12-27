@@ -1847,7 +1847,7 @@ impl crate::Translator for OnnxBinaryExportTranslator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{TensorBacking, Translator};
+    use crate::Translator;
 
     fn pb_varint(buf: &mut Vec<u8>, mut val: u64) {
         loop {
@@ -1928,18 +1928,18 @@ mod tests {
     fn test_import_onnx_file_external_data_and_bytes_rejection() {
         let dir =
             std::env::temp_dir().join(format!("castforge_onnx_rs_ext_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
 
         let mut raw = Vec::new();
         for v in [10.0_f32, 20.0, 30.0, 40.0] {
             raw.extend_from_slice(&v.to_le_bytes());
         }
-        std::fs::write(dir.join("model.onnx_data"), &raw).expect("write sidecar");
+        fs::write(dir.join("model.onnx_data"), &raw).expect("write sidecar");
 
         let model_bytes = build_external_matmul_model("model.onnx_data");
         let model_path = dir.join("model.onnx");
-        std::fs::write(&model_path, &model_bytes).expect("write model");
+        fs::write(&model_path, &model_bytes).expect("write model");
 
         // File import succeeds lazily with 0 materialized bytes
         let module = import_onnx_file(&model_path).expect("import_onnx_file should succeed");
@@ -1974,6 +1974,6 @@ mod tests {
             .expect_err("translator must reject external");
         assert!(tr_err.to_string().contains("import_onnx_file"));
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

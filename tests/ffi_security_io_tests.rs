@@ -536,14 +536,14 @@ fn test_lazy_splats_end_to_end_ffi_passes_and_loop_lowering() {
     // Verify C FFI handles 10 large splats cleanly without OOM.
     let c_mlir = CString::new(splat_mlir).unwrap();
     let c_pipe = CString::new("dce").unwrap();
-    let mut out_mlir: *mut std::ffi::c_char = std::ptr::null_mut();
-    let mut out_err: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mut out_mlir: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut c_char = ptr::null_mut();
     let status = unsafe {
-        castforge::ffi::castforge_optimize_mlir(
+        castforge_optimize_mlir(
             c_mlir.as_ptr(),
             c_pipe.as_ptr(),
             &raw mut out_mlir,
-            std::ptr::null_mut(),
+            ptr::null_mut(),
             &raw mut out_err,
         )
     };
@@ -552,7 +552,7 @@ fn test_lazy_splats_end_to_end_ffi_passes_and_loop_lowering() {
     assert!(!out_mlir.is_null());
     let out_str = unsafe { CStr::from_ptr(out_mlir) }.to_str().unwrap();
     assert!(out_str.contains("stablehlo.constant"));
-    unsafe { castforge::ffi::castforge_free_string(out_mlir) };
+    unsafe { castforge_free_string(out_mlir) };
 }
 
 #[test]
@@ -772,8 +772,8 @@ module @loop_lazy {
     for (idx, w_file) in [&st_path, &idx_path].iter().enumerate() {
         let c_w = CString::new(w_file.to_str().expect("utf8 path")).expect("c_w");
 
-        let mut out_code: *mut std::ffi::c_char = std::ptr::null_mut();
-        let mut out_err: *mut std::ffi::c_char = std::ptr::null_mut();
+        let mut out_code: *mut c_char = ptr::null_mut();
+        let mut out_err: *mut c_char = ptr::null_mut();
         let st = unsafe {
             castforge::ffi::castforge_compile_mlir_with_config(
                 c_mlir.as_ptr(),
@@ -793,10 +793,10 @@ module @loop_lazy {
                 .expect("utf8")
                 .to_string(),
         );
-        unsafe { castforge::ffi::castforge_free_string(out_code) };
+        unsafe { castforge_free_string(out_code) };
 
-        let mut out_rep: *mut std::ffi::c_char = std::ptr::null_mut();
-        let mut out_err: *mut std::ffi::c_char = std::ptr::null_mut();
+        let mut out_rep: *mut c_char = ptr::null_mut();
+        let mut out_err: *mut c_char = ptr::null_mut();
         let st = unsafe {
             castforge::ffi::castforge_inspect_mlir(
                 c_mlir.as_ptr(),
@@ -814,10 +814,10 @@ module @loop_lazy {
                 .expect("utf8")
                 .to_string(),
         );
-        unsafe { castforge::ffi::castforge_free_string(out_rep) };
+        unsafe { castforge_free_string(out_rep) };
 
-        let mut out_run: *mut std::ffi::c_char = std::ptr::null_mut();
-        let mut out_err: *mut std::ffi::c_char = std::ptr::null_mut();
+        let mut out_run: *mut c_char = ptr::null_mut();
+        let mut out_err: *mut c_char = ptr::null_mut();
         let st = unsafe {
             castforge::ffi::castforge_run_mlir(
                 c_mlir.as_ptr(),
@@ -836,11 +836,11 @@ module @loop_lazy {
                 .expect("utf8")
                 .to_string(),
         );
-        unsafe { castforge::ffi::castforge_free_string(out_run) };
+        unsafe { castforge_free_string(out_run) };
 
         let export_out = dir.join(format!("ffi_exported_{idx}.safetensors"));
         let c_out = CString::new(export_out.to_str().expect("utf8")).expect("c_out");
-        let mut out_err: *mut std::ffi::c_char = std::ptr::null_mut();
+        let mut out_err: *mut c_char = ptr::null_mut();
         let st = unsafe {
             castforge::ffi::castforge_export_model(
                 c_mlir.as_ptr(),

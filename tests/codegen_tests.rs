@@ -461,8 +461,8 @@ module @eval_extended {
 }
 "#;
     let eval_mod = parse_mlir(eval_mlir).expect("parse eval_mlir");
-    let out = castforge::codegen::evaluate_module(&eval_mod, &[vec![1.0, 2.0, 3.0, 4.0]])
-        .expect("evaluate extended ops");
+    let out =
+        evaluate_module(&eval_mod, &[vec![1.0, 2.0, 3.0, 4.0]]).expect("evaluate extended ops");
     assert_eq!(out[0], vec![7.0, 5.0, 3.0, 1.0]);
 }
 

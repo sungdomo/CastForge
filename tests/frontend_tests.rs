@@ -1068,10 +1068,7 @@ module @gather_scatter_mod {
         "}\n"
     );
     let fused_mod = parse_mlir(fused_mlir).expect("parse fused_loop_mod");
-    let mut loop_mod = castforge::codegen::lower_to_loop_ir(
-        &fused_mod,
-        &castforge::codegen::TargetConfig::default(),
-    );
+    let mut loop_mod = castforge::codegen::lower_to_loop_ir(&fused_mod, &TargetConfig::default());
     let mut loop_opt = castforge::codegen::OptimizeLoopIrPass::default();
     let loop_changes = castforge::codegen::LoopPass::run(&mut loop_opt, &mut loop_mod);
     assert!(loop_changes > 0);
@@ -1116,7 +1113,7 @@ module @gather_scatter_mod {
     for (tgt_name, _, _) in backend_reg.list() {
         let b = backend_reg.get(tgt_name).expect("get backend");
         let loop_src = b
-            .emit_from_loop_ir(&loop_mod, &castforge::codegen::TargetConfig::default())
+            .emit_from_loop_ir(&loop_mod, &TargetConfig::default())
             .expect("emit_from_loop_ir");
         assert!(loop_src.contains("forward"));
     }
