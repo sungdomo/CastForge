@@ -2531,3 +2531,62 @@ module @const_fill_gpu_guards {
         "OpenCL dispatch schedule must list cf_arena and non-arena buffers:\n{ocl}"
     );
 }
+
+#[test]
+fn test_viz_label_and_category_color_parity_across_renderers() {
+    use castforge::ir::{VizFormat, build_graph_json, render_dot, render_mermaid, render_module};
+
+    let mlir = concat!(
+        "module @viz_parity {\n",
+        "  func.func private @sub(%a: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    func.return %a : tensor<4xf32>\n",
+        "  }\n",
+        "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %c = stablehlo.constant dense<1.0> : tensor<4xf32>\n",
+        "    %s = stablehlo.reshape %c : (tensor<4xf32>) -> tensor<2x2xf32>\n",
+        "    %m = stablehlo.custom_call %x, %c {call_target_name = \"castforge.merge\"} ",
+        ": (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>\n",
+        "    %p, %q = stablehlo.custom_call %m {call_target_name = \"castforge.split\"} ",
+        ": (tensor<4xf32>) -> (tensor<4xf32>, tensor<4xi32>)\n",
+        "    %k = stablehlo.composite %p {name = \"castforge.rmsnorm\"} ",
+        ": (tensor<4xf32>) -> tensor<4xf32>\n",
+        "    %r = func.call @sub(%k) : (tensor<4xf32>) -> tensor<4xf32>\n",
+        "    func.return %r : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    let module = parse_mlir(mlir).expect("parse viz_parity");
+    let graph = build_graph_json(&module);
+    let mmd = render_mermaid(&module);
+    let dot = render_dot(&module);
+    let html = render_module(&module, VizFormat::Html);
+
+    for expected_label in [
+        "%m = stablehlo.custom_call (castforge.merge)",
+        "%p, %q = stablehlo.custom_call (castforge.split)",
+        "%k = stablehlo.composite (castforge.rmsnorm)",
+        "%r = func.call (@sub)",
+    ] {
+        assert!(
+            graph.nodes.iter().any(|n| n.label == expected_label),
+            "GraphJson missing label `{expected_label}`"
+        );
+        assert!(
+            mmd.contains(expected_label),
+            "Mermaid missing label `{expected_label}`"
+        );
+        assert!(
+            dot.contains(expected_label),
+            "DOT missing label `{expected_label}`"
+        );
+    }
+
+    // Category color parity: constant = amber, shape = purple across Mermaid, DOT, HTML
+    assert!(mmd.contains("classDef constant fill:#fef3c7,stroke:#d97706"));
+    assert!(mmd.contains("classDef shape fill:#f3e8ff,stroke:#9333ea"));
+    assert!(dot.contains("fillcolor=\"#fef3c7\""));
+    assert!(dot.contains("fillcolor=\"#f3e8ff\""));
+    assert!(html.contains(".cat-constant { border-color: #f59e0b; background: #382509; }"));
+    assert!(html.contains(".cat-shape { border-color: #a855f7; background: #2a1442; }"));
+}
