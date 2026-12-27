@@ -82,7 +82,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install naga-cli
-        run: cargo install --locked naga-cli
+        run: cargo install --locked --version =31.0.1 naga-cli
       - name: Emit and validate WGSL shaders
         run: ./scripts/check.sh --wgsl-only
 

@@ -64,10 +64,10 @@ git config core.hooksPath .githooks
 - **`cargo-deny` (`deny` job)**: CI runs `cargo deny check --all-features --locked` against
   `deny.toml`. `./scripts/check.sh --full` runs it automatically when `cargo-deny` is installed,
   warns if it is missing, and fails when `--strict` is set.
-- **`naga` (`wgsl-validate` job)**: CI installs `naga-cli` and runs
-  `./scripts/check.sh --wgsl-only`. `./scripts/check.sh --full` runs the four WGSL validation
-  checks when `naga` is installed, warns if it is missing, and fails when `--strict` or
-  `--wgsl-only` is set.
+- **`naga` (`wgsl-validate` job)**: CI installs `naga-cli` via
+  `cargo install --locked --version =31.0.1 naga-cli` and runs `./scripts/check.sh --wgsl-only`.
+  `./scripts/check.sh --full` runs the four WGSL validation checks when `naga` is installed,
+  warns if it is missing, and fails when `--strict` or `--wgsl-only` is set.
 
 ### Python Static Analysis (`ruff` & `mypy`)
 
