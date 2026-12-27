@@ -100,64 +100,80 @@ impl LoopPass for OptimizeLoopIrPass {
     }
 }
 
-fn fuse_adjacent_for_loops(stmts: &mut Vec<LoopStmt>) -> usize {
-    let mut fused = 0usize;
-    let mut i = 0usize;
-    while i + 1 < stmts.len() {
-        let mut next_for_idx = i + 1;
-        while next_for_idx < stmts.len()
-            && matches!(
-                stmts[next_for_idx],
-                LoopStmt::Alloc { .. } | LoopStmt::Comment(_)
-            )
-        {
-            next_for_idx += 1;
-        }
-        let can_fuse = if next_for_idx < stmts.len() {
-            match (&stmts[i], &stmts[next_for_idx]) {
-                (
-                    LoopStmt::For {
-                        var: v1,
-                        lower: l1,
-                        upper: u1,
-                        step: s1,
-                        ..
-                    },
-                    LoopStmt::For {
-                        var: v2,
-                        lower: l2,
-                        upper: u2,
-                        step: s2,
-                        ..
-                    },
-                ) => v1 == v2 && l1 == l2 && u1 == u2 && s1 == s2 && v1 == "idx",
-                _ => false,
-            }
-        } else {
-            false
-        };
-        if can_fuse {
-            let LoopStmt::For {
-                body: mut next_body,
+fn can_fuse_for(first: &LoopStmt, second: &LoopStmt) -> bool {
+    match (first, second) {
+        (
+            LoopStmt::For {
+                var: v1,
+                lower: l1,
+                upper: u1,
+                step: s1,
                 ..
-            } = stmts.remove(next_for_idx)
-            else {
-                unreachable!()
-            };
-            if let LoopStmt::For { body, .. } = &mut stmts[i] {
-                body.append(&mut next_body);
+            },
+            LoopStmt::For {
+                var: v2,
+                lower: l2,
+                upper: u2,
+                step: s2,
+                ..
+            },
+        ) => v1 == v2 && l1 == l2 && u1 == u2 && s1 == s2 && v1 == "idx",
+        _ => false,
+    }
+}
+
+fn fuse_adjacent_for_loops(stmts: &mut Vec<LoopStmt>) -> usize {
+    let input = std::mem::take(stmts);
+    let mut out = Vec::with_capacity(input.len());
+    let mut active_for: Option<LoopStmt> = None;
+    let mut pending: Vec<LoopStmt> = Vec::new();
+    let mut fused = 0usize;
+
+    for stmt in input {
+        if active_for.is_some() {
+            if matches!(stmt, LoopStmt::Alloc { .. } | LoopStmt::Comment(_)) {
+                pending.push(stmt);
+                continue;
             }
-            while next_for_idx > i + 1 {
-                let hoisted = stmts.remove(i + 1);
-                stmts.insert(i, hoisted);
-                i += 1;
-                next_for_idx -= 1;
+            if active_for
+                .as_ref()
+                .is_some_and(|cur| can_fuse_for(cur, &stmt))
+            {
+                if let (
+                    Some(LoopStmt::For {
+                        body: active_body, ..
+                    }),
+                    LoopStmt::For {
+                        body: mut next_body,
+                        ..
+                    },
+                ) = (active_for.as_mut(), stmt)
+                {
+                    active_body.append(&mut next_body);
+                }
+                out.append(&mut pending);
+                fused += 1;
+                continue;
             }
-            fused += 1;
+            if let Some(flushed) = active_for.take() {
+                out.push(flushed);
+            }
+            out.append(&mut pending);
+        }
+
+        if matches!(&stmt, LoopStmt::For { var, .. } if var == "idx") {
+            active_for = Some(stmt);
         } else {
-            i += 1;
+            out.push(stmt);
         }
     }
+
+    if let Some(flushed) = active_for {
+        out.push(flushed);
+    }
+    out.append(&mut pending);
+
+    *stmts = out;
     fused
 }
 
@@ -252,4 +268,201 @@ fn optimize_loop_stmt(
         _ => {}
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_for(var: &str, upper: usize, step: usize, tag: &str) -> LoopStmt {
+        LoopStmt::For {
+            var: var.to_string(),
+            lower: 0,
+            upper,
+            step,
+            parallel: false,
+            vectorized: false,
+            unroll: 1,
+            body: vec![LoopStmt::Comment(tag.to_string())],
+        }
+    }
+
+    fn make_alloc(name: &str, len: usize) -> LoopStmt {
+        LoopStmt::Alloc {
+            name: name.to_string(),
+            len,
+        }
+    }
+
+    #[test]
+    fn fuse_chained_across_alloc_and_comment_preserves_order_and_flags() {
+        let mut stmts = vec![
+            LoopStmt::For {
+                var: "idx".to_string(),
+                lower: 0,
+                upper: 8,
+                step: 1,
+                parallel: true,
+                vectorized: false,
+                unroll: 2,
+                body: vec![LoopStmt::Comment("b1".to_string())],
+            },
+            make_alloc("buf_a", 8),
+            LoopStmt::Comment("mid".to_string()),
+            LoopStmt::For {
+                var: "idx".to_string(),
+                lower: 0,
+                upper: 8,
+                step: 1,
+                parallel: false,
+                vectorized: true,
+                unroll: 4,
+                body: vec![LoopStmt::Comment("b2".to_string())],
+            },
+            make_alloc("buf_b", 8),
+            make_for("idx", 8, 1, "b3"),
+        ];
+
+        let fused = fuse_adjacent_for_loops(&mut stmts);
+        assert_eq!(fused, 2);
+        assert_eq!(
+            stmts,
+            vec![
+                make_alloc("buf_a", 8),
+                LoopStmt::Comment("mid".to_string()),
+                make_alloc("buf_b", 8),
+                LoopStmt::For {
+                    var: "idx".to_string(),
+                    lower: 0,
+                    upper: 8,
+                    step: 1,
+                    parallel: true,
+                    vectorized: false,
+                    unroll: 2,
+                    body: vec![
+                        LoopStmt::Comment("b1".to_string()),
+                        LoopStmt::Comment("b2".to_string()),
+                        LoopStmt::Comment("b3".to_string()),
+                    ],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn fuse_keeps_trailing_unhoisted_alloc_and_comment_after_loop() {
+        let mut stmts = vec![
+            make_for("idx", 16, 1, "b1"),
+            make_alloc("buf_fused", 16),
+            make_for("idx", 16, 1, "b2"),
+            make_alloc("buf_trailing", 16),
+            LoopStmt::Comment("tail".to_string()),
+        ];
+
+        let fused = fuse_adjacent_for_loops(&mut stmts);
+        assert_eq!(fused, 1);
+        assert_eq!(
+            stmts,
+            vec![
+                make_alloc("buf_fused", 16),
+                LoopStmt::For {
+                    var: "idx".to_string(),
+                    lower: 0,
+                    upper: 16,
+                    step: 1,
+                    parallel: false,
+                    vectorized: false,
+                    unroll: 1,
+                    body: vec![
+                        LoopStmt::Comment("b1".to_string()),
+                        LoopStmt::Comment("b2".to_string()),
+                    ],
+                },
+                make_alloc("buf_trailing", 16),
+                LoopStmt::Comment("tail".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn fuse_non_matching_bounds_flushes_and_starts_new_active_loop() {
+        let mut stmts = vec![
+            make_for("idx", 8, 1, "b1"),
+            make_alloc("unhoisted", 8),
+            make_for("idx", 16, 1, "b2"),
+            make_alloc("hoisted", 16),
+            make_for("idx", 16, 1, "b3"),
+            make_for("idx", 16, 2, "b4"),
+        ];
+
+        let fused = fuse_adjacent_for_loops(&mut stmts);
+        assert_eq!(fused, 1);
+        assert_eq!(
+            stmts,
+            vec![
+                make_for("idx", 8, 1, "b1"),
+                make_alloc("unhoisted", 8),
+                make_alloc("hoisted", 16),
+                LoopStmt::For {
+                    var: "idx".to_string(),
+                    lower: 0,
+                    upper: 16,
+                    step: 1,
+                    parallel: false,
+                    vectorized: false,
+                    unroll: 1,
+                    body: vec![
+                        LoopStmt::Comment("b2".to_string()),
+                        LoopStmt::Comment("b3".to_string()),
+                    ],
+                },
+                make_for("idx", 16, 2, "b4"),
+            ]
+        );
+    }
+
+    #[test]
+    fn fuse_skips_non_idx_loops_and_respects_barriers() {
+        let mut non_idx = vec![
+            make_for("i", 8, 1, "b1"),
+            make_alloc("buf", 8),
+            make_for("i", 8, 1, "b2"),
+        ];
+        let expected_non_idx = non_idx.clone();
+        assert_eq!(fuse_adjacent_for_loops(&mut non_idx), 0);
+        assert_eq!(non_idx, expected_non_idx);
+
+        let barrier = LoopStmt::Call {
+            callee: "helper".to_string(),
+            args: vec!["x".to_string()],
+            dst: "y".to_string(),
+            dst_len: 8,
+        };
+        let mut with_barrier = vec![
+            make_for("idx", 8, 1, "b1"),
+            make_alloc("buf", 8),
+            barrier,
+            make_for("idx", 8, 1, "b2"),
+        ];
+        let expected_barrier = with_barrier.clone();
+        assert_eq!(fuse_adjacent_for_loops(&mut with_barrier), 0);
+        assert_eq!(with_barrier, expected_barrier);
+    }
+
+    #[test]
+    fn fuse_handles_empty_and_single_statement_bodies() {
+        let mut empty: Vec<LoopStmt> = Vec::new();
+        assert_eq!(fuse_adjacent_for_loops(&mut empty), 0);
+        assert!(empty.is_empty());
+
+        let mut single_for = vec![make_for("idx", 8, 1, "only")];
+        let expected_for = single_for.clone();
+        assert_eq!(fuse_adjacent_for_loops(&mut single_for), 0);
+        assert_eq!(single_for, expected_for);
+
+        let mut single_alloc = vec![make_alloc("only", 4)];
+        let expected_alloc = single_alloc.clone();
+        assert_eq!(fuse_adjacent_for_loops(&mut single_alloc), 0);
+        assert_eq!(single_alloc, expected_alloc);
+    }
 }
