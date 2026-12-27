@@ -10,16 +10,11 @@ castforge-ir = { version = "1.0.0", path = "../castforge-ir" }
 indexmap = "2.7"
 thiserror = "2.0"
 anyhow = "1.0"
-aes-gcm = { version = "0.10", features = ["zeroize"] }
-# Explicit feature unification: aes-gcm 0.10's `zeroize` feature does not forward to
-# `aes`/`ghash`/`polyval`, so enable each here to zeroize expanded round keys and GHASH subkey `H`.
-# Note: upstream `polyval` 0.6.2 ARM `pmull` backend still carries a TODO for zeroization.
-aes = { version = "0.8", features = ["zeroize"] }
-ghash = { version = "0.5", features = ["zeroize"] }
-polyval = { version = "0.6", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+# `aes-gcm 0.11` natively forwards `zeroize` to `aes` (0.9) and `ghash` (0.6) -> `polyval` (0.7).
 zeroize = "1"
-hkdf = "0.12"
-sha2 = "0.10"
+hkdf = "0.13"
+sha2 = "0.11"
 subtle = "2.6"
 
 [lints]

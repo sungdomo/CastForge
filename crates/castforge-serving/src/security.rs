@@ -4,7 +4,7 @@
 use crate::{ServingError, ServingResult};
 use aes_gcm::{
     Aes128Gcm, Aes256Gcm, KeyInit, Nonce, Tag,
-    aead::{AeadInPlace, OsRng, rand_core::RngCore},
+    aead::{AeadInOut, common::Generate},
 };
 use hkdf::Hkdf;
 use indexmap::IndexMap;
@@ -38,11 +38,8 @@ pub(crate) fn zeroize_slice(buf: &mut [u8]) {
 }
 
 fn generate_csprng_nonce() -> ServingResult<[u8; AESGCM_IV_BYTES]> {
-    let mut nonce = [0u8; AESGCM_IV_BYTES];
-    OsRng
-        .try_fill_bytes(&mut nonce)
-        .map_err(|e| ServingError::auth(format!("aesgcm: failed to generate CSPRNG nonce: {e}")))?;
-    Ok(nonce)
+    <[u8; AESGCM_IV_BYTES]>::try_generate()
+        .map_err(|e| ServingError::auth(format!("aesgcm: failed to generate CSPRNG nonce: {e}")))
 }
 
 fn build_frame_aad(
@@ -93,13 +90,13 @@ impl AesCipher {
         associated_data: &[u8],
         buffer: &mut [u8],
     ) -> aes_gcm::aead::Result<Tag> {
-        let nonce = Nonce::from_slice(iv);
+        let nonce = Nonce::from(*iv);
         match self {
             Self::Aes128(cipher) => {
-                cipher.encrypt_in_place_detached(nonce, associated_data, buffer)
+                cipher.encrypt_inout_detached(&nonce, associated_data, buffer.into())
             }
             Self::Aes256(cipher) => {
-                cipher.encrypt_in_place_detached(nonce, associated_data, buffer)
+                cipher.encrypt_inout_detached(&nonce, associated_data, buffer.into())
             }
         }
     }
@@ -111,14 +108,14 @@ impl AesCipher {
         buffer: &mut [u8],
         provided_tag: &[u8; AESGCM_TAG_BYTES],
     ) -> aes_gcm::aead::Result<()> {
-        let nonce = Nonce::from_slice(iv);
-        let tag = Tag::from_slice(provided_tag);
+        let nonce = Nonce::from(*iv);
+        let tag = Tag::from(*provided_tag);
         match self {
             Self::Aes128(cipher) => {
-                cipher.decrypt_in_place_detached(nonce, associated_data, buffer, tag)
+                cipher.decrypt_inout_detached(&nonce, associated_data, buffer.into(), &tag)
             }
             Self::Aes256(cipher) => {
-                cipher.decrypt_in_place_detached(nonce, associated_data, buffer, tag)
+                cipher.decrypt_inout_detached(&nonce, associated_data, buffer.into(), &tag)
             }
         }
     }
