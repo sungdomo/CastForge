@@ -19,6 +19,7 @@ unused_qualifications = "warn"
 [workspace.lints.clippy]
 borrow_as_ptr = "warn"
 dbg_macro = "warn"
+if_then_some_else_none = "warn"
 redundant_clone = "warn"
 todo = "warn"
 unimplemented = "warn"

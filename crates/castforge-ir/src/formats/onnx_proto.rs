@@ -1152,31 +1152,23 @@ fn decode_from_raw_bytes(
             (TensorBacking::F32Data(vals), None)
         }
         DType::I64 => {
-            let ints = if num_elems <= 64 {
-                Some(
-                    raw.as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|c| i64::from_le_bytes(*c))
-                        .collect(),
-                )
-            } else {
-                None
-            };
+            let ints = (num_elems <= 64).then(|| {
+                raw.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| i64::from_le_bytes(*c))
+                    .collect()
+            });
             (TensorBacking::InMemory(raw.to_vec()), ints)
         }
         DType::I32 => {
-            let ints = if num_elems <= 64 {
-                Some(
-                    raw.as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|c| i64::from(i32::from_le_bytes(*c)))
-                        .collect(),
-                )
-            } else {
-                None
-            };
+            let ints = (num_elems <= 64).then(|| {
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| i64::from(i32::from_le_bytes(*c)))
+                    .collect()
+            });
             (TensorBacking::InMemory(raw.to_vec()), ints)
         }
         _ => (TensorBacking::InMemory(raw.to_vec()), None),

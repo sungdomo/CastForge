@@ -593,9 +593,5 @@ fn match_x_and_rsqrt(
     let StableHloOp::Multiply { lhs, rhs, .. } = StableHloOp::from_op(sq_op)? else {
         return None;
     };
-    if lhs == x_cand && rhs == x_cand {
-        Some((x_cand, eps))
-    } else {
-        None
-    }
+    (lhs == x_cand && rhs == x_cand).then_some((x_cand, eps))
 }

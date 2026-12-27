@@ -726,11 +726,7 @@ fn match_rotate_half(module: &Module, val: ValueId) -> Option<ValueId> {
     let neg_slice_val = match_negated_value(module, inputs[0])?;
     let (x_hi, s_hi) = match_slice_source_with_starts(module, neg_slice_val)?;
     let (x_lo, s_lo) = match_slice_source_with_starts(module, inputs[1])?;
-    if x_hi == x_lo && s_hi != s_lo {
-        Some(x_lo)
-    } else {
-        None
-    }
+    (x_hi == x_lo && s_hi != s_lo).then_some(x_lo)
 }
 
 fn match_negated_value(module: &Module, val: ValueId) -> Option<ValueId> {

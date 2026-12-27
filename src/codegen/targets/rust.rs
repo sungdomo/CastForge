@@ -1284,16 +1284,12 @@ fn emit_rust_hlo_op(
                         && (c_off != b_off || c_off.is_none());
                     if simd_bounds_ok && let Some((cfg_pred, helper, lanes)) = simd_lanes {
                         let n_vec = (n / lanes) * lanes;
-                        let c_name = if c_off.is_none() {
-                            Some(value_ident(module, res_val, names, counter))
-                        } else {
-                            None
-                        };
-                        let b_name = if b_off.is_none() {
-                            Some(value_ident(module, rhs, names, counter))
-                        } else {
-                            None
-                        };
+                        let c_name = c_off
+                            .is_none()
+                            .then(|| value_ident(module, res_val, names, counter));
+                        let b_name = b_off
+                            .is_none()
+                            .then(|| value_ident(module, rhs, names, counter));
                         let off_idx = |off: usize, idx: &str| {
                             if off == 0 {
                                 idx.to_string()

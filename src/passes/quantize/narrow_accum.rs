@@ -68,13 +68,7 @@ pub fn promote_narrow_accumulators(module: &mut Module) -> usize {
                     .values
                     .get(r)
                     .and_then(|val| val.ty.as_tensor())
-                    .and_then(|t| {
-                        if is_narrow_float_dtype(&t.dtype) {
-                            Some(t.dtype.to_string())
-                        } else {
-                            None
-                        }
-                    })
+                    .and_then(|t| is_narrow_float_dtype(&t.dtype).then(|| t.dtype.to_string()))
             });
 
             if !has_narrow_input && narrow_output_dt.is_none() {

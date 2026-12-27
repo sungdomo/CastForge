@@ -405,14 +405,9 @@ fn extract_x_and_scale(
         Some((x_cand, raw))
     } else if raw.len().is_multiple_of(k) {
         let first_row = &raw[..k];
-        if raw
-            .chunks_exact(k)
+        raw.chunks_exact(k)
             .all(|row| row.iter().zip(first_row).all(|(a, b)| (a - b).abs() < 1e-6))
-        {
-            Some((x_cand, first_row.to_vec()))
-        } else {
-            None
-        }
+            .then(|| (x_cand, first_row.to_vec()))
     } else {
         None
     }
@@ -753,11 +748,7 @@ fn try_pack_weight_at_op(
                     packed_vals[col_n * k + row_k] = w_vals[row_k * n + col_n];
                 }
             }
-            let old_attr = if !should_promote {
-                Some(w_attr.clone())
-            } else {
-                None
-            };
+            let old_attr = (!should_promote).then(|| w_attr.clone());
             (packed_vals, old_attr)
         };
 

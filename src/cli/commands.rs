@@ -179,13 +179,11 @@ pub fn run() -> Result<()> {
                 }));
             }
 
-            let telemetry_records = if pass_timing || telemetry_json.is_some() {
+            let telemetry_records = (pass_timing || telemetry_json.is_some()).then(|| {
                 let records = Arc::new(Mutex::new(Vec::new()));
                 pm.add_instrumentation(PassTimingInstrumentation::new(Arc::clone(&records)));
-                Some(records)
-            } else {
-                None
-            };
+                records
+            });
 
             let opt_cfg = OptExecConfig {
                 weights: weights.as_ref(),
@@ -1407,11 +1405,8 @@ pub fn run() -> Result<()> {
                             timeout_dur.as_secs()
                         );
                     }
-                    let detail = if is_baseline {
-                        Some(cmd_out.format_failure_details(&test, timeout_dur))
-                    } else {
-                        None
-                    };
+                    let detail =
+                        is_baseline.then(|| cmd_out.format_failure_details(&test, timeout_dur));
                     Ok(InterestingnessResult::NotInteresting(detail))
                 })?;
             let (formatted, res_report) = print_mlir_with_report(&reduced, print_opts);

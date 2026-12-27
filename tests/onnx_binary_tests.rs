@@ -1330,17 +1330,15 @@ fn decode_pb_i64_tensor(buf: &[u8]) -> Option<(String, Vec<i64>)> {
             _ => skip_pb_field(buf, &mut pos, wire),
         }
     }
-    if dtype == 7 {
+    (dtype == 7).then(|| {
         let vals = raw
             .as_chunks::<8>()
             .0
             .iter()
             .map(|&c| i64::from_le_bytes(c))
             .collect();
-        Some((name, vals))
-    } else {
-        None
-    }
+        (name, vals)
+    })
 }
 
 fn decode_pb_vi_name(buf: &[u8]) -> String {
