@@ -3,6 +3,14 @@
 use clap::{ArgAction, ArgGroup, Parser, Subcommand};
 use std::path::PathBuf;
 
+fn parse_non_empty_split_marker(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        Err("marker must not be empty".to_string())
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
 /// Top-level `castforge` command-line parser.
 #[derive(Parser)]
 #[command(
@@ -170,17 +178,20 @@ pub enum Commands {
             value_name = "MARKER",
             num_args = 0..=1,
             require_equals = true,
-            default_missing_value = "// -----"
+            default_missing_value = "// -----",
+            value_parser = parse_non_empty_split_marker
         )]
         split_input_file: Option<String>,
 
         /// Delimiter line emitted between split outputs when `--split-input-file` is enabled
+        /// (default: `// -----`)
         #[arg(
             long = "output-split-marker",
             value_name = "MARKER",
-            default_value = "// -----"
+            requires = "split_input_file",
+            value_parser = parse_non_empty_split_marker
         )]
-        output_split_marker: String,
+        output_split_marker: Option<String>,
     },
 
     /// Execute an MLIR module directly in the reference interpreter and verify/print outputs
@@ -255,17 +266,20 @@ pub enum Commands {
             value_name = "MARKER",
             num_args = 0..=1,
             require_equals = true,
-            default_missing_value = "// -----"
+            default_missing_value = "// -----",
+            value_parser = parse_non_empty_split_marker
         )]
         split_input_file: Option<String>,
 
         /// Delimiter line emitted between split outputs when `--split-input-file` is enabled
+        /// (default: `// -----`)
         #[arg(
             long = "output-split-marker",
             value_name = "MARKER",
-            default_value = "// -----"
+            requires = "split_input_file",
+            value_parser = parse_non_empty_split_marker
         )]
-        output_split_marker: String,
+        output_split_marker: Option<String>,
     },
 
     /// Parse and round-trip an MLIR file (pretty or --generic form)
@@ -296,17 +310,20 @@ pub enum Commands {
             value_name = "MARKER",
             num_args = 0..=1,
             require_equals = true,
-            default_missing_value = "// -----"
+            default_missing_value = "// -----",
+            value_parser = parse_non_empty_split_marker
         )]
         split_input_file: Option<String>,
 
         /// Delimiter line emitted between split outputs when `--split-input-file` is enabled
+        /// (default: `// -----`)
         #[arg(
             long = "output-split-marker",
             value_name = "MARKER",
-            default_value = "// -----"
+            requires = "split_input_file",
+            value_parser = parse_non_empty_split_marker
         )]
-        output_split_marker: String,
+        output_split_marker: Option<String>,
     },
 
     /// Export the IR computation graph or interactive Pass Timeline Debugger
@@ -444,9 +461,9 @@ pub enum Commands {
         #[arg(long = "ar")]
         ar: Option<String>,
 
-        /// Native binary format for `-t lib`: shared, object, or static
-        #[arg(long = "emit-format", default_value = "shared")]
-        emit_format: String,
+        /// Native binary format for `-t lib`: shared, object, or static (default: shared)
+        #[arg(long = "emit-format")]
+        emit_format: Option<String>,
 
         /// Fail before execution if any configured pass has tier `hint` or `simulation`
         #[arg(long = "strict-rewrites")]
@@ -501,16 +518,24 @@ pub enum Commands {
         #[arg(long = "warmup", default_value_t = 3)]
         warmup: usize,
 
-        /// Minimum (or fixed, when --min-time is omitted) timed benchmark iterations
-        #[arg(long = "iters", default_value_t = 20)]
+        /// Minimum (or fixed, when --min-time is omitted) timed benchmark iterations (must be >= 1)
+        #[arg(
+            long = "iters",
+            default_value_t = 20,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+        )]
         iters: usize,
 
         /// Minimum wall-clock duration in seconds for each timed repetition
         #[arg(long = "min-time", allow_hyphen_values = true)]
         min_time: Option<f64>,
 
-        /// Number of independent benchmark repetitions
-        #[arg(long = "repetitions", default_value_t = 1)]
+        /// Number of independent benchmark repetitions (must be >= 1)
+        #[arg(
+            long = "repetitions",
+            default_value_t = 1,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+        )]
         repetitions: usize,
 
         /// Skip reference IR interpreter evaluation and numerical verification
@@ -564,11 +589,11 @@ pub enum Commands {
         weights: Option<PathBuf>,
 
         /// Peak hardware compute throughput in GFLOP/s (default: 1000.0 or --arch preset)
-        #[arg(long = "peak-gflops")]
+        #[arg(long = "peak-gflops", allow_hyphen_values = true)]
         peak_gflops: Option<f64>,
 
         /// Peak hardware memory bandwidth in GB/s (default: 100.0 or --arch preset)
-        #[arg(long = "peak-bw-gbps")]
+        #[arg(long = "peak-bw-gbps", allow_hyphen_values = true)]
         peak_bw_gbps: Option<f64>,
 
         /// Optional hardware architecture Roofline preset (e.g. nvidia-hopper, apple-m-series)
@@ -598,11 +623,11 @@ pub enum Commands {
         weights: Option<PathBuf>,
 
         /// Peak hardware compute throughput in GFLOP/s (default: 1000.0 or --arch preset)
-        #[arg(long = "peak-gflops")]
+        #[arg(long = "peak-gflops", allow_hyphen_values = true)]
         peak_gflops: Option<f64>,
 
         /// Peak hardware memory bandwidth in GB/s (default: 100.0 or --arch preset)
-        #[arg(long = "peak-bw-gbps")]
+        #[arg(long = "peak-bw-gbps", allow_hyphen_values = true)]
         peak_bw_gbps: Option<f64>,
 
         /// Number of top-ranked schedule candidates to display
@@ -613,16 +638,16 @@ pub enum Commands {
         #[arg(long = "bench-jit")]
         bench_jit: bool,
 
-        /// Native JIT target for --bench-jit: rust or c
-        #[arg(short = 't', long = "target", default_value = "rust")]
-        target: String,
+        /// Native JIT target for --bench-jit: rust or c (default: rust)
+        #[arg(short = 't', long = "target", requires = "bench_jit")]
+        target: Option<String>,
 
         /// Optional JSONL tuning database path for caching and resuming --bench-jit measurements
-        #[arg(long = "tuning-db")]
+        #[arg(long = "tuning-db", requires = "bench_jit")]
         tuning_db: Option<PathBuf>,
 
         /// Fall back to the analytical Roofline winner if all --bench-jit candidates fail
-        #[arg(long = "allow-analytical-fallback")]
+        #[arg(long = "allow-analytical-fallback", requires = "bench_jit")]
         allow_analytical_fallback: bool,
 
         /// Optional hardware architecture Roofline preset (e.g. x86_64-avx512, nvidia-hopper)

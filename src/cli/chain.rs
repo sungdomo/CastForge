@@ -354,6 +354,13 @@ pub fn build_translator_chain_with_input(
                     .parse_opt(&["emit_format", "format"], NativeEmitFormat::try_parse)?
                     .unwrap_or_default();
                 p.finish()?;
+                if ar.is_some() && emit_format != NativeEmitFormat::Static {
+                    anyhow::bail!(
+                        "Option `ar` applies only to `emit_format=static` \
+                         (got `emit_format={}`)",
+                        emit_format.as_str()
+                    );
+                }
                 let options = NativeCompileOptions {
                     arch,
                     target_triple,
@@ -530,10 +537,16 @@ pub(crate) fn parse_roofline_opts(p: &mut OptionParser<'_>) -> Result<HardwareRo
         None => HardwareRoofline::default(),
     };
     if let Some(g) = p.f64_opt(&["peak_gflops"])? {
-        roofline.peak_gflops = g.max(1e-3);
+        if !g.is_finite() || g <= 0.0 {
+            anyhow::bail!("Invalid peak_gflops `{g}`: must be finite and > 0");
+        }
+        roofline.peak_gflops = g;
     }
     if let Some(bw) = p.f64_opt(&["peak_bw_gbps", "peak_bandwidth_gbps"])? {
-        roofline.peak_bandwidth_gbps = bw.max(1e-3);
+        if !bw.is_finite() || bw <= 0.0 {
+            anyhow::bail!("Invalid peak_bw_gbps `{bw}`: must be finite and > 0");
+        }
+        roofline.peak_bandwidth_gbps = bw;
     }
     Ok(roofline)
 }
@@ -1024,7 +1037,7 @@ mod tests {
         } = cli_auto.command
         {
             assert!(bench_jit);
-            assert_eq!(target, "c");
+            assert_eq!(target.as_deref(), Some("c"));
             assert_eq!(tuning_db, Some(PathBuf::from("records.jsonl")));
         } else {
             panic!("expected Commands::Autotune");
@@ -1172,7 +1185,7 @@ mod tests {
             assert_eq!(target_features.as_deref(), Some("+neon,-fp16"));
             assert_eq!(cc.as_deref(), Some("clang"));
             assert_eq!(ar.as_deref(), Some("llvm-ar"));
-            assert_eq!(emit_format, "static");
+            assert_eq!(emit_format.as_deref(), Some("static"));
         } else {
             panic!("expected Commands::Codegen");
         }
@@ -1191,6 +1204,104 @@ mod tests {
 
         assert!(build_translator_chain(&reg, "compile-lib(emit_format=bogus)").is_err());
         assert!(build_translator_chain(&reg, "compile-lib(unknown_key=1)").is_err());
+        assert!(
+            build_translator_chain(&reg, "compile-lib(emit_format=shared,ar=llvm-ar)").is_err()
+        );
+        assert!(
+            build_translator_chain(&reg, "compile-lib(emit_format=object,ar=llvm-ar)").is_err()
+        );
+    }
+
+    #[test]
+    fn test_clap_declarative_constraints_and_roofline_bounds() {
+        // Standalone --output-split-marker and empty markers rejected on opt, run, parse
+        for subcmd in ["opt", "run", "parse"] {
+            let err = Cli::try_parse_from(["castforge", subcmd, "--output-split-marker", "###"])
+                .err()
+                .expect("standalone --output-split-marker must fail");
+            assert!(err.to_string().contains("--split-input-file"));
+
+            let empty_err = Cli::try_parse_from([
+                "castforge",
+                subcmd,
+                "--split-input-file",
+                "--output-split-marker",
+                "",
+            ])
+            .err()
+            .expect("empty --output-split-marker must fail");
+            assert!(empty_err.to_string().contains("must not be empty"));
+        }
+
+        // Autotune JIT-only flags require --bench-jit
+        for extra in [
+            vec!["--tuning-db", "db.jsonl"],
+            vec!["--allow-analytical-fallback"],
+            vec!["-t", "wgsl"],
+        ] {
+            let mut argv = vec!["castforge", "autotune", "model.mlir"];
+            argv.extend(extra);
+            let err = Cli::try_parse_from(&argv)
+                .err()
+                .expect("autotune JIT-only flag without --bench-jit must fail");
+            assert!(err.to_string().contains("--bench-jit"));
+        }
+
+        // Bench --iters 0 and --repetitions 0 rejected at parse time
+        for flag in ["--iters", "--repetitions"] {
+            let err = Cli::try_parse_from(["castforge", "bench", "model.mlir", flag, "0"])
+                .err()
+                .expect("bench zero count must fail");
+            assert!(err.to_string().contains(flag));
+        }
+
+        // Negative --peak-gflops / --peak-bw-gbps parse as f64 (allow_hyphen_values)
+        for subcmd in ["profile", "autotune"] {
+            let parsed = Cli::try_parse_from([
+                "castforge",
+                subcmd,
+                "model.mlir",
+                "--peak-gflops",
+                "-1",
+                "--peak-bw-gbps",
+                "-2.5",
+            ])
+            .expect("negative roofline values should parse into f64");
+            match parsed.command {
+                Commands::Profile {
+                    peak_gflops,
+                    peak_bw_gbps,
+                    ..
+                }
+                | Commands::Autotune {
+                    peak_gflops,
+                    peak_bw_gbps,
+                    ..
+                } => {
+                    assert_eq!(peak_gflops, Some(-1.0));
+                    assert_eq!(peak_bw_gbps, Some(-2.5));
+                }
+                _ => panic!("expected Profile or Autotune"),
+            }
+        }
+
+        // Chain roofline options reject 0, negative, NaN, and inf
+        let reg = PassRegistry::with_builtin_passes();
+        for stage in ["roofline-report", "autotune-schedule"] {
+            for key in ["peak_gflops", "peak_bw_gbps"] {
+                for bad in ["0", "-1", "NaN", "inf", "-inf"] {
+                    let spec = format!("{stage}({key}={bad})");
+                    let err = build_translator_chain(&reg, &spec)
+                        .err()
+                        .expect("invalid roofline option must fail");
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains(key) && msg.contains("finite"),
+                        "unexpected error for `{spec}`: {msg}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

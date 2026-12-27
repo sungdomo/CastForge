@@ -843,11 +843,23 @@ pub(crate) fn plan_native_compile(
 
     let (link_libs, ar) = match options.emit_format {
         NativeEmitFormat::Shared => {
+            if options.ar.is_some() {
+                bail!(
+                    "Flag `--ar` applies only to `--emit-format static` \
+                     (got `--emit-format shared`)"
+                );
+            }
             push_unique(&mut cc_args, "-shared".to_string());
             push_unique(&mut cc_args, "-fPIC".to_string());
             (vec!["-lm".to_string()], None)
         }
         NativeEmitFormat::Object => {
+            if options.ar.is_some() {
+                bail!(
+                    "Flag `--ar` applies only to `--emit-format static` \
+                     (got `--emit-format object`)"
+                );
+            }
             push_unique(&mut cc_args, "-c".to_string());
             push_unique(&mut cc_args, "-fPIC".to_string());
             (Vec::new(), None)
@@ -1442,5 +1454,33 @@ mod tests {
         let plan_gcc =
             plan_native_compile(&cfg, &opts_cross_gcc, "x86_64").expect("cross gcc aarch64");
         assert!(!plan_gcc.cc_args.iter().any(|a| a.starts_with("--target=")));
+    }
+
+    #[test]
+    fn test_plan_native_compile_rejects_ar_for_non_static_formats() {
+        let cfg = TargetConfig::default();
+        for fmt in [NativeEmitFormat::Shared, NativeEmitFormat::Object] {
+            let opts = NativeCompileOptions {
+                ar: Some("llvm-ar".to_string()),
+                emit_format: fmt,
+                ..NativeCompileOptions::default()
+            };
+            let err = plan_native_compile(&cfg, &opts, "x86_64")
+                .expect_err("--ar must be rejected for shared and object formats");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("--ar") && msg.contains("--emit-format static"),
+                "unexpected error for {fmt:?}: {msg}"
+            );
+        }
+
+        let static_opts = NativeCompileOptions {
+            ar: Some("llvm-ar".to_string()),
+            emit_format: NativeEmitFormat::Static,
+            ..NativeCompileOptions::default()
+        };
+        let plan = plan_native_compile(&cfg, &static_opts, "x86_64")
+            .expect("--ar should be accepted for static format");
+        assert_eq!(plan.ar.as_deref(), Some("llvm-ar"));
     }
 }
