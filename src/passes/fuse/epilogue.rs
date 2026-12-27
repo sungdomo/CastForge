@@ -115,24 +115,14 @@ pub(super) fn try_fuse_epilogue_at_op(
             ..
         }) = match_add_of_dot_ignoring_uses(module, add_val)
     {
-        let mut attrs = dot_attrs;
-        attrs.insert(
-            "name".to_string(),
-            Attribute::String("castforge.fused_matmul_epilogue".to_string()),
+        rewrite_epilogue_composite(
+            module,
+            op_id,
+            &[lhs, rhs, bias],
+            dot_attrs,
+            "fused_matmul_bias_silu_impl",
+            "bias_silu",
         );
-        attrs.insert(
-            "decomposition".to_string(),
-            Attribute::SymbolRef("fused_matmul_bias_silu_impl".to_string()),
-        );
-        attrs.insert(
-            "epilogue".to_string(),
-            Attribute::String("bias_silu".to_string()),
-        );
-
-        module.set_operands(op_id, SmallVec::from_slice(&[lhs, rhs, bias]));
-        let op_mut = &mut module.ops[op_id];
-        op_mut.name = OpName::new("stablehlo", "composite");
-        op_mut.attributes = attrs;
         return (1, 0);
     }
 
@@ -147,24 +137,14 @@ pub(super) fn try_fuse_epilogue_at_op(
             ..
         }) = match_add_of_dot_ignoring_uses(module, add_val)
     {
-        let mut attrs = dot_attrs;
-        attrs.insert(
-            "name".to_string(),
-            Attribute::String("castforge.fused_matmul_epilogue".to_string()),
+        rewrite_epilogue_composite(
+            module,
+            op_id,
+            &[lhs, rhs, bias],
+            dot_attrs,
+            "fused_matmul_bias_gelu_impl",
+            "bias_gelu",
         );
-        attrs.insert(
-            "decomposition".to_string(),
-            Attribute::SymbolRef("fused_matmul_bias_gelu_impl".to_string()),
-        );
-        attrs.insert(
-            "epilogue".to_string(),
-            Attribute::String("bias_gelu".to_string()),
-        );
-
-        module.set_operands(op_id, SmallVec::from_slice(&[lhs, rhs, bias]));
-        let op_mut = &mut module.ops[op_id];
-        op_mut.name = OpName::new("stablehlo", "composite");
-        op_mut.attributes = attrs;
         return (1, 0);
     }
 
@@ -196,31 +176,15 @@ pub(super) fn try_fuse_epilogue_at_op(
             else {
                 return (0, 0);
             };
-            let mut attrs = dot_attrs;
-            attrs.insert(
-                "name".to_string(),
-                Attribute::String("castforge.fused_matmul_epilogue".to_string()),
+            rewrite_epilogue_composite(
+                module,
+                op_id,
+                &[lhs, rhs, bias, zero_val],
+                dot_attrs,
+                "fused_matmul_bias_relu_impl",
+                "bias_relu",
             );
-            attrs.insert(
-                "decomposition".to_string(),
-                Attribute::SymbolRef("fused_matmul_bias_relu_impl".to_string()),
-            );
-            attrs.insert(
-                "epilogue".to_string(),
-                Attribute::String("bias_relu".to_string()),
-            );
-
-            module.set_operands(op_id, SmallVec::from_slice(&[lhs, rhs, bias, zero_val]));
-            let op_mut = &mut module.ops[op_id];
-            op_mut.name = OpName::new("stablehlo", "composite");
-            op_mut.attributes = attrs;
-            module.remove_op(block_id, add_op_id);
-            if let Some(d_id) = dot_op_id {
-                module.remove_op(block_id, d_id);
-                (0, 2)
-            } else {
-                (0, 1)
-            }
+            remove_fused_add_and_dot(module, block_id, add_op_id, dot_op_id)
         }
         StableHloOp::Tanh {
             operand: add_val, ..
@@ -236,31 +200,15 @@ pub(super) fn try_fuse_epilogue_at_op(
             else {
                 return (0, 0);
             };
-            let mut attrs = dot_attrs;
-            attrs.insert(
-                "name".to_string(),
-                Attribute::String("castforge.fused_matmul_epilogue".to_string()),
+            rewrite_epilogue_composite(
+                module,
+                op_id,
+                &[lhs, rhs, bias],
+                dot_attrs,
+                "fused_matmul_bias_tanh_impl",
+                "bias_tanh",
             );
-            attrs.insert(
-                "decomposition".to_string(),
-                Attribute::SymbolRef("fused_matmul_bias_tanh_impl".to_string()),
-            );
-            attrs.insert(
-                "epilogue".to_string(),
-                Attribute::String("bias_tanh".to_string()),
-            );
-
-            module.set_operands(op_id, SmallVec::from_slice(&[lhs, rhs, bias]));
-            let op_mut = &mut module.ops[op_id];
-            op_mut.name = OpName::new("stablehlo", "composite");
-            op_mut.attributes = attrs;
-            module.remove_op(block_id, add_op_id);
-            if let Some(d_id) = dot_op_id {
-                module.remove_op(block_id, d_id);
-                (0, 2)
-            } else {
-                (0, 1)
-            }
+            remove_fused_add_and_dot(module, block_id, add_op_id, dot_op_id)
         }
         StableHloOp::Multiply {
             lhs: m_lhs,
@@ -284,31 +232,15 @@ pub(super) fn try_fuse_epilogue_at_op(
             else {
                 return (0, 0);
             };
-            let mut attrs = dot_attrs;
-            attrs.insert(
-                "name".to_string(),
-                Attribute::String("castforge.fused_matmul_epilogue".to_string()),
+            rewrite_epilogue_composite(
+                module,
+                op_id,
+                &[lhs, rhs, bias, scale_val],
+                dot_attrs,
+                "fused_matmul_bias_scale_impl",
+                "bias_scale",
             );
-            attrs.insert(
-                "decomposition".to_string(),
-                Attribute::SymbolRef("fused_matmul_bias_scale_impl".to_string()),
-            );
-            attrs.insert(
-                "epilogue".to_string(),
-                Attribute::String("bias_scale".to_string()),
-            );
-
-            module.set_operands(op_id, SmallVec::from_slice(&[lhs, rhs, bias, scale_val]));
-            let op_mut = &mut module.ops[op_id];
-            op_mut.name = OpName::new("stablehlo", "composite");
-            op_mut.attributes = attrs;
-            module.remove_op(block_id, add_op_id);
-            if let Some(d_id) = dot_op_id {
-                module.remove_op(block_id, d_id);
-                (0, 2)
-            } else {
-                (0, 1)
-            }
+            remove_fused_add_and_dot(module, block_id, add_op_id, dot_op_id)
         }
         StableHloOp::Add { lhs, rhs, result } => {
             // Check chained residual epilogue first: `add(fused_matmul_epilogue(ep != bias), res)`
@@ -362,28 +294,60 @@ pub(super) fn try_fuse_epilogue_at_op(
                 return (0, 0);
             };
 
-            let mut attrs = dot_attrs;
-            attrs.insert(
-                "name".to_string(),
-                Attribute::String("castforge.fused_matmul_epilogue".to_string()),
+            rewrite_epilogue_composite(
+                module,
+                op_id,
+                &[dot_lhs, dot_rhs, bias],
+                dot_attrs,
+                "fused_matmul_bias_impl",
+                "bias",
             );
-            attrs.insert(
-                "decomposition".to_string(),
-                Attribute::SymbolRef("fused_matmul_bias_impl".to_string()),
-            );
-            attrs.insert(
-                "epilogue".to_string(),
-                Attribute::String("bias".to_string()),
-            );
-
-            module.set_operands(op_id, SmallVec::from_slice(&[dot_lhs, dot_rhs, bias]));
-            let op_mut = &mut module.ops[op_id];
-            op_mut.name = OpName::new("stablehlo", "composite");
-            op_mut.attributes = attrs;
             module.remove_op(block_id, dot_op_id);
             (1, 1)
         }
         _ => (0, 0),
+    }
+}
+
+fn rewrite_epilogue_composite(
+    module: &mut Module,
+    op_id: OpId,
+    operands: &[ValueId],
+    mut dot_attrs: IndexMap<String, Attribute>,
+    decomposition: &str,
+    epilogue: &str,
+) {
+    dot_attrs.insert(
+        "name".to_string(),
+        Attribute::String("castforge.fused_matmul_epilogue".to_string()),
+    );
+    dot_attrs.insert(
+        "decomposition".to_string(),
+        Attribute::SymbolRef(decomposition.to_string()),
+    );
+    dot_attrs.insert(
+        "epilogue".to_string(),
+        Attribute::String(epilogue.to_string()),
+    );
+
+    module.set_operands(op_id, SmallVec::from_slice(operands));
+    let op_mut = &mut module.ops[op_id];
+    op_mut.name = OpName::new("stablehlo", "composite");
+    op_mut.attributes = dot_attrs;
+}
+
+fn remove_fused_add_and_dot(
+    module: &mut Module,
+    block_id: BlockId,
+    add_op_id: OpId,
+    dot_op_id: Option<OpId>,
+) -> (usize, usize) {
+    module.remove_op(block_id, add_op_id);
+    if let Some(d_id) = dot_op_id {
+        module.remove_op(block_id, d_id);
+        (0, 2)
+    } else {
+        (0, 1)
     }
 }
 
