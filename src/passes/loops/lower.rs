@@ -121,20 +121,16 @@ fn lower_to_loop_ir_inner(
                         if r_dt != LoopDType::F32 {
                             buffer_dtypes.insert(out_buf.clone(), r_dt);
                         }
-                        body.push(LoopStmt::For {
-                            var: "idx".to_string(),
-                            lower: 0,
-                            upper: r_len,
-                            step: 1,
-                            parallel: fn_config.parallel,
-                            vectorized: fn_config.vectorize,
-                            unroll: fn_config.unroll_factor,
-                            body: vec![LoopStmt::Assign {
+                        body.push(par_vec_for(
+                            "idx",
+                            r_len,
+                            &fn_config,
+                            vec![LoopStmt::Assign {
                                 dst: out_buf.clone(),
                                 index: IndexExpr::var("idx"),
                                 expr: LoopExpr::load(r_name, IndexExpr::var("idx")),
                             }],
-                        });
+                        ));
                         output = (out_buf, r_len);
                     } else {
                         if r_dt != LoopDType::F32 {
@@ -378,21 +374,78 @@ fn apply_prologue_op(op: &Operation, expr: LoopExpr) -> LoopExpr {
     }
 }
 
-fn pointwise_for(ctx: &LowerCtx<'_>, index: IndexExpr, expr: LoopExpr) -> LoopStmt {
+fn seq_for(var: &str, upper: usize, body: Vec<LoopStmt>) -> LoopStmt {
+    par_for(var, upper, false, body)
+}
+
+fn par_for(var: &str, upper: usize, parallel: bool, body: Vec<LoopStmt>) -> LoopStmt {
     LoopStmt::For {
-        var: "idx".to_string(),
+        var: var.to_string(),
         lower: 0,
-        upper: ctx.len,
+        upper,
         step: 1,
-        parallel: ctx.cfg.parallel,
-        vectorized: ctx.cfg.vectorize,
-        unroll: ctx.cfg.unroll_factor,
-        body: vec![LoopStmt::Assign {
+        parallel,
+        vectorized: false,
+        unroll: 1,
+        body,
+    }
+}
+
+fn vec_for(var: &str, upper: usize, cfg: &TargetConfig, body: Vec<LoopStmt>) -> LoopStmt {
+    LoopStmt::For {
+        var: var.to_string(),
+        lower: 0,
+        upper,
+        step: 1,
+        parallel: false,
+        vectorized: cfg.vectorize,
+        unroll: cfg.unroll_factor,
+        body,
+    }
+}
+
+fn par_vec_for(var: &str, upper: usize, cfg: &TargetConfig, body: Vec<LoopStmt>) -> LoopStmt {
+    LoopStmt::For {
+        var: var.to_string(),
+        lower: 0,
+        upper,
+        step: 1,
+        parallel: cfg.parallel,
+        vectorized: cfg.vectorize,
+        unroll: cfg.unroll_factor,
+        body,
+    }
+}
+
+fn vec_col_assign_for(
+    ctx: &LowerCtx<'_>,
+    cols: usize,
+    index: IndexExpr,
+    expr: LoopExpr,
+) -> LoopStmt {
+    vec_for(
+        "col",
+        cols,
+        ctx.cfg,
+        vec![LoopStmt::Assign {
             dst: ctx.dst.to_string(),
             index,
             expr,
         }],
-    }
+    )
+}
+
+fn pointwise_for(ctx: &LowerCtx<'_>, index: IndexExpr, expr: LoopExpr) -> LoopStmt {
+    par_vec_for(
+        "idx",
+        ctx.len,
+        ctx.cfg,
+        vec![LoopStmt::Assign {
+            dst: ctx.dst.to_string(),
+            index,
+            expr,
+        }],
+    )
 }
 
 fn linear_coord_expr(strides: &[usize], idx_var: &str, dim: usize) -> IndexExpr {
@@ -1052,20 +1105,16 @@ fn lower_concatenate(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
                 Some(acc) => acc + term,
             });
         }
-        body.push(LoopStmt::For {
-            var: "idx".to_string(),
-            lower: 0,
-            upper: op_len,
-            step: 1,
-            parallel: ctx.cfg.parallel,
-            vectorized: ctx.cfg.vectorize,
-            unroll: ctx.cfg.unroll_factor,
-            body: vec![LoopStmt::Assign {
+        body.push(par_vec_for(
+            "idx",
+            op_len,
+            ctx.cfg,
+            vec![LoopStmt::Assign {
                 dst: ctx.dst.to_string(),
                 index: out_idx.unwrap_or_else(|| IndexExpr::var("idx")),
                 expr: LoopExpr::load(op_name, IndexExpr::var("idx")),
             }],
-        });
+        ));
         dim_offset += op_dim_extent;
     }
     Ok(())
@@ -1142,16 +1191,7 @@ fn lower_pad(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
         }],
         None => vec![assign],
     };
-    body.push(LoopStmt::For {
-        var: "idx".to_string(),
-        lower: 0,
-        upper: in_len,
-        step: 1,
-        parallel: ctx.cfg.parallel,
-        vectorized: ctx.cfg.vectorize,
-        unroll: ctx.cfg.unroll_factor,
-        body: loop_body,
-    });
+    body.push(par_vec_for("idx", in_len, ctx.cfg, loop_body));
     Ok(())
 }
 
@@ -1346,29 +1386,21 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
     };
 
     let lhs_term = apply_prologue_op(ctx.op, LoopExpr::load(lhs, lhs_idx));
-    let init_j_loop = LoopStmt::For {
-        var: "j".to_string(),
-        lower: 0,
-        upper: n,
-        step: 1,
-        parallel: false,
-        vectorized: ctx.cfg.vectorize,
-        unroll: ctx.cfg.unroll_factor,
-        body: vec![LoopStmt::Assign {
+    let init_j_loop = vec_for(
+        "j",
+        n,
+        ctx.cfg,
+        vec![LoopStmt::Assign {
             dst: ctx.dst.to_string(),
             index: out_idx.clone(),
             expr: LoopExpr::f32(0.0),
         }],
-    };
-    let j_fma_loop = LoopStmt::For {
-        var: "j".to_string(),
-        lower: 0,
-        upper: n,
-        step: 1,
-        parallel: false,
-        vectorized: ctx.cfg.vectorize,
-        unroll: ctx.cfg.unroll_factor,
-        body: vec![LoopStmt::Assign {
+    );
+    let j_fma_loop = vec_for(
+        "j",
+        n,
+        ctx.cfg,
+        vec![LoopStmt::Assign {
             dst: ctx.dst.to_string(),
             index: out_idx.clone(),
             expr: LoopExpr::binary(
@@ -1377,17 +1409,8 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
                 LoopExpr::binary(BinaryLoopOp::Mul, lhs_term.clone(), rhs_term.clone()),
             ),
         }],
-    };
-    let p_loop = LoopStmt::For {
-        var: "p".to_string(),
-        lower: 0,
-        upper: k,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![j_fma_loop],
-    };
+    );
+    let p_loop = seq_for("p", k, vec![j_fma_loop]);
 
     let use_f32_acc = ctx
         .op
@@ -1397,15 +1420,10 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
         == Some("f32");
     let mut i_body = if use_f32_acc {
         let acc_s = ctx.fresh_scalar("gemm_acc");
-        let p_acc_loop = LoopStmt::For {
-            var: "p".to_string(),
-            lower: 0,
-            upper: k,
-            step: 1,
-            parallel: false,
-            vectorized: false,
-            unroll: 1,
-            body: vec![LoopStmt::SetScalar {
+        let p_acc_loop = seq_for(
+            "p",
+            k,
+            vec![LoopStmt::SetScalar {
                 name: acc_s.clone(),
                 expr: LoopExpr::binary(
                     BinaryLoopOp::Add,
@@ -1413,16 +1431,12 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
                     LoopExpr::binary(BinaryLoopOp::Mul, lhs_term, rhs_term),
                 ),
             }],
-        };
-        let j_acc_loop = LoopStmt::For {
-            var: "j".to_string(),
-            lower: 0,
-            upper: n,
-            step: 1,
-            parallel: false,
-            vectorized: ctx.cfg.vectorize,
-            unroll: ctx.cfg.unroll_factor,
-            body: vec![
+        );
+        let j_acc_loop = vec_for(
+            "j",
+            n,
+            ctx.cfg,
+            vec![
                 LoopStmt::LetScalar {
                     name: acc_s.clone(),
                     init: LoopExpr::f32(0.0),
@@ -1434,7 +1448,7 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
                     expr: LoopExpr::var(acc_s),
                 },
             ],
-        };
+        );
         vec![j_acc_loop]
     } else {
         vec![init_j_loop, p_loop]
@@ -1491,43 +1505,21 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
         } else {
             act_expr
         };
-        i_body.push(LoopStmt::For {
-            var: "j".to_string(),
-            lower: 0,
-            upper: n,
-            step: 1,
-            parallel: false,
-            vectorized: ctx.cfg.vectorize,
-            unroll: ctx.cfg.unroll_factor,
-            body: vec![LoopStmt::Assign {
+        i_body.push(vec_for(
+            "j",
+            n,
+            ctx.cfg,
+            vec![LoopStmt::Assign {
                 dst: ctx.dst.to_string(),
                 index: out_idx,
                 expr: ep_expr,
             }],
-        });
+        ));
     }
 
-    let i_loop = LoopStmt::For {
-        var: "i".to_string(),
-        lower: 0,
-        upper: m,
-        step: 1,
-        parallel: ctx.cfg.parallel && !batched,
-        vectorized: false,
-        unroll: 1,
-        body: i_body,
-    };
+    let i_loop = par_for("i", m, ctx.cfg.parallel && !batched, i_body);
     if batched {
-        body.push(LoopStmt::For {
-            var: "b".to_string(),
-            lower: 0,
-            upper: batch,
-            step: 1,
-            parallel: ctx.cfg.parallel,
-            vectorized: false,
-            unroll: 1,
-            body: vec![i_loop],
-        });
+        body.push(par_for("b", batch, ctx.cfg.parallel, vec![i_loop]));
     } else {
         body.push(i_loop);
     }
@@ -1546,20 +1538,15 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
         let l_in = *x_dims.first().unwrap_or(&1).max(&1);
         let l_out = *ctx.res_dims.first().unwrap_or(&1).max(&1);
         let kw = *w_dims.first().unwrap_or(&1).max(&1);
-        let init_loop = LoopStmt::For {
-            var: "ow".to_string(),
-            lower: 0,
-            upper: l_out,
-            step: 1,
-            parallel: false,
-            vectorized: false,
-            unroll: 1,
-            body: vec![LoopStmt::Assign {
+        let init_loop = seq_for(
+            "ow",
+            l_out,
+            vec![LoopStmt::Assign {
                 dst: ctx.dst.to_string(),
                 index: IndexExpr::var("ow"),
                 expr: LoopExpr::f32(0.0),
             }],
-        };
+        );
         let iw = IndexExpr::var("ow") * IndexExpr::u(sw) + IndexExpr::var("k") * IndexExpr::u(dw)
             - IndexExpr::c(pw_low as i64);
         let cond = LoopCond::in_bounds(iw.clone(), 0, l_in as i64);
@@ -1573,23 +1560,14 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
             LoopExpr::load(ctx.dst, IndexExpr::var("ow")),
             prod,
         );
-        let conv_loop = LoopStmt::For {
-            var: "ow".to_string(),
-            lower: 0,
-            upper: l_out,
-            step: 1,
-            parallel: ctx.cfg.parallel,
-            vectorized: false,
-            unroll: 1,
-            body: vec![LoopStmt::For {
-                var: "k".to_string(),
-                lower: 0,
-                upper: kw,
-                step: 1,
-                parallel: false,
-                vectorized: false,
-                unroll: 1,
-                body: vec![LoopStmt::If {
+        let conv_loop = par_for(
+            "ow",
+            l_out,
+            ctx.cfg.parallel,
+            vec![seq_for(
+                "k",
+                kw,
+                vec![LoopStmt::If {
                     cond,
                     then_body: vec![LoopStmt::Assign {
                         dst: ctx.dst.to_string(),
@@ -1598,8 +1576,8 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
                     }],
                     else_body: Vec::new(),
                 }],
-            }],
-        };
+            )],
+        );
         body.push(init_loop);
         body.push(conv_loop);
         return Ok(());
@@ -1653,15 +1631,10 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
         * IndexExpr::u(c_out)
         + IndexExpr::var("oc");
 
-    let inner_ic = LoopStmt::For {
-        var: "ic".to_string(),
-        lower: 0,
-        upper: c_in_group,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![LoopStmt::SetScalar {
+    let inner_ic = seq_for(
+        "ic",
+        c_in_group,
+        vec![LoopStmt::SetScalar {
             name: acc_var.clone(),
             expr: LoopExpr::binary(
                 BinaryLoopOp::Add,
@@ -1673,41 +1646,18 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
                 ),
             ),
         }],
-    };
+    );
     let guarded_ic = LoopStmt::If {
         cond: bounds,
         then_body: vec![inner_ic],
         else_body: Vec::new(),
     };
-    let kw_loop = LoopStmt::For {
-        var: "kw".to_string(),
-        lower: 0,
-        upper: kw,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![guarded_ic],
-    };
-    let kh_loop = LoopStmt::For {
-        var: "kh".to_string(),
-        lower: 0,
-        upper: kh,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![kw_loop],
-    };
-    let oc_loop = LoopStmt::For {
-        var: "oc".to_string(),
-        lower: 0,
-        upper: c_out,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![
+    let kw_loop = seq_for("kw", kw, vec![guarded_ic]);
+    let kh_loop = seq_for("kh", kh, vec![kw_loop]);
+    let oc_loop = seq_for(
+        "oc",
+        c_out,
+        vec![
             LoopStmt::LetScalar {
                 name: acc_var.clone(),
                 init: LoopExpr::f32(0.0),
@@ -1719,37 +1669,10 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
                 expr: LoopExpr::var(acc_var),
             },
         ],
-    };
-    let ow_loop = LoopStmt::For {
-        var: "ow".to_string(),
-        lower: 0,
-        upper: w_out,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![oc_loop],
-    };
-    let oh_loop = LoopStmt::For {
-        var: "oh".to_string(),
-        lower: 0,
-        upper: h_out,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![ow_loop],
-    };
-    body.push(LoopStmt::For {
-        var: "nb".to_string(),
-        lower: 0,
-        upper: batch,
-        step: 1,
-        parallel: ctx.cfg.parallel,
-        vectorized: false,
-        unroll: 1,
-        body: vec![oh_loop],
-    });
+    );
+    let ow_loop = seq_for("ow", w_out, vec![oc_loop]);
+    let oh_loop = seq_for("oh", h_out, vec![ow_loop]);
+    body.push(par_for("nb", batch, ctx.cfg.parallel, vec![oh_loop]));
     Ok(())
 }
 
@@ -1770,15 +1693,10 @@ fn lower_rowwise_norm_or_softmax(
         let max_s = ctx.fresh_scalar("row_max");
         let sum_s = ctx.fresh_scalar("row_sum");
         let lse_s = ctx.fresh_scalar("row_lse");
-        let max_loop = LoopStmt::For {
-            var: "col".to_string(),
-            lower: 0,
-            upper: cols,
-            step: 1,
-            parallel: false,
-            vectorized: false,
-            unroll: 1,
-            body: vec![LoopStmt::SetScalar {
+        let max_loop = seq_for(
+            "col",
+            cols,
+            vec![LoopStmt::SetScalar {
                 name: max_s.clone(),
                 expr: LoopExpr::binary(
                     BinaryLoopOp::Max,
@@ -1786,7 +1704,7 @@ fn lower_rowwise_norm_or_softmax(
                     LoopExpr::load(&x, rc_idx.clone()),
                 ),
             }],
-        };
+        );
         let exp_val = LoopExpr::unary(
             UnaryLoopOp::Exp,
             LoopExpr::binary(
@@ -1795,15 +1713,10 @@ fn lower_rowwise_norm_or_softmax(
                 LoopExpr::var(&max_s),
             ),
         );
-        let sum_loop = LoopStmt::For {
-            var: "col".to_string(),
-            lower: 0,
-            upper: cols,
-            step: 1,
-            parallel: false,
-            vectorized: false,
-            unroll: 1,
-            body: vec![
+        let sum_loop = seq_for(
+            "col",
+            cols,
+            vec![
                 LoopStmt::Assign {
                     dst: ctx.dst.to_string(),
                     index: rc_idx.clone(),
@@ -1818,7 +1731,7 @@ fn lower_rowwise_norm_or_softmax(
                     ),
                 },
             ],
-        };
+        );
         let mut row_stmts = vec![
             LoopStmt::LetScalar {
                 name: max_s.clone(),
@@ -1840,54 +1753,29 @@ fn lower_rowwise_norm_or_softmax(
                     LoopExpr::unary(UnaryLoopOp::Log, LoopExpr::var(&sum_s)),
                 ),
             });
-            row_stmts.push(LoopStmt::For {
-                var: "col".to_string(),
-                lower: 0,
-                upper: cols,
-                step: 1,
-                parallel: false,
-                vectorized: ctx.cfg.vectorize,
-                unroll: ctx.cfg.unroll_factor,
-                body: vec![LoopStmt::Assign {
-                    dst: ctx.dst.to_string(),
-                    index: rc_idx.clone(),
-                    expr: LoopExpr::binary(
-                        BinaryLoopOp::Sub,
-                        LoopExpr::load(x, rc_idx),
-                        LoopExpr::var(lse_s),
-                    ),
-                }],
-            });
+            row_stmts.push(vec_col_assign_for(
+                ctx,
+                cols,
+                rc_idx.clone(),
+                LoopExpr::binary(
+                    BinaryLoopOp::Sub,
+                    LoopExpr::load(x, rc_idx),
+                    LoopExpr::var(lse_s),
+                ),
+            ));
         } else {
-            row_stmts.push(LoopStmt::For {
-                var: "col".to_string(),
-                lower: 0,
-                upper: cols,
-                step: 1,
-                parallel: false,
-                vectorized: ctx.cfg.vectorize,
-                unroll: ctx.cfg.unroll_factor,
-                body: vec![LoopStmt::Assign {
-                    dst: ctx.dst.to_string(),
-                    index: rc_idx.clone(),
-                    expr: LoopExpr::binary(
-                        BinaryLoopOp::Div,
-                        LoopExpr::load(ctx.dst, rc_idx),
-                        LoopExpr::var(sum_s),
-                    ),
-                }],
-            });
+            row_stmts.push(vec_col_assign_for(
+                ctx,
+                cols,
+                rc_idx.clone(),
+                LoopExpr::binary(
+                    BinaryLoopOp::Div,
+                    LoopExpr::load(ctx.dst, rc_idx),
+                    LoopExpr::var(sum_s),
+                ),
+            ));
         }
-        body.push(LoopStmt::For {
-            var: "row".to_string(),
-            lower: 0,
-            upper: rows,
-            step: 1,
-            parallel: ctx.cfg.parallel,
-            vectorized: false,
-            unroll: 1,
-            body: row_stmts,
-        });
+        body.push(par_for("row", rows, ctx.cfg.parallel, row_stmts));
         return Ok(());
     }
 
@@ -1903,15 +1791,10 @@ fn lower_rowwise_norm_or_softmax(
         let mean_s = ctx.fresh_scalar("ln_mean");
         let var_s = ctx.fresh_scalar("ln_var");
         let inv_s = ctx.fresh_scalar("ln_inv");
-        let mean_loop = LoopStmt::For {
-            var: "col".to_string(),
-            lower: 0,
-            upper: cols,
-            step: 1,
-            parallel: false,
-            vectorized: false,
-            unroll: 1,
-            body: vec![LoopStmt::SetScalar {
+        let mean_loop = seq_for(
+            "col",
+            cols,
+            vec![LoopStmt::SetScalar {
                 name: sum_s.clone(),
                 expr: LoopExpr::binary(
                     BinaryLoopOp::Add,
@@ -1919,21 +1802,16 @@ fn lower_rowwise_norm_or_softmax(
                     LoopExpr::load(&x, rc_idx.clone()),
                 ),
             }],
-        };
+        );
         let diff = LoopExpr::binary(
             BinaryLoopOp::Sub,
             LoopExpr::load(&x, rc_idx.clone()),
             LoopExpr::var(&mean_s),
         );
-        let var_loop = LoopStmt::For {
-            var: "col".to_string(),
-            lower: 0,
-            upper: cols,
-            step: 1,
-            parallel: false,
-            vectorized: false,
-            unroll: 1,
-            body: vec![LoopStmt::SetScalar {
+        let var_loop = seq_for(
+            "col",
+            cols,
+            vec![LoopStmt::SetScalar {
                 name: var_s.clone(),
                 expr: LoopExpr::binary(
                     BinaryLoopOp::Add,
@@ -1941,7 +1819,7 @@ fn lower_rowwise_norm_or_softmax(
                     LoopExpr::binary(BinaryLoopOp::Mul, diff.clone(), diff.clone()),
                 ),
             }],
-        };
+        );
         let mut norm_val = LoopExpr::binary(BinaryLoopOp::Mul, diff, LoopExpr::var(&inv_s));
         if let Some(&g_id) = ctx.op.operands.get(1) {
             let g_name = ctx.ident(g_id);
@@ -1963,29 +1841,12 @@ fn lower_rowwise_norm_or_softmax(
             };
             norm_val = LoopExpr::binary(BinaryLoopOp::Add, norm_val, LoopExpr::load(b_name, b_idx));
         }
-        let apply_loop = LoopStmt::For {
-            var: "col".to_string(),
-            lower: 0,
-            upper: cols,
-            step: 1,
-            parallel: false,
-            vectorized: ctx.cfg.vectorize,
-            unroll: ctx.cfg.unroll_factor,
-            body: vec![LoopStmt::Assign {
-                dst: ctx.dst.to_string(),
-                index: rc_idx,
-                expr: norm_val,
-            }],
-        };
-        body.push(LoopStmt::For {
-            var: "row".to_string(),
-            lower: 0,
-            upper: rows,
-            step: 1,
-            parallel: ctx.cfg.parallel,
-            vectorized: false,
-            unroll: 1,
-            body: vec![
+        let apply_loop = vec_col_assign_for(ctx, cols, rc_idx, norm_val);
+        body.push(par_for(
+            "row",
+            rows,
+            ctx.cfg.parallel,
+            vec![
                 LoopStmt::LetScalar {
                     name: sum_s.clone(),
                     init: LoopExpr::f32(0.0),
@@ -2021,7 +1882,7 @@ fn lower_rowwise_norm_or_softmax(
                 },
                 apply_loop,
             ],
-        });
+        ));
         return Ok(());
     }
 
@@ -2047,15 +1908,10 @@ fn lower_rowwise_norm_or_softmax(
     };
     let sq_s = ctx.fresh_scalar("rms_sq");
     let inv_s = ctx.fresh_scalar("rms_inv");
-    let sq_loop = LoopStmt::For {
-        var: "col".to_string(),
-        lower: 0,
-        upper: cols,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![LoopStmt::SetScalar {
+    let sq_loop = seq_for(
+        "col",
+        cols,
+        vec![LoopStmt::SetScalar {
             name: sq_s.clone(),
             expr: LoopExpr::binary(
                 BinaryLoopOp::Add,
@@ -2063,7 +1919,7 @@ fn lower_rowwise_norm_or_softmax(
                 LoopExpr::binary(BinaryLoopOp::Mul, elem_h.clone(), elem_h.clone()),
             ),
         }],
-    };
+    );
     let mut scaled_h = LoopExpr::binary(BinaryLoopOp::Mul, elem_h, LoopExpr::var(&inv_s));
     if let Some((w_name, w_len)) = w_opt {
         let w_idx = if w_len <= cols {
@@ -2073,29 +1929,12 @@ fn lower_rowwise_norm_or_softmax(
         };
         scaled_h = LoopExpr::binary(BinaryLoopOp::Mul, scaled_h, LoopExpr::load(w_name, w_idx));
     }
-    let apply_loop = LoopStmt::For {
-        var: "col".to_string(),
-        lower: 0,
-        upper: cols,
-        step: 1,
-        parallel: false,
-        vectorized: ctx.cfg.vectorize,
-        unroll: ctx.cfg.unroll_factor,
-        body: vec![LoopStmt::Assign {
-            dst: ctx.dst.to_string(),
-            index: rc_idx,
-            expr: scaled_h,
-        }],
-    };
-    body.push(LoopStmt::For {
-        var: "row".to_string(),
-        lower: 0,
-        upper: rows,
-        step: 1,
-        parallel: ctx.cfg.parallel,
-        vectorized: false,
-        unroll: 1,
-        body: vec![
+    let apply_loop = vec_col_assign_for(ctx, cols, rc_idx, scaled_h);
+    body.push(par_for(
+        "row",
+        rows,
+        ctx.cfg.parallel,
+        vec![
             LoopStmt::LetScalar {
                 name: sq_s.clone(),
                 init: LoopExpr::f32(0.0),
@@ -2118,7 +1957,7 @@ fn lower_rowwise_norm_or_softmax(
             },
             apply_loop,
         ],
-    });
+    ));
     Ok(())
 }
 
@@ -2175,15 +2014,10 @@ fn lower_fused_attention(
     let sum_s = ctx.fresh_scalar("attn_sum");
     let acc_s = ctx.fresh_scalar("attn_acc");
 
-    let dot_loop = LoopStmt::For {
-        var: "dh".to_string(),
-        lower: 0,
-        upper: d_head,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![LoopStmt::SetScalar {
+    let dot_loop = seq_for(
+        "dh",
+        d_head,
+        vec![LoopStmt::SetScalar {
             name: dot_s.clone(),
             expr: LoopExpr::binary(
                 BinaryLoopOp::Add,
@@ -2195,7 +2029,7 @@ fn lower_fused_attention(
                 ),
             ),
         }],
-    };
+    );
     let mut scaled_score = LoopExpr::binary(
         BinaryLoopOp::Mul,
         LoopExpr::var(&dot_s),
@@ -2210,15 +2044,10 @@ fn lower_fused_attention(
         );
     }
 
-    let score_pass = LoopStmt::For {
-        var: "kj".to_string(),
-        lower: 0,
-        upper: seq_kv,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![
+    let score_pass = seq_for(
+        "kj",
+        seq_kv,
+        vec![
             LoopStmt::LetScalar {
                 name: dot_s,
                 init: LoopExpr::f32(0.0),
@@ -2238,17 +2067,12 @@ fn lower_fused_attention(
                 ),
             },
         ],
-    };
+    );
 
-    let exp_pass = LoopStmt::For {
-        var: "kj".to_string(),
-        lower: 0,
-        upper: seq_kv,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![
+    let exp_pass = seq_for(
+        "kj",
+        seq_kv,
+        vec![
             LoopStmt::Assign {
                 dst: scores_buf.clone(),
                 index: scores_idx.clone(),
@@ -2270,17 +2094,12 @@ fn lower_fused_attention(
                 ),
             },
         ],
-    };
+    );
 
-    let pv_loop = LoopStmt::For {
-        var: "kj".to_string(),
-        lower: 0,
-        upper: seq_kv,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![LoopStmt::SetScalar {
+    let pv_loop = seq_for(
+        "kj",
+        seq_kv,
+        vec![LoopStmt::SetScalar {
             name: acc_s.clone(),
             expr: LoopExpr::binary(
                 BinaryLoopOp::Add,
@@ -2296,16 +2115,12 @@ fn lower_fused_attention(
                 ),
             ),
         }],
-    };
-    let dv_loop = LoopStmt::For {
-        var: "dv".to_string(),
-        lower: 0,
-        upper: d_v,
-        step: 1,
-        parallel: false,
-        vectorized: ctx.cfg.vectorize,
-        unroll: ctx.cfg.unroll_factor,
-        body: vec![
+    );
+    let dv_loop = vec_for(
+        "dv",
+        d_v,
+        ctx.cfg,
+        vec![
             LoopStmt::LetScalar {
                 name: acc_s.clone(),
                 init: LoopExpr::f32(0.0),
@@ -2317,17 +2132,13 @@ fn lower_fused_attention(
                 expr: LoopExpr::var(acc_s),
             },
         ],
-    };
+    );
 
-    body.push(LoopStmt::For {
-        var: "qi".to_string(),
-        lower: 0,
-        upper: seq_q,
-        step: 1,
-        parallel: ctx.cfg.parallel,
-        vectorized: false,
-        unroll: 1,
-        body: vec![
+    body.push(par_for(
+        "qi",
+        seq_q,
+        ctx.cfg.parallel,
+        vec![
             LoopStmt::LetScalar {
                 name: max_s,
                 init: LoopExpr::f32(-3.402_823_5e38),
@@ -2340,7 +2151,7 @@ fn lower_fused_attention(
             exp_pass,
             dv_loop,
         ],
-    });
+    ));
     Ok(())
 }
 
@@ -2395,15 +2206,10 @@ fn lower_fused_gated_mlp(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Re
         )
     };
     let out_idx = IndexExpr::var("row") * IndexExpr::u(n) + IndexExpr::var("col");
-    let k_loop = LoopStmt::For {
-        var: "kk".to_string(),
-        lower: 0,
-        upper: k,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![
+    let k_loop = seq_for(
+        "kk",
+        k,
+        vec![
             LoopStmt::SetScalar {
                 name: gate_s.clone(),
                 expr: LoopExpr::binary(
@@ -2425,16 +2231,11 @@ fn lower_fused_gated_mlp(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Re
                 ),
             },
         ],
-    };
-    let col_loop = LoopStmt::For {
-        var: "col".to_string(),
-        lower: 0,
-        upper: n,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![
+    );
+    let col_loop = seq_for(
+        "col",
+        n,
+        vec![
             LoopStmt::LetScalar {
                 name: gate_s,
                 init: LoopExpr::f32(0.0),
@@ -2450,20 +2251,11 @@ fn lower_fused_gated_mlp(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Re
                 expr: LoopExpr::binary(BinaryLoopOp::Mul, gate_act, LoopExpr::var(up_s)),
             },
         ],
-    };
+    );
     body.push(LoopStmt::Comment(format!(
         "Fused gated MLP (fused_gated_mlp) {m}x{k}x{n}"
     )));
-    body.push(LoopStmt::For {
-        var: "row".to_string(),
-        lower: 0,
-        upper: m,
-        step: 1,
-        parallel: ctx.cfg.parallel,
-        vectorized: false,
-        unroll: 1,
-        body: vec![col_loop],
-    });
+    body.push(par_for("row", m, ctx.cfg.parallel, vec![col_loop]));
     Ok(())
 }
 
@@ -2494,15 +2286,10 @@ fn lower_fused_moe(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<(
     } else {
         out_idx.clone() % IndexExpr::u(g1_len)
     };
-    let k_loop = LoopStmt::For {
-        var: "kk".to_string(),
-        lower: 0,
-        upper: k,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![
+    let k_loop = seq_for(
+        "kk",
+        k,
+        vec![
             LoopStmt::SetScalar {
                 name: e0_s.clone(),
                 expr: LoopExpr::binary(
@@ -2528,16 +2315,11 @@ fn lower_fused_moe(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<(
                 ),
             },
         ],
-    };
-    let col_loop = LoopStmt::For {
-        var: "col".to_string(),
-        lower: 0,
-        upper: n,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![
+    );
+    let col_loop = seq_for(
+        "col",
+        n,
+        vec![
             LoopStmt::LetScalar {
                 name: e0_s.clone(),
                 init: LoopExpr::f32(0.0),
@@ -2565,20 +2347,11 @@ fn lower_fused_moe(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<(
                 ),
             },
         ],
-    };
+    );
     body.push(LoopStmt::Comment(format!(
         "Fused MoE (fused_moe) {m}x{k}x{n}"
     )));
-    body.push(LoopStmt::For {
-        var: "row".to_string(),
-        lower: 0,
-        upper: m,
-        step: 1,
-        parallel: ctx.cfg.parallel,
-        vectorized: false,
-        unroll: 1,
-        body: vec![col_loop],
-    });
+    body.push(par_for("row", m, ctx.cfg.parallel, vec![col_loop]));
     Ok(())
 }
 
@@ -2619,15 +2392,11 @@ fn lower_fused_rope(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<
             LoopExpr::load(&sin, idx_hi.clone()),
         ),
     );
-    let col_loop = LoopStmt::For {
-        var: "col".to_string(),
-        lower: 0,
-        upper: half,
-        step: 1,
-        parallel: false,
-        vectorized: ctx.cfg.vectorize,
-        unroll: ctx.cfg.unroll_factor,
-        body: vec![
+    let col_loop = vec_for(
+        "col",
+        half,
+        ctx.cfg,
+        vec![
             LoopStmt::Assign {
                 dst: ctx.dst.to_string(),
                 index: IndexExpr::var("row") * IndexExpr::u(cols) + IndexExpr::var("col"),
@@ -2639,17 +2408,8 @@ fn lower_fused_rope(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<
                 expr: hi_expr,
             },
         ],
-    };
-    body.push(LoopStmt::For {
-        var: "row".to_string(),
-        lower: 0,
-        upper: rows,
-        step: 1,
-        parallel: ctx.cfg.parallel,
-        vectorized: false,
-        unroll: 1,
-        body: vec![col_loop],
-    });
+    );
+    body.push(par_for("row", rows, ctx.cfg.parallel, vec![col_loop]));
     Ok(())
 }
 
@@ -2687,15 +2447,11 @@ fn lower_im2col(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> 
         LoopCond::in_bounds(ih, 0, h_in as i64),
         LoopCond::in_bounds(iw, 0, w_in as i64),
     );
-    let c_loop = LoopStmt::For {
-        var: "c".to_string(),
-        lower: 0,
-        upper: c_in,
-        step: 1,
-        parallel: false,
-        vectorized: ctx.cfg.vectorize,
-        unroll: ctx.cfg.unroll_factor,
-        body: vec![LoopStmt::If {
+    let c_loop = vec_for(
+        "c",
+        c_in,
+        ctx.cfg,
+        vec![LoopStmt::If {
             cond,
             then_body: vec![LoopStmt::Assign {
                 dst: ctx.dst.to_string(),
@@ -2708,47 +2464,11 @@ fn lower_im2col(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> 
                 expr: LoopExpr::f32(0.0),
             }],
         }],
-    };
-    let s_loop = LoopStmt::For {
-        var: "s".to_string(),
-        lower: 0,
-        upper: kw,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![c_loop],
-    };
-    let r_loop = LoopStmt::For {
-        var: "r".to_string(),
-        lower: 0,
-        upper: kh,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![s_loop],
-    };
-    let ox_loop = LoopStmt::For {
-        var: "ox".to_string(),
-        lower: 0,
-        upper: w_out,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![r_loop],
-    };
-    body.push(LoopStmt::For {
-        var: "oy".to_string(),
-        lower: 0,
-        upper: h_out,
-        step: 1,
-        parallel: ctx.cfg.parallel,
-        vectorized: false,
-        unroll: 1,
-        body: vec![ox_loop],
-    });
+    );
+    let s_loop = seq_for("s", kw, vec![c_loop]);
+    let r_loop = seq_for("r", kh, vec![s_loop]);
+    let ox_loop = seq_for("ox", w_out, vec![r_loop]);
+    body.push(par_for("oy", h_out, ctx.cfg.parallel, vec![ox_loop]));
     Ok(())
 }
 
@@ -2944,30 +2664,22 @@ fn lower_reduce(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> 
         index: IndexExpr::var("row"),
         expr: init_val,
     };
-    let r_loop = LoopStmt::For {
-        var: "r".to_string(),
-        lower: 0,
-        upper: red_extent,
-        step: 1,
-        parallel: false,
-        vectorized: ctx.cfg.vectorize,
-        unroll: ctx.cfg.unroll_factor,
-        body: vec![LoopStmt::Assign {
+    let r_loop = vec_for(
+        "r",
+        red_extent,
+        ctx.cfg,
+        vec![LoopStmt::Assign {
             dst: ctx.dst.to_string(),
             index: IndexExpr::var("row"),
             expr: accum_expr,
         }],
-    };
-    body.push(LoopStmt::For {
-        var: "row".to_string(),
-        lower: 0,
-        upper: ctx.len,
-        step: 1,
-        parallel: ctx.cfg.parallel,
-        vectorized: false,
-        unroll: 1,
-        body: vec![init_assign, r_loop],
-    });
+    );
+    body.push(par_for(
+        "row",
+        ctx.len,
+        ctx.cfg.parallel,
+        vec![init_assign, r_loop],
+    ));
     Ok(())
 }
 
@@ -2986,30 +2698,13 @@ fn lower_gather(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> 
     );
     let tbl_idx = clamped_row * IndexExpr::u(cols) + IndexExpr::var("col");
     let out_idx = IndexExpr::var("row") * IndexExpr::u(cols) + IndexExpr::var("col");
-    let col_loop = LoopStmt::For {
-        var: "col".to_string(),
-        lower: 0,
-        upper: cols,
-        step: 1,
-        parallel: false,
-        vectorized: ctx.cfg.vectorize,
-        unroll: ctx.cfg.unroll_factor,
-        body: vec![LoopStmt::Assign {
-            dst: ctx.dst.to_string(),
-            index: out_idx,
-            expr: apply_prologue_op(ctx.op, LoopExpr::load(tbl, tbl_idx)),
-        }],
-    };
-    body.push(LoopStmt::For {
-        var: "row".to_string(),
-        lower: 0,
-        upper: n_idx,
-        step: 1,
-        parallel: ctx.cfg.parallel,
-        vectorized: false,
-        unroll: 1,
-        body: vec![col_loop],
-    });
+    let col_loop = vec_col_assign_for(
+        ctx,
+        cols,
+        out_idx,
+        apply_prologue_op(ctx.op, LoopExpr::load(tbl, tbl_idx)),
+    );
+    body.push(par_for("row", n_idx, ctx.cfg.parallel, vec![col_loop]));
     Ok(())
 }
 
@@ -3045,30 +2740,8 @@ fn lower_scatter(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()>
         "min" => LoopExpr::binary(BinaryLoopOp::Min, dst_cur, upd_val),
         _ => upd_val,
     };
-    let col_loop = LoopStmt::For {
-        var: "col".to_string(),
-        lower: 0,
-        upper: cols,
-        step: 1,
-        parallel: false,
-        vectorized: ctx.cfg.vectorize,
-        unroll: ctx.cfg.unroll_factor,
-        body: vec![LoopStmt::Assign {
-            dst: ctx.dst.to_string(),
-            index: dst_idx,
-            expr,
-        }],
-    };
-    body.push(LoopStmt::For {
-        var: "row".to_string(),
-        lower: 0,
-        upper: n_idx,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: 1,
-        body: vec![col_loop],
-    });
+    let col_loop = vec_col_assign_for(ctx, cols, dst_idx, expr);
+    body.push(seq_for("row", n_idx, vec![col_loop]));
     Ok(())
 }
 
