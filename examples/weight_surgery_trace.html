@@ -459,8 +459,8 @@
     border-bottom: 1px solid var(--border);
   }
   .inspector {
-    padding: 12px 14px;
-    font-size: 12.5px;
+    padding: 10px 14px;
+    font-size: 12px;
     background: var(--panel);
     min-height: 135px;
     max-height: 240px;
@@ -470,7 +470,89 @@
   }
   .inspector code {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 12px;
+    font-size: 11.5px;
+  }
+  .inspector-clear-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .inspector-clear-btn[hidden] { display: none; }
+  .kbd-hint {
+    padding: 0 4px;
+    border-radius: 3px;
+    background: #0f172a;
+    border: 1px solid var(--border);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 9.5px;
+    color: var(--muted);
+    line-height: 1.4;
+  }
+  .inspector-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .inspector-cat-badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: #0f172a;
+    border: 1px solid var(--border);
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+  .inspector-fn { color: var(--muted); }
+  .inspector-rel-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .inspector-rel-label {
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .inspector-rel-empty {
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+  .jump-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.35;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .jump-pill.producer {
+    background: #451a03;
+    color: #fcd34d;
+    border: 1px solid rgba(245, 158, 11, 0.7);
+  }
+  .jump-pill.producer:hover {
+    background: #78350f;
+    border-color: #fbbf24;
+  }
+  .jump-pill.consumer {
+    background: #064e3b;
+    color: #6ee7b7;
+    border: 1px solid rgba(16, 185, 129, 0.7);
+  }
+  .jump-pill.consumer:hover {
+    background: #065f46;
+    border-color: #34d399;
+  }
+  .inspector-attrs {
+    margin-top: 2px;
+    font-size: 11.5px;
   }
   .inspector-notice {
     padding: 8px 10px;
@@ -711,7 +793,20 @@
     <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
     <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
     <div id="arenaPanel" class="arena-panel"></div>
-    <h2 class="pane-header">Selected Operation Inspector</h2>
+    <div class="pane-header">
+      <h2 class="pane-header-title">Selected Operation Inspector</h2>
+      <button
+        id="clearSelectionBtn"
+        type="button"
+        class="mini-btn inspector-clear-btn"
+        title="Clear selection (Esc)"
+        aria-keyshortcuts="Escape"
+        hidden
+      >
+        <span>Clear</span>
+        <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
+      </button>
+    </div>
     <div class="inspector" id="inspector" aria-live="polite">
       Click any node in the graph to inspect its tensor types and attributes.
     </div>
@@ -796,8 +891,14 @@ function formatCategoryLabel(cat) {
   return CATEGORY_LABELS.get(key) || key;
 }
 
+function setClearBtnVisible(visible) {
+  const clearBtn = document.getElementById('clearSelectionBtn');
+  if (clearBtn) clearBtn.hidden = !visible;
+}
+
 function resetInspector() {
   document.getElementById('inspector').textContent = INSPECTOR_PLACEHOLDER;
+  setClearBtnVisible(false);
 }
 
 function getPrimarySsa(node, edges) {
@@ -805,7 +906,12 @@ function getPrimarySsa(node, edges) {
     return (node.label || '').replace(/^%/, '');
   }
   const out = edges.find(e => e.from === node.id && e.ssa_name);
-  return out ? out.ssa_name : '';
+  if (out) return out.ssa_name.replace(/^%/, '');
+  const resNames = Array.isArray(node.result_names) ? node.result_names : [];
+  if (resNames.length > 0 && resNames[0]) {
+    return String(resNames[0]).replace(/^%/, '');
+  }
+  return '';
 }
 
 function getNodeOccurrence(node, nodes) {
@@ -1125,7 +1231,7 @@ function lineMatchesNode(raw, node, ssa) {
   }
   if (ssa) {
     const defTok = '%' + ssa;
-    if (raw.includes(defTok + ' =') || raw.includes(defTok + ',')) return true;
+    return raw.includes(defTok + ' =') || raw.includes(defTok + ',');
   }
   if (node.op_name && raw.includes(node.op_name)) return true;
   return false;
@@ -1192,6 +1298,92 @@ function clearNodeHighlights() {
   });
 }
 
+function findRenderedCardById(nodeId) {
+  if (!nodeId) return null;
+  const cards = document.querySelectorAll('.node-card');
+  for (const el of cards) {
+    if (el.dataset.nodeId === nodeId) return el;
+  }
+  return null;
+}
+
+function clearSelection() {
+  const prevId = selectedNodeId;
+  selectedNodeId = null;
+  selectedNodeKey = null;
+  clearNodeHighlights();
+  const codeEl = document.getElementById('mlirCode');
+  if (codeEl) {
+    codeEl.querySelectorAll('.mlir-line-match').forEach(el => {
+      el.classList.remove('mlir-line-match');
+    });
+  }
+  const clearBtn = document.getElementById('clearSelectionBtn');
+  const inspector = document.getElementById('inspector');
+  const prevCard = findRenderedCardById(prevId);
+  const active = document.activeElement;
+  const focusTarget = (active && clearBtn && active === clearBtn)
+    ? clearBtn
+    : (active && inspector && inspector.contains(active))
+      ? active
+      : null;
+  if (focusTarget) {
+    withFocusHandoff(
+      focusTarget,
+      () => resetInspector(),
+      [prevCard, '#graphSearchInput', '#mlirCode']
+    );
+  } else {
+    resetInspector();
+  }
+}
+
+function formatJumpPillLabel(target, edges) {
+  const ssa = getPrimarySsa(target, edges);
+  return ssa ? `%${ssa} · ${target.op_name}` : target.op_name;
+}
+
+function jumpToNodeById(targetId) {
+  const f = FRAMES[currentIdx];
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
+  const target = nodes.find(n => n.id === targetId);
+  if (!target) return;
+  let card = findRenderedCardById(targetId);
+  if (!card) {
+    const q = searchQuery.trim().toLowerCase();
+    if (q && !nodeMatchesSearch(target, q, edges)) {
+      searchQuery = '';
+      const inp = document.getElementById('graphSearchInput');
+      if (inp) inp.value = '';
+    }
+    if (activeCategories.size > 0 && !activeCategories.has(target.category)) {
+      activeCategories.clear();
+    }
+    selectedNodeId = null;
+    selectedNodeKey = null;
+    renderGraph();
+    card = findRenderedCardById(targetId);
+  }
+  selectNode(target, card, true);
+  if (card) {
+    card.scrollIntoView({ block: 'center', inline: 'nearest' });
+    card.focus({ preventScroll: true });
+  }
+}
+
+function renderJumpPillsHtml(relNodes, relClass, emptyText, edges) {
+  if (relNodes.length === 0) {
+    return `<span class="inspector-rel-empty">${esc(emptyText)}</span>`;
+  }
+  return relNodes.map(target => {
+    const label = formatJumpPillLabel(target, edges);
+    return `<button type="button" class="jump-pill ${relClass}" `
+      + `data-target-id="${esc(target.id)}" `
+      + `title="Jump to ${esc(label)}">${esc(label)}</button>`;
+  }).join('');
+}
+
 function selectNode(node, cardEl, shouldScroll) {
   const f = FRAMES[currentIdx];
   const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
@@ -1226,6 +1418,15 @@ function selectNode(node, cardEl, shouldScroll) {
     }
   });
 
+  const nodeById = new Map();
+  nodes.forEach(n => nodeById.set(n.id, n));
+  const producerNodes = Array.from(producerIds)
+    .map(id => nodeById.get(id))
+    .filter(n => n && n.id !== node.id);
+  const consumerNodes = Array.from(consumerIds)
+    .map(id => nodeById.get(id))
+    .filter(n => n && n.id !== node.id);
+
   const attrs = Object.entries(node.attributes || {})
     .map(([k, v]) => `<div><b>${esc(k)}</b>: <code>${esc(v)}</code></div>`)
     .join('');
@@ -1241,35 +1442,45 @@ function selectNode(node, cardEl, shouldScroll) {
     const ty = resTypes[i] || node.result_type || '()';
     resItems.push(`<code>${esc(ssaName)} : ${esc(ty)}</code>`);
   }
-  const resultsRow = resItems.length > 0
-    ? resItems.join(', ')
-    : `<code>${esc(node.result_type || '()')}</code>`;
+  const resultsBlock = resItems.length > 0
+    ? `<div class="inspector-row"><b>Results:</b> ${resItems.join(', ')}</div>`
+    : `<div class="inspector-row">`
+      + `<b>Result Type:</b> <code>${esc(node.result_type || '()')}</code></div>`;
   const targetRow = node.target_name
-    ? `<div style="margin-bottom:6px;">
-      <b>Target:</b> <code>${esc(node.target_name)}</code>
-    </div>`
+    ? `<div class="inspector-row"><b>Target:</b> <code>${esc(node.target_name)}</code></div>`
     : '';
-  const ssa = getPrimarySsa(node, edges);
-  const ssaRow = ssa
-    ? `<div style="margin-bottom:6px;"><b>SSA:</b> <code>%${esc(ssa)}</code></div>`
-    : '';
-  document.getElementById('inspector').innerHTML = `
-    <div style="margin-bottom:6px;">
-      <b>Op:</b> <code>${esc(node.op_name)}</code> (${esc(node.category)})
+  const producerPills = renderJumpPillsHtml(producerNodes, 'producer', 'None', edges);
+  const emptyConsumerText = node.category === 'return' ? 'None' : 'None (dead op)';
+  const consumerPills = renderJumpPillsHtml(
+    consumerNodes,
+    'consumer',
+    emptyConsumerText,
+    edges
+  );
+  const inspector = document.getElementById('inspector');
+  inspector.innerHTML = `
+    <div class="inspector-row">
+      <b>Op:</b>
+      <code>${esc(node.op_name)}</code>
+      <span class="inspector-cat-badge">${esc(node.category)}</span>
+      <code class="inspector-fn">@${esc(fnName)}</code>
     </div>
     ${targetRow}
-    ${ssaRow}
-    <div style="margin-bottom:6px;">
-      <b>Function:</b> <code>@${esc(fnName)}</code>
+    ${resultsBlock}
+    <div class="inspector-rel-row">
+      <span class="inspector-rel-label">Producers (${producerNodes.length})</span>
+      ${producerPills}
     </div>
-    <div style="margin-bottom:6px;">
-      <b>Results:</b> ${resultsRow}
+    <div class="inspector-rel-row">
+      <span class="inspector-rel-label">Consumers (${consumerNodes.length})</span>
+      ${consumerPills}
     </div>
-    <div style="margin-bottom:6px;">
-      <b>Result Type:</b> <code>${esc(node.result_type)}</code>
-    </div>
-    ${attrs || fallback}
+    <div class="inspector-attrs">${attrs || fallback}</div>
   `;
+  inspector.querySelectorAll('.jump-pill[data-target-id]').forEach(btn => {
+    btn.onclick = () => jumpToNodeById(btn.dataset.targetId);
+  });
+  setClearBtnVisible(true);
   highlightMlirForNode(node, edges, shouldScroll !== false);
 }
 
@@ -1440,6 +1651,14 @@ function nodeMatchesSearch(n, q, edges) {
     n.result_type,
     n.function_name
   ];
+  if (Array.isArray(n.result_names)) {
+    n.result_names.forEach(r => {
+      if (r) {
+        const clean = String(r).replace(/^%/, '');
+        hay.push('%' + clean, clean);
+      }
+    });
+  }
   edges.forEach(e => {
     if (e.from === n.id || e.to === n.id) {
       if (e.ssa_name) hay.push('%' + e.ssa_name, e.ssa_name);
@@ -1585,7 +1804,13 @@ function renderGraph(debounceCount = false) {
           <span class="node-ty">${esc(tyText)}</span>
         </span>
       `;
-      card.onclick = () => selectNode(n, card, true);
+      card.onclick = () => {
+        if (selectedNodeId === n.id) {
+          clearSelection();
+        } else {
+          selectNode(n, card, true);
+        }
+      };
       cardById.set(n.id, card);
       body.appendChild(card);
     });
@@ -1612,6 +1837,7 @@ function renderGraph(debounceCount = false) {
           step #${f.step_index} (<code>${esc(f.pass_name)}</code>).
         </div>
       `;
+      setClearBtnVisible(true);
     }
   }
 }
@@ -1736,10 +1962,17 @@ document.getElementById('diffToggleBtn').onclick = () => {
     if (node) highlightMlirForNode(node, f.graph.edges || [], !showDiff);
   }
 };
+document.getElementById('clearSelectionBtn').onclick = () => clearSelection();
 window.addEventListener('keydown', e => {
-  if (FRAMES.length <= 1) return;
   const active = document.activeElement;
-  if (active && (active.id === 'mlirCode' || active.closest('input, textarea, select'))) {
+  const inTextInput = Boolean(active && active.closest('input, textarea, select'));
+  if (e.key === 'Escape' && !inTextInput && (selectedNodeId || selectedNodeKey)) {
+    e.preventDefault();
+    clearSelection();
+    return;
+  }
+  if (FRAMES.length <= 1) return;
+  if (active && (active.id === 'mlirCode' || inTextInput)) {
     return;
   }
   if (e.key === 'ArrowLeft') stepVisible(-1);
