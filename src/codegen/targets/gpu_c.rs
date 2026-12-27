@@ -3,13 +3,13 @@
 
 use crate::codegen::targets::loop_emit::{
     LoopDialect, emit_c_family_loop_stmt, emit_half_conversion_helpers,
-    estimate_loop_module_output_capacity, target_type_name,
+    estimate_loop_module_output_capacity, target_type_name, write_const_elem_lit,
 };
 use crate::codegen::{
     IndexExpr, LoopCond, LoopDType, LoopExpr, LoopKernel, LoopModule, LoopStmt, TargetConfig,
     try_lower_to_loop_ir,
 };
-use crate::ir::Module;
+use crate::ir::{ConstFillValues, Module};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -21,8 +21,21 @@ pub(crate) struct GpuStage<'a> {
     pub(crate) referenced_bufs: Vec<&'a str>,
 }
 
+pub(crate) struct HostConstBuf<'a> {
+    pub(crate) name: String,
+    pub(crate) dtype: LoopDType,
+    pub(crate) len: usize,
+    pub(crate) byte_offset: usize,
+    pub(crate) values: &'a ConstFillValues,
+}
+
 pub(crate) struct GpuKernelPlan<'a> {
     pub(crate) workspace_bufs: Vec<(String, usize)>,
+    pub(crate) arena_len: usize,
+    pub(crate) arena_bufs: Vec<(String, usize, usize)>,
+    pub(crate) non_arena_bufs: Vec<(String, usize)>,
+    pub(crate) host_consts: Vec<HostConstBuf<'a>>,
+    pub(crate) const_buf_bytes: usize,
     pub(crate) stages: Vec<GpuStage<'a>>,
 }
 
@@ -128,12 +141,20 @@ fn collect_loop_stmt_bufs<'a>(stmt: &'a LoopStmt, out: &mut HashSet<&'a str>) {
 fn collect_stage_referenced_bufs<'a>(
     stmts: &[&'a LoopStmt],
     canonical_order: &HashMap<&'a str, usize>,
+    alias_to_pool: &HashMap<&'a str, &'static str>,
 ) -> Vec<&'a str> {
     let mut refs: HashSet<&'a str> = HashSet::new();
     for stmt in stmts {
         collect_loop_stmt_bufs(stmt, &mut refs);
     }
-    let mut ordered: Vec<(usize, &'a str)> = refs
+    let mut ordered_set: HashSet<&'a str> = HashSet::new();
+    for name in refs {
+        let key = alias_to_pool.get(name).copied().unwrap_or(name);
+        if canonical_order.contains_key(key) {
+            ordered_set.insert(key);
+        }
+    }
+    let mut ordered: Vec<(usize, &'a str)> = ordered_set
         .into_iter()
         .filter_map(|name| canonical_order.get(name).map(|&rank| (rank, name)))
         .collect();
@@ -141,14 +162,52 @@ fn collect_stage_referenced_bufs<'a>(
     ordered.into_iter().map(|(_, name)| name).collect()
 }
 
+fn const_fill_len(values: &ConstFillValues) -> usize {
+    match values {
+        ConstFillValues::Splat { len, .. }
+        | ConstFillValues::SplatF64 { len, .. }
+        | ConstFillValues::SplatInt { len, .. } => *len,
+        ConstFillValues::Dense(v) => v.len(),
+        ConstFillValues::DenseF64(v) => v.len(),
+        ConstFillValues::DenseInt(v) => v.len(),
+    }
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value + (align - rem)
+    }
+}
+
+fn is_zero_splat(values: &ConstFillValues) -> bool {
+    match values {
+        ConstFillValues::Splat { value, .. } => value.to_bits() == 0,
+        ConstFillValues::SplatF64 { value, .. } => value.to_bits() == 0,
+        ConstFillValues::SplatInt { value, .. } => *value == 0,
+        ConstFillValues::Dense(_) | ConstFillValues::DenseF64(_) | ConstFillValues::DenseInt(_) => {
+            false
+        }
+    }
+}
 pub(crate) fn split_gpu_stages(kernel: &LoopKernel) -> GpuKernelPlan<'_> {
+    split_gpu_stages_with_options(kernel, false)
+}
+
+fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> GpuKernelPlan<'_> {
     let param_names: HashSet<&str> = kernel.params.iter().map(|(n, _)| n.as_str()).collect();
     let mut workspace_bufs: Vec<(String, usize)> = Vec::new();
     let mut workspace_names: Vec<&str> = Vec::new();
     let mut seen_ws: HashSet<&str> = HashSet::new();
+    let mut host_consts: Vec<HostConstBuf<'_>> = Vec::new();
+    let mut hoisted_const_names: HashSet<&str> = HashSet::new();
+    let mut const_buf_bytes = 0usize;
     let mut stages: Vec<GpuStage<'_>> = Vec::new();
     let mut pending_comments: Vec<String> = Vec::new();
     let mut pending_assigns: Vec<&LoopStmt> = Vec::new();
+    let mut pending_extent = 0usize;
 
     for stmt in &kernel.body {
         match stmt {
@@ -164,14 +223,37 @@ pub(crate) fn split_gpu_stages(kernel: &LoopKernel) -> GpuKernelPlan<'_> {
             LoopStmt::Comment(c) => {
                 pending_comments.push(c.clone());
             }
+            LoopStmt::ConstFill { dst, values } => {
+                if hoist_consts
+                    && dst != &kernel.output.0
+                    && !param_names.contains(dst.as_str())
+                    && hoisted_const_names.insert(dst.as_str())
+                {
+                    let dtype = kernel.buffer_dtype(dst);
+                    let len = const_fill_len(values);
+                    let byte_offset = align_up(const_buf_bytes, 16);
+                    const_buf_bytes = byte_offset + len.max(1) * dtype.byte_size();
+                    host_consts.push(HostConstBuf {
+                        name: dst.clone(),
+                        dtype,
+                        len,
+                        byte_offset,
+                        values,
+                    });
+                } else {
+                    pending_extent = pending_extent.max(const_fill_len(values));
+                    pending_assigns.push(stmt);
+                }
+            }
             LoopStmt::For { upper, .. } => {
                 if !pending_assigns.is_empty() {
                     stages.push(GpuStage {
                         comments: Vec::new(),
                         stmts: std::mem::take(&mut pending_assigns),
-                        extent: kernel.output.1.max(1),
+                        extent: pending_extent.max(kernel.output.1).max(1),
                         referenced_bufs: Vec::new(),
                     });
+                    pending_extent = 0;
                 }
                 stages.push(GpuStage {
                     comments: std::mem::take(&mut pending_comments),
@@ -181,7 +263,6 @@ pub(crate) fn split_gpu_stages(kernel: &LoopKernel) -> GpuKernelPlan<'_> {
                 });
             }
             LoopStmt::Assign { .. }
-            | LoopStmt::ConstFill { .. }
             | LoopStmt::LetScalar { .. }
             | LoopStmt::SetScalar { .. }
             | LoopStmt::If { .. }
@@ -195,13 +276,35 @@ pub(crate) fn split_gpu_stages(kernel: &LoopKernel) -> GpuKernelPlan<'_> {
         stages.push(GpuStage {
             comments: pending_comments,
             stmts: pending_assigns,
-            extent: kernel.output.1.max(1),
+            extent: pending_extent.max(kernel.output.1).max(1),
             referenced_bufs: Vec::new(),
         });
     }
 
+    let mut arena_bufs = Vec::new();
+    let mut non_arena_bufs = Vec::new();
+    for (ws_name, ws_len) in &workspace_bufs {
+        if hoisted_const_names.contains(ws_name.as_str()) {
+            continue;
+        }
+        if kernel.arena_len > 0
+            && let Some(&off) = kernel.arena_offsets.get(ws_name)
+        {
+            arena_bufs.push((ws_name.clone(), *ws_len, off));
+        } else {
+            non_arena_bufs.push((ws_name.clone(), *ws_len));
+        }
+    }
+    let arena_len = if arena_bufs.is_empty() {
+        0
+    } else {
+        kernel.arena_len
+    };
+
+    let mut alias_to_pool: HashMap<&str, &'static str> =
+        HashMap::with_capacity(workspace_names.len() + hoisted_const_names.len());
     let mut canonical_order: HashMap<&str, usize> =
-        HashMap::with_capacity(kernel.params.len() + workspace_names.len() + 1);
+        HashMap::with_capacity(kernel.params.len() + workspace_names.len() + 3);
     let mut rank = 0usize;
     for (n, _) in &kernel.params {
         canonical_order.entry(n.as_str()).or_insert_with(|| {
@@ -210,23 +313,53 @@ pub(crate) fn split_gpu_stages(kernel: &LoopKernel) -> GpuKernelPlan<'_> {
             r
         });
     }
-    for &ws_name in &workspace_names {
-        canonical_order.entry(ws_name).or_insert_with(|| {
+    if arena_len > 0 {
+        canonical_order.entry("cf_arena").or_insert_with(|| {
             let r = rank;
             rank += 1;
             r
         });
+    }
+    if const_buf_bytes > 0 {
+        canonical_order.entry("cf_consts").or_insert_with(|| {
+            let r = rank;
+            rank += 1;
+            r
+        });
+    }
+    for &hc_name in &hoisted_const_names {
+        alias_to_pool.insert(hc_name, "cf_consts");
+    }
+    for &ws_name in &workspace_names {
+        if hoisted_const_names.contains(ws_name) {
+            continue;
+        }
+        if arena_len > 0 && kernel.arena_offsets.contains_key(ws_name) {
+            alias_to_pool.insert(ws_name, "cf_arena");
+        } else {
+            canonical_order.entry(ws_name).or_insert_with(|| {
+                let r = rank;
+                rank += 1;
+                r
+            });
+        }
     }
     canonical_order
         .entry(kernel.output.0.as_str())
         .or_insert(rank);
 
     for stage in &mut stages {
-        stage.referenced_bufs = collect_stage_referenced_bufs(&stage.stmts, &canonical_order);
+        stage.referenced_bufs =
+            collect_stage_referenced_bufs(&stage.stmts, &canonical_order, &alias_to_pool);
     }
 
     GpuKernelPlan {
         workspace_bufs,
+        arena_len,
+        arena_bufs,
+        non_arena_bufs,
+        host_consts,
+        const_buf_bytes,
         stages,
     }
 }
@@ -275,6 +408,9 @@ enum LaunchSyntax {
 struct HostLauncherSpec {
     always_emit: bool,
     malloc_fn: &'static str,
+    memcpy_fn: &'static str,
+    memcpy_h2d: &'static str,
+    memset_fn: &'static str,
     success_code: &'static str,
     free_call_prefix: &'static str,
     prof_guard: &'static str,
@@ -326,6 +462,9 @@ const CUDA_SPEC: GpuDialectSpec = GpuDialectSpec {
     host_launcher: Some(HostLauncherSpec {
         always_emit: false,
         malloc_fn: "cudaMalloc",
+        memcpy_fn: "cudaMemcpy",
+        memcpy_h2d: "cudaMemcpyHostToDevice",
+        memset_fn: "cudaMemset",
         success_code: "cudaSuccess",
         free_call_prefix: "cudaFree",
         prof_guard: "CASTFORGE_ENABLE_NVTX",
@@ -359,6 +498,9 @@ const HIP_SPEC: GpuDialectSpec = GpuDialectSpec {
     host_launcher: Some(HostLauncherSpec {
         always_emit: true,
         malloc_fn: "hipMalloc",
+        memcpy_fn: "hipMemcpy",
+        memcpy_h2d: "hipMemcpyHostToDevice",
+        memset_fn: "hipMemset",
         success_code: "hipSuccess",
         free_call_prefix: "(void)hipFree",
         prof_guard: "CASTFORGE_ENABLE_ROCTX",
@@ -454,8 +596,11 @@ fn emit_gpu_c_from_loop_ir(
     emit_half_conversion_helpers(&mut out, spec.dialect, need_f16, need_bf16)?;
 
     for kernel in &loop_mod.kernels {
-        let gpu_plan = split_gpu_stages(kernel);
-        let multi_stage = gpu_plan.stages.len() > 1 || !gpu_plan.workspace_bufs.is_empty();
+        let gpu_plan = split_gpu_stages_with_options(kernel, spec.host_launcher.is_some());
+        let has_gpu_buffers = gpu_plan.arena_len > 0
+            || gpu_plan.const_buf_bytes > 0
+            || !gpu_plan.non_arena_bufs.is_empty();
+        let multi_stage = gpu_plan.stages.len() > 1 || has_gpu_buffers;
 
         let param_names: HashSet<&str> = kernel.params.iter().map(|(n, _)| n.as_str()).collect();
         let fmt_param = |is_const: bool, ty: &str, name: &str, idx: usize| -> String {
@@ -490,11 +635,13 @@ fn emit_gpu_c_from_loop_ir(
 
         if multi_stage {
             if let Some((prefix, suffix)) = spec.schedule_comment_delims {
-                let ws_desc: Vec<String> = gpu_plan
-                    .workspace_bufs
-                    .iter()
-                    .map(|(n, l)| format!("{n}:{l}x{}", kernel.buffer_dtype(n).ir_name()))
-                    .collect();
+                let mut ws_desc: Vec<String> = Vec::new();
+                if gpu_plan.arena_len > 0 {
+                    ws_desc.push(format!("cf_arena:{}xf32", gpu_plan.arena_len));
+                }
+                for (n, l) in &gpu_plan.non_arena_bufs {
+                    ws_desc.push(format!("{n}:{l}x{}", kernel.buffer_dtype(n).ir_name()));
+                }
                 writeln!(
                     out,
                     "{prefix}Dispatch schedule for {}: workspaces=[{}]{suffix}",
@@ -506,8 +653,14 @@ fn emit_gpu_c_from_loop_ir(
             for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
                 let mut stage_sig_params = Vec::with_capacity(stage.referenced_bufs.len() + 1);
                 for (buf_idx, &buf_name) in stage.referenced_bufs.iter().enumerate() {
-                    let is_const = param_names.contains(buf_name);
-                    let ty = target_type_name(kernel.buffer_dtype(buf_name), spec.dialect);
+                    let is_const = param_names.contains(buf_name) || buf_name == "cf_consts";
+                    let ty = if buf_name == "cf_arena" {
+                        "float"
+                    } else if buf_name == "cf_consts" {
+                        "unsigned char"
+                    } else {
+                        target_type_name(kernel.buffer_dtype(buf_name), spec.dialect)
+                    };
                     stage_sig_params.push(fmt_param(is_const, ty, buf_name, buf_idx));
                 }
                 if let Some(extra) = spec.extra_sig_param {
@@ -523,6 +676,25 @@ fn emit_gpu_c_from_loop_ir(
                 )?;
                 if let Some(decl) = spec.thread_decl {
                     writeln!(out, "{decl}")?;
+                }
+                for (name, _, off) in &gpu_plan.arena_bufs {
+                    if stage.stmts.iter().any(|s| s.references_buffer(name)) {
+                        writeln!(
+                            out,
+                            "    {}float* {name} = cf_arena + {off};",
+                            spec.addr_space_prefix
+                        )?;
+                    }
+                }
+                for hc in &gpu_plan.host_consts {
+                    if stage.stmts.iter().any(|s| s.references_buffer(&hc.name)) {
+                        let ty = target_type_name(hc.dtype, spec.dialect);
+                        writeln!(
+                            out,
+                            "    const {ty}* {} = (const {ty}*)(cf_consts + {}u);",
+                            hc.name, hc.byte_offset
+                        )?;
+                    }
                 }
                 for c in &stage.comments {
                     let safe = crate::codegen::sanitize_comment(c);
@@ -568,6 +740,176 @@ fn emit_gpu_c_from_loop_ir(
     Ok(out)
 }
 
+fn host_const_array_name(kernel_name: &str, idx: usize) -> String {
+    format!("_cf_const_{kernel_name}_{idx}")
+}
+
+fn emit_host_dense_const_array(
+    out: &mut String,
+    kernel_name: &str,
+    idx: usize,
+    hc: &HostConstBuf<'_>,
+    dialect: LoopDialect,
+) -> Result<()> {
+    if hc.len == 0 {
+        return Ok(());
+    }
+    let ty = target_type_name(hc.dtype, dialect);
+    let arr_name = host_const_array_name(kernel_name, idx);
+    match hc.values {
+        ConstFillValues::Dense(vals) => {
+            write!(out, "static const {ty} {arr_name}[{}] = {{ ", vals.len())?;
+            for (i, &v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_const_elem_lit(out, Some(v), None, None, hc.dtype, dialect)?;
+            }
+            writeln!(out, " }};")?;
+        }
+        ConstFillValues::DenseF64(vals) => {
+            write!(out, "static const {ty} {arr_name}[{}] = {{ ", vals.len())?;
+            for (i, &v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_const_elem_lit(out, None, Some(v), None, hc.dtype, dialect)?;
+            }
+            writeln!(out, " }};")?;
+        }
+        ConstFillValues::DenseInt(vals) => {
+            write!(out, "static const {ty} {arr_name}[{}] = {{ ", vals.len())?;
+            for (i, &v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_const_elem_lit(out, None, None, Some(v), hc.dtype, dialect)?;
+            }
+            writeln!(out, " }};")?;
+        }
+        ConstFillValues::Splat { .. }
+        | ConstFillValues::SplatF64 { .. }
+        | ConstFillValues::SplatInt { .. } => {}
+    }
+    Ok(())
+}
+
+fn emit_host_const_upload(
+    out: &mut String,
+    kernel_name: &str,
+    idx: usize,
+    hc: &HostConstBuf<'_>,
+    dialect: LoopDialect,
+    launcher: &HostLauncherSpec,
+) -> Result<()> {
+    if hc.len == 0 {
+        return Ok(());
+    }
+    let ty = target_type_name(hc.dtype, dialect);
+    let off = hc.byte_offset;
+    match hc.values {
+        ConstFillValues::Dense(_) | ConstFillValues::DenseF64(_) | ConstFillValues::DenseInt(_) => {
+            let arr_name = host_const_array_name(kernel_name, idx);
+            writeln!(
+                out,
+                "    if ({}(cf_consts + {off}u, {arr_name}, sizeof({arr_name}), {}) != {}) {{",
+                launcher.memcpy_fn, launcher.memcpy_h2d, launcher.success_code
+            )?;
+            writeln!(out, "        goto cf_cleanup;")?;
+            writeln!(out, "    }}")?;
+        }
+        ConstFillValues::Splat { .. }
+        | ConstFillValues::SplatF64 { .. }
+        | ConstFillValues::SplatInt { .. }
+            if is_zero_splat(hc.values) =>
+        {
+            writeln!(
+                out,
+                "    if ({}(cf_consts + {off}u, 0, {}u * sizeof({ty})) != {}) {{",
+                launcher.memset_fn, hc.len, launcher.success_code
+            )?;
+            writeln!(out, "        goto cf_cleanup;")?;
+            writeln!(out, "    }}")?;
+        }
+        ConstFillValues::Splat { value, len } => {
+            emit_host_splat_upload(out, off, *len, ty, launcher, |buf| {
+                write_const_elem_lit(buf, Some(*value), None, None, hc.dtype, dialect)
+            })?;
+        }
+        ConstFillValues::SplatF64 { value, len } => {
+            emit_host_splat_upload(out, off, *len, ty, launcher, |buf| {
+                write_const_elem_lit(buf, None, Some(*value), None, hc.dtype, dialect)
+            })?;
+        }
+        ConstFillValues::SplatInt { value, len } => {
+            emit_host_splat_upload(out, off, *len, ty, launcher, |buf| {
+                write_const_elem_lit(buf, None, None, Some(*value), hc.dtype, dialect)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_host_splat_upload<F>(
+    out: &mut String,
+    byte_offset: usize,
+    len: usize,
+    ty: &str,
+    launcher: &HostLauncherSpec,
+    write_lit: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut String) -> Result<()>,
+{
+    const HOST_SPLAT_CHUNK: usize = 256;
+    writeln!(out, "    {{")?;
+    if len <= HOST_SPLAT_CHUNK {
+        writeln!(out, "        {ty} _cf_splat[{len}];")?;
+        write!(
+            out,
+            "        for (size_t _ci = 0; _ci < {len}u; ++_ci) {{ _cf_splat[_ci] = "
+        )?;
+        write_lit(out)?;
+        writeln!(out, "; }}")?;
+        writeln!(
+            out,
+            "        if ({}(cf_consts + {byte_offset}u, _cf_splat, sizeof(_cf_splat), {}) != {}) \
+             {{",
+            launcher.memcpy_fn, launcher.memcpy_h2d, launcher.success_code
+        )?;
+        writeln!(out, "            goto cf_cleanup;")?;
+        writeln!(out, "        }}")?;
+    } else {
+        writeln!(out, "        {ty} _cf_splat[{HOST_SPLAT_CHUNK}];")?;
+        write!(
+            out,
+            "        for (size_t _ci = 0; _ci < {HOST_SPLAT_CHUNK}u; ++_ci) {{ _cf_splat[_ci] = "
+        )?;
+        write_lit(out)?;
+        writeln!(out, "; }}")?;
+        writeln!(
+            out,
+            "        for (size_t _off = 0; _off < {len}u; _off += {HOST_SPLAT_CHUNK}u) {{"
+        )?;
+        writeln!(
+            out,
+            "            const size_t _cnt = ({len}u - _off) < {HOST_SPLAT_CHUNK}u \
+             ? ({len}u - _off) : {HOST_SPLAT_CHUNK}u;"
+        )?;
+        writeln!(
+            out,
+            "            if ({}(cf_consts + {byte_offset}u + _off * sizeof({ty}), \
+             _cf_splat, _cnt * sizeof({ty}), {}) != {}) {{",
+            launcher.memcpy_fn, launcher.memcpy_h2d, launcher.success_code
+        )?;
+        writeln!(out, "                goto cf_cleanup;")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "        }}")?;
+    }
+    writeln!(out, "    }}")?;
+    Ok(())
+}
+
 fn emit_host_launcher(
     out: &mut String,
     kernel: &LoopKernel,
@@ -576,10 +918,17 @@ fn emit_host_launcher(
     spec: &GpuDialectSpec,
     launcher: &HostLauncherSpec,
 ) -> Result<()> {
-    let multi_stage = gpu_plan.stages.len() > 1 || !gpu_plan.workspace_bufs.is_empty();
+    let has_gpu_buffers = gpu_plan.arena_len > 0
+        || gpu_plan.const_buf_bytes > 0
+        || !gpu_plan.non_arena_bufs.is_empty();
+    let multi_stage = gpu_plan.stages.len() > 1 || has_gpu_buffers;
     let prof_labels = collect_kernel_profile_labels(&kernel.body);
     if !launcher.always_emit && prof_labels.is_empty() && !multi_stage {
         return Ok(());
+    }
+
+    for (idx, hc) in gpu_plan.host_consts.iter().enumerate() {
+        emit_host_dense_const_array(out, &kernel.name, idx, hc, spec.dialect)?;
     }
 
     let out_ty = target_type_name(kernel.buffer_dtype(&kernel.output.0), spec.dialect);
@@ -593,6 +942,30 @@ fn emit_host_launcher(
         .collect();
     host_params.push(format!("{out_ty}* {}", kernel.output.0));
 
+    let mut dev_allocs: Vec<(String, String, String)> = Vec::new();
+    if gpu_plan.arena_len > 0 {
+        dev_allocs.push((
+            "cf_arena".to_string(),
+            "float".to_string(),
+            format!("{}u * sizeof(float)", gpu_plan.arena_len),
+        ));
+    }
+    if gpu_plan.const_buf_bytes > 0 {
+        dev_allocs.push((
+            "cf_consts".to_string(),
+            "unsigned char".to_string(),
+            format!("{}u", gpu_plan.const_buf_bytes),
+        ));
+    }
+    for (ws_name, ws_len) in &gpu_plan.non_arena_bufs {
+        let ws_ty = target_type_name(kernel.buffer_dtype(ws_name), spec.dialect);
+        dev_allocs.push((
+            ws_name.clone(),
+            ws_ty.to_string(),
+            format!("{}u * sizeof({ws_ty})", (*ws_len).max(1)),
+        ));
+    }
+
     writeln!(
         out,
         "extern \"C\" void {}_{}_launch({}) {{",
@@ -600,50 +973,50 @@ fn emit_host_launcher(
         spec.kernel_suffix,
         host_params.join(", ")
     )?;
-    let has_workspaces = !gpu_plan.workspace_bufs.is_empty();
-    let indent = if has_workspaces { "        " } else { "    " };
-    if has_workspaces {
-        for (ws_name, _) in &gpu_plan.workspace_bufs {
-            let ws_ty = target_type_name(kernel.buffer_dtype(ws_name), spec.dialect);
-            writeln!(out, "    {ws_ty}* {ws_name} = nullptr;")?;
-        }
-        writeln!(out, "    do {{")?;
-        for (ws_name, ws_len) in &gpu_plan.workspace_bufs {
-            let ws_ty = target_type_name(kernel.buffer_dtype(ws_name), spec.dialect);
-            writeln!(
-                out,
-                "{indent}if ({}((void**)&{ws_name}, {}u * sizeof({ws_ty})) != {}) {{",
-                launcher.malloc_fn,
-                (*ws_len).max(1),
-                launcher.success_code
-            )?;
-            writeln!(out, "{indent}    break;")?;
-            writeln!(out, "{indent}}}")?;
-        }
+    for (name, ty, _) in &dev_allocs {
+        writeln!(out, "    {ty}* {name} = nullptr;")?;
+    }
+    for (name, _, size_expr) in &dev_allocs {
+        writeln!(
+            out,
+            "    if ({}((void**)&{name}, {size_expr}) != {}) {{",
+            launcher.malloc_fn, launcher.success_code
+        )?;
+        writeln!(out, "        goto cf_cleanup;")?;
+        writeln!(out, "    }}")?;
+    }
+    for (idx, hc) in gpu_plan.host_consts.iter().enumerate() {
+        emit_host_const_upload(out, &kernel.name, idx, hc, spec.dialect, launcher)?;
+    }
+
+    let scoped = !dev_allocs.is_empty();
+    let pad = if scoped { "        " } else { "    " };
+    if scoped {
+        writeln!(out, "    {{")?;
     }
     if !prof_labels.is_empty() {
         let range_label = format!("{}:{}", kernel.name, prof_labels.join("+"));
         writeln!(out, "#ifdef {}", launcher.prof_guard)?;
-        writeln!(out, "{indent}{}(\"{range_label}\");", launcher.prof_push_fn)?;
+        writeln!(out, "{pad}{}(\"{range_label}\");", launcher.prof_push_fn)?;
         writeln!(out, "#endif")?;
     }
-    writeln!(out, "{indent}const unsigned int threads = {block_dim}u;")?;
+    writeln!(out, "{pad}const unsigned int threads = {block_dim}u;")?;
     let emit_launch = |out: &mut String, fn_name: &str, grid: &str, args: &str| -> Result<()> {
         match launcher.launch_syntax {
             LaunchSyntax::TripleChevron => {
-                writeln!(out, "{indent}{fn_name}<<<{grid}, threads>>>({args});")?;
+                writeln!(out, "{pad}{fn_name}<<<{grid}, threads>>>({args});")?;
             }
             LaunchSyntax::HipGgl => {
                 if args.is_empty() {
                     writeln!(
                         out,
-                        "{indent}hipLaunchKernelGGL({fn_name}, dim3({grid}), dim3(threads), \
+                        "{pad}hipLaunchKernelGGL({fn_name}, dim3({grid}), dim3(threads), \
                          0, 0);"
                     )?;
                 } else {
                     writeln!(
                         out,
-                        "{indent}hipLaunchKernelGGL({fn_name}, dim3({grid}), dim3(threads), \
+                        "{pad}hipLaunchKernelGGL({fn_name}, dim3({grid}), dim3(threads), \
                          0, 0, {args});"
                     )?;
                 }
@@ -664,7 +1037,7 @@ fn emit_host_launcher(
         let total = kernel.output.1.max(1);
         writeln!(
             out,
-            "{indent}const unsigned int blocks = ({total}u + threads - 1u) / threads;"
+            "{pad}const unsigned int blocks = ({total}u + threads - 1u) / threads;"
         )?;
         let fn_name = format!("{}_{}_kernel", kernel.name, spec.kernel_suffix);
         let single_args: Vec<&str> = kernel
@@ -677,15 +1050,16 @@ fn emit_host_launcher(
     }
     if !prof_labels.is_empty() {
         writeln!(out, "#ifdef {}", launcher.prof_guard)?;
-        writeln!(out, "{indent}{}();", launcher.prof_pop_fn)?;
+        writeln!(out, "{pad}{}();", launcher.prof_pop_fn)?;
         writeln!(out, "#endif")?;
     }
-    if has_workspaces {
-        writeln!(out, "    }} while (0);")?;
-        for (ws_name, _) in &gpu_plan.workspace_bufs {
+    if scoped {
+        writeln!(out, "    }}")?;
+        writeln!(out, "cf_cleanup:")?;
+        for (name, _, _) in dev_allocs.iter().rev() {
             writeln!(
                 out,
-                "    if ({ws_name}) {}({ws_name});",
+                "    if ({name}) {}({name});",
                 launcher.free_call_prefix
             )?;
         }

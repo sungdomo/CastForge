@@ -1339,7 +1339,7 @@ pub fn estimate_loop_module_output_capacity(loop_mod: &LoopModule) -> usize {
         .min(MAX_OUTPUT_CAPACITY_ESTIMATE)
 }
 
-fn write_const_elem_lit(
+pub(crate) fn write_const_elem_lit(
     out: &mut String,
     f32_val: Option<f32>,
     f64_val: Option<f64>,
@@ -1404,6 +1404,7 @@ fn write_const_elem_lit(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_dense_const_array<F>(
     out: &mut String,
     pad: &str,
@@ -1411,6 +1412,7 @@ fn emit_dense_const_array<F>(
     len: usize,
     dst_dt: LoopDType,
     dialect: LoopDialect,
+    thread_var: &str,
     mut write_elem: F,
 ) -> Result<()>
 where
@@ -1503,8 +1505,44 @@ where
             )?;
             writeln!(out, "{pad}}}")?;
         }
+        LoopDialect::Msl => {
+            const GPU_C_CHUNK_ELEMS: usize = 1024;
+            let mut offset = 0usize;
+            while offset < len {
+                let chunk_len = (len - offset).min(GPU_C_CHUNK_ELEMS);
+                let end = offset + chunk_len;
+                writeln!(out, "{pad}{{")?;
+                write!(out, "{pad}    const {ty} {tmp_name}[{chunk_len}] = {{ ")?;
+                for i in 0..chunk_len {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_elem(out, offset + i)?;
+                }
+                writeln!(out, " }};")?;
+                if offset == 0 {
+                    writeln!(
+                        out,
+                        "{pad}    if ({thread_var} < {chunk_len}u) \
+                         {{ {dst}[{thread_var}] = {tmp_name}[{thread_var}]; }}"
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "{pad}    if ({thread_var} >= {offset}u && {thread_var} < {end}u) \
+                         {{ {dst}[{thread_var}] = {tmp_name}[{thread_var} - {offset}u]; }}"
+                    )?;
+                }
+                writeln!(out, "{pad}}}")?;
+                offset += chunk_len;
+            }
+        }
         _ => {
             const GPU_C_CHUNK_ELEMS: usize = 1024;
+            let stride = match dialect {
+                LoopDialect::OpenCl => "(int)get_global_size(0)",
+                _ => "blockDim.x * gridDim.x",
+            };
             let mut offset = 0usize;
             while offset < len {
                 let chunk_len = (len - offset).min(GPU_C_CHUNK_ELEMS);
@@ -1520,14 +1558,14 @@ where
                 if offset == 0 {
                     writeln!(
                         out,
-                        "{pad}    for (int _ci = 0; _ci < {chunk_len}; ++_ci) \
-                         {{ {dst}[_ci] = {tmp_name}[_ci]; }}"
+                        "{pad}    for (int _ci = {thread_var}; _ci < {chunk_len}; \
+                         _ci += {stride}) {{ {dst}[_ci] = {tmp_name}[_ci]; }}"
                     )?;
                 } else {
                     writeln!(
                         out,
-                        "{pad}    for (int _ci = 0; _ci < {chunk_len}; ++_ci) \
-                         {{ {dst}[{offset} + _ci] = {tmp_name}[_ci]; }}"
+                        "{pad}    for (int _ci = {thread_var}; _ci < {chunk_len}; \
+                         _ci += {stride}) {{ {dst}[{offset} + _ci] = {tmp_name}[_ci]; }}"
                     )?;
                 }
                 writeln!(out, "{pad}}}")?;
@@ -1545,38 +1583,54 @@ fn emit_const_fill_elems(
     values: &ConstFillValues,
     dst_dt: LoopDType,
     dialect: LoopDialect,
+    thread_var: &str,
 ) -> Result<()> {
     match values {
         ConstFillValues::Splat { value, len } => {
-            emit_const_splat_loop(out, pad, dst, *len, dialect, |buf| {
+            emit_const_splat_loop(out, pad, dst, *len, dialect, thread_var, |buf| {
                 write_const_elem_lit(buf, Some(*value), None, None, dst_dt, dialect)
             })
         }
         ConstFillValues::SplatF64 { value, len } => {
-            emit_const_splat_loop(out, pad, dst, *len, dialect, |buf| {
+            emit_const_splat_loop(out, pad, dst, *len, dialect, thread_var, |buf| {
                 write_const_elem_lit(buf, None, Some(*value), None, dst_dt, dialect)
             })
         }
         ConstFillValues::SplatInt { value, len } => {
-            emit_const_splat_loop(out, pad, dst, *len, dialect, |buf| {
+            emit_const_splat_loop(out, pad, dst, *len, dialect, thread_var, |buf| {
                 write_const_elem_lit(buf, None, None, Some(*value), dst_dt, dialect)
             })
         }
-        ConstFillValues::Dense(vals) => {
-            emit_dense_const_array(out, pad, dst, vals.len(), dst_dt, dialect, |buf, i| {
-                write_const_elem_lit(buf, Some(vals[i]), None, None, dst_dt, dialect)
-            })
-        }
-        ConstFillValues::DenseF64(vals) => {
-            emit_dense_const_array(out, pad, dst, vals.len(), dst_dt, dialect, |buf, i| {
-                write_const_elem_lit(buf, None, Some(vals[i]), None, dst_dt, dialect)
-            })
-        }
-        ConstFillValues::DenseInt(vals) => {
-            emit_dense_const_array(out, pad, dst, vals.len(), dst_dt, dialect, |buf, i| {
-                write_const_elem_lit(buf, None, None, Some(vals[i]), dst_dt, dialect)
-            })
-        }
+        ConstFillValues::Dense(vals) => emit_dense_const_array(
+            out,
+            pad,
+            dst,
+            vals.len(),
+            dst_dt,
+            dialect,
+            thread_var,
+            |buf, i| write_const_elem_lit(buf, Some(vals[i]), None, None, dst_dt, dialect),
+        ),
+        ConstFillValues::DenseF64(vals) => emit_dense_const_array(
+            out,
+            pad,
+            dst,
+            vals.len(),
+            dst_dt,
+            dialect,
+            thread_var,
+            |buf, i| write_const_elem_lit(buf, None, Some(vals[i]), None, dst_dt, dialect),
+        ),
+        ConstFillValues::DenseInt(vals) => emit_dense_const_array(
+            out,
+            pad,
+            dst,
+            vals.len(),
+            dst_dt,
+            dialect,
+            thread_var,
+            |buf, i| write_const_elem_lit(buf, None, None, Some(vals[i]), dst_dt, dialect),
+        ),
     }
 }
 
@@ -1586,6 +1640,7 @@ fn emit_const_splat_loop<F>(
     dst: &str,
     len: usize,
     dialect: LoopDialect,
+    thread_var: &str,
     write_lit: F,
 ) -> Result<()>
 where
@@ -1601,7 +1656,27 @@ where
                 "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) {{ {dst}[_ci] = "
             )?;
         }
-        _ => {
+        LoopDialect::Msl => {
+            write!(
+                out,
+                "{pad}if ({thread_var} < {len}u) {{ {dst}[{thread_var}] = "
+            )?;
+        }
+        LoopDialect::OpenCl => {
+            write!(
+                out,
+                "{pad}for (int _ci = {thread_var}; _ci < {len}; \
+                 _ci += (int)get_global_size(0)) {{ {dst}[_ci] = "
+            )?;
+        }
+        LoopDialect::Cuda | LoopDialect::Hip => {
+            write!(
+                out,
+                "{pad}for (int _ci = {thread_var}; _ci < {len}; \
+                 _ci += blockDim.x * gridDim.x) {{ {dst}[_ci] = "
+            )?;
+        }
+        LoopDialect::C99 => {
             write!(
                 out,
                 "{pad}for (int _ci = 0; _ci < {len}; ++_ci) {{ {dst}[_ci] = "
@@ -1653,7 +1728,7 @@ pub fn emit_c_family_loop_stmt(
         LoopStmt::Alloc { .. } => {}
         LoopStmt::ConstFill { dst, values } => {
             let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
-            emit_const_fill_elems(out, &pad, dst, values, dt, dialect)?;
+            emit_const_fill_elems(out, &pad, dst, values, dt, dialect, thread_var)?;
         }
         LoopStmt::LetScalar { name, init } => {
             let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
@@ -1845,7 +1920,7 @@ pub fn emit_rust_loop_stmt(
         LoopStmt::Alloc { .. } => {}
         LoopStmt::ConstFill { dst, values } => {
             let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
-            emit_const_fill_elems(out, &pad, dst, values, dt, LoopDialect::Rust)?;
+            emit_const_fill_elems(out, &pad, dst, values, dt, LoopDialect::Rust, "")?;
         }
         LoopStmt::LetScalar { name, init } => {
             let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
@@ -1948,7 +2023,7 @@ pub fn emit_wgsl_loop_stmt(
         LoopStmt::Alloc { .. } => {}
         LoopStmt::ConstFill { dst, values } => {
             let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
-            emit_const_fill_elems(out, &pad, dst, values, dt, LoopDialect::Wgsl)?;
+            emit_const_fill_elems(out, &pad, dst, values, dt, LoopDialect::Wgsl, "")?;
         }
         LoopStmt::LetScalar { name, init } => {
             let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
