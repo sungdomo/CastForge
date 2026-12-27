@@ -36,9 +36,35 @@ jobs:
         with:
           python-version: "3.12"
       - name: Run workspace, trace HTML/JS, C99, and Python SDK checks
-        run: ./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python
+        run: >-
+          ./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python
+          --skip-workflow-shell
       - name: Verify Python wheel packaging
         run: CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
+
+  workflow-shell-lint:
+    name: Workflow & Shell Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: shellcheck
+      - name: Check POSIX shell syntax (sh -n)
+        run: |
+          for script in scripts/*.sh .githooks/*; do
+            sh -n "$script"
+          done
+      - name: Lint POSIX shell scripts (shellcheck)
+        run: shellcheck -S style scripts/*.sh .githooks/*
+      - name: Lint GitHub Actions workflows (actionlint)
+        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+        with:
+          shellcheck: true
+          fail-on-error: true
 
   python-lint:
     name: Python Lint, Format & Typecheck
@@ -112,9 +138,9 @@ jobs:
             echo "## Workspace Coverage Summary"
             echo ""
             if [ "$status" -eq 0 ]; then
-              echo 'Line coverage gate (`>= 75%`): **passed**'
+              echo "Line coverage gate (\`>= 75%\`): **passed**"
             else
-              echo 'Line coverage gate (`>= 75%`): **failed**'
+              echo "Line coverage gate (\`>= 75%\`): **failed**"
             fi
             echo ""
             echo '```text'

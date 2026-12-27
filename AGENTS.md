@@ -21,24 +21,25 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 
 ```sh
 # Fast pre-commit gates: fmt, 100-column line limit, zero .unwrap() in workspace src/,
-# mod.rs hygiene, and GitHub Actions SHA pinning
+# mod.rs hygiene, GitHub Actions SHA pinning, and POSIX shell syntax (sh -n)
 ./scripts/check.sh --fast
 
 # Full pre-push / CI gates: all --fast checks plus --no-default-features tests, Clippy
 # (-D warnings), Rustdoc (-D warnings), workspace tests, fuzz/Cargo.toml fmt & compile checks,
 # showcase HTML trace freshness, embedded trace JS syntax check, C99 header lint, C FFI build
 # (shared/static + pkg-config), Python SDK tests, and optional node, cargo-deny, pkg-config,
-# ruff/mypy, and naga WGSL shader validation
+# ruff/mypy, shellcheck/actionlint, and naga WGSL shader validation
 ./scripts/check.sh --full
 
-# Fail if optional tools (node, cargo-deny, pkg-config, ruff, mypy, naga) are missing
+# Fail if optional tools (node, cargo-deny, pkg-config, ruff, mypy, shellcheck, actionlint, naga)
+# are missing
 ./scripts/check.sh --full --strict
 
 # Run only the four WGSL shader emission and naga validation checks (requires naga)
 ./scripts/check.sh --wgsl-only
 
 # CI-equivalent check job (skips tools run in dedicated CI jobs; enforces node & pkg-config)
-./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python
+./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python --skip-workflow-shell
 
 # Build C-ABI library and verify Python wheel packaging in a clean venv
 # Pass --auditwheel (requires auditwheel & patchelf) to match release CI manylinux repair
@@ -92,6 +93,29 @@ To run the exact CI commands directly:
 ruff check bindings/python/
 ruff format --check bindings/python/
 mypy --config-file bindings/python/pyproject.toml --strict bindings/python/
+```
+
+### Workflow & Shell Static Analysis (`sh -n`, `shellcheck`, `actionlint`)
+
+CI runs POSIX shell syntax checks, `shellcheck`, and `actionlint` (with `shellcheck` on `PATH` to
+lint inline `run:` blocks) in the `workflow-shell-lint` job. `./scripts/check.sh --fast` always
+runs `sh -n` across `scripts/*.sh` and `.githooks/*`. `./scripts/check.sh --full` runs `shellcheck`
+and `actionlint` automatically when installed, warns if either is missing (or fails with
+`--strict`), and skips them when `--skip-workflow-shell` is passed.
+
+Install the tools locally (see upstream guides for other package managers):
+
+```sh
+# Debian/Ubuntu: sudo apt-get install -y shellcheck
+# Go (actionlint): go install github.com/rhysd/actionlint/cmd/actionlint@latest
+```
+
+To run the exact CI commands directly:
+
+```sh
+for script in scripts/*.sh .githooks/*; do sh -n "$script"; done
+shellcheck -S style scripts/*.sh .githooks/*
+actionlint
 ```
 
 ### Workspace Coverage (`cargo-llvm-cov`)

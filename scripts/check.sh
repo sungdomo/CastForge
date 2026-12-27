@@ -4,25 +4,29 @@ set -eu
 usage() {
   cat <<'EOF' >&2
 Usage: scripts/check.sh [--fast | --full | --wgsl-only] [--skip-deny] [--skip-wgsl]
-                        [--skip-python] [--strict]
+                        [--skip-python] [--skip-workflow-shell] [--strict]
 
 Modes:
   --fast         Run formatting, 100-column line limit, zero-.unwrap(), mod.rs
-                 hygiene, and GitHub Actions SHA-pinning checks.
+                 hygiene, GitHub Actions SHA-pinning, and POSIX shell syntax
+                 (sh -n) checks.
   --full         Run all --fast checks plus workspace tests, Clippy, Rustdoc,
                  fuzz target checks, showcase HTML trace freshness, embedded
                  trace JS syntax check, C99 header lint, C FFI (shared/static +
                  pkg-config)/Python SDK tests, and optional node, cargo-deny,
-                 pkg-config, ruff, mypy, and naga WGSL validation (default).
+                 pkg-config, ruff, mypy, shellcheck, actionlint, and naga WGSL
+                 validation (default).
   --wgsl-only    Emit and validate all four WGSL shaders with naga (fails if
                  naga is missing).
 
 Options:
-  --skip-deny    Skip the cargo-deny check (e.g., when CI runs it separately).
-  --skip-wgsl    Skip the naga WGSL shader validation check in --full mode.
-  --skip-python  Skip Python ruff/mypy checks in --full mode.
-  --strict       Fail instead of warning when optional tools (node, cargo-deny,
-                 pkg-config, ruff, mypy, naga) are not installed.
+  --skip-deny            Skip the cargo-deny check (e.g., in CI).
+  --skip-wgsl            Skip the naga WGSL shader validation check.
+  --skip-python          Skip Python ruff/mypy checks in --full mode.
+  --skip-workflow-shell  Skip shellcheck and actionlint checks in --full mode.
+  --strict               Fail instead of warning when optional tools (node,
+                         cargo-deny, pkg-config, ruff, mypy, shellcheck,
+                         actionlint, naga) are not installed.
 EOF
 }
 
@@ -30,6 +34,7 @@ mode="full"
 skip_deny=0
 skip_python=0
 skip_wgsl=0
+skip_workflow_shell=0
 strict=0
 for arg in "$@"; do
   case "$arg" in
@@ -51,6 +56,9 @@ for arg in "$@"; do
     --skip-wgsl)
       skip_wgsl=1
       ;;
+    --skip-workflow-shell)
+      skip_workflow_shell=1
+      ;;
     --strict)
       strict=1
       ;;
@@ -66,7 +74,7 @@ for arg in "$@"; do
   esac
 done
 
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo_root"
 
 tmp_dir=""
@@ -136,7 +144,7 @@ echo "==> Checking formatting (cargo fmt)"
 cargo fmt --all -- --check
 
 echo "==> Checking 100-column line length limit"
-git ls-files -z -- . ':(exclude)examples/weight_surgery_trace.html' | xargs -0 awk '
+awk_col_limit=$(cat <<'EOF'
   BEGIN { bad = 0 }
   {
     sub(/\r$/, "")
@@ -146,7 +154,10 @@ git ls-files -z -- . ':(exclude)examples/weight_surgery_trace.html' | xargs -0 a
     }
   }
   END { exit bad }
-'
+EOF
+)
+git ls-files -z -- . ':(exclude)examples/weight_surgery_trace.html' \
+  | xargs -0 awk "$awk_col_limit"
 
 echo "==> Checking zero .unwrap() in workspace src/"
 unwrap_status=0
@@ -163,7 +174,7 @@ elif [ "$unwrap_status" -ne 1 ]; then
 fi
 
 echo "==> Checking mod.rs hygiene"
-git ls-files -z ':(glob)**/mod.rs' | xargs -0 awk '
+awk_mod_hygiene=$(cat <<'EOF'
   BEGIN { bad = 0 }
   {
     line = $0
@@ -181,10 +192,12 @@ git ls-files -z ':(glob)**/mod.rs' | xargs -0 awk '
     }
   }
   END { exit bad }
-'
+EOF
+)
+git ls-files -z ':(glob)**/mod.rs' | xargs -0 awk "$awk_mod_hygiene"
 
 echo "==> Checking GitHub Actions SHA pinning"
-git ls-files -z '.github/workflows/*.yml' '.github/workflows/*.yaml' | xargs -0 awk '
+awk_sha_pin=$(cat <<'EOF'
   BEGIN { bad = 0 }
   {
     line = $0
@@ -195,7 +208,7 @@ git ls-files -z '.github/workflows/*.yml' '.github/workflows/*.yaml' | xargs -0 
       sub(/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*/, "", val)
       sub(/[[:space:]]+#.*$/, "", val)
       sub(/[[:space:]]+$/, "", val)
-      gsub(/^["'\'']|["'\'']$/, "", val)
+      gsub(/^["']|["']$/, "", val)
       if (val ~ /^\.\//) next
       at = index(val, "@")
       ref = (at > 0) ? substr(val, at + 1) : ""
@@ -206,7 +219,15 @@ git ls-files -z '.github/workflows/*.yml' '.github/workflows/*.yaml' | xargs -0 
     }
   }
   END { exit bad }
-'
+EOF
+)
+git ls-files -z '.github/workflows/*.yml' '.github/workflows/*.yaml' \
+  | xargs -0 awk "$awk_sha_pin"
+
+echo "==> Checking POSIX shell syntax (sh -n)"
+for script in scripts/*.sh .githooks/*; do
+  sh -n "$script"
+done
 
 if [ "$mode" = "fast" ]; then
   exit 0
@@ -301,7 +322,7 @@ echo "==> Checking C99 header, C FFI (shared/static, pkg-config), and Python SDK
 cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
 cargo build --locked -p castforge-capi
 lib_dir="${CARGO_TARGET_DIR:-target}/debug"
-abs_lib_dir=$(CDPATH= cd -- "$lib_dir" && pwd)
+abs_lib_dir=$(CDPATH='' cd -- "$lib_dir" && pwd)
 lib_path="$lib_dir/libcastforge.so"
 ensure_tmp_dir
 cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c \
@@ -400,6 +421,32 @@ if [ "$skip_python" -eq 0 ]; then
   else
     echo "WARNING: mypy is not installed; skipping Python typecheck." >&2
     echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
+  fi
+fi
+
+if [ "$skip_workflow_shell" -eq 0 ]; then
+  if command -v shellcheck >/dev/null 2>&1; then
+    echo "==> Linting POSIX shell scripts (shellcheck)"
+    shellcheck -S style scripts/*.sh .githooks/*
+  elif [ "$strict" -eq 1 ]; then
+    echo "ERROR: shellcheck is not installed; POSIX shell linting is required." >&2
+    echo "Install from: https://github.com/koalaman/shellcheck#installing" >&2
+    exit 1
+  else
+    echo "WARNING: shellcheck is not installed; skipping POSIX shell linting." >&2
+    echo "Install from: https://github.com/koalaman/shellcheck#installing" >&2
+  fi
+
+  if command -v actionlint >/dev/null 2>&1; then
+    echo "==> Linting GitHub Actions workflows (actionlint)"
+    actionlint
+  elif [ "$strict" -eq 1 ]; then
+    echo "ERROR: actionlint is not installed; workflow linting is required." >&2
+    echo "Install from: https://github.com/rhysd/actionlint/blob/main/docs/install.md" >&2
+    exit 1
+  else
+    echo "WARNING: actionlint is not installed; skipping workflow linting." >&2
+    echo "Install from: https://github.com/rhysd/actionlint/blob/main/docs/install.md" >&2
   fi
 fi
 

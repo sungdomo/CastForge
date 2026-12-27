@@ -61,7 +61,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 orig_pwd=$(pwd)
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 
 resolve_path() {
   case "$1" in

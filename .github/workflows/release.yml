@@ -63,7 +63,7 @@ jobs:
             fi
           done
           cp include/castforge.h dist/
-          cp -r bindings/python dist/python
+          cp -R bindings/python dist/python
           cp README.md LICENSE-MIT LICENSE-APACHE dist/
           ARCHIVE="castforge-${RELEASE_TAG}-${{ matrix.target }}.tar.gz"
           tar -czf "$ARCHIVE" -C dist .
@@ -154,7 +154,7 @@ jobs:
           done
           (
             cd artifacts
-            shasum -a 256 -c *.sha256
+            shasum -a 256 -c -- *.sha256
           )
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
