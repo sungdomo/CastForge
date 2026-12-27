@@ -101,18 +101,16 @@ pub unsafe extern "C" fn castforge_optimize_mlir(
         init_out_ptr(out_telemetry_json);
         init_out_ptr(out_error);
     }
-    if has_aliasing_out_ptrs(&[out_mlir, out_telemetry_json, out_error]) {
-        unsafe {
-            write_c_string(
-                out_error,
-                "Aliasing output pointers in castforge_optimize_mlir",
-            )
-        };
-        return 1;
-    }
-    run_ffi_guarded(out_error, || unsafe {
-        optimize_mlir_inner(input_mlir, pipeline_spec, out_mlir, out_telemetry_json)
-    })
+    run_ffi_checked(
+        "castforge_optimize_mlir",
+        &[
+            out_mlir.cast::<()>(),
+            out_telemetry_json.cast::<()>(),
+            out_error.cast::<()>(),
+        ],
+        out_error,
+        || unsafe { optimize_mlir_inner(input_mlir, pipeline_spec, out_mlir, out_telemetry_json) },
+    )
 }
 
 /// Compiles an MLIR text string through `pipeline_spec` (or empty string for no passes) and emits
@@ -139,18 +137,12 @@ pub unsafe extern "C" fn castforge_compile_mlir(
         init_out_ptr(out_code);
         init_out_ptr(out_error);
     }
-    if has_aliasing_out_ptrs(&[out_code, out_error]) {
-        unsafe {
-            write_c_string(
-                out_error,
-                "Aliasing output pointers in castforge_compile_mlir",
-            )
-        };
-        return 1;
-    }
-    run_ffi_guarded(out_error, || unsafe {
-        compile_mlir_inner(input_mlir, pipeline_spec, target_name, out_code)
-    })
+    run_ffi_checked(
+        "castforge_compile_mlir",
+        &[out_code.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe { compile_mlir_inner(input_mlir, pipeline_spec, target_name, out_code) },
+    )
 }
 
 /// Compiles an MLIR text string through optional `pipeline_spec`, optional JSON [`TargetConfig`]
@@ -180,25 +172,21 @@ pub unsafe extern "C" fn castforge_compile_mlir_with_config(
         init_out_ptr(out_code);
         init_out_ptr(out_error);
     }
-    if has_aliasing_out_ptrs(&[out_code, out_error]) {
-        unsafe {
-            write_c_string(
-                out_error,
-                "Aliasing output pointers in castforge_compile_mlir_with_config",
+    run_ffi_checked(
+        "castforge_compile_mlir_with_config",
+        &[out_code.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe {
+            compile_mlir_with_config_inner(
+                input_mlir,
+                pipeline_spec,
+                target_name,
+                config_json,
+                weights_path,
+                out_code,
             )
-        };
-        return 1;
-    }
-    run_ffi_guarded(out_error, || unsafe {
-        compile_mlir_with_config_inner(
-            input_mlir,
-            pipeline_spec,
-            target_name,
-            config_json,
-            weights_path,
-            out_code,
-        )
-    })
+        },
+    )
 }
 
 /// Imports a model file or directory (`gguf`, `onnx`, `safetensors`, or `hf_config`), optionally
@@ -227,24 +215,20 @@ pub unsafe extern "C" fn castforge_import_model(
         init_out_ptr(out_mlir);
         init_out_ptr(out_error);
     }
-    if has_aliasing_out_ptrs(&[out_mlir, out_error]) {
-        unsafe {
-            write_c_string(
-                out_error,
-                "Aliasing output pointers in castforge_import_model",
+    run_ffi_checked(
+        "castforge_import_model",
+        &[out_mlir.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe {
+            import_model_inner(
+                input_path,
+                format,
+                pipeline_spec,
+                save_weights_path,
+                out_mlir,
             )
-        };
-        return 1;
-    }
-    run_ffi_guarded(out_error, || unsafe {
-        import_model_inner(
-            input_path,
-            format,
-            pipeline_spec,
-            save_weights_path,
-            out_mlir,
-        )
-    })
+        },
+    )
 }
 
 /// Exports an MLIR module (optionally loading `.safetensors` `weights_path` and running
@@ -298,18 +282,12 @@ pub unsafe extern "C" fn castforge_inspect_mlir(
         init_out_ptr(out_report_json);
         init_out_ptr(out_error);
     }
-    if has_aliasing_out_ptrs(&[out_report_json, out_error]) {
-        unsafe {
-            write_c_string(
-                out_error,
-                "Aliasing output pointers in castforge_inspect_mlir",
-            )
-        };
-        return 1;
-    }
-    run_ffi_guarded(out_error, || unsafe {
-        inspect_mlir_inner(input_mlir, pipeline_spec, weights_path, out_report_json)
-    })
+    run_ffi_checked(
+        "castforge_inspect_mlir",
+        &[out_report_json.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe { inspect_mlir_inner(input_mlir, pipeline_spec, weights_path, out_report_json) },
+    )
 }
 
 /// Evaluates an MLIR module using the reference interpreter with optional `func_name`, optional
@@ -338,21 +316,38 @@ pub unsafe extern "C" fn castforge_run_mlir(
         init_out_ptr(out_result_json);
         init_out_ptr(out_error);
     }
-    if has_aliasing_out_ptrs(&[out_result_json, out_error]) {
+    run_ffi_checked(
+        "castforge_run_mlir",
+        &[out_result_json.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe {
+            run_mlir_inner(
+                input_mlir,
+                func_name,
+                inputs_json,
+                weights_path,
+                out_result_json,
+            )
+        },
+    )
+}
+
+fn run_ffi_checked<F>(
+    fn_name: &str,
+    out_ptrs: &[*const ()],
+    out_error: *mut *mut c_char,
+    f: F,
+) -> i32
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    if has_aliasing_out_ptrs(out_ptrs) {
         unsafe {
-            write_c_string(out_error, "Aliasing output pointers in castforge_run_mlir");
+            write_c_string(out_error, &format!("Aliasing output pointers in {fn_name}"));
         }
         return 1;
     }
-    run_ffi_guarded(out_error, || unsafe {
-        run_mlir_inner(
-            input_mlir,
-            func_name,
-            inputs_json,
-            weights_path,
-            out_result_json,
-        )
-    })
+    run_ffi_guarded(out_error, f)
 }
 
 fn run_ffi_guarded<F>(out_error: *mut *mut c_char, f: F) -> i32
@@ -404,6 +399,60 @@ unsafe fn optimize_mlir_inner(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeightLoadMode {
+    LazyPath,
+    EagerSingleFile,
+}
+
+fn prepare_mlir_module(
+    src: &str,
+    weights: Option<&str>,
+    pipeline_spec: &str,
+    weight_mode: WeightLoadMode,
+) -> Result<Module, String> {
+    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
+    if let Some(w_path) = weights {
+        let p = Path::new(w_path);
+        let load_res = match weight_mode {
+            WeightLoadMode::LazyPath => module.tensor_store.load_safetensors_path(p),
+            WeightLoadMode::EagerSingleFile => {
+                if crate::ir::TensorStore::is_safetensors_index_path(p) {
+                    module.tensor_store.load_safetensors_path(p)
+                } else {
+                    module.tensor_store.load_safetensors_file(p)
+                }
+            }
+        };
+        load_res.map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
+    }
+    if !pipeline_spec.is_empty() {
+        let mut pm = build_pass_manager(pipeline_spec)?;
+        pm.run(&mut module).map_err(|e| e.to_string())?;
+    }
+    Ok(module)
+}
+
+unsafe fn compile_mlir_core(
+    src: &str,
+    pipeline_spec: &str,
+    target_str: &str,
+    weights: Option<&str>,
+    cfg: &TargetConfig,
+    out_code: *mut *mut c_char,
+) -> Result<(), String> {
+    let module = prepare_mlir_module(src, weights, pipeline_spec, WeightLoadMode::LazyPath)?;
+    let cg_reg = BackendRegistry::with_builtin_backends();
+    let backend = cg_reg
+        .get(target_str)
+        .ok_or_else(|| format!("Unknown codegen target `{target_str}`"))?;
+    let code = backend
+        .emit_module(&module, cfg)
+        .map_err(|e| e.to_string())?;
+    unsafe { write_c_string(out_code, &code) };
+    Ok(())
+}
+
 unsafe fn compile_mlir_inner(
     input_mlir: *const c_char,
     pipeline_spec: *const c_char,
@@ -420,23 +469,8 @@ unsafe fn compile_mlir_inner(
     let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
     let spec = unsafe { read_required_c_str(pipeline_spec, "pipeline_spec") }?.trim();
     let target_str = unsafe { read_required_c_str(target_name, "target_name") }?.trim();
-
-    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
-    if !spec.is_empty() {
-        let mut pm = build_pass_manager(spec)?;
-        pm.run(&mut module).map_err(|e| e.to_string())?;
-    }
-
-    let cg_reg = BackendRegistry::with_builtin_backends();
-    let backend = cg_reg
-        .get(target_str)
-        .ok_or_else(|| format!("Unknown codegen target `{target_str}`"))?;
     let cfg = TargetConfig::default();
-    let code = backend
-        .emit_module(&module, &cfg)
-        .map_err(|e| e.to_string())?;
-    unsafe { write_c_string(out_code, &code) };
-    Ok(())
+    unsafe { compile_mlir_core(src, spec, target_str, None, &cfg, out_code) }
 }
 
 unsafe fn compile_mlir_with_config_inner(
@@ -463,27 +497,7 @@ unsafe fn compile_mlir_with_config_inner(
         .filter(|s| !s.is_empty());
 
     let cfg = resolve_target_config(cfg_str)?;
-    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
-    if let Some(w_path) = weights {
-        module
-            .tensor_store
-            .load_safetensors_path(Path::new(w_path))
-            .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
-    }
-    if !spec.is_empty() {
-        let mut pm = build_pass_manager(spec)?;
-        pm.run(&mut module).map_err(|e| e.to_string())?;
-    }
-
-    let cg_reg = BackendRegistry::with_builtin_backends();
-    let backend = cg_reg
-        .get(target_str)
-        .ok_or_else(|| format!("Unknown codegen target `{target_str}`"))?;
-    let code = backend
-        .emit_module(&module, &cfg)
-        .map_err(|e| e.to_string())?;
-    unsafe { write_c_string(out_code, &code) };
-    Ok(())
+    unsafe { compile_mlir_core(src, spec, target_str, weights, &cfg, out_code) }
 }
 
 unsafe fn import_model_inner(
@@ -572,17 +586,7 @@ unsafe fn export_model_inner(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
-    if let Some(w_path) = weights {
-        module
-            .tensor_store
-            .load_safetensors_path(Path::new(w_path))
-            .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
-    }
-    if !spec.is_empty() {
-        let mut pm = build_pass_manager(spec)?;
-        pm.run(&mut module).map_err(|e| e.to_string())?;
-    }
+    let module = prepare_mlir_module(src, weights, spec, WeightLoadMode::LazyPath)?;
 
     let out_path = Path::new(out_path_str);
     let fmt = match fmt_opt {
@@ -639,17 +643,7 @@ unsafe fn inspect_mlir_inner(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
-    if let Some(w_path) = weights {
-        module
-            .tensor_store
-            .load_safetensors_path(Path::new(w_path))
-            .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
-    }
-    if !spec.is_empty() {
-        let mut pm = build_pass_manager(spec)?;
-        pm.run(&mut module).map_err(|e| e.to_string())?;
-    }
+    let module = prepare_mlir_module(src, weights, spec, WeightLoadMode::LazyPath)?;
 
     let report = inspect_module(&module);
     let json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
@@ -678,13 +672,7 @@ unsafe fn run_mlir_inner(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
-    if let Some(w_path) = weights {
-        module
-            .tensor_store
-            .load_safetensors_path(Path::new(w_path))
-            .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
-    }
+    let module = prepare_mlir_module(src, weights, "", WeightLoadMode::LazyPath)?;
 
     let (fn_id, resolved_name) = resolve_target_func(&module, fn_opt)?;
     let inputs: Vec<Vec<f32>> = match inputs_str {
@@ -926,7 +914,7 @@ fn build_pass_manager(spec: &str) -> Result<PassManager, String> {
     PassManager::from_pipeline_str(&reg, spec).map_err(|e| e.to_string())
 }
 
-fn has_aliasing_out_ptrs(ptrs: &[*mut *mut c_char]) -> bool {
+fn has_aliasing_out_ptrs(ptrs: &[*const ()]) -> bool {
     for (i, &p) in ptrs.iter().enumerate() {
         if !p.is_null() && ptrs[i + 1..].contains(&p) {
             return true;
@@ -935,7 +923,7 @@ fn has_aliasing_out_ptrs(ptrs: &[*mut *mut c_char]) -> bool {
     false
 }
 
-unsafe fn init_out_ptr(dst: *mut *mut c_char) {
+unsafe fn init_out_ptr<T>(dst: *mut *mut T) {
     if !dst.is_null() {
         unsafe {
             *dst = std::ptr::null_mut();
