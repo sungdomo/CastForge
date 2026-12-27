@@ -718,3 +718,119 @@ fn test_binary_onnx_hardening_softmax_gemm_and_rejections() {
     let err = import_onnx_bytes(&exp_bytes).expect_err("expand rank shrink must fail");
     assert!(err.to_string().contains("cannot shrink rank"));
 }
+
+#[test]
+fn test_binary_onnx_slice_rank_and_axes_validation() {
+    // 1. 0-D scalar Slice with starts=[0], ends=[1] returns an error instead of panicking
+    let scalar_slice_attrs = enc_node(
+        "Slice",
+        "sl_scalar_attrs",
+        &["x"],
+        &["y"],
+        &[enc_attr_ints("starts", &[0]), enc_attr_ints("ends", &[1])],
+    );
+    let scalar_slice_bytes = enc_model(
+        "scalar_slice",
+        &[enc_value_info("x", 1, &[])],
+        &[enc_value_info("y", 1, &[])],
+        &[],
+        &[scalar_slice_attrs],
+    );
+    let err = import_onnx_bytes(&scalar_slice_bytes)
+        .expect_err("0-D scalar Slice with starts/ends must fail cleanly");
+    assert!(
+        err.to_string().contains("0-D scalar tensor"),
+        "expected 0-D scalar error, got: {err}"
+    );
+
+    // 2. 0-D scalar Slice with non-empty axes attribute also returns an error
+    let scalar_axes_only = enc_node(
+        "Slice",
+        "sl_scalar_axes",
+        &["x"],
+        &["y"],
+        &[enc_attr_ints("axes", &[0])],
+    );
+    let scalar_axes_bytes = enc_model(
+        "scalar_slice_axes",
+        &[enc_value_info("x", 1, &[])],
+        &[enc_value_info("y", 1, &[])],
+        &[],
+        &[scalar_axes_only],
+    );
+    let err = import_onnx_bytes(&scalar_axes_bytes)
+        .expect_err("0-D scalar Slice with axes must fail cleanly");
+    assert!(
+        err.to_string().contains("0-D scalar tensor"),
+        "expected 0-D scalar error, got: {err}"
+    );
+
+    // 3. 0-D scalar Slice with empty slice attributes lowers cleanly as a no-op
+    let scalar_empty_slice = enc_node("Slice", "sl_scalar_empty", &["x"], &["y"], &[]);
+    let scalar_empty_bytes = enc_model(
+        "scalar_slice_empty",
+        &[enc_value_info("x", 1, &[])],
+        &[enc_value_info("y", 1, &[])],
+        &[],
+        &[scalar_empty_slice],
+    );
+    let scalar_mod =
+        import_onnx_bytes(&scalar_empty_bytes).expect("0-D Slice with empty attrs should succeed");
+    assert!(scalar_mod.verify_strict().is_ok());
+    let mlir = print_mlir(&scalar_mod);
+    assert!(
+        mlir.contains("stablehlo.slice"),
+        "expected stablehlo.slice in MLIR:\n{mlir}"
+    );
+
+    // 4. Out-of-range axes on 1-D input (positive, negative, and i64::MIN overflow edge case)
+    for bad_axis in [1_i64, -2_i64, i64::MIN, i64::MAX] {
+        let starts = enc_tensor_i64("starts", &[1], &[0]);
+        let ends = enc_tensor_i64("ends", &[1], &[2]);
+        let axes = enc_tensor_i64("axes", &[1], &[bad_axis]);
+        let node = enc_node(
+            "Slice",
+            "sl_oob",
+            &["x", "starts", "ends", "axes"],
+            &["y"],
+            &[],
+        );
+        let bytes = enc_model(
+            "slice_oob_axis",
+            &[enc_value_info("x", 1, &[4])],
+            &[enc_value_info("y", 1, &[2])],
+            &[starts, ends, axes],
+            &[node],
+        );
+        let err =
+            import_onnx_bytes(&bytes).expect_err("out-of-range Slice axis must return an error");
+        assert!(
+            err.to_string().contains("out of bounds for rank 1"),
+            "expected out-of-bounds axis error for axis={bad_axis}, got: {err}"
+        );
+    }
+
+    // 5. Valid 1-D Slice with negative axis (-1) continues to lower and evaluate identically
+    let starts = enc_tensor_i64("starts", &[1], &[1]);
+    let ends = enc_tensor_i64("ends", &[1], &[3]);
+    let axes = enc_tensor_i64("axes", &[1], &[-1]);
+    let valid_node = enc_node(
+        "Slice",
+        "sl_valid",
+        &["x", "starts", "ends", "axes"],
+        &["y"],
+        &[],
+    );
+    let valid_bytes = enc_model(
+        "slice_valid_neg_axis",
+        &[enc_value_info("x", 1, &[4])],
+        &[enc_value_info("y", 1, &[2])],
+        &[starts, ends, axes],
+        &[valid_node],
+    );
+    let valid_mod = import_onnx_bytes(&valid_bytes).expect("valid 1-D Slice must succeed");
+    assert!(valid_mod.verify_strict().is_ok());
+    let out = castforge::codegen::evaluate_module(&valid_mod, &[vec![10.0, 20.0, 30.0, 40.0]])
+        .expect("evaluate valid Slice");
+    assert_eq!(out[0], vec![20.0, 30.0]);
+}
