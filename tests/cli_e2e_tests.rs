@@ -2537,3 +2537,66 @@ fn test_cli_split_input_file_error_diagnostics_and_flag_validation() {
     let _ = fs::remove_file(&tmp_valid);
     let _ = fs::remove_file(&tmp_aux);
 }
+
+#[test]
+fn test_cli_inspect_single_file_safetensors_is_lazy() {
+    use std::io::Write;
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("castforge_cli_lazy_inspect_{pid}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Create a sparse single-file SafeTensors file whose payload (300 MiB) exceeds
+    // DEFAULT_MAX_TENSOR_STORE_BYTES (256 MiB). Lazy header-only inspection succeeds
+    // instantaneously, whereas reverting to eager load_safetensors_file fails the budget check.
+    let payload_bytes: u64 = 300 * 1024 * 1024;
+    let elems = payload_bytes / 4;
+    let header_json = format!(
+        r#"{{"big_weight":{{"dtype":"F32","shape":[{elems}],"data_offsets":[0,{payload_bytes}]}}}}"#
+    );
+    let header_bytes = header_json.as_bytes();
+    let st_path = dir.join("oversized_sparse.safetensors");
+    {
+        let mut f = fs::File::create(&st_path).expect("create sparse safetensors");
+        f.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .expect("write header len");
+        f.write_all(header_bytes).expect("write header");
+        f.set_len(8 + header_bytes.len() as u64 + payload_bytes)
+            .expect("set sparse file length");
+    }
+
+    // 1. Standalone `castforge inspect --json <file.safetensors>`
+    let st_s = st_path.to_str().expect("utf8 path");
+    let out = run_cli(&["inspect", st_s, "--json"], None);
+    assert!(
+        out.status.success(),
+        "lazy single-file inspect failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid inspect json");
+    assert_eq!(report["total_parameters"].as_u64(), Some(elems));
+    assert_eq!(report["total_weight_bytes"].as_u64(), Some(payload_bytes));
+
+    // 2. `castforge inspect <model.mlir> --weights <file.safetensors> --json`
+    let mlir_path = dir.join("model.mlir");
+    fs::write(
+        &mlir_path,
+        format!(
+            "module @m {{\n  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {{\n    \
+             %c = stablehlo.constant dense_resource<big_weight> : tensor<{elems}xf32>\n    \
+             func.return %x : tensor<4xf32>\n  }}\n}}\n"
+        ),
+    )
+    .expect("write model.mlir");
+    let mlir_s = mlir_path.to_str().expect("utf8 mlir path");
+    let out_w = run_cli(&["inspect", mlir_s, "--weights", st_s, "--json"], None);
+    assert!(
+        out_w.status.success(),
+        "lazy inspect --weights failed: {}",
+        String::from_utf8_lossy(&out_w.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

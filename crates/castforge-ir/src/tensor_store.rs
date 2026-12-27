@@ -1089,6 +1089,14 @@ impl TensorStore {
                     TensorBacking::InMemory(bytes) if bytes.len() == expected_len => {
                         Some(bytes.iter().map(|&b| b as i8).collect())
                     }
+                    TensorBacking::ExternalFile {
+                        path,
+                        offset,
+                        length,
+                    } if usize::try_from(*length).ok() == Some(expected_len) => {
+                        let bytes = Self::read_external_slice(path, *offset, *length).ok()?;
+                        Some(bytes.into_iter().map(|b| b as i8).collect())
+                    }
                     _ => None,
                 }
             }
@@ -1629,7 +1637,21 @@ impl TensorStore {
             if start < end {
                 seen_ranges.push((start, end, name.clone()));
             }
-            let dtype = parse_safetensors_dtype(&hdr.dtype)?;
+            let dtype = if hdr.dtype.as_str() == "I8"
+                && let Some(scale) = hdr.scale
+            {
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I8),
+                    expressed_type: Box::new(DType::F32),
+                    scale: format!("{scale:.6}")
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_string(),
+                    zero_point: hdr.zero_point.unwrap_or(0),
+                }
+            } else {
+                parse_safetensors_dtype(&hdr.dtype)?
+            };
             let shape =
                 validate_safetensors_shape_and_bytes(&name, &hdr.shape, &hdr.dtype, end - start)?;
             pending.push((name, shape, dtype, abs_start, (end - start) as u64));
@@ -1659,9 +1681,9 @@ impl TensorStore {
             .ends_with(".safetensors.index.json")
     }
 
-    /// Loads weights from either a single `.safetensors` file or a sharded
-    /// `.safetensors.index.json` manifest, dispatching automatically via
-    /// [`TensorStore::is_safetensors_index_path`].
+    /// Lazily registers weights from either a single `.safetensors` file or a sharded
+    /// `.safetensors.index.json` manifest as `TensorBacking::ExternalFile` descriptors,
+    /// dispatching automatically via [`TensorStore::is_safetensors_index_path`].
     pub fn load_safetensors_path(
         &mut self,
         path: impl AsRef<std::path::Path>,
@@ -1670,7 +1692,7 @@ impl TensorStore {
         if Self::is_safetensors_index_path(path_ref) {
             self.load_safetensors_index_lazy_file(path_ref)
         } else {
-            self.load_safetensors_file(path_ref)
+            self.load_safetensors_lazy_file(path_ref)
         }
     }
 
@@ -3367,5 +3389,116 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_safetensors_lazy_file_quantized_i8_and_resolve_i8_parity() {
+        let mut src = TensorStore::new();
+        let q_ty = TensorType::new(
+            vec![Dim::Static(2), Dim::Static(2)],
+            DType::QuantUniform {
+                storage_type: Box::new(DType::I8),
+                expressed_type: Box::new(DType::F32),
+                scale: "0.25".to_string(),
+                zero_point: -2,
+            },
+        );
+        src.insert(TensorEntry {
+            name: "w_q".to_string(),
+            ty: q_ty.clone(),
+            backing: TensorBacking::QuantizedI8 {
+                data: vec![-4, 0, 2, 6],
+                scale: 0.25,
+                zero_point: -2,
+            },
+        });
+        let plain_ty = TensorType::new(vec![Dim::Static(2)], DType::I8);
+        src.insert(TensorEntry {
+            name: "w_plain".to_string(),
+            ty: plain_ty.clone(),
+            backing: TensorBacking::InMemory(vec![(-3i8) as u8, 5u8]),
+        });
+
+        let path = std::env::temp_dir().join(format!(
+            "castforge_lazy_q_i8_{}.safetensors",
+            std::process::id()
+        ));
+        src.save_safetensors_file(&path).expect("save safetensors");
+
+        let mut eager = TensorStore::new();
+        assert_eq!(eager.load_safetensors_file(&path).expect("eager load"), 2);
+        let mut lazy = TensorStore::new();
+        assert_eq!(
+            lazy.load_safetensors_lazy_file(&path).expect("lazy load"),
+            2
+        );
+
+        assert_eq!(lazy.materialized_bytes(), 0);
+        assert!(matches!(
+            lazy.get("w_q").expect("lazy w_q").backing,
+            TensorBacking::ExternalFile { .. }
+        ));
+        assert!(matches!(
+            lazy.get("w_plain").expect("lazy w_plain").backing,
+            TensorBacking::ExternalFile { .. }
+        ));
+        assert_eq!(
+            lazy.get("w_q").expect("lazy w_q").ty,
+            eager.get("w_q").expect("eager w_q").ty
+        );
+        assert_eq!(
+            lazy.get("w_plain").expect("lazy w_plain").ty,
+            eager.get("w_plain").expect("eager w_plain").ty
+        );
+
+        let q_attr = Attribute::TensorRef {
+            key: "w_q".to_string(),
+            ty: q_ty,
+        };
+        assert_eq!(
+            lazy.resolve_i8_attr(&q_attr, 4),
+            eager.resolve_i8_attr(&q_attr, 4)
+        );
+        assert_eq!(lazy.resolve_i8_attr(&q_attr, 4), Some(vec![-4, 0, 2, 6]));
+        assert_eq!(lazy.resolve_i8_attr(&q_attr, 3), None);
+        assert_eq!(
+            lazy.resolve_f32_attr(&q_attr, 4),
+            eager.resolve_f32_attr(&q_attr, 4)
+        );
+        assert_eq!(
+            lazy.get("w_q")
+                .expect("lazy w_q")
+                .to_f32_vec()
+                .expect("lazy to_f32_vec"),
+            eager
+                .get("w_q")
+                .expect("eager w_q")
+                .to_f32_vec()
+                .expect("eager to_f32_vec")
+        );
+
+        let plain_attr = Attribute::TensorRef {
+            key: "w_plain".to_string(),
+            ty: plain_ty,
+        };
+        assert_eq!(
+            lazy.resolve_i8_attr(&plain_attr, 2),
+            eager.resolve_i8_attr(&plain_attr, 2)
+        );
+        assert_eq!(lazy.resolve_i8_attr(&plain_attr, 2), Some(vec![-3, 5]));
+
+        let roundtrip_bytes = lazy.to_safetensors_bytes().expect("lazy export");
+        let reloaded =
+            TensorStore::from_safetensors_bytes(&roundtrip_bytes).expect("reload export");
+        assert_eq!(
+            reloaded.get("w_q").expect("reloaded w_q").ty,
+            eager.get("w_q").expect("eager w_q").ty
+        );
+        assert_eq!(
+            reloaded.resolve_i8_attr(&q_attr, 4),
+            Some(vec![-4, 0, 2, 6])
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

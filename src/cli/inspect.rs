@@ -129,7 +129,7 @@ pub fn run_inspect(
                 .with_context(|| format!("Failed to load {}", p.display()))?;
         } else {
             store
-                .load_safetensors_file(p)
+                .load_safetensors_lazy_file(p)
                 .with_context(|| format!("Failed to load {}", p.display()))?;
         }
         let report = inspect_tensor_store_only(&p.display().to_string(), &store);
@@ -146,7 +146,7 @@ pub fn run_inspect(
         } else {
             module
                 .tensor_store
-                .load_safetensors_file(w_path)
+                .load_safetensors_lazy_file(w_path)
                 .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
         }
     }

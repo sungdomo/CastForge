@@ -879,10 +879,14 @@ fn lower_constant(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()
             });
             return Ok(());
         }
-        if let Some(vals) = entry.as_f32_slice() {
+        if let Some(vals) = entry
+            .as_f32_slice()
+            .map(<[f32]>::to_vec)
+            .or_else(|| entry.to_f32_vec().ok())
+        {
             body.push(LoopStmt::ConstFill {
                 dst: ctx.dst.to_string(),
-                values: ConstFillValues::Dense(vals.to_vec()),
+                values: ConstFillValues::Dense(vals),
             });
             return Ok(());
         }
