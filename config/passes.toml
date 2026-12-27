@@ -1255,6 +1255,7 @@ options = [
   { name = "first", default = "", desc = "First function symbol name" },
   { name = "second", default = "", desc = "Second function symbol name" },
   { name = "entry", default = "composed_main", desc = "Name of synthesized composed function" },
+  { name = "strict", default = "false", desc = "Error when compose preconditions fail" },
 ]
 
 [[pass]]
