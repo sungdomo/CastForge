@@ -132,16 +132,16 @@ pub fn run() -> Result<()> {
                 pm.verify_after_each_pass = verify;
             }
 
-            let scheduled = pm.pass_names();
+            let scheduled_with_children = pm.scheduled_pass_children();
             let validated_before = validate_ir_print_pass_names(
                 &registry,
-                &scheduled,
+                &scheduled_with_children,
                 "--print-ir-before",
                 &print_ir_before,
             )?;
             let validated_after = validate_ir_print_pass_names(
                 &registry,
-                &scheduled,
+                &scheduled_with_children,
                 "--print-ir-after",
                 &print_ir_after,
             )?;
@@ -193,40 +193,60 @@ pub fn run() -> Result<()> {
                 input_files: &input_files,
             };
 
-            let output_text = if let Some(chunks) = split_chunks {
-                let mut formatted_chunks = Vec::with_capacity(chunks.len());
-                for chunk in chunks {
-                    let mut module = parse_mlir_with_diagnostics_at_offset(
-                        chunk.text,
-                        input.as_ref(),
-                        chunk.line_offset,
-                    )?;
-                    formatted_chunks.push(execute_opt_module(
-                        &registry,
-                        &mut pm,
-                        &mut module,
-                        &opt_cfg,
-                    )?);
+            let exec_result: Result<String> = (|| -> Result<String> {
+                if let Some(chunks) = split_chunks {
+                    let mut formatted_chunks = Vec::with_capacity(chunks.len());
+                    for chunk in chunks {
+                        let mut module = parse_mlir_with_diagnostics_at_offset(
+                            chunk.text,
+                            input.as_ref(),
+                            chunk.line_offset,
+                        )?;
+                        formatted_chunks.push(execute_opt_module(
+                            &registry,
+                            &mut pm,
+                            &mut module,
+                            &opt_cfg,
+                        )?);
+                    }
+                    Ok(formatted_chunks.join(&format!("{output_split_marker}\n")))
+                } else {
+                    let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+                    execute_opt_module(&registry, &mut pm, &mut module, &opt_cfg)
                 }
-                formatted_chunks.join(&format!("{output_split_marker}\n"))
+            })();
+
+            let flush_result: Result<()> = if let Some(records_lock) = telemetry_records {
+                (|| -> Result<()> {
+                    let records = records_lock
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Failed to lock pass telemetry buffer"))?
+                        .clone();
+                    if pass_timing {
+                        eprint!("{}", format_pass_timing_table(&records));
+                    }
+                    if let Some(json_path) = telemetry_json {
+                        let json = PassManager::telemetry_to_json(&records)?;
+                        atomic_write_bytes(&json_path, json.as_bytes())?;
+                    }
+                    Ok(())
+                })()
             } else {
-                let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
-                execute_opt_module(&registry, &mut pm, &mut module, &opt_cfg)?
+                Ok(())
             };
 
-            if let Some(records_lock) = telemetry_records {
-                let records = records_lock
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Failed to lock pass telemetry buffer"))?
-                    .clone();
-                if pass_timing {
-                    eprint!("{}", format_pass_timing_table(&records));
+            let output_text = match exec_result {
+                Ok(text) => {
+                    flush_result?;
+                    text
                 }
-                if let Some(json_path) = telemetry_json {
-                    let json = PassManager::telemetry_to_json(&records)?;
-                    atomic_write_bytes(&json_path, json.as_bytes())?;
+                Err(exec_err) => {
+                    if let Err(flush_err) = flush_result {
+                        eprintln!("[castforge:warn] Failed to flush pass telemetry: {flush_err}");
+                    }
+                    return Err(exec_err);
                 }
-            }
+            };
 
             write_text_output(output.as_ref(), &output_text)?;
         }
@@ -2165,9 +2185,32 @@ fn warn_non_rewrite_tiers(registry: &PassRegistry, results: &[PassResult]) {
     }
 }
 
+fn composite_contains_child(
+    registry: &PassRegistry,
+    direct_children: &[&str],
+    target: &str,
+) -> bool {
+    let mut stack: Vec<&str> = direct_children.to_vec();
+    let mut visited = std::collections::HashSet::<&str>::new();
+    while let Some(child) = stack.pop() {
+        if child == target {
+            return true;
+        }
+        if !visited.insert(child) {
+            continue;
+        }
+        if let Some(entry) = registry.catalog_entry(child) {
+            for nested in &entry.child_passes {
+                stack.push(nested.as_str());
+            }
+        }
+    }
+    false
+}
+
 fn validate_ir_print_pass_names(
     registry: &PassRegistry,
-    scheduled: &[&str],
+    scheduled_with_children: &[(&str, &[&str])],
     flag: &str,
     raw_names: &[String],
 ) -> Result<Vec<String>> {
@@ -2178,16 +2221,44 @@ fn validate_ir_print_pass_names(
             continue;
         }
         if !registry.has_pass(name) {
+            let suggestions = crate::suggest::closest_matches(
+                name,
+                registry.list().map(|(pass_name, _)| pass_name),
+                3,
+            );
+            let hint = crate::suggest::format_did_you_mean(&suggestions);
             anyhow::bail!(
-                "Unknown pass `{name}` in {flag}. \
+                "Unknown pass `{name}` in {flag}.{hint} \
                  Run `castforge list-passes` to see available passes."
             );
         }
-        if !scheduled.contains(&name) {
-            eprintln!(
-                "[castforge:warn] Pass `{name}` specified in {flag} \
-                 is not scheduled in the active pipeline"
-            );
+        let is_top_level = scheduled_with_children
+            .iter()
+            .any(|&(pass_name, _)| pass_name == name);
+        if !is_top_level {
+            let mut enclosing: Vec<&str> = Vec::new();
+            for &(parent, children) in scheduled_with_children {
+                if composite_contains_child(registry, children, name)
+                    && !enclosing.contains(&parent)
+                {
+                    enclosing.push(parent);
+                }
+            }
+            if !enclosing.is_empty() {
+                let parents = enclosing.join(", ");
+                let first_parent = enclosing[0];
+                eprintln!(
+                    "[castforge:warn] Pass `{name}` specified in {flag} runs inside \
+                     scheduled composite pass `{parents}` and is not instrumented \
+                     individually. Target `{flag}={first_parent}` or expand the pipeline \
+                     (e.g. `-p {name}` or explicit child passes) to dump IR around `{name}`."
+                );
+            } else {
+                eprintln!(
+                    "[castforge:warn] Pass `{name}` specified in {flag} \
+                     is not scheduled in the active pipeline"
+                );
+            }
         }
         validated.push(name.to_string());
     }

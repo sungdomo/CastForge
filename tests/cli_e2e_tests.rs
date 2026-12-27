@@ -3034,3 +3034,114 @@ fn test_cli_tuning_db_resume_and_downstream_consumption() {
     let _ = fs::remove_file(&db_path);
     let _ = fs::remove_file(&custom_db);
 }
+
+#[test]
+fn test_cli_opt_failure_flushing_and_ir_print_diagnostics() {
+    let sample_mlir = r#"
+module @diag_test {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %a = stablehlo.add %x, %x : tensor<4xf32>
+    return %a : tensor<4xf32>
+  }
+}
+"#;
+    let bad_call_mlir = r#"
+module @bad_verify_flush {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %y = func.call @missing_callee(%x) : (tensor<4xf32>) -> tensor<4xf32>
+    return %y : tensor<4xf32>
+  }
+}
+"#;
+
+    // 1. verify_strict failure flushes failing IR dump, timing table, and telemetry JSON.
+    let fail_tel = unique_tmp_path("fail_flush_tel", "json");
+    let fail_tel_s = fail_tel.to_str().expect("fail_tel utf8");
+    let fail_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "dce",
+            "--print-ir-after-all",
+            "--pass-timing",
+            "--telemetry-json",
+            fail_tel_s,
+        ],
+        Some(bad_call_mlir),
+    );
+    assert!(!fail_out.status.success());
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        fail_stderr.contains("// -----// IR Dump After dce Failed //----- //"),
+        "expected failing IR dump banner, got:\n{fail_stderr}"
+    );
+    assert!(
+        fail_stderr.contains("CastForge Pass Execution Timing"),
+        "expected timing table on failure, got:\n{fail_stderr}"
+    );
+    assert!(
+        fail_stderr.contains("FAILED"),
+        "expected FAILED row in timing table, got:\n{fail_stderr}"
+    );
+    assert!(
+        fail_stderr.contains("IR verification failed after pass `dce`"),
+        "expected original verification error, got:\n{fail_stderr}"
+    );
+    let fail_tel_str = fs::read_to_string(&fail_tel).expect("read flushed telemetry json");
+    let _ = fs::remove_file(&fail_tel);
+    let fail_tel_val: serde_json::Value =
+        serde_json::from_str(&fail_tel_str).expect("parse flushed telemetry json");
+    let fail_tel_arr = fail_tel_val.as_array().expect("flushed telemetry array");
+    assert_eq!(fail_tel_arr.len(), 1);
+    assert_eq!(fail_tel_arr[0]["pass_name"], "dce");
+    assert_eq!(fail_tel_arr[0]["failed"], true);
+
+    // 2. Typo in --print-ir-before / --print-ir-after produces a Did you mean hint.
+    let typo_after = run_cli(
+        &["opt", "-", "--print-ir-after=canoncalize"],
+        Some(sample_mlir),
+    );
+    assert!(!typo_after.status.success());
+    let typo_after_err = String::from_utf8_lossy(&typo_after.stderr);
+    assert!(
+        typo_after_err.contains("Did you mean `canonicalize`?"),
+        "expected fuzzy suggestion for --print-ir-after typo, got:\n{typo_after_err}"
+    );
+
+    let typo_before = run_cli(
+        &["opt", "-", "--print-ir-before=canoncalize"],
+        Some(sample_mlir),
+    );
+    assert!(!typo_before.status.success());
+    let typo_before_err = String::from_utf8_lossy(&typo_before.stderr);
+    assert!(
+        typo_before_err.contains("Did you mean `canonicalize`?"),
+        "expected fuzzy suggestion for --print-ir-before typo, got:\n{typo_before_err}"
+    );
+
+    // 3. Targeting a child pass (`dce`) under default `canonicalize` emits composite guidance.
+    let child_warn = run_cli(&["opt", "-", "--print-ir-after=dce"], Some(sample_mlir));
+    assert!(child_warn.status.success());
+    let child_stderr = String::from_utf8_lossy(&child_warn.stderr);
+    assert!(
+        child_stderr.contains("runs inside scheduled composite pass `canonicalize`"),
+        "expected composite enclosing diagnostic for dce, got:\n{child_stderr}"
+    );
+    assert!(
+        child_stderr.contains("--print-ir-after=canonicalize"),
+        "expected actionable flag alternative in diagnostic, got:\n{child_stderr}"
+    );
+
+    // 4. Transitive child pass (`dce`) under preset `O2` names `O2` as enclosing composite pass.
+    let nested_warn = run_cli(
+        &["opt", "-", "-p", "O2", "--print-ir-after=dce"],
+        Some(sample_mlir),
+    );
+    assert!(nested_warn.status.success());
+    let nested_stderr = String::from_utf8_lossy(&nested_warn.stderr);
+    assert!(
+        nested_stderr.contains("runs inside scheduled composite pass `O2`"),
+        "expected composite enclosing diagnostic for O2, got:\n{nested_stderr}"
+    );
+}

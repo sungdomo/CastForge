@@ -890,7 +890,7 @@ fn test_ir_printing_and_timing_instrumentations() {
 }
 
 #[test]
-fn test_hook_order_across_run_modes_and_run_prefix_skips_hooks() {
+fn test_hook_order_across_run_modes_and_prefix_hooks() {
     use castforge::ir::Module;
     use castforge::passes::{Pass, PassInstrumentation, PassResult, PassTimingInstrumentation};
     use std::sync::{Arc, Mutex};
@@ -1069,7 +1069,7 @@ module @bad_call_modes {
         assert!(v_events[5].contains("outer:failed:dce:IR verification failed after pass `dce`"));
     }
 
-    // 4. run_prefix skips all instrumentation hooks (count == 0, success, pass & verify failure).
+    // 4. run_prefix dispatches hooks in standard order (0 emits none, 1 emits before/after).
     let prefix_events = Arc::new(Mutex::new(Vec::new()));
     let mut prefix_pm = PassManager::new().add_pass(NoopPass).add_pass(FailingPass);
     prefix_pm.add_instrumentation(RecordingInst {
@@ -1079,12 +1079,17 @@ module @bad_call_modes {
     let sample_mod = parse_mlir(SAMPLE_MLIR).unwrap();
     let (_m0, h0) = prefix_pm.run_prefix(&sample_mod, 0).unwrap();
     assert!(h0.is_empty());
+    assert!(prefix_events.lock().unwrap().is_empty());
     let (_m1, h1) = prefix_pm.run_prefix(&sample_mod, 1).unwrap();
     assert_eq!(h1.len(), 1);
-    assert!(prefix_pm.run_prefix(&sample_mod, 2).is_err());
-    let bad_mod = parse_mlir(bad_mlir).unwrap();
-    assert!(prefix_pm.run_prefix(&bad_mod, 1).is_err());
-    assert!(prefix_events.lock().unwrap().is_empty());
+    assert_eq!(
+        *prefix_events.lock().unwrap(),
+        vec![
+            "prefix:iter:0",
+            "prefix:before:noop-pass",
+            "prefix:after:noop-pass:false",
+        ]
+    );
 
     // 5. run_with_telemetry elapsed_us excludes verification & after-pass hooks,
     //    while PassTimingInstrumentation continues to measure across them.
@@ -1101,4 +1106,135 @@ module @bad_call_modes {
     assert!(telemetry[0].elapsed_us < 10_000);
     assert!(inst_timing[0].elapsed_us >= 15_000);
     assert!(telemetry[0].elapsed_us < inst_timing[0].elapsed_us);
+}
+
+#[test]
+fn test_run_prefix_and_failure_instrumentation_capture_ir_and_timing() {
+    use castforge::passes::{
+        IrPrintConfig, IrPrintingInstrumentation, Pass, PassResult, PassTelemetry,
+        PassTimingInstrumentation, format_pass_timing_table,
+    };
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingPass;
+    impl Pass for FailingPass {
+        fn name(&self) -> &'static str {
+            "failing-test-pass"
+        }
+        fn description(&self) -> &'static str {
+            "Always returns an error"
+        }
+        fn run(&mut self, _module: &mut castforge::ir::Module) -> anyhow::Result<PassResult> {
+            anyhow::bail!("simulated pass error")
+        }
+    }
+
+    let registry = PassRegistry::with_builtin_passes();
+    let module = parse_mlir(SAMPLE_MLIR).unwrap();
+
+    // 1. PassManager::run_prefix invokes registered IR printing and timing instrumentations.
+    let prefix_ir = Arc::new(Mutex::new(Vec::new()));
+    let prefix_tel = Arc::new(Mutex::new(Vec::new()));
+    let mut prefix_pm = PassManager::from_pipeline_str(&registry, "fold-views,cse,dce").unwrap();
+    prefix_pm
+        .add_instrumentation(IrPrintingInstrumentation::new(
+            SharedWriter(Arc::clone(&prefix_ir)),
+            IrPrintConfig {
+                print_after_all: true,
+                ..IrPrintConfig::default()
+            },
+        ))
+        .add_instrumentation(PassTimingInstrumentation::new(Arc::clone(&prefix_tel)));
+    let (_out_mod, prefix_res) = prefix_pm.run_prefix(&module, 2).unwrap();
+    assert_eq!(prefix_res.len(), 2);
+    let prefix_dumped = String::from_utf8(prefix_ir.lock().unwrap().clone()).unwrap();
+    assert!(prefix_dumped.contains("// -----// IR Dump After fold-views //----- //"));
+    assert!(prefix_dumped.contains("// -----// IR Dump After cse //----- //"));
+    assert!(!prefix_dumped.contains("IR Dump After dce"));
+    let prefix_records = prefix_tel.lock().unwrap().clone();
+    assert_eq!(prefix_records.len(), 2);
+    assert_eq!(prefix_records[0].pass_name, "fold-views");
+    assert_eq!(prefix_records[1].pass_name, "cse");
+    assert!(!prefix_records[0].failed && !prefix_records[1].failed);
+
+    // 2. Failing pass dumps failing IR banner and records failing PassTelemetry entry.
+    let fail_ir = Arc::new(Mutex::new(Vec::new()));
+    let fail_tel = Arc::new(Mutex::new(Vec::new()));
+    let mut fail_pm = PassManager::from_pipeline_str(&registry, "dce").unwrap();
+    fail_pm.push_boxed(Box::new(FailingPass));
+    fail_pm
+        .add_instrumentation(IrPrintingInstrumentation::new(
+            SharedWriter(Arc::clone(&fail_ir)),
+            IrPrintConfig {
+                print_after_all: true,
+                ..IrPrintConfig::default()
+            },
+        ))
+        .add_instrumentation(PassTimingInstrumentation::new(Arc::clone(&fail_tel)));
+    let mut fail_mod = module.clone();
+    let err = fail_pm.run(&mut fail_mod).unwrap_err();
+    assert!(format!("{err:#}").contains("simulated pass error"));
+
+    let fail_dumped = String::from_utf8(fail_ir.lock().unwrap().clone()).unwrap();
+    assert!(fail_dumped.contains("// -----// IR Dump After dce //----- //"));
+    assert!(fail_dumped.contains("// -----// IR Dump After failing-test-pass Failed //----- //"));
+    assert!(fail_dumped.contains("module @test_mod"));
+
+    let fail_records = fail_tel.lock().unwrap().clone();
+    assert_eq!(fail_records.len(), 2);
+    assert_eq!(fail_records[0].pass_name, "dce");
+    assert!(!fail_records[0].failed);
+    assert_eq!(fail_records[1].pass_name, "failing-test-pass");
+    assert!(fail_records[1].failed);
+    assert_eq!(
+        fail_records[1].live_ops_before,
+        fail_records[1].live_ops_after
+    );
+    let table = format_pass_timing_table(&fail_records);
+    assert!(table.contains("failing-test-pass"));
+    assert!(table.contains("FAILED"));
+
+    // 3. Inactive IR print filter does not dump on failure.
+    let filtered_ir = Arc::new(Mutex::new(Vec::new()));
+    let mut filtered_pm = PassManager::new();
+    filtered_pm.push_boxed(Box::new(FailingPass));
+    filtered_pm.add_instrumentation(IrPrintingInstrumentation::new(
+        SharedWriter(Arc::clone(&filtered_ir)),
+        IrPrintConfig {
+            print_after: vec!["dce".to_string()],
+            ..IrPrintConfig::default()
+        },
+    ));
+    let mut filtered_mod = module;
+    assert!(filtered_pm.run(&mut filtered_mod).is_err());
+    assert!(filtered_ir.lock().unwrap().is_empty());
+
+    // 4. Backward compatibility: PassTelemetry JSON without `failed` deserializes as false.
+    let legacy_json = r#"[{
+        "iteration": 0,
+        "pass_name": "dce",
+        "tier": "rewrite",
+        "changed": false,
+        "elapsed_us": 12,
+        "live_ops_before": 4,
+        "live_ops_after": 4,
+        "ops_created": 0,
+        "ops_modified": 0,
+        "ops_removed": 0
+    }]"#;
+    let parsed: Vec<PassTelemetry> = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert!(!parsed[0].failed);
 }

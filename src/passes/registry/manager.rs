@@ -158,6 +158,8 @@ pub struct PassTelemetry {
     pub ops_created: usize,
     pub ops_modified: usize,
     pub ops_removed: usize,
+    #[serde(default)]
+    pub failed: bool,
 }
 
 /// Callback interface for observing [`PassManager`] execution without cloning the [`Module`].
@@ -233,6 +235,13 @@ impl<W: Write + Send> IrPrintingInstrumentation<W> {
         }
     }
 
+    fn should_print_after_failure(&self, pass_name: &str) -> bool {
+        self.config.print_after_all
+            || self.config.print_after.iter().any(|p| p == pass_name)
+            || (self.config.print_after_change && self.config.print_after.is_empty())
+            || self.should_print_before(pass_name)
+    }
+
     fn write_dump(&mut self, banner: &str, module: &Module) {
         let ir = print_mlir_with_options(module, self.config.print_options);
         let _ = writeln!(self.writer, "{banner}");
@@ -266,8 +275,13 @@ impl<W: Write + Send> PassInstrumentation for IrPrintingInstrumentation<W> {
         }
     }
 
-    fn run_after_pass_failed(&mut self, _pass_name: &str, _module: &Module, _err: &anyhow::Error) {
-        let _ = self.writer.flush();
+    fn run_after_pass_failed(&mut self, pass_name: &str, module: &Module, _err: &anyhow::Error) {
+        if self.should_print_after_failure(pass_name) {
+            let banner = format!("// -----// IR Dump After {pass_name} Failed //----- //");
+            self.write_dump(&banner, module);
+        } else {
+            let _ = self.writer.flush();
+        }
     }
 }
 
@@ -325,12 +339,32 @@ impl PassInstrumentation for PassTimingInstrumentation {
                 ops_created: result.ops_created,
                 ops_modified: result.ops_modified,
                 ops_removed: result.ops_removed,
+                failed: false,
             });
         }
     }
 
-    fn run_after_pass_failed(&mut self, _pass_name: &str, _module: &Module, _err: &anyhow::Error) {
-        self.current_start = None;
+    fn run_after_pass_failed(&mut self, pass_name: &str, module: &Module, _err: &anyhow::Error) {
+        let elapsed_us = self
+            .current_start
+            .take()
+            .map_or(0, |t| t.elapsed().as_micros() as u64);
+        let live_ops_after = module.live_ops().len();
+        if let Ok(mut guard) = self.records.lock() {
+            guard.push(PassTelemetry {
+                iteration: self.iteration,
+                pass_name: pass_name.to_string(),
+                tier: pass_tier(pass_name).to_string(),
+                changed: false,
+                elapsed_us,
+                live_ops_before: self.current_live_ops_before,
+                live_ops_after,
+                ops_created: 0,
+                ops_modified: 0,
+                ops_removed: 0,
+                failed: true,
+            });
+        }
     }
 }
 
@@ -371,10 +405,17 @@ pub fn format_pass_timing_table(telemetry: &[PassTelemetry]) -> String {
             0.0
         };
         let ops_col = format!("{} -> {}", rec.live_ops_before, rec.live_ops_after);
+        let status_col = if rec.failed {
+            "FAILED"
+        } else if rec.changed {
+            "true"
+        } else {
+            "false"
+        };
         let _ = writeln!(
             out,
             "  {:<24} {:>9.3} ms {:>7.1}% {:>16}  {:<7}",
-            rec.pass_name, ms, pct, ops_col, rec.changed
+            rec.pass_name, ms, pct, ops_col, status_col
         );
     }
 
@@ -650,6 +691,14 @@ impl PassManager {
         self.passes.iter().map(|p| Pass::name(p.as_ref())).collect()
     }
 
+    /// Returns `(pass_name, child_passes)` pairs for all passes scheduled in this [`PassManager`].
+    pub fn scheduled_pass_children(&self) -> Vec<(&'static str, &'static [&'static str])> {
+        self.passes
+            .iter()
+            .map(|p| (Pass::name(p.as_ref()), p.child_passes()))
+            .collect()
+    }
+
     /// Converts this [`PassManager`] into a [`TranslatorChain`] of `ir -> ir` stages.
     pub fn into_translator_chain(self) -> TranslatorChain {
         let mut chain = TranslatorChain::new();
@@ -782,12 +831,11 @@ impl PassManager {
         Ok(history)
     }
 
-    /// Execute only the first `count` passes on a single cloned [`Module`] without retaining
-    /// intermediate `O(N)` snapshots.
-    pub fn run_prefix(
+    fn run_prefix_internal(
         &mut self,
         module: &Module,
         count: usize,
+        run_hooks: bool,
     ) -> Result<(Module, Vec<PassResult>)> {
         let mut cloned = module.clone();
         let limit = count.min(self.passes.len());
@@ -799,12 +847,22 @@ impl PassManager {
             &mut cloned,
             limit,
             ExecutionOptions {
-                run_hooks: false,
+                run_hooks,
                 collect_timing: false,
             },
             |_iter, res, _module, _timing| history.push(res),
         )?;
         Ok((cloned, history))
+    }
+
+    /// Execute only the first `count` passes on a single cloned [`Module`] without retaining
+    /// intermediate `O(N)` snapshots.
+    pub fn run_prefix(
+        &mut self,
+        module: &Module,
+        count: usize,
+    ) -> Result<(Module, Vec<PassResult>)> {
+        self.run_prefix_internal(module, count, true)
     }
 
     /// Binary-searches pass prefix lengths `1..=N` using [`PassManager::run_prefix`] to locate
@@ -813,6 +871,10 @@ impl PassManager {
     /// Pass execution errors and strict IR verifier errors (when `verify_after_each_pass` is
     /// enabled) are treated as failures automatically; `check_module` is invoked on each
     /// succeeding prefix module to check numeric drift, shape rules, or external predicates.
+    ///
+    /// Intermediate binary-search probes run without triggering registered instrumentations; once
+    /// the decisive prefix is determined (`k = N` on pass, or `k = lo` on failure), registered
+    /// instrumentations are invoked once on that prefix.
     pub fn bisect_prefix<F>(
         &mut self,
         module: &Module,
@@ -837,9 +899,9 @@ impl PassManager {
         let mut evaluations = 0usize;
         let mut fail_reasons = std::collections::HashMap::<usize, String>::new();
 
-        // 1. Evaluate the full pipeline (k = N) first.
+        // 1. Evaluate the full pipeline (k = N) quietly first.
         evaluations += 1;
-        let full_eval = match self.run_prefix(module, n) {
+        let full_eval = match self.run_prefix_internal(module, n, false) {
             Ok((cand, results)) => match check_module(n, &cand)? {
                 PrefixCheckResult::Passed => Ok((cand, results)),
                 PrefixCheckResult::Failed { reason } => Err(reason),
@@ -849,8 +911,13 @@ impl PassManager {
 
         match full_eval {
             Ok((final_mod, results)) => {
+                let output = if self.instrumentations.is_empty() {
+                    (final_mod, results)
+                } else {
+                    self.run_prefix_internal(module, n, true)?
+                };
                 return Ok((
-                    Some((final_mod, results)),
+                    Some(output),
                     BinaryBisectReport {
                         total_passes: n,
                         evaluations,
@@ -864,13 +931,13 @@ impl PassManager {
             }
         }
 
-        // 2. Binary search over 1..=N for the smallest failing prefix.
+        // 2. Binary search over 1..=N quietly for the smallest failing prefix.
         let mut lo = 1usize;
         let mut hi = n;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             evaluations += 1;
-            let check = match self.run_prefix(module, mid) {
+            let check = match self.run_prefix_internal(module, mid, false) {
                 Ok((cand, _)) => check_module(mid, &cand)?,
                 Err(err) => PrefixCheckResult::Failed {
                     reason: format!("{err:#}"),
@@ -901,6 +968,11 @@ impl PassManager {
                     },
                 ));
             }
+        }
+
+        // 4. Replay the isolated failing prefix once with registered instrumentations enabled.
+        if !self.instrumentations.is_empty() {
+            let _ = self.run_prefix_internal(module, lo, true);
         }
 
         let pass_name = self.passes[lo - 1].name().to_string();
@@ -986,6 +1058,7 @@ impl PassManager {
                     ops_created: res.ops_created,
                     ops_modified: res.ops_modified,
                     ops_removed: res.ops_removed,
+                    failed: false,
                 });
             },
         )?;
@@ -1463,7 +1536,7 @@ module @tier_tel {
     }
 
     #[test]
-    fn test_run_prefix_skips_hooks_on_zero_success_and_failures() {
+    fn test_run_prefix_internal_quiet_and_public_runs_hooks() {
         let valid_src = r#"
 module @prefix_hooks {
   func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
@@ -1481,14 +1554,12 @@ module @prefix_hooks {
             events: Arc::clone(&events),
         });
 
-        let (_m0, h0) = pm.run_prefix(&module, 0).expect("run_prefix(0)");
+        let (_m0, h0) = pm.run_prefix_internal(&module, 0, false).expect("quiet(0)");
         assert!(h0.is_empty());
-
-        let (_m1, h1) = pm.run_prefix(&module, 1).expect("run_prefix(1)");
+        let (_m1, h1) = pm.run_prefix_internal(&module, 1, false).expect("quiet(1)");
         assert_eq!(h1.len(), 1);
         assert_eq!(h1[0].pass_name, "custom-uncataloged-pass");
-
-        assert!(pm.run_prefix(&module, 2).is_err());
+        assert!(pm.run_prefix_internal(&module, 2, false).is_err());
 
         let bad_src = r#"
 module @prefix_bad {
@@ -1499,12 +1570,22 @@ module @prefix_bad {
 }
 "#;
         let bad_mod = parse_mlir(bad_src).expect("parse bad mlir");
-        assert!(pm.run_prefix(&bad_mod, 1).is_err());
-
-        let recorded = events.lock().expect("lock events");
+        assert!(pm.run_prefix_internal(&bad_mod, 1, false).is_err());
         assert!(
-            recorded.is_empty(),
-            "run_prefix must not dispatch instrumentation hooks: {recorded:?}"
+            events.lock().expect("lock events").is_empty(),
+            "quiet prefix probes must not dispatch instrumentation hooks"
+        );
+
+        let (_m1_pub, h1_pub) = pm.run_prefix(&module, 1).expect("run_prefix(1)");
+        assert_eq!(h1_pub.len(), 1);
+        let recorded = events.lock().expect("lock events").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "inst:iter:0",
+                "inst:before:custom-uncataloged-pass",
+                "inst:after:custom-uncataloged-pass:false",
+            ]
         );
     }
 
