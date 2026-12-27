@@ -3145,3 +3145,239 @@ module @bad_verify_flush {
         "expected composite enclosing diagnostic for O2, got:\n{nested_stderr}"
     );
 }
+
+#[test]
+fn test_cli_bench_percentiles_controls_inputs_csv_and_verify_flags() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let multi_fn_mlir = concat!(
+        "module @bench_multi {\n",
+        "  func.func @add_fn(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+        "    func.return %c : tensor<4xf32>\n",
+        "  }\n",
+        "  func.func @mul_fn(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %c = stablehlo.multiply %a, %b : tensor<4xf32>\n",
+        "    func.return %c : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let mlir_path = unique_tmp_path("bench_multi", "mlir");
+    fs::write(&mlir_path, multi_fn_mlir).expect("write bench_multi.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+
+    let npy_a_path = unique_tmp_path("bench_in_a", "npy");
+    fs::write(
+        &npy_a_path,
+        make_npy_f32(&[4], &[2.0, 3.0, 4.0, 5.0], false),
+    )
+    .expect("write npy_a");
+    let npy_a_s = npy_a_path.to_str().expect("npy_a utf8");
+
+    let mut st_b = TensorStore::new();
+    st_b.insert(TensorEntry::from_f32(
+        "b",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![10.0, 20.0, 30.0, 40.0],
+    ));
+    let st_b_path = unique_tmp_path("bench_in_b", "safetensors");
+    st_b.save_safetensors_file(&st_b_path)
+        .expect("write safetensors b");
+    let st_b_s = st_b_path.to_str().expect("st_b utf8");
+
+    // 1. Rust & C99 targets with --func, repeatable --input-file (.npy + .safetensors),
+    //    custom --atol/--rtol, --repetitions, and --json
+    for target in ["rust", "c"] {
+        let out = run_cli(
+            &[
+                "bench",
+                mlir_s,
+                "-t",
+                target,
+                "--func",
+                "mul_fn",
+                "--input-file",
+                npy_a_s,
+                "--input-file",
+                st_b_s,
+                "--warmup",
+                "1",
+                "--iters",
+                "5",
+                "--repetitions",
+                "2",
+                "--atol",
+                "1e-5",
+                "--rtol",
+                "1e-4",
+                "--json",
+            ],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "bench {target} --json failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse bench --json");
+        assert_eq!(parsed["function_name"], serde_json::json!("mul_fn"));
+        assert_eq!(parsed["numerics_verified"], serde_json::json!(true));
+        assert_eq!(parsed["verification_skipped"], serde_json::json!(false));
+        assert_eq!(parsed["iterations"], serde_json::json!(10));
+        assert_eq!(
+            parsed["outputs"],
+            serde_json::json!([20.0, 60.0, 120.0, 200.0])
+        );
+        let min_ns = parsed["min_latency_ns"].as_f64().expect("min_latency_ns");
+        let p50_ns = parsed["p50_latency_ns"].as_f64().expect("p50_latency_ns");
+        let p90_ns = parsed["p90_latency_ns"].as_f64().expect("p90_latency_ns");
+        let p95_ns = parsed["p95_latency_ns"].as_f64().expect("p95_latency_ns");
+        let p99_ns = parsed["p99_latency_ns"].as_f64().expect("p99_latency_ns");
+        let max_ns = parsed["max_latency_ns"].as_f64().expect("max_latency_ns");
+        assert!(min_ns <= p50_ns && p50_ns <= p90_ns && p90_ns <= p95_ns);
+        assert!(p95_ns <= p99_ns && p99_ns <= max_ns);
+        assert!(parsed["stddev_ns"].as_f64().expect("stddev_ns") >= 0.0);
+        assert!(parsed["throughput_ips"].as_f64().expect("throughput_ips") > 0.0);
+        assert_eq!(
+            parsed["repetition_results"]
+                .as_array()
+                .expect("repetition_results")
+                .len(),
+            2
+        );
+        assert_eq!(
+            parsed["repetition_aggregates"]["repetitions"],
+            serde_json::json!(2)
+        );
+    }
+
+    // 2. --min-time, --repetitions, --inputs, and --csv formatting (both Rust & C99)
+    for target in ["rust", "c"] {
+        let csv_out = run_cli(
+            &[
+                "bench",
+                mlir_s,
+                "-t",
+                target,
+                "--func",
+                "add_fn",
+                "--inputs",
+                "1,2,3,4;10,20,30,40",
+                "--warmup",
+                "1",
+                "--iters",
+                "2",
+                "--min-time",
+                "0.02",
+                "--repetitions",
+                "3",
+                "--csv",
+            ],
+            None,
+        );
+        assert!(
+            csv_out.status.success(),
+            "bench {target} --csv failed: {}",
+            String::from_utf8_lossy(&csv_out.stderr)
+        );
+        let csv_text = String::from_utf8_lossy(&csv_out.stdout);
+        let lines: Vec<&str> = csv_text.lines().collect();
+        // Header + 3 repetition rows + overall + aggregate_mean/median/stddev = 8 lines
+        assert_eq!(lines.len(), 8, "unexpected CSV output:\n{csv_text}");
+        assert!(lines[0].starts_with("kind,target,function,repetition,iterations,min_ns,max_ns"));
+        assert!(lines[1].starts_with(&format!("repetition,{target},add_fn,0,")));
+        assert!(lines[2].starts_with(&format!("repetition,{target},add_fn,1,")));
+        assert!(lines[3].starts_with(&format!("repetition,{target},add_fn,2,")));
+        assert!(lines[4].starts_with(&format!("overall,{target},add_fn,all,")));
+        assert!(lines[5].starts_with(&format!("aggregate_mean,{target},add_fn,all,3,")));
+        assert!(lines[6].starts_with(&format!("aggregate_median,{target},add_fn,all,3,")));
+        assert!(lines[7].starts_with(&format!("aggregate_stddev,{target},add_fn,all,3,")));
+        // --min-time 0.02 on a tiny add kernel must run well beyond --iters 2
+        let rep0_iters: usize = lines[1]
+            .split(',')
+            .nth(4)
+            .expect("rep0 iters col")
+            .parse()
+            .expect("parse rep0 iters");
+        assert!(
+            rep0_iters > 2,
+            "expected --min-time to exceed --iters 2 for {target}, got {rep0_iters}"
+        );
+    }
+
+    // 3. --skip-verify skips numeric verification and succeeds cleanly
+    let skip_out = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--skip-verify",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        skip_out.status.success(),
+        "bench --skip-verify failed: {}",
+        String::from_utf8_lossy(&skip_out.stderr)
+    );
+    let skip_json: serde_json::Value =
+        serde_json::from_slice(&skip_out.stdout).expect("parse skip-verify json");
+    assert_eq!(skip_json["verification_skipped"], serde_json::json!(true));
+    assert_eq!(skip_json["numerics_verified"], serde_json::json!(false));
+
+    // 4. Human-readable output with --repetitions and --tolerance
+    let human_out = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--warmup",
+            "1",
+            "--iters",
+            "4",
+            "--repetitions",
+            "2",
+            "--tolerance",
+            "1e-4",
+        ],
+        None,
+    );
+    assert!(
+        human_out.status.success(),
+        "bench human output failed: {}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let human_text = String::from_utf8_lossy(&human_out.stdout);
+    assert!(human_text.contains("p50="));
+    assert!(human_text.contains("p90="));
+    assert!(human_text.contains("p95="));
+    assert!(human_text.contains("p99="));
+    assert!(human_text.contains("stddev="));
+    assert!(human_text.contains("Throughput:"));
+    assert!(human_text.contains("Repetition Aggregates (N=2):"));
+
+    // 5. Validation errors: conflicting --json & --csv, invalid --repetitions, invalid --min-time
+    let conflict = run_cli(&["bench", mlir_s, "--json", "--csv"], None);
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("Conflicting flags"),
+        "expected conflicting flags error: {}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+
+    let bad_reps = run_cli(&["bench", mlir_s, "--repetitions", "0"], None);
+    assert!(!bad_reps.status.success());
+    assert!(String::from_utf8_lossy(&bad_reps.stderr).contains("Invalid --repetitions"));
+
+    let bad_time = run_cli(&["bench", mlir_s, "--min-time", "-1.0"], None);
+    assert!(!bad_time.status.success());
+    assert!(String::from_utf8_lossy(&bad_time.stderr).contains("Invalid --min-time"));
+
+    let _ = fs::remove_file(&mlir_path);
+    let _ = fs::remove_file(&npy_a_path);
+    let _ = fs::remove_file(&st_b_path);
+}

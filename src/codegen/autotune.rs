@@ -10,7 +10,7 @@ use crate::codegen::cost_model::{
 };
 use crate::codegen::{
     CodegenTarget, NumericMismatchDetail, compare_output_tensors_with_tol,
-    compute_module_structural_hash, create_secure_temp_dir, evaluate_function, format_rust_f32,
+    compute_module_structural_hash, create_secure_temp_dir, evaluate_function,
     generate_code_with_config, generate_synthetic_inputs, run_command_with_timeout, sanitize_ident,
     tensor_len,
 };
@@ -19,7 +19,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{BufReader, BufWriter, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -846,6 +846,11 @@ impl crate::ir::Translator for AutotuneScheduleTranslator {
     }
 }
 
+/// Maximum allowed `--min-time` duration in seconds for a single repetition.
+const MAX_BENCH_MIN_TIME_SECS: f64 = 3600.0;
+/// Maximum allowed aggregate `--min-time * repetitions` duration in seconds.
+const MAX_BENCH_TOTAL_SECS: f64 = 86_400.0;
+
 /// Configuration options for [`jit_execute_and_benchmark_with_options`].
 #[derive(Debug, Clone)]
 pub struct JitBenchmarkOptions {
@@ -853,10 +858,16 @@ pub struct JitBenchmarkOptions {
     pub func: Option<OpId>,
     /// Optional explicit input tensors overriding deterministic synthetic inputs.
     pub inputs: Option<Vec<Vec<f32>>>,
-    /// Number of warmup iterations before timing (clamped to at least 1).
+    /// Number of warmup iterations executed before each timed repetition.
     pub warmup: usize,
-    /// Number of timed benchmark iterations (clamped to at least 1).
+    /// Minimum (or fixed, when `min_time_secs` is `None`) timed iterations per repetition.
     pub iterations: usize,
+    /// Optional minimum wall-clock duration in seconds per timed repetition.
+    pub min_time_secs: Option<f64>,
+    /// Number of independent benchmark repetitions (must be >= 1).
+    pub repetitions: usize,
+    /// Skip reference IR interpreter evaluation and numerical verification.
+    pub skip_verify: bool,
     /// Absolute tolerance used when verifying JIT outputs against the reference interpreter.
     pub atol: f32,
     /// Relative tolerance used when verifying JIT outputs against the reference interpreter.
@@ -870,12 +881,72 @@ impl Default for JitBenchmarkOptions {
             inputs: None,
             warmup: 3,
             iterations: 20,
+            min_time_secs: None,
+            repetitions: 1,
+            skip_verify: false,
             atol: 1e-3,
             rtol: 0.0,
         }
     }
 }
 
+/// Timing statistics for a single independent benchmark repetition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JitRepetitionResult {
+    /// Zero-based repetition index.
+    pub repetition: usize,
+    /// Number of timed iterations executed in this repetition.
+    pub iterations: usize,
+    /// Minimum iteration latency in nanoseconds.
+    pub min_latency_ns: f64,
+    /// Maximum iteration latency in nanoseconds.
+    pub max_latency_ns: f64,
+    /// Arithmetic mean iteration latency in nanoseconds.
+    pub avg_latency_ns: f64,
+    /// 50th percentile (median) iteration latency in nanoseconds.
+    pub p50_latency_ns: f64,
+    /// 90th percentile iteration latency in nanoseconds.
+    pub p90_latency_ns: f64,
+    /// 95th percentile iteration latency in nanoseconds.
+    pub p95_latency_ns: f64,
+    /// 99th percentile iteration latency in nanoseconds.
+    pub p99_latency_ns: f64,
+    /// Sample standard deviation of iteration latency in nanoseconds.
+    pub stddev_ns: f64,
+    /// Throughput in inferences per second (`1e9 / avg_latency_ns`).
+    pub throughput_ips: f64,
+}
+
+/// Aggregate statistics computed across independent benchmark repetitions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JitRepetitionAggregates {
+    /// Number of repetitions executed.
+    pub repetitions: usize,
+    /// Arithmetic mean of per-repetition mean latencies in nanoseconds.
+    pub mean_avg_latency_ns: f64,
+    /// Median of per-repetition mean latencies in nanoseconds.
+    pub median_avg_latency_ns: f64,
+    /// Standard deviation of per-repetition mean latencies in nanoseconds.
+    pub stddev_avg_latency_ns: f64,
+    /// Arithmetic mean of per-repetition p50 latencies in nanoseconds.
+    pub mean_p50_latency_ns: f64,
+    /// Median of per-repetition p50 latencies in nanoseconds.
+    pub median_p50_latency_ns: f64,
+    /// Standard deviation of per-repetition p50 latencies in nanoseconds.
+    pub stddev_p50_latency_ns: f64,
+    /// Arithmetic mean of per-repetition p99 latencies in nanoseconds.
+    pub mean_p99_latency_ns: f64,
+    /// Median of per-repetition p99 latencies in nanoseconds.
+    pub median_p99_latency_ns: f64,
+    /// Standard deviation of per-repetition p99 latencies in nanoseconds.
+    pub stddev_p99_latency_ns: f64,
+    /// Arithmetic mean of per-repetition throughput (inferences/sec).
+    pub mean_throughput_ips: f64,
+    /// Median of per-repetition throughput (inferences/sec).
+    pub median_throughput_ips: f64,
+    /// Standard deviation of per-repetition throughput (inferences/sec).
+    pub stddev_throughput_ips: f64,
+}
 /// Result of compiling and benchmarking a generated kernel on the native host CPU.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JitBenchmarkResult {
@@ -883,14 +954,36 @@ pub struct JitBenchmarkResult {
     pub target: CodegenTarget,
     /// Loop schedule configuration used.
     pub config: TargetConfig,
-    /// Average wall-clock execution latency in nanoseconds across `iterations`.
+    /// Sanitized name of the benchmarked function.
+    pub function_name: String,
+    /// Average wall-clock execution latency in nanoseconds across all timed iterations.
     pub avg_latency_ns: f64,
-    /// Minimum wall-clock execution latency in nanoseconds across `iterations`.
+    /// Minimum wall-clock execution latency in nanoseconds across all timed iterations.
     pub min_latency_ns: f64,
-    /// Number of timed benchmark iterations executed.
+    /// Maximum wall-clock execution latency in nanoseconds across all timed iterations.
+    pub max_latency_ns: f64,
+    /// 50th percentile (median) latency in nanoseconds across all timed iterations.
+    pub p50_latency_ns: f64,
+    /// 90th percentile latency in nanoseconds across all timed iterations.
+    pub p90_latency_ns: f64,
+    /// 95th percentile latency in nanoseconds across all timed iterations.
+    pub p95_latency_ns: f64,
+    /// 99th percentile latency in nanoseconds across all timed iterations.
+    pub p99_latency_ns: f64,
+    /// Sample standard deviation of latency in nanoseconds across all timed iterations.
+    pub stddev_ns: f64,
+    /// Overall throughput in inferences per second (`1e9 / avg_latency_ns`).
+    pub throughput_ips: f64,
+    /// Total number of timed benchmark iterations executed across all repetitions.
     pub iterations: usize,
+    /// Per-repetition latency and throughput summaries.
+    pub repetition_results: Vec<JitRepetitionResult>,
+    /// Mean, median, and standard deviation aggregated across repetitions.
+    pub repetition_aggregates: JitRepetitionAggregates,
     /// Output tensor elements produced by the compiled native binary.
     pub outputs: Vec<f32>,
+    /// Whether reference interpreter verification was skipped (`--skip-verify`).
+    pub verification_skipped: bool,
     /// Whether the native binary outputs matched the reference IR interpreter within tolerance.
     pub numerics_verified: bool,
     /// Maximum absolute difference between native binary output and reference interpreter.
@@ -951,6 +1044,7 @@ impl JitBenchmarkResult {
 
 /// Strictly parses comma-separated 8-digit IEEE-754 hexadecimal bit patterns emitted after
 /// `OUTPUTS:` by a native JIT benchmark binary.
+#[cfg(test)]
 fn parse_jit_outputs_hex(rest: &str, expected_len: usize) -> Result<Vec<f32>> {
     let trimmed = rest.trim();
     if trimmed.is_empty() {
@@ -984,6 +1078,186 @@ fn parse_jit_outputs_hex(rest: &str, expected_len: usize) -> Result<Vec<f32>> {
     Ok(outputs)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LatencySummary {
+    min_ns: f64,
+    max_ns: f64,
+    mean_ns: f64,
+    p50_ns: f64,
+    p90_ns: f64,
+    p95_ns: f64,
+    p99_ns: f64,
+    stddev_ns: f64,
+    throughput_ips: f64,
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let clamped = p.clamp(0.0, 100.0);
+    let rank = (clamped / 100.0) * (sorted.len() - 1) as f64;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    let frac = rank - lo as f64;
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+fn mean_median_stddev(values: &[f64]) -> (f64, f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let median = percentile_sorted(&sorted, 50.0);
+    let stddev = if values.len() <= 1 {
+        0.0
+    } else {
+        let var = values
+            .iter()
+            .map(|v| {
+                let d = *v - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (values.len() - 1) as f64;
+        var.sqrt()
+    };
+    (mean, median, stddev)
+}
+
+fn compute_latency_stats(samples: &[f64]) -> LatencySummary {
+    if samples.is_empty() {
+        return LatencySummary {
+            min_ns: 0.0,
+            max_ns: 0.0,
+            mean_ns: 0.0,
+            p50_ns: 0.0,
+            p90_ns: 0.0,
+            p95_ns: 0.0,
+            p99_ns: 0.0,
+            stddev_ns: 0.0,
+            throughput_ips: 0.0,
+        };
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let min_ns = sorted[0];
+    let max_ns = sorted[sorted.len() - 1];
+    let (mean_ns, p50_ns, stddev_ns) = mean_median_stddev(&sorted);
+    let p90_ns = percentile_sorted(&sorted, 90.0);
+    let p95_ns = percentile_sorted(&sorted, 95.0);
+    let p99_ns = percentile_sorted(&sorted, 99.0);
+    let throughput_ips = if mean_ns > 0.0 { 1e9 / mean_ns } else { 0.0 };
+    LatencySummary {
+        min_ns,
+        max_ns,
+        mean_ns,
+        p50_ns,
+        p90_ns,
+        p95_ns,
+        p99_ns,
+        stddev_ns,
+        throughput_ips,
+    }
+}
+
+fn compute_repetition_aggregates(reps: &[JitRepetitionResult]) -> JitRepetitionAggregates {
+    let avgs: Vec<f64> = reps.iter().map(|r| r.avg_latency_ns).collect();
+    let p50s: Vec<f64> = reps.iter().map(|r| r.p50_latency_ns).collect();
+    let p99s: Vec<f64> = reps.iter().map(|r| r.p99_latency_ns).collect();
+    let ips: Vec<f64> = reps.iter().map(|r| r.throughput_ips).collect();
+    let (mean_avg_latency_ns, median_avg_latency_ns, stddev_avg_latency_ns) =
+        mean_median_stddev(&avgs);
+    let (mean_p50_latency_ns, median_p50_latency_ns, stddev_p50_latency_ns) =
+        mean_median_stddev(&p50s);
+    let (mean_p99_latency_ns, median_p99_latency_ns, stddev_p99_latency_ns) =
+        mean_median_stddev(&p99s);
+    let (mean_throughput_ips, median_throughput_ips, stddev_throughput_ips) =
+        mean_median_stddev(&ips);
+    JitRepetitionAggregates {
+        repetitions: reps.len(),
+        mean_avg_latency_ns,
+        median_avg_latency_ns,
+        stddev_avg_latency_ns,
+        mean_p50_latency_ns,
+        median_p50_latency_ns,
+        stddev_p50_latency_ns,
+        mean_p99_latency_ns,
+        median_p99_latency_ns,
+        stddev_p99_latency_ns,
+        mean_throughput_ips,
+        median_throughput_ips,
+        stddev_throughput_ips,
+    }
+}
+
+fn write_inputs_binary(path: &Path, inputs: &[Vec<f32>]) -> Result<()> {
+    let file = fs::File::create(path)?;
+    let mut writer = BufWriter::new(file);
+    for tensor in inputs {
+        for &v in tensor {
+            writer.write_all(&v.to_ne_bytes())?;
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn read_samples_binary(path: &Path, expected_reps: usize) -> Result<Vec<Vec<f64>>> {
+    let file = fs::File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut reps = Vec::with_capacity(expected_reps);
+    let mut u64_buf = [0u8; 8];
+    let mut f64_buf = [0u8; 8];
+    for rep_idx in 0..expected_reps {
+        reader
+            .read_exact(&mut u64_buf)
+            .map_err(|e| anyhow!("Failed to read sample count for repetition {rep_idx}: {e}"))?;
+        let count = usize::try_from(u64::from_ne_bytes(u64_buf))
+            .map_err(|_| anyhow!("Sample count overflow in repetition {rep_idx}"))?;
+        if count == 0 {
+            bail!("Compiled JIT binary recorded zero samples for repetition {rep_idx}");
+        }
+        let mut samples = Vec::with_capacity(count);
+        for _ in 0..count {
+            reader.read_exact(&mut f64_buf).map_err(|e| {
+                anyhow!("Failed to read sample value for repetition {rep_idx}: {e}")
+            })?;
+            let raw = f64::from_ne_bytes(f64_buf);
+            let clamped = if raw.is_finite() { raw.max(0.1) } else { 0.1 };
+            samples.push(clamped);
+        }
+        reps.push(samples);
+    }
+    Ok(reps)
+}
+
+fn read_outputs_binary(path: &Path, expected_len: usize) -> Result<Vec<f32>> {
+    let bytes = fs::read(path)?;
+    let expected_bytes = expected_len
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("Output buffer byte size overflow"))?;
+    if bytes.len() != expected_bytes {
+        bail!(
+            "Compiled JIT binary output size mismatch: expected {} bytes ({expected_len} f32s), \
+             got {} bytes",
+            expected_bytes,
+            bytes.len()
+        );
+    }
+    let mut out = Vec::with_capacity(expected_len);
+    for &chunk in bytes.as_chunks::<4>().0 {
+        out.push(f32::from_ne_bytes(chunk));
+    }
+    Ok(out)
+}
+
 /// Compiles the generated Rust or C99 code for `module` into a native binary, executes it with
 /// synthetic inputs, verifies numerical equivalence against [`evaluate_function`], and measures
 /// real hardware execution latency.
@@ -1006,27 +1280,40 @@ pub fn jit_execute_and_benchmark(
     )
 }
 
-/// Compiles the generated Rust or C99 code for `module` into a native binary using `options`
-/// (target function, explicit or synthetic inputs, warmup/timed iterations, and `atol`/`rtol`),
-/// verifies numerical equivalence via [`compare_output_tensors_with_tol`], and measures real
-/// hardware execution latency.
+/// Compiles the generated Rust or C99 code for `module` into a native binary and benchmarks it
+/// according to [`JitBenchmarkOptions`], collecting per-iteration nanosecond timings, percentiles,
+/// standard deviation, throughput, and optional numerical verification against the reference IR
+/// interpreter.
 pub fn jit_execute_and_benchmark_with_options(
     module: &Module,
     target: CodegenTarget,
     config: &TargetConfig,
     options: &JitBenchmarkOptions,
 ) -> Result<JitBenchmarkResult> {
+    if options.repetitions == 0 {
+        bail!("Invalid repetitions `0`: must be >= 1");
+    }
+    if let Some(min_time) = options.min_time_secs {
+        if !min_time.is_finite() || min_time <= 0.0 || min_time > MAX_BENCH_MIN_TIME_SECS {
+            bail!(
+                "Invalid min_time `{min_time}`: must be finite, > 0, and <= \
+                 {MAX_BENCH_MIN_TIME_SECS}"
+            );
+        }
+        let total = min_time * (options.repetitions as f64);
+        if !total.is_finite() || total > MAX_BENCH_TOTAL_SECS {
+            bail!(
+                "Invalid min_time `{min_time}` with repetitions `{}`: \
+                 total duration exceeds {MAX_BENCH_TOTAL_SECS}s",
+                options.repetitions
+            );
+        }
+    }
     if !options.atol.is_finite() || options.atol < 0.0 {
-        bail!(
-            "Invalid absolute tolerance `atol`: {} (must be finite and >= 0)",
-            options.atol
-        );
+        bail!("Invalid atol `{}`: must be finite and >= 0", options.atol);
     }
     if !options.rtol.is_finite() || options.rtol < 0.0 {
-        bail!(
-            "Invalid relative tolerance `rtol`: {} (must be finite and >= 0)",
-            options.rtol
-        );
+        bail!("Invalid rtol `{}`: must be finite and >= 0", options.rtol);
     }
 
     let funcs = module.functions();
@@ -1080,30 +1367,34 @@ pub fn jit_execute_and_benchmark_with_options(
     }
     let ret_len = tensor_len(module, ret_op.operands[0]);
 
-    let bench_inputs = match &options.inputs {
-        Some(explicit) => {
-            if explicit.len() != block.arguments.len() {
+    let arg_lens: Vec<usize> = block
+        .arguments
+        .iter()
+        .map(|&arg_id| tensor_len(module, arg_id))
+        .collect();
+
+    let eval_inputs = match &options.inputs {
+        Some(custom) => {
+            if custom.len() != arg_lens.len() {
                 bail!(
                     "Input tensor count mismatch for `@{fn_name}`: expected {}, got {}",
-                    block.arguments.len(),
-                    explicit.len()
+                    arg_lens.len(),
+                    custom.len()
                 );
             }
-            for (idx, (&arg_id, vals)) in block.arguments.iter().zip(explicit.iter()).enumerate() {
-                let expected_elems = tensor_len(module, arg_id);
-                if vals.len() != expected_elems {
+            for (idx, (vals, &expected_len)) in custom.iter().zip(arg_lens.iter()).enumerate() {
+                if vals.len() != expected_len {
                     bail!(
                         "Input[{idx}] element count mismatch for `@{fn_name}`: \
-                         expected {expected_elems}, got {}",
+                         expected {expected_len}, got {}",
                         vals.len()
                     );
                 }
             }
-            explicit.clone()
+            custom.clone()
         }
         None => generate_synthetic_inputs(module, Some(fn_op_id))?,
     };
-    let ref_outputs_all = evaluate_function(module, fn_op_id, &bench_inputs)?;
 
     let mut code = generate_code_with_config(module, target, config)?;
     let call_fn = if fn_name == "main" {
@@ -1112,10 +1403,15 @@ pub fn jit_execute_and_benchmark_with_options(
             .replace("void main(", "void castforge_entry(");
         "castforge_entry".to_string()
     } else {
-        fn_name
+        fn_name.clone()
     };
     let iters = options.iterations.max(1);
-    let warm = options.warmup.max(1);
+    let warm = options.warmup;
+    let reps = options.repetitions;
+    let min_time_ns = options.min_time_secs.map(|s| s * 1e9_f64).unwrap_or(0.0);
+    if !min_time_ns.is_finite() {
+        bail!("Invalid min_time: nanosecond conversion overflowed");
+    }
 
     let tmp_dir = create_secure_temp_dir("castforge_jit")?;
     struct TempDirGuard(std::path::PathBuf);
@@ -1126,57 +1422,24 @@ pub fn jit_execute_and_benchmark_with_options(
     }
     let _tmp_guard = TempDirGuard(tmp_dir.clone());
     let bin_path = tmp_dir.join("kernel_bench");
+    let inputs_path = tmp_dir.join("inputs.bin");
+    let samples_path = tmp_dir.join("samples.bin");
+    let outputs_path = tmp_dir.join("outputs.bin");
+
+    write_inputs_binary(&inputs_path, &eval_inputs)?;
 
     match target {
         CodegenTarget::Rust => {
-            writeln!(code, "\npub fn main() {{")?;
-            let mut call_args = Vec::new();
-            for (idx, &arg_id) in block.arguments.iter().enumerate() {
-                let len = tensor_len(module, arg_id);
-                let vals = bench_inputs
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| vec![0.1; len]);
-                let lit = vals
-                    .iter()
-                    .take(len)
-                    .map(|v| format_rust_f32(*v))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                writeln!(code, "    let arg_{idx}: [f32; {len}] = [{lit}];")?;
-                call_args.push(format!("std::hint::black_box(&arg_{idx})"));
-            }
-            let call_expr = format!("{call_fn}({})", call_args.join(", "));
-            writeln!(code, "    for _ in 0..{warm} {{")?;
-            writeln!(code, "        std::hint::black_box({call_expr});")?;
-            writeln!(code, "    }}")?;
-            writeln!(code, "    let mut min_ns = f64::MAX;")?;
-            writeln!(code, "    let mut total_ns = 0.0_f64;")?;
-            writeln!(code, "    let mut last_out = [0.0_f32; {ret_len}];")?;
-            writeln!(code, "    for _ in 0..{iters} {{")?;
-            writeln!(code, "        let t0 = std::time::Instant::now();")?;
-            writeln!(
-                code,
-                "        last_out = std::hint::black_box({call_expr});"
+            emit_rust_bench_harness(
+                &mut code,
+                &call_fn,
+                &arg_lens,
+                ret_len,
+                warm,
+                iters,
+                reps,
+                min_time_ns,
             )?;
-            writeln!(
-                code,
-                "        let dt = t0.elapsed().as_secs_f64() * 1e9_f64;"
-            )?;
-            writeln!(code, "        if dt < min_ns {{ min_ns = dt; }}")?;
-            writeln!(code, "        total_ns += dt;")?;
-            writeln!(code, "    }}")?;
-            writeln!(
-                code,
-                "    println!(\"LATENCY_NS:{{:.3}}:{{:.3}}\", total_ns / {iters}.0, min_ns);"
-            )?;
-            writeln!(code, "    print!(\"OUTPUTS:\");")?;
-            writeln!(code, "    for (i, v) in last_out.iter().enumerate() {{")?;
-            writeln!(code, "        if i > 0 {{ print!(\",\"); }}")?;
-            writeln!(code, "        print!(\"{{:08x}}\", v.to_bits());")?;
-            writeln!(code, "    }}")?;
-            writeln!(code, "    println!();")?;
-            writeln!(code, "}}")?;
 
             let src_path = tmp_dir.join("kernel_bench.rs");
             fs::write(&src_path, &code)?;
@@ -1201,61 +1464,20 @@ pub fn jit_execute_and_benchmark_with_options(
                 "#define _POSIX_C_SOURCE 199309L\n\
                  #include <stdint.h>\n\
                  #include <stdio.h>\n\
-                 #include <string.h>\n\
+                 #include <stdlib.h>\n\
                  #include <time.h>\n",
             );
             full_c.push_str(&code);
-            writeln!(full_c, "\nint main(void) {{")?;
-            let mut call_args = Vec::new();
-            for (idx, &arg_id) in block.arguments.iter().enumerate() {
-                let len = tensor_len(module, arg_id);
-                let vals = bench_inputs
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| vec![0.1; len]);
-                let lit = vals
-                    .iter()
-                    .take(len)
-                    .map(|v| crate::codegen::format_c_f32(*v))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                writeln!(full_c, "    float arg_{idx}[{len}] = {{{lit}}};")?;
-                call_args.push(format!("arg_{idx}"));
-            }
-            writeln!(full_c, "    float out_buf[{ret_len}] = {{0}};")?;
-            call_args.push("out_buf".to_string());
-            let call_stmt = format!("{call_fn}({});", call_args.join(", "));
-            writeln!(full_c, "    for (int w = 0; w < {warm}; ++w) {{")?;
-            writeln!(full_c, "        {call_stmt}")?;
-            writeln!(full_c, "    }}")?;
-            writeln!(full_c, "    double min_ns = 1e18, total_ns = 0.0;")?;
-            writeln!(full_c, "    for (int it = 0; it < {iters}; ++it) {{")?;
-            writeln!(full_c, "        struct timespec t0, t1;")?;
-            writeln!(full_c, "        clock_gettime(CLOCK_MONOTONIC, &t0);")?;
-            writeln!(full_c, "        {call_stmt}")?;
-            writeln!(full_c, "        clock_gettime(CLOCK_MONOTONIC, &t1);")?;
-            writeln!(
-                full_c,
-                "        double dt = (double)(t1.tv_sec - t0.tv_sec) * 1e9 + \
-                 (double)(t1.tv_nsec - t0.tv_nsec);"
+            emit_c_bench_harness(
+                &mut full_c,
+                &call_fn,
+                &arg_lens,
+                ret_len,
+                warm,
+                iters,
+                reps,
+                min_time_ns,
             )?;
-            writeln!(full_c, "        if (dt < min_ns) min_ns = dt;")?;
-            writeln!(full_c, "        total_ns += dt;")?;
-            writeln!(full_c, "    }}")?;
-            writeln!(
-                full_c,
-                "    printf(\"LATENCY_NS:%.3f:%.3f\\n\", total_ns / {iters}.0, min_ns);"
-            )?;
-            writeln!(full_c, "    printf(\"OUTPUTS:\");")?;
-            writeln!(full_c, "    for (int i = 0; i < {ret_len}; ++i) {{")?;
-            writeln!(full_c, "        if (i > 0) printf(\",\");")?;
-            writeln!(full_c, "        uint32_t bits = 0;")?;
-            writeln!(full_c, "        memcpy(&bits, &out_buf[i], sizeof(bits));")?;
-            writeln!(full_c, "        printf(\"%08x\", (unsigned int)bits);")?;
-            writeln!(full_c, "    }}")?;
-            writeln!(full_c, "    printf(\"\\n\");")?;
-            writeln!(full_c, "    return 0;")?;
-            writeln!(full_c, "}}")?;
 
             let src_path = tmp_dir.join("kernel_bench.c");
             fs::write(&src_path, &full_c)?;
@@ -1286,58 +1508,429 @@ pub fn jit_execute_and_benchmark_with_options(
         }
     }
 
+    let expected_secs = options.min_time_secs.unwrap_or(0.0) * (reps as f64);
+    let timeout_secs = (expected_secs * 2.0 + 30.0).max(30.0);
+    let exec_timeout = Duration::try_from_secs_f64(timeout_secs)
+        .map_err(|e| anyhow!("Invalid benchmark execution timeout `{timeout_secs}`: {e}"))?;
     let mut run_cmd = Command::new(&bin_path);
-    let run_out =
-        run_command_with_timeout(&mut run_cmd, Duration::from_secs(30), "compiled JIT binary")?;
+    run_cmd
+        .arg(&inputs_path)
+        .arg(&samples_path)
+        .arg(&outputs_path);
+    let run_out = run_command_with_timeout(&mut run_cmd, exec_timeout, "compiled JIT binary")?;
     if !run_out.status.success() {
-        bail!("Compiled JIT binary exited with non-zero status");
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        bail!("Compiled JIT binary exited with non-zero status: {stderr}");
     }
 
-    let stdout = String::from_utf8_lossy(&run_out.stdout);
-    let mut avg_latency_ns = 1.0_f64;
-    let mut min_latency_ns = 1.0_f64;
-    let mut parsed_outputs: Option<Vec<f32>> = None;
-    for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("LATENCY_NS:") {
-            let parts: Vec<&str> = rest.split(':').collect();
-            if parts.len() >= 2 {
-                avg_latency_ns = parts[0].parse::<f64>().unwrap_or(1.0).max(0.1);
-                min_latency_ns = parts[1].parse::<f64>().unwrap_or(1.0).max(0.1);
-            }
-        } else if let Some(rest) = line.strip_prefix("OUTPUTS:") {
-            parsed_outputs = Some(parse_jit_outputs_hex(rest, ret_len)?);
-        }
-    }
-    let outputs = parsed_outputs
-        .ok_or_else(|| anyhow!("Compiled JIT binary stdout did not contain an `OUTPUTS:` line"))?;
+    let rep_samples = read_samples_binary(&samples_path, reps)?;
+    let outputs = read_outputs_binary(&outputs_path, ret_len)?;
 
-    let report = compare_output_tensors_with_tol(
-        &ref_outputs_all,
-        std::slice::from_ref(&outputs),
-        options.atol,
-        options.rtol,
-    )?;
-    let failure_detail = if report.passed {
-        None
-    } else {
-        Some(report.format_failure())
-    };
+    let mut all_samples = Vec::new();
+    let mut repetition_results = Vec::with_capacity(reps);
+    for (rep_idx, samples) in rep_samples.iter().enumerate() {
+        let stats = compute_latency_stats(samples);
+        repetition_results.push(JitRepetitionResult {
+            repetition: rep_idx,
+            iterations: samples.len(),
+            min_latency_ns: stats.min_ns,
+            max_latency_ns: stats.max_ns,
+            avg_latency_ns: stats.mean_ns,
+            p50_latency_ns: stats.p50_ns,
+            p90_latency_ns: stats.p90_ns,
+            p95_latency_ns: stats.p95_ns,
+            p99_latency_ns: stats.p99_ns,
+            stddev_ns: stats.stddev_ns,
+            throughput_ips: stats.throughput_ips,
+        });
+        all_samples.extend_from_slice(samples);
+    }
+    let overall = compute_latency_stats(&all_samples);
+    let repetition_aggregates = compute_repetition_aggregates(&repetition_results);
+
+    let (numerics_verified, max_abs_diff, max_rel_diff, worst_mismatch, failure_detail) =
+        if options.skip_verify {
+            (false, 0.0_f32, 0.0_f32, None, None)
+        } else {
+            let ref_outputs_all = evaluate_function(module, fn_op_id, &eval_inputs)?;
+            let report = compare_output_tensors_with_tol(
+                &ref_outputs_all,
+                std::slice::from_ref(&outputs),
+                options.atol,
+                options.rtol,
+            )?;
+            let detail = (!report.passed).then(|| report.format_failure());
+            (
+                report.passed,
+                report.max_abs_diff,
+                report.max_rel_diff,
+                report.worst_mismatch,
+                detail,
+            )
+        };
 
     Ok(JitBenchmarkResult {
         target,
         config: *config,
-        avg_latency_ns,
-        min_latency_ns,
-        iterations: iters,
+        function_name: fn_name,
+        avg_latency_ns: overall.mean_ns,
+        min_latency_ns: overall.min_ns,
+        max_latency_ns: overall.max_ns,
+        p50_latency_ns: overall.p50_ns,
+        p90_latency_ns: overall.p90_ns,
+        p95_latency_ns: overall.p95_ns,
+        p99_latency_ns: overall.p99_ns,
+        stddev_ns: overall.stddev_ns,
+        throughput_ips: overall.throughput_ips,
+        iterations: all_samples.len(),
+        repetition_results,
+        repetition_aggregates,
         outputs,
-        numerics_verified: report.passed,
-        max_abs_diff: report.max_abs_diff,
-        max_rel_diff: report.max_rel_diff,
-        atol: report.atol,
-        rtol: report.rtol,
-        worst_mismatch: report.worst_mismatch,
+        verification_skipped: options.skip_verify,
+        numerics_verified,
+        max_abs_diff,
+        max_rel_diff,
+        atol: options.atol,
+        rtol: options.rtol,
+        worst_mismatch,
         failure_detail,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rust_bench_harness(
+    code: &mut String,
+    call_fn: &str,
+    arg_lens: &[usize],
+    ret_len: usize,
+    warm: usize,
+    iters: usize,
+    reps: usize,
+    min_time_ns: f64,
+) -> Result<()> {
+    writeln!(
+        code,
+        "\nfn cf_read_f32_vec(file: &mut std::fs::File, len: usize) -> Vec<f32> {{"
+    )?;
+    writeln!(code, "    use std::io::Read;")?;
+    writeln!(code, "    let mut bytes = vec![0u8; len * 4];")?;
+    writeln!(code, "    if let Err(e) = file.read_exact(&mut bytes) {{")?;
+    writeln!(code, "        eprintln!(\"failed to read inputs: {{e}}\");")?;
+    writeln!(code, "        std::process::exit(1);")?;
+    writeln!(code, "    }}")?;
+    writeln!(code, "    let mut out = Vec::with_capacity(len);")?;
+    writeln!(code, "    for chunk in bytes.chunks_exact(4) {{")?;
+    writeln!(
+        code,
+        "        out.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));"
+    )?;
+    writeln!(code, "    }}")?;
+    writeln!(code, "    out")?;
+    writeln!(code, "}}")?;
+    writeln!(code, "\npub fn main() {{")?;
+    writeln!(code, "    use std::convert::TryInto;")?;
+    writeln!(code, "    use std::io::Write;")?;
+    writeln!(
+        code,
+        "    let args: Vec<String> = std::env::args().collect();"
+    )?;
+    writeln!(code, "    if args.len() < 4 {{")?;
+    writeln!(code, "        eprintln!(\"missing benchmark I/O paths\");")?;
+    writeln!(code, "        std::process::exit(1);")?;
+    writeln!(code, "    }}")?;
+    let mut call_args = Vec::with_capacity(arg_lens.len());
+    if !arg_lens.is_empty() {
+        writeln!(
+            code,
+            "    let mut in_file = match std::fs::File::open(&args[1]) {{"
+        )?;
+        writeln!(code, "        Ok(f) => f,")?;
+        writeln!(code, "        Err(e) => {{")?;
+        writeln!(
+            code,
+            "            eprintln!(\"failed to open inputs: {{e}}\");"
+        )?;
+        writeln!(code, "            std::process::exit(1);")?;
+        writeln!(code, "        }}")?;
+        writeln!(code, "    }};")?;
+        for (idx, &len) in arg_lens.iter().enumerate() {
+            writeln!(
+                code,
+                "    let arg_{idx}: Box<[f32; {len}]> = match cf_read_f32_vec(&mut in_file, {len})"
+            )?;
+            writeln!(code, "        .into_boxed_slice()")?;
+            writeln!(code, "        .try_into()")?;
+            writeln!(code, "    {{")?;
+            writeln!(code, "        Ok(b) => b,")?;
+            writeln!(code, "        Err(_) => std::process::exit(1),")?;
+            writeln!(code, "    }};")?;
+            call_args.push(format!("std::hint::black_box(&*arg_{idx})"));
+        }
+    }
+    let call_expr = format!("{call_fn}({})", call_args.join(", "));
+    writeln!(
+        code,
+        "    let sample_file = match std::fs::File::create(&args[2]) {{"
+    )?;
+    writeln!(code, "        Ok(f) => f,")?;
+    writeln!(code, "        Err(e) => {{")?;
+    writeln!(
+        code,
+        "            eprintln!(\"failed to create samples: {{e}}\");"
+    )?;
+    writeln!(code, "            std::process::exit(1);")?;
+    writeln!(code, "        }}")?;
+    writeln!(code, "    }};")?;
+    writeln!(
+        code,
+        "    let mut sample_w = std::io::BufWriter::new(sample_file);"
+    )?;
+    writeln!(code, "    let mut captured_out: Vec<f32> = Vec::new();")?;
+    writeln!(code, "    let min_time_ns: f64 = {min_time_ns:.6}_f64;")?;
+    writeln!(code, "    for rep in 0..{reps}usize {{")?;
+    writeln!(code, "        for _ in 0..{warm}usize {{")?;
+    writeln!(code, "            std::hint::black_box({call_expr});")?;
+    writeln!(code, "        }}")?;
+    writeln!(
+        code,
+        "        let mut samples: Vec<f64> = Vec::with_capacity({iters});"
+    )?;
+    writeln!(code, "        let rep_start = std::time::Instant::now();")?;
+    writeln!(code, "        loop {{")?;
+    writeln!(code, "            let t0 = std::time::Instant::now();")?;
+    writeln!(
+        code,
+        "            let out = std::hint::black_box({call_expr});"
+    )?;
+    writeln!(
+        code,
+        "            let dt = t0.elapsed().as_secs_f64() * 1e9_f64;"
+    )?;
+    writeln!(code, "            samples.push(dt);")?;
+    writeln!(
+        code,
+        "            if rep == 0 && captured_out.is_empty() {{"
+    )?;
+    writeln!(
+        code,
+        "                captured_out.extend_from_slice(&out);"
+    )?;
+    writeln!(code, "            }}")?;
+    writeln!(
+        code,
+        "            let elapsed_ns = rep_start.elapsed().as_secs_f64() * 1e9_f64;"
+    )?;
+    writeln!(
+        code,
+        "            if samples.len() >= {iters}usize && \
+         (min_time_ns <= 0.0 || elapsed_ns >= min_time_ns) {{"
+    )?;
+    writeln!(code, "                break;")?;
+    writeln!(code, "            }}")?;
+    writeln!(code, "        }}")?;
+    writeln!(
+        code,
+        "        if sample_w.write_all(&(samples.len() as u64).to_ne_bytes()).is_err() {{"
+    )?;
+    writeln!(code, "            std::process::exit(1);")?;
+    writeln!(code, "        }}")?;
+    writeln!(code, "        for s in &samples {{")?;
+    writeln!(
+        code,
+        "            if sample_w.write_all(&s.to_ne_bytes()).is_err() {{"
+    )?;
+    writeln!(code, "                std::process::exit(1);")?;
+    writeln!(code, "            }}")?;
+    writeln!(code, "        }}")?;
+    writeln!(code, "    }}")?;
+    writeln!(
+        code,
+        "    if sample_w.flush().is_err() {{ std::process::exit(1); }}"
+    )?;
+    writeln!(
+        code,
+        "    let out_file = match std::fs::File::create(&args[3]) {{"
+    )?;
+    writeln!(code, "        Ok(f) => f,")?;
+    writeln!(code, "        Err(_) => std::process::exit(1),")?;
+    writeln!(code, "    }};")?;
+    writeln!(
+        code,
+        "    let mut out_w = std::io::BufWriter::new(out_file);"
+    )?;
+    writeln!(code, "    if captured_out.len() != {ret_len}usize {{")?;
+    writeln!(
+        code,
+        "        captured_out.resize({ret_len}usize, 0.0_f32);"
+    )?;
+    writeln!(code, "    }}")?;
+    writeln!(code, "    for v in &captured_out {{")?;
+    writeln!(
+        code,
+        "        if out_w.write_all(&v.to_ne_bytes()).is_err() {{"
+    )?;
+    writeln!(code, "            std::process::exit(1);")?;
+    writeln!(code, "        }}")?;
+    writeln!(code, "    }}")?;
+    writeln!(
+        code,
+        "    if out_w.flush().is_err() {{ std::process::exit(1); }}"
+    )?;
+    writeln!(code, "}}")?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_c_bench_harness(
+    full_c: &mut String,
+    call_fn: &str,
+    arg_lens: &[usize],
+    ret_len: usize,
+    warm: usize,
+    iters: usize,
+    reps: usize,
+    min_time_ns: f64,
+) -> Result<()> {
+    writeln!(
+        full_c,
+        "\nstatic double cf_elapsed_ns(struct timespec a, struct timespec b) {{"
+    )?;
+    writeln!(
+        full_c,
+        "    return (double)(b.tv_sec - a.tv_sec) * 1e9 + (double)(b.tv_nsec - a.tv_nsec);"
+    )?;
+    writeln!(full_c, "}}")?;
+    writeln!(full_c, "\nint main(int argc, char** argv) {{")?;
+    writeln!(full_c, "    if (argc < 4) return 1;")?;
+    let mut call_args = Vec::with_capacity(arg_lens.len() + 1);
+    if !arg_lens.is_empty() {
+        writeln!(full_c, "    FILE* in_fp = fopen(argv[1], \"rb\");")?;
+        writeln!(full_c, "    if (!in_fp) return 1;")?;
+        for (idx, &len) in arg_lens.iter().enumerate() {
+            let alloc_len = len.max(1);
+            writeln!(
+                full_c,
+                "    float* arg_{idx} = (float*)malloc((size_t){alloc_len}u * sizeof(float));"
+            )?;
+            writeln!(full_c, "    if (!arg_{idx}) {{ fclose(in_fp); return 1; }}")?;
+            if len > 0 {
+                writeln!(
+                    full_c,
+                    "    if (fread(arg_{idx}, sizeof(float), (size_t){len}u, in_fp) != \
+                     (size_t){len}u) {{"
+                )?;
+                writeln!(full_c, "        fclose(in_fp); return 1;")?;
+                writeln!(full_c, "    }}")?;
+            }
+            call_args.push(format!("arg_{idx}"));
+        }
+        writeln!(full_c, "    fclose(in_fp);")?;
+    }
+    let out_alloc_len = ret_len.max(1);
+    writeln!(
+        full_c,
+        "    float* out_buf = (float*)calloc((size_t){out_alloc_len}u, sizeof(float));"
+    )?;
+    writeln!(full_c, "    if (!out_buf) return 1;")?;
+    call_args.push("out_buf".to_string());
+    let call_stmt = format!("{call_fn}({});", call_args.join(", "));
+
+    writeln!(full_c, "    FILE* sample_fp = fopen(argv[2], \"wb\");")?;
+    writeln!(full_c, "    if (!sample_fp) return 1;")?;
+    writeln!(full_c, "    const double min_time_ns = {min_time_ns:.6};")?;
+    writeln!(
+        full_c,
+        "    size_t cap = (size_t){iters}u > 64u ? (size_t){iters}u : 64u;"
+    )?;
+    writeln!(
+        full_c,
+        "    double* samples = (double*)malloc(cap * sizeof(double));"
+    )?;
+    writeln!(
+        full_c,
+        "    if (!samples) {{ fclose(sample_fp); return 1; }}"
+    )?;
+    writeln!(
+        full_c,
+        "    for (size_t rep = 0; rep < (size_t){reps}u; ++rep) {{"
+    )?;
+    writeln!(
+        full_c,
+        "        for (size_t w = 0; w < (size_t){warm}u; ++w) {{"
+    )?;
+    writeln!(full_c, "            {call_stmt}")?;
+    writeln!(full_c, "        }}")?;
+    writeln!(full_c, "        size_t count = 0;")?;
+    writeln!(full_c, "        struct timespec rep_start;")?;
+    writeln!(
+        full_c,
+        "        clock_gettime(CLOCK_MONOTONIC, &rep_start);"
+    )?;
+    writeln!(full_c, "        for (;;) {{")?;
+    writeln!(full_c, "            struct timespec t0, t1;")?;
+    writeln!(full_c, "            clock_gettime(CLOCK_MONOTONIC, &t0);")?;
+    writeln!(full_c, "            {call_stmt}")?;
+    writeln!(full_c, "            clock_gettime(CLOCK_MONOTONIC, &t1);")?;
+    writeln!(full_c, "            if (count == cap) {{")?;
+    writeln!(full_c, "                size_t new_cap = cap * 2u;")?;
+    writeln!(
+        full_c,
+        "                double* tmp = (double*)realloc(samples, new_cap * sizeof(double));"
+    )?;
+    writeln!(
+        full_c,
+        "                if (!tmp) {{ free(samples); fclose(sample_fp); return 1; }}"
+    )?;
+    writeln!(full_c, "                samples = tmp;")?;
+    writeln!(full_c, "                cap = new_cap;")?;
+    writeln!(full_c, "            }}")?;
+    writeln!(
+        full_c,
+        "            samples[count++] = cf_elapsed_ns(t0, t1);"
+    )?;
+    writeln!(
+        full_c,
+        "            double elapsed_ns = cf_elapsed_ns(rep_start, t1);"
+    )?;
+    writeln!(
+        full_c,
+        "            if (count >= (size_t){iters}u && \
+         (min_time_ns <= 0.0 || elapsed_ns >= min_time_ns)) break;"
+    )?;
+    writeln!(full_c, "        }}")?;
+    writeln!(full_c, "        uint64_t n64 = (uint64_t)count;")?;
+    writeln!(
+        full_c,
+        "        if (fwrite(&n64, sizeof(uint64_t), 1u, sample_fp) != 1u) return 1;"
+    )?;
+    writeln!(
+        full_c,
+        "        if (fwrite(samples, sizeof(double), count, sample_fp) != count) {{"
+    )?;
+    writeln!(full_c, "            return 1;")?;
+    writeln!(full_c, "        }}")?;
+    writeln!(full_c, "    }}")?;
+    writeln!(full_c, "    free(samples);")?;
+    writeln!(full_c, "    fclose(sample_fp);")?;
+    writeln!(full_c, "    FILE* out_fp = fopen(argv[3], \"wb\");")?;
+    writeln!(full_c, "    if (!out_fp) return 1;")?;
+    if ret_len > 0 {
+        writeln!(
+            full_c,
+            "    if (fwrite(out_buf, sizeof(float), (size_t){ret_len}u, out_fp) != \
+             (size_t){ret_len}u) {{"
+        )?;
+        writeln!(full_c, "        fclose(out_fp); return 1;")?;
+        writeln!(full_c, "    }}")?;
+    }
+    writeln!(full_c, "    fclose(out_fp);")?;
+    for idx in 0..arg_lens.len() {
+        writeln!(full_c, "    free(arg_{idx});")?;
+    }
+    writeln!(full_c, "    free(out_buf);")?;
+    writeln!(full_c, "    return 0;")?;
+    writeln!(full_c, "}}")?;
+    Ok(())
 }
 
 /// Runs Roofline analytical schedule search followed by hardware-in-the-loop native JIT
@@ -1583,13 +2176,40 @@ mod tests {
         numerics_verified: bool,
         max_abs_diff: f32,
     ) -> JitBenchmarkResult {
+        let avg_latency_ns = min_latency_ns + 1.0;
+        let throughput_ips = 1e9 / avg_latency_ns;
+        let rep = JitRepetitionResult {
+            repetition: 0,
+            iterations: 5,
+            min_latency_ns,
+            max_latency_ns: min_latency_ns + 2.0,
+            avg_latency_ns,
+            p50_latency_ns: avg_latency_ns,
+            p90_latency_ns: min_latency_ns + 1.8,
+            p95_latency_ns: min_latency_ns + 1.9,
+            p99_latency_ns: min_latency_ns + 2.0,
+            stddev_ns: 0.5,
+            throughput_ips,
+        };
+        let repetition_aggregates = compute_repetition_aggregates(std::slice::from_ref(&rep));
         JitBenchmarkResult {
             target: CodegenTarget::Rust,
             config: *cfg,
-            avg_latency_ns: min_latency_ns + 1.0,
+            function_name: "forward".to_string(),
+            avg_latency_ns,
             min_latency_ns,
+            max_latency_ns: rep.max_latency_ns,
+            p50_latency_ns: rep.p50_latency_ns,
+            p90_latency_ns: rep.p90_latency_ns,
+            p95_latency_ns: rep.p95_latency_ns,
+            p99_latency_ns: rep.p99_latency_ns,
+            stddev_ns: rep.stddev_ns,
+            throughput_ips,
             iterations: 5,
+            repetition_results: vec![rep],
+            repetition_aggregates,
             outputs: vec![0.0; 16],
+            verification_skipped: false,
             numerics_verified,
             max_abs_diff,
             max_rel_diff: 0.0,
@@ -1992,6 +2612,7 @@ module @two_funcs {
             iterations: 2,
             atol: 1e-6,
             rtol: 1e-5,
+            ..JitBenchmarkOptions::default()
         };
         let bench = jit_execute_and_benchmark_with_options(
             &module,
@@ -2240,6 +2861,196 @@ module @two_funcs {
 
         if let Some(parent) = db_path.parent() {
             let _ = fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn test_percentile_and_latency_stats_math() {
+        let empty = compute_latency_stats(&[]);
+        assert_eq!(empty.min_ns, 0.0);
+        assert_eq!(empty.throughput_ips, 0.0);
+
+        let single = compute_latency_stats(&[42.0]);
+        assert_eq!(single.min_ns, 42.0);
+        assert_eq!(single.max_ns, 42.0);
+        assert_eq!(single.mean_ns, 42.0);
+        assert_eq!(single.p50_ns, 42.0);
+        assert_eq!(single.p90_ns, 42.0);
+        assert_eq!(single.p95_ns, 42.0);
+        assert_eq!(single.p99_ns, 42.0);
+        assert_eq!(single.stddev_ns, 0.0);
+        assert!((single.throughput_ips - 1e9 / 42.0).abs() < 1e-3);
+
+        let samples: Vec<f64> = (1..=100).map(|i| i as f64).collect();
+        let stats = compute_latency_stats(&samples);
+        assert_eq!(stats.min_ns, 1.0);
+        assert_eq!(stats.max_ns, 100.0);
+        assert!((stats.mean_ns - 50.5).abs() < 1e-9);
+        assert!((stats.p50_ns - 50.5).abs() < 1e-9);
+        assert!((stats.p90_ns - 90.1).abs() < 1e-9);
+        assert!((stats.p95_ns - 95.05).abs() < 1e-9);
+        assert!((stats.p99_ns - 99.01).abs() < 1e-9);
+        assert!(stats.stddev_ns > 28.0 && stats.stddev_ns < 30.0);
+        assert!((stats.throughput_ips - 1e9 / 50.5).abs() < 1e-2);
+        assert!(stats.min_ns <= stats.p50_ns);
+        assert!(stats.p50_ns <= stats.p90_ns);
+        assert!(stats.p90_ns <= stats.p95_ns);
+        assert!(stats.p95_ns <= stats.p99_ns);
+        assert!(stats.p99_ns <= stats.max_ns);
+
+        let reps = vec![
+            JitRepetitionResult {
+                repetition: 0,
+                iterations: 10,
+                min_latency_ns: 90.0,
+                max_latency_ns: 110.0,
+                avg_latency_ns: 100.0,
+                p50_latency_ns: 100.0,
+                p90_latency_ns: 108.0,
+                p95_latency_ns: 109.0,
+                p99_latency_ns: 110.0,
+                stddev_ns: 5.0,
+                throughput_ips: 1e7,
+            },
+            JitRepetitionResult {
+                repetition: 1,
+                iterations: 10,
+                min_latency_ns: 190.0,
+                max_latency_ns: 210.0,
+                avg_latency_ns: 200.0,
+                p50_latency_ns: 200.0,
+                p90_latency_ns: 208.0,
+                p95_latency_ns: 209.0,
+                p99_latency_ns: 210.0,
+                stddev_ns: 5.0,
+                throughput_ips: 5e6,
+            },
+            JitRepetitionResult {
+                repetition: 2,
+                iterations: 10,
+                min_latency_ns: 290.0,
+                max_latency_ns: 310.0,
+                avg_latency_ns: 300.0,
+                p50_latency_ns: 300.0,
+                p90_latency_ns: 308.0,
+                p95_latency_ns: 309.0,
+                p99_latency_ns: 310.0,
+                stddev_ns: 5.0,
+                throughput_ips: 1e9 / 300.0,
+            },
+        ];
+        let agg = compute_repetition_aggregates(&reps);
+        assert_eq!(agg.repetitions, 3);
+        assert!((agg.mean_avg_latency_ns - 200.0).abs() < 1e-9);
+        assert!((agg.median_avg_latency_ns - 200.0).abs() < 1e-9);
+        assert!((agg.stddev_avg_latency_ns - 100.0).abs() < 1e-9);
+        assert!((agg.mean_p50_latency_ns - 200.0).abs() < 1e-9);
+        assert!((agg.mean_p99_latency_ns - 210.0).abs() < 1e-9);
+        assert!(agg.stddev_throughput_ips > 0.0);
+    }
+
+    #[test]
+    fn test_jit_benchmark_options_validation() {
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let cfg = TargetConfig::default();
+
+        let err_reps = jit_execute_and_benchmark_with_options(
+            &module,
+            CodegenTarget::Rust,
+            &cfg,
+            &JitBenchmarkOptions {
+                repetitions: 0,
+                ..JitBenchmarkOptions::default()
+            },
+        )
+        .expect_err("repetitions=0 must fail");
+        assert!(err_reps.to_string().contains("Invalid repetitions"));
+
+        let err_time = jit_execute_and_benchmark_with_options(
+            &module,
+            CodegenTarget::Rust,
+            &cfg,
+            &JitBenchmarkOptions {
+                min_time_secs: Some(-0.5),
+                ..JitBenchmarkOptions::default()
+            },
+        )
+        .expect_err("negative min_time must fail");
+        assert!(err_time.to_string().contains("Invalid min_time"));
+
+        for extreme in [1e20_f64, 1e308_f64, f64::INFINITY, f64::NAN] {
+            let err_ext = jit_execute_and_benchmark_with_options(
+                &module,
+                CodegenTarget::Rust,
+                &cfg,
+                &JitBenchmarkOptions {
+                    min_time_secs: Some(extreme),
+                    ..JitBenchmarkOptions::default()
+                },
+            )
+            .expect_err("extreme/non-finite min_time must fail cleanly without panic");
+            assert!(
+                err_ext.to_string().contains("Invalid min_time"),
+                "unexpected error for {extreme}: {err_ext}"
+            );
+        }
+
+        let err_atol = jit_execute_and_benchmark_with_options(
+            &module,
+            CodegenTarget::Rust,
+            &cfg,
+            &JitBenchmarkOptions {
+                atol: -1e-4,
+                ..JitBenchmarkOptions::default()
+            },
+        )
+        .expect_err("negative atol must fail");
+        assert!(err_atol.to_string().contains("Invalid atol"));
+    }
+
+    #[test]
+    fn test_jit_benchmark_large_heap_inputs_rust_and_c() {
+        // Two 2,500,000-element f32 tensors = 20 MB total input (> 8 MB default thread stack).
+        let large_src = concat!(
+            "module @large_dot {\n",
+            "  func.func @forward(%a: tensor<1x2500000xf32>, %b: tensor<2500000x1xf32>)",
+            " -> tensor<1x1xf32> {\n",
+            "    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : ",
+            "(tensor<1x2500000xf32>, tensor<2500000x1xf32>) -> tensor<1x1xf32>\n",
+            "    func.return %c : tensor<1x1xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = parse_mlir(large_src).expect("parse large_dot");
+        let cfg = TargetConfig::default();
+        let inputs = vec![vec![1.0_f32; 2_500_000], vec![2.0_f32; 2_500_000]];
+        let opts = JitBenchmarkOptions {
+            func: None,
+            inputs: Some(inputs),
+            warmup: 1,
+            iterations: 2,
+            min_time_secs: None,
+            repetitions: 1,
+            skip_verify: true,
+            atol: 1e-3,
+            rtol: 0.0,
+        };
+        for target in [CodegenTarget::Rust, CodegenTarget::C] {
+            let res = jit_execute_and_benchmark_with_options(&module, target, &cfg, &opts)
+                .expect("large heap-backed JIT benchmark");
+            assert!(res.verification_skipped);
+            assert!(!res.numerics_verified);
+            assert_eq!(res.iterations, 2);
+            assert_eq!(res.outputs.len(), 1);
+            assert!(
+                (res.outputs[0] - 5_000_000.0).abs() < 1.0,
+                "{target:?} output={}",
+                res.outputs[0]
+            );
+            assert!(res.min_latency_ns <= res.p50_latency_ns);
+            assert!(res.p50_latency_ns <= res.p99_latency_ns);
+            assert!(res.p99_latency_ns <= res.max_latency_ns);
+            assert!(res.throughput_ips > 0.0);
         }
     }
 }

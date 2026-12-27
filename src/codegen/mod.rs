@@ -23,10 +23,10 @@ pub use crate::passes::loops::{
 };
 pub use autotune::{
     AutotuneCandidate, AutotuneCandidateStatus, AutotuneReport, AutotuneScheduleTranslator,
-    JitBenchmarkOptions, JitBenchmarkResult, TUNING_RECORD_SCHEMA_VERSION, TuningDatabase,
-    TuningRecord, apply_schedule_to_module, autotune_module, autotune_module_jit,
-    autotune_module_jit_with_fallback, compute_workload_hash, jit_execute_and_benchmark,
-    jit_execute_and_benchmark_with_options,
+    JitBenchmarkOptions, JitBenchmarkResult, JitRepetitionAggregates, JitRepetitionResult,
+    TUNING_RECORD_SCHEMA_VERSION, TuningDatabase, TuningRecord, apply_schedule_to_module,
+    autotune_module, autotune_module_jit, autotune_module_jit_with_fallback, compute_workload_hash,
+    jit_execute_and_benchmark, jit_execute_and_benchmark_with_options,
 };
 pub use backend::{
     BackendRegistry, C99Backend, CodegenBackend, CompilationCache, CudaBackend,

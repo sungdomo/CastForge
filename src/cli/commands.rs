@@ -11,9 +11,9 @@ use crate::cli::{
     read_input_text, split_input_chunks,
 };
 use crate::codegen::{
-    CodegenTarget, GemmLoopOrder, HardwareRoofline, JitBenchmarkOptions, ModuleCostReport,
-    NativeCompileOptions, NativeEmitFormat, OptimizeLoopIrPass, TargetConfig, TuningDatabase,
-    analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
+    CodegenTarget, GemmLoopOrder, HardwareRoofline, JitBenchmarkOptions, JitBenchmarkResult,
+    ModuleCostReport, NativeCompileOptions, NativeEmitFormat, OptimizeLoopIrPass, TargetConfig,
+    TuningDatabase, analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
     autotune_module_jit_with_fallback, build_memory_plan, compare_output_tensors_with_tol,
     compile_native_artifact, compute_workload_hash, emit_c_header, evaluate_function,
     evaluate_module, generate_code_with_config, generate_synthetic_inputs,
@@ -662,17 +662,44 @@ pub fn run() -> Result<()> {
             func,
             inputs: raw_inputs,
             input_files,
-            tolerance,
-            atol,
-            rtol,
             arch,
             autotune,
             tuning_records,
             warmup,
             iters,
+            min_time,
+            repetitions,
+            skip_verify,
+            tolerance,
+            atol,
+            rtol,
             json,
+            csv,
             output,
         } => {
+            if json && csv {
+                anyhow::bail!("Conflicting flags: specify either --json or --csv, not both");
+            }
+            if repetitions == 0 {
+                anyhow::bail!("Invalid --repetitions `0`: must be >= 1");
+            }
+            const MAX_BENCH_MIN_TIME_SECS: f64 = 3600.0;
+            const MAX_BENCH_TOTAL_SECS: f64 = 86_400.0;
+            if let Some(t) = min_time {
+                if !t.is_finite() || t <= 0.0 || t > MAX_BENCH_MIN_TIME_SECS {
+                    anyhow::bail!(
+                        "Invalid --min-time `{t}`: must be finite, > 0, and <= \
+                         {MAX_BENCH_MIN_TIME_SECS}"
+                    );
+                }
+                let total = t * (repetitions as f64);
+                if !total.is_finite() || total > MAX_BENCH_TOTAL_SECS {
+                    anyhow::bail!(
+                        "Invalid --min-time `{t}` with --repetitions `{repetitions}`: \
+                         total duration exceeds {MAX_BENCH_TOTAL_SECS}s"
+                    );
+                }
+            }
             let (atol_val, rtol_val) = resolve_tolerances(Some(tolerance), atol, rtol)?;
             let src = read_input_text(input.as_ref())?;
             let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
@@ -714,46 +741,27 @@ pub fn run() -> Result<()> {
                 apply_schedule_to_module(&mut module, &rep.best.config);
                 apply_tuned_config_preserving_arch(&mut cfg, rep.best.config, arch.is_some());
             }
-            let opts = JitBenchmarkOptions {
+            let bench_opts = JitBenchmarkOptions {
                 func: Some(fn_id),
                 inputs: Some(resolved_inputs),
                 warmup,
                 iterations: iters,
+                min_time_secs: min_time,
+                repetitions,
+                skip_verify,
                 atol: atol_val,
                 rtol: rtol_val,
             };
-            let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &opts)?;
+            let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &bench_opts)?;
             let text = if json {
                 format!("{}\n", serde_json::to_string_pretty(&bench)?)
+            } else if csv {
+                format_bench_csv(&bench)
             } else {
-                let mut out = format!(
-                    "=== CastForge Native JIT Benchmark ({:?}) ===\n\
-                     Iterations: {} (Warmup: {})\n\
-                     Min Latency: {:.2} ns | Avg Latency: {:.2} ns\n\
-                     Numerics Verified: {} (max_abs_diff = {:.6e}, max_rel_diff = {:.6e}, \
-                     atol = {:.2e}, rtol = {:.2e})\n",
-                    bench.target,
-                    bench.iterations,
-                    warmup,
-                    bench.min_latency_ns,
-                    bench.avg_latency_ns,
-                    if bench.numerics_verified {
-                        "PASSED"
-                    } else {
-                        "FAILED"
-                    },
-                    bench.max_abs_diff,
-                    bench.max_rel_diff,
-                    bench.atol,
-                    bench.rtol
-                );
-                if !bench.numerics_verified {
-                    out.push_str(&format!("Mismatch Detail: {}\n", bench.format_failure()));
-                }
-                out
+                format_bench_human(&bench, warmup)
             };
             write_text_output(output.as_ref(), &text)?;
-            if !bench.numerics_verified {
+            if !bench.verification_skipped && !bench.numerics_verified {
                 anyhow::bail!("JIT benchmark {}", bench.format_failure());
             }
         }
@@ -1773,6 +1781,200 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
         },
     );
     write_text_output(output_path.as_ref(), &formatted)
+}
+
+fn csv_escape_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn format_bench_csv(bench: &JitBenchmarkResult) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "kind,target,function,repetition,iterations,min_ns,max_ns,mean_ns,\
+         p50_ns,p90_ns,p95_ns,p99_ns,stddev_ns,throughput_ips,numerics_verified,max_abs_diff"
+    );
+    let target_str = bench.target.as_str();
+    let func_str = csv_escape_field(&bench.function_name);
+    let verified_str = if bench.verification_skipped {
+        "skipped"
+    } else if bench.numerics_verified {
+        "true"
+    } else {
+        "false"
+    };
+    for rep in &bench.repetition_results {
+        let _ = writeln!(
+            out,
+            "repetition,{target_str},{func_str},{},{},{:.3},{:.3},{:.3},\
+             {:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{verified_str},{:.6e}",
+            rep.repetition,
+            rep.iterations,
+            rep.min_latency_ns,
+            rep.max_latency_ns,
+            rep.avg_latency_ns,
+            rep.p50_latency_ns,
+            rep.p90_latency_ns,
+            rep.p95_latency_ns,
+            rep.p99_latency_ns,
+            rep.stddev_ns,
+            rep.throughput_ips,
+            bench.max_abs_diff
+        );
+    }
+    if bench.repetition_results.len() > 1 {
+        let agg = &bench.repetition_aggregates;
+        let _ = writeln!(
+            out,
+            "overall,{target_str},{func_str},all,{},{:.3},{:.3},{:.3},\
+             {:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{verified_str},{:.6e}",
+            bench.iterations,
+            bench.min_latency_ns,
+            bench.max_latency_ns,
+            bench.avg_latency_ns,
+            bench.p50_latency_ns,
+            bench.p90_latency_ns,
+            bench.p95_latency_ns,
+            bench.p99_latency_ns,
+            bench.stddev_ns,
+            bench.throughput_ips,
+            bench.max_abs_diff
+        );
+        let _ = writeln!(
+            out,
+            "aggregate_mean,{target_str},{func_str},all,{},,,{:.3},{:.3},,,{:.3},,{:.3},\
+             {verified_str},{:.6e}",
+            agg.repetitions,
+            agg.mean_avg_latency_ns,
+            agg.mean_p50_latency_ns,
+            agg.mean_p99_latency_ns,
+            agg.mean_throughput_ips,
+            bench.max_abs_diff
+        );
+        let _ = writeln!(
+            out,
+            "aggregate_median,{target_str},{func_str},all,{},,,{:.3},{:.3},,,{:.3},,{:.3},\
+             {verified_str},{:.6e}",
+            agg.repetitions,
+            agg.median_avg_latency_ns,
+            agg.median_p50_latency_ns,
+            agg.median_p99_latency_ns,
+            agg.median_throughput_ips,
+            bench.max_abs_diff
+        );
+        let _ = writeln!(
+            out,
+            "aggregate_stddev,{target_str},{func_str},all,{},,,{:.3},{:.3},,,{:.3},,{:.3},\
+             {verified_str},{:.6e}",
+            agg.repetitions,
+            agg.stddev_avg_latency_ns,
+            agg.stddev_p50_latency_ns,
+            agg.stddev_p99_latency_ns,
+            agg.stddev_throughput_ips,
+            bench.max_abs_diff
+        );
+    }
+    out
+}
+
+fn format_bench_human(bench: &JitBenchmarkResult, warmup: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "=== CastForge Native JIT Benchmark ({:?} | @{}) ===",
+        bench.target, bench.function_name
+    );
+    let _ = writeln!(
+        out,
+        "Iterations: {} (Warmup: {}, Repetitions: {})",
+        bench.iterations,
+        warmup,
+        bench.repetition_results.len()
+    );
+    let _ = writeln!(
+        out,
+        "Latency (ns): min={:.2} | mean={:.2} | p50={:.2} | p90={:.2} | p95={:.2} | \
+         p99={:.2} | max={:.2} | stddev={:.2}",
+        bench.min_latency_ns,
+        bench.avg_latency_ns,
+        bench.p50_latency_ns,
+        bench.p90_latency_ns,
+        bench.p95_latency_ns,
+        bench.p99_latency_ns,
+        bench.max_latency_ns,
+        bench.stddev_ns
+    );
+    let _ = writeln!(out, "Throughput: {:.2} inf/s", bench.throughput_ips);
+    if bench.repetition_results.len() > 1 {
+        let _ = writeln!(out, "Repetitions:");
+        for rep in &bench.repetition_results {
+            let _ = writeln!(
+                out,
+                "  #{} (iters={}): min={:.2} | mean={:.2} | p50={:.2} | p95={:.2} | \
+                 p99={:.2} | max={:.2} | stddev={:.2} | {:.2} inf/s",
+                rep.repetition + 1,
+                rep.iterations,
+                rep.min_latency_ns,
+                rep.avg_latency_ns,
+                rep.p50_latency_ns,
+                rep.p95_latency_ns,
+                rep.p99_latency_ns,
+                rep.max_latency_ns,
+                rep.stddev_ns,
+                rep.throughput_ips
+            );
+        }
+        let agg = &bench.repetition_aggregates;
+        let _ = writeln!(out, "Repetition Aggregates (N={}):", agg.repetitions);
+        let _ = writeln!(
+            out,
+            "  mean_ns: mean={:.2} | median={:.2} | stddev={:.2}",
+            agg.mean_avg_latency_ns, agg.median_avg_latency_ns, agg.stddev_avg_latency_ns
+        );
+        let _ = writeln!(
+            out,
+            "  p50_ns:  mean={:.2} | median={:.2} | stddev={:.2}",
+            agg.mean_p50_latency_ns, agg.median_p50_latency_ns, agg.stddev_p50_latency_ns
+        );
+        let _ = writeln!(
+            out,
+            "  p99_ns:  mean={:.2} | median={:.2} | stddev={:.2}",
+            agg.mean_p99_latency_ns, agg.median_p99_latency_ns, agg.stddev_p99_latency_ns
+        );
+        let _ = writeln!(
+            out,
+            "  throughput (inf/s): mean={:.2} | median={:.2} | stddev={:.2}",
+            agg.mean_throughput_ips, agg.median_throughput_ips, agg.stddev_throughput_ips
+        );
+    }
+    if bench.verification_skipped {
+        let _ = writeln!(out, "Numerics Verified: SKIPPED (--skip-verify)");
+    } else {
+        let _ = writeln!(
+            out,
+            "Numerics Verified: {} (max_abs_diff = {:.6e}, max_rel_diff = {:.6e}, \
+             atol = {:.2e}, rtol = {:.2e})",
+            if bench.numerics_verified {
+                "PASSED"
+            } else {
+                "FAILED"
+            },
+            bench.max_abs_diff,
+            bench.max_rel_diff,
+            bench.atol,
+            bench.rtol
+        );
+        if !bench.numerics_verified {
+            let _ = writeln!(out, "Mismatch Detail: {}", bench.format_failure());
+        }
+    }
+    out
 }
 
 fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<OpId> {

@@ -476,18 +476,6 @@ pub enum Commands {
         #[arg(long = "input-file")]
         input_files: Vec<PathBuf>,
 
-        /// Numerical verification tolerance against the reference interpreter
-        #[arg(long = "tolerance", default_value_t = 1e-3, allow_hyphen_values = true)]
-        tolerance: f32,
-
-        /// Absolute tolerance against the reference interpreter (defaults to --tolerance)
-        #[arg(long = "atol", allow_hyphen_values = true)]
-        atol: Option<f32>,
-
-        /// Relative tolerance against the reference interpreter (defaults to 0.0)
-        #[arg(long = "rtol", allow_hyphen_values = true)]
-        rtol: Option<f32>,
-
         /// Optional hardware architecture profile (e.g. x86_64-avx2, aarch64-neon)
         #[arg(long = "arch")]
         arch: Option<String>,
@@ -505,13 +493,41 @@ pub enum Commands {
         #[arg(long = "warmup", default_value_t = 3)]
         warmup: usize,
 
-        /// Number of timed benchmark iterations
+        /// Minimum (or fixed, when --min-time is omitted) timed benchmark iterations
         #[arg(long = "iters", default_value_t = 20)]
         iters: usize,
+
+        /// Minimum wall-clock duration in seconds for each timed repetition
+        #[arg(long = "min-time", allow_hyphen_values = true)]
+        min_time: Option<f64>,
+
+        /// Number of independent benchmark repetitions
+        #[arg(long = "repetitions", default_value_t = 1)]
+        repetitions: usize,
+
+        /// Skip reference IR interpreter evaluation and numerical verification
+        #[arg(long = "skip-verify")]
+        skip_verify: bool,
+
+        /// Numerical verification tolerance (defaults to 1e-3)
+        #[arg(long = "tolerance", default_value_t = 1e-3, allow_hyphen_values = true)]
+        tolerance: f32,
+
+        /// Absolute numerical verification tolerance (defaults to --tolerance)
+        #[arg(long = "atol", allow_hyphen_values = true)]
+        atol: Option<f32>,
+
+        /// Relative numerical verification tolerance (defaults to 0.0)
+        #[arg(long = "rtol", allow_hyphen_values = true)]
+        rtol: Option<f32>,
 
         /// Emit benchmark report as JSON
         #[arg(long = "json")]
         json: bool,
+
+        /// Emit benchmark report as CSV
+        #[arg(long = "csv")]
+        csv: bool,
 
         /// Optional output file path (defaults to stdout)
         #[arg(short = 'o', long = "output")]
