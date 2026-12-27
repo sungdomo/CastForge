@@ -1127,6 +1127,423 @@ fn encode_constant_initializer(
     })
 }
 
+fn lower_conv_attrs_for_onnx(
+    op: &crate::Operation,
+    out_name: &str,
+) -> Result<Vec<OnnxAttributeProto>> {
+    if let Some(lhs_dil) = op
+        .attributes
+        .get("lhs_dilation")
+        .and_then(|a| a.as_int_slice())
+        && lhs_dil.iter().any(|&d| d != 1)
+    {
+        bail!(
+            "stablehlo.convolution `{out_name}` with lhs_dilation {lhs_dil:?} is not \
+             supported for binary ONNX Conv export"
+        );
+    }
+    if let Some(Attribute::Int(bg)) = op.attributes.get("batch_group_count")
+        && *bg != 1
+    {
+        bail!(
+            "stablehlo.convolution `{out_name}` with batch_group_count={bg} is not \
+             supported for binary ONNX Conv export"
+        );
+    }
+    let has_reversal = match op.attributes.get("window_reversal") {
+        Some(Attribute::Bool(b)) => *b,
+        Some(Attribute::Array(items)) => items.iter().any(|a| match a {
+            Attribute::Bool(b) => *b,
+            Attribute::Int(v) => *v != 0,
+            _ => true,
+        }),
+        Some(Attribute::DenseIntArray(vals)) => vals.iter().any(|&v| v != 0),
+        Some(_) => true,
+        None => false,
+    };
+    if has_reversal {
+        bail!(
+            "stablehlo.convolution `{out_name}` with window_reversal is not supported \
+             for binary ONNX Conv export"
+        );
+    }
+
+    let mut attrs = Vec::new();
+    if let Some(strides) = op
+        .attributes
+        .get("window_strides")
+        .and_then(|a| a.as_int_slice())
+    {
+        attrs.push(onnx_attr_ints("strides", strides.to_vec()));
+    }
+    if let Some(pads) = op.attributes.get("padding").and_then(|a| a.as_int_slice()) {
+        if !pads.len().is_multiple_of(2) {
+            bail!(
+                "stablehlo.convolution `{out_name}` has odd padding length {}",
+                pads.len()
+            );
+        }
+        if pads.iter().any(|&p| p < 0) {
+            bail!(
+                "stablehlo.convolution `{out_name}` has negative padding {pads:?} \
+                 which is not supported for binary ONNX Conv export"
+            );
+        }
+        let spatial_rank = pads.len() / 2;
+        let mut onnx_pads = Vec::with_capacity(pads.len());
+        for s in 0..spatial_rank {
+            onnx_pads.push(pads[2 * s]);
+        }
+        for s in 0..spatial_rank {
+            onnx_pads.push(pads[2 * s + 1]);
+        }
+        attrs.push(onnx_attr_ints("pads", onnx_pads));
+    }
+    if let Some(Attribute::Int(group)) = op.attributes.get("feature_group_count") {
+        if *group <= 0 {
+            bail!(
+                "stablehlo.convolution `{out_name}` has non-positive \
+                 feature_group_count={group}"
+            );
+        }
+        attrs.push(onnx_attr_i64("group", *group));
+    }
+    if let Some(dilations) = op
+        .attributes
+        .get("rhs_dilation")
+        .and_then(|a| a.as_int_slice())
+    {
+        if dilations.iter().any(|&d| d <= 0) {
+            bail!(
+                "stablehlo.convolution `{out_name}` has non-positive \
+                 rhs_dilation {dilations:?}"
+            );
+        }
+        attrs.push(onnx_attr_ints("dilations", dilations.to_vec()));
+    }
+    Ok(attrs)
+}
+
+fn validate_gather_axis_for_onnx(
+    module: &Module,
+    op: &crate::Operation,
+    out_name: &str,
+) -> Result<i64> {
+    if op.operands.len() != 2 {
+        bail!(
+            "stablehlo.gather `{out_name}` expects 2 operands, got {}",
+            op.operands.len()
+        );
+    }
+    let data_ty = module.values[op.operands[0]]
+        .ty
+        .as_tensor()
+        .ok_or_else(|| anyhow!("stablehlo.gather `{out_name}` data operand is not a tensor"))?;
+    let idx_ty = module.values[op.operands[1]]
+        .ty
+        .as_tensor()
+        .ok_or_else(|| anyhow!("stablehlo.gather `{out_name}` indices operand is not a tensor"))?;
+    let data_rank = data_ty.shape.len();
+    if data_rank == 0 {
+        bail!("stablehlo.gather `{out_name}` cannot gather from 0-D scalar data tensor");
+    }
+
+    let axis = if let Some(sim) = op
+        .attributes
+        .get("start_index_map")
+        .and_then(|a| a.as_int_slice())
+    {
+        if sim.len() != 1 {
+            bail!(
+                "stablehlo.gather `{out_name}` with start_index_map {sim:?} cannot be \
+                 lowered to single-axis ONNX Gather"
+            );
+        }
+        sim[0]
+    } else {
+        0
+    };
+
+    if axis < 0 || axis as usize >= data_rank {
+        bail!(
+            "stablehlo.gather `{out_name}` start_index_map axis {axis} is out of bounds \
+             for data rank {data_rank}"
+        );
+    }
+    let axis_usize = axis as usize;
+
+    if let Some(batch) = op
+        .attributes
+        .get("operand_batching_dims")
+        .and_then(|a| a.as_int_slice())
+        && !batch.is_empty()
+    {
+        bail!(
+            "stablehlo.gather `{out_name}` with operand_batching_dims {batch:?} cannot \
+             be lowered to single-axis ONNX Gather"
+        );
+    }
+    if let Some(batch) = op
+        .attributes
+        .get("start_indices_batching_dims")
+        .and_then(|a| a.as_int_slice())
+        && !batch.is_empty()
+    {
+        bail!(
+            "stablehlo.gather `{out_name}` with start_indices_batching_dims {batch:?} \
+             cannot be lowered to single-axis ONNX Gather"
+        );
+    }
+    if let Some(collapsed) = op
+        .attributes
+        .get("collapsed_slice_dims")
+        .and_then(|a| a.as_int_slice())
+        && collapsed != [axis]
+    {
+        bail!(
+            "stablehlo.gather `{out_name}` with collapsed_slice_dims {collapsed:?} \
+             (expected [{axis}]) cannot be lowered to single-axis ONNX Gather"
+        );
+    }
+    let idx_rank = idx_ty.shape.len();
+    if let Some(Attribute::Int(ivd)) = op.attributes.get("index_vector_dim")
+        && *ivd != idx_rank as i64
+    {
+        bail!(
+            "stablehlo.gather `{out_name}` with index_vector_dim={ivd} (expected \
+             {idx_rank}) cannot be lowered to single-axis ONNX Gather"
+        );
+    }
+    if let Some(offset_dims) = op
+        .attributes
+        .get("offset_dims")
+        .and_then(|a| a.as_int_slice())
+    {
+        let mut expected_offsets = Vec::with_capacity(data_rank.saturating_sub(1));
+        for d in 0..axis_usize {
+            expected_offsets.push(d as i64);
+        }
+        for d in (axis_usize + 1)..data_rank {
+            expected_offsets.push((d - 1 + idx_rank) as i64);
+        }
+        if offset_dims != expected_offsets.as_slice() {
+            bail!(
+                "stablehlo.gather `{out_name}` with offset_dims {offset_dims:?} \
+                 (expected {expected_offsets:?}) cannot be lowered to single-axis \
+                 ONNX Gather"
+            );
+        }
+    }
+    if let Some(slice_sizes) = op
+        .attributes
+        .get("slice_sizes")
+        .and_then(|a| a.as_int_slice())
+    {
+        if slice_sizes.len() != data_rank {
+            bail!(
+                "stablehlo.gather `{out_name}` slice_sizes length {} does not match \
+                 data rank {data_rank}",
+                slice_sizes.len()
+            );
+        }
+        if slice_sizes[axis_usize] != 1 {
+            bail!(
+                "stablehlo.gather `{out_name}` slice_sizes[{axis_usize}]={} must be 1 \
+                 for single-axis ONNX Gather",
+                slice_sizes[axis_usize]
+            );
+        }
+        for (d, &sz) in slice_sizes.iter().enumerate() {
+            if d == axis_usize {
+                continue;
+            }
+            if let Dim::Static(dim_sz) = data_ty.shape[d]
+                && sz != dim_sz
+            {
+                bail!(
+                    "stablehlo.gather `{out_name}` slice_sizes[{d}]={sz} does not match \
+                     full data extent {dim_sz} for single-axis ONNX Gather"
+                );
+            }
+        }
+    }
+    Ok(axis)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_broadcast_in_dim_to_onnx<F>(
+    module: &Module,
+    op: &crate::Operation,
+    op_idx: usize,
+    in_name: String,
+    out_name: String,
+    out_ty: &TensorType,
+    used_names: &mut HashSet<String>,
+    fresh_name: &mut F,
+    initializers: &mut Vec<OnnxTensorProto>,
+    nodes: &mut Vec<OnnxNodeProto>,
+    value_infos: &mut Vec<OnnxValueInfoProto>,
+) -> Result<()>
+where
+    F: FnMut(&str, &mut HashSet<String>) -> String,
+{
+    if op.operands.len() != 1 {
+        bail!(
+            "stablehlo.broadcast_in_dim `{out_name}` expects 1 operand, got {}",
+            op.operands.len()
+        );
+    }
+    let in_ty = module.values[op.operands[0]]
+        .ty
+        .as_tensor()
+        .ok_or_else(|| {
+            anyhow!("stablehlo.broadcast_in_dim `{out_name}` operand is not a tensor")
+        })?;
+
+    let mut out_dims = Vec::with_capacity(out_ty.shape.len());
+    for d in &out_ty.shape {
+        match d {
+            Dim::Static(n) => out_dims.push(*n),
+            _ => bail!(
+                "stablehlo.broadcast_in_dim `{out_name}` with dynamic output shape is not \
+                 supported for binary ONNX export"
+            ),
+        }
+    }
+
+    let in_rank = in_ty.shape.len();
+    let out_rank = out_dims.len();
+    let dims: Vec<i64> = match op
+        .attributes
+        .get("broadcast_dimensions")
+        .and_then(|a| a.as_int_slice())
+    {
+        Some(slice) => slice.to_vec(),
+        None if in_rank == 0 => Vec::new(),
+        None => bail!("stablehlo.broadcast_in_dim `{out_name}` missing `broadcast_dimensions`"),
+    };
+    if dims.len() != in_rank {
+        bail!(
+            "stablehlo.broadcast_in_dim `{out_name}` broadcast_dimensions length {} \
+             does not match input rank {in_rank}",
+            dims.len()
+        );
+    }
+    let mut seen_axes = HashSet::with_capacity(in_rank);
+    for &d in &dims {
+        if d < 0 || d as usize >= out_rank {
+            bail!(
+                "stablehlo.broadcast_in_dim `{out_name}` dimension {d} out of bounds \
+                 for output rank {out_rank}"
+            );
+        }
+        if !seen_axes.insert(d) {
+            bail!("stablehlo.broadcast_in_dim `{out_name}` has duplicate broadcast dimension {d}");
+        }
+    }
+
+    let needs_transpose = !dims.windows(2).all(|w| w[0] < w[1]);
+    let mut cur_name = in_name;
+    let mut cur_shape = in_ty.shape.clone();
+    let mut sorted_dims = dims.clone();
+
+    let mut order: Vec<usize> = (0..in_rank).collect();
+    if needs_transpose {
+        order.sort_by_key(|&i| dims[i]);
+        cur_shape = order.iter().map(|&i| in_ty.shape[i].clone()).collect();
+        sorted_dims = order.iter().map(|&i| dims[i]).collect();
+    }
+
+    let mut reshaped_shape = vec![Dim::Static(1); out_rank];
+    for (i, &out_ax) in sorted_dims.iter().enumerate() {
+        reshaped_shape[out_ax as usize] = cur_shape[i].clone();
+    }
+    let needs_expand = (0..out_rank).any(|ax| reshaped_shape[ax] != Dim::Static(out_dims[ax]));
+    let is_right_aligned = sorted_dims
+        .iter()
+        .enumerate()
+        .all(|(i, &d)| d as usize == out_rank - in_rank + i);
+    let needs_reshape = in_rank < out_rank && (!is_right_aligned || !needs_expand);
+
+    if needs_transpose {
+        let perm: Vec<i64> = order.iter().map(|&i| i as i64).collect();
+        let next_name = if needs_reshape || needs_expand {
+            let tmp = fresh_name(&format!("{out_name}_transpose"), used_names);
+            let tmp_ty = TensorType::new(cur_shape, out_ty.dtype.clone());
+            value_infos.push(tensor_type_to_value_info(tmp.clone(), &tmp_ty)?);
+            tmp
+        } else {
+            out_name.clone()
+        };
+        nodes.push(OnnxNodeProto {
+            input: vec![cur_name],
+            output: vec![next_name.clone()],
+            name: format!("transpose_{op_idx}"),
+            op_type: "Transpose".to_string(),
+            domain: String::new(),
+            attribute: vec![onnx_attr_ints("perm", perm)],
+        });
+        cur_name = next_name;
+    }
+
+    if needs_reshape {
+        let mut reshape_dims = Vec::with_capacity(out_rank);
+        for d in &reshaped_shape {
+            match d {
+                Dim::Static(n) => reshape_dims.push(*n),
+                _ => bail!(
+                    "stablehlo.broadcast_in_dim `{out_name}` with dynamic input shape is \
+                     not supported for binary ONNX Reshape lowering"
+                ),
+            }
+        }
+        let shape_init = fresh_name(&format!("{out_name}_reshape_shape"), used_names);
+        initializers.push(make_i64_initializer(shape_init.clone(), &reshape_dims));
+        let next_name = if needs_expand {
+            let tmp = fresh_name(&format!("{out_name}_reshape"), used_names);
+            let tmp_ty = TensorType::new(reshaped_shape, out_ty.dtype.clone());
+            value_infos.push(tensor_type_to_value_info(tmp.clone(), &tmp_ty)?);
+            tmp
+        } else {
+            out_name.clone()
+        };
+        nodes.push(OnnxNodeProto {
+            input: vec![cur_name, shape_init],
+            output: vec![next_name.clone()],
+            name: format!("reshape_{op_idx}"),
+            op_type: "Reshape".to_string(),
+            domain: String::new(),
+            attribute: Vec::new(),
+        });
+        cur_name = next_name;
+    }
+
+    if needs_expand {
+        let shape_init = fresh_name(&format!("{out_name}_expand_shape"), used_names);
+        initializers.push(make_i64_initializer(shape_init.clone(), &out_dims));
+        nodes.push(OnnxNodeProto {
+            input: vec![cur_name, shape_init],
+            output: vec![out_name.clone()],
+            name: format!("expand_{op_idx}"),
+            op_type: "Expand".to_string(),
+            domain: String::new(),
+            attribute: Vec::new(),
+        });
+    } else if !needs_transpose && !needs_reshape {
+        nodes.push(OnnxNodeProto {
+            input: vec![cur_name],
+            output: vec![out_name.clone()],
+            name: format!("identity_{op_idx}"),
+            op_type: "Identity".to_string(),
+            domain: String::new(),
+            attribute: Vec::new(),
+        });
+    }
+
+    value_infos.push(tensor_type_to_value_info(out_name, out_ty)?);
+    Ok(())
+}
+
 fn build_onnx_proto_model(module: &Module) -> Result<OnnxModelProto> {
     use crate::ValueId;
 
@@ -1309,7 +1726,23 @@ fn build_onnx_proto_model(module: &Module) -> Result<OnnxModelProto> {
                 "log" => op_type = "Log".to_string(),
                 "tanh" => op_type = "Tanh".to_string(),
                 "sqrt" => op_type = "Sqrt".to_string(),
-                "rsqrt" => op_type = "Rsqrt".to_string(),
+                "rsqrt" => {
+                    if op_inputs.len() != 1 {
+                        bail!("stablehlo.rsqrt expects 1 operand, got {}", op_inputs.len());
+                    }
+                    let sqrt_name = fresh_name(&format!("{out_name}_sqrt"), &mut used_names);
+                    value_infos.push(tensor_type_to_value_info(sqrt_name.clone(), out_ty)?);
+                    nodes.push(OnnxNodeProto {
+                        input: op_inputs,
+                        output: vec![sqrt_name.clone()],
+                        name: format!("sqrt_{op_idx}"),
+                        op_type: "Sqrt".to_string(),
+                        domain: String::new(),
+                        attribute: Vec::new(),
+                    });
+                    op_inputs = vec![sqrt_name];
+                    op_type = "Reciprocal".to_string();
+                }
                 "sine" => op_type = "Sin".to_string(),
                 "cosine" => op_type = "Cos".to_string(),
                 "abs" => op_type = "Abs".to_string(),
@@ -1431,7 +1864,8 @@ fn build_onnx_proto_model(module: &Module) -> Result<OnnxModelProto> {
                     op_type = "Pad".to_string();
                 }
                 "gather" => {
-                    attrs.push(onnx_attr_i64("axis", 0));
+                    let axis = validate_gather_axis_for_onnx(module, op, &out_name)?;
+                    attrs.push(onnx_attr_i64("axis", axis));
                     op_type = "Gather".to_string();
                 }
                 "scatter" => op_type = "ScatterElements".to_string(),
@@ -1457,28 +1891,27 @@ fn build_onnx_proto_model(module: &Module) -> Result<OnnxModelProto> {
                     attrs.push(onnx_attr_i64("keepdims", 0));
                 }
                 "convolution" => {
-                    if let Some(strides) = op
-                        .attributes
-                        .get("window_strides")
-                        .and_then(|a| a.as_int_slice())
-                    {
-                        attrs.push(onnx_attr_ints("strides", strides.to_vec()));
-                    }
-                    if let Some(pads) = op.attributes.get("padding").and_then(|a| a.as_int_slice())
-                    {
-                        attrs.push(onnx_attr_ints("pads", pads.to_vec()));
-                    }
+                    attrs = lower_conv_attrs_for_onnx(op, &out_name)?;
                     op_type = "Conv".to_string();
                 }
                 "broadcast_in_dim" => {
-                    if let Some(dims) = op
-                        .attributes
-                        .get("broadcast_dimensions")
-                        .and_then(|a| a.as_int_slice())
-                    {
-                        attrs.push(onnx_attr_ints("broadcast_dimensions", dims.to_vec()));
-                    }
-                    op_type = "BroadcastInDim".to_string();
+                    let in_name = op_inputs.into_iter().next().ok_or_else(|| {
+                        anyhow!("stablehlo.broadcast_in_dim `{out_name}` missing operand")
+                    })?;
+                    emit_broadcast_in_dim_to_onnx(
+                        module,
+                        op,
+                        op_idx,
+                        in_name,
+                        out_name,
+                        out_ty,
+                        &mut used_names,
+                        &mut fresh_name,
+                        &mut initializers,
+                        &mut nodes,
+                        &mut value_infos,
+                    )?;
+                    continue;
                 }
                 other => {
                     bail!(
@@ -1975,5 +2408,210 @@ mod tests {
         assert!(tr_err.to_string().contains("import_onnx_file"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn decode_i64_initializer(graph: &OnnxGraphProto, name: &str) -> Vec<i64> {
+        let init = graph
+            .initializer
+            .iter()
+            .find(|t| t.name == name)
+            .expect("expected initializer");
+        assert_eq!(init.data_type, 7, "expected INT64 initializer");
+        init.raw_data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| i64::from_le_bytes(c))
+            .collect()
+    }
+
+    #[test]
+    fn test_export_broadcast_in_dim_lowers_to_standard_opset18() {
+        let mlir = r#"
+module @bc_full {
+  func.func @main(%x: tensor<4x2xf32>) -> tensor<2x3x4xf32> {
+    %y = stablehlo.broadcast_in_dim %x, dims = [2, 0] : (tensor<4x2xf32>) -> tensor<2x3x4xf32>
+    func.return %y : tensor<2x3x4xf32>
+  }
+}
+"#;
+        let module = parse_mlir(mlir).expect("parse bc_full");
+        let bytes = export_onnx_bytes(&module).expect("export bc_full");
+        let model = super::super::onnx_proto::decode_model_proto(&bytes).expect("decode model");
+        let graph = model.graph.expect("graph present");
+        let op_types: Vec<&str> = graph.node.iter().map(|n| n.op_type.as_str()).collect();
+        assert_eq!(op_types, vec!["Transpose", "Reshape", "Expand"]);
+        assert!(graph.node.iter().all(|n| n.domain.is_empty()));
+
+        let perm = graph.node[0]
+            .attribute
+            .iter()
+            .find(|a| a.name == "perm")
+            .expect("perm attr");
+        assert_eq!(perm.ints, vec![1, 0]);
+        assert_eq!(
+            decode_i64_initializer(&graph, &graph.node[1].input[1]),
+            vec![2, 1, 4]
+        );
+        assert_eq!(
+            decode_i64_initializer(&graph, &graph.node[2].input[1]),
+            vec![2, 3, 4]
+        );
+        // Intermediate value_infos recorded for transpose and reshape outputs
+        let vi_names: Vec<&str> = graph.value_info.iter().map(|v| v.name.as_str()).collect();
+        assert!(vi_names.contains(&graph.node[0].output[0].as_str()));
+        assert!(vi_names.contains(&graph.node[1].output[0].as_str()));
+
+        // Dynamic output shape rejected
+        let dyn_mlir = r#"
+module @bc_dyn {
+  func.func @main(%x: tensor<4xf32>) -> tensor<?x4xf32> {
+    %y = stablehlo.broadcast_in_dim %x, dims = [1] : (tensor<4xf32>) -> tensor<?x4xf32>
+    func.return %y : tensor<?x4xf32>
+  }
+}
+"#;
+        let dyn_mod = parse_mlir(dyn_mlir).expect("parse bc_dyn");
+        let err = export_onnx_bytes(&dyn_mod).expect_err("dynamic broadcast must fail");
+        assert!(err.to_string().contains("dynamic output shape"));
+    }
+
+    #[test]
+    fn test_export_rsqrt_lowers_to_sqrt_and_reciprocal() {
+        let mlir = r#"
+module @rsqrt_mod {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %y = stablehlo.rsqrt %x : tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+        let module = parse_mlir(mlir).expect("parse rsqrt");
+        let bytes = export_onnx_bytes(&module).expect("export rsqrt");
+        let model = super::super::onnx_proto::decode_model_proto(&bytes).expect("decode model");
+        let graph = model.graph.expect("graph present");
+        let op_types: Vec<&str> = graph.node.iter().map(|n| n.op_type.as_str()).collect();
+        assert_eq!(op_types, vec!["Sqrt", "Reciprocal"]);
+        let mid = &graph.node[0].output[0];
+        assert_eq!(&graph.node[1].input[0], mid);
+        assert!(graph.value_info.iter().any(|v| &v.name == mid));
+    }
+
+    #[test]
+    fn test_export_conv_reorders_pads_emits_group_dilations_and_rejects_unsupported() {
+        let mlir = r#"
+module @conv_mod {
+  func.func @main(%x: tensor<1x4x6x6xf32>, %w: tensor<4x2x3x3xf32>) -> tensor<1x4x5x9xf32> {
+    %y = stablehlo.convolution(%x, %w)
+      window = {stride = [1, 1], pad = [[1, 2], [3, 4]], rhs_dilate = [2, 3]}
+      {feature_group_count = 2 : i64}
+      : (tensor<1x4x6x6xf32>, tensor<4x2x3x3xf32>) -> tensor<1x4x5x9xf32>
+    func.return %y : tensor<1x4x5x9xf32>
+  }
+}
+"#;
+        let module = parse_mlir(mlir).expect("parse conv");
+        let bytes = export_onnx_bytes(&module).expect("export conv");
+        let model = super::super::onnx_proto::decode_model_proto(&bytes).expect("decode conv");
+        let graph = model.graph.expect("graph present");
+        assert_eq!(graph.node.len(), 1);
+        let conv = &graph.node[0];
+        assert_eq!(conv.op_type, "Conv");
+        let pads = conv
+            .attribute
+            .iter()
+            .find(|a| a.name == "pads")
+            .expect("pads attr");
+        assert_eq!(pads.ints, vec![1, 3, 2, 4]);
+        let group = conv
+            .attribute
+            .iter()
+            .find(|a| a.name == "group")
+            .expect("group attr");
+        assert_eq!(group.i, Some(2));
+        let dilations = conv
+            .attribute
+            .iter()
+            .find(|a| a.name == "dilations")
+            .expect("dilations attr");
+        assert_eq!(dilations.ints, vec![2, 3]);
+
+        // Reject lhs_dilation > 1
+        let bad_lhs = r#"
+module @conv_lhs {
+  func.func @main(%x: tensor<1x2x4x4xf32>, %w: tensor<2x2x3x3xf32>) -> tensor<1x2x5x5xf32> {
+    %y = stablehlo.convolution(%x, %w)
+      window = {stride = [1, 1], pad = [[0, 0], [0, 0]], lhs_dilate = [2, 1]}
+      : (tensor<1x2x4x4xf32>, tensor<2x2x3x3xf32>) -> tensor<1x2x5x5xf32>
+    func.return %y : tensor<1x2x5x5xf32>
+  }
+}
+"#;
+        let err = export_onnx_bytes(&parse_mlir(bad_lhs).expect("parse"))
+            .expect_err("lhs_dilation > 1 must fail");
+        assert!(err.to_string().contains("lhs_dilation"));
+
+        // Reject batch_group_count > 1
+        let bad_bg = r#"
+module @conv_bg {
+  func.func @main(%x: tensor<2x2x4x4xf32>, %w: tensor<2x2x3x3xf32>) -> tensor<1x2x2x2xf32> {
+    %y = stablehlo.convolution(%x, %w)
+      {batch_group_count = 2 : i64}
+      : (tensor<2x2x4x4xf32>, tensor<2x2x3x3xf32>) -> tensor<1x2x2x2xf32>
+    func.return %y : tensor<1x2x2x2xf32>
+  }
+}
+"#;
+        let err = export_onnx_bytes(&parse_mlir(bad_bg).expect("parse"))
+            .expect_err("batch_group_count > 1 must fail");
+        assert!(err.to_string().contains("batch_group_count"));
+    }
+
+    #[test]
+    fn test_export_gather_axis_and_validation() {
+        let mlir = r#"
+module @gather_axis1 {
+  func.func @main(%d: tensor<3x8xf32>, %i: tensor<2xi64>) -> tensor<3x2xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [0],
+      collapsed_slice_dims = [1],
+      start_index_map = [1],
+      index_vector_dim = 1,
+      slice_sizes = array<i64: 3, 1>
+      : (tensor<3x8xf32>, tensor<2xi64>) -> tensor<3x2xf32>
+    func.return %y : tensor<3x2xf32>
+  }
+}
+"#;
+        let module = parse_mlir(mlir).expect("parse gather");
+        let bytes = export_onnx_bytes(&module).expect("export gather");
+        let model = super::super::onnx_proto::decode_model_proto(&bytes).expect("decode gather");
+        let graph = model.graph.expect("graph present");
+        assert_eq!(graph.node.len(), 1);
+        assert_eq!(graph.node[0].op_type, "Gather");
+        let axis = graph.node[0]
+            .attribute
+            .iter()
+            .find(|a| a.name == "axis")
+            .expect("axis attr");
+        assert_eq!(axis.i, Some(1));
+
+        // Reject multi-axis start_index_map
+        let multi_axis = r#"
+module @gather_multi {
+  func.func @main(%d: tensor<3x8xf32>, %i: tensor<2x2xi64>) -> tensor<2xf32> {
+    %y = stablehlo.gather %d, %i,
+      start_index_map = [0, 1],
+      collapsed_slice_dims = [0, 1],
+      index_vector_dim = 1,
+      slice_sizes = array<i64: 1, 1>
+      : (tensor<3x8xf32>, tensor<2x2xi64>) -> tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#;
+        let err = export_onnx_bytes(&parse_mlir(multi_axis).expect("parse"))
+            .expect_err("multi-axis start_index_map must fail");
+        assert!(err.to_string().contains("start_index_map"));
     }
 }
