@@ -1172,10 +1172,14 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 8px;
     padding-bottom: 10px;
     margin-bottom: 10px;
     border-bottom: 1px solid var(--border);
+  }}
+  #changedOnlyBtn {{
+    white-space: nowrap;
   }}
   .sidebar-title {{
     font-size: 11px;
@@ -1712,7 +1716,9 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     <div class="sidebar-header">
       <h2 class="sidebar-title">Pass Timeline</h2>
       <button id="changedOnlyBtn" type="button" class="mini-btn" aria-pressed="false">
-        <span class="filter-dot" aria-hidden="true"></span>Changed only
+        <span class="filter-dot" aria-hidden="true"></span><span
+          id="changedOnlyLabel"
+        >Changed only</span>
       </button>
     </div>
     <div id="sidebarList"></div>
@@ -2373,6 +2379,57 @@ function formatEdgeSource(edge, nodeById) {{
   return `${{origin}} : ${{edge.tensor_type}}`;
 }}
 
+function getVisibleFrameIndices() {{
+  const indices = [];
+  for (let i = 0; i < FRAMES.length; i++) {{
+    if (!changedOnly || FRAMES[i].changed === true) {{
+      indices.push(i);
+    }}
+  }}
+  return indices;
+}}
+
+function findNearestVisibleIndex(visible, targetIdx) {{
+  if (visible.length === 0) return null;
+  if (visible.includes(targetIdx)) return targetIdx;
+  let nearestPreceding = null;
+  for (const idx of visible) {{
+    if (idx < targetIdx) {{
+      nearestPreceding = idx;
+    }} else {{
+      break;
+    }}
+  }}
+  return nearestPreceding !== null ? nearestPreceding : visible[0];
+}}
+
+function stepVisible(delta) {{
+  const visible = getVisibleFrameIndices();
+  if (visible.length === 0) return;
+  const pos = visible.indexOf(currentIdx);
+  if (pos === -1) {{
+    const snap = findNearestVisibleIndex(visible, currentIdx);
+    if (snap !== null) selectStep(snap);
+    return;
+  }}
+  const nextPos = pos + delta;
+  if (nextPos < 0 || nextPos >= visible.length) return;
+  selectStep(visible[nextPos]);
+}}
+
+function updateChangedOnlyButton() {{
+  const changedBtn = document.getElementById('changedOnlyBtn');
+  if (!changedBtn) return;
+  changedBtn.setAttribute('aria-pressed', changedOnly ? 'true' : 'false');
+  const labelEl = document.getElementById('changedOnlyLabel');
+  const changedCount = FRAMES.filter(f => f.changed === true).length;
+  const totalPasses = Math.max(0, FRAMES.length - 1);
+  const labelText = `Changed only (${{changedCount}}/${{totalPasses}})`;
+  if (labelEl) {{
+    labelEl.textContent = labelText;
+  }}
+}}
+
 function selectStep(idx) {{
   if (FRAMES.length === 0) {{
     currentIdx = 0;
@@ -2389,17 +2446,13 @@ function selectStep(idx) {{
 
 function renderSidebar() {{
   const sb = document.getElementById('sidebarList');
-  const changedBtn = document.getElementById('changedOnlyBtn');
-  if (changedBtn) {{
-    changedBtn.setAttribute('aria-pressed', changedOnly ? 'true' : 'false');
-  }}
+  updateChangedOnlyButton();
   const hadSidebarFocus = sb.contains(document.activeElement);
   sb.innerHTML = '';
   let activeBtn = null;
-  let rendered = 0;
-  FRAMES.forEach((f, idx) => {{
-    if (changedOnly && !f.changed) return;
-    rendered++;
+  const visibleIndices = getVisibleFrameIndices();
+  visibleIndices.forEach(idx => {{
+    const f = FRAMES[idx];
     const btn = document.createElement('button');
     const isActive = idx === currentIdx;
     btn.type = 'button';
@@ -2432,7 +2485,7 @@ function renderSidebar() {{
     `;
     sb.appendChild(btn);
   }});
-  if (rendered === 0 && FRAMES.length > 0) {{
+  if (visibleIndices.length === 0 && FRAMES.length > 0) {{
     const empty = document.createElement('div');
     empty.className = 'sidebar-empty';
     empty.textContent = 'No changed passes in this trace.';
@@ -2663,12 +2716,20 @@ function renderMain() {{
 
   const f = FRAMES[currentIdx];
   const total = FRAMES.length - 1;
-  const disablePrev = currentIdx <= 0;
-  const disableNext = currentIdx >= total;
+  const visible = getVisibleFrameIndices();
+  const visiblePos = visible.indexOf(currentIdx);
+  const disablePrev = visiblePos <= 0;
+  const disableNext = visiblePos === -1 || visiblePos >= visible.length - 1;
   const ind = document.getElementById('stepIndicator');
-  ind.textContent = isSingle
-    ? f.pass_name
-    : `Step ${{f.step_index}} / ${{total}}: ${{f.pass_name}}`;
+  if (isSingle) {{
+    setStatusText(ind, f.pass_name);
+  }} else if (changedOnly) {{
+    const filteredNum = visiblePos >= 0 ? visiblePos + 1 : 0;
+    const prefix = `Changed ${{filteredNum}} / ${{visible.length}}`;
+    setStatusText(ind, `${{prefix}} · Step #${{f.step_index}}: ${{f.pass_name}}`);
+  }} else {{
+    setStatusText(ind, `Step ${{f.step_index}} / ${{total}}: ${{f.pass_name}}`);
+  }}
   const applyNavState = () => {{
     prevBtn.disabled = disablePrev;
     nextBtn.disabled = disableNext;
@@ -2677,13 +2738,13 @@ function renderMain() {{
     withFocusHandoff(
       prevBtn,
       applyNavState,
-      [nextBtn, '#sidebarList .step-item.active']
+      [nextBtn, '#sidebarList .step-item.active', '#changedOnlyBtn']
     );
   }} else if (!isSingle && document.activeElement === nextBtn) {{
     withFocusHandoff(
       nextBtn,
       applyNavState,
-      [prevBtn, '#sidebarList .step-item.active']
+      [prevBtn, '#sidebarList .step-item.active', '#changedOnlyBtn']
     );
   }} else {{
     applyNavState();
@@ -2704,11 +2765,19 @@ function renderMain() {{
   renderGraph();
 }}
 
-document.getElementById('prevBtn').onclick = () => selectStep(currentIdx - 1);
-document.getElementById('nextBtn').onclick = () => selectStep(currentIdx + 1);
+document.getElementById('prevBtn').onclick = () => stepVisible(-1);
+document.getElementById('nextBtn').onclick = () => stepVisible(1);
 document.getElementById('changedOnlyBtn').onclick = () => {{
   changedOnly = !changedOnly;
+  if (changedOnly) {{
+    const visible = getVisibleFrameIndices();
+    const snapped = findNearestVisibleIndex(visible, currentIdx);
+    if (snapped !== null) {{
+      currentIdx = snapped;
+    }}
+  }}
   renderSidebar();
+  renderMain();
 }};
 document.getElementById('graphSearchInput').addEventListener('input', e => {{
   searchQuery = e.target.value || '';
@@ -2736,8 +2805,8 @@ window.addEventListener('keydown', e => {{
   if (active && (active.id === 'mlirCode' || active.closest('input, textarea, select'))) {{
     return;
   }}
-  if (e.key === 'ArrowLeft') selectStep(currentIdx - 1);
-  if (e.key === 'ArrowRight') selectStep(currentIdx + 1);
+  if (e.key === 'ArrowLeft') stepVisible(-1);
+  if (e.key === 'ArrowRight') stepVisible(1);
 }});
 
 selectStep(FRAMES.length - 1);
@@ -3244,5 +3313,33 @@ mod tests {
         ));
         let dot_esc = render_dot(&module);
         assert!(dot_esc.contains("    label=\"func.func @a\\\"<b>#c|d\\\\e f\";\n"));
+    }
+
+    #[test]
+    fn timeline_html_unifies_visible_frame_navigation_and_changed_counts() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            r#"id="changedOnlyLabel""#,
+            "function getVisibleFrameIndices()",
+            "function findNearestVisibleIndex(visible, targetIdx)",
+            "function stepVisible(delta)",
+            "function updateChangedOnlyButton()",
+            "Changed only (${changedCount}/${totalPasses})",
+            "Changed ${filteredNum} / ${visible.length}",
+            "${prefix} · Step #${f.step_index}: ${f.pass_name}",
+            "document.getElementById('prevBtn').onclick = () => stepVisible(-1);",
+            "document.getElementById('nextBtn').onclick = () => stepVisible(1);",
+            "if (e.key === 'ArrowLeft') stepVisible(-1);",
+            "if (e.key === 'ArrowRight') stepVisible(1);",
+            "No changed passes in this trace.",
+        ] {
+            assert!(html.contains(needle), "rendered HTML missing `{needle}`");
+        }
+        assert!(
+            !html.contains("selectStep(currentIdx - 1)")
+                && !html.contains("selectStep(currentIdx + 1)"),
+            "navigation controls must step via stepVisible rather than raw index arithmetic"
+        );
     }
 }
