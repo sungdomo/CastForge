@@ -1301,7 +1301,7 @@ fn export_gguf_bytes_impl(module: &Module, f32_target: Option<GgmlType>) -> Resu
                     ty: tensor.ty.clone(),
                 };
                 let f32_vals = store
-                    .resolve_f32_attr(&attr, expected_len)
+                    .try_resolve_f32_attr(&attr, expected_len)?
                     .or_else(|| tensor.as_f32_slice().map(|s| s.to_vec()))
                     .ok_or_else(|| anyhow!("Failed to resolve float tensor `{name}` for GGUF"))?;
                 let target = f32_target.unwrap_or_else(|| dtype_to_ggml_float(&tensor.ty.dtype));

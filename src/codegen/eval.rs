@@ -585,7 +585,7 @@ fn evaluate_region(
                 scale, zero_point, ..
             } = &t_ty.dtype
             {
-                let resolved = module.tensor_store.resolve_i8_attr(val_attr, res_len);
+                let resolved = module.tensor_store.try_resolve_i8_attr(val_attr, res_len)?;
                 if resolved.is_none()
                     && let Attribute::TensorRef { key, .. } = val_attr
                 {
@@ -607,7 +607,9 @@ fn evaluate_region(
                 q_env.insert(res_val, q_vals);
                 env.insert(res_val, deq);
             } else {
-                let resolved = module.tensor_store.resolve_f32_attr(val_attr, res_len);
+                let resolved = module
+                    .tensor_store
+                    .try_resolve_f32_attr(val_attr, res_len)?;
                 if resolved.is_none()
                     && let Attribute::TensorRef { key, .. } = val_attr
                 {

@@ -18,7 +18,7 @@ use crate::codegen::{
     compare_output_tensors_with_tol, compile_native_artifact, compute_workload_hash, emit_c_header,
     evaluate_function, evaluate_function_profiled, evaluate_module, format_op_profile_table,
     generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark_with_options,
-    lower_to_loop_ir, tensor_len, trace_spans_from_records, write_chrome_trace,
+    tensor_len, trace_spans_from_records, write_chrome_trace,
 };
 use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
@@ -601,7 +601,8 @@ pub fn run() -> Result<()> {
                     write_text_output(output.as_ref(), &hdr)?;
                 }
                 "loop-ir" | "loops" => {
-                    let mut loop_mod = lower_to_loop_ir(&module, &cfg);
+                    let mut loop_mod =
+                        crate::passes::loops::try_lower_to_loop_ir_nonstrict(&module, &cfg)?;
                     let mut loop_pass = OptimizeLoopIrPass {
                         fuse_loops: true,
                         vectorize: cfg.vectorize,

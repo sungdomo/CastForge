@@ -3620,3 +3620,93 @@ fn test_cli_run_profile_ops_straight_line_while_and_case() {
     assert!(case_stdout.contains("stablehlo.multiply"));
     assert!(!case_stdout.contains("stablehlo.add"));
 }
+
+#[test]
+fn test_cli_codegen_loop_ir_and_chain_surface_weight_errors() {
+    use castforge::ir::{
+        DType, Dim, GgmlBlockStorage, GgmlType, Module, TensorBacking, TensorEntry, TensorStore,
+        TensorType, export_gguf_bytes,
+    };
+
+    // 1. `castforge codegen -t loop-ir` on a truncated SafeTensors file surfaces path + I/O error
+    //    and never emits a 0.0 splat.
+    let st_path = unique_tmp_path("trunc_loop_ir", "safetensors");
+    let mut store = TensorStore::new();
+    store.insert(TensorEntry::from_f32(
+        "w",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![1.0, 2.0, 3.0, 4.0],
+    ));
+    let mut st_bytes = store.to_safetensors_bytes().expect("serialize safetensors");
+    // Keep header intact so lazy indexing succeeds, but truncate the tensor payload.
+    st_bytes.truncate(st_bytes.len() - 8);
+    fs::write(&st_path, &st_bytes).expect("write truncated safetensors");
+
+    let mlir = concat!(
+        "module @trunc_loop_ir {\n",
+        "  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %w = stablehlo.constant dense_resource<w> : tensor<4xf32>\n",
+        "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+        "    func.return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let st_s = st_path.to_str().expect("st path utf8");
+    let out = run_cli(&["codegen", "-t", "loop-ir", "--weights", st_s], Some(mlir));
+    let _ = fs::remove_file(&st_path);
+
+    assert!(
+        !out.status.success(),
+        "codegen -t loop-ir must fail on truncated external weight file"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stderr.contains(st_s),
+        "stderr missing path {st_s}: {stderr}"
+    );
+    assert!(
+        !stdout.contains("splat(0.0"),
+        "stdout must not emit 0.0 splat: {stdout}"
+    );
+
+    // 2. `castforge chain -s "import-gguf | lower-to-loops"` surfaces IQ4_XS decode error.
+    let gguf_path = unique_tmp_path("iq4_xs_loop_ir", "gguf");
+    let mut module = Module::new(Some("iq4_xs_cli".to_string()));
+    module.tensor_store.insert(TensorEntry {
+        name: "w_iq4".to_string(),
+        ty: TensorType::new(vec![Dim::Static(256)], DType::F32),
+        backing: TensorBacking::QuantizedBlocks {
+            ggml_type: GgmlType::IQ4_XS,
+            storage: GgmlBlockStorage::InMemory(vec![0u8; 136]),
+        },
+    });
+    let bytes = export_gguf_bytes(&module).expect("export IQ4_XS pass-through GGUF");
+    fs::write(&gguf_path, bytes).expect("write IQ4_XS GGUF");
+
+    let gguf_s = gguf_path.to_str().expect("gguf path utf8");
+    let chain_out = run_cli(
+        &["chain", gguf_s, "-s", "import-gguf | lower-to-loops"],
+        None,
+    );
+    let _ = fs::remove_file(&gguf_path);
+
+    assert!(
+        !chain_out.status.success(),
+        "chain import-gguf | lower-to-loops must fail on IQ4_XS tensor"
+    );
+    let chain_stderr = String::from_utf8_lossy(&chain_out.stderr);
+    let chain_stdout = String::from_utf8_lossy(&chain_out.stdout);
+    assert!(
+        chain_stderr.contains("IQ4_XS"),
+        "stderr missing IQ4_XS: {chain_stderr}"
+    );
+    assert!(
+        chain_stderr.contains("GGUF pass-through"),
+        "stderr missing pass-through guidance: {chain_stderr}"
+    );
+    assert!(
+        !chain_stdout.contains("splat(0.0"),
+        "stdout must not emit 0.0 splat: {chain_stdout}"
+    );
+}

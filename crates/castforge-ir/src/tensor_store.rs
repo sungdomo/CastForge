@@ -216,7 +216,18 @@ impl TensorEntry {
                         offset,
                         length,
                     } => {
-                        owned = TensorStore::read_external_slice(path, *offset, *length)?;
+                        owned = TensorStore::read_external_slice(path, *offset, *length).map_err(
+                            |e| {
+                                io::Error::new(
+                                    e.kind(),
+                                    format!(
+                                        "Failed to read external tensor `{}` from `{}`: {e}",
+                                        self.name,
+                                        path.display()
+                                    ),
+                                )
+                            },
+                        )?;
                         owned.as_slice()
                     }
                 };
@@ -260,7 +271,17 @@ impl TensorEntry {
                 offset,
                 length,
             } => {
-                let slice = TensorStore::read_external_slice(path, *offset, *length)?;
+                let slice =
+                    TensorStore::read_external_slice(path, *offset, *length).map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!(
+                                "Failed to read external tensor `{}` from `{}`: {e}",
+                                self.name,
+                                path.display()
+                            ),
+                        )
+                    })?;
                 TensorStore::decode_raw_bytes_to_f32(&slice, &self.ty.dtype, expected_len)
                     .ok_or_else(|| {
                         io::Error::new(
@@ -381,6 +402,58 @@ pub struct TensorStoreBudgetError {
     pub current_bytes: usize,
     pub requested_bytes: usize,
     pub max_bytes: usize,
+}
+
+/// Error returned when resolving or decoding a tensor attribute from [`TensorStore`] fails.
+#[derive(Debug, Error)]
+pub enum TensorResolveError {
+    /// Reading a lazy external file slice failed with an OS I/O error.
+    #[error(
+        "Failed to read external tensor `{key}` from `{}` (offset {offset}, length {length}): \
+         {source}",
+        path.display()
+    )]
+    ExternalIo {
+        key: String,
+        path: PathBuf,
+        offset: u64,
+        length: u64,
+        #[source]
+        source: std::io::Error,
+    },
+    /// Decoding GGML block-quantized data failed (for example, unsupported IQ/TQ f32
+    /// dequantization or truncated block payloads).
+    #[error("Failed to decode GGML tensor `{key}` ({ggml_type:?}): {message}")]
+    GgmlDecode {
+        key: String,
+        ggml_type: crate::GgmlType,
+        message: String,
+    },
+    /// Raw bytes could not be decoded into the requested element type and length.
+    #[error(
+        "Failed to decode raw tensor `{key}` ({dtype}, {actual_bytes} bytes) \
+         for {expected_len} elements: {reason}"
+    )]
+    RawDecodeMismatch {
+        key: String,
+        dtype: String,
+        expected_len: usize,
+        actual_bytes: usize,
+        reason: String,
+    },
+    /// Materializing the tensor would exceed [`MAX_INLINE_DENSE_ELEMENTS`] or the store's byte
+    /// budget (`max_bytes`).
+    #[error(
+        "Tensor `{key}` materialization ({requested_bytes} bytes, {expected_len} elements) \
+         exceeds limit ({max_bytes} bytes, max {max_elements} elements)"
+    )]
+    BudgetExceeded {
+        key: String,
+        expected_len: usize,
+        requested_bytes: usize,
+        max_bytes: usize,
+        max_elements: usize,
+    },
 }
 
 /// Result of parsing an inline MLIR `dense<...>` literal without eagerly expanding splats.
@@ -927,36 +1000,58 @@ impl TensorStore {
             .map(Cow::into_owned)
     }
     /// Resolve `f32` values from either an inline `DenseElements` literal or a `TensorRef`
-    /// (`dense_resource<key>`) stored inside this `TensorStore`.
-    pub fn resolve_f32_attr(&self, attr: &Attribute, expected_len: usize) -> Option<Vec<f32>> {
+    /// (`dense_resource<key>`) stored inside this `TensorStore`, returning a typed error if
+    /// external file I/O, GGML dequantization, raw byte decoding, or budget checks fail.
+    ///
+    /// Returns `Ok(None)` when the attribute is not a resolvable tensor literal, the `TensorRef`
+    /// key is absent from this store, or its backing is [`TensorBacking::Symbolic`].
+    pub fn try_resolve_f32_attr(
+        &self,
+        attr: &Attribute,
+        expected_len: usize,
+    ) -> Result<Option<Vec<f32>>, TensorResolveError> {
         match attr {
             Attribute::DenseElements { raw_literal, .. } => {
                 let byte_len = expected_len.saturating_mul(size_of::<f32>());
                 if byte_len > self.max_bytes {
-                    return None;
+                    return Err(TensorResolveError::BudgetExceeded {
+                        key: "<inline>".to_string(),
+                        expected_len,
+                        requested_bytes: byte_len,
+                        max_bytes: self.max_bytes,
+                        max_elements: MAX_INLINE_DENSE_ELEMENTS,
+                    });
                 }
-                parse_dense_f32_literal(raw_literal, expected_len)
+                Ok(parse_dense_f32_literal(raw_literal, expected_len))
             }
             Attribute::TensorRef { key, .. } => {
-                let entry = self.get(key)?;
+                let Some(entry) = self.get(key) else {
+                    return Ok(None);
+                };
                 match &entry.backing {
-                    TensorBacking::F32Data(vals) => Some(vals.clone()),
+                    TensorBacking::F32Data(vals) => Ok(Some(vals.clone())),
                     TensorBacking::SplatF32(val) => {
                         let byte_len = expected_len.saturating_mul(size_of::<f32>());
                         if expected_len > MAX_INLINE_DENSE_ELEMENTS || byte_len > self.max_bytes {
-                            return None;
+                            return Err(TensorResolveError::BudgetExceeded {
+                                key: key.clone(),
+                                expected_len,
+                                requested_bytes: byte_len,
+                                max_bytes: self.max_bytes,
+                                max_elements: MAX_INLINE_DENSE_ELEMENTS,
+                            });
                         }
-                        Some(vec![*val; expected_len.max(1)])
+                        Ok(Some(vec![*val; expected_len.max(1)]))
                     }
                     TensorBacking::QuantizedI8 {
                         data,
                         scale,
                         zero_point,
-                    } => Some(
+                    } => Ok(Some(
                         data.iter()
                             .map(|&q| (q as i64 - *zero_point) as f32 * *scale)
                             .collect(),
-                    ),
+                    )),
                     TensorBacking::QuantizedBlocks { ggml_type, storage } => match storage {
                         GgmlBlockStorage::InMemory(bytes) => {
                             crate::formats::gguf::decode_ggml_blocks(
@@ -964,38 +1059,95 @@ impl TensorStore {
                                 expected_len,
                                 *ggml_type,
                             )
-                            .ok()
+                            .map(Some)
+                            .map_err(|e| {
+                                TensorResolveError::GgmlDecode {
+                                    key: key.clone(),
+                                    ggml_type: *ggml_type,
+                                    message: e.to_string(),
+                                }
+                            })
                         }
                         GgmlBlockStorage::ExternalFile {
                             path,
                             offset,
                             length,
                         } => {
-                            let slice = Self::read_external_slice(path, *offset, *length).ok()?;
+                            let slice = Self::read_external_slice(path, *offset, *length).map_err(
+                                |source| TensorResolveError::ExternalIo {
+                                    key: key.clone(),
+                                    path: path.clone(),
+                                    offset: *offset,
+                                    length: *length,
+                                    source,
+                                },
+                            )?;
                             crate::formats::gguf::decode_ggml_blocks(
                                 &slice,
                                 expected_len,
                                 *ggml_type,
                             )
-                            .ok()
+                            .map(Some)
+                            .map_err(|e| {
+                                TensorResolveError::GgmlDecode {
+                                    key: key.clone(),
+                                    ggml_type: *ggml_type,
+                                    message: e.to_string(),
+                                }
+                            })
                         }
                     },
                     TensorBacking::InMemory(bytes) => {
                         Self::decode_raw_bytes_to_f32(bytes, &entry.ty.dtype, expected_len)
+                            .map(Some)
+                            .ok_or_else(|| TensorResolveError::RawDecodeMismatch {
+                                key: key.clone(),
+                                dtype: entry.ty.dtype.to_string(),
+                                expected_len,
+                                actual_bytes: bytes.len(),
+                                reason: "byte length or dtype is incompatible with f32 decoding"
+                                    .to_string(),
+                            })
                     }
                     TensorBacking::ExternalFile {
                         path,
                         offset,
                         length,
                     } => {
-                        let slice = Self::read_external_slice(path, *offset, *length).ok()?;
+                        let slice = Self::read_external_slice(path, *offset, *length).map_err(
+                            |source| TensorResolveError::ExternalIo {
+                                key: key.clone(),
+                                path: path.clone(),
+                                offset: *offset,
+                                length: *length,
+                                source,
+                            },
+                        )?;
                         Self::decode_raw_bytes_to_f32(&slice, &entry.ty.dtype, expected_len)
+                            .map(Some)
+                            .ok_or_else(|| TensorResolveError::RawDecodeMismatch {
+                                key: key.clone(),
+                                dtype: entry.ty.dtype.to_string(),
+                                expected_len,
+                                actual_bytes: slice.len(),
+                                reason: "byte length or dtype is incompatible with f32 decoding"
+                                    .to_string(),
+                            })
                     }
-                    _ => None,
+                    TensorBacking::Symbolic => Ok(None),
                 }
             }
-            _ => None,
+            _ => Ok(None),
         }
+    }
+
+    /// Resolve `f32` values from either an inline `DenseElements` literal or a `TensorRef`
+    /// (`dense_resource<key>`) stored inside this `TensorStore`.
+    ///
+    /// Thin wrapper around [`Self::try_resolve_f32_attr`] for opportunistic pass callers that
+    /// treat resolution errors as absent data.
+    pub fn resolve_f32_attr(&self, attr: &Attribute, expected_len: usize) -> Option<Vec<f32>> {
+        self.try_resolve_f32_attr(attr, expected_len).ok().flatten()
     }
 
     pub(crate) fn read_external_slice(
@@ -1118,43 +1270,122 @@ impl TensorStore {
         }
     }
 
-    /// Resolve quantized `i8` values from a `TensorRef` or `DenseElements`.
-    pub fn resolve_i8_attr(&self, attr: &Attribute, expected_len: usize) -> Option<Vec<i8>> {
+    /// Resolve quantized `i8` values from a `TensorRef` or `DenseElements`, returning a typed
+    /// error if external file I/O, raw byte length/type matching, or budget checks fail.
+    ///
+    /// Returns `Ok(None)` when the attribute is not a resolvable tensor literal, the `TensorRef`
+    /// key is absent from this store, or its backing is [`TensorBacking::Symbolic`].
+    pub fn try_resolve_i8_attr(
+        &self,
+        attr: &Attribute,
+        expected_len: usize,
+    ) -> Result<Option<Vec<i8>>, TensorResolveError> {
         match attr {
             Attribute::TensorRef { key, .. } => {
-                let entry = self.get(key)?;
+                let Some(entry) = self.get(key) else {
+                    return Ok(None);
+                };
                 match &entry.backing {
-                    TensorBacking::QuantizedI8 { data, .. } => Some(data.clone()),
+                    TensorBacking::QuantizedI8 { data, .. } => Ok(Some(data.clone())),
                     TensorBacking::SplatF32(val) => {
                         if expected_len > MAX_INLINE_DENSE_ELEMENTS || expected_len > self.max_bytes
                         {
-                            return None;
+                            return Err(TensorResolveError::BudgetExceeded {
+                                key: key.clone(),
+                                expected_len,
+                                requested_bytes: expected_len,
+                                max_bytes: self.max_bytes,
+                                max_elements: MAX_INLINE_DENSE_ELEMENTS,
+                            });
                         }
-                        Some(vec![*val as i8; expected_len.max(1)])
+                        Ok(Some(vec![*val as i8; expected_len.max(1)]))
                     }
-                    TensorBacking::InMemory(bytes) if bytes.len() == expected_len => {
-                        Some(bytes.iter().map(|&b| b as i8).collect())
+                    TensorBacking::InMemory(bytes) => {
+                        if bytes.len() == expected_len {
+                            Ok(Some(bytes.iter().map(|&b| b as i8).collect()))
+                        } else {
+                            Err(TensorResolveError::RawDecodeMismatch {
+                                key: key.clone(),
+                                dtype: entry.ty.dtype.to_string(),
+                                expected_len,
+                                actual_bytes: bytes.len(),
+                                reason: format!(
+                                    "expected {expected_len} i8 bytes, found {}",
+                                    bytes.len()
+                                ),
+                            })
+                        }
                     }
                     TensorBacking::ExternalFile {
                         path,
                         offset,
                         length,
-                    } if usize::try_from(*length).ok() == Some(expected_len) => {
-                        let bytes = Self::read_external_slice(path, *offset, *length).ok()?;
-                        Some(bytes.into_iter().map(|b| b as i8).collect())
+                    } => {
+                        if usize::try_from(*length).ok() != Some(expected_len) {
+                            return Err(TensorResolveError::RawDecodeMismatch {
+                                key: key.clone(),
+                                dtype: entry.ty.dtype.to_string(),
+                                expected_len,
+                                actual_bytes: usize::try_from(*length).unwrap_or(usize::MAX),
+                                reason: format!(
+                                    "expected {expected_len} i8 bytes, external slice length is \
+                                     {length}"
+                                ),
+                            });
+                        }
+                        let bytes = Self::read_external_slice(path, *offset, *length).map_err(
+                            |source| TensorResolveError::ExternalIo {
+                                key: key.clone(),
+                                path: path.clone(),
+                                offset: *offset,
+                                length: *length,
+                                source,
+                            },
+                        )?;
+                        Ok(Some(bytes.into_iter().map(|b| b as i8).collect()))
                     }
-                    _ => None,
+                    TensorBacking::QuantizedBlocks { ggml_type, .. } => {
+                        Err(TensorResolveError::GgmlDecode {
+                            key: key.clone(),
+                            ggml_type: *ggml_type,
+                            message: format!(
+                                "i8 resolution is not supported for GGML block type {ggml_type:?}"
+                            ),
+                        })
+                    }
+                    TensorBacking::F32Data(vals) => Err(TensorResolveError::RawDecodeMismatch {
+                        key: key.clone(),
+                        dtype: entry.ty.dtype.to_string(),
+                        expected_len,
+                        actual_bytes: vals.len().saturating_mul(size_of::<f32>()),
+                        reason: "cannot resolve F32Data tensor backing as i8".to_string(),
+                    }),
+                    TensorBacking::Symbolic => Ok(None),
                 }
             }
             Attribute::DenseElements { raw_literal, .. } => {
                 if expected_len > self.max_bytes {
-                    return None;
+                    return Err(TensorResolveError::BudgetExceeded {
+                        key: "<inline>".to_string(),
+                        expected_len,
+                        requested_bytes: expected_len,
+                        max_bytes: self.max_bytes,
+                        max_elements: MAX_INLINE_DENSE_ELEMENTS,
+                    });
                 }
-                parse_dense_f32_literal(raw_literal, expected_len)
-                    .map(|v| v.into_iter().map(|x| x as i8).collect())
+                Ok(parse_dense_f32_literal(raw_literal, expected_len)
+                    .map(|v| v.into_iter().map(|x| x as i8).collect()))
             }
-            _ => None,
+            _ => Ok(None),
         }
+    }
+
+    /// Resolve quantized `i8` values from a `TensorRef` or `DenseElements`.
+    ///
+    /// Thin wrapper around [`Self::try_resolve_i8_attr`] for opportunistic pass callers that
+    /// treat resolution errors as absent data.
+    pub fn resolve_i8_attr(&self, attr: &Attribute, expected_len: usize) -> Option<Vec<i8>> {
+        self.try_resolve_i8_attr(attr, expected_len).ok().flatten()
     }
 
     /// Serialize all in-memory tensors in `TensorStore` into the binary `.safetensors` format.
@@ -3656,6 +3887,217 @@ mod tests {
             sharded_store.get("w0").map(|e| &e.backing),
             Some(TensorBacking::ExternalFile { length: 16, .. })
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_resolve_attr_surfaces_ggml_io_mismatch_and_budget_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_try_resolve_errors_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let missing_path = dir.join("missing_weights.bin");
+        let truncated_path = dir.join("truncated_weights.bin");
+        std::fs::write(&truncated_path, [1u8, 2u8]).expect("write truncated file");
+
+        let f32_ty = TensorType::new(vec![Dim::Static(4)], DType::F32);
+        let i8_ty = TensorType::new(vec![Dim::Static(4)], DType::I8);
+        let q256_ty = TensorType::new(vec![Dim::Static(256)], DType::F32);
+
+        let mut store = TensorStore::with_max_bytes(64);
+        store.insert(TensorEntry {
+            name: "w_iq4_xs".to_string(),
+            ty: q256_ty.clone(),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: crate::GgmlType::IQ4_XS,
+                storage: GgmlBlockStorage::InMemory(vec![0u8; 136]),
+            },
+        });
+        store.insert(TensorEntry {
+            name: "w_tq1_0".to_string(),
+            ty: q256_ty.clone(),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: crate::GgmlType::TQ1_0,
+                storage: GgmlBlockStorage::InMemory(vec![0u8; 54]),
+            },
+        });
+        store.insert(TensorEntry {
+            name: "w_missing_f32".to_string(),
+            ty: f32_ty.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: missing_path.clone(),
+                offset: 0,
+                length: 16,
+            },
+        });
+        store.insert(TensorEntry {
+            name: "w_trunc_f32".to_string(),
+            ty: f32_ty.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: truncated_path.clone(),
+                offset: 0,
+                length: 16,
+            },
+        });
+        store.insert(TensorEntry {
+            name: "w_missing_i8".to_string(),
+            ty: i8_ty.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: missing_path.clone(),
+                offset: 0,
+                length: 4,
+            },
+        });
+        store.insert(TensorEntry {
+            name: "w_trunc_i8".to_string(),
+            ty: i8_ty.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: truncated_path.clone(),
+                offset: 0,
+                length: 4,
+            },
+        });
+        store.insert(TensorEntry {
+            name: "w_bad_raw".to_string(),
+            ty: f32_ty.clone(),
+            backing: TensorBacking::InMemory(vec![0u8; 3]),
+        });
+        store.insert(TensorEntry {
+            name: "w_symbolic".to_string(),
+            ty: f32_ty.clone(),
+            backing: TensorBacking::Symbolic,
+        });
+        store.insert(TensorEntry::from_splat_f32(
+            "w_big_splat",
+            q256_ty.clone(),
+            1.0,
+        ));
+
+        // 1. IQ4_XS and TQ1_0 return GgmlDecode with type name and pass-through guidance.
+        for (key, expected_ty) in [("w_iq4_xs", "IQ4_XS"), ("w_tq1_0", "TQ1_0")] {
+            let attr = Attribute::TensorRef {
+                key: key.to_string(),
+                ty: q256_ty.clone(),
+            };
+            let err = store
+                .try_resolve_f32_attr(&attr, 256)
+                .expect_err("IQ/TQ must return Err");
+            assert!(matches!(err, TensorResolveError::GgmlDecode { .. }));
+            let msg = err.to_string();
+            assert!(msg.contains(key), "missing key in: {msg}");
+            assert!(msg.contains(expected_ty), "missing GGML type in: {msg}");
+            assert!(
+                msg.contains("GGUF pass-through"),
+                "missing pass-through guidance in: {msg}"
+            );
+            assert!(store.resolve_f32_attr(&attr, 256).is_none());
+        }
+
+        // 2. Missing and truncated external files return ExternalIo with path and OS error.
+        for (key, expected_path, is_i8) in [
+            ("w_missing_f32", &missing_path, false),
+            ("w_trunc_f32", &truncated_path, false),
+            ("w_missing_i8", &missing_path, true),
+            ("w_trunc_i8", &truncated_path, true),
+        ] {
+            let attr = Attribute::TensorRef {
+                key: key.to_string(),
+                ty: if is_i8 { i8_ty.clone() } else { f32_ty.clone() },
+            };
+            let err = if is_i8 {
+                store
+                    .try_resolve_i8_attr(&attr, 4)
+                    .expect_err("broken i8 external file must fail")
+            } else {
+                store
+                    .try_resolve_f32_attr(&attr, 4)
+                    .expect_err("broken f32 external file must fail")
+            };
+            assert!(matches!(err, TensorResolveError::ExternalIo { .. }));
+            let msg = err.to_string();
+            let path_s = expected_path.display().to_string();
+            assert!(msg.contains(key), "missing key in: {msg}");
+            assert!(msg.contains(&path_s), "missing path in: {msg}");
+        }
+
+        // 3. Raw byte decode mismatch returns RawDecodeMismatch.
+        let bad_raw_attr = Attribute::TensorRef {
+            key: "w_bad_raw".to_string(),
+            ty: f32_ty.clone(),
+        };
+        assert!(matches!(
+            store.try_resolve_f32_attr(&bad_raw_attr, 4),
+            Err(TensorResolveError::RawDecodeMismatch { .. })
+        ));
+        assert!(matches!(
+            store.try_resolve_i8_attr(&bad_raw_attr, 4),
+            Err(TensorResolveError::RawDecodeMismatch { .. })
+        ));
+
+        // 4. Budget exceeded returns BudgetExceeded for both f32 and i8.
+        let big_splat_attr = Attribute::TensorRef {
+            key: "w_big_splat".to_string(),
+            ty: q256_ty,
+        };
+        assert!(matches!(
+            store.try_resolve_f32_attr(&big_splat_attr, 256),
+            Err(TensorResolveError::BudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            store.try_resolve_i8_attr(&big_splat_attr, 256),
+            Err(TensorResolveError::BudgetExceeded { .. })
+        ));
+
+        // 5. Absent key and Symbolic return Ok(None).
+        let absent_attr = Attribute::TensorRef {
+            key: "does_not_exist".to_string(),
+            ty: f32_ty.clone(),
+        };
+        assert_eq!(
+            store
+                .try_resolve_f32_attr(&absent_attr, 4)
+                .expect("absent key is Ok(None)"),
+            None
+        );
+        assert_eq!(
+            store
+                .try_resolve_i8_attr(&absent_attr, 4)
+                .expect("absent i8 key is Ok(None)"),
+            None
+        );
+        let sym_attr = Attribute::TensorRef {
+            key: "w_symbolic".to_string(),
+            ty: f32_ty,
+        };
+        assert_eq!(
+            store
+                .try_resolve_f32_attr(&sym_attr, 4)
+                .expect("symbolic is Ok(None)"),
+            None
+        );
+
+        // 6. GGUF export preserves external I/O errors when resolving float tensors for encoding.
+        let mut ext_mod = crate::Module::new(Some("ext_export".to_string()));
+        ext_mod.tensor_store.insert(TensorEntry {
+            name: "w_missing_gguf".to_string(),
+            ty: TensorType::new(vec![Dim::Static(32)], DType::F32),
+            backing: TensorBacking::ExternalFile {
+                path: missing_path.clone(),
+                offset: 0,
+                length: 128,
+            },
+        });
+        let export_err =
+            crate::formats::gguf::export_gguf_bytes_with_target(&ext_mod, crate::GgmlType::Q8_0)
+                .expect_err("GGUF export of missing external file must surface I/O error");
+        let export_msg = export_err.to_string();
+        assert!(export_msg.contains("w_missing_gguf"), "got: {export_msg}");
+        assert!(
+            export_msg.contains(&missing_path.display().to_string()),
+            "got: {export_msg}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
