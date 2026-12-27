@@ -6,7 +6,10 @@ use crate::cli::chain::{
     parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
 use crate::cli::inspect::{run_inspect, run_list_targets};
-use crate::cli::{parse_mlir_with_diagnostics, read_input_bytes, read_input_text};
+use crate::cli::{
+    parse_mlir_with_diagnostics, parse_mlir_with_diagnostics_at_offset, read_input_bytes,
+    read_input_text, split_input_chunks,
+};
 use crate::codegen::{
     CodegenTarget, GemmLoopOrder, HardwareRoofline, ModuleCostReport, OptimizeLoopIrPass,
     TargetConfig, analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
@@ -74,6 +77,8 @@ pub fn run() -> Result<()> {
             rtol,
             inputs: raw_inputs,
             input_files,
+            split_input_file,
+            output_split_marker,
         } => {
             let show_stats = stats && !quiet;
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
@@ -84,8 +89,33 @@ pub fn run() -> Result<()> {
             }
             let registry = PassRegistry::with_builtin_passes();
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
-            load_optional_weights(&mut module, weights.as_ref(), show_stats)?;
+            let split_chunks = match split_input_file.as_deref() {
+                Some(marker) => {
+                    let chunks = split_input_chunks(&src, marker)?;
+                    if chunks.len() > 1 {
+                        if save_weights.is_some() {
+                            anyhow::bail!(
+                                "--save-weights is not supported with --split-input-file when the \
+                                 input contains multiple chunks"
+                            );
+                        }
+                        if telemetry_json.is_some() {
+                            anyhow::bail!(
+                                "--telemetry-json is not supported with --split-input-file when \
+                                 the input contains multiple chunks"
+                            );
+                        }
+                        if bisect {
+                            anyhow::bail!(
+                                "--bisect is not supported with --split-input-file when the input \
+                                 contains multiple chunks"
+                            );
+                        }
+                    }
+                    Some(chunks)
+                }
+                None => None,
+            };
 
             let mut pm = if let Some(cfg_path) = config {
                 let toml_str = fs::read_to_string(&cfg_path)
@@ -147,82 +177,41 @@ pub fn run() -> Result<()> {
                 None
             };
 
-            let baseline_eval = if verify_numerics {
-                let inputs =
-                    resolve_eval_inputs(&module, None, raw_inputs.as_deref(), &input_files)?;
-                let out_before = evaluate_module(&module, &inputs)?;
-                Some((inputs, out_before))
-            } else if bisect && bisect_cmd.is_none() {
-                if raw_inputs.is_some() || !input_files.is_empty() {
-                    let inputs =
-                        resolve_eval_inputs(&module, None, raw_inputs.as_deref(), &input_files)?;
-                    let out_before = evaluate_module(&module, &inputs)?;
-                    Some((inputs, out_before))
-                } else {
-                    match generate_synthetic_inputs(&module, None).and_then(|inputs| {
-                        evaluate_module(&module, &inputs).map(|out| (inputs, out))
-                    }) {
-                        Ok(pair) => Some(pair),
-                        Err(err) => {
-                            eprintln!(
-                                "[castforge:bisect] note: skipping numeric baseline ({err}); \
-                                 bisecting pass/verifier errors only"
-                            );
-                            None
-                        }
-                    }
-                }
-            } else {
-                None
+            let opt_cfg = OptExecConfig {
+                weights: weights.as_ref(),
+                save_weights: save_weights.as_ref(),
+                print_opts,
+                verify_shapes,
+                show_stats,
+                verify_numerics,
+                bisect,
+                bisect_cmd: bisect_cmd.as_deref(),
+                atol_val,
+                rtol_val,
+                raw_inputs: raw_inputs.as_deref(),
+                input_files: &input_files,
             };
 
-            if bisect {
-                let numeric_baseline = baseline_eval
-                    .as_ref()
-                    .map(|(inputs, out)| (inputs.as_slice(), out.as_slice()));
-                run_pipeline_with_bisect_func(
-                    &registry,
-                    &mut pm,
-                    &mut module,
-                    None,
-                    numeric_baseline,
-                    atol_val,
-                    rtol_val,
-                    verify_shapes,
-                    bisect_cmd.as_deref(),
-                    show_stats,
-                )?;
-            } else {
-                let results = pm.run(&mut module)?;
-                if show_stats {
-                    log_pass_results(&registry, &results);
-                    warn_non_rewrite_tiers(&registry, &results);
-                }
-                if let Some((inputs, out_before)) = &baseline_eval {
-                    let out_after = evaluate_module(&module, inputs)?;
-                    let rep = compare_output_tensors_with_tol(
-                        out_before, &out_after, atol_val, rtol_val,
+            let output_text = if let Some(chunks) = split_chunks {
+                let mut formatted_chunks = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    let mut module = parse_mlir_with_diagnostics_at_offset(
+                        chunk.text,
+                        input.as_ref(),
+                        chunk.line_offset,
                     )?;
-                    if rep.passed {
-                        if show_stats {
-                            eprintln!(
-                                "[castforge:verify] passed: true | max_abs_diff: {:.6e} | \
-                                 max_rel_diff: {:.6e} (atol: {:.2e}, rtol: {:.2e}, \
-                                 checked {} elements)",
-                                rep.max_abs_diff,
-                                rep.max_rel_diff,
-                                rep.atol,
-                                rep.rtol,
-                                rep.num_outputs_checked
-                            );
-                        }
-                    } else {
-                        let detail = rep.format_failure();
-                        eprintln!("[castforge:verify] {detail}");
-                        anyhow::bail!("{detail}");
-                    }
+                    formatted_chunks.push(execute_opt_module(
+                        &registry,
+                        &mut pm,
+                        &mut module,
+                        &opt_cfg,
+                    )?);
                 }
-            }
+                formatted_chunks.join(&format!("{output_split_marker}\n"))
+            } else {
+                let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+                execute_opt_module(&registry, &mut pm, &mut module, &opt_cfg)?
+            };
 
             if let Some(records_lock) = telemetry_records {
                 let records = records_lock
@@ -238,27 +227,7 @@ pub fn run() -> Result<()> {
                 }
             }
 
-            if verify_shapes {
-                module.verify()?;
-                verify_all_stablehlo_shapes(&module)?;
-            }
-
-            if let Some(sw_path) = save_weights {
-                module
-                    .tensor_store
-                    .save_safetensors_file(&sw_path)
-                    .with_context(|| format!("Failed to save weights {}", sw_path.display()))?;
-                if show_stats {
-                    eprintln!(
-                        "[castforge:weights] Saved {} tensors to {}",
-                        module.tensor_store.len(),
-                        sw_path.display()
-                    );
-                }
-            }
-
-            let formatted = print_mlir_with_options(&module, print_opts);
-            write_text_output(output.as_ref(), &formatted)?;
+            write_text_output(output.as_ref(), &output_text)?;
         }
 
         Commands::Run {
@@ -275,73 +244,74 @@ pub fn run() -> Result<()> {
             rtol,
             json,
             output,
+            split_input_file,
+            output_split_marker,
         } => {
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
-            load_optional_weights(&mut module, weights.as_ref(), false)?;
-            let fn_id = resolve_target_func(&module, func.as_deref())?;
-            let inputs =
-                resolve_eval_inputs(&module, Some(fn_id), raw_inputs.as_deref(), &input_files)?;
-            let baseline = evaluate_function(&module, fn_id, &inputs)?;
-            if let Some(spec) = passes {
-                let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
-                if bisect {
-                    run_pipeline_with_bisect_func(
-                        &registry,
-                        &mut pm,
-                        &mut module,
-                        func.as_deref(),
-                        Some((&inputs, &baseline)),
-                        atol_val,
-                        rtol_val,
-                        false,
-                        bisect_cmd.as_deref(),
-                        true,
-                    )?;
-                } else {
-                    pm.run(&mut module)?;
+            let run_cfg = RunExecConfig {
+                passes: passes.as_deref(),
+                weights: weights.as_ref(),
+                func: func.as_deref(),
+                raw_inputs: raw_inputs.as_deref(),
+                input_files: &input_files,
+                bisect,
+                bisect_cmd: bisect_cmd.as_deref(),
+                atol_val,
+                rtol_val,
+                json,
+            };
+
+            if let Some(marker) = split_input_file.as_deref() {
+                let chunks = split_input_chunks(&src, marker)?;
+                if chunks.len() > 1 && bisect {
+                    anyhow::bail!(
+                        "--bisect is not supported with --split-input-file when the input \
+                         contains multiple chunks"
+                    );
                 }
-                let opt_fn_id = resolve_target_func(&module, func.as_deref())?;
-                let optimized_out = evaluate_function(&module, opt_fn_id, &inputs)?;
-                let rep =
-                    compare_output_tensors_with_tol(&baseline, &optimized_out, atol_val, rtol_val)?;
-                let text = if json {
-                    let payload = serde_json::json!({
-                        "passed": rep.passed,
-                        "max_abs_diff": rep.max_abs_diff,
-                        "max_rel_diff": rep.max_rel_diff,
-                        "tolerance": rep.tolerance,
-                        "atol": rep.atol,
-                        "rtol": rep.rtol,
-                        "outputs": optimized_out,
-                    });
-                    format!("{}\n", serde_json::to_string_pretty(&payload)?)
+                let mut text_outputs = Vec::with_capacity(chunks.len());
+                let mut json_outputs = Vec::with_capacity(chunks.len());
+                let mut first_failure: Option<String> = None;
+
+                for chunk in chunks {
+                    let mut module = parse_mlir_with_diagnostics_at_offset(
+                        chunk.text,
+                        input.as_ref(),
+                        chunk.line_offset,
+                    )?;
+                    let (chunk_out, failure) = execute_run_module(&mut module, &run_cfg)?;
+                    match chunk_out {
+                        RunChunkOutput::Text(t) => text_outputs.push(t),
+                        RunChunkOutput::Json(v) => json_outputs.push(v),
+                    }
+                    if first_failure.is_none() {
+                        first_failure = failure;
+                    }
+                }
+
+                let final_text = if json {
+                    format!("{}\n", serde_json::to_string_pretty(&json_outputs)?)
                 } else {
-                    format!(
-                        "Numerical verification: {} (max_abs_diff = {:.6e}, \
-                         max_rel_diff = {:.6e}, atol = {:.2e}, rtol = {:.2e})\n\
-                         Outputs: {optimized_out:?}\n",
-                        if rep.passed { "PASSED" } else { "FAILED" },
-                        rep.max_abs_diff,
-                        rep.max_rel_diff,
-                        rep.atol,
-                        rep.rtol
-                    )
+                    text_outputs.join(&format!("{output_split_marker}\n"))
                 };
-                write_text_output(output.as_ref(), &text)?;
-                if !rep.passed {
-                    anyhow::bail!("{}", rep.format_failure());
+                write_text_output(output.as_ref(), &final_text)?;
+                if let Some(detail) = first_failure {
+                    anyhow::bail!("{detail}");
                 }
             } else {
-                let text = if json {
-                    let payload = serde_json::json!({ "outputs": baseline });
-                    format!("{}\n", serde_json::to_string_pretty(&payload)?)
-                } else {
-                    format!("Outputs: {baseline:?}\n")
+                let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+                let (chunk_out, failure) = execute_run_module(&mut module, &run_cfg)?;
+                let text = match chunk_out {
+                    RunChunkOutput::Text(t) => t,
+                    RunChunkOutput::Json(v) => {
+                        format!("{}\n", serde_json::to_string_pretty(&v)?)
+                    }
                 };
                 write_text_output(output.as_ref(), &text)?;
+                if let Some(detail) = failure {
+                    anyhow::bail!("{detail}");
+                }
             }
         }
 
@@ -351,21 +321,40 @@ pub fn run() -> Result<()> {
             generic,
             locations,
             verify_shapes,
+            split_input_file,
+            output_split_marker,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
-            module.verify()?;
-            if verify_shapes {
-                verify_all_stablehlo_shapes(&module)?;
+            let print_opts = PrintOptions {
+                generic_form: generic,
+                print_locations: locations,
+            };
+            if let Some(marker) = split_input_file.as_deref() {
+                let chunks = split_input_chunks(&src, marker)?;
+                let mut formatted_chunks = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    let module = parse_mlir_with_diagnostics_at_offset(
+                        chunk.text,
+                        input.as_ref(),
+                        chunk.line_offset,
+                    )?;
+                    module.verify()?;
+                    if verify_shapes {
+                        verify_all_stablehlo_shapes(&module)?;
+                    }
+                    formatted_chunks.push(print_mlir_with_options(&module, print_opts));
+                }
+                let joined = formatted_chunks.join(&format!("{output_split_marker}\n"));
+                write_text_output(output.as_ref(), &joined)?;
+            } else {
+                let module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+                module.verify()?;
+                if verify_shapes {
+                    verify_all_stablehlo_shapes(&module)?;
+                }
+                let formatted = print_mlir_with_options(&module, print_opts);
+                write_text_output(output.as_ref(), &formatted)?;
             }
-            let formatted = print_mlir_with_options(
-                &module,
-                PrintOptions {
-                    generic_form: generic,
-                    print_locations: locations,
-                },
-            );
-            write_text_output(output.as_ref(), &formatted)?;
         }
 
         Commands::Viz {
@@ -2262,6 +2251,216 @@ fn format_profile_comparison(before: &ModuleCostReport, after: &ModuleCostReport
     };
 
     format!("{traffic_str} | Est. Speedup: {speedup_str}")
+}
+
+struct OptExecConfig<'a> {
+    weights: Option<&'a PathBuf>,
+    save_weights: Option<&'a PathBuf>,
+    print_opts: PrintOptions,
+    verify_shapes: bool,
+    show_stats: bool,
+    verify_numerics: bool,
+    bisect: bool,
+    bisect_cmd: Option<&'a str>,
+    atol_val: f32,
+    rtol_val: f32,
+    raw_inputs: Option<&'a str>,
+    input_files: &'a [PathBuf],
+}
+
+fn execute_opt_module(
+    registry: &PassRegistry,
+    pm: &mut PassManager,
+    module: &mut Module,
+    cfg: &OptExecConfig<'_>,
+) -> Result<String> {
+    load_optional_weights(module, cfg.weights, cfg.show_stats)?;
+
+    let baseline_eval = if cfg.verify_numerics {
+        let inputs = resolve_eval_inputs(module, None, cfg.raw_inputs, cfg.input_files)?;
+        let out_before = evaluate_module(module, &inputs)?;
+        Some((inputs, out_before))
+    } else if cfg.bisect && cfg.bisect_cmd.is_none() {
+        if cfg.raw_inputs.is_some() || !cfg.input_files.is_empty() {
+            let inputs = resolve_eval_inputs(module, None, cfg.raw_inputs, cfg.input_files)?;
+            let out_before = evaluate_module(module, &inputs)?;
+            Some((inputs, out_before))
+        } else {
+            match generate_synthetic_inputs(module, None)
+                .and_then(|inputs| evaluate_module(module, &inputs).map(|out| (inputs, out)))
+            {
+                Ok(pair) => Some(pair),
+                Err(err) => {
+                    eprintln!(
+                        "[castforge:bisect] note: skipping numeric baseline ({err}); \
+                         bisecting pass/verifier errors only"
+                    );
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    if cfg.bisect {
+        let numeric_baseline = baseline_eval
+            .as_ref()
+            .map(|(inputs, out)| (inputs.as_slice(), out.as_slice()));
+        run_pipeline_with_bisect_func(
+            registry,
+            pm,
+            module,
+            None,
+            numeric_baseline,
+            cfg.atol_val,
+            cfg.rtol_val,
+            cfg.verify_shapes,
+            cfg.bisect_cmd,
+            cfg.show_stats,
+        )?;
+    } else {
+        let results = pm.run(module)?;
+        if cfg.show_stats {
+            log_pass_results(registry, &results);
+            warn_non_rewrite_tiers(registry, &results);
+        }
+        if let Some((inputs, out_before)) = &baseline_eval {
+            let out_after = evaluate_module(module, inputs)?;
+            let rep = compare_output_tensors_with_tol(
+                out_before,
+                &out_after,
+                cfg.atol_val,
+                cfg.rtol_val,
+            )?;
+            if rep.passed {
+                if cfg.show_stats {
+                    eprintln!(
+                        "[castforge:verify] passed: true | max_abs_diff: {:.6e} | \
+                         max_rel_diff: {:.6e} (atol: {:.2e}, rtol: {:.2e}, \
+                         checked {} elements)",
+                        rep.max_abs_diff,
+                        rep.max_rel_diff,
+                        rep.atol,
+                        rep.rtol,
+                        rep.num_outputs_checked
+                    );
+                }
+            } else {
+                let detail = rep.format_failure();
+                eprintln!("[castforge:verify] {detail}");
+                anyhow::bail!("{detail}");
+            }
+        }
+    }
+
+    if cfg.verify_shapes {
+        module.verify()?;
+        verify_all_stablehlo_shapes(module)?;
+    }
+
+    if let Some(sw_path) = cfg.save_weights {
+        module
+            .tensor_store
+            .save_safetensors_file(sw_path)
+            .with_context(|| format!("Failed to save weights {}", sw_path.display()))?;
+        if cfg.show_stats {
+            eprintln!(
+                "[castforge:weights] Saved {} tensors to {}",
+                module.tensor_store.len(),
+                sw_path.display()
+            );
+        }
+    }
+
+    Ok(print_mlir_with_options(module, cfg.print_opts))
+}
+
+struct RunExecConfig<'a> {
+    passes: Option<&'a str>,
+    weights: Option<&'a PathBuf>,
+    func: Option<&'a str>,
+    raw_inputs: Option<&'a str>,
+    input_files: &'a [PathBuf],
+    bisect: bool,
+    bisect_cmd: Option<&'a str>,
+    atol_val: f32,
+    rtol_val: f32,
+    json: bool,
+}
+
+enum RunChunkOutput {
+    Text(String),
+    Json(serde_json::Value),
+}
+
+fn execute_run_module(
+    module: &mut Module,
+    cfg: &RunExecConfig<'_>,
+) -> Result<(RunChunkOutput, Option<String>)> {
+    load_optional_weights(module, cfg.weights, false)?;
+    let fn_id = resolve_target_func(module, cfg.func)?;
+    let inputs = resolve_eval_inputs(module, Some(fn_id), cfg.raw_inputs, cfg.input_files)?;
+    let baseline = evaluate_function(module, fn_id, &inputs)?;
+    if let Some(spec) = cfg.passes {
+        let registry = PassRegistry::with_builtin_passes();
+        let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
+        if cfg.bisect {
+            run_pipeline_with_bisect_func(
+                &registry,
+                &mut pm,
+                module,
+                cfg.func,
+                Some((&inputs, &baseline)),
+                cfg.atol_val,
+                cfg.rtol_val,
+                false,
+                cfg.bisect_cmd,
+                true,
+            )?;
+        } else {
+            pm.run(module)?;
+        }
+        let opt_fn_id = resolve_target_func(module, cfg.func)?;
+        let optimized_out = evaluate_function(module, opt_fn_id, &inputs)?;
+        let rep =
+            compare_output_tensors_with_tol(&baseline, &optimized_out, cfg.atol_val, cfg.rtol_val)?;
+        let chunk_out = if cfg.json {
+            RunChunkOutput::Json(serde_json::json!({
+                "passed": rep.passed,
+                "max_abs_diff": rep.max_abs_diff,
+                "max_rel_diff": rep.max_rel_diff,
+                "tolerance": rep.tolerance,
+                "atol": rep.atol,
+                "rtol": rep.rtol,
+                "outputs": optimized_out,
+            }))
+        } else {
+            RunChunkOutput::Text(format!(
+                "Numerical verification: {} (max_abs_diff = {:.6e}, \
+                 max_rel_diff = {:.6e}, atol = {:.2e}, rtol = {:.2e})\n\
+                 Outputs: {optimized_out:?}\n",
+                if rep.passed { "PASSED" } else { "FAILED" },
+                rep.max_abs_diff,
+                rep.max_rel_diff,
+                rep.atol,
+                rep.rtol
+            ))
+        };
+        let failure = if rep.passed {
+            None
+        } else {
+            Some(rep.format_failure())
+        };
+        Ok((chunk_out, failure))
+    } else {
+        let chunk_out = if cfg.json {
+            RunChunkOutput::Json(serde_json::json!({ "outputs": baseline }))
+        } else {
+            RunChunkOutput::Text(format!("Outputs: {baseline:?}\n"))
+        };
+        Ok((chunk_out, None))
+    }
 }
 
 fn verify_all_stablehlo_shapes(module: &Module) -> Result<()> {

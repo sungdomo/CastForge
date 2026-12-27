@@ -33,7 +33,27 @@ pub fn render_parse_error_with_color(
     err: &ParseError,
     use_color: bool,
 ) -> String {
-    render_span_snippet(source_name, src, err.span(), &err.message(), use_color)
+    render_parse_error_with_line_offset(source_name, src, err, use_color, 0)
+}
+
+/// Renders a [`ParseError`] against `src` with `source_name` (a file path or `<stdin>`),
+/// adding a 0-based `line_offset` to displayed line numbers while indexing `src` with chunk-local
+/// line numbers.
+pub fn render_parse_error_with_line_offset(
+    source_name: &str,
+    src: &str,
+    err: &ParseError,
+    use_color: bool,
+    line_offset: usize,
+) -> String {
+    render_span_snippet_with_line_offset(
+        source_name,
+        src,
+        err.span(),
+        &err.message(),
+        use_color,
+        line_offset,
+    )
 }
 
 /// Renders a formatted diagnostic header, numbered source line, and multi-character caret
@@ -45,7 +65,22 @@ pub fn render_span_snippet(
     message: &str,
     use_color: bool,
 ) -> String {
-    let line_no = span.line.max(1);
+    render_span_snippet_with_line_offset(source_name, src, span, message, use_color, 0)
+}
+
+/// Renders a formatted diagnostic header, numbered source line, and multi-character caret
+/// underline for `span` inside `src`, adding a 0-based `line_offset` to the displayed line
+/// number while looking up the snippet line using the chunk-local line number.
+pub fn render_span_snippet_with_line_offset(
+    source_name: &str,
+    src: &str,
+    span: Span,
+    message: &str,
+    use_color: bool,
+    line_offset: usize,
+) -> String {
+    let local_line_no = span.line.max(1);
+    let display_line_no = local_line_no.saturating_add(line_offset);
     let col_no = span.col.max(1);
 
     let (red, blue, reset) = if use_color {
@@ -57,12 +92,12 @@ pub fn render_span_snippet(
     let mut out = String::new();
     out.push_str(&format!("{red}error{reset}: {message}\n"));
 
-    let line_info = find_line_bounds(src, line_no);
-    let gutter_width = line_no.to_string().len();
+    let line_info = find_line_bounds(src, local_line_no);
+    let gutter_width = display_line_no.to_string().len();
     let pad = " ".repeat(gutter_width);
 
     out.push_str(&format!(
-        "{pad}{blue}-->{reset} {source_name}:{line_no}:{col_no}"
+        "{pad}{blue}-->{reset} {source_name}:{display_line_no}:{col_no}"
     ));
 
     let Some((line_start, line_end)) = line_info else {
@@ -78,7 +113,7 @@ pub fn render_span_snippet(
 
     out.push_str(&format!(
         "\n{pad} {blue}|{reset}\n\
-         {blue}{line_no:>width$} |{reset} {display_line}\n\
+         {blue}{display_line_no:>width$} |{reset} {display_line}\n\
          {pad} {blue}|{reset} {caret_pad}{red}{carets}{reset}",
         width = gutter_width,
     ));
@@ -285,5 +320,23 @@ mod tests {
         assert!(!should_use_color_with(true, Some(OsStr::new("1"))));
         assert!(!should_use_color_with(true, Some(OsStr::new(""))));
         assert!(should_use_color_with(true, None));
+    }
+
+    #[test]
+    fn test_render_parse_error_with_line_offset() {
+        let chunk = concat!(
+            "module @second {\n",
+            "  func.func @g(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %y = stablehlo.add %x, %x, bad_tok : tensor<4xf32>\n",
+            "    return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let err = parse_mlir(chunk).expect_err("bad_tok must fail");
+        let rendered = render_parse_error_with_line_offset("multi.mlir", chunk, &err, false, 10);
+        assert!(rendered.contains("--> multi.mlir:13:32"));
+        assert!(rendered.contains("13 |     %y = stablehlo.add %x, %x, bad_tok : tensor<4xf32>"));
+        assert!(rendered.contains("   |                                ^^^^^^^"));
+        assert!(!rendered.contains("\x1b["));
     }
 }

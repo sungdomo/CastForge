@@ -2268,3 +2268,272 @@ sys.exit(proc.returncode)
         );
     }
 }
+
+#[test]
+fn test_cli_split_input_file_parse_opt_and_run() {
+    let multi_lf = concat!(
+        "// -----\n",
+        "module @first {\n",
+        "  func.func @f(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    %0 = stablehlo.add %x, %x : tensor<2xf32>\n",
+        "    return %0 : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+        "// -----\n",
+        "module @second {\n",
+        "  func.func @g(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    %0 = stablehlo.multiply %x, %x : tensor<2xf32>\n",
+        "    return %0 : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+        "// -----\n",
+    );
+
+    let tmp_in = unique_tmp_path("split_multi", "mlir");
+    fs::write(&tmp_in, multi_lf).expect("write split input file");
+    let tmp_in_s = tmp_in.to_str().expect("tmp_in utf8");
+
+    // 1. parse with --split-input-file BEFORE positional input (verifies require_equals = true)
+    let parse_out = run_cli(&["parse", "--split-input-file", tmp_in_s], None);
+    assert!(
+        parse_out.status.success(),
+        "parse --split-input-file failed: {}",
+        String::from_utf8_lossy(&parse_out.stderr)
+    );
+    let parse_stdout = String::from_utf8_lossy(&parse_out.stdout);
+    let parse_parts: Vec<&str> = parse_stdout.split("// -----\n").collect();
+    assert_eq!(parse_parts.len(), 2, "expected 2 chunks: {parse_stdout}");
+    assert!(parse_parts[0].contains("module @first"));
+    assert!(parse_parts[1].contains("module @second"));
+
+    // 2. opt via stdin with custom input and output split markers and CRLF endings
+    let multi_crlf = multi_lf
+        .replace("// -----", "/// SPLIT")
+        .replace('\n', "\r\n");
+    let opt_out = run_cli(
+        &[
+            "opt",
+            "-p",
+            "canonicalize",
+            "-q",
+            "--split-input-file=/// SPLIT",
+            "--output-split-marker=### NEXT ###",
+        ],
+        Some(&multi_crlf),
+    );
+    assert!(
+        opt_out.status.success(),
+        "opt --split-input-file failed: {}",
+        String::from_utf8_lossy(&opt_out.stderr)
+    );
+    let opt_stdout = String::from_utf8_lossy(&opt_out.stdout);
+    let opt_parts: Vec<&str> = opt_stdout.split("### NEXT ###\n").collect();
+    assert_eq!(opt_parts.len(), 2, "expected 2 opt chunks: {opt_stdout}");
+    assert!(opt_parts[0].contains("module @first"));
+    assert!(opt_parts[1].contains("module @second"));
+
+    // 3. run in split text mode with custom output split marker
+    let run_text = run_cli(
+        &[
+            "run",
+            "--split-input-file",
+            "--output-split-marker=--- RESULT ---",
+            "--inputs",
+            "2.0,3.0",
+            tmp_in_s,
+        ],
+        None,
+    );
+    assert!(
+        run_text.status.success(),
+        "run --split-input-file failed: {}",
+        String::from_utf8_lossy(&run_text.stderr)
+    );
+    let run_stdout = String::from_utf8_lossy(&run_text.stdout);
+    let run_parts: Vec<&str> = run_stdout.split("--- RESULT ---\n").collect();
+    assert_eq!(run_parts.len(), 2, "expected 2 run chunks: {run_stdout}");
+    assert!(run_parts[0].contains("4.0") && run_parts[0].contains("6.0"));
+    assert!(run_parts[1].contains("4.0") && run_parts[1].contains("9.0"));
+
+    // 4. run --json in split mode emits a JSON array (both without and with -p)
+    let run_json = run_cli(
+        &[
+            "run",
+            "--split-input-file",
+            "--json",
+            "--inputs",
+            "2.0,3.0",
+            tmp_in_s,
+        ],
+        None,
+    );
+    assert!(
+        run_json.status.success(),
+        "run --split-input-file --json failed: {}",
+        String::from_utf8_lossy(&run_json.stderr)
+    );
+    let parsed_json: serde_json::Value =
+        serde_json::from_slice(&run_json.stdout).expect("valid JSON array");
+    let arr = parsed_json.as_array().expect("JSON array for split run");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["outputs"], serde_json::json!([[4.0, 6.0]]));
+    assert_eq!(arr[1]["outputs"], serde_json::json!([[4.0, 9.0]]));
+
+    let run_json_pass = run_cli(
+        &[
+            "run",
+            "--split-input-file",
+            "--json",
+            "-p",
+            "canonicalize",
+            "--inputs",
+            "2.0,3.0",
+            tmp_in_s,
+        ],
+        None,
+    );
+    assert!(
+        run_json_pass.status.success(),
+        "run --split-input-file --json -p failed: {}",
+        String::from_utf8_lossy(&run_json_pass.stderr)
+    );
+    let parsed_pass: serde_json::Value =
+        serde_json::from_slice(&run_json_pass.stdout).expect("valid JSON array with -p");
+    let pass_arr = parsed_pass.as_array().expect("JSON array with -p");
+    assert_eq!(pass_arr.len(), 2);
+    assert_eq!(pass_arr[0]["passed"], serde_json::json!(true));
+    assert_eq!(pass_arr[1]["passed"], serde_json::json!(true));
+
+    let _ = fs::remove_file(&tmp_in);
+}
+
+#[test]
+fn test_cli_split_input_file_error_diagnostics_and_flag_validation() {
+    let bad_multi = concat!(
+        "module @ok {\n",
+        "  func.func @f(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    return %x : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+        "// -----\n",
+        "module @broken {\n",
+        "  func.func @g(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    %y = stablehlo.add %x, %x, bogus_kw : tensor<2xf32>\n",
+        "    return %y : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let tmp_bad = unique_tmp_path("split_bad", "mlir");
+    fs::write(&tmp_bad, bad_multi).expect("write bad split input");
+    let tmp_bad_s = tmp_bad.to_str().expect("tmp_bad utf8");
+
+    // Parse error in second chunk must report original-file line 9 (not chunk-local line 3)
+    let err_out = run_cli(&["parse", "--split-input-file", tmp_bad_s], None);
+    assert!(!err_out.status.success(), "expected parse error");
+    let err_stderr = String::from_utf8_lossy(&err_out.stderr);
+    assert!(
+        err_stderr.contains(&format!("{tmp_bad_s}:9:")),
+        "expected original-file line 9 in diagnostic, got:\n{err_stderr}"
+    );
+    assert!(
+        err_stderr.contains("9 |"),
+        "expected line 9 gutter in diagnostic, got:\n{err_stderr}"
+    );
+
+    // Empty marker must be rejected across opt, parse, and run
+    for subcmd in ["opt", "parse", "run"] {
+        let out = run_cli(&[subcmd, "--split-input-file=", tmp_bad_s], None);
+        assert!(
+            !out.status.success(),
+            "{subcmd} with empty split marker must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("must not be empty"),
+            "{subcmd} empty marker error mismatch: {stderr}"
+        );
+    }
+
+    // Incompatible single-file flags rejected when split mode has multiple chunks
+    let valid_multi = concat!(
+        "module @a {\n",
+        "  func.func @f(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    return %x : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+        "// -----\n",
+        "module @b {\n",
+        "  func.func @g(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    return %x : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let tmp_valid = unique_tmp_path("split_valid_flags", "mlir");
+    fs::write(&tmp_valid, valid_multi).expect("write valid split input");
+    let tmp_valid_s = tmp_valid.to_str().expect("tmp_valid utf8");
+    let tmp_aux = unique_tmp_path("split_aux", "out");
+    let tmp_aux_s = tmp_aux.to_str().expect("tmp_aux utf8");
+
+    let save_w_out = run_cli(
+        &[
+            "opt",
+            "--split-input-file",
+            "--save-weights",
+            tmp_aux_s,
+            tmp_valid_s,
+        ],
+        None,
+    );
+    assert!(!save_w_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&save_w_out.stderr).contains("--save-weights"),
+        "expected --save-weights rejection"
+    );
+
+    let telem_out = run_cli(
+        &[
+            "opt",
+            "--split-input-file",
+            "--telemetry-json",
+            tmp_aux_s,
+            tmp_valid_s,
+        ],
+        None,
+    );
+    assert!(!telem_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&telem_out.stderr).contains("--telemetry-json"),
+        "expected --telemetry-json rejection"
+    );
+
+    let opt_bisect_out = run_cli(
+        &["opt", "--split-input-file", "--bisect", tmp_valid_s],
+        None,
+    );
+    assert!(!opt_bisect_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&opt_bisect_out.stderr).contains("--bisect"),
+        "expected opt --bisect rejection"
+    );
+
+    let run_bisect_out = run_cli(
+        &[
+            "run",
+            "--split-input-file",
+            "-p",
+            "canonicalize",
+            "--bisect",
+            tmp_valid_s,
+        ],
+        None,
+    );
+    assert!(!run_bisect_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&run_bisect_out.stderr).contains("--bisect"),
+        "expected run --bisect rejection"
+    );
+
+    let _ = fs::remove_file(&tmp_bad);
+    let _ = fs::remove_file(&tmp_valid);
+    let _ = fs::remove_file(&tmp_aux);
+}
