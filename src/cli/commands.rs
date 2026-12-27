@@ -26,10 +26,11 @@ use crate::ir::{
     verify_module_stablehlo_shapes,
 };
 use crate::passes::{
-    ComposeFunctionsPass, ExternalCmdStatus, IrPrintConfig, IrPrintingInstrumentation, Pass,
-    PassManager, PassRegistry, PassResult, PassTimingInstrumentation, PrefixCheckResult,
-    ReduceConfig, ddmin_reduce_module, format_pass_timing_table, link_modules,
-    run_external_command_on_mlir,
+    ComposeFunctionsPass, ExternalCmdStatus, InterestingnessResult, IrPrintConfig,
+    IrPrintingInstrumentation, Pass, PassManager, PassRegistry, PassResult,
+    PassTimingInstrumentation, PrefixCheckResult, ReduceConfig,
+    ddmin_reduce_module_with_diagnostics, format_pass_timing_table, link_modules,
+    run_external_command_on_mlir, run_external_command_on_mlir_with_weights,
 };
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
@@ -1165,24 +1166,48 @@ pub fn run() -> Result<()> {
             verify_shapes,
         } => {
             let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
-            load_optional_weights(&mut module, weights.as_ref(), true)?;
-            let timeout_dur = Duration::from_secs(timeout.max(1));
+            let module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+            if let Some(ref weights_path) = weights {
+                if !weights_path.exists() {
+                    anyhow::bail!("Weights file not found: {}", weights_path.display());
+                }
+                if !weights_path.is_file() {
+                    anyhow::bail!(
+                        "Weights path is not a regular file: {}",
+                        weights_path.display()
+                    );
+                }
+            }
+            let timeout_dur = Duration::from_secs(timeout);
             let cfg = ReduceConfig {
                 max_steps,
                 verify_shapes,
                 log_progress: true,
             };
-            let (reduced, _report) = ddmin_reduce_module(&module, &cfg, |cand| {
-                let status = run_external_command_on_mlir(&test, cand, timeout_dur)?;
-                if status == ExternalCmdStatus::TimedOut {
-                    eprintln!(
-                        "[castforge:reduce] warning: test command timed out after {}s",
-                        timeout_dur.as_secs()
-                    );
-                }
-                Ok(status.is_success())
-            })?;
+            let (reduced, _report) =
+                ddmin_reduce_module_with_diagnostics(&module, &cfg, |cand, is_baseline| {
+                    let cmd_out = run_external_command_on_mlir_with_weights(
+                        &test,
+                        cand,
+                        timeout_dur,
+                        weights.as_deref(),
+                    )?;
+                    if cmd_out.is_success() {
+                        return Ok(InterestingnessResult::Interesting);
+                    }
+                    if !is_baseline && cmd_out.status == ExternalCmdStatus::TimedOut {
+                        eprintln!(
+                            "[castforge:reduce] warning: test command timed out after {}s",
+                            timeout_dur.as_secs()
+                        );
+                    }
+                    let detail = if is_baseline {
+                        Some(cmd_out.format_failure_details(&test, timeout_dur))
+                    } else {
+                        None
+                    };
+                    Ok(InterestingnessResult::NotInteresting(detail))
+                })?;
             let formatted = print_mlir(&reduced);
             write_text_output(output.as_ref(), &formatted)?;
         }
@@ -1223,19 +1248,20 @@ fn run_pipeline_with_bisect_func(
             });
         }
         if let Some(cmd) = bisect_cmd {
-            let status = run_external_command_on_mlir(cmd, cand, Duration::from_secs(30))?;
-            return Ok(match status {
-                ExternalCmdStatus::Exited(0) => PrefixCheckResult::Passed,
-                ExternalCmdStatus::Exited(code) => PrefixCheckResult::Failed {
-                    reason: format!("external command `{cmd}` exited with status {code}"),
-                },
-                ExternalCmdStatus::Signal => PrefixCheckResult::Failed {
-                    reason: format!("external command `{cmd}` terminated by signal"),
-                },
-                ExternalCmdStatus::TimedOut => PrefixCheckResult::Failed {
-                    reason: format!("external command `{cmd}` timed out"),
-                },
-            });
+            let bisect_timeout = Duration::from_secs(30);
+            let cmd_out = run_external_command_on_mlir(cmd, cand, bisect_timeout)?;
+            if cmd_out.is_success() {
+                return Ok(PrefixCheckResult::Passed);
+            }
+            let mut reason = format!(
+                "external command `{cmd}` {}",
+                cmd_out.format_status(bisect_timeout)
+            );
+            if let Some(stderr) = cmd_out.stderr_excerpt() {
+                reason.push_str("; stderr: ");
+                reason.push_str(&stderr);
+            }
+            return Ok(PrefixCheckResult::Failed { reason });
         }
         if k > 0
             && let Some((inputs, out_before)) = numeric_baseline

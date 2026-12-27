@@ -54,15 +54,18 @@ pub use memory::{
     RematerializePass,
 };
 pub use normalize::{
-    BisectPassesPass, ComposeFunctionsPass, DedupFunctionsPass, ExternalCmdStatus,
-    ExtractSubgraphPass, FreezeInputsPass, HashIrPass, InlineCallsPass, InstrumentProfilingPass,
-    NormalizeIrPass, NormalizeSsaPass, OutlineKernelsPass, OutlineSubgraphsPass,
-    ParameterizeConstantsPass, PrintOpStatsPass, ReduceConfig, ReduceIrPass, ReduceReport,
-    RooflineSummary, SanitizeNumericsPass, StripAttributesPass, StripDebugInfoPass,
-    TapIntermediatesPass, TempMlirFile, UnrollCallsPass, VerifyEquivPass, VerifyIrPass,
-    VerifyShapesPass, analyze_roofline, build_reduced_block_candidate,
-    build_reduced_functions_candidate, compute_structural_hash, count_compute_ops,
-    ddmin_reduce_module, link_modules, run_external_command_on_mlir, run_external_command_on_path,
+    BisectPassesPass, ComposeFunctionsPass, DedupFunctionsPass, EXTERNAL_CMD_OUTPUT_LIMIT,
+    ExternalCmdOutput, ExternalCmdStatus, ExtractSubgraphPass, FreezeInputsPass, HashIrPass,
+    InlineCallsPass, InstrumentProfilingPass, InterestingnessResult, NormalizeIrPass,
+    NormalizeSsaPass, OutlineKernelsPass, OutlineSubgraphsPass, ParameterizeConstantsPass,
+    PrintOpStatsPass, ReduceConfig, ReduceIrPass, ReduceReport, RooflineSummary,
+    SanitizeNumericsPass, StripAttributesPass, StripDebugInfoPass, TapIntermediatesPass,
+    TempMlirFile, UnrollCallsPass, VerifyEquivPass, VerifyIrPass, VerifyShapesPass,
+    analyze_roofline, build_reduced_block_candidate, build_reduced_functions_candidate,
+    compute_structural_hash, count_compute_ops, ddmin_reduce_module,
+    ddmin_reduce_module_with_diagnostics, link_modules, run_external_command_on_mlir,
+    run_external_command_on_mlir_with_weights, run_external_command_on_path,
+    run_external_command_on_path_with_weights,
 };
 pub use quantize::{
     CalibrateQuantizePass, InsertQatStePass, LowerMixedPrecisionPass,

@@ -12,11 +12,16 @@ use crate::ir::{
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Maximum number of bytes captured per stream (stdout / stderr) from an external command.
+pub const EXTERNAL_CMD_OUTPUT_LIMIT: usize = 4096;
 
 static TEMP_MLIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -107,6 +112,137 @@ impl ExternalCmdStatus {
     }
 }
 
+/// Structured result of invoking an external shell command against a candidate MLIR file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalCmdOutput {
+    /// Exit status, signal termination, or timeout outcome.
+    pub status: ExternalCmdStatus,
+    /// POSIX signal number when `status` is [`ExternalCmdStatus::Signal`], if available.
+    pub signal: Option<i32>,
+    /// Captured standard output (bounded to [`EXTERNAL_CMD_OUTPUT_LIMIT`] bytes).
+    pub stdout: String,
+    /// Captured standard error (bounded to [`EXTERNAL_CMD_OUTPUT_LIMIT`] bytes).
+    pub stderr: String,
+    /// `true` when standard output exceeded [`EXTERNAL_CMD_OUTPUT_LIMIT`] bytes and was truncated.
+    pub stdout_truncated: bool,
+    /// `true` when standard error exceeded [`EXTERNAL_CMD_OUTPUT_LIMIT`] bytes and was truncated.
+    pub stderr_truncated: bool,
+}
+
+impl ExternalCmdOutput {
+    /// Returns `true` when the command exited cleanly with status code 0.
+    pub fn is_success(&self) -> bool {
+        self.status.is_success()
+    }
+
+    /// Formats a human-readable summary of the exit status, signal, or timeout duration.
+    pub fn format_status(&self, timeout: Duration) -> String {
+        match self.status {
+            ExternalCmdStatus::Exited(code) => format!("exited with code {code}"),
+            ExternalCmdStatus::Signal => match self.signal {
+                Some(sig) => format!("terminated by signal {sig}"),
+                None => "terminated by signal".to_string(),
+            },
+            ExternalCmdStatus::TimedOut => format!("timed out after {}s", timeout.as_secs()),
+        }
+    }
+
+    /// Returns the trimmed stderr excerpt (with a truncation marker if truncated), if non-empty.
+    pub fn stderr_excerpt(&self) -> Option<String> {
+        format_stream_excerpt(&self.stderr, self.stderr_truncated)
+    }
+
+    /// Returns the trimmed stdout excerpt (with a truncation marker if truncated), if non-empty.
+    pub fn stdout_excerpt(&self) -> Option<String> {
+        format_stream_excerpt(&self.stdout, self.stdout_truncated)
+    }
+
+    /// Formats the command, exit status, and any non-empty stderr/stdout excerpts for diagnostics.
+    pub fn format_failure_details(&self, cmd: &str, timeout: Duration) -> String {
+        let mut msg = format!("command `{cmd}` {}", self.format_status(timeout));
+        if let Some(stderr) = self.stderr_excerpt() {
+            msg.push_str("\nstderr:\n");
+            msg.push_str(&stderr);
+        }
+        if let Some(stdout) = self.stdout_excerpt() {
+            msg.push_str("\nstdout:\n");
+            msg.push_str(&stdout);
+        }
+        msg
+    }
+}
+
+fn format_stream_excerpt(raw: &str, truncated: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if truncated {
+        Some(format!("{trimmed}\n... (truncated)"))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+struct BoundedStreamBuf {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+struct BoundedPipeReader {
+    buf: Arc<Mutex<BoundedStreamBuf>>,
+    done_rx: mpsc::Receiver<()>,
+}
+
+impl BoundedPipeReader {
+    fn spawn<R: Read + Send + 'static>(reader: Option<R>, limit: usize) -> Self {
+        let buf = Arc::new(Mutex::new(BoundedStreamBuf {
+            bytes: Vec::new(),
+            truncated: false,
+        }));
+        let (done_tx, done_rx) = mpsc::channel();
+        if let Some(mut stream) = reader {
+            let buf_clone = Arc::clone(&buf);
+            let _ = thread::spawn(move || {
+                let mut chunk = [0u8; 1024];
+                let mut capped = false;
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if capped {
+                                continue;
+                            }
+                            let mut guard = buf_clone.lock().unwrap_or_else(|e| e.into_inner());
+                            let remaining = limit.saturating_sub(guard.bytes.len());
+                            if n <= remaining {
+                                guard.bytes.extend_from_slice(&chunk[..n]);
+                            } else {
+                                if remaining > 0 {
+                                    guard.bytes.extend_from_slice(&chunk[..remaining]);
+                                }
+                                guard.truncated = true;
+                                capped = true;
+                            }
+                        }
+                    }
+                }
+                let _ = done_tx.send(());
+            });
+        } else {
+            let _ = done_tx.send(());
+        }
+        Self { buf, done_rx }
+    }
+
+    fn finish(self, wait_timeout: Duration) -> (String, bool) {
+        let _ = self.done_rx.recv_timeout(wait_timeout);
+        let guard = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        let text = String::from_utf8_lossy(&guard.bytes).into_owned();
+        (text, guard.truncated)
+    }
+}
+
 /// Writes `module` to a temporary `.mlir` file, invokes `cmd` with a hard `timeout`, and deletes
 /// the temporary file on return.
 ///
@@ -118,26 +254,65 @@ pub fn run_external_command_on_mlir(
     cmd: &str,
     module: &Module,
     timeout: Duration,
-) -> Result<ExternalCmdStatus> {
-    let mlir_text = print_mlir(module);
-    let temp = TempMlirFile::create("cand", &mlir_text)?;
-    run_external_command_on_path(cmd, temp.path(), timeout)
+) -> Result<ExternalCmdOutput> {
+    run_external_command_on_mlir_with_weights(cmd, module, timeout, None)
 }
 
-/// Runs `cmd` against an existing file `path` with a hard `timeout`.
+/// Like [`run_external_command_on_mlir`], additionally exposing `weights` (when `Some`) via the
+/// `CASTFORGE_WEIGHTS` environment variable and `{weights}` placeholder substitution.
+pub fn run_external_command_on_mlir_with_weights(
+    cmd: &str,
+    module: &Module,
+    timeout: Duration,
+    weights: Option<&Path>,
+) -> Result<ExternalCmdOutput> {
+    let mlir_text = print_mlir(module);
+    let temp = TempMlirFile::create("cand", &mlir_text)?;
+    run_external_command_on_path_with_weights(cmd, temp.path(), timeout, weights)
+}
+
+/// Runs `cmd` against an existing file `path` with a hard `timeout`, capturing bounded stdout
+/// and stderr output.
 pub fn run_external_command_on_path(
     cmd: &str,
     path: &Path,
     timeout: Duration,
-) -> Result<ExternalCmdStatus> {
-    let shell_script = if cmd.contains("{}") {
-        cmd.replace("\"{}\"", "\"$1\"")
+) -> Result<ExternalCmdOutput> {
+    run_external_command_on_path_with_weights(cmd, path, timeout, None)
+}
+
+/// Runs `cmd` against an existing file `path` with a hard `timeout`, optionally forwarding
+/// `weights` via `CASTFORGE_WEIGHTS` and `{weights}` placeholder substitution.
+pub fn run_external_command_on_path_with_weights(
+    cmd: &str,
+    path: &Path,
+    timeout: Duration,
+    weights: Option<&Path>,
+) -> Result<ExternalCmdOutput> {
+    if cmd.contains("{weights}") && weights.is_none() {
+        anyhow::bail!(
+            "External command `{cmd}` references `{{weights}}` but no `-w/--weights` path \
+             was provided"
+        );
+    }
+
+    let with_weights = if cmd.contains("{weights}") {
+        cmd.replace("\"{weights}\"", "\"$CASTFORGE_WEIGHTS\"")
+            .replace("'{weights}'", "\"$CASTFORGE_WEIGHTS\"")
+            .replace("{weights}", "\"$CASTFORGE_WEIGHTS\"")
+    } else {
+        cmd.to_string()
+    };
+
+    let shell_script = if with_weights.contains("{}") {
+        with_weights
+            .replace("\"{}\"", "\"$1\"")
             .replace("'{}'", "\"$1\"")
             .replace("{}", "\"$1\"")
-    } else if cmd.contains("$1") || cmd.contains("${1}") {
-        cmd.to_string()
+    } else if with_weights.contains("$1") || with_weights.contains("${1}") {
+        with_weights
     } else {
-        format!("{cmd} \"$1\"")
+        format!("{with_weights} \"$1\"")
     };
 
     let mut command = Command::new("sh");
@@ -147,8 +322,11 @@ pub fn run_external_command_on_path(
         .arg("--")
         .arg(path)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(weights_path) = weights {
+        command.env("CASTFORGE_WEIGHTS", weights_path);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -158,17 +336,30 @@ pub fn run_external_command_on_path(
         .spawn()
         .with_context(|| format!("Failed to spawn external command `{cmd}`"))?;
 
+    let stdout_reader = BoundedPipeReader::spawn(child.stdout.take(), EXTERNAL_CMD_OUTPUT_LIMIT);
+    let stderr_reader = BoundedPipeReader::spawn(child.stderr.take(), EXTERNAL_CMD_OUTPUT_LIMIT);
+
     let deadline = Instant::now() + timeout;
     let mut poll_ms = 5u64;
-    loop {
-        if let Some(status) = child
+    let (status, signal, drain_wait) = loop {
+        if let Some(exit_status) = child
             .try_wait()
             .with_context(|| format!("Failed while waiting for `{cmd}`"))?
         {
-            return Ok(match status.code() {
-                Some(code) => ExternalCmdStatus::Exited(code),
-                None => ExternalCmdStatus::Signal,
-            });
+            let (status, signal) = match exit_status.code() {
+                Some(code) => (ExternalCmdStatus::Exited(code), None),
+                None => {
+                    #[cfg(unix)]
+                    let sig = {
+                        use std::os::unix::process::ExitStatusExt;
+                        exit_status.signal()
+                    };
+                    #[cfg(not(unix))]
+                    let sig = None;
+                    (ExternalCmdStatus::Signal, sig)
+                }
+            };
+            break (status, signal, Duration::from_millis(200));
         }
         if Instant::now() >= deadline {
             #[cfg(unix)]
@@ -183,12 +374,27 @@ pub fn run_external_command_on_path(
             }
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(ExternalCmdStatus::TimedOut);
+            break (
+                ExternalCmdStatus::TimedOut,
+                None,
+                Duration::from_millis(100),
+            );
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         thread::sleep(remaining.min(Duration::from_millis(poll_ms)));
         poll_ms = (poll_ms * 2).min(20);
-    }
+    };
+
+    let (stdout, stdout_truncated) = stdout_reader.finish(drain_wait);
+    let (stderr, stderr_truncated) = stderr_reader.finish(drain_wait);
+    Ok(ExternalCmdOutput {
+        status,
+        signal,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
 }
 
 /// Configuration for [`ddmin_reduce_module`].
@@ -649,6 +855,15 @@ where
     Ok(())
 }
 
+/// Outcome returned by an interestingness predicate with optional diagnostic context on failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterestingnessResult {
+    /// Candidate reproduces the target failure.
+    Interesting,
+    /// Candidate does not reproduce the target failure, with an optional diagnostic detail.
+    NotInteresting(Option<String>),
+}
+
 /// Iteratively reduces `initial` using `ddmin` over functions and operations, keeping only
 /// candidates that pass `verify_strict()` (and optional shape checks) and satisfy
 /// `is_interesting`.
@@ -663,6 +878,26 @@ pub fn ddmin_reduce_module<F>(
 where
     F: FnMut(&Module) -> Result<bool>,
 {
+    ddmin_reduce_module_with_diagnostics(initial, config, |cand, _is_baseline| {
+        if is_interesting(cand)? {
+            Ok(InterestingnessResult::Interesting)
+        } else {
+            Ok(InterestingnessResult::NotInteresting(None))
+        }
+    })
+}
+
+/// Like [`ddmin_reduce_module`], accepting a predicate that receives `(candidate, is_baseline)`
+/// and returns [`InterestingnessResult`] so baseline failures can surface detailed diagnostics
+/// (exit code, signal, timeout duration, and captured command output).
+pub fn ddmin_reduce_module_with_diagnostics<F>(
+    initial: &Module,
+    config: &ReduceConfig,
+    mut check_interesting: F,
+) -> Result<(Module, ReduceReport)>
+where
+    F: FnMut(&Module, bool) -> Result<InterestingnessResult>,
+{
     let initial_ops = count_compute_ops(initial);
     let initial_functions = initial.functions().len();
 
@@ -673,11 +908,17 @@ where
         );
     }
 
-    if !is_interesting(initial)? {
-        anyhow::bail!(
-            "Initial module does not reproduce the failure (interestingness test returned \
-             non-zero or timed out)"
-        );
+    match check_interesting(initial, true)? {
+        InterestingnessResult::Interesting => {}
+        InterestingnessResult::NotInteresting(Some(detail)) => {
+            anyhow::bail!("Initial module does not reproduce the failure: {detail}");
+        }
+        InterestingnessResult::NotInteresting(None) => {
+            anyhow::bail!(
+                "Initial module does not reproduce the failure (interestingness test returned \
+                 non-zero or timed out)"
+            );
+        }
     }
 
     let mut current = initial.clone();
@@ -703,7 +944,10 @@ where
                     return Ok(None);
                 };
                 *steps += 1;
-                if is_interesting(&cand)? {
+                if matches!(
+                    check_interesting(&cand, false)?,
+                    InterestingnessResult::Interesting
+                ) {
                     let old_funcs = current.functions().len();
                     let new_funcs = cand.functions().len();
                     let new_ops = count_compute_ops(&cand);
@@ -771,7 +1015,10 @@ where
                         return Ok(None);
                     };
                     *steps += 1;
-                    if is_interesting(&cand)? {
+                    if matches!(
+                        check_interesting(&cand, false)?,
+                        InterestingnessResult::Interesting
+                    ) {
                         let old_total = count_compute_ops(&current);
                         let new_total = count_compute_ops(&cand);
                         current = cand;
