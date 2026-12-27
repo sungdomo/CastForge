@@ -3036,6 +3036,89 @@ fn test_cli_tuning_db_resume_and_downstream_consumption() {
 }
 
 #[test]
+fn test_cli_tuning_db_roofline_fallback_warning_and_chain_inference() {
+    let mlir_path = unique_tmp_path("tuning_rf_matmul", "mlir");
+    let db_path = unique_tmp_path("tuning_rf_records", "jsonl");
+    let mlir_src = concat!(
+        "module @m {\n",
+        "  func.func @forward(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>) -> tensor<4x4xf32> {\n",
+        "    %c = stablehlo.dot_general %a, %b : ",
+        "(tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>\n",
+        "    func.return %c : tensor<4x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    fs::write(&mlir_path, mlir_src).expect("write mlir");
+
+    let module = castforge::ir::parse_mlir(mlir_src).expect("parse mlir");
+    let hash = castforge::codegen::compute_workload_hash(&module);
+    let neon_rec = castforge::codegen::TuningRecord {
+        schema_version: castforge::codegen::TUNING_RECORD_SCHEMA_VERSION,
+        workload_hash: hash.clone(),
+        target: castforge::codegen::CodegenTarget::C,
+        roofline: castforge::codegen::HardwareRoofline::for_arch("aarch64-neon"),
+        config: castforge::codegen::TargetConfig {
+            loop_order: castforge::codegen::GemmLoopOrder::Nkm,
+            ..castforge::codegen::TargetConfig::default()
+        },
+        min_latency_ns: Some(8.0),
+        avg_latency_ns: Some(9.0),
+        status: castforge::codegen::AutotuneCandidateStatus::JitVerified,
+        recorded_at_unix_s: 1_700_000_000,
+    };
+    castforge::codegen::TuningDatabase::append_record_to_path(&db_path, &neon_rec)
+        .expect("write neon record");
+
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+    let db_s = db_path.to_str().expect("db utf8");
+
+    // Cross-arch codegen with --autotune misses aarch64-neon record, warns on stderr, keeps stdout
+    // clean.
+    let fb = run_cli(
+        &[
+            "codegen",
+            mlir_s,
+            "--target",
+            "c",
+            "--arch",
+            "x86_64-avx512",
+            "--tuning-records",
+            db_s,
+            "--autotune",
+        ],
+        None,
+    );
+    assert!(
+        fb.status.success(),
+        "codegen fallback failed: {}",
+        String::from_utf8_lossy(&fb.stderr)
+    );
+    let fb_stderr = String::from_utf8_lossy(&fb.stderr);
+    let fb_stdout = String::from_utf8_lossy(&fb.stdout);
+    assert!(fb_stderr.contains("[castforge:warn]"), "{fb_stderr}");
+    assert!(fb_stderr.contains(&hash), "{fb_stderr}");
+    assert!(fb_stderr.contains("target=c"), "{fb_stderr}");
+    assert!(fb_stderr.contains("2048.0 GFLOP/s"), "{fb_stderr}");
+    assert!(!fb_stdout.contains("[castforge:warn]"), "{fb_stdout}");
+    assert!(fb_stdout.contains("void forward("), "{fb_stdout}");
+
+    // Chain infers target=c from downstream codegen-c and honors arch=aarch64-neon roofline.
+    let chain_spec =
+        format!("autotune-schedule(arch=aarch64-neon,tuning_records={db_s}) | codegen-c");
+    let chain_out = run_cli(&["chain", mlir_s, "-s", &chain_spec], None);
+    assert!(
+        chain_out.status.success(),
+        "chain with inferred C target failed: {}",
+        String::from_utf8_lossy(&chain_out.stderr)
+    );
+    let chain_code = String::from_utf8_lossy(&chain_out.stdout);
+    assert!(chain_code.contains("void forward("), "{chain_code}");
+
+    let _ = fs::remove_file(&mlir_path);
+    let _ = fs::remove_file(&db_path);
+}
+
+#[test]
 fn test_cli_opt_failure_flushing_and_ir_print_diagnostics() {
     let sample_mlir = r#"
 module @diag_test {

@@ -11,10 +11,10 @@ use crate::cli::{
     read_input_text, split_input_chunks,
 };
 use crate::codegen::{
-    CodegenTarget, GemmLoopOrder, HardwareRoofline, JitBenchmarkOptions, JitBenchmarkResult,
-    ModuleCostReport, NativeCompileOptions, NativeEmitFormat, OpProfiler, OptimizeLoopIrPass,
-    TargetConfig, TuningDatabase, analyze_module_cost_with_roofline, apply_schedule_to_module,
-    autotune_module, autotune_module_jit_with_fallback, build_memory_plan,
+    CodegenTarget, GemmLoopOrder, HardwareRoofline, JitAutotuneOptions, JitBenchmarkOptions,
+    JitBenchmarkResult, ModuleCostReport, NativeCompileOptions, NativeEmitFormat, OpProfiler,
+    OptimizeLoopIrPass, TargetConfig, TuningDatabase, analyze_module_cost_with_roofline,
+    apply_schedule_to_module, autotune_module, autotune_module_jit_with_options, build_memory_plan,
     compare_output_tensors_with_tol, compile_native_artifact, compute_workload_hash, emit_c_header,
     evaluate_function, evaluate_function_profiled, evaluate_module, format_op_profile_table,
     generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark_with_options,
@@ -893,6 +893,7 @@ pub fn run() -> Result<()> {
             bench_jit,
             target,
             tuning_db,
+            cache_compile_failures,
             allow_analytical_fallback,
             arch,
             json,
@@ -922,13 +923,16 @@ pub fn run() -> Result<()> {
                 pm.run(&mut module)?;
             }
             let report = if let Some(jit_target) = jit_target {
-                autotune_module_jit_with_fallback(
+                autotune_module_jit_with_options(
                     &module,
                     &roofline,
-                    top_k,
-                    allow_analytical_fallback,
-                    jit_target,
-                    tuning_db.as_deref(),
+                    &JitAutotuneOptions {
+                        top_k_empirically: top_k,
+                        allow_analytical_fallback,
+                        target: jit_target,
+                        tuning_db_path: tuning_db.as_deref(),
+                        cache_compile_failures,
+                    },
                 )?
             } else {
                 autotune_module(&module, &roofline)
@@ -2608,23 +2612,56 @@ fn resolve_schedule_from_records_or_autotune(
     fallback_to_autotune: bool,
     arch: Option<&str>,
 ) -> Result<()> {
+    resolve_schedule_from_records_or_autotune_with_warn(
+        module,
+        cfg,
+        records_path,
+        target,
+        fallback_to_autotune,
+        arch,
+        std::io::stderr(),
+    )
+}
+
+fn resolve_schedule_from_records_or_autotune_with_warn<W: Write>(
+    module: &Module,
+    cfg: &mut TargetConfig,
+    records_path: &Path,
+    target: CodegenTarget,
+    fallback_to_autotune: bool,
+    arch: Option<&str>,
+    mut warn_out: W,
+) -> Result<()> {
     let db = TuningDatabase::load_from_path(records_path)?;
     let workload_hash = compute_workload_hash(module);
-    if let Some(best_cfg) = db.best_verified_config(&workload_hash, target) {
+    let roofline = build_roofline(arch, None, None)?;
+    if let Some(best_cfg) = db.best_verified_config(&workload_hash, target, &roofline) {
         apply_tuned_config_preserving_arch(cfg, best_cfg, arch.is_some());
         return Ok(());
     }
     if fallback_to_autotune {
-        let roofline = build_roofline(arch, None, None)?;
+        let _ = writeln!(
+            warn_out,
+            "[castforge:warn] No JitVerified tuning record found in {} for \
+             workload_hash={workload_hash}, target={}, roofline=({:.1} GFLOP/s, {:.1} GB/s); \
+             falling back to analytical autotune",
+            records_path.display(),
+            target.as_str(),
+            roofline.peak_gflops,
+            roofline.peak_bandwidth_gbps,
+        );
         let report = autotune_module(module, &roofline);
         apply_tuned_config_preserving_arch(cfg, report.best.config, arch.is_some());
         return Ok(());
     }
     anyhow::bail!(
-        "No JitVerified tuning record found in {} for workload_hash={workload_hash} and \
-         target={} (pass --autotune to fall back to analytical schedule search)",
+        "No JitVerified tuning record found in {} for workload_hash={workload_hash}, \
+         target={}, roofline=({:.1} GFLOP/s, {:.1} GB/s) \
+         (pass --autotune to fall back to analytical schedule search)",
         records_path.display(),
-        target.as_str()
+        target.as_str(),
+        roofline.peak_gflops,
+        roofline.peak_bandwidth_gbps,
     );
 }
 
@@ -3412,6 +3449,108 @@ mod tests {
             module.tensor_store.get("w").map(|e| &e.backing),
             Some(TensorBacking::ExternalFile { length: 16, .. })
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_schedule_from_records_warns_on_fallback_and_isolates_roofline() {
+        use super::resolve_schedule_from_records_or_autotune_with_warn;
+        use crate::codegen::{
+            AutotuneCandidateStatus, CodegenTarget, GemmLoopOrder, HardwareRoofline,
+            TUNING_RECORD_SCHEMA_VERSION, TargetConfig, TuningDatabase, TuningRecord,
+            compute_workload_hash,
+        };
+        use crate::ir::parse_mlir;
+
+        let mlir_src = concat!(
+            "module @m {\n",
+            "  func.func @forward(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>) -> tensor<4x4xf32> {\n",
+            "    %c = stablehlo.dot_general %a, %b : ",
+            "(tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>\n",
+            "    func.return %c : tensor<4x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = parse_mlir(mlir_src).expect("parse mlir");
+        let hash = compute_workload_hash(&module);
+        let dir = make_test_dir("resolve_records_warn");
+        let db_path = dir.join("records.jsonl");
+
+        let neon_rf = HardwareRoofline::for_arch("aarch64-neon");
+        let neon_cfg = TargetConfig {
+            loop_order: GemmLoopOrder::Nkm,
+            ..TargetConfig::default()
+        };
+        let rec = TuningRecord {
+            schema_version: TUNING_RECORD_SCHEMA_VERSION,
+            workload_hash: hash.clone(),
+            target: CodegenTarget::C,
+            roofline: neon_rf,
+            config: neon_cfg,
+            min_latency_ns: Some(11.0),
+            avg_latency_ns: Some(12.0),
+            status: AutotuneCandidateStatus::JitVerified,
+            recorded_at_unix_s: 1_700_000_000,
+        };
+        TuningDatabase::append_record_to_path(&db_path, &rec).expect("append neon record");
+
+        // Matching arch hits cache with no warning.
+        let mut hit_cfg = TargetConfig::for_arch("aarch64-neon");
+        let mut hit_warn = Vec::new();
+        resolve_schedule_from_records_or_autotune_with_warn(
+            &module,
+            &mut hit_cfg,
+            &db_path,
+            CodegenTarget::C,
+            true,
+            Some("aarch64-neon"),
+            &mut hit_warn,
+        )
+        .expect("matching roofline hits");
+        assert!(hit_warn.is_empty(), "cache hit should not warn");
+        assert_eq!(hit_cfg.loop_order, GemmLoopOrder::Nkm);
+
+        // Different arch (x86_64-avx512) misses and errors with DB path, hash, target, roofline.
+        let mut miss_cfg = TargetConfig::for_arch("x86_64-avx512");
+        let mut miss_warn = Vec::new();
+        let err = resolve_schedule_from_records_or_autotune_with_warn(
+            &module,
+            &mut miss_cfg,
+            &db_path,
+            CodegenTarget::C,
+            false,
+            Some("x86_64-avx512"),
+            &mut miss_warn,
+        )
+        .expect_err("different roofline without fallback must error");
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("records.jsonl"), "{err_msg}");
+        assert!(err_msg.contains(&hash), "{err_msg}");
+        assert!(err_msg.contains("target=c"), "{err_msg}");
+        assert!(err_msg.contains("2048.0 GFLOP/s"), "{err_msg}");
+        assert!(err_msg.contains("200.0 GB/s"), "{err_msg}");
+
+        // With fallback_to_autotune=true, emits [castforge:warn] containing all diagnostic fields.
+        let mut fb_cfg = TargetConfig::for_arch("x86_64-avx512");
+        let mut fb_warn = Vec::new();
+        resolve_schedule_from_records_or_autotune_with_warn(
+            &module,
+            &mut fb_cfg,
+            &db_path,
+            CodegenTarget::C,
+            true,
+            Some("x86_64-avx512"),
+            &mut fb_warn,
+        )
+        .expect("fallback succeeds");
+        let warn_str = String::from_utf8(fb_warn).expect("utf8 warning");
+        assert!(warn_str.contains("[castforge:warn]"), "{warn_str}");
+        assert!(warn_str.contains("records.jsonl"), "{warn_str}");
+        assert!(warn_str.contains(&hash), "{warn_str}");
+        assert!(warn_str.contains("target=c"), "{warn_str}");
+        assert!(warn_str.contains("2048.0 GFLOP/s"), "{warn_str}");
+        assert!(warn_str.contains("200.0 GB/s"), "{warn_str}");
 
         let _ = fs::remove_dir_all(&dir);
     }
