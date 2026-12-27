@@ -4,8 +4,8 @@
 use super::epilogue::{try_fuse_dequant_at_op, try_fuse_epilogue_at_op};
 
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, Location, MAX_INLINE_DENSE_ELEMENTS, Module, OpId, OpName,
-    TensorType, Type, ValueDef, ValueId, format_dense_f32_literal,
+    Attribute, BlockId, DType, Dim, INLINE_WEIGHT_PROMOTION_THRESHOLD, Location, Module, OpId,
+    OpName, TensorType, Type, ValueDef, ValueId, format_dense_f32_literal,
 };
 use crate::passes::{DeadCodeEliminationPass, Pass, PassResult};
 use crate::stablehlo::StableHloOp;
@@ -372,7 +372,7 @@ pub(crate) fn emit_horizontal_dot_group(
         let Some(fused_bytes) = fused_elems.checked_mul(std::mem::size_of::<f32>()) else {
             return (0, 0);
         };
-        if (any_ref || fused_elems > MAX_INLINE_DENSE_ELEMENTS)
+        if (any_ref || fused_elems > INLINE_WEIGHT_PROMOTION_THRESHOLD)
             && fused_bytes > module.tensor_store.remaining_bytes()
         {
             return (0, 0);
@@ -405,7 +405,7 @@ pub(crate) fn emit_horizontal_dot_group(
     };
 
     let mut w_attrs = IndexMap::new();
-    let w_val_attr = if any_tensor_ref || fused_w.len() > MAX_INLINE_DENSE_ELEMENTS {
+    let w_val_attr = if any_tensor_ref || fused_w.len() > INLINE_WEIGHT_PROMOTION_THRESHOLD {
         match module.tensor_store.insert_f32_tensor_ref(
             "fused_horiz_w",
             w_fused_ty.clone(),

@@ -952,3 +952,201 @@ module @horiz_pack_tensorstore {
         assert!(!code.is_empty());
     }
 }
+
+#[test]
+fn test_o3_promotes_transformed_weights_above_threshold_to_tensor_ref() {
+    use castforge::ir::{
+        Attribute, DType, Dim, INLINE_WEIGHT_PROMOTION_THRESHOLD, TensorBacking, TensorEntry,
+        TensorType, format_dense_f32_literal,
+    };
+
+    assert_eq!(INLINE_WEIGHT_PROMOTION_THRESHOLD, 64);
+
+    let make_matrix_lit = |rows: usize, cols: usize, seed: usize| -> String {
+        let vals: Vec<f32> = (0..(rows * cols))
+            .map(|i| (((i * 7 + seed * 13 + 3) % 19) as f32 - 9.0) * 0.125)
+            .collect();
+        let shape = vec![Dim::Static(rows as i64), Dim::Static(cols as i64)];
+        format_dense_f32_literal(&vals, &shape)
+    };
+
+    let registry = PassRegistry::with_builtin_passes();
+
+    // 1. Weights whose transformed size exceeds 64 elements (8x5 + 8x5 -> 8x10 = 80 elems,
+    //    plus standalone 10x7 = 70 elems) must be promoted to binary TensorRef entries by O3.
+    let w1_large = make_matrix_lit(8, 5, 1);
+    let w2_large = make_matrix_lit(8, 5, 2);
+    let w3_large = make_matrix_lit(10, 7, 3);
+    let large_src = format!(
+        r#"
+module @o3_promote_large {{
+  func.func @forward(%x: tensor<2x8xf32>) -> tensor<2x7xf32> {{
+    %w1 = stablehlo.constant dense<{w1_large}> : tensor<8x5xf32>
+    %w2 = stablehlo.constant dense<{w2_large}> : tensor<8x5xf32>
+    %w3 = stablehlo.constant dense<{w3_large}> : tensor<10x7xf32>
+    %y1 = stablehlo.dot_general %x, %w1, contracting_dims = [1] x [0]
+      : (tensor<2x8xf32>, tensor<8x5xf32>) -> tensor<2x5xf32>
+    %y2 = stablehlo.dot_general %x, %w2, contracting_dims = [1] x [0]
+      : (tensor<2x8xf32>, tensor<8x5xf32>) -> tensor<2x5xf32>
+    %cat = stablehlo.concatenate %y1, %y2 {{dimension = 1}}
+      : (tensor<2x5xf32>, tensor<2x5xf32>) -> tensor<2x10xf32>
+    %out = stablehlo.dot_general %cat, %w3, contracting_dims = [1] x [0]
+      : (tensor<2x10xf32>, tensor<10x7xf32>) -> tensor<2x7xf32>
+    func.return %out : tensor<2x7xf32>
+  }}
+}}
+"#
+    );
+    let large_before = parse_mlir(&large_src).expect("parse large inline module");
+    let mut large_opt = large_before.clone();
+    let mut pm_o3 = PassManager::from_pipeline_str(&registry, "O3").expect("O3 pm");
+    pm_o3.run(&mut large_opt).expect("run O3 on large module");
+
+    let mut promoted_count = 0usize;
+    for op_id in large_opt.live_ops() {
+        let op = &large_opt.ops[op_id];
+        if !op.is_op("stablehlo", "constant") {
+            continue;
+        }
+        let elems = large_opt.values[op.results[0]]
+            .ty
+            .as_tensor()
+            .and_then(|t| t.num_elements())
+            .unwrap_or(0) as usize;
+        if elems > INLINE_WEIGHT_PROMOTION_THRESHOLD {
+            match op.attributes.get("value") {
+                Some(Attribute::TensorRef { key, .. }) => {
+                    let entry = large_opt
+                        .tensor_store
+                        .get(key)
+                        .expect("promoted TensorRef key must exist in TensorStore");
+                    assert!(
+                        matches!(entry.backing, TensorBacking::F32Data(_)),
+                        "expected F32Data backing for promoted key `{key}`"
+                    );
+                    promoted_count += 1;
+                }
+                other => panic!(
+                    "expected Attribute::TensorRef for transformed {elems}-element weight, \
+                     got {other:?}"
+                ),
+            }
+        }
+    }
+    assert!(
+        promoted_count >= 2,
+        "expected at least 2 promoted weights (> 64 elems), got {promoted_count}"
+    );
+    let large_printed = print_mlir(&large_opt);
+    assert!(
+        large_printed.contains("dense_resource<"),
+        "O3 must emit dense_resource<...> for > 64-element weights:\n{large_printed}"
+    );
+    let large_rep =
+        verify_module_numerics(&large_before, &large_opt, 1e-5).expect("verify large numerics");
+    assert!(
+        large_rep.passed,
+        "large O3 max_abs_diff = {}",
+        large_rep.max_abs_diff
+    );
+    for target in [CodegenTarget::Rust, CodegenTarget::C, CodegenTarget::Wgsl] {
+        let code = generate_code(&large_opt, target).expect("codegen large O3");
+        assert!(!code.is_empty());
+    }
+
+    // 2. Weights at or below 64 elements (8x4 + 8x4 -> 8x8 = 64 elems) stay inline DenseElements
+    //    so printed MLIR remains self-contained without sidecar weights.
+    let w1_small = make_matrix_lit(8, 4, 4);
+    let w2_small = make_matrix_lit(8, 4, 5);
+    let small_src = format!(
+        r#"
+module @o3_keep_inline_64 {{
+  func.func @forward(%x: tensor<2x8xf32>) -> tensor<2x8xf32> {{
+    %w1 = stablehlo.constant dense<{w1_small}> : tensor<8x4xf32>
+    %w2 = stablehlo.constant dense<{w2_small}> : tensor<8x4xf32>
+    %y1 = stablehlo.dot_general %x, %w1, contracting_dims = [1] x [0]
+      : (tensor<2x8xf32>, tensor<8x4xf32>) -> tensor<2x4xf32>
+    %y2 = stablehlo.dot_general %x, %w2, contracting_dims = [1] x [0]
+      : (tensor<2x8xf32>, tensor<8x4xf32>) -> tensor<2x4xf32>
+    %out = stablehlo.concatenate %y1, %y2 {{dimension = 1}}
+      : (tensor<2x4xf32>, tensor<2x4xf32>) -> tensor<2x8xf32>
+    func.return %out : tensor<2x8xf32>
+  }}
+}}
+"#
+    );
+    let small_before = parse_mlir(&small_src).expect("parse 64-elem inline module");
+    let mut small_opt = small_before.clone();
+    pm_o3.run(&mut small_opt).expect("run O3 on 64-elem module");
+    let small_printed = print_mlir(&small_opt);
+    assert!(
+        !small_printed.contains("dense_resource<"),
+        "<= 64-element inline weights must stay inline:\n{small_printed}"
+    );
+    let small_reparsed = parse_mlir(&small_printed).expect("reparse 64-elem inline MLIR");
+    let small_rep = verify_module_numerics(&small_before, &small_reparsed, 1e-5)
+        .expect("verify 64-elem inline numerics");
+    assert!(
+        small_rep.passed,
+        "small O3 max_abs_diff = {}",
+        small_rep.max_abs_diff
+    );
+
+    // 3. Respect TensorStore byte budget cleanly when remaining_bytes() is too small.
+    let mut budget_opt = large_before.clone();
+    let initial_bytes = budget_opt.tensor_store.materialized_bytes();
+    budget_opt.tensor_store.set_max_bytes(initial_bytes + 16);
+    pm_o3
+        .run(&mut budget_opt)
+        .expect("O3 must not fail when TensorStore budget is tight");
+    assert!(
+        budget_opt.tensor_store.materialized_bytes() <= initial_bytes + 16,
+        "TensorStore exceeded max_bytes: {} > {}",
+        budget_opt.tensor_store.materialized_bytes(),
+        initial_bytes + 16
+    );
+    let budget_rep = verify_module_numerics(&large_before, &budget_opt, 1e-5)
+        .expect("verify budget-limited numerics");
+    assert!(
+        budget_rep.passed,
+        "budget-limited O3 max_abs_diff = {}",
+        budget_rep.max_abs_diff
+    );
+
+    // 4. Shared TensorRef key across two constants is not overwritten in place while ref_count > 1.
+    let shared_src = r#"
+module @shared_ref_pack {
+  func.func @forward(%x: tensor<2x8xf32>, %z: tensor<2x8xf32>) -> tensor<2x9xf32> {
+    %w1 = stablehlo.constant dense_resource<shared_w> : tensor<8x9xf32>
+    %w2 = stablehlo.constant dense_resource<shared_w> : tensor<8x9xf32>
+    %y1 = stablehlo.dot_general %x, %w1, contracting_dims = [1] x [0]
+      : (tensor<2x8xf32>, tensor<8x9xf32>) -> tensor<2x9xf32>
+    %y2 = stablehlo.dot_general %z, %w2, contracting_dims = [1] x [0]
+      : (tensor<2x8xf32>, tensor<8x9xf32>) -> tensor<2x9xf32>
+    %out = stablehlo.add %y1, %y2 : tensor<2x9xf32>
+    func.return %out : tensor<2x9xf32>
+  }
+}
+"#;
+    let mut shared_before = parse_mlir(shared_src).expect("parse shared ref module");
+    let shared_vals: Vec<f32> = (0..72)
+        .map(|i| ((i * 5 + 1) % 17) as f32 * 0.1 - 0.8)
+        .collect();
+    shared_before.tensor_store.insert(TensorEntry::from_f32(
+        "shared_w",
+        TensorType::new(vec![Dim::Static(8), Dim::Static(9)], DType::F32),
+        shared_vals,
+    ));
+    let mut shared_opt = shared_before.clone();
+    let mut pm_pack =
+        PassManager::from_pipeline_str(&registry, "fold-weights(mode=pack)").expect("pack pm");
+    let pack_res = pm_pack.run(&mut shared_opt).expect("run pack on shared");
+    assert!(pack_res[0].changed);
+    let shared_rep = verify_module_numerics(&shared_before, &shared_opt, 1e-5)
+        .expect("verify shared ref pack numerics");
+    assert!(
+        shared_rep.passed,
+        "shared ref pack max_abs_diff = {}",
+        shared_rep.max_abs_diff
+    );
+}

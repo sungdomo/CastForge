@@ -306,6 +306,11 @@ pub fn f32_to_bf16_bits(val: f32) -> u16 {
 /// Maximum number of elements allowed when materializing an inline dense literal.
 pub const MAX_INLINE_DENSE_ELEMENTS: usize = 16_777_216;
 
+/// Element-count threshold above which weight-transforming passes promote transformed `f32`
+/// constants to binary [`Attribute::TensorRef`] entries in [`TensorStore`] instead of
+/// serializing them to ASCII [`Attribute::DenseElements`] literals.
+pub const INLINE_WEIGHT_PROMOTION_THRESHOLD: usize = 64;
+
 /// Default cumulative materialized byte budget across all in-memory tensors in a [`TensorStore`]
 /// (256 MiB). Lazy backings (`SplatF32`, `ExternalFile`, `Symbolic`) consume 0 budget bytes.
 pub const DEFAULT_MAX_TENSOR_STORE_BYTES: usize = 256 * 1024 * 1024;
