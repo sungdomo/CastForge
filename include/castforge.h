@@ -6,6 +6,7 @@
 #ifndef CASTFORGE_H
 #define CASTFORGE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define CASTFORGE_ABI_VERSION 1U
@@ -146,6 +147,103 @@ int32_t castforge_run_mlir(
     char **out_result_json,
     char **out_error
 );
+
+/**
+ * Opaque handle to a prepared CastForge inference session holding a parsed MLIR module,
+ * loaded weights, function signature metadata, and optional compiled native shared library.
+ */
+typedef struct CastForgeSession CastForgeSession;
+
+/**
+ * Element data type tags matching `castforge_ir::mlir::DType`.
+ */
+typedef enum CastForgeDType {
+    CASTFORGE_DTYPE_I1 = 0,
+    CASTFORGE_DTYPE_I4 = 1,
+    CASTFORGE_DTYPE_I8 = 2,
+    CASTFORGE_DTYPE_I16 = 3,
+    CASTFORGE_DTYPE_I32 = 4,
+    CASTFORGE_DTYPE_I64 = 5,
+    CASTFORGE_DTYPE_U8 = 6,
+    CASTFORGE_DTYPE_U16 = 7,
+    CASTFORGE_DTYPE_U32 = 8,
+    CASTFORGE_DTYPE_U64 = 9,
+    CASTFORGE_DTYPE_F8E4M3FN = 10,
+    CASTFORGE_DTYPE_F8E5M2 = 11,
+    CASTFORGE_DTYPE_F16 = 12,
+    CASTFORGE_DTYPE_BF16 = 13,
+    CASTFORGE_DTYPE_F32 = 14,
+    CASTFORGE_DTYPE_F64 = 15,
+    CASTFORGE_DTYPE_INDEX = 16,
+    CASTFORGE_DTYPE_QUANT_UNIFORM = 17
+} CastForgeDType;
+
+/**
+ * Contiguous binary tensor descriptor shared across C, C++, Rust, and Python callers.
+ * `data` points to `byte_len` host-endian contiguous bytes; `shape` points to `rank` signed
+ * dimension extents; `dtype` holds a `CastForgeDType` tag value.
+ */
+typedef struct CastForgeTensor {
+    uint8_t *data;
+    size_t byte_len;
+    int64_t *shape;
+    size_t rank;
+    int32_t dtype;
+} CastForgeTensor;
+
+/**
+ * Creates a reusable inference session by parsing `input_mlir`, optionally loading `.safetensors`
+ * weights (`weights_path`), optionally running `pipeline_spec`, and optionally compiling a native
+ * shared library when `config_json` sets `"execution_mode": "compiled"`.
+ * Non-null output pointers are initialized to NULL on entry and must not alias one another.
+ */
+int32_t castforge_session_create(
+    const char *input_mlir,
+    const char *func_name,
+    const char *pipeline_spec,
+    const char *weights_path,
+    const char *config_json,
+    CastForgeSession **out_session,
+    char **out_error
+);
+
+/**
+ * Destroys a session created by `castforge_session_create`, releasing all cached IR, weights,
+ * and any loaded native shared library / temporary files. Safe to call with NULL.
+ */
+void castforge_session_destroy(CastForgeSession *session);
+
+/**
+ * Serializes session metadata (target function name, execution mode, and input/output tensor
+ * names, shapes, dtypes, and byte sizes) as JSON into `*out_metadata_json`.
+ * Non-null output pointers are initialized to NULL on entry and must not alias one another.
+ */
+int32_t castforge_session_metadata(
+    const CastForgeSession *session,
+    char **out_metadata_json,
+    char **out_error
+);
+
+/**
+ * Executes `session` with `num_inputs` contiguous `CastForgeTensor` descriptors and writes an
+ * owned array of `*out_num_outputs` output `CastForgeTensor` descriptors to `*out_outputs`.
+ * Free returned outputs with `castforge_free_tensors(*out_outputs, *out_num_outputs)`.
+ * Non-null output pointers are initialized on entry and must not alias one another.
+ */
+int32_t castforge_session_run(
+    const CastForgeSession *session,
+    const CastForgeTensor *inputs,
+    size_t num_inputs,
+    CastForgeTensor **out_outputs,
+    size_t *out_num_outputs,
+    char **out_error
+);
+
+/**
+ * Frees an output `CastForgeTensor` array and its owned data and shape buffers returned by
+ * `castforge_session_run`. Safe to call with NULL or `num_tensors == 0`.
+ */
+void castforge_free_tensors(CastForgeTensor *tensors, size_t num_tensors);
 
 #ifdef __cplusplus
 }

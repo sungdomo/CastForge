@@ -2,20 +2,42 @@
 
 from __future__ import annotations
 
+import array
+import importlib
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 # Allow running directly from the repository without pre-installing the wheel.
 _PY_ROOT = Path(__file__).resolve().parents[1]
 if str(_PY_ROOT) not in sys.path:
     sys.path.append(str(_PY_ROOT))
 
-from castforge import SUPPORTED_ABI_VERSION, CastForge, CastForgeError, TargetConfig  # noqa: E402
+from castforge import (  # noqa: E402
+    SUPPORTED_ABI_VERSION,
+    CastForge,
+    CastForgeDType,
+    CastForgeError,
+    InferenceSession,
+    TargetConfig,
+    TensorSpec,
+)
+
+
+def _try_import_numpy() -> Any | None:
+    try:
+        return importlib.import_module("numpy")
+    except ImportError:
+        return None
+
+
+_NP = _try_import_numpy()
 
 GEMM_MLIR = """\
 module @gemm_mod {
@@ -45,6 +67,40 @@ module @weight_mod {
   }
 }
 """
+
+WEIGHTED_2D_RESOURCE_MLIR = """\
+module @w2d_mod {
+  func.func @forward(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+    %w = stablehlo.constant dense_resource<bias> : tensor<2x3xf32>
+    %y = stablehlo.add %x, %w : tensor<2x3xf32>
+    func.return %y : tensor<2x3xf32>
+  }
+}
+"""
+
+TENSOR_4D_MLIR = """\
+module @t4d_mod {
+  func.func @scale_add(%x: tensor<1x2x2x2xf32>, %y: tensor<1x2x2x2xf32>) -> tensor<1x2x2x2xf32> {
+    %z = stablehlo.add %x, %y : tensor<1x2x2x2xf32>
+    func.return %z : tensor<1x2x2x2xf32>
+  }
+}
+"""
+
+
+def _write_safetensors(path: Path, tensors: dict[str, tuple[list[int], list[float]]]) -> None:
+    header: dict[str, dict[str, object]] = {}
+    payload = bytearray()
+    for name, (shape, values) in tensors.items():
+        start = len(payload)
+        payload.extend(struct.pack(f"<{len(values)}f", *values))
+        header[name] = {
+            "dtype": "F32",
+            "shape": shape,
+            "data_offsets": [start, len(payload)],
+        }
+    hdr_bytes = json.dumps(header).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + payload)
 
 
 def _find_cli_binary() -> Path | None:
@@ -238,6 +294,145 @@ class CastForgeSdkTests(unittest.TestCase):
 
         with self.assertRaises(CastForgeError):
             self.cf.run(ADD_MLIR, func="does_not_exist")
+
+    def test_session_metadata_cached_weights_and_modes_buffer_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            weights_path = Path(tmpdir) / "bias.safetensors"
+            bias = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+            _write_safetensors(weights_path, {"bias": ([2, 3], bias)})
+
+            x_vals = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+            expected = [a + b for a, b in zip(x_vals, bias)]
+            ref = self.cf.run(
+                WEIGHTED_2D_RESOURCE_MLIR,
+                inputs=[x_vals],
+                weights_path=weights_path,
+            )["outputs"][0]
+            self.assertEqual(ref, expected)
+
+            for mode in ("interpreter", "compiled"):
+                _write_safetensors(weights_path, {"bias": ([2, 3], bias)})
+                with InferenceSession(
+                    WEIGHTED_2D_RESOURCE_MLIR,
+                    weights_path=weights_path,
+                    execution_mode=mode,
+                    client=self.cf,
+                ) as sess:
+                    self.assertEqual(sess.function_name, "forward")
+                    self.assertEqual(sess.execution_mode, mode)
+                    in_specs = sess.get_inputs()
+                    out_specs = sess.get_outputs()
+                    self.assertEqual(len(in_specs), 1)
+                    self.assertEqual(len(out_specs), 1)
+                    self.assertIsInstance(in_specs[0], TensorSpec)
+                    self.assertEqual(in_specs[0].shape, (2, 3))
+                    self.assertEqual(in_specs[0].dtype, "f32")
+                    self.assertEqual(in_specs[0].dtype_code, int(CastForgeDType.F32))
+                    self.assertEqual(out_specs[0].shape, (2, 3))
+                    self.assertEqual(out_specs[0].dtype, "f32")
+
+                    # Delete the weights file on disk to prove weights are cached in the session.
+                    weights_path.unlink()
+                    self.assertFalse(weights_path.exists())
+
+                    x_mv = memoryview(array.array("f", x_vals)).cast("B").cast("f", shape=(2, 3))
+                    for _ in range(3):
+                        outs = sess.run([x_mv])
+                        self.assertEqual(len(outs), 1)
+                        out = outs[0]
+                        self.assertEqual(tuple(out.shape), (2, 3))
+                        flat = [float(v) for v in memoryview(out).cast("B").cast("f")]
+                        for got, exp in zip(flat, ref):
+                            self.assertAlmostEqual(got, exp, places=5)
+
+                    # Also test dict-keyed input lookup
+                    outs_by_name = sess.run({"x": x_mv})
+                    self.assertEqual(tuple(outs_by_name[0].shape), (2, 3))
+
+                with self.assertRaises(CastForgeError):
+                    sess.run([x_mv])
+
+    def test_session_4d_buffers_and_validation_errors(self) -> None:
+        a_vals = [float(i) for i in range(1, 9)]
+        b_vals = [float(i * 10) for i in range(1, 9)]
+        ref = self.cf.run(TENSOR_4D_MLIR, inputs=[a_vals, b_vals])["outputs"][0]
+
+        a_mv = memoryview(array.array("f", a_vals)).cast("B").cast("f", shape=(1, 2, 2, 2))
+        b_mv = memoryview(array.array("f", b_vals)).cast("B").cast("f", shape=(1, 2, 2, 2))
+
+        with self.cf.create_session(TENSOR_4D_MLIR, execution_mode="compiled") as sess:
+            outs = sess.run([a_mv, b_mv])
+            self.assertEqual(len(outs), 1)
+            self.assertEqual(tuple(outs[0].shape), (1, 2, 2, 2))
+            flat = [float(v) for v in memoryview(outs[0]).cast("B").cast("f")]
+            for got, exp in zip(flat, ref):
+                self.assertAlmostEqual(got, exp, places=5)
+
+            # Shape mismatch (1D instead of 4D)
+            bad_shape = array.array("f", a_vals)
+            with self.assertRaises(CastForgeError):
+                sess.run([bad_shape, b_mv])
+
+            # Dtype mismatch (int32 instead of float32)
+            bad_dtype = (
+                memoryview(array.array("i", [1] * 8)).cast("B").cast("i", shape=(1, 2, 2, 2))
+            )
+            with self.assertRaises(CastForgeError):
+                sess.run([bad_dtype, b_mv])
+
+            # Wrong input count
+            with self.assertRaises(CastForgeError):
+                sess.run([a_mv])
+
+        with self.assertRaises(CastForgeError):
+            self.cf.create_session(TENSOR_4D_MLIR, execution_mode="invalid_mode")
+
+    @unittest.skipUnless(_NP is not None, "numpy not installed")
+    def test_session_numpy_2d_4d_and_non_contiguous(self) -> None:
+        assert _NP is not None
+        np = _NP
+        with tempfile.TemporaryDirectory() as tmpdir:
+            weights_path = Path(tmpdir) / "bias.safetensors"
+            bias = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+            _write_safetensors(weights_path, {"bias": ([2, 3], bias)})
+
+            # Non-contiguous 2D array via transpose
+            x_2d = np.array([[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]], dtype=np.float32).T
+            self.assertFalse(x_2d.flags["C_CONTIGUOUS"])
+            ref_2d = self.cf.run(
+                WEIGHTED_2D_RESOURCE_MLIR,
+                inputs=[x_2d.reshape(-1).tolist()],
+                weights_path=weights_path,
+            )["outputs"][0]
+
+            with InferenceSession(
+                WEIGHTED_2D_RESOURCE_MLIR,
+                weights_path=weights_path,
+                execution_mode="interpreter",
+                client=self.cf,
+            ) as sess:
+                weights_path.unlink()
+                outs = sess.run([x_2d])
+                self.assertEqual(len(outs), 1)
+                self.assertIsInstance(outs[0], np.ndarray)
+                self.assertEqual(outs[0].shape, (2, 3))
+                self.assertEqual(outs[0].dtype, np.float32)
+                np.testing.assert_allclose(outs[0].reshape(-1), ref_2d, atol=1e-5)
+
+        a_4d = np.arange(1, 9, dtype=np.float32).reshape(1, 2, 2, 2)
+        b_4d = (np.arange(1, 9, dtype=np.float32) * 10.0).reshape(1, 2, 2, 2)
+        ref_4d = self.cf.run(
+            TENSOR_4D_MLIR,
+            inputs=[a_4d.reshape(-1).tolist(), b_4d.reshape(-1).tolist()],
+        )["outputs"][0]
+
+        for mode in ("interpreter", "compiled"):
+            with InferenceSession(TENSOR_4D_MLIR, execution_mode=mode, client=self.cf) as sess:
+                outs = sess.run([a_4d, b_4d])
+                self.assertIsInstance(outs[0], np.ndarray)
+                self.assertEqual(outs[0].shape, (1, 2, 2, 2))
+                self.assertEqual(outs[0].dtype, np.float32)
+                np.testing.assert_allclose(outs[0].reshape(-1), ref_4d, atol=1e-5)
 
 
 if __name__ == "__main__":

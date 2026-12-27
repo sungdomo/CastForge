@@ -1,8 +1,9 @@
 //! C ABI (`cdylib` + `staticlib`) entry points forwarding to `castforge::ffi`.
 
+use castforge::ffi::{CastForgeSession, CastForgeTensor};
 use std::ffi::c_char;
 
-/// Returns the C ABI version number (`1`).
+/// Returns the C ABI version number (`2`).
 #[unsafe(no_mangle)]
 pub extern "C" fn castforge_abi_version() -> u32 {
     castforge::ffi::castforge_abi_version()
@@ -228,5 +229,112 @@ pub unsafe extern "C" fn castforge_run_mlir(
             out_result_json,
             out_error,
         )
+    }
+}
+
+/// Creates a reusable inference session holding parsed IR, cached weights, and optional compiled
+/// native shared library.
+///
+/// # Safety
+///
+/// - `input_mlir` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `func_name`, `pipeline_spec`, `weights_path`, and `config_json` may be null or valid UTF-8
+///   C strings.
+/// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_session_create(
+    input_mlir: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        castforge::ffi::castforge_session_create(
+            input_mlir,
+            func_name,
+            pipeline_spec,
+            weights_path,
+            config_json,
+            out_session,
+            out_error,
+        )
+    }
+}
+
+/// Destroys a session created by `castforge_session_create`. Safe to call with null.
+///
+/// # Safety
+///
+/// `session` must be either null or a pointer previously returned by `castforge_session_create`
+/// that has not yet been destroyed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_session_destroy(session: *mut CastForgeSession) {
+    unsafe {
+        castforge::ffi::castforge_session_destroy(session);
+    }
+}
+
+/// Serializes session metadata (function name, execution mode, input/output tensor specs) to JSON.
+///
+/// # Safety
+///
+/// - `session` must be a valid non-null pointer to a live `CastForgeSession`.
+/// - `out_metadata_json` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_session_metadata(
+    session: *const CastForgeSession,
+    out_metadata_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe { castforge::ffi::castforge_session_metadata(session, out_metadata_json, out_error) }
+}
+
+/// Executes a prepared session on contiguous binary `CastForgeTensor` inputs.
+///
+/// # Safety
+///
+/// - `session` must be a valid non-null pointer to a live `CastForgeSession`.
+/// - If `num_inputs > 0`, `inputs` must point to `num_inputs` valid `CastForgeTensor` structs.
+/// - `out_outputs` and `out_num_outputs` must be valid non-null pointers.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_session_run(
+    session: *const CastForgeSession,
+    inputs: *const CastForgeTensor,
+    num_inputs: usize,
+    out_outputs: *mut *mut CastForgeTensor,
+    out_num_outputs: *mut usize,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        castforge::ffi::castforge_session_run(
+            session,
+            inputs,
+            num_inputs,
+            out_outputs,
+            out_num_outputs,
+            out_error,
+        )
+    }
+}
+
+/// Frees an owned `CastForgeTensor` array returned by `castforge_session_run`.
+///
+/// # Safety
+///
+/// `tensors` must be either null or a pointer previously returned by `castforge_session_run` with
+/// the matching `num_tensors` that has not yet been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_free_tensors(tensors: *mut CastForgeTensor, num_tensors: usize) {
+    unsafe {
+        castforge::ffi::castforge_free_tensors(tensors, num_tensors);
     }
 }
