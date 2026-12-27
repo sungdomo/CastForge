@@ -1899,6 +1899,15 @@ module @xss_diff {
         css_rule(".legend-chip.dimmed:hover {").contains("color: var(--text);"),
         ".legend-chip.dimmed:hover must restore var(--text) color on hover"
     );
+    assert!(
+        !html.contains("top: -10px"),
+        ".rel-tag must render in normal flow instead of clipping above .node-card"
+    );
+    assert!(
+        html.contains("const tagHost = el.querySelector('.node-head') || el;")
+            && html.contains("tagHost.appendChild(tag);"),
+        "selectNode must append .rel-tag badges inside .node-head"
+    );
 
     // 4. Zero-frame timeline stays valid and safe
     let empty_html = render_timeline_html(&[]);
