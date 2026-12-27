@@ -834,3 +834,85 @@ fn test_binary_onnx_slice_rank_and_axes_validation() {
         .expect("evaluate valid Slice");
     assert_eq!(out[0], vec![20.0, 30.0]);
 }
+
+#[test]
+fn test_onnx_external_data_e2e_file_import_eval_and_cli() {
+    let dir = std::env::temp_dir().join(format!("castforge_e2e_onnx_ext_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Pack weights at non-zero offset inside sidecar
+    let mut sidecar = vec![0u8; 32];
+    for v in [2.0_f32, 0.0, 0.0, 3.0] {
+        sidecar.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(dir.join("model.onnx_data"), &sidecar).expect("write sidecar");
+
+    let mut ext_w = Vec::new();
+    pb_i64(&mut ext_w, 1, 2);
+    pb_i64(&mut ext_w, 1, 2);
+    pb_i64(&mut ext_w, 2, 1); // F32
+    pb_str(&mut ext_w, 8, "w_ext");
+    for (k, v) in [
+        ("location", "model.onnx_data"),
+        ("offset", "32"),
+        ("length", "16"),
+    ] {
+        let mut kv = Vec::new();
+        pb_str(&mut kv, 1, k);
+        pb_str(&mut kv, 2, v);
+        pb_bytes(&mut ext_w, 13, &kv);
+    }
+    pb_i64(&mut ext_w, 14, 1); // EXTERNAL
+
+    let mm = enc_node("MatMul", "mm0", &["x", "w_ext"], &["y"], &[]);
+    let model_bytes = enc_model(
+        "e2e_ext_model",
+        &[enc_value_info("x", 1, &[1, 2])],
+        &[enc_value_info("y", 1, &[1, 2])],
+        &[ext_w],
+        &[mm],
+    );
+    let onnx_path = dir.join("model.onnx");
+    std::fs::write(&onnx_path, &model_bytes).expect("write onnx file");
+
+    let module = import_onnx_file(&onnx_path).expect("import external onnx");
+    assert_eq!(module.tensor_store.materialized_bytes(), 0);
+    let entry = module.tensor_store.get("w_ext").expect("w_ext entry");
+    assert!(matches!(entry.backing, TensorBacking::ExternalFile { .. }));
+
+    // Evaluate end-to-end: [5, 7] * [[2, 0], [0, 3]] = [10, 21]
+    let out = castforge::codegen::evaluate_module(&module, &[vec![5.0, 7.0]]).expect("eval");
+    assert!((out[0][0] - 10.0).abs() < 1e-5, "got {:?}", out[0]);
+    assert!((out[0][1] - 21.0).abs() < 1e-5, "got {:?}", out[0]);
+
+    #[cfg(feature = "cli")]
+    {
+        let bin = env!("CARGO_BIN_EXE_castforge");
+        let out_mlir = dir.join("out.mlir");
+        let status = Command::new(bin)
+            .args([
+                "import",
+                onnx_path.to_str().expect("utf8 path"),
+                "-o",
+                out_mlir.to_str().expect("utf8 path"),
+            ])
+            .status()
+            .expect("run castforge import");
+        assert!(status.success(), "castforge import failed");
+        let mlir_str = std::fs::read_to_string(&out_mlir).expect("read out.mlir");
+        assert!(mlir_str.contains("w_ext"));
+
+        let inspect_out = Command::new(bin)
+            .args(["inspect", onnx_path.to_str().expect("utf8 path")])
+            .output()
+            .expect("run castforge inspect");
+        assert!(
+            inspect_out.status.success(),
+            "castforge inspect failed: {}",
+            String::from_utf8_lossy(&inspect_out.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

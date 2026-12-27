@@ -957,7 +957,7 @@ impl TensorStore {
         Ok(buf)
     }
 
-    fn decode_raw_bytes_to_f32(
+    pub(crate) fn decode_raw_bytes_to_f32(
         bytes: &[u8],
         dtype: &DType,
         expected_len: usize,
@@ -1761,24 +1761,25 @@ struct SafeTensorsIndexFile {
     weight_map: IndexMap<String, String>,
 }
 
-fn resolve_shard_path(
+pub(crate) fn resolve_relative_file_in_dir(
     canonical_base: &std::path::Path,
-    shard_name: &str,
+    rel_path: &str,
+    label: &str,
 ) -> std::io::Result<PathBuf> {
     use std::io;
     use std::path::{Component, Path};
 
-    if shard_name.is_empty() || shard_name.contains('\\') {
+    if rel_path.is_empty() || rel_path.contains('\\') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("Invalid shard path `{shard_name}` in SafeTensors index"),
+            format!("Invalid {label} path `{rel_path}`"),
         ));
     }
-    let rel = Path::new(shard_name);
+    let rel = Path::new(rel_path);
     if rel.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("Shard path `{shard_name}` must be relative to the checkpoint directory"),
+            format!("{label} path `{rel_path}` must be relative to the base directory"),
         ));
     }
     let mut has_normal = false;
@@ -1789,7 +1790,7 @@ fn resolve_shard_path(
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("Shard path `{shard_name}` escapes checkpoint directory via traversal"),
+                    format!("{label} path `{rel_path}` escapes base directory via traversal"),
                 ));
             }
         }
@@ -1797,29 +1798,36 @@ fn resolve_shard_path(
     if !has_normal {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("Invalid shard path `{shard_name}` in SafeTensors index"),
+            format!("Invalid {label} path `{rel_path}`"),
         ));
     }
     let candidate = canonical_base.join(rel);
-    let canonical_shard = std::fs::canonicalize(&candidate).map_err(|e| {
+    let canonical_target = std::fs::canonicalize(&candidate).map_err(|e| {
         io::Error::new(
             e.kind(),
-            format!("Missing or unreadable SafeTensors shard `{shard_name}`: {e}"),
+            format!("Missing or unreadable {label} `{rel_path}`: {e}"),
         )
     })?;
-    if !canonical_shard.starts_with(canonical_base) {
+    if !canonical_target.starts_with(canonical_base) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("Shard path `{shard_name}` resolves outside checkpoint directory"),
+            format!("{label} path `{rel_path}` resolves outside base directory"),
         ));
     }
-    if !canonical_shard.is_file() {
+    if !canonical_target.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("Shard path `{shard_name}` is not a regular file"),
+            format!("{label} path `{rel_path}` is not a regular file"),
         ));
     }
-    Ok(canonical_shard)
+    Ok(canonical_target)
+}
+
+fn resolve_shard_path(
+    canonical_base: &std::path::Path,
+    shard_name: &str,
+) -> std::io::Result<PathBuf> {
+    resolve_relative_file_in_dir(canonical_base, shard_name, "SafeTensors shard")
 }
 
 fn check_no_overlapping_ranges(ranges: &mut [(usize, usize, String)]) -> std::io::Result<()> {

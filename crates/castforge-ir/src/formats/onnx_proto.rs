@@ -1,7 +1,9 @@
 //! Zero-dependency pure-Rust protobuf v3 wire decoder and ONNX schema message parsers.
 
-use crate::{DType, Dim, TensorBacking, TensorEntry, TensorType};
-use anyhow::{Result, anyhow, bail};
+use crate::tensor_store::resolve_relative_file_in_dir;
+use crate::{DType, Dim, TensorBacking, TensorEntry, TensorStore, TensorType};
+use anyhow::{Context, Result, anyhow, bail};
+use std::path::Path;
 
 /// Maximum nested protobuf message depth allowed to prevent stack overflow on crafted inputs.
 pub(crate) const MAX_PROTO_DEPTH: usize = 64;
@@ -285,6 +287,7 @@ pub(crate) struct OnnxTensorProto {
     pub(crate) uint64_data: Vec<u64>,
     pub(crate) raw_data: Vec<u8>,
     pub(crate) name: String,
+    pub(crate) external_data: Vec<(String, String)>,
     pub(crate) data_location: i32,
     pub(crate) has_segment: bool,
 }
@@ -694,6 +697,16 @@ fn decode_tensor_proto(bytes: &[u8], depth: usize) -> Result<OnnxTensorProto> {
                 }
                 other => bail!("Unexpected wire type {other:?} for TensorProto.uint64_data"),
             },
+            13 => {
+                expect_wire(wire, WireType::LengthDelimited, "TensorProto.external_data")?;
+                let sub = r.read_bytes()?;
+                let entry = decode_string_string_entry(sub, depth + 1)?;
+                push_capped(
+                    &mut tensor.external_data,
+                    entry,
+                    "TensorProto.external_data",
+                )?;
+            }
             14 => {
                 expect_wire(wire, WireType::Varint, "TensorProto.data_location")?;
                 tensor.data_location = r.read_varint()? as i32;
@@ -702,6 +715,36 @@ fn decode_tensor_proto(bytes: &[u8], depth: usize) -> Result<OnnxTensorProto> {
         }
     }
     Ok(tensor)
+}
+
+fn decode_string_string_entry(bytes: &[u8], depth: usize) -> Result<(String, String)> {
+    check_depth(depth)?;
+    let mut r = WireReader::new(bytes);
+    let mut key = String::new();
+    let mut value = String::new();
+    while !r.is_eof() {
+        let (field, wire) = r.read_tag()?;
+        match field {
+            1 => {
+                expect_wire(
+                    wire,
+                    WireType::LengthDelimited,
+                    "StringStringEntryProto.key",
+                )?;
+                key = r.read_string()?;
+            }
+            2 => {
+                expect_wire(
+                    wire,
+                    WireType::LengthDelimited,
+                    "StringStringEntryProto.value",
+                )?;
+                value = r.read_string()?;
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    Ok((key, value))
 }
 
 fn decode_value_info(bytes: &[u8], depth: usize) -> Result<OnnxValueInfoProto> {
@@ -878,9 +921,21 @@ pub(crate) fn validate_static_dims(dims: &[i64], context: &str) -> Result<usize>
 
 /// Decodes an [`OnnxTensorProto`] into a CastForge [`TensorEntry`] plus optional small-integer
 /// values (for shape/axis/split inference when the tensor is `I64` or `I32`).
+#[cfg(test)]
 pub(crate) fn decode_tensor_entry(
     tensor: &OnnxTensorProto,
     store_key: String,
+) -> Result<(TensorEntry, Option<Vec<i64>>)> {
+    decode_tensor_entry_with_base_dir(tensor, store_key, None)
+}
+
+/// Decodes an [`OnnxTensorProto`] with an optional canonicalized base directory for resolving
+/// `TensorProto.data_location == EXTERNAL` sidecar weight files into lazy
+/// [`TensorBacking::ExternalFile`] slices.
+pub(crate) fn decode_tensor_entry_with_base_dir(
+    tensor: &OnnxTensorProto,
+    store_key: String,
+    base_dir: Option<&Path>,
 ) -> Result<(TensorEntry, Option<Vec<i64>>)> {
     let label = if tensor.name.is_empty() {
         store_key.as_str()
@@ -889,18 +944,6 @@ pub(crate) fn decode_tensor_entry(
     };
     if tensor.has_segment {
         bail!("ONNX tensor `{label}` uses unsupported segmented storage (TensorProto.segment)");
-    }
-    if tensor.data_location != 0 {
-        let loc_hint = if tensor.data_location == 1 {
-            "EXTERNAL"
-        } else {
-            "non-DEFAULT"
-        };
-        bail!(
-            "ONNX tensor `{label}` uses unsupported external/non-default data \
-             (TensorProto.data_location == {} [{loc_hint}])",
-            tensor.data_location
-        );
     }
     let dtype =
         onnx_dtype_to_ir(tensor.data_type).map_err(|e| anyhow!("ONNX tensor `{label}`: {e}"))?;
@@ -912,19 +955,46 @@ pub(crate) fn decode_tensor_entry(
     let shape: Vec<Dim> = tensor.dims.iter().copied().map(Dim::Static).collect();
     let ty = TensorType::new(shape, dtype.clone());
 
-    let (backing, const_ints) = if !tensor.raw_data.is_empty() {
-        if tensor.raw_data.len() != expected_bytes {
+    let (backing, const_ints) = match tensor.data_location {
+        0 => {
+            if !tensor.raw_data.is_empty() {
+                if tensor.raw_data.len() != expected_bytes {
+                    bail!(
+                        "ONNX tensor `{label}` raw_data byte length ({}) does not match shape \
+                         {:?} and dtype {} (expected {expected_bytes} bytes)",
+                        tensor.raw_data.len(),
+                        tensor.dims,
+                        dtype
+                    );
+                }
+                decode_from_raw_bytes(&tensor.raw_data, &dtype, num_elems)
+            } else {
+                decode_from_typed_fields(tensor, &dtype, num_elems, label)?
+            }
+        }
+        1 => {
+            let Some(canonical_base) = base_dir else {
+                bail!(
+                    "ONNX tensor `{label}` uses external data \
+                     (TensorProto.data_location == 1 [EXTERNAL]), which requires a filesystem \
+                     base directory via `import_onnx_file`"
+                );
+            };
+            decode_external_tensor(
+                tensor,
+                canonical_base,
+                &dtype,
+                num_elems,
+                expected_bytes,
+                label,
+            )?
+        }
+        other => {
             bail!(
-                "ONNX tensor `{label}` raw_data byte length ({}) does not match shape {:?} \
-                 and dtype {} (expected {expected_bytes} bytes)",
-                tensor.raw_data.len(),
-                tensor.dims,
-                dtype
+                "ONNX tensor `{label}` uses unsupported external/non-default data \
+                 (TensorProto.data_location == {other} [non-DEFAULT])"
             );
         }
-        decode_from_raw_bytes(&tensor.raw_data, &dtype, num_elems)
-    } else {
-        decode_from_typed_fields(tensor, &dtype, num_elems, label)?
     };
 
     let entry = TensorEntry {
@@ -933,6 +1003,136 @@ pub(crate) fn decode_tensor_entry(
         backing,
     };
     Ok((entry, const_ints))
+}
+
+/// Resolves an ONNX `data_location == EXTERNAL` tensor into a lazy [`TensorBacking::ExternalFile`]
+/// slice. Optional `checksum` metadata in `external_data` is intentionally ignored in this phase
+/// (SHA-1 verification is out of scope).
+fn decode_external_tensor(
+    tensor: &OnnxTensorProto,
+    canonical_base: &Path,
+    dtype: &DType,
+    num_elems: usize,
+    expected_bytes: usize,
+    label: &str,
+) -> Result<(TensorBacking, Option<Vec<i64>>)> {
+    let mut location: Option<&str> = None;
+    let mut offset: Option<u64> = None;
+    let mut length: Option<u64> = None;
+
+    for (key, value) in &tensor.external_data {
+        match key.as_str() {
+            "location" => {
+                if location.is_some() {
+                    bail!("ONNX tensor `{label}` has duplicate external_data `location` metadata");
+                }
+                location = Some(value.as_str());
+            }
+            "offset" => {
+                if offset.is_some() {
+                    bail!("ONNX tensor `{label}` has duplicate external_data `offset` metadata");
+                }
+                let parsed = value.parse::<u64>().map_err(|e| {
+                    anyhow!(
+                        "ONNX tensor `{label}` has invalid external_data `offset` `{value}`: {e}"
+                    )
+                })?;
+                offset = Some(parsed);
+            }
+            "length" => {
+                if length.is_some() {
+                    bail!("ONNX tensor `{label}` has duplicate external_data `length` metadata");
+                }
+                let parsed = value.parse::<u64>().map_err(|e| {
+                    anyhow!(
+                        "ONNX tensor `{label}` has invalid external_data `length` `{value}`: {e}"
+                    )
+                })?;
+                length = Some(parsed);
+            }
+            // Optional `checksum` (SHA-1) is ignored in this phase; other keys are ignored.
+            _ => {}
+        }
+    }
+
+    let loc = location.ok_or_else(|| {
+        anyhow!(
+            "ONNX tensor `{label}` has data_location == EXTERNAL but is missing required \
+             external_data `location`"
+        )
+    })?;
+
+    let path = resolve_relative_file_in_dir(canonical_base, loc, "ONNX external data")
+        .map_err(|e| anyhow!("ONNX tensor `{label}`: {e}"))?;
+
+    let expected_bytes_u64 = u64::try_from(expected_bytes)
+        .map_err(|_| anyhow!("ONNX tensor `{label}` byte length overflows u64"))?;
+    let offset = offset.unwrap_or(0);
+    let length = length.unwrap_or(expected_bytes_u64);
+    if length != expected_bytes_u64 {
+        bail!(
+            "ONNX tensor `{label}` external_data length ({length}) does not match shape {:?} \
+             and dtype {dtype} (expected {expected_bytes_u64} bytes)",
+            tensor.dims
+        );
+    }
+    let end = offset.checked_add(length).ok_or_else(|| {
+        anyhow!(
+            "ONNX tensor `{label}` external_data offset ({offset}) + length ({length}) \
+             overflows u64"
+        )
+    })?;
+    let meta = std::fs::metadata(&path).with_context(|| {
+        format!(
+            "ONNX tensor `{label}` failed to stat external data file `{}`",
+            path.display()
+        )
+    })?;
+    let file_len = meta.len();
+    if end > file_len {
+        bail!(
+            "ONNX tensor `{label}` external_data range [{offset}..{end}) exceeds sidecar file \
+             `{loc}` size ({file_len} bytes)"
+        );
+    }
+
+    let const_ints = if matches!(dtype, DType::I64 | DType::I32) && num_elems <= 64 {
+        if num_elems == 0 {
+            Some(Vec::new())
+        } else {
+            let raw =
+                TensorStore::read_external_slice(&path, offset, length).with_context(|| {
+                    format!("ONNX tensor `{label}` failed to read small integer slice from `{loc}`")
+                })?;
+            let ints = match dtype {
+                DType::I64 => raw
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| i64::from_le_bytes(*c))
+                    .collect(),
+                DType::I32 => raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| i64::from(i32::from_le_bytes(*c)))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            Some(ints)
+        }
+    } else {
+        None
+    };
+
+    Ok((
+        TensorBacking::ExternalFile {
+            path,
+            offset,
+            length,
+        },
+        const_ints,
+    ))
 }
 
 fn decode_from_raw_bytes(
@@ -1369,5 +1569,139 @@ mod tests {
             cap_err.to_string().contains("MAX_REPEATED_ITEMS")
                 || cap_err.to_string().contains("maximum repeated item limit")
         );
+    }
+
+    fn enc_ext_kv(buf: &mut Vec<u8>, key: &str, val: &str) {
+        let mut kv = Vec::new();
+        enc_bytes(&mut kv, 1, key.as_bytes());
+        enc_bytes(&mut kv, 2, val.as_bytes());
+        enc_bytes(buf, 13, &kv);
+    }
+
+    #[test]
+    fn test_decode_external_data_field13_and_validation() {
+        let dir =
+            std::env::temp_dir().join(format!("castforge_onnx_proto_ext_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let canonical_dir = std::fs::canonicalize(&dir).expect("canonicalize temp dir");
+
+        let sidecar = canonical_dir.join("weights.bin");
+        let mut payload = vec![0u8; 8];
+        for v in [1.5_f32, -2.25_f32, 3.0_f32] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let i64_offset = payload.len();
+        for v in [2_i64, 3_i64] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&sidecar, &payload).expect("write sidecar");
+
+        // Valid external tensor with location, offset, length, and ignored checksum
+        let ext_f32 = enc_tensor("ext_w", &[3], 1, None, |t| {
+            enc_ext_kv(t, "location", "weights.bin");
+            enc_ext_kv(t, "offset", "8");
+            enc_ext_kv(t, "length", "12");
+            enc_ext_kv(t, "checksum", "deadbeef");
+            enc_tag(t, 14, 0);
+            enc_varint(t, 1);
+        });
+        let tp_f32 = decode_tensor_proto(&ext_f32, 0).expect("decode external f32");
+        assert_eq!(tp_f32.external_data.len(), 4);
+        assert_eq!(
+            tp_f32.external_data[0],
+            ("location".to_string(), "weights.bin".to_string())
+        );
+        let (entry, ints) =
+            decode_tensor_entry_with_base_dir(&tp_f32, "ext_w".into(), Some(&canonical_dir))
+                .expect("decode external f32 entry");
+        assert!(ints.is_none());
+        assert_eq!(entry.backing.materialized_bytes(), 0);
+        assert_eq!(
+            entry.backing,
+            TensorBacking::ExternalFile {
+                path: sidecar,
+                offset: 8,
+                length: 12,
+            }
+        );
+
+        // Small I64 external tensor populates const_ints while staying ExternalFile
+        let ext_i64 = enc_tensor("ext_shape", &[2], 7, None, |t| {
+            enc_ext_kv(t, "location", "weights.bin");
+            enc_ext_kv(t, "offset", &i64_offset.to_string());
+            enc_tag(t, 14, 0);
+            enc_varint(t, 1);
+        });
+        let tp_i64 = decode_tensor_proto(&ext_i64, 0).expect("decode external i64");
+        let (i64_entry, ints) =
+            decode_tensor_entry_with_base_dir(&tp_i64, "ext_shape".into(), Some(&canonical_dir))
+                .expect("decode external i64 entry");
+        assert_eq!(ints, Some(vec![2, 3]));
+        assert_eq!(i64_entry.backing.materialized_bytes(), 0);
+        assert!(matches!(
+            i64_entry.backing,
+            TensorBacking::ExternalFile { .. }
+        ));
+
+        // Missing location error
+        let missing_loc = enc_tensor("no_loc", &[2], 1, None, |t| {
+            enc_ext_kv(t, "offset", "0");
+            enc_tag(t, 14, 0);
+            enc_varint(t, 1);
+        });
+        let tp_missing = decode_tensor_proto(&missing_loc, 0).expect("proto decodes");
+        let err =
+            decode_tensor_entry_with_base_dir(&tp_missing, "no_loc".into(), Some(&canonical_dir))
+                .expect_err("missing location must fail");
+        assert!(err.to_string().contains("no_loc"));
+        assert!(err.to_string().contains("location"));
+
+        // Duplicate location error
+        let dup_loc = enc_tensor("dup_loc", &[2], 1, None, |t| {
+            enc_ext_kv(t, "location", "weights.bin");
+            enc_ext_kv(t, "location", "weights.bin");
+            enc_tag(t, 14, 0);
+            enc_varint(t, 1);
+        });
+        let tp_dup = decode_tensor_proto(&dup_loc, 0).expect("proto decodes");
+        let err =
+            decode_tensor_entry_with_base_dir(&tp_dup, "dup_loc".into(), Some(&canonical_dir))
+                .expect_err("duplicate location must fail");
+        assert!(err.to_string().contains("dup_loc"));
+        assert!(err.to_string().contains("duplicate"));
+
+        // Mismatched length error
+        let bad_len = enc_tensor("bad_len", &[3], 1, None, |t| {
+            enc_ext_kv(t, "location", "weights.bin");
+            enc_ext_kv(t, "offset", "0");
+            enc_ext_kv(t, "length", "4");
+            enc_tag(t, 14, 0);
+            enc_varint(t, 1);
+        });
+        let tp_bad_len = decode_tensor_proto(&bad_len, 0).expect("proto decodes");
+        let err =
+            decode_tensor_entry_with_base_dir(&tp_bad_len, "bad_len".into(), Some(&canonical_dir))
+                .expect_err("mismatched length must fail");
+        assert!(err.to_string().contains("bad_len"));
+
+        // Offset + length u64 overflow error
+        let overflow = enc_tensor("overflow_t", &[2], 1, None, |t| {
+            enc_ext_kv(t, "location", "weights.bin");
+            enc_ext_kv(t, "offset", &u64::MAX.to_string());
+            enc_ext_kv(t, "length", "8");
+            enc_tag(t, 14, 0);
+            enc_varint(t, 1);
+        });
+        let tp_overflow = decode_tensor_proto(&overflow, 0).expect("proto decodes");
+        let err = decode_tensor_entry_with_base_dir(
+            &tp_overflow,
+            "overflow_t".into(),
+            Some(&canonical_dir),
+        )
+        .expect_err("offset overflow must fail");
+        assert!(err.to_string().contains("overflow"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
