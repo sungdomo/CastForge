@@ -70,48 +70,16 @@ pub(crate) fn parse_viz_format_strict(s: &str) -> Result<VizFormat> {
     }
 }
 
-/// Strictly validates a hardware architecture profile name against `config/targets.toml`.
+/// Strictly validates a hardware architecture profile name.
 pub(crate) fn validate_arch_profile(arch: &str) -> Result<()> {
-    let lower = arch.trim().to_ascii_lowercase();
-    if matches!(lower.as_str(), "scalar" | "generic" | "default" | "host") {
-        return Ok(());
-    }
-    let catalog = crate::cli::target_catalog();
-    let found = catalog
-        .arch_profile
-        .iter()
-        .any(|p| p.arch == lower || p.aliases.iter().any(|a| a == &lower));
-    if found {
-        Ok(())
-    } else {
-        let mut candidates: Vec<&str> = vec!["scalar", "generic", "default", "host"];
-        for p in &catalog.arch_profile {
-            candidates.push(p.arch.as_str());
-            for alias in &p.aliases {
-                candidates.push(alias.as_str());
-            }
-        }
-        let suggestions = crate::suggest::closest_matches(&lower, candidates, 3);
-        let hint = crate::suggest::format_did_you_mean(&suggestions);
-        anyhow::bail!(
-            "Unknown hardware architecture profile `{arch}`.{hint} \
-             Run `castforge list-targets` to see valid `--arch` profiles."
-        )
-    }
+    TargetConfig::try_for_arch(arch).map(|_| ()).map_err(|e| {
+        anyhow::anyhow!("{e} Run `castforge list-targets` to see valid `--arch` profiles.")
+    })
 }
 
 /// Strictly validates and parses a [`GemmLoopOrder`] string.
 pub(crate) fn parse_loop_order_strict(s: &str) -> Result<GemmLoopOrder> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "mnk" | "ijk" => Ok(GemmLoopOrder::Mnk),
-        "mkn" | "ikj" | "broadcast-a" | "broadcast_a" => Ok(GemmLoopOrder::Mkn),
-        "nkm" | "jki" => Ok(GemmLoopOrder::Nkm),
-        other => {
-            let suggestions = crate::suggest::closest_matches(other, ["mnk", "mkn", "nkm"], 3);
-            let hint = crate::suggest::format_did_you_mean(&suggestions);
-            anyhow::bail!("Unknown loop order `{other}` (expected: mnk, mkn, or nkm).{hint}");
-        }
-    }
+    GemmLoopOrder::try_parse(s)
 }
 
 /// Strictly validates and parses a register tile specification (`N` for `NxN`, or `MxN`).
@@ -144,27 +112,7 @@ pub(crate) fn parse_reg_tile_strict(s: &str) -> Result<(usize, usize)> {
 
 /// Strictly validates and parses a [`SimdIsa`] string.
 pub(crate) fn parse_simd_isa_strict(s: &str) -> Result<SimdIsa> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "scalar" | "none" => Ok(SimdIsa::Scalar),
-        "avx2" | "x86-avx2" | "x86_64-avx2" => Ok(SimdIsa::Avx2),
-        "avx512" | "avx-512" | "x86-avx512" | "x86_64-avx512" => Ok(SimdIsa::Avx512),
-        "neon" | "asimd" | "aarch64-neon" | "arm64" => Ok(SimdIsa::Neon),
-        "sve" | "sve2" | "aarch64-sve" => Ok(SimdIsa::Sve),
-        "rvv" | "riscv-v" | "riscv64-rvv" => Ok(SimdIsa::Rvv),
-        "wasm" | "simd128" | "wasm-simd128" | "wasm32-simd128" => Ok(SimdIsa::WasmSimd128),
-        other => {
-            let suggestions = crate::suggest::closest_matches(
-                other,
-                ["scalar", "avx2", "avx512", "neon", "sve", "rvv", "wasm"],
-                3,
-            );
-            let hint = crate::suggest::format_did_you_mean(&suggestions);
-            anyhow::bail!(
-                "Unknown SIMD ISA `{other}` \
-                 (expected: scalar, avx2, avx512, neon, sve, rvv, or wasm).{hint}"
-            );
-        }
-    }
+    SimdIsa::try_parse(s)
 }
 
 /// Parses a `|`- or `,`-delimited translator chain specification into a validated

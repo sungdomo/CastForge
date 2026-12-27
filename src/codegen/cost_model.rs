@@ -3,6 +3,7 @@
 use super::table_format::{format_result_cell, format_scaled_ns, write_seven_col_table};
 use crate::codegen::memory_plan::build_memory_plan;
 use crate::ir::{Attribute, BlockId, Dim, Module, OpId, ValueId};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -755,13 +756,26 @@ pub enum GemmLoopOrder {
 }
 
 impl GemmLoopOrder {
-    /// Parses a loop order string (`"mnk"`, `"mkn"`, `"nkm"`).
-    pub fn parse(s: &str) -> Self {
+    /// Strictly parses a loop order string (`"mnk"`, `"mkn"`, `"nkm"` and their aliases),
+    /// returning an error with fuzzy suggestions on unrecognized names.
+    pub fn try_parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "mkn" | "ikj" => Self::Mkn,
-            "nkm" | "jki" => Self::Nkm,
-            _ => Self::Mnk,
+            "mnk" | "ijk" => Ok(Self::Mnk),
+            "mkn" | "ikj" | "broadcast-a" | "broadcast_a" => Ok(Self::Mkn),
+            "nkm" | "jki" => Ok(Self::Nkm),
+            other => {
+                let suggestions = crate::suggest::closest_matches(other, ["mnk", "mkn", "nkm"], 3);
+                let hint = crate::suggest::format_did_you_mean(&suggestions);
+                anyhow::bail!("Unknown loop order `{other}` (expected: mnk, mkn, or nkm).{hint}");
+            }
         }
+    }
+
+    /// Parses a loop order string (`"mnk"`, `"mkn"`, `"nkm"`), falling back to
+    /// [`GemmLoopOrder::Mnk`] on unknown names. Prefer [`GemmLoopOrder::try_parse`] when strict
+    /// validation is required.
+    pub fn parse(s: &str) -> Self {
+        Self::try_parse(s).unwrap_or_default()
     }
 
     /// Returns the canonical lowercase string (`"mnk"`, `"mkn"`, `"nkm"`).
@@ -795,18 +809,44 @@ pub enum SimdIsa {
 }
 
 impl SimdIsa {
-    /// Parses a multi-architecture SIMD ISA identifier (`"scalar"`, `"avx2"`, `"avx512"`,
-    /// `"neon"`, `"sve"`, `"rvv"`, `"wasm"`).
-    pub fn parse(s: &str) -> Self {
+    /// Strictly parses a multi-architecture SIMD ISA identifier (`"scalar"`, `"avx2"`, `"avx512"`,
+    /// `"neon"`, `"sve"`, `"rvv"`, `"wasm"` and their aliases), returning an error with fuzzy
+    /// suggestions on unrecognized names.
+    pub fn try_parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "avx512" | "avx-512" | "avx512f" => Self::Avx512,
-            "avx2" | "fma" | "x86_64" => Self::Avx2,
-            "sve" | "sve2" | "armv9" => Self::Sve,
-            "neon" | "aarch64" | "arm64" => Self::Neon,
-            "rvv" | "riscv" | "riscv64" => Self::Rvv,
-            "wasm" | "wasm32" | "simd128" | "wasm-simd128" => Self::WasmSimd128,
-            _ => Self::Scalar,
+            "scalar" | "none" => Ok(Self::Scalar),
+            "avx2" | "fma" | "x86-avx2" | "x86_64-avx2" => Ok(Self::Avx2),
+            "avx512" | "avx-512" | "avx512f" | "x86-avx512" | "x86_64-avx512" => Ok(Self::Avx512),
+            "neon" | "asimd" | "aarch64-neon" | "arm64" => Ok(Self::Neon),
+            "sve" | "sve2" | "armv9" | "aarch64-sve" => Ok(Self::Sve),
+            "rvv" | "riscv" | "riscv-v" | "riscv64-rvv" => Ok(Self::Rvv),
+            "wasm" | "wasm32" | "simd128" | "wasm-simd128" | "wasm_simd128" | "wasmsimd128"
+            | "wasm32-simd128" => Ok(Self::WasmSimd128),
+            other => {
+                let suggestions = crate::suggest::closest_matches(
+                    other,
+                    ["scalar", "avx2", "avx512", "neon", "sve", "rvv", "wasm"],
+                    3,
+                );
+                let hint = crate::suggest::format_did_you_mean(&suggestions);
+                anyhow::bail!(
+                    "Unknown SIMD ISA `{other}` \
+                     (expected: scalar, avx2, avx512, neon, sve, rvv, or wasm).{hint}"
+                );
+            }
         }
+    }
+
+    /// Parses a multi-architecture SIMD ISA identifier (`"scalar"`, `"avx2"`, `"avx512"`,
+    /// `"neon"`, `"sve"`, `"rvv"`, `"wasm"`), falling back to [`SimdIsa::Scalar`] on unknown
+    /// names. Prefer [`SimdIsa::try_parse`] when strict validation is required.
+    pub fn parse(s: &str) -> Self {
+        Self::try_parse(s).unwrap_or_else(|_| match s.trim().to_ascii_lowercase().as_str() {
+            "x86_64" => Self::Avx2,
+            "aarch64" => Self::Neon,
+            "riscv64" => Self::Rvv,
+            _ => Self::default(),
+        })
     }
 
     /// Canonical lowercase ISA identifier string.
@@ -1023,47 +1063,72 @@ impl TargetConfig {
         self
     }
 
-    /// Creates a pre-tuned hardware [`TargetConfig`] for a named CPU or GPU architecture profile
-    /// (`"x86_64-avx2"`, `"x86_64-avx512"`, `"aarch64-neon"`, `"aarch64-sve"`, `"riscv64-rvv"`,
-    /// `"wasm32-simd128"`, `"cuda-sm80"`, `"rocm-gfx90a"`, `"metal-apple"`, `"webgpu"`).
-    pub fn for_arch(arch: &str) -> Self {
+    /// Strictly creates a pre-tuned hardware [`TargetConfig`] for a named CPU or GPU architecture
+    /// profile (`"scalar"`, `"x86_64-avx2"`, `"x86_64-avx512"`, `"aarch64-neon"`, `"aarch64-sve"`,
+    /// `"riscv64-rvv"`, `"wasm32-simd128"`, `"cuda-sm80"`, `"rocm-gfx90a"`, `"metal-apple"`,
+    /// `"opencl"`, `"webgpu"`, `"wgsl"`), returning an error with fuzzy suggestions on unknown
+    /// profile names.
+    pub fn try_for_arch(arch: &str) -> Result<Self> {
         match arch.trim().to_ascii_lowercase().as_str() {
-            "x86_64-avx512" | "avx512" | "avx-512" => Self::cpu_tiled(32)
+            "scalar" | "generic" | "default" | "host" => Ok(Self::default()),
+            "x86_64-avx512" | "avx512" | "avx-512" => Ok(Self::cpu_tiled(32)
                 .with_simd_isa(SimdIsa::Avx512)
                 .with_loop_order(GemmLoopOrder::Mkn)
                 .with_unroll(4)
-                .with_parallel(true),
-            "x86_64-avx2" | "x86_64" | "avx2" => Self::cpu_tiled(16)
+                .with_parallel(true)),
+            "x86_64-avx2" | "x86_64" | "avx2" => Ok(Self::cpu_tiled(16)
                 .with_simd_isa(SimdIsa::Avx2)
                 .with_loop_order(GemmLoopOrder::Mkn)
                 .with_unroll(4)
-                .with_parallel(true),
-            "aarch64-sve" | "sve" | "sve2" | "armv9" => Self::cpu_tiled(16)
+                .with_parallel(true)),
+            "aarch64-sve" | "sve" | "sve2" | "armv9" => Ok(Self::cpu_tiled(16)
                 .with_simd_isa(SimdIsa::Sve)
                 .with_loop_order(GemmLoopOrder::Mkn)
                 .with_unroll(4)
-                .with_parallel(true),
-            "aarch64-neon" | "aarch64" | "arm64" | "neon" => Self::cpu_tiled(16)
+                .with_parallel(true)),
+            "aarch64-neon" | "aarch64" | "arm64" | "neon" => Ok(Self::cpu_tiled(16)
                 .with_simd_isa(SimdIsa::Neon)
                 .with_loop_order(GemmLoopOrder::Mkn)
                 .with_unroll(4)
-                .with_parallel(true),
-            "riscv64-rvv" | "riscv64" | "rvv" => Self::cpu_tiled(16)
+                .with_parallel(true)),
+            "riscv64-rvv" | "riscv64" | "rvv" => Ok(Self::cpu_tiled(16)
                 .with_simd_isa(SimdIsa::Rvv)
                 .with_loop_order(GemmLoopOrder::Mkn)
-                .with_unroll(2),
-            "wasm32-simd128" | "wasm32" | "wasm" => Self::cpu_tiled(8)
+                .with_unroll(2)),
+            "wasm32-simd128" | "wasm32" | "wasm" => Ok(Self::cpu_tiled(8)
                 .with_simd_isa(SimdIsa::WasmSimd128)
-                .with_loop_order(GemmLoopOrder::Mkn),
+                .with_loop_order(GemmLoopOrder::Mkn)),
             "cuda-sm80" | "nvidia-ampere" | "cuda" | "a100" | "sm80" | "nvidia-hopper"
             | "hopper" | "sm90" | "h100" | "nvidia-blackwell" | "blackwell" | "sm100" | "b200"
             | "rocm-gfx90a" | "amd-cdna3" | "hip" | "rocm" | "mi250" | "mi300" | "mi300x" => {
-                Self::gpu_workgroup(16, 256)
+                Ok(Self::gpu_workgroup(16, 256))
             }
             "metal-apple" | "apple-m-series" | "metal" | "msl" | "m1" | "m2" | "m3" | "m3-max"
-            | "m4" | "opencl" | "webgpu" | "wgsl" => Self::gpu_workgroup(16, 64),
-            _ => Self::default(),
+            | "m4" | "opencl" | "webgpu" | "wgsl" => Ok(Self::gpu_workgroup(16, 64)),
+            other => {
+                let mut candidates: Vec<&str> = vec![
+                    "scalar", "generic", "default", "host", "opencl", "webgpu", "wgsl",
+                ];
+                for p in &crate::codegen::config::target_catalog().arch_profile {
+                    candidates.push(p.arch.as_str());
+                    for alias in &p.aliases {
+                        candidates.push(alias.as_str());
+                    }
+                }
+                let suggestions = crate::suggest::closest_matches(other, candidates, 3);
+                let hint = crate::suggest::format_did_you_mean(&suggestions);
+                anyhow::bail!("Unknown hardware architecture profile `{arch}`.{hint}");
+            }
         }
+    }
+
+    /// Creates a pre-tuned hardware [`TargetConfig`] for a named CPU or GPU architecture profile
+    /// (`"x86_64-avx2"`, `"x86_64-avx512"`, `"aarch64-neon"`, `"aarch64-sve"`, `"riscv64-rvv"`,
+    /// `"wasm32-simd128"`, `"cuda-sm80"`, `"rocm-gfx90a"`, `"metal-apple"`, `"webgpu"`), falling
+    /// back to [`TargetConfig::default`] on unknown names. Prefer [`TargetConfig::try_for_arch`]
+    /// when strict validation is required.
+    pub fn for_arch(arch: &str) -> Self {
+        Self::try_for_arch(arch).unwrap_or_default()
     }
 
     /// Returns `true` when 2D/3D loop tiling is enabled.

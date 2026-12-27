@@ -4074,3 +4074,72 @@ fn test_cli_chain_file_backed_sharded_safetensors_index() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_unified_arch_loop_order_and_simd_isa_aliases() {
+    let mlir = concat!(
+        "module @parity {\n",
+        "  func.func @main(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>) -> tensor<4x4xf32> {\n",
+        "    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]\n",
+        "      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>\n",
+        "    func.return %c : tensor<4x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    // 1. CLI accepts opencl, webgpu, and wgsl arch profiles
+    for arch in ["opencl", "webgpu", "wgsl"] {
+        let out = run_cli(&["codegen", "-", "-t", "wgsl", "--arch", arch], Some(mlir));
+        assert!(
+            out.status.success(),
+            "CLI rejected --arch {arch}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. CLI accepts broadcast-a / broadcast_a loop orders and unified FFI SIMD ISA aliases
+    for order in ["broadcast-a", "broadcast_a"] {
+        let out = run_cli(
+            &["codegen", "-", "-t", "c", "--loop-order", order],
+            Some(mlir),
+        );
+        assert!(
+            out.status.success(),
+            "CLI rejected --loop-order {order}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for isa in [
+        "fma",
+        "avx512f",
+        "armv9",
+        "riscv",
+        "wasm32",
+        "wasm_simd128",
+        "wasmsimd128",
+    ] {
+        let out = run_cli(&["codegen", "-", "-t", "c", "--simd-isa", isa], Some(mlir));
+        assert!(
+            out.status.success(),
+            "CLI rejected --simd-isa {isa}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3. CLI rejects invalid arch/loop-order/simd-isa with hints and list-targets guidance
+    let bad_arch = run_cli(&["codegen", "-", "-t", "c", "--arch", "webgp"], Some(mlir));
+    assert!(!bad_arch.status.success());
+    let bad_arch_err = String::from_utf8_lossy(&bad_arch.stderr);
+    assert!(bad_arch_err.contains("Unknown hardware architecture profile `webgp`"));
+    assert!(bad_arch_err.contains("Did you mean `webgpu`?"));
+    assert!(bad_arch_err.contains("castforge list-targets"));
+
+    let bad_isa = run_cli(
+        &["codegen", "-", "-t", "c", "--simd-isa", "avx22"],
+        Some(mlir),
+    );
+    assert!(!bad_isa.status.success());
+    let bad_isa_err = String::from_utf8_lossy(&bad_isa.stderr);
+    assert!(bad_isa_err.contains("Unknown SIMD ISA `avx22`"));
+    assert!(bad_isa_err.contains("Did you mean `avx2`?"));
+}
