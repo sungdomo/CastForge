@@ -67,12 +67,14 @@ jobs:
           cp README.md LICENSE-MIT LICENSE-APACHE dist/
           ARCHIVE="castforge-${RELEASE_TAG}-${{ matrix.target }}.tar.gz"
           tar -czf "$ARCHIVE" -C dist .
+      - name: Install auditwheel and patchelf
+        run: python3 -m pip install auditwheel==6.8.2 patchelf==0.19.3.0
       - name: Build and verify Python wheel
         env:
           CASTFORGE_LIB_PATH: target/${{ matrix.target }}/release/${{ matrix.lib_name }}
           CASTFORGE_WHEEL_PLAT_NAME: ${{ matrix.wheel_plat }}
         run: |
-          ./scripts/verify_python_wheel.sh --wheel-dir wheelhouse
+          ./scripts/verify_python_wheel.sh --auditwheel --wheel-dir wheelhouse
       - name: Stage release artifacts and checksums
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -88,6 +90,13 @@ jobs:
             echo "Expected at least one .whl file in wheelhouse/" >&2
             exit 1
           fi
+          for whl in "${wheels[@]}"; do
+            base="$(basename "$whl")"
+            if [[ "$base" == *-linux_*.whl ]] || [[ "$base" != *manylinux*.whl ]]; then
+              echo "Refusing to stage non-manylinux wheel: $base" >&2
+              exit 1
+            fi
+          done
           rm -rf release-assets
           mkdir -p release-assets
           cp "$ARCHIVE" release-assets/
@@ -164,8 +173,6 @@ jobs:
             artifacts/*.whl.sha256
 
   publish-pypi:
-    # Note: PyPI rejects plain `linux_x86_64` wheel tags; run `auditwheel repair` (or build in a
-    # manylinux container) to produce manylinux-tagged wheels before setting ENABLE_PYPI_PUBLISH.
     name: Publish Python Wheels to PyPI (Optional)
     needs: publish-release
     if: vars.ENABLE_PYPI_PUBLISH == 'true'
@@ -189,6 +196,13 @@ jobs:
             echo "Expected at least one .whl package in artifacts/" >&2
             exit 1
           fi
+          for whl in "${wheels[@]}"; do
+            base="$(basename "$whl")"
+            if [[ "$base" == *-linux_*.whl ]] || [[ "$base" != *manylinux*.whl ]]; then
+              echo "Refusing to publish non-manylinux wheel: $base" >&2
+              exit 1
+            fi
+          done
           mkdir -p dist
           cp "${wheels[@]}" dist/
       - name: Publish to PyPI via Trusted Publishing

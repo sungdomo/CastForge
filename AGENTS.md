@@ -40,8 +40,11 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 ./scripts/check.sh --full --skip-deny --skip-wgsl --skip-python
 
 # Build C-ABI library and verify Python wheel packaging in a clean venv
+# Pass --auditwheel (requires auditwheel & patchelf) to match release CI manylinux repair
 cargo build --locked -p castforge-capi
 CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
+CASTFORGE_LIB_PATH=target/debug/libcastforge.so \
+  ./scripts/verify_python_wheel.sh --auditwheel --wheel-dir wheelhouse
 
 # Direct local compile check for all fuzz targets (stable Rust)
 cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked

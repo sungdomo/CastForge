@@ -3,14 +3,15 @@ set -eu
 
 usage() {
   cat <<'EOF' >&2
-Usage: scripts/verify_python_wheel.sh [--wheel-dir DIR | DIR]
+Usage: scripts/verify_python_wheel.sh [--auditwheel] [--wheel-dir DIR | DIR]
 
-Build the CastForge Python wheel via bindings/python/_build_backend.py, install it
-into a clean temporary virtual environment, verify bundled libcastforge.so loading
-with CASTFORGE_LIB_PATH unset from outside the repository, run a smoke check, and
-execute the bindings/python/tests unittest suite.
+Build the CastForge Python wheel via bindings/python/_build_backend.py, optionally
+repair it with auditwheel, install it into a clean temporary virtual environment,
+verify bundled libcastforge.so loading with CASTFORGE_LIB_PATH unset from outside
+the repository, run a smoke check, and execute bindings/python/tests.
 
 Options:
+      --auditwheel      Repair the built wheel with `auditwheel repair` first.
   -w, --wheel-dir DIR   Copy the verified .whl file into DIR (created if needed).
       --output-dir DIR  Alias for --wheel-dir.
   -h, --help            Show this help message.
@@ -22,8 +23,13 @@ EOF
 }
 
 wheel_dir=""
+use_auditwheel=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --auditwheel)
+      use_auditwheel=1
+      shift
+      ;;
     -w|--wheel-dir|--output-dir)
       if [ "$#" -lt 2 ]; then
         echo "Missing value for $1" >&2
@@ -103,6 +109,46 @@ done
 if [ "$wheel_count" -ne 1 ]; then
   echo "Expected exactly 1 wheel in $build_dir, found $wheel_count" >&2
   exit 1
+fi
+
+if [ "$use_auditwheel" -eq 1 ]; then
+  if ! command -v auditwheel >/dev/null 2>&1; then
+    echo "auditwheel is required when --auditwheel is set" >&2
+    exit 1
+  fi
+  repair_dir="$tmp_dir/repaired"
+  mkdir -p "$repair_dir"
+  echo "==> Repairing $(basename "$wheel_path") with auditwheel"
+  auditwheel repair -w "$repair_dir" "$wheel_path"
+
+  repaired_path=""
+  repaired_count=0
+  for whl in "$repair_dir"/*.whl; do
+    if [ -f "$whl" ]; then
+      repaired_path="$whl"
+      repaired_count=$((repaired_count + 1))
+    fi
+  done
+
+  if [ "$repaired_count" -ne 1 ]; then
+    echo "Expected exactly 1 repaired wheel in $repair_dir, found $repaired_count" >&2
+    exit 1
+  fi
+
+  repaired_name=$(basename "$repaired_path")
+  case "$repaired_name" in
+    *-linux_*.whl)
+      echo "auditwheel produced a non-manylinux wheel: $repaired_name" >&2
+      exit 1
+      ;;
+    *manylinux*.whl)
+      ;;
+    *)
+      echo "Expected a manylinux wheel from auditwheel, got: $repaired_name" >&2
+      exit 1
+      ;;
+  esac
+  wheel_path="$repaired_path"
 fi
 
 echo "==> Installing $(basename "$wheel_path") into a clean virtual environment"
