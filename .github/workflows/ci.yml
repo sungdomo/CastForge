@@ -35,8 +35,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Run workspace, trace, C99, and Python SDK checks
-        run: ./scripts/check.sh --full --skip-deny --skip-wgsl --skip-python
+      - name: Run workspace, trace HTML/JS, C99, and Python SDK checks
+        run: ./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python
       - name: Verify Python wheel packaging
         run: CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 

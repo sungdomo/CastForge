@@ -10,10 +10,10 @@ Modes:
   --fast         Run formatting, 100-column line limit, zero-.unwrap(), mod.rs
                  hygiene, and GitHub Actions SHA-pinning checks.
   --full         Run all --fast checks plus workspace tests, Clippy, Rustdoc,
-                 fuzz target checks, showcase HTML trace freshness, C99 header
-                 lint, C FFI (shared/static + pkg-config)/Python SDK tests, and
-                 optional cargo-deny, ruff, mypy, and naga WGSL validation
-                 (default).
+                 fuzz target checks, showcase HTML trace freshness, embedded
+                 trace JS syntax check, C99 header lint, C FFI (shared/static +
+                 pkg-config)/Python SDK tests, and optional node, cargo-deny,
+                 pkg-config, ruff, mypy, and naga WGSL validation (default).
   --wgsl-only    Emit and validate all four WGSL shaders with naga (fails if
                  naga is missing).
 
@@ -21,7 +21,7 @@ Options:
   --skip-deny    Skip the cargo-deny check (e.g., when CI runs it separately).
   --skip-wgsl    Skip the naga WGSL shader validation check in --full mode.
   --skip-python  Skip Python ruff/mypy checks in --full mode.
-  --strict       Fail instead of warning when optional tools (cargo-deny,
+  --strict       Fail instead of warning when optional tools (node, cargo-deny,
                  pkg-config, ruff, mypy, naga) are not installed.
 EOF
 }
@@ -237,6 +237,65 @@ cargo run --locked --bin castforge -- viz examples/weight_surgery.mlir \
   -p "merge-weights(method=slerp,t=0.5),quantize(bits=8)" \
   --format html -o "$trace_html"
 diff -u examples/weight_surgery_trace.html "$trace_html"
+
+trace_js="$tmp_dir/weight_surgery_trace.js"
+python3 - "$trace_html" "$trace_js" <<'EOF'
+from html.parser import HTMLParser
+import sys
+
+
+class ScriptExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.in_script = False
+        self.buf: list[str] = []
+        self.blocks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "script":
+            self.in_script = True
+            self.buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self.in_script:
+            self.buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script":
+            if not self.in_script:
+                sys.exit("ERROR: unexpected closing </script> tag in trace HTML.")
+            self.blocks.append("".join(self.buf))
+            self.in_script = False
+
+
+src, dst = sys.argv[1], sys.argv[2]
+parser = ScriptExtractor()
+with open(src, encoding="utf-8") as fh:
+    parser.feed(fh.read())
+parser.close()
+
+if parser.in_script:
+    sys.exit("ERROR: unclosed <script> block in trace HTML.")
+if len(parser.blocks) != 1:
+    sys.exit(f"ERROR: expected 1 <script> block in trace HTML, found {len(parser.blocks)}.")
+script = parser.blocks[0]
+if not script.strip():
+    sys.exit("ERROR: extracted <script> block in trace HTML is empty.")
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write(script)
+EOF
+
+if command -v node >/dev/null 2>&1; then
+  echo "==> Checking embedded debugger JavaScript syntax (node)"
+  node --check "$trace_js"
+elif [ "$strict" -eq 1 ]; then
+  echo "ERROR: node is not installed; embedded trace JavaScript check is required." >&2
+  echo "Install Node.js (https://nodejs.org/) and ensure 'node' is on PATH." >&2
+  exit 1
+else
+  echo "WARNING: node is not installed; skipping embedded trace JavaScript check." >&2
+  echo "Install Node.js (https://nodejs.org/) and ensure 'node' is on PATH." >&2
+fi
 
 echo "==> Checking C99 header, C FFI (shared/static, pkg-config), and Python SDK"
 cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h

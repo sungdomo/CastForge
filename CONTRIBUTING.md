@@ -19,12 +19,13 @@ You can also run the shared check script manually at any time:
 
 ```sh
 ./scripts/check.sh --fast      # fmt, 100-column limit, zero .unwrap(), mod.rs, SHA pinning
-./scripts/check.sh --full      # all --fast + tests, Clippy, Rustdoc, fuzz, HTML trace,
-                               # C99/FFI/Python SDK, and optional deny, ruff/mypy, naga
+./scripts/check.sh --full      # all --fast + tests, Clippy, Rustdoc, fuzz, HTML/JS trace,
+                               # C99/FFI/Python SDK, and optional node, deny, pkg-config,
+                               # ruff/mypy, naga
 ./scripts/check.sh --wgsl-only # emit and validate all four WGSL shaders (requires naga)
 ./scripts/check.sh --full --strict                               # fail if optional tools missing
-# Matches the CI `check` job (run together):
-./scripts/check.sh --full --skip-deny --skip-wgsl --skip-python
+# Matches the CI `check` job (run together; enforces node and pkg-config):
+./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python
 CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 ```
 
@@ -67,8 +68,10 @@ Every pull request is validated against strict repository checks:
     without `[workspace.lints]` inheritance) must pass
     `cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check` and
     `cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`.
-11. **Showcase HTML Trace Freshness**: Regenerating `examples/weight_surgery_trace.html` from
-    `examples/weight_surgery.mlir` must match the tracked file with zero `diff -u` output.
+11. **Showcase HTML Trace Freshness & Embedded JS Syntax**: Regenerating
+    `examples/weight_surgery_trace.html` from `examples/weight_surgery.mlir` must match the tracked
+    file with zero `diff -u` output, and its single embedded `<script>` block must pass
+    `node --check` (warns locally if `node` is missing; enforced via `--strict` in CI).
 12. **C99 Header Lint, C FFI (Shared/Static + `pkg-config`), C99 Example & Python SDK**:
     `cc -fsyntax-only -Wall -Wextra -Werror -std=c99` on `include/castforge.h`,
     `cargo build --locked -p castforge-capi`, compiling and running `examples/c_embed.c` linked
