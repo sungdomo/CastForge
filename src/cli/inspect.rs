@@ -1,7 +1,7 @@
 //! Model, IR, weight (`TensorStore`), and hardware target inspection (`castforge inspect` &
 //! `castforge list-targets`).
 
-use crate::cli::parse_mlir_with_diagnostics;
+use crate::cli::{parse_mlir_with_diagnostics, read_input_text};
 use crate::codegen::HardwareRoofline;
 pub use crate::codegen::{
     FunctionSummary, ModuleInspectionReport, WeightTensorSummary, inspect_module,
@@ -16,7 +16,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -104,6 +103,25 @@ pub fn run_inspect(
             .ends_with(".safetensors")
             || TensorStore::is_safetensors_index_path(p))
     {
+        if passes.is_some() && weights.is_some() {
+            anyhow::bail!(
+                "`--passes` and `--weights` cannot be used when inspecting a `.safetensors` \
+                 file directly ({}); pass an MLIR or model file instead",
+                p.display()
+            );
+        } else if passes.is_some() {
+            anyhow::bail!(
+                "`--passes` cannot be used when inspecting a `.safetensors` file directly ({}); \
+                 pass an MLIR or model file instead",
+                p.display()
+            );
+        } else if weights.is_some() {
+            anyhow::bail!(
+                "`--weights` cannot be used when inspecting a `.safetensors` file directly ({}); \
+                 pass an MLIR or model file instead",
+                p.display()
+            );
+        }
         let mut store = TensorStore::new();
         if TensorStore::is_safetensors_index_path(p) {
             store
@@ -227,14 +245,10 @@ fn load_any_module(input: Option<&PathBuf>) -> Result<Module> {
         } else if lower.ends_with(".onnx") || lower.ends_with(".onnx.json") {
             return import_onnx_file(path);
         }
-        let src = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let src = read_input_text(Some(path))?;
         return parse_mlir_with_diagnostics(&src, Some(path));
     }
-    let mut buf = String::new();
-    std::io::stdin()
-        .read_to_string(&mut buf)
-        .context("Failed to read from stdin")?;
+    let buf = read_input_text(input)?;
     parse_mlir_with_diagnostics(&buf, None)
 }
 

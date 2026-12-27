@@ -1543,7 +1543,10 @@ fn test_cli_tensor_input_and_tolerance_negative_cases() {
     assert!(!neg_atol.status.success());
     assert!(String::from_utf8_lossy(&neg_atol.stderr).contains("Invalid --atol"));
 
-    let nan_rtol = run_cli(&["run", mlir_s, "--rtol", "NaN"], None);
+    let nan_rtol = run_cli(
+        &["run", mlir_s, "-p", "canonicalize", "--rtol", "NaN"],
+        None,
+    );
     assert!(!nan_rtol.status.success());
     assert!(String::from_utf8_lossy(&nan_rtol.stderr).contains("Invalid --rtol"));
 
@@ -1995,4 +1998,273 @@ module @no_arg_mod {
     assert!(zin_err.contains("no input parameters"), "stderr: {zin_err}");
 
     let _ = fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn test_cli_declarative_flag_prerequisites_and_conflicts() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. `run` rejects verification/bisection flags without `-p/--passes` or `--bisect`.
+    for args in [
+        vec!["run", llama_s, "--bisect"],
+        vec!["run", llama_s, "--bisect-cmd", "true"],
+        vec!["run", llama_s, "--tolerance", "1e-3"],
+        vec!["run", llama_s, "--atol", "1e-3"],
+        vec!["run", llama_s, "--rtol", "1e-3"],
+        vec!["run", llama_s, "-p", "canonicalize", "--bisect-cmd", "true"],
+    ] {
+        let out = run_cli(&args, None);
+        assert!(
+            !out.status.success(),
+            "expected failure for `castforge {}`",
+            args.join(" ")
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("required arguments were not provided"),
+            "expected clap prerequisite error for `{args:?}`, got: {stderr}"
+        );
+    }
+
+    // 2. `opt` rejects numeric/bisect flags without `--verify-numerics` or `--bisect`,
+    //    `--bisect-cmd` without `--bisect`, and conflicting `--inputs` + `--input-file`.
+    let npy_dummy = unique_tmp_path("opt_flag_check", "npy");
+    fs::write(&npy_dummy, make_npy_f32(&[2], &[1.0, 2.0], false)).expect("write dummy npy");
+    let npy_s = npy_dummy.to_str().expect("npy path utf8");
+
+    for args in [
+        vec!["opt", llama_s, "--inputs", "1,2"],
+        vec!["opt", llama_s, "--input-file", npy_s],
+        vec!["opt", llama_s, "--tolerance", "1e-3"],
+        vec!["opt", llama_s, "--atol", "1e-3"],
+        vec!["opt", llama_s, "--rtol", "1e-3"],
+        vec!["opt", llama_s, "--bisect-cmd", "true"],
+        vec!["opt", llama_s, "--verify-numerics", "--bisect-cmd", "true"],
+    ] {
+        let out = run_cli(&args, None);
+        assert!(
+            !out.status.success(),
+            "expected failure for `castforge {}`",
+            args.join(" ")
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("required arguments were not provided"),
+            "expected clap prerequisite error for `{args:?}`, got: {stderr}"
+        );
+    }
+
+    let opt_conflict = run_cli(
+        &[
+            "opt",
+            llama_s,
+            "--verify-numerics",
+            "--inputs",
+            "1,2",
+            "--input-file",
+            npy_s,
+        ],
+        None,
+    );
+    assert!(!opt_conflict.status.success());
+    let opt_conflict_err = String::from_utf8_lossy(&opt_conflict.stderr);
+    assert!(
+        opt_conflict_err.contains("cannot be used with"),
+        "expected clap conflict error, got: {opt_conflict_err}"
+    );
+
+    // 3. `diff a.mlir b.mlir -p canonicalize` fails with clap conflict error.
+    let diff_conflict = run_cli(&["diff", llama_s, llama_s, "-p", "canonicalize"], None);
+    assert!(!diff_conflict.status.success());
+    let diff_err = String::from_utf8_lossy(&diff_conflict.stderr);
+    assert!(
+        diff_err.contains("cannot be used with"),
+        "expected clap conflict error for diff, got: {diff_err}"
+    );
+
+    // 4. `inspect` rejects `--passes` and `--weights` on `.safetensors` inputs.
+    let mut store = TensorStore::new();
+    store.insert(TensorEntry::from_f32(
+        "w",
+        TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+        vec![1.0, 2.0, 3.0, 4.0],
+    ));
+    let st_path = unique_tmp_path("inspect_weights", "safetensors");
+    store
+        .save_safetensors_file(&st_path)
+        .expect("write safetensors");
+    let st_s = st_path.to_str().expect("st path utf8");
+
+    let insp_pass = run_cli(&["inspect", st_s, "-p", "canonicalize"], None);
+    assert!(!insp_pass.status.success());
+    let insp_pass_err = String::from_utf8_lossy(&insp_pass.stderr);
+    assert!(
+        insp_pass_err.contains("--passes") && insp_pass_err.contains(".safetensors"),
+        "unexpected inspect --passes error: {insp_pass_err}"
+    );
+
+    let insp_weights = run_cli(&["inspect", st_s, "-w", st_s], None);
+    assert!(!insp_weights.status.success());
+    let insp_weights_err = String::from_utf8_lossy(&insp_weights.stderr);
+    assert!(
+        insp_weights_err.contains("--weights") && insp_weights_err.contains(".safetensors"),
+        "unexpected inspect --weights error: {insp_weights_err}"
+    );
+
+    let insp_both = run_cli(&["inspect", st_s, "-p", "canonicalize", "-w", st_s], None);
+    assert!(!insp_both.status.success());
+    let insp_both_err = String::from_utf8_lossy(&insp_both.stderr);
+    assert!(
+        insp_both_err.contains("--passes") && insp_both_err.contains("--weights"),
+        "unexpected inspect both-flags error: {insp_both_err}"
+    );
+
+    let _ = fs::remove_file(&npy_dummy);
+    let _ = fs::remove_file(&st_path);
+}
+
+#[test]
+fn test_cli_tensor_shape_validation_npy_and_safetensors() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let mlir = r#"module @mat_mod {
+  func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+    %y = stablehlo.add %x, %x : tensor<2x3xf32>
+    func.return %y : tensor<2x3xf32>
+  }
+}
+"#;
+    let mlir_path = unique_tmp_path("shape_mod", "mlir");
+    fs::write(&mlir_path, mlir).expect("write mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+
+    let vals = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let npy_ok = unique_tmp_path("shape_2x3", "npy");
+    fs::write(&npy_ok, make_npy_f32(&[2, 3], &vals, false)).expect("write 2x3 npy");
+    let npy_ok_s = npy_ok.to_str().expect("npy_ok utf8");
+
+    let npy_bad = unique_tmp_path("shape_3x2", "npy");
+    fs::write(&npy_bad, make_npy_f32(&[3, 2], &vals, false)).expect("write 3x2 npy");
+    let npy_bad_s = npy_bad.to_str().expect("npy_bad utf8");
+
+    let mut st_ok = TensorStore::new();
+    st_ok.insert(TensorEntry::from_f32(
+        "x",
+        TensorType::new(vec![Dim::Static(2), Dim::Static(3)], DType::F32),
+        vals.to_vec(),
+    ));
+    let st_ok_path = unique_tmp_path("shape_2x3", "safetensors");
+    st_ok
+        .save_safetensors_file(&st_ok_path)
+        .expect("write 2x3 safetensors");
+    let st_ok_s = st_ok_path.to_str().expect("st_ok utf8");
+
+    let mut st_bad = TensorStore::new();
+    st_bad.insert(TensorEntry::from_f32(
+        "x",
+        TensorType::new(vec![Dim::Static(3), Dim::Static(2)], DType::F32),
+        vals.to_vec(),
+    ));
+    let st_bad_path = unique_tmp_path("shape_3x2", "safetensors");
+    st_bad
+        .save_safetensors_file(&st_bad_path)
+        .expect("write 3x2 safetensors");
+    let st_bad_s = st_bad_path.to_str().expect("st_bad utf8");
+
+    // Transposed 3x2 .npy and .safetensors fail via both --input-file and --inputs @path.
+    let at_npy_bad = format!("@{npy_bad_s}");
+    let at_st_bad = format!("@{st_bad_s}");
+    for args in [
+        vec!["run", mlir_s, "--input-file", npy_bad_s],
+        vec!["run", mlir_s, "--inputs", &at_npy_bad],
+        vec!["run", mlir_s, "--input-file", st_bad_s],
+        vec!["run", mlir_s, "--inputs", &at_st_bad],
+    ] {
+        let out = run_cli(&args, None);
+        assert!(
+            !out.status.success(),
+            "expected shape mismatch failure for {args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("shape mismatch") && stderr.contains("2x3") && stderr.contains("3x2"),
+            "expected 2x3 vs 3x2 shape mismatch for {args:?}, got: {stderr}"
+        );
+    }
+
+    // Matching 2x3 .npy, 2x3 .safetensors, and inline --inputs succeed and evaluate properly.
+    for args in [
+        vec!["run", mlir_s, "--input-file", npy_ok_s, "--json"],
+        vec!["run", mlir_s, "--input-file", st_ok_s, "--json"],
+        vec!["run", mlir_s, "--inputs", "1,2,3,4,5,6", "--json"],
+    ] {
+        let out = run_cli(&args, None);
+        assert!(
+            out.status.success(),
+            "expected success for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse run --json");
+        assert_eq!(
+            parsed["outputs"],
+            serde_json::json!([[2.0, 4.0, 6.0, 8.0, 10.0, 12.0]])
+        );
+    }
+
+    let _ = fs::remove_file(&mlir_path);
+    let _ = fs::remove_file(&npy_ok);
+    let _ = fs::remove_file(&npy_bad);
+    let _ = fs::remove_file(&st_ok_path);
+    let _ = fs::remove_file(&st_bad_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_interactive_terminal_stdin_guard_inspect_and_chain() {
+    let py_script = r#"
+import os, pty, select, subprocess, sys
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    sys.argv[1:],
+    stdin=slave,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+os.close(slave)
+try:
+    out, err = proc.communicate(timeout=5)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    os.close(master)
+    sys.stderr.write("TIMED_OUT\n")
+    sys.exit(124)
+os.close(master)
+sys.stdout.buffer.write(out)
+sys.stderr.buffer.write(err)
+sys.exit(proc.returncode)
+"#;
+
+    for sub_args in [vec!["inspect"], vec!["chain", "-s", "import-gguf"]] {
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c").arg(py_script).arg(bin_path()).args(&sub_args);
+        let output = cmd.output().expect("run python3 pty harness");
+        assert!(
+            !output.status.success(),
+            "expected non-zero exit on interactive terminal for {sub_args:?}"
+        );
+        assert_ne!(
+            output.status.code(),
+            Some(124),
+            "command hung on interactive terminal for {sub_args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("interactive terminal"),
+            "expected interactive terminal error for {sub_args:?}, got: {stderr}"
+        );
+    }
 }

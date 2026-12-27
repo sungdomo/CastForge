@@ -6,6 +6,7 @@ pub mod chain;
 pub mod commands;
 mod diagnostics;
 pub mod inspect;
+mod io;
 
 pub use args::{Cli, Commands};
 pub use chain::{
@@ -18,3 +19,4 @@ pub use inspect::{
     TargetCatalog, TranslatorStageInfo, WeightTensorSummary, inspect_module, run_inspect,
     run_list_targets, target_catalog,
 };
+pub(crate) use io::{read_input_bytes, read_input_text};
