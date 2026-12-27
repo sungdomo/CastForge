@@ -8,8 +8,8 @@ use crate::codegen::{
 };
 use crate::ir::{
     Attribute, BinaryLoopOp, CmpLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopDType, LoopExpr,
-    LoopKernel, LoopModule, LoopStmt, Module, Operation, ParsedDenseF32, Payload, Translator,
-    UnaryLoopOp, ValueId, parse_dense_f32_literal_lazy,
+    LoopKernel, LoopModule, LoopStmt, Module, Operation, ParsedDenseF32, Payload, TensorBacking,
+    Translator, UnaryLoopOp, ValueId, parse_dense_f32_literal_lazy,
 };
 use anyhow::{Result, bail};
 use indexmap::IndexMap;
@@ -32,6 +32,17 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
 /// oversized non-splat inline constant.
 pub fn try_lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> Result<LoopModule> {
     lower_to_loop_ir_inner(module, base_config, true)
+}
+
+/// Non-strictly lowers a tensor-level CastForge [`Module`] into a [`LoopModule`], preserving
+/// graceful fallbacks for opaque ops and symbolic placeholders while surfacing weight resolution
+/// and I/O errors.
+#[cfg(any(feature = "cli", test))]
+pub(crate) fn try_lower_to_loop_ir_nonstrict(
+    module: &Module,
+    base_config: &TargetConfig,
+) -> Result<LoopModule> {
+    lower_to_loop_ir_inner(module, base_config, false)
 }
 
 fn lower_to_loop_ir_inner(
@@ -817,7 +828,11 @@ fn lower_constant(ctx: &LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
             });
             return Ok(());
         }
-        if let Some(vals) = ctx.module.tensor_store.resolve_f32_attr(val_attr, ctx.len) {
+        if let Some(vals) = ctx
+            .module
+            .tensor_store
+            .try_resolve_f32_attr(val_attr, ctx.len)?
+        {
             body.push(LoopStmt::ConstFill {
                 dst: ctx.dst.to_string(),
                 values: ConstFillValues::Dense(vals),
@@ -899,11 +914,15 @@ fn lower_constant(ctx: &LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
             });
             return Ok(());
         }
-        if let Some(vals) = entry
-            .as_f32_slice()
-            .map(<[f32]>::to_vec)
-            .or_else(|| entry.to_f32_vec().ok())
-        {
+        if let Some(vals) = entry.as_f32_slice().map(<[f32]>::to_vec) {
+            body.push(LoopStmt::ConstFill {
+                dst: ctx.dst.to_string(),
+                values: ConstFillValues::Dense(vals),
+            });
+            return Ok(());
+        }
+        if !matches!(entry.backing, TensorBacking::Symbolic) {
+            let vals = entry.to_f32_vec()?;
             body.push(LoopStmt::ConstFill {
                 dst: ctx.dst.to_string(),
                 values: ConstFillValues::Dense(vals),
@@ -2890,7 +2909,153 @@ impl Translator for TensorToLoopTranslator {
 
     fn translate(&mut self, input: Payload) -> Result<Payload> {
         let module = input.into_ir()?;
-        let loop_mod = lower_to_loop_ir(&module, &self.config);
+        let loop_mod = lower_to_loop_ir_inner(&module, &self.config, false)?;
         Ok(Payload::Text(loop_mod.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{DType, Dim, GgmlBlockStorage, GgmlType, TensorEntry, TensorType, parse_mlir};
+
+    fn assert_no_zero_splat(loop_mod: &LoopModule) {
+        for kernel in &loop_mod.kernels {
+            for stmt in &kernel.body {
+                if let LoopStmt::ConstFill {
+                    values: ConstFillValues::Splat { value, .. },
+                    ..
+                } = stmt
+                {
+                    assert!(
+                        *value != 0.0,
+                        "LoopIR lowering must never silently emit a 0.0 splat on weight errors"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loop_ir_lowering_propagates_iq_and_external_io_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("castforge_loop_lower_errs_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let missing_path = dir.join("missing_loop.bin");
+        let trunc_path = dir.join("trunc_loop.bin");
+        std::fs::write(&trunc_path, [0u8; 2]).expect("write truncated file");
+
+        let mlir = r#"
+module @loop_err_test {
+  func.func @forward(%x: tensor<256xf32>) -> tensor<256xf32> {
+    %w = stablehlo.constant dense_resource<w> : tensor<256xf32>
+    %y = stablehlo.add %x, %w : tensor<256xf32>
+    func.return %y : tensor<256xf32>
+  }
+}
+"#;
+        let ty = TensorType::new(vec![Dim::Static(256)], DType::F32);
+        let cfg = TargetConfig::default();
+
+        // 1. IQ4_XS and TQ1_0 errors propagate in strict, non-strict, and translator paths.
+        for (ggml_type, name, bytes) in [
+            (GgmlType::IQ4_XS, "IQ4_XS", 136usize),
+            (GgmlType::TQ1_0, "TQ1_0", 54usize),
+        ] {
+            let mut m = parse_mlir(mlir).expect("parse mlir");
+            m.tensor_store.insert(TensorEntry {
+                name: "w".to_string(),
+                ty: ty.clone(),
+                backing: TensorBacking::QuantizedBlocks {
+                    ggml_type,
+                    storage: GgmlBlockStorage::InMemory(vec![0u8; bytes]),
+                },
+            });
+
+            let strict_err = try_lower_to_loop_ir(&m, &cfg)
+                .expect_err("strict lowering must fail on IQ/TQ")
+                .to_string();
+            assert!(strict_err.contains(name), "got: {strict_err}");
+            assert!(
+                strict_err.contains("GGUF pass-through"),
+                "got: {strict_err}"
+            );
+
+            let nonstrict_err = try_lower_to_loop_ir_nonstrict(&m, &cfg)
+                .expect_err("non-strict lowering must fail on IQ/TQ")
+                .to_string();
+            assert!(nonstrict_err.contains(name), "got: {nonstrict_err}");
+
+            let mut translator = TensorToLoopTranslator::default();
+            let tr_err = translator
+                .translate(Payload::Ir(Box::new(m.clone())))
+                .expect_err("TensorToLoopTranslator must fail on IQ/TQ")
+                .to_string();
+            assert!(tr_err.contains(name), "got: {tr_err}");
+            assert!(tr_err.contains("GGUF pass-through"), "got: {tr_err}");
+
+            assert_no_zero_splat(&lower_to_loop_ir(&m, &cfg));
+        }
+
+        // 2. Missing and truncated external files propagate path and I/O error.
+        for path in [&missing_path, &trunc_path] {
+            let mut m = parse_mlir(mlir).expect("parse mlir");
+            m.tensor_store.insert(TensorEntry {
+                name: "w".to_string(),
+                ty: ty.clone(),
+                backing: TensorBacking::ExternalFile {
+                    path: path.clone(),
+                    offset: 0,
+                    length: 1024,
+                },
+            });
+            let path_s = path.display().to_string();
+
+            let strict_err = try_lower_to_loop_ir(&m, &cfg)
+                .expect_err("strict lowering must fail on broken file")
+                .to_string();
+            assert!(strict_err.contains(&path_s), "got: {strict_err}");
+
+            let nonstrict_err = try_lower_to_loop_ir_nonstrict(&m, &cfg)
+                .expect_err("non-strict lowering must fail on broken file")
+                .to_string();
+            assert!(nonstrict_err.contains(&path_s), "got: {nonstrict_err}");
+
+            let mut translator = TensorToLoopTranslator::default();
+            let tr_err = translator
+                .translate(Payload::Ir(Box::new(m.clone())))
+                .expect_err("TensorToLoopTranslator must fail on broken file")
+                .to_string();
+            assert!(tr_err.contains(&path_s), "got: {tr_err}");
+
+            assert_no_zero_splat(&lower_to_loop_ir(&m, &cfg));
+        }
+
+        // 3. Fallback ts_entry path (constant without value attr) propagates to_f32_vec errors.
+        let mut fb_mod = parse_mlir(mlir).expect("parse fallback mlir");
+        for op in fb_mod.ops.values_mut() {
+            if op.is_op("stablehlo", "constant") {
+                op.attributes.shift_remove("value");
+            }
+        }
+        fb_mod.tensor_store.insert(TensorEntry {
+            name: "w".to_string(),
+            ty,
+            backing: TensorBacking::ExternalFile {
+                path: missing_path.clone(),
+                offset: 0,
+                length: 1024,
+            },
+        });
+        let fb_err = try_lower_to_loop_ir_nonstrict(&fb_mod, &cfg)
+            .expect_err("non-strict fallback path must propagate to_f32_vec error")
+            .to_string();
+        assert!(
+            fb_err.contains(&missing_path.display().to_string()),
+            "got: {fb_err}"
+        );
+        assert_no_zero_splat(&lower_to_loop_ir(&fb_mod, &cfg));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

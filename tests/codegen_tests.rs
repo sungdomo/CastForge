@@ -2684,3 +2684,174 @@ fn test_per_op_profiling_codegen_jit_and_eval_profiler() {
     assert!(eval_recs.iter().all(|r| r.calls == 1));
     assert_eq!(profiler.trace_spans().len(), 2);
 }
+
+#[test]
+fn test_backends_surface_typed_ggml_and_external_io_errors() {
+    use castforge::codegen::{emit_c_module, emit_rust_module, emit_wgsl_module, evaluate_module};
+    use castforge::ir::{
+        DType, Dim, GgmlBlockStorage, GgmlType, TensorBacking, TensorEntry, TensorType,
+    };
+
+    let dir =
+        std::env::temp_dir().join(format!("castforge_backend_res_errs_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let missing_path = dir.join("missing_backend.bin");
+    let trunc_path = dir.join("trunc_backend.bin");
+    std::fs::write(&trunc_path, [1u8, 2u8]).expect("write truncated file");
+
+    let f32_mlir = r#"
+module @err_f32 {
+  func.func @forward(%x: tensor<256xf32>) -> tensor<256xf32> {
+    %w = stablehlo.constant dense_resource<w> : tensor<256xf32>
+    %y = stablehlo.add %x, %w : tensor<256xf32>
+    func.return %y : tensor<256xf32>
+  }
+}
+"#;
+    let f32_ty = TensorType::new(vec![Dim::Static(256)], DType::F32);
+    let f32_inputs = vec![vec![1.0f32; 256]];
+
+    // 1. IQ4_XS and TQ1_0 surface decode_ggml_blocks diagnostics across all four backends.
+    for (ggml_type, ty_name, bytes) in [
+        (GgmlType::IQ4_XS, "IQ4_XS", 136usize),
+        (GgmlType::TQ1_0, "TQ1_0", 54usize),
+    ] {
+        let mut m = parse_mlir(f32_mlir).expect("parse f32_mlir");
+        m.tensor_store.insert(TensorEntry {
+            name: "w".to_string(),
+            ty: f32_ty.clone(),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type,
+                storage: GgmlBlockStorage::InMemory(vec![0u8; bytes]),
+            },
+        });
+        let errs = [
+            evaluate_module(&m, &f32_inputs)
+                .expect_err("eval must fail on IQ/TQ")
+                .to_string(),
+            emit_c_module(&m)
+                .expect_err("C codegen must fail on IQ/TQ")
+                .to_string(),
+            emit_rust_module(&m)
+                .expect_err("Rust codegen must fail on IQ/TQ")
+                .to_string(),
+            emit_wgsl_module(&m)
+                .expect_err("WGSL codegen must fail on IQ/TQ")
+                .to_string(),
+        ];
+        for msg in errs {
+            assert!(msg.contains(ty_name), "missing {ty_name} in: {msg}");
+            assert!(
+                msg.contains("GGUF pass-through"),
+                "missing pass-through guidance in: {msg}"
+            );
+            assert!(
+                !msg.contains("Unresolved external weight resource"),
+                "misleading error surfaced: {msg}"
+            );
+        }
+    }
+
+    // 2. Missing and truncated external f32 weight files surface path and OS I/O error.
+    for path in [&missing_path, &trunc_path] {
+        let mut m = parse_mlir(f32_mlir).expect("parse f32_mlir");
+        m.tensor_store.insert(TensorEntry {
+            name: "w".to_string(),
+            ty: f32_ty.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: path.clone(),
+                offset: 0,
+                length: 1024,
+            },
+        });
+        let path_s = path.display().to_string();
+        let errs = [
+            evaluate_module(&m, &f32_inputs)
+                .expect_err("eval must fail on broken file")
+                .to_string(),
+            emit_c_module(&m)
+                .expect_err("C codegen must fail on broken file")
+                .to_string(),
+            emit_rust_module(&m)
+                .expect_err("Rust codegen must fail on broken file")
+                .to_string(),
+            emit_wgsl_module(&m)
+                .expect_err("WGSL codegen must fail on broken file")
+                .to_string(),
+        ];
+        for msg in errs {
+            assert!(msg.contains(&path_s), "missing path in: {msg}");
+            assert!(
+                !msg.contains("Unresolved external weight resource"),
+                "misleading error surfaced: {msg}"
+            );
+        }
+    }
+
+    // 3. Broken external quantized i8 weight file surfaces path across all four backends.
+    let q_mlir = concat!(
+        "module @err_q {\n",
+        "  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %wq = stablehlo.constant dense_resource<wq> : ",
+        "tensor<4x!quant.uniform<i8:f32, 0.5:0>>\n",
+        "    %w = stablehlo.uniform_dequantize %wq : ",
+        "(tensor<4x!quant.uniform<i8:f32, 0.5:0>>) -> tensor<4xf32>\n",
+        "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+        "    func.return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let q_inputs = vec![vec![1.0f32; 4]];
+    let q_ty = TensorType::new(
+        vec![Dim::Static(4)],
+        DType::QuantUniform {
+            storage_type: Box::new(DType::I8),
+            expressed_type: Box::new(DType::F32),
+            scale: "0.5".to_string(),
+            zero_point: 0,
+        },
+    );
+    let mut q_mod = parse_mlir(q_mlir).expect("parse q_mlir");
+    q_mod.tensor_store.insert(TensorEntry {
+        name: "wq".to_string(),
+        ty: q_ty,
+        backing: TensorBacking::ExternalFile {
+            path: trunc_path.clone(),
+            offset: 0,
+            length: 4,
+        },
+    });
+    let trunc_s = trunc_path.display().to_string();
+    for msg in [
+        evaluate_module(&q_mod, &q_inputs)
+            .expect_err("eval must fail on truncated i8 file")
+            .to_string(),
+        emit_c_module(&q_mod)
+            .expect_err("C codegen must fail on truncated i8 file")
+            .to_string(),
+        emit_rust_module(&q_mod)
+            .expect_err("Rust codegen must fail on truncated i8 file")
+            .to_string(),
+        emit_wgsl_module(&q_mod)
+            .expect_err("WGSL codegen must fail on truncated i8 file")
+            .to_string(),
+    ] {
+        assert!(msg.contains(&trunc_s), "missing path in: {msg}");
+        assert!(
+            !msg.contains("Unresolved external weight resource"),
+            "misleading error surfaced: {msg}"
+        );
+    }
+
+    // 4. Absent key still produces the clear unresolved-resource message.
+    let absent_mod = parse_mlir(f32_mlir).expect("parse absent mlir");
+    let absent_msg = evaluate_module(&absent_mod, &f32_inputs)
+        .expect_err("absent resource must fail")
+        .to_string();
+    assert!(
+        absent_msg.contains("Unresolved external weight resource `w`"),
+        "got: {absent_msg}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

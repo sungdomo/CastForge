@@ -443,8 +443,10 @@ fn emit_rust_func(
             }
 
             if let DType::QuantUniform { .. } = &t_ty.dtype {
-                let resolved =
-                    val_attr.and_then(|a| module.tensor_store.resolve_i8_attr(a, res_len));
+                let resolved = match val_attr {
+                    Some(a) => module.tensor_store.try_resolve_i8_attr(a, res_len)?,
+                    None => None,
+                };
                 if resolved.is_none()
                     && let Some(Attribute::TensorRef { key, .. }) = val_attr
                 {
@@ -460,8 +462,10 @@ fn emit_rust_func(
                 }
                 writeln!(out, "];")?;
             } else {
-                let resolved =
-                    val_attr.and_then(|a| module.tensor_store.resolve_f32_attr(a, res_len));
+                let resolved = match val_attr {
+                    Some(a) => module.tensor_store.try_resolve_f32_attr(a, res_len)?,
+                    None => None,
+                };
                 if resolved.is_none()
                     && let Some(Attribute::TensorRef { key, .. }) = val_attr
                 {
