@@ -1859,6 +1859,40 @@ module @xss_diff {
         !html.contains("Diff (Step 0)"),
         "diff toggle button must keep a stable label on Step 0"
     );
+    let css_rule = |selector: &str| -> &str {
+        let start = html
+            .find(selector)
+            .unwrap_or_else(|| panic!("rendered HTML missing CSS rule `{selector}`"));
+        let rest = &html[start..];
+        let end = rest
+            .find('}')
+            .unwrap_or_else(|| panic!("unterminated CSS rule `{selector}`"));
+        &rest[..=end]
+    };
+    assert!(
+        css_rule(".graph-search-row {").contains("border: 1px solid var(--border-interactive);"),
+        ".graph-search-row must use var(--border-interactive) for WCAG 2.2 SC 1.4.11 contrast"
+    );
+    assert!(
+        css_rule(".legend-chip {").contains("border: 1px solid var(--border-interactive);"),
+        ".legend-chip must use var(--border-interactive) for WCAG 2.2 SC 1.4.11 contrast"
+    );
+    assert!(
+        css_rule(".diff-fold-btn {").contains("border: 1px dashed var(--border-interactive);"),
+        ".diff-fold-btn must use var(--border-interactive) for WCAG 2.2 SC 1.4.11 contrast"
+    );
+    let dimmed_rule = css_rule(".legend-chip.dimmed {");
+    assert!(
+        !dimmed_rule.contains("opacity: 0.45")
+            && dimmed_rule.contains("background: transparent;")
+            && dimmed_rule.contains("border-style: dashed;")
+            && dimmed_rule.contains("color: var(--muted);"),
+        ".legend-chip.dimmed must avoid opacity dimming and preserve high-contrast text/border"
+    );
+    assert!(
+        css_rule(".legend-chip.dimmed:hover {").contains("color: var(--text);"),
+        ".legend-chip.dimmed:hover must restore var(--text) color on hover"
+    );
 
     // 4. Zero-frame timeline stays valid and safe
     let empty_html = render_timeline_html(&[]);

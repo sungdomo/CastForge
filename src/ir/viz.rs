@@ -1323,7 +1323,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     gap: 8px;
     padding: 6px 10px;
     border-radius: 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-interactive);
     background: rgba(15, 23, 42, 0.92);
   }}
   .graph-search-input {{
@@ -1370,12 +1370,12 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     gap: 6px;
     padding: 3px 9px;
     border-radius: 999px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-interactive);
     background: rgba(30, 41, 59, 0.75);
     color: var(--text);
     font-size: 11px;
     cursor: pointer;
-    transition: border-color 0.15s, background 0.15s, opacity 0.15s;
+    transition: border-color 0.15s, background 0.15s, color 0.15s;
   }}
   .legend-chip:hover {{
     border-color: var(--accent);
@@ -1386,7 +1386,12 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     color: var(--text);
   }}
   .legend-chip.dimmed {{
-    opacity: 0.45;
+    background: transparent;
+    border-style: dashed;
+    color: var(--muted);
+  }}
+  .legend-chip.dimmed:hover {{
+    color: var(--text);
   }}
   .legend-chip-count {{
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -1548,7 +1553,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     font-size: 11px;
     color: var(--muted);
     background: rgba(30, 41, 59, 0.75);
-    border: 1px dashed var(--border);
+    border: 1px dashed var(--border-interactive);
     border-radius: 4px;
   }}
   .diff-fold-btn:hover {{
