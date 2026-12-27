@@ -867,3 +867,217 @@ fn test_ir_printing_and_timing_instrumentations() {
         1
     );
 }
+
+#[test]
+fn test_hook_order_across_run_modes_and_run_prefix_skips_hooks() {
+    use castforge::ir::Module;
+    use castforge::passes::{Pass, PassInstrumentation, PassResult, PassTimingInstrumentation};
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingInst {
+        tag: &'static str,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PassInstrumentation for RecordingInst {
+        fn run_before_iteration(&mut self, iteration: usize) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:iter:{iteration}", self.tag));
+        }
+
+        fn run_before_pass(&mut self, pass_name: &str, _module: &Module) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:before:{pass_name}", self.tag));
+        }
+
+        fn run_after_pass(&mut self, pass_name: &str, _module: &Module, result: &PassResult) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:after:{pass_name}:{}", self.tag, result.changed));
+        }
+
+        fn run_after_pass_failed(
+            &mut self,
+            pass_name: &str,
+            _module: &Module,
+            err: &anyhow::Error,
+        ) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:failed:{pass_name}:{err}", self.tag));
+        }
+    }
+
+    struct FailingPass;
+    impl Pass for FailingPass {
+        fn name(&self) -> &'static str {
+            "failing-pass"
+        }
+        fn description(&self) -> &'static str {
+            "always fails"
+        }
+        fn run(&mut self, _module: &mut Module) -> anyhow::Result<PassResult> {
+            anyhow::bail!("synthetic failure")
+        }
+    }
+
+    struct NoopPass;
+    impl Pass for NoopPass {
+        fn name(&self) -> &'static str {
+            "noop-pass"
+        }
+        fn description(&self) -> &'static str {
+            "no-op pass"
+        }
+        fn run(&mut self, _module: &mut Module) -> anyhow::Result<PassResult> {
+            Ok(PassResult::unchanged(self.name()))
+        }
+    }
+
+    struct SleepAfterPassInst(std::time::Duration);
+    impl PassInstrumentation for SleepAfterPassInst {
+        fn run_after_pass(&mut self, _pass_name: &str, _module: &Module, _result: &PassResult) {
+            std::thread::sleep(self.0);
+        }
+    }
+
+    #[derive(Copy, Clone, Debug)]
+    enum Mode {
+        Run,
+        Trace,
+        Telemetry,
+    }
+
+    let exec_mode = |pm: &mut PassManager, module: &mut Module, mode: Mode| -> anyhow::Result<()> {
+        match mode {
+            Mode::Run => pm.run(module).map(|_| ()),
+            Mode::Trace => pm.run_with_trace(module).map(|_| ()),
+            Mode::Telemetry => pm.run_with_telemetry(module).map(|_| ()),
+        }
+    };
+
+    let registry = PassRegistry::with_builtin_passes();
+    let bad_mlir = r#"
+module @bad_call_modes {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %y = func.call @missing_callee(%x) : (tensor<4xf32>) -> tensor<4xf32>
+    return %y : tensor<4xf32>
+  }
+}
+"#;
+
+    let expected_success = vec![
+        "outer:iter:0",
+        "inner:iter:0",
+        "outer:before:fold-views",
+        "inner:before:fold-views",
+        "inner:after:fold-views:true",
+        "outer:after:fold-views:true",
+        "outer:before:dce",
+        "inner:before:dce",
+        "inner:after:dce:false",
+        "outer:after:dce:false",
+    ];
+
+    for mode in [Mode::Run, Mode::Trace, Mode::Telemetry] {
+        // 1. Success hook order: before FIFO, after LIFO.
+        let mut module = parse_mlir(SAMPLE_MLIR).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut pm = PassManager::from_pipeline_str(&registry, "fold-views,dce").unwrap();
+        pm.add_instrumentation(RecordingInst {
+            tag: "outer",
+            events: Arc::clone(&events),
+        })
+        .add_instrumentation(RecordingInst {
+            tag: "inner",
+            events: Arc::clone(&events),
+        });
+        exec_mode(&mut pm, &mut module, mode).unwrap();
+        assert_eq!(*events.lock().unwrap(), expected_success, "mode={mode:?}");
+
+        // 2. Pass failure hook order: failed LIFO.
+        let mut fail_mod = parse_mlir(SAMPLE_MLIR).unwrap();
+        let fail_events = Arc::new(Mutex::new(Vec::new()));
+        let mut fail_pm = PassManager::new().add_pass(FailingPass);
+        fail_pm
+            .add_instrumentation(RecordingInst {
+                tag: "outer",
+                events: Arc::clone(&fail_events),
+            })
+            .add_instrumentation(RecordingInst {
+                tag: "inner",
+                events: Arc::clone(&fail_events),
+            });
+        assert!(exec_mode(&mut fail_pm, &mut fail_mod, mode).is_err());
+        let recorded = fail_events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 6, "mode={mode:?}");
+        assert_eq!(recorded[0], "outer:iter:0");
+        assert_eq!(recorded[1], "inner:iter:0");
+        assert_eq!(recorded[2], "outer:before:failing-pass");
+        assert_eq!(recorded[3], "inner:before:failing-pass");
+        assert!(recorded[4].starts_with("inner:failed:failing-pass:Pass `failing-pass` failed"));
+        assert!(recorded[5].starts_with("outer:failed:failing-pass:Pass `failing-pass` failed"));
+
+        // 3. Strict IR verification failure hook order: failed LIFO.
+        let mut bad_mod = parse_mlir(bad_mlir).unwrap();
+        let verify_events = Arc::new(Mutex::new(Vec::new()));
+        let mut verify_pm = PassManager::from_pipeline_str(&registry, "dce").unwrap();
+        verify_pm
+            .add_instrumentation(RecordingInst {
+                tag: "outer",
+                events: Arc::clone(&verify_events),
+            })
+            .add_instrumentation(RecordingInst {
+                tag: "inner",
+                events: Arc::clone(&verify_events),
+            });
+        assert!(exec_mode(&mut verify_pm, &mut bad_mod, mode).is_err());
+        let v_events = verify_events.lock().unwrap().clone();
+        assert_eq!(v_events.len(), 6, "mode={mode:?}");
+        assert_eq!(v_events[0], "outer:iter:0");
+        assert_eq!(v_events[1], "inner:iter:0");
+        assert_eq!(v_events[2], "outer:before:dce");
+        assert_eq!(v_events[3], "inner:before:dce");
+        assert!(v_events[4].contains("inner:failed:dce:IR verification failed after pass `dce`"));
+        assert!(v_events[5].contains("outer:failed:dce:IR verification failed after pass `dce`"));
+    }
+
+    // 4. run_prefix skips all instrumentation hooks (count == 0, success, pass & verify failure).
+    let prefix_events = Arc::new(Mutex::new(Vec::new()));
+    let mut prefix_pm = PassManager::new().add_pass(NoopPass).add_pass(FailingPass);
+    prefix_pm.add_instrumentation(RecordingInst {
+        tag: "prefix",
+        events: Arc::clone(&prefix_events),
+    });
+    let sample_mod = parse_mlir(SAMPLE_MLIR).unwrap();
+    let (_m0, h0) = prefix_pm.run_prefix(&sample_mod, 0).unwrap();
+    assert!(h0.is_empty());
+    let (_m1, h1) = prefix_pm.run_prefix(&sample_mod, 1).unwrap();
+    assert_eq!(h1.len(), 1);
+    assert!(prefix_pm.run_prefix(&sample_mod, 2).is_err());
+    let bad_mod = parse_mlir(bad_mlir).unwrap();
+    assert!(prefix_pm.run_prefix(&bad_mod, 1).is_err());
+    assert!(prefix_events.lock().unwrap().is_empty());
+
+    // 5. run_with_telemetry elapsed_us excludes verification & after-pass hooks,
+    //    while PassTimingInstrumentation continues to measure across them.
+    let mut tel_mod = parse_mlir(SAMPLE_MLIR).unwrap();
+    let inst_records = Arc::new(Mutex::new(Vec::new()));
+    let mut tel_pm = PassManager::new().add_pass(NoopPass);
+    tel_pm
+        .add_instrumentation(PassTimingInstrumentation::new(Arc::clone(&inst_records)))
+        .add_instrumentation(SleepAfterPassInst(std::time::Duration::from_millis(15)));
+    let telemetry = tel_pm.run_with_telemetry(&mut tel_mod).unwrap();
+    assert_eq!(telemetry.len(), 1);
+    let inst_timing = inst_records.lock().unwrap();
+    assert_eq!(inst_timing.len(), 1);
+    assert!(telemetry[0].elapsed_us < 10_000);
+    assert!(inst_timing[0].elapsed_us >= 15_000);
+    assert!(telemetry[0].elapsed_us < inst_timing[0].elapsed_us);
+}
