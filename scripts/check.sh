@@ -11,8 +11,9 @@ Modes:
                  hygiene, and GitHub Actions SHA-pinning checks.
   --full         Run all --fast checks plus workspace tests, Clippy, Rustdoc,
                  fuzz target checks, showcase HTML trace freshness, C99 header
-                 lint, C FFI/Python SDK tests, and optional cargo-deny, ruff,
-                 mypy, and naga WGSL validation (default).
+                 lint, C FFI (shared/static + pkg-config)/Python SDK tests, and
+                 optional cargo-deny, ruff, mypy, and naga WGSL validation
+                 (default).
   --wgsl-only    Emit and validate all four WGSL shaders with naga (fails if
                  naga is missing).
 
@@ -20,8 +21,8 @@ Options:
   --skip-deny    Skip the cargo-deny check (e.g., when CI runs it separately).
   --skip-wgsl    Skip the naga WGSL shader validation check in --full mode.
   --skip-python  Skip Python ruff/mypy checks in --full mode.
-  --strict       Fail instead of warning when optional tools (cargo-deny, ruff,
-                 mypy, naga) are not installed.
+  --strict       Fail instead of warning when optional tools (cargo-deny,
+                 pkg-config, ruff, mypy, naga) are not installed.
 EOF
 }
 
@@ -237,7 +238,7 @@ cargo run --locked --bin castforge -- viz examples/weight_surgery.mlir \
   --format html -o "$trace_html"
 diff -u examples/weight_surgery_trace.html "$trace_html"
 
-echo "==> Checking C99 header, C FFI build, C99 example, and Python SDK"
+echo "==> Checking C99 header, C FFI (shared/static, pkg-config), and Python SDK"
 cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
 cargo build --locked -p castforge-capi
 lib_dir="${CARGO_TARGET_DIR:-target}/debug"
@@ -247,6 +248,40 @@ ensure_tmp_dir
 cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c \
   -L"$abs_lib_dir" -Wl,-rpath,"$abs_lib_dir" -lcastforge -o "$tmp_dir/c_embed"
 "$tmp_dir/c_embed"
+cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c \
+  "$abs_lib_dir/libcastforge.a" -lpthread -ldl -lm -o "$tmp_dir/c_embed_static"
+"$tmp_dir/c_embed_static"
+crate_version=$(awk '
+  /^\[workspace\.package\]/ { in_ws_pkg = 1; next }
+  /^\[/ { in_ws_pkg = 0 }
+  in_ws_pkg && /^version[[:space:]]*=/ {
+    gsub(/^version[[:space:]]*=[[:space:]]*"|".*$/, "")
+    print
+    exit
+  }
+' Cargo.toml)
+if [ -z "$crate_version" ]; then
+  echo "ERROR: Could not determine workspace version from Cargo.toml." >&2
+  exit 1
+fi
+sed -e "s|@PREFIX@|$repo_root|g" \
+  -e "s|@LIBDIR@|$abs_lib_dir|g" \
+  -e "s|@INCLUDEDIR@|$repo_root/include|g" \
+  -e "s|@VERSION@|$crate_version|g" \
+  crates/castforge-capi/castforge.pc.in > "$tmp_dir/castforge.pc"
+if command -v pkg-config >/dev/null 2>&1; then
+  PKG_CONFIG_PATH="$tmp_dir" pkg-config --validate castforge
+  pc_flags=$(PKG_CONFIG_PATH="$tmp_dir" pkg-config --cflags --libs castforge)
+  # shellcheck disable=SC2086
+  cc -Wall -Wextra -Werror -std=c99 examples/c_embed.c \
+    $pc_flags -Wl,-rpath,"$abs_lib_dir" -o "$tmp_dir/c_embed_pc"
+  "$tmp_dir/c_embed_pc"
+elif [ "$strict" -eq 1 ] || [ -n "${CI:-}" ]; then
+  echo "ERROR: pkg-config is not installed; castforge.pc validation is required." >&2
+  exit 1
+else
+  echo "WARNING: pkg-config is not installed; skipping castforge.pc validation." >&2
+fi
 CASTFORGE_LIB_PATH="$lib_path" python3 - <<'EOF'
 import sys
 sys.path.insert(0, "bindings/python")
