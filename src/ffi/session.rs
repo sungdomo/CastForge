@@ -10,6 +10,7 @@ use crate::codegen::{
 };
 use crate::ir::{DType, Dim, Module, OpId, Type};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::PathBuf;
 
@@ -144,6 +145,15 @@ impl CastForgeDType {
             Self::QuantUniform => "quant_uniform",
         }
     }
+
+    /// Returns `true` if this dtype is supported for binary FFI conversion in
+    /// [`CastForgeSession`].
+    fn is_supported_in_session(self) -> bool {
+        !matches!(
+            self,
+            Self::I4 | Self::F8E4M3FN | Self::F8E5M2 | Self::QuantUniform
+        )
+    }
 }
 
 /// Contiguous binary tensor descriptor matching `struct CastForgeTensor` in `include/castforge.h`.
@@ -181,6 +191,8 @@ impl ExecutionMode {
 struct SessionTensorSpec {
     name: String,
     shape: Vec<i64>,
+    #[serde(skip)]
+    dims: Vec<Dim>,
     dtype: String,
     dtype_code: i32,
     num_elements: usize,
@@ -536,6 +548,27 @@ unsafe fn session_create_inner(
     let (fn_id, function_name) = resolve_target_func(&module, fn_opt)?;
     let (inputs, outputs) = extract_function_specs(&module, fn_id)?;
 
+    for (idx, spec) in inputs.iter().enumerate() {
+        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        if !dtype.is_supported_in_session() {
+            return Err(format!(
+                "Unsupported dtype `{}` for session input {idx} (`{}`): \
+                 FP8, I4, and quantized tensors are not supported by CastForgeSession",
+                spec.dtype, spec.name
+            ));
+        }
+    }
+    for (idx, spec) in outputs.iter().enumerate() {
+        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        if !dtype.is_supported_in_session() {
+            return Err(format!(
+                "Unsupported dtype `{}` for session output {idx} (`{}`): \
+                 FP8, I4, and quantized tensors are not supported by CastForgeSession",
+                spec.dtype, spec.name
+            ));
+        }
+    }
+
     let compiled_lib = if execution_mode == ExecutionMode::Compiled {
         for (idx, spec) in inputs.iter().enumerate() {
             if spec.shape.iter().any(|&d| d < 0) {
@@ -651,16 +684,37 @@ unsafe fn session_run_inner(
         unsafe { std::slice::from_raw_parts(inputs, num_inputs) }
     };
 
-    let mut validated_inputs: Vec<(&[u8], CastForgeDType)> = Vec::with_capacity(num_inputs);
+    let mut validated_inputs: Vec<(&[u8], &[i64], CastForgeDType)> = Vec::with_capacity(num_inputs);
     for (idx, (tensor, spec)) in input_slice.iter().zip(sess.inputs.iter()).enumerate() {
-        let (bytes, dtype) = unsafe { validate_input_tensor(idx, tensor, spec)? };
-        validated_inputs.push((bytes, dtype));
+        let (bytes, actual_shape, dtype) = unsafe { validate_input_tensor(idx, tensor, spec)? };
+        validated_inputs.push((bytes, actual_shape, dtype));
+    }
+
+    let mut sym_bindings: HashMap<&str, i64> = HashMap::new();
+    for (idx, ((_, actual_shape, _), spec)) in
+        validated_inputs.iter().zip(sess.inputs.iter()).enumerate()
+    {
+        for (dim_idx, (dim, &actual)) in spec.dims.iter().zip(actual_shape.iter()).enumerate() {
+            if let Dim::Symbolic(sym) = dim {
+                if let Some(&prev) = sym_bindings.get(sym.as_str()) {
+                    if prev != actual {
+                        return Err(format!(
+                            "Input {idx} (`{}`) symbolic dimension `{sym}` at axis {dim_idx} \
+                             mismatch: previously bound to {prev}, got {actual}",
+                            spec.name
+                        ));
+                    }
+                } else {
+                    sym_bindings.insert(sym.as_str(), actual);
+                }
+            }
+        }
     }
 
     let owned_outputs: Vec<CastForgeTensor> = match sess.execution_mode {
         ExecutionMode::Interpreter => {
             let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
-            for (bytes, dtype) in &validated_inputs {
+            for (bytes, _, dtype) in &validated_inputs {
                 f32_inputs.push(bytes_to_f32_vec(bytes, *dtype)?);
             }
             let f32_outputs = evaluate_function(&sess.module, sess.fn_id, &f32_inputs)
@@ -672,13 +726,19 @@ unsafe fn session_run_inner(
                     sess.outputs.len()
                 ));
             }
-            let mut out_tensors = Vec::with_capacity(f32_outputs.len());
+            let mut staged_outputs = Vec::with_capacity(f32_outputs.len());
             for (vals, spec) in f32_outputs.iter().zip(sess.outputs.iter()) {
                 let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+                let resolved_shape = resolve_output_shape(spec, vals.len(), &sym_bindings)?;
                 let raw_bytes = f32_slice_to_bytes(vals, dtype)?;
-                out_tensors.push(build_owned_tensor(raw_bytes, &spec.shape, dtype));
+                staged_outputs.push((raw_bytes, resolved_shape, dtype));
             }
-            out_tensors
+            staged_outputs
+                .into_iter()
+                .map(|(raw_bytes, resolved_shape, dtype)| {
+                    build_owned_tensor(raw_bytes, &resolved_shape, dtype)
+                })
+                .collect()
         }
         ExecutionMode::Compiled => {
             let lib = sess
@@ -696,7 +756,7 @@ unsafe fn session_run_inner(
             //   - OOB reads/writes for non-f32 dtypes (e.g. i8, f16, i1),
             //   - `restrict` aliasing UB if the caller passes the same pointer twice.
             let mut aligned_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
-            for (bytes, dtype) in &validated_inputs {
+            for (bytes, _, dtype) in &validated_inputs {
                 aligned_inputs.push(bytes_to_f32_vec(bytes, *dtype)?);
             }
             let mut out_f32 = vec![0.0_f32; out_spec.num_elements];
@@ -850,6 +910,7 @@ fn spec_from_ir_type(name: String, ty: &Type) -> Result<SessionTensorSpec, Strin
             Ok(SessionTensorSpec {
                 name,
                 shape,
+                dims: t.shape.clone(),
                 dtype: dtype.as_str().to_string(),
                 dtype_code: dtype as i32,
                 num_elements: elem_count,
@@ -861,6 +922,7 @@ fn spec_from_ir_type(name: String, ty: &Type) -> Result<SessionTensorSpec, Strin
             Ok(SessionTensorSpec {
                 name,
                 shape: Vec::new(),
+                dims: Vec::new(),
                 dtype: dtype.as_str().to_string(),
                 dtype_code: dtype as i32,
                 num_elements: 1,
@@ -877,7 +939,7 @@ unsafe fn validate_input_tensor<'a>(
     idx: usize,
     tensor: &'a CastForgeTensor,
     spec: &SessionTensorSpec,
-) -> Result<(&'a [u8], CastForgeDType), String> {
+) -> Result<(&'a [u8], &'a [i64], CastForgeDType), String> {
     let dtype = CastForgeDType::from_raw(tensor.dtype)?;
     let expected_dtype = CastForgeDType::from_raw(spec.dtype_code)?;
     if dtype != expected_dtype {
@@ -899,7 +961,7 @@ unsafe fn validate_input_tensor<'a>(
             tensor.rank
         ));
     }
-    let actual_shape: &[i64] = if tensor.rank == 0 {
+    let actual_shape: &'a [i64] = if tensor.rank == 0 {
         &[]
     } else if tensor.shape.is_null() {
         return Err(format!(
@@ -941,7 +1003,7 @@ unsafe fn validate_input_tensor<'a>(
         ));
     }
     if tensor.byte_len == 0 {
-        return Ok((&[], dtype));
+        return Ok((&[], actual_shape, dtype));
     }
     if tensor.data.is_null() {
         return Err(format!(
@@ -950,7 +1012,96 @@ unsafe fn validate_input_tensor<'a>(
         ));
     }
     let bytes = unsafe { std::slice::from_raw_parts(tensor.data, tensor.byte_len) };
-    Ok((bytes, dtype))
+    Ok((bytes, actual_shape, dtype))
+}
+
+fn resolve_output_shape(
+    spec: &SessionTensorSpec,
+    elem_count: usize,
+    sym_bindings: &HashMap<&str, i64>,
+) -> Result<Vec<i64>, String> {
+    let mut resolved = Vec::with_capacity(spec.dims.len());
+    let mut unresolved_axes = Vec::new();
+    for (axis, dim) in spec.dims.iter().enumerate() {
+        match dim {
+            Dim::Static(n) => resolved.push(*n),
+            Dim::Symbolic(sym) => {
+                if let Some(&bound) = sym_bindings.get(sym.as_str()) {
+                    resolved.push(bound);
+                } else {
+                    resolved.push(-1);
+                    unresolved_axes.push(axis);
+                }
+            }
+            Dim::Dynamic => {
+                resolved.push(-1);
+                unresolved_axes.push(axis);
+            }
+        }
+    }
+
+    match unresolved_axes.as_slice() {
+        [] => {
+            let mut expected_elems: usize = 1;
+            for &d in &resolved {
+                let d_usize = usize::try_from(d)
+                    .map_err(|_| format!("Output `{}` has invalid dimension {d}", spec.name))?;
+                expected_elems = expected_elems.checked_mul(d_usize).ok_or_else(|| {
+                    format!("Output `{}` resolved element count overflow", spec.name)
+                })?;
+            }
+            if expected_elems != elem_count {
+                return Err(format!(
+                    "Output `{}` element count mismatch: resolved shape {:?} expects \
+                     {expected_elems} elements, got {elem_count}",
+                    spec.name, resolved
+                ));
+            }
+            Ok(resolved)
+        }
+        &[dyn_axis] => {
+            let mut known_prod: usize = 1;
+            for (axis, &d) in resolved.iter().enumerate() {
+                if axis == dyn_axis {
+                    continue;
+                }
+                let d_usize = usize::try_from(d)
+                    .map_err(|_| format!("Output `{}` has invalid dimension {d}", spec.name))?;
+                known_prod = known_prod
+                    .checked_mul(d_usize)
+                    .ok_or_else(|| format!("Output `{}` known axes product overflow", spec.name))?;
+            }
+            if known_prod == 0 {
+                return Err(format!(
+                    "Cannot infer dynamic dimension at axis {dyn_axis} for output `{}` \
+                     with zero-sized known axes in shape {:?}",
+                    spec.name, resolved
+                ));
+            }
+            if !elem_count.is_multiple_of(known_prod) {
+                return Err(format!(
+                    "Cannot infer dynamic output `{}` shape {:?}: element count {elem_count} \
+                     is not divisible by known axes product {known_prod}",
+                    spec.name, resolved
+                ));
+            }
+            let inferred = elem_count / known_prod;
+            resolved[dyn_axis] = i64::try_from(inferred).map_err(|_| {
+                format!(
+                    "Output `{}` inferred dimension {inferred} overflows i64",
+                    spec.name
+                )
+            })?;
+            Ok(resolved)
+        }
+        many => Err(format!(
+            "Cannot unambiguously resolve output `{}` shape {:?} with {} unresolved dynamic \
+             dimensions",
+            spec.name,
+            resolved,
+            many.len()
+        )),
+    }
 }
 
 fn build_owned_tensor(data: Vec<u8>, shape: &[i64], dtype: CastForgeDType) -> CastForgeTensor {
@@ -1012,7 +1163,7 @@ fn bytes_to_f32_vec(bytes: &[u8], dtype: CastForgeDType) -> Result<Vec<f32>, Str
                 out.push(if b != 0 { 1.0 } else { 0.0 });
             }
         }
-        CastForgeDType::I4 | CastForgeDType::I8 | CastForgeDType::QuantUniform => {
+        CastForgeDType::I8 => {
             for &b in bytes {
                 out.push(f32::from(b as i8));
             }
@@ -1032,10 +1183,19 @@ fn bytes_to_f32_vec(bytes: &[u8], dtype: CastForgeDType) -> Result<Vec<f32>, Str
                 out.push(i64::from_le_bytes(chunk) as f32);
             }
         }
-        CastForgeDType::U8 | CastForgeDType::F8E4M3FN | CastForgeDType::F8E5M2 => {
+        CastForgeDType::U8 => {
             for &b in bytes {
                 out.push(f32::from(b));
             }
+        }
+        CastForgeDType::I4
+        | CastForgeDType::F8E4M3FN
+        | CastForgeDType::F8E5M2
+        | CastForgeDType::QuantUniform => {
+            return Err(format!(
+                "Unsupported dtype `{}` in bytes_to_f32_vec",
+                dtype.as_str()
+            ));
         }
         CastForgeDType::U16 => {
             for &chunk in bytes.as_chunks::<2>().0 {
@@ -1085,7 +1245,7 @@ fn f32_slice_to_bytes(values: &[f32], dtype: CastForgeDType) -> Result<Vec<u8>, 
                 out.push(u8::from(v != 0.0));
             }
         }
-        CastForgeDType::I4 | CastForgeDType::I8 | CastForgeDType::QuantUniform => {
+        CastForgeDType::I8 => {
             for &v in values {
                 out.push((v.round().clamp(-128.0, 127.0) as i8) as u8);
             }
@@ -1106,10 +1266,19 @@ fn f32_slice_to_bytes(values: &[f32], dtype: CastForgeDType) -> Result<Vec<u8>, 
                 out.extend_from_slice(&(v.round() as i64).to_le_bytes());
             }
         }
-        CastForgeDType::U8 | CastForgeDType::F8E4M3FN | CastForgeDType::F8E5M2 => {
+        CastForgeDType::U8 => {
             for &v in values {
                 out.push(v.round().clamp(0.0, 255.0) as u8);
             }
+        }
+        CastForgeDType::I4
+        | CastForgeDType::F8E4M3FN
+        | CastForgeDType::F8E5M2
+        | CastForgeDType::QuantUniform => {
+            return Err(format!(
+                "Unsupported dtype `{}` in f32_slice_to_bytes",
+                dtype.as_str()
+            ));
         }
         CastForgeDType::U16 => {
             for &v in values {
@@ -1696,6 +1865,399 @@ mod tests {
             castforge_free_tensors(i8_out_ptr, i8_out_len);
             castforge_session_destroy(i8_sess);
         }
+    }
+
+    #[test]
+    fn test_session_create_rejects_unsupported_dtypes() {
+        let cases = [
+            (
+                "module @m {\n  func.func @f(%x: tensor<4xf8E4M3FN>) -> tensor<4xf32> {\n    \
+                 %c = stablehlo.constant dense<1.0> : tensor<4xf32>\n    \
+                 func.return %c : tensor<4xf32>\n  }\n}\n",
+                "f8E4M3FN",
+                "x",
+            ),
+            (
+                "module @m {\n  func.func @f(%x: tensor<4xf32>) -> tensor<4xf8E5M2> {\n    \
+                 %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xf8E5M2>\n    \
+                 func.return %y : tensor<4xf8E5M2>\n  }\n}\n",
+                "f8E5M2",
+                "output_0",
+            ),
+            (
+                "module @m {\n  func.func @f(%x: tensor<4xi4>) -> tensor<4xi4> {\n    \
+                 func.return %x : tensor<4xi4>\n  }\n}\n",
+                "i4",
+                "x",
+            ),
+            (
+                "module @m {\n  func.func @f(%q: tensor<4x!quant.uniform<i8:f32, 0.5:0>>) \
+                 -> tensor<4xf32> {\n    \
+                 %y = stablehlo.uniform_dequantize %q : \
+                 (tensor<4x!quant.uniform<i8:f32, 0.5:0>>) -> tensor<4xf32>\n    \
+                 func.return %y : tensor<4xf32>\n  }\n}\n",
+                "quant_uniform",
+                "q",
+            ),
+        ];
+
+        for (src, expected_dtype, expected_param) in cases {
+            let mlir = CString::new(src).expect("mlir cstr");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create(
+                    mlir.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc, 1, "expected CASTFORGE_ERR for {expected_dtype}");
+            assert!(sess.is_null());
+            let msg = take_c_string(err);
+            assert!(
+                msg.contains(expected_dtype),
+                "error should mention dtype `{expected_dtype}`, got: {msg}"
+            );
+            assert!(
+                msg.contains(expected_param),
+                "error should mention param `{expected_param}`, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bytes_f32_roundtrip_and_unsupported_dtype_errors() {
+        for unsupported in [
+            CastForgeDType::F8E4M3FN,
+            CastForgeDType::F8E5M2,
+            CastForgeDType::I4,
+            CastForgeDType::QuantUniform,
+        ] {
+            let err_in = bytes_to_f32_vec(&[0x3c, 0x40], unsupported)
+                .expect_err("bytes_to_f32_vec must reject unsupported dtype");
+            assert!(err_in.contains(unsupported.as_str()));
+
+            let err_out = f32_slice_to_bytes(&[1.0, 2.0], unsupported)
+                .expect_err("f32_slice_to_bytes must reject unsupported dtype");
+            assert!(err_out.contains(unsupported.as_str()));
+        }
+
+        let cases: &[(CastForgeDType, &[f32])] = &[
+            (CastForgeDType::F32, &[-2.5, 0.0, 3.25]),
+            (CastForgeDType::F64, &[-2.5, 0.0, 3.25]),
+            (CastForgeDType::F16, &[-2.0, 0.0, 1.5]),
+            (CastForgeDType::BF16, &[-2.0, 0.0, 1.5]),
+            (CastForgeDType::I1, &[0.0, 1.0, 0.0]),
+            (CastForgeDType::I8, &[-12.0, 0.0, 42.0]),
+            (CastForgeDType::I16, &[-1024.0, 0.0, 2048.0]),
+            (CastForgeDType::I32, &[-100_000.0, 0.0, 100_000.0]),
+            (CastForgeDType::I64, &[-100_000.0, 0.0, 100_000.0]),
+            (CastForgeDType::U8, &[0.0, 7.0, 255.0]),
+            (CastForgeDType::U16, &[0.0, 512.0, 65535.0]),
+            (CastForgeDType::U32, &[0.0, 1024.0, 1_000_000.0]),
+            (CastForgeDType::U64, &[0.0, 1024.0, 1_000_000.0]),
+            (CastForgeDType::Index, &[-5.0, 0.0, 99.0]),
+        ];
+
+        for &(dtype, vals) in cases {
+            let encoded = f32_slice_to_bytes(vals, dtype).expect("encode supported dtype");
+            assert_eq!(encoded.len(), vals.len() * dtype.byte_size());
+            let decoded = bytes_to_f32_vec(&encoded, dtype).expect("decode supported dtype");
+            assert_eq!(decoded, vals, "round-trip mismatch for {dtype:?}");
+        }
+    }
+
+    #[test]
+    fn test_session_dynamic_and_symbolic_output_shape_resolution() {
+        // 1. Dynamic single-axis tensor<?x4xf32>
+        let dyn_mlir = CString::new(
+            "module @dyn {\n\
+               func.func @neg_dyn(%x: tensor<?x4xf32>) -> tensor<?x4xf32> {\n\
+                 %y = stablehlo.negate %x : tensor<?x4xf32>\n\
+                 func.return %y : tensor<?x4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("dyn mlir");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                dyn_mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "create failed: {}", take_c_string(err));
+
+        let vals: Vec<f32> = (1..=12).map(|v| v as f32).collect();
+        let mut in_bytes = f32_bytes(&vals);
+        let mut in_shape: [i64; 2] = [3, 4];
+        let in_tensor = CastForgeTensor {
+            data: in_bytes.as_mut_ptr(),
+            byte_len: in_bytes.len(),
+            shape: in_shape.as_mut_ptr(),
+            rank: 2,
+            dtype: CastForgeDType::F32 as i32,
+        };
+        let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let rc_run = unsafe {
+            castforge_session_run(
+                sess,
+                &raw const in_tensor,
+                1,
+                &raw mut out_ptr,
+                &raw mut out_len,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_run, 0, "run failed: {}", take_c_string(err));
+        assert_eq!(out_len, 1);
+        let out_t = unsafe { &*out_ptr };
+        assert_eq!(out_t.rank, 2);
+        let out_shape = unsafe { std::slice::from_raw_parts(out_t.shape, out_t.rank) };
+        assert_eq!(out_shape, &[3, 4]);
+        let expected: Vec<f32> = vals.iter().map(|v| -v).collect();
+        assert_eq!(read_f32_tensor(out_t), expected);
+        unsafe {
+            castforge_free_tensors(out_ptr, out_len);
+            castforge_session_destroy(sess);
+        }
+
+        // 2. Symbolic dimensions tensor<Nx4xf32> and multi-symbolic tensor<NxMxf32>
+        for (src, shape_in) in [
+            (
+                "module @sym1 {\n\
+                   func.func @id(%x: tensor<Nx4xf32>) -> tensor<Nx4xf32> {\n\
+                     func.return %x : tensor<Nx4xf32>\n\
+                   }\n\
+                 }\n",
+                [2_i64, 4],
+            ),
+            (
+                "module @sym2 {\n\
+                   func.func @id(%x: tensor<NxMxf32>) -> tensor<NxMxf32> {\n\
+                     func.return %x : tensor<NxMxf32>\n\
+                   }\n\
+                 }\n",
+                [2_i64, 3],
+            ),
+        ] {
+            let mlir = CString::new(src).expect("sym mlir");
+            let mut sym_sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut sym_err: *mut c_char = std::ptr::null_mut();
+            let rc_s = unsafe {
+                castforge_session_create(
+                    mlir.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &raw mut sym_sess,
+                    &raw mut sym_err,
+                )
+            };
+            assert_eq!(rc_s, 0, "sym create failed: {}", take_c_string(sym_err));
+
+            let n_elems = (shape_in[0] * shape_in[1]) as usize;
+            let s_vals: Vec<f32> = (0..n_elems).map(|i| i as f32).collect();
+            let mut s_bytes = f32_bytes(&s_vals);
+            let mut s_shape = shape_in;
+            let s_in = CastForgeTensor {
+                data: s_bytes.as_mut_ptr(),
+                byte_len: s_bytes.len(),
+                shape: s_shape.as_mut_ptr(),
+                rank: 2,
+                dtype: CastForgeDType::F32 as i32,
+            };
+            let mut s_out: *mut CastForgeTensor = std::ptr::null_mut();
+            let mut s_out_len: usize = 0;
+            let rc_r = unsafe {
+                castforge_session_run(
+                    sym_sess,
+                    &raw const s_in,
+                    1,
+                    &raw mut s_out,
+                    &raw mut s_out_len,
+                    &raw mut sym_err,
+                )
+            };
+            assert_eq!(rc_r, 0, "sym run failed: {}", take_c_string(sym_err));
+            let t = unsafe { &*s_out };
+            let got_shape = unsafe { std::slice::from_raw_parts(t.shape, t.rank) };
+            assert_eq!(got_shape, &shape_in);
+            assert_eq!(read_f32_tensor(t), s_vals);
+            unsafe {
+                castforge_free_tensors(s_out, s_out_len);
+                castforge_session_destroy(sym_sess);
+            }
+        }
+    }
+
+    #[test]
+    fn test_session_ambiguous_and_indivisible_dynamic_outputs_fail() {
+        // Ambiguous multi-dynamic output tensor<?x?xf32> must return CASTFORGE_ERR
+        let ambig_mlir = CString::new(
+            "module @ambig {\n\
+               func.func @id(%x: tensor<?x?xf32>) -> tensor<?x?xf32> {\n\
+                 func.return %x : tensor<?x?xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("ambig mlir");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                ambig_mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "create failed: {}", take_c_string(err));
+
+        let mut in_bytes = f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let mut in_shape: [i64; 2] = [2, 3];
+        let in_tensor = CastForgeTensor {
+            data: in_bytes.as_mut_ptr(),
+            byte_len: in_bytes.len(),
+            shape: in_shape.as_mut_ptr(),
+            rank: 2,
+            dtype: CastForgeDType::F32 as i32,
+        };
+        let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let rc_run = unsafe {
+            castforge_session_run(
+                sess,
+                &raw const in_tensor,
+                1,
+                &raw mut out_ptr,
+                &raw mut out_len,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_run, 1, "ambiguous multi-dynamic output must fail");
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
+        let msg = take_c_string(err);
+        assert!(
+            msg.contains("unresolved dynamic"),
+            "unexpected error: {msg}"
+        );
+        unsafe { castforge_session_destroy(sess) };
+
+        // Indivisible dynamic element count and zero-sized known axis in resolve_output_shape
+        let spec_div = SessionTensorSpec {
+            name: "output_0".to_string(),
+            shape: vec![-1, 4],
+            dims: vec![Dim::Dynamic, Dim::Static(4)],
+            dtype: "f32".to_string(),
+            dtype_code: CastForgeDType::F32 as i32,
+            num_elements: 0,
+            byte_len: 0,
+        };
+        let err_div = resolve_output_shape(&spec_div, 6, &HashMap::new())
+            .expect_err("indivisible element count must fail");
+        assert!(err_div.contains("not divisible"));
+
+        let spec_zero = SessionTensorSpec {
+            name: "output_0".to_string(),
+            shape: vec![-1, 0],
+            dims: vec![Dim::Dynamic, Dim::Static(0)],
+            dtype: "f32".to_string(),
+            dtype_code: CastForgeDType::F32 as i32,
+            num_elements: 0,
+            byte_len: 0,
+        };
+        let err_zero = resolve_output_shape(&spec_zero, 0, &HashMap::new())
+            .expect_err("zero-sized known axis with dynamic dim must fail");
+        assert!(err_zero.contains("zero-sized"));
+    }
+
+    #[test]
+    fn test_session_symbolic_dim_mismatch_across_inputs_errors() {
+        let mlir = CString::new(
+            "module @sym_mismatch {\n  \
+             func.func @add(%a: tensor<\"B\"x2xf32>, %b: tensor<\"B\"x2xf32>) \
+             -> tensor<\"B\"x2xf32> {\n    \
+             %y = stablehlo.add %a, %b : tensor<\"B\"x2xf32>\n    \
+             func.return %y : tensor<\"B\"x2xf32>\n  }\n}\n",
+        )
+        .expect("mlir cstr");
+
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "create failed: {}", take_c_string(err));
+        assert!(!sess.is_null());
+
+        let mut a_bytes = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
+        let mut a_shape: [i64; 2] = [2, 2];
+        let mut b_bytes = f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let mut b_shape: [i64; 2] = [3, 2];
+        let inputs = [
+            CastForgeTensor {
+                data: a_bytes.as_mut_ptr(),
+                byte_len: a_bytes.len(),
+                shape: a_shape.as_mut_ptr(),
+                rank: 2,
+                dtype: CastForgeDType::F32 as i32,
+            },
+            CastForgeTensor {
+                data: b_bytes.as_mut_ptr(),
+                byte_len: b_bytes.len(),
+                shape: b_shape.as_mut_ptr(),
+                rank: 2,
+                dtype: CastForgeDType::F32 as i32,
+            },
+        ];
+        let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let mut run_err: *mut c_char = std::ptr::null_mut();
+        let rc_run = unsafe {
+            castforge_session_run(
+                sess,
+                inputs.as_ptr(),
+                inputs.len(),
+                &raw mut out_ptr,
+                &raw mut out_len,
+                &raw mut run_err,
+            )
+        };
+        assert_eq!(rc_run, 1, "expected symbolic dim mismatch error");
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
+        let msg = take_c_string(run_err);
+        assert!(
+            msg.contains("symbolic dimension") && msg.contains("mismatch"),
+            "unexpected mismatch error: {msg}"
+        );
+        unsafe { castforge_session_destroy(sess) };
     }
 
     #[test]
