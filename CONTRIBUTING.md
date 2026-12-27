@@ -69,11 +69,13 @@ Every pull request is validated against strict repository checks:
     `cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`.
 11. **Showcase HTML Trace Freshness**: Regenerating `examples/weight_surgery_trace.html` from
     `examples/weight_surgery.mlir` must match the tracked file with zero `diff -u` output.
-12. **C99 Header Lint, C FFI, C99 Example & Python SDK**:
+12. **C99 Header Lint, C FFI (Shared/Static + `pkg-config`), C99 Example & Python SDK**:
     `cc -fsyntax-only -Wall -Wextra -Werror -std=c99` on `include/castforge.h`,
-    `cargo build --locked -p castforge-capi`, compiling and running `examples/c_embed.c` against
-    `libcastforge` (`cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c`), the Python
-    FFI smoke test, and `python3 -m unittest discover -s bindings/python/tests -v` must pass.
+    `cargo build --locked -p castforge-capi`, compiling and running `examples/c_embed.c` linked
+    dynamically (`-lcastforge`) and statically (`libcastforge.a -lpthread -ldl -lm`), validating
+    and compiling against rendered `castforge.pc` via `pkg-config` (warns locally if missing; fails
+    under `--strict` or `CI`), the Python FFI smoke test, and
+    `python3 -m unittest discover -s bindings/python/tests -v` must pass.
 13. **Python Wheel Packaging Verification**:
     `CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh` must build,
     install, and smoke-test the Python wheel in a clean virtual environment (enforced in the CI

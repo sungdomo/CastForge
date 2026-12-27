@@ -26,11 +26,11 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 
 # Full pre-push / CI gates: all --fast checks plus --no-default-features tests, Clippy
 # (-D warnings), Rustdoc (-D warnings), workspace tests, fuzz/Cargo.toml fmt & compile checks,
-# showcase HTML trace freshness, C99 header lint, C FFI build, Python SDK tests, and optional
-# cargo-deny, ruff/mypy, and naga WGSL shader validation
+# showcase HTML trace freshness, C99 header lint, C FFI build (shared/static + pkg-config),
+# Python SDK tests, and optional cargo-deny, ruff/mypy, and naga WGSL shader validation
 ./scripts/check.sh --full
 
-# Fail if optional tools (cargo-deny, ruff, mypy, naga) are missing
+# Fail if optional tools (cargo-deny, pkg-config, ruff, mypy, naga) are missing
 ./scripts/check.sh --full --strict
 
 # Run only the four WGSL shader emission and naga validation checks (requires naga)
