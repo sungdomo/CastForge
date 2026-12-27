@@ -406,6 +406,146 @@ fn test_binary_bisect_locates_pass_error_verify_error_numeric_drift_and_external
     assert!(rep_ok.first_failing_pass.is_none());
 }
 
+#[test]
+fn test_binary_bisect_instruments_only_decisive_prefix() {
+    use castforge::passes::{IrPrintConfig, IrPrintingInstrumentation, PassTimingInstrumentation};
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock writer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let module = parse_mlir(SIMPLE_ADD_MLIR).expect("parse simple add MLIR");
+
+    // 1. Passing pipeline (k = N): instrumented once with no duplicate records.
+    let ok_ir = Arc::new(Mutex::new(Vec::new()));
+    let ok_tel = Arc::new(Mutex::new(Vec::new()));
+    let mut pm_ok = PassManager::new();
+    for _ in 0..6 {
+        pm_ok.push_boxed(Box::new(NoopPass));
+    }
+    pm_ok
+        .add_instrumentation(IrPrintingInstrumentation::new(
+            SharedWriter(Arc::clone(&ok_ir)),
+            IrPrintConfig {
+                print_after_all: true,
+                ..IrPrintConfig::default()
+            },
+        ))
+        .add_instrumentation(PassTimingInstrumentation::new(Arc::clone(&ok_tel)));
+    let (res_ok, rep_ok) = pm_ok
+        .bisect_prefix(&module, |_k, _cand| Ok(PrefixCheckResult::Passed))
+        .expect("bisect passing");
+    assert!(res_ok.is_some());
+    assert_eq!(rep_ok.evaluations, 1);
+    let ok_records = ok_tel.lock().expect("lock ok_tel").clone();
+    assert_eq!(ok_records.len(), 6);
+    assert!(ok_records.iter().all(|r| !r.failed));
+    let ok_dumped = String::from_utf8(ok_ir.lock().expect("lock ok_ir").clone()).expect("utf8");
+    assert_eq!(
+        ok_dumped
+            .matches("// -----// IR Dump After noop-pass //----- //")
+            .count(),
+        6
+    );
+
+    // 2. Failing pass error at step #5 out of 8: probes stay quiet, k = 5 runs instrumented once.
+    let err_ir = Arc::new(Mutex::new(Vec::new()));
+    let err_tel = Arc::new(Mutex::new(Vec::new()));
+    let mut pm_err = build_n_pass_manager_with_fault(8, 5, Box::new(ErrorPass));
+    pm_err
+        .add_instrumentation(IrPrintingInstrumentation::new(
+            SharedWriter(Arc::clone(&err_ir)),
+            IrPrintConfig {
+                print_after_all: true,
+                ..IrPrintConfig::default()
+            },
+        ))
+        .add_instrumentation(PassTimingInstrumentation::new(Arc::clone(&err_tel)));
+    let (res_err, rep_err) = pm_err
+        .bisect_prefix(&module, |_k, _cand| Ok(PrefixCheckResult::Passed))
+        .expect("bisect pass error");
+    assert!(res_err.is_none());
+    assert_eq!(
+        rep_err.first_failing_pass.map(|(i, n, _)| (i, n)),
+        Some((5, "boom-pass".to_string()))
+    );
+    let err_records = err_tel.lock().expect("lock err_tel").clone();
+    assert_eq!(err_records.len(), 5);
+    assert!(err_records[..4].iter().all(|r| !r.failed));
+    assert_eq!(err_records[4].pass_name, "boom-pass");
+    assert!(err_records[4].failed);
+    let err_dumped = String::from_utf8(err_ir.lock().expect("lock err_ir").clone()).expect("utf8");
+    assert_eq!(
+        err_dumped
+            .matches("// -----// IR Dump After noop-pass //----- //")
+            .count(),
+        4
+    );
+    assert_eq!(
+        err_dumped
+            .matches("// -----// IR Dump After boom-pass Failed //----- //")
+            .count(),
+        1
+    );
+
+    // 3. Predicate failure (numeric drift) at step #6 out of 8: k = 6 runs instrumented once.
+    let inputs = generate_synthetic_inputs(&module, None).expect("synthetic inputs");
+    let out_before = evaluate_module(&module, &inputs).expect("baseline eval");
+    let drift_ir = Arc::new(Mutex::new(Vec::new()));
+    let drift_tel = Arc::new(Mutex::new(Vec::new()));
+    let mut pm_drift = build_n_pass_manager_with_fault(8, 6, Box::new(NumericDriftPass));
+    pm_drift
+        .add_instrumentation(IrPrintingInstrumentation::new(
+            SharedWriter(Arc::clone(&drift_ir)),
+            IrPrintConfig {
+                print_after_all: true,
+                ..IrPrintConfig::default()
+            },
+        ))
+        .add_instrumentation(PassTimingInstrumentation::new(Arc::clone(&drift_tel)));
+    let (res_drift, rep_drift) = pm_drift
+        .bisect_prefix(&module, |k, cand| {
+            if k == 0 {
+                return Ok(PrefixCheckResult::Passed);
+            }
+            let out_step = evaluate_module(cand, &inputs)?;
+            let cmp = compare_output_tensors(&out_before, &out_step, 1e-4)?;
+            if cmp.passed {
+                Ok(PrefixCheckResult::Passed)
+            } else {
+                Ok(PrefixCheckResult::Failed {
+                    reason: format!("numeric drift: {}", cmp.max_abs_diff),
+                })
+            }
+        })
+        .expect("bisect numeric drift");
+    assert!(res_drift.is_none());
+    assert_eq!(
+        rep_drift.first_failing_pass.map(|(i, n, _)| (i, n)),
+        Some((6, "drift-pass".to_string()))
+    );
+    let drift_records = drift_tel.lock().expect("lock drift_tel").clone();
+    assert_eq!(drift_records.len(), 6);
+    assert_eq!(drift_records[5].pass_name, "drift-pass");
+    let drift_dumped =
+        String::from_utf8(drift_ir.lock().expect("lock drift_ir").clone()).expect("utf8");
+    assert_eq!(
+        drift_dumped
+            .matches("// -----// IR Dump After drift-pass //----- //")
+            .count(),
+        1
+    );
+}
+
 #[cfg(feature = "cli")]
 mod cli_tests {
     use super::*;
@@ -768,5 +908,92 @@ mod cli_tests {
         );
 
         let _ = fs::remove_file(&in_path);
+    }
+
+    #[test]
+    fn test_cli_opt_bisect_emits_telemetry_timing_and_ir_dumps_on_pass_and_fail() {
+        let in_path = tmp_path("bisect_inst_in", "mlir");
+        let ok_tel_path = tmp_path("bisect_ok_tel", "json");
+        let fail_tel_path = tmp_path("bisect_fail_tel", "json");
+        let src = r#"
+module @bisect_inst {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %a = stablehlo.negate %x : tensor<4xf32>
+    %b = stablehlo.abs %a : tensor<4xf32>
+    func.return %b : tensor<4xf32>
+  }
+}
+"#;
+        fs::write(&in_path, src).expect("write bisect inst input");
+        let in_s = in_path.to_str().expect("in utf8");
+        let ok_tel_s = ok_tel_path.to_str().expect("ok tel utf8");
+        let fail_tel_s = fail_tel_path.to_str().expect("fail tel utf8");
+
+        // 1. Passing pipeline with --bisect, --pass-timing, --telemetry-json, --print-ir-after-all
+        let ok_out = run_cli(&[
+            "opt",
+            in_s,
+            "-p",
+            "fold-views,cse,dce",
+            "--bisect",
+            "--pass-timing",
+            "--telemetry-json",
+            ok_tel_s,
+            "--print-ir-after-all",
+        ]);
+        let ok_err = String::from_utf8_lossy(&ok_out.stderr);
+        assert!(
+            ok_out.status.success(),
+            "passing bisect opt failed: {ok_err}"
+        );
+        assert!(ok_err.contains("CastForge Pass Execution Timing"));
+        assert_eq!(
+            ok_err.matches("// -----// IR Dump After ").count(),
+            3,
+            "expected 3 IR dumps for 3-pass passing pipeline, got:\n{ok_err}"
+        );
+        let ok_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&ok_tel_path).expect("read ok tel"))
+                .expect("parse ok tel");
+        let ok_arr = ok_json.as_array().expect("ok tel array");
+        assert_eq!(ok_arr.len(), 3);
+        assert_eq!(ok_arr[0]["pass_name"], "fold-views");
+        assert_eq!(ok_arr[1]["pass_name"], "cse");
+        assert_eq!(ok_arr[2]["pass_name"], "dce");
+
+        // 2. Failing pipeline at step #5 out of 8: flushes timing, JSON, and IR dumps for k = 5.
+        let pipeline = "dce,cse,dce,cse,reduce-ir(max_ops=1),dce,cse,dce";
+        let fail_out = run_cli(&[
+            "opt",
+            in_s,
+            "-p",
+            pipeline,
+            "--bisect",
+            "--pass-timing",
+            "--telemetry-json",
+            fail_tel_s,
+            "--print-ir-after-all",
+        ]);
+        let fail_err = String::from_utf8_lossy(&fail_out.stderr);
+        assert!(!fail_out.status.success());
+        assert!(fail_err.contains("step #5 (`reduce-ir`)"));
+        assert!(fail_err.contains("CastForge Pass Execution Timing"));
+        assert_eq!(
+            fail_err
+                .matches("// -----// IR Dump After reduce-ir //----- //")
+                .count(),
+            1,
+            "expected single IR dump for decisive failing pass, got:\n{fail_err}"
+        );
+        let fail_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&fail_tel_path).expect("read fail tel"))
+                .expect("parse fail tel");
+        let fail_arr = fail_json.as_array().expect("fail tel array");
+        assert_eq!(fail_arr.len(), 5);
+        assert_eq!(fail_arr[4]["pass_name"], "reduce-ir");
+
+        let _ = fs::remove_file(&in_path);
+        let _ = fs::remove_file(&ok_tel_path);
+        let _ = fs::remove_file(&fail_tel_path);
     }
 }
