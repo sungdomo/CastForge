@@ -3,8 +3,8 @@
 use super::lexer::{Span, Token, TokenKind, tokenize};
 use crate::{
     Attribute, BlockId, DEFAULT_MAX_TENSOR_STORE_BYTES, DType, Dim, Location,
-    MAX_INLINE_DENSE_ELEMENTS, Module, OpName, ParsedDenseF32, RegionId, TensorEntry, TensorStore,
-    TensorType, Type, ValueId, parse_splat_f32_literal,
+    MAX_INLINE_DENSE_ELEMENTS, Module, OpName, ParsedDenseF32, RegionId, TensorBacking,
+    TensorEntry, TensorStore, TensorType, Type, ValueId, parse_splat_f32_literal,
 };
 use indexmap::IndexMap;
 use smallvec::SmallVec;
@@ -171,6 +171,7 @@ impl MlirParser {
             ssa_scope: &mut self.ssa_scope,
             loc_aliases: &mut self.loc_aliases,
             attr_aliases: &mut self.attr_aliases,
+            resource_ref_types: HashMap::new(),
         };
 
         let mut module = Module::new(None);
@@ -212,6 +213,7 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
         ssa_scope: &mut ssa_scope,
         loc_aliases: &mut locs,
         attr_aliases: &mut attrs,
+        resource_ref_types: HashMap::new(),
     };
     let ty = cursor.parse_type_inner(0)?;
     if !cursor.at_eof() {
@@ -243,6 +245,7 @@ pub(crate) fn parse_attribute_value(val_str: &str) -> Attribute {
         ssa_scope: &mut ssa_scope,
         loc_aliases: &mut locs,
         attr_aliases: &mut attrs,
+        resource_ref_types: HashMap::new(),
     };
     cursor
         .parse_attribute_value_inner(0)
@@ -257,6 +260,7 @@ struct ParserCursor<'a, 's> {
     ssa_scope: &'s mut SsaScope,
     loc_aliases: &'s mut HashMap<String, Location>,
     attr_aliases: &'s mut HashMap<String, Attribute>,
+    resource_ref_types: HashMap<String, TensorType>,
 }
 
 impl<'a, 's> ParserCursor<'a, 's> {
@@ -393,6 +397,10 @@ impl<'a, 's> ParserCursor<'a, 's> {
     ) -> Result<(), ParseError> {
         let mut parsed_named_module = false;
         while !self.at_eof() {
+            if matches!(self.cur().kind, TokenKind::FileMetadataOpen) {
+                self.parse_file_metadata(module)?;
+                continue;
+            }
             if matches!(self.cur().kind, TokenKind::HashId(_)) {
                 self.parse_alias_definition()?;
                 continue;
@@ -449,6 +457,258 @@ impl<'a, 's> ParserCursor<'a, 's> {
             }
         }
         Ok(())
+    }
+
+    fn parse_file_metadata(&mut self, module: &mut Module) -> Result<(), ParseError> {
+        let open_sp = self.expect(&TokenKind::FileMetadataOpen, "`{-#` opening file metadata")?;
+        while !self.matches(&TokenKind::FileMetadataClose) {
+            if self.at_eof() {
+                return Err(self.syntax_err(open_sp, "Unclosed file metadata `{-#`"));
+            }
+            let key = self.parse_metadata_key("file metadata section name")?;
+            self.expect(&TokenKind::Colon, "`:` after file metadata section name")?;
+            if key == "dialect_resources" {
+                self.parse_dialect_resources_section(module, 0)?;
+            } else {
+                self.skip_metadata_value(0)?;
+            }
+            if !self.eat(&TokenKind::Comma) && !self.matches(&TokenKind::FileMetadataClose) {
+                let sp = self.span();
+                return Err(self.syntax_err(
+                    sp,
+                    format!(
+                        "Expected `,` or `#-}}` in file metadata, found `{}`",
+                        self.cur().slice(self.src)
+                    ),
+                ));
+            }
+        }
+        self.expect(&TokenKind::FileMetadataClose, "`#-}` closing file metadata")?;
+        Ok(())
+    }
+
+    fn parse_metadata_key(&mut self, what: &str) -> Result<String, ParseError> {
+        let sp = self.span();
+        match &self.cur().kind {
+            TokenKind::BareId(k) => {
+                let s = (*k).to_string();
+                self.bump();
+                Ok(s)
+            }
+            TokenKind::StringLit(k) => {
+                let s = k.clone();
+                self.bump();
+                Ok(s)
+            }
+            _ => Err(self.syntax_err(
+                sp,
+                format!("Expected {what}, found `{}`", self.cur().slice(self.src)),
+            )),
+        }
+    }
+
+    fn parse_dialect_resources_section(
+        &mut self,
+        module: &mut Module,
+        depth: usize,
+    ) -> Result<(), ParseError> {
+        if depth > MAX_TYPE_ATTR_DEPTH {
+            let sp = self.span();
+            return Err(self.syntax_err(
+                sp,
+                format!("Metadata nesting depth exceeds limit ({MAX_TYPE_ATTR_DEPTH})"),
+            ));
+        }
+        let open_sp = self.expect(&TokenKind::LBrace, "`{` opening `dialect_resources`")?;
+        while !self.matches(&TokenKind::RBrace) {
+            if self.at_eof() {
+                return Err(self.syntax_err(open_sp, "Unclosed `{` in `dialect_resources`"));
+            }
+            let _dialect = self.parse_metadata_key("dialect name in `dialect_resources`")?;
+            self.expect(
+                &TokenKind::Colon,
+                "`:` after dialect name in `dialect_resources`",
+            )?;
+            let d_open = self.expect(&TokenKind::LBrace, "`{` opening dialect resource entries")?;
+            while !self.matches(&TokenKind::RBrace) {
+                if self.at_eof() {
+                    return Err(
+                        self.syntax_err(d_open, "Unclosed `{` in dialect resource dictionary")
+                    );
+                }
+                let res_key = self.parse_metadata_key("resource key in `dialect_resources`")?;
+                self.expect(
+                    &TokenKind::Colon,
+                    "`:` after resource key in `dialect_resources`",
+                )?;
+                let val_sp = self.span();
+                if let TokenKind::StringLit(raw) = &self.cur().kind {
+                    let raw_val = raw.clone();
+                    self.bump();
+                    self.insert_dialect_resource_entry(module, res_key, &raw_val, val_sp)?;
+                } else {
+                    self.skip_metadata_value(depth + 1)?;
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace, "`}` closing dialect resource entries")?;
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "`}` closing `dialect_resources`")?;
+        Ok(())
+    }
+
+    fn insert_dialect_resource_entry(
+        &self,
+        module: &mut Module,
+        res_key: String,
+        raw_val: &str,
+        val_sp: Span,
+    ) -> Result<(), ParseError> {
+        let ref_ty = self.resource_ref_types.get(&res_key).cloned();
+        let bytes = if let Some(hex) = raw_val
+            .strip_prefix("0x")
+            .or_else(|| raw_val.strip_prefix("0X"))
+        {
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(self.syntax_err(
+                    val_sp,
+                    format!("Invalid hex literal in `dialect_resources` for `{res_key}`"),
+                ));
+            }
+            if !hex.len().is_multiple_of(2) {
+                return Err(self.syntax_err(
+                    val_sp,
+                    format!("Odd-length hex blob in `dialect_resources` for `{res_key}`"),
+                ));
+            }
+            let raw_len = hex.len() / 2;
+            let expected_ty_bytes = ref_ty.as_ref().and_then(|t| t.checked_byte_len());
+            let strip_align_header = raw_len >= 4
+                && expected_ty_bytes.is_some_and(|exp| raw_len == exp.saturating_add(4));
+            let payload_len = if strip_align_header {
+                raw_len - 4
+            } else {
+                raw_len
+            };
+            let remaining = module.tensor_store.remaining_bytes();
+            if payload_len > remaining {
+                return Err(self.budget_err(
+                    val_sp,
+                    format!(
+                        "TensorStore memory budget exceeded while parsing resource `{res_key}`: \
+                         requested {payload_len} bytes with {} bytes used (limit: {} bytes)",
+                        module.tensor_store.materialized_bytes(),
+                        module.tensor_store.max_bytes()
+                    ),
+                ));
+            }
+            let hex_slice = if strip_align_header {
+                hex.get(8..).unwrap_or("")
+            } else {
+                hex
+            };
+            decode_hex_bytes(hex_slice).ok_or_else(|| {
+                self.syntax_err(
+                    val_sp,
+                    format!("Invalid hex literal in `dialect_resources` for `{res_key}`"),
+                )
+            })?
+        } else {
+            let remaining = module.tensor_store.remaining_bytes();
+            if raw_val.len() > remaining {
+                return Err(self.budget_err(
+                    val_sp,
+                    format!(
+                        "TensorStore memory budget exceeded while parsing resource `{res_key}`: \
+                         requested {} bytes with {} bytes used (limit: {} bytes)",
+                        raw_val.len(),
+                        module.tensor_store.materialized_bytes(),
+                        module.tensor_store.max_bytes()
+                    ),
+                ));
+            }
+            raw_val.as_bytes().to_vec()
+        };
+
+        let ty =
+            ref_ty.unwrap_or_else(|| TensorType::static_shape(&[bytes.len() as i64], DType::U8));
+        module
+            .tensor_store
+            .try_insert(TensorEntry {
+                name: res_key,
+                ty,
+                backing: TensorBacking::InMemory(bytes),
+            })
+            .map_err(|e| self.budget_err(val_sp, e.to_string()))?;
+        Ok(())
+    }
+
+    fn skip_metadata_value(&mut self, depth: usize) -> Result<(), ParseError> {
+        if depth > MAX_TYPE_ATTR_DEPTH {
+            let sp = self.span();
+            return Err(self.syntax_err(
+                sp,
+                format!("Metadata nesting depth exceeds limit ({MAX_TYPE_ATTR_DEPTH})"),
+            ));
+        }
+        let sp = self.span();
+        match &self.cur().kind {
+            TokenKind::LBrace => {
+                self.bump();
+                while !self.matches(&TokenKind::RBrace) {
+                    if self.at_eof() {
+                        return Err(self.syntax_err(sp, "Unclosed `{` in file metadata"));
+                    }
+                    let _ = self.parse_metadata_key("key in file metadata dictionary")?;
+                    self.expect(&TokenKind::Colon, "`:` in file metadata dictionary")?;
+                    self.skip_metadata_value(depth + 1)?;
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace, "`}` closing file metadata dictionary")?;
+                Ok(())
+            }
+            TokenKind::LBracket => {
+                self.bump();
+                while !self.matches(&TokenKind::RBracket) {
+                    if self.at_eof() {
+                        return Err(self.syntax_err(sp, "Unclosed `[` in file metadata list"));
+                    }
+                    self.skip_metadata_value(depth + 1)?;
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBracket, "`]` closing file metadata list")?;
+                Ok(())
+            }
+            TokenKind::StringLit(_) | TokenKind::Number(_) | TokenKind::BareId(_) => {
+                self.bump();
+                Ok(())
+            }
+            TokenKind::Minus | TokenKind::Plus => {
+                self.bump();
+                if matches!(self.cur().kind, TokenKind::Number(_)) {
+                    self.bump();
+                    Ok(())
+                } else {
+                    Err(self.syntax_err(sp, "Expected number after sign in file metadata"))
+                }
+            }
+            _ => Err(self.syntax_err(
+                sp,
+                format!(
+                    "Unexpected token `{}` in file metadata value",
+                    self.cur().slice(self.src)
+                ),
+            )),
+        }
     }
 
     fn parse_alias_definition(&mut self) -> Result<(), ParseError> {
@@ -833,6 +1093,21 @@ impl<'a, 's> ParserCursor<'a, 's> {
         {
             return self.parse_reduce_short_op(module, block, lhs_names, depth);
         }
+        if op_name.dialect == "stablehlo"
+            && op_name.name == "convolution"
+            && self.matches(&TokenKind::LParen)
+        {
+            return self.parse_convolution_op(module, block, lhs_names);
+        }
+        if op_name.dialect == "stablehlo" && op_name.name == "slice" {
+            return self.parse_slice_op(module, block, lhs_names);
+        }
+        if op_name.dialect == "stablehlo" && op_name.name == "pad" {
+            return self.parse_pad_op(module, block, lhs_names);
+        }
+        if op_name.dialect == "stablehlo" && op_name.name == "gather" {
+            return self.parse_gather_op(module, block, lhs_names);
+        }
 
         self.parse_custom_op(module, block, lhs_names, op_name, depth)
     }
@@ -1050,7 +1325,11 @@ impl<'a, 's> ParserCursor<'a, 's> {
                     raw_literal: std::sync::Arc::from(inner),
                 }
             }
-            ConstLit::Resource(key) => Attribute::TensorRef { key, ty: tensor_ty },
+            ConstLit::Resource(key) => {
+                self.resource_ref_types
+                    .insert(key.clone(), tensor_ty.clone());
+                Attribute::TensorRef { key, ty: tensor_ty }
+            }
             ConstLit::Attr(attr) => attr,
         };
 
@@ -1197,6 +1476,57 @@ impl<'a, 's> ParserCursor<'a, 's> {
         let op_name = OpName::parse(&raw_op_name);
         let operands = self.parse_operand_list(&format!("generic `{op_name}`"))?;
 
+        let mut successors = Vec::new();
+        if self.matches(&TokenKind::LBracket) {
+            let open_sp = self.bump().span;
+            while !self.matches(&TokenKind::RBracket) {
+                if self.at_eof() {
+                    return Err(
+                        self.syntax_err(open_sp, "Unclosed `[` in generic op successor list")
+                    );
+                }
+                let s_sp = self.span();
+                match self.cur().kind {
+                    TokenKind::CaretId(label) => {
+                        successors.push(label.to_string());
+                        self.bump();
+                    }
+                    _ => {
+                        return Err(self.syntax_err(
+                            s_sp,
+                            format!(
+                                "Expected successor block label `^bb...`, found `{}`",
+                                self.cur().slice(self.src)
+                            ),
+                        ));
+                    }
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(
+                &TokenKind::RBracket,
+                "`]` closing generic op successor list",
+            )?;
+        }
+
+        let mut attrs = IndexMap::new();
+        let mut parsed_properties = false;
+        if self.matches(&TokenKind::LAngle)
+            && self.peek(1).is_some_and(|t| t.kind == TokenKind::LBrace)
+        {
+            let open_sp = self.bump().span;
+            let props = self.parse_attr_dict_inner(0)?;
+            if !self.eat(&TokenKind::RAngle) {
+                return Err(self.syntax_err(open_sp, "Unclosed `<{...}>` properties dictionary"));
+            }
+            for (k, v) in props {
+                attrs.insert(k, v);
+            }
+            parsed_properties = true;
+        }
+
         let mut regions = Vec::new();
         if self.matches(&TokenKind::LParen)
             && self.peek(1).is_some_and(|t| t.kind == TokenKind::LBrace)
@@ -1215,11 +1545,33 @@ impl<'a, 's> ParserCursor<'a, 's> {
             self.expect(&TokenKind::RParen, "`)` closing inline generic op regions")?;
         }
 
-        let attrs = if self.matches(&TokenKind::LBrace) {
-            self.parse_attr_dict_inner(0)?
-        } else {
-            IndexMap::new()
-        };
+        if !parsed_properties
+            && self.matches(&TokenKind::LAngle)
+            && self.peek(1).is_some_and(|t| t.kind == TokenKind::LBrace)
+        {
+            let open_sp = self.bump().span;
+            let props = self.parse_attr_dict_inner(0)?;
+            if !self.eat(&TokenKind::RAngle) {
+                return Err(self.syntax_err(open_sp, "Unclosed `<{...}>` properties dictionary"));
+            }
+            for (k, v) in props {
+                attrs.insert(k, v);
+            }
+        }
+
+        if self.matches(&TokenKind::LBrace) {
+            for (k, v) in self.parse_attr_dict_inner(0)? {
+                attrs.insert(k, v);
+            }
+        }
+
+        if !successors.is_empty() {
+            attrs.insert(
+                "successors".to_string(),
+                Attribute::Array(successors.into_iter().map(Attribute::String).collect()),
+            );
+        }
+        normalize_generic_stablehlo_attrs(&op_name, &mut attrs);
 
         self.expect(&TokenKind::Colon, "`:` type signature in generic op")?;
         let fn_ty = self.parse_type_inner(0)?;
@@ -1357,12 +1709,32 @@ impl<'a, 's> ParserCursor<'a, 's> {
                         );
                     }
                 }
+                TokenKind::BareId("precision")
+                    if matches!(op_name.name.as_str(), "dot_general" | "convolution") =>
+                {
+                    self.bump();
+                    self.expect(&TokenKind::Equal, "`=` after `precision`")?;
+                    let precisions = self.parse_bare_id_list("precision")?;
+                    attrs.insert(
+                        "precision_config".to_string(),
+                        Attribute::Array(precisions.into_iter().map(Attribute::String).collect()),
+                    );
+                }
                 TokenKind::BareId(dir @ ("EQ" | "NE" | "LT" | "LE" | "GT" | "GE"))
                     if op_name.name == "compare" =>
                 {
                     attrs.insert(
                         "comparison_direction".to_string(),
                         Attribute::String(dir.to_string()),
+                    );
+                    self.bump();
+                }
+                TokenKind::BareId(
+                    cmp_ty @ ("FLOAT" | "SIGNED" | "UNSIGNED" | "TOTALORDER" | "NOTYPE"),
+                ) if op_name.name == "compare" => {
+                    attrs.insert(
+                        "comparison_type".to_string(),
+                        Attribute::String(cmp_ty.to_string()),
                     );
                     self.bump();
                 }
@@ -1421,6 +1793,501 @@ impl<'a, 's> ParserCursor<'a, 's> {
         );
         self.bind_results(module, op_id, lhs_names);
         Ok(())
+    }
+
+    fn finalize_simple_custom_op(
+        &mut self,
+        module: &mut Module,
+        block: BlockId,
+        lhs_names: Vec<String>,
+        op_name: OpName,
+        operands: SmallVec<[ValueId; 4]>,
+        attrs: IndexMap<String, Attribute>,
+    ) -> Result<(), ParseError> {
+        self.expect(
+            &TokenKind::Colon,
+            &format!("`:` type signature in operation `{op_name}`"),
+        )?;
+        let parsed_ty = self.parse_type_inner(0)?;
+        let loc = self.try_parse_trailing_loc()?.unwrap_or(Location::Unknown);
+        let result_types = match parsed_ty {
+            Type::Function { results, .. } => results,
+            other => vec![other],
+        };
+        let named_results: Vec<(Option<String>, Type)> = result_types
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (lhs_names.get(i).cloned(), t))
+            .collect();
+        let op_id = module.add_operation(
+            block,
+            op_name,
+            operands,
+            named_results,
+            attrs,
+            Vec::new(),
+            true,
+            loc,
+        );
+        self.bind_results(module, op_id, lhs_names);
+        Ok(())
+    }
+
+    fn parse_ssa_operand(&mut self, what: &str) -> Result<ValueId, ParseError> {
+        let sp = self.span();
+        match self.cur().kind {
+            TokenKind::PercentId(name) => {
+                self.bump();
+                self.lookup_ssa(name, sp)
+            }
+            _ => Err(self.syntax_err(
+                sp,
+                format!(
+                    "Expected `%ssa` operand in {what}, found `{}`",
+                    self.cur().slice(self.src)
+                ),
+            )),
+        }
+    }
+
+    fn eat_optional_scalar_type_suffix(&mut self) {
+        if self.matches(&TokenKind::Colon)
+            && let Some(next_tok) = self.peek(1)
+            && matches!(
+                next_tok.kind,
+                TokenKind::BareId(s) if try_parse_dtype(s).is_some()
+            )
+            && self.peek(2).is_some_and(|t2| {
+                matches!(
+                    t2.kind,
+                    TokenKind::Comma | TokenKind::LBrace | TokenKind::Colon
+                )
+            })
+        {
+            self.bump();
+            self.bump();
+        }
+    }
+
+    fn parse_int_list_or_array_attr(&mut self) -> Result<Vec<i64>, ParseError> {
+        if matches!(self.cur().kind, TokenKind::BareId("array"))
+            && self.peek(1).is_some_and(|t| t.kind == TokenKind::LAngle)
+        {
+            let sp = self.span();
+            match self.parse_attribute_value_inner(0)? {
+                Attribute::DenseIntArray(vals) => Ok(vals),
+                other => {
+                    Err(self.syntax_err(sp, format!("Expected `array<i64: ...>`, found `{other}`")))
+                }
+            }
+        } else {
+            self.parse_int_list()
+        }
+    }
+
+    fn parse_bare_id_list(&mut self, what: &str) -> Result<Vec<String>, ParseError> {
+        let open_sp = self.expect(&TokenKind::LBracket, &format!("`[` starting {what} list"))?;
+        let mut out = Vec::new();
+        while !self.matches(&TokenKind::RBracket) {
+            if self.at_eof() {
+                return Err(self.syntax_err(open_sp, format!("Unclosed `[` in {what} list")));
+            }
+            let sp = self.span();
+            match self.cur().kind {
+                TokenKind::BareId(id) => {
+                    out.push(id.to_string());
+                    self.bump();
+                }
+                _ => {
+                    return Err(self.syntax_err(
+                        sp,
+                        format!(
+                            "Expected identifier in {what} list, found `{}`",
+                            self.cur().slice(self.src)
+                        ),
+                    ));
+                }
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket, &format!("`]` closing {what} list"))?;
+        Ok(out)
+    }
+
+    fn parse_conv_dim_spec(&mut self) -> Result<String, ParseError> {
+        let open_sp = self.expect(&TokenKind::LBracket, "`[` in `dim_numbers`")?;
+        let mut parts = Vec::new();
+        while !self.matches(&TokenKind::RBracket) {
+            if self.at_eof() {
+                return Err(self.syntax_err(open_sp, "Unclosed `[` in `dim_numbers`"));
+            }
+            let sp = self.span();
+            match self.cur().kind {
+                TokenKind::BareId(id @ ("b" | "f" | "i" | "o")) => {
+                    parts.push(id.to_string());
+                    self.bump();
+                }
+                TokenKind::Number(n) => {
+                    parts.push(n.to_string());
+                    self.bump();
+                }
+                TokenKind::Question => {
+                    parts.push("?".to_string());
+                    self.bump();
+                }
+                _ => {
+                    return Err(self.syntax_err(
+                        sp,
+                        format!(
+                            "Expected dimension specifier in `dim_numbers`, found `{}`",
+                            self.cur().slice(self.src)
+                        ),
+                    ));
+                }
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket, "`]` closing `dim_numbers` list")?;
+        Ok(format!("[{}]", parts.join(", ")))
+    }
+
+    fn parse_convolution_op(
+        &mut self,
+        module: &mut Module,
+        block: BlockId,
+        lhs_names: Vec<String>,
+    ) -> Result<(), ParseError> {
+        let operands = self.parse_operand_list("`stablehlo.convolution`")?;
+        let mut attrs = IndexMap::new();
+
+        while !self.at_eof() && !self.matches(&TokenKind::Colon) {
+            let sp = self.span();
+            match self.cur().kind {
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                TokenKind::LBrace => {
+                    for (k, v) in self.parse_attr_dict_inner(0)? {
+                        attrs.insert(k, v);
+                    }
+                }
+                TokenKind::BareId("dim_numbers") => {
+                    self.bump();
+                    self.expect(&TokenKind::Equal, "`=` after `dim_numbers`")?;
+                    let lhs = self.parse_conv_dim_spec()?;
+                    self.expect(&TokenKind::BareId("x"), "`x` in `dim_numbers`")?;
+                    let rhs = self.parse_conv_dim_spec()?;
+                    self.expect(&TokenKind::Arrow, "`->` in `dim_numbers`")?;
+                    let out = self.parse_conv_dim_spec()?;
+                    attrs.insert(
+                        "dimension_numbers".to_string(),
+                        Attribute::String(format!("{lhs}x{rhs}->{out}")),
+                    );
+                }
+                TokenKind::BareId("window") => {
+                    self.bump();
+                    self.expect(&TokenKind::Equal, "`=` after `window`")?;
+                    let win_map = self.parse_attr_dict_inner(0)?;
+                    for (k, v) in win_map {
+                        match k.as_str() {
+                            "stride" => {
+                                attrs.insert("window_strides".to_string(), v);
+                            }
+                            "pad" => {
+                                let flat = flatten_2d_int_attr(v);
+                                attrs.insert("padding".to_string(), flat);
+                            }
+                            "lhs_dilate" => {
+                                attrs.insert("lhs_dilation".to_string(), v);
+                            }
+                            "rhs_dilate" => {
+                                attrs.insert("rhs_dilation".to_string(), v);
+                            }
+                            "reverse" => {
+                                attrs.insert("window_reversal".to_string(), v);
+                            }
+                            _ => {
+                                attrs.insert(k, v);
+                            }
+                        }
+                    }
+                }
+                TokenKind::BareId(kw @ ("batch_group_count" | "feature_group_count")) => {
+                    let key = kw.to_string();
+                    self.bump();
+                    self.expect(&TokenKind::Equal, &format!("`=` after `{key}`"))?;
+                    let val = self.parse_signed_i64()?;
+                    self.eat_optional_scalar_type_suffix();
+                    attrs.insert(key, Attribute::Int(val));
+                }
+                TokenKind::BareId("precision") => {
+                    self.bump();
+                    self.expect(&TokenKind::Equal, "`=` after `precision`")?;
+                    let precisions = self.parse_bare_id_list("precision")?;
+                    attrs.insert(
+                        "precision_config".to_string(),
+                        Attribute::Array(precisions.into_iter().map(Attribute::String).collect()),
+                    );
+                }
+                _ => {
+                    return Err(self.syntax_err(
+                        sp,
+                        format!(
+                            "Unexpected token `{}` in `stablehlo.convolution`",
+                            self.cur().slice(self.src)
+                        ),
+                    ));
+                }
+            }
+        }
+
+        self.finalize_simple_custom_op(
+            module,
+            block,
+            lhs_names,
+            OpName::new("stablehlo", "convolution"),
+            operands,
+            attrs,
+        )
+    }
+
+    fn parse_slice_op(
+        &mut self,
+        module: &mut Module,
+        block: BlockId,
+        lhs_names: Vec<String>,
+    ) -> Result<(), ParseError> {
+        let mut operands = SmallVec::new();
+        operands.push(self.parse_ssa_operand("`stablehlo.slice`")?);
+        let mut attrs = IndexMap::new();
+
+        if self.matches(&TokenKind::LBracket) {
+            let open_sp = self.bump().span;
+            let mut starts = Vec::new();
+            let mut limits = Vec::new();
+            let mut strides = Vec::new();
+            while !self.matches(&TokenKind::RBracket) {
+                if self.at_eof() {
+                    return Err(
+                        self.syntax_err(open_sp, "Unclosed `[` in `stablehlo.slice` ranges")
+                    );
+                }
+                let start = self.parse_signed_i64()?;
+                self.expect(&TokenKind::Colon, "`:` between slice start and limit")?;
+                let limit = self.parse_signed_i64()?;
+                let stride = if self.eat(&TokenKind::Colon) {
+                    self.parse_signed_i64()?
+                } else {
+                    1
+                };
+                starts.push(start);
+                limits.push(limit);
+                strides.push(stride);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBracket, "`]` closing `stablehlo.slice` ranges")?;
+            attrs.insert(
+                "start_indices".to_string(),
+                Attribute::DenseIntArray(starts),
+            );
+            attrs.insert(
+                "limit_indices".to_string(),
+                Attribute::DenseIntArray(limits),
+            );
+            attrs.insert("strides".to_string(), Attribute::DenseIntArray(strides));
+        }
+
+        if self.matches(&TokenKind::LBrace) {
+            for (k, v) in self.parse_attr_dict_inner(0)? {
+                attrs.insert(k, v);
+            }
+        }
+
+        self.finalize_simple_custom_op(
+            module,
+            block,
+            lhs_names,
+            OpName::new("stablehlo", "slice"),
+            operands,
+            attrs,
+        )
+    }
+
+    fn parse_pad_op(
+        &mut self,
+        module: &mut Module,
+        block: BlockId,
+        lhs_names: Vec<String>,
+    ) -> Result<(), ParseError> {
+        let mut operands = SmallVec::new();
+        operands.push(self.parse_ssa_operand("`stablehlo.pad`")?);
+        self.expect(&TokenKind::Comma, "`,` between operands in `stablehlo.pad`")?;
+        operands.push(self.parse_ssa_operand("`stablehlo.pad`")?);
+        let mut attrs = IndexMap::new();
+
+        while !self.at_eof() && !self.matches(&TokenKind::Colon) {
+            let sp = self.span();
+            match self.cur().kind {
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                TokenKind::LBrace => {
+                    for (k, v) in self.parse_attr_dict_inner(0)? {
+                        attrs.insert(k, v);
+                    }
+                }
+                TokenKind::BareId("low") => {
+                    self.bump();
+                    self.expect(&TokenKind::Equal, "`=` after `low` in `stablehlo.pad`")?;
+                    let vals = self.parse_int_list()?;
+                    attrs.insert(
+                        "edge_padding_low".to_string(),
+                        Attribute::DenseIntArray(vals),
+                    );
+                }
+                TokenKind::BareId("high") => {
+                    self.bump();
+                    self.expect(&TokenKind::Equal, "`=` after `high` in `stablehlo.pad`")?;
+                    let vals = self.parse_int_list()?;
+                    attrs.insert(
+                        "edge_padding_high".to_string(),
+                        Attribute::DenseIntArray(vals),
+                    );
+                }
+                TokenKind::BareId("interior") => {
+                    self.bump();
+                    self.expect(&TokenKind::Equal, "`=` after `interior` in `stablehlo.pad`")?;
+                    let vals = self.parse_int_list()?;
+                    attrs.insert(
+                        "interior_padding".to_string(),
+                        Attribute::DenseIntArray(vals),
+                    );
+                }
+                _ => {
+                    return Err(self.syntax_err(
+                        sp,
+                        format!(
+                            "Unexpected token `{}` in `stablehlo.pad`",
+                            self.cur().slice(self.src)
+                        ),
+                    ));
+                }
+            }
+        }
+
+        self.finalize_simple_custom_op(
+            module,
+            block,
+            lhs_names,
+            OpName::new("stablehlo", "pad"),
+            operands,
+            attrs,
+        )
+    }
+
+    fn parse_gather_op(
+        &mut self,
+        module: &mut Module,
+        block: BlockId,
+        lhs_names: Vec<String>,
+    ) -> Result<(), ParseError> {
+        let operands = if self.matches(&TokenKind::LParen) {
+            self.parse_operand_list("`stablehlo.gather`")?
+        } else {
+            let mut ops = SmallVec::new();
+            ops.push(self.parse_ssa_operand("`stablehlo.gather`")?);
+            self.expect(
+                &TokenKind::Comma,
+                "`,` between operands in `stablehlo.gather`",
+            )?;
+            ops.push(self.parse_ssa_operand("`stablehlo.gather`")?);
+            ops
+        };
+        let mut attrs = IndexMap::new();
+
+        while !self.at_eof() && !self.matches(&TokenKind::Colon) {
+            let sp = self.span();
+            match self.cur().kind {
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                TokenKind::LBrace => {
+                    for (k, v) in self.parse_attr_dict_inner(0)? {
+                        attrs.insert(k, v);
+                    }
+                }
+                TokenKind::BareId(
+                    kw @ ("offset_dims"
+                    | "collapsed_slice_dims"
+                    | "operand_batching_dims"
+                    | "start_indices_batching_dims"
+                    | "start_index_map"
+                    | "slice_sizes"),
+                ) => {
+                    let key = kw.to_string();
+                    self.bump();
+                    self.expect(&TokenKind::Equal, &format!("`=` after `{key}`"))?;
+                    let vals = self.parse_int_list_or_array_attr()?;
+                    attrs.insert(key, Attribute::DenseIntArray(vals));
+                }
+                TokenKind::BareId("index_vector_dim") => {
+                    self.bump();
+                    self.expect(&TokenKind::Equal, "`=` after `index_vector_dim`")?;
+                    let val = self.parse_signed_i64()?;
+                    self.eat_optional_scalar_type_suffix();
+                    attrs.insert("index_vector_dim".to_string(), Attribute::Int(val));
+                }
+                TokenKind::BareId("indices_are_sorted") => {
+                    self.bump();
+                    self.expect(&TokenKind::Equal, "`=` after `indices_are_sorted`")?;
+                    let b_sp = self.span();
+                    let val = match self.cur().kind {
+                        TokenKind::BareId("true") => {
+                            self.bump();
+                            true
+                        }
+                        TokenKind::BareId("false") => {
+                            self.bump();
+                            false
+                        }
+                        _ => {
+                            return Err(self.syntax_err(
+                                b_sp,
+                                format!(
+                                    "Expected boolean after `indices_are_sorted =`, found `{}`",
+                                    self.cur().slice(self.src)
+                                ),
+                            ));
+                        }
+                    };
+                    attrs.insert("indices_are_sorted".to_string(), Attribute::Bool(val));
+                }
+                _ => {
+                    return Err(self.syntax_err(
+                        sp,
+                        format!(
+                            "Unexpected token `{}` in `stablehlo.gather`",
+                            self.cur().slice(self.src)
+                        ),
+                    ));
+                }
+            }
+        }
+
+        self.finalize_simple_custom_op(
+            module,
+            block,
+            lhs_names,
+            OpName::new("stablehlo", "gather"),
+            operands,
+            attrs,
+        )
     }
 
     fn parse_signed_i64(&mut self) -> Result<i64, ParseError> {
@@ -1592,6 +2459,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 } else {
                     TensorType::new(Vec::new(), DType::F32)
                 };
+                self.resource_ref_types.insert(key.to_string(), ty.clone());
                 Ok(Attribute::TensorRef {
                     key: key.to_string(),
                     ty,
@@ -1822,6 +2690,103 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 sp,
                 format!("Expected type, found `{}`", self.cur().slice(self.src)),
             )),
+        }
+    }
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn flatten_2d_int_attr(attr: Attribute) -> Attribute {
+    match attr {
+        Attribute::Array(rows) if rows.iter().all(|r| r.as_int_slice().is_some()) => {
+            let mut flat = Vec::new();
+            for row in rows {
+                if let Some(vals) = row.as_int_slice() {
+                    flat.extend_from_slice(vals);
+                }
+            }
+            Attribute::DenseIntArray(flat)
+        }
+        other => other,
+    }
+}
+
+fn extract_stablehlo_angle_enum(raw: &str, kind: &str) -> Option<String> {
+    let inner = raw.strip_prefix("#stablehlo<")?.strip_suffix('>')?.trim();
+    let val = inner.strip_prefix(kind)?.trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn extract_bracket_int_field(body: &str, field: &str) -> Option<Vec<i64>> {
+    let idx = body.find(field)?;
+    let rest = body[idx + field.len()..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let rest = rest.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let inner = rest[..end].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut vals = Vec::new();
+    for part in inner.split(',') {
+        vals.push(part.trim().parse::<i64>().ok()?);
+    }
+    Some(vals)
+}
+
+fn normalize_generic_stablehlo_attrs(op_name: &OpName, attrs: &mut IndexMap<String, Attribute>) {
+    if op_name.dialect != "stablehlo" {
+        return;
+    }
+    if op_name.name == "compare" {
+        if let Some(Attribute::Opaque(raw)) = attrs.get("comparison_direction")
+            && let Some(dir) = extract_stablehlo_angle_enum(raw, "comparison_direction")
+        {
+            attrs.insert("comparison_direction".to_string(), Attribute::String(dir));
+        }
+        let cmp_ty = attrs
+            .get("compare_type")
+            .or_else(|| attrs.get("comparison_type"))
+            .and_then(|a| match a {
+                Attribute::Opaque(raw) => extract_stablehlo_angle_enum(raw, "comparison_type"),
+                _ => None,
+            });
+        if let Some(ty) = cmp_ty {
+            attrs.insert("comparison_type".to_string(), Attribute::String(ty));
+        }
+    } else if op_name.name == "dot_general"
+        && let Some(Attribute::Opaque(raw)) = attrs.get("dot_dimension_numbers").cloned()
+        && let Some(inner) = raw
+            .strip_prefix("#stablehlo.dot<")
+            .and_then(|s| s.strip_suffix('>'))
+    {
+        for field in [
+            "lhs_batching_dimensions",
+            "rhs_batching_dimensions",
+            "lhs_contracting_dimensions",
+            "rhs_contracting_dimensions",
+        ] {
+            if !attrs.contains_key(field)
+                && let Some(vals) = extract_bracket_int_field(inner, field)
+            {
+                attrs.insert(field.to_string(), Attribute::DenseIntArray(vals));
+            }
         }
     }
 }
@@ -2396,6 +3361,171 @@ mod tests {
     }
 
     #[test]
+    fn test_stablehlo_pretty_syntax_parity_and_classification() {
+        use crate::{DotDimensionNumbers, StableHloOp, verify_module_stablehlo_shapes};
+
+        let src = concat!(
+            "module @parity {\n",
+            "  func.func @main(\n",
+            "    %a: tensor<1x4x8xf32>,\n",
+            "    %b: tensor<1x8x16xf32>,\n",
+            "    %img: tensor<1x8x8x3xf32>,\n",
+            "    %flt: tensor<3x3x3x16xf32>,\n",
+            "    %pad_val: tensor<f32>,\n",
+            "    %tbl: tensor<8x4xf32>,\n",
+            "    %idx: tensor<2x1xi32>\n",
+            "  ) -> tensor<2x4xf32> {\n",
+            "    %dot = stablehlo.dot_general %a, %b,\n",
+            "      batching_dims = [0] x [0],\n",
+            "      contracting_dims = [2] x [1],\n",
+            "      precision = [DEFAULT, HIGH]\n",
+            "      : (tensor<1x4x8xf32>, tensor<1x8x16xf32>) -> tensor<1x4x16xf32>\n",
+            "    %cmp = stablehlo.compare GT, %a, %a, FLOAT\n",
+            "      : (tensor<1x4x8xf32>, tensor<1x4x8xf32>) -> tensor<1x4x8xi1>\n",
+            "    %conv = stablehlo.convolution(%img, %flt)\n",
+            "      dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f],\n",
+            "      window = {stride = [1, 1], pad = [[1, 1], [1, 1]],\n",
+            "                lhs_dilate = [1, 1], rhs_dilate = [1, 1], reverse = [false, false]}\n",
+            "      {batch_group_count = 1 : i64, feature_group_count = 1 : i64}\n",
+            "      : (tensor<1x8x8x3xf32>, tensor<3x3x3x16xf32>) -> tensor<1x8x8x16xf32>\n",
+            "    %sl = stablehlo.slice %tbl [0:4:2, 1:4]\n",
+            "      : (tensor<8x4xf32>) -> tensor<2x3xf32>\n",
+            "    %pd = stablehlo.pad %tbl, %pad_val,\n",
+            "      low = [1, 2], high = [1, 2], interior = [0, 0]\n",
+            "      : (tensor<8x4xf32>, tensor<f32>) -> tensor<10x8xf32>\n",
+            "    %g = stablehlo.gather %tbl, %idx,\n",
+            "      offset_dims = [1],\n",
+            "      collapsed_slice_dims = [0],\n",
+            "      start_index_map = [0],\n",
+            "      index_vector_dim = 1,\n",
+            "      slice_sizes = array<i64: 1, 4>\n",
+            "      : (tensor<8x4xf32>, tensor<2x1xi32>) -> tensor<2x4xf32>\n",
+            "    func.return %g : tensor<2x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+
+        let module = parse_mlir(src).expect("parse all StableHLO pretty-printed ops");
+        module
+            .verify_strict()
+            .expect("parsed StableHLO module verifies cleanly");
+        assert!(verify_module_stablehlo_shapes(&module).is_empty());
+
+        let fn_id = module.functions()[0];
+        let blk = module.regions[module.ops[fn_id].regions[0]].blocks[0];
+        let ops = &module.blocks[blk].ops;
+
+        // 1. dot_general with precision
+        let dot_op = &module.ops[ops[0]];
+        assert_eq!(
+            dot_op.attributes.get("precision_config"),
+            Some(&Attribute::Array(vec![
+                Attribute::String("DEFAULT".to_string()),
+                Attribute::String("HIGH".to_string()),
+            ]))
+        );
+        assert!(matches!(
+            StableHloOp::from_op(dot_op),
+            Some(StableHloOp::DotGeneral {
+                dimension_numbers: DotDimensionNumbers {
+                    lhs_batching_dimensions,
+                    rhs_batching_dimensions,
+                    lhs_contracting_dimensions,
+                    rhs_contracting_dimensions,
+                },
+                ..
+            }) if lhs_batching_dimensions == [0]
+                && rhs_batching_dimensions == [0]
+                && lhs_contracting_dimensions == [2]
+                && rhs_contracting_dimensions == [1]
+        ));
+
+        // 2. compare with FLOAT comparison_type
+        let cmp_op = &module.ops[ops[1]];
+        assert_eq!(
+            cmp_op.attributes.get("comparison_type"),
+            Some(&Attribute::String("FLOAT".to_string()))
+        );
+        assert!(matches!(
+            StableHloOp::from_op(cmp_op),
+            Some(StableHloOp::Compare { direction, .. }) if direction == "GT"
+        ));
+
+        // 3. convolution with dim_numbers, window, and group counts
+        let conv_op = &module.ops[ops[2]];
+        assert_eq!(
+            conv_op.attributes.get("window_strides"),
+            Some(&Attribute::DenseIntArray(vec![1, 1]))
+        );
+        assert_eq!(
+            conv_op.attributes.get("padding"),
+            Some(&Attribute::DenseIntArray(vec![1, 1, 1, 1]))
+        );
+        assert_eq!(
+            conv_op.attributes.get("feature_group_count"),
+            Some(&Attribute::Int(1))
+        );
+        assert_eq!(
+            conv_op.attributes.get("batch_group_count"),
+            Some(&Attribute::Int(1))
+        );
+        assert!(matches!(
+            StableHloOp::from_op(conv_op),
+            Some(StableHloOp::Convolution { .. })
+        ));
+
+        // 4. slice with [start:limit[:stride]]
+        let sl_op = &module.ops[ops[3]];
+        assert!(matches!(
+            StableHloOp::from_op(sl_op),
+            Some(StableHloOp::Slice {
+                start_indices,
+                limit_indices,
+                strides,
+                ..
+            }) if start_indices == [0, 1] && limit_indices == [4, 4] && strides == [2, 1]
+        ));
+
+        // 5. pad with low/high/interior
+        let pd_op = &module.ops[ops[4]];
+        assert!(matches!(
+            StableHloOp::from_op(pd_op),
+            Some(StableHloOp::Pad {
+                edge_padding_low,
+                edge_padding_high,
+                interior_padding,
+                ..
+            }) if edge_padding_low == [1, 2]
+                && edge_padding_high == [1, 2]
+                && interior_padding == [0, 0]
+        ));
+
+        // 6. gather with offset_dims, collapsed_slice_dims, start_index_map, index_vector_dim,
+        //    and slice_sizes
+        let g_op = &module.ops[ops[5]];
+        assert_eq!(
+            g_op.attributes.get("offset_dims"),
+            Some(&Attribute::DenseIntArray(vec![1]))
+        );
+        assert_eq!(
+            g_op.attributes.get("collapsed_slice_dims"),
+            Some(&Attribute::DenseIntArray(vec![0]))
+        );
+        assert_eq!(
+            g_op.attributes.get("start_index_map"),
+            Some(&Attribute::DenseIntArray(vec![0]))
+        );
+        assert_eq!(
+            g_op.attributes.get("index_vector_dim"),
+            Some(&Attribute::Int(1))
+        );
+        assert!(matches!(
+            StableHloOp::from_op(g_op),
+            Some(StableHloOp::Gather { slice_sizes, .. }) if slice_sizes == [1, 4]
+        ));
+    }
+
+    #[test]
     fn test_ssa_scope_multilevel_nesting() {
         let src = concat!(
             "module @nested_scopes {\n",
@@ -2535,5 +3665,233 @@ mod tests {
         assert!(m.verify_strict().is_ok());
         assert!(parser.ssa_scope.undo_log.is_empty());
         assert_eq!(parser.ssa_scope.tracking_depth, 0);
+    }
+
+    #[test]
+    fn test_mlir17_generic_properties_successors_and_dialect_resources() {
+        use crate::{DotDimensionNumbers, StableHloOp};
+
+        let src = concat!(
+            "module @mlir17 {\n",
+            "  func.func @main(\n",
+            "    %cond: i1,\n",
+            "    %x: tensor<2xf32>,\n",
+            "    %a: tensor<1x2x4xf32>,\n",
+            "    %b: tensor<1x4x3xf32>\n",
+            "  ) -> tensor<2xf32> {\n",
+            "  ^bb0:\n",
+            "    %w = stablehlo.constant dense_resource<weight_0> : tensor<2xf32>\n",
+            "    %cmp = \"stablehlo.compare\"(%x, %w) <{\n",
+            "      comparison_direction = #stablehlo<comparison_direction LT>,\n",
+            "      compare_type = #stablehlo<comparison_type TOTALORDER>\n",
+            "    }> {discardable = true} : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xi1>\n",
+            "    %dot = \"stablehlo.dot_general\"(%a, %b) <{\n",
+            "      dot_dimension_numbers = #stablehlo.dot<\n",
+            "        lhs_batching_dimensions = [0],\n",
+            "        rhs_batching_dimensions = [0],\n",
+            "        lhs_contracting_dimensions = [2],\n",
+            "        rhs_contracting_dimensions = [1]\n",
+            "      >\n",
+            "    }> : (tensor<1x2x4xf32>, tensor<1x4x3xf32>) -> tensor<1x2x3xf32>\n",
+            "    \"cf.cond_br\"(%cond) [^bb1, ^bb2] <{\n",
+            "      operandSegmentSizes = array<i32: 1, 0, 0>\n",
+            "    }> : (i1) -> ()\n",
+            "  ^bb1:\n",
+            "    func.return %x : tensor<2xf32>\n",
+            "  ^bb2:\n",
+            "    func.return %w : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+            "{-#\n",
+            "  dialect_resources: {\n",
+            "    builtin: {\n",
+            "      weight_0: \"0x080000000000803F00000040\"\n",
+            "    }\n",
+            "  }\n",
+            "#-}\n",
+        );
+
+        let module = parse_mlir(src).expect("parse MLIR 17+ generic properties and resources");
+        let fn_id = module.functions()[0];
+        let bb0 = module.regions[module.ops[fn_id].regions[0]].blocks[0];
+        let ops = &module.blocks[bb0].ops;
+
+        // Constant dense_resource resolved in TensorStore with 4-byte alignment header stripped
+        let entry = module
+            .tensor_store
+            .get("weight_0")
+            .expect("dialect_resources entry stored in TensorStore");
+        let vals = entry.to_f32_vec().expect("decode weight_0 f32 values");
+        assert_eq!(vals, vec![1.0, 2.0]);
+
+        // Generic compare with <{...}> properties merged with {discardable = true}
+        let cmp_op = &module.ops[ops[1]];
+        assert_eq!(
+            cmp_op.attributes.get("discardable"),
+            Some(&Attribute::Bool(true))
+        );
+        assert_eq!(
+            cmp_op.attributes.get("comparison_type"),
+            Some(&Attribute::String("TOTALORDER".to_string()))
+        );
+        assert!(matches!(
+            StableHloOp::from_op(cmp_op),
+            Some(StableHloOp::Compare { direction, .. }) if direction == "LT"
+        ));
+
+        // Generic dot_general with <{dot_dimension_numbers = #stablehlo.dot<...>}>
+        let dot_op = &module.ops[ops[2]];
+        assert!(matches!(
+            StableHloOp::from_op(dot_op),
+            Some(StableHloOp::DotGeneral {
+                dimension_numbers: DotDimensionNumbers {
+                    lhs_batching_dimensions,
+                    rhs_batching_dimensions,
+                    lhs_contracting_dimensions,
+                    rhs_contracting_dimensions,
+                },
+                ..
+            }) if lhs_batching_dimensions == [0]
+                && rhs_batching_dimensions == [0]
+                && lhs_contracting_dimensions == [2]
+                && rhs_contracting_dimensions == [1]
+        ));
+
+        // Generic cf.cond_br with [^bb1, ^bb2] successors and <{...}> properties
+        let br_op = &module.ops[ops[3]];
+        assert_eq!(
+            br_op.attributes.get("successors"),
+            Some(&Attribute::Array(vec![
+                Attribute::String("bb1".to_string()),
+                Attribute::String("bb2".to_string()),
+            ]))
+        );
+        assert!(br_op.attributes.contains_key("operandSegmentSizes"));
+
+        // Resource budget enforcement
+        let mut tiny_parser = MlirParser::with_max_tensor_store_bytes(4);
+        let budget_err = tiny_parser
+            .parse_module(src)
+            .expect_err("8-byte dialect_resources payload must exceed 4-byte budget");
+        assert!(matches!(
+            budget_err,
+            ParseError::MemoryBudgetExceeded { .. }
+        ));
+    }
+
+    #[test]
+    fn test_malformed_stablehlo_and_mlir17_constructs_report_accurate_spans() {
+        let cases: &[(&str, usize)] = &[
+            // Unclosed file metadata `{-#`
+            ("module @m {}\n{-# dialect_resources: { builtin: {} }", 2),
+            // Odd-length hex in dialect_resources
+            (
+                "module @m {}\n{-# dialect_resources: { builtin: { w: \"0x123\" } } #-}",
+                2,
+            ),
+            // Unclosed generic properties `<{...}`
+            (
+                "module @m {\n  func.func @f(%x: tensor<4xf32>) {\n    \
+                 \"stablehlo.tanh\"(%x) <{k = 1} : (tensor<4xf32>) -> tensor<4xf32>\n  }\n}",
+                3,
+            ),
+            // Invalid successor label in generic op
+            (
+                "module @m {\n  func.func @f(%x: i1) {\n    \
+                 \"cf.br\"(%x) [bb1] : (i1) -> ()\n  }\n}",
+                3,
+            ),
+            // Malformed dot_general precision list
+            (
+                "module @m {\n  func.func @f(%x: tensor<2x2xf32>) {\n    \
+                 %y = stablehlo.dot_general %x, %x, precision = [123] \
+                 : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>\n  }\n}",
+                3,
+            ),
+            // Invalid compare type
+            (
+                "module @m {\n  func.func @f(%x: tensor<2xf32>) {\n    \
+                 %y = stablehlo.compare GT, %x, %x, BOGUS \
+                 : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xi1>\n  }\n}",
+                3,
+            ),
+            // Malformed convolution dim_numbers missing `->`
+            (
+                "module @m {\n  func.func @f(%x: tensor<1x4x4x1xf32>) {\n    \
+                 %y = stablehlo.convolution(%x, %x) dim_numbers = [b, 0, 1, f]x[0, 1, i, o] \
+                 : (tensor<1x4x4x1xf32>, tensor<1x4x4x1xf32>) -> tensor<1x4x4x1xf32>\n  }\n}",
+                3,
+            ),
+            // Malformed slice range missing `:`
+            (
+                "module @m {\n  func.func @f(%x: tensor<4xf32>) {\n    \
+                 %y = stablehlo.slice %x [0] : (tensor<4xf32>) -> tensor<2xf32>\n  }\n}",
+                3,
+            ),
+            // Malformed pad missing `=` after `low`
+            (
+                "module @m {\n  func.func @f(%x: tensor<4xf32>, %p: tensor<f32>) {\n    \
+                 %y = stablehlo.pad %x, %p, low [1] \
+                 : (tensor<4xf32>, tensor<f32>) -> tensor<5xf32>\n  }\n}",
+                3,
+            ),
+            // Malformed gather unknown keyword
+            (
+                "module @m {\n  func.func @f(%x: tensor<4xf32>, %i: tensor<1xi32>) {\n    \
+                 %y = stablehlo.gather %x, %i, bad_kw = [1] \
+                 : (tensor<4xf32>, tensor<1xi32>) -> tensor<1xf32>\n  }\n}",
+                3,
+            ),
+        ];
+
+        for &(src, expected_line) in cases {
+            let err = parse_mlir(src).expect_err("malformed input must return ParseError::Syntax");
+            let ok = matches!(
+                err,
+                ParseError::Syntax { line, col, .. } if line == expected_line && col >= 1
+            );
+            assert!(
+                ok,
+                "Expected Syntax error at line {expected_line}, got {err:?} for:\n{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dialect_resources_rejects_non_ascii_bad_header_and_odd_hex() {
+        let mk_src = |blob: &str| {
+            format!(
+                concat!(
+                    "module @bad_res {{\n",
+                    "  func.func @main() -> tensor<1xf32> {{\n",
+                    "    %c = stablehlo.constant dense_resource<w> : tensor<1xf32>\n",
+                    "    return %c : tensor<1xf32>\n",
+                    "  }}\n",
+                    "}}\n",
+                    "{{-#\n",
+                    "  dialect_resources: {{ builtin: {{ w: \"{blob}\" }} }}\n",
+                    "#-}}\n",
+                ),
+                blob = blob
+            )
+        };
+        // Non-ASCII UTF-8 straddling byte index 8 with total byte len == (4 + 4) * 2 = 16
+        let non_ascii = "0xaaaaaaaé000803f";
+        assert_eq!(non_ascii.len() - 2, 16);
+        assert!(!non_ascii[2..].is_char_boundary(8));
+        assert!(matches!(
+            parse_mlir(&mk_src(non_ascii)),
+            Err(ParseError::Syntax { .. })
+        ));
+        // Invalid non-hex chars in the 4-byte alignment header
+        assert!(matches!(
+            parse_mlir(&mk_src("0xZZZZZZZZ0000803f")),
+            Err(ParseError::Syntax { .. })
+        ));
+        // Odd-length valid hex
+        assert!(matches!(
+            parse_mlir(&mk_src("0x0000803")),
+            Err(ParseError::Syntax { .. })
+        ));
     }
 }

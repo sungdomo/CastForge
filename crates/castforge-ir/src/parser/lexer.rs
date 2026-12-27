@@ -51,6 +51,10 @@ pub enum TokenKind<'a> {
     Slash,
     Dot,
     Semicolon,
+    /// Opening file-level metadata delimiter `{-#`.
+    FileMetadataOpen,
+    /// Closing file-level metadata delimiter `#-}`.
+    FileMetadataClose,
     Eof,
 }
 
@@ -496,8 +500,13 @@ impl<'a> Lexer<'a> {
                 TokenKind::RParen
             }
             b'{' => {
-                self.advance_ascii(1);
-                TokenKind::LBrace
+                if self.peek_byte(1) == Some(b'-') && self.peek_byte(2) == Some(b'#') {
+                    self.advance_ascii(3);
+                    TokenKind::FileMetadataOpen
+                } else {
+                    self.advance_ascii(1);
+                    TokenKind::LBrace
+                }
             }
             b'}' => {
                 self.advance_ascii(1);
@@ -625,22 +634,27 @@ impl<'a> Lexer<'a> {
                 TokenKind::CaretId(id)
             }
             b'#' => {
-                self.advance_ascii(1);
-                let id = self.scan_sigil_ident(line, col, '#');
-                if id.is_empty() {
-                    return Err(ParseError::Syntax {
-                        line,
-                        col,
-                        span: Span {
+                if self.peek_byte(1) == Some(b'-') && self.peek_byte(2) == Some(b'}') {
+                    self.advance_ascii(3);
+                    TokenKind::FileMetadataClose
+                } else {
+                    self.advance_ascii(1);
+                    let id = self.scan_sigil_ident(line, col, '#');
+                    if id.is_empty() {
+                        return Err(ParseError::Syntax {
                             line,
                             col,
-                            start,
-                            end: self.pos,
-                        },
-                        message: "Expected attribute/location alias after `#`".to_string(),
-                    });
+                            span: Span {
+                                line,
+                                col,
+                                start,
+                                end: self.pos,
+                            },
+                            message: "Expected attribute/location alias after `#`".to_string(),
+                        });
+                    }
+                    TokenKind::HashId(id)
                 }
-                TokenKind::HashId(id)
             }
             b'!' => {
                 self.advance_ascii(1);
@@ -888,5 +902,52 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_lexer_file_metadata_delimiters_and_aliases() {
+        let src = concat!(
+            "#loc0 = loc(\"m.py\":1:1)\n",
+            "module @m {\n",
+            "  %w = stablehlo.constant dense_resource<w0> : tensor<2xf32> loc(#loc0)\n",
+            "}\n",
+            "{-#\n",
+            "  dialect_resources: {\n",
+            "    builtin: {\n",
+            "      w0: \"0x080000000000803F00000040\"\n",
+            "    }\n",
+            "  }\n",
+            "#-}\n",
+        );
+        let tokens = tokenize(src).expect("tokenize file metadata with aliases and resource");
+        assert_eq!(tokens[0].kind, TokenKind::HashId("loc0"));
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::DensePayload("w0"))
+        );
+        let open = tokens
+            .iter()
+            .find(|t| t.kind == TokenKind::FileMetadataOpen)
+            .expect("FileMetadataOpen token");
+        assert_eq!(open.span.line, 5);
+        assert_eq!(open.span.col, 1);
+        assert_eq!(open.slice(src), "{-#");
+        let close = tokens
+            .iter()
+            .find(|t| t.kind == TokenKind::FileMetadataClose)
+            .expect("FileMetadataClose token");
+        assert_eq!(close.span.line, 11);
+        assert_eq!(close.span.col, 1);
+        assert_eq!(close.slice(src), "#-}");
+
+        // Ensure `{` followed by `-` without `#` and `#alias-name` still lex normally.
+        let non_meta = "{-1} #alias-1";
+        let nm_tokens = tokenize(non_meta).expect("tokenize non-metadata brace and alias");
+        assert_eq!(nm_tokens[0].kind, TokenKind::LBrace);
+        assert_eq!(nm_tokens[1].kind, TokenKind::Minus);
+        assert_eq!(nm_tokens[2].kind, TokenKind::Number("1"));
+        assert_eq!(nm_tokens[3].kind, TokenKind::RBrace);
+        assert_eq!(nm_tokens[4].kind, TokenKind::HashId("alias-1"));
     }
 }
