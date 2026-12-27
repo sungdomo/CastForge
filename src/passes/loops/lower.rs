@@ -495,7 +495,10 @@ fn lower_single_op(
             return Ok(());
         }
         ("stablehlo", "constant") => return lower_constant(ctx, body),
-        ("stablehlo", "iota") => return lower_iota(ctx, body),
+        ("stablehlo", "iota") => {
+            lower_iota(ctx, body);
+            return Ok(());
+        }
         ("stablehlo", "reshape" | "convert" | "copy") if !ctx.op.operands.is_empty() => {
             let x = ctx.ident(ctx.op.operands[0]);
             body.push(pointwise_for(
@@ -506,31 +509,39 @@ fn lower_single_op(
             return Ok(());
         }
         ("stablehlo", "transpose") if !ctx.op.operands.is_empty() => {
-            return lower_transpose(ctx, body);
+            lower_transpose(ctx, body);
+            return Ok(());
         }
         ("stablehlo", "broadcast_in_dim") if !ctx.op.operands.is_empty() => {
-            return lower_broadcast_in_dim(ctx, body);
+            lower_broadcast_in_dim(ctx, body);
+            return Ok(());
         }
         ("stablehlo", "slice") if !ctx.op.operands.is_empty() => {
-            return lower_slice(ctx, body);
+            lower_slice(ctx, body);
+            return Ok(());
         }
         ("stablehlo", "concatenate") if !ctx.op.operands.is_empty() => {
-            return lower_concatenate(ctx, body);
+            lower_concatenate(ctx, body);
+            return Ok(());
         }
         ("stablehlo", "pad") if ctx.op.operands.len() >= 2 => {
-            return lower_pad(ctx, body);
+            lower_pad(ctx, body);
+            return Ok(());
         }
         ("stablehlo", "reverse") if !ctx.op.operands.is_empty() => {
-            return lower_reverse(ctx, body);
+            lower_reverse(ctx, body);
+            return Ok(());
         }
         ("stablehlo", "dot_general")
         | ("castforge", "fused_matmul_epilogue" | "fused_dequant_matmul" | "fused_qmatmul")
             if ctx.op.operands.len() >= 2 =>
         {
-            return lower_gemm(ctx, op_name, body);
+            lower_gemm(ctx, op_name, body);
+            return Ok(());
         }
         ("stablehlo", "convolution") if ctx.op.operands.len() >= 2 => {
-            return lower_convolution(ctx, body);
+            lower_convolution(ctx, body);
+            return Ok(());
         }
         (
             "castforge",
@@ -540,39 +551,48 @@ fn lower_single_op(
             | "fused_softmax"
             | "fused_log_softmax",
         ) if !ctx.op.operands.is_empty() => {
-            return lower_rowwise_norm_or_softmax(ctx, op_name, body);
+            lower_rowwise_norm_or_softmax(ctx, op_name, body);
+            return Ok(());
         }
         ("castforge", "fused_attention" | "flash_attention") if ctx.op.operands.len() >= 3 => {
-            return lower_fused_attention(ctx, op_name, body);
+            lower_fused_attention(ctx, op_name, body);
+            return Ok(());
         }
         ("castforge", "fused_gated_mlp") if ctx.op.operands.len() >= 2 => {
-            return lower_fused_gated_mlp(ctx, body);
+            lower_fused_gated_mlp(ctx, body);
+            return Ok(());
         }
         ("castforge", "fused_moe") if ctx.op.operands.len() >= 5 => {
-            return lower_fused_moe(ctx, body);
+            lower_fused_moe(ctx, body);
+            return Ok(());
         }
         ("castforge", "fused_rope") if ctx.op.operands.len() >= 3 => {
-            return lower_fused_rope(ctx, body);
+            lower_fused_rope(ctx, body);
+            return Ok(());
         }
         ("castforge", "im2col") if !ctx.op.operands.is_empty() => {
-            return lower_im2col(ctx, body);
+            lower_im2col(ctx, body);
+            return Ok(());
         }
         ("castforge", "fused_loop_chain") if !ctx.op.operands.is_empty() => {
             return lower_fused_loop_chain(ctx, body);
         }
         ("stablehlo", "reduce") if !ctx.op.operands.is_empty() => {
-            return lower_reduce(ctx, body);
+            lower_reduce(ctx, body);
+            return Ok(());
         }
         ("stablehlo", "gather") if ctx.op.operands.len() >= 2 => {
-            return lower_gather(ctx, body);
+            lower_gather(ctx, body);
+            return Ok(());
         }
         ("stablehlo", "scatter") if ctx.op.operands.len() >= 3 => {
-            return lower_scatter(ctx, body);
+            lower_scatter(ctx, body);
+            return Ok(());
         }
         _ => {}
     }
 
-    if let Some(expr) = lower_elementwise_expr(ctx, op_name, body)? {
+    if let Some(expr) = lower_elementwise_expr(ctx, op_name, body) {
         body.push(pointwise_for(ctx, IndexExpr::var("idx"), expr));
         return Ok(());
     }
@@ -667,7 +687,7 @@ fn parse_dense_int_literal(raw_literal: &str, expected_len: usize) -> Option<Vec
     Some(vals)
 }
 
-fn lower_constant(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_constant(ctx: &LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
     if ctx.dst_dtype == LoopDType::F64
         && let Some(val_attr) = ctx.op.attributes.get("value")
     {
@@ -905,7 +925,7 @@ fn lower_constant(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()
     Ok(())
 }
 
-fn lower_iota(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_iota(ctx: &LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let dim = match ctx.op.attributes.get("iota_dimension") {
         Some(Attribute::Int(d)) if *d >= 0 => {
             (*d as usize).min(ctx.res_dims.len().saturating_sub(1))
@@ -919,10 +939,9 @@ fn lower_iota(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
         IndexExpr::var("idx"),
         LoopExpr::index_as_f32(coord),
     ));
-    Ok(())
 }
 
-fn lower_transpose(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_transpose(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let x = ctx.ident(ctx.op.operands[0]);
     let in_dims = ctx.dims_of(ctx.op.operands[0]);
     let rank = ctx.res_dims.len();
@@ -965,10 +984,9 @@ fn lower_transpose(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<(
         IndexExpr::var("idx"),
         LoopExpr::load(x, idx_expr),
     ));
-    Ok(())
 }
 
-fn lower_broadcast_in_dim(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_broadcast_in_dim(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let x = ctx.ident(ctx.op.operands[0]);
     let in_dims = ctx.dims_of(ctx.op.operands[0]);
     let in_len = tensor_len(ctx.module, ctx.op.operands[0]);
@@ -978,7 +996,7 @@ fn lower_broadcast_in_dim(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> R
             IndexExpr::var("idx"),
             LoopExpr::load(x, IndexExpr::c(0)),
         ));
-        return Ok(());
+        return;
     }
     let bcast_dims: Vec<usize> = match ctx
         .op
@@ -1017,10 +1035,9 @@ fn lower_broadcast_in_dim(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> R
         IndexExpr::var("idx"),
         LoopExpr::load(x, idx_expr),
     ));
-    Ok(())
 }
 
-fn lower_slice(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_slice(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let x = ctx.ident(ctx.op.operands[0]);
     let in_dims = ctx.dims_of(ctx.op.operands[0]);
     let starts: Vec<usize> = ctx
@@ -1071,10 +1088,9 @@ fn lower_slice(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
         IndexExpr::var("idx"),
         LoopExpr::load(x, idx_expr),
     ));
-    Ok(())
 }
 
-fn lower_concatenate(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_concatenate(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let operands = ctx.op.operands.clone();
     let concat_dim = match ctx.op.attributes.get("dimension") {
         Some(Attribute::Int(d)) if *d >= 0 => {
@@ -1121,10 +1137,9 @@ fn lower_concatenate(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
         ));
         dim_offset += op_dim_extent;
     }
-    Ok(())
 }
 
-fn lower_pad(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_pad(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let x = ctx.ident(ctx.op.operands[0]);
     let pv = ctx.ident(ctx.op.operands[1]);
     let in_dims = ctx.dims_of(ctx.op.operands[0]);
@@ -1196,10 +1211,9 @@ fn lower_pad(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
         None => vec![assign],
     };
     body.push(par_vec_for("idx", in_len, ctx.cfg, loop_body));
-    Ok(())
 }
 
-fn lower_reverse(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_reverse(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let x = ctx.ident(ctx.op.operands[0]);
     let rev_dims: Vec<usize> = ctx
         .op
@@ -1233,10 +1247,9 @@ fn lower_reverse(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()>
         IndexExpr::var("idx"),
         LoopExpr::load(x, src_idx.unwrap_or_else(|| IndexExpr::var("idx"))),
     ));
-    Ok(())
 }
 
-fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
     let lhs = ctx.ident(ctx.op.operands[0]);
     let rhs = ctx.ident(ctx.op.operands[1]);
     let lhs_dims = ctx.dims_of(ctx.op.operands[0]);
@@ -1527,10 +1540,9 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
     } else {
         body.push(i_loop);
     }
-    Ok(())
 }
 
-fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let x = ctx.ident(ctx.op.operands[0]);
     let w = ctx.ident(ctx.op.operands[1]);
     let x_dims = ctx.dims_of(ctx.op.operands[0]);
@@ -1584,7 +1596,7 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
         );
         body.push(init_loop);
         body.push(conv_loop);
-        return Ok(());
+        return;
     }
 
     // 4D NHWC convolution
@@ -1677,14 +1689,9 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result
     let ow_loop = seq_for("ow", w_out, vec![oc_loop]);
     let oh_loop = seq_for("oh", h_out, vec![ow_loop]);
     body.push(par_for("nb", batch, ctx.cfg.parallel, vec![oh_loop]));
-    Ok(())
 }
 
-fn lower_rowwise_norm_or_softmax(
-    ctx: &mut LowerCtx<'_>,
-    op_name: &str,
-    body: &mut Vec<LoopStmt>,
-) -> Result<()> {
+fn lower_rowwise_norm_or_softmax(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
     let x = ctx.ident(ctx.op.operands[0]);
     let cols = (*ctx.res_dims.last().unwrap_or(&ctx.len)).max(1);
     let rows = (ctx.len / cols).max(1);
@@ -1780,7 +1787,7 @@ fn lower_rowwise_norm_or_softmax(
             ));
         }
         body.push(par_for("row", rows, ctx.cfg.parallel, row_stmts));
-        return Ok(());
+        return;
     }
 
     let eps = ctx
@@ -1887,7 +1894,7 @@ fn lower_rowwise_norm_or_softmax(
                 apply_loop,
             ],
         ));
-        return Ok(());
+        return;
     }
 
     // RMSNorm / ResidualRMSNorm
@@ -1962,14 +1969,9 @@ fn lower_rowwise_norm_or_softmax(
             apply_loop,
         ],
     ));
-    Ok(())
 }
 
-fn lower_fused_attention(
-    ctx: &mut LowerCtx<'_>,
-    op_name: &str,
-    body: &mut Vec<LoopStmt>,
-) -> Result<()> {
+fn lower_fused_attention(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
     let q = ctx.ident(ctx.op.operands[0]);
     let k = ctx.ident(ctx.op.operands[1]);
     let v = ctx.ident(ctx.op.operands[2]);
@@ -2156,10 +2158,9 @@ fn lower_fused_attention(
             dv_loop,
         ],
     ));
-    Ok(())
 }
 
-fn lower_fused_gated_mlp(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_fused_gated_mlp(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let x = ctx.ident(ctx.op.operands[0]);
     let x_dims = ctx.dims_of(ctx.op.operands[0]);
     let out_dims = &ctx.res_dims;
@@ -2260,10 +2261,9 @@ fn lower_fused_gated_mlp(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Re
         "Fused gated MLP (fused_gated_mlp) {m}x{k}x{n}"
     )));
     body.push(par_for("row", m, ctx.cfg.parallel, vec![col_loop]));
-    Ok(())
 }
 
-fn lower_fused_moe(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_fused_moe(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let x = ctx.ident(ctx.op.operands[0]);
     let w0 = ctx.ident(ctx.op.operands[1]);
     let w1 = ctx.ident(ctx.op.operands[2]);
@@ -2356,10 +2356,9 @@ fn lower_fused_moe(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<(
         "Fused MoE (fused_moe) {m}x{k}x{n}"
     )));
     body.push(par_for("row", m, ctx.cfg.parallel, vec![col_loop]));
-    Ok(())
 }
 
-fn lower_fused_rope(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_fused_rope(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let x = ctx.ident(ctx.op.operands[0]);
     let cos = ctx.ident(ctx.op.operands[1]);
     let sin = ctx.ident(ctx.op.operands[2]);
@@ -2414,10 +2413,9 @@ fn lower_fused_rope(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<
         ],
     );
     body.push(par_for("row", rows, ctx.cfg.parallel, vec![col_loop]));
-    Ok(())
 }
 
-fn lower_im2col(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_im2col(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let x = ctx.ident(ctx.op.operands[0]);
     let x_dims = ctx.dims_of(ctx.op.operands[0]);
     let attr_usize = |k: &str, default: usize| -> usize {
@@ -2473,7 +2471,6 @@ fn lower_im2col(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> 
     let r_loop = seq_for("r", kh, vec![s_loop]);
     let ox_loop = seq_for("ox", w_out, vec![r_loop]);
     body.push(par_for("oy", h_out, ctx.cfg.parallel, vec![ox_loop]));
-    Ok(())
 }
 
 fn lower_fused_loop_chain(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
@@ -2581,7 +2578,7 @@ fn lower_fused_loop_chain(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> R
     Ok(())
 }
 
-fn lower_reduce(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_reduce(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let src = ctx.ident(ctx.op.operands[0]);
     let src_dims = ctx.dims_of(ctx.op.operands[0]);
     let red_dims: Vec<usize> = ctx
@@ -2684,10 +2681,9 @@ fn lower_reduce(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> 
         ctx.cfg.parallel,
         vec![init_assign, r_loop],
     ));
-    Ok(())
 }
 
-fn lower_gather(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_gather(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let tbl = ctx.ident(ctx.op.operands[0]);
     let idx_buf = ctx.ident(ctx.op.operands[1]);
     let tbl_dims = ctx.dims_of(ctx.op.operands[0]);
@@ -2709,10 +2705,9 @@ fn lower_gather(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> 
         apply_prologue_op(ctx.op, LoopExpr::load(tbl, tbl_idx)),
     );
     body.push(par_for("row", n_idx, ctx.cfg.parallel, vec![col_loop]));
-    Ok(())
 }
 
-fn lower_scatter(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+fn lower_scatter(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let input_buf = ctx.ident(ctx.op.operands[0]);
     let idx_buf = ctx.ident(ctx.op.operands[1]);
     let upd_buf = ctx.ident(ctx.op.operands[2]);
@@ -2746,7 +2741,6 @@ fn lower_scatter(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()>
     };
     let col_loop = vec_col_assign_for(ctx, cols, dst_idx, expr);
     body.push(seq_for("row", n_idx, vec![col_loop]));
-    Ok(())
 }
 
 fn gelu_expr(x: LoopExpr) -> LoopExpr {
@@ -2776,7 +2770,7 @@ fn lower_elementwise_expr(
     ctx: &mut LowerCtx<'_>,
     op_name: &str,
     body: &mut Vec<LoopStmt>,
-) -> Result<Option<LoopExpr>> {
+) -> Option<LoopExpr> {
     let opnds: Vec<LoopExpr> = ctx
         .op
         .operands
@@ -2870,9 +2864,9 @@ fn lower_elementwise_expr(
             );
             LoopExpr::select(LoopExpr::is_nan(a.clone()), LoopExpr::f32(0.0), clamped)
         }
-        _ => return Ok(None),
+        _ => return None,
     };
-    Ok(Some(expr))
+    Some(expr)
 }
 
 /// Progressive Lowering Translator (`Ir(Module) -> Text(LoopIR)`).
