@@ -23,7 +23,9 @@ You can also run the shared check script manually at any time:
                                # C99/FFI/Python SDK, and optional deny, ruff/mypy, naga
 ./scripts/check.sh --wgsl-only # emit and validate all four WGSL shaders (requires naga)
 ./scripts/check.sh --full --strict                               # fail if optional tools missing
-./scripts/check.sh --full --skip-deny --skip-wgsl --skip-python  # matches the CI `check` job
+# Matches the CI `check` job (run together):
+./scripts/check.sh --full --skip-deny --skip-wgsl --skip-python
+CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 ```
 
 ### Required Quality Gates
@@ -32,9 +34,10 @@ Every pull request is validated against strict repository checks:
 
 1. **Formatting**: `cargo fmt --all -- --check` must pass with zero diffs.
 2. **100-Column Line Limit**: Every tracked file must have a maximum line length of `<= 100`
-   characters (reports all violations in one pass):
+   characters, except the generated `examples/weight_surgery_trace.html` snapshot (reports all
+   violations in one pass):
    ```sh
-   git ls-files -z | xargs -0 awk '
+   git ls-files -z -- . ':(exclude)examples/weight_surgery_trace.html' | xargs -0 awk '
      BEGIN { bad = 0 }
      {
        sub(/\r$/, "")
@@ -50,27 +53,40 @@ Every pull request is validated against strict repository checks:
    `crates/castforge-ir/src/`, `crates/castforge-serving/src/`, or `crates/castforge-capi/src/`.
 4. **Module Hygiene**: All `mod.rs` files must contain only module declarations (`pub mod ...;`)
    and re-exports (`pub use ...;`), with no inline implementation logic.
-5. **No-Default-Features Tests**: `cargo test --locked --no-default-features` must pass.
-6. **Zero Clippy Warnings**:
+5. **GitHub Actions SHA Pinning**: Every external `uses:` reference in `.github/workflows/*.yml`
+   and `.github/workflows/*.yaml` must be pinned to a full 40-character hexadecimal commit SHA
+   (local `./` actions are allowed).
+6. **No-Default-Features Tests**: `cargo test --locked --no-default-features` must pass.
+7. **Zero Clippy Warnings**:
    `cargo clippy --workspace --all-features --locked --all-targets -- -D warnings` must pass.
-7. **Zero Rustdoc Warnings**:
+8. **Zero Rustdoc Warnings**:
    `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --locked --no-deps` must pass.
-8. **Workspace Test Suite**: `cargo test --workspace --all-features --locked` must pass across all
+9. **Workspace Test Suite**: `cargo test --workspace --all-features --locked` must pass across all
    unit, integration, negative, and scaling suites.
-9. **Showcase HTML Trace Freshness**: Regenerating `examples/weight_surgery_trace.html` from
-   `examples/weight_surgery.mlir` must match the tracked file with zero `diff -u` output.
-10. **C99 Header Lint, C FFI & Python SDK**: `cc -fsyntax-only -Wall -Wextra -Werror -std=c99`
-    on `include/castforge.h`, `cargo build --locked -p castforge-capi`, the Python FFI smoke test,
-    and `python3 -m unittest discover -s bindings/python/tests -v` must pass.
-11. **Advisories & License Policy (`cargo-deny`)**: `cargo deny check --all-features --locked`
+10. **Fuzz Target Formatting & Compile Checks**: `fuzz/Cargo.toml` (a standalone excluded workspace
+    without `[workspace.lints]` inheritance) must pass
+    `cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check` and
+    `cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`.
+11. **Showcase HTML Trace Freshness**: Regenerating `examples/weight_surgery_trace.html` from
+    `examples/weight_surgery.mlir` must match the tracked file with zero `diff -u` output.
+12. **C99 Header Lint, C FFI, C99 Example & Python SDK**:
+    `cc -fsyntax-only -Wall -Wextra -Werror -std=c99` on `include/castforge.h`,
+    `cargo build --locked -p castforge-capi`, compiling and running `examples/c_embed.c` against
+    `libcastforge` (`cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c`), the Python
+    FFI smoke test, and `python3 -m unittest discover -s bindings/python/tests -v` must pass.
+13. **Python Wheel Packaging Verification**:
+    `CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh` must build,
+    install, and smoke-test the Python wheel in a clean virtual environment (enforced in the CI
+    `check` job after `scripts/check.sh`).
+14. **Advisories & License Policy (`cargo-deny`)**: `cargo deny check --all-features --locked`
     must pass against `deny.toml` (enforced in the CI `deny` job; runs in `--full` when
     `cargo-deny` is installed, warns if missing unless `--strict` is set).
-12. **Python Lint, Format & Typecheck (`ruff` & `mypy`)**: Install with
+15. **Python Lint, Format & Typecheck (`ruff` & `mypy`)**: Install with
     `python3 -m pip install ruff==0.17.6 mypy==2.4.1`, then run `ruff check bindings/python/`,
     `ruff format --check bindings/python/`, and
     `mypy --config-file bindings/python/pyproject.toml --strict bindings/python/` (enforced in the
     CI `python-lint` job; runs in `--full` when installed, warns if missing unless `--strict`).
-13. **WGSL Shader Validation (`naga`)**: All four emitted WGSL shaders must validate cleanly with
+16. **WGSL Shader Validation (`naga`)**: All four emitted WGSL shaders must validate cleanly with
     `naga` (enforced in the CI `wgsl-validate` job via `./scripts/check.sh --wgsl-only`; runs in
     `--full` when `naga` is installed, warns if missing unless `--strict` is set).
 
