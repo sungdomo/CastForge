@@ -1351,7 +1351,10 @@ pub fn export_gguf_file(module: &Module, path: impl AsRef<Path>) -> Result<()> {
 
 /// A-to-B Model Import Translator (`Bytes(GGUF) -> Ir(Module)`).
 #[derive(Default)]
-pub struct GgufImportTranslator;
+pub struct GgufImportTranslator {
+    /// Optional on-disk GGUF path for lazy header indexing and split-shard discovery.
+    pub source_path: Option<PathBuf>,
+}
 
 impl crate::Translator for GgufImportTranslator {
     fn name(&self) -> &str {
@@ -1368,7 +1371,10 @@ impl crate::Translator for GgufImportTranslator {
 
     fn translate(&mut self, input: crate::Payload) -> Result<crate::Payload> {
         let bytes = input.into_bytes()?;
-        let module = import_gguf_bytes(&bytes)?;
+        let module = match &self.source_path {
+            Some(path) => import_gguf_file(path)?,
+            None => import_gguf_bytes(&bytes)?,
+        };
         Ok(crate::Payload::from_ir(module))
     }
 }

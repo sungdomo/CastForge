@@ -3710,3 +3710,367 @@ fn test_cli_codegen_loop_ir_and_chain_surface_weight_errors() {
         "stdout must not emit 0.0 splat: {chain_stdout}"
     );
 }
+
+fn run_cli_bytes(args: &[&str], stdin_data: Option<&[u8]>) -> Output {
+    let mut cmd = Command::new(bin_path());
+    cmd.args(args);
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn castforge binary");
+    if let Some(input) = stdin_data
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin
+            .write_all(input)
+            .expect("write binary stdin to castforge");
+    }
+    child.wait_with_output().expect("wait for castforge")
+}
+
+#[test]
+fn test_cli_chain_file_backed_external_onnx_and_stdin_rejection() {
+    fn pb_varint(buf: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let mut b = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+    fn pb_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+        pb_varint(buf, u64::from((field << 3) | 2));
+        pb_varint(buf, data.len() as u64);
+        buf.extend_from_slice(data);
+    }
+    fn pb_i64(buf: &mut Vec<u8>, field: u32, v: i64) {
+        pb_varint(buf, u64::from(field << 3));
+        pb_varint(buf, v as u64);
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "castforge_cli_chain_ext_onnx_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut raw = Vec::new();
+    for v in [10.0_f32, 20.0, 30.0, 40.0] {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    fs::write(dir.join("model.onnx_data"), &raw).expect("write sidecar");
+
+    let enc_vi = |name: &str| {
+        let mut shape = Vec::new();
+        for d in [2_i64, 2_i64] {
+            let mut dim = Vec::new();
+            pb_i64(&mut dim, 1, d);
+            pb_bytes(&mut shape, 1, &dim);
+        }
+        let mut tty = Vec::new();
+        pb_i64(&mut tty, 1, 1);
+        pb_bytes(&mut tty, 2, &shape);
+        let mut ty = Vec::new();
+        pb_bytes(&mut ty, 1, &tty);
+        let mut vi = Vec::new();
+        pb_bytes(&mut vi, 1, name.as_bytes());
+        pb_bytes(&mut vi, 2, &ty);
+        vi
+    };
+
+    let mut init = Vec::new();
+    pb_i64(&mut init, 1, 2);
+    pb_i64(&mut init, 1, 2);
+    pb_i64(&mut init, 2, 1);
+    pb_bytes(&mut init, 8, b"ext_weight");
+    let mut kv_loc = Vec::new();
+    pb_bytes(&mut kv_loc, 1, b"location");
+    pb_bytes(&mut kv_loc, 2, b"model.onnx_data");
+    pb_bytes(&mut init, 13, &kv_loc);
+    pb_i64(&mut init, 14, 1);
+
+    let mut node = Vec::new();
+    pb_bytes(&mut node, 1, b"x");
+    pb_bytes(&mut node, 1, b"ext_weight");
+    pb_bytes(&mut node, 2, b"y");
+    pb_bytes(&mut node, 3, b"mm0");
+    pb_bytes(&mut node, 4, b"MatMul");
+
+    let mut graph = Vec::new();
+    pb_bytes(&mut graph, 1, &node);
+    pb_bytes(&mut graph, 2, b"cli_ext_onnx");
+    pb_bytes(&mut graph, 5, &init);
+    pb_bytes(&mut graph, 11, &enc_vi("x"));
+    pb_bytes(&mut graph, 12, &enc_vi("y"));
+
+    let mut model_bytes = Vec::new();
+    pb_i64(&mut model_bytes, 1, 9);
+    pb_bytes(&mut model_bytes, 7, &graph);
+
+    let model_path = dir.join("model.onnx");
+    fs::write(&model_path, &model_bytes).expect("write model.onnx");
+    let model_s = model_path.to_str().expect("utf8 path");
+
+    // 1. Disk path succeeds via file-backed import_onnx_file
+    let ok_out = run_cli(
+        &["chain", model_s, "-s", "import-onnx-bytes | print-mlir"],
+        None,
+    );
+    assert!(
+        ok_out.status.success(),
+        "chain external ONNX from disk failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let mlir = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(
+        mlir.contains("ext_weight") && mlir.contains("stablehlo.dot_general"),
+        "expected external weight and MatMul in MLIR: {mlir}"
+    );
+
+    // 2. Stdin ("-") rejects external data with plain CLI guidance (no internal Rust API name)
+    let err_out = run_cli_bytes(
+        &["chain", "-", "-s", "import-onnx-bytes | print-mlir"],
+        Some(&model_bytes),
+    );
+    assert!(
+        !err_out.status.success(),
+        "expected external-data ONNX over stdin to fail"
+    );
+    let stderr = String::from_utf8_lossy(&err_out.stderr);
+    assert!(stderr.contains("ext_weight"), "unexpected stderr: {stderr}");
+    assert!(stderr.contains("EXTERNAL"), "unexpected stderr: {stderr}");
+    assert!(
+        stderr.contains("on-disk file path"),
+        "expected plain CLI guidance in stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("import_onnx_file"),
+        "stderr must not expose internal Rust function name: {stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_chain_file_backed_split_gguf_large_gguf_and_stdin_fallback() {
+    use castforge::ir::{GgmlType, GgufMetadataValue, MAX_INLINE_DENSE_ELEMENTS};
+
+    fn build_gguf_header(
+        metadata: &[(&str, GgufMetadataValue)],
+        tensors: &[(&str, &[u64], GgmlType, u64)],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+        for (k, v) in metadata {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&(v.value_type() as u32).to_le_bytes());
+            match v {
+                GgufMetadataValue::UInt16(n) => out.extend_from_slice(&n.to_le_bytes()),
+                GgufMetadataValue::Int32(n) => out.extend_from_slice(&n.to_le_bytes()),
+                GgufMetadataValue::String(s) => {
+                    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                    out.extend_from_slice(s.as_bytes());
+                }
+                _ => panic!("unsupported test metadata type"),
+            }
+        }
+        for (name, dims, ty, offset) in tensors {
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in *dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&(*ty as u32).to_le_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+        }
+        let rem = out.len() % 32;
+        if rem != 0 {
+            out.resize(out.len() + (32 - rem), 0);
+        }
+        out
+    }
+
+    let dir = std::env::temp_dir().join(format!("castforge_cli_chain_gguf_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create gguf test dir");
+
+    // 1. Split GGUF checkpoint (2 shards)
+    let mut f32_payload = Vec::new();
+    for v in [1.0_f32, 2.0, 3.0, 4.0] {
+        f32_payload.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut shard1_bytes = build_gguf_header(
+        &[
+            (
+                "general.name",
+                GgufMetadataValue::String("ChainSplit".to_string()),
+            ),
+            ("split.no", GgufMetadataValue::UInt16(0)),
+            ("split.count", GgufMetadataValue::UInt16(2)),
+            ("split.tensors.count", GgufMetadataValue::Int32(2)),
+        ],
+        &[("blk.0.attn_q.weight", &[4], GgmlType::F32, 0)],
+    );
+    shard1_bytes.extend_from_slice(&f32_payload);
+
+    let mut shard2_bytes = build_gguf_header(
+        &[
+            ("split.no", GgufMetadataValue::UInt16(1)),
+            ("split.count", GgufMetadataValue::UInt16(2)),
+            ("split.tensors.count", GgufMetadataValue::Int32(2)),
+        ],
+        &[("blk.1.ffn_norm.weight", &[4], GgmlType::F32, 0)],
+    );
+    shard2_bytes.extend_from_slice(&f32_payload);
+
+    let shard1_path = dir.join("model-00001-of-00002.gguf");
+    let shard2_path = dir.join("model-00002-of-00002.gguf");
+    fs::write(&shard1_path, &shard1_bytes).expect("write shard1");
+    fs::write(&shard2_path, &shard2_bytes).expect("write shard2");
+
+    let shard1_s = shard1_path.to_str().expect("shard1 utf8");
+    let split_out = run_cli(&["chain", shard1_s, "-s", "import-gguf | print-mlir"], None);
+    assert!(
+        split_out.status.success(),
+        "chain split GGUF failed: {}",
+        String::from_utf8_lossy(&split_out.stderr)
+    );
+    let split_mlir = String::from_utf8_lossy(&split_out.stdout);
+    assert!(
+        split_mlir.contains("blk.0.attn_q.weight") && split_mlir.contains("blk.1.ffn_norm.weight"),
+        "expected tensors from both shards in MLIR: {split_mlir}"
+    );
+
+    // 2. Large (>16M-element) sparse Q4_K GGUF file
+    let elems_per_tensor = ((MAX_INLINE_DENSE_ELEMENTS / 2) + 256) as u64;
+    let bytes_per_tensor = GgmlType::Q4_K
+        .tensor_byte_size(elems_per_tensor as usize)
+        .expect("Q4_K byte size") as u64;
+    let large_header = build_gguf_header(
+        &[],
+        &[
+            (
+                "blk.0.attn_q.weight",
+                &[elems_per_tensor],
+                GgmlType::Q4_K,
+                0,
+            ),
+            (
+                "blk.0.attn_k.weight",
+                &[elems_per_tensor],
+                GgmlType::Q4_K,
+                bytes_per_tensor,
+            ),
+        ],
+    );
+    let large_path = dir.join("large_sparse.gguf");
+    {
+        let mut f = fs::File::create(&large_path).expect("create large gguf");
+        f.write_all(&large_header).expect("write large header");
+        f.set_len(large_header.len() as u64 + bytes_per_tensor * 2)
+            .expect("extend sparse large gguf");
+    }
+    let large_s = large_path.to_str().expect("large utf8");
+    let large_out = run_cli(&["chain", large_s, "-s", "import-gguf | print-mlir"], None);
+    assert!(
+        large_out.status.success(),
+        "chain >16M GGUF failed: {}",
+        String::from_utf8_lossy(&large_out.stderr)
+    );
+    let large_mlir = String::from_utf8_lossy(&large_out.stdout);
+    assert!(
+        large_mlir.contains("blk.0.attn_q.weight") && large_mlir.contains("blk.0.attn_k.weight"),
+        "expected large GGUF tensors in MLIR: {large_mlir}"
+    );
+
+    // 3. Stdin fallback for a single-file GGUF buffer
+    let mut single_bytes = build_gguf_header(&[], &[("stdin.weight", &[4], GgmlType::F32, 0)]);
+    single_bytes.extend_from_slice(&f32_payload);
+    let stdin_out = run_cli_bytes(
+        &["chain", "-", "-s", "import-gguf | print-mlir"],
+        Some(&single_bytes),
+    );
+    assert!(
+        stdin_out.status.success(),
+        "chain GGUF from stdin failed: {}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let stdin_mlir = String::from_utf8_lossy(&stdin_out.stdout);
+    assert!(
+        stdin_mlir.contains("stdin.weight"),
+        "expected stdin GGUF tensor in MLIR: {stdin_mlir}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_chain_file_backed_sharded_safetensors_index() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let dir = std::env::temp_dir().join(format!(
+        "castforge_cli_chain_sharded_st_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create sharded st dir");
+
+    let mut shard1 = TensorStore::new();
+    shard1.insert(TensorEntry::from_f32(
+        "layer0.weight".to_string(),
+        TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+        vec![1.0, 2.0, 3.0, 4.0],
+    ));
+    shard1
+        .save_safetensors_file(dir.join("model-00001-of-00002.safetensors"))
+        .expect("write shard1");
+
+    let mut shard2 = TensorStore::new();
+    shard2.insert(TensorEntry::from_f32(
+        "layer1.weight".to_string(),
+        TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+        vec![5.0, 6.0, 7.0, 8.0],
+    ));
+    shard2
+        .save_safetensors_file(dir.join("model-00002-of-00002.safetensors"))
+        .expect("write shard2");
+
+    let index_path = dir.join("model.safetensors.index.json");
+    let index_json = r#"{
+        "weight_map": {
+            "layer0.weight": "model-00001-of-00002.safetensors",
+            "layer1.weight": "model-00002-of-00002.safetensors"
+        }
+    }"#;
+    fs::write(&index_path, index_json).expect("write index.json");
+
+    let idx_s = index_path.to_str().expect("index utf8");
+    let out = run_cli(
+        &["chain", idx_s, "-s", "import-safetensors | print-mlir"],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "chain sharded safetensors failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mlir = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        mlir.contains("layer0.weight") && mlir.contains("layer1.weight"),
+        "expected tensors from both safetensors shards in MLIR: {mlir}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

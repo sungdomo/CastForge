@@ -192,7 +192,7 @@ module @export_and_gpu_demo {
     let mut gguf_roundtrip = TranslatorChain::new()
         .then(MlirParseTranslator)
         .then(GgufExportTranslator)
-        .then(GgufImportTranslator);
+        .then(GgufImportTranslator::default());
     let gguf_mod = gguf_roundtrip
         .execute(Payload::Text(mlir.to_string()))
         .expect("IR -> GGUF -> IR roundtrip")
@@ -209,7 +209,7 @@ module @export_and_gpu_demo {
         .then(MlirParseTranslator)
         .then(q_pass)
         .then(GgufExportTranslator)
-        .then(GgufImportTranslator);
+        .then(GgufImportTranslator::default());
     let q_gguf_mod = q_gguf_chain
         .execute(Payload::Text(mlir.to_string()))
         .expect("IR -> quantize -> GGUF Q8_0 -> IR")

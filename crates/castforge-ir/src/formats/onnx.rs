@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Declarative ONNX-JSON tensor descriptor (`inputs`, `outputs`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2183,7 +2183,10 @@ fn map_stablehlo_to_onnx_op(hlo_name: &str) -> String {
 
 /// A-to-B Model Import Translator (`Bytes(ONNX Protobuf) -> Ir(Module)`).
 #[derive(Default)]
-pub struct OnnxBinaryImportTranslator;
+pub struct OnnxBinaryImportTranslator {
+    /// Optional on-disk model path for lazy file-backed loading and external-data resolution.
+    pub source_path: Option<PathBuf>,
+}
 
 impl crate::Translator for OnnxBinaryImportTranslator {
     fn name(&self) -> &str {
@@ -2200,7 +2203,10 @@ impl crate::Translator for OnnxBinaryImportTranslator {
 
     fn translate(&mut self, input: crate::Payload) -> Result<crate::Payload> {
         let bytes = input.into_bytes()?;
-        let module = import_onnx_bytes(&bytes)?;
+        let module = match &self.source_path {
+            Some(path) => import_onnx_file(path)?,
+            None => import_onnx_bytes(&bytes)?,
+        };
         Ok(crate::Payload::from_ir(module))
     }
 }
@@ -2396,16 +2402,47 @@ mod tests {
             "error must mention EXTERNAL: {msg}"
         );
         assert!(
-            msg.contains("import_onnx_file"),
-            "error must guide caller to import_onnx_file: {msg}"
+            msg.contains("on-disk file path"),
+            "error must guide caller to pass an on-disk file path: {msg}"
+        );
+        assert!(
+            !msg.contains("import_onnx_file"),
+            "error must not expose internal Rust identifier: {msg}"
         );
 
-        // OnnxBinaryImportTranslator also rejects external data cleanly
-        let mut tr = OnnxBinaryImportTranslator;
+        // OnnxBinaryImportTranslator without source_path rejects external data cleanly
+        let mut tr = OnnxBinaryImportTranslator::default();
         let tr_err = tr
             .translate(crate::Payload::Bytes(model_bytes))
             .expect_err("translator must reject external");
-        assert!(tr_err.to_string().contains("import_onnx_file"));
+        let tr_msg = tr_err.to_string();
+        assert!(
+            tr_msg.contains("on-disk file path"),
+            "translator error must guide caller to pass an on-disk file path: {tr_msg}"
+        );
+        assert!(
+            !tr_msg.contains("import_onnx_file"),
+            "translator error must not expose internal Rust identifier: {tr_msg}"
+        );
+
+        // OnnxBinaryImportTranslator with source_path loads lazily from disk
+        let mut file_tr = OnnxBinaryImportTranslator {
+            source_path: Some(model_path),
+        };
+        let file_mod = file_tr
+            .translate(crate::Payload::Bytes(Vec::new()))
+            .expect("file-backed translator should succeed")
+            .into_ir()
+            .expect("IR payload");
+        assert_eq!(file_mod.tensor_store.materialized_bytes(), 0);
+        let file_entry = file_mod
+            .tensor_store
+            .get("ext_weight")
+            .expect("ext_weight present");
+        assert!(matches!(
+            file_entry.backing,
+            TensorBacking::ExternalFile { .. }
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
