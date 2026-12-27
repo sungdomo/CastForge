@@ -210,7 +210,8 @@ pub fn run() -> Result<()> {
                             &opt_cfg,
                         )?);
                     }
-                    Ok(formatted_chunks.join(&format!("{output_split_marker}\n")))
+                    let out_marker = output_split_marker.as_deref().unwrap_or("// -----");
+                    Ok(formatted_chunks.join(&format!("{out_marker}\n")))
                 } else {
                     let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
                     execute_opt_module(&registry, &mut pm, &mut module, &opt_cfg)
@@ -320,7 +321,8 @@ pub fn run() -> Result<()> {
                 let final_text = if json {
                     format!("{}\n", serde_json::to_string_pretty(&json_outputs)?)
                 } else {
-                    text_outputs.join(&format!("{output_split_marker}\n"))
+                    let out_marker = output_split_marker.as_deref().unwrap_or("// -----");
+                    text_outputs.join(&format!("{out_marker}\n"))
                 };
                 write_text_output(output.as_ref(), &final_text)?;
                 if let Some(detail) = first_failure {
@@ -371,7 +373,8 @@ pub fn run() -> Result<()> {
                     }
                     formatted_chunks.push(print_mlir_with_options(&module, print_opts));
                 }
-                let joined = formatted_chunks.join(&format!("{output_split_marker}\n"));
+                let out_marker = output_split_marker.as_deref().unwrap_or("// -----");
+                let joined = formatted_chunks.join(&format!("{out_marker}\n"));
                 write_text_output(output.as_ref(), &joined)?;
             } else {
                 let module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
@@ -495,6 +498,45 @@ pub fn run() -> Result<()> {
             emit_format,
             strict_rewrites,
         } => {
+            let target_lower = target.trim().to_ascii_lowercase();
+            let is_lib_target =
+                matches!(target_lower.as_str(), "lib" | "shared-lib" | "so" | "dylib");
+            let native_emit_format = if is_lib_target {
+                let parsed_format = match emit_format.as_deref() {
+                    Some(fmt) => NativeEmitFormat::try_parse(fmt)?,
+                    None => NativeEmitFormat::Shared,
+                };
+                if ar.is_some() && parsed_format != NativeEmitFormat::Static {
+                    anyhow::bail!(
+                        "Flag `--ar` applies only to `--emit-format static` \
+                         (got `--emit-format {}`)",
+                        parsed_format.as_str()
+                    );
+                }
+                Some(parsed_format)
+            } else {
+                let native_flags = [
+                    ("--target-triple", target_triple.is_some()),
+                    ("--target-cpu", target_cpu.is_some()),
+                    ("--target-features", target_features.is_some()),
+                    ("--cc", cc.is_some()),
+                    ("--ar", ar.is_some()),
+                    ("--emit-format", emit_format.is_some()),
+                ];
+                let bad_flags: Vec<&str> = native_flags
+                    .into_iter()
+                    .filter_map(|(flag, present)| present.then_some(flag))
+                    .collect();
+                if !bad_flags.is_empty() {
+                    anyhow::bail!(
+                        "Native library flag(s) {} require `-t lib` (or `shared-lib`, `so`, \
+                         `dylib`), got `-t {target}`",
+                        bad_flags.join(", ")
+                    );
+                }
+                None
+            };
+
             let src = read_input_text(input.as_ref())?;
             let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
@@ -509,7 +551,6 @@ pub fn run() -> Result<()> {
                 warn_non_rewrite_tiers(&registry, &results);
             }
 
-            let target_lower = target.trim().to_ascii_lowercase();
             let mut cfg = match &arch {
                 Some(arch_name) => {
                     validate_arch_profile(arch_name)?;
@@ -615,7 +656,7 @@ pub fn run() -> Result<()> {
                     write_text_output(output.as_ref(), &loop_mod.to_string())?;
                 }
                 "lib" | "shared-lib" | "so" | "dylib" => {
-                    let parsed_format = NativeEmitFormat::try_parse(&emit_format)?;
+                    let parsed_format = native_emit_format.unwrap_or(NativeEmitFormat::Shared);
                     let native_opts = NativeCompileOptions {
                         arch,
                         target_triple,
@@ -807,10 +848,10 @@ pub fn run() -> Result<()> {
             json,
             output,
         } => {
+            let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let src = read_input_text(input.as_ref())?;
             let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
-            let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let before = analyze_module_cost_with_roofline(&module, &roofline);
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -858,6 +899,20 @@ pub fn run() -> Result<()> {
             output,
             report_out,
         } => {
+            let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
+            let jit_target = if bench_jit {
+                let raw_target = target.as_deref().unwrap_or("rust");
+                match parse_codegen_target_strict(raw_target)? {
+                    CodegenTarget::Rust => Some(CodegenTarget::Rust),
+                    CodegenTarget::C => Some(CodegenTarget::C),
+                    other => anyhow::bail!(
+                        "Native CPU JIT autotuning supports `rust` or `c` targets \
+                         (got `{other:?}`)"
+                    ),
+                }
+            } else {
+                None
+            };
             let src = read_input_text(input.as_ref())?;
             let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
@@ -866,17 +921,7 @@ pub fn run() -> Result<()> {
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
-            let parsed_target = parse_codegen_target_strict(&target)?;
-            let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
-            let report = if bench_jit {
-                let jit_target = match parsed_target {
-                    CodegenTarget::Rust => CodegenTarget::Rust,
-                    CodegenTarget::C => CodegenTarget::C,
-                    other => anyhow::bail!(
-                        "Native CPU JIT autotuning supports `rust` or `c` targets \
-                         (got `{other:?}`)"
-                    ),
-                };
+            let report = if let Some(jit_target) = jit_target {
                 autotune_module_jit_with_fallback(
                     &module,
                     &roofline,
@@ -2531,10 +2576,16 @@ fn build_roofline(
         None => HardwareRoofline::default(),
     };
     if let Some(g) = peak_gflops {
-        roofline.peak_gflops = g.max(1e-3);
+        if !g.is_finite() || g <= 0.0 {
+            anyhow::bail!("Invalid --peak-gflops `{g}`: must be finite and > 0");
+        }
+        roofline.peak_gflops = g;
     }
     if let Some(bw) = peak_bw_gbps {
-        roofline.peak_bandwidth_gbps = bw.max(1e-3);
+        if !bw.is_finite() || bw <= 0.0 {
+            anyhow::bail!("Invalid --peak-bw-gbps `{bw}`: must be finite and > 0");
+        }
+        roofline.peak_bandwidth_gbps = bw;
     }
     Ok(roofline)
 }

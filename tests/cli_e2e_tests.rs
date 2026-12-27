@@ -3371,7 +3371,11 @@ fn test_cli_bench_percentiles_controls_inputs_csv_and_verify_flags() {
 
     let bad_reps = run_cli(&["bench", mlir_s, "--repetitions", "0"], None);
     assert!(!bad_reps.status.success());
-    assert!(String::from_utf8_lossy(&bad_reps.stderr).contains("Invalid --repetitions"));
+    let bad_reps_stderr = String::from_utf8_lossy(&bad_reps.stderr);
+    assert!(
+        bad_reps_stderr.contains("--repetitions") && bad_reps_stderr.contains("1.."),
+        "expected Clap range error for --repetitions 0, got: {bad_reps_stderr}"
+    );
 
     let bad_time = run_cli(&["bench", mlir_s, "--min-time", "-1.0"], None);
     assert!(!bad_time.status.success());
@@ -4142,4 +4146,150 @@ fn test_cli_unified_arch_loop_order_and_simd_isa_aliases() {
     let bad_isa_err = String::from_utf8_lossy(&bad_isa.stderr);
     assert!(bad_isa_err.contains("Unknown SIMD ISA `avx22`"));
     assert!(bad_isa_err.contains("Did you mean `avx2`?"));
+}
+
+#[test]
+fn test_cli_declarative_constraints_and_pre_dispatch_validation() {
+    let missing_path = "/tmp/castforge_must_not_be_read_before_validation.mlir";
+
+    // 1. codegen with non-library target (-t c) rejects native library flags before I/O
+    for (flag, extra) in [
+        ("--emit-format", vec!["--emit-format", "static"]),
+        ("--cc", vec!["--cc", "clang"]),
+        ("--ar", vec!["--ar", "llvm-ar"]),
+        (
+            "--target-triple",
+            vec!["--target-triple", "aarch64-linux-gnu"],
+        ),
+        ("--target-cpu", vec!["--target-cpu", "skylake"]),
+        ("--target-features", vec!["--target-features", "+avx2"]),
+    ] {
+        let mut args = vec!["codegen", "-t", "c", missing_path];
+        args.extend(extra);
+        let out = run_cli(&args, None);
+        assert!(!out.status.success(), "codegen -t c with {flag} must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(flag) && stderr.contains("-t lib"),
+            "expected {flag} and `-t lib` in error, got: {stderr}"
+        );
+    }
+
+    // 2. codegen -t lib rejects --ar with --emit-format shared (explicit/default) or object
+    for extra in [
+        vec!["--emit-format", "shared", "--ar", "llvm-ar"],
+        vec!["--ar", "llvm-ar"],
+        vec!["--emit-format", "object", "--ar", "llvm-ar"],
+    ] {
+        let mut args = vec!["codegen", "-t", "lib", missing_path];
+        args.extend(extra.clone());
+        let out = run_cli(&args, None);
+        assert!(
+            !out.status.success(),
+            "codegen -t lib with {extra:?} must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--ar") && stderr.contains("--emit-format static"),
+            "expected --ar / --emit-format static error, got: {stderr}"
+        );
+    }
+
+    // 3. autotune without --bench-jit rejects --tuning-db, --allow-analytical-fallback, -t wgsl
+    for extra in [
+        vec!["--tuning-db", "tuning.jsonl"],
+        vec!["--allow-analytical-fallback"],
+        vec!["-t", "wgsl"],
+    ] {
+        let mut args = vec!["autotune", missing_path];
+        args.extend(extra.clone());
+        let out = run_cli(&args, None);
+        assert!(
+            !out.status.success(),
+            "autotune without --bench-jit ({extra:?}) must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--bench-jit"),
+            "expected --bench-jit in Clap error for {extra:?}, got: {stderr}"
+        );
+    }
+
+    // 4. opt, run, parse reject standalone --output-split-marker and empty --output-split-marker
+    for subcmd in ["opt", "run", "parse"] {
+        let standalone = run_cli(
+            &[subcmd, "--output-split-marker", "###", missing_path],
+            None,
+        );
+        assert!(
+            !standalone.status.success(),
+            "{subcmd} with standalone --output-split-marker must fail"
+        );
+        let standalone_err = String::from_utf8_lossy(&standalone.stderr);
+        assert!(
+            standalone_err.contains("--split-input-file"),
+            "{subcmd} standalone --output-split-marker error mismatch: {standalone_err}"
+        );
+
+        let empty = run_cli(
+            &[
+                subcmd,
+                "--split-input-file",
+                "--output-split-marker",
+                "",
+                missing_path,
+            ],
+            None,
+        );
+        assert!(
+            !empty.status.success(),
+            "{subcmd} with empty --output-split-marker must fail"
+        );
+        let empty_err = String::from_utf8_lossy(&empty.stderr);
+        assert!(
+            empty_err.contains("must not be empty"),
+            "{subcmd} empty --output-split-marker error mismatch: {empty_err}"
+        );
+    }
+
+    // 5. bench --iters 0 and --repetitions 0 fail at parse time before I/O
+    for flag in ["--iters", "--repetitions"] {
+        let out = run_cli(&["bench", missing_path, flag, "0"], None);
+        assert!(!out.status.success(), "bench {flag} 0 must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(flag) && stderr.contains("1.."),
+            "expected Clap range error for bench {flag} 0, got: {stderr}"
+        );
+    }
+
+    // 6. profile, autotune, and chain reject 0, -1, NaN, inf for peak-gflops and peak-bw-gbps
+    for subcmd in ["profile", "autotune"] {
+        for flag in ["--peak-gflops", "--peak-bw-gbps"] {
+            for bad in ["0", "-1", "NaN", "inf"] {
+                let out = run_cli(&[subcmd, missing_path, flag, bad], None);
+                assert!(!out.status.success(), "{subcmd} {flag} {bad} must fail");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains(flag) && stderr.contains("must be finite and > 0"),
+                    "unexpected error for {subcmd} {flag} {bad}: {stderr}"
+                );
+            }
+        }
+    }
+
+    for stage in ["roofline-report", "autotune-schedule"] {
+        for key in ["peak_gflops", "peak_bw_gbps"] {
+            for bad in ["0", "-1", "NaN", "inf"] {
+                let spec = format!("{stage}({key}={bad})");
+                let out = run_cli(&["chain", missing_path, "-s", &spec], None);
+                assert!(!out.status.success(), "chain -s {spec} must fail");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains(key) && stderr.contains("finite"),
+                    "unexpected error for chain -s {spec}: {stderr}"
+                );
+            }
+        }
+    }
 }

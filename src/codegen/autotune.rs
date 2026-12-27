@@ -1294,6 +1294,9 @@ pub fn jit_execute_and_benchmark_with_options(
     config: &TargetConfig,
     options: &JitBenchmarkOptions,
 ) -> Result<JitBenchmarkResult> {
+    if options.iterations == 0 {
+        bail!("Invalid iterations `0`: must be >= 1");
+    }
     if options.repetitions == 0 {
         bail!("Invalid repetitions `0`: must be >= 1");
     }
@@ -1409,7 +1412,7 @@ pub fn jit_execute_and_benchmark_with_options(
     } else {
         fn_name.clone()
     };
-    let iters = options.iterations.max(1);
+    let iters = options.iterations;
     let warm = options.warmup;
     let reps = options.repetitions;
     let min_time_ns = options.min_time_secs.map(|s| s * 1e9_f64).unwrap_or(0.0);
@@ -3028,6 +3031,18 @@ module @two_funcs {
     fn test_jit_benchmark_options_validation() {
         let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
         let cfg = TargetConfig::default();
+
+        let err_iters = jit_execute_and_benchmark_with_options(
+            &module,
+            CodegenTarget::Rust,
+            &cfg,
+            &JitBenchmarkOptions {
+                iterations: 0,
+                ..JitBenchmarkOptions::default()
+            },
+        )
+        .expect_err("iterations=0 must fail");
+        assert!(err_iters.to_string().contains("Invalid iterations"));
 
         let err_reps = jit_execute_and_benchmark_with_options(
             &module,
