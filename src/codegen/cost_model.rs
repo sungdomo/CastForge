@@ -40,6 +40,18 @@ impl HardwareRoofline {
         self.peak_gflops / self.peak_bandwidth_gbps.max(1e-9)
     }
 
+    /// Returns `true` if both Roofline profiles have finite, equal compute and bandwidth limits.
+    ///
+    /// Non-finite values (`NaN`, infinities) never match and never panic.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.peak_gflops.is_finite()
+            && other.peak_gflops.is_finite()
+            && self.peak_bandwidth_gbps.is_finite()
+            && other.peak_bandwidth_gbps.is_finite()
+            && self.peak_gflops == other.peak_gflops
+            && self.peak_bandwidth_gbps == other.peak_bandwidth_gbps
+    }
+
     /// Creates a pre-configured [`HardwareRoofline`] for a named CPU or GPU architecture profile.
     pub fn for_arch(arch: &str) -> Self {
         match arch.trim().to_ascii_lowercase().as_str() {

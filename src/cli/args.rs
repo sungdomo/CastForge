@@ -646,6 +646,10 @@ pub enum Commands {
         #[arg(long = "tuning-db", requires = "bench_jit")]
         tuning_db: Option<PathBuf>,
 
+        /// Reuse cached JitCompileFailed tuning database entries instead of retrying them
+        #[arg(long = "cache-compile-failures")]
+        cache_compile_failures: bool,
+
         /// Fall back to the analytical Roofline winner if all --bench-jit candidates fail
         #[arg(long = "allow-analytical-fallback", requires = "bench_jit")]
         allow_analytical_fallback: bool,

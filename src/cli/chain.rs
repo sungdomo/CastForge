@@ -379,8 +379,25 @@ pub fn build_translator_chain_with_input(
                 let tuning_records = p
                     .string_opt(&["tuning_records", "tuning-records", "records"])
                     .map(PathBuf::from);
-                let target = p.parse_opt(&["target"], parse_codegen_target_strict)?;
+                let explicit_target = p.parse_opt(&["target"], parse_codegen_target_strict)?;
                 p.finish()?;
+                let target = match (&tuning_records, explicit_target) {
+                    (None, Some(_)) => {
+                        anyhow::bail!(
+                            "Stage `autotune-schedule`: option `target` is only valid when \
+                             `tuning_records` is set"
+                        );
+                    }
+                    (None, None) => None,
+                    (Some(_), Some(t)) => Some(t),
+                    (Some(_), None) => match infer_downstream_codegen_target(&items[idx + 1..])? {
+                        Some(inferred) => Some(inferred),
+                        None => anyhow::bail!(
+                            "Stage `autotune-schedule` with `tuning_records` requires an explicit \
+                             `target=` option when no downstream `codegen-*` stage is present"
+                        ),
+                    },
+                };
                 chain.push(Box::new(AutotuneScheduleTranslator {
                     roofline,
                     tuning_records,
@@ -414,15 +431,7 @@ pub fn build_translator_chain_with_input(
             | "codegen-msl" | "codegen-metal" | "codegen-hip" | "codegen-rocm"
             | "codegen-opencl" | "codegen-cl" => {
                 let mut p = OptionParser::new(&name, &opts);
-                let default_tgt = match name.as_str() {
-                    "codegen-c" => "c",
-                    "codegen-wgsl" => "wgsl",
-                    "codegen-cuda" => "cuda",
-                    "codegen-msl" | "codegen-metal" => "msl",
-                    "codegen-hip" | "codegen-rocm" => "hip",
-                    "codegen-opencl" | "codegen-cl" => "opencl",
-                    _ => "rust",
-                };
+                let default_tgt = codegen_stage_default_target(&name).unwrap_or("rust");
                 let tgt_str = p.string_or(&["target"], default_tgt);
                 let tgt = parse_codegen_target_strict(&tgt_str)?;
                 let cfg = parse_target_config_opts(&mut p)?;
@@ -458,6 +467,35 @@ pub fn build_translator_chain_with_input(
     }
 
     Ok((chain, first_in, last_out))
+}
+
+fn codegen_stage_default_target(stage_name: &str) -> Option<&'static str> {
+    match stage_name {
+        "codegen" | "codegen-rust" => Some("rust"),
+        "codegen-c" => Some("c"),
+        "codegen-wgsl" => Some("wgsl"),
+        "codegen-cuda" => Some("cuda"),
+        "codegen-msl" | "codegen-metal" => Some("msl"),
+        "codegen-hip" | "codegen-rocm" => Some("hip"),
+        "codegen-opencl" | "codegen-cl" => Some("opencl"),
+        _ => None,
+    }
+}
+
+fn infer_downstream_codegen_target(downstream_items: &[&str]) -> Result<Option<CodegenTarget>> {
+    for item in downstream_items {
+        let (stage_name, stage_opts) = parse_pass_spec_item(item)?;
+        if let Some(default_tgt) = codegen_stage_default_target(&stage_name) {
+            let tgt_str = stage_opts
+                .iter()
+                .rev()
+                .find(|(k, _)| *k == "target")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or(default_tgt);
+            return Ok(Some(parse_codegen_target_strict(tgt_str)?));
+        }
+    }
+    Ok(None)
 }
 
 /// Builds a [`TargetConfig`] from translator stage options (`arch`, `tile_size`, `unroll`, etc.).
@@ -1089,6 +1127,26 @@ mod tests {
             panic!("expected Commands::Bench");
         }
 
+        let cli_auto_cache = Cli::try_parse_from([
+            "castforge",
+            "autotune",
+            "model.mlir",
+            "--bench-jit",
+            "--tuning-db",
+            "records.jsonl",
+            "--cache-compile-failures",
+        ])
+        .expect("autotune --cache-compile-failures parses");
+        if let Commands::Autotune {
+            cache_compile_failures,
+            ..
+        } = cli_auto_cache.command
+        {
+            assert!(cache_compile_failures);
+        } else {
+            panic!("expected Commands::Autotune");
+        }
+
         let reg = PassRegistry::with_builtin_passes();
         assert!(
             build_translator_chain(
@@ -1104,6 +1162,73 @@ mod tests {
             )
             .is_err()
         );
+
+        // target= without tuning_records= is rejected with a clear error.
+        let err_no_rec = match build_translator_chain(&reg, "autotune-schedule(target=c)") {
+            Ok(_) => panic!("target= without tuning_records= must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            err_no_rec.to_string().contains("tuning_records"),
+            "{err_no_rec}"
+        );
+
+        // tuning_records= without target= and without downstream codegen-* stage is rejected.
+        let err_no_tgt = match build_translator_chain(
+            &reg,
+            "autotune-schedule(tuning_records=records.jsonl) | print-mlir",
+        ) {
+            Ok(_) => panic!("tuning_records= without target= or downstream codegen must fail"),
+            Err(e) => e,
+        };
+        assert!(err_no_tgt.to_string().contains("target="), "{err_no_tgt}");
+
+        // tuning_records= without target= infers CodegenTarget::C from downstream codegen-c.
+        let dir =
+            std::env::temp_dir().join(format!("castforge_chain_infer_c_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("records.jsonl");
+        let sample_mlir = concat!(
+            "module @m {\n",
+            "  func.func @forward(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>) -> tensor<4x4xf32> {\n",
+            "    %c = stablehlo.dot_general %a, %b : ",
+            "(tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>\n",
+            "    func.return %c : tensor<4x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let parsed = crate::ir::parse_mlir(sample_mlir).expect("parse sample");
+        let hash = crate::codegen::compute_workload_hash(&parsed);
+        let c_rec = crate::codegen::TuningRecord {
+            schema_version: crate::codegen::TUNING_RECORD_SCHEMA_VERSION,
+            workload_hash: hash,
+            target: CodegenTarget::C,
+            roofline: HardwareRoofline::default(),
+            config: TargetConfig {
+                loop_order: GemmLoopOrder::Nkm,
+                ..TargetConfig::default()
+            },
+            min_latency_ns: Some(9.0),
+            avg_latency_ns: Some(10.0),
+            status: crate::codegen::AutotuneCandidateStatus::JitVerified,
+            recorded_at_unix_s: 1_700_000_000,
+        };
+        crate::codegen::TuningDatabase::append_record_to_path(&db_path, &c_rec)
+            .expect("append c record");
+
+        let spec = format!(
+            "autotune-schedule(tuning_records={}) | codegen-c",
+            db_path.display()
+        );
+        let (mut chain, _, _) =
+            build_translator_chain(&reg, &spec).expect("infer target=c from codegen-c");
+        let out = chain
+            .execute(Payload::Text(sample_mlir.to_string()))
+            .expect("run chain with inferred C target");
+        let c_code = out.into_text().expect("text output");
+        assert!(c_code.contains("void forward("), "{c_code}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
