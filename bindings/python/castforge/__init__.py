@@ -7,9 +7,10 @@ import ctypes.util
 import json
 import os
 import platform
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any
 
 SUPPORTED_ABI_VERSION: int = 1
 
@@ -22,29 +23,29 @@ class CastForgeError(RuntimeError):
 class TargetConfig:
     """Hardware target configuration overrides for CastForge code generation."""
 
-    arch: Optional[str] = None
-    tile_m: Optional[int] = None
-    tile_n: Optional[int] = None
-    tile_k: Optional[int] = None
-    simd_width: Optional[int] = None
-    wgsl_workgroup_size: Optional[int] = None
-    loop_order: Optional[str] = None
-    unroll_factor: Optional[int] = None
-    vectorize: Optional[bool] = None
-    reg_tile_m: Optional[int] = None
-    reg_tile_n: Optional[int] = None
-    collapse_loops: Optional[bool] = None
-    parallel: Optional[bool] = None
-    l2_tile_size: Optional[int] = None
-    prefetch_distance: Optional[int] = None
-    split_k: Optional[int] = None
-    loop_skew: Optional[bool] = None
-    double_buffer: Optional[bool] = None
-    simd_isa: Optional[str] = None
+    arch: str | None = None
+    tile_m: int | None = None
+    tile_n: int | None = None
+    tile_k: int | None = None
+    simd_width: int | None = None
+    wgsl_workgroup_size: int | None = None
+    loop_order: str | None = None
+    unroll_factor: int | None = None
+    vectorize: bool | None = None
+    reg_tile_m: int | None = None
+    reg_tile_n: int | None = None
+    collapse_loops: bool | None = None
+    parallel: bool | None = None
+    l2_tile_size: int | None = None
+    prefetch_distance: int | None = None
+    split_k: int | None = None
+    loop_skew: bool | None = None
+    double_buffer: bool | None = None
+    simd_isa: str | None = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize only explicitly configured (non-None) fields to a JSON-ready dict."""
-        result: Dict[str, Any] = {}
+        result: dict[str, Any] = {}
         for field_name in (
             "arch",
             "tile_m",
@@ -79,7 +80,7 @@ def _default_lib_name() -> str:
     return "libcastforge.so"
 
 
-def _resolve_lib_path(lib_path: str | os.PathLike[str] | None) -> Tuple[str, List[str]]:
+def _resolve_lib_path(lib_path: str | os.PathLike[str] | None) -> tuple[str, list[str]]:
     if lib_path is not None:
         explicit = str(lib_path)
         return explicit, [explicit]
@@ -90,7 +91,7 @@ def _resolve_lib_path(lib_path: str | os.PathLike[str] | None) -> Tuple[str, Lis
 
     lib_name = _default_lib_name()
     pkg_dir = Path(__file__).resolve().parent
-    searched: List[str] = []
+    searched: list[str] = []
 
     bundled = pkg_dir / lib_name
     searched.append(str(bundled))
@@ -115,7 +116,7 @@ def _resolve_lib_path(lib_path: str | os.PathLike[str] | None) -> Tuple[str, Lis
     return lib_name, searched
 
 
-def _format_load_error(resolved: str, searched: List[str], exc: OSError) -> str:
+def _format_load_error(resolved: str, searched: list[str], exc: OSError) -> str:
     searched_lines = "\n".join(f"  - {item}" for item in searched)
     return (
         f"Failed to load CastForge native library `{resolved}`: {exc}\n"
@@ -251,7 +252,7 @@ class CastForge:
     @classmethod
     def _encode_optional_c_str(
         cls, value: str | os.PathLike[str] | None, field: str
-    ) -> Optional[bytes]:
+    ) -> bytes | None:
         if value is None:
             return None
         return cls._encode_c_str(os.fspath(value), field)
@@ -270,7 +271,7 @@ class CastForge:
         finally:
             self._free_ptr(ptr)
 
-    def optimize(self, mlir_source: str, pipeline: str = "O2") -> Tuple[str, List[Dict[str, Any]]]:
+    def optimize(self, mlir_source: str, pipeline: str = "O2") -> tuple[str, list[dict[str, Any]]]:
         """Optimize `mlir_source` with `pipeline` and return `(optimized_mlir, telemetry)`."""
         src_bytes = self._encode_c_str(mlir_source, "mlir_source")
         pipe_bytes = self._encode_c_str(pipeline, "pipeline")
@@ -329,7 +330,7 @@ class CastForge:
                 self._free_ptr(out_code)
                 self._free_ptr(out_err)
 
-        cfg_dict: Dict[str, Any] = {}
+        cfg_dict: dict[str, Any] = {}
         if isinstance(config, TargetConfig):
             cfg_dict.update(config.to_dict())
         elif config is not None:
@@ -425,7 +426,7 @@ class CastForge:
         mlir_source: str,
         pipeline: str = "",
         weights_path: str | os.PathLike[str] | None = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Inspect `mlir_source` and return the structured `ModuleInspectionReport` dict."""
         src_bytes = self._encode_c_str(mlir_source, "mlir_source")
         pipe_bytes = self._encode_c_str(pipeline, "pipeline") if pipeline else None
@@ -455,7 +456,7 @@ class CastForge:
         func: str | None = None,
         inputs: Sequence[Sequence[float]] | None = None,
         weights_path: str | os.PathLike[str] | None = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Evaluate `mlir_source` with the reference interpreter and return JSON results."""
         src_bytes = self._encode_c_str(mlir_source, "mlir_source")
         fn_bytes = self._encode_optional_c_str(func, "func")

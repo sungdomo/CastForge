@@ -11,13 +11,13 @@ import sys
 import tarfile
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 PKG_ROOT = Path(__file__).resolve().parent
 PKG_NAME = "castforge"
 
 
-def _read_project_meta() -> Dict[str, str]:
+def _read_project_meta() -> dict[str, str]:
     text = (PKG_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     if sys.version_info >= (3, 11):
         import tomllib
@@ -30,7 +30,7 @@ def _read_project_meta() -> Dict[str, str]:
         }
     proj_match = re.search(r"^\[project\]\s*(.*?)(?=^\[|\Z)", text, re.MULTILINE | re.DOTALL)
     section = proj_match.group(1) if proj_match else text
-    meta: Dict[str, str] = {}
+    meta: dict[str, str] = {}
     for key in ("name", "version", "description", "requires-python"):
         match = re.search(rf'^{key}\s*=\s*"([^"]+)"', section, re.MULTILINE)
         if match:
@@ -60,7 +60,7 @@ def _default_platform_tag() -> str:
     raise RuntimeError(f"Unsupported wheel build host `{sys_name}`; CastForge supports Linux only")
 
 
-def _find_native_library() -> Optional[Path]:
+def _find_native_library() -> Path | None:
     env_path = os.environ.get("CASTFORGE_LIB_PATH", "").strip()
     if env_path:
         candidate = Path(env_path).expanduser().resolve()
@@ -80,7 +80,7 @@ def _find_native_library() -> Optional[Path]:
     return None
 
 
-def _render_metadata(meta: Dict[str, str]) -> str:
+def _render_metadata(meta: dict[str, str]) -> str:
     readme_path = PKG_ROOT / "README.md"
     readme = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else ""
     lines = [
@@ -117,22 +117,22 @@ def _write_zip_bytes(
 
 
 def get_requires_for_build_wheel(
-    config_settings: Optional[Dict[str, Any]] = None,
-) -> List[str]:
+    config_settings: dict[str, Any] | None = None,
+) -> list[str]:
     del config_settings
     return []
 
 
 def get_requires_for_build_sdist(
-    config_settings: Optional[Dict[str, Any]] = None,
-) -> List[str]:
+    config_settings: dict[str, Any] | None = None,
+) -> list[str]:
     del config_settings
     return []
 
 
 def prepare_metadata_for_build_wheel(
     metadata_directory: str,
-    config_settings: Optional[Dict[str, Any]] = None,
+    config_settings: dict[str, Any] | None = None,
 ) -> str:
     del config_settings
     meta = _read_project_meta()
@@ -155,15 +155,15 @@ def prepare_metadata_for_build_wheel(
 
 
 def get_requires_for_build_editable(
-    config_settings: Optional[Dict[str, Any]] = None,
-) -> List[str]:
+    config_settings: dict[str, Any] | None = None,
+) -> list[str]:
     del config_settings
     return []
 
 
 def prepare_metadata_for_build_editable(
     metadata_directory: str,
-    config_settings: Optional[Dict[str, Any]] = None,
+    config_settings: dict[str, Any] | None = None,
 ) -> str:
     del config_settings
     meta = _read_project_meta()
@@ -183,8 +183,8 @@ def prepare_metadata_for_build_editable(
 
 def build_editable(
     wheel_directory: str,
-    config_settings: Optional[Dict[str, Any]] = None,
-    metadata_directory: Optional[str] = None,
+    config_settings: dict[str, Any] | None = None,
+    metadata_directory: str | None = None,
 ) -> str:
     del config_settings, metadata_directory
     meta = _read_project_meta()
@@ -193,18 +193,18 @@ def build_editable(
     wheel_name = f"{name}-{version}-py3-none-any.whl"
     wheel_path = Path(wheel_directory) / wheel_name
     dist_info = f"{name}-{version}.dist-info"
-    records: List[str] = []
+    records: list[str] = []
     with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         pth_bytes = (str(PKG_ROOT) + "\n").encode("utf-8")
         records.append(_write_zip_bytes(zf, f"{PKG_NAME}_editable.pth", pth_bytes))
         metadata_bytes = _render_metadata(meta).encode("utf-8")
         records.append(_write_zip_bytes(zf, f"{dist_info}/METADATA", metadata_bytes))
         wheel_txt = (
-            "Wheel-Version: 1.0\n"
-            "Generator: castforge-build-backend\n"
-            "Root-Is-Purelib: true\n"
-            "Tag: py3-none-any\n"
-        ).encode("utf-8")
+            b"Wheel-Version: 1.0\n"
+            b"Generator: castforge-build-backend\n"
+            b"Root-Is-Purelib: true\n"
+            b"Tag: py3-none-any\n"
+        )
         records.append(_write_zip_bytes(zf, f"{dist_info}/WHEEL", wheel_txt))
         record_arc = f"{dist_info}/RECORD"
         records.append(f"{record_arc},,")
@@ -214,8 +214,8 @@ def build_editable(
 
 def build_wheel(
     wheel_directory: str,
-    config_settings: Optional[Dict[str, Any]] = None,
-    metadata_directory: Optional[str] = None,
+    config_settings: dict[str, Any] | None = None,
+    metadata_directory: str | None = None,
 ) -> str:
     del config_settings, metadata_directory
     meta = _read_project_meta()
@@ -236,14 +236,14 @@ def build_wheel(
     wheel_path = Path(wheel_directory) / wheel_name
     dist_info = f"{name}-{version}.dist-info"
 
-    pkg_files: List[Tuple[str, Path, int]] = [
+    pkg_files: list[tuple[str, Path, int]] = [
         (f"{PKG_NAME}/__init__.py", PKG_ROOT / PKG_NAME / "__init__.py", 0o644),
         (f"{PKG_NAME}/py.typed", PKG_ROOT / PKG_NAME / "py.typed", 0o644),
     ]
     if native_lib is not None:
         pkg_files.append((f"{PKG_NAME}/{native_lib.name}", native_lib, 0o755))
 
-    records: List[str] = []
+    records: list[str] = []
     with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for arcname, src_path, mode in pkg_files:
             records.append(_write_zip_bytes(zf, arcname, src_path.read_bytes(), mode=mode))
@@ -256,7 +256,7 @@ def build_wheel(
             "Generator: castforge-build-backend\n"
             f"Root-Is-Purelib: {is_pure}\n"
             f"Tag: py3-none-{plat_tag}\n"
-        ).encode("utf-8")
+        ).encode()
         records.append(_write_zip_bytes(zf, f"{dist_info}/WHEEL", wheel_txt))
 
         record_arc = f"{dist_info}/RECORD"
@@ -269,7 +269,7 @@ def build_wheel(
 
 def build_sdist(
     sdist_directory: str,
-    config_settings: Optional[Dict[str, Any]] = None,
+    config_settings: dict[str, Any] | None = None,
 ) -> str:
     del config_settings
     meta = _read_project_meta()
