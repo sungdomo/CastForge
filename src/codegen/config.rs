@@ -382,8 +382,23 @@ pub(crate) fn sanitize_ident(raw: &str) -> String {
     }
 }
 
+#[inline]
+pub(crate) fn write_finite_decimal<W: Write + ?Sized, F: zmij::Float>(
+    out: &mut W,
+    v: F,
+) -> std::fmt::Result {
+    let mut buf = zmij::Buffer::new();
+    let s = buf.format_finite(v);
+    out.write_str(s)?;
+    if !s.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+        out.write_str(".0")?;
+    }
+    Ok(())
+}
+
 /// Writes an `f32` literal safely for C99 output (preserving small magnitudes, `-0.0`, `NAN`,
 /// and `INFINITY`) directly into `out` without intermediate heap allocations.
+#[inline]
 pub fn write_c_f32<W: Write + ?Sized>(out: &mut W, v: f32) -> std::fmt::Result {
     if v.is_nan() {
         out.write_str("NAN")
@@ -400,7 +415,8 @@ pub fn write_c_f32<W: Write + ?Sized>(out: &mut W, v: f32) -> std::fmt::Result {
             out.write_str("0.0f")
         }
     } else {
-        write!(out, "{v:?}f")
+        write_finite_decimal(out, v)?;
+        out.write_str("f")
     }
 }
 
@@ -413,8 +429,9 @@ pub fn format_c_f32(v: f32) -> String {
 }
 
 /// Writes an `f32` literal safely for Rust output (`f32::NAN`, `f32::INFINITY`,
-/// `f32::NEG_INFINITY`, or `{v:?}_f32`) directly into `out` without intermediate heap
+/// `f32::NEG_INFINITY`, or `<decimal>_f32`) directly into `out` without intermediate heap
 /// allocations.
+#[inline]
 pub fn write_rust_f32<W: Write + ?Sized>(out: &mut W, v: f32) -> std::fmt::Result {
     if v.is_nan() {
         out.write_str("f32::NAN")
@@ -424,13 +441,20 @@ pub fn write_rust_f32<W: Write + ?Sized>(out: &mut W, v: f32) -> std::fmt::Resul
         } else {
             out.write_str("f32::INFINITY")
         }
+    } else if v == 0.0 {
+        if v.is_sign_negative() {
+            out.write_str("-0.0_f32")
+        } else {
+            out.write_str("0.0_f32")
+        }
     } else {
-        write!(out, "{v:?}_f32")
+        write_finite_decimal(out, v)?;
+        out.write_str("_f32")
     }
 }
 
 /// Formats an `f32` literal safely for Rust output (`f32::NAN`, `f32::INFINITY`,
-/// `f32::NEG_INFINITY`, or `{v:?}_f32`).
+/// `f32::NEG_INFINITY`, or `<decimal>_f32`).
 pub fn format_rust_f32(v: f32) -> String {
     let mut out = String::with_capacity(20);
     let _ = write_rust_f32(&mut out, v);
@@ -439,6 +463,7 @@ pub fn format_rust_f32(v: f32) -> String {
 
 /// Writes an `f32` literal safely for WGSL output directly into `out` without intermediate heap
 /// allocations.
+#[inline]
 pub fn write_wgsl_f32<W: Write + ?Sized>(out: &mut W, v: f32) -> std::fmt::Result {
     if v.is_nan() {
         out.write_str("0.0")
@@ -448,8 +473,14 @@ pub fn write_wgsl_f32<W: Write + ?Sized>(out: &mut W, v: f32) -> std::fmt::Resul
         } else {
             out.write_str("3.4028235e38")
         }
+    } else if v == 0.0 {
+        if v.is_sign_negative() {
+            out.write_str("-0.0")
+        } else {
+            out.write_str("0.0")
+        }
     } else {
-        write!(out, "{v:?}")
+        write_finite_decimal(out, v)
     }
 }
 
