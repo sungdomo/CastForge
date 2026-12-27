@@ -1,6 +1,6 @@
 //! Clap command-line argument definitions (`Cli` and `Commands`) for `castforge`.
 
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{ArgAction, ArgGroup, Parser, Subcommand};
 use std::path::PathBuf;
 
 /// Top-level `castforge` command-line parser.
@@ -19,6 +19,11 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Commands {
     /// Run a configurable pipeline of IR transformation passes (via -p or --config)
+    #[command(group(
+        ArgGroup::new("numeric_check")
+            .args(["verify_numerics", "bisect"])
+            .multiple(true)
+    ))]
     Opt {
         /// Input MLIR file path (reads from stdin if omitted or "-")
         input: Option<PathBuf>,
@@ -80,12 +85,16 @@ pub enum Commands {
         /// Optional external command predicate for `--bisect` (exit 0 = pass, non-zero = fail).
         /// Candidate MLIR path replaces `{}`, is passed as `$1`/`${1}`, or is appended as a
         /// trailing argument.
-        #[arg(long = "bisect-cmd")]
+        #[arg(long = "bisect-cmd", requires = "bisect")]
         bisect_cmd: Option<String>,
 
         /// Maximum allowed absolute difference when --verify-numerics or --bisect is enabled
-        #[arg(long = "tolerance", default_value_t = 1e-4, allow_hyphen_values = true)]
-        tolerance: f32,
+        #[arg(
+            long = "tolerance",
+            allow_hyphen_values = true,
+            requires = "numeric_check"
+        )]
+        tolerance: Option<f32>,
 
         /// Print IR to stderr before the specified pass(es) (comma-separated or repeatable)
         #[arg(long = "print-ir-before", value_name = "PASS", value_delimiter = ',')]
@@ -129,21 +138,29 @@ pub enum Commands {
 
         /// Absolute tolerance when --verify-numerics or --bisect is enabled (defaults to
         /// --tolerance)
-        #[arg(long = "atol", allow_hyphen_values = true)]
+        #[arg(long = "atol", allow_hyphen_values = true, requires = "numeric_check")]
         atol: Option<f32>,
 
         /// Relative tolerance when --verify-numerics or --bisect is enabled (defaults to 0.0)
-        #[arg(long = "rtol", allow_hyphen_values = true)]
+        #[arg(long = "rtol", allow_hyphen_values = true, requires = "numeric_check")]
         rtol: Option<f32>,
 
         /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
         /// overriding synthetic inputs
-        #[arg(long = "inputs")]
+        #[arg(
+            long = "inputs",
+            requires = "numeric_check",
+            conflicts_with = "input_files"
+        )]
         inputs: Option<String>,
 
         /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
         /// inputs
-        #[arg(long = "input-file")]
+        #[arg(
+            long = "input-file",
+            requires = "numeric_check",
+            conflicts_with = "inputs"
+        )]
         input_files: Vec<PathBuf>,
     },
 
@@ -175,25 +192,25 @@ pub enum Commands {
         input_files: Vec<PathBuf>,
 
         /// Binary-search the pass pipeline to pinpoint pass, verifier, external, or numeric bugs
-        #[arg(long = "bisect")]
+        #[arg(long = "bisect", requires = "passes")]
         bisect: bool,
 
         /// Optional external command predicate for `--bisect` (exit 0 = pass, non-zero = fail).
         /// Candidate MLIR path replaces `{}`, is passed as `$1`/`${1}`, or is appended as a
         /// trailing argument.
-        #[arg(long = "bisect-cmd")]
+        #[arg(long = "bisect-cmd", requires = "bisect")]
         bisect_cmd: Option<String>,
 
         /// Numerical verification tolerance when -p/--passes or --bisect is used
-        #[arg(long = "tolerance", default_value_t = 1e-4, allow_hyphen_values = true)]
-        tolerance: f32,
+        #[arg(long = "tolerance", allow_hyphen_values = true, requires = "passes")]
+        tolerance: Option<f32>,
 
         /// Absolute tolerance when -p/--passes or --bisect is used (defaults to --tolerance)
-        #[arg(long = "atol", allow_hyphen_values = true)]
+        #[arg(long = "atol", allow_hyphen_values = true, requires = "passes")]
         atol: Option<f32>,
 
         /// Relative tolerance when -p/--passes or --bisect is used (defaults to 0.0)
-        #[arg(long = "rtol", allow_hyphen_values = true)]
+        #[arg(long = "rtol", allow_hyphen_values = true, requires = "passes")]
         rtol: Option<f32>,
 
         /// Emit evaluation outputs and verification metrics as JSON
@@ -479,7 +496,7 @@ pub enum Commands {
         second: Option<PathBuf>,
 
         /// Optional pass pipeline to run on `input` when `second` is omitted
-        #[arg(short = 'p', long = "passes")]
+        #[arg(short = 'p', long = "passes", conflicts_with = "second")]
         passes: Option<String>,
 
         /// Optional input `.safetensors` file to load into TensorStore before passes

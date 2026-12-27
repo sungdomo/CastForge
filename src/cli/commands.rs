@@ -6,7 +6,7 @@ use crate::cli::chain::{
     parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
 use crate::cli::inspect::{run_inspect, run_list_targets};
-use crate::cli::parse_mlir_with_diagnostics;
+use crate::cli::{parse_mlir_with_diagnostics, read_input_bytes, read_input_text};
 use crate::codegen::{
     CodegenTarget, GemmLoopOrder, HardwareRoofline, ModuleCostReport, OptimizeLoopIrPass,
     TargetConfig, analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
@@ -19,11 +19,11 @@ use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
 };
 use crate::ir::{
-    Module, OpId, Payload, PrintOptions, collect_module_tensors, detect_export_format,
-    detect_import_format, export_gguf_file, export_onnx_file, format_shape_verify_errors,
-    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
-    load_npy_f32_file, load_safetensors_f32_file, print_mlir, print_mlir_with_options,
-    verify_module_stablehlo_shapes,
+    Dim, Module, OpId, Payload, PrintOptions, TensorType, collect_module_tensors,
+    detect_export_format, detect_import_format, export_gguf_file, export_onnx_file,
+    format_shape_verify_errors, import_gguf_file, import_hf_model_dir_with_options,
+    import_onnx_file, import_safetensors_file, load_npy_f32_file, load_safetensors_f32_file,
+    print_mlir, print_mlir_with_options, verify_module_stablehlo_shapes,
 };
 use crate::passes::{
     ComposeFunctionsPass, ExternalCmdStatus, InterestingnessResult, IrPrintConfig,
@@ -35,7 +35,7 @@ use crate::passes::{
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use std::fs;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -782,11 +782,6 @@ pub fn run() -> Result<()> {
                 let src_b = read_input_text(Some(&sec_path))?;
                 let mut parsed_b = parse_mlir_with_diagnostics(&src_b, Some(&sec_path))?;
                 load_optional_weights(&mut parsed_b, weights.as_ref(), false)?;
-                if let Some(spec) = passes {
-                    let registry = PassRegistry::with_builtin_passes();
-                    let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
-                    pm.run(&mut parsed_b)?;
-                }
                 parsed_b
             } else {
                 let mut cloned = mod_a.clone();
@@ -905,17 +900,7 @@ pub fn run() -> Result<()> {
                 eprintln!("[castforge:chain] stage #{}: {desc}", idx + 1);
             }
             let initial = if first_in == "bytes" {
-                let bytes = match input {
-                    Some(p) if p.as_os_str() != "-" => {
-                        fs::read(&p).with_context(|| format!("Failed to read {}", p.display()))?
-                    }
-                    _ => {
-                        let mut b = Vec::new();
-                        std::io::stdin().read_to_end(&mut b)?;
-                        b
-                    }
-                };
-                Payload::Bytes(bytes)
+                Payload::Bytes(read_input_bytes(input.as_ref())?)
             } else {
                 Payload::Text(read_input_text(input.as_ref())?)
             };
@@ -1602,7 +1587,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
         idx += 1;
     }
 
-    let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
+    let (atol_val, rtol_val) = resolve_tolerances(Some(tolerance), atol, rtol)?;
     if raw_inputs.is_some() && !input_files.is_empty() {
         anyhow::bail!("Conflicting flags: specify either --inputs or --input-file, not both");
     }
@@ -1744,11 +1729,16 @@ fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<OpId>
     anyhow::bail!("Function `@{clean}` not found in module.{hint} Available functions: {avail_str}")
 }
 
-fn resolve_tolerances(tolerance: f32, atol: Option<f32>, rtol: Option<f32>) -> Result<(f32, f32)> {
-    if !tolerance.is_finite() || tolerance < 0.0 {
-        anyhow::bail!("Invalid --tolerance `{tolerance}`: must be finite and >= 0");
+fn resolve_tolerances(
+    tolerance: Option<f32>,
+    atol: Option<f32>,
+    rtol: Option<f32>,
+) -> Result<(f32, f32)> {
+    let tolerance_val = tolerance.unwrap_or(1e-4);
+    if !tolerance_val.is_finite() || tolerance_val < 0.0 {
+        anyhow::bail!("Invalid --tolerance `{tolerance_val}`: must be finite and >= 0");
     }
-    let atol_val = atol.unwrap_or(tolerance);
+    let atol_val = atol.unwrap_or(tolerance_val);
     let rtol_val = rtol.unwrap_or(0.0);
     if !atol_val.is_finite() || atol_val < 0.0 {
         anyhow::bail!("Invalid --atol `{atol_val}`: must be finite and >= 0");
@@ -1759,16 +1749,47 @@ fn resolve_tolerances(tolerance: f32, atol: Option<f32>, rtol: Option<f32>) -> R
     Ok((atol_val, rtol_val))
 }
 
-fn load_input_tensor_file(path: &Path) -> Result<Vec<Vec<f32>>> {
+#[derive(Debug, Clone, PartialEq)]
+struct LoadedInputTensor {
+    shape: Option<Vec<usize>>,
+    values: Vec<f32>,
+}
+
+fn format_expected_shape(ty: &TensorType) -> String {
+    if ty.shape.is_empty() {
+        return "[]".to_string();
+    }
+    ty.shape
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("x")
+}
+
+fn format_actual_shape(shape: &[usize]) -> String {
+    if shape.is_empty() {
+        return "[]".to_string();
+    }
+    shape
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join("x")
+}
+
+fn load_input_tensor_file(path: &Path) -> Result<Vec<LoadedInputTensor>> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase());
     match ext.as_deref() {
         Some("npy") => {
-            let (_shape, vals) = load_npy_f32_file(path)
+            let (shape, values) = load_npy_f32_file(path)
                 .with_context(|| format!("Failed to load .npy input {}", path.display()))?;
-            Ok(vec![vals])
+            Ok(vec![LoadedInputTensor {
+                shape: Some(shape),
+                values,
+            }])
         }
         Some("safetensors") => {
             let loaded = load_safetensors_f32_file(path)
@@ -1779,7 +1800,13 @@ fn load_input_tensor_file(path: &Path) -> Result<Vec<Vec<f32>>> {
                     path.display()
                 );
             }
-            Ok(loaded.into_iter().map(|(_, _, vals)| vals).collect())
+            Ok(loaded
+                .into_iter()
+                .map(|(_, shape, values)| LoadedInputTensor {
+                    shape: Some(shape),
+                    values,
+                })
+                .collect())
         }
         _ => anyhow::bail!(
             "Unsupported input tensor file extension for {} (expected .npy or .safetensors)",
@@ -1788,7 +1815,7 @@ fn load_input_tensor_file(path: &Path) -> Result<Vec<Vec<f32>>> {
     }
 }
 
-fn parse_cli_inputs(spec: &str) -> Result<Vec<Vec<f32>>> {
+fn parse_cli_inputs(spec: &str) -> Result<Vec<LoadedInputTensor>> {
     let mut tensors = Vec::new();
     for group in spec.split(';') {
         let g = group.trim();
@@ -1814,7 +1841,10 @@ fn parse_cli_inputs(spec: &str) -> Result<Vec<Vec<f32>>> {
                 .with_context(|| format!("Invalid float value `{t}` in --inputs"))?;
             vals.push(v);
         }
-        tensors.push(vals);
+        tensors.push(LoadedInputTensor {
+            shape: None,
+            values: vals,
+        });
     }
     Ok(tensors)
 }
@@ -1840,13 +1870,13 @@ fn resolve_eval_inputs(
         return generate_synthetic_inputs(module, fn_op_id);
     };
     validate_eval_inputs(module, fn_op_id, &tensors)?;
-    Ok(tensors)
+    Ok(tensors.into_iter().map(|t| t.values).collect())
 }
 
 fn validate_eval_inputs(
     module: &Module,
     fn_op_id: Option<OpId>,
-    tensors: &[Vec<f32>],
+    tensors: &[LoadedInputTensor],
 ) -> Result<()> {
     let target_fn = match fn_op_id {
         Some(id) => id,
@@ -1871,12 +1901,73 @@ fn validate_eval_inputs(
         );
     }
     for (idx, (&arg_id, tensor)) in block.arguments.iter().zip(tensors.iter()).enumerate() {
-        let expected_len = tensor_len(module, arg_id);
-        if tensor.len() != expected_len {
-            anyhow::bail!(
-                "Input tensor #{idx} length mismatch: expected {expected_len} element(s), got {}",
-                tensor.len()
-            );
+        if let Some(expected_ty) = module.values[arg_id].ty.as_tensor() {
+            let has_static_len = expected_ty.num_elements().is_some();
+            if has_static_len {
+                let expected_len = tensor_len(module, arg_id);
+                if tensor.values.len() != expected_len {
+                    anyhow::bail!(
+                        "Input tensor #{idx} length mismatch: expected {expected_len} \
+                         element(s), got {}",
+                        tensor.values.len()
+                    );
+                }
+            }
+            if let Some(actual_shape) = &tensor.shape {
+                let expected_str = format_expected_shape(expected_ty);
+                let actual_str = format_actual_shape(actual_shape);
+                if actual_shape.len() != expected_ty.shape.len() {
+                    anyhow::bail!(
+                        "Input tensor #{idx} shape mismatch: expected {expected_str} (rank {}), \
+                         got {actual_str} (rank {})",
+                        expected_ty.shape.len(),
+                        actual_shape.len()
+                    );
+                }
+                for (exp_dim, &act_dim) in expected_ty.shape.iter().zip(actual_shape.iter()) {
+                    if let Dim::Static(n) = exp_dim
+                        && (*n < 0 || act_dim != *n as usize)
+                    {
+                        anyhow::bail!(
+                            "Input tensor #{idx} shape mismatch: expected {expected_str}, \
+                             got {actual_str}"
+                        );
+                    }
+                }
+                let shape_elems = actual_shape
+                    .iter()
+                    .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Input tensor #{idx} shape {actual_str} overflows element count"
+                        )
+                    })?;
+                if tensor.values.len() != shape_elems {
+                    anyhow::bail!(
+                        "Input tensor #{idx} length mismatch: expected {shape_elems} element(s) \
+                         for shape {actual_str}, got {}",
+                        tensor.values.len()
+                    );
+                }
+            } else if !has_static_len {
+                let expected_len = tensor_len(module, arg_id);
+                if tensor.values.len() != expected_len {
+                    anyhow::bail!(
+                        "Input tensor #{idx} length mismatch: expected {expected_len} \
+                         element(s), got {}",
+                        tensor.values.len()
+                    );
+                }
+            }
+        } else {
+            let expected_len = tensor_len(module, arg_id);
+            if tensor.values.len() != expected_len {
+                anyhow::bail!(
+                    "Input tensor #{idx} length mismatch: expected {expected_len} element(s), \
+                     got {}",
+                    tensor.values.len()
+                );
+            }
         }
     }
     Ok(())
@@ -2066,29 +2157,6 @@ fn build_roofline(
     Ok(roofline)
 }
 
-fn read_input_text(input: Option<&PathBuf>) -> Result<String> {
-    match input {
-        Some(path) if path.as_os_str() != "-" => {
-            fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))
-        }
-        other => {
-            let stdin = std::io::stdin();
-            if other.is_none() && stdin.is_terminal() {
-                anyhow::bail!(
-                    "No input file specified and stdin is an interactive terminal \
-                     (pass a file path or `-` to read from stdin)"
-                );
-            }
-            let mut buf = String::new();
-            stdin
-                .lock()
-                .read_to_string(&mut buf)
-                .context("Failed to read from stdin")?;
-            Ok(buf)
-        }
-    }
-}
-
 fn open_exclusive_temp(path: &std::path::Path) -> std::io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -2233,9 +2301,249 @@ fn write_binary_output(output: Option<&PathBuf>, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{atomic_write_bytes, open_exclusive_temp};
+    use super::{
+        Cli, LoadedInputTensor, atomic_write_bytes, open_exclusive_temp, resolve_tolerances,
+        validate_eval_inputs,
+    };
+    use crate::ir::parse_mlir;
+    use clap::{CommandFactory, Parser};
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn test_cli_clap_command_debug_assert() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn test_cli_declarative_flag_constraints() {
+        // Run requires -p/--passes for --bisect, --tolerance, --atol, --rtol; --bisect for
+        // --bisect-cmd.
+        for args in [
+            vec!["castforge", "run", "m.mlir", "--bisect"],
+            vec!["castforge", "run", "m.mlir", "--bisect-cmd", "true"],
+            vec!["castforge", "run", "m.mlir", "--tolerance", "1e-3"],
+            vec!["castforge", "run", "m.mlir", "--atol", "1e-3"],
+            vec!["castforge", "run", "m.mlir", "--rtol", "1e-3"],
+            vec![
+                "castforge",
+                "run",
+                "m.mlir",
+                "-p",
+                "dce",
+                "--bisect-cmd",
+                "true",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_err(),
+                "expected clap parse error for {args:?}"
+            );
+        }
+
+        // Valid Run combinations.
+        assert!(Cli::try_parse_from(["castforge", "run", "m.mlir"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "run",
+                "m.mlir",
+                "-p",
+                "dce",
+                "--bisect",
+                "--bisect-cmd",
+                "true",
+                "--tolerance",
+                "1e-3",
+                "--atol",
+                "1e-4",
+                "--rtol",
+                "1e-2",
+            ])
+            .is_ok()
+        );
+
+        // Opt requires --verify-numerics or --bisect for inputs/tolerances, --bisect for
+        // --bisect-cmd, and forbids --inputs with --input-file.
+        for args in [
+            vec!["castforge", "opt", "m.mlir", "--inputs", "1,2"],
+            vec!["castforge", "opt", "m.mlir", "--input-file", "a.npy"],
+            vec!["castforge", "opt", "m.mlir", "--tolerance", "1e-3"],
+            vec!["castforge", "opt", "m.mlir", "--atol", "1e-3"],
+            vec!["castforge", "opt", "m.mlir", "--rtol", "1e-3"],
+            vec!["castforge", "opt", "m.mlir", "--bisect-cmd", "true"],
+            vec![
+                "castforge",
+                "opt",
+                "m.mlir",
+                "--verify-numerics",
+                "--bisect-cmd",
+                "true",
+            ],
+            vec![
+                "castforge",
+                "opt",
+                "m.mlir",
+                "--verify-numerics",
+                "--inputs",
+                "1,2",
+                "--input-file",
+                "a.npy",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_err(),
+                "expected clap parse error for {args:?}"
+            );
+        }
+
+        // Valid Opt combinations (including both --verify-numerics and --bisect together).
+        assert!(Cli::try_parse_from(["castforge", "opt", "m.mlir"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "opt",
+                "m.mlir",
+                "--verify-numerics",
+                "--bisect",
+                "--bisect-cmd",
+                "true",
+                "--inputs",
+                "1,2",
+                "--tolerance",
+                "1e-3",
+            ])
+            .is_ok()
+        );
+
+        // Diff rejects second positional file combined with -p/--passes.
+        assert!(
+            Cli::try_parse_from(["castforge", "diff", "a.mlir", "b.mlir", "-p", "dce"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["castforge", "diff", "a.mlir", "b.mlir"]).is_ok());
+        assert!(Cli::try_parse_from(["castforge", "diff", "a.mlir", "-p", "dce"]).is_ok());
+    }
+
+    #[test]
+    fn test_resolve_tolerances_defaults_and_overrides() {
+        let (atol, rtol) = resolve_tolerances(None, None, None).expect("default tolerances");
+        assert!((atol - 1e-4).abs() < 1e-9);
+        assert_eq!(rtol, 0.0);
+
+        let (atol, rtol) = resolve_tolerances(Some(1e-2), None, Some(1e-3)).expect("custom tol");
+        assert!((atol - 1e-2).abs() < 1e-9);
+        assert!((rtol - 1e-3).abs() < 1e-9);
+
+        assert!(resolve_tolerances(Some(-1.0), None, None).is_err());
+    }
+
+    #[test]
+    fn test_validate_eval_inputs_static_and_dynamic_shapes() {
+        let static_mlir = r#"module @m {
+  func.func @main(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
+    func.return %x : tensor<2x3xf32>
+  }
+}"#;
+        let static_mod = parse_mlir(static_mlir).expect("parse static mlir");
+
+        // Matching shape passes.
+        validate_eval_inputs(
+            &static_mod,
+            None,
+            &[LoadedInputTensor {
+                shape: Some(vec![2, 3]),
+                values: vec![0.0; 6],
+            }],
+        )
+        .expect("matching 2x3 shape should pass");
+
+        // Inline (no shape) with matching element count passes.
+        validate_eval_inputs(
+            &static_mod,
+            None,
+            &[LoadedInputTensor {
+                shape: None,
+                values: vec![0.0; 6],
+            }],
+        )
+        .expect("inline 6 elements should pass");
+
+        // Transposed 3x2 fails with expected and actual shapes.
+        let err = validate_eval_inputs(
+            &static_mod,
+            None,
+            &[LoadedInputTensor {
+                shape: Some(vec![3, 2]),
+                values: vec![0.0; 6],
+            }],
+        )
+        .expect_err("transposed 3x2 should fail");
+        let msg = err.to_string();
+        assert!(msg.contains("2x3") && msg.contains("3x2"), "got: {msg}");
+
+        // Rank mismatch (1D [6] vs 2D 2x3) fails with both shapes.
+        let rank_err = validate_eval_inputs(
+            &static_mod,
+            None,
+            &[LoadedInputTensor {
+                shape: Some(vec![6]),
+                values: vec![0.0; 6],
+            }],
+        )
+        .expect_err("rank mismatch should fail");
+        let rank_msg = rank_err.to_string();
+        assert!(
+            rank_msg.contains("2x3") && rank_msg.contains("rank 2") && rank_msg.contains("rank 1"),
+            "got: {rank_msg}"
+        );
+
+        // Dynamic dimension tensor<?x3xf32>.
+        let dyn_mlir = r#"module @dyn {
+  func.func @main(%x: tensor<?x3xf32>) -> tensor<?x3xf32> {
+    func.return %x : tensor<?x3xf32>
+  }
+}"#;
+        let dyn_mod = parse_mlir(dyn_mlir).expect("parse dynamic mlir");
+
+        // Valid dynamic batch size 4 with matching static dim 3 passes.
+        validate_eval_inputs(
+            &dyn_mod,
+            None,
+            &[LoadedInputTensor {
+                shape: Some(vec![4, 3]),
+                values: vec![0.0; 12],
+            }],
+        )
+        .expect("4x3 should match ?x3");
+
+        // Mismatched static dim 4 != 3 fails.
+        let dyn_err = validate_eval_inputs(
+            &dyn_mod,
+            None,
+            &[LoadedInputTensor {
+                shape: Some(vec![4, 4]),
+                values: vec![0.0; 16],
+            }],
+        )
+        .expect_err("4x4 should not match ?x3");
+        let dyn_msg = dyn_err.to_string();
+        assert!(
+            dyn_msg.contains("?x3") && dyn_msg.contains("4x4"),
+            "got: {dyn_msg}"
+        );
+
+        // Element count inconsistent with shape fails.
+        let len_err = validate_eval_inputs(
+            &dyn_mod,
+            None,
+            &[LoadedInputTensor {
+                shape: Some(vec![4, 3]),
+                values: vec![0.0; 10],
+            }],
+        )
+        .expect_err("10 values for 4x3 should fail");
+        assert!(len_err.to_string().contains("length mismatch"));
+    }
 
     fn make_test_dir(tag: &str) -> PathBuf {
         let mut rand_bytes = [0u8; 8];
