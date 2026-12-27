@@ -699,12 +699,7 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
     let req: CompileConfigOverrides =
         serde_json::from_str(cfg_str).map_err(|e| format!("Invalid config_json: {e}"))?;
     let mut cfg = match req.arch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(arch) => {
-            if !is_known_arch_profile(arch) {
-                return Err(format!("Unknown hardware architecture profile `{arch}`"));
-            }
-            TargetConfig::for_arch(arch)
-        }
+        Some(arch) => TargetConfig::try_for_arch(arch).map_err(|e| e.to_string())?,
         None => TargetConfig::default(),
     };
 
@@ -721,7 +716,7 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
         cfg.wgsl_workgroup_size = v.max(1);
     }
     if let Some(ref order) = req.loop_order {
-        cfg.loop_order = parse_loop_order_ffi(order)?;
+        cfg.loop_order = GemmLoopOrder::try_parse(order).map_err(|e| e.to_string())?;
     }
     if let Some(v) = req.unroll_factor {
         cfg.unroll_factor = v.max(1);
@@ -757,7 +752,7 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
         cfg.double_buffer = v;
     }
     if let Some(ref isa) = req.simd_isa {
-        let parsed = parse_simd_isa_ffi(isa)?;
+        let parsed = SimdIsa::try_parse(isa).map_err(|e| e.to_string())?;
         cfg.simd_isa = parsed;
         if req.vectorize.is_none() && parsed != SimdIsa::Scalar {
             cfg.vectorize = true;
@@ -770,95 +765,6 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
         cfg.simd_width = v.max(1);
     }
     Ok(cfg)
-}
-
-fn is_known_arch_profile(arch: &str) -> bool {
-    matches!(
-        arch.trim().to_ascii_lowercase().as_str(),
-        "scalar"
-            | "generic"
-            | "default"
-            | "host"
-            | "x86_64-avx512"
-            | "avx512"
-            | "avx-512"
-            | "x86_64-avx2"
-            | "x86_64"
-            | "avx2"
-            | "aarch64-sve"
-            | "sve"
-            | "sve2"
-            | "armv9"
-            | "aarch64-neon"
-            | "aarch64"
-            | "arm64"
-            | "neon"
-            | "riscv64-rvv"
-            | "riscv64"
-            | "rvv"
-            | "wasm32-simd128"
-            | "wasm32"
-            | "wasm"
-            | "cuda-sm80"
-            | "nvidia-ampere"
-            | "cuda"
-            | "a100"
-            | "sm80"
-            | "nvidia-hopper"
-            | "hopper"
-            | "sm90"
-            | "h100"
-            | "nvidia-blackwell"
-            | "blackwell"
-            | "sm100"
-            | "b200"
-            | "rocm-gfx90a"
-            | "amd-cdna3"
-            | "hip"
-            | "rocm"
-            | "mi250"
-            | "mi300"
-            | "mi300x"
-            | "metal-apple"
-            | "apple-m-series"
-            | "metal"
-            | "msl"
-            | "m1"
-            | "m2"
-            | "m3"
-            | "m3-max"
-            | "m4"
-            | "opencl"
-            | "webgpu"
-            | "wgsl"
-    )
-}
-
-fn parse_loop_order_ffi(s: &str) -> Result<GemmLoopOrder, String> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "mnk" | "ijk" => Ok(GemmLoopOrder::Mnk),
-        "mkn" | "ikj" | "broadcast-a" | "broadcast_a" => Ok(GemmLoopOrder::Mkn),
-        "nkm" | "jki" => Ok(GemmLoopOrder::Nkm),
-        other => Err(format!(
-            "Unknown loop_order `{other}` (expected: mnk, mkn, or nkm)"
-        )),
-    }
-}
-
-fn parse_simd_isa_ffi(s: &str) -> Result<SimdIsa, String> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "scalar" | "none" => Ok(SimdIsa::Scalar),
-        "avx2" | "fma" | "x86-avx2" | "x86_64-avx2" => Ok(SimdIsa::Avx2),
-        "avx512" | "avx-512" | "avx512f" | "x86-avx512" | "x86_64-avx512" => Ok(SimdIsa::Avx512),
-        "neon" | "asimd" | "aarch64-neon" | "arm64" => Ok(SimdIsa::Neon),
-        "sve" | "sve2" | "armv9" | "aarch64-sve" => Ok(SimdIsa::Sve),
-        "rvv" | "riscv" | "riscv-v" | "riscv64-rvv" => Ok(SimdIsa::Rvv),
-        "wasm" | "wasm32" | "simd128" | "wasm-simd128" | "wasm_simd128" | "wasmsimd128"
-        | "wasm32-simd128" => Ok(SimdIsa::WasmSimd128),
-        other => Err(format!(
-            "Unknown simd_isa `{other}` (expected: scalar, avx2, avx512, neon, sve, rvv, or wasm)"
-        )),
-    }
 }
 
 fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<(OpId, String), String> {
@@ -1643,5 +1549,43 @@ mod tests {
         let exp_msg = take_c_string(bad_exp_err);
         assert!(exp_msg.contains("Unrecognized export file extension"));
         assert!(exp_msg.contains(".safetensors"));
+    }
+
+    #[test]
+    fn test_ffi_resolve_target_config_parity_and_hints() {
+        for arch in ["opencl", "webgpu", "wgsl", "scalar", "host"] {
+            let cfg = resolve_target_config(&format!(r#"{{"arch":"{arch}"}}"#)).expect(arch);
+            assert_eq!(cfg, TargetConfig::for_arch(arch));
+        }
+        for order in ["broadcast-a", "broadcast_a", "mkn", "ikj"] {
+            let cfg =
+                resolve_target_config(&format!(r#"{{"loop_order":"{order}"}}"#)).expect(order);
+            assert_eq!(cfg.loop_order, GemmLoopOrder::Mkn);
+        }
+        for (isa, expected) in [
+            ("fma", SimdIsa::Avx2),
+            ("avx512f", SimdIsa::Avx512),
+            ("armv9", SimdIsa::Sve),
+            ("riscv", SimdIsa::Rvv),
+            ("wasm32", SimdIsa::WasmSimd128),
+            ("wasm_simd128", SimdIsa::WasmSimd128),
+            ("wasmsimd128", SimdIsa::WasmSimd128),
+        ] {
+            let cfg = resolve_target_config(&format!(r#"{{"simd_isa":"{isa}"}}"#)).expect(isa);
+            assert_eq!(cfg.simd_isa, expected);
+        }
+
+        let bad_order =
+            resolve_target_config(r#"{"loop_order":"mkk"}"#).expect_err("bad loop_order");
+        assert!(bad_order.contains("Unknown loop order `mkk`"));
+        assert!(bad_order.contains("Did you mean"));
+
+        let bad_isa = resolve_target_config(r#"{"simd_isa":"avx22"}"#).expect_err("bad simd_isa");
+        assert!(bad_isa.contains("Unknown SIMD ISA `avx22`"));
+        assert!(bad_isa.contains("Did you mean `avx2`?"));
+
+        let bad_arch = resolve_target_config(r#"{"arch":"webgp"}"#).expect_err("bad arch");
+        assert!(bad_arch.contains("Unknown hardware architecture profile `webgp`"));
+        assert!(bad_arch.contains("Did you mean `webgpu`?"));
     }
 }

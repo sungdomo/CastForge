@@ -2855,3 +2855,205 @@ module @err_f32 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_target_catalog_consistency_and_centralized_parsers() {
+    // 1. Every arch_profile name, alias, and simd_isa in config/targets.toml must pass
+    //    TargetConfig::try_for_arch and SimdIsa::try_parse.
+    let catalog = castforge::codegen::config::target_catalog();
+    assert!(!catalog.arch_profile.is_empty());
+    for profile in &catalog.arch_profile {
+        let primary = TargetConfig::try_for_arch(&profile.arch)
+            .unwrap_or_else(|e| panic!("catalog arch `{}` failed: {e}", profile.arch));
+        assert_eq!(primary, TargetConfig::for_arch(&profile.arch));
+        for alias in &profile.aliases {
+            let resolved = TargetConfig::try_for_arch(alias)
+                .unwrap_or_else(|e| panic!("catalog alias `{alias}` failed: {e}"));
+            assert_eq!(resolved, TargetConfig::for_arch(alias));
+            assert_eq!(
+                resolved, primary,
+                "alias `{alias}` diverged from `{}`",
+                profile.arch
+            );
+        }
+        let isa = SimdIsa::try_parse(&profile.simd_isa)
+            .unwrap_or_else(|e| panic!("catalog simd_isa `{}` failed: {e}", profile.simd_isa));
+        assert_eq!(SimdIsa::parse(&profile.simd_isa), isa);
+    }
+
+    // 2. Every SimdIsa variant round-trips through as_str() -> try_parse() and parse().
+    for isa in [
+        SimdIsa::Scalar,
+        SimdIsa::Avx2,
+        SimdIsa::Avx512,
+        SimdIsa::Neon,
+        SimdIsa::Sve,
+        SimdIsa::Rvv,
+        SimdIsa::WasmSimd128,
+    ] {
+        assert_eq!(SimdIsa::try_parse(isa.as_str()).expect("roundtrip"), isa);
+        assert_eq!(SimdIsa::parse(isa.as_str()), isa);
+    }
+
+    // 3. All unified strict SimdIsa aliases (including the 7 previously FFI-only aliases).
+    let simd_cases = [
+        ("scalar", SimdIsa::Scalar),
+        ("none", SimdIsa::Scalar),
+        ("avx2", SimdIsa::Avx2),
+        ("fma", SimdIsa::Avx2),
+        ("x86-avx2", SimdIsa::Avx2),
+        ("x86_64-avx2", SimdIsa::Avx2),
+        ("avx512", SimdIsa::Avx512),
+        ("avx-512", SimdIsa::Avx512),
+        ("avx512f", SimdIsa::Avx512),
+        ("x86-avx512", SimdIsa::Avx512),
+        ("x86_64-avx512", SimdIsa::Avx512),
+        ("neon", SimdIsa::Neon),
+        ("asimd", SimdIsa::Neon),
+        ("aarch64-neon", SimdIsa::Neon),
+        ("arm64", SimdIsa::Neon),
+        ("sve", SimdIsa::Sve),
+        ("sve2", SimdIsa::Sve),
+        ("armv9", SimdIsa::Sve),
+        ("aarch64-sve", SimdIsa::Sve),
+        ("rvv", SimdIsa::Rvv),
+        ("riscv", SimdIsa::Rvv),
+        ("riscv-v", SimdIsa::Rvv),
+        ("riscv64-rvv", SimdIsa::Rvv),
+        ("wasm", SimdIsa::WasmSimd128),
+        ("wasm32", SimdIsa::WasmSimd128),
+        ("simd128", SimdIsa::WasmSimd128),
+        ("wasm-simd128", SimdIsa::WasmSimd128),
+        ("wasm_simd128", SimdIsa::WasmSimd128),
+        ("wasmsimd128", SimdIsa::WasmSimd128),
+        ("wasm32-simd128", SimdIsa::WasmSimd128),
+    ];
+    for (alias, expected) in simd_cases {
+        assert_eq!(SimdIsa::try_parse(alias).expect(alias), expected);
+        assert_eq!(SimdIsa::parse(alias), expected);
+    }
+
+    // Legacy lenient-only SimdIsa aliases remain accepted by parse() and rejected by try_parse().
+    for (legacy, expected) in [
+        ("x86_64", SimdIsa::Avx2),
+        ("aarch64", SimdIsa::Neon),
+        ("riscv64", SimdIsa::Rvv),
+    ] {
+        assert!(SimdIsa::try_parse(legacy).is_err());
+        assert_eq!(SimdIsa::parse(legacy), expected);
+    }
+    assert_eq!(SimdIsa::parse("unknown-isa"), SimdIsa::Scalar);
+    let isa_err = SimdIsa::try_parse("avx22")
+        .expect_err("typo should fail")
+        .to_string();
+    assert!(isa_err.contains("Unknown SIMD ISA `avx22`"));
+    assert!(isa_err.contains("Did you mean `avx2`?"));
+
+    // 4. All GemmLoopOrder aliases, lenient fallback, and did-you-mean error hints.
+    for (alias, expected) in [
+        ("mnk", GemmLoopOrder::Mnk),
+        ("ijk", GemmLoopOrder::Mnk),
+        ("mkn", GemmLoopOrder::Mkn),
+        ("ikj", GemmLoopOrder::Mkn),
+        ("broadcast-a", GemmLoopOrder::Mkn),
+        ("broadcast_a", GemmLoopOrder::Mkn),
+        ("nkm", GemmLoopOrder::Nkm),
+        ("jki", GemmLoopOrder::Nkm),
+    ] {
+        assert_eq!(GemmLoopOrder::try_parse(alias).expect(alias), expected);
+        assert_eq!(GemmLoopOrder::parse(alias), expected);
+    }
+    assert_eq!(GemmLoopOrder::parse("unknown-order"), GemmLoopOrder::Mnk);
+    let order_err = GemmLoopOrder::try_parse("mkk")
+        .expect_err("typo should fail")
+        .to_string();
+    assert!(order_err.contains("Unknown loop order `mkk`"));
+    assert!(order_err.contains("Did you mean"));
+
+    // 5. All 56 TargetConfig::try_for_arch aliases including scalar/generic/default/host/opencl/
+    //    webgpu/wgsl, plus fallback and did-you-mean hints.
+    let all_arch_aliases = [
+        "scalar",
+        "generic",
+        "default",
+        "host",
+        "x86_64-avx512",
+        "avx512",
+        "avx-512",
+        "x86_64-avx2",
+        "x86_64",
+        "avx2",
+        "aarch64-sve",
+        "sve",
+        "sve2",
+        "armv9",
+        "aarch64-neon",
+        "aarch64",
+        "arm64",
+        "neon",
+        "riscv64-rvv",
+        "riscv64",
+        "rvv",
+        "wasm32-simd128",
+        "wasm32",
+        "wasm",
+        "cuda-sm80",
+        "nvidia-ampere",
+        "cuda",
+        "a100",
+        "sm80",
+        "nvidia-hopper",
+        "hopper",
+        "sm90",
+        "h100",
+        "nvidia-blackwell",
+        "blackwell",
+        "sm100",
+        "b200",
+        "rocm-gfx90a",
+        "amd-cdna3",
+        "hip",
+        "rocm",
+        "mi250",
+        "mi300",
+        "mi300x",
+        "metal-apple",
+        "apple-m-series",
+        "metal",
+        "msl",
+        "m1",
+        "m2",
+        "m3",
+        "m3-max",
+        "m4",
+        "opencl",
+        "webgpu",
+        "wgsl",
+    ];
+    assert_eq!(all_arch_aliases.len(), 56);
+    for alias in all_arch_aliases {
+        let strict = TargetConfig::try_for_arch(alias).expect(alias);
+        assert_eq!(strict, TargetConfig::for_arch(alias));
+    }
+    assert_eq!(
+        TargetConfig::try_for_arch("webgpu").expect("webgpu"),
+        TargetConfig::gpu_workgroup(16, 64)
+    );
+    assert_eq!(
+        TargetConfig::try_for_arch("opencl").expect("opencl"),
+        TargetConfig::gpu_workgroup(16, 64)
+    );
+    assert_eq!(
+        TargetConfig::try_for_arch("wgsl").expect("wgsl"),
+        TargetConfig::gpu_workgroup(16, 64)
+    );
+    assert_eq!(
+        TargetConfig::for_arch("unknown-arch"),
+        TargetConfig::default()
+    );
+    let arch_err = TargetConfig::try_for_arch("webgp")
+        .expect_err("typo should fail")
+        .to_string();
+    assert!(arch_err.contains("Unknown hardware architecture profile `webgp`"));
+    assert!(arch_err.contains("Did you mean `webgpu`?"));
+}
