@@ -245,15 +245,47 @@ impl MemoryPlan {
 
 struct ArenaSlot {
     max_bytes: usize,
+    max_first_def: usize,
+    max_last_use: usize,
     intervals: Vec<(usize, usize)>,
     offset: usize,
 }
 
 impl ArenaSlot {
+    fn new(bytes: usize, first_def: usize, last_use: usize) -> Self {
+        Self {
+            max_bytes: bytes,
+            max_first_def: first_def,
+            max_last_use: last_use,
+            intervals: vec![(first_def, last_use)],
+            offset: 0,
+        }
+    }
+
+    fn assign(&mut self, bytes: usize, first_def: usize, last_use: usize) {
+        self.max_bytes = self.max_bytes.max(bytes);
+        if self.intervals.is_empty() {
+            self.max_first_def = first_def;
+            self.max_last_use = last_use;
+        } else {
+            self.max_first_def = self.max_first_def.max(first_def);
+            self.max_last_use = self.max_last_use.max(last_use);
+        }
+        self.intervals.push((first_def, last_use));
+    }
+
     /// Two values conflict if their live ranges overlap, OR if one is defined at the exact
     /// step `s == e` where the other has its last use (because loops read operands while
     /// writing the result buffer). Thus reuse requires `first_def > e || s > last_use`.
     fn conflicts_with(&self, first_def: usize, last_use: usize) -> bool {
+        if self.intervals.is_empty() {
+            return false;
+        }
+        // When `self.max_first_def <= last_use`, every stored interval `(s, e)` satisfies
+        // `s <= last_use`, so overlap reduces to `first_def <= max(e)` in O(1) time.
+        if self.max_first_def <= last_use {
+            return first_def <= self.max_last_use;
+        }
         self.intervals
             .iter()
             .any(|&(s, e)| first_def <= e && s <= last_use)
@@ -402,10 +434,7 @@ fn build_memory_plan_from_liveness(
         }
 
         let (assigned_slot, inplace_from) = if let Some((donor_id, donor_slot)) = inplace_donor {
-            slots[donor_slot].max_bytes = slots[donor_slot].max_bytes.max(bytes);
-            slots[donor_slot]
-                .intervals
-                .push((iv.first_def, iv.last_use));
+            slots[donor_slot].assign(bytes, iv.first_def, iv.last_use);
             plan.inplace_reuse_count += 1;
             (donor_slot, Some(donor_id))
         } else {
@@ -428,16 +457,11 @@ fn build_memory_plan_from_liveness(
             }
 
             let slot_idx = if let Some(idx) = best_slot_idx {
-                slots[idx].max_bytes = slots[idx].max_bytes.max(bytes);
-                slots[idx].intervals.push((iv.first_def, iv.last_use));
+                slots[idx].assign(bytes, iv.first_def, iv.last_use);
                 idx
             } else {
                 let idx = slots.len();
-                slots.push(ArenaSlot {
-                    max_bytes: bytes,
-                    intervals: vec![(iv.first_def, iv.last_use)],
-                    offset: 0,
-                });
+                slots.push(ArenaSlot::new(bytes, iv.first_def, iv.last_use));
                 idx
             };
             (slot_idx, None)
@@ -523,5 +547,410 @@ mod tests {
         assert_eq!(seq_plan.reusable_slot_count, 1);
         assert_eq!(seq_plan.inplace_reuse_count, 2);
         assert!(seq_plan.saved_activation_bytes() >= 64);
+    }
+
+    #[test]
+    fn test_arena_slot_exact_boundaries_and_empty_slot() {
+        let mut slot = ArenaSlot {
+            max_bytes: 0,
+            max_first_def: 0,
+            max_last_use: 0,
+            intervals: Vec::new(),
+            offset: 0,
+        };
+        assert!(!slot.conflicts_with(0, 0));
+        assert!(!slot.conflicts_with(2, 5));
+
+        slot.assign(64, 2, 5);
+        assert_eq!(slot.max_bytes, 64);
+        assert_eq!(slot.max_first_def, 2);
+        assert_eq!(slot.max_last_use, 5);
+
+        // Exact boundary `first_def == e` conflicts; `first_def == e + 1` does not.
+        assert!(slot.conflicts_with(5, 8));
+        assert!(!slot.conflicts_with(6, 8));
+
+        slot.assign(128, 6, 9);
+        assert_eq!(slot.max_bytes, 128);
+        assert_eq!(slot.max_first_def, 6);
+        assert_eq!(slot.max_last_use, 9);
+        assert!(slot.conflicts_with(9, 12));
+        assert!(!slot.conflicts_with(10, 12));
+    }
+
+    #[test]
+    fn test_arena_slot_out_of_order_fallback() {
+        let mut slot = ArenaSlot::new(32, 2, 4);
+        slot.assign(64, 10, 12);
+        assert_eq!(slot.max_first_def, 10);
+        assert_eq!(slot.max_last_use, 12);
+
+        // Queries with `last_use < max_first_def` exercise the exact linear fallback.
+        let queries = [
+            ((0, 1), false),
+            ((0, 2), true),
+            ((3, 3), true),
+            ((4, 6), true),
+            ((5, 9), false),
+            ((5, 10), true),
+            ((0, 0), false),
+        ];
+        for ((first_def, last_use), expected) in queries {
+            assert_eq!(
+                slot.conflicts_with(first_def, last_use),
+                expected,
+                "interval ({first_def}, {last_use})"
+            );
+        }
+
+        // Inserting an out-of-order `(0, 0)` interval keeps bounds intact and is detected.
+        slot.assign(16, 0, 0);
+        assert_eq!(slot.max_first_def, 10);
+        assert_eq!(slot.max_last_use, 12);
+        assert!(slot.conflicts_with(0, 0));
+        assert!(!slot.conflicts_with(1, 1));
+    }
+
+    #[test]
+    fn test_memory_plan_exact_boundary_and_inplace_extension_reuse() {
+        // Without inplace_operand: %t1 is [1, 2], %t2 is [2, 3], %t3 is [3, 5].
+        // %t2 conflicts with %t1 at step 2; %t3 starts at 3 > %t1.last_use (2) and reuses slot 0.
+        let boundary_mlir = concat!(
+            "module @boundary_plan {\n",
+            "  func.func @f(%x: tensor<8xf32>) -> tensor<8xf32> {\n",
+            "    %t1 = stablehlo.tanh %x : tensor<8xf32>\n",
+            "    %t2 = stablehlo.exponential %t1 : tensor<8xf32>\n",
+            "    %t3 = stablehlo.negate %t2 : tensor<8xf32>\n",
+            "    func.return %t3 : tensor<8xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let boundary_mod = parse_mlir(boundary_mlir).expect("parse boundary");
+        let boundary_plan = build_memory_plan(&boundary_mod);
+        assert_eq!(boundary_plan.reusable_slot_count, 2);
+        assert_eq!(boundary_plan.inplace_reuse_count, 0);
+
+        let slots: Vec<Option<usize>> = boundary_plan
+            .allocations
+            .iter()
+            .filter(|a| a.arena_slot.is_some())
+            .map(|a| a.arena_slot)
+            .collect();
+        assert_eq!(slots, vec![Some(0), Some(1), Some(0)]);
+
+        // With inplace_operand on %t2 and a later independent consumer %t4:
+        // %t2 extends %t1's slot to step 3 (`conflicts_with(3, 3)`), and %t4 at step 4
+        // reuses slot 0 after %t2 dies at step 3.
+        let inplace_mlir = concat!(
+            "module @inplace_ext_plan {\n",
+            "  func.func @f(%x: tensor<8xf32>) -> tensor<8xf32> {\n",
+            "    %t1 = stablehlo.tanh %x : tensor<8xf32>\n",
+            "    %t2 = stablehlo.exponential %t1 {inplace_operand = 0 : i64} : tensor<8xf32>\n",
+            "    %t3 = stablehlo.negate %t2 : tensor<8xf32>\n",
+            "    %t4 = stablehlo.tanh %t3 : tensor<8xf32>\n",
+            "    func.return %t4 : tensor<8xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let inplace_mod = parse_mlir(inplace_mlir).expect("parse inplace");
+        let inplace_plan = build_memory_plan(&inplace_mod);
+        assert_eq!(inplace_plan.reusable_slot_count, 2);
+        assert_eq!(inplace_plan.inplace_reuse_count, 1);
+
+        let inplace_slots: Vec<Option<usize>> = inplace_plan
+            .allocations
+            .iter()
+            .filter(|a| a.arena_slot.is_some())
+            .map(|a| a.arena_slot)
+            .collect();
+        assert_eq!(inplace_slots, vec![Some(0), Some(0), Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn test_memory_plan_multi_function_module() {
+        let mlir = concat!(
+            "module @multi_fn {\n",
+            "  func.func @f1(%x: tensor<8xf32>) -> tensor<8xf32> {\n",
+            "    %a = stablehlo.tanh %x : tensor<8xf32>\n",
+            "    %b = stablehlo.negate %a : tensor<8xf32>\n",
+            "    func.return %b : tensor<8xf32>\n",
+            "  }\n",
+            "  func.func @f2(%y: tensor<8xf32>) -> tensor<8xf32> {\n",
+            "    %c = stablehlo.exponential %y : tensor<8xf32>\n",
+            "    %d = stablehlo.tanh %c {inplace_operand = 0 : i64} : tensor<8xf32>\n",
+            "    func.return %d : tensor<8xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = parse_mlir(mlir).expect("parse multi_fn");
+        let plan = build_memory_plan(&module);
+
+        // @f1 uses 2 slots; @f2 has disjoint step offsets and reuses slot 0 with in-place aliasing.
+        assert_eq!(plan.reusable_slot_count, 2);
+        assert_eq!(plan.inplace_reuse_count, 1);
+        assert_eq!(plan.arena_workspace_bytes, 64);
+
+        let fns = module.functions();
+        assert_eq!(fns.len(), 2);
+        let f1_plan = build_function_memory_plan(&module, fns[0]);
+        let f2_plan = build_function_memory_plan(&module, fns[1]);
+        assert_eq!(f1_plan.reusable_slot_count, 2);
+        assert_eq!(f2_plan.reusable_slot_count, 1);
+        assert_eq!(f2_plan.inplace_reuse_count, 1);
+    }
+
+    fn build_reference_linear_plan(module: &Module) -> MemoryPlan {
+        struct ReferenceSlot {
+            max_bytes: usize,
+            intervals: Vec<(usize, usize)>,
+            offset: usize,
+        }
+
+        let liveness = compute_module_liveness(module);
+        let mut plan = MemoryPlan::default();
+        let mut slots: Vec<ReferenceSlot> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut ordered_values = Vec::new();
+        collect_ordered_region_values(module, module.root_region, &mut seen, &mut ordered_values);
+
+        let linear_conflicts = |intervals: &[(usize, usize)], first_def: usize, last_use: usize| {
+            intervals
+                .iter()
+                .any(|&(s, e)| first_def <= e && s <= last_use)
+        };
+
+        for val_id in ordered_values {
+            let Some(val) = module.values.get(val_id) else {
+                continue;
+            };
+            let Some(&iv) = liveness.get(&val_id) else {
+                continue;
+            };
+            let Some(t_ty) = val.ty.as_tensor() else {
+                continue;
+            };
+            let elems = t_ty.num_elements().unwrap_or(1).max(1) as usize;
+            let storage_bytes = (elems * t_ty.dtype.bit_width()).div_ceil(8);
+            let name = val
+                .ssa_name
+                .clone()
+                .unwrap_or_else(|| format!("v_{:?}", val_id));
+
+            if iv.is_constant {
+                plan.total_constant_bytes += storage_bytes;
+                plan.push_allocation(BufferAllocation {
+                    value_id: Some(val_id),
+                    name,
+                    num_elements: elems,
+                    byte_size: storage_bytes,
+                    is_constant: true,
+                    first_def: iv.first_def,
+                    last_use: iv.last_use,
+                    arena_offset: None,
+                    arena_slot: None,
+                    inplace_from: None,
+                });
+                continue;
+            }
+
+            let bytes = storage_bytes.max(elems * 4);
+            plan.naive_activation_bytes += bytes;
+
+            if iv.is_block_arg {
+                plan.push_allocation(BufferAllocation {
+                    value_id: Some(val_id),
+                    name,
+                    num_elements: elems,
+                    byte_size: bytes,
+                    is_constant: false,
+                    first_def: iv.first_def,
+                    last_use: iv.last_use,
+                    arena_offset: None,
+                    arena_slot: None,
+                    inplace_from: None,
+                });
+                continue;
+            }
+
+            let mut inplace_donor: Option<(ValueId, usize)> = None;
+            if let ValueDef::OpResult { op: op_id, .. } = val.def
+                && let Some(op) = module.ops.get(op_id)
+                && let Some(Attribute::Int(op_idx)) = op.attributes.get("inplace_operand")
+                && let Some(&donor_id) = op.operands.get(*op_idx as usize)
+                && let Some(donor_slot) = plan.allocation_for(donor_id).and_then(|a| a.arena_slot)
+            {
+                let donor_dead = liveness
+                    .get(&donor_id)
+                    .is_some_and(|d| d.last_use <= iv.first_def);
+                let can_extend = donor_dead
+                    && (iv.last_use <= iv.first_def
+                        || !linear_conflicts(
+                            &slots[donor_slot].intervals,
+                            iv.first_def + 1,
+                            iv.last_use,
+                        ));
+                if can_extend {
+                    inplace_donor = Some((donor_id, donor_slot));
+                }
+            }
+
+            let (assigned_slot, inplace_from) = if let Some((donor_id, donor_slot)) = inplace_donor
+            {
+                slots[donor_slot].max_bytes = slots[donor_slot].max_bytes.max(bytes);
+                slots[donor_slot]
+                    .intervals
+                    .push((iv.first_def, iv.last_use));
+                plan.inplace_reuse_count += 1;
+                (donor_slot, Some(donor_id))
+            } else {
+                let mut best_slot_idx: Option<usize> = None;
+                for (idx, slot) in slots.iter().enumerate() {
+                    if !linear_conflicts(&slot.intervals, iv.first_def, iv.last_use) {
+                        match best_slot_idx {
+                            None => best_slot_idx = Some(idx),
+                            Some(prev_idx) => {
+                                let prev_growth = bytes.saturating_sub(slots[prev_idx].max_bytes);
+                                let cur_growth = bytes.saturating_sub(slot.max_bytes);
+                                if cur_growth < prev_growth {
+                                    best_slot_idx = Some(idx);
+                                }
+                            }
+                        }
+                    }
+                }
+                let slot_idx = if let Some(idx) = best_slot_idx {
+                    slots[idx].max_bytes = slots[idx].max_bytes.max(bytes);
+                    slots[idx].intervals.push((iv.first_def, iv.last_use));
+                    idx
+                } else {
+                    let idx = slots.len();
+                    slots.push(ReferenceSlot {
+                        max_bytes: bytes,
+                        intervals: vec![(iv.first_def, iv.last_use)],
+                        offset: 0,
+                    });
+                    idx
+                };
+                (slot_idx, None)
+            };
+
+            plan.push_allocation(BufferAllocation {
+                value_id: Some(val_id),
+                name,
+                num_elements: elems,
+                byte_size: bytes,
+                is_constant: false,
+                first_def: iv.first_def,
+                last_use: iv.last_use,
+                arena_offset: None,
+                arena_slot: Some(assigned_slot),
+                inplace_from,
+            });
+        }
+
+        let mut current_offset = 0usize;
+        for slot in &mut slots {
+            slot.offset = current_offset;
+            current_offset += slot.max_bytes;
+        }
+        let arg_bytes: usize = plan
+            .allocations
+            .iter()
+            .filter(|a| !a.is_constant && a.arena_slot.is_none())
+            .map(|a| a.byte_size)
+            .sum();
+        for alloc in &mut plan.allocations {
+            if let Some(slot_id) = alloc.arena_slot {
+                alloc.arena_offset = Some(slots[slot_id].offset);
+            }
+        }
+        plan.reusable_slot_count = slots.len();
+        plan.arena_workspace_bytes = current_offset;
+        plan.total_activation_bytes = current_offset + arg_bytes;
+        plan
+    }
+
+    fn assert_plans_identical(actual: &MemoryPlan, expected: &MemoryPlan) {
+        assert_eq!(actual.total_constant_bytes, expected.total_constant_bytes);
+        assert_eq!(
+            actual.total_activation_bytes,
+            expected.total_activation_bytes
+        );
+        assert_eq!(
+            actual.naive_activation_bytes,
+            expected.naive_activation_bytes
+        );
+        assert_eq!(actual.reusable_slot_count, expected.reusable_slot_count);
+        assert_eq!(actual.arena_workspace_bytes, expected.arena_workspace_bytes);
+        assert_eq!(actual.inplace_reuse_count, expected.inplace_reuse_count);
+        assert_eq!(actual.allocations.len(), expected.allocations.len());
+
+        for (a, e) in actual.allocations.iter().zip(expected.allocations.iter()) {
+            assert_eq!(a.value_id, e.value_id);
+            assert_eq!(a.byte_size, e.byte_size);
+            assert_eq!(a.is_constant, e.is_constant);
+            assert_eq!(a.first_def, e.first_def);
+            assert_eq!(a.last_use, e.last_use);
+            assert_eq!(a.arena_slot, e.arena_slot);
+            assert_eq!(a.arena_offset, e.arena_offset);
+            assert_eq!(a.inplace_from, e.inplace_from);
+        }
+    }
+
+    #[test]
+    fn test_memory_plan_standalone_out_of_order_module_equivalence() {
+        // Standalone module without `func.func`: top-level ops receive monotonic steps (>= 1),
+        // while nested region op results receive `(0, 0)` fallback intervals after higher steps.
+        let mlir = concat!(
+            "module @standalone_ooo {\n",
+            "  %c = stablehlo.constant dense<1.0> : tensor<8xf32>\n",
+            "  %t1 = stablehlo.tanh %c : tensor<8xf32>\n",
+            "  %t2 = stablehlo.exponential %t1 : tensor<8xf32>\n",
+            "  %r = \"stablehlo.reduce\"(%t2) ({\n",
+            "    ^bb0(%arg0: tensor<8xf32>):\n",
+            "      %nested = stablehlo.negate %arg0 : tensor<8xf32>\n",
+            "      stablehlo.return %nested : tensor<8xf32>\n",
+            "  }) : (tensor<8xf32>) -> tensor<8xf32>\n",
+            "  %t3 = stablehlo.tanh %r : tensor<8xf32>\n",
+            "}\n",
+        );
+        let module = parse_mlir(mlir).expect("parse standalone_ooo");
+
+        let actual = build_memory_plan(&module);
+        let expected = build_reference_linear_plan(&module);
+        assert_plans_identical(&actual, &expected);
+        assert!(
+            actual
+                .allocations
+                .iter()
+                .any(|a| a.arena_slot.is_some() && a.first_def == 0 && a.last_use == 0)
+        );
+    }
+
+    #[test]
+    fn test_memory_plan_deep_llama_equivalence() {
+        let cfg = r#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 32,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "vocab_size": 128,
+            "rms_norm_eps": 1e-5
+        }"#;
+        let mut module =
+            crate::ir::import_hf_config_json_with_options(cfg, None, true).expect("import 32L");
+        let registry = crate::passes::PassRegistry::with_builtin_passes();
+        let mut pm = crate::passes::PassManager::from_pipeline_str(&registry, "O3")
+            .expect("build O3 pipeline");
+        pm.run(&mut module).expect("run O3 pipeline");
+
+        let actual = build_memory_plan(&module);
+        let expected = build_reference_linear_plan(&module);
+        assert_plans_identical(&actual, &expected);
+        assert!(actual.reusable_slot_count > 0);
+        assert!(actual.saved_activation_bytes() > 0);
     }
 }
