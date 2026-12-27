@@ -407,105 +407,198 @@ fn escape_dot_label(s: &str) -> String {
     out
 }
 
-pub fn render_mermaid(module: &Module) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "flowchart TD");
-    let _ = writeln!(
-        out,
-        "  classDef arg fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e"
-    );
-    let _ = writeln!(
-        out,
-        "  classDef constant fill:#fef3c7,stroke:#d97706,color:#78350f"
-    );
-    let _ = writeln!(
-        out,
-        "  classDef shape fill:#f3e8ff,stroke:#9333ea,color:#581c87"
-    );
-    let _ = writeln!(
-        out,
-        "  classDef quant fill:#fce7f3,stroke:#db2777,color:#831843"
-    );
-    let _ = writeln!(
-        out,
-        "  classDef composite fill:#dcfce7,stroke:#16a34a,color:#14532d"
-    );
-    let _ = writeln!(
-        out,
-        "  classDef return fill:#e2e8f0,stroke:#475569,color:#0f172a"
-    );
-    let _ = writeln!(
-        out,
-        "  classDef compute fill:#f8fafc,stroke:#334155,color:#0f172a"
-    );
+trait GraphEmitter {
+    fn write_header(&self, out: &mut String, module: &Module);
+    fn write_footer(&self, _out: &mut String) {}
+    fn format_node_id(&self, counter: usize) -> String;
+    fn func_subgraph_prefix(&self) -> &'static str;
+    fn open_subgraph(&self, out: &mut String, indent: &str, id: &str, label: &str);
+    fn close_subgraph(&self, out: &mut String, indent: &str);
+    fn emit_arg(&self, out: &mut String, indent: &str, nid: &str, ssa: &str, ty: &str);
+    fn emit_op(&self, out: &mut String, indent: &str, nid: &str, label: &str, cat: &str);
+    fn emit_edge(&self, out: &mut String, indent: &str, src: &str, dst: &str, ty: &str);
+}
 
-    let mut op_node_ids: HashMap<OpId, String> = HashMap::new();
-    let mut arg_node_ids: HashMap<ValueId, String> = HashMap::new();
-    let mut used_ids: HashSet<String> = HashSet::new();
-    let mut counter = 0usize;
+struct MermaidEmitter;
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_mermaid_block(
-        module: &Module,
-        block_id: BlockId,
-        indent: &str,
-        out: &mut String,
-        op_node_ids: &mut HashMap<OpId, String>,
-        arg_node_ids: &mut HashMap<ValueId, String>,
-        counter: &mut usize,
-    ) {
-        let block = &module.blocks[block_id];
-        for &arg_id in &block.arguments {
-            *counter += 1;
-            let nid = format!("N{counter}");
-            let val = &module.values[arg_id];
-            let ssa = escape_mermaid_label(val.ssa_name.as_deref().unwrap_or("arg"));
-            let ty_label = escape_mermaid_label(&val.ty.to_string());
-            let _ = writeln!(out, "{indent}{nid}([\"%{ssa} : {ty_label}\"])");
-            let _ = writeln!(out, "{indent}class {nid} arg");
-            arg_node_ids.insert(arg_id, nid);
+impl GraphEmitter for MermaidEmitter {
+    fn write_header(&self, out: &mut String, _module: &Module) {
+        out.push_str(concat!(
+            "flowchart TD\n",
+            "  classDef arg fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e\n",
+            "  classDef constant fill:#fef3c7,stroke:#d97706,color:#78350f\n",
+            "  classDef shape fill:#f3e8ff,stroke:#9333ea,color:#581c87\n",
+            "  classDef quant fill:#fce7f3,stroke:#db2777,color:#831843\n",
+            "  classDef composite fill:#dcfce7,stroke:#16a34a,color:#14532d\n",
+            "  classDef return fill:#e2e8f0,stroke:#475569,color:#0f172a\n",
+            "  classDef compute fill:#f8fafc,stroke:#334155,color:#0f172a\n",
+        ));
+    }
+
+    fn format_node_id(&self, counter: usize) -> String {
+        format!("N{counter}")
+    }
+
+    fn func_subgraph_prefix(&self) -> &'static str {
+        "fn_"
+    }
+
+    fn open_subgraph(&self, out: &mut String, indent: &str, id: &str, label: &str) {
+        let esc = escape_mermaid_label(label);
+        let _ = writeln!(out, "{indent}subgraph {id}[\"{esc}\"]");
+    }
+
+    fn close_subgraph(&self, out: &mut String, indent: &str) {
+        let _ = writeln!(out, "{indent}end");
+    }
+
+    fn emit_arg(&self, out: &mut String, indent: &str, nid: &str, ssa: &str, ty: &str) {
+        let (ssa, ty) = (escape_mermaid_label(ssa), escape_mermaid_label(ty));
+        let _ = writeln!(out, "{indent}{nid}([\"%{ssa} : {ty}\"])");
+        let _ = writeln!(out, "{indent}class {nid} arg");
+    }
+
+    fn emit_op(&self, out: &mut String, indent: &str, nid: &str, label: &str, cat: &str) {
+        let esc = escape_mermaid_label(label);
+        let _ = writeln!(out, "{indent}{nid}[\"{esc}\"]");
+        let _ = writeln!(out, "{indent}class {nid} {cat}");
+    }
+
+    fn emit_edge(&self, out: &mut String, indent: &str, src: &str, dst: &str, ty: &str) {
+        let ty = escape_mermaid_label(ty);
+        let _ = writeln!(out, "{indent}{src} -->|\"{ty}\"| {dst}");
+    }
+}
+
+struct DotEmitter;
+
+impl GraphEmitter for DotEmitter {
+    fn write_header(&self, out: &mut String, module: &Module) {
+        let mod_name = escape_dot_label(module.name.as_deref().unwrap_or("castforge_module"));
+        let _ = write!(
+            out,
+            concat!(
+                "digraph \"{}\" {{\n",
+                "  rankdir=TB;\n",
+                "  node [shape=box, style=\"rounded,filled\", ",
+                "fillcolor=\"#f8fafc\", fontname=\"monospace\"];\n",
+                "  edge [fontname=\"monospace\", fontsize=10];\n",
+            ),
+            mod_name
+        );
+    }
+
+    fn write_footer(&self, out: &mut String) {
+        let _ = writeln!(out, "}}");
+    }
+
+    fn format_node_id(&self, counter: usize) -> String {
+        format!("n{counter}")
+    }
+
+    fn func_subgraph_prefix(&self) -> &'static str {
+        "cluster_"
+    }
+
+    fn open_subgraph(&self, out: &mut String, indent: &str, id: &str, label: &str) {
+        let esc = escape_dot_label(label);
+        let _ = writeln!(out, "{indent}subgraph {id} {{");
+        let _ = writeln!(out, "{indent}  label=\"{esc}\";");
+    }
+
+    fn close_subgraph(&self, out: &mut String, indent: &str) {
+        let _ = writeln!(out, "{indent}}}");
+    }
+
+    fn emit_arg(&self, out: &mut String, indent: &str, nid: &str, ssa: &str, ty: &str) {
+        let (ssa, ty) = (escape_dot_label(ssa), escape_dot_label(ty));
+        let _ = writeln!(
+            out,
+            "{indent}{nid} [label=\"%{ssa}\\n{ty}\", shape=oval, fillcolor=\"#e0f2fe\"];"
+        );
+    }
+
+    fn emit_op(&self, out: &mut String, indent: &str, nid: &str, label: &str, cat: &str) {
+        let (fill, esc) = (dot_category_fillcolor(cat), escape_dot_label(label));
+        let _ = writeln!(
+            out,
+            "{indent}{nid} [label=\"{esc}\", fillcolor=\"{fill}\"];"
+        );
+    }
+
+    fn emit_edge(&self, out: &mut String, indent: &str, src: &str, dst: &str, ty: &str) {
+        let ty = escape_dot_label(ty);
+        let _ = writeln!(out, "{indent}{src} -> {dst} [label=\"{ty}\"];");
+    }
+}
+
+struct GraphRenderState {
+    out: String,
+    op_node_ids: HashMap<OpId, String>,
+    arg_node_ids: HashMap<ValueId, String>,
+    counter: usize,
+}
+
+fn render_graph_block<E: GraphEmitter>(
+    module: &Module,
+    block_id: BlockId,
+    indent: &str,
+    emitter: &E,
+    state: &mut GraphRenderState,
+) {
+    let block = &module.blocks[block_id];
+    for &arg_id in &block.arguments {
+        state.counter += 1;
+        let nid = emitter.format_node_id(state.counter);
+        let val = &module.values[arg_id];
+        let ssa = val.ssa_name.as_deref().unwrap_or("arg");
+        let ty_str = val.ty.to_string();
+        emitter.emit_arg(&mut state.out, indent, &nid, ssa, &ty_str);
+        state.arg_node_ids.insert(arg_id, nid);
+    }
+
+    for &op_id in &block.ops {
+        state.counter += 1;
+        let nid = emitter.format_node_id(state.counter);
+        let op = &module.ops[op_id];
+        let op_name = op.name.to_string();
+        let category = classify_op_category(&op_name);
+        let op_label = format_op_display_label(module, op_id);
+        emitter.emit_op(&mut state.out, indent, &nid, &op_label, category);
+        state.op_node_ids.insert(op_id, nid.clone());
+
+        for &operand_val in &op.operands {
+            let val = &module.values[operand_val];
+            let src_nid = match val.def {
+                ValueDef::BlockArgument { .. } => state.arg_node_ids.get(&operand_val),
+                ValueDef::OpResult { op: prod_op, .. } => state.op_node_ids.get(&prod_op),
+            };
+            if let Some(src) = src_nid {
+                let ty_str = val.ty.to_string();
+                emitter.emit_edge(&mut state.out, indent, src, &nid, &ty_str);
+            }
         }
 
-        for &op_id in &block.ops {
-            *counter += 1;
-            let nid = format!("N{counter}");
-            let op = &module.ops[op_id];
-            let op_name = op.name.to_string();
-            let category = classify_op_category(&op_name);
-            let op_label = escape_mermaid_label(&format_op_display_label(module, op_id));
-            let _ = writeln!(out, "{indent}{nid}[\"{op_label}\"]");
-            let _ = writeln!(out, "{indent}class {nid} {category}");
-            op_node_ids.insert(op_id, nid.clone());
-
-            for &operand_val in &op.operands {
-                let val = &module.values[operand_val];
-                let src_nid = match val.def {
-                    ValueDef::BlockArgument { .. } => arg_node_ids.get(&operand_val).cloned(),
-                    ValueDef::OpResult { op: prod_op, .. } => op_node_ids.get(&prod_op).cloned(),
-                };
-                if let Some(src) = src_nid {
-                    let ty_label = escape_mermaid_label(&val.ty.to_string());
-                    let _ = writeln!(out, "{indent}{src} -->|\"{ty_label}\"| {nid}");
-                }
-            }
-
-            for &sub_reg in &op.regions {
-                if let Some(reg) = module.regions.get(sub_reg) {
-                    for &sub_blk in &reg.blocks {
-                        render_mermaid_block(
-                            module,
-                            sub_blk,
-                            indent,
-                            out,
-                            op_node_ids,
-                            arg_node_ids,
-                            counter,
-                        );
-                    }
+        for &sub_reg in &op.regions {
+            if let Some(reg) = module.regions.get(sub_reg) {
+                for &sub_blk in &reg.blocks {
+                    render_graph_block(module, sub_blk, indent, emitter, state);
                 }
             }
         }
     }
+}
+
+fn render_graph<E: GraphEmitter>(module: &Module, emitter: &E) -> String {
+    let mut state = GraphRenderState {
+        out: String::new(),
+        op_node_ids: HashMap::new(),
+        arg_node_ids: HashMap::new(),
+        counter: 0,
+    };
+    let mut used_ids: HashSet<String> = HashSet::new();
+
+    emitter.write_header(&mut state.out, module);
 
     for func_op_id in module.functions() {
         let func_op = &module.ops[func_op_id];
@@ -514,10 +607,17 @@ pub fn render_mermaid(module: &Module) -> String {
             .get("sym_name")
             .and_then(|a| a.as_str())
             .unwrap_or("main");
-        let fn_id = unique_graph_id(&format!("fn_{fn_name}"), &mut used_ids);
-        let fn_label = escape_mermaid_label(fn_name);
+        let fn_id = unique_graph_id(
+            &format!("{}{fn_name}", emitter.func_subgraph_prefix()),
+            &mut used_ids,
+        );
 
-        let _ = writeln!(out, "  subgraph {fn_id}[\"func.func @{fn_label}\"]");
+        emitter.open_subgraph(
+            &mut state.out,
+            "  ",
+            &fn_id,
+            &format!("func.func @{fn_name}"),
+        );
         for &region_id in &func_op.regions {
             let Some(reg) = module.regions.get(region_id) else {
                 continue;
@@ -536,185 +636,28 @@ pub fn render_mermaid(module: &Module) -> String {
                         format!("^bb{blk_idx}")
                     };
                     let blk_sg_id = unique_graph_id(&format!("{fn_id}_{blk_lbl}"), &mut used_ids);
-                    let esc_lbl = escape_mermaid_label(&blk_lbl);
-                    let _ = writeln!(out, "    subgraph {blk_sg_id}[\"{esc_lbl}\"]");
-                    render_mermaid_block(
-                        module,
-                        block_id,
-                        "      ",
-                        &mut out,
-                        &mut op_node_ids,
-                        &mut arg_node_ids,
-                        &mut counter,
-                    );
-                    let _ = writeln!(out, "    end");
+                    emitter.open_subgraph(&mut state.out, "    ", &blk_sg_id, &blk_lbl);
+                    render_graph_block(module, block_id, "      ", emitter, &mut state);
+                    emitter.close_subgraph(&mut state.out, "    ");
                 } else {
-                    render_mermaid_block(
-                        module,
-                        block_id,
-                        "    ",
-                        &mut out,
-                        &mut op_node_ids,
-                        &mut arg_node_ids,
-                        &mut counter,
-                    );
+                    render_graph_block(module, block_id, "    ", emitter, &mut state);
                 }
             }
         }
 
-        let _ = writeln!(out, "  end");
+        emitter.close_subgraph(&mut state.out, "  ");
     }
 
-    out
+    emitter.write_footer(&mut state.out);
+    state.out
+}
+
+pub fn render_mermaid(module: &Module) -> String {
+    render_graph(module, &MermaidEmitter)
 }
 
 pub fn render_dot(module: &Module) -> String {
-    let mut out = String::new();
-    let mod_name = escape_dot_label(module.name.as_deref().unwrap_or("castforge_module"));
-    let _ = writeln!(out, "digraph \"{mod_name}\" {{");
-    let _ = writeln!(out, "  rankdir=TB;");
-    let _ = writeln!(
-        out,
-        "  node [shape=box, style=\"rounded,filled\", \
-         fillcolor=\"#f8fafc\", fontname=\"monospace\"];"
-    );
-    let _ = writeln!(out, "  edge [fontname=\"monospace\", fontsize=10];");
-
-    let mut op_node_ids: HashMap<OpId, String> = HashMap::new();
-    let mut arg_node_ids: HashMap<ValueId, String> = HashMap::new();
-    let mut used_ids: HashSet<String> = HashSet::new();
-    let mut counter = 0usize;
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_dot_block(
-        module: &Module,
-        block_id: BlockId,
-        indent: &str,
-        out: &mut String,
-        op_node_ids: &mut HashMap<OpId, String>,
-        arg_node_ids: &mut HashMap<ValueId, String>,
-        counter: &mut usize,
-    ) {
-        let block = &module.blocks[block_id];
-        for &arg_id in &block.arguments {
-            *counter += 1;
-            let nid = format!("n{counter}");
-            let val = &module.values[arg_id];
-            let ssa = escape_dot_label(val.ssa_name.as_deref().unwrap_or("arg"));
-            let ty_label = escape_dot_label(&val.ty.to_string());
-            let _ = writeln!(
-                out,
-                "{indent}{nid} [label=\"%{ssa}\\n{ty_label}\", shape=oval, fillcolor=\"#e0f2fe\"];"
-            );
-            arg_node_ids.insert(arg_id, nid);
-        }
-
-        for &op_id in &block.ops {
-            *counter += 1;
-            let nid = format!("n{counter}");
-            let op = &module.ops[op_id];
-            let op_name = op.name.to_string();
-            let category = classify_op_category(&op_name);
-            let fill = dot_category_fillcolor(category);
-            let op_label = escape_dot_label(&format_op_display_label(module, op_id));
-            let _ = writeln!(
-                out,
-                "{indent}{nid} [label=\"{op_label}\", fillcolor=\"{fill}\"];"
-            );
-            op_node_ids.insert(op_id, nid.clone());
-
-            for &operand_val in &op.operands {
-                let val = &module.values[operand_val];
-                let src_nid = match val.def {
-                    ValueDef::BlockArgument { .. } => arg_node_ids.get(&operand_val).cloned(),
-                    ValueDef::OpResult { op: prod_op, .. } => op_node_ids.get(&prod_op).cloned(),
-                };
-                if let Some(src) = src_nid {
-                    let ty_label = escape_dot_label(&val.ty.to_string());
-                    let _ = writeln!(out, "{indent}{src} -> {nid} [label=\"{ty_label}\"];");
-                }
-            }
-
-            for &sub_reg in &op.regions {
-                if let Some(reg) = module.regions.get(sub_reg) {
-                    for &sub_blk in &reg.blocks {
-                        render_dot_block(
-                            module,
-                            sub_blk,
-                            indent,
-                            out,
-                            op_node_ids,
-                            arg_node_ids,
-                            counter,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    for func_op_id in module.functions() {
-        let func_op = &module.ops[func_op_id];
-        let fn_name = func_op
-            .attributes
-            .get("sym_name")
-            .and_then(|a| a.as_str())
-            .unwrap_or("main");
-        let fn_id = unique_graph_id(&format!("cluster_{fn_name}"), &mut used_ids);
-        let fn_label = escape_dot_label(fn_name);
-
-        let _ = writeln!(out, "  subgraph {fn_id} {{");
-        let _ = writeln!(out, "    label=\"func.func @{fn_label}\";");
-        for &region_id in &func_op.regions {
-            let Some(reg) = module.regions.get(region_id) else {
-                continue;
-            };
-            let multi_block = reg.blocks.len() > 1;
-            for (blk_idx, &block_id) in reg.blocks.iter().enumerate() {
-                if multi_block {
-                    let raw_lbl = module.blocks[block_id]
-                        .label
-                        .as_deref()
-                        .unwrap_or("bb")
-                        .trim_start_matches('^');
-                    let blk_lbl = if module.blocks[block_id].label.is_some() {
-                        format!("^{raw_lbl}")
-                    } else {
-                        format!("^bb{blk_idx}")
-                    };
-                    let blk_sg_id = unique_graph_id(&format!("{fn_id}_{blk_lbl}"), &mut used_ids);
-                    let esc_lbl = escape_dot_label(&blk_lbl);
-                    let _ = writeln!(out, "    subgraph {blk_sg_id} {{");
-                    let _ = writeln!(out, "      label=\"{esc_lbl}\";");
-                    render_dot_block(
-                        module,
-                        block_id,
-                        "      ",
-                        &mut out,
-                        &mut op_node_ids,
-                        &mut arg_node_ids,
-                        &mut counter,
-                    );
-                    let _ = writeln!(out, "    }}");
-                } else {
-                    render_dot_block(
-                        module,
-                        block_id,
-                        "    ",
-                        &mut out,
-                        &mut op_node_ids,
-                        &mut arg_node_ids,
-                        &mut counter,
-                    );
-                }
-            }
-        }
-
-        let _ = writeln!(out, "  }}");
-    }
-
-    let _ = writeln!(out, "}}");
-    out
+    render_graph(module, &DotEmitter)
 }
 
 pub fn render_json(module: &Module) -> String {
@@ -2970,5 +2913,336 @@ mod tests {
         assert!(html.contains("0 matching nodes"));
         assert!(html.contains("Change ${currentChangeIdx + 1} of ${total}"));
         assert!(html.contains("'No changes'"));
+    }
+
+    const MERMAID_HEADER: &str = concat!(
+        "flowchart TD\n",
+        "  classDef arg fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e\n",
+        "  classDef constant fill:#fef3c7,stroke:#d97706,color:#78350f\n",
+        "  classDef shape fill:#f3e8ff,stroke:#9333ea,color:#581c87\n",
+        "  classDef quant fill:#fce7f3,stroke:#db2777,color:#831843\n",
+        "  classDef composite fill:#dcfce7,stroke:#16a34a,color:#14532d\n",
+        "  classDef return fill:#e2e8f0,stroke:#475569,color:#0f172a\n",
+        "  classDef compute fill:#f8fafc,stroke:#334155,color:#0f172a\n",
+    );
+
+    fn dot_header(mod_name: &str) -> String {
+        format!(
+            concat!(
+                "digraph \"{}\" {{\n",
+                "  rankdir=TB;\n",
+                "  node [shape=box, style=\"rounded,filled\", ",
+                "fillcolor=\"#f8fafc\", fontname=\"monospace\"];\n",
+                "  edge [fontname=\"monospace\", fontsize=10];\n",
+            ),
+            mod_name
+        )
+    }
+
+    #[test]
+    fn render_mermaid_and_dot_empty_module() {
+        let mut module = Module::new(None);
+        assert_eq!(render_mermaid(&module), MERMAID_HEADER);
+        assert_eq!(
+            render_dot(&module),
+            format!("{}}}\n", dot_header("castforge_module"))
+        );
+
+        module.name = Some("empty_mod".to_string());
+        assert_eq!(render_mermaid(&module), MERMAID_HEADER);
+        assert_eq!(
+            render_dot(&module),
+            format!("{}}}\n", dot_header("empty_mod"))
+        );
+    }
+
+    #[test]
+    fn render_mermaid_and_dot_single_block_exact() {
+        let mlir = concat!(
+            "module @single {\n",
+            "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %c = stablehlo.constant dense<1.0> : tensor<4xf32>\n",
+            "    %y = stablehlo.add %x, %c : tensor<4xf32>\n",
+            "    func.return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = crate::ir::parse_mlir(mlir).expect("parse single-block module");
+
+        let expected_mmd = format!(
+            concat!(
+                "{}",
+                "  subgraph fn_main[\"func.func @main\"]\n",
+                "    N1([\"%x : tensor&lt;4xf32&gt;\"])\n",
+                "    class N1 arg\n",
+                "    N2[\"%c = stablehlo.constant\"]\n",
+                "    class N2 constant\n",
+                "    N3[\"%y = stablehlo.add\"]\n",
+                "    class N3 compute\n",
+                "    N1 -->|\"tensor&lt;4xf32&gt;\"| N3\n",
+                "    N2 -->|\"tensor&lt;4xf32&gt;\"| N3\n",
+                "    N4[\"func.return\"]\n",
+                "    class N4 return\n",
+                "    N3 -->|\"tensor&lt;4xf32&gt;\"| N4\n",
+                "  end\n",
+            ),
+            MERMAID_HEADER
+        );
+        assert_eq!(render_mermaid(&module), expected_mmd);
+
+        let expected_dot = format!(
+            concat!(
+                "{}",
+                "  subgraph cluster_main {{\n",
+                "    label=\"func.func @main\";\n",
+                "    n1 [label=\"%x\\ntensor<4xf32>\", shape=oval, fillcolor=\"#e0f2fe\"];\n",
+                "    n2 [label=\"%c = stablehlo.constant\", fillcolor=\"#fef3c7\"];\n",
+                "    n3 [label=\"%y = stablehlo.add\", fillcolor=\"#f8fafc\"];\n",
+                "    n1 -> n3 [label=\"tensor<4xf32>\"];\n",
+                "    n2 -> n3 [label=\"tensor<4xf32>\"];\n",
+                "    n4 [label=\"func.return\", fillcolor=\"#e2e8f0\"];\n",
+                "    n3 -> n4 [label=\"tensor<4xf32>\"];\n",
+                "  }}\n",
+                "}}\n",
+            ),
+            dot_header("single")
+        );
+        assert_eq!(render_dot(&module), expected_dot);
+    }
+
+    #[test]
+    fn render_mermaid_and_dot_multi_block_exact() {
+        let mlir = concat!(
+            "module @multi {\n",
+            "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    \"cf.br\"(%x) : (tensor<4xf32>) -> ()\n",
+            "  ^bb1(%a: tensor<4xf32>):\n",
+            "    %b = stablehlo.multiply %a, %a : tensor<4xf32>\n",
+            "    func.return %b : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = crate::ir::parse_mlir(mlir).expect("parse multi-block module");
+
+        let expected_mmd = format!(
+            concat!(
+                "{}",
+                "  subgraph fn_main[\"func.func @main\"]\n",
+                "    subgraph fn_main__bb0[\"^bb0\"]\n",
+                "      N1([\"%x : tensor&lt;4xf32&gt;\"])\n",
+                "      class N1 arg\n",
+                "      N2[\"cf.br\"]\n",
+                "      class N2 compute\n",
+                "      N1 -->|\"tensor&lt;4xf32&gt;\"| N2\n",
+                "    end\n",
+                "    subgraph fn_main__bb1[\"^bb1\"]\n",
+                "      N3([\"%a : tensor&lt;4xf32&gt;\"])\n",
+                "      class N3 arg\n",
+                "      N4[\"%b = stablehlo.multiply\"]\n",
+                "      class N4 compute\n",
+                "      N3 -->|\"tensor&lt;4xf32&gt;\"| N4\n",
+                "      N3 -->|\"tensor&lt;4xf32&gt;\"| N4\n",
+                "      N5[\"func.return\"]\n",
+                "      class N5 return\n",
+                "      N4 -->|\"tensor&lt;4xf32&gt;\"| N5\n",
+                "    end\n",
+                "  end\n",
+            ),
+            MERMAID_HEADER
+        );
+        assert_eq!(render_mermaid(&module), expected_mmd);
+
+        let expected_dot = format!(
+            concat!(
+                "{}",
+                "  subgraph cluster_main {{\n",
+                "    label=\"func.func @main\";\n",
+                "    subgraph cluster_main__bb0 {{\n",
+                "      label=\"^bb0\";\n",
+                "      n1 [label=\"%x\\ntensor<4xf32>\", shape=oval, fillcolor=\"#e0f2fe\"];\n",
+                "      n2 [label=\"cf.br\", fillcolor=\"#f8fafc\"];\n",
+                "      n1 -> n2 [label=\"tensor<4xf32>\"];\n",
+                "    }}\n",
+                "    subgraph cluster_main__bb1 {{\n",
+                "      label=\"^bb1\";\n",
+                "      n3 [label=\"%a\\ntensor<4xf32>\", shape=oval, fillcolor=\"#e0f2fe\"];\n",
+                "      n4 [label=\"%b = stablehlo.multiply\", fillcolor=\"#f8fafc\"];\n",
+                "      n3 -> n4 [label=\"tensor<4xf32>\"];\n",
+                "      n3 -> n4 [label=\"tensor<4xf32>\"];\n",
+                "      n5 [label=\"func.return\", fillcolor=\"#e2e8f0\"];\n",
+                "      n4 -> n5 [label=\"tensor<4xf32>\"];\n",
+                "    }}\n",
+                "  }}\n",
+                "}}\n",
+            ),
+            dot_header("multi")
+        );
+        assert_eq!(render_dot(&module), expected_dot);
+    }
+
+    #[test]
+    fn render_mermaid_and_dot_nested_regions_exact() {
+        let mlir = concat!(
+            "module @nested {\n",
+            "  func.func @main(%init: tensor<2xf32>) -> tensor<2xf32> {\n",
+            "    %res = \"stablehlo.while\"(%init) ({\n",
+            "    ^bb0(%arg0: tensor<2xf32>):\n",
+            "      %cond = stablehlo.compare LT, %arg0, %arg0 : ",
+            "(tensor<2xf32>, tensor<2xf32>) -> tensor<2xi1>\n",
+            "      \"stablehlo.return\"(%cond) : (tensor<2xi1>) -> ()\n",
+            "    }, {\n",
+            "    ^bb0(%arg1: tensor<2xf32>):\n",
+            "      %next = stablehlo.add %arg1, %arg1 : tensor<2xf32>\n",
+            "      \"stablehlo.return\"(%next) : (tensor<2xf32>) -> ()\n",
+            "    }) : (tensor<2xf32>) -> tensor<2xf32>\n",
+            "    func.return %res : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = crate::ir::parse_mlir(mlir).expect("parse nested-region module");
+
+        let expected_mmd = format!(
+            concat!(
+                "{}",
+                "  subgraph fn_main[\"func.func @main\"]\n",
+                "    N1([\"%init : tensor&lt;2xf32&gt;\"])\n",
+                "    class N1 arg\n",
+                "    N2[\"%res = stablehlo.while\"]\n",
+                "    class N2 compute\n",
+                "    N1 -->|\"tensor&lt;2xf32&gt;\"| N2\n",
+                "    N3([\"%arg0 : tensor&lt;2xf32&gt;\"])\n",
+                "    class N3 arg\n",
+                "    N4[\"%cond = stablehlo.compare\"]\n",
+                "    class N4 compute\n",
+                "    N3 -->|\"tensor&lt;2xf32&gt;\"| N4\n",
+                "    N3 -->|\"tensor&lt;2xf32&gt;\"| N4\n",
+                "    N5[\"stablehlo.return\"]\n",
+                "    class N5 return\n",
+                "    N4 -->|\"tensor&lt;2xi1&gt;\"| N5\n",
+                "    N6([\"%arg1 : tensor&lt;2xf32&gt;\"])\n",
+                "    class N6 arg\n",
+                "    N7[\"%next = stablehlo.add\"]\n",
+                "    class N7 compute\n",
+                "    N6 -->|\"tensor&lt;2xf32&gt;\"| N7\n",
+                "    N6 -->|\"tensor&lt;2xf32&gt;\"| N7\n",
+                "    N8[\"stablehlo.return\"]\n",
+                "    class N8 return\n",
+                "    N7 -->|\"tensor&lt;2xf32&gt;\"| N8\n",
+                "    N9[\"func.return\"]\n",
+                "    class N9 return\n",
+                "    N2 -->|\"tensor&lt;2xf32&gt;\"| N9\n",
+                "  end\n",
+            ),
+            MERMAID_HEADER
+        );
+        assert_eq!(render_mermaid(&module), expected_mmd);
+
+        let expected_dot = format!(
+            concat!(
+                "{}",
+                "  subgraph cluster_main {{\n",
+                "    label=\"func.func @main\";\n",
+                "    n1 [label=\"%init\\ntensor<2xf32>\", shape=oval, fillcolor=\"#e0f2fe\"];\n",
+                "    n2 [label=\"%res = stablehlo.while\", fillcolor=\"#f8fafc\"];\n",
+                "    n1 -> n2 [label=\"tensor<2xf32>\"];\n",
+                "    n3 [label=\"%arg0\\ntensor<2xf32>\", shape=oval, fillcolor=\"#e0f2fe\"];\n",
+                "    n4 [label=\"%cond = stablehlo.compare\", fillcolor=\"#f8fafc\"];\n",
+                "    n3 -> n4 [label=\"tensor<2xf32>\"];\n",
+                "    n3 -> n4 [label=\"tensor<2xf32>\"];\n",
+                "    n5 [label=\"stablehlo.return\", fillcolor=\"#e2e8f0\"];\n",
+                "    n4 -> n5 [label=\"tensor<2xi1>\"];\n",
+                "    n6 [label=\"%arg1\\ntensor<2xf32>\", shape=oval, fillcolor=\"#e0f2fe\"];\n",
+                "    n7 [label=\"%next = stablehlo.add\", fillcolor=\"#f8fafc\"];\n",
+                "    n6 -> n7 [label=\"tensor<2xf32>\"];\n",
+                "    n6 -> n7 [label=\"tensor<2xf32>\"];\n",
+                "    n8 [label=\"stablehlo.return\", fillcolor=\"#e2e8f0\"];\n",
+                "    n7 -> n8 [label=\"tensor<2xf32>\"];\n",
+                "    n9 [label=\"func.return\", fillcolor=\"#e2e8f0\"];\n",
+                "    n2 -> n9 [label=\"tensor<2xf32>\"];\n",
+                "  }}\n",
+                "}}\n",
+            ),
+            dot_header("nested")
+        );
+        assert_eq!(render_dot(&module), expected_dot);
+    }
+
+    #[test]
+    fn render_mermaid_and_dot_symbol_collisions_and_escaping_exact() {
+        let mlir = concat!(
+            "module @esc {\n",
+            "  func.func @a(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+            "    func.return %x : tensor<2xf32>\n",
+            "  }\n",
+            "  func.func @b(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+            "    func.return %x : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut module = crate::ir::parse_mlir(mlir).expect("parse collision/escape module");
+        module.name = Some("m\"a\\b\nc".to_string());
+        let fns = module.functions();
+        module.ops[fns[0]].attributes.insert(
+            "sym_name".to_string(),
+            Attribute::String("foo-bar".to_string()),
+        );
+        module.ops[fns[1]].attributes.insert(
+            "sym_name".to_string(),
+            Attribute::String("foo_bar".to_string()),
+        );
+
+        let expected_mmd_col = format!(
+            concat!(
+                "{}",
+                "  subgraph fn_foo_bar[\"func.func @foo-bar\"]\n",
+                "    N1([\"%x : tensor&lt;2xf32&gt;\"])\n",
+                "    class N1 arg\n",
+                "    N2[\"func.return\"]\n",
+                "    class N2 return\n",
+                "    N1 -->|\"tensor&lt;2xf32&gt;\"| N2\n",
+                "  end\n",
+                "  subgraph fn_foo_bar_2[\"func.func @foo_bar\"]\n",
+                "    N3([\"%x : tensor&lt;2xf32&gt;\"])\n",
+                "    class N3 arg\n",
+                "    N4[\"func.return\"]\n",
+                "    class N4 return\n",
+                "    N3 -->|\"tensor&lt;2xf32&gt;\"| N4\n",
+                "  end\n",
+            ),
+            MERMAID_HEADER
+        );
+        assert_eq!(render_mermaid(&module), expected_mmd_col);
+
+        let expected_dot_col = format!(
+            concat!(
+                "{}",
+                "  subgraph cluster_foo_bar {{\n",
+                "    label=\"func.func @foo-bar\";\n",
+                "    n1 [label=\"%x\\ntensor<2xf32>\", shape=oval, fillcolor=\"#e0f2fe\"];\n",
+                "    n2 [label=\"func.return\", fillcolor=\"#e2e8f0\"];\n",
+                "    n1 -> n2 [label=\"tensor<2xf32>\"];\n",
+                "  }}\n",
+                "  subgraph cluster_foo_bar_2 {{\n",
+                "    label=\"func.func @foo_bar\";\n",
+                "    n3 [label=\"%x\\ntensor<2xf32>\", shape=oval, fillcolor=\"#e0f2fe\"];\n",
+                "    n4 [label=\"func.return\", fillcolor=\"#e2e8f0\"];\n",
+                "    n3 -> n4 [label=\"tensor<2xf32>\"];\n",
+                "  }}\n",
+                "}}\n",
+            ),
+            dot_header(r#"m\"a\\b c"#)
+        );
+        assert_eq!(render_dot(&module), expected_dot_col);
+
+        module.ops[fns[0]].attributes.insert(
+            "sym_name".to_string(),
+            Attribute::String("a\"<b>#c|d\\e\nf".to_string()),
+        );
+        let mmd_esc = render_mermaid(&module);
+        assert!(mmd_esc.contains(
+            "subgraph fn_a__b__c_d_e_f[\"func.func @a&quot;&lt;b&gt;#35;c#124;d\\e f\"]\n"
+        ));
+        let dot_esc = render_dot(&module);
+        assert!(dot_esc.contains("    label=\"func.func @a\\\"<b>#c|d\\\\e f\";\n"));
     }
 }
