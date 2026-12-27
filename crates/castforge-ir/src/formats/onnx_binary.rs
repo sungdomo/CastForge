@@ -760,6 +760,9 @@ fn lower_split(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<(
         Some(Dim::Static(d)) => *d,
         _ => bail!("ONNX Split node {idx} requires static dimension along axis {axis}"),
     };
+    if axis_dim < 0 {
+        bail!("ONNX Split node {idx} has negative axis dimension {axis_dim}");
+    }
 
     let splits: Vec<i64> = if let Some(sp_in) = optional_input(node, 1)
         && let Some(vals) = ctx.const_ints.get(sp_in)
@@ -768,10 +771,29 @@ fn lower_split(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<(
     } else if let Some(vals) = attr_ints(node, "split") {
         vals.to_vec()
     } else {
-        let n = attr_i64(node, "num_outputs")
-            .map(|v| v.max(1) as usize)
-            .unwrap_or(num_outputs);
-        let chunk = (axis_dim + n as i64 - 1) / (n as i64);
+        let n = if let Some(v) = attr_i64(node, "num_outputs") {
+            if v <= 0 {
+                bail!("ONNX Split node {idx} has invalid non-positive num_outputs={v}");
+            }
+            let attr_n = usize::try_from(v).map_err(|_| {
+                anyhow!("ONNX Split node {idx} num_outputs={v} exceeds platform address size")
+            })?;
+            if attr_n != num_outputs {
+                bail!(
+                    "ONNX Split node {idx} num_outputs={v} does not match output count \
+                     ({num_outputs})"
+                );
+            }
+            attr_n
+        } else {
+            num_outputs
+        };
+        let n_u64 = u64::try_from(n)
+            .map_err(|_| anyhow!("ONNX Split node {idx} output count ({n}) exceeds u64::MAX"))?;
+        let axis_u64 = u64::try_from(axis_dim)
+            .map_err(|_| anyhow!("ONNX Split node {idx} has negative axis dimension {axis_dim}"))?;
+        let chunk = i64::try_from(axis_u64.div_ceil(n_u64))
+            .map_err(|_| anyhow!("ONNX Split node {idx} chunk size exceeds i64::MAX"))?;
         let mut s = Vec::with_capacity(n);
         let mut rem = axis_dim;
         for _ in 0..n {
@@ -2607,4 +2629,133 @@ fn fmt_i64_list(vals: &[i64]) -> String {
 #[allow(dead_code)]
 fn _assert_helpers_used(_a: &OnnxAttributeProto, _b: &DType) {
     let _ = dtype_byte_width(_b);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::import_onnx_proto_bytes;
+
+    fn pb_varint(buf: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let mut b = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+        pb_varint(buf, u64::from((field << 3) | 2));
+        pb_varint(buf, data.len() as u64);
+        buf.extend_from_slice(data);
+    }
+
+    fn pb_i64(buf: &mut Vec<u8>, field: u32, v: i64) {
+        pb_varint(buf, u64::from(field << 3));
+        pb_varint(buf, v as u64);
+    }
+
+    fn enc_value_info(name: &str, elem_type: i32, dims: &[i64]) -> Vec<u8> {
+        let mut shape = Vec::new();
+        for &d in dims {
+            let mut dim = Vec::new();
+            pb_i64(&mut dim, 1, d);
+            pb_bytes(&mut shape, 1, &dim);
+        }
+        let mut tensor_ty = Vec::new();
+        pb_i64(&mut tensor_ty, 1, i64::from(elem_type));
+        pb_bytes(&mut tensor_ty, 2, &shape);
+        let mut ty = Vec::new();
+        pb_bytes(&mut ty, 1, &tensor_ty);
+        let mut vi = Vec::new();
+        pb_bytes(&mut vi, 1, name.as_bytes());
+        pb_bytes(&mut vi, 2, &ty);
+        vi
+    }
+
+    fn enc_attr_i64(name: &str, val: i64) -> Vec<u8> {
+        let mut a = Vec::new();
+        pb_bytes(&mut a, 1, name.as_bytes());
+        pb_i64(&mut a, 3, val);
+        pb_i64(&mut a, 20, 2); // INT
+        a
+    }
+
+    fn build_split_model(
+        in_dims: &[i64],
+        out_specs: &[(&str, &[i64])],
+        num_outputs_attr: Option<i64>,
+    ) -> Vec<u8> {
+        let mut node = Vec::new();
+        pb_bytes(&mut node, 1, b"x");
+        for &(name, _) in out_specs {
+            pb_bytes(&mut node, 2, name.as_bytes());
+        }
+        pb_bytes(&mut node, 4, b"Split");
+        if let Some(v) = num_outputs_attr {
+            let attr = enc_attr_i64("num_outputs", v);
+            pb_bytes(&mut node, 5, &attr);
+        }
+
+        let mut graph = Vec::new();
+        pb_bytes(&mut graph, 1, &node);
+        pb_bytes(&mut graph, 2, b"split_test");
+        let inp = enc_value_info("x", 1, in_dims);
+        pb_bytes(&mut graph, 11, &inp);
+        for &(name, dims) in out_specs {
+            let out = enc_value_info(name, 1, dims);
+            pb_bytes(&mut graph, 12, &out);
+        }
+
+        let mut model = Vec::new();
+        pb_i64(&mut model, 1, 7);
+        pb_bytes(&mut model, 7, &graph);
+        model
+    }
+
+    #[test]
+    fn split_rejects_huge_and_invalid_num_outputs() {
+        for bad in [100_000_000_000_i64, i64::MAX, 0, -1, 2] {
+            let bytes = build_split_model(&[4], &[("y", &[4])], Some(bad));
+            let err = import_onnx_proto_bytes(&bytes)
+                .expect_err("invalid Split num_outputs must return Err");
+            assert!(
+                err.to_string().contains("num_outputs"),
+                "unexpected error for num_outputs={bad}: {err}"
+            );
+        }
+
+        // num_outputs < node.output.len() must also fail.
+        let bytes = build_split_model(&[4], &[("y0", &[2]), ("y1", &[2])], Some(1));
+        let err = import_onnx_proto_bytes(&bytes)
+            .expect_err("mismatched Split num_outputs < output count must fail");
+        assert!(
+            err.to_string().contains("does not match output count"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn split_accepts_matching_num_outputs_and_zero_axis_dim() {
+        // Single output control model matching the reproduction case.
+        let single = build_split_model(&[4], &[("y", &[4])], Some(1));
+        let module =
+            import_onnx_proto_bytes(&single).expect("valid single-output Split must succeed");
+        assert!(module.verify_strict().is_ok());
+
+        // Multi-output uneven split: [5] -> [3], [2].
+        let uneven = build_split_model(&[5], &[("y0", &[3]), ("y1", &[2])], Some(2));
+        let module = import_onnx_proto_bytes(&uneven).expect("valid uneven Split must succeed");
+        assert!(module.verify_strict().is_ok());
+
+        // Zero-length axis dimension: [0] with num_outputs=2 -> [0], [0].
+        let zero_dim = build_split_model(&[0], &[("y0", &[0]), ("y1", &[0])], Some(2));
+        let module = import_onnx_proto_bytes(&zero_dim).expect("zero axis_dim Split must succeed");
+        assert!(module.verify_strict().is_ok());
+    }
 }
