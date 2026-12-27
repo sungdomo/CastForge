@@ -15,7 +15,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any
 
-SUPPORTED_ABI_VERSION: int = 2
+SUPPORTED_ABI_VERSION: int = 1
 
 
 class CastForgeDType(IntEnum):
@@ -46,7 +46,7 @@ class TensorSpec:
     """Metadata describing an input or output tensor of an `InferenceSession`."""
 
     name: str
-    shape: Tuple[int, ...]
+    shape: tuple[int, ...]
     dtype: str
     dtype_code: int
     num_elements: int
@@ -63,7 +63,7 @@ class _CTensor(ctypes.Structure):
     ]
 
 
-_DTYPE_TO_STRUCT_FMT: Dict[int, str] = {
+_DTYPE_TO_STRUCT_FMT: dict[int, str] = {
     int(CastForgeDType.I1): "?",
     int(CastForgeDType.I8): "b",
     int(CastForgeDType.I16): "h",
@@ -79,7 +79,7 @@ _DTYPE_TO_STRUCT_FMT: Dict[int, str] = {
     int(CastForgeDType.INDEX): "q",
 }
 
-_DTYPE_TO_NP_NAME: Dict[int, str] = {
+_DTYPE_TO_NP_NAME: dict[int, str] = {
     int(CastForgeDType.I1): "bool",
     int(CastForgeDType.I8): "int8",
     int(CastForgeDType.I16): "int16",
@@ -95,7 +95,7 @@ _DTYPE_TO_NP_NAME: Dict[int, str] = {
     int(CastForgeDType.INDEX): "int64",
 }
 
-_NP_NAME_TO_DTYPE: Dict[str, int] = {
+_NP_NAME_TO_DTYPE: dict[str, int] = {
     "bool": int(CastForgeDType.I1),
     "int8": int(CastForgeDType.I8),
     "int16": int(CastForgeDType.I16),
@@ -111,7 +111,7 @@ _NP_NAME_TO_DTYPE: Dict[str, int] = {
 }
 
 
-def _import_numpy() -> Optional[Any]:
+def _import_numpy() -> Any | None:
     """Lazily import optional NumPy dependency without requiring it at install time."""
     try:
         return importlib.import_module("numpy")
@@ -119,7 +119,7 @@ def _import_numpy() -> Optional[Any]:
         return None
 
 
-def _dtype_from_format(fmt: str, itemsize: int) -> Optional[int]:
+def _dtype_from_format(fmt: str, itemsize: int) -> int | None:
     code = fmt.lstrip("@=<>!")
     if code == "?":
         return int(CastForgeDType.I1)
@@ -699,7 +699,7 @@ class InferenceSession:
         self._client = client if client is not None else CastForge(lib_path=lib_path)
         self._handle = ctypes.c_void_p()
 
-        cfg_dict: Dict[str, Any] = {}
+        cfg_dict: dict[str, Any] = {}
         if isinstance(config, TargetConfig):
             cfg_dict.update(config.to_dict())
         elif config is not None:
@@ -736,10 +736,10 @@ class InferenceSession:
         meta = self._fetch_metadata()
         self._function_name: str = str(meta.get("function", ""))
         self._execution_mode: str = str(meta.get("execution_mode", execution_mode))
-        self._inputs: Tuple[TensorSpec, ...] = tuple(
+        self._inputs: tuple[TensorSpec, ...] = tuple(
             self._parse_spec(item) for item in meta.get("inputs", [])
         )
-        self._outputs: Tuple[TensorSpec, ...] = tuple(
+        self._outputs: tuple[TensorSpec, ...] = tuple(
             self._parse_spec(item) for item in meta.get("outputs", [])
         )
 
@@ -754,7 +754,7 @@ class InferenceSession:
             byte_len=int(raw["byte_len"]),
         )
 
-    def _fetch_metadata(self) -> Dict[str, Any]:
+    def _fetch_metadata(self) -> dict[str, Any]:
         out_meta = ctypes.c_void_p()
         out_err = ctypes.c_void_p()
         try:
@@ -767,7 +767,7 @@ class InferenceSession:
                 err_msg = self._client._take_string(out_err)
                 raise CastForgeError(err_msg or f"castforge_session_metadata failed (rc={rc})")
             raw_json = self._client._take_string(out_meta)
-            parsed: Dict[str, Any] = json.loads(raw_json) if raw_json else {}
+            parsed: dict[str, Any] = json.loads(raw_json) if raw_json else {}
             return parsed
         finally:
             self._client._free_ptr(out_meta)
@@ -783,11 +783,11 @@ class InferenceSession:
         """Execution backend (`interpreter` or `compiled`)."""
         return self._execution_mode
 
-    def get_inputs(self) -> List[TensorSpec]:
+    def get_inputs(self) -> list[TensorSpec]:
         """Return metadata specs for all session input tensors."""
         return list(self._inputs)
 
-    def get_outputs(self) -> List[TensorSpec]:
+    def get_outputs(self) -> list[TensorSpec]:
         """Return metadata specs for all session output tensors."""
         return list(self._outputs)
 
@@ -805,9 +805,9 @@ class InferenceSession:
 
     def __exit__(
         self,
-        exc_type: Optional[Type[BaseException]],
-        exc_val: Optional[BaseException],
-        exc_tb: Optional[TracebackType],
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
     ) -> None:
         self.close()
 
@@ -819,11 +819,11 @@ class InferenceSession:
 
     def _resolve_input_sequence(
         self, inputs: Sequence[Any] | Mapping[str, Any] | None
-    ) -> List[Any]:
+    ) -> list[Any]:
         if inputs is None:
             return []
         if isinstance(inputs, Mapping):
-            ordered: List[Any] = []
+            ordered: list[Any] = []
             for spec in self._inputs:
                 stripped = spec.name.lstrip("%")
                 if spec.name in inputs:
@@ -842,8 +842,8 @@ class InferenceSession:
     def _prepare_input_tensor(
         value: Any,
         spec: TensorSpec,
-        np_mod: Optional[Any],
-        keepalive: List[Any],
+        np_mod: Any | None,
+        keepalive: list[Any],
     ) -> _CTensor:
         if np_mod is not None and isinstance(value, np_mod.ndarray):
             arr = np_mod.ascontiguousarray(value)
@@ -925,7 +925,7 @@ class InferenceSession:
         )
 
     @staticmethod
-    def _decode_output_tensor(tensor: _CTensor, np_mod: Optional[Any]) -> Any:
+    def _decode_output_tensor(tensor: _CTensor, np_mod: Any | None) -> Any:
         byte_len = int(tensor.byte_len)
         raw_bytes = ctypes.string_at(tensor.data, byte_len) if byte_len > 0 and tensor.data else b""
         rank = int(tensor.rank)
@@ -945,7 +945,7 @@ class InferenceSession:
             return mv_out.cast(fmt, shape=shape)
         return memoryview(buf)
 
-    def run(self, inputs: Sequence[Any] | Mapping[str, Any] | None = None) -> List[Any]:
+    def run(self, inputs: Sequence[Any] | Mapping[str, Any] | None = None) -> list[Any]:
         """Run inference on N-D NumPy arrays or Python buffer-protocol inputs."""
         if not self._handle.value:
             raise CastForgeError("InferenceSession is closed")
@@ -958,7 +958,7 @@ class InferenceSession:
             )
 
         np_mod = _import_numpy()
-        keepalive: List[Any] = []
+        keepalive: list[Any] = []
         c_inputs_list = [
             self._prepare_input_tensor(val, spec, np_mod, keepalive)
             for val, spec in zip(ordered_inputs, self._inputs)
@@ -986,7 +986,7 @@ class InferenceSession:
                 err_msg = self._client._take_string(out_err)
                 raise CastForgeError(err_msg or f"castforge_session_run failed (rc={rc})")
 
-            results: List[Any] = []
+            results: list[Any] = []
             for idx in range(int(out_count.value)):
                 results.append(self._decode_output_tensor(out_ptr[idx], np_mod))
             return results

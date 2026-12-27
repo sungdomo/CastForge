@@ -135,7 +135,7 @@ if loaded_lib != bundled_lib.resolve():
         f"Expected CastForge to load bundled {bundled_lib}, got {loaded_lib}"
     )
 
-assert cf.abi_version() == 2, f"Unexpected ABI version: {cf.abi_version()}"
+assert cf.abi_version() == 1, f"Unexpected ABI version: {cf.abi_version()}"
 ver = cf.version()
 assert ver, "CastForge version must be non-empty"
 

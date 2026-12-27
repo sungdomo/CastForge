@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 # Allow running directly from the repository without pre-installing the wheel.
 _PY_ROOT = Path(__file__).resolve().parents[1]
@@ -30,7 +30,7 @@ from castforge import (  # noqa: E402
 )
 
 
-def _try_import_numpy() -> Optional[Any]:
+def _try_import_numpy() -> Any | None:
     try:
         return importlib.import_module("numpy")
     except ImportError:

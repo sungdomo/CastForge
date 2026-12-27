@@ -9,7 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CASTFORGE_ABI_VERSION 2U
+#define CASTFORGE_ABI_VERSION 1U
 
 #define CASTFORGE_OK 0
 #define CASTFORGE_ERR 1

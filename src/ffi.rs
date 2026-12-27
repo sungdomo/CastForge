@@ -25,7 +25,7 @@ pub use session::{
 };
 
 /// ABI version exported by [`castforge_abi_version`] (matches `CASTFORGE_ABI_VERSION`).
-pub const CASTFORGE_ABI_VERSION: u32 = 2;
+pub const CASTFORGE_ABI_VERSION: u32 = 1;
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -53,7 +53,7 @@ struct CompileConfigOverrides {
     simd_isa: Option<String>,
 }
 
-/// Returns the C ABI version number (`2`).
+/// Returns the C ABI version number (`1`).
 pub extern "C" fn castforge_abi_version() -> u32 {
     CASTFORGE_ABI_VERSION
 }
@@ -983,7 +983,7 @@ mod tests {
 
     #[test]
     fn test_ffi_version_and_abi_version() {
-        assert_eq!(castforge_abi_version(), 2);
+        assert_eq!(castforge_abi_version(), 1);
         let ver_ptr = castforge_version();
         assert!(!ver_ptr.is_null());
         let ver = unsafe { CStr::from_ptr(ver_ptr) }
