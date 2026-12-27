@@ -536,6 +536,7 @@ fn lower_node(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
         "Tanh" | "Exp" | "Log" | "Sqrt" | "Rsqrt" | "Sigmoid" | "Sin" | "Cos" | "Abs" | "Neg" => {
             lower_unary(ctx, node, idx)
         }
+        "Reciprocal" => lower_reciprocal(ctx, node, idx),
         "Clip" => lower_clip(ctx, node, idx),
         "Gather" => lower_gather(ctx, node, idx),
         "Concat" => lower_concat(ctx, node, idx),
@@ -1654,6 +1655,21 @@ fn lower_unary(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<(
     Ok(())
 }
 
+fn lower_reciprocal(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let in0 = input_at(node, 0, "X")?;
+    let in0_ssa = ctx.ssa_of(in0)?;
+    let in0_ty = ctx.type_of(in0)?;
+    let one = ctx.emit_scalar_const(1.0, &in0_ty.dtype, &in0_ty.shape)?;
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.divide %{one}, %{in0_ssa} : {in0_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), in0_ty);
+    Ok(())
+}
+
 fn lower_clip(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
@@ -2125,6 +2141,9 @@ fn lower_conv(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     if pads.iter().any(|&p| p < 0) {
         bail!("ONNX Conv node {idx} has negative padding in {pads:?}");
     }
+    if !pads.len().is_multiple_of(2) {
+        bail!("ONNX Conv node {idx} has odd pads length {}", pads.len());
+    }
 
     let out_shape = if let Some(hint) = ctx.hint_types.get(out_orig) {
         hint.shape.clone()
@@ -2168,12 +2187,18 @@ fn lower_conv(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     } else {
         out_ssa.clone()
     };
+    let pad_rank = pads.len() / 2;
+    let mut hlo_pads = Vec::with_capacity(pads.len());
+    for s in 0..pad_rank {
+        hlo_pads.push(pads[s]);
+        hlo_pads.push(pads[s + pad_rank]);
+    }
     writeln!(
         ctx.mlir,
         "    %{conv_ssa} = stablehlo.convolution %{x_ssa}, %{w_ssa} \
          {{window_strides = [{}], padding = [{}]}} : ({x_ty}, {w_ty}) -> {out_ty}",
         fmt_i64_list(&strides),
-        fmt_i64_list(&pads)
+        fmt_i64_list(&hlo_pads)
     )?;
 
     if let Some(b_name) = bias_opt {

@@ -1176,3 +1176,571 @@ fn test_cli_binary_onnx_chain_export_and_list_targets() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+// ---------------------------------------------------------------------------
+// Minimal protobuf v3 wire reader helpers for inspecting exported .onnx bytes
+// ---------------------------------------------------------------------------
+
+struct DecodedNode {
+    op_type: String,
+    domain: String,
+    inputs: Vec<String>,
+    outputs: Vec<String>,
+    int_attrs: Vec<(String, i64)>,
+    ints_attrs: Vec<(String, Vec<i64>)>,
+}
+
+struct DecodedGraph {
+    nodes: Vec<DecodedNode>,
+    i64_inits: Vec<(String, Vec<i64>)>,
+    value_infos: Vec<String>,
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = buf[*pos];
+        *pos += 1;
+        val |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return val;
+        }
+        shift += 7;
+    }
+}
+
+fn skip_pb_field(buf: &[u8], pos: &mut usize, wire: u64) {
+    match wire {
+        0 => {
+            let _ = read_varint(buf, pos);
+        }
+        1 => *pos += 8,
+        2 => {
+            let len = read_varint(buf, pos) as usize;
+            *pos += len;
+        }
+        5 => *pos += 4,
+        other => panic!("unexpected wire type {other}"),
+    }
+}
+
+fn decode_pb_attr(buf: &[u8]) -> (String, Option<i64>, Vec<i64>) {
+    let mut pos = 0;
+    let mut name = String::new();
+    let mut i_val = None;
+    let mut ints = Vec::new();
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos);
+        let (field, wire) = (tag >> 3, tag & 7);
+        match (field, wire) {
+            (1, 2) => {
+                let len = read_varint(buf, &mut pos) as usize;
+                name = String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
+                pos += len;
+            }
+            (3, 0) => i_val = Some(read_varint(buf, &mut pos) as i64),
+            (8, 0) => ints.push(read_varint(buf, &mut pos) as i64),
+            (8, 2) => {
+                let len = read_varint(buf, &mut pos) as usize;
+                let end = pos + len;
+                while pos < end {
+                    ints.push(read_varint(buf, &mut pos) as i64);
+                }
+            }
+            _ => skip_pb_field(buf, &mut pos, wire),
+        }
+    }
+    (name, i_val, ints)
+}
+
+fn decode_pb_node(buf: &[u8]) -> DecodedNode {
+    let mut pos = 0;
+    let mut node = DecodedNode {
+        op_type: String::new(),
+        domain: String::new(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        int_attrs: Vec::new(),
+        ints_attrs: Vec::new(),
+    };
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos);
+        let (field, wire) = (tag >> 3, tag & 7);
+        match (field, wire) {
+            (1, 2) => {
+                let len = read_varint(buf, &mut pos) as usize;
+                node.inputs
+                    .push(String::from_utf8_lossy(&buf[pos..pos + len]).into_owned());
+                pos += len;
+            }
+            (2, 2) => {
+                let len = read_varint(buf, &mut pos) as usize;
+                node.outputs
+                    .push(String::from_utf8_lossy(&buf[pos..pos + len]).into_owned());
+                pos += len;
+            }
+            (4, 2) => {
+                let len = read_varint(buf, &mut pos) as usize;
+                node.op_type = String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
+                pos += len;
+            }
+            (5, 2) => {
+                let len = read_varint(buf, &mut pos) as usize;
+                let (aname, iv, ivs) = decode_pb_attr(&buf[pos..pos + len]);
+                if let Some(v) = iv {
+                    node.int_attrs.push((aname.clone(), v));
+                }
+                if !ivs.is_empty() {
+                    node.ints_attrs.push((aname, ivs));
+                }
+                pos += len;
+            }
+            (7, 2) => {
+                let len = read_varint(buf, &mut pos) as usize;
+                node.domain = String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
+                pos += len;
+            }
+            _ => skip_pb_field(buf, &mut pos, wire),
+        }
+    }
+    node
+}
+
+fn decode_pb_i64_tensor(buf: &[u8]) -> Option<(String, Vec<i64>)> {
+    let mut pos = 0;
+    let mut name = String::new();
+    let mut dtype = 0i64;
+    let mut raw: &[u8] = &[];
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos);
+        let (field, wire) = (tag >> 3, tag & 7);
+        match (field, wire) {
+            (2, 0) => dtype = read_varint(buf, &mut pos) as i64,
+            (8, 2) => {
+                let len = read_varint(buf, &mut pos) as usize;
+                name = String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
+                pos += len;
+            }
+            (9, 2) => {
+                let len = read_varint(buf, &mut pos) as usize;
+                raw = &buf[pos..pos + len];
+                pos += len;
+            }
+            _ => skip_pb_field(buf, &mut pos, wire),
+        }
+    }
+    if dtype == 7 {
+        let vals = raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| i64::from_le_bytes(c))
+            .collect();
+        Some((name, vals))
+    } else {
+        None
+    }
+}
+
+fn decode_pb_vi_name(buf: &[u8]) -> String {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos);
+        let (field, wire) = (tag >> 3, tag & 7);
+        if field == 1 && wire == 2 {
+            let len = read_varint(buf, &mut pos) as usize;
+            return String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
+        }
+        skip_pb_field(buf, &mut pos, wire);
+    }
+    String::new()
+}
+
+fn decode_exported_graph(model_bytes: &[u8]) -> DecodedGraph {
+    let mut pos = 0;
+    let mut graph_slice: &[u8] = &[];
+    while pos < model_bytes.len() {
+        let tag = read_varint(model_bytes, &mut pos);
+        let (field, wire) = (tag >> 3, tag & 7);
+        if field == 7 && wire == 2 {
+            let len = read_varint(model_bytes, &mut pos) as usize;
+            graph_slice = &model_bytes[pos..pos + len];
+            pos += len;
+        } else {
+            skip_pb_field(model_bytes, &mut pos, wire);
+        }
+    }
+    let mut gpos = 0;
+    let mut out = DecodedGraph {
+        nodes: Vec::new(),
+        i64_inits: Vec::new(),
+        value_infos: Vec::new(),
+    };
+    while gpos < graph_slice.len() {
+        let tag = read_varint(graph_slice, &mut gpos);
+        let (field, wire) = (tag >> 3, tag & 7);
+        match (field, wire) {
+            (1, 2) => {
+                let len = read_varint(graph_slice, &mut gpos) as usize;
+                out.nodes
+                    .push(decode_pb_node(&graph_slice[gpos..gpos + len]));
+                gpos += len;
+            }
+            (5, 2) => {
+                let len = read_varint(graph_slice, &mut gpos) as usize;
+                if let Some(init) = decode_pb_i64_tensor(&graph_slice[gpos..gpos + len]) {
+                    out.i64_inits.push(init);
+                }
+                gpos += len;
+            }
+            (13, 2) => {
+                let len = read_varint(graph_slice, &mut gpos) as usize;
+                out.value_infos
+                    .push(decode_pb_vi_name(&graph_slice[gpos..gpos + len]));
+                gpos += len;
+            }
+            _ => skip_pb_field(graph_slice, &mut gpos, wire),
+        }
+    }
+    out
+}
+
+#[test]
+fn test_export_broadcast_in_dim_standard_ops_roundtrip_and_numerics() {
+    // 1. Non-monotonic dims = [2, 0] -> Transpose + Reshape + Expand (no BroadcastInDim)
+    let mlir = r#"
+module @bc_perm_expand {
+  func.func @main(%x: tensor<3x2xf32>) -> tensor<2x2x3xf32> {
+    %y = stablehlo.broadcast_in_dim %x, dims = [2, 0] : (tensor<3x2xf32>) -> tensor<2x2x3xf32>
+    func.return %y : tensor<2x2x3xf32>
+  }
+}
+"#;
+    let orig_mod = parse_mlir(mlir).expect("parse bc_perm_expand");
+    let bytes = export_onnx_bytes(&orig_mod).expect("export bc_perm_expand");
+    let graph = decode_exported_graph(&bytes);
+    let ops: Vec<&str> = graph.nodes.iter().map(|n| n.op_type.as_str()).collect();
+    assert_eq!(ops, vec!["Transpose", "Reshape", "Expand"]);
+    assert!(graph.nodes.iter().all(|n| n.domain.is_empty()));
+    assert!(graph.nodes.iter().all(|n| n.op_type != "BroadcastInDim"));
+    assert_eq!(
+        graph.nodes[0].ints_attrs,
+        vec![("perm".to_string(), vec![1, 0])]
+    );
+    let reshape_shape = graph
+        .i64_inits
+        .iter()
+        .find(|(k, _)| k == &graph.nodes[1].inputs[1])
+        .expect("reshape shape init");
+    assert_eq!(reshape_shape.1, vec![2, 1, 3]);
+    let expand_shape = graph
+        .i64_inits
+        .iter()
+        .find(|(k, _)| k == &graph.nodes[2].inputs[1])
+        .expect("expand shape init");
+    assert_eq!(expand_shape.1, vec![2, 2, 3]);
+
+    // Roundtrip and verify exact numerical equivalence
+    let rt_mod = import_onnx_bytes(&bytes).expect("re-import bc_perm_expand");
+    assert!(rt_mod.verify_strict().is_ok());
+    let input = vec![1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let orig_out = castforge::codegen::evaluate_module(&orig_mod, std::slice::from_ref(&input))
+        .expect("eval orig");
+    let rt_out = castforge::codegen::evaluate_module(&rt_mod, &[input]).expect("eval roundtrip");
+    assert_eq!(orig_out[0], rt_out[0]);
+
+    // 2. Right-aligned broadcast dims = [1] -> Expand only
+    let right_mlir = r#"
+module @bc_right {
+  func.func @main(%x: tensor<4xf32>) -> tensor<2x4xf32> {
+    %y = stablehlo.broadcast_in_dim %x, dims = [1] : (tensor<4xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let right_bytes = export_onnx_bytes(&parse_mlir(right_mlir).expect("parse")).expect("export");
+    let right_graph = decode_exported_graph(&right_bytes);
+    let right_ops: Vec<&str> = right_graph
+        .nodes
+        .iter()
+        .map(|n| n.op_type.as_str())
+        .collect();
+    assert_eq!(right_ops, vec!["Expand"]);
+    assert!(import_onnx_bytes(&right_bytes).is_ok());
+
+    // 3. Non-right-aligned dims = [0] -> Reshape + Expand
+    let left_mlir = r#"
+module @bc_left {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2x4xf32> {
+    %y = stablehlo.broadcast_in_dim %x, dims = [0] : (tensor<2xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let left_bytes = export_onnx_bytes(&parse_mlir(left_mlir).expect("parse")).expect("export");
+    let left_graph = decode_exported_graph(&left_bytes);
+    let left_ops: Vec<&str> = left_graph
+        .nodes
+        .iter()
+        .map(|n| n.op_type.as_str())
+        .collect();
+    assert_eq!(left_ops, vec!["Reshape", "Expand"]);
+    assert!(import_onnx_bytes(&left_bytes).is_ok());
+
+    // 4. Identity broadcast dims = [0, 1] -> Identity
+    let id_mlir = r#"
+module @bc_id {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %y = stablehlo.broadcast_in_dim %x, dims = [0, 1] : (tensor<2x4xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let id_bytes = export_onnx_bytes(&parse_mlir(id_mlir).expect("parse")).expect("export");
+    let id_graph = decode_exported_graph(&id_bytes);
+    let id_ops: Vec<&str> = id_graph.nodes.iter().map(|n| n.op_type.as_str()).collect();
+    assert_eq!(id_ops, vec!["Identity"]);
+    assert!(import_onnx_bytes(&id_bytes).is_ok());
+
+    // 5. Dynamic output shape rejected explicitly
+    let dyn_mlir = r#"
+module @bc_dyn {
+  func.func @main(%x: tensor<4xf32>) -> tensor<?x4xf32> {
+    %y = stablehlo.broadcast_in_dim %x, dims = [1] : (tensor<4xf32>) -> tensor<?x4xf32>
+    func.return %y : tensor<?x4xf32>
+  }
+}
+"#;
+    let err = export_onnx_bytes(&parse_mlir(dyn_mlir).expect("parse"))
+        .expect_err("dynamic broadcast_in_dim must fail");
+    assert!(err.to_string().contains("dynamic output shape"));
+}
+
+#[test]
+fn test_export_rsqrt_sqrt_reciprocal_roundtrip_and_numerics() {
+    let mlir = r#"
+module @rsqrt_rt {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %y = stablehlo.rsqrt %x : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+    let orig_mod = parse_mlir(mlir).expect("parse rsqrt");
+    let bytes = export_onnx_bytes(&orig_mod).expect("export rsqrt");
+    let graph = decode_exported_graph(&bytes);
+    let ops: Vec<&str> = graph.nodes.iter().map(|n| n.op_type.as_str()).collect();
+    assert_eq!(ops, vec!["Sqrt", "Reciprocal"]);
+    assert!(graph.nodes.iter().all(|n| n.op_type != "Rsqrt"));
+    let sqrt_out = &graph.nodes[0].outputs[0];
+    assert_eq!(&graph.nodes[1].inputs[0], sqrt_out);
+    assert!(graph.value_infos.contains(sqrt_out));
+
+    let rt_mod = import_onnx_bytes(&bytes).expect("import Sqrt + Reciprocal");
+    assert!(rt_mod.verify_strict().is_ok());
+    let input = vec![1.0_f32, 4.0, 9.0, 16.0];
+    let orig_out = castforge::codegen::evaluate_module(&orig_mod, std::slice::from_ref(&input))
+        .expect("eval orig rsqrt");
+    let rt_out =
+        castforge::codegen::evaluate_module(&rt_mod, &[input]).expect("eval roundtrip rsqrt");
+    for (a, b) in orig_out[0].iter().zip(rt_out[0].iter()) {
+        assert!((a - b).abs() < 1e-6, "mismatch: {a} vs {b}");
+    }
+}
+
+#[test]
+fn test_export_conv_padding_group_dilations_roundtrip_and_errors() {
+    // 1. Asymmetric padding [1, 2, 3, 4] -> ONNX pads [1, 3, 2, 4] and roundtrips back
+    let asym_mlir = r#"
+module @conv_asym {
+  func.func @main(%x: tensor<1x1x4x4xf32>, %w: tensor<1x1x3x3xf32>) -> tensor<1x1x5x9xf32> {
+    %y = stablehlo.convolution %x, %w {window_strides = [1, 1], padding = [1, 2, 3, 4]}
+      : (tensor<1x1x4x4xf32>, tensor<1x1x3x3xf32>) -> tensor<1x1x5x9xf32>
+    func.return %y : tensor<1x1x5x9xf32>
+  }
+}
+"#;
+    let asym_mod = parse_mlir(asym_mlir).expect("parse asym conv");
+    let asym_bytes = export_onnx_bytes(&asym_mod).expect("export asym conv");
+    let asym_graph = decode_exported_graph(&asym_bytes);
+    assert_eq!(asym_graph.nodes.len(), 1);
+    assert_eq!(asym_graph.nodes[0].op_type, "Conv");
+    let pads_attr = asym_graph.nodes[0]
+        .ints_attrs
+        .iter()
+        .find(|(k, _)| k == "pads")
+        .expect("pads attr");
+    assert_eq!(pads_attr.1, vec![1, 3, 2, 4]);
+
+    // Re-importing ONNX pads [1, 3, 2, 4] restores StableHLO per-axis padding [1, 2, 3, 4]
+    let rt_mod = import_onnx_bytes(&asym_bytes).expect("re-import asym conv");
+    assert!(rt_mod.verify_strict().is_ok());
+    let rt_mlir = print_mlir(&rt_mod);
+    assert!(
+        rt_mlir.contains("padding = array<i64: 1, 2, 3, 4>"),
+        "expected per-axis padding [1, 2, 3, 4] in roundtrip MLIR:\n{rt_mlir}"
+    );
+
+    // 2. Grouped + dilated convolution exports group and dilations
+    let gd_mlir = r#"
+module @conv_gd {
+  func.func @main(%x: tensor<1x4x6x6xf32>, %w: tensor<4x2x3x3xf32>) -> tensor<1x4x5x9xf32> {
+    %y = stablehlo.convolution(%x, %w)
+      window = {stride = [1, 1], pad = [[1, 2], [3, 4]], rhs_dilate = [2, 3]}
+      {feature_group_count = 2 : i64}
+      : (tensor<1x4x6x6xf32>, tensor<4x2x3x3xf32>) -> tensor<1x4x5x9xf32>
+    func.return %y : tensor<1x4x5x9xf32>
+  }
+}
+"#;
+    let gd_bytes = export_onnx_bytes(&parse_mlir(gd_mlir).expect("parse gd")).expect("export gd");
+    let gd_graph = decode_exported_graph(&gd_bytes);
+    assert_eq!(
+        gd_graph.nodes[0]
+            .int_attrs
+            .iter()
+            .find(|(k, _)| k == "group"),
+        Some(&("group".to_string(), 2))
+    );
+    assert_eq!(
+        gd_graph.nodes[0]
+            .ints_attrs
+            .iter()
+            .find(|(k, _)| k == "dilations"),
+        Some(&("dilations".to_string(), vec![2, 3]))
+    );
+    assert_eq!(
+        gd_graph.nodes[0]
+            .ints_attrs
+            .iter()
+            .find(|(k, _)| k == "pads"),
+        Some(&("pads".to_string(), vec![1, 3, 2, 4]))
+    );
+
+    // 3. Unsupported lhs_dilation > 1 and batch_group_count > 1 return errors
+    let bad_lhs = r#"
+module @conv_bad_lhs {
+  func.func @main(%x: tensor<1x2x4x4xf32>, %w: tensor<2x2x3x3xf32>) -> tensor<1x2x5x5xf32> {
+    %y = stablehlo.convolution(%x, %w)
+      window = {stride = [1, 1], pad = [[0, 0], [0, 0]], lhs_dilate = [2, 1]}
+      : (tensor<1x2x4x4xf32>, tensor<2x2x3x3xf32>) -> tensor<1x2x5x5xf32>
+    func.return %y : tensor<1x2x5x5xf32>
+  }
+}
+"#;
+    assert!(
+        export_onnx_bytes(&parse_mlir(bad_lhs).expect("parse"))
+            .expect_err("lhs_dilation > 1 must fail")
+            .to_string()
+            .contains("lhs_dilation")
+    );
+
+    let bad_bg = r#"
+module @conv_bad_bg {
+  func.func @main(%x: tensor<2x2x4x4xf32>, %w: tensor<2x2x3x3xf32>) -> tensor<1x2x2x2xf32> {
+    %y = stablehlo.convolution(%x, %w)
+      {batch_group_count = 2 : i64}
+      : (tensor<2x2x4x4xf32>, tensor<2x2x3x3xf32>) -> tensor<1x2x2x2xf32>
+    func.return %y : tensor<1x2x2x2xf32>
+  }
+}
+"#;
+    assert!(
+        export_onnx_bytes(&parse_mlir(bad_bg).expect("parse"))
+            .expect_err("batch_group_count > 1 must fail")
+            .to_string()
+            .contains("batch_group_count")
+    );
+}
+
+#[test]
+fn test_export_gather_axis_from_start_index_map_and_errors() {
+    // 1. start_index_map = [1] -> ONNX Gather axis = 1
+    let mlir = r#"
+module @gather_axis1 {
+  func.func @main(%d: tensor<3x8xf32>, %i: tensor<2xi64>) -> tensor<3x2xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [0],
+      collapsed_slice_dims = [1],
+      start_index_map = [1],
+      index_vector_dim = 1,
+      slice_sizes = array<i64: 3, 1>
+      : (tensor<3x8xf32>, tensor<2xi64>) -> tensor<3x2xf32>
+    func.return %y : tensor<3x2xf32>
+  }
+}
+"#;
+    let bytes = export_onnx_bytes(&parse_mlir(mlir).expect("parse")).expect("export gather");
+    let graph = decode_exported_graph(&bytes);
+    assert_eq!(graph.nodes.len(), 1);
+    assert_eq!(graph.nodes[0].op_type, "Gather");
+    assert_eq!(graph.nodes[0].int_attrs, vec![("axis".to_string(), 1)]);
+
+    // 2. Multi-axis start_index_map returns actionable error
+    let multi = r#"
+module @gather_multi {
+  func.func @main(%d: tensor<3x8xf32>, %i: tensor<2x2xi64>) -> tensor<2xf32> {
+    %y = stablehlo.gather %d, %i,
+      start_index_map = [0, 1],
+      collapsed_slice_dims = [0, 1],
+      index_vector_dim = 1,
+      slice_sizes = array<i64: 1, 1>
+      : (tensor<3x8xf32>, tensor<2x2xi64>) -> tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#;
+    let err = export_onnx_bytes(&parse_mlir(multi).expect("parse"))
+        .expect_err("multi-axis start_index_map must fail");
+    assert!(err.to_string().contains("start_index_map"));
+
+    // 3. Out-of-bounds start_index_map axis returns error
+    let oob = r#"
+module @gather_oob {
+  func.func @main(%d: tensor<3x8xf32>, %i: tensor<2xi64>) -> tensor<3x2xf32> {
+    %y = stablehlo.gather %d, %i, start_index_map = [2]
+      : (tensor<3x8xf32>, tensor<2xi64>) -> tensor<3x2xf32>
+    func.return %y : tensor<3x2xf32>
+  }
+}
+"#;
+    let err = export_onnx_bytes(&parse_mlir(oob).expect("parse"))
+        .expect_err("out-of-bounds gather axis must fail");
+    assert!(err.to_string().contains("out of bounds"));
+
+    // 4. Mismatched offset_dims returns error
+    let bad_offset = r#"
+module @gather_bad_offset {
+  func.func @main(%d: tensor<3x8xf32>, %i: tensor<2xi64>) -> tensor<2x3xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [1],
+      collapsed_slice_dims = [1],
+      start_index_map = [1],
+      index_vector_dim = 1
+      : (tensor<3x8xf32>, tensor<2xi64>) -> tensor<2x3xf32>
+    func.return %y : tensor<2x3xf32>
+  }
+}
+"#;
+    let err = export_onnx_bytes(&parse_mlir(bad_offset).expect("parse"))
+        .expect_err("mismatched offset_dims must fail");
+    assert!(err.to_string().contains("offset_dims"));
+
+    // 5. Non-empty operand_batching_dims returns error
+    let bad_batch = r#"
+module @gather_batch {
+  func.func @main(%d: tensor<2x3x8xf32>, %i: tensor<2x4xi64>) -> tensor<2x4x8xf32> {
+    %y = stablehlo.gather %d, %i,
+      start_index_map = [1],
+      operand_batching_dims = [0],
+      start_indices_batching_dims = [0]
+      : (tensor<2x3x8xf32>, tensor<2x4xi64>) -> tensor<2x4x8xf32>
+    func.return %y : tensor<2x4x8xf32>
+  }
+}
+"#;
+    let err = export_onnx_bytes(&parse_mlir(bad_batch).expect("parse"))
+        .expect_err("operand_batching_dims must fail");
+    assert!(err.to_string().contains("operand_batching_dims"));
+}
