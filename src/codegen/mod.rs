@@ -11,6 +11,7 @@ pub mod eval;
 pub mod inspect;
 pub mod memory_plan;
 mod op_helpers;
+pub mod profiler;
 pub mod targets;
 
 pub use crate::ir::loops::{
@@ -53,7 +54,8 @@ pub use cost_model::{
 pub use eval::{
     BisectReport, BisectStep, NonFiniteKind, NumericMismatchDetail, NumericVerificationReport,
     bisect_module_snapshots, compare_output_tensors, compare_output_tensors_with_tol,
-    evaluate_function, evaluate_module, generate_synthetic_inputs, verify_module_numerics,
+    evaluate_function, evaluate_function_profiled, evaluate_module, evaluate_module_profiled,
+    generate_synthetic_inputs, verify_module_numerics,
 };
 pub use inspect::{
     FunctionSummary, ModuleInspectionReport, WeightTensorSummary, inspect_module,
@@ -71,6 +73,12 @@ pub(crate) use op_helpers::{
     qmatmul_params, reduce_non_trailing_index_expr, resolve_fused_loop_args, reverse_index_expr,
     slice_plan, transpose_nd_index_expr,
 };
+pub use profiler::{
+    OpProfileMeta, OpProfileRecord, OpProfiler, TraceSpan, finalize_op_profile_records,
+    format_op_profile_table, serialize_chrome_trace_json, trace_spans_from_records,
+    write_chrome_trace,
+};
+pub(crate) use profiler::{collect_module_profiled_ops, is_profiled_codegen_op};
 pub use targets::{
     CHeaderTranslator, NativeCompileOptions, NativeEmitFormat, SharedLibTranslator,
     compile_native_artifact, compile_shared_lib, emit_c_from_loop_ir, emit_c_header, emit_c_module,

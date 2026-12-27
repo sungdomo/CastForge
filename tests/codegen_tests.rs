@@ -2590,3 +2590,97 @@ fn test_viz_label_and_category_color_parity_across_renderers() {
     assert!(html.contains(".cat-constant { border-color: #f59e0b; background: #382509; }"));
     assert!(html.contains(".cat-shape { border-color: #a855f7; background: #2a1442; }"));
 }
+
+#[test]
+fn test_per_op_profiling_codegen_jit_and_eval_profiler() {
+    use castforge::codegen::{
+        CodegenTarget, OpProfiler, TargetConfig, evaluate_module_profiled, format_op_profile_table,
+        generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark,
+        serialize_chrome_trace_json, trace_spans_from_records,
+    };
+
+    let mlir = concat!(
+        "module @prof_test {\n",
+        "  func.func @forward(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>) -> tensor<4x4xf32> {\n",
+        "    %mm = stablehlo.dot_general %a, %b\n",
+        "      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>\n",
+        "    %out = stablehlo.add %mm, %a : tensor<4x4xf32>\n",
+        "    func.return %out : tensor<4x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let module = parse_mlir(mlir).expect("parse prof_test");
+
+    // Uninstrumented default emits zero profiler helpers
+    let plain_rust =
+        generate_code_with_config(&module, CodegenTarget::Rust, &TargetConfig::default())
+            .expect("plain rust");
+    let plain_c = generate_code_with_config(&module, CodegenTarget::C, &TargetConfig::default())
+        .expect("plain c");
+    assert!(!plain_rust.contains("castforge_prof_record"));
+    assert!(!plain_c.contains("castforge_prof_record"));
+
+    // Instrumented Rust & C99 JIT profiling
+    let prof_cfg = TargetConfig::default().with_profile_ops(true);
+    let prof_c =
+        generate_code_with_config(&module, CodegenTarget::C, &prof_cfg).expect("profiled c");
+    let posix_pos = prof_c
+        .find("#define _POSIX_C_SOURCE")
+        .expect("_POSIX_C_SOURCE defined in profiled C");
+    let first_include_pos = prof_c
+        .find("#include <")
+        .expect("at least one #include in profiled C");
+    assert!(
+        posix_pos < first_include_pos,
+        "_POSIX_C_SOURCE must appear before first #include <...>"
+    );
+    let pid = std::process::id();
+    let c_path = std::env::temp_dir().join(format!("castforge_prof_posix_order_{pid}.c"));
+    let obj_path = std::env::temp_dir().join(format!("castforge_prof_posix_order_{pid}.o"));
+    std::fs::write(&c_path, &prof_c).expect("write profiled C");
+    let cc_out = std::process::Command::new("cc")
+        .args([
+            "-std=c99",
+            "-Wall",
+            "-Werror",
+            "-c",
+            c_path.to_str().expect("c path"),
+            "-o",
+            obj_path.to_str().expect("obj path"),
+        ])
+        .output();
+    let _ = std::fs::remove_file(&c_path);
+    let _ = std::fs::remove_file(&obj_path);
+    if let Ok(out) = cc_out {
+        assert!(
+            out.status.success(),
+            "profiled C failed strict -std=c99 -Wall -Werror -c: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    for target in [CodegenTarget::Rust, CodegenTarget::C] {
+        let jit = jit_execute_and_benchmark(&module, target, &prof_cfg, 1, 4)
+            .expect("profiled jit benchmark");
+        assert!(jit.numerics_verified);
+        let recs = jit.op_profiles.as_deref().expect("op_profiles populated");
+        assert_eq!(recs.len(), 2);
+        assert!(recs.iter().all(|r| r.calls == 4));
+        let table = format_op_profile_table(recs, Some(jit.avg_latency_ns));
+        assert!(table.contains("stablehlo.dot_general"));
+        assert!(table.contains("stablehlo.add"));
+        let spans = trace_spans_from_records(recs, target.as_str());
+        let trace_json = serialize_chrome_trace_json(&spans, target.as_str()).expect("trace json");
+        assert!(trace_json.contains("\"traceEvents\""));
+    }
+
+    // Interpreter OpProfiler
+    let inputs = generate_synthetic_inputs(&module, None).expect("synth inputs");
+    let mut profiler = OpProfiler::new();
+    let outs = evaluate_module_profiled(&module, &inputs, &mut profiler).expect("profiled eval");
+    assert_eq!(outs.len(), 1);
+    let eval_recs = profiler.build_records();
+    assert_eq!(eval_recs.len(), 2);
+    assert!(eval_recs.iter().all(|r| r.calls == 1));
+    assert_eq!(profiler.trace_spans().len(), 2);
+}

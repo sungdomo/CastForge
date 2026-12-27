@@ -12,9 +12,10 @@ use super::c_composites::{
 use crate::codegen::{
     ConcatenateInput, DotGeneralPlan, GemmLoopOrder, Im2ColParams, MAX_INLINE_CONST_ELEMS,
     MatmulEpilogue, STACK_ARENA_MAX_ELEMS, SimdIsa, SlicePlan, TargetConfig,
-    broadcast_in_dim_index_expr, build_function_memory_plan, build_memory_plan, compute_strides,
-    concatenate_plan, conv2d_params, dot_general_plan, estimate_module_output_capacity,
-    format_c_f32, im2col_params, matmul_dims_ex, packed_rhs_index_expr, parse_matmul_epilogue,
+    broadcast_in_dim_index_expr, build_function_memory_plan, build_memory_plan,
+    collect_module_profiled_ops, compute_strides, concatenate_plan, conv2d_params,
+    dot_general_plan, estimate_module_output_capacity, format_c_f32, im2col_params,
+    is_profiled_codegen_op, matmul_dims_ex, packed_rhs_index_expr, parse_matmul_epilogue,
     reduce_non_trailing_index_expr, reverse_index_expr, sanitize_ident, scatter_update_kind,
     slice_plan, tensor_len, tensor_shape_dims, transpose_nd_index_expr, value_ident, write_c_f32,
 };
@@ -131,6 +132,11 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
             "/* Hardware Config: Tiled GEMM ({}x{}x{}), SIMD Width: {} lanes */",
             config.tile_m, config.tile_n, config.tile_k, config.simd_width
         )?;
+    }
+    if config.profile_ops {
+        writeln!(out, "#ifndef _POSIX_C_SOURCE")?;
+        writeln!(out, "#define _POSIX_C_SOURCE 200809L")?;
+        writeln!(out, "#endif")?;
     }
     if needs_stdlib {
         writeln!(
@@ -288,17 +294,91 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
         writeln!(out)?;
     }
 
+    if config.profile_ops {
+        let total_slots = collect_module_profiled_ops(module).len();
+        emit_c_profiler_prelude(&mut out, total_slots)?;
+    }
+
+    let mut prof_slot = 0usize;
     for fn_op_id in funcs {
-        emit_c_func(module, fn_op_id, base_cfg, &mut out)?;
+        emit_c_func(module, fn_op_id, base_cfg, &mut prof_slot, &mut out)?;
     }
 
     Ok(out)
+}
+
+fn emit_c_profiler_prelude(out: &mut String, num_slots: usize) -> Result<()> {
+    let arr_len = num_slots.max(1);
+    writeln!(out, "#include <stdio.h>")?;
+    writeln!(out, "#include <time.h>\n")?;
+    writeln!(out, "typedef struct {{")?;
+    writeln!(out, "    unsigned long long calls;")?;
+    writeln!(out, "    double total_ns;")?;
+    writeln!(out, "    double min_ns;")?;
+    writeln!(out, "}} castforge_op_prof_slot_t;\n")?;
+    writeln!(out, "static int castforge_op_prof_enabled = 0;")?;
+    writeln!(
+        out,
+        "static castforge_op_prof_slot_t castforge_op_prof_slots[{arr_len}];\n"
+    )?;
+    writeln!(
+        out,
+        "static inline void castforge_prof_reset(int enabled) {{"
+    )?;
+    writeln!(out, "    castforge_op_prof_enabled = enabled;")?;
+    writeln!(out, "    for (int i = 0; i < {num_slots}; ++i) {{")?;
+    writeln!(out, "        castforge_op_prof_slots[i].calls = 0;")?;
+    writeln!(out, "        castforge_op_prof_slots[i].total_ns = 0.0;")?;
+    writeln!(out, "        castforge_op_prof_slots[i].min_ns = 1e18;")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "}}\n")?;
+    writeln!(
+        out,
+        "static inline void castforge_prof_record(\
+         int idx, struct timespec t0, struct timespec t1) {{"
+    )?;
+    writeln!(out, "    if (castforge_op_prof_enabled) {{")?;
+    writeln!(
+        out,
+        "        double dt = (double)(t1.tv_sec - t0.tv_sec) * 1e9 + \
+         (double)(t1.tv_nsec - t0.tv_nsec);"
+    )?;
+    writeln!(
+        out,
+        "        castforge_op_prof_slot_t* s = &castforge_op_prof_slots[idx];"
+    )?;
+    writeln!(out, "        s->calls += 1;")?;
+    writeln!(out, "        s->total_ns += dt;")?;
+    writeln!(out, "        if (dt < s->min_ns) s->min_ns = dt;")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "}}\n")?;
+    writeln!(out, "static inline void castforge_prof_dump(void) {{")?;
+    writeln!(out, "    for (int i = 0; i < {num_slots}; ++i) {{")?;
+    writeln!(
+        out,
+        "        castforge_op_prof_slot_t* s = &castforge_op_prof_slots[i];"
+    )?;
+    writeln!(out, "        if (s->calls > 0) {{")?;
+    writeln!(
+        out,
+        "            double avg = s->total_ns / (double)s->calls;"
+    )?;
+    writeln!(
+        out,
+        "            printf(\"OP_PROF:%d:%llu:%.3f:%.3f:%.3f\\n\", \
+         i, s->calls, s->min_ns, avg, s->total_ns);"
+    )?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "}}\n")?;
+    Ok(())
 }
 
 fn emit_c_func(
     module: &Module,
     fn_op_id: OpId,
     config: &TargetConfig,
+    prof_slot: &mut usize,
     out: &mut String,
 ) -> Result<()> {
     let plan = build_function_memory_plan(module, fn_op_id);
@@ -347,6 +427,9 @@ fn emit_c_func(
         )?;
     }
     let mut heap_temps: Vec<String> = Vec::new();
+    if config.profile_ops {
+        writeln!(out, "    struct timespec __castforge_t0, __castforge_t1;")?;
+    }
     let expected_ret_len: Option<usize> = match fn_op.attributes.get("function_type") {
         Some(Attribute::Type(crate::ir::Type::Function { results, .. })) => results
             .first()
@@ -500,6 +583,15 @@ fn emit_c_func(
             writeln!(out, "    float {res_name}[{res_len}];")?;
         }
 
+        let active_prof_slot = if config.profile_ops && is_profiled_codegen_op(module, op) {
+            let slot = *prof_slot;
+            *prof_slot += 1;
+            writeln!(out, "    clock_gettime(CLOCK_MONOTONIC, &__castforge_t0);")?;
+            Some(slot)
+        } else {
+            None
+        };
+
         if op.is_op("stablehlo", "uniform_dequantize") {
             let src_val = op.operands[0];
             let src_len = tensor_len(module, src_val);
@@ -521,6 +613,13 @@ fn emit_c_func(
                 "        {res_name}[i] = ((float)((int32_t){src_name}[i] - {zp})) * {sc_s};"
             )?;
             writeln!(out, "    }}")?;
+            if let Some(slot) = active_prof_slot {
+                writeln!(out, "    clock_gettime(CLOCK_MONOTONIC, &__castforge_t1);")?;
+                writeln!(
+                    out,
+                    "    castforge_prof_record({slot}, __castforge_t0, __castforge_t1);"
+                )?;
+            }
             continue;
         }
 
@@ -577,6 +676,13 @@ fn emit_c_func(
                 .collect();
             call_args.push(res_name.clone());
             writeln!(out, "    {callee}({});", call_args.join(", "))?;
+            if let Some(slot) = active_prof_slot {
+                writeln!(out, "    clock_gettime(CLOCK_MONOTONIC, &__castforge_t1);")?;
+                writeln!(
+                    out,
+                    "    castforge_prof_record({slot}, __castforge_t0, __castforge_t1);"
+                )?;
+            }
             continue;
         }
 
@@ -590,6 +696,13 @@ fn emit_c_func(
             &mut counter,
             out,
         )?;
+        if let Some(slot) = active_prof_slot {
+            writeln!(out, "    clock_gettime(CLOCK_MONOTONIC, &__castforge_t1);")?;
+            writeln!(
+                out,
+                "    castforge_prof_record({slot}, __castforge_t0, __castforge_t1);"
+            )?;
+        }
     }
     for temp in heap_temps.iter().rev() {
         writeln!(out, "    free({temp});")?;

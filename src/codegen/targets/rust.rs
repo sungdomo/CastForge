@@ -8,9 +8,10 @@ use super::rust_composites::{
 use crate::codegen::{
     ConcatenateInput, DotGeneralPlan, GemmLoopOrder, Im2ColParams, MAX_INLINE_CONST_ELEMS,
     MatmulEpilogue, MemoryPlan, STACK_ARENA_MAX_ELEMS, SimdIsa, SlicePlan, TargetConfig,
-    broadcast_in_dim_index_expr, build_function_memory_plan, build_memory_plan, compute_strides,
-    concatenate_plan, conv2d_params, dot_general_plan, estimate_module_output_capacity,
-    format_rust_f32, im2col_params, matmul_dims_ex, packed_rhs_index_expr, parse_matmul_epilogue,
+    broadcast_in_dim_index_expr, build_function_memory_plan, build_memory_plan,
+    collect_module_profiled_ops, compute_strides, concatenate_plan, conv2d_params,
+    dot_general_plan, estimate_module_output_capacity, format_rust_f32, im2col_params,
+    is_profiled_codegen_op, matmul_dims_ex, packed_rhs_index_expr, parse_matmul_epilogue,
     reduce_non_trailing_index_expr, reverse_index_expr, sanitize_ident, scatter_update_kind,
     slice_plan, tensor_len, tensor_shape_dims, transpose_nd_index_expr, value_ident,
     write_rust_f32,
@@ -180,11 +181,92 @@ pub fn emit_rust_module_with_config(module: &Module, base_cfg: &TargetConfig) ->
         SimdIsa::Scalar => {}
     }
 
+    if config.profile_ops {
+        let total_slots = collect_module_profiled_ops(module).len();
+        emit_rust_profiler_prelude(&mut out, total_slots)?;
+    }
+
+    let mut prof_slot = 0usize;
     for fn_op_id in module.functions() {
-        emit_rust_func(module, fn_op_id, base_cfg, &mut out)?;
+        emit_rust_func(module, fn_op_id, base_cfg, &mut prof_slot, &mut out)?;
     }
 
     Ok(out)
+}
+
+fn emit_rust_profiler_prelude(out: &mut String, num_slots: usize) -> Result<()> {
+    writeln!(out, "struct CastforgeOpProfSlot {{")?;
+    writeln!(out, "    calls: u64,")?;
+    writeln!(out, "    total_ns: f64,")?;
+    writeln!(out, "    min_ns: f64,")?;
+    writeln!(out, "}}\n")?;
+    let arr_len = num_slots.max(1);
+    writeln!(out, "thread_local! {{")?;
+    writeln!(
+        out,
+        "    static CASTFORGE_OP_PROF_ENABLED: std::cell::Cell<bool> = \
+         const {{ std::cell::Cell::new(false) }};"
+    )?;
+    writeln!(
+        out,
+        "    static CASTFORGE_OP_PROF: std::cell::RefCell<[CastforgeOpProfSlot; {arr_len}]> = \
+         const {{ std::cell::RefCell::new([const {{ CastforgeOpProfSlot {{ \
+         calls: 0, total_ns: 0.0, min_ns: f64::MAX }} }}; {arr_len}]) }};"
+    )?;
+    writeln!(out, "}}\n")?;
+    writeln!(out, "pub fn castforge_prof_reset(enabled: bool) {{")?;
+    writeln!(
+        out,
+        "    CASTFORGE_OP_PROF_ENABLED.with(|e| e.set(enabled));"
+    )?;
+    writeln!(out, "    CASTFORGE_OP_PROF.with(|slots| {{")?;
+    writeln!(out, "        for s in slots.borrow_mut().iter_mut() {{")?;
+    writeln!(out, "            s.calls = 0;")?;
+    writeln!(out, "            s.total_ns = 0.0;")?;
+    writeln!(out, "            s.min_ns = f64::MAX;")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }});")?;
+    writeln!(out, "}}\n")?;
+    writeln!(out, "#[inline(always)]")?;
+    writeln!(
+        out,
+        "fn castforge_prof_record(idx: usize, elapsed_ns: f64) {{"
+    )?;
+    writeln!(out, "    if CASTFORGE_OP_PROF_ENABLED.with(|e| e.get()) {{")?;
+    writeln!(out, "        CASTFORGE_OP_PROF.with(|slots| {{")?;
+    writeln!(out, "            let mut slots = slots.borrow_mut();")?;
+    writeln!(out, "            let s = &mut slots[idx];")?;
+    writeln!(out, "            s.calls += 1;")?;
+    writeln!(out, "            s.total_ns += elapsed_ns;")?;
+    writeln!(
+        out,
+        "            if elapsed_ns < s.min_ns {{ s.min_ns = elapsed_ns; }}"
+    )?;
+    writeln!(out, "        }});")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "}}\n")?;
+    writeln!(out, "pub fn castforge_prof_dump() {{")?;
+    writeln!(out, "    CASTFORGE_OP_PROF.with(|slots| {{")?;
+    writeln!(out, "        let slots = slots.borrow();")?;
+    writeln!(
+        out,
+        "        for (idx, s) in slots.iter().take({num_slots}).enumerate() {{"
+    )?;
+    writeln!(out, "            if s.calls > 0 {{")?;
+    writeln!(
+        out,
+        "                let avg = s.total_ns / (s.calls as f64);"
+    )?;
+    writeln!(
+        out,
+        "                println!(\"OP_PROF:{{}}:{{}}:{{:.3}}:{{:.3}}:{{:.3}}\", \
+         idx, s.calls, s.min_ns, avg, s.total_ns);"
+    )?;
+    writeln!(out, "            }}")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }});")?;
+    writeln!(out, "}}\n")?;
+    Ok(())
 }
 
 pub(super) fn r_idx(
@@ -231,6 +313,7 @@ fn emit_rust_func(
     module: &Module,
     fn_op_id: OpId,
     config: &TargetConfig,
+    prof_slot: &mut usize,
     out: &mut String,
 ) -> Result<()> {
     let plan = build_function_memory_plan(module, fn_op_id);
@@ -403,6 +486,15 @@ fn emit_rust_func(
             continue;
         }
 
+        let active_prof_slot = if config.profile_ops && is_profiled_codegen_op(module, op) {
+            let slot = *prof_slot;
+            *prof_slot += 1;
+            writeln!(out, "    let __castforge_t0 = std::time::Instant::now();")?;
+            Some(slot)
+        } else {
+            None
+        };
+
         if op.is_op("stablehlo", "uniform_dequantize") {
             let src_val = op.operands[0];
             let src_name = value_ident(module, src_val, &mut names, &mut counter);
@@ -420,6 +512,13 @@ fn emit_rust_func(
                 "        {dst} = ({src_name}[i] as i32 - {zp}) as f32 * {sc_s};"
             )?;
             writeln!(out, "    }}")?;
+            if let Some(slot) = active_prof_slot {
+                writeln!(
+                    out,
+                    "    castforge_prof_record({slot}, \
+                     __castforge_t0.elapsed().as_secs_f64() * 1e9_f64);"
+                )?;
+            }
             continue;
         }
 
@@ -469,6 +568,13 @@ fn emit_rust_func(
                     call_args.join(", ")
                 )?;
             }
+            if let Some(slot) = active_prof_slot {
+                writeln!(
+                    out,
+                    "    castforge_prof_record({slot}, \
+                     __castforge_t0.elapsed().as_secs_f64() * 1e9_f64);"
+                )?;
+            }
             continue;
         }
 
@@ -483,6 +589,13 @@ fn emit_rust_func(
             &mut counter,
             out,
         )?;
+        if let Some(slot) = active_prof_slot {
+            writeln!(
+                out,
+                "    castforge_prof_record({slot}, \
+                 __castforge_t0.elapsed().as_secs_f64() * 1e9_f64);"
+            )?;
+        }
     }
 
     writeln!(out, "}}")?;

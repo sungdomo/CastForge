@@ -281,6 +281,7 @@ pub fn autotune_module(module: &Module, roofline: &HardwareRoofline) -> Autotune
                                         loop_skew: false,
                                         double_buffer: l1 >= 16,
                                         simd_isa: crate::codegen::SimdIsa::Scalar,
+                                        profile_ops: false,
                                     };
                                     let cand = score_candidate(
                                         &cfg,
@@ -1003,6 +1004,9 @@ pub struct JitBenchmarkResult {
     /// Formatted root-cause diagnostic when `numerics_verified` is `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_detail: Option<String>,
+    /// Optional per-operator runtime timings populated when `config.profile_ops` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_profiles: Option<Vec<crate::codegen::OpProfileRecord>>,
 }
 
 impl JitBenchmarkResult {
@@ -1439,6 +1443,7 @@ pub fn jit_execute_and_benchmark_with_options(
                 iters,
                 reps,
                 min_time_ns,
+                config.profile_ops,
             )?;
 
             let src_path = tmp_dir.join("kernel_bench.rs");
@@ -1477,6 +1482,7 @@ pub fn jit_execute_and_benchmark_with_options(
                 iters,
                 reps,
                 min_time_ns,
+                config.profile_ops,
             )?;
 
             let src_path = tmp_dir.join("kernel_bench.c");
@@ -1525,6 +1531,44 @@ pub fn jit_execute_and_benchmark_with_options(
 
     let rep_samples = read_samples_binary(&samples_path, reps)?;
     let outputs = read_outputs_binary(&outputs_path, ret_len)?;
+    let op_profiles = if config.profile_ops {
+        let prof_metas = crate::codegen::collect_module_profiled_ops(module);
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        let mut raw_op_profiles: Vec<crate::codegen::OpProfileRecord> = Vec::new();
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix("OP_PROF:") {
+                let parts: Vec<&str> = rest.split(':').collect();
+                if parts.len() >= 5
+                    && let (Ok(idx), Ok(calls), Ok(min_ns), Ok(avg_ns), Ok(total_ns)) = (
+                        parts[0].parse::<usize>(),
+                        parts[1].parse::<u64>(),
+                        parts[2].parse::<f64>(),
+                        parts[3].parse::<f64>(),
+                        parts[4].parse::<f64>(),
+                    )
+                    && let Some(meta) = prof_metas.get(idx)
+                {
+                    raw_op_profiles.push(crate::codegen::OpProfileRecord {
+                        op_index: meta.op_index,
+                        result_name: meta.result_name.clone(),
+                        op_name: meta.op_name.clone(),
+                        dialect: meta.dialect.clone(),
+                        shape: meta.shape.clone(),
+                        dtype: meta.dtype.clone(),
+                        calls,
+                        min_ns: min_ns.max(0.0),
+                        avg_ns: avg_ns.max(0.0),
+                        total_ns: total_ns.max(0.0),
+                        pct_total: 0.0,
+                    });
+                }
+            }
+        }
+        crate::codegen::finalize_op_profile_records(&mut raw_op_profiles);
+        Some(raw_op_profiles)
+    } else {
+        None
+    };
 
     let mut all_samples = Vec::new();
     let mut repetition_results = Vec::with_capacity(reps);
@@ -1594,6 +1638,7 @@ pub fn jit_execute_and_benchmark_with_options(
         rtol: options.rtol,
         worst_mismatch,
         failure_detail,
+        op_profiles,
     })
 }
 
@@ -1607,6 +1652,7 @@ fn emit_rust_bench_harness(
     iters: usize,
     reps: usize,
     min_time_ns: f64,
+    profile_ops: bool,
 ) -> Result<()> {
     writeln!(
         code,
@@ -1687,10 +1733,19 @@ fn emit_rust_bench_harness(
     )?;
     writeln!(code, "    let mut captured_out: Vec<f32> = Vec::new();")?;
     writeln!(code, "    let min_time_ns: f64 = {min_time_ns:.6}_f64;")?;
+    if profile_ops {
+        writeln!(code, "    castforge_prof_reset(false);")?;
+    }
     writeln!(code, "    for rep in 0..{reps}usize {{")?;
     writeln!(code, "        for _ in 0..{warm}usize {{")?;
     writeln!(code, "            std::hint::black_box({call_expr});")?;
     writeln!(code, "        }}")?;
+    if profile_ops {
+        writeln!(
+            code,
+            "        if rep == 0 {{ castforge_prof_reset(true); }}"
+        )?;
+    }
     writeln!(
         code,
         "        let mut samples: Vec<f64> = Vec::with_capacity({iters});"
@@ -1728,6 +1783,12 @@ fn emit_rust_bench_harness(
     writeln!(code, "                break;")?;
     writeln!(code, "            }}")?;
     writeln!(code, "        }}")?;
+    if profile_ops {
+        writeln!(code, "        if rep == 0 {{")?;
+        writeln!(code, "            castforge_prof_dump();")?;
+        writeln!(code, "            castforge_prof_reset(false);")?;
+        writeln!(code, "        }}")?;
+    }
     writeln!(
         code,
         "        if sample_w.write_all(&(samples.len() as u64).to_ne_bytes()).is_err() {{"
@@ -1790,6 +1851,7 @@ fn emit_c_bench_harness(
     iters: usize,
     reps: usize,
     min_time_ns: f64,
+    profile_ops: bool,
 ) -> Result<()> {
     writeln!(
         full_c,
@@ -1850,6 +1912,9 @@ fn emit_c_bench_harness(
         full_c,
         "    if (!samples) {{ fclose(sample_fp); return 1; }}"
     )?;
+    if profile_ops {
+        writeln!(full_c, "    castforge_prof_reset(0);")?;
+    }
     writeln!(
         full_c,
         "    for (size_t rep = 0; rep < (size_t){reps}u; ++rep) {{"
@@ -1860,6 +1925,9 @@ fn emit_c_bench_harness(
     )?;
     writeln!(full_c, "            {call_stmt}")?;
     writeln!(full_c, "        }}")?;
+    if profile_ops {
+        writeln!(full_c, "        if (rep == 0u) castforge_prof_reset(1);")?;
+    }
     writeln!(full_c, "        size_t count = 0;")?;
     writeln!(full_c, "        struct timespec rep_start;")?;
     writeln!(
@@ -1898,6 +1966,12 @@ fn emit_c_bench_harness(
          (min_time_ns <= 0.0 || elapsed_ns >= min_time_ns)) break;"
     )?;
     writeln!(full_c, "        }}")?;
+    if profile_ops {
+        writeln!(full_c, "        if (rep == 0u) {{")?;
+        writeln!(full_c, "            castforge_prof_dump();")?;
+        writeln!(full_c, "            castforge_prof_reset(0);")?;
+        writeln!(full_c, "        }}")?;
+    }
     writeln!(full_c, "        uint64_t n64 = (uint64_t)count;")?;
     writeln!(
         full_c,
@@ -2217,6 +2291,7 @@ mod tests {
             rtol: 0.0,
             worst_mismatch: None,
             failure_detail: None,
+            op_profiles: None,
         }
     }
 

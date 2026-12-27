@@ -345,13 +345,37 @@ pub fn evaluate_module(module: &Module, inputs: &[Vec<f32>]) -> Result<Vec<Vec<f
     evaluate_function(module, fn_op_id, inputs)
 }
 
+/// Evaluates the first `func.func` in `module` while recording per-operator timings in `profiler`.
+pub fn evaluate_module_profiled(
+    module: &Module,
+    inputs: &[Vec<f32>],
+    profiler: &mut crate::codegen::OpProfiler,
+) -> Result<Vec<Vec<f32>>> {
+    let fns = module.functions();
+    let fn_op_id = *fns
+        .first()
+        .ok_or_else(|| anyhow!("No func.func in module"))?;
+    evaluate_function_profiled(module, fn_op_id, inputs, profiler)
+}
+
 /// Evaluates a specific `func.func` operation in `module`.
 pub fn evaluate_function(
     module: &Module,
     fn_op_id: OpId,
     inputs: &[Vec<f32>],
 ) -> Result<Vec<Vec<f32>>> {
-    evaluate_function_inner(module, fn_op_id, inputs, 0)
+    evaluate_function_inner(module, fn_op_id, inputs, 0, None)
+}
+
+/// Evaluates a specific `func.func` operation in `module`, recording per-operator wall-clock
+/// timings, execution counts, and start timestamps into `profiler`.
+pub fn evaluate_function_profiled(
+    module: &Module,
+    fn_op_id: OpId,
+    inputs: &[Vec<f32>],
+    profiler: &mut crate::codegen::OpProfiler,
+) -> Result<Vec<Vec<f32>>> {
+    evaluate_function_inner(module, fn_op_id, inputs, 0, Some(profiler))
 }
 
 fn evaluate_function_inner(
@@ -359,6 +383,7 @@ fn evaluate_function_inner(
     fn_op_id: OpId,
     inputs: &[Vec<f32>],
     depth: usize,
+    profiler: Option<&mut crate::codegen::OpProfiler>,
 ) -> Result<Vec<Vec<f32>>> {
     let fn_op = &module.ops[fn_op_id];
     let reg_id = fn_op.regions[0];
@@ -375,7 +400,9 @@ fn evaluate_function_inner(
 
     let mut env: HashMap<ValueId, Vec<f32>> = HashMap::new();
     let mut q_env: HashMap<ValueId, Vec<i8>> = HashMap::new();
-    evaluate_region(module, reg_id, inputs, &mut env, &mut q_env, depth)
+    evaluate_region(
+        module, reg_id, inputs, &mut env, &mut q_env, depth, profiler,
+    )
 }
 
 fn format_value_name(module: &Module, vid: ValueId) -> String {
@@ -392,6 +419,7 @@ fn evaluate_region(
     env: &mut HashMap<ValueId, Vec<f32>>,
     q_env: &mut HashMap<ValueId, Vec<i8>>,
     depth: usize,
+    mut profiler: Option<&mut crate::codegen::OpProfiler>,
 ) -> Result<Vec<Vec<f32>>> {
     let blk_id = module.regions[reg_id].blocks[0];
     let block = &module.blocks[blk_id];
@@ -434,7 +462,15 @@ fn evaluate_region(
                 .collect::<Result<Vec<_>>>()?;
             let mut terminated = false;
             for _step in 0..MAX_WHILE_ITERS {
-                let cond_out = evaluate_region(module, cond_reg, &state, env, q_env, depth)?;
+                let cond_out = evaluate_region(
+                    module,
+                    cond_reg,
+                    &state,
+                    env,
+                    q_env,
+                    depth,
+                    profiler.as_deref_mut(),
+                )?;
                 let keep_going = cond_out
                     .first()
                     .and_then(|v| v.first())
@@ -443,7 +479,15 @@ fn evaluate_region(
                     terminated = true;
                     break;
                 }
-                state = evaluate_region(module, body_reg, &state, env, q_env, depth)?;
+                state = evaluate_region(
+                    module,
+                    body_reg,
+                    &state,
+                    env,
+                    q_env,
+                    depth,
+                    profiler.as_deref_mut(),
+                )?;
             }
             if !terminated {
                 bail!("stablehlo.while exceeded maximum iteration limit ({MAX_WHILE_ITERS})");
@@ -464,8 +508,15 @@ fn evaluate_region(
             } else {
                 (idx_val.round() as usize).min(op.regions.len() - 1)
             };
-            let branch_outs =
-                evaluate_region(module, op.regions[branch_idx], &[], env, q_env, depth)?;
+            let branch_outs = evaluate_region(
+                module,
+                op.regions[branch_idx],
+                &[],
+                env,
+                q_env,
+                depth,
+                profiler.as_deref_mut(),
+            )?;
             for (&res_id, vec_val) in op.results.iter().zip(branch_outs) {
                 env.insert(res_id, vec_val);
             }
@@ -496,7 +547,13 @@ fn evaluate_region(
                     .iter()
                     .map(|&v| env.get(&v).cloned().unwrap_or_default())
                     .collect();
-                let call_outs = evaluate_function_inner(module, callee_id, &call_args, depth + 1)?;
+                let call_outs = evaluate_function_inner(
+                    module,
+                    callee_id,
+                    &call_args,
+                    depth + 1,
+                    profiler.as_deref_mut(),
+                )?;
                 for (&res_id, out_vec) in op.results.iter().zip(call_outs) {
                     env.insert(res_id, out_vec);
                 }
@@ -570,6 +627,7 @@ fn evaluate_region(
         }
 
         if op.is_op("stablehlo", "uniform_dequantize") {
+            let t0 = profiler.as_ref().map(|_| std::time::Instant::now());
             let src_val = op.operands[0];
             let (scale, zp) = match module.values[src_val].ty.as_tensor().map(|t| &t.dtype) {
                 Some(DType::QuantUniform {
@@ -586,10 +644,19 @@ fn evaluate_region(
                 .map(|q| (q as i32 - zp as i32) as f32 * scale)
                 .collect();
             env.insert(res_val, deq);
+            if let (Some(prof), Some(start)) = (profiler.as_deref_mut(), t0) {
+                prof.record(module, op_id, start, start.elapsed().as_secs_f64() * 1e9);
+            }
             continue;
         }
 
-        eval_stablehlo_op(module, op_id, res_val, res_len, env)?;
+        if let Some(prof) = profiler.as_deref_mut() {
+            let t0 = std::time::Instant::now();
+            eval_stablehlo_op(module, op_id, res_val, res_len, env)?;
+            prof.record(module, op_id, t0, t0.elapsed().as_secs_f64() * 1e9);
+        } else {
+            eval_stablehlo_op(module, op_id, res_val, res_len, env)?;
+        }
     }
 
     Ok(Vec::new())

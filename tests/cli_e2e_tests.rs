@@ -3381,3 +3381,242 @@ fn test_cli_bench_percentiles_controls_inputs_csv_and_verify_flags() {
     let _ = fs::remove_file(&npy_a_path);
     let _ = fs::remove_file(&st_b_path);
 }
+
+fn validate_chrome_trace_file(path: &std::path::Path) -> Vec<serde_json::Value> {
+    let raw = fs::read_to_string(path).expect("read chrome trace json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("parse chrome trace json");
+    let events = doc
+        .get("traceEvents")
+        .and_then(|v| v.as_array())
+        .expect("traceEvents array")
+        .clone();
+    assert!(!events.is_empty(), "expected non-empty traceEvents");
+    for ev in &events {
+        assert!(ev.get("name").and_then(|v| v.as_str()).is_some());
+        assert!(ev.get("cat").and_then(|v| v.as_str()).is_some());
+        assert_eq!(ev.get("ph").and_then(|v| v.as_str()), Some("X"));
+        assert!(ev.get("ts").and_then(|v| v.as_f64()).is_some());
+        assert!(ev.get("dur").and_then(|v| v.as_f64()).is_some());
+        assert!(ev.get("pid").and_then(|v| v.as_i64()).is_some());
+        assert!(ev.get("tid").and_then(|v| v.as_i64()).is_some());
+        let args = ev.get("args").and_then(|v| v.as_object()).expect("args");
+        assert!(args.contains_key("result"));
+        assert!(args.contains_key("shape"));
+        assert!(args.contains_key("dtype"));
+        assert!(args.contains_key("calls"));
+    }
+    events
+}
+
+#[test]
+fn test_cli_bench_profile_ops_rust_and_c_with_trace_and_json() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    for target in ["rust", "c"] {
+        // 1. Text mode with --profile-ops and --trace-out
+        let trace_path = unique_tmp_path(&format!("bench_{target}"), "json");
+        let trace_s = trace_path.to_str().expect("trace path utf8");
+        let out = run_cli(
+            &[
+                "bench",
+                llama_s,
+                "--target",
+                target,
+                "--iters",
+                "4",
+                "--warmup",
+                "1",
+                "--profile-ops",
+                "--trace-out",
+                trace_s,
+            ],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "bench {target} --profile-ops failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Numerics Verified: PASSED"));
+        assert!(stdout.contains("=== Per-Operator Runtime Profile ==="));
+        assert!(stdout.contains("Whole Function (avg):"));
+        assert!(stdout.contains("stablehlo.dot_general"));
+        let events = validate_chrome_trace_file(&trace_path);
+        assert!(events.len() >= 10);
+        let _ = fs::remove_file(&trace_path);
+
+        // 2. JSON mode with --trace-out alone (implicitly enables --profile-ops)
+        let trace_json_path = unique_tmp_path(&format!("bench_{target}_implicit"), "json");
+        let trace_json_s = trace_json_path.to_str().expect("trace json path utf8");
+        let json_out = run_cli(
+            &[
+                "bench",
+                llama_s,
+                "--target",
+                target,
+                "--iters",
+                "3",
+                "--warmup",
+                "1",
+                "--json",
+                "--trace-out",
+                trace_json_s,
+            ],
+            None,
+        );
+        assert!(
+            json_out.status.success(),
+            "bench {target} --json --trace-out failed: {}",
+            String::from_utf8_lossy(&json_out.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&json_out.stdout).expect("parse bench json");
+        assert_eq!(parsed["numerics_verified"], true);
+        let op_profiles = parsed["op_profiles"]
+            .as_array()
+            .expect("op_profiles array in bench json");
+        assert!(!op_profiles.is_empty());
+        assert_eq!(op_profiles[0]["calls"], 3);
+        let _ = validate_chrome_trace_file(&trace_json_path);
+        let _ = fs::remove_file(&trace_json_path);
+    }
+
+    // 3. Default bench without --profile-ops omits op_profiles and profile table
+    let default_json = run_cli(
+        &[
+            "bench", llama_s, "--target", "rust", "--iters", "2", "--warmup", "1", "--json",
+        ],
+        None,
+    );
+    assert!(default_json.status.success());
+    let parsed_def: serde_json::Value =
+        serde_json::from_slice(&default_json.stdout).expect("parse default bench json");
+    assert!(parsed_def.get("op_profiles").is_none());
+    assert!(parsed_def["config"].get("profile_ops").is_none());
+}
+
+#[test]
+fn test_cli_run_profile_ops_straight_line_while_and_case() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    // 1. Straight-line model with --profile-ops, --trace-out, and --json
+    let trace_path = unique_tmp_path("run_llama", "json");
+    let trace_s = trace_path.to_str().expect("trace path utf8");
+    let run_json = run_cli(
+        &[
+            "run",
+            llama_s,
+            "--profile-ops",
+            "--trace-out",
+            trace_s,
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        run_json.status.success(),
+        "run --profile-ops --json failed: {}",
+        String::from_utf8_lossy(&run_json.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&run_json.stdout).expect("parse run json");
+    assert!(parsed.get("outputs").is_some());
+    let ops = parsed["op_profiles"]
+        .as_array()
+        .expect("op_profiles array in run json");
+    assert!(!ops.is_empty());
+    let _ = validate_chrome_trace_file(&trace_path);
+    let _ = fs::remove_file(&trace_path);
+
+    // 2. Default run without --profile-ops omits op_profiles
+    let def_run = run_cli(&["run", llama_s, "--json"], None);
+    assert!(def_run.status.success());
+    let def_parsed: serde_json::Value =
+        serde_json::from_slice(&def_run.stdout).expect("parse default run json");
+    assert!(def_parsed.get("op_profiles").is_none());
+
+    // 3. Model with stablehlo.while loop: loop body ops aggregate across iterations
+    let while_mlir = concat!(
+        "module @while_prof {\n",
+        "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %w = stablehlo.while %x : (tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    ^bb0(%arg0: tensor<4xf32>):\n",
+        "      %lim = stablehlo.constant dense<3.0> : tensor<4xf32>\n",
+        "      %cond = stablehlo.compare %arg0, %lim, LT\n",
+        "        : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>\n",
+        "      stablehlo.return %cond : tensor<4xi1>\n",
+        "    } {\n",
+        "    ^bb0(%arg1: tensor<4xf32>):\n",
+        "      %one = stablehlo.constant dense<1.0> : tensor<4xf32>\n",
+        "      %next = stablehlo.add %arg1, %one : tensor<4xf32>\n",
+        "      stablehlo.return %next : tensor<4xf32>\n",
+        "    }\n",
+        "    func.return %w : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let while_trace = unique_tmp_path("run_while", "json");
+    let while_trace_s = while_trace.to_str().expect("while trace path");
+    let while_out = run_cli(
+        &[
+            "run",
+            "--inputs",
+            "0.0,0.0,0.0,0.0",
+            "--profile-ops",
+            "--trace-out",
+            while_trace_s,
+            "--json",
+        ],
+        Some(while_mlir),
+    );
+    assert!(
+        while_out.status.success(),
+        "run while --profile-ops failed: {}",
+        String::from_utf8_lossy(&while_out.stderr)
+    );
+    let while_json: serde_json::Value =
+        serde_json::from_slice(&while_out.stdout).expect("parse while json");
+    let while_ops = while_json["op_profiles"]
+        .as_array()
+        .expect("while op_profiles");
+    let add_rec = while_ops
+        .iter()
+        .find(|r| r["op_name"] == "stablehlo.add")
+        .expect("stablehlo.add record inside while body");
+    assert_eq!(add_rec["calls"], 3, "expected 3 while loop iterations");
+    let while_events = validate_chrome_trace_file(&while_trace);
+    assert!(while_events.len() >= 7);
+    let _ = fs::remove_file(&while_trace);
+
+    // 4. Model with stablehlo.case: taken branch ops are profiled
+    let case_mlir = concat!(
+        "module @case_prof {\n",
+        "  func.func @main(%idx: tensor<1xf32>, %x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %c = stablehlo.case %idx : (tensor<1xf32>) -> tensor<4xf32> {\n",
+        "      %a = stablehlo.add %x, %x : tensor<4xf32>\n",
+        "      stablehlo.return %a : tensor<4xf32>\n",
+        "    } {\n",
+        "      %m = stablehlo.multiply %x, %x : tensor<4xf32>\n",
+        "      stablehlo.return %m : tensor<4xf32>\n",
+        "    }\n",
+        "    func.return %c : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let case_out = run_cli(
+        &["run", "--inputs", "1.0;2.0,3.0,4.0,5.0", "--profile-ops"],
+        Some(case_mlir),
+    );
+    assert!(
+        case_out.status.success(),
+        "run case --profile-ops failed: {}",
+        String::from_utf8_lossy(&case_out.stderr)
+    );
+    let case_stdout = String::from_utf8_lossy(&case_out.stdout);
+    assert!(case_stdout.contains("=== Per-Operator Runtime Profile ==="));
+    assert!(case_stdout.contains("stablehlo.multiply"));
+    assert!(!case_stdout.contains("stablehlo.add"));
+}
