@@ -89,13 +89,30 @@
   .workspace {
     flex: 1;
     display: grid;
-    grid-template-columns: minmax(220px, 270px) minmax(0, 1fr) minmax(320px, 460px);
+    grid-template-columns:
+      clamp(180px, 18vw, 250px)
+      minmax(420px, 1fr)
+      clamp(280px, 27vw, 420px);
     min-height: 0;
   }
   .workspace.single-frame {
-    grid-template-columns: minmax(0, 1fr) minmax(320px, 480px);
+    grid-template-columns:
+      minmax(420px, 1fr)
+      clamp(280px, 30vw, 440px);
   }
   .single-frame .sidebar {
+    display: none;
+  }
+  .sidebar-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .sidebar-toggle-btn {
+    display: none;
+  }
+  .compact-tabs {
     display: none;
   }
   .sidebar {
@@ -340,6 +357,19 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
+    min-width: 0;
+  }
+  .mlir-section {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+  }
+  .inspector-section {
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
     min-width: 0;
   }
   .pane-header {
@@ -692,31 +722,149 @@
   }
   @media (max-width: 1024px) {
     body {
-      height: auto;
-      min-height: 100vh;
-      overflow-y: auto;
-      overflow-x: hidden;
+      height: 100vh;
+      height: 100dvh;
+      overflow: hidden;
+    }
+    header {
+      flex-shrink: 0;
+      padding: 10px 14px;
     }
     .workspace,
     .workspace.single-frame {
       display: flex;
       flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
     }
     .sidebar {
-      max-height: 220px;
+      flex-shrink: 0;
       border-right: none;
       border-bottom: 1px solid var(--border);
+      padding: 8px 12px;
+      overflow: hidden;
+    }
+    .workspace.single-frame .sidebar {
+      display: none;
+    }
+    .sidebar.collapsed .sidebar-header {
+      padding-bottom: 0;
+      margin-bottom: 0;
+      border-bottom: none;
+    }
+    .sidebar.collapsed #sidebarList {
+      display: none;
+    }
+    #sidebarList {
+      max-height: 180px;
+      overflow-y: auto;
+    }
+    .sidebar-toggle-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .compact-tabs {
+      display: flex;
+      align-items: stretch;
+      gap: 4px;
+      padding: 6px 12px;
+      background: #020617;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .compact-tab {
+      flex: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-interactive);
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+      min-width: 0;
+    }
+    .compact-tab:hover {
+      color: var(--text);
+      border-color: var(--accent);
+    }
+    .compact-tab:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+    .compact-tab[aria-selected="true"] {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.18);
+      color: var(--text);
+    }
+    .compact-tab.has-selection {
+      color: var(--text);
+    }
+    .tab-badge {
+      display: inline-block;
+      max-width: 110px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid rgba(56, 189, 248, 0.65);
+      background: rgba(56, 189, 248, 0.2);
+      color: #bae6fd;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 10px;
+      font-weight: 600;
+    }
+    .tab-badge[hidden] {
+      display: none;
     }
     .canvas-pane {
-      min-height: 320px;
-      overflow: visible;
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      padding: 14px 16px 24px;
     }
     .code-pane {
+      flex: 1;
+      min-height: 0;
       border-left: none;
-      border-top: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .workspace[data-active-pane="graph"] .code-pane {
+      display: none;
+    }
+    .workspace[data-active-pane="mlir"] .canvas-pane,
+    .workspace[data-active-pane="mlir"] .inspector-section {
+      display: none;
+    }
+    .workspace[data-active-pane="mlir"] .mlir-section {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+    }
+    .workspace[data-active-pane="inspector"] .canvas-pane,
+    .workspace[data-active-pane="inspector"] .mlir-section {
+      display: none;
+    }
+    .workspace[data-active-pane="inspector"] .inspector-section {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
     }
     pre {
-      max-height: 360px;
+      min-height: 0;
+      max-height: none;
+    }
+    .inspector {
+      flex: 1;
+      min-height: 0;
+      max-height: none;
     }
   }
 </style>
@@ -730,18 +878,59 @@
     <button id="nextBtn" type="button">Next Pass &#8594;</button>
   </div>
 </header>
-<div class="workspace" id="workspace">
-  <nav class="sidebar" id="sidebar" aria-label="Pass timeline">
+<div class="workspace" id="workspace" data-active-pane="graph">
+  <nav class="sidebar collapsed" id="sidebar" aria-label="Pass timeline">
     <div class="sidebar-header">
       <h2 class="sidebar-title">Pass Timeline</h2>
-      <button id="changedOnlyBtn" type="button" class="mini-btn" aria-pressed="false">
-        <span class="filter-dot" aria-hidden="true"></span><span
-          id="changedOnlyLabel"
-        >Changed only</span>
-      </button>
+      <div class="sidebar-header-actions">
+        <button id="changedOnlyBtn" type="button" class="mini-btn" aria-pressed="false">
+          <span class="filter-dot" aria-hidden="true"></span><span
+            id="changedOnlyLabel"
+          >Changed only</span>
+        </button>
+        <button
+          id="timelineToggleBtn"
+          type="button"
+          class="mini-btn sidebar-toggle-btn"
+          aria-expanded="false"
+          aria-controls="sidebarList"
+        >Passes <span aria-hidden="true">&#9662;</span></button>
+      </div>
     </div>
     <div id="sidebarList"></div>
   </nav>
+  <div class="compact-tabs" id="compactTabs" role="tablist" aria-label="Debugger panes">
+    <button
+      id="tabGraph"
+      type="button"
+      class="compact-tab"
+      role="tab"
+      aria-selected="true"
+      aria-controls="canvasPane"
+      data-pane="graph"
+      tabindex="0"
+    >Graph</button>
+    <button
+      id="tabMlir"
+      type="button"
+      class="compact-tab"
+      role="tab"
+      aria-selected="false"
+      aria-controls="mlirPanel"
+      data-pane="mlir"
+      tabindex="-1"
+    >MLIR</button>
+    <button
+      id="tabInspector"
+      type="button"
+      class="compact-tab"
+      role="tab"
+      aria-selected="false"
+      aria-controls="inspectorPanel"
+      data-pane="inspector"
+      tabindex="-1"
+    >Inspector<span id="inspectorTabBadge" class="tab-badge" hidden></span></button>
+  </div>
   <main class="canvas-pane" id="canvasPane" aria-label="Computation graph">
     <h2 class="sr-only">Computation Graph</h2>
     <div class="graph-toolbar" id="graphToolbar">
@@ -765,50 +954,54 @@
     </div>
     <div id="canvasContent"></div>
   </main>
-  <aside class="code-pane" aria-label="IR and operation inspector">
-    <div class="pane-header">
-      <h2 id="mlirHeaderTitle" class="pane-header-title">MLIR IR Snapshot</h2>
-      <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
-        Show Diff
-      </button>
+  <aside class="code-pane" id="codePane" aria-label="IR and operation inspector">
+    <div class="mlir-section" id="mlirPanel">
+      <div class="pane-header">
+        <h2 id="mlirHeaderTitle" class="pane-header-title">MLIR IR Snapshot</h2>
+        <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
+          Show Diff
+        </button>
+      </div>
+      <div id="diffSummaryBar" class="diff-summary-bar" hidden>
+        <span class="diff-counts">
+          <span id="diffCountDel" class="diff-count-del">-0 removed</span>
+          /
+          <span id="diffCountAdd" class="diff-count-add">+0 added</span>
+        </span>
+        <span class="diff-nav">
+          <span
+            id="diffNavPos"
+            class="diff-nav-pos"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          ></span>
+          <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
+          <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
+        </span>
+      </div>
+      <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
     </div>
-    <div id="diffSummaryBar" class="diff-summary-bar" hidden>
-      <span class="diff-counts">
-        <span id="diffCountDel" class="diff-count-del">-0 removed</span>
-        /
-        <span id="diffCountAdd" class="diff-count-add">+0 added</span>
-      </span>
-      <span class="diff-nav">
-        <span
-          id="diffNavPos"
-          class="diff-nav-pos"
-          role="status"
-          aria-live="polite"
-          aria-atomic="true"
-        ></span>
-        <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
-        <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
-      </span>
-    </div>
-    <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
-    <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
-    <div id="arenaPanel" class="arena-panel"></div>
-    <div class="pane-header">
-      <h2 class="pane-header-title">Selected Operation Inspector</h2>
-      <button
-        id="clearSelectionBtn"
-        type="button"
-        class="mini-btn inspector-clear-btn"
-        title="Clear selection (Esc)"
-        aria-keyshortcuts="Escape"
-        hidden
-      >
-        <span>Clear</span>
-        <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
-      </button>
-    </div>
-    <div class="inspector" id="inspector" aria-live="polite">
-      Click any node in the graph to inspect its tensor types and attributes.
+    <div class="inspector-section" id="inspectorPanel">
+      <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
+      <div id="arenaPanel" class="arena-panel"></div>
+      <div class="pane-header">
+        <h2 class="pane-header-title">Selected Operation Inspector</h2>
+        <button
+          id="clearSelectionBtn"
+          type="button"
+          class="mini-btn inspector-clear-btn"
+          title="Clear selection (Esc)"
+          aria-keyshortcuts="Escape"
+          hidden
+        >
+          <span>Clear</span>
+          <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
+        </button>
+      </div>
+      <div class="inspector" id="inspector" aria-live="polite">
+        Click any node in the graph to inspect its tensor types and attributes.
+      </div>
     </div>
   </aside>
 </div>
@@ -848,6 +1041,64 @@ let selectedNodeId = null;
 let diffChangeEls = [];
 let currentChangeIdx = -1;
 let matchCountTimer = null;
+let activeCompactPane = 'graph';
+let compactTimelineOpen = false;
+
+function updateInspectorTabBadge(label) {
+  const tab = document.getElementById('tabInspector');
+  const badge = document.getElementById('inspectorTabBadge');
+  if (!tab || !badge) return;
+  const text = label ? String(label).trim() : '';
+  if (text) {
+    badge.textContent = text;
+    badge.hidden = false;
+    tab.classList.add('has-selection');
+  } else {
+    badge.textContent = '';
+    badge.hidden = true;
+    tab.classList.remove('has-selection');
+  }
+}
+
+function setActiveCompactPane(pane, shouldFocus) {
+  const valid = pane === 'mlir' || pane === 'inspector' ? pane : 'graph';
+  activeCompactPane = valid;
+  const ws = document.getElementById('workspace');
+  if (ws) ws.setAttribute('data-active-pane', valid);
+  const tabs = Array.from(document.querySelectorAll('#compactTabs [role="tab"]'));
+  tabs.forEach(tab => {
+    const isActive = tab.dataset.pane === valid;
+    tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    tab.tabIndex = isActive ? 0 : -1;
+    if (isActive && shouldFocus) tab.focus();
+  });
+  if (valid === 'mlir') {
+    const codeEl = document.getElementById('mlirCode');
+    if (codeEl) {
+      const match = codeEl.querySelector('.mlir-line-match')
+        || (showDiff ? codeEl.querySelector('.diff-active-change') : null);
+      if (match) scrollCodeElIntoView(codeEl, match);
+    }
+  }
+}
+
+function setCompactTimelineOpen(open) {
+  compactTimelineOpen = Boolean(open);
+  const sb = document.getElementById('sidebar');
+  const btn = document.getElementById('timelineToggleBtn');
+  if (sb) sb.classList.toggle('collapsed', !compactTimelineOpen);
+  if (btn) {
+    btn.setAttribute('aria-expanded', compactTimelineOpen ? 'true' : 'false');
+    const count = FRAMES.length;
+    const arrow = compactTimelineOpen ? '\u25b4' : '\u25be';
+    btn.textContent = '';
+    btn.appendChild(document.createTextNode(`Passes (${count}) `));
+    const icon = document.createElement('span');
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = arrow;
+    btn.appendChild(icon);
+  }
+}
 
 function setStatusText(el, text) {
   if (el && el.textContent !== text) {
@@ -899,6 +1150,7 @@ function setClearBtnVisible(visible) {
 function resetInspector() {
   document.getElementById('inspector').textContent = INSPECTOR_PLACEHOLDER;
   setClearBtnVisible(false);
+  updateInspectorTabBadge('');
 }
 
 function getPrimarySsa(node, edges) {
@@ -1331,7 +1583,7 @@ function clearSelection() {
     withFocusHandoff(
       focusTarget,
       () => resetInspector(),
-      [prevCard, '#graphSearchInput', '#mlirCode']
+      [prevCard, '#graphSearchInput', '#mlirCode', '#tabInspector']
     );
   } else {
     resetInspector();
@@ -1366,9 +1618,14 @@ function jumpToNodeById(targetId) {
     card = findRenderedCardById(targetId);
   }
   selectNode(target, card, true);
-  if (card) {
+  if (card && isFocusableElement(card)) {
     card.scrollIntoView({ block: 'center', inline: 'nearest' });
     card.focus({ preventScroll: true });
+  } else {
+    const fallback = ['#clearSelectionBtn', '#tabInspector']
+      .map(resolveFallbackTarget)
+      .find(isFocusableElement);
+    if (fallback) fallback.focus({ preventScroll: true });
   }
 }
 
@@ -1482,6 +1739,8 @@ function selectNode(node, cardEl, shouldScroll) {
   });
   setClearBtnVisible(true);
   highlightMlirForNode(node, edges, shouldScroll !== false);
+  const ssa = getPrimarySsa(node, edges);
+  updateInspectorTabBadge(ssa ? '%' + ssa : (node.op_name || '1'));
 }
 
 function renderLegend(counts) {
@@ -1827,6 +2086,7 @@ function renderGraph(debounceCount = false) {
     } else {
       selectedNodeId = null;
       clearNodeHighlights();
+      updateInspectorTabBadge('');
       const label = selectedNodeKey.ssa_name
         ? '%' + selectedNodeKey.ssa_name
         : selectedNodeKey.label;
@@ -1942,6 +2202,43 @@ document.getElementById('changedOnlyBtn').onclick = () => {
   renderSidebar();
   renderMain();
 };
+document.getElementById('timelineToggleBtn').onclick = () => {
+  setCompactTimelineOpen(!compactTimelineOpen);
+};
+const compactTabsEl = document.getElementById('compactTabs');
+if (compactTabsEl) {
+  compactTabsEl.querySelectorAll('[role="tab"]').forEach(tab => {
+    tab.onclick = () => setActiveCompactPane(tab.dataset.pane, false);
+  });
+  compactTabsEl.addEventListener('keydown', e => {
+    const tabs = Array.from(compactTabsEl.querySelectorAll('[role="tab"]'));
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx < 0) return;
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = tabs[(idx + 1) % tabs.length];
+      setActiveCompactPane(next.dataset.pane, true);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      e.stopPropagation();
+      const prev = tabs[(idx - 1 + tabs.length) % tabs.length];
+      setActiveCompactPane(prev.dataset.pane, true);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      e.stopPropagation();
+      setActiveCompactPane(tabs[0].dataset.pane, true);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      e.stopPropagation();
+      setActiveCompactPane(tabs[tabs.length - 1].dataset.pane, true);
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();
+      setActiveCompactPane(tabs[idx].dataset.pane, true);
+    }
+  });
+}
 document.getElementById('graphSearchInput').addEventListener('input', e => {
   searchQuery = e.target.value || '';
   renderGraph(true);
@@ -1972,13 +2269,22 @@ window.addEventListener('keydown', e => {
     return;
   }
   if (FRAMES.length <= 1) return;
-  if (active && (active.id === 'mlirCode' || inTextInput)) {
+  if (
+    active
+    && (
+      active.id === 'mlirCode'
+      || inTextInput
+      || active.closest('[role="tablist"]')
+    )
+  ) {
     return;
   }
   if (e.key === 'ArrowLeft') stepVisible(-1);
   if (e.key === 'ArrowRight') stepVisible(1);
 });
 
+setCompactTimelineOpen(false);
+setActiveCompactPane('graph', false);
 selectStep(FRAMES.length - 1);
 </script>
 </body>
