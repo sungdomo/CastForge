@@ -26,18 +26,19 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 
 # Full pre-push / CI gates: all --fast checks plus --no-default-features tests, Clippy
 # (-D warnings), Rustdoc (-D warnings), workspace tests, fuzz/Cargo.toml fmt & compile checks,
-# showcase HTML trace freshness, C99 header lint, C FFI build (shared/static + pkg-config),
-# Python SDK tests, and optional cargo-deny, ruff/mypy, and naga WGSL shader validation
+# showcase HTML trace freshness, embedded trace JS syntax check, C99 header lint, C FFI build
+# (shared/static + pkg-config), Python SDK tests, and optional node, cargo-deny, pkg-config,
+# ruff/mypy, and naga WGSL shader validation
 ./scripts/check.sh --full
 
-# Fail if optional tools (cargo-deny, pkg-config, ruff, mypy, naga) are missing
+# Fail if optional tools (node, cargo-deny, pkg-config, ruff, mypy, naga) are missing
 ./scripts/check.sh --full --strict
 
 # Run only the four WGSL shader emission and naga validation checks (requires naga)
 ./scripts/check.sh --wgsl-only
 
-# CI-equivalent check job (skips tools run in dedicated CI jobs)
-./scripts/check.sh --full --skip-deny --skip-wgsl --skip-python
+# CI-equivalent check job (skips tools run in dedicated CI jobs; enforces node & pkg-config)
+./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python
 
 # Build C-ABI library and verify Python wheel packaging in a clean venv
 # Pass --auditwheel (requires auditwheel & patchelf) to match release CI manylinux repair
@@ -59,8 +60,12 @@ git config core.hooksPath .githooks
 - `.githooks/pre-commit` runs `./scripts/check.sh --fast`.
 - `.githooks/pre-push` runs `./scripts/check.sh --full`.
 
-### Optional Tools & Separate CI Jobs (`cargo-deny`, `naga`)
+### Optional Tools & Separate CI Jobs (`node`, `cargo-deny`, `naga`)
 
+- **`node` (`check` job)**: `./scripts/check.sh --full` extracts the single embedded `<script>`
+  block from the generated `examples/weight_surgery_trace.html` and runs `node --check` when
+  `node` is installed, warns if it is missing, and fails when `--strict` is set. CI passes
+  `--strict` to the `check` job using the runner's preinstalled `node` binary.
 - **`cargo-deny` (`deny` job)**: CI runs `cargo deny check --all-features --locked` against
   `deny.toml`. `./scripts/check.sh --full` runs it automatically when `cargo-deny` is installed,
   warns if it is missing, and fails when `--strict` is set.
