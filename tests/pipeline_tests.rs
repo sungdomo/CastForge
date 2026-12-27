@@ -159,6 +159,27 @@ fn test_run_with_trace_captures_every_pass_step() {
     assert_eq!(steps[0].label, "Initial IR");
     assert_eq!(steps[1].label, "fold-views");
     assert_eq!(steps[4].label, "fuse-elementwise");
+
+    // Unchanged passes must reuse the prior Arc<Module> snapshot without cloning;
+    // changed passes must allocate a distinct Arc<Module> snapshot.
+    for pair in steps.windows(2) {
+        let prev = &pair[0];
+        let curr = &pair[1];
+        let changed = curr.result.as_ref().is_some_and(|r| r.changed);
+        if changed {
+            assert!(
+                !std::sync::Arc::ptr_eq(&prev.module, &curr.module),
+                "changed pass `{}` should allocate a new Arc<Module> snapshot",
+                curr.label
+            );
+        } else {
+            assert!(
+                std::sync::Arc::ptr_eq(&prev.module, &curr.module),
+                "unchanged pass `{}` should share the previous Arc<Module> snapshot",
+                curr.label
+            );
+        }
+    }
 }
 
 #[test]

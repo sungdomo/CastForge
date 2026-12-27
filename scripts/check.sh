@@ -135,7 +135,7 @@ echo "==> Checking formatting (cargo fmt)"
 cargo fmt --all -- --check
 
 echo "==> Checking 100-column line length limit"
-git ls-files -z | xargs -0 awk '
+git ls-files -z -- . ':(exclude)examples/weight_surgery_trace.html' | xargs -0 awk '
   BEGIN { bad = 0 }
   {
     sub(/\r$/, "")

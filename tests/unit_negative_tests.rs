@@ -314,7 +314,10 @@ fn test_phase0_security_dos_and_escaping_hardening() {
         memory_plan: build_memory_plan(&inj_mod),
     };
     let html = render_timeline_html(&[slash_frame]);
-    assert!(html.contains("JSON.parse("));
+    assert!(html.contains("const TIMELINE_DATA = {"));
+    assert!(html.contains(&"\\\\".repeat(32)));
+    assert_eq!(html.matches("</script>").count(), 1);
+    assert!(!html.contains("JSON.parse("));
     let empty_html = render_timeline_html(&[]);
     assert!(empty_html.contains("FRAMES.length > 0"));
 
@@ -1838,6 +1841,98 @@ module @xss_diff {
     assert_eq!(empty_html.matches("</script>").count(), 1);
     assert!(empty_html.contains("FRAMES.length > 0"));
     assert!(empty_html.contains("No timeline frames."));
+
+    // 5. Identical consecutive frames are deduplicated and adversarial payloads parse safely
+    let adversarial_pass = format!("</script><!--\u{2028}\u{2029}{}", "\\".repeat(32));
+    let adversarial_mlir = format!(
+        "module @adv {{ // </script><!--\u{2028}\u{2029}{} }}",
+        "\\".repeat(32)
+    );
+    let dedup_frames = vec![
+        TimelineFrame {
+            step_index: 0,
+            pass_name: "Initial IR".to_string(),
+            changed: false,
+            ops_removed: 0,
+            ops_modified: 0,
+            ops_created: 0,
+            mlir_text: print_mlir(&m0),
+            graph: build_graph_json(&m0),
+            memory_plan: build_memory_plan(&m0),
+        },
+        TimelineFrame {
+            step_index: 1,
+            pass_name: "noop-pass".to_string(),
+            changed: false,
+            ops_removed: 0,
+            ops_modified: 0,
+            ops_created: 0,
+            mlir_text: print_mlir(&m0),
+            graph: build_graph_json(&m0),
+            memory_plan: build_memory_plan(&m0),
+        },
+        TimelineFrame {
+            step_index: 2,
+            pass_name: adversarial_pass.clone(),
+            changed: true,
+            ops_removed: 1,
+            ops_modified: 0,
+            ops_created: 1,
+            mlir_text: adversarial_mlir.clone(),
+            graph: build_graph_json(&m1),
+            memory_plan: build_memory_plan(&m1),
+        },
+        TimelineFrame {
+            step_index: 3,
+            pass_name: "noop-after-change".to_string(),
+            changed: false,
+            ops_removed: 0,
+            ops_modified: 0,
+            ops_created: 0,
+            mlir_text: adversarial_mlir.clone(),
+            graph: build_graph_json(&m1),
+            memory_plan: build_memory_plan(&m1),
+        },
+    ];
+    let dedup_html = render_timeline_html(&dedup_frames);
+    assert_eq!(dedup_html.matches("</script>").count(), 1);
+
+    let marker = "const TIMELINE_DATA = ";
+    let start = dedup_html
+        .find(marker)
+        .expect("missing TIMELINE_DATA literal")
+        + marker.len();
+    let tail = &dedup_html[start..];
+    let end = tail.find(";\n").expect("missing TIMELINE_DATA terminator");
+    let embedded_json = &tail[..end];
+    assert!(!embedded_json.contains("</script>"));
+    assert!(!embedded_json.contains("<!--"));
+    assert!(!embedded_json.contains('\u{2028}'));
+    assert!(!embedded_json.contains('\u{2029}'));
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(embedded_json).expect("embedded TIMELINE_DATA must be valid JSON");
+    let snaps = parsed["snapshots"]
+        .as_array()
+        .expect("snapshots must be an array");
+    let frms = parsed["frames"]
+        .as_array()
+        .expect("frames must be an array");
+    assert_eq!(
+        snaps.len(),
+        2,
+        "4 frames with 2 unique IRs must deduplicate to 2 snapshots"
+    );
+    assert_eq!(frms.len(), 4);
+    assert_eq!(frms[0]["snapshot_index"], 0);
+    assert_eq!(frms[1]["snapshot_index"], 0);
+    assert!(frms[1]["mlir_diff"].is_null());
+    assert_eq!(frms[2]["snapshot_index"], 1);
+    assert!(frms[2]["mlir_diff"].is_string());
+    assert_eq!(frms[3]["snapshot_index"], 1);
+    assert!(frms[3]["mlir_diff"].is_null());
+    assert_eq!(frms[2]["pass_name"], adversarial_pass);
+    assert_eq!(snaps[1]["mlir_text"], adversarial_mlir);
 }
 
 #[test]

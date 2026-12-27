@@ -116,7 +116,7 @@ pub struct PassTraceStep {
     pub step_index: usize,
     pub label: String,
     pub result: Option<PassResult>,
-    pub module: Module,
+    pub module: Arc<Module>,
 }
 
 /// Outcome of checking a module after executing a pass prefix during binary bisection.
@@ -921,12 +921,13 @@ impl PassManager {
     /// Execute the pipeline and capture a full step-by-step IR trace
     /// for interactive visualization and pass diffing.
     pub fn run_with_trace(&mut self, module: &mut Module) -> Result<Vec<PassTraceStep>> {
+        let mut last_snapshot = Arc::new(module.clone());
         let mut steps = Vec::new();
         steps.push(PassTraceStep {
             step_index: 0,
             label: "Initial IR".to_string(),
             result: None,
-            module: module.clone(),
+            module: Arc::clone(&last_snapshot),
         });
 
         let mut step_idx = 1usize;
@@ -939,11 +940,18 @@ impl PassManager {
                 collect_timing: false,
             },
             |_iter, res, module, _timing| {
+                let snapshot = if res.changed {
+                    let next = Arc::new(module.clone());
+                    last_snapshot = Arc::clone(&next);
+                    next
+                } else {
+                    Arc::clone(&last_snapshot)
+                };
                 steps.push(PassTraceStep {
                     step_index: step_idx,
                     label: res.pass_name.clone(),
                     result: Some(res),
-                    module: module.clone(),
+                    module: snapshot,
                 });
                 step_idx += 1;
             },
