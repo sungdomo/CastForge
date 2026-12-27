@@ -1824,12 +1824,36 @@ module @xss_diff {
         "nextBtn.disabled",
         "document.querySelector('#sidebarList .step-item.active')",
         "if (incoming.length > 0)",
+        "diffSummaryBar",
+        "Prev Change",
+        "Next Change",
+        "No MLIR changes in this pass step.",
+        "BASELINE",
+        "changedOnlyBtn",
+        "Changed only",
+        "single-frame",
+        "graphSearchInput",
+        "graphMatchCount",
+        "legend-chip",
+        "is-producer",
+        "is-consumer",
+        "inspector-notice",
     ] {
         assert!(html.contains(needle), "rendered HTML missing `{needle}`");
     }
     assert!(
-        !html.contains("Show Snapshot"),
-        "diff toggle button must keep a stable label"
+        html.contains("diffBtn.setAttribute('aria-pressed', 'true')")
+            && !html.contains("Show Snapshot"),
+        "diff toggle button must keep constant 'Show Diff' label and toggle aria-pressed"
+    );
+    assert!(
+        html.contains(r"const fnDeclRe = /\bfunc\.func\s+(?:private\s+|public\s+|nested\s+)?@"),
+        "highlightMlirForNode must support func.func visibility qualifiers"
+    );
+    assert!(
+        html.contains("btn.dataset.cat = cls;")
+            && html.contains("#legendHost .legend-chip[data-cat="),
+        "legend chip clicks must restore keyboard focus after re-render"
     );
     assert!(
         !html.contains("Diff (Step 0)"),
