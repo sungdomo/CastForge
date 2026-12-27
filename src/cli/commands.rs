@@ -12,12 +12,13 @@ use crate::cli::{
 };
 use crate::codegen::{
     CodegenTarget, GemmLoopOrder, HardwareRoofline, JitBenchmarkOptions, JitBenchmarkResult,
-    ModuleCostReport, NativeCompileOptions, NativeEmitFormat, OptimizeLoopIrPass, TargetConfig,
-    TuningDatabase, analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
-    autotune_module_jit_with_fallback, build_memory_plan, compare_output_tensors_with_tol,
-    compile_native_artifact, compute_workload_hash, emit_c_header, evaluate_function,
-    evaluate_module, generate_code_with_config, generate_synthetic_inputs,
-    jit_execute_and_benchmark_with_options, lower_to_loop_ir, tensor_len,
+    ModuleCostReport, NativeCompileOptions, NativeEmitFormat, OpProfiler, OptimizeLoopIrPass,
+    TargetConfig, TuningDatabase, analyze_module_cost_with_roofline, apply_schedule_to_module,
+    autotune_module, autotune_module_jit_with_fallback, build_memory_plan,
+    compare_output_tensors_with_tol, compile_native_artifact, compute_workload_hash, emit_c_header,
+    evaluate_function, evaluate_function_profiled, evaluate_module, format_op_profile_table,
+    generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark_with_options,
+    lower_to_loop_ir, tensor_len, trace_spans_from_records, write_chrome_trace,
 };
 use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
@@ -264,10 +265,13 @@ pub fn run() -> Result<()> {
             atol,
             rtol,
             json,
+            profile_ops,
+            trace_out,
             output,
             split_input_file,
             output_split_marker,
         } => {
+            let enable_profile = profile_ops || trace_out.is_some();
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
             let src = read_input_text(input.as_ref())?;
             let run_cfg = RunExecConfig {
@@ -281,6 +285,8 @@ pub fn run() -> Result<()> {
                 atol_val,
                 rtol_val,
                 json,
+                enable_profile,
+                trace_out: trace_out.as_ref(),
             };
 
             if let Some(marker) = split_input_file.as_deref() {
@@ -675,6 +681,8 @@ pub fn run() -> Result<()> {
             rtol,
             json,
             csv,
+            profile_ops,
+            trace_out,
             output,
         } => {
             if json && csv {
@@ -700,6 +708,7 @@ pub fn run() -> Result<()> {
                     );
                 }
             }
+            let enable_profile = profile_ops || trace_out.is_some();
             let (atol_val, rtol_val) = resolve_tolerances(Some(tolerance), atol, rtol)?;
             let src = read_input_text(input.as_ref())?;
             let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
@@ -741,6 +750,7 @@ pub fn run() -> Result<()> {
                 apply_schedule_to_module(&mut module, &rep.best.config);
                 apply_tuned_config_preserving_arch(&mut cfg, rep.best.config, arch.is_some());
             }
+            cfg.profile_ops = enable_profile;
             let bench_opts = JitBenchmarkOptions {
                 func: Some(fn_id),
                 inputs: Some(resolved_inputs),
@@ -753,12 +763,32 @@ pub fn run() -> Result<()> {
                 rtol: rtol_val,
             };
             let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &bench_opts)?;
+            if let (Some(trace_path), Some(records)) =
+                (trace_out.as_ref(), bench.op_profiles.as_deref())
+            {
+                let spans = trace_spans_from_records(records, tgt.as_str());
+                write_chrome_trace(trace_path, &spans, tgt.as_str())?;
+            }
             let text = if json {
                 format!("{}\n", serde_json::to_string_pretty(&bench)?)
             } else if csv {
                 format_bench_csv(&bench)
             } else {
-                format_bench_human(&bench, warmup)
+                let mut s = format_bench_human(&bench, warmup);
+                if let Some(records) = bench.op_profiles.as_deref() {
+                    s.push('\n');
+                    s.push_str(&format_op_profile_table(
+                        records,
+                        Some(bench.avg_latency_ns),
+                    ));
+                }
+                if let Some(trace_path) = trace_out.as_ref() {
+                    s.push_str(&format!(
+                        "Chrome Trace written to: {}\n",
+                        trace_path.display()
+                    ));
+                }
+                s
             };
             write_text_output(output.as_ref(), &text)?;
             if !bench.verification_skipped && !bench.numerics_verified {
@@ -2783,6 +2813,8 @@ struct RunExecConfig<'a> {
     atol_val: f32,
     rtol_val: f32,
     json: bool,
+    enable_profile: bool,
+    trace_out: Option<&'a PathBuf>,
 }
 
 enum RunChunkOutput {
@@ -2797,8 +2829,8 @@ fn execute_run_module(
     load_optional_weights(module, cfg.weights, false)?;
     let fn_id = resolve_target_func(module, cfg.func)?;
     let inputs = resolve_eval_inputs(module, Some(fn_id), cfg.raw_inputs, cfg.input_files)?;
-    let baseline = evaluate_function(module, fn_id, &inputs)?;
     if let Some(spec) = cfg.passes {
+        let baseline = evaluate_function(module, fn_id, &inputs)?;
         let registry = PassRegistry::with_builtin_passes();
         let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
         if cfg.bisect {
@@ -2818,11 +2850,20 @@ fn execute_run_module(
             pm.run(module)?;
         }
         let opt_fn_id = resolve_target_func(module, cfg.func)?;
-        let optimized_out = evaluate_function(module, opt_fn_id, &inputs)?;
+        let mut profiler = cfg.enable_profile.then(OpProfiler::new);
+        let optimized_out = if let Some(prof) = profiler.as_mut() {
+            evaluate_function_profiled(module, opt_fn_id, &inputs, prof)?
+        } else {
+            evaluate_function(module, opt_fn_id, &inputs)?
+        };
+        let op_records = profiler.as_ref().map(OpProfiler::build_records);
+        if let (Some(trace_path), Some(prof)) = (cfg.trace_out, profiler.as_ref()) {
+            write_chrome_trace(trace_path, &prof.trace_spans(), "eval")?;
+        }
         let rep =
             compare_output_tensors_with_tol(&baseline, &optimized_out, cfg.atol_val, cfg.rtol_val)?;
         let chunk_out = if cfg.json {
-            RunChunkOutput::Json(serde_json::json!({
+            let mut payload = serde_json::json!({
                 "passed": rep.passed,
                 "max_abs_diff": rep.max_abs_diff,
                 "max_rel_diff": rep.max_rel_diff,
@@ -2830,9 +2871,13 @@ fn execute_run_module(
                 "atol": rep.atol,
                 "rtol": rep.rtol,
                 "outputs": optimized_out,
-            }))
+            });
+            if let (Some(records), Some(obj)) = (op_records.as_ref(), payload.as_object_mut()) {
+                obj.insert("op_profiles".to_string(), serde_json::to_value(records)?);
+            }
+            RunChunkOutput::Json(payload)
         } else {
-            RunChunkOutput::Text(format!(
+            let mut s = format!(
                 "Numerical verification: {} (max_abs_diff = {:.6e}, \
                  max_rel_diff = {:.6e}, atol = {:.2e}, rtol = {:.2e})\n\
                  Outputs: {optimized_out:?}\n",
@@ -2841,7 +2886,18 @@ fn execute_run_module(
                 rep.max_rel_diff,
                 rep.atol,
                 rep.rtol
-            ))
+            );
+            if let Some(records) = op_records.as_deref() {
+                s.push('\n');
+                s.push_str(&format_op_profile_table(records, None));
+            }
+            if let Some(trace_path) = cfg.trace_out {
+                s.push_str(&format!(
+                    "Chrome Trace written to: {}\n",
+                    trace_path.display()
+                ));
+            }
+            RunChunkOutput::Text(s)
         };
         let failure = if rep.passed {
             None
@@ -2850,10 +2906,35 @@ fn execute_run_module(
         };
         Ok((chunk_out, failure))
     } else {
-        let chunk_out = if cfg.json {
-            RunChunkOutput::Json(serde_json::json!({ "outputs": baseline }))
+        let mut profiler = cfg.enable_profile.then(OpProfiler::new);
+        let baseline = if let Some(prof) = profiler.as_mut() {
+            evaluate_function_profiled(module, fn_id, &inputs, prof)?
         } else {
-            RunChunkOutput::Text(format!("Outputs: {baseline:?}\n"))
+            evaluate_function(module, fn_id, &inputs)?
+        };
+        let op_records = profiler.as_ref().map(OpProfiler::build_records);
+        if let (Some(trace_path), Some(prof)) = (cfg.trace_out, profiler.as_ref()) {
+            write_chrome_trace(trace_path, &prof.trace_spans(), "eval")?;
+        }
+        let chunk_out = if cfg.json {
+            let mut payload = serde_json::json!({ "outputs": baseline });
+            if let (Some(records), Some(obj)) = (op_records.as_ref(), payload.as_object_mut()) {
+                obj.insert("op_profiles".to_string(), serde_json::to_value(records)?);
+            }
+            RunChunkOutput::Json(payload)
+        } else {
+            let mut s = format!("Outputs: {baseline:?}\n");
+            if let Some(records) = op_records.as_deref() {
+                s.push('\n');
+                s.push_str(&format_op_profile_table(records, None));
+            }
+            if let Some(trace_path) = cfg.trace_out {
+                s.push_str(&format!(
+                    "Chrome Trace written to: {}\n",
+                    trace_path.display()
+                ));
+            }
+            RunChunkOutput::Text(s)
         };
         Ok((chunk_out, None))
     }

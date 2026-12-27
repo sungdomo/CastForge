@@ -965,6 +965,9 @@ pub struct TargetConfig {
     pub double_buffer: bool,
     /// Hardware SIMD ISA for explicit intrinsic codegen (`Scalar`, `Avx2`, `Neon`).
     pub simd_isa: SimdIsa,
+    /// Opt-in per-operator monotonic timer instrumentation for native Rust/C99 codegen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub profile_ops: bool,
 }
 
 impl Default for TargetConfig {
@@ -988,6 +991,7 @@ impl Default for TargetConfig {
             loop_skew: false,
             double_buffer: false,
             simd_isa: SimdIsa::Scalar,
+            profile_ops: false,
         }
     }
 }
@@ -1089,6 +1093,12 @@ impl TargetConfig {
             self.vectorize = true;
             self.simd_width = isa.default_lanes();
         }
+        self
+    }
+
+    /// Enable or disable per-operator monotonic timer instrumentation in Rust/C99 codegen.
+    pub fn with_profile_ops(mut self, enabled: bool) -> Self {
+        self.profile_ops = enabled;
         self
     }
 

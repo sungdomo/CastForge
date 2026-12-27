@@ -236,6 +236,14 @@ pub enum Commands {
         #[arg(long = "json")]
         json: bool,
 
+        /// Record per-operator runtime latency table during interpreter execution
+        #[arg(long = "profile-ops")]
+        profile_ops: bool,
+
+        /// Write Perfetto / Chrome Trace Event Format JSON (automatically enables --profile-ops)
+        #[arg(long = "trace-out")]
+        trace_out: Option<PathBuf>,
+
         /// Optional output file path (defaults to stdout)
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
@@ -528,6 +536,14 @@ pub enum Commands {
         /// Emit benchmark report as CSV
         #[arg(long = "csv")]
         csv: bool,
+
+        /// Instrument generated code to collect per-operator runtime latency table
+        #[arg(long = "profile-ops")]
+        profile_ops: bool,
+
+        /// Write Perfetto / Chrome Trace Event Format JSON (automatically enables --profile-ops)
+        #[arg(long = "trace-out")]
+        trace_out: Option<PathBuf>,
 
         /// Optional output file path (defaults to stdout)
         #[arg(short = 'o', long = "output")]
