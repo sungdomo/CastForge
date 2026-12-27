@@ -87,11 +87,11 @@ run_wgsl_validation() {
   if ! command -v naga >/dev/null 2>&1; then
     if [ "$mode" = "wgsl-only" ] || [ "$strict" -eq 1 ]; then
       echo "ERROR: naga is not installed; WGSL shader validation is required." >&2
-      echo "Install with: cargo install --locked naga-cli" >&2
+      echo "Install with: cargo install --locked --version =31.0.1 naga-cli" >&2
       exit 1
     fi
     echo "WARNING: naga is not installed; skipping WGSL shader validation." >&2
-    echo "Install with: cargo install --locked naga-cli" >&2
+    echo "Install with: cargo install --locked --version =31.0.1 naga-cli" >&2
     return 0
   fi
 

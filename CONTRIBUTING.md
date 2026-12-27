@@ -86,9 +86,11 @@ Every pull request is validated against strict repository checks:
     `ruff format --check bindings/python/`, and
     `mypy --config-file bindings/python/pyproject.toml --strict bindings/python/` (enforced in the
     CI `python-lint` job; runs in `--full` when installed, warns if missing unless `--strict`).
-16. **WGSL Shader Validation (`naga`)**: All four emitted WGSL shaders must validate cleanly with
-    `naga` (enforced in the CI `wgsl-validate` job via `./scripts/check.sh --wgsl-only`; runs in
-    `--full` when `naga` is installed, warns if missing unless `--strict` is set).
+16. **WGSL Shader Validation (`naga`)**: Install with
+    `cargo install --locked --version =31.0.1 naga-cli`; all four emitted WGSL shaders must
+    validate cleanly with `naga` (enforced in the CI `wgsl-validate` job via
+    `./scripts/check.sh --wgsl-only`; runs in `--full` when `naga` is installed, warns if missing
+    unless `--strict` is set).
 
 CI also runs a separate `coverage` job (not part of `scripts/check.sh`). To run it locally when
 `cargo-llvm-cov` and `llvm-tools-preview` are installed:
