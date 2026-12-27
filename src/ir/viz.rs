@@ -1781,7 +1781,13 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
           placeholder="Filter ops, SSA values, or types..."
           aria-label="Filter graph nodes"
         />
-        <span id="graphMatchCount" class="graph-match-count">0 / 0 nodes</span>
+        <span
+          id="graphMatchCount"
+          class="graph-match-count"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >0 matching nodes</span>
       </div>
       <div id="legendHost"></div>
     </div>
@@ -1794,7 +1800,24 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
         Show Diff
       </button>
     </div>
-    <div id="diffSummaryBar" class="diff-summary-bar" hidden></div>
+    <div id="diffSummaryBar" class="diff-summary-bar" hidden>
+      <span class="diff-counts">
+        <span id="diffCountDel" class="diff-count-del">-0 removed</span>
+        /
+        <span id="diffCountAdd" class="diff-count-add">+0 added</span>
+      </span>
+      <span class="diff-nav">
+        <span
+          id="diffNavPos"
+          class="diff-nav-pos"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        ></span>
+        <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
+        <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
+      </span>
+    </div>
     <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
     <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
     <div id="arenaPanel" class="arena-panel"></div>
@@ -1829,6 +1852,7 @@ const CATEGORIES = [
 ];
 const CATEGORY_LABELS = new Map(CATEGORIES);
 const DIFF_CONTEXT = 3;
+const MATCH_COUNT_DEBOUNCE_MS = 200;
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
 let showDiff = false;
 let changedOnly = false;
@@ -1838,6 +1862,35 @@ let selectedNodeKey = null;
 let selectedNodeId = null;
 let diffChangeEls = [];
 let currentChangeIdx = -1;
+let matchCountTimer = null;
+
+function setStatusText(el, text) {{
+  if (el && el.textContent !== text) {{
+    el.textContent = text;
+  }}
+}}
+
+function formatGraphMatchCount(filteredCount, totalCount) {{
+  if (filteredCount === 0) return '0 matching nodes';
+  const unit = totalCount === 1 ? 'node' : 'nodes';
+  return `${{filteredCount}} of ${{totalCount}} ${{unit}}`;
+}}
+
+function updateGraphMatchCount(text, debounce) {{
+  if (matchCountTimer !== null) {{
+    clearTimeout(matchCountTimer);
+    matchCountTimer = null;
+  }}
+  const matchCountEl = document.getElementById('graphMatchCount');
+  if (debounce) {{
+    matchCountTimer = setTimeout(() => {{
+      matchCountTimer = null;
+      setStatusText(matchCountEl, text);
+    }}, MATCH_COUNT_DEBOUNCE_MS);
+  }} else {{
+    setStatusText(matchCountEl, text);
+  }}
+}}
 
 function esc(s) {{
   return String(s ?? '')
@@ -1966,9 +2019,8 @@ function updateDiffNavButtons() {{
   const nextC = document.getElementById('nextChangeBtn');
   const pos = document.getElementById('diffNavPos');
   const total = diffChangeEls.length;
-  if (pos) {{
-    pos.textContent = total > 0 ? `${{currentChangeIdx + 1}} / ${{total}}` : '';
-  }}
+  const text = total > 0 ? `Change ${{currentChangeIdx + 1}} of ${{total}}` : 'No changes';
+  setStatusText(pos, text);
   if (prevC) prevC.disabled = total === 0 || currentChangeIdx <= 0;
   if (nextC) nextC.disabled = total === 0 || currentChangeIdx >= total - 1;
 }}
@@ -2025,6 +2077,7 @@ function renderMlirPane(f, autoScrollDiff) {{
       ? 'No previous pass step to diff against'
       : 'No IR changes in this pass step';
     summaryBar.hidden = true;
+    setStatusText(document.getElementById('diffNavPos'), '');
     titleEl.textContent = 'MLIR IR Snapshot';
     renderSnapshotLines(codeEl, f.mlir_text || '');
     return;
@@ -2037,24 +2090,10 @@ function renderMlirPane(f, autoScrollDiff) {{
     titleEl.textContent = 'MLIR Unified Diff';
     const parsed = parseUnifiedDiff(f.mlir_diff);
     summaryBar.hidden = false;
-    summaryBar.innerHTML = `
-      <span class="diff-counts">
-        <span class="diff-count-del">-${{parsed.removed}} removed</span>
-        /
-        <span class="diff-count-add">+${{parsed.added}} added</span>
-      </span>
-      <span class="diff-nav">
-        <span id="diffNavPos" class="diff-nav-pos"></span>
-        <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
-        <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
-      </span>
-    `;
-    document.getElementById('prevChangeBtn').onclick = () => {{
-      jumpToDiffChange(currentChangeIdx - 1);
-    }};
-    document.getElementById('nextChangeBtn').onclick = () => {{
-      jumpToDiffChange(currentChangeIdx + 1);
-    }};
+    const delEl = document.getElementById('diffCountDel');
+    const addEl = document.getElementById('diffCountAdd');
+    if (delEl) delEl.textContent = `-${{parsed.removed}} removed`;
+    if (addEl) addEl.textContent = `+${{parsed.added}} added`;
 
     codeEl.innerHTML = '';
     if (parsed.removed === 0 && parsed.added === 0) {{
@@ -2131,6 +2170,7 @@ function renderMlirPane(f, autoScrollDiff) {{
     diffBtn.setAttribute('aria-pressed', 'false');
     diffBtn.textContent = 'Show Diff';
     summaryBar.hidden = true;
+    setStatusText(document.getElementById('diffNavPos'), '');
     titleEl.textContent = 'MLIR IR Snapshot';
     renderSnapshotLines(codeEl, f.mlir_text || '');
   }}
@@ -2418,10 +2458,9 @@ function nodeMatchesSearch(n, q, edges) {{
   return hay.some(v => String(v || '').toLowerCase().includes(q));
 }}
 
-function renderGraph() {{
+function renderGraph(debounceCount = false) {{
   const canvas = document.getElementById('canvasContent');
   const legendHost = document.getElementById('legendHost');
-  const matchCountEl = document.getElementById('graphMatchCount');
   const f = FRAMES[currentIdx];
   const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
   const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
@@ -2438,7 +2477,10 @@ function renderGraph() {{
   const filtered = searchMatched.filter(n => {{
     return activeCategories.size === 0 || activeCategories.has(n.category);
   }});
-  matchCountEl.textContent = `${{filtered.length}} / ${{nodes.length}} nodes`;
+  updateGraphMatchCount(
+    formatGraphMatchCount(filtered.length, nodes.length),
+    Boolean(debounceCount)
+  );
 
   canvas.innerHTML = '';
   if (nodes.length === 0) {{
@@ -2597,10 +2639,11 @@ function renderMain() {{
     diffBtn.hidden = true;
     diffBtn.setAttribute('aria-pressed', 'false');
     document.getElementById('diffSummaryBar').hidden = true;
+    setStatusText(document.getElementById('diffNavPos'), '');
     document.getElementById('stepIndicator').textContent = 'No frames';
     document.getElementById('mlirCode').textContent = '';
     document.getElementById('arenaPanel').textContent = '';
-    document.getElementById('graphMatchCount').textContent = '0 / 0 nodes';
+    updateGraphMatchCount(formatGraphMatchCount(0, 0), false);
     const legendHost = document.getElementById('legendHost');
     legendHost.innerHTML = '';
     legendHost.appendChild(renderLegend(new Map()));
@@ -2656,8 +2699,14 @@ document.getElementById('changedOnlyBtn').onclick = () => {{
 }};
 document.getElementById('graphSearchInput').addEventListener('input', e => {{
   searchQuery = e.target.value || '';
-  renderGraph();
+  renderGraph(true);
 }});
+document.getElementById('prevChangeBtn').onclick = () => {{
+  jumpToDiffChange(currentChangeIdx - 1);
+}};
+document.getElementById('nextChangeBtn').onclick = () => {{
+  jumpToDiffChange(currentChangeIdx + 1);
+}};
 document.getElementById('diffToggleBtn').onclick = () => {{
   if (FRAMES.length <= 1 || currentIdx === 0) return;
   showDiff = !showDiff;
@@ -2812,5 +2861,44 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&escaped).expect("escaped JSON must remain valid JSON");
         assert_eq!(parsed, payload);
+    }
+
+    #[test]
+    fn timeline_html_emits_polite_aria_status_live_regions() {
+        let html = render_timeline_html(&[]);
+
+        let match_count_tag = html
+            .split("<span")
+            .find(|chunk| chunk.contains(r#"id="graphMatchCount""#))
+            .and_then(|chunk| chunk.split('>').next())
+            .expect("static #graphMatchCount span must exist");
+        assert!(
+            match_count_tag.contains(r#"role="status""#)
+                && match_count_tag.contains(r#"aria-live="polite""#)
+                && match_count_tag.contains(r#"aria-atomic="true""#),
+            "#graphMatchCount must expose polite ARIA status live-region attributes: \
+             {match_count_tag}"
+        );
+
+        let diff_nav_tag = html
+            .split("<span")
+            .find(|chunk| chunk.contains(r#"id="diffNavPos""#))
+            .and_then(|chunk| chunk.split('>').next())
+            .expect("static #diffNavPos span must exist");
+        assert!(
+            diff_nav_tag.contains(r#"role="status""#)
+                && diff_nav_tag.contains(r#"aria-live="polite""#)
+                && diff_nav_tag.contains(r#"aria-atomic="true""#),
+            "#diffNavPos must expose polite ARIA status live-region attributes: {diff_nav_tag}"
+        );
+
+        assert!(
+            !html.contains("summaryBar.innerHTML"),
+            "#diffSummaryBar must stay persistently mounted instead of rebuilding via innerHTML"
+        );
+        assert!(html.contains("MATCH_COUNT_DEBOUNCE_MS = 200"));
+        assert!(html.contains("0 matching nodes"));
+        assert!(html.contains("Change ${currentChangeIdx + 1} of ${total}"));
+        assert!(html.contains("'No changes'"));
     }
 }
