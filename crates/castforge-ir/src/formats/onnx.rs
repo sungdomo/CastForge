@@ -63,18 +63,25 @@ fn default_onnx_name() -> String {
 /// Imports an ONNX model file (standard binary protobuf `.onnx` or legacy CastForge ONNX-JSON)
 /// from disk into a CastForge [`Module`] + [`TensorStore`].
 pub fn import_onnx_file(path: impl AsRef<Path>) -> Result<Module> {
-    let bytes = fs::read(path.as_ref())
-        .with_context(|| format!("Failed to read ONNX file {}", path.as_ref().display()))?;
+    let path_ref = path.as_ref();
+    let bytes = fs::read(path_ref)
+        .with_context(|| format!("Failed to read ONNX file {}", path_ref.display()))?;
     if is_json_payload(&bytes) {
-        let text = std::str::from_utf8(&bytes).with_context(|| {
-            format!(
-                "ONNX JSON file {} is not valid UTF-8",
-                path.as_ref().display()
-            )
-        })?;
+        let text = std::str::from_utf8(&bytes)
+            .with_context(|| format!("ONNX JSON file {} is not valid UTF-8", path_ref.display()))?;
         import_onnx_json(text)
     } else {
-        import_onnx_bytes(&bytes)
+        let raw_base = path_ref
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canonical_base = fs::canonicalize(raw_base).with_context(|| {
+            format!(
+                "Failed to resolve ONNX model directory `{}`",
+                raw_base.display()
+            )
+        })?;
+        super::onnx_binary::import_onnx_proto_bytes_with_base_dir(&bytes, Some(&canonical_base))
     }
 }
 
@@ -1005,5 +1012,139 @@ impl crate::Translator for OnnxExportTranslator {
         let module = input.into_ir()?;
         let json = export_onnx_json(&module)?;
         Ok(crate::Payload::Text(json))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TensorBacking, Translator};
+
+    fn pb_varint(buf: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let mut b = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+        pb_varint(buf, u64::from((field << 3) | 2));
+        pb_varint(buf, data.len() as u64);
+        buf.extend_from_slice(data);
+    }
+
+    fn pb_i64(buf: &mut Vec<u8>, field: u32, v: i64) {
+        pb_varint(buf, u64::from(field << 3));
+        pb_varint(buf, v as u64);
+    }
+
+    fn build_external_matmul_model(sidecar_name: &str) -> Vec<u8> {
+        let enc_vi = |name: &str| {
+            let mut shape = Vec::new();
+            for d in [2_i64, 2_i64] {
+                let mut dim = Vec::new();
+                pb_i64(&mut dim, 1, d);
+                pb_bytes(&mut shape, 1, &dim);
+            }
+            let mut tty = Vec::new();
+            pb_i64(&mut tty, 1, 1);
+            pb_bytes(&mut tty, 2, &shape);
+            let mut ty = Vec::new();
+            pb_bytes(&mut ty, 1, &tty);
+            let mut vi = Vec::new();
+            pb_bytes(&mut vi, 1, name.as_bytes());
+            pb_bytes(&mut vi, 2, &ty);
+            vi
+        };
+
+        let mut init = Vec::new();
+        pb_i64(&mut init, 1, 2);
+        pb_i64(&mut init, 1, 2);
+        pb_i64(&mut init, 2, 1); // F32
+        pb_bytes(&mut init, 8, b"ext_weight");
+        let mut kv_loc = Vec::new();
+        pb_bytes(&mut kv_loc, 1, b"location");
+        pb_bytes(&mut kv_loc, 2, sidecar_name.as_bytes());
+        pb_bytes(&mut init, 13, &kv_loc);
+        pb_i64(&mut init, 14, 1); // EXTERNAL
+
+        let mut node = Vec::new();
+        pb_bytes(&mut node, 1, b"x");
+        pb_bytes(&mut node, 1, b"ext_weight");
+        pb_bytes(&mut node, 2, b"y");
+        pb_bytes(&mut node, 3, b"mm0");
+        pb_bytes(&mut node, 4, b"MatMul");
+
+        let mut graph = Vec::new();
+        pb_bytes(&mut graph, 1, &node);
+        pb_bytes(&mut graph, 2, b"ext_file_test");
+        pb_bytes(&mut graph, 5, &init);
+        pb_bytes(&mut graph, 11, &enc_vi("x"));
+        pb_bytes(&mut graph, 12, &enc_vi("y"));
+
+        let mut model = Vec::new();
+        pb_i64(&mut model, 1, 9);
+        pb_bytes(&mut model, 7, &graph);
+        model
+    }
+
+    #[test]
+    fn test_import_onnx_file_external_data_and_bytes_rejection() {
+        let dir =
+            std::env::temp_dir().join(format!("castforge_onnx_rs_ext_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut raw = Vec::new();
+        for v in [10.0_f32, 20.0, 30.0, 40.0] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(dir.join("model.onnx_data"), &raw).expect("write sidecar");
+
+        let model_bytes = build_external_matmul_model("model.onnx_data");
+        let model_path = dir.join("model.onnx");
+        std::fs::write(&model_path, &model_bytes).expect("write model");
+
+        // File import succeeds lazily with 0 materialized bytes
+        let module = import_onnx_file(&model_path).expect("import_onnx_file should succeed");
+        assert_eq!(module.tensor_store.materialized_bytes(), 0);
+        let entry = module
+            .tensor_store
+            .get("ext_weight")
+            .expect("ext_weight present");
+        assert!(matches!(entry.backing, TensorBacking::ExternalFile { .. }));
+        assert_eq!(
+            entry.to_f32_vec().expect("read ext_weight"),
+            vec![10.0, 20.0, 30.0, 40.0]
+        );
+
+        // Buffer-only import_onnx_bytes rejects external data with actionable guidance
+        let err = import_onnx_bytes(&model_bytes).expect_err("bytes import must reject external");
+        let msg = err.to_string();
+        assert!(msg.contains("ext_weight"), "error must name tensor: {msg}");
+        assert!(
+            msg.contains("EXTERNAL"),
+            "error must mention EXTERNAL: {msg}"
+        );
+        assert!(
+            msg.contains("import_onnx_file"),
+            "error must guide caller to import_onnx_file: {msg}"
+        );
+
+        // OnnxBinaryImportTranslator also rejects external data cleanly
+        let mut tr = OnnxBinaryImportTranslator;
+        let tr_err = tr
+            .translate(crate::Payload::Bytes(model_bytes))
+            .expect_err("translator must reject external");
+        assert!(tr_err.to_string().contains("import_onnx_file"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

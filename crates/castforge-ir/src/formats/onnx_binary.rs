@@ -3,7 +3,7 @@
 
 use super::onnx_proto::{
     OnnxAttributeProto, OnnxDim, OnnxGraphProto, OnnxNodeProto, OnnxTensorProto,
-    OnnxValueInfoProto, decode_model_proto, decode_tensor_entry, dtype_byte_width,
+    OnnxValueInfoProto, decode_model_proto, decode_tensor_entry_with_base_dir, dtype_byte_width,
     onnx_dtype_to_ir, validate_static_dims,
 };
 use super::sanitize_name;
@@ -11,19 +11,39 @@ use crate::{DType, Dim, Module, TensorBacking, TensorEntry, TensorStore, TensorT
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 /// Imports a binary ONNX protobuf byte buffer into a CastForge [`Module`] + [`TensorStore`].
 pub(crate) fn import_onnx_proto_bytes(bytes: &[u8]) -> Result<Module> {
+    import_onnx_proto_bytes_with_base_dir(bytes, None)
+}
+
+/// Imports a binary ONNX protobuf byte buffer with an optional base directory for resolving
+/// `TensorProto.external_data` sidecar files into lazy [`TensorBacking::ExternalFile`] slices.
+pub(crate) fn import_onnx_proto_bytes_with_base_dir(
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+) -> Result<Module> {
+    let canonical_base = match base_dir {
+        Some(dir) => Some(std::fs::canonicalize(dir).with_context(|| {
+            format!(
+                "Failed to resolve ONNX external data base directory `{}`",
+                dir.display()
+            )
+        })?),
+        None => None,
+    };
     let model = decode_model_proto(bytes).context("Failed to decode binary ONNX protobuf")?;
     let graph = model
         .graph
         .ok_or_else(|| anyhow!("ONNX ModelProto is missing required `graph` field"))?;
-    lower_onnx_graph(&graph)
+    lower_onnx_graph(&graph, canonical_base)
 }
 
 struct LowerCtx {
     mlir: String,
     store: TensorStore,
+    base_dir: Option<PathBuf>,
     types: HashMap<String, TensorType>,
     hint_types: HashMap<String, TensorType>,
     ssa_names: HashMap<String, String>,
@@ -34,10 +54,11 @@ struct LowerCtx {
 }
 
 impl LowerCtx {
-    fn new() -> Self {
+    fn new(base_dir: Option<PathBuf>) -> Self {
         Self {
             mlir: String::new(),
             store: TensorStore::new(),
+            base_dir,
             types: HashMap::new(),
             hint_types: HashMap::new(),
             ssa_names: HashMap::new(),
@@ -108,6 +129,36 @@ impl LowerCtx {
                         .map(|c| f64::from_le_bytes(*c))
                         .collect(),
                 )
+            }
+            TensorBacking::ExternalFile {
+                path,
+                offset,
+                length,
+            } if entry.ty.dtype == DType::F32 && *length <= 64 => {
+                TensorStore::read_external_slice(path, *offset, *length)
+                    .ok()
+                    .map(|raw| {
+                        raw.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| f64::from(f32::from_le_bytes(*c)))
+                            .collect()
+                    })
+            }
+            TensorBacking::ExternalFile {
+                path,
+                offset,
+                length,
+            } if entry.ty.dtype == DType::F64 && *length <= 128 => {
+                TensorStore::read_external_slice(path, *offset, *length)
+                    .ok()
+                    .map(|raw| {
+                        raw.as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|c| f64::from_le_bytes(*c))
+                            .collect()
+                    })
             }
             _ => None,
         };
@@ -357,8 +408,8 @@ fn attr_tensor<'a>(node: &'a OnnxNodeProto, name: &str) -> Option<&'a OnnxTensor
         .and_then(|a| a.t.as_ref())
 }
 
-fn lower_onnx_graph(graph: &OnnxGraphProto) -> Result<Module> {
-    let mut ctx = LowerCtx::new();
+fn lower_onnx_graph(graph: &OnnxGraphProto, base_dir: Option<PathBuf>) -> Result<Module> {
+    let mut ctx = LowerCtx::new(base_dir);
     let mod_name = {
         let s = sanitize_name(&graph.name);
         if s.is_empty() {
@@ -396,7 +447,8 @@ fn lower_onnx_graph(graph: &OnnxGraphProto) -> Result<Module> {
     // graph output types inferred from nodes are guaranteed to be known).
     for init in &graph.initializer {
         let ssa = ctx.bind_ssa(&init.name);
-        let (entry, ints) = decode_tensor_entry(init, ssa.clone())?;
+        let (entry, ints) =
+            decode_tensor_entry_with_base_dir(init, ssa.clone(), ctx.base_dir.as_deref())?;
         let ty = entry.ty.clone();
         ctx.record_scalar_float(&init.name, &entry);
         if let Some(iv) = ints {
@@ -539,7 +591,8 @@ fn lower_constant(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Resul
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
     if let Some(tp) = attr_tensor(node, "value") {
-        let (entry, ints) = decode_tensor_entry(tp, out_ssa.clone())?;
+        let (entry, ints) =
+            decode_tensor_entry_with_base_dir(tp, out_ssa.clone(), ctx.base_dir.as_deref())?;
         let ty = entry.ty.clone();
         ctx.record_scalar_float(out_orig, &entry);
         if let Some(iv) = ints {
@@ -632,11 +685,31 @@ fn lower_constant_of_shape(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize)
     let shape_in = input_at(node, 0, "input")?;
 
     let (fill_dtype, fill_val_f64) = if let Some(tp) = attr_tensor(node, "value") {
-        let (entry, ints) = decode_tensor_entry(tp, format!("cos_{idx}"))?;
+        let (entry, ints) =
+            decode_tensor_entry_with_base_dir(tp, format!("cos_{idx}"), ctx.base_dir.as_deref())?;
         let val = if let Some(iv) = ints.and_then(|v| v.first().copied()) {
             iv as f64
         } else if let Some(fv) = entry.as_f32_slice().and_then(|s| s.first().copied()) {
             f64::from(fv)
+        } else if let TensorBacking::ExternalFile {
+            path,
+            offset,
+            length,
+        } = &entry.backing
+        {
+            if *length > 0 && *length <= 8 {
+                let raw = TensorStore::read_external_slice(path, *offset, *length).with_context(
+                    || {
+                        format!(
+                            "Failed to read external ConstantOfShape scalar from `{}`",
+                            path.display()
+                        )
+                    },
+                )?;
+                decode_scalar_raw_to_f64(&raw, &entry.ty.dtype).unwrap_or(0.0)
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -2619,6 +2692,16 @@ fn lower_castforge_op(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> R
     Ok(())
 }
 
+fn decode_scalar_raw_to_f64(raw: &[u8], dtype: &DType) -> Option<f64> {
+    if matches!(dtype, DType::F64) && raw.len() == 8 {
+        let arr: [u8; 8] = raw.try_into().ok()?;
+        return Some(f64::from_le_bytes(arr));
+    }
+    TensorStore::decode_raw_bytes_to_f32(raw, dtype, 1)
+        .and_then(|vals| vals.first().copied())
+        .map(f64::from)
+}
+
 fn fmt_i64_list(vals: &[i64]) -> String {
     vals.iter()
         .map(|d| d.to_string())
@@ -2633,7 +2716,21 @@ fn _assert_helpers_used(_a: &OnnxAttributeProto, _b: &DType) {
 
 #[cfg(test)]
 mod tests {
-    use super::import_onnx_proto_bytes;
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn fresh_temp_dir(tag: &str) -> PathBuf {
+        let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_onnx_bin_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
 
     fn pb_varint(buf: &mut Vec<u8>, mut val: u64) {
         loop {
@@ -2649,14 +2746,22 @@ mod tests {
         }
     }
 
+    fn pb_tag(buf: &mut Vec<u8>, field: u32, wire: u32) {
+        pb_varint(buf, u64::from((field << 3) | wire));
+    }
+
     fn pb_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
-        pb_varint(buf, u64::from((field << 3) | 2));
+        pb_tag(buf, field, 2);
         pb_varint(buf, data.len() as u64);
         buf.extend_from_slice(data);
     }
 
+    fn pb_str(buf: &mut Vec<u8>, field: u32, s: &str) {
+        pb_bytes(buf, field, s.as_bytes());
+    }
+
     fn pb_i64(buf: &mut Vec<u8>, field: u32, v: i64) {
-        pb_varint(buf, u64::from(field << 3));
+        pb_tag(buf, field, 0);
         pb_varint(buf, v as u64);
     }
 
@@ -2673,7 +2778,7 @@ mod tests {
         let mut ty = Vec::new();
         pb_bytes(&mut ty, 1, &tensor_ty);
         let mut vi = Vec::new();
-        pb_bytes(&mut vi, 1, name.as_bytes());
+        pb_str(&mut vi, 1, name);
         pb_bytes(&mut vi, 2, &ty);
         vi
     }
@@ -2757,5 +2862,313 @@ mod tests {
         let zero_dim = build_split_model(&[0], &[("y0", &[0]), ("y1", &[0])], Some(2));
         let module = import_onnx_proto_bytes(&zero_dim).expect("zero axis_dim Split must succeed");
         assert!(module.verify_strict().is_ok());
+    }
+
+    fn enc_ext_tensor(
+        name: &str,
+        elem_type: i32,
+        dims: &[i64],
+        location: &str,
+        offset: Option<u64>,
+        length: Option<u64>,
+    ) -> Vec<u8> {
+        let mut t = Vec::new();
+        for &d in dims {
+            pb_i64(&mut t, 1, d);
+        }
+        pb_i64(&mut t, 2, i64::from(elem_type));
+        if !name.is_empty() {
+            pb_str(&mut t, 8, name);
+        }
+        let mut kv_loc = Vec::new();
+        pb_str(&mut kv_loc, 1, "location");
+        pb_str(&mut kv_loc, 2, location);
+        pb_bytes(&mut t, 13, &kv_loc);
+        if let Some(off) = offset {
+            let mut kv_off = Vec::new();
+            pb_str(&mut kv_off, 1, "offset");
+            pb_str(&mut kv_off, 2, &off.to_string());
+            pb_bytes(&mut t, 13, &kv_off);
+        }
+        if let Some(len) = length {
+            let mut kv_len = Vec::new();
+            pb_str(&mut kv_len, 1, "length");
+            pb_str(&mut kv_len, 2, &len.to_string());
+            pb_bytes(&mut t, 13, &kv_len);
+        }
+        pb_i64(&mut t, 14, 1); // EXTERNAL
+        t
+    }
+
+    fn enc_attr_tensor(name: &str, tensor: &[u8]) -> Vec<u8> {
+        let mut a = Vec::new();
+        pb_str(&mut a, 1, name);
+        pb_bytes(&mut a, 5, tensor);
+        pb_i64(&mut a, 20, 4); // TENSOR
+        a
+    }
+
+    fn enc_node(
+        op_type: &str,
+        name: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+        attrs: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut n = Vec::new();
+        for &i in inputs {
+            pb_str(&mut n, 1, i);
+        }
+        for &o in outputs {
+            pb_str(&mut n, 2, o);
+        }
+        pb_str(&mut n, 3, name);
+        pb_str(&mut n, 4, op_type);
+        for a in attrs {
+            pb_bytes(&mut n, 5, a);
+        }
+        n
+    }
+
+    fn enc_model(
+        graph_name: &str,
+        inputs: &[Vec<u8>],
+        outputs: &[Vec<u8>],
+        inits: &[Vec<u8>],
+        nodes: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut g = Vec::new();
+        for n in nodes {
+            pb_bytes(&mut g, 1, n);
+        }
+        pb_str(&mut g, 2, graph_name);
+        for t in inits {
+            pb_bytes(&mut g, 5, t);
+        }
+        for i in inputs {
+            pb_bytes(&mut g, 11, i);
+        }
+        for o in outputs {
+            pb_bytes(&mut g, 12, o);
+        }
+        let mut m = Vec::new();
+        pb_i64(&mut m, 1, 9);
+        pb_bytes(&mut m, 7, &g);
+        m
+    }
+
+    #[test]
+    fn test_single_and_multi_file_external_data_dtypes_and_constant_of_shape() {
+        let dir = fresh_temp_dir("valid_multi");
+        let sub = dir.join("shards");
+        std::fs::create_dir_all(&sub).expect("create shards subdir");
+
+        // Single sidecar packing F32 (offset 16), F16 (offset 32), BF16 (offset 36),
+        // and I64 (offset 40).
+        let mut shared = vec![0xAAu8; 16];
+        let f32_off = shared.len() as u64;
+        for v in [1.0_f32, 2.0, 3.0, 4.0] {
+            shared.extend_from_slice(&v.to_le_bytes());
+        }
+        let f16_off = shared.len() as u64;
+        // IEEE 754 f16: 1.0 = 0x3C00, -2.0 = 0xC000
+        for bits in [0x3C00_u16, 0xC000_u16] {
+            shared.extend_from_slice(&bits.to_le_bytes());
+        }
+        let bf16_off = shared.len() as u64;
+        // bf16: 1.5 = 0x3FC0, 4.0 = 0x4080
+        for bits in [0x3FC0_u16, 0x4080_u16] {
+            shared.extend_from_slice(&bits.to_le_bytes());
+        }
+        let i64_off = shared.len() as u64;
+        for v in [2_i64, 2_i64] {
+            shared.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(dir.join("model.onnx_data"), &shared).expect("write shared sidecar");
+
+        // Separate shard in subdirectory for ConstantOfShape scalar F32 = 3.5
+        let mut scalar_shard = vec![0u8; 4];
+        scalar_shard.extend_from_slice(&3.5_f32.to_le_bytes());
+        std::fs::write(sub.join("scalar.bin"), &scalar_shard).expect("write scalar shard");
+
+        let w_f32 = enc_ext_tensor(
+            "w_f32",
+            1,
+            &[2, 2],
+            "model.onnx_data",
+            Some(f32_off),
+            Some(16),
+        );
+        let w_f16 = enc_ext_tensor("w_f16", 10, &[2], "model.onnx_data", Some(f16_off), Some(4));
+        let w_bf16 = enc_ext_tensor(
+            "w_bf16",
+            16,
+            &[2],
+            "model.onnx_data",
+            Some(bf16_off),
+            Some(4),
+        );
+        let sh_i64 = enc_ext_tensor(
+            "sh_i64",
+            7,
+            &[2],
+            "model.onnx_data",
+            Some(i64_off),
+            Some(16),
+        );
+        let cos_val = enc_ext_tensor("cos_val", 1, &[1], "shards/scalar.bin", Some(4), Some(4));
+
+        let n_mm = enc_node("MatMul", "mm0", &["x", "w_f32"], &["h0"], &[]);
+        let n_cos = enc_node(
+            "ConstantOfShape",
+            "cos0",
+            &["sh_i64"],
+            &["fill"],
+            &[enc_attr_tensor("value", &cos_val)],
+        );
+        let n_add = enc_node("Add", "add0", &["h0", "fill"], &["y"], &[]);
+
+        let model_bytes = enc_model(
+            "ext_multi",
+            &[enc_value_info("x", 1, &[2, 2])],
+            &[enc_value_info("y", 1, &[2, 2])],
+            &[w_f32, w_f16, w_bf16, sh_i64],
+            &[n_mm, n_cos, n_add],
+        );
+
+        let module = import_onnx_proto_bytes_with_base_dir(&model_bytes, Some(&dir))
+            .expect("import external onnx");
+
+        assert_eq!(
+            module.tensor_store.materialized_bytes(),
+            0,
+            "external tensors must consume 0 materialized heap bytes"
+        );
+        for key in ["w_f32", "w_f16", "w_bf16", "sh_i64"] {
+            let entry = module.tensor_store.get(key).expect("tensor present");
+            assert!(
+                matches!(entry.backing, TensorBacking::ExternalFile { .. }),
+                "expected ExternalFile backing for `{key}`"
+            );
+        }
+        assert_eq!(
+            module
+                .tensor_store
+                .get("w_f32")
+                .expect("w_f32")
+                .to_f32_vec()
+                .expect("read w_f32"),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(
+            module
+                .tensor_store
+                .get("w_f16")
+                .expect("w_f16")
+                .to_f32_vec()
+                .expect("read w_f16"),
+            vec![1.0, -2.0]
+        );
+        assert_eq!(
+            module
+                .tensor_store
+                .get("w_bf16")
+                .expect("w_bf16")
+                .to_f32_vec()
+                .expect("read w_bf16"),
+            vec![1.5, 4.0]
+        );
+        assert_eq!(
+            module
+                .tensor_store
+                .get("sh_i64")
+                .expect("sh_i64")
+                .to_f32_vec()
+                .expect("read sh_i64"),
+            vec![2.0, 2.0]
+        );
+        // ConstantOfShape should have read the external scalar 3.5 and shape [2, 2]
+        let mlir_text = crate::print_mlir(&module);
+        assert!(
+            mlir_text.contains("3.5"),
+            "ConstantOfShape should emit external scalar 3.5: {mlir_text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_external_data_security_and_truncation_errors() {
+        let root = fresh_temp_dir("security_root");
+        let model_dir = root.join("model");
+        std::fs::create_dir_all(&model_dir).expect("create model dir");
+        std::fs::create_dir_all(model_dir.join("subdir")).expect("create subdir");
+
+        let outside = root.join("secret.bin");
+        std::fs::write(&outside, vec![0u8; 64]).expect("write outside file");
+        std::fs::write(model_dir.join("short.bin"), vec![0u8; 8]).expect("write short file");
+
+        let build_single = |loc: &str, off: Option<u64>, len: Option<u64>| {
+            let w = enc_ext_tensor("bad_w", 1, &[2, 2], loc, off, len);
+            let n = enc_node("MatMul", "mm0", &["x", "bad_w"], &["y"], &[]);
+            enc_model(
+                "sec_test",
+                &[enc_value_info("x", 1, &[2, 2])],
+                &[enc_value_info("y", 1, &[2, 2])],
+                &[w],
+                &[n],
+            )
+        };
+
+        // 1. Directory traversal via ../
+        let m_trav = build_single("../secret.bin", Some(0), Some(16));
+        let err = import_onnx_proto_bytes_with_base_dir(&m_trav, Some(&model_dir))
+            .expect_err("traversal must fail");
+        assert!(err.to_string().contains("bad_w"));
+
+        // 2. Absolute path
+        let abs_loc = outside.to_string_lossy().into_owned();
+        let m_abs = build_single(&abs_loc, Some(0), Some(16));
+        let err = import_onnx_proto_bytes_with_base_dir(&m_abs, Some(&model_dir))
+            .expect_err("absolute path must fail");
+        assert!(err.to_string().contains("bad_w"));
+
+        // 3. Windows backslash path
+        let m_bs = build_single("subdir\\weights.bin", Some(0), Some(16));
+        let err = import_onnx_proto_bytes_with_base_dir(&m_bs, Some(&model_dir))
+            .expect_err("backslash path must fail");
+        assert!(err.to_string().contains("bad_w"));
+
+        // 4. Non-regular file (directory)
+        let m_dir = build_single("subdir", Some(0), Some(16));
+        let err = import_onnx_proto_bytes_with_base_dir(&m_dir, Some(&model_dir))
+            .expect_err("directory location must fail");
+        assert!(err.to_string().contains("bad_w"));
+
+        // 5. Missing sidecar
+        let m_miss = build_single("missing.onnx_data", Some(0), Some(16));
+        let err = import_onnx_proto_bytes_with_base_dir(&m_miss, Some(&model_dir))
+            .expect_err("missing sidecar must fail");
+        assert!(err.to_string().contains("bad_w"));
+
+        // 6. Truncated sidecar (offset + length > file size)
+        let m_trunc = build_single("short.bin", Some(0), Some(16));
+        let err = import_onnx_proto_bytes_with_base_dir(&m_trunc, Some(&model_dir))
+            .expect_err("truncated sidecar must fail");
+        assert!(err.to_string().contains("bad_w"));
+        assert!(err.to_string().contains("exceeds sidecar file"));
+
+        // 7. Symlink escape outside model directory
+        #[cfg(unix)]
+        {
+            let link = model_dir.join("escape.bin");
+            std::os::unix::fs::symlink(&outside, &link).expect("create symlink");
+            let m_sym = build_single("escape.bin", Some(0), Some(16));
+            let err = import_onnx_proto_bytes_with_base_dir(&m_sym, Some(&model_dir))
+                .expect_err("symlink escape must fail");
+            assert!(err.to_string().contains("bad_w"));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
