@@ -2,12 +2,15 @@
 //! `SafeTensors`, and HuggingFace `config.json` Transformer definitions) for CastForge's
 //! Dual-Plane StableHLO IR (`Module` + `TensorStore`).
 
+pub mod detect;
 pub mod gguf;
 pub mod hf_config;
 pub mod onnx;
 pub(crate) mod onnx_binary;
 pub(crate) mod onnx_proto;
 pub mod safetensors;
+
+pub use detect::{detect_export_format, detect_import_format};
 
 pub use gguf::{
     GgmlType, GgufExportTranslator, GgufImportTranslator, GgufMetadataValue, GgufValueType,

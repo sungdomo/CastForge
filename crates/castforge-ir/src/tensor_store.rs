@@ -1651,6 +1651,21 @@ impl TensorStore {
             .ends_with(".safetensors.index.json")
     }
 
+    /// Loads weights from either a single `.safetensors` file or a sharded
+    /// `.safetensors.index.json` manifest, dispatching automatically via
+    /// [`TensorStore::is_safetensors_index_path`].
+    pub fn load_safetensors_path(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<usize, std::io::Error> {
+        let path_ref = path.as_ref();
+        if Self::is_safetensors_index_path(path_ref) {
+            self.load_safetensors_index_lazy_file(path_ref)
+        } else {
+            self.load_safetensors_file(path_ref)
+        }
+    }
+
     /// Lazily indexes a HuggingFace `model.safetensors.index.json` manifest by deduplicating
     /// shard filenames from `weight_map`, validating every shard resolves inside the checkpoint
     /// directory, verifying every mapped tensor key exists in its declared shard header, and
@@ -3291,5 +3306,58 @@ mod tests {
         // Budget enforcement rejects oversized insertion.
         let mut tiny = TensorStore::with_max_bytes(8);
         assert!(tiny.insert_f32_tensor_ref("big", ty, vec![1.0; 4]).is_err());
+    }
+
+    #[test]
+    fn test_load_safetensors_path_dispatches_single_and_sharded() {
+        let dir =
+            std::env::temp_dir().join(format!("castforge_ts_load_path_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let ty = TensorType::static_shape(&[2], DType::F32);
+        let mut s1 = TensorStore::new();
+        s1.insert(TensorEntry::from_f32("w0", ty.clone(), vec![1.0, 2.0]));
+        let shard0 = dir.join("model-00001-of-00002.safetensors");
+        s1.save_safetensors_file(&shard0).expect("save shard0");
+
+        let mut s2 = TensorStore::new();
+        s2.insert(TensorEntry::from_f32("w1", ty, vec![3.0, 4.0]));
+        let shard1 = dir.join("model-00002-of-00002.safetensors");
+        s2.save_safetensors_file(&shard1).expect("save shard1");
+
+        let index_path = dir.join("model.safetensors.index.json");
+        std::fs::write(
+            &index_path,
+            concat!(
+                r#"{"metadata":{},"weight_map":{"#,
+                r#""w0":"model-00001-of-00002.safetensors","#,
+                r#""w1":"model-00002-of-00002.safetensors"}}"#,
+            ),
+        )
+        .expect("write index");
+
+        let mut single = TensorStore::new();
+        assert_eq!(single.load_safetensors_path(&shard0).expect("single"), 1);
+        assert_eq!(
+            single.get("w0").expect("w0").to_f32_vec().expect("w0 f32"),
+            vec![1.0, 2.0]
+        );
+
+        let mut sharded = TensorStore::new();
+        assert_eq!(
+            sharded.load_safetensors_path(&index_path).expect("sharded"),
+            2
+        );
+        assert_eq!(
+            sharded.get("w0").expect("w0").to_f32_vec().expect("w0 f32"),
+            vec![1.0, 2.0]
+        );
+        assert_eq!(
+            sharded.get("w1").expect("w1").to_f32_vec().expect("w1 f32"),
+            vec![3.0, 4.0]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

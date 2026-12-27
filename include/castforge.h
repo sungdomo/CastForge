@@ -73,8 +73,9 @@ int32_t castforge_compile_mlir(
 /**
  * Compiles an MLIR text string with optional `pipeline_spec` (NULL or empty for no passes),
  * optional JSON `TargetConfig` overrides (`config_json`, supporting `arch` and any `TargetConfig`
- * fields), and optional `.safetensors` weights (`weights_path`), emitting target code into
- * `*out_code`. Non-null output pointers are initialized to NULL on entry and must not alias.
+ * fields), and optional `weights_path` (accepts both single `.safetensors` files and sharded
+ * `.safetensors.index.json` manifests), emitting target code into `*out_code`. Non-null output
+ * pointers are initialized to NULL on entry and must not alias.
  */
 int32_t castforge_compile_mlir_with_config(
     const char *input_mlir,
@@ -87,9 +88,10 @@ int32_t castforge_compile_mlir_with_config(
 );
 
 /**
- * Imports a model file or directory (`gguf`, `onnx`, `safetensors`, or `hf_config`; pass NULL
- * for `format` to auto-detect), optionally runs `pipeline_spec`, optionally saves weights to
- * `save_weights_path`, and writes the resulting MLIR text to `*out_mlir`.
+ * Imports a model file or directory (`gguf`, `onnx`, `safetensors`, or `hf_config`). Pass NULL
+ * for `format` to auto-detect from `input_path` (returns `CASTFORGE_ERR` for unknown extensions).
+ * Optionally runs `pipeline_spec`, optionally saves weights to `save_weights_path`, and writes
+ * the resulting MLIR text to `*out_mlir`.
  */
 int32_t castforge_import_model(
     const char *input_path,
@@ -101,9 +103,10 @@ int32_t castforge_import_model(
 );
 
 /**
- * Exports an MLIR module to `output_path` in `format` (`gguf`, `onnx`, or `safetensors`; pass
- * NULL for `format` to auto-detect), optionally loading `weights_path` and running
- * `pipeline_spec`.
+ * Exports an MLIR module to `output_path` in `format` (`gguf`, `onnx`, or `safetensors`). Pass
+ * NULL for `format` to auto-detect from `output_path` (returns `CASTFORGE_ERR` for unknown
+ * extensions). Optionally loads `weights_path` (single `.safetensors` file or sharded
+ * `.safetensors.index.json` manifest) and runs `pipeline_spec`.
  */
 int32_t castforge_export_model(
     const char *input_mlir,
@@ -115,8 +118,10 @@ int32_t castforge_export_model(
 );
 
 /**
- * Inspects an MLIR module (optionally loading `weights_path` and running `pipeline_spec`) and
- * writes the JSON-serialized `ModuleInspectionReport` into `*out_report_json`.
+ * Inspects an MLIR module (optionally loading `weights_path`, which accepts both single
+ * `.safetensors` files and sharded `.safetensors.index.json` manifests, and running
+ * `pipeline_spec`) and writes the JSON-serialized `ModuleInspectionReport` into
+ * `*out_report_json`.
  */
 int32_t castforge_inspect_mlir(
     const char *input_mlir,
@@ -128,8 +133,9 @@ int32_t castforge_inspect_mlir(
 
 /**
  * Evaluates an MLIR module with the reference interpreter using optional `func_name`, optional
- * JSON input tensors (`inputs_json`, e.g., `[[1.0, 2.0]]`), and optional `.safetensors`
- * `weights_path`, writing JSON `{"function", "inputs", "outputs"}` to `*out_result_json`.
+ * JSON input tensors (`inputs_json`, e.g., `[[1.0, 2.0]]`), and optional `weights_path` (single
+ * `.safetensors` file or sharded `.safetensors.index.json` manifest), writing JSON
+ * `{"function", "inputs", "outputs"}` to `*out_result_json`.
  */
 int32_t castforge_run_mlir(
     const char *input_mlir,

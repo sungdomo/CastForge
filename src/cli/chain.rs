@@ -16,7 +16,8 @@ use crate::passes::{OptionParser, PassRegistry, parse_pass_spec_item, split_pipe
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-/// Translator stage that loads a `.safetensors` file into `Module::tensor_store` (`Ir -> Ir`).
+/// Translator stage that loads a `.safetensors` file or sharded `.safetensors.index.json`
+/// manifest into `Module::tensor_store` (`Ir -> Ir`).
 pub struct LoadWeightsTranslator {
     pub path: PathBuf,
 }
@@ -38,7 +39,7 @@ impl Translator for LoadWeightsTranslator {
         let mut module = input.into_ir()?;
         module
             .tensor_store
-            .load_safetensors_file(&self.path)
+            .load_safetensors_path(&self.path)
             .with_context(|| format!("Failed to load weights {}", self.path.display()))?;
         Ok(Payload::from_ir(module))
     }
@@ -907,5 +908,70 @@ mod tests {
             }
             assert_eq!(parsed_cfg, cand.config, "mismatch for flags `{flags}`");
         }
+    }
+
+    #[test]
+    fn test_load_weights_translator_supports_sharded_safetensors_index() {
+        let dir =
+            std::env::temp_dir().join(format!("castforge_chain_sharded_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let ty = crate::ir::TensorType::static_shape(&[2], crate::ir::DType::F32);
+        let mut s0 = crate::ir::TensorStore::new();
+        s0.insert(crate::ir::TensorEntry::from_f32(
+            "layer0.weight",
+            ty.clone(),
+            vec![1.5, 2.5],
+        ));
+        s0.save_safetensors_file(dir.join("model-00001-of-00002.safetensors"))
+            .expect("save shard0");
+
+        let mut s1 = crate::ir::TensorStore::new();
+        s1.insert(crate::ir::TensorEntry::from_f32(
+            "layer1.weight",
+            ty,
+            vec![3.5, 4.5],
+        ));
+        s1.save_safetensors_file(dir.join("model-00002-of-00002.safetensors"))
+            .expect("save shard1");
+
+        let index_path = dir.join("model.safetensors.index.json");
+        std::fs::write(
+            &index_path,
+            concat!(
+                r#"{"metadata":{},"weight_map":{"#,
+                r#""layer0.weight":"model-00001-of-00002.safetensors","#,
+                r#""layer1.weight":"model-00002-of-00002.safetensors"}}"#,
+            ),
+        )
+        .expect("write index");
+
+        let module = crate::ir::parse_mlir("module @m {}").expect("parse empty module");
+        let mut loader = LoadWeightsTranslator { path: index_path };
+        let out = loader
+            .translate(Payload::from_ir(module))
+            .expect("load sharded weights")
+            .into_ir()
+            .expect("ir payload");
+
+        assert_eq!(
+            out.tensor_store
+                .get("layer0.weight")
+                .expect("layer0")
+                .to_f32_vec()
+                .expect("layer0 f32"),
+            vec![1.5, 2.5]
+        );
+        assert_eq!(
+            out.tensor_store
+                .get("layer1.weight")
+                .expect("layer1")
+                .to_f32_vec()
+                .expect("layer1 f32"),
+            vec![3.5, 4.5]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
