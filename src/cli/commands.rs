@@ -18,7 +18,7 @@ use crate::codegen::{
     compare_output_tensors_with_tol, compile_native_artifact, compute_workload_hash, emit_c_header,
     evaluate_function, evaluate_function_profiled, evaluate_module, format_op_profile_table,
     generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark_with_options,
-    tensor_len, trace_spans_from_records, write_chrome_trace,
+    tensor_len, trace_spans_from_records, validate_workgroup_size, write_chrome_trace,
 };
 use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
@@ -586,7 +586,7 @@ pub fn run() -> Result<()> {
                 cfg.tile_k = ts;
             }
             if let Some(wg) = workgroup_size {
-                cfg.wgsl_workgroup_size = wg.max(1);
+                cfg.wgsl_workgroup_size = validate_workgroup_size(wg)?;
             }
             if let Some(order) = loop_order {
                 cfg.loop_order = parse_loop_order_strict(&order)?;

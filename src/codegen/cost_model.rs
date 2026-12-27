@@ -898,6 +898,20 @@ impl SimdIsa {
     }
 }
 
+/// Maximum supported GPU workgroup / threadgroup / block thread count per dimension.
+pub const MAX_GPU_WORKGROUP_SIZE: u32 = 1024;
+
+/// Validates that a user-supplied GPU workgroup size is in `1..=MAX_GPU_WORKGROUP_SIZE`.
+pub fn validate_workgroup_size(size: u32) -> Result<u32> {
+    if size == 0 || size > MAX_GPU_WORKGROUP_SIZE {
+        anyhow::bail!(
+            "Invalid workgroup size {size}: expected an integer in 1..={MAX_GPU_WORKGROUP_SIZE} \
+             (e.g., 32, 64, 128, 256)"
+        );
+    }
+    Ok(size)
+}
+
 /// Hardware target descriptor parameterizing cache tiling, loop permutation, unrolling,
 /// SIMD vectorization, and GPU workgroup dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

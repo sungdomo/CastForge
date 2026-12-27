@@ -1,5 +1,6 @@
 //! Clap command-line argument definitions (`Cli` and `Commands`) for `castforge`.
 
+use crate::codegen::validate_workgroup_size;
 use clap::{ArgAction, ArgGroup, Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -9,6 +10,13 @@ fn parse_non_empty_split_marker(raw: &str) -> Result<String, String> {
     } else {
         Ok(raw.to_string())
     }
+}
+
+fn parse_workgroup_size_arg(raw: &str) -> Result<u32, String> {
+    let parsed: u32 = raw
+        .parse()
+        .map_err(|_| format!("Invalid workgroup size `{raw}`: expected an integer in 1..=1024"))?;
+    validate_workgroup_size(parsed).map_err(|e| e.to_string())
 }
 
 /// Top-level `castforge` command-line parser.
@@ -385,8 +393,8 @@ pub enum Commands {
         #[arg(long = "tile-size")]
         tile_size: Option<usize>,
 
-        /// WebGPU/GPU workgroup thread count per block (default: 64)
-        #[arg(long = "workgroup-size")]
+        /// WebGPU/GPU workgroup thread count per block (1..=1024, default: 64)
+        #[arg(long = "workgroup-size", value_parser = parse_workgroup_size_arg)]
         workgroup_size: Option<u32>,
 
         /// GEMM loop permutation order: mnk, mkn (Broadcast-A), or nkm

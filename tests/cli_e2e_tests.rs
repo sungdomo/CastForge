@@ -4376,3 +4376,68 @@ fn test_cli_declarative_constraints_and_pre_dispatch_validation() {
         }
     }
 }
+
+#[test]
+fn test_cli_gpu_workgroup_size_propagation_and_validation() {
+    let multi_mlir = concat!(
+        "module @cli_wg {\n",
+        "  func.func @forward(%x: tensor<2x4xf32>, %w: tensor<4x4xf32>) -> tensor<2x4xf32> {\n",
+        "    %t1 = stablehlo.tanh %x : tensor<2x4xf32>\n",
+        "    %t2 = stablehlo.dot_general %t1, %w : ",
+        "(tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>\n",
+        "    %t3 = stablehlo.exponential %t2 : tensor<2x4xf32>\n",
+        "    func.return %t3 : tensor<2x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    // 1. --workgroup-size 32 propagates into all five GPU targets without silent clamping.
+    for (target, expected) in [
+        ("wgsl", "@compute @workgroup_size(32)"),
+        ("cuda", "const unsigned int threads = 32u;"),
+        ("hip", "const unsigned int threads = 32u;"),
+        ("msl", "[[max_total_threads_per_threadgroup(32)]]"),
+        ("opencl", "__attribute__((work_group_size_hint(32, 1, 1)))"),
+    ] {
+        let out = run_cli(
+            &["codegen", "-t", target, "--workgroup-size", "32"],
+            Some(multi_mlir),
+        );
+        assert!(
+            out.status.success(),
+            "codegen -t {target} --workgroup-size 32 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(expected),
+            "target {target} missing `{expected}`:\n{stdout}"
+        );
+    }
+
+    // 2. Invalid --workgroup-size values return clear errors in codegen and chain.
+    for bad in ["0", "2048"] {
+        let out = run_cli(
+            &["codegen", "-t", "wgsl", "--workgroup-size", bad],
+            Some(multi_mlir),
+        );
+        assert!(!out.status.success(), "--workgroup-size {bad} must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Invalid workgroup size"),
+            "unexpected stderr for --workgroup-size {bad}: {stderr}"
+        );
+
+        let chain_spec = format!("codegen(target=wgsl,workgroup_size={bad})");
+        let chain_out = run_cli(&["chain", "--stages", &chain_spec], Some(multi_mlir));
+        assert!(
+            !chain_out.status.success(),
+            "chain workgroup_size={bad} must fail"
+        );
+        let chain_stderr = String::from_utf8_lossy(&chain_out.stderr);
+        assert!(
+            chain_stderr.contains("Invalid workgroup size"),
+            "unexpected chain stderr for workgroup_size={bad}: {chain_stderr}"
+        );
+    }
+}

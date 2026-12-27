@@ -4,7 +4,7 @@ use crate::codegen::{
     AutotuneScheduleTranslator, CHeaderTranslator, CodegenTarget, CodegenTranslator, GemmLoopOrder,
     HardwareRoofline, MemoryPlanTranslator, NativeCompileOptions, NativeEmitFormat,
     OptimizeLoopIrPass, OptimizeLoopIrTranslator, RooflineReportTranslator, SharedLibTranslator,
-    SimdIsa, TargetConfig, TensorToLoopTranslator,
+    SimdIsa, TargetConfig, TensorToLoopTranslator, validate_workgroup_size,
 };
 use crate::ir::viz::{IrDiffTranslator, SnapshotIrTranslator, VizFormat, VizTranslator};
 use crate::ir::{
@@ -521,7 +521,7 @@ pub(crate) fn parse_target_config_and_arch_opts(
         cfg.tile_k = n;
     }
     if let Some(n) = p.u32_opt(&["workgroup_size"])? {
-        cfg.wgsl_workgroup_size = n.max(1);
+        cfg.wgsl_workgroup_size = validate_workgroup_size(n)?;
     }
     if let Some(order) = p.parse_opt(&["loop_order", "order"], parse_loop_order_strict)? {
         cfg.loop_order = order;

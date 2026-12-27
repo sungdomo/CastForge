@@ -8,9 +8,9 @@
 use crate::codegen::targets::{
     emit_c_from_loop_ir, emit_c_module_with_config, emit_cuda_from_loop_ir,
     emit_cuda_module_with_config, emit_hip_from_loop_ir, emit_hip_module_with_config,
-    emit_msl_from_loop_ir, emit_msl_module_with_config, emit_opencl_from_loop_ir,
-    emit_opencl_module_with_config, emit_rust_from_loop_ir, emit_rust_module_with_config,
-    emit_wgsl_from_loop_ir_with_workgroup,
+    emit_msl_from_loop_ir_with_config, emit_msl_module_with_config,
+    emit_opencl_from_loop_ir_with_config, emit_opencl_module_with_config, emit_rust_from_loop_ir,
+    emit_rust_module_with_config, emit_wgsl_from_loop_ir_with_workgroup,
 };
 pub use crate::codegen::targets::{emit_wgsl_module, emit_wgsl_module_with_config};
 use crate::codegen::{LoopModule, LoopStmt, TargetConfig, try_lower_to_loop_ir};
@@ -169,8 +169,8 @@ impl CodegenBackend for MslBackend {
         "[experimental] Apple Silicon Metal Shading Language (MSL) compute kernels"
     }
 
-    fn emit_from_loop_ir(&self, loop_mod: &LoopModule, _config: &TargetConfig) -> Result<String> {
-        emit_msl_from_loop_ir(loop_mod)
+    fn emit_from_loop_ir(&self, loop_mod: &LoopModule, config: &TargetConfig) -> Result<String> {
+        emit_msl_from_loop_ir_with_config(loop_mod, config)
     }
 
     fn emit_module(&self, module: &Module, config: &TargetConfig) -> Result<String> {
@@ -221,8 +221,8 @@ impl CodegenBackend for OpenClBackend {
         "[experimental] Portable Khronos OpenCL C (__kernel compute kernels)"
     }
 
-    fn emit_from_loop_ir(&self, loop_mod: &LoopModule, _config: &TargetConfig) -> Result<String> {
-        emit_opencl_from_loop_ir(loop_mod)
+    fn emit_from_loop_ir(&self, loop_mod: &LoopModule, config: &TargetConfig) -> Result<String> {
+        emit_opencl_from_loop_ir_with_config(loop_mod, config)
     }
 
     fn emit_module(&self, module: &Module, config: &TargetConfig) -> Result<String> {
