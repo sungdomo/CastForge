@@ -2205,3 +2205,171 @@ module @arena_tail_gemm {
         );
     }
 }
+
+#[test]
+fn test_gpu_stage_param_filtering_and_linear_host_cleanup() {
+    use castforge::codegen::{
+        emit_cuda_from_loop_ir, emit_hip_from_loop_ir, emit_msl_from_loop_ir,
+        emit_opencl_from_loop_ir, try_lower_to_loop_ir,
+    };
+    use castforge::passes::{PassManager, PassRegistry};
+    use std::fmt::Write as _;
+
+    // Build a 34-stage chain (W = 33 workspaces >= 32) so unfiltered MSL would exceed 31 buffers.
+    let num_workspaces = 33usize;
+    let mut mlir = String::from(
+        "module @deep_chain {\n  func.func @forward(%x: tensor<8xf32>) -> tensor<8xf32> {\n",
+    );
+    let mut prev = String::from("%x");
+    for i in 0..=num_workspaces {
+        let op = if i % 2 == 0 {
+            "stablehlo.tanh"
+        } else {
+            "stablehlo.exponential"
+        };
+        let next = format!("%t{i}");
+        writeln!(mlir, "    {next} = {op} {prev} : tensor<8xf32>").expect("write op");
+        prev = next;
+    }
+    writeln!(mlir, "    func.return {prev} : tensor<8xf32>\n  }}\n}}").expect("write return");
+
+    let cfg = TargetConfig::default();
+    let module = parse_mlir(&mlir).expect("parse deep_chain");
+    let loop_mod = try_lower_to_loop_ir(&module, &cfg).expect("lower deep_chain");
+
+    let cuda = emit_cuda_from_loop_ir(&loop_mod, &cfg).expect("emit cuda");
+    let hip = emit_hip_from_loop_ir(&loop_mod, &cfg).expect("emit hip");
+    let msl = emit_msl_from_loop_ir(&loop_mod).expect("emit msl");
+    let ocl = emit_opencl_from_loop_ir(&loop_mod).expect("emit opencl");
+
+    // 1. Host cleanup scales linearly: exactly W frees (no O(W^2) failure cascades).
+    assert_eq!(cuda.matches("cudaFree(").count(), num_workspaces);
+    assert_eq!(hip.matches("(void)hipFree(").count(), num_workspaces);
+    assert!(cuda.contains("    do {\n") && cuda.contains("    } while (0);\n"));
+    assert!(hip.contains("    do {\n") && hip.contains("    } while (0);\n"));
+
+    // 2. Every CUDA/HIP/OpenCL stage signature omits unused workspaces (only 2 buffers per stage).
+    for (label, src, prefix) in [
+        ("cuda", &cuda, "extern \"C\" __global__ void forward_"),
+        ("hip", &hip, "extern \"C\" __global__ void forward_"),
+        ("opencl", &ocl, "__kernel void forward_"),
+    ] {
+        let mut stage_count = 0usize;
+        for line in src.lines() {
+            if line.starts_with(prefix) {
+                stage_count += 1;
+                let open = line.find('(').expect("sig open paren");
+                let close = line.rfind(')').expect("sig close paren");
+                let params: Vec<&str> = line[open + 1..close]
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                assert_eq!(
+                    params.len(),
+                    2,
+                    "{label} stage signature should only bind its 2 live buffers: {line}"
+                );
+            }
+        }
+        assert_eq!(stage_count, num_workspaces + 1);
+    }
+
+    // 3. CUDA and HIP stage launch calls pass only the 2 live buffer pointers per stage.
+    let mut cuda_launches = 0usize;
+    for line in cuda.lines() {
+        if let Some(pos) = line.find(">>>(") {
+            cuda_launches += 1;
+            let rest = &line[pos + 4..];
+            let end = rest.find(");").expect("launch close");
+            let args: Vec<&str> = rest[..end]
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            assert_eq!(
+                args.len(),
+                2,
+                "cuda launch should only pass 2 buffers: {line}"
+            );
+        }
+    }
+    assert_eq!(cuda_launches, num_workspaces + 1);
+
+    let mut hip_launches = 0usize;
+    for line in hip.lines() {
+        if let Some(pos) = line.find("hipLaunchKernelGGL(") {
+            hip_launches += 1;
+            let rest = &line[pos + "hipLaunchKernelGGL(".len()..];
+            let end = rest.find(");").expect("hip launch close");
+            let parts: Vec<&str> = rest[..end].split(',').map(str::trim).collect();
+            // fn_name, dim3(grid), dim3(threads), 0, 0, arg0, arg1 => 7 parts
+            assert_eq!(
+                parts.len(),
+                7,
+                "hip launch should only pass 2 kernel args: {line}"
+            );
+        }
+    }
+    assert_eq!(hip_launches, num_workspaces + 1);
+
+    // 4. MSL resets [[buffer(0)]] per stage and keeps every [[buffer(idx)]] < 31.
+    let mut msl_stages = 0usize;
+    for line in msl.lines() {
+        if line.starts_with("kernel void forward_") {
+            msl_stages += 1;
+            assert!(
+                line.contains("[[buffer(0)]]"),
+                "msl stage must reset buffer index to 0: {line}"
+            );
+            let mut cursor = line;
+            while let Some(idx_pos) = cursor.find("[[buffer(") {
+                let after = &cursor[idx_pos + "[[buffer(".len()..];
+                let end = after.find(")]]").expect("buffer attr close");
+                let buf_idx: usize = after[..end].parse().expect("parse buffer index");
+                assert!(
+                    buf_idx < 31,
+                    "msl buffer index {buf_idx} exceeded Metal 31-buffer limit: {line}"
+                );
+                cursor = &after[end..];
+            }
+        }
+    }
+    assert_eq!(msl_stages, num_workspaces + 1);
+
+    // 5. Profiled multi-stage launcher keeps NVTX/ROCTX push/pop balanced inside do { ... } while.
+    let mut prof_mod = module;
+    let pass_reg = PassRegistry::with_builtin_passes();
+    let mut pm = PassManager::from_pipeline_str(&pass_reg, "instrument-profiling(filter=all)")
+        .expect("profiling pipeline");
+    pm.run(&mut prof_mod).expect("run profiling");
+    let prof_loop = try_lower_to_loop_ir(&prof_mod, &cfg).expect("lower profiled");
+    let cuda_prof = emit_cuda_from_loop_ir(&prof_loop, &cfg).expect("cuda profiled");
+    let hip_prof = emit_hip_from_loop_ir(&prof_loop, &cfg).expect("hip profiled");
+
+    for (label, src, malloc_fn, push_fn, pop_fn) in [
+        (
+            "cuda",
+            &cuda_prof,
+            "cudaMalloc",
+            "nvtxRangePushA",
+            "nvtxRangePop",
+        ),
+        (
+            "hip",
+            &hip_prof,
+            "hipMalloc",
+            "roctxRangePushA",
+            "roctxRangePop",
+        ),
+    ] {
+        let last_malloc = src.rfind(malloc_fn).expect("last malloc");
+        let push_pos = src.find(push_fn).expect("push pos");
+        let pop_pos = src.find(pop_fn).expect("pop pos");
+        let while_pos = src.find("} while (0);").expect("while pos");
+        assert!(
+            last_malloc < push_pos && push_pos < pop_pos && pop_pos < while_pos,
+            "{label} profiling push/pop must occur after allocations and before cleanup"
+        );
+    }
+}
