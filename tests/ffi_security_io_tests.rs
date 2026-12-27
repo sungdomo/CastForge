@@ -380,14 +380,14 @@ module @profiler_test {
     let cuda_src = backend_reg.generate("cuda", &module, &cfg).unwrap();
     assert!(cuda_src.contains("#ifdef CASTFORGE_ENABLE_NVTX"));
     assert!(cuda_src.contains("#include <nvToolsExt.h>"));
-    assert!(cuda_src.contains("void main_cuda_launch("));
+    assert!(cuda_src.contains("cudaError_t main_cuda_launch("));
     assert!(cuda_src.contains("nvtxRangePushA(\"main:stablehlo.add\");"));
     assert!(cuda_src.contains("nvtxRangePop();"));
 
     let hip_src = backend_reg.generate("hip", &module, &cfg).unwrap();
     assert!(hip_src.contains("#ifdef CASTFORGE_ENABLE_ROCTX"));
     assert!(hip_src.contains("#include <roctx.h>"));
-    assert!(hip_src.contains("void main_hip_launch("));
+    assert!(hip_src.contains("hipError_t main_hip_launch("));
     assert!(hip_src.contains("roctxRangePushA(\"main:stablehlo.add\");"));
     assert!(hip_src.contains("roctxRangePop();"));
 
