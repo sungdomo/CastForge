@@ -22,8 +22,9 @@ pub use hf_config::{
     import_hf_config_json_with_options, import_hf_model_dir, import_hf_model_dir_with_options,
 };
 pub use onnx::{
-    OnnxBinaryImportTranslator, OnnxExportTranslator, OnnxImportTranslator, OnnxJsonInitializer,
-    OnnxJsonModel, OnnxJsonNode, OnnxJsonValueInfo, export_onnx_file, export_onnx_json,
+    OnnxBinaryExportTranslator, OnnxBinaryImportTranslator, OnnxExportTranslator,
+    OnnxImportTranslator, OnnxJsonInitializer, OnnxJsonModel, OnnxJsonNode, OnnxJsonValueInfo,
+    export_onnx_binary_file, export_onnx_bytes, export_onnx_file, export_onnx_json,
     import_onnx_bytes, import_onnx_file, import_onnx_json,
 };
 pub use safetensors::{

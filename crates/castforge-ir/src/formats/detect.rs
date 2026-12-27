@@ -38,8 +38,8 @@ pub fn detect_import_format(path: impl AsRef<Path>) -> Result<&'static str> {
 
 /// Detects the export format from an output file path.
 ///
-/// Recognizes `.gguf`, `.safetensors`, `.st`, and `.onnx` / `.onnx.json` / `.json`.
-/// Returns an explicit error for unrecognized extensions.
+/// Recognizes `.gguf`, `.safetensors`, `.st`, `.onnx` (binary protobuf), and
+/// `.onnx.json` / `.json` (`onnx-json`). Returns an explicit error for unrecognized extensions.
 pub fn detect_export_format(path: impl AsRef<Path>) -> Result<&'static str> {
     let path_ref = path.as_ref();
     let lower = path_ref.to_string_lossy().to_ascii_lowercase();
@@ -47,13 +47,14 @@ pub fn detect_export_format(path: impl AsRef<Path>) -> Result<&'static str> {
         Ok("gguf")
     } else if lower.ends_with(".safetensors") || lower.ends_with(".st") {
         Ok("safetensors")
-    } else if lower.ends_with(".onnx") || lower.ends_with(".onnx.json") || lower.ends_with(".json")
-    {
+    } else if lower.ends_with(".onnx.json") || lower.ends_with(".json") {
+        Ok("onnx-json")
+    } else if lower.ends_with(".onnx") {
         Ok("onnx")
     } else {
         anyhow::bail!(
             "Unrecognized export file extension for `{}`. \
-             Supported formats: onnx (.onnx, .onnx.json, .json), \
+             Supported formats: onnx (.onnx), onnx-json (.onnx.json, .json), \
              gguf (.gguf), safetensors (.safetensors, .st). \
              Specify the format explicitly (e.g., `-f/--format <format>`).",
             path_ref.display()
@@ -111,9 +112,9 @@ mod tests {
         assert_eq!(detect_export_format("out.onnx").expect("onnx"), "onnx");
         assert_eq!(
             detect_export_format("out.onnx.json").expect("onnx json"),
-            "onnx"
+            "onnx-json"
         );
-        assert_eq!(detect_export_format("out.json").expect("json"), "onnx");
+        assert_eq!(detect_export_format("out.json").expect("json"), "onnx-json");
 
         let err = detect_export_format("out.bin").expect_err("unknown bin");
         assert!(

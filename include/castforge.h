@@ -88,10 +88,10 @@ int32_t castforge_compile_mlir_with_config(
 );
 
 /**
- * Imports a model file or directory (`gguf`, `onnx`, `safetensors`, or `hf_config`). Pass NULL
- * for `format` to auto-detect from `input_path` (returns `CASTFORGE_ERR` for unknown extensions).
- * Optionally runs `pipeline_spec`, optionally saves weights to `save_weights_path`, and writes
- * the resulting MLIR text to `*out_mlir`.
+ * Imports a model file or directory (`gguf`, `onnx` [binary `.onnx` protobuf or `.onnx.json`],
+ * `safetensors`, or `hf_config`). Pass NULL for `format` to auto-detect from `input_path`
+ * (returns `CASTFORGE_ERR` for unknown extensions). Optionally runs `pipeline_spec`, optionally
+ * saves weights to `save_weights_path`, and writes the resulting MLIR text to `*out_mlir`.
  */
 int32_t castforge_import_model(
     const char *input_path,
@@ -103,10 +103,11 @@ int32_t castforge_import_model(
 );
 
 /**
- * Exports an MLIR module to `output_path` in `format` (`gguf`, `onnx`, or `safetensors`). Pass
- * NULL for `format` to auto-detect from `output_path` (returns `CASTFORGE_ERR` for unknown
- * extensions). Optionally loads `weights_path` (single `.safetensors` file or sharded
- * `.safetensors.index.json` manifest) and runs `pipeline_spec`.
+ * Exports an MLIR module to `output_path` in `format` (`gguf`, `onnx` [binary `.onnx` protobuf],
+ * `onnx-json` [`.onnx.json`], or `safetensors`). Pass NULL for `format` to auto-detect from
+ * `output_path` (returns `CASTFORGE_ERR` for unknown extensions). Optionally loads `weights_path`
+ * (single `.safetensors` file or sharded `.safetensors.index.json` manifest) and runs
+ * `pipeline_spec`.
  */
 int32_t castforge_export_model(
     const char *input_mlir,

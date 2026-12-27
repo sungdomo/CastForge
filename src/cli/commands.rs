@@ -25,10 +25,10 @@ use crate::ir::viz::{
 };
 use crate::ir::{
     Dim, Module, OpId, Payload, PrintOptions, TensorType, collect_module_tensors,
-    detect_export_format, detect_import_format, export_gguf_file, export_onnx_file,
-    format_shape_verify_errors, import_gguf_file, import_hf_model_dir_with_options,
-    import_onnx_file, import_safetensors_file, load_npy_f32_file, load_safetensors_f32_file,
-    print_mlir, print_mlir_with_options, verify_module_stablehlo_shapes,
+    detect_export_format, detect_import_format, export_gguf_file, export_onnx_binary_file,
+    export_onnx_file, format_shape_verify_errors, import_gguf_file,
+    import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, load_npy_f32_file,
+    load_safetensors_f32_file, print_mlir, print_mlir_with_options, verify_module_stablehlo_shapes,
 };
 use crate::passes::{
     ComposeFunctionsPass, ExternalCmdStatus, InterestingnessResult, IrPrintConfig,
@@ -1012,9 +1012,11 @@ pub fn run() -> Result<()> {
                     let store = collect_module_tensors(&module);
                     store.save_safetensors_file(&output)?;
                 }
-                "onnx" | "onnx.json" | "json" => export_onnx_file(&module, &output)?,
+                "onnx" | "onnx-bytes" => export_onnx_binary_file(&module, &output)?,
+                "onnx-json" | "onnx.json" | "json" => export_onnx_file(&module, &output)?,
                 other => anyhow::bail!(
-                    "Unknown export format `{other}` (expected: onnx, gguf, or safetensors)"
+                    "Unknown export format `{other}` \
+                     (expected: onnx, onnx-json, gguf, or safetensors)"
                 ),
             }
         }

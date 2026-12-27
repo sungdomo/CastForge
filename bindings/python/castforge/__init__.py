@@ -399,7 +399,7 @@ class CastForge:
         pipeline: str = "",
         weights_path: str | os.PathLike[str] | None = None,
     ) -> None:
-        """Export an MLIR module to `gguf`, `onnx`, or `safetensors` at `output_path`."""
+        """Export an MLIR module to `gguf`, `onnx`, `onnx-json`, or `safetensors`."""
         src_bytes = self._encode_c_str(mlir_source, "mlir_source")
         out_bytes = self._encode_c_str(os.fspath(output_path), "output_path")
         fmt_bytes = self._encode_optional_c_str(format, "format")

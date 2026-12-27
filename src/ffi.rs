@@ -7,8 +7,8 @@ use crate::codegen::{
 };
 use crate::ir::{
     Module, OpId, collect_module_tensors, detect_export_format, detect_import_format,
-    export_gguf_file, export_onnx_file, import_gguf_file, import_hf_model_dir, import_onnx_file,
-    import_safetensors_file, parse_mlir, print_mlir,
+    export_gguf_file, export_onnx_binary_file, export_onnx_file, import_gguf_file,
+    import_hf_model_dir, import_onnx_file, import_safetensors_file, parse_mlir, print_mlir,
 };
 use crate::passes::{PassManager, PassRegistry};
 use serde::Deserialize;
@@ -592,19 +592,22 @@ unsafe fn export_model_inner(
                 .save_safetensors_file(out_path)
                 .map_err(|e| e.to_string())?;
         }
-        "onnx" | "onnx.json" | "json" => {
+        "onnx" | "onnx-bytes" => {
+            export_onnx_binary_file(&module, out_path).map_err(|e| e.to_string())?;
+        }
+        "onnx-json" | "onnx.json" | "json" => {
             export_onnx_file(&module, out_path).map_err(|e| e.to_string())?;
         }
         "hf_config" | "hf" | "huggingface" => {
             return Err(
                 "Format `hf_config` is import-only; supported export formats: gguf, onnx, \
-                 safetensors"
+                 onnx-json, safetensors"
                     .to_string(),
             );
         }
         other => {
             return Err(format!(
-                "Unknown export format `{other}` (expected: gguf, onnx, or safetensors)"
+                "Unknown export format `{other}` (expected: gguf, onnx, onnx-json, or safetensors)"
             ));
         }
     }
@@ -1248,13 +1251,15 @@ mod tests {
         .expect("mlir");
 
         let gguf_path = temp_path("model.gguf");
-        let onnx_path = temp_path("model.onnx.json");
+        let onnx_bin_path = temp_path("model.onnx");
+        let onnx_json_path = temp_path("model.onnx.json");
         let st_path = temp_path("weights.safetensors");
         let hf_path = temp_path("config.json");
 
         for (path, fmt) in [
             (&gguf_path, "gguf"),
-            (&onnx_path, "onnx"),
+            (&onnx_bin_path, "onnx"),
+            (&onnx_json_path, "onnx-json"),
             (&st_path, "safetensors"),
         ] {
             let p_c = CString::new(path.to_string_lossy().as_ref()).expect("path");
@@ -1273,12 +1278,28 @@ mod tests {
             assert_eq!(rc_exp, 0, "export {fmt} failed");
             assert!(err_ptr.is_null());
 
+            if fmt == "onnx" {
+                let raw = std::fs::read(path).expect("read binary onnx");
+                assert!(!raw.is_empty());
+                assert!(
+                    !raw.starts_with(b"{"),
+                    "expected binary protobuf bytes for .onnx, got JSON"
+                );
+                let rt = crate::ir::import_onnx_bytes(&raw).expect("round-trip binary onnx");
+                assert!(rt.verify().is_ok());
+            } else if fmt == "onnx-json" {
+                let text = std::fs::read_to_string(path).expect("read onnx-json");
+                assert!(text.trim_start().starts_with('{'));
+            }
+
+            let imp_fmt = if fmt == "onnx-json" { "onnx" } else { fmt };
+            let imp_f_c = CString::new(imp_fmt).expect("imp_fmt");
             let mut out_mlir: *mut c_char = std::ptr::null_mut();
             let mut imp_err: *mut c_char = std::ptr::null_mut();
             let rc_imp = unsafe {
                 castforge_import_model(
                     p_c.as_ptr(),
-                    f_c.as_ptr(),
+                    imp_f_c.as_ptr(),
                     std::ptr::null(),
                     std::ptr::null(),
                     &raw mut out_mlir,
@@ -1289,6 +1310,30 @@ mod tests {
             assert!(imp_err.is_null());
             let imported = take_c_string(out_mlir);
             assert!(imported.contains("module "));
+            let _ = std::fs::remove_file(path);
+        }
+
+        // Verify NULL format auto-detect distinguishes .onnx (binary) from .onnx.json (JSON)
+        for (path, expect_json) in [(&onnx_bin_path, false), (&onnx_json_path, true)] {
+            let p_c = CString::new(path.to_string_lossy().as_ref()).expect("path");
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_export_model(
+                    mlir.as_ptr(),
+                    p_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &raw mut err_ptr,
+                )
+            };
+            assert_eq!(rc, 0, "auto-detect export failed for {}", path.display());
+            assert!(err_ptr.is_null());
+            let raw = std::fs::read(path).expect("read exported file");
+            assert_eq!(raw.starts_with(b"{"), expect_json);
+            if !expect_json {
+                assert!(crate::ir::import_onnx_bytes(&raw).is_ok());
+            }
             let _ = std::fs::remove_file(path);
         }
 

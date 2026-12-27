@@ -205,6 +205,11 @@ signature = "text -> ir"
 description = "Import ONNX JSON graph into StableHLO Module"
 
 [[translator]]
+stage = "import-onnx-bytes"
+signature = "bytes -> ir"
+description = "Import binary ONNX protobuf (.onnx) into StableHLO Module + TensorStore"
+
+[[translator]]
 stage = "import-gguf"
 signature = "bytes -> ir"
 description = "Import GGUF v2/v3 binary model into StableHLO Module + TensorStore"
@@ -273,6 +278,11 @@ description = "Compile Module into a native shared library (.so)"
 stage = "export-onnx"
 signature = "ir -> text"
 description = "Export Module and weights to ONNX JSON format"
+
+[[translator]]
+stage = "export-onnx-bytes"
+signature = "ir -> bytes"
+description = "Export Module and weights to binary ONNX protobuf (.onnx) format"
 
 [[translator]]
 stage = "export-gguf"

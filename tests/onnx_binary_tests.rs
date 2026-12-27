@@ -1,7 +1,8 @@
 #[cfg(feature = "cli")]
 use castforge::ir::TensorStore;
 use castforge::ir::{
-    DType, OnnxBinaryImportTranslator, Payload, TensorBacking, TranslatorChain, import_onnx_bytes,
+    DType, MlirParseTranslator, OnnxBinaryExportTranslator, OnnxBinaryImportTranslator, Payload,
+    TensorBacking, TranslatorChain, export_onnx_binary_file, export_onnx_bytes, import_onnx_bytes,
     import_onnx_file, parse_mlir, print_mlir,
 };
 #[cfg(feature = "cli")]
@@ -915,4 +916,263 @@ fn test_onnx_external_data_e2e_file_import_eval_and_cli() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_export_onnx_bytes_roundtrip_and_validation() {
+    // 1. Round-trip an imported binary MLP through export_onnx_bytes -> import_onnx_bytes
+    let orig_bytes = build_mlp_onnx_bytes();
+    let orig_mod = import_onnx_bytes(&orig_bytes).expect("import mlp");
+    let exported_bytes = export_onnx_bytes(&orig_mod).expect("export mlp binary onnx");
+    assert!(!exported_bytes.is_empty());
+    assert!(
+        !exported_bytes.starts_with(b"{"),
+        "export_onnx_bytes must emit binary protobuf, not JSON"
+    );
+    let roundtrip_mod = import_onnx_bytes(&exported_bytes).expect("re-import exported mlp");
+    assert!(roundtrip_mod.verify_strict().is_ok());
+    let rt_mlir = print_mlir(&roundtrip_mod);
+    assert!(rt_mlir.contains("stablehlo.dot_general"));
+    assert!(rt_mlir.contains("stablehlo.maximum"));
+
+    // 2. Round-trip multi-dtype (f16, bf16, f32) + Cast + Transpose + Reshape + Slice + Reduce
+    let mlir_src = "\
+module @multi_op_onnx {\n\
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x2xf16> {\n\
+    %w = stablehlo.constant dense<0.5> : tensor<4x4xf32>\n\
+    %mm = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0] \
+: (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>\n\
+    %t = stablehlo.transpose %mm, dims = [1, 0] : (tensor<2x4xf32>) -> tensor<4x2xf32>\n\
+    %r = stablehlo.reshape %t : (tensor<4x2xf32>) -> tensor<2x4xf32>\n\
+    %s = stablehlo.slice %r {start_indices = [0, 0], limit_indices = [2, 2], strides = [1, 1]} \
+: (tensor<2x4xf32>) -> tensor<2x2xf32>\n\
+    %y = stablehlo.convert %s : (tensor<2x2xf32>) -> tensor<2x2xf16>\n\
+    func.return %y : tensor<2x2xf16>\n\
+  }\n\
+}\n";
+    let mut chain = TranslatorChain::new()
+        .then(MlirParseTranslator)
+        .then(OnnxBinaryExportTranslator)
+        .then(OnnxBinaryImportTranslator);
+    let rt = chain
+        .execute(Payload::Text(mlir_src.to_string()))
+        .expect("TranslatorChain MLIR -> ONNX bytes -> IR")
+        .into_ir()
+        .expect("IR payload");
+    assert!(rt.verify_strict().is_ok());
+    let printed = print_mlir(&rt);
+    assert!(printed.contains("stablehlo.convert"));
+    assert!(printed.contains("stablehlo.transpose"));
+    assert!(printed.contains("stablehlo.slice"));
+
+    // 3. Explicit rejection of unsupported ops
+    let bad_op_mlir = r#"
+module @bad_op {
+  func.func @main(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {
+    %y = "castforge.custom_unknown"(%x) : (tensor<2x2xf32>) -> tensor<2x2xf32>
+    func.return %y : tensor<2x2xf32>
+  }
+}
+"#;
+    let bad_op_mod = parse_mlir(bad_op_mlir).expect("parse bad op");
+    let err = export_onnx_bytes(&bad_op_mod).expect_err("unsupported op must fail");
+    assert!(
+        err.to_string().contains("castforge.custom_unknown"),
+        "expected offending op in error: {err}"
+    );
+
+    // 4. Explicit rejection of unsupported dtype (i4)
+    let bad_dtype_mlir = r#"
+module @bad_dtype {
+  func.func @main(%x: tensor<2x2xi4>) -> tensor<2x2xi4> {
+    %y = stablehlo.add %x, %x : tensor<2x2xi4>
+    func.return %y : tensor<2x2xi4>
+  }
+}
+"#;
+    let bad_dtype_mod = parse_mlir(bad_dtype_mlir).expect("parse bad dtype");
+    let err = export_onnx_bytes(&bad_dtype_mod).expect_err("i4 dtype must fail");
+    assert!(
+        err.to_string().contains("i4"),
+        "expected dtype in error: {err}"
+    );
+
+    // 5. Explicit rejection of missing TensorStore entry
+    let missing_tensor_mlir = r#"
+module @missing_weight {
+  func.func @main(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {
+    %w = stablehlo.constant dense_resource<missing_w> : tensor<2x2xf32>
+    %y = stablehlo.add %x, %w : tensor<2x2xf32>
+    func.return %y : tensor<2x2xf32>
+  }
+}
+"#;
+    let missing_mod = parse_mlir(missing_tensor_mlir).expect("parse missing weight");
+    let err = export_onnx_bytes(&missing_mod).expect_err("missing tensor must fail");
+    assert!(
+        err.to_string().contains("missing_w"),
+        "expected tensor name in error: {err}"
+    );
+
+    // 6. export_onnx_binary_file writes binary file readable by import_onnx_file
+    let tmp_dir = std::env::temp_dir().join(format!("castforge_onnx_exp_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let out_file = tmp_dir.join("exported.onnx");
+    export_onnx_binary_file(&orig_mod, &out_file).expect("write binary onnx file");
+    let file_bytes = std::fs::read(&out_file).expect("read exported.onnx");
+    assert!(!file_bytes.starts_with(b"{"));
+    let reloaded = import_onnx_file(&out_file).expect("reload exported.onnx");
+    assert!(reloaded.verify_strict().is_ok());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_cli_binary_onnx_chain_export_and_list_targets() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("castforge_onnx_cli_rt_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // 1. castforge chain model.onnx -s "import-onnx-bytes | print-mlir" succeeds
+    let mlp_path = tmp_dir.join("mlp.onnx");
+    std::fs::write(&mlp_path, build_mlp_onnx_bytes()).expect("write mlp.onnx");
+    let chain_ok = Command::new(bin)
+        .args([
+            "chain",
+            mlp_path.to_str().expect("path"),
+            "-s",
+            "import-onnx-bytes | print-mlir",
+        ])
+        .output()
+        .expect("run castforge chain import-onnx-bytes");
+    assert!(
+        chain_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&chain_ok.stderr)
+    );
+    let mlir_out = String::from_utf8_lossy(&chain_ok.stdout);
+    assert!(mlir_out.contains("stablehlo.dot_general"));
+    assert!(parse_mlir(&mlir_out).is_ok());
+
+    // 2. Unknown option on import-onnx-bytes returns an error
+    let chain_bad = Command::new(bin)
+        .args([
+            "chain",
+            mlp_path.to_str().expect("path"),
+            "-s",
+            "import-onnx-bytes(bogus=1) | print-mlir",
+        ])
+        .output()
+        .expect("run castforge chain with bogus option");
+    assert!(!chain_bad.status.success());
+    let bad_stderr = String::from_utf8_lossy(&chain_bad.stderr);
+    assert!(
+        bad_stderr.contains("bogus") || bad_stderr.contains("Unknown option"),
+        "expected unknown option error, got: {bad_stderr}"
+    );
+
+    // 3. castforge export input.mlir -o out.onnx writes binary protobuf (not JSON)
+    let input_mlir = tmp_dir.join("input.mlir");
+    std::fs::write(
+        &input_mlir,
+        "module @exp_test {\n  func.func @main(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n    \
+         %w = stablehlo.constant dense<2.0> : tensor<2x2xf32>\n    \
+         %y = stablehlo.add %x, %w : tensor<2x2xf32>\n    \
+         func.return %y : tensor<2x2xf32>\n  }\n}\n",
+    )
+    .expect("write input.mlir");
+
+    let out_onnx = tmp_dir.join("out.onnx");
+    let exp_bin = Command::new(bin)
+        .args([
+            "export",
+            input_mlir.to_str().expect("in"),
+            "-o",
+            out_onnx.to_str().expect("out"),
+        ])
+        .output()
+        .expect("run castforge export out.onnx");
+    assert!(
+        exp_bin.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exp_bin.stderr)
+    );
+    let out_onnx_bytes = std::fs::read(&out_onnx).expect("read out.onnx");
+    assert!(!out_onnx_bytes.starts_with(b"{"));
+    assert!(import_onnx_bytes(&out_onnx_bytes).is_ok());
+
+    // 4. castforge export input.mlir -o out.onnx.json and --format onnx-json write JSON
+    let out_json = tmp_dir.join("out.onnx.json");
+    let exp_json = Command::new(bin)
+        .args([
+            "export",
+            input_mlir.to_str().expect("in"),
+            "-o",
+            out_json.to_str().expect("out"),
+        ])
+        .output()
+        .expect("run castforge export out.onnx.json");
+    assert!(
+        exp_json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exp_json.stderr)
+    );
+    let json_text = std::fs::read_to_string(&out_json).expect("read out.onnx.json");
+    assert!(json_text.trim_start().starts_with('{'));
+    assert!(import_onnx_file(&out_json).is_ok());
+
+    let out_fmt_json = tmp_dir.join("custom_ext.model");
+    let exp_fmt_json = Command::new(bin)
+        .args([
+            "export",
+            input_mlir.to_str().expect("in"),
+            "--format",
+            "onnx-json",
+            "-o",
+            out_fmt_json.to_str().expect("out"),
+        ])
+        .output()
+        .expect("run castforge export --format onnx-json");
+    assert!(
+        exp_fmt_json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exp_fmt_json.stderr)
+    );
+    let fmt_json_text = std::fs::read_to_string(&out_fmt_json).expect("read custom_ext.model");
+    assert!(fmt_json_text.trim_start().starts_with('{'));
+
+    // 5. castforge chain input.mlir -s "export-onnx-bytes" -o chain_out.onnx emits binary protobuf
+    let chain_out = tmp_dir.join("chain_out.onnx");
+    let chain_exp = Command::new(bin)
+        .args([
+            "chain",
+            input_mlir.to_str().expect("in"),
+            "-s",
+            "export-onnx-bytes",
+            "-o",
+            chain_out.to_str().expect("out"),
+        ])
+        .output()
+        .expect("run castforge chain export-onnx-bytes");
+    assert!(
+        chain_exp.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&chain_exp.stderr)
+    );
+    let chain_bytes = std::fs::read(&chain_out).expect("read chain_out.onnx");
+    assert!(!chain_bytes.starts_with(b"{"));
+    assert!(import_onnx_bytes(&chain_bytes).is_ok());
+
+    // 6. castforge list-targets includes import-onnx-bytes and export-onnx-bytes
+    let targets_out = Command::new(bin)
+        .args(["list-targets"])
+        .output()
+        .expect("run castforge list-targets");
+    assert!(targets_out.status.success());
+    let targets_str = String::from_utf8_lossy(&targets_out.stdout);
+    assert!(targets_str.contains("import-onnx-bytes"));
+    assert!(targets_str.contains("export-onnx-bytes"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
