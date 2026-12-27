@@ -118,7 +118,7 @@ impl<'a> MlirPrinter<'a> {
         if self.opts.generic_form {
             write!(out, "\"{}\"({})", op.name, operand_names.join(", "))?;
             if !op.attributes.is_empty() {
-                self.print_attr_dict(out, &op.attributes)?;
+                Self::print_attr_dict(out, &op.attributes)?;
             }
             let fn_ty = Type::Function {
                 inputs: operand_types,
@@ -193,7 +193,7 @@ impl<'a> MlirPrinter<'a> {
                 operand_names.join(", "),
                 dims
             )?;
-            self.print_extra_attrs(out, &op.attributes, &["permutation"])?;
+            Self::print_extra_attrs(out, &op.attributes, &["permutation"])?;
             write!(out, " : ({in_ty}) -> {out_ty}")?;
         } else if op.is_op("stablehlo", "reshape")
             && op.operands.len() == 1
@@ -202,7 +202,7 @@ impl<'a> MlirPrinter<'a> {
             let in_ty = &operand_types[0];
             let out_ty = &result_types[0];
             write!(out, "stablehlo.reshape {}", operand_names.join(", "))?;
-            self.print_extra_attrs(out, &op.attributes, &[])?;
+            Self::print_extra_attrs(out, &op.attributes, &[])?;
             write!(out, " : ({in_ty}) -> {out_ty}")?;
         } else if op.is_op("stablehlo", "convert")
             && op.operands.len() == 1
@@ -211,7 +211,7 @@ impl<'a> MlirPrinter<'a> {
             let in_ty = &operand_types[0];
             let out_ty = &result_types[0];
             write!(out, "stablehlo.convert {}", operand_names.join(", "))?;
-            self.print_extra_attrs(out, &op.attributes, &[])?;
+            Self::print_extra_attrs(out, &op.attributes, &[])?;
             write!(out, " : ({in_ty}) -> {out_ty}")?;
         } else if op.is_op("stablehlo", "uniform_dequantize")
             && op.operands.len() == 1
@@ -224,7 +224,7 @@ impl<'a> MlirPrinter<'a> {
                 "stablehlo.uniform_dequantize {}",
                 operand_names.join(", ")
             )?;
-            self.print_extra_attrs(out, &op.attributes, &[])?;
+            Self::print_extra_attrs(out, &op.attributes, &[])?;
             write!(out, " : ({in_ty}) -> {out_ty}")?;
         } else if op.is_op("stablehlo", "iota") && op.results.len() == 1 {
             let dim = match op.attributes.get("iota_dimension") {
@@ -232,7 +232,7 @@ impl<'a> MlirPrinter<'a> {
                 _ => 0,
             };
             write!(out, "stablehlo.iota dim = {dim}")?;
-            self.print_extra_attrs(out, &op.attributes, &["iota_dimension"])?;
+            Self::print_extra_attrs(out, &op.attributes, &["iota_dimension"])?;
             write!(out, " : {}", result_types[0])?;
         } else if op.is_op("stablehlo", "reduce")
             && op.operands.len() == 2
@@ -265,7 +265,7 @@ impl<'a> MlirPrinter<'a> {
                 "stablehlo.reduce({lhs} init: {init}) applies {reducer} \
                  across dimensions = [{dims}]"
             )?;
-            self.print_extra_attrs(out, &op.attributes, &["reducer", "dimensions"])?;
+            Self::print_extra_attrs(out, &op.attributes, &["reducer", "dimensions"])?;
             write!(out, " : ({in0}, {in1}) -> {res0}")?;
         } else if op.is_op("stablehlo", "broadcast_in_dim")
             && op.operands.len() == 1
@@ -290,7 +290,7 @@ impl<'a> MlirPrinter<'a> {
                 operand_names.join(", "),
                 dims
             )?;
-            self.print_extra_attrs(out, &op.attributes, &["broadcast_dimensions"])?;
+            Self::print_extra_attrs(out, &op.attributes, &["broadcast_dimensions"])?;
             write!(out, " : ({in_ty}) -> {out_ty}")?;
         } else if op.name.dialect == "stablehlo"
             && op.results.len() == 1
@@ -313,7 +313,7 @@ impl<'a> MlirPrinter<'a> {
             }
             if !op.attributes.is_empty() {
                 write!(out, " ")?;
-                self.print_attr_dict(out, &op.attributes)?;
+                Self::print_attr_dict(out, &op.attributes)?;
             }
             let fn_ty = Type::Function {
                 inputs: operand_types,
@@ -490,7 +490,6 @@ impl<'a> MlirPrinter<'a> {
     }
 
     fn print_extra_attrs(
-        &self,
         out: &mut String,
         attrs: &indexmap::IndexMap<String, Attribute>,
         skip_keys: &[&str],
@@ -513,7 +512,6 @@ impl<'a> MlirPrinter<'a> {
     }
 
     fn print_attr_dict(
-        &self,
         out: &mut String,
         attrs: &indexmap::IndexMap<String, Attribute>,
     ) -> fmt::Result {

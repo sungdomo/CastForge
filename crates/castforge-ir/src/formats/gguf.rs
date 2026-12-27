@@ -884,7 +884,7 @@ fn insert_gguf_external_tensor(
 
 fn import_split_gguf_files(
     path_ref: &Path,
-    initial_header: ParsedGgufHeader,
+    initial_header: &ParsedGgufHeader,
     parsed_name: Option<ParsedSplitFilename<'_>>,
 ) -> Result<Module> {
     let split_name = parsed_name.ok_or_else(|| {
@@ -1070,7 +1070,7 @@ pub fn import_gguf_file(path: impl AsRef<Path>) -> Result<Module> {
         || parsed_name.as_ref().is_some_and(|n| n.total_shards > 1);
 
     if is_multi_shard {
-        return import_split_gguf_files(path_ref, header, parsed_name);
+        return import_split_gguf_files(path_ref, &header, parsed_name);
     }
 
     let mut store = TensorStore::new();
