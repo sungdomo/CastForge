@@ -706,11 +706,7 @@ fn match_2d_col_slice(module: &Module, val_id: ValueId) -> Option<(ValueId, i64)
     else {
         return None;
     };
-    if start_indices.len() == 2 && start_indices[0] == 0 {
-        Some((operand, start_indices[1]))
-    } else {
-        None
-    }
+    (start_indices.len() == 2 && start_indices[0] == 0).then(|| (operand, start_indices[1]))
 }
 
 /// Mixture-of-Experts (MoE) Routing, Shared-Expert & Grouped-GEMM Fusion Pass (`fuse-moe`).

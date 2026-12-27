@@ -124,7 +124,7 @@ pub fn render_span_snippet_with_line_offset(
 /// trailing `\r` or `\n`. Handles EOF spans on a trailing newline cleanly.
 fn find_line_bounds(src: &str, target_line: usize) -> Option<(usize, usize)> {
     if src.is_empty() {
-        return if target_line == 1 { Some((0, 0)) } else { None };
+        return (target_line == 1).then_some((0, 0));
     }
 
     let bytes = src.as_bytes();

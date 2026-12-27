@@ -505,11 +505,7 @@ pub fn build_reduced_functions_candidate(
         }
     }
 
-    if verify_candidate(&candidate, verify_shapes) {
-        Some(candidate)
-    } else {
-        None
-    }
+    verify_candidate(&candidate, verify_shapes).then_some(candidate)
 }
 
 fn collect_op_and_nested_operands(module: &Module, op_id: OpId, out: &mut Vec<ValueId>) {
@@ -619,11 +615,7 @@ pub fn build_reduced_block_candidate(
     }
 
     if removed_set.is_empty() {
-        return if verify_candidate(&candidate, verify_shapes) {
-            Some(candidate)
-        } else {
-            None
-        };
+        return verify_candidate(&candidate, verify_shapes).then_some(candidate);
     }
 
     // 1. Collect and promote eliminated producer SSA values used by retained ops (and nested
@@ -755,11 +747,7 @@ pub fn build_reduced_block_candidate(
         }),
     );
 
-    if verify_candidate(&candidate, verify_shapes) {
-        Some(candidate)
-    } else {
-        None
-    }
+    verify_candidate(&candidate, verify_shapes).then_some(candidate)
 }
 
 fn chunk_ranges(len: usize, n: usize) -> Vec<(usize, usize)> {

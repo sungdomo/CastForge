@@ -1551,44 +1551,9 @@ pub fn jit_execute_and_benchmark_with_options(
 
     let rep_samples = read_samples_binary(&samples_path, reps)?;
     let outputs = read_outputs_binary(&outputs_path, ret_len)?;
-    let op_profiles = if config.profile_ops {
-        let prof_metas = crate::codegen::collect_module_profiled_ops(module);
-        let stdout = String::from_utf8_lossy(&run_out.stdout);
-        let mut raw_op_profiles: Vec<crate::codegen::OpProfileRecord> = Vec::new();
-        for line in stdout.lines() {
-            if let Some(rest) = line.strip_prefix("OP_PROF:") {
-                let parts: Vec<&str> = rest.split(':').collect();
-                if parts.len() >= 5
-                    && let (Ok(idx), Ok(calls), Ok(min_ns), Ok(avg_ns), Ok(total_ns)) = (
-                        parts[0].parse::<usize>(),
-                        parts[1].parse::<u64>(),
-                        parts[2].parse::<f64>(),
-                        parts[3].parse::<f64>(),
-                        parts[4].parse::<f64>(),
-                    )
-                    && let Some(meta) = prof_metas.get(idx)
-                {
-                    raw_op_profiles.push(crate::codegen::OpProfileRecord {
-                        op_index: meta.op_index,
-                        result_name: meta.result_name.clone(),
-                        op_name: meta.op_name.clone(),
-                        dialect: meta.dialect.clone(),
-                        shape: meta.shape.clone(),
-                        dtype: meta.dtype.clone(),
-                        calls,
-                        min_ns: min_ns.max(0.0),
-                        avg_ns: avg_ns.max(0.0),
-                        total_ns: total_ns.max(0.0),
-                        pct_total: 0.0,
-                    });
-                }
-            }
-        }
-        crate::codegen::finalize_op_profile_records(&mut raw_op_profiles);
-        Some(raw_op_profiles)
-    } else {
-        None
-    };
+    let op_profiles = config
+        .profile_ops
+        .then(|| parse_jit_op_profiles(module, &run_out.stdout));
 
     let mut all_samples = Vec::new();
     let mut repetition_results = Vec::with_capacity(reps);
@@ -1660,6 +1625,43 @@ pub fn jit_execute_and_benchmark_with_options(
         failure_detail,
         op_profiles,
     })
+}
+
+fn parse_jit_op_profiles(module: &Module, stdout: &[u8]) -> Vec<crate::codegen::OpProfileRecord> {
+    let prof_metas = crate::codegen::collect_module_profiled_ops(module);
+    let stdout = String::from_utf8_lossy(stdout);
+    let mut raw_op_profiles: Vec<crate::codegen::OpProfileRecord> = Vec::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("OP_PROF:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() >= 5
+                && let (Ok(idx), Ok(calls), Ok(min_ns), Ok(avg_ns), Ok(total_ns)) = (
+                    parts[0].parse::<usize>(),
+                    parts[1].parse::<u64>(),
+                    parts[2].parse::<f64>(),
+                    parts[3].parse::<f64>(),
+                    parts[4].parse::<f64>(),
+                )
+                && let Some(meta) = prof_metas.get(idx)
+            {
+                raw_op_profiles.push(crate::codegen::OpProfileRecord {
+                    op_index: meta.op_index,
+                    result_name: meta.result_name.clone(),
+                    op_name: meta.op_name.clone(),
+                    dialect: meta.dialect.clone(),
+                    shape: meta.shape.clone(),
+                    dtype: meta.dtype.clone(),
+                    calls,
+                    min_ns: min_ns.max(0.0),
+                    avg_ns: avg_ns.max(0.0),
+                    total_ns: total_ns.max(0.0),
+                    pct_total: 0.0,
+                });
+            }
+        }
+    }
+    crate::codegen::finalize_op_profile_records(&mut raw_op_profiles);
+    raw_op_profiles
 }
 
 #[allow(clippy::too_many_arguments)]

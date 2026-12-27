@@ -237,11 +237,7 @@ fn try_simplify_algebraic_op(module: &mut Module, block_id: BlockId, op_id: OpId
             }
         }
         StableHloOp::Subtract { lhs, rhs, result } => {
-            if is_splat_zero(module, rhs) {
-                Some((result, lhs))
-            } else {
-                None
-            }
+            is_splat_zero(module, rhs).then_some((result, lhs))
         }
         StableHloOp::Multiply { lhs, rhs, result } => {
             if is_splat_one(module, rhs) || is_splat_zero(module, lhs) {
@@ -253,37 +249,19 @@ fn try_simplify_algebraic_op(module: &mut Module, block_id: BlockId, op_id: OpId
             }
         }
         StableHloOp::Divide { lhs, rhs, result } => {
-            if is_splat_one(module, rhs) {
-                Some((result, lhs))
-            } else {
-                None
-            }
+            is_splat_one(module, rhs).then_some((result, lhs))
         }
         StableHloOp::Maximum { lhs, rhs, result } | StableHloOp::Minimum { lhs, rhs, result } => {
-            if lhs == rhs {
-                Some((result, lhs))
-            } else {
-                None
-            }
+            (lhs == rhs).then_some((result, lhs))
         }
         StableHloOp::Select {
             on_true,
             on_false,
             result,
             ..
-        } => {
-            if on_true == on_false {
-                Some((result, on_true))
-            } else {
-                None
-            }
-        }
+        } => (on_true == on_false).then_some((result, on_true)),
         StableHloOp::Convert { operand, result } => {
-            if module.values[operand].ty == module.values[result].ty {
-                Some((result, operand))
-            } else {
-                None
-            }
+            (module.values[operand].ty == module.values[result].ty).then_some((result, operand))
         }
         StableHloOp::Slice {
             operand,
@@ -302,11 +280,7 @@ fn try_simplify_algebraic_op(module: &mut Module, block_id: BlockId, op_id: OpId
                             .zip(limit_indices.iter())
                             .all(|(d, &lim)| *d == Dim::Static(lim))
                 });
-            if is_full {
-                Some((result, operand))
-            } else {
-                None
-            }
+            is_full.then_some((result, operand))
         }
         _ => None,
     };

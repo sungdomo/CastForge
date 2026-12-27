@@ -1031,14 +1031,8 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
             new_idx
         };
 
-        let mlir_diff = if idx > 0 && frame.changed {
-            Some(diff_mlir_strings(
-                &frames[idx - 1].mlir_text,
-                &frame.mlir_text,
-            ))
-        } else {
-            None
-        };
+        let mlir_diff = (idx > 0 && frame.changed)
+            .then(|| diff_mlir_strings(&frames[idx - 1].mlir_text, &frame.mlir_text));
 
         html_frames.push(HtmlTimelineFrame {
             step_index: frame.step_index,

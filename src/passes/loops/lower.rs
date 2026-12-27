@@ -1351,21 +1351,9 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
         ctx.cfg.loop_order.as_str()
     )));
 
-    let batch_off_lhs = if batched {
-        Some(IndexExpr::var("b") * IndexExpr::u(m * k))
-    } else {
-        None
-    };
-    let batch_off_rhs = if batched {
-        Some(IndexExpr::var("b") * IndexExpr::u(k * n))
-    } else {
-        None
-    };
-    let batch_off_out = if batched {
-        Some(IndexExpr::var("b") * IndexExpr::u(m * n))
-    } else {
-        None
-    };
+    let batch_off_lhs = batched.then(|| IndexExpr::var("b") * IndexExpr::u(m * k));
+    let batch_off_rhs = batched.then(|| IndexExpr::var("b") * IndexExpr::u(k * n));
+    let batch_off_out = batched.then(|| IndexExpr::var("b") * IndexExpr::u(m * n));
 
     let out_ij = IndexExpr::var("i") * IndexExpr::u(n) + IndexExpr::var("j");
     let out_idx = match &batch_off_out {
@@ -1917,11 +1905,8 @@ fn lower_rowwise_norm_or_softmax(ctx: &mut LowerCtx<'_>, op_name: &str, body: &m
     }
 
     // RMSNorm / ResidualRMSNorm
-    let res_opt = if op_name == "fused_residual_rmsnorm" && ctx.op.operands.len() >= 2 {
-        Some(ctx.ident(ctx.op.operands[1]))
-    } else {
-        None
-    };
+    let res_opt = (op_name == "fused_residual_rmsnorm" && ctx.op.operands.len() >= 2)
+        .then(|| ctx.ident(ctx.op.operands[1]));
     let w_operand_idx = if res_opt.is_some() { 2 } else { 1 };
     let w_opt = ctx.op.operands.get(w_operand_idx).map(|&wid| {
         let len = tensor_len(ctx.module, wid);

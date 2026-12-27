@@ -174,11 +174,7 @@ fn match_centered_and_inv_std(
     let StableHloOp::Multiply { lhs, rhs, .. } = StableHloOp::from_op(sq_op)? else {
         return None;
     };
-    if lhs == centered_cand && rhs == centered_cand {
-        Some((x_val, eps))
-    } else {
-        None
-    }
+    (lhs == centered_cand && rhs == centered_cand).then_some((x_val, eps))
 }
 
 fn unwrap_reduce_mean_input(module: &Module, val_id: ValueId) -> Option<ValueId> {

@@ -754,16 +754,12 @@ fn emit_c_hlo_op(
         writeln!(out, "    /* [stream:launch(stream_id={sid})] */")?;
     }
     let hlo_opt = StableHloOp::from_op(op).or_else(|| {
-        if op.name.dialect == "castforge" {
-            Some(StableHloOp::Composite {
-                name: format!("castforge.{}", op.name.name),
-                decomposition: String::new(),
-                inputs: op.operands.to_vec(),
-                results: op.results.to_vec(),
-            })
-        } else {
-            None
-        }
+        (op.name.dialect == "castforge").then(|| StableHloOp::Composite {
+            name: format!("castforge.{}", op.name.name),
+            decomposition: String::new(),
+            inputs: op.operands.to_vec(),
+            results: op.results.to_vec(),
+        })
     });
     let Some(hlo) = hlo_opt else {
         bail!("Unsupported operation `{}` in C99 codegen", op.name);
