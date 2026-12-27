@@ -18,7 +18,7 @@ aes = { version = "0.8", features = ["zeroize"] }
 ghash = { version = "0.5", features = ["zeroize"] }
 polyval = { version = "0.6", features = ["zeroize"] }
 zeroize = "1"
-hkdf = "0.12"
+hkdf = "0.13"
 sha2 = "0.10"
 subtle = "2.6"
 
