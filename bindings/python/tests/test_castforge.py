@@ -144,13 +144,19 @@ class CastForgeSdkTests(unittest.TestCase):
             tmp = Path(tmpdir)
             for fmt, filename in (
                 ("gguf", "model.gguf"),
-                ("onnx", "model.onnx.json"),
+                ("onnx", "model.onnx"),
+                ("onnx-json", "model.onnx.json"),
                 ("safetensors", "weights.safetensors"),
             ):
                 out_path = tmp / filename
                 self.cf.export_model(WEIGHTED_MLIR, out_path, format=fmt)
                 self.assertTrue(out_path.is_file())
-                imported = self.cf.import_model(out_path, format=fmt)
+                if fmt == "onnx":
+                    self.assertFalse(out_path.read_bytes().startswith(b"{"))
+                elif fmt == "onnx-json":
+                    self.assertTrue(out_path.read_text(encoding="utf-8").lstrip().startswith("{"))
+                imp_fmt = "onnx" if fmt == "onnx-json" else fmt
+                imported = self.cf.import_model(out_path, format=imp_fmt)
                 self.assertIn("module ", imported)
 
             hf_dir = tmp / "hf_model"

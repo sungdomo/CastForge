@@ -1,4 +1,5 @@
-//! Zero-dependency pure-Rust protobuf v3 wire decoder and ONNX schema message parsers.
+//! Zero-dependency pure-Rust protobuf v3 wire codec (decoder & encoder) and ONNX schema
+//! message serializers.
 
 use crate::tensor_store::resolve_relative_file_in_dir;
 use crate::{DType, Dim, TensorBacking, TensorEntry, TensorStore, TensorType};
@@ -1309,6 +1310,304 @@ fn decode_from_typed_fields(
     }
 }
 
+/// Maps a CastForge [`DType`] to the corresponding ONNX `TensorProto.DataType` integer enum.
+pub(crate) fn ir_dtype_to_onnx(dtype: &DType) -> Result<i32> {
+    match dtype {
+        DType::F32 => Ok(1),
+        DType::U8 => Ok(2),
+        DType::I8 => Ok(3),
+        DType::U16 => Ok(4),
+        DType::I16 => Ok(5),
+        DType::I32 => Ok(6),
+        DType::I64 => Ok(7),
+        DType::I1 => Ok(9),
+        DType::F16 => Ok(10),
+        DType::F64 => Ok(11),
+        DType::U32 => Ok(12),
+        DType::U64 => Ok(13),
+        DType::BF16 => Ok(16),
+        DType::F8E4M3FN => Ok(17),
+        DType::F8E5M2 => Ok(19),
+        other => bail!("Unsupported dtype `{other}` for binary ONNX protobuf export"),
+    }
+}
+
+/// Pure-Rust protobuf v3 wire writer.
+#[derive(Default)]
+pub(crate) struct WireWriter {
+    buf: Vec<u8>,
+}
+
+impl WireWriter {
+    pub(crate) fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    pub(crate) fn write_varint(&mut self, mut val: u64) {
+        loop {
+            let mut b = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+            }
+            self.buf.push(b);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn write_tag(&mut self, field: u32, wire: WireType) {
+        self.write_varint((u64::from(field) << 3) | (wire as u64));
+    }
+
+    pub(crate) fn write_i64(&mut self, field: u32, val: i64) {
+        self.write_tag(field, WireType::Varint);
+        self.write_varint(val as u64);
+    }
+
+    pub(crate) fn write_i32(&mut self, field: u32, val: i32) {
+        self.write_tag(field, WireType::Varint);
+        self.write_varint(i64::from(val) as u64);
+    }
+
+    pub(crate) fn write_f32(&mut self, field: u32, val: f32) {
+        self.write_tag(field, WireType::Fixed32);
+        self.buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    pub(crate) fn write_bytes(&mut self, field: u32, data: &[u8]) {
+        self.write_tag(field, WireType::LengthDelimited);
+        self.write_varint(data.len() as u64);
+        self.buf.extend_from_slice(data);
+    }
+
+    pub(crate) fn write_string(&mut self, field: u32, s: &str) {
+        self.write_bytes(field, s.as_bytes());
+    }
+
+    pub(crate) fn write_packed_i64(&mut self, field: u32, vals: &[i64]) {
+        if vals.is_empty() {
+            return;
+        }
+        let mut packed = WireWriter::new();
+        for &v in vals {
+            packed.write_varint(v as u64);
+        }
+        self.write_bytes(field, &packed.into_bytes());
+    }
+
+    pub(crate) fn write_packed_i32(&mut self, field: u32, vals: &[i32]) {
+        if vals.is_empty() {
+            return;
+        }
+        let mut packed = WireWriter::new();
+        for &v in vals {
+            packed.write_varint(i64::from(v) as u64);
+        }
+        self.write_bytes(field, &packed.into_bytes());
+    }
+
+    pub(crate) fn write_packed_u64(&mut self, field: u32, vals: &[u64]) {
+        if vals.is_empty() {
+            return;
+        }
+        let mut packed = WireWriter::new();
+        for &v in vals {
+            packed.write_varint(v);
+        }
+        self.write_bytes(field, &packed.into_bytes());
+    }
+
+    pub(crate) fn write_packed_f32(&mut self, field: u32, vals: &[f32]) {
+        if vals.is_empty() {
+            return;
+        }
+        let mut packed = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            packed.extend_from_slice(&v.to_le_bytes());
+        }
+        self.write_bytes(field, &packed);
+    }
+
+    pub(crate) fn write_packed_f64(&mut self, field: u32, vals: &[f64]) {
+        if vals.is_empty() {
+            return;
+        }
+        let mut packed = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            packed.extend_from_slice(&v.to_le_bytes());
+        }
+        self.write_bytes(field, &packed);
+    }
+}
+
+/// Encodes an [`OnnxModelProto`] into standard binary ONNX protobuf v3 bytes.
+pub(crate) fn encode_model_proto(model: &OnnxModelProto) -> Vec<u8> {
+    let mut w = WireWriter::new();
+    if model.ir_version != 0 {
+        w.write_i64(1, model.ir_version);
+    }
+    if !model.producer_name.is_empty() {
+        w.write_string(2, &model.producer_name);
+    }
+    if !model.domain.is_empty() {
+        w.write_string(4, &model.domain);
+    }
+    if model.model_version != 0 {
+        w.write_i64(5, model.model_version);
+    }
+    if let Some(graph) = &model.graph {
+        w.write_bytes(7, &encode_graph_proto(graph));
+    }
+    for opset in &model.opset_import {
+        w.write_bytes(8, &encode_opset_id(opset));
+    }
+    w.into_bytes()
+}
+
+fn encode_opset_id(opset: &OnnxOpsetIdProto) -> Vec<u8> {
+    let mut w = WireWriter::new();
+    if !opset.domain.is_empty() {
+        w.write_string(1, &opset.domain);
+    }
+    if opset.version != 0 {
+        w.write_i64(2, opset.version);
+    }
+    w.into_bytes()
+}
+
+fn encode_graph_proto(graph: &OnnxGraphProto) -> Vec<u8> {
+    let mut w = WireWriter::new();
+    for node in &graph.node {
+        w.write_bytes(1, &encode_node_proto(node));
+    }
+    if !graph.name.is_empty() {
+        w.write_string(2, &graph.name);
+    }
+    for init in &graph.initializer {
+        w.write_bytes(5, &encode_tensor_proto(init));
+    }
+    for inp in &graph.input {
+        w.write_bytes(11, &encode_value_info(inp));
+    }
+    for out in &graph.output {
+        w.write_bytes(12, &encode_value_info(out));
+    }
+    for vi in &graph.value_info {
+        w.write_bytes(13, &encode_value_info(vi));
+    }
+    w.into_bytes()
+}
+
+fn encode_node_proto(node: &OnnxNodeProto) -> Vec<u8> {
+    let mut w = WireWriter::new();
+    for inp in &node.input {
+        w.write_string(1, inp);
+    }
+    for out in &node.output {
+        w.write_string(2, out);
+    }
+    if !node.name.is_empty() {
+        w.write_string(3, &node.name);
+    }
+    if !node.op_type.is_empty() {
+        w.write_string(4, &node.op_type);
+    }
+    for attr in &node.attribute {
+        w.write_bytes(5, &encode_attribute_proto(attr));
+    }
+    if !node.domain.is_empty() {
+        w.write_string(7, &node.domain);
+    }
+    w.into_bytes()
+}
+
+fn encode_attribute_proto(attr: &OnnxAttributeProto) -> Vec<u8> {
+    let mut w = WireWriter::new();
+    if !attr.name.is_empty() {
+        w.write_string(1, &attr.name);
+    }
+    if let Some(f) = attr.f {
+        w.write_f32(2, f);
+    }
+    if let Some(i) = attr.i {
+        w.write_i64(3, i);
+    }
+    if let Some(s) = &attr.s {
+        w.write_bytes(4, s);
+    }
+    if let Some(t) = &attr.t {
+        w.write_bytes(5, &encode_tensor_proto(t));
+    }
+    w.write_packed_f32(7, &attr.floats);
+    w.write_packed_i64(8, &attr.ints);
+    for s in &attr.strings {
+        w.write_bytes(9, s);
+    }
+    if attr.attr_type != 0 {
+        w.write_i32(20, attr.attr_type);
+    }
+    w.into_bytes()
+}
+
+fn encode_tensor_proto(tensor: &OnnxTensorProto) -> Vec<u8> {
+    let mut w = WireWriter::new();
+    w.write_packed_i64(1, &tensor.dims);
+    if tensor.data_type != 0 {
+        w.write_i32(2, tensor.data_type);
+    }
+    w.write_packed_f32(4, &tensor.float_data);
+    w.write_packed_i32(5, &tensor.int32_data);
+    w.write_packed_i64(7, &tensor.int64_data);
+    if !tensor.name.is_empty() {
+        w.write_string(8, &tensor.name);
+    }
+    if !tensor.raw_data.is_empty() {
+        w.write_bytes(9, &tensor.raw_data);
+    }
+    w.write_packed_f64(10, &tensor.double_data);
+    w.write_packed_u64(11, &tensor.uint64_data);
+    if tensor.data_location != 0 {
+        w.write_i32(14, tensor.data_location);
+    }
+    w.into_bytes()
+}
+
+fn encode_value_info(vi: &OnnxValueInfoProto) -> Vec<u8> {
+    let mut w = WireWriter::new();
+    if !vi.name.is_empty() {
+        w.write_string(1, &vi.name);
+    }
+    if vi.elem_type != 0 || vi.dims.is_some() {
+        let mut tensor_ty = WireWriter::new();
+        if vi.elem_type != 0 {
+            tensor_ty.write_i32(1, vi.elem_type);
+        }
+        if let Some(dims) = &vi.dims {
+            let mut shape_w = WireWriter::new();
+            for d in dims {
+                let mut dim_w = WireWriter::new();
+                match d {
+                    OnnxDim::Value(v) => dim_w.write_i64(1, *v),
+                    OnnxDim::Param(p) => dim_w.write_string(2, p),
+                    OnnxDim::Unknown => {}
+                }
+                shape_w.write_bytes(1, &dim_w.into_bytes());
+            }
+            tensor_ty.write_bytes(2, &shape_w.into_bytes());
+        }
+        let mut type_w = WireWriter::new();
+        type_w.write_bytes(1, &tensor_ty.into_bytes());
+        w.write_bytes(2, &type_w.into_bytes());
+    }
+    w.into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1703,5 +2002,130 @@ mod tests {
         assert!(err.to_string().contains("overflow"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_encode_decode_model_proto_roundtrip_and_dtypes() {
+        for dt in [
+            DType::F32,
+            DType::U8,
+            DType::I8,
+            DType::U16,
+            DType::I16,
+            DType::I32,
+            DType::I64,
+            DType::I1,
+            DType::F16,
+            DType::F64,
+            DType::U32,
+            DType::U64,
+            DType::BF16,
+            DType::F8E4M3FN,
+            DType::F8E5M2,
+        ] {
+            let code = ir_dtype_to_onnx(&dt).expect("supported dtype");
+            assert_eq!(onnx_dtype_to_ir(code).expect("round-trip dtype"), dt);
+        }
+        assert!(ir_dtype_to_onnx(&DType::I4).is_err());
+        assert!(ir_dtype_to_onnx(&DType::Index).is_err());
+
+        let model = OnnxModelProto {
+            ir_version: 9,
+            producer_name: "castforge".to_string(),
+            domain: "ai.castforge".to_string(),
+            model_version: 2,
+            opset_import: vec![OnnxOpsetIdProto {
+                domain: String::new(),
+                version: 18,
+            }],
+            graph: Some(OnnxGraphProto {
+                name: "rt_graph".to_string(),
+                input: vec![OnnxValueInfoProto {
+                    name: "x".to_string(),
+                    elem_type: 1,
+                    dims: Some(vec![
+                        OnnxDim::Param("B".to_string()),
+                        OnnxDim::Value(4),
+                        OnnxDim::Unknown,
+                    ]),
+                }],
+                output: vec![OnnxValueInfoProto {
+                    name: "y".to_string(),
+                    elem_type: 1,
+                    dims: Some(vec![OnnxDim::Value(2), OnnxDim::Value(4)]),
+                }],
+                value_info: vec![OnnxValueInfoProto {
+                    name: "h".to_string(),
+                    elem_type: 1,
+                    dims: Some(vec![OnnxDim::Value(2), OnnxDim::Value(4)]),
+                }],
+                initializer: vec![OnnxTensorProto {
+                    name: "w".to_string(),
+                    dims: vec![4],
+                    data_type: 1,
+                    raw_data: [1.0_f32, 2.0, 3.0, 4.0]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect(),
+                    ..Default::default()
+                }],
+                node: vec![OnnxNodeProto {
+                    input: vec!["x".to_string(), "w".to_string()],
+                    output: vec!["y".to_string()],
+                    name: "add_0".to_string(),
+                    op_type: "Add".to_string(),
+                    domain: String::new(),
+                    attribute: vec![
+                        OnnxAttributeProto {
+                            name: "axis".to_string(),
+                            attr_type: 2,
+                            i: Some(-1),
+                            ..Default::default()
+                        },
+                        OnnxAttributeProto {
+                            name: "alpha".to_string(),
+                            attr_type: 1,
+                            f: Some(0.5),
+                            ..Default::default()
+                        },
+                        OnnxAttributeProto {
+                            name: "perm".to_string(),
+                            attr_type: 7,
+                            ints: vec![1, 0],
+                            ..Default::default()
+                        },
+                        OnnxAttributeProto {
+                            name: "mode".to_string(),
+                            attr_type: 3,
+                            s: Some(b"constant".to_vec()),
+                            ..Default::default()
+                        },
+                    ],
+                }],
+            }),
+        };
+
+        let encoded = encode_model_proto(&model);
+        let decoded = decode_model_proto(&encoded).expect("decode encoded model");
+        assert_eq!(decoded.ir_version, 9);
+        assert_eq!(decoded.producer_name, "castforge");
+        assert_eq!(decoded.domain, "ai.castforge");
+        assert_eq!(decoded.model_version, 2);
+        assert_eq!(decoded.opset_import.len(), 1);
+        assert_eq!(decoded.opset_import[0].version, 18);
+
+        let g = decoded.graph.expect("graph present");
+        assert_eq!(g.name, "rt_graph");
+        assert_eq!(g.input.len(), 1);
+        assert_eq!(g.output.len(), 1);
+        assert_eq!(g.value_info.len(), 1);
+        assert_eq!(g.initializer.len(), 1);
+        assert_eq!(g.initializer[0].dims, vec![4]);
+        assert_eq!(g.node.len(), 1);
+        assert_eq!(g.node[0].attribute.len(), 4);
+        assert_eq!(g.node[0].attribute[0].i, Some(-1));
+        assert_eq!(g.node[0].attribute[1].f, Some(0.5));
+        assert_eq!(g.node[0].attribute[2].ints, vec![1, 0]);
+        assert_eq!(g.node[0].attribute[3].s.as_deref(), Some(&b"constant"[..]));
     }
 }

@@ -9,9 +9,9 @@ use crate::codegen::{
 use crate::ir::viz::{IrDiffTranslator, SnapshotIrTranslator, VizFormat, VizTranslator};
 use crate::ir::{
     GgufExportTranslator, GgufImportTranslator, HfConfigImportTranslator, MlirParseTranslator,
-    MlirPrintTranslator, OnnxBinaryImportTranslator, OnnxExportTranslator, OnnxImportTranslator,
-    Payload, PrintOptions, SafetensorsExportTranslator, SafetensorsImportTranslator, Translator,
-    TranslatorChain,
+    MlirPrintTranslator, OnnxBinaryExportTranslator, OnnxBinaryImportTranslator,
+    OnnxExportTranslator, OnnxImportTranslator, Payload, PrintOptions, SafetensorsExportTranslator,
+    SafetensorsImportTranslator, Translator, TranslatorChain,
 };
 use crate::passes::{OptionParser, PassRegistry, parse_pass_spec_item, split_pipeline_spec};
 use anyhow::{Context, Result};
@@ -199,6 +199,7 @@ pub fn build_translator_chain_with_weights(
         "parse-mlir"
             | "parse"
             | "import-onnx"
+            | "import-onnx-bytes"
             | "import-gguf"
             | "import-safetensors"
             | "import-hf-config"
@@ -242,6 +243,7 @@ pub fn build_translator_chain_with_weights(
                 last_out = "ir";
             }
             "import-onnx-bytes" => {
+                OptionParser::new(&name, &opts).finish()?;
                 if idx == 0 {
                     first_in = "bytes";
                 }
@@ -305,6 +307,11 @@ pub fn build_translator_chain_with_weights(
                 OptionParser::new(&name, &opts).finish()?;
                 chain.push(Box::new(OnnxExportTranslator));
                 last_out = "text";
+            }
+            "export-onnx-bytes" => {
+                OptionParser::new(&name, &opts).finish()?;
+                chain.push(Box::new(OnnxBinaryExportTranslator));
+                last_out = "bytes";
             }
             "export-gguf" => {
                 OptionParser::new(&name, &opts).finish()?;
@@ -640,6 +647,22 @@ mod tests {
         assert!(build_translator_chain(&reg, "optimize-loop-ir(unroll=abc)").is_err());
         assert!(build_translator_chain(&reg, "optimize-loop-ir(fuse=maybe)").is_err());
         assert!(build_translator_chain(&reg, "export-onnx(foo=bar)").is_err());
+        assert!(build_translator_chain(&reg, "export-onnx-bytes(foo=bar)").is_err());
+        assert!(build_translator_chain(&reg, "import-onnx-bytes(bogus=1)").is_err());
+
+        let (bin_in_chain, bin_first_in, bin_last_out) =
+            build_translator_chain(&reg, "import-onnx-bytes | print-mlir")
+                .expect("import-onnx-bytes chain builds");
+        assert_eq!(bin_first_in, "bytes");
+        assert_eq!(bin_last_out, "text");
+        assert_eq!(bin_in_chain.describe_stages().len(), 2);
+
+        let (bin_out_chain, exp_first_in, exp_last_out) =
+            build_translator_chain(&reg, "export-onnx-bytes")
+                .expect("export-onnx-bytes chain builds");
+        assert_eq!(exp_first_in, "text");
+        assert_eq!(exp_last_out, "bytes");
+        assert_eq!(bin_out_chain.describe_stages().len(), 2);
         assert!(
             Cli::try_parse_from([
                 "castforge",
@@ -750,7 +773,7 @@ mod tests {
         let tcat = crate::cli::target_catalog();
         assert_eq!(tcat.target.len(), 10);
         assert_eq!(tcat.arch_profile.len(), 11);
-        assert_eq!(tcat.translator.len(), 21);
+        assert_eq!(tcat.translator.len(), 23);
     }
 
     #[test]

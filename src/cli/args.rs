@@ -667,7 +667,7 @@ pub enum Commands {
     /// Inspect a model, MLIR module, or `.safetensors` weight file (functions, ops, weights, arena)
     #[command(visible_alias = "info")]
     Inspect {
-        /// Input path (.mlir, .gguf, .onnx.json, config.json, or .safetensors)
+        /// Input path (.mlir, .gguf, .onnx, .onnx.json, config.json, or .safetensors)
         input: Option<PathBuf>,
 
         /// Optional `.safetensors` weights file to include in inspection
@@ -687,9 +687,9 @@ pub enum Commands {
         output: Option<PathBuf>,
     },
 
-    /// Import an external model (GGUF, SafeTensors, ONNX JSON, or HF config.json) into IR
+    /// Import an external model (GGUF, SafeTensors, ONNX/.onnx.json, or HF config.json) into IR
     Import {
-        /// Input model path (.gguf, .safetensors, .onnx.json, config.json, or HF model dir)
+        /// Input model path (.gguf, .safetensors, .onnx, .onnx.json, config.json, or HF dir)
         input: PathBuf,
 
         /// Frontend format: gguf, safetensors, onnx, or hf (auto-detected by default)
@@ -713,16 +713,16 @@ pub enum Commands {
         synthetic_weights: bool,
     },
 
-    /// Export a CastForge MLIR module to an external model format (ONNX JSON, GGUF v3, SafeTensors)
+    /// Export a CastForge MLIR module to an external format (ONNX, ONNX-JSON, GGUF v3, SafeTensors)
     Export {
         /// Input MLIR file path (reads from stdin if omitted or "-")
         input: Option<PathBuf>,
 
-        /// Output model file path (.onnx.json, .gguf, or .safetensors)
+        /// Output model file path (.onnx, .onnx.json, .gguf, or .safetensors)
         #[arg(short = 'o', long = "output")]
         output: PathBuf,
 
-        /// Export format: onnx, gguf, or safetensors (auto-detected from -o extension by default)
+        /// Export format: onnx, onnx-json, gguf, or safetensors (auto-detected from -o by default)
         #[arg(short = 'f', long = "format")]
         format: Option<String>,
 

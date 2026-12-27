@@ -1,13 +1,19 @@
-//! Declarative ONNX-JSON graph importer and exporter.
+//! ONNX graph importer and exporter (standard binary protobuf `.onnx` and legacy ONNX-JSON).
 
+use super::onnx_proto::{
+    OnnxAttributeProto, OnnxDim, OnnxGraphProto, OnnxModelProto, OnnxNodeProto, OnnxOpsetIdProto,
+    OnnxTensorProto, OnnxValueInfoProto, dtype_byte_width, encode_model_proto, ir_dtype_to_onnx,
+    validate_static_dims,
+};
 use super::{fmt_shape, sanitize_name};
 use crate::{
-    Attribute, DType, Dim, Module, TensorEntry, TensorStore, TensorType, format_dense_f32_literal,
+    Attribute, DType, Dim, Module, TensorBacking, TensorEntry, TensorStore, TensorType,
+    f32_to_bf16_bits, f32_to_f16_bits, format_dense_f32_literal, parse_dense_f32_literal,
     parse_mlir,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -727,6 +733,805 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
     Ok(module)
 }
 
+/// Exports a CastForge [`Module`] + [`TensorStore`] to standard binary ONNX protobuf bytes.
+pub fn export_onnx_bytes(module: &Module) -> Result<Vec<u8>> {
+    let model = build_onnx_proto_model(module)?;
+    Ok(encode_model_proto(&model))
+}
+
+/// Exports a CastForge [`Module`] + [`TensorStore`] to a standard binary `.onnx` protobuf file
+/// on disk.
+pub fn export_onnx_binary_file(module: &Module, path: impl AsRef<Path>) -> Result<()> {
+    let bytes = export_onnx_bytes(module)?;
+    fs::write(path.as_ref(), bytes)
+        .with_context(|| format!("Failed to write binary ONNX {}", path.as_ref().display()))
+}
+
+fn onnx_attr_i64(name: &str, val: i64) -> OnnxAttributeProto {
+    OnnxAttributeProto {
+        name: name.to_string(),
+        attr_type: 2, // INT
+        i: Some(val),
+        ..Default::default()
+    }
+}
+
+fn onnx_attr_ints(name: &str, vals: Vec<i64>) -> OnnxAttributeProto {
+    OnnxAttributeProto {
+        name: name.to_string(),
+        attr_type: 7, // INTS
+        ints: vals,
+        ..Default::default()
+    }
+}
+
+fn tensor_type_to_value_info(name: String, ty: &TensorType) -> Result<OnnxValueInfoProto> {
+    let elem_type = ir_dtype_to_onnx(&ty.dtype)?;
+    let mut dims = Vec::with_capacity(ty.shape.len());
+    for d in &ty.shape {
+        match d {
+            Dim::Static(n) => {
+                if *n < 0 {
+                    bail!("ONNX value `{name}` has negative static dimension {n}");
+                }
+                dims.push(OnnxDim::Value(*n));
+            }
+            Dim::Dynamic => dims.push(OnnxDim::Unknown),
+            Dim::Symbolic(s) => dims.push(OnnxDim::Param(s.clone())),
+        }
+    }
+    Ok(OnnxValueInfoProto {
+        name,
+        elem_type,
+        dims: Some(dims),
+    })
+}
+
+fn make_i64_initializer(name: String, vals: &[i64]) -> OnnxTensorProto {
+    let mut raw = Vec::with_capacity(vals.len() * 8);
+    for &v in vals {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    OnnxTensorProto {
+        name,
+        dims: vec![vals.len() as i64],
+        data_type: 7, // INT64
+        raw_data: raw,
+        ..Default::default()
+    }
+}
+
+fn encode_f32_slice_as_dtype(vals: &[f32], dtype: &DType, name: &str) -> Result<Vec<u8>> {
+    match dtype {
+        DType::F32 => {
+            let mut raw = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(raw)
+        }
+        DType::F64 => {
+            let mut raw = Vec::with_capacity(vals.len() * 8);
+            for &v in vals {
+                raw.extend_from_slice(&f64::from(v).to_le_bytes());
+            }
+            Ok(raw)
+        }
+        DType::F16 => {
+            let mut raw = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                raw.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+            }
+            Ok(raw)
+        }
+        DType::BF16 => {
+            let mut raw = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                raw.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+            Ok(raw)
+        }
+        other => {
+            bail!("Cannot encode F32 backing as dtype `{other}` for ONNX initializer `{name}`")
+        }
+    }
+}
+
+fn parse_dense_literal_tokens(
+    raw_literal: &str,
+    expected_len: usize,
+    name: &str,
+) -> Result<Vec<String>> {
+    let trimmed = raw_literal.trim();
+    if trimmed.is_empty() {
+        if expected_len == 0 {
+            return Ok(Vec::new());
+        }
+        bail!("Empty dense literal for ONNX initializer `{name}`");
+    }
+    if !trimmed.starts_with('[') {
+        return Ok(vec![trimmed.to_string(); expected_len]);
+    }
+    let cleaned = trimmed.replace(['[', ']'], " ");
+    let tokens: Vec<String> = cleaned
+        .split([',', ' ', '\t', '\n', '\r'])
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if tokens.len() == 1 && expected_len > 1 {
+        return Ok(vec![tokens[0].clone(); expected_len]);
+    }
+    if tokens.len() != expected_len {
+        bail!(
+            "Dense literal for ONNX initializer `{name}` has {} elements, expected {expected_len}",
+            tokens.len()
+        );
+    }
+    Ok(tokens)
+}
+
+fn encode_dense_literal_bytes(
+    raw_literal: &str,
+    dtype: &DType,
+    num_elems: usize,
+    name: &str,
+) -> Result<Vec<u8>> {
+    match dtype {
+        DType::F32 | DType::F16 | DType::BF16 => {
+            let vals = parse_dense_f32_literal(raw_literal, num_elems).ok_or_else(|| {
+                anyhow!("Failed to parse dense float literal for ONNX initializer `{name}`")
+            })?;
+            encode_f32_slice_as_dtype(&vals, dtype, name)
+        }
+        DType::F64 => {
+            let tokens = parse_dense_literal_tokens(raw_literal, num_elems, name)?;
+            let mut raw = Vec::with_capacity(num_elems * 8);
+            for tok in tokens {
+                let v: f64 = tok.parse().with_context(|| {
+                    format!("Invalid f64 literal `{tok}` in ONNX initializer `{name}`")
+                })?;
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(raw)
+        }
+        DType::I64 => {
+            let tokens = parse_dense_literal_tokens(raw_literal, num_elems, name)?;
+            let mut raw = Vec::with_capacity(num_elems * 8);
+            for tok in tokens {
+                let v: i64 = tok.parse().with_context(|| {
+                    format!("Invalid i64 literal `{tok}` in ONNX initializer `{name}`")
+                })?;
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(raw)
+        }
+        DType::I32 => {
+            let tokens = parse_dense_literal_tokens(raw_literal, num_elems, name)?;
+            let mut raw = Vec::with_capacity(num_elems * 4);
+            for tok in tokens {
+                let v: i32 = tok.parse().with_context(|| {
+                    format!("Invalid i32 literal `{tok}` in ONNX initializer `{name}`")
+                })?;
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(raw)
+        }
+        DType::I16 => {
+            let tokens = parse_dense_literal_tokens(raw_literal, num_elems, name)?;
+            let mut raw = Vec::with_capacity(num_elems * 2);
+            for tok in tokens {
+                let v: i16 = tok.parse().with_context(|| {
+                    format!("Invalid i16 literal `{tok}` in ONNX initializer `{name}`")
+                })?;
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(raw)
+        }
+        DType::I8 => {
+            let tokens = parse_dense_literal_tokens(raw_literal, num_elems, name)?;
+            let mut raw = Vec::with_capacity(num_elems);
+            for tok in tokens {
+                let v: i8 = tok.parse().with_context(|| {
+                    format!("Invalid i8 literal `{tok}` in ONNX initializer `{name}`")
+                })?;
+                raw.push(v as u8);
+            }
+            Ok(raw)
+        }
+        DType::U64 => {
+            let tokens = parse_dense_literal_tokens(raw_literal, num_elems, name)?;
+            let mut raw = Vec::with_capacity(num_elems * 8);
+            for tok in tokens {
+                let v: u64 = tok.parse().with_context(|| {
+                    format!("Invalid u64 literal `{tok}` in ONNX initializer `{name}`")
+                })?;
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(raw)
+        }
+        DType::U32 => {
+            let tokens = parse_dense_literal_tokens(raw_literal, num_elems, name)?;
+            let mut raw = Vec::with_capacity(num_elems * 4);
+            for tok in tokens {
+                let v: u32 = tok.parse().with_context(|| {
+                    format!("Invalid u32 literal `{tok}` in ONNX initializer `{name}`")
+                })?;
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(raw)
+        }
+        DType::U16 => {
+            let tokens = parse_dense_literal_tokens(raw_literal, num_elems, name)?;
+            let mut raw = Vec::with_capacity(num_elems * 2);
+            for tok in tokens {
+                let v: u16 = tok.parse().with_context(|| {
+                    format!("Invalid u16 literal `{tok}` in ONNX initializer `{name}`")
+                })?;
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(raw)
+        }
+        DType::U8 => {
+            let tokens = parse_dense_literal_tokens(raw_literal, num_elems, name)?;
+            let mut raw = Vec::with_capacity(num_elems);
+            for tok in tokens {
+                let v: u8 = tok.parse().with_context(|| {
+                    format!("Invalid u8 literal `{tok}` in ONNX initializer `{name}`")
+                })?;
+                raw.push(v);
+            }
+            Ok(raw)
+        }
+        DType::I1 => {
+            let tokens = parse_dense_literal_tokens(raw_literal, num_elems, name)?;
+            let mut raw = Vec::with_capacity(num_elems);
+            for tok in tokens {
+                let b = match tok.as_str() {
+                    "true" | "1" => 1u8,
+                    "false" | "0" => 0u8,
+                    _ => bail!("Invalid bool literal `{tok}` in ONNX initializer `{name}`"),
+                };
+                raw.push(b);
+            }
+            Ok(raw)
+        }
+        other => bail!("Unsupported dense literal dtype `{other}` for ONNX initializer `{name}`"),
+    }
+}
+
+fn encode_constant_initializer(
+    module: &Module,
+    name: String,
+    ty: &TensorType,
+    value_attr: Option<&Attribute>,
+) -> Result<OnnxTensorProto> {
+    let data_type = ir_dtype_to_onnx(&ty.dtype)?;
+    let mut dims = Vec::with_capacity(ty.shape.len());
+    for d in &ty.shape {
+        match d {
+            Dim::Static(n) => dims.push(*n),
+            _ => bail!("ONNX initializer `{name}` must have static dimensions, got {ty}"),
+        }
+    }
+    let num_elems = validate_static_dims(&dims, &format!("initializer `{name}`"))?;
+    let expected_bytes = num_elems
+        .checked_mul(dtype_byte_width(&ty.dtype))
+        .ok_or_else(|| anyhow!("ONNX initializer `{name}` byte length overflow"))?;
+
+    let attr = value_attr.ok_or_else(|| {
+        anyhow!("ONNX initializer `{name}` (`stablehlo.constant`) is missing `value` attribute")
+    })?;
+
+    let raw_data = match attr {
+        Attribute::TensorRef { key, .. } => {
+            let entry = module.tensor_store.get(key).ok_or_else(|| {
+                anyhow!(
+                    "Missing tensor `{key}` in TensorStore while exporting binary ONNX \
+                     initializer `{name}`"
+                )
+            })?;
+            match &entry.backing {
+                TensorBacking::InMemory(bytes) => {
+                    if bytes.len() != expected_bytes {
+                        bail!(
+                            "Tensor `{key}` byte length ({}) does not match expected \
+                             {expected_bytes} bytes for {ty}",
+                            bytes.len()
+                        );
+                    }
+                    bytes.clone()
+                }
+                TensorBacking::F32Data(vals) => {
+                    if vals.len() != num_elems {
+                        bail!(
+                            "Tensor `{key}` F32 element count ({}) does not match expected \
+                             {num_elems} for {ty}",
+                            vals.len()
+                        );
+                    }
+                    encode_f32_slice_as_dtype(vals, &ty.dtype, &name)?
+                }
+                TensorBacking::SplatF32(v) => {
+                    let vals = vec![*v; num_elems];
+                    encode_f32_slice_as_dtype(&vals, &ty.dtype, &name)?
+                }
+                TensorBacking::ExternalFile {
+                    path,
+                    offset,
+                    length,
+                } => {
+                    let slice = TensorStore::read_external_slice(path, *offset, *length)
+                        .with_context(|| {
+                            format!("Failed to read external tensor `{key}` for binary ONNX")
+                        })?;
+                    if slice.len() != expected_bytes {
+                        bail!(
+                            "External tensor `{key}` byte length ({}) does not match expected \
+                             {expected_bytes} bytes for {ty}",
+                            slice.len()
+                        );
+                    }
+                    slice
+                }
+                TensorBacking::QuantizedI8 {
+                    data,
+                    scale,
+                    zero_point,
+                } => match ty.dtype {
+                    DType::I8 => {
+                        if data.len() != num_elems {
+                            bail!(
+                                "Tensor `{key}` I8 element count ({}) does not match {num_elems}",
+                                data.len()
+                            );
+                        }
+                        data.iter().map(|&q| q as u8).collect()
+                    }
+                    DType::F32 => {
+                        let vals: Vec<f32> = data
+                            .iter()
+                            .map(|&q| (i64::from(q) - *zero_point) as f32 * *scale)
+                            .collect();
+                        encode_f32_slice_as_dtype(&vals, &DType::F32, &name)?
+                    }
+                    _ => bail!(
+                        "Cannot export QuantizedI8 tensor `{key}` as dtype `{}`",
+                        ty.dtype
+                    ),
+                },
+                TensorBacking::QuantizedBlocks { .. } => {
+                    let vals = entry.to_f32_vec().with_context(|| {
+                        format!("Failed to decode quantized blocks for tensor `{key}`")
+                    })?;
+                    encode_f32_slice_as_dtype(&vals, &ty.dtype, &name)?
+                }
+                TensorBacking::Symbolic => {
+                    bail!("Cannot export symbolic tensor `{key}` to binary ONNX")
+                }
+            }
+        }
+        Attribute::DenseElements { raw_literal, .. } => {
+            encode_dense_literal_bytes(raw_literal, &ty.dtype, num_elems, &name)?
+        }
+        other => {
+            bail!("Unsupported constant attribute `{other:?}` for binary ONNX initializer `{name}`")
+        }
+    };
+
+    Ok(OnnxTensorProto {
+        name,
+        dims,
+        data_type,
+        raw_data,
+        ..Default::default()
+    })
+}
+
+fn build_onnx_proto_model(module: &Module) -> Result<OnnxModelProto> {
+    use crate::ValueId;
+
+    let funcs = module.functions();
+    let fn_op_id = funcs
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow!("Module contains no `func.func` operations to export to ONNX"))?;
+    let fn_op = &module.ops[fn_op_id];
+    let reg_id = *fn_op
+        .regions
+        .first()
+        .ok_or_else(|| anyhow!("Function contains no body region to export to ONNX"))?;
+    let blk_id = *module.regions[reg_id]
+        .blocks
+        .first()
+        .ok_or_else(|| anyhow!("Function contains no entry block to export to ONNX"))?;
+    let block = &module.blocks[blk_id];
+
+    let graph_name = module
+        .name
+        .clone()
+        .unwrap_or_else(|| "castforge_exported".to_string());
+
+    let mut val_names: HashMap<ValueId, String> = HashMap::new();
+    let mut used_names: HashSet<String> = HashSet::new();
+    let mut val_counter = 0usize;
+    let mut aux_counter = 0usize;
+
+    let mut fresh_name = |base: &str, used: &mut HashSet<String>| -> String {
+        if !base.is_empty() && used.insert(base.to_string()) {
+            return base.to_string();
+        }
+        let prefix = if base.is_empty() { "v" } else { base };
+        loop {
+            let cand = format!("{prefix}_{aux_counter}");
+            aux_counter += 1;
+            if used.insert(cand.clone()) {
+                return cand;
+            }
+        }
+    };
+
+    let mut name_of = |vid: ValueId, used: &mut HashSet<String>| -> String {
+        if let Some(existing) = val_names.get(&vid) {
+            return existing.clone();
+        }
+        let raw = module.values[vid]
+            .ssa_name
+            .as_deref()
+            .map(|s| s.trim_start_matches('%').to_string())
+            .unwrap_or_else(|| {
+                val_counter += 1;
+                format!("v{val_counter}")
+            });
+        let chosen = if used.insert(raw.clone()) {
+            raw
+        } else {
+            let mut idx = 1usize;
+            loop {
+                let cand = format!("{raw}_{idx}");
+                idx += 1;
+                if used.insert(cand.clone()) {
+                    break cand;
+                }
+            }
+        };
+        val_names.insert(vid, chosen.clone());
+        chosen
+    };
+
+    let mut inputs = Vec::with_capacity(block.arguments.len());
+    for &arg_id in &block.arguments {
+        let v_name = name_of(arg_id, &mut used_names);
+        let ty = module.values[arg_id]
+            .ty
+            .as_tensor()
+            .ok_or_else(|| anyhow!("Graph input `{v_name}` is not a tensor type"))?;
+        inputs.push(tensor_type_to_value_info(v_name, ty)?);
+    }
+
+    let mut initializers = Vec::new();
+    let mut nodes = Vec::new();
+    let mut outputs = Vec::new();
+    let mut output_names: HashSet<String> = HashSet::new();
+    let mut value_infos: Vec<OnnxValueInfoProto> = Vec::new();
+
+    for (op_idx, &op_id) in block.ops.iter().enumerate() {
+        let op = &module.ops[op_id];
+        if op.is_op("func", "return") {
+            for &ret_val in &op.operands {
+                let v_name = name_of(ret_val, &mut used_names);
+                let ty = module.values[ret_val]
+                    .ty
+                    .as_tensor()
+                    .ok_or_else(|| anyhow!("Graph output `{v_name}` is not a tensor type"))?;
+                output_names.insert(v_name.clone());
+                outputs.push(tensor_type_to_value_info(v_name, ty)?);
+            }
+            continue;
+        }
+
+        if op.results.len() != 1 {
+            bail!(
+                "Operation `{}` with {} results is not supported for binary ONNX export",
+                op.name,
+                op.results.len()
+            );
+        }
+        let res_val = op.results[0];
+        let out_name = name_of(res_val, &mut used_names);
+        let out_ty = module.values[res_val].ty.as_tensor().ok_or_else(|| {
+            anyhow!(
+                "Operation `{}` result `{out_name}` is not a tensor",
+                op.name
+            )
+        })?;
+
+        if op.is_op("stablehlo", "constant") {
+            let init =
+                encode_constant_initializer(module, out_name, out_ty, op.attributes.get("value"))?;
+            initializers.push(init);
+            continue;
+        }
+
+        let mut op_inputs: Vec<String> = op
+            .operands
+            .iter()
+            .map(|&v| name_of(v, &mut used_names))
+            .collect();
+        let mut attrs: Vec<OnnxAttributeProto> = Vec::new();
+        let op_type: String;
+
+        if op.name.dialect == "chlo" && op.name.name == "erf" {
+            op_type = "Erf".to_string();
+        } else if op.name.dialect == "stablehlo" {
+            match op.name.name.as_str() {
+                "dot_general" => {
+                    let lhs_c = op
+                        .attributes
+                        .get("lhs_contracting_dimensions")
+                        .and_then(|a| a.as_int_slice());
+                    let rhs_c = op
+                        .attributes
+                        .get("rhs_contracting_dimensions")
+                        .and_then(|a| a.as_int_slice());
+                    let lhs_rank = op
+                        .operands
+                        .first()
+                        .and_then(|&v| module.values[v].ty.as_tensor())
+                        .map(|t| t.shape.len());
+                    let rhs_rank = op
+                        .operands
+                        .get(1)
+                        .and_then(|&v| module.values[v].ty.as_tensor())
+                        .map(|t| t.shape.len());
+                    if lhs_rank == Some(2)
+                        && rhs_rank == Some(2)
+                        && (lhs_c == Some(&[0][..]) || rhs_c == Some(&[1][..]))
+                    {
+                        op_type = "Gemm".to_string();
+                        if lhs_c == Some(&[0][..]) {
+                            attrs.push(onnx_attr_i64("transA", 1));
+                        }
+                        if rhs_c == Some(&[1][..]) {
+                            attrs.push(onnx_attr_i64("transB", 1));
+                        }
+                    } else {
+                        op_type = "MatMul".to_string();
+                    }
+                }
+                "add" => op_type = "Add".to_string(),
+                "subtract" => op_type = "Sub".to_string(),
+                "multiply" => op_type = "Mul".to_string(),
+                "divide" => op_type = "Div".to_string(),
+                "maximum" => op_type = "Max".to_string(),
+                "minimum" => op_type = "Min".to_string(),
+                "power" => op_type = "Pow".to_string(),
+                "exponential" => op_type = "Exp".to_string(),
+                "log" => op_type = "Log".to_string(),
+                "tanh" => op_type = "Tanh".to_string(),
+                "sqrt" => op_type = "Sqrt".to_string(),
+                "rsqrt" => op_type = "Rsqrt".to_string(),
+                "sine" => op_type = "Sin".to_string(),
+                "cosine" => op_type = "Cos".to_string(),
+                "abs" => op_type = "Abs".to_string(),
+                "negate" => op_type = "Neg".to_string(),
+                "logistic" => op_type = "Sigmoid".to_string(),
+                "convert" => {
+                    let to_code = i64::from(ir_dtype_to_onnx(&out_ty.dtype)?);
+                    attrs.push(onnx_attr_i64("to", to_code));
+                    op_type = "Cast".to_string();
+                }
+                "clamp" => {
+                    if op_inputs.len() != 3 {
+                        bail!(
+                            "stablehlo.clamp expects 3 operands, got {}",
+                            op_inputs.len()
+                        );
+                    }
+                    // StableHLO clamp(min, operand, max) -> ONNX Clip(input, min, max)
+                    op_inputs = vec![
+                        op_inputs[1].clone(),
+                        op_inputs[0].clone(),
+                        op_inputs[2].clone(),
+                    ];
+                    op_type = "Clip".to_string();
+                }
+                "select" => op_type = "Where".to_string(),
+                "transpose" => {
+                    if let Some(perm) = op
+                        .attributes
+                        .get("permutation")
+                        .or_else(|| op.attributes.get("dims"))
+                        .and_then(|a| a.as_int_slice())
+                    {
+                        attrs.push(onnx_attr_ints("perm", perm.to_vec()));
+                    }
+                    op_type = "Transpose".to_string();
+                }
+                "reshape" => {
+                    let mut target_dims = Vec::with_capacity(out_ty.shape.len());
+                    for d in &out_ty.shape {
+                        match d {
+                            Dim::Static(n) => target_dims.push(*n),
+                            _ => bail!(
+                                "stablehlo.reshape `{out_name}` with dynamic shape is not \
+                                 supported for binary ONNX export"
+                            ),
+                        }
+                    }
+                    let shape_name = fresh_name(&format!("{out_name}_shape"), &mut used_names);
+                    initializers.push(make_i64_initializer(shape_name.clone(), &target_dims));
+                    op_inputs.push(shape_name);
+                    op_type = "Reshape".to_string();
+                }
+                "concatenate" => {
+                    let axis = match op.attributes.get("dimension") {
+                        Some(Attribute::Int(n)) => *n,
+                        _ => 0,
+                    };
+                    attrs.push(onnx_attr_i64("axis", axis));
+                    op_type = "Concat".to_string();
+                }
+                "slice" => {
+                    let starts = op
+                        .attributes
+                        .get("start_indices")
+                        .and_then(|a| a.as_int_slice())
+                        .ok_or_else(|| anyhow!("stablehlo.slice missing `start_indices`"))?;
+                    let ends = op
+                        .attributes
+                        .get("limit_indices")
+                        .and_then(|a| a.as_int_slice())
+                        .ok_or_else(|| anyhow!("stablehlo.slice missing `limit_indices`"))?;
+                    let strides: Vec<i64> = op
+                        .attributes
+                        .get("strides")
+                        .and_then(|a| a.as_int_slice())
+                        .map(<[i64]>::to_vec)
+                        .unwrap_or_else(|| vec![1; starts.len()]);
+                    let axes: Vec<i64> = (0..starts.len() as i64).collect();
+                    let s_name = fresh_name(&format!("{out_name}_starts"), &mut used_names);
+                    let e_name = fresh_name(&format!("{out_name}_ends"), &mut used_names);
+                    let a_name = fresh_name(&format!("{out_name}_axes"), &mut used_names);
+                    let st_name = fresh_name(&format!("{out_name}_steps"), &mut used_names);
+                    initializers.push(make_i64_initializer(s_name.clone(), starts));
+                    initializers.push(make_i64_initializer(e_name.clone(), ends));
+                    initializers.push(make_i64_initializer(a_name.clone(), &axes));
+                    initializers.push(make_i64_initializer(st_name.clone(), &strides));
+                    op_inputs.push(s_name);
+                    op_inputs.push(e_name);
+                    op_inputs.push(a_name);
+                    op_inputs.push(st_name);
+                    op_type = "Slice".to_string();
+                }
+                "pad" => {
+                    let low = op
+                        .attributes
+                        .get("edge_padding_low")
+                        .and_then(|a| a.as_int_slice())
+                        .ok_or_else(|| anyhow!("stablehlo.pad missing `edge_padding_low`"))?;
+                    let high = op
+                        .attributes
+                        .get("edge_padding_high")
+                        .and_then(|a| a.as_int_slice())
+                        .ok_or_else(|| anyhow!("stablehlo.pad missing `edge_padding_high`"))?;
+                    let mut pads = Vec::with_capacity(low.len() + high.len());
+                    pads.extend_from_slice(low);
+                    pads.extend_from_slice(high);
+                    let pads_name = fresh_name(&format!("{out_name}_pads"), &mut used_names);
+                    initializers.push(make_i64_initializer(pads_name.clone(), &pads));
+                    let data_in = op_inputs
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| anyhow!("stablehlo.pad missing data operand"))?;
+                    let mut new_inputs = vec![data_in, pads_name];
+                    if let Some(pv) = op_inputs.get(1) {
+                        new_inputs.push(pv.clone());
+                    }
+                    op_inputs = new_inputs;
+                    op_type = "Pad".to_string();
+                }
+                "gather" => {
+                    attrs.push(onnx_attr_i64("axis", 0));
+                    op_type = "Gather".to_string();
+                }
+                "scatter" => op_type = "ScatterElements".to_string(),
+                "reduce" => {
+                    op_type = match op.attributes.get("reducer").and_then(|a| a.as_str()) {
+                        Some(r) if r.contains("max") => "ReduceMax".to_string(),
+                        Some(r) if r.contains("min") => "ReduceMin".to_string(),
+                        Some(r) if r.contains("mul") => "ReduceProd".to_string(),
+                        _ => "ReduceSum".to_string(),
+                    };
+                    if let Some(data_in) = op_inputs.first().cloned() {
+                        op_inputs = vec![data_in];
+                    }
+                    if let Some(dims) = op
+                        .attributes
+                        .get("dimensions")
+                        .and_then(|a| a.as_int_slice())
+                    {
+                        let axes_name = fresh_name(&format!("{out_name}_axes"), &mut used_names);
+                        initializers.push(make_i64_initializer(axes_name.clone(), dims));
+                        op_inputs.push(axes_name);
+                    }
+                    attrs.push(onnx_attr_i64("keepdims", 0));
+                }
+                "convolution" => {
+                    if let Some(strides) = op
+                        .attributes
+                        .get("window_strides")
+                        .and_then(|a| a.as_int_slice())
+                    {
+                        attrs.push(onnx_attr_ints("strides", strides.to_vec()));
+                    }
+                    if let Some(pads) = op.attributes.get("padding").and_then(|a| a.as_int_slice())
+                    {
+                        attrs.push(onnx_attr_ints("pads", pads.to_vec()));
+                    }
+                    op_type = "Conv".to_string();
+                }
+                "broadcast_in_dim" => {
+                    if let Some(dims) = op
+                        .attributes
+                        .get("broadcast_dimensions")
+                        .and_then(|a| a.as_int_slice())
+                    {
+                        attrs.push(onnx_attr_ints("broadcast_dimensions", dims.to_vec()));
+                    }
+                    op_type = "BroadcastInDim".to_string();
+                }
+                other => {
+                    bail!(
+                        "Unsupported operation `stablehlo.{other}` for binary ONNX protobuf export"
+                    );
+                }
+            }
+        } else {
+            bail!(
+                "Unsupported operation `{}` for binary ONNX protobuf export",
+                op.name
+            );
+        }
+
+        let node_name = format!("{}_{op_idx}", op_type.to_ascii_lowercase());
+        value_infos.push(tensor_type_to_value_info(out_name.clone(), out_ty)?);
+        nodes.push(OnnxNodeProto {
+            input: op_inputs,
+            output: vec![out_name],
+            name: node_name,
+            op_type,
+            domain: String::new(),
+            attribute: attrs,
+        });
+    }
+
+    if outputs.is_empty() {
+        bail!("Function has no return values to export to binary ONNX");
+    }
+    value_infos.retain(|vi| !output_names.contains(&vi.name));
+
+    let graph = OnnxGraphProto {
+        node: nodes,
+        name: graph_name,
+        initializer: initializers,
+        input: inputs,
+        output: outputs,
+        value_info: value_infos,
+    };
+
+    Ok(OnnxModelProto {
+        ir_version: 9,
+        producer_name: "castforge".to_string(),
+        domain: String::new(),
+        model_version: 1,
+        graph: Some(graph),
+        opset_import: vec![OnnxOpsetIdProto {
+            domain: String::new(),
+            version: 18,
+        }],
+    })
+}
+
 /// Exports a CastForge [`Module`] + [`TensorStore`] into an
 /// ONNX-JSON model string.
 pub fn export_onnx_json(module: &Module) -> Result<String> {
@@ -1012,6 +1817,30 @@ impl crate::Translator for OnnxExportTranslator {
         let module = input.into_ir()?;
         let json = export_onnx_json(&module)?;
         Ok(crate::Payload::Text(json))
+    }
+}
+
+/// A-to-B Model Export Translator (`Ir(Module) -> Bytes(ONNX Protobuf)`).
+#[derive(Default)]
+pub struct OnnxBinaryExportTranslator;
+
+impl crate::Translator for OnnxBinaryExportTranslator {
+    fn name(&self) -> &str {
+        "export-onnx-bytes"
+    }
+
+    fn input_kind(&self) -> &'static str {
+        "ir"
+    }
+
+    fn output_kind(&self) -> &'static str {
+        "bytes"
+    }
+
+    fn translate(&mut self, input: crate::Payload) -> Result<crate::Payload> {
+        let module = input.into_ir()?;
+        let bytes = export_onnx_bytes(&module)?;
+        Ok(crate::Payload::Bytes(bytes))
     }
 }
 

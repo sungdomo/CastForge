@@ -37,8 +37,8 @@ kernels—without linking LLVM or C++.
 - **Real SIMD Codegen & Arena Reuse**: Multi-dtype (`f32`/`f64`/`f16`/`bf16`/int/`bool`) typed
   `LoopIR` lowering with static `cf_arena` buffer reuse, C99 & Rust AVX2/NEON/AVX-512 SIMD kernels
   (plus optional OpenMP), and `naga`-validated parallel WebGPU WGSL.
-- **Symmetric Formats & FFI**: Importers and exporters for MLIR/StableHLO, ONNX-JSON, GGUF v2/v3,
-  SafeTensors, and HF `config.json`, plus a panic-safe C ABI
+- **Symmetric Formats & FFI**: Importers and exporters for MLIR/StableHLO, ONNX (`.onnx` protobuf
+  and `.onnx.json`), GGUF v2/v3, SafeTensors, and HF `config.json`, plus a panic-safe C ABI
   ([`include/castforge.h`](include/castforge.h)) and zero-dependency Python SDK
   ([`bindings/python/`](bindings/python/)).
 
@@ -73,7 +73,7 @@ cargo run --bin castforge -- chain examples/llama_block.mlir \
 # 4. Auto-tune loop schedules against hardware Roofline models (h100 | a100 | m3-max)
 cargo run --bin castforge -- autotune examples/llama_block.mlir -p "O3" --arch h100
 
-# 5. Export an optimized model to GGUF v3, SafeTensors, or ONNX-JSON
+# 5. Export an optimized model to GGUF v3, SafeTensors, or ONNX (.onnx / .onnx.json)
 cargo run --bin castforge -- export examples/llama_block.mlir -p "O2" --format gguf -o model.gguf
 
 # 6. Generate an interactive HTML pass timeline and memory arena debugger
@@ -181,7 +181,7 @@ See [**`docs/PASSES.md`**](docs/PASSES.md) for the complete catalog, tiers, and 
 
 | Category | Targets & Formats | Validation Status |
 | :--- | :--- | :--- |
-| **Model Formats** | MLIR/StableHLO, ONNX-JSON, GGUF v2/v3, SafeTensors, HF config | CI-validated |
+| **Model Formats** | MLIR, ONNX (`.onnx`/`.onnx.json`), GGUF, SafeTensors, HF | CI-validated |
 | **CPU Codegen** | **Rust** (`scalar`/`avx2`/`avx512`/`neon`/`sve`/`rvv`), C99 | CI-validated |
 | **WebGPU Codegen** | **WGSL** (parallel O3 compute shaders) | `naga` in CI |
 | **GPU Source Emission** | **CUDA**, **Metal**, **HIP**, **OpenCL** | Experimental |
