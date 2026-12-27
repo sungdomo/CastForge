@@ -15,8 +15,9 @@ pub use c::{
 };
 pub use gpu_c::{
     emit_cuda_from_loop_ir, emit_cuda_module_with_config, emit_hip_from_loop_ir,
-    emit_hip_module_with_config, emit_msl_from_loop_ir, emit_msl_module_with_config,
-    emit_opencl_from_loop_ir, emit_opencl_module_with_config,
+    emit_hip_module_with_config, emit_msl_from_loop_ir, emit_msl_from_loop_ir_with_config,
+    emit_msl_module_with_config, emit_opencl_from_loop_ir, emit_opencl_from_loop_ir_with_config,
+    emit_opencl_module_with_config,
 };
 pub use rust::{emit_rust_from_loop_ir, emit_rust_module, emit_rust_module_with_config};
 pub use wgsl::{

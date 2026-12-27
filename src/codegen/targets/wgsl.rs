@@ -1556,7 +1556,21 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
     )?;
     for (group_idx, kernel) in loop_mod.kernels.iter().enumerate() {
         let gpu_plan = crate::codegen::targets::gpu_c::split_gpu_stages(kernel);
-        let multi_stage = gpu_plan.stages.len() > 1 || !gpu_plan.workspace_bufs.is_empty();
+        let has_workspaces = gpu_plan.arena_len > 0 || !gpu_plan.non_arena_bufs.is_empty();
+        let multi_stage = gpu_plan.stages.len() > 1 || has_workspaces;
+        let arena_name = if group_idx == 0 {
+            "cf_arena".to_string()
+        } else {
+            format!("cf_arena_{group_idx}")
+        };
+        let arena_offsets: HashMap<&str, usize> = gpu_plan
+            .arena_bufs
+            .iter()
+            .map(|(name, _, off)| (name.as_str(), *off))
+            .collect();
+        let arena_map =
+            (!arena_offsets.is_empty()).then_some((arena_name.as_str(), &arena_offsets));
+
         let mut binding_idx = 0usize;
         for (name, _) in &kernel.params {
             let ty = target_type_name(kernel.buffer_dtype(name), LoopDialect::Wgsl);
@@ -1567,7 +1581,15 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
             )?;
             binding_idx += 1;
         }
-        for (ws_name, _) in &gpu_plan.workspace_bufs {
+        if gpu_plan.arena_len > 0 {
+            writeln!(
+                out,
+                "@group({group_idx}) @binding({binding_idx}) \
+                 var<storage, read_write> {arena_name}: array<f32>;"
+            )?;
+            binding_idx += 1;
+        }
+        for (ws_name, _) in &gpu_plan.non_arena_bufs {
             let ty = target_type_name(kernel.buffer_dtype(ws_name), LoopDialect::Wgsl);
             writeln!(
                 out,
@@ -1585,6 +1607,19 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
         )?;
 
         if multi_stage {
+            let mut ws_desc: Vec<String> = Vec::new();
+            if gpu_plan.arena_len > 0 {
+                ws_desc.push(format!("{arena_name}:{}xf32", gpu_plan.arena_len));
+            }
+            for (n, l) in &gpu_plan.non_arena_bufs {
+                ws_desc.push(format!("{n}:{l}x{}", kernel.buffer_dtype(n).ir_name()));
+            }
+            writeln!(
+                out,
+                "// Dispatch schedule for {}: workspaces=[{}], workgroup_size={wg_size}",
+                kernel.name,
+                ws_desc.join(", ")
+            )?;
             let total_stages = gpu_plan.stages.len();
             for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
                 let entry_name = if s_idx + 1 >= total_stages {
@@ -1602,7 +1637,15 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
                     writeln!(out, "    // {safe}")?;
                 }
                 for stmt in &stage.stmts {
-                    emit_wgsl_loop_stmt(stmt, out_name, 1, true, &kernel.buffer_dtypes, &mut out)?;
+                    emit_wgsl_loop_stmt(
+                        stmt,
+                        out_name,
+                        1,
+                        true,
+                        &kernel.buffer_dtypes,
+                        arena_map,
+                        &mut out,
+                    )?;
                 }
                 writeln!(out, "}}")?;
             }
@@ -1614,7 +1657,15 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
                 kernel.name
             )?;
             for stmt in &kernel.body {
-                emit_wgsl_loop_stmt(stmt, out_name, 1, true, &kernel.buffer_dtypes, &mut out)?;
+                emit_wgsl_loop_stmt(
+                    stmt,
+                    out_name,
+                    1,
+                    true,
+                    &kernel.buffer_dtypes,
+                    arena_map,
+                    &mut out,
+                )?;
             }
             writeln!(out, "}}")?;
         }

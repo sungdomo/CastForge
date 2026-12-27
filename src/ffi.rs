@@ -3,7 +3,7 @@
 
 use crate::codegen::{
     BackendRegistry, GemmLoopOrder, SimdIsa, TargetConfig, evaluate_function,
-    generate_synthetic_inputs, inspect_module,
+    generate_synthetic_inputs, inspect_module, validate_workgroup_size,
 };
 use crate::ir::{
     Module, OpId, collect_module_tensors, detect_export_format, detect_import_format,
@@ -713,7 +713,7 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
         cfg.tile_k = v;
     }
     if let Some(v) = req.wgsl_workgroup_size {
-        cfg.wgsl_workgroup_size = v.max(1);
+        cfg.wgsl_workgroup_size = validate_workgroup_size(v).map_err(|e| e.to_string())?;
     }
     if let Some(ref order) = req.loop_order {
         cfg.loop_order = GemmLoopOrder::try_parse(order).map_err(|e| e.to_string())?;
@@ -1587,5 +1587,24 @@ mod tests {
         let bad_arch = resolve_target_config(r#"{"arch":"webgp"}"#).expect_err("bad arch");
         assert!(bad_arch.contains("Unknown hardware architecture profile `webgp`"));
         assert!(bad_arch.contains("Did you mean `webgpu`?"));
+    }
+
+    #[test]
+    fn test_ffi_workgroup_size_validation() {
+        let err_zero = resolve_target_config(r#"{"wgsl_workgroup_size": 0}"#)
+            .expect_err("FFI must reject wgsl_workgroup_size=0");
+        assert!(
+            err_zero.contains("Invalid workgroup size 0"),
+            "unexpected FFI error: {err_zero}"
+        );
+        let err_high = resolve_target_config(r#"{"wgsl_workgroup_size": 2048}"#)
+            .expect_err("FFI must reject wgsl_workgroup_size=2048");
+        assert!(
+            err_high.contains("1..=1024"),
+            "unexpected FFI error: {err_high}"
+        );
+        let ok = resolve_target_config(r#"{"wgsl_workgroup_size": 32}"#)
+            .expect("FFI must accept wgsl_workgroup_size=32");
+        assert_eq!(ok.wgsl_workgroup_size, 32);
     }
 }

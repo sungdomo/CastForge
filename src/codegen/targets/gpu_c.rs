@@ -30,7 +30,6 @@ pub(crate) struct HostConstBuf<'a> {
 }
 
 pub(crate) struct GpuKernelPlan<'a> {
-    pub(crate) workspace_bufs: Vec<(String, usize)>,
     pub(crate) arena_len: usize,
     pub(crate) arena_bufs: Vec<(String, usize, usize)>,
     pub(crate) non_arena_bufs: Vec<(String, usize)>,
@@ -354,7 +353,6 @@ fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> Gpu
     }
 
     GpuKernelPlan {
-        workspace_bufs,
         arena_len,
         arena_bufs,
         non_arena_bufs,
@@ -405,6 +403,13 @@ enum LaunchSyntax {
 }
 
 #[derive(Clone, Copy)]
+enum KernelWorkgroupAttr {
+    None,
+    MslMaxThreads,
+    OpenClSizeHint,
+}
+
+#[derive(Clone, Copy)]
 struct HostLauncherSpec {
     always_emit: bool,
     error_type: &'static str,
@@ -434,6 +439,7 @@ struct GpuDialectSpec {
     indexed_buffer_attr: bool,
     extra_sig_param: Option<&'static str>,
     schedule_comment_delims: Option<(&'static str, &'static str)>,
+    workgroup_attr: KernelWorkgroupAttr,
     kernel_prefix: &'static str,
     thread_decl: Option<&'static str>,
     tid_var: &'static str,
@@ -457,6 +463,7 @@ const CUDA_SPEC: GpuDialectSpec = GpuDialectSpec {
     indexed_buffer_attr: false,
     extra_sig_param: None,
     schedule_comment_delims: None,
+    workgroup_attr: KernelWorkgroupAttr::None,
     kernel_prefix: "extern \"C\" __global__ void",
     thread_decl: Some("    const int tid = blockIdx.x * blockDim.x + threadIdx.x;"),
     tid_var: "tid",
@@ -495,6 +502,7 @@ const HIP_SPEC: GpuDialectSpec = GpuDialectSpec {
     indexed_buffer_attr: false,
     extra_sig_param: None,
     schedule_comment_delims: None,
+    workgroup_attr: KernelWorkgroupAttr::None,
     kernel_prefix: "extern \"C\" __global__ void",
     thread_decl: Some("    const int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);"),
     tid_var: "tid",
@@ -533,6 +541,7 @@ const MSL_SPEC: GpuDialectSpec = GpuDialectSpec {
     indexed_buffer_attr: true,
     extra_sig_param: Some("uint gid [[thread_position_in_grid]]"),
     schedule_comment_delims: Some(("// ", "")),
+    workgroup_attr: KernelWorkgroupAttr::MslMaxThreads,
     kernel_prefix: "kernel void",
     thread_decl: None,
     tid_var: "gid",
@@ -552,12 +561,35 @@ const OPENCL_SPEC: GpuDialectSpec = GpuDialectSpec {
     indexed_buffer_attr: false,
     extra_sig_param: None,
     schedule_comment_delims: Some(("/* ", " */")),
+    workgroup_attr: KernelWorkgroupAttr::OpenClSizeHint,
     kernel_prefix: "__kernel void",
     thread_decl: Some("    const int gid = (int)get_global_id(0);"),
     tid_var: "gid",
     use_grid_stride_for_top_level_for: false,
     host_launcher: None,
 };
+
+fn emit_kernel_workgroup_attr(
+    out: &mut String,
+    attr: KernelWorkgroupAttr,
+    block_dim: u32,
+) -> Result<()> {
+    match attr {
+        KernelWorkgroupAttr::None => {}
+        KernelWorkgroupAttr::MslMaxThreads => {
+            if (1..=crate::codegen::MAX_GPU_WORKGROUP_SIZE).contains(&block_dim) {
+                writeln!(out, "[[max_total_threads_per_threadgroup({block_dim})]]")?;
+            }
+        }
+        KernelWorkgroupAttr::OpenClSizeHint => {
+            writeln!(
+                out,
+                "__attribute__((work_group_size_hint({block_dim}, 1, 1)))"
+            )?;
+        }
+    }
+    Ok(())
+}
 
 fn emit_gpu_c_from_loop_ir(
     loop_mod: &LoopModule,
@@ -648,12 +680,22 @@ fn emit_gpu_c_from_loop_ir(
                 for (n, l) in &gpu_plan.non_arena_bufs {
                     ws_desc.push(format!("{n}:{l}x{}", kernel.buffer_dtype(n).ir_name()));
                 }
-                writeln!(
-                    out,
-                    "{prefix}Dispatch schedule for {}: workspaces=[{}]{suffix}",
-                    kernel.name,
-                    ws_desc.join(", ")
-                )?;
+                if spec.dialect == LoopDialect::Msl {
+                    writeln!(
+                        out,
+                        "{prefix}Dispatch schedule for {}: workspaces=[{}], \
+                         threads_per_threadgroup={block_dim}{suffix}",
+                        kernel.name,
+                        ws_desc.join(", ")
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "{prefix}Dispatch schedule for {}: workspaces=[{}]{suffix}",
+                        kernel.name,
+                        ws_desc.join(", ")
+                    )?;
+                }
             }
             let total_stages = gpu_plan.stages.len();
             for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
@@ -675,6 +717,7 @@ fn emit_gpu_c_from_loop_ir(
                 let stage_sig_joined = stage_sig_params.join(", ");
                 let fn_name =
                     stage_kernel_name(&kernel.name, spec.kernel_suffix, s_idx, total_stages);
+                emit_kernel_workgroup_attr(&mut out, spec.workgroup_attr, block_dim)?;
                 writeln!(
                     out,
                     "{} {fn_name}({stage_sig_joined}) {{",
@@ -725,6 +768,14 @@ fn emit_gpu_c_from_loop_ir(
                 sig_params.push(extra.to_string());
             }
             let sig_joined = sig_params.join(", ");
+            if spec.dialect == LoopDialect::Msl {
+                writeln!(
+                    out,
+                    "// Dispatch schedule for {}: threads_per_threadgroup={block_dim}",
+                    kernel.name
+                )?;
+            }
+            emit_kernel_workgroup_attr(&mut out, spec.workgroup_attr, block_dim)?;
             writeln!(
                 out,
                 "{} {}_{}_kernel({sig_joined}) {{",
@@ -1112,7 +1163,7 @@ fn emit_host_launcher(
 
 /// Emits CUDA C++ (`.cu`) GPU kernels (`__global__ void`) from a lowered [`LoopModule`].
 pub fn emit_cuda_from_loop_ir(loop_mod: &LoopModule, cfg: &TargetConfig) -> Result<String> {
-    emit_gpu_c_from_loop_ir(loop_mod, cfg.wgsl_workgroup_size.max(64), &CUDA_SPEC)
+    emit_gpu_c_from_loop_ir(loop_mod, cfg.wgsl_workgroup_size.max(1), &CUDA_SPEC)
 }
 
 /// Emits AMD ROCm HIP C++ (`.hip.cpp`) GPU kernels for `module`.
@@ -1124,18 +1175,29 @@ pub fn emit_hip_module_with_config(module: &Module, base_config: &TargetConfig) 
 
 /// Emits AMD ROCm HIP C++ (`.hip.cpp`) GPU kernels from a lowered [`LoopModule`].
 pub fn emit_hip_from_loop_ir(loop_mod: &LoopModule, config: &TargetConfig) -> Result<String> {
-    emit_gpu_c_from_loop_ir(loop_mod, config.wgsl_workgroup_size.max(64), &HIP_SPEC)
+    emit_gpu_c_from_loop_ir(loop_mod, config.wgsl_workgroup_size.max(1), &HIP_SPEC)
 }
 
 /// Emits Apple Metal Shading Language (`.metal`) GPU compute kernels for `module`.
 pub fn emit_msl_module_with_config(module: &Module, base_config: &TargetConfig) -> Result<String> {
     let loop_mod = try_lower_to_loop_ir(module, base_config)?;
-    emit_msl_from_loop_ir(&loop_mod)
+    let cfg = base_config.with_module_attributes(module);
+    emit_msl_from_loop_ir_with_config(&loop_mod, &cfg)
 }
 
-/// Emits Apple Metal Shading Language (`.metal`) GPU compute kernels from a lowered [`LoopModule`].
+/// Emits Apple Metal Shading Language (`.metal`) GPU compute kernels from a lowered [`LoopModule`]
+/// using default [`TargetConfig`] settings.
 pub fn emit_msl_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
-    emit_gpu_c_from_loop_ir(loop_mod, 64, &MSL_SPEC)
+    emit_msl_from_loop_ir_with_config(loop_mod, &TargetConfig::default())
+}
+
+/// Emits Apple Metal Shading Language (`.metal`) GPU compute kernels from a lowered [`LoopModule`]
+/// parameterized by [`TargetConfig`].
+pub fn emit_msl_from_loop_ir_with_config(
+    loop_mod: &LoopModule,
+    config: &TargetConfig,
+) -> Result<String> {
+    emit_gpu_c_from_loop_ir(loop_mod, config.wgsl_workgroup_size.max(1), &MSL_SPEC)
 }
 
 /// Emits Khronos OpenCL C (`.cl`) compute kernels for `module`.
@@ -1144,10 +1206,21 @@ pub fn emit_opencl_module_with_config(
     base_config: &TargetConfig,
 ) -> Result<String> {
     let loop_mod = try_lower_to_loop_ir(module, base_config)?;
-    emit_opencl_from_loop_ir(&loop_mod)
+    let cfg = base_config.with_module_attributes(module);
+    emit_opencl_from_loop_ir_with_config(&loop_mod, &cfg)
 }
 
-/// Emits Khronos OpenCL C (`.cl`) compute kernels from a lowered [`LoopModule`].
+/// Emits Khronos OpenCL C (`.cl`) compute kernels from a lowered [`LoopModule`] using default
+/// [`TargetConfig`] settings.
 pub fn emit_opencl_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
-    emit_gpu_c_from_loop_ir(loop_mod, 64, &OPENCL_SPEC)
+    emit_opencl_from_loop_ir_with_config(loop_mod, &TargetConfig::default())
+}
+
+/// Emits Khronos OpenCL C (`.cl`) compute kernels from a lowered [`LoopModule`] parameterized by
+/// [`TargetConfig`].
+pub fn emit_opencl_from_loop_ir_with_config(
+    loop_mod: &LoopModule,
+    config: &TargetConfig,
+) -> Result<String> {
+    emit_gpu_c_from_loop_ir(loop_mod, config.wgsl_workgroup_size.max(1), &OPENCL_SPEC)
 }
