@@ -784,9 +784,9 @@ mod tests {
             castforge_optimize_mlir(
                 bad_cstr.as_ptr(),
                 spec_cstr.as_ptr(),
-                &mut out_mlir,
-                &mut out_tel,
-                &mut out_err,
+                &raw mut out_mlir,
+                &raw mut out_tel,
+                &raw mut out_err,
             )
         };
         assert_ne!(rc, 0);
@@ -805,9 +805,9 @@ mod tests {
             castforge_optimize_mlir(
                 good_cstr.as_ptr(),
                 spec_cstr.as_ptr(),
-                &mut aliased,
+                &raw mut aliased,
                 std::ptr::null_mut(),
-                &mut aliased,
+                &raw mut aliased,
             )
         };
         assert_eq!(alias_rc, 1);

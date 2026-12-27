@@ -1018,9 +1018,9 @@ mod tests {
             castforge_optimize_mlir(
                 mlir.as_ptr(),
                 preset.as_ptr(),
-                &mut out_mlir,
-                &mut out_tel,
-                &mut out_err,
+                &raw mut out_mlir,
+                &raw mut out_tel,
+                &raw mut out_err,
             )
         };
         assert_eq!(rc, 0);
@@ -1042,8 +1042,8 @@ mod tests {
                 mlir.as_ptr(),
                 preset.as_ptr(),
                 target.as_ptr(),
-                &mut out_code,
-                &mut err_c,
+                &raw mut out_code,
+                &raw mut err_c,
             )
         };
         assert_eq!(rc2, 0);
@@ -1064,9 +1064,9 @@ mod tests {
             castforge_optimize_mlir(
                 std::ptr::null(),
                 preset.as_ptr(),
-                &mut slot,
-                &mut err_out,
-                &mut err_out,
+                &raw mut slot,
+                &raw mut err_out,
+                &raw mut err_out,
             )
         };
         assert_ne!(rc_null, 0);
@@ -1074,9 +1074,15 @@ mod tests {
         unsafe { castforge_free_string(err_out) };
 
         let mut err_alias: *mut c_char = std::ptr::null_mut();
-        let err_ptr: *mut *mut c_char = &mut err_alias;
+        let err_ptr: *mut *mut c_char = &raw mut err_alias;
         let rc_alias = unsafe {
-            castforge_optimize_mlir(mlir.as_ptr(), preset.as_ptr(), err_ptr, &mut slot, err_ptr)
+            castforge_optimize_mlir(
+                mlir.as_ptr(),
+                preset.as_ptr(),
+                err_ptr,
+                &raw mut slot,
+                err_ptr,
+            )
         };
         assert_ne!(rc_alias, 0);
         assert!(!err_alias.is_null());
@@ -1091,8 +1097,8 @@ mod tests {
                 bad_utf8.as_ptr().cast::<c_char>(),
                 preset.as_ptr(),
                 target.as_ptr(),
-                &mut out_code,
-                &mut err_utf8,
+                &raw mut out_code,
+                &raw mut err_utf8,
             )
         };
         assert_ne!(rc_utf8, 0);
@@ -1123,8 +1129,8 @@ mod tests {
                 target.as_ptr(),
                 cfg.as_ptr(),
                 std::ptr::null(),
-                &mut out_code,
-                &mut out_err,
+                &raw mut out_code,
+                &raw mut out_err,
             )
         };
         assert_eq!(rc, 0);
@@ -1135,7 +1141,7 @@ mod tests {
 
         // Aliasing output pointers rejected
         let mut alias_slot: *mut c_char = std::ptr::null_mut();
-        let alias_ptr: *mut *mut c_char = &mut alias_slot;
+        let alias_ptr: *mut *mut c_char = &raw mut alias_slot;
         let rc_alias = unsafe {
             castforge_compile_mlir_with_config(
                 mlir.as_ptr(),
@@ -1161,8 +1167,8 @@ mod tests {
                 target.as_ptr(),
                 bad_cfg.as_ptr(),
                 std::ptr::null(),
-                &mut out_code,
-                &mut err_arch,
+                &raw mut out_code,
+                &raw mut err_arch,
             )
         };
         assert_ne!(rc_arch, 0);
@@ -1187,8 +1193,8 @@ mod tests {
                 mlir.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
-                &mut report_ptr,
-                &mut err_ptr,
+                &raw mut report_ptr,
+                &raw mut err_ptr,
             )
         };
         assert_eq!(rc_insp, 0);
@@ -1209,8 +1215,8 @@ mod tests {
                 func.as_ptr(),
                 inputs.as_ptr(),
                 std::ptr::null(),
-                &mut run_ptr,
-                &mut run_err,
+                &raw mut run_ptr,
+                &raw mut run_err,
             )
         };
         assert_eq!(rc_run, 0);
@@ -1228,8 +1234,8 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
-                &mut report_ptr,
-                &mut err_null,
+                &raw mut report_ptr,
+                &raw mut err_null,
             )
         };
         assert_ne!(rc_null, 0);
@@ -1242,8 +1248,8 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
-                &mut run_ptr,
-                &mut err_run_null,
+                &raw mut run_ptr,
+                &raw mut err_run_null,
             )
         };
         assert_ne!(rc_run_null, 0);
@@ -1280,7 +1286,7 @@ mod tests {
                     f_c.as_ptr(),
                     std::ptr::null(),
                     std::ptr::null(),
-                    &mut err_ptr,
+                    &raw mut err_ptr,
                 )
             };
             assert_eq!(rc_exp, 0, "export {fmt} failed");
@@ -1294,8 +1300,8 @@ mod tests {
                     f_c.as_ptr(),
                     std::ptr::null(),
                     std::ptr::null(),
-                    &mut out_mlir,
-                    &mut imp_err,
+                    &raw mut out_mlir,
+                    &raw mut imp_err,
                 )
             };
             assert_eq!(rc_imp, 0, "import {fmt} failed");
@@ -1350,8 +1356,8 @@ mod tests {
                 hf_fmt.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
-                &mut hf_mlir,
-                &mut hf_err,
+                &raw mut hf_mlir,
+                &raw mut hf_err,
             )
         };
         assert_eq!(rc_hf, 0);
@@ -1372,8 +1378,8 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
-                &mut out_mlir,
-                &mut err_utf8,
+                &raw mut out_mlir,
+                &raw mut err_utf8,
             )
         };
         assert_ne!(rc_bad, 0);

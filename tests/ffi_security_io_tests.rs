@@ -43,9 +43,9 @@ module @ffi_test {
         let rc = castforge_optimize_mlir(
             mlir.as_ptr(),
             preset.as_ptr(),
-            &mut out_mlir,
-            &mut out_tel,
-            &mut out_err,
+            &raw mut out_mlir,
+            &raw mut out_tel,
+            &raw mut out_err,
         );
         assert_eq!(rc, 0);
         assert!(!out_mlir.is_null());
@@ -69,8 +69,8 @@ module @ffi_test {
                 mlir.as_ptr(),
                 preset.as_ptr(),
                 target_c.as_ptr(),
-                &mut out_code,
-                &mut err_ptr,
+                &raw mut out_code,
+                &raw mut err_ptr,
             );
             assert_eq!(rc, 0);
             assert!(!out_code.is_null());
@@ -87,8 +87,8 @@ module @ffi_test {
             mlir.as_ptr(),
             preset.as_ptr(),
             bad_target.as_ptr(),
-            &mut out_code,
-            &mut err_ptr,
+            &raw mut out_code,
+            &raw mut err_ptr,
         );
         assert_ne!(rc, 0);
         assert!(!err_ptr.is_null());
@@ -542,9 +542,9 @@ fn test_lazy_splats_end_to_end_ffi_passes_and_loop_lowering() {
         castforge::ffi::castforge_optimize_mlir(
             c_mlir.as_ptr(),
             c_pipe.as_ptr(),
-            &mut out_mlir,
+            &raw mut out_mlir,
             std::ptr::null_mut(),
-            &mut out_err,
+            &raw mut out_err,
         )
     };
     assert_eq!(status, 0);
