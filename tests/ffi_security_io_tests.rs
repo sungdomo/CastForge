@@ -554,3 +554,339 @@ fn test_lazy_splats_end_to_end_ffi_passes_and_loop_lowering() {
     assert!(out_str.contains("stablehlo.constant"));
     unsafe { castforge::ffi::castforge_free_string(out_mlir) };
 }
+
+#[test]
+fn test_lazy_safetensors_quantized_i8_parity_loop_lowering_and_ffi() {
+    use castforge::codegen::{
+        TargetConfig, emit_c_module, emit_rust_module, emit_wgsl_module_with_config,
+        evaluate_function, inspect_module, lower_to_loop_ir, try_lower_to_loop_ir,
+    };
+    use castforge::ir::{DType, Dim, TensorBacking, TensorEntry, TensorStore, TensorType};
+    use castforge::passes::{ExternalizeWeightsPass, Pass, PruneWeightsPass};
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("castforge_lazy_parity_{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Build a SafeTensors file containing both F32 and quantized I8 (with scale & zero_point).
+    let mut store = TensorStore::new();
+    store.insert(TensorEntry::from_f32(
+        "w_f32",
+        TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+        vec![1.5, -0.5, 2.0, 0.25],
+    ));
+    store.insert(TensorEntry {
+        name: "w_q".to_string(),
+        ty: TensorType::new(
+            vec![Dim::Static(2), Dim::Static(2)],
+            DType::QuantUniform {
+                storage_type: Box::new(DType::I8),
+                expressed_type: Box::new(DType::F32),
+                scale: "0.5".to_string(),
+                zero_point: 1,
+            },
+        ),
+        backing: TensorBacking::QuantizedI8 {
+            data: vec![-1, 1, 3, 5],
+            scale: 0.5,
+            zero_point: 1,
+        },
+    });
+    let st_path = dir.join("weights.safetensors");
+    store
+        .save_safetensors_file(&st_path)
+        .expect("save weights.safetensors");
+
+    let q_mlir = concat!(
+        "module @q_parity {\n",
+        "  func.func @main(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+        "    %wq = stablehlo.constant dense_resource<w_q> : ",
+        "tensor<2x2x!quant.uniform<i8:f32, 0.5:1>>\n",
+        "    %wf = stablehlo.constant dense_resource<w_f32> : tensor<2x2xf32>\n",
+        "    %dq = stablehlo.uniform_dequantize %wq : ",
+        "(tensor<2x2x!quant.uniform<i8:f32, 0.5:1>>) -> tensor<2x2xf32>\n",
+        "    %s1 = stablehlo.add %x, %dq : tensor<2x2xf32>\n",
+        "    %s2 = stablehlo.add %s1, %wf : tensor<2x2xf32>\n",
+        "    func.return %s2 : tensor<2x2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    let mut eager_mod = parse_mlir(q_mlir).expect("parse eager q_mlir");
+    eager_mod
+        .tensor_store
+        .load_safetensors_file(&st_path)
+        .expect("eager load");
+    let mut lazy_mod = parse_mlir(q_mlir).expect("parse lazy q_mlir");
+    lazy_mod
+        .tensor_store
+        .load_safetensors_lazy_file(&st_path)
+        .expect("lazy load");
+    assert_eq!(lazy_mod.tensor_store.materialized_bytes(), 0);
+    assert!(matches!(
+        lazy_mod.tensor_store.get("w_q").expect("w_q").backing,
+        TensorBacking::ExternalFile { .. }
+    ));
+
+    // 1. Inspect parity
+    assert_eq!(
+        serde_json::to_value(inspect_module(&lazy_mod)).expect("lazy inspect json"),
+        serde_json::to_value(inspect_module(&eager_mod)).expect("eager inspect json")
+    );
+
+    // 2. Eval parity
+    let inputs = vec![vec![1.0_f32, 2.0, 3.0, 4.0]];
+    let eager_out =
+        evaluate_function(&eager_mod, eager_mod.functions()[0], &inputs).expect("eager eval");
+    let lazy_out =
+        evaluate_function(&lazy_mod, lazy_mod.functions()[0], &inputs).expect("lazy eval");
+    assert_eq!(lazy_out, eager_out);
+
+    // 3. C / Rust / WGSL codegen parity
+    assert_eq!(
+        emit_c_module(&lazy_mod).expect("lazy c"),
+        emit_c_module(&eager_mod).expect("eager c")
+    );
+    assert_eq!(
+        emit_rust_module(&lazy_mod).expect("lazy rust"),
+        emit_rust_module(&eager_mod).expect("eager rust")
+    );
+    let wgsl_cfg = TargetConfig::default();
+    assert_eq!(
+        emit_wgsl_module_with_config(&lazy_mod, &wgsl_cfg).expect("lazy wgsl"),
+        emit_wgsl_module_with_config(&eager_mod, &wgsl_cfg).expect("eager wgsl")
+    );
+
+    // 4. Prune & externalize-inline parity for quantized I8 + F32 constants
+    let mut eager_inline = eager_mod.clone();
+    let mut lazy_inline = lazy_mod.clone();
+    ExternalizeWeightsPass {
+        min_elements: 2,
+        inline: true,
+    }
+    .run(&mut eager_inline)
+    .expect("eager inline");
+    ExternalizeWeightsPass {
+        min_elements: 2,
+        inline: true,
+    }
+    .run(&mut lazy_inline)
+    .expect("lazy inline");
+    assert_eq!(
+        castforge::ir::print_mlir(&lazy_inline),
+        castforge::ir::print_mlir(&eager_inline)
+    );
+
+    let mut eager_prune = eager_mod.clone();
+    let mut lazy_prune = lazy_mod.clone();
+    PruneWeightsPass::default()
+        .run(&mut eager_prune)
+        .expect("eager prune");
+    PruneWeightsPass::default()
+        .run(&mut lazy_prune)
+        .expect("lazy prune");
+    assert_eq!(
+        castforge::ir::print_mlir(&lazy_prune),
+        castforge::ir::print_mlir(&eager_prune)
+    );
+
+    // 5. SafeTensors export parity
+    let eager_export = castforge::ir::collect_module_tensors(&eager_mod)
+        .to_safetensors_bytes()
+        .expect("eager export");
+    let lazy_export = castforge::ir::collect_module_tensors(&lazy_mod)
+        .to_safetensors_bytes()
+        .expect("lazy export");
+    let eager_reloaded =
+        TensorStore::from_safetensors_bytes(&eager_export).expect("reload eager export");
+    let lazy_reloaded =
+        TensorStore::from_safetensors_bytes(&lazy_export).expect("reload lazy export");
+    assert_eq!(
+        lazy_reloaded.get("w_q").expect("w_q").ty,
+        eager_reloaded.get("w_q").expect("w_q").ty
+    );
+    assert_eq!(
+        lazy_reloaded.get("w_q").expect("w_q").to_f32_vec().unwrap(),
+        eager_reloaded
+            .get("w_q")
+            .expect("w_q")
+            .to_f32_vec()
+            .unwrap()
+    );
+
+    // 6. Loop lowering parity (both strict and non-strict) for ExternalFile constants
+    let loop_mlir = r#"
+module @loop_lazy {
+  func.func @main(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {
+    %w_f32 = stablehlo.constant dense_resource<w_f32> : tensor<2x2xf32>
+    %y = stablehlo.add %x, %w_f32 : tensor<2x2xf32>
+    func.return %y : tensor<2x2xf32>
+  }
+}
+"#;
+    let mut eager_loop_mod = parse_mlir(loop_mlir).expect("parse eager loop_mlir");
+    eager_loop_mod
+        .tensor_store
+        .load_safetensors_file(&st_path)
+        .expect("eager loop load");
+    let mut lazy_loop_mod = parse_mlir(loop_mlir).expect("parse lazy loop_mlir");
+    lazy_loop_mod
+        .tensor_store
+        .load_safetensors_lazy_file(&st_path)
+        .expect("lazy loop load");
+    let cfg = TargetConfig::default();
+    let eager_strict = try_lower_to_loop_ir(&eager_loop_mod, &cfg).expect("eager strict");
+    let lazy_strict = try_lower_to_loop_ir(&lazy_loop_mod, &cfg).expect("lazy strict");
+    assert_eq!(format!("{lazy_strict:?}"), format!("{eager_strict:?}"));
+    let eager_nonstrict = lower_to_loop_ir(&eager_loop_mod, &cfg);
+    let lazy_nonstrict = lower_to_loop_ir(&lazy_loop_mod, &cfg);
+    assert_eq!(
+        format!("{lazy_nonstrict:?}"),
+        format!("{eager_nonstrict:?}")
+    );
+
+    // 7. Create a sharded SafeTensors index manifest pointing to weights.safetensors
+    let idx_path = dir.join("model.safetensors.index.json");
+    std::fs::write(
+        &idx_path,
+        concat!(
+            r#"{"metadata":{},"weight_map":{"#,
+            r#""w_f32":"weights.safetensors","w_q":"weights.safetensors"}}"#,
+        ),
+    )
+    .expect("write index.json");
+
+    // 8. Verify all four C FFI entry points with both single-file and sharded index weights
+    let c_mlir = CString::new(q_mlir).expect("c_mlir");
+    let c_empty = CString::new("").expect("c_empty");
+    let c_target = CString::new("c").expect("c_target");
+    let c_fn = CString::new("main").expect("c_fn");
+    let c_inputs = CString::new("[[1.0, 2.0, 3.0, 4.0]]").expect("c_inputs");
+    let c_fmt = CString::new("safetensors").expect("c_fmt");
+
+    let mut ffi_codes = Vec::new();
+    let mut ffi_inspects = Vec::new();
+    let mut ffi_runs = Vec::new();
+
+    for (idx, w_file) in [&st_path, &idx_path].iter().enumerate() {
+        let c_w = CString::new(w_file.to_str().expect("utf8 path")).expect("c_w");
+
+        let mut out_code: *mut std::ffi::c_char = std::ptr::null_mut();
+        let mut out_err: *mut std::ffi::c_char = std::ptr::null_mut();
+        let st = unsafe {
+            castforge::ffi::castforge_compile_mlir_with_config(
+                c_mlir.as_ptr(),
+                c_empty.as_ptr(),
+                c_target.as_ptr(),
+                c_empty.as_ptr(),
+                c_w.as_ptr(),
+                &raw mut out_code,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(st, 0, "ffi codegen failed for {w_file:?}");
+        assert!(out_err.is_null());
+        ffi_codes.push(
+            unsafe { CStr::from_ptr(out_code) }
+                .to_str()
+                .expect("utf8")
+                .to_string(),
+        );
+        unsafe { castforge::ffi::castforge_free_string(out_code) };
+
+        let mut out_rep: *mut std::ffi::c_char = std::ptr::null_mut();
+        let mut out_err: *mut std::ffi::c_char = std::ptr::null_mut();
+        let st = unsafe {
+            castforge::ffi::castforge_inspect_mlir(
+                c_mlir.as_ptr(),
+                c_empty.as_ptr(),
+                c_w.as_ptr(),
+                &raw mut out_rep,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(st, 0, "ffi inspect failed for {w_file:?}");
+        assert!(out_err.is_null());
+        ffi_inspects.push(
+            unsafe { CStr::from_ptr(out_rep) }
+                .to_str()
+                .expect("utf8")
+                .to_string(),
+        );
+        unsafe { castforge::ffi::castforge_free_string(out_rep) };
+
+        let mut out_run: *mut std::ffi::c_char = std::ptr::null_mut();
+        let mut out_err: *mut std::ffi::c_char = std::ptr::null_mut();
+        let st = unsafe {
+            castforge::ffi::castforge_run_mlir(
+                c_mlir.as_ptr(),
+                c_fn.as_ptr(),
+                c_inputs.as_ptr(),
+                c_w.as_ptr(),
+                &raw mut out_run,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(st, 0, "ffi run failed for {w_file:?}");
+        assert!(out_err.is_null());
+        ffi_runs.push(
+            unsafe { CStr::from_ptr(out_run) }
+                .to_str()
+                .expect("utf8")
+                .to_string(),
+        );
+        unsafe { castforge::ffi::castforge_free_string(out_run) };
+
+        let export_out = dir.join(format!("ffi_exported_{idx}.safetensors"));
+        let c_out = CString::new(export_out.to_str().expect("utf8")).expect("c_out");
+        let mut out_err: *mut std::ffi::c_char = std::ptr::null_mut();
+        let st = unsafe {
+            castforge::ffi::castforge_export_model(
+                c_mlir.as_ptr(),
+                c_out.as_ptr(),
+                c_fmt.as_ptr(),
+                c_empty.as_ptr(),
+                c_w.as_ptr(),
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(st, 0, "ffi export failed for {w_file:?}");
+        assert!(out_err.is_null());
+        assert!(export_out.is_file());
+    }
+
+    assert_eq!(ffi_codes[0], ffi_codes[1]);
+    assert_eq!(ffi_inspects[0], ffi_inspects[1]);
+    assert_eq!(ffi_runs[0], ffi_runs[1]);
+
+    // 9. Verify LoadWeightsTranslator loads both single-file and index lazily
+    #[cfg(feature = "cli")]
+    {
+        use castforge::cli::chain::LoadWeightsTranslator;
+        use castforge::ir::{Payload, Translator};
+
+        for w_file in [&st_path, &idx_path] {
+            let mut tr = LoadWeightsTranslator {
+                path: w_file.clone(),
+            };
+            let base = parse_mlir(q_mlir).expect("parse for chain");
+            let loaded = tr
+                .translate(Payload::from_ir(base))
+                .expect("LoadWeightsTranslator::translate")
+                .into_ir()
+                .expect("into_ir");
+            assert_eq!(loaded.tensor_store.materialized_bytes(), 0);
+            assert!(matches!(
+                loaded.tensor_store.get("w_q").expect("w_q").backing,
+                TensorBacking::ExternalFile { .. }
+            ));
+            assert!(matches!(
+                loaded.tensor_store.get("w_f32").expect("w_f32").backing,
+                TensorBacking::ExternalFile { .. }
+            ));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
