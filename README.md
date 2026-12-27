@@ -94,12 +94,11 @@ cargo run --bin castforge -- list-passes --tree
 | `serving` | No | Opt-in `castforge-serving` pure-Rust KV-cache codecs & AES-GCM/HKDF helpers. |
 
 <details>
-<summary><strong>Python SDK & C ABI Example</strong></summary>
+<summary><strong>Python SDK Example</strong></summary>
 
 Install a release wheel with `pip install castforge`, or build locally with
 `cargo build -p castforge-capi --release && pip install --no-build-isolation bindings/python`,
-using [`bindings/python/`](bindings/python/) or linking directly against
-[`include/castforge.h`](include/castforge.h):
+using [`bindings/python/`](bindings/python/):
 
 ```python
 from pathlib import Path
@@ -112,6 +111,41 @@ optimized_mlir, telemetry = cf.optimize(mlir, pipeline="O2")
 c_code = cf.compile(mlir, target="c", pipeline="O3", arch="x86_64-avx2")
 report = cf.inspect(mlir, pipeline="O2")
 print(f"ABI v{cf.abi_version()} | ops: {report['total_ops']} | emitted {len(c_code)} bytes")
+```
+
+</details>
+
+<details>
+<summary><strong>C / C++ Embedding Example (C99 &amp; pkg-config)</strong></summary>
+
+Build the shared and static libraries (`libcastforge.so` and `libcastforge.a`), then link
+[`examples/c_embed.c`](examples/c_embed.c) against [`include/castforge.h`](include/castforge.h):
+
+```bash
+# 1. Build libcastforge.so and libcastforge.a
+cargo build --locked -p castforge-capi --release
+
+# 2. Link dynamically (shared library)
+cc -std=c99 -Wall -Wextra -Werror -Iinclude examples/c_embed.c \
+  -Ltarget/release -Wl,-rpath,'$ORIGIN/target/release' -lcastforge -o c_embed
+./c_embed
+
+# 3. Link statically (Linux)
+cc -std=c99 -Wall -Wextra -Werror -Iinclude examples/c_embed.c \
+  target/release/libcastforge.a -lpthread -ldl -lm -o c_embed_static
+./c_embed_static
+
+# 4. Generate a local castforge.pc from crates/castforge-capi/castforge.pc.in
+sed -e "s|@PREFIX@|$PWD|g" \
+    -e "s|@LIBDIR@|$PWD/target/release|g" \
+    -e "s|@INCLUDEDIR@|$PWD/include|g" \
+    -e "s|@VERSION@|1.0.0|g" \
+    crates/castforge-capi/castforge.pc.in > target/release/castforge.pc
+PKG_CONFIG_PATH="$PWD/target/release" \
+  cc -std=c99 -Wall -Wextra -Werror examples/c_embed.c \
+  $(PKG_CONFIG_PATH="$PWD/target/release" pkg-config --cflags --libs castforge) \
+  -Wl,-rpath,"$PWD/target/release" -o c_embed_pc
+./c_embed_pc
 ```
 
 </details>

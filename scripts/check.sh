@@ -237,10 +237,16 @@ cargo run --locked --bin castforge -- viz examples/weight_surgery.mlir \
   --format html -o "$trace_html"
 diff -u examples/weight_surgery_trace.html "$trace_html"
 
-echo "==> Checking C99 header, C FFI build, and Python SDK"
+echo "==> Checking C99 header, C FFI build, C99 example, and Python SDK"
 cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
 cargo build --locked -p castforge-capi
-lib_path="${CARGO_TARGET_DIR:-target}/debug/libcastforge.so"
+lib_dir="${CARGO_TARGET_DIR:-target}/debug"
+abs_lib_dir=$(CDPATH= cd -- "$lib_dir" && pwd)
+lib_path="$lib_dir/libcastforge.so"
+ensure_tmp_dir
+cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c \
+  -L"$abs_lib_dir" -Wl,-rpath,"$abs_lib_dir" -lcastforge -o "$tmp_dir/c_embed"
+"$tmp_dir/c_embed"
 CASTFORGE_LIB_PATH="$lib_path" python3 - <<'EOF'
 import sys
 sys.path.insert(0, "bindings/python")

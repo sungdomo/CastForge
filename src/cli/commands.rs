@@ -19,10 +19,11 @@ use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
 };
 use crate::ir::{
-    Module, OpId, Payload, PrintOptions, TensorStore, collect_module_tensors, export_gguf_file,
-    export_onnx_file, format_shape_verify_errors, import_gguf_file,
-    import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, load_npy_f32_file,
-    load_safetensors_f32_file, print_mlir, print_mlir_with_options, verify_module_stablehlo_shapes,
+    Module, OpId, Payload, PrintOptions, collect_module_tensors, detect_export_format,
+    detect_import_format, export_gguf_file, export_onnx_file, format_shape_verify_errors,
+    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
+    load_npy_f32_file, load_safetensors_f32_file, print_mlir, print_mlir_with_options,
+    verify_module_stablehlo_shapes,
 };
 use crate::passes::{
     ComposeFunctionsPass, ExternalCmdStatus, IrPrintConfig, IrPrintingInstrumentation, Pass,
@@ -824,33 +825,7 @@ pub fn run() -> Result<()> {
         } => {
             let fmt = match format {
                 Some(f) => f,
-                None => {
-                    let s = input.to_string_lossy().to_ascii_lowercase();
-                    if s.ends_with(".gguf") {
-                        "gguf".to_string()
-                    } else if s.ends_with(".safetensors")
-                        || s.ends_with(".st")
-                        || TensorStore::is_safetensors_index_path(&input)
-                    {
-                        "safetensors".to_string()
-                    } else if input.is_dir() || s.ends_with("config.json") {
-                        "hf".to_string()
-                    } else if s.ends_with(".onnx")
-                        || s.ends_with(".onnx.json")
-                        || s.ends_with(".json")
-                    {
-                        "onnx".to_string()
-                    } else {
-                        anyhow::bail!(
-                            "Unrecognized import file extension for `{}`. \
-                             Supported formats: onnx (.onnx, .onnx.json, .json), \
-                             gguf (.gguf), safetensors (.safetensors, .st), \
-                             hf (directory or config.json). \
-                             Pass `-f/--format <format>` to specify explicitly.",
-                            input.display()
-                        );
-                    }
-                }
+                None => detect_import_format(&input)?.to_string(),
             };
             let mut module = match fmt.trim().to_ascii_lowercase().as_str() {
                 "gguf" => import_gguf_file(&input)?,
@@ -901,27 +876,7 @@ pub fn run() -> Result<()> {
             }
             let fmt = match format {
                 Some(f) => f,
-                None => {
-                    let s = output.to_string_lossy().to_ascii_lowercase();
-                    if s.ends_with(".gguf") {
-                        "gguf".to_string()
-                    } else if s.ends_with(".safetensors") || s.ends_with(".st") {
-                        "safetensors".to_string()
-                    } else if s.ends_with(".onnx")
-                        || s.ends_with(".onnx.json")
-                        || s.ends_with(".json")
-                    {
-                        "onnx".to_string()
-                    } else {
-                        anyhow::bail!(
-                            "Unrecognized export file extension for `{}`. \
-                             Supported formats: onnx (.onnx, .onnx.json, .json), \
-                             gguf (.gguf), safetensors (.safetensors, .st). \
-                             Pass `-f/--format <format>` to specify explicitly.",
-                            output.display()
-                        );
-                    }
-                }
+                None => detect_export_format(&output)?.to_string(),
             };
             match fmt.trim().to_ascii_lowercase().as_str() {
                 "gguf" => export_gguf_file(&module, &output)?,
@@ -1887,17 +1842,10 @@ fn load_optional_weights(
     log_stats: bool,
 ) -> Result<()> {
     if let Some(w_path) = weights {
-        let count = if TensorStore::is_safetensors_index_path(w_path) {
-            module
-                .tensor_store
-                .load_safetensors_index_lazy_file(w_path)
-                .with_context(|| format!("Failed to load sharded weights {}", w_path.display()))?
-        } else {
-            module
-                .tensor_store
-                .load_safetensors_file(w_path)
-                .with_context(|| format!("Failed to load weights {}", w_path.display()))?
-        };
+        let count = module
+            .tensor_store
+            .load_safetensors_path(w_path)
+            .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
         if log_stats {
             eprintln!(
                 "[castforge:weights] Loaded {} tensors from {}",

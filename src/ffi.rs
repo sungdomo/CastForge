@@ -6,8 +6,9 @@ use crate::codegen::{
     generate_synthetic_inputs, inspect_module,
 };
 use crate::ir::{
-    Module, OpId, collect_module_tensors, export_gguf_file, export_onnx_file, import_gguf_file,
-    import_hf_model_dir, import_onnx_file, import_safetensors_file, parse_mlir, print_mlir,
+    Module, OpId, collect_module_tensors, detect_export_format, detect_import_format,
+    export_gguf_file, export_onnx_file, import_gguf_file, import_hf_model_dir, import_onnx_file,
+    import_safetensors_file, parse_mlir, print_mlir,
 };
 use crate::passes::{PassManager, PassRegistry};
 use serde::Deserialize;
@@ -458,7 +459,7 @@ unsafe fn compile_mlir_with_config_inner(
     if let Some(w_path) = weights {
         module
             .tensor_store
-            .load_safetensors_file(Path::new(w_path))
+            .load_safetensors_path(Path::new(w_path))
             .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
     }
     if !spec.is_empty() {
@@ -504,7 +505,9 @@ unsafe fn import_model_inner(
     let path = Path::new(path_str);
     let fmt = match fmt_opt {
         Some(f) => f.to_ascii_lowercase(),
-        None => detect_import_format(path),
+        None => detect_import_format(path)
+            .map_err(|e| e.to_string())?
+            .to_string(),
     };
 
     let mut module = match fmt.as_str() {
@@ -565,7 +568,7 @@ unsafe fn export_model_inner(
     if let Some(w_path) = weights {
         module
             .tensor_store
-            .load_safetensors_file(Path::new(w_path))
+            .load_safetensors_path(Path::new(w_path))
             .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
     }
     if !spec.is_empty() {
@@ -576,7 +579,9 @@ unsafe fn export_model_inner(
     let out_path = Path::new(out_path_str);
     let fmt = match fmt_opt {
         Some(f) => f.to_ascii_lowercase(),
-        None => detect_export_format(out_path),
+        None => detect_export_format(out_path)
+            .map_err(|e| e.to_string())?
+            .to_string(),
     };
 
     match fmt.as_str() {
@@ -627,7 +632,7 @@ unsafe fn inspect_mlir_inner(
     if let Some(w_path) = weights {
         module
             .tensor_store
-            .load_safetensors_file(Path::new(w_path))
+            .load_safetensors_path(Path::new(w_path))
             .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
     }
     if !spec.is_empty() {
@@ -666,7 +671,7 @@ unsafe fn run_mlir_inner(
     if let Some(w_path) = weights {
         module
             .tensor_store
-            .load_safetensors_file(Path::new(w_path))
+            .load_safetensors_path(Path::new(w_path))
             .map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
     }
 
@@ -854,30 +859,6 @@ fn parse_simd_isa_ffi(s: &str) -> Result<SimdIsa, String> {
         other => Err(format!(
             "Unknown simd_isa `{other}` (expected: scalar, avx2, avx512, neon, sve, rvv, or wasm)"
         )),
-    }
-}
-
-fn detect_import_format(path: &Path) -> String {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(".gguf") {
-        "gguf".to_string()
-    } else if lower.ends_with(".safetensors") {
-        "safetensors".to_string()
-    } else if path.is_dir() || lower.ends_with("config.json") {
-        "hf_config".to_string()
-    } else {
-        "onnx".to_string()
-    }
-}
-
-fn detect_export_format(path: &Path) -> String {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(".gguf") {
-        "gguf".to_string()
-    } else if lower.ends_with(".safetensors") {
-        "safetensors".to_string()
-    } else {
-        "onnx".to_string()
     }
 }
 
@@ -1385,5 +1366,241 @@ mod tests {
         assert_ne!(rc_bad, 0);
         assert!(out_mlir.is_null());
         unsafe { castforge_free_string(err_utf8) };
+    }
+
+    #[test]
+    fn test_ffi_sharded_safetensors_index_loading_all_entry_points() {
+        let dir = temp_path("sharded_weights");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir sharded_weights");
+
+        let ty = crate::ir::TensorType::static_shape(&[4], crate::ir::DType::F32);
+        let mut shard0 = crate::ir::TensorStore::new();
+        shard0.insert(crate::ir::TensorEntry::from_f32(
+            "w0",
+            ty.clone(),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+        shard0
+            .save_safetensors_file(dir.join("model-00001-of-00002.safetensors"))
+            .expect("save shard0");
+
+        let mut shard1 = crate::ir::TensorStore::new();
+        shard1.insert(crate::ir::TensorEntry::from_f32(
+            "w1",
+            ty,
+            vec![10.0, 20.0, 30.0, 40.0],
+        ));
+        shard1
+            .save_safetensors_file(dir.join("model-00002-of-00002.safetensors"))
+            .expect("save shard1");
+
+        let index_path = dir.join("model.safetensors.index.json");
+        std::fs::write(
+            &index_path,
+            concat!(
+                r#"{"metadata":{},"weight_map":{"#,
+                r#""w0":"model-00001-of-00002.safetensors","#,
+                r#""w1":"model-00002-of-00002.safetensors"}}"#,
+            ),
+        )
+        .expect("write sharded index");
+
+        let index_c = CString::new(index_path.to_string_lossy().as_ref()).expect("index cstr");
+        let mlir = CString::new(concat!(
+            "module @sharded_mod {\n",
+            "  func.func @add_w(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %w0 = stablehlo.constant dense_resource<w0> : tensor<4xf32>\n",
+            "    %w1 = stablehlo.constant dense_resource<w1> : tensor<4xf32>\n",
+            "    %t = stablehlo.add %x, %w0 : tensor<4xf32>\n",
+            "    %y = stablehlo.add %t, %w1 : tensor<4xf32>\n",
+            "    func.return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        ))
+        .expect("mlir cstr");
+
+        // 1. castforge_import_model with format = NULL auto-detects .safetensors.index.json
+        let mut imp_mlir: *mut c_char = std::ptr::null_mut();
+        let mut imp_err: *mut c_char = std::ptr::null_mut();
+        let rc_imp = unsafe {
+            castforge_import_model(
+                index_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut imp_mlir,
+                &raw mut imp_err,
+            )
+        };
+        assert_eq!(rc_imp, 0, "import sharded index failed");
+        assert!(imp_err.is_null());
+        let imp_text = take_c_string(imp_mlir);
+        assert!(imp_text.contains("dense_resource<w0>"));
+        assert!(imp_text.contains("dense_resource<w1>"));
+
+        // 2. castforge_compile_mlir_with_config with sharded weights_path
+        let target_c = CString::new("c").expect("target");
+        let mut out_code: *mut c_char = std::ptr::null_mut();
+        let mut comp_err: *mut c_char = std::ptr::null_mut();
+        let rc_comp = unsafe {
+            castforge_compile_mlir_with_config(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                target_c.as_ptr(),
+                std::ptr::null(),
+                index_c.as_ptr(),
+                &raw mut out_code,
+                &raw mut comp_err,
+            )
+        };
+        assert_eq!(rc_comp, 0, "compile with sharded weights failed");
+        assert!(comp_err.is_null());
+        let code = take_c_string(out_code);
+        assert!(code.contains("void add_w("));
+
+        // 3. castforge_export_model with sharded weights_path
+        let export_path = dir.join("exported.safetensors");
+        let export_c = CString::new(export_path.to_string_lossy().as_ref()).expect("export cstr");
+        let mut exp_err: *mut c_char = std::ptr::null_mut();
+        let rc_exp = unsafe {
+            castforge_export_model(
+                mlir.as_ptr(),
+                export_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                index_c.as_ptr(),
+                &raw mut exp_err,
+            )
+        };
+        assert_eq!(rc_exp, 0, "export with sharded weights failed");
+        assert!(exp_err.is_null());
+        assert!(export_path.is_file());
+
+        // 4. castforge_inspect_mlir with sharded weights_path
+        let mut report_ptr: *mut c_char = std::ptr::null_mut();
+        let mut insp_err: *mut c_char = std::ptr::null_mut();
+        let rc_insp = unsafe {
+            castforge_inspect_mlir(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                index_c.as_ptr(),
+                &raw mut report_ptr,
+                &raw mut insp_err,
+            )
+        };
+        assert_eq!(rc_insp, 0, "inspect with sharded weights failed");
+        assert!(insp_err.is_null());
+        let report_str = take_c_string(report_ptr);
+        let report: serde_json::Value = serde_json::from_str(&report_str).expect("report json");
+        assert_eq!(report["name"], "sharded_mod");
+
+        // 5. castforge_run_mlir with sharded weights_path
+        let func_c = CString::new("add_w").expect("func");
+        let inputs_c = CString::new("[[1.0, 1.0, 1.0, 1.0]]").expect("inputs");
+        let mut run_ptr: *mut c_char = std::ptr::null_mut();
+        let mut run_err: *mut c_char = std::ptr::null_mut();
+        let rc_run = unsafe {
+            castforge_run_mlir(
+                mlir.as_ptr(),
+                func_c.as_ptr(),
+                inputs_c.as_ptr(),
+                index_c.as_ptr(),
+                &raw mut run_ptr,
+                &raw mut run_err,
+            )
+        };
+        assert_eq!(rc_run, 0, "run with sharded weights failed");
+        assert!(run_err.is_null());
+        let run_str = take_c_string(run_ptr);
+        let run_val: serde_json::Value = serde_json::from_str(&run_str).expect("run json");
+        assert_eq!(run_val["outputs"][0][0], 12.0);
+        assert_eq!(run_val["outputs"][0][3], 45.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ffi_format_autodetect_st_and_rejects_unknown_extension() {
+        let mlir = CString::new(
+            "module @fmt_mod {\n  func.func @f(%x: tensor<2xf32>) -> tensor<2xf32> {\n    \
+             %w = stablehlo.constant dense<2.0> : tensor<2xf32>\n    \
+             %y = stablehlo.add %x, %w : tensor<2xf32>\n    \
+             func.return %y : tensor<2xf32>\n  }\n}\n",
+        )
+        .expect("mlir");
+
+        // Auto-detect .st for export and import with format = NULL
+        let st_path = temp_path("weights.st");
+        let st_c = CString::new(st_path.to_string_lossy().as_ref()).expect("st path");
+        let mut exp_err: *mut c_char = std::ptr::null_mut();
+        let rc_exp = unsafe {
+            castforge_export_model(
+                mlir.as_ptr(),
+                st_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut exp_err,
+            )
+        };
+        assert_eq!(rc_exp, 0, "export .st with format=NULL failed");
+        assert!(exp_err.is_null());
+
+        let mut imp_mlir: *mut c_char = std::ptr::null_mut();
+        let mut imp_err: *mut c_char = std::ptr::null_mut();
+        let rc_imp = unsafe {
+            castforge_import_model(
+                st_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut imp_mlir,
+                &raw mut imp_err,
+            )
+        };
+        assert_eq!(rc_imp, 0, "import .st with format=NULL failed");
+        assert!(imp_err.is_null());
+        let imported = take_c_string(imp_mlir);
+        assert!(imported.contains("module "));
+        let _ = std::fs::remove_file(&st_path);
+
+        // Unknown .bin extension returns CASTFORGE_ERR (1) with actionable message
+        let bin_path = temp_path("unknown.bin");
+        let bin_c = CString::new(bin_path.to_string_lossy().as_ref()).expect("bin path");
+
+        let mut bad_imp_mlir: *mut c_char = std::ptr::null_mut();
+        let mut bad_imp_err: *mut c_char = std::ptr::null_mut();
+        let rc_bad_imp = unsafe {
+            castforge_import_model(
+                bin_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut bad_imp_mlir,
+                &raw mut bad_imp_err,
+            )
+        };
+        assert_eq!(rc_bad_imp, 1);
+        assert!(bad_imp_mlir.is_null());
+        let imp_msg = take_c_string(bad_imp_err);
+        assert!(imp_msg.contains("Unrecognized import file extension"));
+        assert!(imp_msg.contains(".safetensors.index.json"));
+
+        let mut bad_exp_err: *mut c_char = std::ptr::null_mut();
+        let rc_bad_exp = unsafe {
+            castforge_export_model(
+                mlir.as_ptr(),
+                bin_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut bad_exp_err,
+            )
+        };
+        assert_eq!(rc_bad_exp, 1);
+        let exp_msg = take_c_string(bad_exp_err);
+        assert!(exp_msg.contains("Unrecognized export file extension"));
+        assert!(exp_msg.contains(".safetensors"));
     }
 }

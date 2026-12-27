@@ -1,0 +1,11 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: castforge
+Description: Zero-C++ MLIR and StableHLO compiler and model surgery C ABI
+Version: @VERSION@
+Libs: -L${libdir} -lcastforge
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}
