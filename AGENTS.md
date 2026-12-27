@@ -128,7 +128,9 @@ cargo test --locked --release --workspace --all-features
 ## Repository Coding Rules
 
 - **100-Column Line Limit**: Every tracked file (Rust, Markdown, YAML, TOML, shell, etc.) must
-  have lines `<= 100` characters (`rustfmt.toml` sets `max_width = 100`).
+  have lines `<= 100` characters (`rustfmt.toml` sets `max_width = 100`), except the generated
+  `examples/weight_surgery_trace.html` snapshot (embeds raw JSON literal; excluded in
+  `scripts/check.sh`).
 - **Zero `.unwrap()` in Library Code**: Do not use `.unwrap()` anywhere under `src/`,
   `crates/castforge-ir/src/`, `crates/castforge-serving/src/`, or `crates/castforge-capi/src/`.
 - **Module Hygiene (`mod.rs` Export-Only)**: All `mod.rs` files must contain only module

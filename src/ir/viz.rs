@@ -15,7 +15,7 @@ pub enum VizFormat {
     Html,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GraphJson {
     pub module_name: Option<String>,
     pub nodes: Vec<GraphNodeJson>,
@@ -30,7 +30,7 @@ where
     ordered.serialize(serializer)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GraphNodeJson {
     pub id: String,
     pub label: String,
@@ -45,7 +45,7 @@ pub struct GraphNodeJson {
     pub function_name: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GraphEdgeJson {
     pub from: String,
     pub to: String,
@@ -1002,10 +1002,30 @@ impl crate::ir::Translator for IrDiffTranslator {
     }
 }
 
+fn escape_json_for_html_script(json: &str) -> String {
+    let mut escaped = String::with_capacity(json.len());
+    let mut last = 0;
+    for (idx, ch) in json.char_indices() {
+        let replacement = match ch {
+            '<' => "\\u003c",
+            '>' => "\\u003e",
+            '&' => "\\u0026",
+            '\u{2028}' => "\\u2028",
+            '\u{2029}' => "\\u2029",
+            _ => continue,
+        };
+        escaped.push_str(&json[last..idx]);
+        escaped.push_str(replacement);
+        last = idx + ch.len_utf8();
+    }
+    escaped.push_str(&json[last..]);
+    escaped
+}
+
 /// Renders a self-contained, zero-dependency interactive HTML Pass Debugger
 /// allowing users to scrub through each pass step, inspect the DAG, and diff MLIR code.
 pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
-    #[derive(Serialize)]
+    #[derive(PartialEq, Eq, Serialize)]
     struct HtmlMemoryPlanSummary {
         total_constant_bytes: usize,
         total_activation_bytes: usize,
@@ -1016,6 +1036,13 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     }
 
     #[derive(Serialize)]
+    struct HtmlSnapshot<'a> {
+        mlir_text: &'a str,
+        graph: &'a GraphJson,
+        memory_plan: HtmlMemoryPlanSummary,
+    }
+
+    #[derive(Serialize)]
     struct HtmlTimelineFrame<'a> {
         step_index: usize,
         pass_name: &'a str,
@@ -1023,69 +1050,72 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
         ops_removed: usize,
         ops_modified: usize,
         ops_created: usize,
-        mlir_text: &'a str,
+        snapshot_index: usize,
         mlir_diff: Option<String>,
-        graph: &'a GraphJson,
-        memory_plan: HtmlMemoryPlanSummary,
     }
 
-    let html_frames: Vec<HtmlTimelineFrame<'_>> = frames
-        .iter()
-        .enumerate()
-        .map(|(idx, frame)| {
-            let mlir_diff = if idx > 0 {
-                Some(diff_mlir_strings(
-                    &frames[idx - 1].mlir_text,
-                    &frame.mlir_text,
-                ))
-            } else {
-                None
-            };
-            HtmlTimelineFrame {
-                step_index: frame.step_index,
-                pass_name: &frame.pass_name,
-                changed: frame.changed,
-                ops_removed: frame.ops_removed,
-                ops_modified: frame.ops_modified,
-                ops_created: frame.ops_created,
-                mlir_text: &frame.mlir_text,
-                mlir_diff,
-                graph: &frame.graph,
-                memory_plan: HtmlMemoryPlanSummary {
-                    total_constant_bytes: frame.memory_plan.total_constant_bytes,
-                    total_activation_bytes: frame.memory_plan.total_activation_bytes,
-                    naive_activation_bytes: frame.memory_plan.naive_activation_bytes,
-                    reusable_slot_count: frame.memory_plan.reusable_slot_count,
-                    arena_workspace_bytes: frame.memory_plan.arena_workspace_bytes,
-                    inplace_reuse_count: frame.memory_plan.inplace_reuse_count,
-                },
-            }
-        })
-        .collect();
+    #[derive(Serialize)]
+    struct HtmlTimelinePayload<'a> {
+        snapshots: Vec<HtmlSnapshot<'a>>,
+        frames: Vec<HtmlTimelineFrame<'a>>,
+    }
 
-    let raw_json = serde_json::to_string(&html_frames)
-        .unwrap_or_else(|_| "[]".to_string())
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
-    let chars: Vec<char> = raw_json.chars().collect();
-    let chunk_lines: Vec<String> = chars
-        .chunks(32)
-        .map(|chunk| {
-            let s: String = chunk.iter().collect();
-            let quoted = serde_json::to_string(&s)
-                .unwrap_or_else(|_| "\"\"".to_string())
-                .replace('<', "\\u003c")
-                .replace('>', "\\u003e")
-                .replace('&', "\\u0026")
-                .replace('\u{2028}', "\\u2028")
-                .replace('\u{2029}', "\\u2029");
-            format!("  {quoted}")
-        })
-        .collect();
-    let frames_expr = format!("JSON.parse([\n{}\n].join(''))", chunk_lines.join(",\n"));
+    let mut snapshots: Vec<HtmlSnapshot<'_>> = Vec::new();
+    let mut html_frames: Vec<HtmlTimelineFrame<'_>> = Vec::with_capacity(frames.len());
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let memory_plan = HtmlMemoryPlanSummary {
+            total_constant_bytes: frame.memory_plan.total_constant_bytes,
+            total_activation_bytes: frame.memory_plan.total_activation_bytes,
+            naive_activation_bytes: frame.memory_plan.naive_activation_bytes,
+            reusable_slot_count: frame.memory_plan.reusable_slot_count,
+            arena_workspace_bytes: frame.memory_plan.arena_workspace_bytes,
+            inplace_reuse_count: frame.memory_plan.inplace_reuse_count,
+        };
+        let snapshot_index = if let Some(existing) = snapshots.iter().rposition(|snap| {
+            snap.mlir_text == frame.mlir_text
+                && snap.graph == &frame.graph
+                && snap.memory_plan == memory_plan
+        }) {
+            existing
+        } else {
+            let new_idx = snapshots.len();
+            snapshots.push(HtmlSnapshot {
+                mlir_text: &frame.mlir_text,
+                graph: &frame.graph,
+                memory_plan,
+            });
+            new_idx
+        };
+
+        let mlir_diff = if idx > 0 && frame.changed {
+            Some(diff_mlir_strings(
+                &frames[idx - 1].mlir_text,
+                &frame.mlir_text,
+            ))
+        } else {
+            None
+        };
+
+        html_frames.push(HtmlTimelineFrame {
+            step_index: frame.step_index,
+            pass_name: &frame.pass_name,
+            changed: frame.changed,
+            ops_removed: frame.ops_removed,
+            ops_modified: frame.ops_modified,
+            ops_created: frame.ops_created,
+            snapshot_index,
+            mlir_diff,
+        });
+    }
+
+    let payload = HtmlTimelinePayload {
+        snapshots,
+        frames: html_frames,
+    };
+    let raw_json = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| r#"{"snapshots":[],"frames":[]}"#.to_string());
+    let payload_json = escape_json_for_html_script(&raw_json);
 
     format!(
         r#"<!DOCTYPE html>
@@ -1535,7 +1565,17 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   </aside>
 </div>
 <script>
-const FRAMES = {frames_expr};
+const TIMELINE_DATA = {payload_json};
+const SNAPSHOTS = TIMELINE_DATA.snapshots || [];
+const FRAMES = (TIMELINE_DATA.frames || []).map(f => {{
+  const snap = SNAPSHOTS[f.snapshot_index] || {{}};
+  return {{
+    ...f,
+    mlir_text: snap.mlir_text || '',
+    graph: snap.graph || {{ nodes: [], edges: [] }},
+    memory_plan: snap.memory_plan || {{}}
+  }};
+}});
 const INSPECTOR_PLACEHOLDER =
   'Click any node in the graph to inspect its tensor types and attributes.';
 const CATEGORIES = [
@@ -1579,7 +1619,9 @@ function renderMlirPane(f) {{
     diffBtn.disabled = true;
     diffBtn.setAttribute('aria-pressed', 'false');
     diffBtn.textContent = 'Show Diff';
-    diffBtn.title = 'No previous pass step to diff against';
+    diffBtn.title = currentIdx === 0
+      ? 'No previous pass step to diff against'
+      : 'No IR changes in this pass step';
     titleEl.textContent = 'MLIR IR Snapshot';
     codeEl.textContent = f.mlir_text || '';
     return;
@@ -2004,5 +2046,32 @@ mod tests {
         assert!(diff.ends_with(&format!(
             "  footer\n// Summary: -{count} removed / +{count} added lines\n"
         )));
+    }
+
+    #[test]
+    fn escape_json_for_html_script_escapes_special_chars_and_roundtrips() {
+        let payload = serde_json::json!({
+            "script": "</script><script>alert(1)</script>",
+            "comment": "<!-- comment --> & entity",
+            "separators": "a\u{2028}b\u{2029}c",
+            "slashes": "\\".repeat(32),
+        });
+        let raw = serde_json::to_string(&payload).expect("serialize payload");
+        let escaped = escape_json_for_html_script(&raw);
+
+        assert!(!escaped.contains('<'));
+        assert!(!escaped.contains('>'));
+        assert!(!escaped.contains('&'));
+        assert!(!escaped.contains('\u{2028}'));
+        assert!(!escaped.contains('\u{2029}'));
+        assert!(escaped.contains("\\u003c/script\\u003e"));
+        assert!(escaped.contains("\\u003c!--"));
+        assert!(escaped.contains("\\u0026"));
+        assert!(escaped.contains("\\u2028"));
+        assert!(escaped.contains("\\u2029"));
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&escaped).expect("escaped JSON must remain valid JSON");
+        assert_eq!(parsed, payload);
     }
 }

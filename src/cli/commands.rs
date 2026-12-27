@@ -380,26 +380,43 @@ pub fn run() -> Result<()> {
                     pm.run_with_trace(&mut module)?
                 };
 
-                let frames: Vec<TimelineFrame> = trace_steps
-                    .into_iter()
-                    .map(|step| {
-                        let (changed, rem, modif, creat) = match &step.result {
-                            Some(r) => (r.changed, r.ops_removed, r.ops_modified, r.ops_created),
-                            None => (false, 0, 0, 0),
+                let mut frames: Vec<TimelineFrame> = Vec::with_capacity(trace_steps.len());
+                let mut prev_module: Option<Arc<Module>> = None;
+                for step in trace_steps {
+                    let (changed, rem, modif, creat) = match &step.result {
+                        Some(r) => (r.changed, r.ops_removed, r.ops_modified, r.ops_created),
+                        None => (false, 0, 0, 0),
+                    };
+                    let reuse_prev = prev_module
+                        .as_ref()
+                        .is_some_and(|prev| !changed || Arc::ptr_eq(prev, &step.module));
+                    let (mlir_text, graph, memory_plan) =
+                        if reuse_prev && let Some(prev_frame) = frames.last() {
+                            (
+                                prev_frame.mlir_text.clone(),
+                                prev_frame.graph.clone(),
+                                prev_frame.memory_plan.clone(),
+                            )
+                        } else {
+                            (
+                                print_mlir(&step.module),
+                                build_graph_json(&step.module),
+                                build_memory_plan(&step.module),
+                            )
                         };
-                        TimelineFrame {
-                            step_index: step.step_index,
-                            pass_name: step.label,
-                            changed,
-                            ops_removed: rem,
-                            ops_modified: modif,
-                            ops_created: creat,
-                            mlir_text: print_mlir(&step.module),
-                            graph: build_graph_json(&step.module),
-                            memory_plan: build_memory_plan(&step.module),
-                        }
-                    })
-                    .collect();
+                    prev_module = Some(step.module);
+                    frames.push(TimelineFrame {
+                        step_index: step.step_index,
+                        pass_name: step.label,
+                        changed,
+                        ops_removed: rem,
+                        ops_modified: modif,
+                        ops_created: creat,
+                        mlir_text,
+                        graph,
+                        memory_plan,
+                    });
+                }
                 render_timeline_html(&frames)
             } else {
                 if let Some(spec) = passes {
