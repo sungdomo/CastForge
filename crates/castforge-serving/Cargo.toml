@@ -16,7 +16,7 @@ aes-gcm = { version = "0.10", features = ["zeroize"] }
 # Note: upstream `polyval` 0.6.2 ARM `pmull` backend still carries a TODO for zeroization.
 aes = { version = "0.8", features = ["zeroize"] }
 ghash = { version = "0.5", features = ["zeroize"] }
-polyval = { version = "0.6", features = ["zeroize"] }
+polyval = { version = "0.7", features = ["zeroize"] }
 zeroize = "1"
 hkdf = "0.12"
 sha2 = "0.10"
