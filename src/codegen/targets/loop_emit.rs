@@ -363,10 +363,14 @@ fn write_f64_lit(out: &mut String, v: f64, dialect: LoopDialect) -> Result<()> {
         out.push_str(s);
         return Ok(());
     }
-    if v.fract() == 0.0 && v.abs() < 1e15 {
-        write!(out, "{v:.1}")?;
+    if v == 0.0 {
+        if v.is_sign_negative() {
+            out.push_str("-0.0");
+        } else {
+            out.push_str("0.0");
+        }
     } else {
-        write!(out, "{v:?}")?;
+        crate::codegen::config::write_finite_decimal(out, v)?;
     }
     if matches!(dialect, LoopDialect::Rust) {
         out.push_str("_f64");

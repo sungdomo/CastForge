@@ -724,9 +724,18 @@ fn test_streaming_literal_writers_match_formatters() {
     let cases = [
         0.0_f32,
         -0.0_f32,
+        1.0_f32,
+        -1.0_f32,
         1.5_f32,
         -1e-7_f32,
         42.0_f32,
+        1e20_f32,
+        std::f32::consts::PI,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        f32::MIN_POSITIVE,
+        f32::MAX,
+        f32::MIN,
         f32::NAN,
         f32::INFINITY,
         f32::NEG_INFINITY,
@@ -743,7 +752,66 @@ fn test_streaming_literal_writers_match_formatters() {
         let mut w_buf = String::new();
         write_wgsl_f32(&mut w_buf, v).expect("write_wgsl_f32");
         assert_eq!(w_buf, format_wgsl_f32(v));
+
+        if v.is_finite() {
+            let c_num = c_buf
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(&c_buf)
+                .strip_suffix('f')
+                .expect("C f32 literal must end with 'f'");
+            assert!(
+                c_num.contains(['.', 'e', 'E']),
+                "C literal missing decimal/exponent for {v}: {c_buf}"
+            );
+            assert_eq!(
+                c_num.parse::<f32>().expect("parse C f32").to_bits(),
+                v.to_bits(),
+                "C f32 round-trip mismatch for {v}: {c_buf}"
+            );
+
+            let r_num = r_buf
+                .strip_suffix("_f32")
+                .expect("Rust f32 literal must end with '_f32'");
+            assert!(
+                r_num.contains(['.', 'e', 'E']),
+                "Rust literal missing decimal/exponent for {v}: {r_buf}"
+            );
+            assert_eq!(
+                r_num.parse::<f32>().expect("parse Rust f32").to_bits(),
+                v.to_bits(),
+                "Rust f32 round-trip mismatch for {v}: {r_buf}"
+            );
+
+            assert!(
+                w_buf.contains(['.', 'e', 'E']),
+                "WGSL literal missing decimal/exponent for {v}: {w_buf}"
+            );
+            assert_eq!(
+                w_buf.parse::<f32>().expect("parse WGSL f32").to_bits(),
+                v.to_bits(),
+                "WGSL f32 round-trip mismatch for {v}: {w_buf}"
+            );
+        }
     }
+
+    assert_eq!(format_c_f32(0.0), "0.0f");
+    assert_eq!(format_c_f32(-0.0), "(-0.0f)");
+    assert_eq!(format_c_f32(f32::NAN), "NAN");
+    assert_eq!(format_c_f32(f32::INFINITY), "INFINITY");
+    assert_eq!(format_c_f32(f32::NEG_INFINITY), "(-INFINITY)");
+
+    assert_eq!(format_rust_f32(0.0), "0.0_f32");
+    assert_eq!(format_rust_f32(-0.0), "-0.0_f32");
+    assert_eq!(format_rust_f32(f32::NAN), "f32::NAN");
+    assert_eq!(format_rust_f32(f32::INFINITY), "f32::INFINITY");
+    assert_eq!(format_rust_f32(f32::NEG_INFINITY), "f32::NEG_INFINITY");
+
+    assert_eq!(format_wgsl_f32(0.0), "0.0");
+    assert_eq!(format_wgsl_f32(-0.0), "-0.0");
+    assert_eq!(format_wgsl_f32(f32::NAN), "0.0");
+    assert_eq!(format_wgsl_f32(f32::INFINITY), "3.4028235e38");
+    assert_eq!(format_wgsl_f32(f32::NEG_INFINITY), "-3.4028235e38");
 }
 
 #[test]
@@ -821,4 +889,34 @@ module @dense_const_compact {
     assert!(rust_arena.contains("static _CF_DATA: [f32; 8] = [1.25_f32, -2.5_f32"));
     assert!(rust_arena.contains(".copy_from_slice(&_CF_DATA);"));
     assert!(!rust_arena.contains("cf_arena[0] = 1.25_f32;"));
+}
+
+#[test]
+fn test_f64_const_literal_emission_across_targets() {
+    let mlir = r#"
+module @dense_const_f64 {
+  func.func @forward(%x: tensor<6xf64>) -> tensor<6xf64> {
+    %c = stablehlo.constant dense<[0.0, -0.0, 42.0, -1.25, 1.0e-12, 1.0e20]> : tensor<6xf64>
+    %y = stablehlo.add %x, %c : tensor<6xf64>
+    func.return %y : tensor<6xf64>
+  }
+}
+"#;
+    let module = parse_mlir(mlir).expect("parse dense_const_f64");
+    let rust_code = generate_code(&module, CodegenTarget::Rust).expect("emit rust f64");
+    assert!(
+        rust_code.contains("0.0_f64")
+            && rust_code.contains("-0.0_f64")
+            && rust_code.contains("42.0_f64")
+            && rust_code.contains("-1.25_f64"),
+        "unexpected Rust f64 literals:\n{rust_code}"
+    );
+    let c_code = generate_code(&module, CodegenTarget::C).expect("emit c f64");
+    assert!(
+        c_code.contains("0.0")
+            && c_code.contains("-0.0")
+            && c_code.contains("42.0")
+            && c_code.contains("-1.25"),
+        "unexpected C f64 literals:\n{c_code}"
+    );
 }

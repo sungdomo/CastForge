@@ -119,6 +119,7 @@ dependencies = [
  "smallvec",
  "strsim",
  "toml",
+ "zmij",
 ]
 
 [[package]]
