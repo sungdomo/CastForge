@@ -1836,14 +1836,23 @@ module @multi_ws {
     let ocl_ws = emit_opencl_from_loop_ir(&ws_loop).expect("ocl ws");
 
     assert!(cuda_ws.contains("extern \"C\" void forward_cuda_launch("));
-    assert!(cuda_ws.contains("if (t1) cudaFree(t1);"));
-    assert!(cuda_ws.contains("cudaFree(t2);"));
-    assert!(hip_ws.contains("if (t1) (void)hipFree(t1);"));
-    assert!(hip_ws.contains("(void)hipFree(t2);"));
-    assert!(msl_ws.contains("// Dispatch schedule for forward: workspaces=[t1:8xf32, t2:8xf32]"));
-    assert!(
-        ocl_ws.contains("/* Dispatch schedule for forward: workspaces=[t1:8xf32, t2:8xf32] */")
-    );
+    assert_eq!(cuda_ws.matches("cudaMalloc(").count(), 1);
+    assert_eq!(cuda_ws.matches("cudaFree(").count(), 1);
+    assert!(cuda_ws.contains("if (cf_arena) cudaFree(cf_arena);"));
+    assert!(cuda_ws.contains("float* t1 = cf_arena + "));
+    assert!(cuda_ws.contains("float* t2 = cf_arena + "));
+    assert_eq!(hip_ws.matches("hipMalloc(").count(), 1);
+    assert_eq!(hip_ws.matches("hipFree(").count(), 1);
+    assert!(hip_ws.contains("if (cf_arena) (void)hipFree(cf_arena);"));
+    let expected_arena = format!("cf_arena:{}xf32", ws_loop.kernels[0].arena_len);
+    assert!(msl_ws.contains(&format!(
+        "// Dispatch schedule for forward: workspaces=[{expected_arena}]"
+    )));
+    assert!(ocl_ws.contains(&format!(
+        "/* Dispatch schedule for forward: workspaces=[{expected_arena}] */"
+    )));
+    assert!(msl_ws.contains("device float* t1 = cf_arena + "));
+    assert!(ocl_ws.contains("__global float* t1 = cf_arena + "));
 
     // 3. F16, BF16, and I32: stdint/string includes and MSL native half (no f16 helpers)
     let f16_mod = parse_mlir(
@@ -2242,13 +2251,13 @@ fn test_gpu_stage_param_filtering_and_linear_host_cleanup() {
     let msl = emit_msl_from_loop_ir(&loop_mod).expect("emit msl");
     let ocl = emit_opencl_from_loop_ir(&loop_mod).expect("emit opencl");
 
-    // 1. Host cleanup scales linearly: exactly W frees (no O(W^2) failure cascades).
-    assert_eq!(cuda.matches("cudaFree(").count(), num_workspaces);
-    assert_eq!(hip.matches("(void)hipFree(").count(), num_workspaces);
-    assert!(cuda.contains("    do {\n") && cuda.contains("    } while (0);\n"));
-    assert!(hip.contains("    do {\n") && hip.contains("    } while (0);\n"));
+    // 1. All f32 workspaces pool into a single cf_arena allocation with linear cf_cleanup label.
+    assert_eq!(cuda.matches("cudaFree(").count(), 1);
+    assert_eq!(hip.matches("(void)hipFree(").count(), 1);
+    assert!(cuda.contains("goto cf_cleanup;") && cuda.contains("cf_cleanup:\n"));
+    assert!(hip.contains("goto cf_cleanup;") && hip.contains("cf_cleanup:\n"));
 
-    // 2. Every CUDA/HIP/OpenCL stage signature omits unused workspaces (only 2 buffers per stage).
+    // 2. Every CUDA/HIP/OpenCL stage signature only binds its live buffers (<= 2 per stage).
     for (label, src, prefix) in [
         ("cuda", &cuda, "extern \"C\" __global__ void forward_"),
         ("hip", &hip, "extern \"C\" __global__ void forward_"),
@@ -2265,17 +2274,16 @@ fn test_gpu_stage_param_filtering_and_linear_host_cleanup() {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .collect();
-                assert_eq!(
-                    params.len(),
-                    2,
-                    "{label} stage signature should only bind its 2 live buffers: {line}"
+                assert!(
+                    (1..=2).contains(&params.len()),
+                    "{label} stage signature should only bind 1-2 live buffers: {line}"
                 );
             }
         }
         assert_eq!(stage_count, num_workspaces + 1);
     }
 
-    // 3. CUDA and HIP stage launch calls pass only the 2 live buffer pointers per stage.
+    // 3. CUDA and HIP stage launch calls pass only the live buffer pointers (<= 2 per stage).
     let mut cuda_launches = 0usize;
     for line in cuda.lines() {
         if let Some(pos) = line.find(">>>(") {
@@ -2287,10 +2295,9 @@ fn test_gpu_stage_param_filtering_and_linear_host_cleanup() {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
-            assert_eq!(
-                args.len(),
-                2,
-                "cuda launch should only pass 2 buffers: {line}"
+            assert!(
+                (1..=2).contains(&args.len()),
+                "cuda launch should only pass 1-2 buffers: {line}"
             );
         }
     }
@@ -2303,11 +2310,10 @@ fn test_gpu_stage_param_filtering_and_linear_host_cleanup() {
             let rest = &line[pos + "hipLaunchKernelGGL(".len()..];
             let end = rest.find(");").expect("hip launch close");
             let parts: Vec<&str> = rest[..end].split(',').map(str::trim).collect();
-            // fn_name, dim3(grid), dim3(threads), 0, 0, arg0, arg1 => 7 parts
-            assert_eq!(
-                parts.len(),
-                7,
-                "hip launch should only pass 2 kernel args: {line}"
+            // fn_name, dim3(grid), dim3(threads), 0, 0, arg0[, arg1] => 6-7 parts
+            assert!(
+                (6..=7).contains(&parts.len()),
+                "hip launch should only pass 1-2 kernel args: {line}"
             );
         }
     }
@@ -2337,7 +2343,7 @@ fn test_gpu_stage_param_filtering_and_linear_host_cleanup() {
     }
     assert_eq!(msl_stages, num_workspaces + 1);
 
-    // 5. Profiled multi-stage launcher keeps NVTX/ROCTX push/pop balanced inside do { ... } while.
+    // 5. Profiled multi-stage launcher keeps NVTX/ROCTX push/pop balanced before cf_cleanup:.
     let mut prof_mod = module;
     let pass_reg = PassRegistry::with_builtin_passes();
     let mut pm = PassManager::from_pipeline_str(&pass_reg, "instrument-profiling(filter=all)")
@@ -2366,10 +2372,162 @@ fn test_gpu_stage_param_filtering_and_linear_host_cleanup() {
         let last_malloc = src.rfind(malloc_fn).expect("last malloc");
         let push_pos = src.find(push_fn).expect("push pos");
         let pop_pos = src.find(pop_fn).expect("pop pos");
-        let while_pos = src.find("} while (0);").expect("while pos");
+        let cleanup_pos = src.find("cf_cleanup:").expect("cf_cleanup label");
         assert!(
-            last_malloc < push_pos && push_pos < pop_pos && pop_pos < while_pos,
+            last_malloc < push_pos && push_pos < pop_pos && pop_pos < cleanup_pos,
             "{label} profiling push/pop must occur after allocations and before cleanup"
         );
     }
+}
+
+#[test]
+fn test_gpu_host_const_upload_and_single_arena_llama_8l() {
+    use castforge::codegen::{emit_cuda_module_with_config, emit_hip_module_with_config};
+    use castforge::ir::import_hf_config_json_with_options;
+
+    let llama_8l_cfg = r#"{
+  "architectures": ["LlamaForCausalLM"],
+  "model_type": "llama",
+  "hidden_size": 64,
+  "intermediate_size": 128,
+  "num_hidden_layers": 8,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "vocab_size": 128,
+  "rms_norm_eps": 1e-5
+}"#;
+    let module =
+        import_hf_config_json_with_options(llama_8l_cfg, None, true).expect("import 8L LLaMA");
+    let cfg = TargetConfig::default();
+
+    let cuda = emit_cuda_module_with_config(&module, &cfg).expect("emit cuda 8L LLaMA");
+    let cuda_mallocs = cuda.matches("cudaMalloc(").count();
+    let cuda_frees = cuda.matches("cudaFree(").count();
+    assert!(
+        cuda_mallocs <= 2,
+        "expected <= 2 cudaMalloc calls on 8L LLaMA, got {cuda_mallocs}"
+    );
+    assert!(
+        cuda_frees <= 2,
+        "expected <= 2 cudaFree calls on 8L LLaMA, got {cuda_frees}"
+    );
+    assert!(
+        !cuda.contains("const float _cf_data[1024]"),
+        "CUDA kernels must not contain 1024-element local constant arrays"
+    );
+    assert!(
+        !cuda.contains("const float _cf_data["),
+        "CUDA kernels must not contain per-thread local constant arrays"
+    );
+    assert!(
+        cuda.contains("cudaMemcpy(") && cuda.contains("cudaMemcpyHostToDevice"),
+        "CUDA host launcher must upload dense constants via cudaMemcpy"
+    );
+    assert!(
+        cuda.contains("float* __restrict__ cf_arena")
+            && cuda.contains("const unsigned char* __restrict__ cf_consts"),
+        "CUDA stage kernels must accept cf_arena and cf_consts"
+    );
+    assert!(
+        cuda.contains("extern \"C\" void forward_cuda_launch("),
+        "CUDA stateless host launcher ABI must be preserved"
+    );
+
+    let hip = emit_hip_module_with_config(&module, &cfg).expect("emit hip 8L LLaMA");
+    let hip_mallocs = hip.matches("hipMalloc(").count();
+    let hip_frees = hip.matches("hipFree(").count();
+    assert!(
+        hip_mallocs <= 2,
+        "expected <= 2 hipMalloc calls on 8L LLaMA, got {hip_mallocs}"
+    );
+    assert!(
+        hip_frees <= 2,
+        "expected <= 2 hipFree calls on 8L LLaMA, got {hip_frees}"
+    );
+    assert!(
+        !hip.contains("const float _cf_data[1024]") && !hip.contains("const float _cf_data["),
+        "HIP kernels must not contain per-thread local constant arrays"
+    );
+    assert!(
+        hip.contains("hipMemcpy(") && hip.contains("hipMemcpyHostToDevice"),
+        "HIP host launcher must upload dense constants via hipMemcpy"
+    );
+    assert!(
+        hip.contains("extern \"C\" void forward_hip_launch("),
+        "HIP stateless host launcher ABI must be preserved"
+    );
+}
+
+#[test]
+fn test_gpu_const_fill_splat_mixed_dtype_and_msl_opencl_gid_guard() {
+    use castforge::codegen::{
+        emit_cuda_module_with_config, emit_hip_module_with_config, emit_msl_module_with_config,
+        emit_opencl_module_with_config,
+    };
+
+    let mlir = r#"
+module @const_fill_gpu_guards {
+  func.func @forward(%x: tensor<8xf32>, %idx_in: tensor<8xi32>) -> tensor<8xf32> {
+    %z = stablehlo.constant dense<0.0> : tensor<8xf32>
+    %s = stablehlo.constant dense<2.5> : tensor<8xf32>
+    %d = stablehlo.constant dense<[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]> : tensor<8xf32>
+    %i_one = stablehlo.constant dense<1> : tensor<8xi32>
+    %i_sum = stablehlo.add %idx_in, %i_one : tensor<8xi32>
+    %i_f32 = stablehlo.convert %i_sum : (tensor<8xi32>) -> tensor<8xf32>
+    %t1 = stablehlo.add %x, %z : tensor<8xf32>
+    %t2 = stablehlo.add %t1, %s : tensor<8xf32>
+    %t3 = stablehlo.add %t2, %d : tensor<8xf32>
+    %out = stablehlo.add %t3, %i_f32 : tensor<8xf32>
+    func.return %out : tensor<8xf32>
+  }
+}
+"#;
+    let module = parse_mlir(mlir).expect("parse const_fill_gpu_guards");
+    let cfg = TargetConfig::default();
+
+    let cuda = emit_cuda_module_with_config(&module, &cfg).expect("cuda mixed");
+    // 3 device allocs: cf_arena (f32 intermediates), cf_consts (packed constants), i_sum (i32)
+    assert_eq!(cuda.matches("cudaMalloc(").count(), 3, "cuda:\n{cuda}");
+    assert_eq!(cuda.matches("cudaFree(").count(), 3, "cuda:\n{cuda}");
+    assert!(cuda.contains("cudaMemset(cf_consts +"), "cuda:\n{cuda}");
+    assert!(cuda.contains("cudaMemcpy(cf_consts +"), "cuda:\n{cuda}");
+    assert!(cuda.contains("int32_t* i_sum = nullptr;"), "cuda:\n{cuda}");
+    assert!(
+        !cuda.contains("const float _cf_data["),
+        "no in-kernel const array in cuda:\n{cuda}"
+    );
+
+    let hip = emit_hip_module_with_config(&module, &cfg).expect("hip mixed");
+    assert_eq!(hip.matches("hipMalloc(").count(), 3, "hip:\n{hip}");
+    assert_eq!(hip.matches("hipFree(").count(), 3, "hip:\n{hip}");
+    assert!(hip.contains("hipMemset(cf_consts +"), "hip:\n{hip}");
+    assert!(hip.contains("hipMemcpy(cf_consts +"), "hip:\n{hip}");
+
+    let msl = emit_msl_module_with_config(&module, &cfg).expect("msl mixed");
+    assert!(
+        msl.contains("if (gid < 8u)"),
+        "MSL ConstFill must guard writes by gid:\n{msl}"
+    );
+    assert!(
+        !msl.contains("for (int _ci = 0;"),
+        "MSL must not emit unguarded per-thread _ci loops:\n{msl}"
+    );
+    assert!(
+        msl.contains("cf_arena:") && msl.contains("i_sum:8xi32"),
+        "MSL dispatch schedule must list cf_arena and non-arena buffers:\n{msl}"
+    );
+
+    let ocl = emit_opencl_module_with_config(&module, &cfg).expect("opencl mixed");
+    assert!(
+        ocl.contains("for (int _ci = gid; _ci < 8; _ci += (int)get_global_size(0))"),
+        "OpenCL ConstFill must stride writes by gid:\n{ocl}"
+    );
+    assert!(
+        !ocl.contains("for (int _ci = 0;"),
+        "OpenCL must not emit unguarded per-thread _ci loops:\n{ocl}"
+    );
+    assert!(
+        ocl.contains("cf_arena:") && ocl.contains("i_sum:8xi32"),
+        "OpenCL dispatch schedule must list cf_arena and non-arena buffers:\n{ocl}"
+    );
 }

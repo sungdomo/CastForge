@@ -831,27 +831,60 @@ module @dense_const_compact {
 "#;
     let module = parse_mlir(mlir).expect("parse dense_const_compact");
 
-    // CUDA, MSL, HIP, OpenCL: compact const array + copy loop, no unrolled scalar assignments
-    for target in [
-        CodegenTarget::Cuda,
-        CodegenTarget::Msl,
-        CodegenTarget::Hip,
-        CodegenTarget::OpenCl,
+    // CUDA and HIP: hoisted host static const array + cudaMemcpy/hipMemcpy, zero in-kernel copies
+    for (target, memcpy_fn) in [
+        (CodegenTarget::Cuda, "cudaMemcpy("),
+        (CodegenTarget::Hip, "hipMemcpy("),
     ] {
         let code = generate_code(&module, target).expect("emit gpu target");
         assert!(
-            code.contains("const float _cf_data[8] = { 1.25f, -2.5f"),
-            "missing compact array in {target:?}:\n{code}"
+            code.contains("static const float _cf_const_forward_0[8] = { 1.25f, -2.5f"),
+            "missing host static const array in {target:?}:\n{code}"
         );
         assert!(
-            code.contains("for (int _ci = 0; _ci < 8; ++_ci)"),
-            "missing compact copy loop in {target:?}:\n{code}"
+            code.contains(memcpy_fn),
+            "missing {memcpy_fn} in {target:?}:\n{code}"
+        );
+        assert!(
+            !code.contains("const float _cf_data[")
+                && !code.contains("for (int _ci = 0; _ci < 8; ++_ci)"),
+            "found redundant in-kernel const copy in {target:?}:\n{code}"
         );
         assert!(
             !code.contains("[0] = 1.25f;") && !code.contains("[1] = -2.5f;"),
             "found unrolled scalar assignment in {target:?}:\n{code}"
         );
     }
+
+    // MSL: compact const array + gid-guarded write, no unguarded per-thread loop
+    let msl = generate_code(&module, CodegenTarget::Msl).expect("emit msl");
+    assert!(
+        msl.contains("const float _cf_data[8] = { 1.25f, -2.5f"),
+        "missing compact array in MSL:\n{msl}"
+    );
+    assert!(
+        msl.contains("if (gid < 8u) { v_c[gid] = _cf_data[gid]; }"),
+        "missing gid-guarded write in MSL:\n{msl}"
+    );
+    assert!(
+        !msl.contains("for (int _ci = 0; _ci < 8; ++_ci)"),
+        "found unguarded copy loop in MSL:\n{msl}"
+    );
+
+    // OpenCL: compact const array + gid-strided loop, no unguarded per-thread loop
+    let ocl = generate_code(&module, CodegenTarget::OpenCl).expect("emit opencl");
+    assert!(
+        ocl.contains("const float _cf_data[8] = { 1.25f, -2.5f"),
+        "missing compact array in OpenCL:\n{ocl}"
+    );
+    assert!(
+        ocl.contains("for (int _ci = gid; _ci < 8; _ci += (int)get_global_size(0))"),
+        "missing gid-strided copy loop in OpenCL:\n{ocl}"
+    );
+    assert!(
+        !ocl.contains("for (int _ci = 0; _ci < 8; ++_ci)"),
+        "found unguarded copy loop in OpenCL:\n{ocl}"
+    );
 
     // WGSL: compact array constructor + u32 copy loop, no unrolled scalar assignments
     let wgsl = generate_code(&module, CodegenTarget::Wgsl).expect("emit wgsl");
