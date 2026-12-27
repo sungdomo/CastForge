@@ -2961,4 +2961,32 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_load_optional_weights_single_safetensors_is_lazy() {
+        use super::load_optional_weights;
+        use crate::ir::{DType, Dim, Module, TensorBacking, TensorEntry, TensorStore, TensorType};
+
+        let dir = make_test_dir("lazy_optional_weights");
+        let st_path = dir.join("model.safetensors");
+        let mut src = TensorStore::new();
+        src.insert(TensorEntry::from_f32(
+            "w",
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+        src.save_safetensors_file(&st_path)
+            .expect("save safetensors");
+
+        let mut module = Module::new(Some("lazy_test".to_string()));
+        load_optional_weights(&mut module, Some(&st_path), false)
+            .expect("load_optional_weights lazy");
+        assert_eq!(module.tensor_store.materialized_bytes(), 0);
+        assert!(matches!(
+            module.tensor_store.get("w").map(|e| &e.backing),
+            Some(TensorBacking::ExternalFile { length: 16, .. })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

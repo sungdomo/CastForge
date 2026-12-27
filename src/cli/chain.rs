@@ -1072,4 +1072,40 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn test_load_weights_translator_single_safetensors_is_lazy() {
+        use crate::ir::{DType, Dim, Module, TensorBacking, TensorEntry, TensorStore, TensorType};
+
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_chain_lazy_weights_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let st_path = dir.join("weights.safetensors");
+
+        let mut src = TensorStore::new();
+        src.insert(TensorEntry::from_f32(
+            "w",
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+        src.save_safetensors_file(&st_path)
+            .expect("save safetensors");
+
+        let mut translator = LoadWeightsTranslator { path: st_path };
+        let out = translator
+            .translate(Payload::from_ir(Module::new(Some(
+                "chain_test".to_string(),
+            ))))
+            .expect("translate load-weights");
+        let module = out.into_ir().expect("extract module");
+        assert_eq!(module.tensor_store.materialized_bytes(), 0);
+        assert!(matches!(
+            module.tensor_store.get("w").map(|e| &e.backing),
+            Some(TensorBacking::ExternalFile { length: 16, .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

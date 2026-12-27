@@ -123,32 +123,19 @@ pub fn run_inspect(
             );
         }
         let mut store = TensorStore::new();
-        if TensorStore::is_safetensors_index_path(p) {
-            store
-                .load_safetensors_index_lazy_file(p)
-                .with_context(|| format!("Failed to load {}", p.display()))?;
-        } else {
-            store
-                .load_safetensors_lazy_file(p)
-                .with_context(|| format!("Failed to load {}", p.display()))?;
-        }
+        store
+            .load_safetensors_path(p)
+            .with_context(|| format!("Failed to load {}", p.display()))?;
         let report = inspect_tensor_store_only(&p.display().to_string(), &store);
         return emit_inspection_report(&report, json, output);
     }
 
     let mut module = load_any_module(input)?;
     if let Some(w_path) = weights {
-        if TensorStore::is_safetensors_index_path(w_path) {
-            module
-                .tensor_store
-                .load_safetensors_index_lazy_file(w_path)
-                .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
-        } else {
-            module
-                .tensor_store
-                .load_safetensors_lazy_file(w_path)
-                .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
-        }
+        module
+            .tensor_store
+            .load_safetensors_path(w_path)
+            .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
     }
     if let Some(spec) = passes {
         let registry = PassRegistry::with_builtin_passes();
@@ -214,8 +201,8 @@ fn emit_inspection_report(
             for t in &report.tensor_store_entries {
                 let _ = writeln!(
                     out,
-                    "  {:<28} {:<24} {:>10} elems ({:>10} B)",
-                    t.name, t.shape, t.num_elements, t.bytes
+                    "  {:<28} {:<10} {:<24} {:>10} elems ({:>10} B)",
+                    t.name, t.dtype, t.shape, t.num_elements, t.bytes
                 );
             }
         }
@@ -378,4 +365,49 @@ pub fn run_list_targets(filter: Option<&str>, json: bool, output: Option<&PathBu
         print!("{text}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{DType, Dim, TensorBacking, TensorEntry, TensorType};
+
+    #[test]
+    fn run_inspect_single_safetensors_is_lazy_and_accurate() {
+        let dir =
+            std::env::temp_dir().join(format!("castforge_cli_inspect_lazy_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let st_path = dir.join("weights.safetensors");
+        let out_path = dir.join("report.json");
+
+        let mut src = TensorStore::new();
+        src.insert(TensorEntry::from_f32(
+            "layer0.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(4)], DType::F32),
+            vec![1.0; 8],
+        ));
+        src.save_safetensors_file(&st_path)
+            .expect("save safetensors");
+
+        let mut verify_store = TensorStore::new();
+        verify_store
+            .load_safetensors_path(&st_path)
+            .expect("lazy load");
+        assert_eq!(verify_store.materialized_bytes(), 0);
+        assert!(matches!(
+            verify_store.get("layer0.weight").map(|e| &e.backing),
+            Some(TensorBacking::ExternalFile { length: 32, .. })
+        ));
+
+        run_inspect(Some(&st_path), None, None, true, Some(&out_path))
+            .expect("run_inspect single safetensors");
+        let json_text = fs::read_to_string(&out_path).expect("read report json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_text).expect("parse report json");
+        assert_eq!(parsed["total_weight_bytes"], 32);
+        assert_eq!(parsed["tensor_store_entries"][0]["dtype"], "f32");
+        assert_eq!(parsed["tensor_store_entries"][0]["bytes"], 32);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

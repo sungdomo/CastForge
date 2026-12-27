@@ -199,16 +199,54 @@ fn summarize_tensor_store(store: &TensorStore) -> (Vec<WeightTensorSummary>, u64
     let mut total_bytes = 0usize;
     for (_, entry) in store.iter() {
         let elems = entry.ty.num_elements().unwrap_or(1).max(1) as u64;
-        let bytes = ((elems * entry.ty.dtype.bit_width() as u64).div_ceil(8)) as usize;
+        let bytes = entry.storage_bytes();
         total_params += elems;
-        total_bytes += bytes;
+        total_bytes = total_bytes.saturating_add(bytes);
         entries.push(WeightTensorSummary {
             name: entry.name.clone(),
-            dtype: entry.ty.dtype.to_string(),
+            dtype: entry.storage_dtype_label(),
             shape: entry.ty.to_string(),
             num_elements: elems,
             bytes,
         });
     }
     (entries, total_params, total_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{
+        DType, Dim, GgmlBlockStorage, GgmlType, TensorBacking, TensorEntry, TensorType,
+        export_gguf_bytes, import_gguf_bytes,
+    };
+
+    #[test]
+    fn inspect_q4_k_gguf_reports_compressed_bytes_and_ggml_dtype() {
+        let mut src_mod = Module::new(Some("q4k_test".to_string()));
+        let ty = TensorType::new(vec![Dim::Static(1), Dim::Static(256)], DType::F32);
+        src_mod.tensor_store.insert(TensorEntry {
+            name: "blk.0.ffn_down.weight".to_string(),
+            ty,
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                storage: GgmlBlockStorage::InMemory(vec![0u8; 144]),
+            },
+        });
+        let gguf_bytes = export_gguf_bytes(&src_mod).expect("export Q4_K gguf");
+        let module = import_gguf_bytes(&gguf_bytes).expect("import Q4_K gguf");
+
+        let plan = build_memory_plan(&module);
+        assert_eq!(plan.total_constant_bytes, 144);
+
+        let report = inspect_module(&module);
+        assert_eq!(report.total_parameters, 256);
+        assert_eq!(report.total_weight_bytes, 144);
+        assert_eq!(report.tensor_store_entries.len(), 1);
+        let summary = &report.tensor_store_entries[0];
+        assert_eq!(summary.name, "blk.0.ffn_down.weight");
+        assert_eq!(summary.dtype, "Q4_K");
+        assert_eq!(summary.num_elements, 256);
+        assert_eq!(summary.bytes, 144);
+    }
 }
