@@ -579,6 +579,18 @@ pub struct PassStepConfig {
     pub options: IndexMap<String, String>,
 }
 
+#[derive(Copy, Clone)]
+struct ExecutionOptions {
+    run_hooks: bool,
+    collect_timing: bool,
+}
+
+#[derive(Copy, Clone, Default)]
+struct PassTimingSample {
+    elapsed_us: u64,
+    live_ops_before: usize,
+}
+
 /// Orchestrates static, CLI-driven, or config-file-driven pass execution.
 pub struct PassManager {
     passes: Vec<Box<dyn Pass>>,
@@ -681,51 +693,92 @@ impl PassManager {
         Self::from_config(registry, &cfg)
     }
 
-    /// Execute the configured pipeline on `module` and return execution logs per pass.
-    pub fn run(&mut self, module: &mut Module) -> Result<Vec<PassResult>> {
-        let mut history = Vec::new();
+    fn execute_passes<F>(
+        &mut self,
+        module: &mut Module,
+        limit: usize,
+        options: ExecutionOptions,
+        mut on_pass: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, PassResult, &Module, Option<PassTimingSample>),
+    {
+        let limit = limit.min(self.passes.len());
         for iter in 0..self.max_iterations.max(1) {
-            for inst in &mut self.instrumentations {
-                inst.run_before_iteration(iter);
+            if options.run_hooks {
+                for inst in &mut self.instrumentations {
+                    inst.run_before_iteration(iter);
+                }
             }
             let mut any_changed = false;
-            for pass in &mut self.passes {
+            for pass in &mut self.passes[..limit] {
                 let pass_name = pass.name().to_string();
-                for inst in &mut self.instrumentations {
-                    inst.run_before_pass(&pass_name, module);
+                if options.run_hooks {
+                    for inst in &mut self.instrumentations {
+                        inst.run_before_pass(&pass_name, module);
+                    }
                 }
+                let start = options
+                    .collect_timing
+                    .then(|| (module.live_ops().len(), std::time::Instant::now()));
                 let res = match pass
                     .run(module)
                     .with_context(|| format!("Pass `{pass_name}` failed"))
                 {
                     Ok(res) => res,
                     Err(err) => {
-                        for inst in self.instrumentations.iter_mut().rev() {
-                            inst.run_after_pass_failed(&pass_name, module, &err);
+                        if options.run_hooks {
+                            for inst in self.instrumentations.iter_mut().rev() {
+                                inst.run_after_pass_failed(&pass_name, module, &err);
+                            }
                         }
                         return Err(err);
                     }
                 };
+                let timing = start.map(|(live_ops_before, t0)| PassTimingSample {
+                    elapsed_us: t0.elapsed().as_micros() as u64,
+                    live_ops_before,
+                });
                 if self.verify_after_each_pass
                     && let Err(err) = module
                         .verify_strict()
                         .with_context(|| format!("IR verification failed after pass `{pass_name}`"))
                 {
-                    for inst in self.instrumentations.iter_mut().rev() {
-                        inst.run_after_pass_failed(&pass_name, module, &err);
+                    if options.run_hooks {
+                        for inst in self.instrumentations.iter_mut().rev() {
+                            inst.run_after_pass_failed(&pass_name, module, &err);
+                        }
                     }
                     return Err(err);
                 }
-                for inst in self.instrumentations.iter_mut().rev() {
-                    inst.run_after_pass(&pass_name, module, &res);
+                if options.run_hooks {
+                    for inst in self.instrumentations.iter_mut().rev() {
+                        inst.run_after_pass(&pass_name, module, &res);
+                    }
                 }
                 any_changed |= res.changed;
-                history.push(res);
+                on_pass(iter, res, module, timing);
             }
             if !any_changed {
                 break;
             }
         }
+        Ok(())
+    }
+
+    /// Execute the configured pipeline on `module` and return execution logs per pass.
+    pub fn run(&mut self, module: &mut Module) -> Result<Vec<PassResult>> {
+        let mut history = Vec::new();
+        let limit = self.passes.len();
+        self.execute_passes(
+            module,
+            limit,
+            ExecutionOptions {
+                run_hooks: true,
+                collect_timing: false,
+            },
+            |_iter, res, _module, _timing| history.push(res),
+        )?;
         Ok(history)
     }
 
@@ -742,25 +795,15 @@ impl PassManager {
         if limit == 0 {
             return Ok((cloned, history));
         }
-        for _iter in 0..self.max_iterations.max(1) {
-            let mut any_changed = false;
-            for pass in &mut self.passes[..limit] {
-                let pass_name = pass.name().to_string();
-                let res = pass
-                    .run(&mut cloned)
-                    .with_context(|| format!("Pass `{pass_name}` failed"))?;
-                if self.verify_after_each_pass {
-                    cloned.verify_strict().with_context(|| {
-                        format!("IR verification failed after pass `{pass_name}`")
-                    })?;
-                }
-                any_changed |= res.changed;
-                history.push(res);
-            }
-            if !any_changed {
-                break;
-            }
-        }
+        self.execute_passes(
+            &mut cloned,
+            limit,
+            ExecutionOptions {
+                run_hooks: false,
+                collect_timing: false,
+            },
+            |_iter, res, _module, _timing| history.push(res),
+        )?;
         Ok((cloned, history))
     }
 
@@ -887,42 +930,15 @@ impl PassManager {
         });
 
         let mut step_idx = 1usize;
-        for iter in 0..self.max_iterations.max(1) {
-            for inst in &mut self.instrumentations {
-                inst.run_before_iteration(iter);
-            }
-            let mut any_changed = false;
-            for pass in &mut self.passes {
-                let pass_name = pass.name().to_string();
-                for inst in &mut self.instrumentations {
-                    inst.run_before_pass(&pass_name, module);
-                }
-                let res = match pass
-                    .run(module)
-                    .with_context(|| format!("Pass `{pass_name}` failed"))
-                {
-                    Ok(res) => res,
-                    Err(err) => {
-                        for inst in self.instrumentations.iter_mut().rev() {
-                            inst.run_after_pass_failed(&pass_name, module, &err);
-                        }
-                        return Err(err);
-                    }
-                };
-                if self.verify_after_each_pass
-                    && let Err(err) = module
-                        .verify_strict()
-                        .with_context(|| format!("IR verification failed after pass `{pass_name}`"))
-                {
-                    for inst in self.instrumentations.iter_mut().rev() {
-                        inst.run_after_pass_failed(&pass_name, module, &err);
-                    }
-                    return Err(err);
-                }
-                for inst in self.instrumentations.iter_mut().rev() {
-                    inst.run_after_pass(&pass_name, module, &res);
-                }
-                any_changed |= res.changed;
+        let limit = self.passes.len();
+        self.execute_passes(
+            module,
+            limit,
+            ExecutionOptions {
+                run_hooks: true,
+                collect_timing: false,
+            },
+            |_iter, res, module, _timing| {
                 steps.push(PassTraceStep {
                     step_index: step_idx,
                     label: res.pass_name.clone(),
@@ -930,11 +946,8 @@ impl PassManager {
                     module: module.clone(),
                 });
                 step_idx += 1;
-            }
-            if !any_changed {
-                break;
-            }
-        }
+            },
+        )?;
         Ok(steps)
     }
 
@@ -942,64 +955,32 @@ impl PassManager {
     /// op counts before/after, and mutation counters) per pass invocation.
     pub fn run_with_telemetry(&mut self, module: &mut Module) -> Result<Vec<PassTelemetry>> {
         let mut telemetry = Vec::new();
-        for iter in 0..self.max_iterations.max(1) {
-            for inst in &mut self.instrumentations {
-                inst.run_before_iteration(iter);
-            }
-            let mut any_changed = false;
-            for pass in &mut self.passes {
-                let pass_name = pass.name().to_string();
-                for inst in &mut self.instrumentations {
-                    inst.run_before_pass(&pass_name, module);
-                }
-                let live_ops_before = module.live_ops().len();
-                let t0 = std::time::Instant::now();
-                let res = match pass
-                    .run(module)
-                    .with_context(|| format!("Pass `{pass_name}` failed"))
-                {
-                    Ok(res) => res,
-                    Err(err) => {
-                        for inst in self.instrumentations.iter_mut().rev() {
-                            inst.run_after_pass_failed(&pass_name, module, &err);
-                        }
-                        return Err(err);
-                    }
-                };
-                let elapsed_us = t0.elapsed().as_micros() as u64;
-                if self.verify_after_each_pass
-                    && let Err(err) = module
-                        .verify_strict()
-                        .with_context(|| format!("IR verification failed after pass `{pass_name}`"))
-                {
-                    for inst in self.instrumentations.iter_mut().rev() {
-                        inst.run_after_pass_failed(&pass_name, module, &err);
-                    }
-                    return Err(err);
-                }
-                for inst in self.instrumentations.iter_mut().rev() {
-                    inst.run_after_pass(&pass_name, module, &res);
-                }
+        let limit = self.passes.len();
+        self.execute_passes(
+            module,
+            limit,
+            ExecutionOptions {
+                run_hooks: true,
+                collect_timing: true,
+            },
+            |iter, res, module, timing| {
+                let timing = timing.unwrap_or_default();
                 let live_ops_after = module.live_ops().len();
                 let tier = pass_tier(&res.pass_name).to_string();
-                any_changed |= res.changed;
                 telemetry.push(PassTelemetry {
                     iteration: iter,
                     pass_name: res.pass_name,
                     tier,
                     changed: res.changed,
-                    elapsed_us,
-                    live_ops_before,
+                    elapsed_us: timing.elapsed_us,
+                    live_ops_before: timing.live_ops_before,
                     live_ops_after,
                     ops_created: res.ops_created,
                     ops_modified: res.ops_modified,
                     ops_removed: res.ops_removed,
                 });
-            }
-            if !any_changed {
-                break;
-            }
-        }
+            },
+        )?;
         Ok(telemetry)
     }
 
@@ -1409,5 +1390,154 @@ module @tier_tel {
             tiers,
             vec!["rewrite", "hint", "simulation", "preset", "rewrite"]
         );
+    }
+
+    struct FailingTestPass;
+
+    impl Pass for FailingTestPass {
+        fn name(&self) -> &'static str {
+            "failing-test-pass"
+        }
+
+        fn description(&self) -> &'static str {
+            "Synthetic pass that always returns an error"
+        }
+
+        fn run(&mut self, _module: &mut Module) -> Result<PassResult> {
+            Err(anyhow!("synthetic pass error"))
+        }
+    }
+
+    struct RecordingInst {
+        tag: &'static str,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PassInstrumentation for RecordingInst {
+        fn run_before_iteration(&mut self, iteration: usize) {
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push(format!("{}:iter:{iteration}", self.tag));
+            }
+        }
+
+        fn run_before_pass(&mut self, pass_name: &str, _module: &Module) {
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push(format!("{}:before:{pass_name}", self.tag));
+            }
+        }
+
+        fn run_after_pass(&mut self, pass_name: &str, _module: &Module, result: &PassResult) {
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push(format!("{}:after:{pass_name}:{}", self.tag, result.changed));
+            }
+        }
+
+        fn run_after_pass_failed(
+            &mut self,
+            pass_name: &str,
+            _module: &Module,
+            err: &anyhow::Error,
+        ) {
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push(format!("{}:failed:{pass_name}:{err}", self.tag));
+            }
+        }
+    }
+
+    struct DelayAfterPassInst {
+        delay: std::time::Duration,
+    }
+
+    impl PassInstrumentation for DelayAfterPassInst {
+        fn run_after_pass(&mut self, _pass_name: &str, _module: &Module, _result: &PassResult) {
+            std::thread::sleep(self.delay);
+        }
+    }
+
+    #[test]
+    fn test_run_prefix_skips_hooks_on_zero_success_and_failures() {
+        let valid_src = r#"
+module @prefix_hooks {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    func.return %x : tensor<2xf32>
+  }
+}
+"#;
+        let module = parse_mlir(valid_src).expect("parse valid mlir");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut pm = PassManager::new()
+            .add_pass(CustomTestPass)
+            .add_pass(FailingTestPass);
+        pm.add_instrumentation(RecordingInst {
+            tag: "inst",
+            events: Arc::clone(&events),
+        });
+
+        let (_m0, h0) = pm.run_prefix(&module, 0).expect("run_prefix(0)");
+        assert!(h0.is_empty());
+
+        let (_m1, h1) = pm.run_prefix(&module, 1).expect("run_prefix(1)");
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].pass_name, "custom-uncataloged-pass");
+
+        assert!(pm.run_prefix(&module, 2).is_err());
+
+        let bad_src = r#"
+module @prefix_bad {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %y = func.call @missing(%x) : (tensor<2xf32>) -> tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#;
+        let bad_mod = parse_mlir(bad_src).expect("parse bad mlir");
+        assert!(pm.run_prefix(&bad_mod, 1).is_err());
+
+        let recorded = events.lock().expect("lock events");
+        assert!(
+            recorded.is_empty(),
+            "run_prefix must not dispatch instrumentation hooks: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn test_run_with_telemetry_elapsed_us_excludes_verification_and_after_hooks() {
+        let mut src = String::from(
+            "module @tel_window {\n  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        );
+        let mut prev = "%x".to_string();
+        for i in 0..256 {
+            let next = format!("%v{i}");
+            let _ = writeln!(src, "    {next} = stablehlo.add {prev}, %x : tensor<2xf32>");
+            prev = next;
+        }
+        let _ = writeln!(src, "    func.return {prev} : tensor<2xf32>\n  }}\n}}");
+
+        let mut module = parse_mlir(&src).expect("parse mlir");
+        let timing_records = Arc::new(Mutex::new(Vec::new()));
+        let mut pm = PassManager::new().add_pass(CustomTestPass);
+        pm.add_instrumentation(PassTimingInstrumentation::new(Arc::clone(&timing_records)))
+            .add_instrumentation(DelayAfterPassInst {
+                delay: std::time::Duration::from_millis(15),
+            });
+
+        let telemetry = pm
+            .run_with_telemetry(&mut module)
+            .expect("run_with_telemetry");
+        assert_eq!(telemetry.len(), 1);
+        let inst_records = timing_records.lock().expect("lock timing records");
+        assert_eq!(inst_records.len(), 1);
+        assert!(
+            telemetry[0].elapsed_us < 10_000,
+            "telemetry elapsed_us should exclude verification/after-pass hooks, got {}us",
+            telemetry[0].elapsed_us
+        );
+        assert!(
+            inst_records[0].elapsed_us >= 15_000,
+            "PassTimingInstrumentation should measure across verification/after-pass hooks, \
+             got {}us",
+            inst_records[0].elapsed_us
+        );
+        assert!(telemetry[0].elapsed_us < inst_records[0].elapsed_us);
     }
 }
