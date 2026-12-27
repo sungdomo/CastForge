@@ -961,7 +961,7 @@ class InferenceSession:
         keepalive: list[Any] = []
         c_inputs_list = [
             self._prepare_input_tensor(val, spec, np_mod, keepalive)
-            for val, spec in zip(ordered_inputs, self._inputs)
+            for val, spec in zip(ordered_inputs, self._inputs, strict=True)
         ]
 
         c_inputs_arr: Any
