@@ -8,11 +8,11 @@ use crate::codegen::targets::loop_emit::{
     target_type_name,
 };
 use crate::codegen::{
-    CodegenTarget, FusedAttentionParams, FusedGatedMlpParams, LoopDType, TargetConfig,
-    create_secure_temp_dir, format_c_f32, fused_attention_params, fused_gated_mlp_params,
-    generate_code_with_config, lower_to_loop_ir, matmul_dims_ex, parse_fused_loop_chain_steps,
-    resolve_fused_loop_args, run_command_with_timeout, sanitize_ident, tensor_len,
-    tensor_shape_dims, value_ident,
+    CodegenTarget, FusedAttentionParams, FusedGatedMlpParams, LoopDType, QMatmulParams,
+    TargetConfig, create_secure_temp_dir, format_c_f32, fused_attention_params,
+    fused_gated_mlp_params, generate_code_with_config, lower_to_loop_ir,
+    parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args,
+    run_command_with_timeout, sanitize_ident, tensor_len, tensor_shape_dims, value_ident,
 };
 use crate::ir::{LoopModule, Module, Payload, Translator, ValueId};
 use anyhow::{Context, Result, bail};
@@ -152,32 +152,18 @@ pub(super) fn emit_c_qmatmul(
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
-    let packed = op
-        .attributes
-        .get("packed_rhs")
-        .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
-    let scale = match op.attributes.get("scale") {
-        Some(crate::ir::Attribute::Float(f)) => *f as f32,
-        _ => 1.0_f32,
-    };
-    let zp = match op.attributes.get("zero_point") {
-        Some(crate::ir::Attribute::Int(z)) => *z as i32,
-        _ => 0,
-    };
-    let (m, k, n) = matmul_dims_ex(module, inputs[0], inputs[1], packed);
+    let QMatmulParams {
+        m,
+        k,
+        n,
+        scale,
+        zp,
+        b_idx,
+        epilogue,
+    } = qmatmul_params(module, op, inputs[0], inputs[1]);
     let a = value_ident(module, inputs[0], names, counter);
     let w_q = value_ident(module, inputs[1], names, counter);
-    let b_idx = if packed {
-        format!("n * {k} + k")
-    } else {
-        format!("k * {n} + n")
-    };
     let sc_s = format_c_f32(scale);
-    let epilogue = op
-        .attributes
-        .get("epilogue")
-        .and_then(|a| a.as_str())
-        .unwrap_or("bias");
     let z_info = inputs.get(3).map(|&z_id| {
         let z_name = value_ident(module, z_id, names, counter);
         let z_len = tensor_len(module, z_id).max(1);

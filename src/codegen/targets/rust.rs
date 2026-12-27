@@ -6,13 +6,14 @@ use super::rust_composites::{
     emit_rust_layernorm, emit_rust_qmatmul, emit_rust_residual_rmsnorm,
 };
 use crate::codegen::{
-    DotGeneralPlan, GemmLoopOrder, Im2ColParams, MAX_INLINE_CONST_ELEMS, MatmulEpilogue,
-    MemoryPlan, STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig, broadcast_in_dim_index_expr,
-    build_function_memory_plan, build_memory_plan, compute_strides, conv2d_params,
-    dot_general_plan, estimate_module_output_capacity, format_rust_f32, im2col_params,
-    matmul_dims_ex, packed_rhs_index_expr, parse_matmul_epilogue, reduce_non_trailing_index_expr,
-    reverse_index_expr, sanitize_ident, scatter_update_kind, tensor_len, tensor_shape_dims,
-    value_ident, write_rust_f32,
+    ConcatenateInput, DotGeneralPlan, GemmLoopOrder, Im2ColParams, MAX_INLINE_CONST_ELEMS,
+    MatmulEpilogue, MemoryPlan, STACK_ARENA_MAX_ELEMS, SimdIsa, SlicePlan, TargetConfig,
+    broadcast_in_dim_index_expr, build_function_memory_plan, build_memory_plan, compute_strides,
+    concatenate_plan, conv2d_params, dot_general_plan, estimate_module_output_capacity,
+    format_rust_f32, im2col_params, matmul_dims_ex, packed_rhs_index_expr, parse_matmul_epilogue,
+    reduce_non_trailing_index_expr, reverse_index_expr, sanitize_ident, scatter_update_kind,
+    slice_plan, tensor_len, tensor_shape_dims, transpose_nd_index_expr, value_ident,
+    write_rust_f32,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -23,6 +24,73 @@ use std::fmt::Write;
 /// Standalone Rust Code Generator (`CodegenTarget::Rust`)
 pub fn emit_rust_module(module: &Module) -> Result<String> {
     emit_rust_module_with_config(module, &TargetConfig::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rust_rowwise_softmax(
+    module: &Module,
+    plan: &MemoryPlan,
+    input: ValueId,
+    res_val: ValueId,
+    res_len: usize,
+    log_softmax: bool,
+    names: &mut HashMap<ValueId, String>,
+    counter: &mut usize,
+    out: &mut String,
+) -> Result<()> {
+    let dims = module.values[res_val]
+        .ty
+        .as_tensor()
+        .map(tensor_shape_dims)
+        .unwrap_or_else(|| vec![1, res_len]);
+    let cols = *dims.last().unwrap_or(&res_len).max(&1);
+    let rows = (res_len / cols).max(1);
+    let src0 = r_idx(module, plan, input, &format!("r * {cols}"), names, counter);
+    let src = r_idx(
+        module,
+        plan,
+        input,
+        &format!("r * {cols} + c"),
+        names,
+        counter,
+    );
+    let dst = r_idx(
+        module,
+        plan,
+        res_val,
+        &format!("r * {cols} + c"),
+        names,
+        counter,
+    );
+    writeln!(out, "    for r in 0..{rows} {{")?;
+    writeln!(out, "        let mut max_v = {src0};")?;
+    writeln!(
+        out,
+        "        for c in 1..{cols} {{ max_v = max_v.max({src}); }}"
+    )?;
+    writeln!(out, "        let mut sum = 0.0_f32;")?;
+    if log_softmax {
+        writeln!(
+            out,
+            "        for c in 0..{cols} {{ sum += ({src} - max_v).exp(); }}"
+        )?;
+        writeln!(out, "        let lse = sum.ln();")?;
+        writeln!(
+            out,
+            "        for c in 0..{cols} {{ {dst} = ({src} - max_v) - lse; }}"
+        )?;
+    } else {
+        writeln!(out, "        for c in 0..{cols} {{")?;
+        writeln!(out, "            let e = ({src} - max_v).exp();")?;
+        writeln!(out, "            {dst} = e;")?;
+        writeln!(out, "            sum += e;")?;
+        writeln!(out, "        }}")?;
+        writeln!(out, "        for c in 0..{cols} {{")?;
+        writeln!(out, "            {dst} /= sum;")?;
+        writeln!(out, "        }}")?;
+    }
+    writeln!(out, "    }}")?;
+    Ok(())
 }
 
 /// Standalone Rust Code Generator parameterized by `TargetConfig`.
@@ -661,20 +729,7 @@ fn emit_rust_hlo_op(
                 writeln!(out, "        }}")?;
                 writeln!(out, "    }}")?;
             } else if rank >= 2 && permutation.len() == rank && out_dims.len() == rank {
-                let mut in_strides = vec![1usize; rank];
-                let mut out_strides = vec![1usize; rank];
-                for d in (0..rank - 1).rev() {
-                    in_strides[d] = in_strides[d + 1] * in_dims[d + 1].max(1);
-                    out_strides[d] = out_strides[d + 1] * out_dims[d + 1].max(1);
-                }
-                let mut terms = Vec::with_capacity(rank);
-                for (out_axis, &in_axis) in permutation.iter().enumerate() {
-                    let ost = out_strides[out_axis];
-                    let odim = out_dims[out_axis].max(1);
-                    let ist = in_strides.get(in_axis as usize).copied().unwrap_or(1);
-                    terms.push(format!("((i / {ost}) % {odim}) * {ist}"));
-                }
-                let idx_expr = terms.join(" + ");
+                let idx_expr = transpose_nd_index_expr(&in_dims, &out_dims, &permutation);
                 let src = r_idx(module, plan, operand, &idx_expr, names, counter);
                 let dst = r_idx(module, plan, res_val, "i", names, counter);
                 writeln!(out, "    for i in 0..{res_len} {{")?;
@@ -1322,53 +1377,9 @@ fn emit_rust_hlo_op(
                 writeln!(out, "        }}")?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_softmax" && !inputs.is_empty() {
-                let dims = module.values[res_val]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
-                let cols = *dims.last().unwrap_or(&res_len).max(&1);
-                let rows = (res_len / cols).max(1);
-                let src0 = r_idx(
-                    module,
-                    plan,
-                    inputs[0],
-                    &format!("r * {cols}"),
-                    names,
-                    counter,
-                );
-                let src = r_idx(
-                    module,
-                    plan,
-                    inputs[0],
-                    &format!("r * {cols} + c"),
-                    names,
-                    counter,
-                );
-                let dst = r_idx(
-                    module,
-                    plan,
-                    res_val,
-                    &format!("r * {cols} + c"),
-                    names,
-                    counter,
-                );
-                writeln!(out, "    for r in 0..{rows} {{")?;
-                writeln!(out, "        let mut max_v = {src0};")?;
-                writeln!(
-                    out,
-                    "        for c in 1..{cols} {{ max_v = max_v.max({src}); }}"
+                emit_rust_rowwise_softmax(
+                    module, plan, inputs[0], res_val, res_len, false, names, counter, out,
                 )?;
-                writeln!(out, "        let mut sum = 0.0_f32;")?;
-                writeln!(out, "        for c in 0..{cols} {{")?;
-                writeln!(out, "            let e = ({src} - max_v).exp();")?;
-                writeln!(out, "            {dst} = e;")?;
-                writeln!(out, "            sum += e;")?;
-                writeln!(out, "        }}")?;
-                writeln!(out, "        for c in 0..{cols} {{")?;
-                writeln!(out, "            {dst} /= sum;")?;
-                writeln!(out, "        }}")?;
-                writeln!(out, "    }}")?;
             } else if name == "castforge.fused_rmsnorm" && !inputs.is_empty() {
                 let dims = module.values[res_val]
                     .ty
@@ -1570,54 +1581,9 @@ fn emit_rust_hlo_op(
                 writeln!(out, "        {dst} = acc;")?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_log_softmax" && !inputs.is_empty() {
-                let dims = module.values[res_val]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
-                let cols = *dims.last().unwrap_or(&res_len).max(&1);
-                let rows = (res_len / cols).max(1);
-                let src0 = r_idx(
-                    module,
-                    plan,
-                    inputs[0],
-                    &format!("r * {cols}"),
-                    names,
-                    counter,
-                );
-                let src = r_idx(
-                    module,
-                    plan,
-                    inputs[0],
-                    &format!("r * {cols} + c"),
-                    names,
-                    counter,
-                );
-                let dst = r_idx(
-                    module,
-                    plan,
-                    res_val,
-                    &format!("r * {cols} + c"),
-                    names,
-                    counter,
-                );
-                writeln!(out, "    for r in 0..{rows} {{")?;
-                writeln!(out, "        let mut max_v = {src0};")?;
-                writeln!(
-                    out,
-                    "        for c in 1..{cols} {{ max_v = max_v.max({src}); }}"
+                emit_rust_rowwise_softmax(
+                    module, plan, inputs[0], res_val, res_len, true, names, counter, out,
                 )?;
-                writeln!(out, "        let mut sum = 0.0_f32;")?;
-                writeln!(
-                    out,
-                    "        for c in 0..{cols} {{ sum += ({src} - max_v).exp(); }}"
-                )?;
-                writeln!(out, "        let lse = sum.ln();")?;
-                writeln!(
-                    out,
-                    "        for c in 0..{cols} {{ {dst} = ({src} - max_v) - lse; }}"
-                )?;
-                writeln!(out, "    }}")?;
             } else if name == "castforge.im2col" && !inputs.is_empty() {
                 let Im2ColParams {
                     n,
@@ -1904,24 +1870,16 @@ fn emit_rust_hlo_op(
             start_indices,
             strides,
             ..
-        } => {
-            let in_dims = module.values[operand]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![tensor_len(module, operand).max(1)]);
-            let out_dims = module.values[res_val]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
-            if in_dims.len() == 2 && out_dims.len() == 2 {
-                let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
-                let s1 = (*start_indices.get(1).unwrap_or(&0)).max(0) as usize;
-                let st0 = (*strides.first().unwrap_or(&1)).max(1) as usize;
-                let st1 = (*strides.get(1).unwrap_or(&1)).max(1) as usize;
-                let in_c = in_dims[1].max(1);
-                let (out_r, out_c) = (out_dims[0], out_dims[1]);
+        } => match slice_plan(module, operand, res_val, res_len, &start_indices, &strides) {
+            SlicePlan::TwoD {
+                s0,
+                s1,
+                st0,
+                st1,
+                in_c,
+                out_r,
+                out_c,
+            } => {
                 let src = r_idx(
                     module,
                     plan,
@@ -1941,22 +1899,20 @@ fn emit_rust_hlo_op(
                 writeln!(out, "    for r in 0..{out_r} {{")?;
                 writeln!(out, "        for c in 0..{out_c} {{ {dst} = {src}; }}")?;
                 writeln!(out, "    }}")?;
-            } else {
-                let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
-                let st0 = (*strides.first().unwrap_or(&1)).max(1) as usize;
-                let in_len = tensor_len(module, operand).max(1);
+            }
+            SlicePlan::OneD { x_len, s0, st0 } => {
                 let src = r_idx(
                     module,
                     plan,
                     operand,
-                    &format!("({s0} + i * {st0}) % {in_len}"),
+                    &format!("({s0} + i * {st0}) % {x_len}"),
                     names,
                     counter,
                 );
                 let dst = r_idx(module, plan, res_val, "i", names, counter);
                 writeln!(out, "    for i in 0..{res_len} {{ {dst} = {src}; }}")?;
             }
-        }
+        },
         StableHloOp::DynamicSlice {
             operand,
             start_indices,
@@ -2055,24 +2011,15 @@ fn emit_rust_hlo_op(
         StableHloOp::Concatenate {
             inputs, dimension, ..
         } => {
-            let out_dims = module.values[res_val]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
-            let dim = (dimension.max(0) as usize).min(out_dims.len().saturating_sub(1));
-            let outer: usize = out_dims.iter().take(dim).product::<usize>().max(1);
-            let out_cat_stride: usize = out_dims.iter().skip(dim).product::<usize>().max(1);
-            let inner: usize = out_dims.iter().skip(dim + 1).product::<usize>().max(1);
-            let mut cat_offset = 0usize;
-            for &inp in &inputs {
-                let in_dims = module.values[inp]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![tensor_len(module, inp)]);
-                let in_cat = (*in_dims.get(dim).unwrap_or(&1)).max(1);
-                let chunk = in_cat * inner;
+            let cat_plan = concatenate_plan(module, &inputs, res_val, res_len, dimension);
+            let outer = cat_plan.outer;
+            let out_cat_stride = cat_plan.out_cat_stride;
+            for ConcatenateInput {
+                value: inp,
+                chunk,
+                cat_offset,
+            } in cat_plan.inputs
+            {
                 let src = r_idx(
                     module,
                     plan,
@@ -2092,7 +2039,6 @@ fn emit_rust_hlo_op(
                 writeln!(out, "    for o in 0..{outer} {{")?;
                 writeln!(out, "        for c in 0..{chunk} {{ {dst} = {src}; }}")?;
                 writeln!(out, "    }}")?;
-                cat_offset += chunk;
             }
         }
         StableHloOp::Convolution { lhs, rhs, .. } => {

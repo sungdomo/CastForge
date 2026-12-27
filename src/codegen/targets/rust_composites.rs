@@ -6,9 +6,9 @@ use crate::codegen::targets::loop_emit::{
     estimate_loop_module_output_capacity, target_type_name, target_zero_lit,
 };
 use crate::codegen::{
-    FusedAttentionParams, FusedGatedMlpParams, LoopDType, LoopModule, MemoryPlan, format_rust_f32,
-    fused_attention_params, fused_gated_mlp_params, matmul_dims_ex, parse_fused_loop_chain_steps,
-    resolve_fused_loop_args, tensor_len, tensor_shape_dims, write_rust_f32,
+    FusedAttentionParams, FusedGatedMlpParams, LoopDType, LoopModule, MemoryPlan, QMatmulParams,
+    format_rust_f32, fused_attention_params, fused_gated_mlp_params, parse_fused_loop_chain_steps,
+    qmatmul_params, resolve_fused_loop_args, tensor_len, tensor_shape_dims, write_rust_f32,
 };
 use crate::ir::{Module, ValueId};
 use anyhow::Result;
@@ -163,19 +163,15 @@ pub(super) fn emit_rust_qmatmul(
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
-    let packed = op
-        .attributes
-        .get("packed_rhs")
-        .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
-    let scale = match op.attributes.get("scale") {
-        Some(crate::ir::Attribute::Float(f)) => *f as f32,
-        _ => 1.0_f32,
-    };
-    let zp = match op.attributes.get("zero_point") {
-        Some(crate::ir::Attribute::Int(z)) => *z as i32,
-        _ => 0,
-    };
-    let (m, k, n) = matmul_dims_ex(module, inputs[0], inputs[1], packed);
+    let QMatmulParams {
+        m,
+        k,
+        n,
+        scale,
+        zp,
+        b_idx,
+        epilogue,
+    } = qmatmul_params(module, op, inputs[0], inputs[1]);
     let a = r_idx(
         module,
         plan,
@@ -184,19 +180,9 @@ pub(super) fn emit_rust_qmatmul(
         names,
         counter,
     );
-    let b_idx = if packed {
-        format!("n * {k} + k")
-    } else {
-        format!("k * {n} + n")
-    };
     let w_q = r_idx(module, plan, inputs[1], &b_idx, names, counter);
     let dst = r_idx(module, plan, res_val, "idx", names, counter);
     let sc_s = format_rust_f32(scale);
-    let epilogue = op
-        .attributes
-        .get("epilogue")
-        .and_then(|a| a.as_str())
-        .unwrap_or("bias");
     let z_expr = inputs.get(3).map(|&z_id| {
         let z_len = tensor_len(module, z_id).max(1);
         let z_idx_s = if z_len <= n {

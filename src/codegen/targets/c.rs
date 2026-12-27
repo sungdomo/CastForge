@@ -9,13 +9,13 @@ use super::c_composites::{
     emit_c_qmatmul, emit_c_residual_rmsnorm,
 };
 use crate::codegen::{
-    DotGeneralPlan, GemmLoopOrder, Im2ColParams, MAX_INLINE_CONST_ELEMS, MatmulEpilogue,
-    STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig, broadcast_in_dim_index_expr,
-    build_function_memory_plan, build_memory_plan, compute_strides, conv2d_params,
-    dot_general_plan, estimate_module_output_capacity, format_c_f32, im2col_params, matmul_dims_ex,
-    packed_rhs_index_expr, parse_matmul_epilogue, reduce_non_trailing_index_expr,
-    reverse_index_expr, sanitize_ident, scatter_update_kind, tensor_len, tensor_shape_dims,
-    value_ident, write_c_f32,
+    ConcatenateInput, DotGeneralPlan, GemmLoopOrder, Im2ColParams, MAX_INLINE_CONST_ELEMS,
+    MatmulEpilogue, STACK_ARENA_MAX_ELEMS, SimdIsa, SlicePlan, TargetConfig,
+    broadcast_in_dim_index_expr, build_function_memory_plan, build_memory_plan, compute_strides,
+    concatenate_plan, conv2d_params, dot_general_plan, estimate_module_output_capacity,
+    format_c_f32, im2col_params, matmul_dims_ex, packed_rhs_index_expr, parse_matmul_epilogue,
+    reduce_non_trailing_index_expr, reverse_index_expr, sanitize_ident, scatter_update_kind,
+    slice_plan, tensor_len, tensor_shape_dims, transpose_nd_index_expr, value_ident, write_c_f32,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -45,6 +45,31 @@ fn ensure_i32_attr_range(op_name: &str, key: &str, val: i64, min: i64) -> Result
             i32::MAX
         );
     }
+    Ok(())
+}
+
+fn validate_dot_general_extents(
+    batch_count: Option<usize>,
+    m: usize,
+    k: usize,
+    n: usize,
+    res_len: usize,
+) -> Result<()> {
+    if let Some(bc) = batch_count {
+        ensure_i32_extent("stablehlo.dot_general", "batch_count", bc)?;
+    }
+    ensure_i32_extent("stablehlo.dot_general", "m", m)?;
+    ensure_i32_extent("stablehlo.dot_general", "k", k)?;
+    ensure_i32_extent("stablehlo.dot_general", "n", n)?;
+    let mk = m
+        .checked_mul(k)
+        .ok_or_else(|| anyhow!("stablehlo.dot_general: m * k overflow"))?;
+    let kn = k
+        .checked_mul(n)
+        .ok_or_else(|| anyhow!("stablehlo.dot_general: k * n overflow"))?;
+    ensure_i32_extent("stablehlo.dot_general", "lhs extent", mk)?;
+    ensure_i32_extent("stablehlo.dot_general", "rhs extent", kn)?;
+    ensure_i32_extent("stablehlo.dot_general", "out extent", res_len)?;
     Ok(())
 }
 
@@ -856,20 +881,7 @@ fn emit_c_hlo_op(
                 )?;
                 writeln!(out, "    }}")?;
             } else if rank >= 2 && permutation.len() == rank && out_dims.len() == rank {
-                let mut in_strides = vec![1usize; rank];
-                let mut out_strides = vec![1usize; rank];
-                for d in (0..rank - 1).rev() {
-                    in_strides[d] = in_strides[d + 1] * in_dims[d + 1].max(1);
-                    out_strides[d] = out_strides[d + 1] * out_dims[d + 1].max(1);
-                }
-                let mut terms = Vec::with_capacity(rank);
-                for (out_axis, &in_axis) in permutation.iter().enumerate() {
-                    let ost = out_strides[out_axis];
-                    let odim = out_dims[out_axis].max(1);
-                    let ist = in_strides.get(in_axis as usize).copied().unwrap_or(1);
-                    terms.push(format!("((i / {ost}) % {odim}) * {ist}"));
-                }
-                let idx_expr = terms.join(" + ");
+                let idx_expr = transpose_nd_index_expr(&in_dims, &out_dims, &permutation);
                 writeln!(
                     out,
                     "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {x}[{idx_expr}];"
@@ -987,19 +999,7 @@ fn emit_c_hlo_op(
                     b_idx,
                     c_bs,
                 } => {
-                    ensure_i32_extent("stablehlo.dot_general", "batch_count", batch_count)?;
-                    ensure_i32_extent("stablehlo.dot_general", "m", m)?;
-                    ensure_i32_extent("stablehlo.dot_general", "k", k)?;
-                    ensure_i32_extent("stablehlo.dot_general", "n", n)?;
-                    let mk = m
-                        .checked_mul(k)
-                        .ok_or_else(|| anyhow!("stablehlo.dot_general: m * k overflow"))?;
-                    let kn = k
-                        .checked_mul(n)
-                        .ok_or_else(|| anyhow!("stablehlo.dot_general: k * n overflow"))?;
-                    ensure_i32_extent("stablehlo.dot_general", "lhs extent", mk)?;
-                    ensure_i32_extent("stablehlo.dot_general", "rhs extent", kn)?;
-                    ensure_i32_extent("stablehlo.dot_general", "out extent", res_len)?;
+                    validate_dot_general_extents(Some(batch_count), m, k, n, res_len)?;
                     writeln!(
                         out,
                         "    for (int batch = 0; batch < {batch_count}; ++batch) {{"
@@ -1028,18 +1028,7 @@ fn emit_c_hlo_op(
                     b_idx,
                     ..
                 } => {
-                    ensure_i32_extent("stablehlo.dot_general", "m", m)?;
-                    ensure_i32_extent("stablehlo.dot_general", "k", k)?;
-                    ensure_i32_extent("stablehlo.dot_general", "n", n)?;
-                    let mk = m
-                        .checked_mul(k)
-                        .ok_or_else(|| anyhow!("stablehlo.dot_general: m * k overflow"))?;
-                    let kn = k
-                        .checked_mul(n)
-                        .ok_or_else(|| anyhow!("stablehlo.dot_general: k * n overflow"))?;
-                    ensure_i32_extent("stablehlo.dot_general", "lhs extent", mk)?;
-                    ensure_i32_extent("stablehlo.dot_general", "rhs extent", kn)?;
-                    ensure_i32_extent("stablehlo.dot_general", "out extent", res_len)?;
+                    validate_dot_general_extents(None, m, k, n, res_len)?;
                     writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                     writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
                     writeln!(out, "            float acc = 0.0f;")?;
@@ -1060,18 +1049,7 @@ fn emit_c_hlo_op(
                     packed,
                     b_idx,
                 } => {
-                    ensure_i32_extent("stablehlo.dot_general", "m", m)?;
-                    ensure_i32_extent("stablehlo.dot_general", "k", k)?;
-                    ensure_i32_extent("stablehlo.dot_general", "n", n)?;
-                    let mk = m
-                        .checked_mul(k)
-                        .ok_or_else(|| anyhow!("stablehlo.dot_general: m * k overflow"))?;
-                    let kn = k
-                        .checked_mul(n)
-                        .ok_or_else(|| anyhow!("stablehlo.dot_general: k * n overflow"))?;
-                    ensure_i32_extent("stablehlo.dot_general", "lhs extent", mk)?;
-                    ensure_i32_extent("stablehlo.dot_general", "rhs extent", kn)?;
-                    ensure_i32_extent("stablehlo.dot_general", "out extent", res_len)?;
+                    validate_dot_general_extents(None, m, k, n, res_len)?;
                     if config.l2_tile_size > 0 {
                         let l2 = config.l2_tile_size;
                         let l1 = config.tile_m.max(1);
@@ -2040,40 +2018,39 @@ fn emit_c_hlo_op(
                 tensor_len(module, operand),
             )?;
             ensure_i32_extent("stablehlo.slice", "output extent", res_len)?;
-            let in_dims = module.values[operand]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![tensor_len(module, operand).max(1)]);
-            let out_dims = module.values[op.results[0]]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
-            if in_dims.len() == 2 && out_dims.len() == 2 {
-                let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
-                let s1 = (*start_indices.get(1).unwrap_or(&0)).max(0) as usize;
-                let st0 = (*strides.first().unwrap_or(&1)).max(1) as usize;
-                let st1 = (*strides.get(1).unwrap_or(&1)).max(1) as usize;
-                let in_c = in_dims[1].max(1);
-                let (out_r, out_c) = (out_dims[0], out_dims[1]);
-                writeln!(out, "    for (int r = 0; r < {out_r}; ++r) {{")?;
-                writeln!(
-                    out,
-                    "        for (int c = 0; c < {out_c}; ++c) \
-                     {res_name}[r * {out_c} + c] = \
-                     {x}[({s0} + r * {st0}) * {in_c} + ({s1} + c * {st1})];"
-                )?;
-                writeln!(out, "    }}")?;
-            } else {
-                let x_len = tensor_len(module, operand).max(1);
-                let s0 = start_indices.first().copied().unwrap_or(0).max(0) as usize;
-                let st0 = (strides.first().copied().unwrap_or(1) as usize).max(1);
-                writeln!(
-                    out,
-                    "    for (int i = 0; i < {res_len}; ++i) \
-                     {res_name}[i] = {x}[({s0} + i * {st0}) % {x_len}];"
-                )?;
+            match slice_plan(
+                module,
+                operand,
+                op.results[0],
+                res_len,
+                &start_indices,
+                &strides,
+            ) {
+                SlicePlan::TwoD {
+                    s0,
+                    s1,
+                    st0,
+                    st1,
+                    in_c,
+                    out_r,
+                    out_c,
+                } => {
+                    writeln!(out, "    for (int r = 0; r < {out_r}; ++r) {{")?;
+                    writeln!(
+                        out,
+                        "        for (int c = 0; c < {out_c}; ++c) \
+                         {res_name}[r * {out_c} + c] = \
+                         {x}[({s0} + r * {st0}) * {in_c} + ({s1} + c * {st1})];"
+                    )?;
+                    writeln!(out, "    }}")?;
+                }
+                SlicePlan::OneD { x_len, s0, st0 } => {
+                    writeln!(
+                        out,
+                        "    for (int i = 0; i < {res_len}; ++i) \
+                         {res_name}[i] = {x}[({s0} + i * {st0}) % {x_len}];"
+                    )?;
+                }
             }
         }
         StableHloOp::DynamicSlice {
@@ -2203,26 +2180,17 @@ fn emit_c_hlo_op(
         StableHloOp::Concatenate {
             inputs, dimension, ..
         } => {
-            let out_dims = module.values[op.results[0]]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
             ensure_i32_extent("stablehlo.concatenate", "result extent", res_len)?;
-            let dim = (dimension.max(0) as usize).min(out_dims.len().saturating_sub(1));
-            let outer: usize = out_dims.iter().take(dim).product::<usize>().max(1);
-            let out_cat_stride: usize = out_dims.iter().skip(dim).product::<usize>().max(1);
-            let inner: usize = out_dims.iter().skip(dim + 1).product::<usize>().max(1);
-            let mut cat_offset = 0usize;
-            for &inp in &inputs {
+            let cat_plan = concatenate_plan(module, &inputs, op.results[0], res_len, dimension);
+            let outer = cat_plan.outer;
+            let out_cat_stride = cat_plan.out_cat_stride;
+            for ConcatenateInput {
+                value: inp,
+                chunk,
+                cat_offset,
+            } in cat_plan.inputs
+            {
                 let a = value_ident(module, inp, names, counter);
-                let in_dims = module.values[inp]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![tensor_len(module, inp).max(1)]);
-                let in_cat = (*in_dims.get(dim).unwrap_or(&1)).max(1);
-                let chunk = in_cat * inner;
                 writeln!(out, "    for (int o = 0; o < {outer}; ++o) {{")?;
                 writeln!(
                     out,
@@ -2230,7 +2198,6 @@ fn emit_c_hlo_op(
                      {res_name}[o * {out_cat_stride} + {cat_offset} + c] = {a}[o * {chunk} + c];"
                 )?;
                 writeln!(out, "    }}")?;
-                cat_offset += chunk;
             }
         }
         StableHloOp::Convolution {

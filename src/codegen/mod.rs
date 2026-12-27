@@ -62,11 +62,12 @@ pub use memory_plan::{
     compute_block_liveness, compute_module_liveness,
 };
 pub(crate) use op_helpers::{
-    DotGeneralPlan, FusedAttentionParams, FusedGatedMlpParams, FusedLoopArg, Im2ColParams,
-    MatmulEpilogue, broadcast_in_dim_index_expr, dot_general_plan, fused_attention_params,
-    fused_gated_mlp_params, im2col_params, packed_rhs_index_expr, parse_fused_loop_chain_steps,
-    parse_matmul_epilogue, reduce_non_trailing_index_expr, resolve_fused_loop_args,
-    reverse_index_expr,
+    ConcatenateInput, DotGeneralPlan, FusedAttentionParams, FusedGatedMlpParams, FusedLoopArg,
+    Im2ColParams, MatmulEpilogue, QMatmulParams, SlicePlan, broadcast_in_dim_index_expr,
+    concatenate_plan, dot_general_plan, fused_attention_params, fused_gated_mlp_params,
+    im2col_params, packed_rhs_index_expr, parse_fused_loop_chain_steps, parse_matmul_epilogue,
+    qmatmul_params, reduce_non_trailing_index_expr, resolve_fused_loop_args, reverse_index_expr,
+    slice_plan, transpose_nd_index_expr,
 };
 pub use targets::{
     CHeaderTranslator, SharedLibTranslator, compile_shared_lib, emit_c_from_loop_ir, emit_c_header,

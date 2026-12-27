@@ -4,10 +4,10 @@ use crate::codegen::targets::loop_emit::{
     LoopDialect, emit_wgsl_loop_stmt, estimate_loop_module_output_capacity, target_type_name,
 };
 use crate::codegen::{
-    LoopModule, MAX_INLINE_CONST_ELEMS, TargetConfig, build_memory_plan,
-    estimate_module_output_capacity, format_wgsl_f32, matmul_dims_ex, parse_fused_loop_chain_steps,
-    resolve_fused_loop_args, sanitize_ident, tensor_len, tensor_shape_dims, value_ident,
-    write_wgsl_f32,
+    ConcatenateInput, LoopModule, MAX_INLINE_CONST_ELEMS, SlicePlan, TargetConfig,
+    build_memory_plan, concatenate_plan, estimate_module_output_capacity, format_wgsl_f32,
+    matmul_dims_ex, parse_fused_loop_chain_steps, resolve_fused_loop_args, sanitize_ident,
+    slice_plan, tensor_len, tensor_shape_dims, value_ident, write_wgsl_f32,
 };
 use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -537,44 +537,36 @@ fn emit_wgsl_op_stmt(
                 ..
             } => {
                 let x = value_ident(module, operand, names, counter);
-                let in_dims = module.values[operand]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![tensor_len(module, operand).max(1)]);
-                let out_dims = module.values[res_val]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![res_len]);
-                if in_dims.len() == 2 && out_dims.len() == 2 {
-                    let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
-                    let s1 = (*start_indices.get(1).unwrap_or(&0)).max(0) as usize;
-                    let st0 = (*strides.first().unwrap_or(&1)).max(1) as usize;
-                    let st1 = (*strides.get(1).unwrap_or(&1)).max(1) as usize;
-                    let in_c = in_dims[1].max(1);
-                    let (out_r, out_c) = (out_dims[0], out_dims[1]);
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var r = 0u; r < {out_r}u; r = r + 1u) {{")?;
-                    writeln!(out, "        for (var c = 0u; c < {out_c}u; c = c + 1u) {{")?;
-                    writeln!(
-                        out,
-                        "            {res_name}[r * {out_c}u + c] = \
+                match slice_plan(module, operand, res_val, res_len, &start_indices, &strides) {
+                    SlicePlan::TwoD {
+                        s0,
+                        s1,
+                        st0,
+                        st1,
+                        in_c,
+                        out_r,
+                        out_c,
+                    } => {
+                        writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                        writeln!(out, "    for (var r = 0u; r < {out_r}u; r = r + 1u) {{")?;
+                        writeln!(out, "        for (var c = 0u; c < {out_c}u; c = c + 1u) {{")?;
+                        writeln!(
+                            out,
+                            "            {res_name}[r * {out_c}u + c] = \
                              {x}[({s0}u + r * {st0}u) * {in_c}u + ({s1}u + c * {st1}u)];"
-                    )?;
-                    writeln!(out, "        }}")?;
-                    writeln!(out, "    }}")?;
-                } else {
-                    let x_len = tensor_len(module, operand).max(1);
-                    let s0 = (*start_indices.first().unwrap_or(&0)).max(0) as usize;
-                    let st0 = (*strides.first().unwrap_or(&1)).max(1) as usize;
-                    writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                    writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                    writeln!(
-                        out,
-                        "        {res_name}[i] = {x}[({s0}u + i * {st0}u) % {x_len}u];"
-                    )?;
-                    writeln!(out, "    }}")?;
+                        )?;
+                        writeln!(out, "        }}")?;
+                        writeln!(out, "    }}")?;
+                    }
+                    SlicePlan::OneD { x_len, s0, st0 } => {
+                        writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                        writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                        writeln!(
+                            out,
+                            "        {res_name}[i] = {x}[({s0}u + i * {st0}u) % {x_len}u];"
+                        )?;
+                        writeln!(out, "    }}")?;
+                    }
                 }
             }
             StableHloOp::BroadcastInDim { operand, .. }
@@ -590,26 +582,17 @@ fn emit_wgsl_op_stmt(
             StableHloOp::Concatenate {
                 inputs, dimension, ..
             } => {
-                let out_dims = module.values[res_val]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![res_len]);
-                let dim = (dimension.max(0) as usize).min(out_dims.len().saturating_sub(1));
-                let outer: usize = out_dims.iter().take(dim).product::<usize>().max(1);
-                let out_cat_stride: usize = out_dims.iter().skip(dim).product::<usize>().max(1);
-                let inner: usize = out_dims.iter().skip(dim + 1).product::<usize>().max(1);
+                let cat_plan = concatenate_plan(module, &inputs, res_val, res_len, dimension);
+                let outer = cat_plan.outer;
+                let out_cat_stride = cat_plan.out_cat_stride;
                 writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                let mut cat_offset = 0usize;
-                for &inp in &inputs {
+                for ConcatenateInput {
+                    value: inp,
+                    chunk,
+                    cat_offset,
+                } in cat_plan.inputs
+                {
                     let a = value_ident(module, inp, names, counter);
-                    let in_dims = module.values[inp]
-                        .ty
-                        .as_tensor()
-                        .map(tensor_shape_dims)
-                        .unwrap_or_else(|| vec![tensor_len(module, inp).max(1)]);
-                    let in_cat = (*in_dims.get(dim).unwrap_or(&1)).max(1);
-                    let chunk = in_cat * inner;
                     writeln!(out, "    for (var o = 0u; o < {outer}u; o = o + 1u) {{")?;
                     writeln!(out, "        for (var c = 0u; c < {chunk}u; c = c + 1u) {{")?;
                     writeln!(
@@ -619,7 +602,6 @@ fn emit_wgsl_op_stmt(
                     )?;
                     writeln!(out, "        }}")?;
                     writeln!(out, "    }}")?;
-                    cat_offset += chunk;
                 }
             }
             StableHloOp::Reduce {
