@@ -12,12 +12,12 @@ use crate::cli::{
 };
 use crate::codegen::{
     CodegenTarget, GemmLoopOrder, HardwareRoofline, JitBenchmarkOptions, ModuleCostReport,
-    OptimizeLoopIrPass, TargetConfig, TuningDatabase, analyze_module_cost_with_roofline,
-    apply_schedule_to_module, autotune_module, autotune_module_jit_with_fallback,
-    build_memory_plan, compare_output_tensors_with_tol, compile_shared_lib, compute_workload_hash,
-    emit_c_header, evaluate_function, evaluate_module, generate_code_with_config,
-    generate_synthetic_inputs, jit_execute_and_benchmark_with_options, lower_to_loop_ir,
-    tensor_len,
+    NativeCompileOptions, NativeEmitFormat, OptimizeLoopIrPass, TargetConfig, TuningDatabase,
+    analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
+    autotune_module_jit_with_fallback, build_memory_plan, compare_output_tensors_with_tol,
+    compile_native_artifact, compute_workload_hash, emit_c_header, evaluate_function,
+    evaluate_module, generate_code_with_config, generate_synthetic_inputs,
+    jit_execute_and_benchmark_with_options, lower_to_loop_ir, tensor_len,
 };
 use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
@@ -481,6 +481,12 @@ pub fn run() -> Result<()> {
             double_buffer,
             simd_isa,
             arch,
+            target_triple,
+            target_cpu,
+            target_features,
+            cc,
+            ar,
+            emit_format,
             strict_rewrites,
         } => {
             let src = read_input_text(input.as_ref())?;
@@ -602,7 +608,17 @@ pub fn run() -> Result<()> {
                     write_text_output(output.as_ref(), &loop_mod.to_string())?;
                 }
                 "lib" | "shared-lib" | "so" | "dylib" => {
-                    let bytes = compile_shared_lib(&module, &cfg)?;
+                    let parsed_format = NativeEmitFormat::try_parse(&emit_format)?;
+                    let native_opts = NativeCompileOptions {
+                        arch,
+                        target_triple,
+                        target_cpu,
+                        target_features,
+                        cc,
+                        ar,
+                        emit_format: parsed_format,
+                    };
+                    let bytes = compile_native_artifact(&module, &cfg, &native_opts)?;
                     write_binary_output(output.as_ref(), &bytes)?;
                 }
                 _ => {

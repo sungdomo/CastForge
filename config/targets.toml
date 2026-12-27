@@ -71,6 +71,8 @@ simd_lanes = 8
 default_tile = 32
 reg_tile = 2
 unroll_factor = 4
+default_target_triple = "x86_64-unknown-linux-gnu"
+cc_flags = ["-mavx2", "-mfma"]
 
 [[arch_profile]]
 arch = "x86_64-avx512"
@@ -82,6 +84,8 @@ simd_lanes = 16
 default_tile = 64
 reg_tile = 4
 unroll_factor = 4
+default_target_triple = "x86_64-unknown-linux-gnu"
+cc_flags = ["-mavx512f", "-mfma"]
 
 [[arch_profile]]
 arch = "aarch64-neon"
@@ -93,6 +97,8 @@ simd_lanes = 4
 default_tile = 32
 reg_tile = 2
 unroll_factor = 4
+default_target_triple = "aarch64-unknown-linux-gnu"
+cc_flags = ["-march=armv8-a+simd"]
 
 [[arch_profile]]
 arch = "aarch64-sve"
@@ -104,6 +110,8 @@ simd_lanes = 8
 default_tile = 32
 reg_tile = 4
 unroll_factor = 4
+default_target_triple = "aarch64-unknown-linux-gnu"
+cc_flags = ["-march=armv8.2-a+sve"]
 
 [[arch_profile]]
 arch = "apple-m-series"
@@ -170,6 +178,8 @@ simd_lanes = 8
 default_tile = 16
 reg_tile = 2
 unroll_factor = 4
+default_target_triple = "riscv64-unknown-linux-gnu"
+cc_flags = ["-march=rv64gcv"]
 
 [[arch_profile]]
 arch = "wasm32-simd128"
@@ -181,6 +191,8 @@ simd_lanes = 4
 default_tile = 16
 reg_tile = 2
 unroll_factor = 2
+default_target_triple = "wasm32-unknown-unknown"
+cc_flags = ["-msimd128"]
 
 [[translator]]
 stage = "parse-mlir"

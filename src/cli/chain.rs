@@ -2,8 +2,9 @@
 
 use crate::codegen::{
     AutotuneScheduleTranslator, CHeaderTranslator, CodegenTarget, CodegenTranslator, GemmLoopOrder,
-    HardwareRoofline, MemoryPlanTranslator, OptimizeLoopIrPass, OptimizeLoopIrTranslator,
-    RooflineReportTranslator, SharedLibTranslator, SimdIsa, TargetConfig, TensorToLoopTranslator,
+    HardwareRoofline, MemoryPlanTranslator, NativeCompileOptions, NativeEmitFormat,
+    OptimizeLoopIrPass, OptimizeLoopIrTranslator, RooflineReportTranslator, SharedLibTranslator,
+    SimdIsa, TargetConfig, TensorToLoopTranslator,
 };
 use crate::ir::viz::{IrDiffTranslator, SnapshotIrTranslator, VizFormat, VizTranslator};
 use crate::ir::{
@@ -365,9 +366,26 @@ pub fn build_translator_chain_with_weights(
             }
             "compile-lib" | "shared-lib" => {
                 let mut p = OptionParser::new(&name, &opts);
-                let config = parse_target_config_opts(&mut p)?;
+                let (config, arch) = parse_target_config_and_arch_opts(&mut p)?;
+                let target_triple = p.string_opt(&["target_triple", "triple"]);
+                let target_cpu = p.string_opt(&["target_cpu", "cpu"]);
+                let target_features = p.string_opt(&["target_features", "features"]);
+                let cc = p.string_opt(&["cc", "compiler"]);
+                let ar = p.string_opt(&["ar", "archiver"]);
+                let emit_format = p
+                    .parse_opt(&["emit_format", "format"], NativeEmitFormat::try_parse)?
+                    .unwrap_or_default();
                 p.finish()?;
-                chain.push(Box::new(SharedLibTranslator { config }));
+                let options = NativeCompileOptions {
+                    arch,
+                    target_triple,
+                    target_cpu,
+                    target_features,
+                    cc,
+                    ar,
+                    emit_format,
+                };
+                chain.push(Box::new(SharedLibTranslator { config, options }));
                 last_out = "bytes";
             }
             "autotune-schedule" => {
@@ -459,10 +477,18 @@ pub fn build_translator_chain_with_weights(
 
 /// Builds a [`TargetConfig`] from translator stage options (`arch`, `tile_size`, `unroll`, etc.).
 pub(crate) fn parse_target_config_opts(p: &mut OptionParser<'_>) -> Result<TargetConfig> {
-    let mut cfg = match p.string_opt(&["arch"]) {
-        Some(arch) => {
-            validate_arch_profile(&arch)?;
-            TargetConfig::for_arch(&arch)
+    Ok(parse_target_config_and_arch_opts(p)?.0)
+}
+
+/// Builds a [`TargetConfig`] and preserves the optional raw `arch` profile string.
+pub(crate) fn parse_target_config_and_arch_opts(
+    p: &mut OptionParser<'_>,
+) -> Result<(TargetConfig, Option<String>)> {
+    let arch = p.string_opt(&["arch"]);
+    let mut cfg = match arch.as_deref() {
+        Some(arch_name) => {
+            validate_arch_profile(arch_name)?;
+            TargetConfig::for_arch(arch_name)
         }
         None => TargetConfig::default(),
     };
@@ -513,7 +539,7 @@ pub(crate) fn parse_target_config_opts(p: &mut OptionParser<'_>) -> Result<Targe
         cfg.simd_isa = parsed;
         cfg.simd_width = parsed.default_lanes().max(1);
     }
-    Ok(cfg)
+    Ok((cfg, arch))
 }
 
 /// Builds a [`HardwareRoofline`] from translator stage options (`arch`, `peak_gflops`, etc.).
@@ -1107,5 +1133,69 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_codegen_cross_compile_cli_and_chain_options() {
+        let cli = Cli::try_parse_from([
+            "castforge",
+            "codegen",
+            "model.mlir",
+            "-t",
+            "lib",
+            "--arch",
+            "aarch64-neon",
+            "--target-triple",
+            "aarch64-linux-gnu",
+            "--target-cpu",
+            "cortex-a76",
+            "--target-features",
+            "+neon,-fp16",
+            "--cc",
+            "clang",
+            "--ar",
+            "llvm-ar",
+            "--emit-format",
+            "static",
+        ])
+        .expect("codegen cross-compile flags parse cleanly");
+        if let Commands::Codegen {
+            target,
+            arch,
+            target_triple,
+            target_cpu,
+            target_features,
+            cc,
+            ar,
+            emit_format,
+            ..
+        } = cli.command
+        {
+            assert_eq!(target, "lib");
+            assert_eq!(arch.as_deref(), Some("aarch64-neon"));
+            assert_eq!(target_triple.as_deref(), Some("aarch64-linux-gnu"));
+            assert_eq!(target_cpu.as_deref(), Some("cortex-a76"));
+            assert_eq!(target_features.as_deref(), Some("+neon,-fp16"));
+            assert_eq!(cc.as_deref(), Some("clang"));
+            assert_eq!(ar.as_deref(), Some("llvm-ar"));
+            assert_eq!(emit_format, "static");
+        } else {
+            panic!("expected Commands::Codegen");
+        }
+
+        let reg = PassRegistry::with_builtin_passes();
+        let (chain, first_in, last_out) = build_translator_chain(
+            &reg,
+            "compile-lib(arch=x86_64-avx2,target_triple=x86_64-unknown-linux-gnu,\
+             target_cpu=skylake,target_features=\"+avx2,+fma\",cc=clang,ar=llvm-ar,\
+             emit_format=static)",
+        )
+        .expect("compile-lib chain options parse cleanly");
+        assert_eq!(first_in, "text");
+        assert_eq!(last_out, "bytes");
+        assert_eq!(chain.describe_stages().len(), 2);
+
+        assert!(build_translator_chain(&reg, "compile-lib(emit_format=bogus)").is_err());
+        assert!(build_translator_chain(&reg, "compile-lib(unknown_key=1)").is_err());
     }
 }

@@ -2,13 +2,14 @@
 //! C99 backend.
 
 use super::c::c_idx;
+use crate::codegen::config::target_catalog;
 use crate::codegen::targets::loop_emit::{
     LoopDialect, emit_c_family_loop_stmt, emit_half_conversion_helpers,
     estimate_loop_module_output_capacity, stmts_use_dense_const_fill, stmts_use_heap_alloc,
     target_type_name,
 };
 use crate::codegen::{
-    CodegenTarget, FusedAttentionParams, FusedGatedMlpParams, LoopDType, QMatmulParams,
+    CodegenTarget, FusedAttentionParams, FusedGatedMlpParams, LoopDType, QMatmulParams, SimdIsa,
     TargetConfig, create_secure_temp_dir, format_c_f32, fused_attention_params,
     fused_gated_mlp_params, generate_code_with_config, lower_to_loop_ir,
     parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args,
@@ -19,6 +20,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -451,8 +453,449 @@ pub fn emit_c_header(module: &Module) -> Result<String> {
     Ok(out)
 }
 
-/// Compiles `module` into a native shared library (`.so`) byte vector.
-pub fn compile_shared_lib(module: &Module, config: &TargetConfig) -> Result<Vec<u8>> {
+/// Output binary format emitted by the native C compilation driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NativeEmitFormat {
+    /// Dynamically linked shared library (`.so` / `.dylib`), compiled with `-shared -fPIC`.
+    #[default]
+    Shared,
+    /// Relocatable object file (`.o`), compiled with `-c -fPIC` without linking.
+    Object,
+    /// Static archive (`.a`), compiled with `-c -fPIC` and archived with `ar rcs`.
+    Static,
+}
+
+impl NativeEmitFormat {
+    /// Strictly parses an emit-format name (`"shared"`, `"object"`, or `"static"`).
+    pub fn try_parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shared" | "so" | "dylib" | "shared-lib" | "cdylib" => Ok(Self::Shared),
+            "object" | "obj" | "o" => Ok(Self::Object),
+            "static" | "archive" | "a" | "staticlib" => Ok(Self::Static),
+            other => {
+                let suggestions =
+                    crate::suggest::closest_matches(other, ["shared", "object", "static"], 3);
+                let hint = crate::suggest::format_did_you_mean(&suggestions);
+                bail!(
+                    "Unknown native emit format `{other}` \
+                     (expected: shared, object, or static).{hint}"
+                );
+            }
+        }
+    }
+
+    /// Returns the canonical lowercase emit-format name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Object => "object",
+            Self::Static => "static",
+        }
+    }
+}
+
+/// Cross-compilation and artifact emission options for the native C compiler driver.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NativeCompileOptions {
+    /// Optional architecture profile name (e.g. `"x86_64-avx2"`, `"aarch64-neon"`).
+    pub arch: Option<String>,
+    /// Optional LLVM/GCC target triple (e.g. `"aarch64-linux-gnu"`).
+    pub target_triple: Option<String>,
+    /// Optional target CPU name (e.g. `"skylake"`, `"cortex-a76"`).
+    pub target_cpu: Option<String>,
+    /// Optional comma-separated target features (e.g. `"+avx2,+fma"`, `"-avx512f"`).
+    pub target_features: Option<String>,
+    /// Optional C compiler executable override (defaults to `"cc"`).
+    pub cc: Option<String>,
+    /// Optional archiver executable override for `--emit-format static`.
+    pub ar: Option<String>,
+    /// Output binary format (`shared`, `object`, or `static`).
+    pub emit_format: NativeEmitFormat,
+}
+
+/// Resolved compiler and archiver invocation plan produced by [`plan_native_compile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NativeCompilePlan {
+    pub cc: String,
+    pub cc_args: Vec<String>,
+    pub link_libs: Vec<String>,
+    pub ar: Option<String>,
+    pub emit_format: NativeEmitFormat,
+}
+
+fn normalize_arch_name(arch: &str) -> &str {
+    match arch {
+        "amd64" => "x86_64",
+        "arm64" => "aarch64",
+        "i386" | "i686" => "x86",
+        other => other,
+    }
+}
+
+fn arch_from_triple(triple: &str) -> Option<&str> {
+    triple
+        .split('-')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_arch_name)
+}
+
+fn arch_from_simd_isa(isa: SimdIsa) -> Option<&'static str> {
+    match isa {
+        SimdIsa::Avx2 | SimdIsa::Avx512 => Some("x86_64"),
+        SimdIsa::Neon | SimdIsa::Sve => Some("aarch64"),
+        SimdIsa::Rvv => Some("riscv64"),
+        SimdIsa::WasmSimd128 => Some("wasm32"),
+        SimdIsa::Scalar => None,
+    }
+}
+
+fn portable_flags_for_simd_isa(isa: SimdIsa) -> &'static [&'static str] {
+    match isa {
+        SimdIsa::Avx2 => &["-mavx2", "-mfma"],
+        SimdIsa::Avx512 => &["-mavx512f", "-mfma"],
+        SimdIsa::Neon => &["-march=armv8-a+simd"],
+        SimdIsa::Sve => &["-march=armv8.2-a+sve"],
+        SimdIsa::Rvv => &["-march=rv64gcv"],
+        SimdIsa::WasmSimd128 => &["-msimd128"],
+        SimdIsa::Scalar => &[],
+    }
+}
+
+fn default_triple_for_arch(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" => Some("x86_64-unknown-linux-gnu"),
+        "aarch64" => Some("aarch64-unknown-linux-gnu"),
+        "riscv64" => Some("riscv64-unknown-linux-gnu"),
+        "wasm32" => Some("wasm32-unknown-unknown"),
+        _ => None,
+    }
+}
+
+fn suggested_cross_cc(arch: &str) -> &'static str {
+    match arch {
+        "aarch64" => "aarch64-linux-gnu-gcc",
+        "riscv64" => "riscv64-linux-gnu-gcc",
+        "x86_64" => "x86_64-linux-gnu-gcc",
+        "wasm32" => "clang",
+        _ => "<target>-gcc",
+    }
+}
+
+fn is_clang_driver(cc: &str) -> bool {
+    let base = Path::new(cc)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(cc)
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    stem == "clang"
+        || stem.starts_with("clang-")
+        || stem.starts_with("clang++")
+        || stem.ends_with("-clang")
+        || stem.contains("-clang-")
+        || stem == "emcc"
+}
+
+fn is_default_host_cc(cc: &str, explicit_cc: Option<&str>) -> bool {
+    explicit_cc.is_none() || cc == "cc"
+}
+
+fn resolve_archiver(options: &NativeCompileOptions, cc: &str) -> String {
+    if let Some(ar) = options
+        .ar
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ar.to_string();
+    }
+    let cc_path = Path::new(cc);
+    if let Some(file_name) = cc_path.file_name().and_then(|s| s.to_str()) {
+        let lower = file_name.to_ascii_lowercase();
+        let trimmed = lower.strip_suffix(".exe").unwrap_or(&lower);
+        let prefix = trimmed
+            .rfind("-gcc")
+            .or_else(|| trimmed.rfind("-clang"))
+            .or_else(|| trimmed.rfind("-cc"))
+            .map(|idx| &file_name[..idx]);
+        if let Some(p) = prefix
+            && p.contains('-')
+        {
+            let ar_name = format!("{p}-ar");
+            if let Some(parent) = cc_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                return parent.join(ar_name).to_string_lossy().into_owned();
+            }
+            return ar_name;
+        }
+    }
+    "ar".to_string()
+}
+
+fn map_aarch64_feature(feat: &str) -> &str {
+    match feat {
+        "neon" => "simd",
+        other => other,
+    }
+}
+
+fn translate_target_features(
+    features: &str,
+    target_arch: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let mut march_mods = Vec::new();
+    let mut extra_flags = Vec::new();
+    let is_aarch64 = target_arch == Some("aarch64");
+    for raw in features.split([',', ';']) {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.starts_with("-m") {
+            extra_flags.push(tok.to_string());
+        } else if is_aarch64 {
+            if let Some(feat) = tok.strip_prefix('+') {
+                if !feat.is_empty() {
+                    march_mods.push(format!("+{}", map_aarch64_feature(feat)));
+                }
+            } else if let Some(feat) = tok.strip_prefix('-') {
+                if !feat.is_empty() {
+                    march_mods.push(format!("+no{}", map_aarch64_feature(feat)));
+                }
+            } else {
+                march_mods.push(format!("+{}", map_aarch64_feature(tok)));
+            }
+        } else if let Some(feat) = tok.strip_prefix('+') {
+            if !feat.is_empty() {
+                extra_flags.push(format!("-m{feat}"));
+            }
+        } else if let Some(feat) = tok.strip_prefix('-') {
+            if !feat.is_empty() {
+                extra_flags.push(format!("-mno-{feat}"));
+            }
+        } else {
+            extra_flags.push(format!("-m{tok}"));
+        }
+    }
+    (march_mods, extra_flags)
+}
+
+fn cc_matches_target_triple(cc: &str, triple: &str) -> bool {
+    let stem = Path::new(cc)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(cc)
+        .to_ascii_lowercase();
+    let triple_lower = triple.to_ascii_lowercase();
+    if stem.starts_with(&format!("{triple_lower}-")) {
+        return true;
+    }
+    if let Some(arch) = arch_from_triple(&triple_lower) {
+        return stem.starts_with(&format!("{arch}-"));
+    }
+    false
+}
+
+fn push_unique(flags: &mut Vec<String>, flag: String) {
+    if !flags.contains(&flag) {
+        flags.push(flag);
+    }
+}
+
+/// Builds the compiler and archiver invocation plan for [`compile_native_artifact`].
+pub(crate) fn plan_native_compile(
+    config: &TargetConfig,
+    options: &NativeCompileOptions,
+    host_arch: &str,
+) -> Result<NativeCompilePlan> {
+    let explicit_cc = options
+        .cc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cc = explicit_cc.unwrap_or("cc").to_string();
+    let explicit_triple = options
+        .target_triple
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_cpu = options
+        .target_cpu
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_features = options
+        .target_features
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_arch = options
+        .arch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let profile = explicit_arch.and_then(|a| target_catalog().find_arch_profile(a));
+    let requested_arch = explicit_triple
+        .and_then(arch_from_triple)
+        .or_else(|| {
+            profile
+                .and_then(|p| p.default_target_triple.as_deref())
+                .and_then(arch_from_triple)
+        })
+        .or_else(|| arch_from_simd_isa(config.simd_isa));
+    let host = normalize_arch_name(host_arch);
+
+    if is_default_host_cc(&cc, explicit_cc)
+        && explicit_triple.is_none()
+        && let Some(target_arch) = requested_arch
+        && target_arch != host
+    {
+        let requested_label = explicit_arch
+            .or_else(|| profile.map(|p| p.arch.as_str()))
+            .unwrap_or(target_arch);
+        let suggested_cc = suggested_cross_cc(target_arch);
+        let suggested_triple = profile
+            .and_then(|p| p.default_target_triple.as_deref())
+            .or_else(|| default_triple_for_arch(target_arch))
+            .unwrap_or("<target-triple>");
+        bail!(
+            "Target architecture `{requested_label}` ({target_arch}) does not match host \
+             architecture `{host}`, and no cross-compiler or target triple was configured. \
+             Pass `--cc {suggested_cc}` or `--cc clang --target-triple {suggested_triple}`."
+        );
+    }
+
+    if let Some(triple) = explicit_triple
+        && !is_clang_driver(&cc)
+        && !cc_matches_target_triple(&cc, triple)
+        && requested_arch != Some(host)
+    {
+        let suggested_cc = requested_arch.map_or("<target>-gcc", suggested_cross_cc);
+        bail!(
+            "`--target-triple {triple}` is not supported directly by non-Clang compiler driver \
+             `{cc}`. Pass `--cc clang --target-triple {triple}` or a target-prefixed \
+             cross-compiler such as `--cc {suggested_cc}`."
+        );
+    }
+
+    let mut cc_args = vec!["-O3".to_string()];
+
+    if is_clang_driver(&cc) {
+        let clang_triple = explicit_triple.or_else(|| {
+            if requested_arch.is_some_and(|a| a != host) {
+                profile
+                    .and_then(|p| p.default_target_triple.as_deref())
+                    .or_else(|| requested_arch.and_then(default_triple_for_arch))
+            } else {
+                None
+            }
+        });
+        if let Some(triple) = clang_triple {
+            push_unique(&mut cc_args, format!("--target={triple}"));
+        }
+    }
+
+    let has_explicit_target = explicit_arch.is_some()
+        || explicit_triple.is_some()
+        || explicit_cpu.is_some()
+        || explicit_features.is_some()
+        || config.simd_isa != SimdIsa::Scalar;
+
+    if !has_explicit_target && is_default_host_cc(&cc, explicit_cc) {
+        push_unique(&mut cc_args, "-march=native".to_string());
+    } else {
+        if let Some(cpu) = explicit_cpu {
+            let effective_arch = requested_arch.unwrap_or(host);
+            let cpu_flag = if matches!(effective_arch, "x86_64" | "x86") {
+                format!("-march={cpu}")
+            } else {
+                format!("-mcpu={cpu}")
+            };
+            push_unique(&mut cc_args, cpu_flag);
+        }
+
+        let profile_flags: Vec<&str> = if let Some(p) = profile
+            && !p.cc_flags.is_empty()
+        {
+            p.cc_flags.iter().map(String::as_str).collect()
+        } else {
+            portable_flags_for_simd_isa(config.simd_isa).to_vec()
+        };
+        for flag in profile_flags {
+            if explicit_cpu.is_some() && (flag.starts_with("-march=") || flag.starts_with("-mcpu="))
+            {
+                continue;
+            }
+            push_unique(&mut cc_args, flag.to_string());
+        }
+
+        if let Some(feats) = explicit_features {
+            let effective_arch = requested_arch.unwrap_or(host);
+            let (march_mods, extra_flags) = translate_target_features(feats, Some(effective_arch));
+            if !march_mods.is_empty() {
+                let target_idx = cc_args
+                    .iter()
+                    .position(|a| a.starts_with("-march=") || a.starts_with("-mcpu="));
+                if let Some(idx) = target_idx {
+                    let base = &mut cc_args[idx];
+                    let existing: Vec<String> =
+                        base.split('+').skip(1).map(|s| format!("+{s}")).collect();
+                    for m in march_mods {
+                        if !existing.contains(&m) {
+                            base.push_str(&m);
+                        }
+                    }
+                } else {
+                    let mut arch_flag = String::from("-march=armv8-a");
+                    for m in march_mods {
+                        arch_flag.push_str(&m);
+                    }
+                    push_unique(&mut cc_args, arch_flag);
+                }
+            }
+            for flag in extra_flags {
+                push_unique(&mut cc_args, flag);
+            }
+        }
+    }
+
+    let (link_libs, ar) = match options.emit_format {
+        NativeEmitFormat::Shared => {
+            push_unique(&mut cc_args, "-shared".to_string());
+            push_unique(&mut cc_args, "-fPIC".to_string());
+            (vec!["-lm".to_string()], None)
+        }
+        NativeEmitFormat::Object => {
+            push_unique(&mut cc_args, "-c".to_string());
+            push_unique(&mut cc_args, "-fPIC".to_string());
+            (Vec::new(), None)
+        }
+        NativeEmitFormat::Static => {
+            push_unique(&mut cc_args, "-c".to_string());
+            push_unique(&mut cc_args, "-fPIC".to_string());
+            (Vec::new(), Some(resolve_archiver(options, &cc)))
+        }
+    };
+
+    Ok(NativeCompilePlan {
+        cc,
+        cc_args,
+        link_libs,
+        ar,
+        emit_format: options.emit_format,
+    })
+}
+
+/// Compiles `module` into a native shared library (`.so`), relocatable object (`.o`), or static
+/// archive (`.a`) byte vector using `config` and cross-compilation `options`.
+pub fn compile_native_artifact(
+    module: &Module,
+    config: &TargetConfig,
+    options: &NativeCompileOptions,
+) -> Result<Vec<u8>> {
+    let plan = plan_native_compile(config, options, std::env::consts::ARCH)?;
     let c_src = generate_code_with_config(module, CodegenTarget::C, config)?;
     let tmp_dir = create_secure_temp_dir("castforge_shlib")?;
     struct TempDirGuard(std::path::PathBuf);
@@ -463,21 +906,24 @@ pub fn compile_shared_lib(module: &Module, config: &TargetConfig) -> Result<Vec<
     }
     let _tmp_guard = TempDirGuard(tmp_dir.clone());
     let src_path = tmp_dir.join("kernel.c");
-    let (lib_name, shared_flag) = ("libcastforge_kernel.so", "-shared");
-    let lib_path = tmp_dir.join(lib_name);
     fs::write(&src_path, &c_src)?;
 
+    let cc_out_path = match plan.emit_format {
+        NativeEmitFormat::Shared => tmp_dir.join("libcastforge_kernel.so"),
+        NativeEmitFormat::Object | NativeEmitFormat::Static => tmp_dir.join("castforge_kernel.o"),
+    };
+
     let run_cc = |use_omp: bool| -> Result<std::process::Output> {
-        let mut cmd = Command::new("cc");
-        cmd.arg("-O3")
-            .arg("-march=native")
-            .arg(shared_flag)
-            .arg("-fPIC");
+        let mut cmd = Command::new(&plan.cc);
+        cmd.args(&plan.cc_args);
         if use_omp {
             cmd.arg("-fopenmp");
         }
-        cmd.arg(&src_path).arg("-lm").arg("-o").arg(&lib_path);
-        run_command_with_timeout(&mut cmd, Duration::from_secs(30), "cc shared lib")
+        cmd.arg(&src_path);
+        cmd.args(&plan.link_libs);
+        cmd.arg("-o").arg(&cc_out_path);
+        let label = format!("{} ({})", plan.cc, plan.emit_format.as_str());
+        run_command_with_timeout(&mut cmd, Duration::from_secs(30), &label)
     };
     let mut out = run_cc(config.parallel)?;
     if !out.status.success() && config.parallel {
@@ -486,12 +932,38 @@ pub fn compile_shared_lib(module: &Module, config: &TargetConfig) -> Result<Vec<
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
-            "`cc {shared_flag}` exited with non-zero status {}: {stderr}",
+            "`{} {}` exited with non-zero status {}: {stderr}",
+            plan.cc,
+            plan.cc_args.join(" "),
             out.status
         );
     }
-    let bytes = fs::read(&lib_path).context("Failed to read compiled shared library")?;
+
+    let final_path = if let Some(ar_bin) = &plan.ar {
+        let archive_path = tmp_dir.join("libcastforge_kernel.a");
+        let mut ar_cmd = Command::new(ar_bin);
+        ar_cmd.arg("rcs").arg(&archive_path).arg(&cc_out_path);
+        let ar_out =
+            run_command_with_timeout(&mut ar_cmd, Duration::from_secs(30), "ar static lib")?;
+        if !ar_out.status.success() {
+            let stderr = String::from_utf8_lossy(&ar_out.stderr);
+            bail!(
+                "`{ar_bin} rcs` exited with non-zero status {}: {stderr}",
+                ar_out.status
+            );
+        }
+        archive_path
+    } else {
+        cc_out_path
+    };
+
+    let bytes = fs::read(&final_path).context("Failed to read compiled native artifact")?;
     Ok(bytes)
+}
+
+/// Compiles `module` into a native shared library (`.so`) byte vector.
+pub fn compile_shared_lib(module: &Module, config: &TargetConfig) -> Result<Vec<u8>> {
+    compile_native_artifact(module, config, &NativeCompileOptions::default())
 }
 
 /// Emits portable C99 source code from a lowered [`LoopModule`].
@@ -621,10 +1093,11 @@ impl Translator for CHeaderTranslator {
     }
 }
 
-/// Native Shared Library Translator (`Ir(Module) -> Bytes(.so)`).
+/// Native Binary Artifact Translator (`Ir(Module) -> Bytes(.so / .o / .a)`).
 #[derive(Default)]
 pub struct SharedLibTranslator {
     pub config: TargetConfig,
+    pub options: NativeCompileOptions,
 }
 
 impl Translator for SharedLibTranslator {
@@ -642,6 +1115,352 @@ impl Translator for SharedLibTranslator {
 
     fn translate(&mut self, input: Payload) -> Result<Payload> {
         let module = input.into_ir()?;
-        Ok(Payload::Bytes(compile_shared_lib(&module, &self.config)?))
+        Ok(Payload::Bytes(compile_native_artifact(
+            &module,
+            &self.config,
+            &self.options,
+        )?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_native_emit_format_parse() {
+        assert_eq!(
+            NativeEmitFormat::try_parse("shared").expect("shared"),
+            NativeEmitFormat::Shared
+        );
+        assert_eq!(
+            NativeEmitFormat::try_parse("object").expect("object"),
+            NativeEmitFormat::Object
+        );
+        assert_eq!(
+            NativeEmitFormat::try_parse("static").expect("static"),
+            NativeEmitFormat::Static
+        );
+        assert_eq!(
+            NativeEmitFormat::try_parse("o").expect("o alias"),
+            NativeEmitFormat::Object
+        );
+        assert_eq!(
+            NativeEmitFormat::try_parse("archive").expect("archive alias"),
+            NativeEmitFormat::Static
+        );
+        assert!(NativeEmitFormat::try_parse("invalid_fmt").is_err());
+    }
+
+    #[test]
+    fn test_arch_profile_catalog_compiler_metadata() {
+        let catalog = target_catalog();
+        for profile_name in [
+            "x86_64-avx2",
+            "x86_64-avx512",
+            "aarch64-neon",
+            "aarch64-sve",
+            "riscv64-rvv",
+            "wasm32-simd128",
+        ] {
+            let spec = catalog
+                .find_arch_profile(profile_name)
+                .unwrap_or_else(|| panic!("missing profile {profile_name}"));
+            assert!(
+                spec.default_target_triple.is_some(),
+                "{profile_name} must define default_target_triple"
+            );
+            assert!(
+                !spec.cc_flags.is_empty(),
+                "{profile_name} must define portable cc_flags"
+            );
+        }
+    }
+
+    #[test]
+    fn test_plan_host_default_uses_march_native() {
+        let cfg = TargetConfig::default();
+        let opts = NativeCompileOptions::default();
+        let plan = plan_native_compile(&cfg, &opts, "x86_64").expect("host default plan");
+        assert_eq!(plan.cc, "cc");
+        assert!(plan.cc_args.contains(&"-O3".to_string()));
+        assert!(plan.cc_args.contains(&"-march=native".to_string()));
+        assert!(plan.cc_args.contains(&"-shared".to_string()));
+        assert!(plan.cc_args.contains(&"-fPIC".to_string()));
+        assert_eq!(plan.link_libs, vec!["-lm".to_string()]);
+        assert!(plan.ar.is_none());
+    }
+
+    #[test]
+    fn test_plan_portable_avx2_omits_march_native() {
+        let cfg = TargetConfig::for_arch("x86_64-avx2");
+        let opts = NativeCompileOptions {
+            arch: Some("x86_64-avx2".to_string()),
+            ..NativeCompileOptions::default()
+        };
+        let plan = plan_native_compile(&cfg, &opts, "x86_64").expect("portable avx2 plan");
+        assert_eq!(plan.cc, "cc");
+        assert!(plan.cc_args.contains(&"-mavx2".to_string()));
+        assert!(plan.cc_args.contains(&"-mfma".to_string()));
+        assert!(!plan.cc_args.contains(&"-march=native".to_string()));
+        assert!(plan.cc_args.contains(&"-shared".to_string()));
+        assert!(plan.cc_args.contains(&"-fPIC".to_string()));
+    }
+
+    #[test]
+    fn test_plan_simd_isa_without_arch_uses_portable_flags() {
+        let cfg = TargetConfig::default().with_simd_isa(SimdIsa::Avx2);
+        let opts = NativeCompileOptions::default();
+        let plan = plan_native_compile(&cfg, &opts, "x86_64").expect("simd isa plan");
+        assert!(plan.cc_args.contains(&"-mavx2".to_string()));
+        assert!(plan.cc_args.contains(&"-mfma".to_string()));
+        assert!(!plan.cc_args.contains(&"-march=native".to_string()));
+    }
+
+    #[test]
+    fn test_plan_clang_cross_compile_triple_cpu_features_object() {
+        let cfg = TargetConfig::for_arch("aarch64-neon");
+        let opts = NativeCompileOptions {
+            arch: Some("aarch64-neon".to_string()),
+            target_triple: Some("aarch64-linux-gnu".to_string()),
+            target_cpu: Some("cortex-a76".to_string()),
+            target_features: Some("+neon,-fp16".to_string()),
+            cc: Some("clang".to_string()),
+            ar: None,
+            emit_format: NativeEmitFormat::Object,
+        };
+        let plan = plan_native_compile(&cfg, &opts, "x86_64").expect("clang aarch64 plan");
+        assert_eq!(plan.cc, "clang");
+        assert!(
+            plan.cc_args
+                .contains(&"--target=aarch64-linux-gnu".to_string())
+        );
+        assert!(
+            plan.cc_args
+                .contains(&"-mcpu=cortex-a76+simd+nofp16".to_string()),
+            "got {:?}",
+            plan.cc_args
+        );
+        assert!(!plan.cc_args.contains(&"-march=armv8-a+simd".to_string()));
+        assert!(!plan.cc_args.contains(&"-mneon".to_string()));
+        assert!(!plan.cc_args.contains(&"-mno-fp16".to_string()));
+        assert!(plan.cc_args.contains(&"-c".to_string()));
+        assert!(plan.cc_args.contains(&"-fPIC".to_string()));
+        assert!(!plan.cc_args.contains(&"-shared".to_string()));
+        assert!(plan.link_libs.is_empty());
+        assert!(plan.ar.is_none());
+    }
+
+    #[test]
+    fn test_plan_gcc_cross_compile_and_prefix_matched_archiver() {
+        let cfg = TargetConfig::for_arch("riscv64-rvv");
+        let opts = NativeCompileOptions {
+            arch: Some("riscv64-rvv".to_string()),
+            cc: Some("/usr/bin/riscv64-linux-gnu-gcc".to_string()),
+            emit_format: NativeEmitFormat::Static,
+            ..NativeCompileOptions::default()
+        };
+        let plan = plan_native_compile(&cfg, &opts, "x86_64").expect("gcc riscv64 plan");
+        assert_eq!(plan.cc, "/usr/bin/riscv64-linux-gnu-gcc");
+        assert!(!plan.cc_args.iter().any(|a| a.starts_with("--target=")));
+        assert!(plan.cc_args.contains(&"-march=rv64gcv".to_string()));
+        assert!(plan.cc_args.contains(&"-c".to_string()));
+        assert!(plan.cc_args.contains(&"-fPIC".to_string()));
+        assert!(plan.link_libs.is_empty());
+        assert_eq!(plan.ar.as_deref(), Some("/usr/bin/riscv64-linux-gnu-ar"));
+    }
+
+    #[test]
+    fn test_plan_x86_target_cpu_uses_march_and_deduplicates_features() {
+        let cfg = TargetConfig::for_arch("x86_64-avx2");
+        let opts = NativeCompileOptions {
+            arch: Some("x86_64-avx2".to_string()),
+            target_cpu: Some("skylake".to_string()),
+            target_features: Some("+avx2,+bmi2,-avx512f".to_string()),
+            ar: Some("llvm-ar".to_string()),
+            emit_format: NativeEmitFormat::Static,
+            ..NativeCompileOptions::default()
+        };
+        let plan = plan_native_compile(&cfg, &opts, "x86_64").expect("x86 skylake plan");
+        assert!(plan.cc_args.contains(&"-march=skylake".to_string()));
+        assert_eq!(
+            plan.cc_args.iter().filter(|a| *a == "-mavx2").count(),
+            1,
+            "duplicate -mavx2 should be deduplicated"
+        );
+        assert!(plan.cc_args.contains(&"-mfma".to_string()));
+        assert!(plan.cc_args.contains(&"-mbmi2".to_string()));
+        assert!(plan.cc_args.contains(&"-mno-avx512f".to_string()));
+        assert_eq!(plan.ar.as_deref(), Some("llvm-ar"));
+    }
+
+    #[test]
+    fn test_plan_rejects_cross_arch_with_default_host_cc() {
+        let cfg_arm = TargetConfig::for_arch("aarch64-neon");
+        let opts_arm = NativeCompileOptions {
+            arch: Some("aarch64-neon".to_string()),
+            ..NativeCompileOptions::default()
+        };
+        let err = plan_native_compile(&cfg_arm, &opts_arm, "x86_64")
+            .expect_err("aarch64 on x86_64 without --cc or --target-triple must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("--cc"), "expected --cc hint in `{msg}`");
+        assert!(
+            msg.contains("--target-triple"),
+            "expected --target-triple hint in `{msg}`"
+        );
+
+        let cfg_rv = TargetConfig::for_arch("riscv64-rvv");
+        let opts_rv = NativeCompileOptions {
+            arch: Some("riscv64-rvv".to_string()),
+            ..NativeCompileOptions::default()
+        };
+        assert!(plan_native_compile(&cfg_rv, &opts_rv, "x86_64").is_err());
+
+        let cfg_x86 = TargetConfig::for_arch("x86_64-avx2");
+        let opts_x86 = NativeCompileOptions {
+            arch: Some("x86_64-avx2".to_string()),
+            ..NativeCompileOptions::default()
+        };
+        assert!(plan_native_compile(&cfg_x86, &opts_x86, "aarch64").is_err());
+    }
+
+    #[test]
+    fn test_plan_wasm32_clang_infers_default_triple() {
+        let cfg = TargetConfig::for_arch("wasm32-simd128");
+        let opts = NativeCompileOptions {
+            arch: Some("wasm32-simd128".to_string()),
+            cc: Some("clang-18".to_string()),
+            emit_format: NativeEmitFormat::Object,
+            ..NativeCompileOptions::default()
+        };
+        let plan = plan_native_compile(&cfg, &opts, "x86_64").expect("wasm32 clang plan");
+        assert!(
+            plan.cc_args
+                .contains(&"--target=wasm32-unknown-unknown".to_string())
+        );
+        assert!(plan.cc_args.contains(&"-msimd128".to_string()));
+        assert!(plan.cc_args.contains(&"-c".to_string()));
+        assert!(plan.ar.is_none());
+    }
+
+    #[test]
+    fn test_compile_native_artifact_shared_object_and_static() {
+        let src = concat!(
+            "module @add_test {\n",
+            "  func.func @forward(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+            "    func.return %c : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = crate::parser::parse_mlir(src).expect("parse mlir");
+        let cfg = TargetConfig::default();
+
+        let obj_bytes = compile_native_artifact(
+            &module,
+            &cfg,
+            &NativeCompileOptions {
+                emit_format: NativeEmitFormat::Object,
+                ..NativeCompileOptions::default()
+            },
+        )
+        .expect("compile object");
+        assert!(obj_bytes.len() > 64, "object file should be non-empty");
+        #[cfg(target_os = "linux")]
+        assert_eq!(&obj_bytes[..4], b"\x7fELF");
+
+        let static_bytes = compile_native_artifact(
+            &module,
+            &cfg,
+            &NativeCompileOptions {
+                emit_format: NativeEmitFormat::Static,
+                ..NativeCompileOptions::default()
+            },
+        )
+        .expect("compile static archive");
+        assert!(
+            static_bytes.starts_with(b"!<arch>\n"),
+            "static library should start with ar magic header"
+        );
+
+        let shared_bytes = compile_native_artifact(
+            &module,
+            &cfg,
+            &NativeCompileOptions {
+                emit_format: NativeEmitFormat::Shared,
+                ..NativeCompileOptions::default()
+            },
+        )
+        .expect("compile shared lib");
+        assert!(shared_bytes.len() > 64, "shared lib should be non-empty");
+        #[cfg(target_os = "linux")]
+        assert_eq!(&shared_bytes[..4], b"\x7fELF");
+
+        let cross_arch = if std::env::consts::ARCH == "aarch64" {
+            "x86_64-avx2"
+        } else {
+            "aarch64-neon"
+        };
+        let cross_err = compile_native_artifact(
+            &module,
+            &TargetConfig::for_arch(cross_arch),
+            &NativeCompileOptions {
+                arch: Some(cross_arch.to_string()),
+                ..NativeCompileOptions::default()
+            },
+        )
+        .expect_err("cross-arch without --cc or --target-triple must fail");
+        assert!(cross_err.to_string().contains("--cc"));
+    }
+
+    #[test]
+    fn test_plan_aarch64_features_and_non_clang_triple_guard() {
+        let cfg = TargetConfig::for_arch("aarch64-neon");
+        let opts_clang = NativeCompileOptions {
+            arch: Some("aarch64-neon".to_string()),
+            target_triple: Some("aarch64-linux-gnu".to_string()),
+            target_features: Some("+neon,-fp16".to_string()),
+            cc: Some("clang".to_string()),
+            ..NativeCompileOptions::default()
+        };
+        let plan_clang = plan_native_compile(&cfg, &opts_clang, "x86_64").expect("clang aarch64");
+        assert!(
+            plan_clang
+                .cc_args
+                .contains(&"--target=aarch64-linux-gnu".to_string())
+        );
+        assert!(
+            plan_clang
+                .cc_args
+                .contains(&"-march=armv8-a+simd+nofp16".to_string()),
+            "expected merged AArch64 -march flag, got {:?}",
+            plan_clang.cc_args
+        );
+        assert!(!plan_clang.cc_args.iter().any(|a| a == "-mneon"));
+        assert!(!plan_clang.cc_args.iter().any(|a| a == "-mno-fp16"));
+
+        let opts_plain_gcc = NativeCompileOptions {
+            arch: Some("aarch64-neon".to_string()),
+            target_triple: Some("aarch64-linux-gnu".to_string()),
+            cc: Some("gcc".to_string()),
+            ..NativeCompileOptions::default()
+        };
+        let err = plan_native_compile(&cfg, &opts_plain_gcc, "x86_64")
+            .expect_err("plain gcc must reject cross --target-triple");
+        assert!(
+            err.to_string().contains("--cc clang"),
+            "unexpected error: {err}"
+        );
+
+        let opts_cross_gcc = NativeCompileOptions {
+            arch: Some("aarch64-neon".to_string()),
+            target_triple: Some("aarch64-linux-gnu".to_string()),
+            cc: Some("aarch64-linux-gnu-gcc".to_string()),
+            ..NativeCompileOptions::default()
+        };
+        let plan_gcc =
+            plan_native_compile(&cfg, &opts_cross_gcc, "x86_64").expect("cross gcc aarch64");
+        assert!(!plan_gcc.cc_args.iter().any(|a| a.starts_with("--target=")));
     }
 }

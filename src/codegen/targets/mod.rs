@@ -9,8 +9,9 @@ mod rust_composites;
 pub mod wgsl;
 
 pub use c::{
-    CHeaderTranslator, SharedLibTranslator, compile_shared_lib, emit_c_from_loop_ir, emit_c_header,
-    emit_c_module, emit_c_module_with_config,
+    CHeaderTranslator, NativeCompileOptions, NativeEmitFormat, SharedLibTranslator,
+    compile_native_artifact, compile_shared_lib, emit_c_from_loop_ir, emit_c_header, emit_c_module,
+    emit_c_module_with_config,
 };
 pub use gpu_c::{
     emit_cuda_from_loop_ir, emit_cuda_module_with_config, emit_hip_from_loop_ir,
