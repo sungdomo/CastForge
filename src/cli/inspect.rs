@@ -3,6 +3,9 @@
 
 use crate::cli::{parse_mlir_with_diagnostics, read_input_text};
 use crate::codegen::HardwareRoofline;
+pub use crate::codegen::config::{
+    ArchProfileSpec, TargetBackendInfo, TargetCatalog, TranslatorStageInfo, target_catalog,
+};
 pub use crate::codegen::{
     FunctionSummary, ModuleInspectionReport, WeightTensorSummary, inspect_module,
     inspect_tensor_store_only,
@@ -13,26 +16,10 @@ use crate::ir::{
 };
 use crate::passes::{PassManager, PassRegistry};
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::OnceLock;
-
-/// Declarative hardware architecture profile entry from `config/targets.toml`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArchProfileSpec {
-    pub arch: String,
-    #[serde(default)]
-    pub aliases: Vec<String>,
-    pub peak_gflops: f64,
-    pub peak_bandwidth_gbps: f64,
-    pub simd_isa: String,
-    pub simd_lanes: usize,
-    pub default_tile: usize,
-    pub reg_tile: usize,
-    pub unroll_factor: usize,
-}
 
 /// Hardware architecture profile entry for `castforge list-targets`.
 #[derive(Debug, Clone, Serialize)]
@@ -47,45 +34,6 @@ pub struct ArchProfileInfo {
     pub default_tile: usize,
     pub reg_tile: usize,
     pub unroll_factor: usize,
-}
-
-/// Codegen backend entry parsed from `config/targets.toml`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TargetBackendInfo {
-    pub target: String,
-    #[serde(default)]
-    pub aliases: Vec<String>,
-    pub output_kind: String,
-    pub description: String,
-}
-
-/// Translator stage entry parsed from `config/targets.toml`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TranslatorStageInfo {
-    pub stage: String,
-    pub signature: String,
-    pub description: String,
-}
-
-/// Top-level catalog of targets, hardware profiles, and translator stages parsed from
-/// `config/targets.toml`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct TargetCatalog {
-    #[serde(default)]
-    pub target: Vec<TargetBackendInfo>,
-    #[serde(default)]
-    pub arch_profile: Vec<ArchProfileSpec>,
-    #[serde(default)]
-    pub translator: Vec<TranslatorStageInfo>,
-}
-
-/// Returns the compile-time embedded [`TargetCatalog`] parsed from `config/targets.toml`.
-pub fn target_catalog() -> &'static TargetCatalog {
-    static CATALOG: OnceLock<TargetCatalog> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        toml::from_str(include_str!("../../config/targets.toml"))
-            .expect("config/targets.toml must be valid TOML matching TargetCatalog")
-    })
 }
 
 /// Inspects an input model (`.mlir`, `.gguf`, `.onnx.json`, `config.json`, or `.safetensors`).

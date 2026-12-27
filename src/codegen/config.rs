@@ -6,6 +6,76 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::sync::OnceLock;
+
+/// Declarative hardware architecture profile entry from `config/targets.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchProfileSpec {
+    pub arch: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub peak_gflops: f64,
+    pub peak_bandwidth_gbps: f64,
+    pub simd_isa: String,
+    pub simd_lanes: usize,
+    pub default_tile: usize,
+    pub reg_tile: usize,
+    pub unroll_factor: usize,
+    #[serde(default)]
+    pub default_target_triple: Option<String>,
+    #[serde(default)]
+    pub cc_flags: Vec<String>,
+}
+
+/// Codegen backend entry parsed from `config/targets.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetBackendInfo {
+    pub target: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub output_kind: String,
+    pub description: String,
+}
+
+/// Translator stage entry parsed from `config/targets.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranslatorStageInfo {
+    pub stage: String,
+    pub signature: String,
+    pub description: String,
+}
+
+/// Top-level catalog of targets, hardware profiles, and translator stages parsed from
+/// `config/targets.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TargetCatalog {
+    #[serde(default)]
+    pub target: Vec<TargetBackendInfo>,
+    #[serde(default)]
+    pub arch_profile: Vec<ArchProfileSpec>,
+    #[serde(default)]
+    pub translator: Vec<TranslatorStageInfo>,
+}
+
+impl TargetCatalog {
+    /// Looks up a hardware architecture profile by canonical name or alias (case-insensitive).
+    pub fn find_arch_profile(&self, arch: &str) -> Option<&ArchProfileSpec> {
+        let lower = arch.trim().to_ascii_lowercase();
+        self.arch_profile.iter().find(|p| {
+            p.arch.eq_ignore_ascii_case(&lower)
+                || p.aliases.iter().any(|a| a.eq_ignore_ascii_case(&lower))
+        })
+    }
+}
+
+/// Returns the compile-time embedded [`TargetCatalog`] parsed from `config/targets.toml`.
+pub fn target_catalog() -> &'static TargetCatalog {
+    static CATALOG: OnceLock<TargetCatalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        toml::from_str(include_str!("../../config/targets.toml"))
+            .expect("config/targets.toml must be valid TOML matching TargetCatalog")
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodegenTarget {

@@ -1106,7 +1106,22 @@ pub fn parse_pass_spec_item(item: &str) -> Result<(String, PassOptions)> {
         }
         let name = item[..open].trim().to_string();
         let inner = &item[open + 1..close];
-        for kv in inner.split(',') {
+        let mut parts = Vec::new();
+        let mut start = 0usize;
+        let mut quote: Option<char> = None;
+        for (idx, ch) in inner.char_indices() {
+            match (quote, ch) {
+                (None, '"' | '\'') => quote = Some(ch),
+                (Some(q), c) if q == c => quote = None,
+                (None, ',') => {
+                    parts.push(&inner[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(&inner[start..]);
+        for kv in parts {
             let kv = kv.trim();
             if kv.is_empty() {
                 continue;

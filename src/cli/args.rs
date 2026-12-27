@@ -416,6 +416,30 @@ pub enum Commands {
         #[arg(long = "arch")]
         arch: Option<String>,
 
+        /// Target triple for `-t lib` cross-compilation (e.g. aarch64-linux-gnu)
+        #[arg(long = "target-triple")]
+        target_triple: Option<String>,
+
+        /// Target CPU model for `-t lib` compilation (e.g. skylake, cortex-a76)
+        #[arg(long = "target-cpu")]
+        target_cpu: Option<String>,
+
+        /// Comma-separated target features for `-t lib` (e.g. +avx2,+fma,-avx512f)
+        #[arg(long = "target-features")]
+        target_features: Option<String>,
+
+        /// C compiler executable override for `-t lib` (default: cc)
+        #[arg(long = "cc")]
+        cc: Option<String>,
+
+        /// Archiver executable override for `-t lib --emit-format static` (default: ar)
+        #[arg(long = "ar")]
+        ar: Option<String>,
+
+        /// Native binary format for `-t lib`: shared, object, or static
+        #[arg(long = "emit-format", default_value = "shared")]
+        emit_format: String,
+
         /// Fail before execution if any configured pass has tier `hint` or `simulation`
         #[arg(long = "strict-rewrites")]
         strict_rewrites: bool,

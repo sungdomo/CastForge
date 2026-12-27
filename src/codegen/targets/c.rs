@@ -2,7 +2,8 @@
 //! (`codegen-header`), and Native Shared Library Compiler (`compile-lib`).
 
 pub use super::c_composites::{
-    CHeaderTranslator, SharedLibTranslator, compile_shared_lib, emit_c_from_loop_ir, emit_c_header,
+    CHeaderTranslator, NativeCompileOptions, NativeEmitFormat, SharedLibTranslator,
+    compile_native_artifact, compile_shared_lib, emit_c_from_loop_ir, emit_c_header,
 };
 use super::c_composites::{
     emit_c_fused_attention, emit_c_fused_loop_chain, emit_c_gated_mlp, emit_c_layernorm,
