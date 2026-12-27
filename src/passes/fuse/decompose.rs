@@ -6,12 +6,205 @@ use super::decompose_helpers::{
     insert_scalar_const_before, insert_silu_denom_before, insert_slice_2d_before,
     insert_splat_tensor_before, insert_zero_tensor_before, reduced_row_type,
 };
-use crate::ir::{Attribute, BlockId, DType, Dim, Module, OpName, TensorType, Type};
+use crate::ir::{Attribute, BlockId, DType, Dim, Module, OpId, OpName, TensorType, Type, ValueId};
 use crate::passes::{Pass, PassResult, insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
+
+struct SoftmaxRowReduction {
+    shifted: ValueId,
+    exp_val: ValueId,
+    sum_val: ValueId,
+    red_ty: Type,
+    bcast_attrs: IndexMap<String, Attribute>,
+}
+
+fn replace_op_in_place(module: &mut Module, op_id: OpId, stablehlo_op: &str, operands: &[ValueId]) {
+    module.set_operands(op_id, SmallVec::from_slice(operands));
+    let op_mut = &mut module.ops[op_id];
+    op_mut.name = OpName::new("stablehlo", stablehlo_op);
+    op_mut.attributes.clear();
+}
+
+fn insert_silu_before(
+    module: &mut Module,
+    block_id: BlockId,
+    op_id: OpId,
+    x: ValueId,
+    out_ty: &Type,
+) -> ValueId {
+    let denom = insert_silu_denom_before(module, block_id, op_id, x, out_ty);
+    insert_op_before(
+        module,
+        block_id,
+        op_id,
+        OpName::new("stablehlo", "divide"),
+        &[x, denom],
+        IndexMap::new(),
+        out_ty.clone(),
+    )
+}
+
+fn insert_gated_activation_before(
+    module: &mut Module,
+    block_id: BlockId,
+    op_id: OpId,
+    x: ValueId,
+    ty: &Type,
+    is_gelu: bool,
+) -> (ValueId, usize) {
+    if is_gelu {
+        (insert_gelu_before(module, block_id, op_id, x, ty), 8)
+    } else {
+        (insert_silu_before(module, block_id, op_id, x, ty), 6)
+    }
+}
+
+fn insert_softmax_row_reduction_before(
+    module: &mut Module,
+    block_id: BlockId,
+    op_id: OpId,
+    x: ValueId,
+    out_ty: &Type,
+) -> SoftmaxRowReduction {
+    let (red_ty, axis, bcast_dims) = reduced_row_type(out_ty);
+    let neg_inf_init = insert_scalar_const_before(module, block_id, op_id, f32::NEG_INFINITY);
+    let mut max_attrs = IndexMap::new();
+    max_attrs.insert(
+        "dimensions".to_string(),
+        Attribute::DenseIntArray(vec![axis]),
+    );
+    max_attrs.insert(
+        "reducer".to_string(),
+        Attribute::String("stablehlo.maximum".to_string()),
+    );
+    let max_val = insert_op_before(
+        module,
+        block_id,
+        op_id,
+        OpName::new("stablehlo", "reduce"),
+        &[x, neg_inf_init],
+        max_attrs,
+        red_ty.clone(),
+    );
+    let mut bcast_attrs = IndexMap::new();
+    bcast_attrs.insert(
+        "broadcast_dimensions".to_string(),
+        Attribute::DenseIntArray(bcast_dims),
+    );
+    let max_bcast = insert_op_before(
+        module,
+        block_id,
+        op_id,
+        OpName::new("stablehlo", "broadcast_in_dim"),
+        &[max_val],
+        bcast_attrs.clone(),
+        out_ty.clone(),
+    );
+    let shifted = insert_op_before(
+        module,
+        block_id,
+        op_id,
+        OpName::new("stablehlo", "subtract"),
+        &[x, max_bcast],
+        IndexMap::new(),
+        out_ty.clone(),
+    );
+    let exp_val = insert_op_before(
+        module,
+        block_id,
+        op_id,
+        OpName::new("stablehlo", "exponential"),
+        &[shifted],
+        IndexMap::new(),
+        out_ty.clone(),
+    );
+    let zero_init = insert_scalar_const_before(module, block_id, op_id, 0.0);
+    let mut red_attrs = IndexMap::new();
+    red_attrs.insert(
+        "dimensions".to_string(),
+        Attribute::DenseIntArray(vec![axis]),
+    );
+    red_attrs.insert(
+        "reducer".to_string(),
+        Attribute::String("stablehlo.add".to_string()),
+    );
+    let sum_val = insert_op_before(
+        module,
+        block_id,
+        op_id,
+        OpName::new("stablehlo", "reduce"),
+        &[exp_val, zero_init],
+        red_attrs,
+        red_ty.clone(),
+    );
+    SoftmaxRowReduction {
+        shifted,
+        exp_val,
+        sum_val,
+        red_ty,
+        bcast_attrs,
+    }
+}
+
+fn decompose_matmul_non_residual_epilogue(
+    module: &mut Module,
+    block_id: BlockId,
+    op_id: OpId,
+    base_ep: &str,
+    dot_val: ValueId,
+    inputs: &[ValueId],
+    out_ty: &Type,
+) -> usize {
+    let insert_bias_add = |module: &mut Module| {
+        insert_op_before(
+            module,
+            block_id,
+            op_id,
+            OpName::new("stablehlo", "add"),
+            &[dot_val, inputs[2]],
+            IndexMap::new(),
+            out_ty.clone(),
+        )
+    };
+
+    match base_ep {
+        "bias_relu" if inputs.len() >= 4 => {
+            let add_val = insert_bias_add(module);
+            replace_op_in_place(module, op_id, "maximum", &[add_val, inputs[3]]);
+            1
+        }
+        "bias_tanh" => {
+            let add_val = insert_bias_add(module);
+            replace_op_in_place(module, op_id, "tanh", &[add_val]);
+            1
+        }
+        "bias_silu" => {
+            let add_val = insert_bias_add(module);
+            let denom_val = insert_silu_denom_before(module, block_id, op_id, add_val, out_ty);
+            replace_op_in_place(module, op_id, "divide", &[add_val, denom_val]);
+            6
+        }
+        "bias_gelu" => {
+            let add_val = insert_bias_add(module);
+            let gelu_val = insert_gelu_before(module, block_id, op_id, add_val, out_ty);
+            let zero_t = insert_zero_tensor_before(module, block_id, op_id, out_ty);
+            replace_op_in_place(module, op_id, "add", &[gelu_val, zero_t]);
+            10
+        }
+        "bias_scale" if inputs.len() >= 4 => {
+            let add_val = insert_bias_add(module);
+            replace_op_in_place(module, op_id, "multiply", &[add_val, inputs[3]]);
+            1
+        }
+        _ => {
+            replace_op_in_place(module, op_id, "add", &[dot_val, inputs[2]]);
+            0
+        }
+    }
+}
 
 /// Inverse Macro-Fusion Pass: Expands `stablehlo.composite` operations
 /// (`castforge.fused_add_max`, `castforge.fused_matmul_epilogue`,
@@ -64,10 +257,7 @@ impl Pass for DecomposeCompositesPass {
                             IndexMap::new(),
                             out_ty,
                         );
-                        module.set_operands(op_id, SmallVec::from_slice(&[add_val, inputs[2]]));
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.name = OpName::new("stablehlo", "maximum");
-                        op_mut.attributes.clear();
+                        replace_op_in_place(module, op_id, "maximum", &[add_val, inputs[2]]);
                         created += 1;
                         modified += 1;
                     }
@@ -107,123 +297,10 @@ impl Pass for DecomposeCompositesPass {
                         created += 1;
 
                         if !has_residual {
-                            match base_ep {
-                                "bias_relu" if inputs.len() >= 4 => {
-                                    let add_val = insert_op_before(
-                                        module,
-                                        block_id,
-                                        op_id,
-                                        OpName::new("stablehlo", "add"),
-                                        &[dot_val, inputs[2]],
-                                        IndexMap::new(),
-                                        out_ty,
-                                    );
-                                    module.set_operands(
-                                        op_id,
-                                        SmallVec::from_slice(&[add_val, inputs[3]]),
-                                    );
-                                    let op_mut = &mut module.ops[op_id];
-                                    op_mut.name = OpName::new("stablehlo", "maximum");
-                                    op_mut.attributes.clear();
-                                    created += 1;
-                                    modified += 1;
-                                }
-                                "bias_tanh" => {
-                                    let add_val = insert_op_before(
-                                        module,
-                                        block_id,
-                                        op_id,
-                                        OpName::new("stablehlo", "add"),
-                                        &[dot_val, inputs[2]],
-                                        IndexMap::new(),
-                                        out_ty,
-                                    );
-                                    module.set_operands(op_id, SmallVec::from_slice(&[add_val]));
-                                    let op_mut = &mut module.ops[op_id];
-                                    op_mut.name = OpName::new("stablehlo", "tanh");
-                                    op_mut.attributes.clear();
-                                    created += 1;
-                                    modified += 1;
-                                }
-                                "bias_silu" => {
-                                    let add_val = insert_op_before(
-                                        module,
-                                        block_id,
-                                        op_id,
-                                        OpName::new("stablehlo", "add"),
-                                        &[dot_val, inputs[2]],
-                                        IndexMap::new(),
-                                        out_ty.clone(),
-                                    );
-                                    let denom_val = insert_silu_denom_before(
-                                        module, block_id, op_id, add_val, &out_ty,
-                                    );
-                                    module.set_operands(
-                                        op_id,
-                                        SmallVec::from_slice(&[add_val, denom_val]),
-                                    );
-                                    let op_mut = &mut module.ops[op_id];
-                                    op_mut.name = OpName::new("stablehlo", "divide");
-                                    op_mut.attributes.clear();
-                                    created += 6;
-                                    modified += 1;
-                                }
-                                "bias_gelu" => {
-                                    let add_val = insert_op_before(
-                                        module,
-                                        block_id,
-                                        op_id,
-                                        OpName::new("stablehlo", "add"),
-                                        &[dot_val, inputs[2]],
-                                        IndexMap::new(),
-                                        out_ty.clone(),
-                                    );
-                                    let gelu_val = insert_gelu_before(
-                                        module, block_id, op_id, add_val, &out_ty,
-                                    );
-                                    let zero_t =
-                                        insert_zero_tensor_before(module, block_id, op_id, &out_ty);
-                                    module.set_operands(
-                                        op_id,
-                                        SmallVec::from_slice(&[gelu_val, zero_t]),
-                                    );
-                                    let op_mut = &mut module.ops[op_id];
-                                    op_mut.name = OpName::new("stablehlo", "add");
-                                    op_mut.attributes.clear();
-                                    created += 10;
-                                    modified += 1;
-                                }
-                                "bias_scale" if inputs.len() >= 4 => {
-                                    let add_val = insert_op_before(
-                                        module,
-                                        block_id,
-                                        op_id,
-                                        OpName::new("stablehlo", "add"),
-                                        &[dot_val, inputs[2]],
-                                        IndexMap::new(),
-                                        out_ty,
-                                    );
-                                    module.set_operands(
-                                        op_id,
-                                        SmallVec::from_slice(&[add_val, inputs[3]]),
-                                    );
-                                    let op_mut = &mut module.ops[op_id];
-                                    op_mut.name = OpName::new("stablehlo", "multiply");
-                                    op_mut.attributes.clear();
-                                    created += 1;
-                                    modified += 1;
-                                }
-                                _ => {
-                                    module.set_operands(
-                                        op_id,
-                                        SmallVec::from_slice(&[dot_val, inputs[2]]),
-                                    );
-                                    let op_mut = &mut module.ops[op_id];
-                                    op_mut.name = OpName::new("stablehlo", "add");
-                                    op_mut.attributes.clear();
-                                    modified += 1;
-                                }
-                            }
+                            created += decompose_matmul_non_residual_epilogue(
+                                module, block_id, op_id, base_ep, dot_val, &inputs, &out_ty,
+                            );
+                            modified += 1;
                         } else if let Some(&res_in) = inputs.last() {
                             let add_val = insert_op_before(
                                 module,
@@ -261,19 +338,8 @@ impl Pass for DecomposeCompositesPass {
                                     )
                                 }
                                 "bias_silu" => {
-                                    let denom_val = insert_silu_denom_before(
-                                        module, block_id, op_id, add_val, &out_ty,
-                                    );
                                     created += 6;
-                                    insert_op_before(
-                                        module,
-                                        block_id,
-                                        op_id,
-                                        OpName::new("stablehlo", "divide"),
-                                        &[add_val, denom_val],
-                                        IndexMap::new(),
-                                        out_ty.clone(),
-                                    )
+                                    insert_silu_before(module, block_id, op_id, add_val, &out_ty)
                                 }
                                 "bias_gelu" => {
                                     created += 8;
@@ -293,121 +359,32 @@ impl Pass for DecomposeCompositesPass {
                                 }
                                 _ => add_val,
                             };
-                            module.set_operands(op_id, SmallVec::from_slice(&[act_val, res_in]));
-                            let op_mut = &mut module.ops[op_id];
-                            op_mut.name = OpName::new("stablehlo", "add");
-                            op_mut.attributes.clear();
+                            replace_op_in_place(module, op_id, "add", &[act_val, res_in]);
                             modified += 1;
                         }
                     }
                     "castforge.fused_swiglu" if inputs.len() >= 2 => {
                         let gate = inputs[0];
                         let up = inputs[1];
-                        let denom_val =
-                            insert_silu_denom_before(module, block_id, op_id, gate, &out_ty);
-                        let silu_val = insert_op_before(
-                            module,
-                            block_id,
-                            op_id,
-                            OpName::new("stablehlo", "divide"),
-                            &[gate, denom_val],
-                            IndexMap::new(),
-                            out_ty,
-                        );
-                        module.set_operands(op_id, SmallVec::from_slice(&[silu_val, up]));
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.name = OpName::new("stablehlo", "multiply");
-                        op_mut.attributes.clear();
+                        let silu_val = insert_silu_before(module, block_id, op_id, gate, &out_ty);
+                        replace_op_in_place(module, op_id, "multiply", &[silu_val, up]);
                         created += 6;
                         modified += 1;
                     }
                     "castforge.fused_softmax" if !inputs.is_empty() => {
-                        let x = inputs[0];
-                        let (red_ty, axis, bcast_dims) = reduced_row_type(&out_ty);
-                        let neg_inf_init =
-                            insert_scalar_const_before(module, block_id, op_id, f32::NEG_INFINITY);
-                        let mut max_attrs = IndexMap::new();
-                        max_attrs.insert(
-                            "dimensions".to_string(),
-                            Attribute::DenseIntArray(vec![axis]),
-                        );
-                        max_attrs.insert(
-                            "reducer".to_string(),
-                            Attribute::String("stablehlo.maximum".to_string()),
-                        );
-                        let max_val = insert_op_before(
-                            module,
-                            block_id,
-                            op_id,
-                            OpName::new("stablehlo", "reduce"),
-                            &[x, neg_inf_init],
-                            max_attrs,
-                            red_ty.clone(),
-                        );
-                        let mut bcast_attrs = IndexMap::new();
-                        bcast_attrs.insert(
-                            "broadcast_dimensions".to_string(),
-                            Attribute::DenseIntArray(bcast_dims),
-                        );
-                        let max_bcast = insert_op_before(
-                            module,
-                            block_id,
-                            op_id,
-                            OpName::new("stablehlo", "broadcast_in_dim"),
-                            &[max_val],
-                            bcast_attrs.clone(),
-                            out_ty.clone(),
-                        );
-                        let shifted = insert_op_before(
-                            module,
-                            block_id,
-                            op_id,
-                            OpName::new("stablehlo", "subtract"),
-                            &[x, max_bcast],
-                            IndexMap::new(),
-                            out_ty.clone(),
-                        );
-                        let exp_val = insert_op_before(
-                            module,
-                            block_id,
-                            op_id,
-                            OpName::new("stablehlo", "exponential"),
-                            &[shifted],
-                            IndexMap::new(),
-                            out_ty.clone(),
-                        );
-                        let zero_init = insert_scalar_const_before(module, block_id, op_id, 0.0);
-                        let mut red_attrs = IndexMap::new();
-                        red_attrs.insert(
-                            "dimensions".to_string(),
-                            Attribute::DenseIntArray(vec![axis]),
-                        );
-                        red_attrs.insert(
-                            "reducer".to_string(),
-                            Attribute::String("stablehlo.add".to_string()),
-                        );
-                        let sum_val = insert_op_before(
-                            module,
-                            block_id,
-                            op_id,
-                            OpName::new("stablehlo", "reduce"),
-                            &[exp_val, zero_init],
-                            red_attrs,
-                            red_ty,
+                        let red = insert_softmax_row_reduction_before(
+                            module, block_id, op_id, inputs[0], &out_ty,
                         );
                         let denom_val = insert_op_before(
                             module,
                             block_id,
                             op_id,
                             OpName::new("stablehlo", "broadcast_in_dim"),
-                            &[sum_val],
-                            bcast_attrs,
+                            &[red.sum_val],
+                            red.bcast_attrs,
                             out_ty,
                         );
-                        module.set_operands(op_id, SmallVec::from_slice(&[exp_val, denom_val]));
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.name = OpName::new("stablehlo", "divide");
-                        op_mut.attributes.clear();
+                        replace_op_in_place(module, op_id, "divide", &[red.exp_val, denom_val]);
                         created += 8;
                         modified += 1;
                     }
@@ -512,10 +489,7 @@ impl Pass for DecomposeCompositesPass {
                             IndexMap::new(),
                             out_ty,
                         );
-                        module.set_operands(op_id, SmallVec::from_slice(&[mul_cos, mul_sin]));
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.name = OpName::new("stablehlo", "add");
-                        op_mut.attributes.clear();
+                        replace_op_in_place(module, op_id, "add", &[mul_cos, mul_sin]);
                         created += 7;
                         modified += 1;
                     }
@@ -529,18 +503,12 @@ impl Pass for DecomposeCompositesPass {
                         );
                         created += c_cnt;
                         if let Some(&w_val) = inputs.get(1) {
-                            module.set_operands(op_id, SmallVec::from_slice(&[norm_val, w_val]));
-                            let op_mut = &mut module.ops[op_id];
-                            op_mut.name = OpName::new("stablehlo", "multiply");
-                            op_mut.attributes.clear();
+                            replace_op_in_place(module, op_id, "multiply", &[norm_val, w_val]);
                             modified += 1;
                         } else {
                             let one_t =
                                 insert_splat_tensor_before(module, block_id, op_id, &out_ty, 1.0);
-                            module.set_operands(op_id, SmallVec::from_slice(&[norm_val, one_t]));
-                            let op_mut = &mut module.ops[op_id];
-                            op_mut.name = OpName::new("stablehlo", "multiply");
-                            op_mut.attributes.clear();
+                            replace_op_in_place(module, op_id, "multiply", &[norm_val, one_t]);
                             created += 1;
                             modified += 1;
                         }
@@ -566,10 +534,7 @@ impl Pass for DecomposeCompositesPass {
                         let w_val = inputs.get(2).copied().unwrap_or_else(|| {
                             insert_splat_tensor_before(module, block_id, op_id, &out_ty, 1.0)
                         });
-                        module.set_operands(op_id, SmallVec::from_slice(&[norm_val, w_val]));
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.name = OpName::new("stablehlo", "multiply");
-                        op_mut.attributes.clear();
+                        replace_op_in_place(module, op_id, "multiply", &[norm_val, w_val]);
                         modified += 1;
                     }
                     "castforge.fused_layernorm" if !inputs.is_empty() => {
@@ -596,16 +561,10 @@ impl Pass for DecomposeCompositesPass {
                                 out_ty,
                             );
                             created += 1;
-                            module.set_operands(op_id, SmallVec::from_slice(&[scaled, b_val]));
-                            let op_mut = &mut module.ops[op_id];
-                            op_mut.name = OpName::new("stablehlo", "add");
-                            op_mut.attributes.clear();
+                            replace_op_in_place(module, op_id, "add", &[scaled, b_val]);
                             modified += 1;
                         } else {
-                            module.set_operands(op_id, SmallVec::from_slice(&[norm_val, w_val]));
-                            let op_mut = &mut module.ops[op_id];
-                            op_mut.name = OpName::new("stablehlo", "multiply");
-                            op_mut.attributes.clear();
+                            replace_op_in_place(module, op_id, "multiply", &[norm_val, w_val]);
                             modified += 1;
                         }
                     }
@@ -679,27 +638,11 @@ impl Pass for DecomposeCompositesPass {
                             out_ty.clone(),
                         );
                         created += 3;
-                        let act_val = if is_gelu {
-                            created += 8;
-                            insert_gelu_before(module, block_id, op_id, gate, &out_ty)
-                        } else {
-                            let denom =
-                                insert_silu_denom_before(module, block_id, op_id, gate, &out_ty);
-                            created += 6;
-                            insert_op_before(
-                                module,
-                                block_id,
-                                op_id,
-                                OpName::new("stablehlo", "divide"),
-                                &[gate, denom],
-                                IndexMap::new(),
-                                out_ty.clone(),
-                            )
-                        };
-                        module.set_operands(op_id, SmallVec::from_slice(&[act_val, up]));
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.name = OpName::new("stablehlo", "multiply");
-                        op_mut.attributes.clear();
+                        let (act_val, act_created) = insert_gated_activation_before(
+                            module, block_id, op_id, gate, &out_ty, is_gelu,
+                        );
+                        created += act_created;
+                        replace_op_in_place(module, op_id, "multiply", &[act_val, up]);
                         modified += 1;
                     }
                     "castforge.fused_gated_mlp" if inputs.len() >= 4 => {
@@ -752,23 +695,10 @@ impl Pass for DecomposeCompositesPass {
                             hid_ty.clone(),
                         );
                         created += 2;
-                        let act_val = if is_gelu {
-                            created += 8;
-                            insert_gelu_before(module, block_id, op_id, gate, &hid_ty)
-                        } else {
-                            let denom =
-                                insert_silu_denom_before(module, block_id, op_id, gate, &hid_ty);
-                            created += 6;
-                            insert_op_before(
-                                module,
-                                block_id,
-                                op_id,
-                                OpName::new("stablehlo", "divide"),
-                                &[gate, denom],
-                                IndexMap::new(),
-                                hid_ty.clone(),
-                            )
-                        };
+                        let (act_val, act_created) = insert_gated_activation_before(
+                            module, block_id, op_id, gate, &hid_ty, is_gelu,
+                        );
+                        created += act_created;
                         let hidden = insert_op_before(
                             module,
                             block_id,
@@ -789,20 +719,14 @@ impl Pass for DecomposeCompositesPass {
                         let gelu_val =
                             insert_gelu_before(module, block_id, op_id, inputs[0], &out_ty);
                         let zero_t = insert_zero_tensor_before(module, block_id, op_id, &out_ty);
-                        module.set_operands(op_id, SmallVec::from_slice(&[gelu_val, zero_t]));
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.name = OpName::new("stablehlo", "add");
-                        op_mut.attributes.clear();
+                        replace_op_in_place(module, op_id, "add", &[gelu_val, zero_t]);
                         created += 9;
                         modified += 1;
                     }
                     "castforge.fused_geglu" if inputs.len() >= 2 => {
                         let gelu_val =
                             insert_gelu_before(module, block_id, op_id, inputs[0], &out_ty);
-                        module.set_operands(op_id, SmallVec::from_slice(&[gelu_val, inputs[1]]));
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.name = OpName::new("stablehlo", "multiply");
-                        op_mut.attributes.clear();
+                        replace_op_in_place(module, op_id, "multiply", &[gelu_val, inputs[1]]);
                         created += 8;
                         modified += 1;
                     }
@@ -890,87 +814,17 @@ impl Pass for DecomposeCompositesPass {
                         modified += 1;
                     }
                     "castforge.fused_log_softmax" if !inputs.is_empty() => {
-                        let x = inputs[0];
-                        let (red_ty, axis, bcast_dims) = reduced_row_type(&out_ty);
-                        let neg_inf_init =
-                            insert_scalar_const_before(module, block_id, op_id, f32::NEG_INFINITY);
-                        let mut max_attrs = IndexMap::new();
-                        max_attrs.insert(
-                            "dimensions".to_string(),
-                            Attribute::DenseIntArray(vec![axis]),
-                        );
-                        max_attrs.insert(
-                            "reducer".to_string(),
-                            Attribute::String("stablehlo.maximum".to_string()),
-                        );
-                        let max_val = insert_op_before(
-                            module,
-                            block_id,
-                            op_id,
-                            OpName::new("stablehlo", "reduce"),
-                            &[x, neg_inf_init],
-                            max_attrs,
-                            red_ty.clone(),
-                        );
-                        let mut bcast_attrs = IndexMap::new();
-                        bcast_attrs.insert(
-                            "broadcast_dimensions".to_string(),
-                            Attribute::DenseIntArray(bcast_dims),
-                        );
-                        let max_bcast = insert_op_before(
-                            module,
-                            block_id,
-                            op_id,
-                            OpName::new("stablehlo", "broadcast_in_dim"),
-                            &[max_val],
-                            bcast_attrs.clone(),
-                            out_ty.clone(),
-                        );
-                        let shifted = insert_op_before(
-                            module,
-                            block_id,
-                            op_id,
-                            OpName::new("stablehlo", "subtract"),
-                            &[x, max_bcast],
-                            IndexMap::new(),
-                            out_ty.clone(),
-                        );
-                        let exp_val = insert_op_before(
-                            module,
-                            block_id,
-                            op_id,
-                            OpName::new("stablehlo", "exponential"),
-                            &[shifted],
-                            IndexMap::new(),
-                            out_ty.clone(),
-                        );
-                        let zero_init = insert_scalar_const_before(module, block_id, op_id, 0.0);
-                        let mut red_attrs = IndexMap::new();
-                        red_attrs.insert(
-                            "dimensions".to_string(),
-                            Attribute::DenseIntArray(vec![axis]),
-                        );
-                        red_attrs.insert(
-                            "reducer".to_string(),
-                            Attribute::String("stablehlo.add".to_string()),
-                        );
-                        let sum_val = insert_op_before(
-                            module,
-                            block_id,
-                            op_id,
-                            OpName::new("stablehlo", "reduce"),
-                            &[exp_val, zero_init],
-                            red_attrs,
-                            red_ty.clone(),
+                        let red = insert_softmax_row_reduction_before(
+                            module, block_id, op_id, inputs[0], &out_ty,
                         );
                         let log_sum = insert_op_before(
                             module,
                             block_id,
                             op_id,
                             OpName::new("stablehlo", "log"),
-                            &[sum_val],
+                            &[red.sum_val],
                             IndexMap::new(),
-                            red_ty,
+                            red.red_ty,
                         );
                         let lse_bcast = insert_op_before(
                             module,
@@ -978,13 +832,10 @@ impl Pass for DecomposeCompositesPass {
                             op_id,
                             OpName::new("stablehlo", "broadcast_in_dim"),
                             &[log_sum],
-                            bcast_attrs,
+                            red.bcast_attrs,
                             out_ty,
                         );
-                        module.set_operands(op_id, SmallVec::from_slice(&[shifted, lse_bcast]));
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.name = OpName::new("stablehlo", "subtract");
-                        op_mut.attributes.clear();
+                        replace_op_in_place(module, op_id, "subtract", &[red.shifted, lse_bcast]);
                         created += 9;
                         modified += 1;
                     }
@@ -999,10 +850,7 @@ impl Pass for DecomposeCompositesPass {
                             IndexMap::new(),
                             out_ty,
                         );
-                        module.set_operands(op_id, SmallVec::from_slice(&[prod, c]));
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.name = OpName::new("stablehlo", "add");
-                        op_mut.attributes.clear();
+                        replace_op_in_place(module, op_id, "add", &[prod, c]);
                         created += 1;
                         modified += 1;
                     }
@@ -1054,10 +902,7 @@ impl Pass for DecomposeCompositesPass {
                             IndexMap::new(),
                             out_ty,
                         );
-                        module.set_operands(op_id, SmallVec::from_slice(&[m0, m1]));
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.name = OpName::new("stablehlo", "add");
-                        op_mut.attributes.clear();
+                        replace_op_in_place(module, op_id, "add", &[m0, m1]);
                         created += 4;
                         modified += 1;
                     }
@@ -1303,10 +1148,7 @@ impl Pass for DecomposeCompositesPass {
                                         break;
                                     }
                                     if idx + 1 == parsed.len() {
-                                        module.set_operands(op_id, SmallVec::from_slice(&ops_in));
-                                        let op_mut = &mut module.ops[op_id];
-                                        op_mut.name = OpName::new("stablehlo", *short);
-                                        op_mut.attributes.clear();
+                                        replace_op_in_place(module, op_id, short, &ops_in);
                                         modified += 1;
                                     } else {
                                         let v_new = insert_op_before(
@@ -1332,10 +1174,7 @@ impl Pass for DecomposeCompositesPass {
                     | "castforge.profile_region"
                         if !inputs.is_empty() =>
                     {
-                        module.set_operands(op_id, SmallVec::from_slice(&[inputs[0]]));
-                        let op_mut = &mut module.ops[op_id];
-                        op_mut.name = OpName::new("stablehlo", "convert");
-                        op_mut.attributes.clear();
+                        replace_op_in_place(module, op_id, "convert", &[inputs[0]]);
                         modified += 1;
                     }
                     _ => {}
