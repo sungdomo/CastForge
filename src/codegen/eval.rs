@@ -2,7 +2,8 @@
 //! pass bisection engine (`verify_module_numerics`, `bisect_module_snapshots`).
 
 use crate::codegen::{
-    FusedLoopArg, compute_strides, conv2d_params, parse_fused_loop_chain_steps,
+    BatchedDotGeneralDims, FusedLoopArg, batched_dot_general_dims, compute_strides, conv2d_params,
+    norm_params, parse_fused_loop_chain_steps, reverse_dimensions, rowwise_shape,
     scatter_update_kind, splat_f32_attr, tensor_len, tensor_shape_dims,
 };
 use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
@@ -1398,13 +1399,7 @@ fn eval_stablehlo_op(
                     .collect()
             } else if name == "castforge.fused_softmax" && !inputs.is_empty() {
                 let x = get_v(inputs[0])?;
-                let dims = module.values[res_val]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
-                let cols = *dims.last().unwrap_or(&res_len).max(&1);
-                let rows = (res_len / cols).max(1);
+                let (rows, cols) = rowwise_shape(module, res_val, res_len);
                 let mut out = vec![0.0_f32; res_len];
                 for r in 0..rows {
                     let row_slice = &x[r * cols..(r + 1) * cols];
@@ -1449,17 +1444,7 @@ fn eval_stablehlo_op(
             } else if name == "castforge.fused_rmsnorm" && !inputs.is_empty() {
                 let x = get_v(inputs[0])?;
                 let w_opt = inputs.get(1).map(|&v| get_v(v)).transpose()?;
-                let eps = match op.attributes.get("eps") {
-                    Some(Attribute::Float(f)) => *f as f32,
-                    _ => 1e-5_f32,
-                };
-                let dims = module.values[res_val]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
-                let cols = *dims.last().unwrap_or(&res_len).max(&1);
-                let rows = (res_len / cols).max(1);
+                let (rows, cols, eps) = norm_params(module, op, res_val, res_len);
                 let mut out = vec![0.0_f32; res_len];
                 for r in 0..rows {
                     let mut sq_sum = 0.0_f32;
@@ -1572,17 +1557,7 @@ fn eval_stablehlo_op(
             } else if name == "castforge.fused_residual_rmsnorm" && inputs.len() >= 2 {
                 let (x, res_in) = (get_v(inputs[0])?, get_v(inputs[1])?);
                 let w_opt = inputs.get(2).map(|&v| get_v(v)).transpose()?;
-                let eps = match op.attributes.get("eps") {
-                    Some(Attribute::Float(f)) => *f as f32,
-                    _ => 1e-5_f32,
-                };
-                let dims = module.values[res_val]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
-                let cols = *dims.last().unwrap_or(&res_len).max(&1);
-                let rows = (res_len / cols).max(1);
+                let (rows, cols, eps) = norm_params(module, op, res_val, res_len);
                 let mut out = vec![0.0_f32; res_len];
                 for r in 0..rows {
                     let mut sq_sum = 0.0_f32;
@@ -1607,17 +1582,7 @@ fn eval_stablehlo_op(
                 let x = get_v(inputs[0])?;
                 let g_opt = inputs.get(1).map(|&v| get_v(v)).transpose()?;
                 let b_opt = inputs.get(2).map(|&v| get_v(v)).transpose()?;
-                let eps = match op.attributes.get("eps") {
-                    Some(Attribute::Float(f)) => *f as f32,
-                    _ => 1e-5_f32,
-                };
-                let dims = module.values[res_val]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
-                let cols = *dims.last().unwrap_or(&res_len).max(&1);
-                let rows = (res_len / cols).max(1);
+                let (rows, cols, eps) = norm_params(module, op, res_val, res_len);
                 let mut out = vec![0.0_f32; res_len];
                 for r in 0..rows {
                     let mut sum = 0.0_f32;
@@ -1713,13 +1678,7 @@ fn eval_stablehlo_op(
                     .collect()
             } else if name == "castforge.fused_log_softmax" && !inputs.is_empty() {
                 let x = get_v(inputs[0])?;
-                let dims = module.values[res_val]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
-                let cols = *dims.last().unwrap_or(&res_len).max(&1);
-                let rows = (res_len / cols).max(1);
+                let (rows, cols) = rowwise_shape(module, res_val, res_len);
                 let mut out = vec![0.0_f32; res_len];
                 for r in 0..rows {
                     let row_slice = &x[r * cols..(r + 1) * cols];
@@ -1864,12 +1823,7 @@ fn eval_stablehlo_op(
                     .as_tensor()
                     .map(tensor_shape_dims)
                     .unwrap_or_else(|| vec![v.len().max(1)]);
-                let rev_dims: Vec<usize> = op
-                    .attributes
-                    .get("dimensions")
-                    .and_then(|a| a.as_int_slice())
-                    .map(|s| s.iter().filter_map(|&d| usize::try_from(d).ok()).collect())
-                    .unwrap_or_default();
+                let rev_dims = reverse_dimensions(op);
                 if in_dims.len() >= 2 && !rev_dims.is_empty() {
                     let strides = compute_strides(&in_dims);
                     let total = v.len().max(res_len);
@@ -1982,48 +1936,20 @@ fn eval_dot_general(
 
     let a = get_v(lhs)?;
     let b = get_v(rhs)?;
-    let lhs_dims = module.values[lhs]
-        .ty
-        .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
-    let rhs_dims = module.values[rhs]
-        .ty
-        .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, 1]);
     let out_dims = module.values[res_val]
         .ty
         .as_tensor()
         .map(tensor_shape_dims)
         .unwrap_or_else(|| vec![1, 1]);
 
-    let batch_count: usize = dims
-        .lhs_batching_dimensions
-        .iter()
-        .filter_map(|&ax| lhs_dims.get(ax as usize).copied())
-        .product::<usize>()
-        .max(1);
-    let k: usize = dims
-        .lhs_contracting_dimensions
-        .iter()
-        .filter_map(|&ax| lhs_dims.get(ax as usize).copied())
-        .product::<usize>()
-        .max(1);
-    let lhs_total: usize = lhs_dims.iter().product::<usize>().max(1);
-    let rhs_total: usize = rhs_dims.iter().product::<usize>().max(1);
-    let m = (lhs_total / (batch_count * k).max(1)).max(1);
-    let n = (rhs_total / (batch_count * k).max(1)).max(1);
-    let lhs_contract_first = dims
-        .lhs_contracting_dimensions
-        .last()
-        .copied()
-        .is_some_and(|d| !lhs_dims.is_empty() && (d as usize) + 2 == lhs_dims.len());
-    let rhs_contract_last = dims
-        .rhs_contracting_dimensions
-        .last()
-        .copied()
-        .is_some_and(|d| (d as usize) + 1 == rhs_dims.len());
+    let BatchedDotGeneralDims {
+        batch_count,
+        m,
+        k,
+        n,
+        lhs_contract_first,
+        rhs_contract_last,
+    } = batched_dot_general_dims(module, lhs, rhs, dims);
 
     let out_len: usize = out_dims.iter().product::<usize>().max(batch_count * m * n);
     let mut out = vec![0.0_f32; out_len];

@@ -66,12 +66,13 @@ pub use memory_plan::{
     compute_block_liveness, compute_module_liveness,
 };
 pub(crate) use op_helpers::{
-    ConcatenateInput, DotGeneralPlan, FusedAttentionParams, FusedGatedMlpParams, FusedLoopArg,
-    Im2ColParams, MatmulEpilogue, QMatmulParams, SlicePlan, broadcast_in_dim_index_expr,
-    concatenate_plan, dot_general_plan, fused_attention_params, fused_gated_mlp_params,
-    im2col_params, packed_rhs_index_expr, parse_fused_loop_chain_steps, parse_matmul_epilogue,
-    qmatmul_params, reduce_non_trailing_index_expr, resolve_fused_loop_args, reverse_index_expr,
-    slice_plan, transpose_nd_index_expr,
+    BatchedDotGeneralDims, ConcatenateInput, DotGeneralPlan, FusedAttentionParams,
+    FusedGatedMlpParams, FusedLoopArg, Im2ColParams, MatmulEpilogue, QMatmulParams, SlicePlan,
+    batched_dot_general_dims, broadcast_in_dim_index_expr, concatenate_plan, dot_general_plan,
+    fused_attention_params, fused_gated_mlp_params, im2col_params, norm_params,
+    packed_rhs_index_expr, parse_fused_loop_chain_steps, parse_matmul_epilogue, qmatmul_params,
+    reduce_non_trailing_index_expr, resolve_fused_loop_args, reverse_dimensions,
+    reverse_index_expr, rowwise_shape, slice_plan, transpose_nd_index_expr,
 };
 pub use profiler::{
     OpProfileMeta, OpProfileRecord, OpProfiler, TraceSpan, finalize_op_profile_records,

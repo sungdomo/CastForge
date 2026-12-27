@@ -155,10 +155,100 @@ pub(crate) fn im2col_params(module: &Module, op: &Operation, input: ValueId) -> 
 
 /// Formats the flat RHS matrix index expression for standard `[K, N]` or packed `[N, K]` weights.
 pub(crate) fn packed_rhs_index_expr(packed: bool, k: usize, n: usize) -> String {
+    packed_rhs_index_expr_with_suffix(packed, k, n, false)
+}
+
+fn packed_rhs_index_expr_with_suffix(
+    packed: bool,
+    k: usize,
+    n: usize,
+    unsigned_suffix: bool,
+) -> String {
+    let suffix = if unsigned_suffix { "u" } else { "" };
     if packed {
-        format!("n * {k} + k")
+        format!("n * {k}{suffix} + k")
     } else {
-        format!("k * {n} + n")
+        format!("k * {n}{suffix} + n")
+    }
+}
+
+/// Computes `(rows, cols)` for row-wise ops (softmax, normalization) from `shape_val` and
+/// `res_len`.
+pub(crate) fn rowwise_shape(module: &Module, shape_val: ValueId, res_len: usize) -> (usize, usize) {
+    let dims = tensor_dims_or(module, shape_val, vec![1, res_len]);
+    let cols = (*dims.last().unwrap_or(&res_len)).max(1);
+    let rows = (res_len / cols).max(1);
+    (rows, cols)
+}
+
+/// Extracts `(rows, cols, eps)` for fused normalization ops from `shape_val`, `op`, and `res_len`.
+pub(crate) fn norm_params(
+    module: &Module,
+    op: &Operation,
+    shape_val: ValueId,
+    res_len: usize,
+) -> (usize, usize, f32) {
+    let (rows, cols) = rowwise_shape(module, shape_val, res_len);
+    let eps = match op.attributes.get("eps") {
+        Some(Attribute::Float(f)) => *f as f32,
+        _ => 1e-5_f32,
+    };
+    (rows, cols, eps)
+}
+
+/// Resolved batch, contraction, and layout dimensions for a batched or general `DotGeneral`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatchedDotGeneralDims {
+    pub(crate) batch_count: usize,
+    pub(crate) m: usize,
+    pub(crate) k: usize,
+    pub(crate) n: usize,
+    pub(crate) lhs_contract_first: bool,
+    pub(crate) rhs_contract_last: bool,
+}
+
+/// Computes batched `DotGeneral` dimensions and contraction-axis layout flags.
+pub(crate) fn batched_dot_general_dims(
+    module: &Module,
+    lhs: ValueId,
+    rhs: ValueId,
+    dims: &DotDimensionNumbers,
+) -> BatchedDotGeneralDims {
+    let lhs_dims = tensor_dims_or(module, lhs, vec![1, 1]);
+    let rhs_dims = tensor_dims_or(module, rhs, vec![1, 1]);
+    let batch_count: usize = dims
+        .lhs_batching_dimensions
+        .iter()
+        .filter_map(|&ax| lhs_dims.get(ax as usize).copied())
+        .product::<usize>()
+        .max(1);
+    let k: usize = dims
+        .lhs_contracting_dimensions
+        .iter()
+        .filter_map(|&ax| lhs_dims.get(ax as usize).copied())
+        .product::<usize>()
+        .max(1);
+    let lhs_total: usize = lhs_dims.iter().product::<usize>().max(1);
+    let rhs_total: usize = rhs_dims.iter().product::<usize>().max(1);
+    let m = (lhs_total / (batch_count * k).max(1)).max(1);
+    let n = (rhs_total / (batch_count * k).max(1)).max(1);
+    let lhs_contract_first = dims
+        .lhs_contracting_dimensions
+        .last()
+        .copied()
+        .is_some_and(|d| !lhs_dims.is_empty() && (d as usize) + 2 == lhs_dims.len());
+    let rhs_contract_last = dims
+        .rhs_contracting_dimensions
+        .last()
+        .copied()
+        .is_some_and(|d| (d as usize) + 1 == rhs_dims.len());
+    BatchedDotGeneralDims {
+        batch_count,
+        m,
+        k,
+        n,
+        lhs_contract_first,
+        rhs_contract_last,
     }
 }
 
@@ -200,26 +290,14 @@ pub(crate) fn dot_general_plan(
         .product::<usize>()
         .max(1);
     if batch_count > 1 || !dims.lhs_batching_dimensions.is_empty() {
-        let k: usize = dims
-            .lhs_contracting_dimensions
-            .iter()
-            .filter_map(|&ax| lhs_dims.get(ax as usize).copied())
-            .product::<usize>()
-            .max(1);
-        let lhs_total: usize = lhs_dims.iter().product::<usize>().max(1);
-        let rhs_total: usize = rhs_dims.iter().product::<usize>().max(1);
-        let m = (lhs_total / (batch_count * k).max(1)).max(1);
-        let n = (rhs_total / (batch_count * k).max(1)).max(1);
-        let lhs_contract_first = dims
-            .lhs_contracting_dimensions
-            .last()
-            .copied()
-            .is_some_and(|d| !lhs_dims.is_empty() && (d as usize) + 2 == lhs_dims.len());
-        let rhs_contract_last = dims
-            .rhs_contracting_dimensions
-            .last()
-            .copied()
-            .is_some_and(|d| (d as usize) + 1 == rhs_dims.len());
+        let BatchedDotGeneralDims {
+            batch_count,
+            m,
+            k,
+            n,
+            lhs_contract_first,
+            rhs_contract_last,
+        } = batched_dot_general_dims(module, lhs, rhs, dims);
         let a_bs = m * k;
         let b_bs = k * n;
         let c_bs = m * n;
@@ -355,6 +433,15 @@ pub(crate) fn reduce_non_trailing_index_expr(
     (red_total, idx_expr)
 }
 
+/// Parses the `dimensions` integer slice attribute of `stablehlo.reverse` into `Vec<usize>`.
+pub(crate) fn reverse_dimensions(op: &Operation) -> Vec<usize> {
+    op.attributes
+        .get("dimensions")
+        .and_then(|a| a.as_int_slice())
+        .map(|s| s.iter().filter_map(|&d| usize::try_from(d).ok()).collect())
+        .unwrap_or_default()
+}
+
 /// Builds the flat source-index expression (in loop variable `i`) for `stablehlo.reverse`.
 ///
 /// `wrap_1d_parens` controls whether the 1D / no-dimensions fallback expression is wrapped in
@@ -367,12 +454,7 @@ pub(crate) fn reverse_index_expr(
 ) -> String {
     let src_len = tensor_len(module, operand).max(1);
     let in_dims = tensor_dims_or(module, operand, vec![src_len]);
-    let rev_dims: Vec<usize> = op
-        .attributes
-        .get("dimensions")
-        .and_then(|a| a.as_int_slice())
-        .map(|s| s.iter().filter_map(|&d| usize::try_from(d).ok()).collect())
-        .unwrap_or_default();
+    let rev_dims = reverse_dimensions(op);
     if in_dims.len() >= 2 && !rev_dims.is_empty() {
         let strides = compute_strides(&in_dims);
         let mut terms = Vec::with_capacity(in_dims.len());
@@ -410,18 +492,31 @@ pub(crate) struct FusedAttentionParams {
 }
 
 /// Extracts dimensions, scale, and K flat-index expression for `castforge.fused_attention`.
+///
+/// When `wgsl_res_len` is `Some(res_len)`, formats WGSL `u`-suffixed `k_idx`, uses `[1, res_len]`
+/// fallback dimensions, and clamps `seq_q`, `d_k`, `seq_kv`, and `d_v` with `.max(1)`. When
+/// `None`, preserves C/Rust `[1, 1]` fallback dimensions and unsuffixed `k_idx`.
 pub(crate) fn fused_attention_params(
     module: &Module,
     op: &Operation,
     q_id: ValueId,
     v_id: ValueId,
+    wgsl_res_len: Option<usize>,
 ) -> FusedAttentionParams {
-    let q_dims = tensor_dims_or(module, q_id, vec![1, 1]);
-    let v_dims = tensor_dims_or(module, v_id, vec![1, 1]);
-    let seq_q = *q_dims.first().unwrap_or(&1);
-    let d_k = *q_dims.get(1).unwrap_or(&1);
-    let seq_kv = *v_dims.first().unwrap_or(&1);
-    let d_v = *v_dims.get(1).unwrap_or(&1);
+    let (fallback, clamp_min_one, suffix) = match wgsl_res_len {
+        Some(res_len) => (vec![1, res_len], true, "u"),
+        None => (vec![1, 1], false, ""),
+    };
+    let q_dims = tensor_dims_or(module, q_id, fallback.clone());
+    let v_dims = tensor_dims_or(module, v_id, fallback);
+    let dim_or_one = |dims: &[usize], idx: usize| {
+        let v = *dims.get(idx).unwrap_or(&1);
+        if clamp_min_one { v.max(1) } else { v }
+    };
+    let seq_q = dim_or_one(&q_dims, 0);
+    let d_k = dim_or_one(&q_dims, 1);
+    let seq_kv = dim_or_one(&v_dims, 0);
+    let d_v = dim_or_one(&v_dims, 1);
     let scale = match op.attributes.get("scale") {
         Some(Attribute::Float(f)) => *f as f32,
         _ => 1.0_f32,
@@ -431,9 +526,9 @@ pub(crate) fn fused_attention_params(
         .get("k_transposed")
         .is_some_and(|a| matches!(a, Attribute::Bool(true)));
     let k_idx = if k_transposed {
-        format!("c * {d_k} + kd")
+        format!("c * {d_k}{suffix} + kd")
     } else {
-        format!("kd * {seq_kv} + c")
+        format!("kd * {seq_kv}{suffix} + c")
     };
     FusedAttentionParams {
         seq_q,
@@ -457,11 +552,15 @@ pub(crate) struct FusedGatedMlpParams<'a> {
 }
 
 /// Extracts dimensions, activation name, and gate/up weight index expressions for gated MLP.
+///
+/// When `unsigned_suffix` is `true`, appends WGSL `u` suffixes to integer literals in index
+/// expressions.
 pub(crate) fn fused_gated_mlp_params<'a>(
     module: &Module,
     op: &'a Operation,
     x_id: ValueId,
     w_id: ValueId,
+    unsigned_suffix: bool,
 ) -> FusedGatedMlpParams<'a> {
     let packed = op
         .attributes
@@ -474,15 +573,16 @@ pub(crate) fn fused_gated_mlp_params<'a>(
         .unwrap_or("swiglu");
     let (m, k, wide_n) = matmul_dims_ex(module, x_id, w_id, packed);
     let n = (wide_n / 2).max(1);
+    let suffix = if unsigned_suffix { "u" } else { "" };
     let w_gate_idx = if packed {
-        format!("n * {k} + k")
+        format!("n * {k}{suffix} + k")
     } else {
-        format!("k * {wide_n} + n")
+        format!("k * {wide_n}{suffix} + n")
     };
     let w_up_idx = if packed {
-        format!("(n + {n}) * {k} + k")
+        format!("(n + {n}{suffix}) * {k}{suffix} + k")
     } else {
-        format!("k * {wide_n} + n + {n}")
+        format!("k * {wide_n}{suffix} + n + {n}{suffix}")
     };
     FusedGatedMlpParams {
         m,
@@ -661,11 +761,14 @@ pub(crate) struct QMatmulParams<'a> {
 }
 
 /// Extracts dimensions, quantization attributes, RHS index expression, and epilogue for `qmatmul`.
+///
+/// When `unsigned_suffix` is `true`, appends WGSL `u` suffixes to integer literals in `b_idx`.
 pub(crate) fn qmatmul_params<'a>(
     module: &Module,
     op: &'a Operation,
     lhs: ValueId,
     rhs: ValueId,
+    unsigned_suffix: bool,
 ) -> QMatmulParams<'a> {
     let packed = op
         .attributes
@@ -680,7 +783,7 @@ pub(crate) fn qmatmul_params<'a>(
         _ => 0,
     };
     let (m, k, n) = matmul_dims_ex(module, lhs, rhs, packed);
-    let b_idx = packed_rhs_index_expr(packed, k, n);
+    let b_idx = packed_rhs_index_expr_with_suffix(packed, k, n, unsigned_suffix);
     let epilogue = op
         .attributes
         .get("epilogue")
@@ -955,7 +1058,7 @@ mod tests {
                 ("k_transposed", Attribute::Bool(true)),
             ],
         );
-        let attn = fused_attention_params(&module, &attn_op, q, v);
+        let attn = fused_attention_params(&module, &attn_op, q, v, None);
         assert_eq!(attn.seq_q, 4);
         assert_eq!(attn.d_k, 8);
         assert_eq!(attn.seq_kv, 6);
@@ -972,7 +1075,7 @@ mod tests {
                 ("activation", Attribute::String("geglu".to_string())),
             ],
         );
-        let mlp = fused_gated_mlp_params(&module, &mlp_op, x, w);
+        let mlp = fused_gated_mlp_params(&module, &mlp_op, x, w, false);
         assert_eq!(
             mlp,
             FusedGatedMlpParams {
@@ -1105,7 +1208,7 @@ mod tests {
                 ("epilogue", Attribute::String("bias_silu".to_string())),
             ],
         );
-        let packed = qmatmul_params(&module, &op_packed, lhs, rhs_packed);
+        let packed = qmatmul_params(&module, &op_packed, lhs, rhs_packed, false);
         assert_eq!(packed.m, 2);
         assert_eq!(packed.k, 4);
         assert_eq!(packed.n, 6);
@@ -1116,7 +1219,7 @@ mod tests {
 
         let rhs_unpacked = make_tensor_val(&mut module, &[4, 5]);
         let op_default = make_op(&mut module, vec![]);
-        let unpacked = qmatmul_params(&module, &op_default, lhs, rhs_unpacked);
+        let unpacked = qmatmul_params(&module, &op_default, lhs, rhs_unpacked, false);
         assert_eq!(unpacked.m, 2);
         assert_eq!(unpacked.k, 4);
         assert_eq!(unpacked.n, 5);
@@ -1124,5 +1227,160 @@ mod tests {
         assert_eq!(unpacked.zp, 0);
         assert_eq!(unpacked.b_idx, "k * 5 + n");
         assert_eq!(unpacked.epilogue, "bias");
+    }
+
+    #[test]
+    fn test_wgsl_unsigned_index_formatting() {
+        let mut module = Module::new(Some("m".to_string()));
+        let q = make_tensor_val(&mut module, &[4, 8]);
+        let v = make_tensor_val(&mut module, &[6, 10]);
+        let attn_t = make_op(
+            &mut module,
+            vec![
+                ("scale", Attribute::Float(0.5)),
+                ("k_transposed", Attribute::Bool(true)),
+            ],
+        );
+        let wgsl_t = fused_attention_params(&module, &attn_t, q, v, Some(40));
+        assert_eq!(wgsl_t.k_idx, "c * 8u + kd");
+
+        let attn_nt = make_op(&mut module, vec![]);
+        let wgsl_nt = fused_attention_params(&module, &attn_nt, q, v, Some(40));
+        assert_eq!(wgsl_nt.k_idx, "kd * 6u + c");
+
+        // Non-tensor fallback uses [1, res_len] and clamps zero-sized dims to 1.
+        let block = module.body_block();
+        let scalar_q = module.add_block_argument(block, None, Type::Scalar(DType::F32));
+        let zero_v = make_tensor_val(&mut module, &[0, 0]);
+        let wgsl_fb = fused_attention_params(&module, &attn_nt, scalar_q, zero_v, Some(16));
+        assert_eq!(wgsl_fb.seq_q, 1);
+        assert_eq!(wgsl_fb.d_k, 16);
+        assert_eq!(wgsl_fb.seq_kv, 1);
+        assert_eq!(wgsl_fb.d_v, 1);
+        assert_eq!(wgsl_fb.k_idx, "kd * 1u + c");
+
+        let x = make_tensor_val(&mut module, &[2, 4]);
+        let w_unpacked = make_tensor_val(&mut module, &[4, 12]);
+        let mlp_unpacked = make_op(&mut module, vec![("packed_rhs", Attribute::Bool(false))]);
+        let wgsl_mlp_u = fused_gated_mlp_params(&module, &mlp_unpacked, x, w_unpacked, true);
+        assert_eq!(wgsl_mlp_u.w_gate_idx, "k * 12u + n");
+        assert_eq!(wgsl_mlp_u.w_up_idx, "k * 12u + n + 6u");
+
+        let w_packed = make_tensor_val(&mut module, &[12, 4]);
+        let mlp_packed = make_op(&mut module, vec![("packed_rhs", Attribute::Bool(true))]);
+        let wgsl_mlp_p = fused_gated_mlp_params(&module, &mlp_packed, x, w_packed, true);
+        assert_eq!(wgsl_mlp_p.w_gate_idx, "n * 4u + k");
+        assert_eq!(wgsl_mlp_p.w_up_idx, "(n + 6u) * 4u + k");
+
+        let rhs_packed = make_tensor_val(&mut module, &[6, 4]);
+        let qm_packed = make_op(&mut module, vec![("packed_rhs", Attribute::Bool(true))]);
+        let wgsl_qm_p = qmatmul_params(&module, &qm_packed, x, rhs_packed, true);
+        assert_eq!(wgsl_qm_p.b_idx, "n * 4u + k");
+
+        let rhs_unpacked = make_tensor_val(&mut module, &[4, 5]);
+        let qm_unpacked = make_op(&mut module, vec![]);
+        let wgsl_qm_u = qmatmul_params(&module, &qm_unpacked, x, rhs_unpacked, true);
+        assert_eq!(wgsl_qm_u.b_idx, "k * 5u + n");
+    }
+
+    #[test]
+    fn test_rowwise_shape_and_norm_params() {
+        let mut module = Module::new(Some("m".to_string()));
+        let t_3d = make_tensor_val(&mut module, &[2, 3, 4]);
+        assert_eq!(rowwise_shape(&module, t_3d, 24), (6, 4));
+
+        let t_1d = make_tensor_val(&mut module, &[8]);
+        assert_eq!(rowwise_shape(&module, t_1d, 8), (1, 8));
+
+        let block = module.body_block();
+        let scalar = module.add_block_argument(block, None, Type::Scalar(DType::F32));
+        assert_eq!(rowwise_shape(&module, scalar, 12), (1, 12));
+
+        let op_default = make_op(&mut module, vec![]);
+        let (rows, cols, eps) = norm_params(&module, &op_default, t_3d, 24);
+        assert_eq!((rows, cols), (6, 4));
+        assert!((eps - 1e-5_f32).abs() < 1e-9);
+
+        let op_custom = make_op(&mut module, vec![("eps", Attribute::Float(1e-6))]);
+        let (rows_c, cols_c, eps_c) = norm_params(&module, &op_custom, t_3d, 24);
+        assert_eq!((rows_c, cols_c), (6, 4));
+        assert!((eps_c - 1e-6_f32).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_batched_dot_general_dims() {
+        let mut module = Module::new(Some("m".to_string()));
+        let lhs_b = make_tensor_val(&mut module, &[2, 3, 4]);
+        let rhs_b = make_tensor_val(&mut module, &[2, 5, 4]);
+        let dims_b = DotDimensionNumbers {
+            lhs_batching_dimensions: vec![0],
+            rhs_batching_dimensions: vec![0],
+            lhs_contracting_dimensions: vec![2],
+            rhs_contracting_dimensions: vec![2],
+        };
+        assert_eq!(
+            batched_dot_general_dims(&module, lhs_b, rhs_b, &dims_b),
+            BatchedDotGeneralDims {
+                batch_count: 2,
+                m: 3,
+                k: 4,
+                n: 5,
+                lhs_contract_first: false,
+                rhs_contract_last: true,
+            }
+        );
+
+        let lhs_t = make_tensor_val(&mut module, &[2, 4, 3]);
+        let rhs_std = make_tensor_val(&mut module, &[2, 4, 5]);
+        let dims_t = DotDimensionNumbers {
+            lhs_batching_dimensions: vec![0],
+            rhs_batching_dimensions: vec![0],
+            lhs_contracting_dimensions: vec![1],
+            rhs_contracting_dimensions: vec![1],
+        };
+        assert_eq!(
+            batched_dot_general_dims(&module, lhs_t, rhs_std, &dims_t),
+            BatchedDotGeneralDims {
+                batch_count: 2,
+                m: 3,
+                k: 4,
+                n: 5,
+                lhs_contract_first: true,
+                rhs_contract_last: false,
+            }
+        );
+
+        let lhs_4d = make_tensor_val(&mut module, &[2, 3, 4, 5]);
+        let rhs_4d = make_tensor_val(&mut module, &[2, 3, 5, 6]);
+        let dims_4d = DotDimensionNumbers {
+            lhs_batching_dimensions: vec![0, 1],
+            rhs_batching_dimensions: vec![0, 1],
+            lhs_contracting_dimensions: vec![3],
+            rhs_contracting_dimensions: vec![2],
+        };
+        assert_eq!(
+            batched_dot_general_dims(&module, lhs_4d, rhs_4d, &dims_4d),
+            BatchedDotGeneralDims {
+                batch_count: 6,
+                m: 4,
+                k: 5,
+                n: 6,
+                lhs_contract_first: false,
+                rhs_contract_last: false,
+            }
+        );
+    }
+
+    #[test]
+    fn test_reverse_dimensions() {
+        let mut module = Module::new(Some("m".to_string()));
+        let op_valid = make_op(
+            &mut module,
+            vec![("dimensions", Attribute::DenseIntArray(vec![0, -1, 2]))],
+        );
+        assert_eq!(reverse_dimensions(&op_valid), vec![0, 2]);
+
+        let op_empty = make_op(&mut module, vec![]);
+        assert!(reverse_dimensions(&op_empty).is_empty());
     }
 }

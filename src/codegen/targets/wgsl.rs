@@ -4,10 +4,12 @@ use crate::codegen::targets::loop_emit::{
     LoopDialect, emit_wgsl_loop_stmt, estimate_loop_module_output_capacity, target_type_name,
 };
 use crate::codegen::{
-    ConcatenateInput, LoopModule, MAX_INLINE_CONST_ELEMS, SlicePlan, TargetConfig,
-    build_memory_plan, concatenate_plan, estimate_module_output_capacity, format_wgsl_f32,
-    matmul_dims_ex, parse_fused_loop_chain_steps, resolve_fused_loop_args, sanitize_ident,
-    slice_plan, tensor_len, tensor_shape_dims, value_ident, write_wgsl_f32,
+    ConcatenateInput, FusedAttentionParams, FusedGatedMlpParams, LoopModule,
+    MAX_INLINE_CONST_ELEMS, QMatmulParams, SlicePlan, TargetConfig, build_memory_plan,
+    concatenate_plan, estimate_module_output_capacity, format_wgsl_f32, fused_attention_params,
+    fused_gated_mlp_params, matmul_dims_ex, norm_params, parse_fused_loop_chain_steps,
+    qmatmul_params, resolve_fused_loop_args, rowwise_shape, sanitize_ident, slice_plan, tensor_len,
+    tensor_shape_dims, value_ident, write_wgsl_f32,
 };
 use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -996,29 +998,16 @@ fn emit_wgsl_composite(
         )?;
         writeln!(out, "    }}")?;
     } else if name == "castforge.fused_gated_mlp" && inputs.len() >= 2 {
-        let packed = op
-            .attributes
-            .get("packed_rhs")
-            .is_some_and(|a| matches!(a, Attribute::Bool(true)));
-        let act = op
-            .attributes
-            .get("activation")
-            .and_then(|a| a.as_str())
-            .unwrap_or("swiglu");
-        let (m, k, wide_n) = matmul_dims_ex(module, inputs[0], inputs[1], packed);
-        let n = (wide_n / 2).max(1);
+        let FusedGatedMlpParams {
+            m,
+            k,
+            n,
+            activation: act,
+            w_gate_idx: wg_idx,
+            w_up_idx: wu_idx,
+        } = fused_gated_mlp_params(module, op, inputs[0], inputs[1], true);
         let a = value_ident(module, inputs[0], names, counter);
         let w = value_ident(module, inputs[1], names, counter);
-        let wg_idx = if packed {
-            format!("n * {k}u + k")
-        } else {
-            format!("k * {wide_n}u + n")
-        };
-        let wu_idx = if packed {
-            format!("(n + {n}u) * {k}u + k")
-        } else {
-            format!("k * {wide_n}u + n + {n}u")
-        };
         writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
         writeln!(out, "    for (var m = 0u; m < {m}u; m = m + 1u) {{")?;
         writeln!(out, "        for (var n = 0u; n < {n}u; n = n + 1u) {{")?;
@@ -1043,17 +1032,7 @@ fn emit_wgsl_composite(
         writeln!(out, "    }}")?;
     } else if name == "castforge.fused_rmsnorm" && !inputs.is_empty() {
         let x = value_ident(module, inputs[0], names, counter);
-        let dims = module.values[res_val]
-            .ty
-            .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
-        let cols = (*dims.last().unwrap_or(&res_len)).max(1);
-        let rows = (res_len / cols).max(1);
-        let eps = match op.attributes.get("eps") {
-            Some(Attribute::Float(f)) => *f as f32,
-            _ => 1e-5_f32,
-        };
+        let (rows, cols, eps) = norm_params(module, op, res_val, res_len);
         writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
         writeln!(out, "    for (var r = 0u; r < {rows}u; r = r + 1u) {{")?;
         writeln!(out, "        var sq: f32 = 0.0;")?;
@@ -1085,17 +1064,7 @@ fn emit_wgsl_composite(
     } else if name == "castforge.fused_residual_rmsnorm" && inputs.len() >= 2 {
         let x = value_ident(module, inputs[0], names, counter);
         let res_in = value_ident(module, inputs[1], names, counter);
-        let dims = module.values[res_val]
-            .ty
-            .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
-        let cols = (*dims.last().unwrap_or(&res_len)).max(1);
-        let rows = (res_len / cols).max(1);
-        let eps = match op.attributes.get("eps") {
-            Some(Attribute::Float(f)) => *f as f32,
-            _ => 1e-5_f32,
-        };
+        let (rows, cols, eps) = norm_params(module, op, res_val, res_len);
         writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
         writeln!(out, "    for (var r = 0u; r < {rows}u; r = r + 1u) {{")?;
         writeln!(out, "        var sq: f32 = 0.0;")?;
@@ -1130,17 +1099,7 @@ fn emit_wgsl_composite(
         writeln!(out, "    }}")?;
     } else if name == "castforge.fused_layernorm" && !inputs.is_empty() {
         let x = value_ident(module, inputs[0], names, counter);
-        let dims = module.values[res_val]
-            .ty
-            .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
-        let cols = (*dims.last().unwrap_or(&res_len)).max(1);
-        let rows = (res_len / cols).max(1);
-        let eps = match op.attributes.get("eps") {
-            Some(Attribute::Float(f)) => *f as f32,
-            _ => 1e-5_f32,
-        };
+        let (rows, cols, eps) = norm_params(module, op, res_val, res_len);
         writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
         writeln!(out, "    for (var r = 0u; r < {rows}u; r = r + 1u) {{")?;
         writeln!(out, "        var sum: f32 = 0.0;")?;
@@ -1178,13 +1137,7 @@ fn emit_wgsl_composite(
     ) && !inputs.is_empty()
     {
         let x = value_ident(module, inputs[0], names, counter);
-        let dims = module.values[res_val]
-            .ty
-            .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
-        let cols = (*dims.last().unwrap_or(&res_len)).max(1);
-        let rows = (res_len / cols).max(1);
+        let (rows, cols) = rowwise_shape(module, res_val, res_len);
         writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
         writeln!(out, "    for (var r = 0u; r < {rows}u; r = r + 1u) {{")?;
         writeln!(out, "        var max_v: f32 = {x}[r * {cols}u];")?;
@@ -1224,33 +1177,14 @@ fn emit_wgsl_composite(
         let q = value_ident(module, inputs[0], names, counter);
         let k = value_ident(module, inputs[1], names, counter);
         let v = value_ident(module, inputs[2], names, counter);
-        let q_dims = module.values[inputs[0]]
-            .ty
-            .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
-        let v_dims = module.values[inputs[2]]
-            .ty
-            .as_tensor()
-            .map(tensor_shape_dims)
-            .unwrap_or_else(|| vec![1, res_len]);
-        let seq_q = (*q_dims.first().unwrap_or(&1)).max(1);
-        let d_k = (*q_dims.get(1).unwrap_or(&1)).max(1);
-        let seq_kv = (*v_dims.first().unwrap_or(&1)).max(1);
-        let d_v = (*v_dims.get(1).unwrap_or(&1)).max(1);
-        let scale = match op.attributes.get("scale") {
-            Some(Attribute::Float(f)) => *f as f32,
-            _ => 1.0_f32,
-        };
-        let k_transposed = op
-            .attributes
-            .get("k_transposed")
-            .is_some_and(|a| matches!(a, Attribute::Bool(true)));
-        let k_idx = if k_transposed {
-            format!("c * {d_k}u + kd")
-        } else {
-            format!("kd * {seq_kv}u + c")
-        };
+        let FusedAttentionParams {
+            seq_q,
+            d_k,
+            seq_kv,
+            d_v,
+            scale,
+            k_idx,
+        } = fused_attention_params(module, op, inputs[0], inputs[2], Some(res_len));
         let mask_info = inputs.get(3).map(|&mask_id| {
             let m_name = value_ident(module, mask_id, names, counter);
             let m_len = tensor_len(module, mask_id).max(1);
@@ -1309,32 +1243,18 @@ fn emit_wgsl_composite(
         writeln!(out, "        }}")?;
         writeln!(out, "    }}")?;
     } else if name == "castforge.fused_qmatmul" && inputs.len() >= 2 {
-        let packed = op
-            .attributes
-            .get("packed_rhs")
-            .is_some_and(|a| matches!(a, Attribute::Bool(true)));
-        let scale = match op.attributes.get("scale") {
-            Some(Attribute::Float(f)) => *f as f32,
-            _ => 1.0_f32,
-        };
-        let zp = match op.attributes.get("zero_point") {
-            Some(Attribute::Int(z)) => *z as i32,
-            _ => 0,
-        };
-        let (m, k, n) = matmul_dims_ex(module, inputs[0], inputs[1], packed);
+        let QMatmulParams {
+            m,
+            k,
+            n,
+            scale,
+            zp,
+            b_idx,
+            epilogue,
+        } = qmatmul_params(module, op, inputs[0], inputs[1], true);
         let a = value_ident(module, inputs[0], names, counter);
         let w_q = value_ident(module, inputs[1], names, counter);
-        let b_idx = if packed {
-            format!("n * {k}u + k")
-        } else {
-            format!("k * {n}u + n")
-        };
         let sc_s = format_wgsl_f32(scale);
-        let epilogue = op
-            .attributes
-            .get("epilogue")
-            .and_then(|a| a.as_str())
-            .unwrap_or("bias");
         let z_info = inputs.get(3).map(|&z_id| {
             let z_name = value_ident(module, z_id, names, counter);
             let z_len = tensor_len(module, z_id).max(1);
