@@ -138,6 +138,6 @@ cargo test --locked --release --workspace --all-features
   must be pinned to a full 40-character commit SHA with a concise inline version comment (keeping
   each line `<= 100` characters). Enforced by `./scripts/check.sh --fast` and kept current via
   `.github/dependabot.yml`.
-- **Workspace Lints**: `unsafe_op_in_unsafe_fn`, `clippy::dbg_macro`, `clippy::redundant_clone`,
-  `clippy::todo`, and `clippy::unimplemented` are enabled at workspace level and treated as errors
-  under Clippy (`-D warnings`).
+- **Workspace Lints**: `unsafe_op_in_unsafe_fn`, `clippy::borrow_as_ptr`, `clippy::dbg_macro`,
+  `clippy::redundant_clone`, `clippy::todo`, and `clippy::unimplemented` are enabled at workspace
+  level and treated as errors under Clippy (`-D warnings`).
