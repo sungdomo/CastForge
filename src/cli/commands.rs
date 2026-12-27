@@ -24,18 +24,19 @@ use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
 };
 use crate::ir::{
-    Dim, Module, OpId, Payload, PrintOptions, TensorType, collect_module_tensors,
+    DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim, Module, OpId, Payload, PrintOptions,
+    ResourceEmitPolicy, ResourcePrintReport, TensorType, collect_module_tensors,
     detect_export_format, detect_import_format, export_gguf_file, export_onnx_binary_file,
     export_onnx_file, format_shape_verify_errors, import_gguf_file,
     import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, load_npy_f32_file,
-    load_safetensors_f32_file, print_mlir, print_mlir_with_options, verify_module_stablehlo_shapes,
+    load_safetensors_f32_file, print_mlir, print_mlir_with_report, verify_module_stablehlo_shapes,
 };
 use crate::passes::{
     ComposeFunctionsPass, ExternalCmdStatus, InterestingnessResult, IrPrintConfig,
     IrPrintingInstrumentation, Pass, PassManager, PassRegistry, PassResult,
     PassTimingInstrumentation, PrefixCheckResult, ReduceConfig,
     ddmin_reduce_module_with_diagnostics, format_pass_timing_table, link_modules,
-    run_external_command_on_mlir, run_external_command_on_mlir_with_weights,
+    run_external_command_on_mlir, run_external_command_on_mlir_with_options,
 };
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
@@ -59,6 +60,8 @@ pub fn run() -> Result<()> {
             save_weights,
             generic,
             locations,
+            emit_resources,
+            max_inline_resource_bytes,
             verify_shapes,
             stats,
             quiet,
@@ -154,6 +157,11 @@ pub fn run() -> Result<()> {
             let print_opts = PrintOptions {
                 generic_form: generic,
                 print_locations: locations,
+                emit_resources: effective_resource_policy(
+                    emit_resources.into(),
+                    save_weights.is_some(),
+                ),
+                max_inline_resource_bytes,
             };
             let enable_ir_print = print_ir_before_all
                 || print_ir_after_all
@@ -349,6 +357,8 @@ pub fn run() -> Result<()> {
             output,
             generic,
             locations,
+            emit_resources,
+            max_inline_resource_bytes,
             verify_shapes,
             split_input_file,
             output_split_marker,
@@ -357,6 +367,8 @@ pub fn run() -> Result<()> {
             let print_opts = PrintOptions {
                 generic_form: generic,
                 print_locations: locations,
+                emit_resources: emit_resources.into(),
+                max_inline_resource_bytes,
             };
             if let Some(marker) = split_input_file.as_deref() {
                 let chunks = split_input_chunks(&src, marker)?;
@@ -371,7 +383,9 @@ pub fn run() -> Result<()> {
                     if verify_shapes {
                         verify_all_stablehlo_shapes(&module)?;
                     }
-                    formatted_chunks.push(print_mlir_with_options(&module, print_opts));
+                    let (formatted, report) = print_mlir_with_report(&module, print_opts);
+                    warn_omitted_resources("parse", &report, false, false);
+                    formatted_chunks.push(formatted);
                 }
                 let out_marker = output_split_marker.as_deref().unwrap_or("// -----");
                 let joined = formatted_chunks.join(&format!("{out_marker}\n"));
@@ -382,7 +396,8 @@ pub fn run() -> Result<()> {
                 if verify_shapes {
                     verify_all_stablehlo_shapes(&module)?;
                 }
-                let formatted = print_mlir_with_options(&module, print_opts);
+                let (formatted, report) = print_mlir_with_report(&module, print_opts);
+                warn_omitted_resources("parse", &report, false, false);
                 write_text_output(output.as_ref(), &formatted)?;
             }
         }
@@ -1000,6 +1015,8 @@ pub fn run() -> Result<()> {
             output,
             save_weights,
             synthetic_weights,
+            emit_resources,
+            max_inline_resource_bytes,
         } => {
             let fmt = match format {
                 Some(f) => f,
@@ -1030,10 +1047,17 @@ pub fn run() -> Result<()> {
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
+            let saved_weights = save_weights.is_some();
             if let Some(sw_path) = save_weights {
                 module.tensor_store.save_safetensors_file(&sw_path)?;
             }
-            let formatted = print_mlir(&module);
+            let print_opts = PrintOptions {
+                emit_resources: effective_resource_policy(emit_resources.into(), saved_weights),
+                max_inline_resource_bytes,
+                ..PrintOptions::default()
+            };
+            let (formatted, report) = print_mlir_with_report(&module, print_opts);
+            warn_omitted_resources("import", &report, saved_weights, true);
             write_text_output(output.as_ref(), &formatted)?;
         }
 
@@ -1338,6 +1362,8 @@ pub fn run() -> Result<()> {
             timeout,
             max_steps,
             verify_shapes,
+            emit_resources,
+            max_inline_resource_bytes,
         } => {
             let src = read_input_text(input.as_ref())?;
             let module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
@@ -1352,6 +1378,11 @@ pub fn run() -> Result<()> {
                     );
                 }
             }
+            let print_opts = PrintOptions {
+                emit_resources: emit_resources.into(),
+                max_inline_resource_bytes,
+                ..PrintOptions::default()
+            };
             let timeout_dur = Duration::from_secs(timeout);
             let cfg = ReduceConfig {
                 max_steps,
@@ -1360,11 +1391,12 @@ pub fn run() -> Result<()> {
             };
             let (reduced, _report) =
                 ddmin_reduce_module_with_diagnostics(&module, &cfg, |cand, is_baseline| {
-                    let cmd_out = run_external_command_on_mlir_with_weights(
+                    let cmd_out = run_external_command_on_mlir_with_options(
                         &test,
                         cand,
                         timeout_dur,
                         weights.as_deref(),
+                        print_opts,
                     )?;
                     if cmd_out.is_success() {
                         return Ok(InterestingnessResult::Interesting);
@@ -1382,7 +1414,8 @@ pub fn run() -> Result<()> {
                     };
                     Ok(InterestingnessResult::NotInteresting(detail))
                 })?;
-            let formatted = print_mlir(&reduced);
+            let (formatted, res_report) = print_mlir_with_report(&reduced, print_opts);
+            warn_omitted_resources("reduce", &res_report, false, false);
             write_text_output(output.as_ref(), &formatted)?;
         }
 
@@ -1537,6 +1570,11 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) {
     println!("      --save-weights <PATH>  Output `.safetensors` file to save weights");
     println!("      --generic              Emit canonical MLIR Generic Form");
     println!("      --locations            Emit source location annotations (`loc(...)`)");
+    println!("      --emit-resources <P>   `dialect_resources` policy: auto, always, or never");
+    println!(
+        "      --max-inline-resource-bytes <N>  Max inline resource bytes in `auto` mode \
+         (default: {DEFAULT_MAX_INLINE_RESOURCE_BYTES})"
+    );
     println!("      --verify-shapes        Verify StableHLO shape & type inference rules");
     println!("      --verify-numerics      Verify numerical equivalence before vs. after pass");
     println!("      --bisect               Bisect pipeline to pinpoint numerical drift");
@@ -1618,6 +1656,8 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let mut extra_opts: Vec<String> = Vec::new();
     let mut generic = false;
     let mut locations = false;
+    let mut emit_resources = ResourceEmitPolicy::Auto;
+    let mut max_inline_resource_bytes = DEFAULT_MAX_INLINE_RESOURCE_BYTES;
     let mut quiet = false;
     let mut verify_shapes = false;
     let mut verify_numerics = false;
@@ -1731,6 +1771,38 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
             }
             "--locations" => {
                 locations = true;
+            }
+            "--emit-resources" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    anyhow::anyhow!("Missing policy after `--emit-resources` (auto|always|never)")
+                })?;
+                emit_resources = val
+                    .parse::<ResourceEmitPolicy>()
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            arg if arg.starts_with("--emit-resources=") => {
+                let val = arg.strip_prefix("--emit-resources=").unwrap_or("");
+                emit_resources = val
+                    .parse::<ResourceEmitPolicy>()
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            "--max-inline-resource-bytes" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    anyhow::anyhow!("Missing byte count after `--max-inline-resource-bytes`")
+                })?;
+                max_inline_resource_bytes = val
+                    .parse::<usize>()
+                    .with_context(|| format!("Invalid `--max-inline-resource-bytes` `{val}`"))?;
+            }
+            arg if arg.starts_with("--max-inline-resource-bytes=") => {
+                let val = arg
+                    .strip_prefix("--max-inline-resource-bytes=")
+                    .unwrap_or("");
+                max_inline_resource_bytes = val
+                    .parse::<usize>()
+                    .with_context(|| format!("Invalid `--max-inline-resource-bytes` `{val}`"))?;
             }
             "--verify-shapes" => {
                 verify_shapes = true;
@@ -1851,19 +1923,23 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
         module.verify()?;
         verify_all_stablehlo_shapes(&module)?;
     }
+    let saved_weights = save_weights_path.is_some();
     if let Some(sw_path) = save_weights_path {
         module
             .tensor_store
             .save_safetensors_file(&sw_path)
             .with_context(|| format!("Failed to save weights {}", sw_path.display()))?;
     }
-    let formatted = print_mlir_with_options(
+    let (formatted, report) = print_mlir_with_report(
         &module,
         PrintOptions {
             generic_form: generic,
             print_locations: locations,
+            emit_resources: effective_resource_policy(emit_resources, saved_weights),
+            max_inline_resource_bytes,
         },
     );
+    warn_omitted_resources("direct-pass", &report, saved_weights, true);
     write_text_output(output_path.as_ref(), &formatted)
 }
 
@@ -2892,7 +2968,56 @@ fn execute_opt_module(
         }
     }
 
-    Ok(print_mlir_with_options(module, cfg.print_opts))
+    let (formatted, report) = print_mlir_with_report(module, cfg.print_opts);
+    warn_omitted_resources("opt", &report, cfg.save_weights.is_some(), true);
+    Ok(formatted)
+}
+
+fn effective_resource_policy(
+    policy: ResourceEmitPolicy,
+    has_save_weights: bool,
+) -> ResourceEmitPolicy {
+    if has_save_weights && policy == ResourceEmitPolicy::Auto {
+        ResourceEmitPolicy::Never
+    } else {
+        policy
+    }
+}
+
+fn warn_omitted_resources(
+    cmd_label: &str,
+    report: &ResourcePrintReport,
+    saved_weights: bool,
+    supports_save_weights: bool,
+) {
+    if saved_weights || report.omitted.is_empty() {
+        return;
+    }
+    let count = report.omitted.len();
+    let total_bytes = report.omitted_bytes();
+    let preview: Vec<String> = report
+        .omitted
+        .iter()
+        .take(3)
+        .map(|entry| format!("{} ({})", entry.key, entry.reason))
+        .collect();
+    let suffix = if count > 3 {
+        format!(", +{} more", count - 3)
+    } else {
+        String::new()
+    };
+    let remediation = if supports_save_weights {
+        "Pass `--save-weights <path>` to export weights to `.safetensors`, or \
+         `--emit-resources=always` / `--max-inline-resource-bytes <bytes>` to inline them."
+    } else {
+        "Pass `--emit-resources=always` or increase `--max-inline-resource-bytes <bytes>` \
+         to inline eligible weights."
+    };
+    eprintln!(
+        "[castforge:{cmd_label}] warning: omitted {count} referenced weight resource(s) \
+         ({total_bytes} bytes) from printed MLIR [{}{suffix}]. {remediation}",
+        preview.join(", ")
+    );
 }
 
 struct RunExecConfig<'a> {

@@ -3103,6 +3103,7 @@ mod tests {
             PrintOptions {
                 generic_form: true,
                 print_locations: false,
+                ..PrintOptions::default()
             },
         );
         let m2 = parse_mlir(&printed1).expect("reparse printed generic form");
@@ -3111,6 +3112,7 @@ mod tests {
             PrintOptions {
                 generic_form: true,
                 print_locations: false,
+                ..PrintOptions::default()
             },
         );
         assert_eq!(printed1, printed2);

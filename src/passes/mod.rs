@@ -64,8 +64,8 @@ pub use normalize::{
     analyze_roofline, build_reduced_block_candidate, build_reduced_functions_candidate,
     compute_structural_hash, count_compute_ops, ddmin_reduce_module,
     ddmin_reduce_module_with_diagnostics, link_modules, run_external_command_on_mlir,
-    run_external_command_on_mlir_with_weights, run_external_command_on_path,
-    run_external_command_on_path_with_weights,
+    run_external_command_on_mlir_with_options, run_external_command_on_mlir_with_weights,
+    run_external_command_on_path, run_external_command_on_path_with_weights,
 };
 pub use quantize::{
     CalibrateQuantizePass, InsertQatStePass, LowerMixedPrecisionPass,

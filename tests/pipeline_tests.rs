@@ -48,6 +48,7 @@ fn test_generic_mlir_roundtrip() {
         PrintOptions {
             generic_form: true,
             print_locations: false,
+            ..PrintOptions::default()
         },
     );
     assert!(generic.contains("\"stablehlo.add\""));
@@ -233,6 +234,7 @@ module @general_passes {
         PrintOptions {
             generic_form: false,
             print_locations: true,
+            ..PrintOptions::default()
         },
     );
     // func.call was inlined into stablehlo.add
@@ -333,6 +335,7 @@ fn test_externalize_safetensors_roundtrip_and_weight_surgery() {
     let ext_mlir = print_mlir(&module);
     assert!(ext_mlir.contains("dense_resource<w_a> : tensor<3x4xf32>"));
     assert!(ext_mlir.contains("dense_resource<w_b> : tensor<3x4xf32>"));
+    assert!(ext_mlir.contains("dialect_resources"));
     assert!(!ext_mlir.contains("dense<[["));
 
     // 2. Serialize TensorStore to binary `.safetensors` and reload into a fresh module
@@ -341,7 +344,15 @@ fn test_externalize_safetensors_roundtrip_and_weight_surgery() {
         .to_safetensors_bytes()
         .expect("safetensors serialize failed");
 
-    let mut reloaded_mod = parse_mlir(&ext_mlir).expect("reparse dense_resource mlir failed");
+    let ext_mlir_no_res = print_mlir_with_options(
+        &module,
+        PrintOptions {
+            emit_resources: castforge::ir::ResourceEmitPolicy::Never,
+            ..PrintOptions::default()
+        },
+    );
+    let mut reloaded_mod =
+        parse_mlir(&ext_mlir_no_res).expect("reparse dense_resource mlir failed");
     assert!(reloaded_mod.tensor_store.is_empty());
     let loaded_count = reloaded_mod
         .tensor_store
@@ -839,6 +850,7 @@ fn test_ir_printing_and_timing_instrumentations() {
             print_options: PrintOptions {
                 generic_form: true,
                 print_locations: false,
+                ..PrintOptions::default()
             },
             ..IrPrintConfig::default()
         },

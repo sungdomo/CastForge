@@ -686,10 +686,16 @@ fn test_lazy_safetensors_quantized_i8_parity_loop_lowering_and_ffi() {
     PruneWeightsPass::default()
         .run(&mut lazy_prune)
         .expect("lazy prune");
+    let no_resources = castforge::ir::PrintOptions {
+        emit_resources: castforge::ir::ResourceEmitPolicy::Never,
+        ..castforge::ir::PrintOptions::default()
+    };
     assert_eq!(
-        castforge::ir::print_mlir(&lazy_prune),
-        castforge::ir::print_mlir(&eager_prune)
+        castforge::ir::print_mlir_with_options(&lazy_prune, no_resources),
+        castforge::ir::print_mlir_with_options(&eager_prune, no_resources)
     );
+    assert!(!castforge::ir::print_mlir(&lazy_prune).contains("dialect_resources"));
+    assert!(castforge::ir::print_mlir(&eager_prune).contains("dialect_resources"));
 
     // 5. SafeTensors export parity
     let eager_export = castforge::ir::collect_module_tensors(&eager_mod)

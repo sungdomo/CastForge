@@ -52,7 +52,9 @@ pub use mlir::{
 };
 pub use parser::{MlirParseTranslator, MlirParser, ParseError, Span, parse_mlir, parse_type};
 pub use printer::{
-    MlirPrintTranslator, MlirPrinter, PrintOptions, print_mlir, print_mlir_with_options,
+    DEFAULT_MAX_INLINE_RESOURCE_BYTES, MlirPrintTranslator, MlirPrinter, OmittedResource,
+    OmittedResourceReason, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, print_mlir,
+    print_mlir_with_options, print_mlir_with_report,
 };
 pub use stablehlo::{
     DotDimensionNumbers, FuncView, ShapeVerifyError, StableHloOp, format_shape_verify_errors,

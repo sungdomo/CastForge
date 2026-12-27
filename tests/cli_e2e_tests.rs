@@ -4441,3 +4441,312 @@ fn test_cli_gpu_workgroup_size_propagation_and_validation() {
         );
     }
 }
+
+#[test]
+fn test_cli_dialect_resources_roundtrip_opt_parse_reduce_warnings_and_save_weights() {
+    // Build an inline model with >64 constant elements (8x16 = 128 elements) so fold-weights and
+    // fuse-gemm promote weights to dense_resource<...> in TensorStore.
+    let mut w_vals = Vec::with_capacity(128);
+    for i in 0..128 {
+        w_vals.push(((i % 7) as f32 - 3.0) * 0.25);
+    }
+    let w_rows: Vec<String> = w_vals
+        .chunks(16)
+        .map(|row| {
+            let elems: Vec<String> = row.iter().map(|v| format!("{v:.2}")).collect();
+            format!("[{}]", elems.join(", "))
+        })
+        .collect();
+    let w_lit = format!("[{}]", w_rows.join(", "));
+    let scale_lit = (0..16)
+        .map(|i| format!("{:.2}", 0.5 + (i as f32) * 0.1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let inline_model = format!(
+        concat!(
+            "module @promoted_weights {{\n",
+            "  func.func @main(%x: tensor<2x8xf32>) -> tensor<2x16xf32> {{\n",
+            "    %w = stablehlo.constant dense<{w}> : tensor<8x16xf32>\n",
+            "    %s = stablehlo.constant dense<[{s}]> : tensor<16xf32>\n",
+            "    %mm = stablehlo.dot_general %x, %w : ",
+            "(tensor<2x8xf32>, tensor<8x16xf32>) -> tensor<2x16xf32>\n",
+            "    %sb = stablehlo.broadcast_in_dim %s, dims = [1] : ",
+            "(tensor<16xf32>) -> tensor<2x16xf32>\n",
+            "    %y = stablehlo.multiply %mm, %sb : tensor<2x16xf32>\n",
+            "    return %y : tensor<2x16xf32>\n",
+            "  }}\n",
+            "}}\n",
+        ),
+        w = w_lit,
+        s = scale_lit,
+    );
+
+    // Baseline execution on original inline model.
+    let base_run = run_cli(&["run", "--json"], Some(&inline_model));
+    assert!(
+        base_run.status.success(),
+        "baseline run failed: {}",
+        String::from_utf8_lossy(&base_run.stderr)
+    );
+    let base_json: serde_json::Value =
+        serde_json::from_slice(&base_run.stdout).expect("parse baseline json");
+
+    let assert_outputs_close = |a: &serde_json::Value, b: &serde_json::Value, tol: f64| {
+        let a_arr = a.as_array().expect("outputs array a");
+        let b_arr = b.as_array().expect("outputs array b");
+        assert_eq!(a_arr.len(), b_arr.len());
+        for (ta, tb) in a_arr.iter().zip(b_arr.iter()) {
+            let va = ta.as_array().expect("tensor a");
+            let vb = tb.as_array().expect("tensor b");
+            assert_eq!(va.len(), vb.len());
+            for (xa, xb) in va.iter().zip(vb.iter()) {
+                let da = xa.as_f64().expect("f64 a");
+                let db = xb.as_f64().expect("f64 b");
+                assert!(
+                    (da - db).abs() <= tol,
+                    "output mismatch: {da} vs {db} (tol {tol})"
+                );
+            }
+        }
+    };
+
+    // 1. opt -p fold-weights promotes >64-element weight to dense_resource + dialect_resources,
+    //    and piped `run` executes cleanly without --save-weights with matching outputs.
+    let opt_fold = run_cli(&["opt", "-p", "fold-weights"], Some(&inline_model));
+    assert!(
+        opt_fold.status.success(),
+        "opt fold-weights failed: {}",
+        String::from_utf8_lossy(&opt_fold.stderr)
+    );
+    let fold_mlir = String::from_utf8_lossy(&opt_fold.stdout);
+    assert!(
+        fold_mlir.contains("dense_resource<"),
+        "expected promoted dense_resource:\n{fold_mlir}"
+    );
+    assert!(
+        fold_mlir.contains("dialect_resources"),
+        "expected trailing dialect_resources block:\n{fold_mlir}"
+    );
+    let fold_run = run_cli(&["run", "--json"], Some(&fold_mlir));
+    assert!(
+        fold_run.status.success(),
+        "run on fold-weights output failed: {}",
+        String::from_utf8_lossy(&fold_run.stderr)
+    );
+    let fold_json: serde_json::Value =
+        serde_json::from_slice(&fold_run.stdout).expect("parse fold run json");
+    assert_outputs_close(&base_json["outputs"], &fold_json["outputs"], 1e-5);
+
+    // 2. opt -p fuse-gemm horizontally fuses two 8x8 matmuls (128 > 64 fused elements) into a
+    //    promoted dense_resource<fused_horiz_w> + dialect_resources that executes cleanly in `run`.
+    let w8_rows: Vec<String> = (0..8)
+        .map(|r| {
+            let elems: Vec<String> = (0..8)
+                .map(|c| format!("{:.2}", ((r * 8 + c) % 5) as f32 * 0.25))
+                .collect();
+            format!("[{}]", elems.join(", "))
+        })
+        .collect();
+    let w8_lit = format!("[{}]", w8_rows.join(", "));
+    let gemm_model = format!(
+        concat!(
+            "module @gemm_promoted {{\n",
+            "  func.func @main(%x: tensor<2x8xf32>) -> tensor<2x8xf32> {{\n",
+            "    %w1 = stablehlo.constant dense<{w}> : tensor<8x8xf32>\n",
+            "    %w2 = stablehlo.constant dense<{w}> : tensor<8x8xf32>\n",
+            "    %a = stablehlo.dot_general %x, %w1 : ",
+            "(tensor<2x8xf32>, tensor<8x8xf32>) -> tensor<2x8xf32>\n",
+            "    %b = stablehlo.dot_general %x, %w2 : ",
+            "(tensor<2x8xf32>, tensor<8x8xf32>) -> tensor<2x8xf32>\n",
+            "    %y = stablehlo.add %a, %b : tensor<2x8xf32>\n",
+            "    return %y : tensor<2x8xf32>\n",
+            "  }}\n",
+            "}}\n",
+        ),
+        w = w8_lit,
+    );
+    let gemm_base = run_cli(&["run", "--json"], Some(&gemm_model));
+    assert!(
+        gemm_base.status.success(),
+        "gemm baseline run failed: {}",
+        String::from_utf8_lossy(&gemm_base.stderr)
+    );
+    let gemm_base_json: serde_json::Value =
+        serde_json::from_slice(&gemm_base.stdout).expect("parse gemm base json");
+    let opt_gemm = run_cli(&["opt", "-p", "fuse-gemm"], Some(&gemm_model));
+    assert!(
+        opt_gemm.status.success(),
+        "opt fuse-gemm failed: {}",
+        String::from_utf8_lossy(&opt_gemm.stderr)
+    );
+    let gemm_mlir = String::from_utf8_lossy(&opt_gemm.stdout);
+    assert!(
+        gemm_mlir.contains("dense_resource<fused_horiz_w>"),
+        "expected fuse-gemm promoted dense_resource:\n{gemm_mlir}"
+    );
+    assert!(
+        gemm_mlir.contains("dialect_resources"),
+        "expected fuse-gemm dialect_resources block:\n{gemm_mlir}"
+    );
+    let gemm_run = run_cli(&["run", "--json"], Some(&gemm_mlir));
+    assert!(
+        gemm_run.status.success(),
+        "run on fuse-gemm output failed: {}",
+        String::from_utf8_lossy(&gemm_run.stderr)
+    );
+    let gemm_run_json: serde_json::Value =
+        serde_json::from_slice(&gemm_run.stdout).expect("parse gemm run json");
+    assert_eq!(gemm_base_json["outputs"], gemm_run_json["outputs"]);
+
+    // 3. `parse` preserves dialect_resources verbatim and executes cleanly via `run`.
+    let parsed_out = run_cli(&["parse"], Some(&fold_mlir));
+    assert!(
+        parsed_out.status.success(),
+        "parse failed: {}",
+        String::from_utf8_lossy(&parsed_out.stderr)
+    );
+    let parsed_mlir = String::from_utf8_lossy(&parsed_out.stdout);
+    assert!(parsed_mlir.contains("dialect_resources"));
+    let parsed_run = run_cli(&["run", "--json"], Some(&parsed_mlir));
+    assert!(
+        parsed_run.status.success(),
+        "run after parse failed: {}",
+        String::from_utf8_lossy(&parsed_run.stderr)
+    );
+    let parsed_json: serde_json::Value =
+        serde_json::from_slice(&parsed_run.stdout).expect("parse parsed_run json");
+    assert_eq!(fold_json["outputs"], parsed_json["outputs"]);
+
+    // 4. `reduce` preserves referenced dialect_resources in candidate temp files & final output.
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let reduce_src = concat!(
+        "module @reduce_res {\n",
+        "  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+        "    %w = stablehlo.constant dense_resource<w_live> : tensor<2xf32>\n",
+        "    %dead = stablehlo.constant dense_resource<w_dead> : tensor<2xf32>\n",
+        "    %y = stablehlo.add %x, %w : tensor<2xf32>\n",
+        "    return %y : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+        "{-#\n",
+        "  dialect_resources: {\n",
+        "    builtin: {\n",
+        "      w_live: \"0x0000803f00000040\",\n",
+        "      w_dead: \"0x0000404000008040\"\n",
+        "    }\n",
+        "  }\n",
+        "#-}\n",
+    );
+    let reduce_cmd = format!("{bin} run {{}} --inputs \"1.0,2.0\"");
+    let reduced_out = run_cli(&["reduce", "--test", &reduce_cmd], Some(reduce_src));
+    assert!(
+        reduced_out.status.success(),
+        "reduce with dialect_resources failed: {}",
+        String::from_utf8_lossy(&reduced_out.stderr)
+    );
+    let reduced_mlir = String::from_utf8_lossy(&reduced_out.stdout);
+    assert!(
+        reduced_mlir.contains("dialect_resources"),
+        "reduced MLIR must retain referenced dialect_resources:\n{reduced_mlir}"
+    );
+    assert!(
+        reduced_mlir.contains("w_live"),
+        "reduced MLIR must retain w_live:\n{reduced_mlir}"
+    );
+    assert!(
+        !reduced_mlir.contains("w_dead"),
+        "reduced MLIR must drop unreferenced w_dead:\n{reduced_mlir}"
+    );
+
+    // 5. Over-budget omission emits an actionable stderr warning naming count and remediation.
+    let cap_out = run_cli(
+        &[
+            "opt",
+            "-p",
+            "fold-weights",
+            "--max-inline-resource-bytes",
+            "16",
+        ],
+        Some(&inline_model),
+    );
+    assert!(cap_out.status.success());
+    let cap_stdout = String::from_utf8_lossy(&cap_out.stdout);
+    let cap_stderr = String::from_utf8_lossy(&cap_out.stderr);
+    assert!(
+        !cap_stdout.contains("dialect_resources"),
+        "over-budget weight must be omitted under auto cap"
+    );
+    assert!(
+        cap_stderr.contains("omitted 1 referenced weight resource(s)"),
+        "expected omission count warning, got:\n{cap_stderr}"
+    );
+    assert!(
+        cap_stderr.contains("--save-weights") && cap_stderr.contains("--emit-resources=always"),
+        "expected remediation flags in warning, got:\n{cap_stderr}"
+    );
+
+    // --emit-resources=always overrides the byte cap and eliminates the omission warning.
+    let always_out = run_cli(
+        &[
+            "opt",
+            "-p",
+            "fold-weights",
+            "--max-inline-resource-bytes",
+            "16",
+            "--emit-resources=always",
+        ],
+        Some(&inline_model),
+    );
+    assert!(always_out.status.success());
+    assert!(String::from_utf8_lossy(&always_out.stdout).contains("dialect_resources"));
+    assert!(!String::from_utf8_lossy(&always_out.stderr).contains("omitted"));
+
+    // 6. Passing --save-weights under default Auto mode writes .safetensors and skips duplicate
+    //    dialect_resources in MLIR without emitting an omission warning.
+    let sw_path = unique_tmp_path("opt_save_weights_auto", "safetensors");
+    let sw_str = sw_path.to_str().expect("sw_path utf8");
+    let sw_out = run_cli(
+        &["opt", "-p", "fold-weights", "--save-weights", sw_str],
+        Some(&inline_model),
+    );
+    assert!(
+        sw_out.status.success(),
+        "opt --save-weights failed: {}",
+        String::from_utf8_lossy(&sw_out.stderr)
+    );
+    let sw_mlir = String::from_utf8_lossy(&sw_out.stdout);
+    let sw_stderr = String::from_utf8_lossy(&sw_out.stderr);
+    assert!(
+        !sw_mlir.contains("dialect_resources"),
+        "Auto mode must skip duplicate dialect_resources when --save-weights is set:\n{sw_mlir}"
+    );
+    assert!(
+        !sw_stderr.contains("omitted"),
+        "No omission warning expected when --save-weights is set:\n{sw_stderr}"
+    );
+    assert!(sw_path.exists());
+    // Executing the saved MLIR with -w <saved.safetensors> succeeds with matching outputs.
+    let sw_run = run_cli(&["run", "-w", sw_str, "--json"], Some(&sw_mlir));
+    assert!(
+        sw_run.status.success(),
+        "run with saved weights failed: {}",
+        String::from_utf8_lossy(&sw_run.stderr)
+    );
+    let sw_run_json: serde_json::Value =
+        serde_json::from_slice(&sw_run.stdout).expect("parse sw_run json");
+    assert_eq!(fold_json["outputs"], sw_run_json["outputs"]);
+    let _ = fs::remove_file(&sw_path);
+
+    // 7. Direct-pass supports --emit-resources=never and prints omission warning.
+    let dp_out = run_cli(
+        &["fold-weights", "--emit-resources=never"],
+        Some(&inline_model),
+    );
+    assert!(dp_out.status.success());
+    assert!(!String::from_utf8_lossy(&dp_out.stdout).contains("dialect_resources"));
+    let dp_stderr = String::from_utf8_lossy(&dp_out.stderr);
+    assert!(
+        dp_stderr.contains("[castforge:direct-pass] warning: omitted 1"),
+        "expected direct-pass omission warning, got:\n{dp_stderr}"
+    );
+}
