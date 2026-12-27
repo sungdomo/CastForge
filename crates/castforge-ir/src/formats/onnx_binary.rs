@@ -299,6 +299,28 @@ fn norm_axis(raw: i64, rank: usize) -> usize {
     a.clamp(0, r - 1) as usize
 }
 
+fn checked_axis(raw: i64, rank: usize, op: &str, idx: usize) -> Result<usize> {
+    if rank == 0 {
+        bail!("ONNX {op} node {idx} has invalid axis {raw} for 0-D scalar tensor");
+    }
+    let rank_i128 = rank as i128;
+    let raw_i128 = i128::from(raw);
+    let normalized = if raw_i128 < 0 {
+        rank_i128 + raw_i128
+    } else {
+        raw_i128
+    };
+    if normalized < 0 || normalized >= rank_i128 {
+        bail!(
+            "ONNX {op} node {idx} axis {raw} is out of bounds for rank {rank} \
+             (expected [{}, {}])",
+            -rank_i128,
+            rank_i128 - 1,
+        );
+    }
+    Ok(normalized as usize)
+}
+
 fn attr_i64(node: &OnnxNodeProto, name: &str) -> Option<i64> {
     node.attribute
         .iter()
@@ -2173,16 +2195,26 @@ fn lower_slice(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<(
         .and_then(|s| ctx.const_ints.get(s).cloned())
         .unwrap_or_else(|| vec![1; raw_starts.len()]);
 
+    if rank == 0 && (!raw_starts.is_empty() || !raw_ends.is_empty() || !raw_axes.is_empty()) {
+        bail!(
+            "ONNX Slice node {idx} cannot slice 0-D scalar tensor \
+             (starts={}, ends={}, axes={})",
+            raw_starts.len(),
+            raw_ends.len(),
+            raw_axes.len(),
+        );
+    }
+
     for i in 0..raw_starts.len().min(raw_ends.len()).min(raw_axes.len()) {
-        let ax = norm_axis(raw_axes[i], rank);
+        let ax = checked_axis(raw_axes[i], rank, "Slice", idx)?;
         let d = in_dims[ax];
         let s = if raw_starts[i] < 0 {
-            (d + raw_starts[i]).clamp(0, d)
+            d.saturating_add(raw_starts[i]).clamp(0, d)
         } else {
             raw_starts[i].clamp(0, d)
         };
         let e = if raw_ends[i] < 0 {
-            (d + raw_ends[i]).clamp(0, d)
+            d.saturating_add(raw_ends[i]).clamp(0, d)
         } else {
             raw_ends[i].clamp(0, d)
         };
