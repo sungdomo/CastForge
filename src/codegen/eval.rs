@@ -1352,7 +1352,7 @@ fn eval_stablehlo_op(
                 let packed = op
                     .attributes
                     .get("packed_rhs")
-                    .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
+                    .is_some_and(|a| matches!(a, Attribute::Bool(true)));
                 let mm = eval_matmul_2d(module, inputs[0], inputs[1], packed, &get_v)?;
                 let bias = get_v(inputs[2])?;
                 let epilogue = op
@@ -1450,7 +1450,7 @@ fn eval_stablehlo_op(
                 let x = get_v(inputs[0])?;
                 let w_opt = inputs.get(1).map(|&v| get_v(v)).transpose()?;
                 let eps = match op.attributes.get("eps") {
-                    Some(crate::ir::Attribute::Float(f)) => *f as f32,
+                    Some(Attribute::Float(f)) => *f as f32,
                     _ => 1e-5_f32,
                 };
                 let dims = module.values[res_val]
@@ -1509,13 +1509,13 @@ fn eval_stablehlo_op(
                 out
             } else if name == "castforge.fused_attention" && inputs.len() >= 3 {
                 let scale = match op.attributes.get("scale") {
-                    Some(crate::ir::Attribute::Float(f)) => *f as f32,
+                    Some(Attribute::Float(f)) => *f as f32,
                     _ => 1.0_f32,
                 };
                 let k_transposed = op
                     .attributes
                     .get("k_transposed")
-                    .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
+                    .is_some_and(|a| matches!(a, Attribute::Bool(true)));
                 eval_fused_attention_2d(
                     module,
                     inputs[0],
@@ -1537,7 +1537,7 @@ fn eval_stablehlo_op(
                 let packed = op
                     .attributes
                     .get("packed_rhs")
-                    .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
+                    .is_some_and(|a| matches!(a, Attribute::Bool(true)));
                 let mm = eval_matmul_2d(module, inputs[0], inputs[1], packed, &get_v)?;
                 if inputs.len() >= 3 {
                     let bias = get_v(inputs[2])?;
@@ -1573,7 +1573,7 @@ fn eval_stablehlo_op(
                 let (x, res_in) = (get_v(inputs[0])?, get_v(inputs[1])?);
                 let w_opt = inputs.get(2).map(|&v| get_v(v)).transpose()?;
                 let eps = match op.attributes.get("eps") {
-                    Some(crate::ir::Attribute::Float(f)) => *f as f32,
+                    Some(Attribute::Float(f)) => *f as f32,
                     _ => 1e-5_f32,
                 };
                 let dims = module.values[res_val]
@@ -1608,7 +1608,7 @@ fn eval_stablehlo_op(
                 let g_opt = inputs.get(1).map(|&v| get_v(v)).transpose()?;
                 let b_opt = inputs.get(2).map(|&v| get_v(v)).transpose()?;
                 let eps = match op.attributes.get("eps") {
-                    Some(crate::ir::Attribute::Float(f)) => *f as f32,
+                    Some(Attribute::Float(f)) => *f as f32,
                     _ => 1e-5_f32,
                 };
                 let dims = module.values[res_val]
@@ -1657,7 +1657,7 @@ fn eval_stablehlo_op(
                 let packed = op
                     .attributes
                     .get("packed_rhs")
-                    .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
+                    .is_some_and(|a| matches!(a, Attribute::Bool(true)));
                 let act = op
                     .attributes
                     .get("activation")
@@ -1747,7 +1747,7 @@ fn eval_stablehlo_op(
                 };
                 let get_i = |k: &str, def: usize| -> usize {
                     match op.attributes.get(k) {
-                        Some(crate::ir::Attribute::Int(v)) if *v > 0 => *v as usize,
+                        Some(Attribute::Int(v)) if *v > 0 => *v as usize,
                         _ => def,
                     }
                 };
@@ -1770,11 +1770,11 @@ fn eval_stablehlo_op(
                     .collect()
             } else if name == "castforge.static_quantize" && !inputs.is_empty() {
                 let sc = match op.attributes.get("scale") {
-                    Some(crate::ir::Attribute::Float(f)) if *f > 0.0 => *f as f32,
+                    Some(Attribute::Float(f)) if *f > 0.0 => *f as f32,
                     _ => 1.0 / 127.0,
                 };
                 let bits = match op.attributes.get("bits") {
-                    Some(crate::ir::Attribute::Int(b)) => *b,
+                    Some(Attribute::Int(b)) => *b,
                     _ => 8,
                 };
                 let qmax = if bits == 4 { 7.0_f32 } else { 127.0_f32 };
@@ -1784,7 +1784,7 @@ fn eval_stablehlo_op(
                     .collect()
             } else if name == "castforge.nan_guard" && !inputs.is_empty() {
                 let clamp_max = match op.attributes.get("clamp_max") {
-                    Some(crate::ir::Attribute::Float(f)) if *f > 0.0 => *f as f32,
+                    Some(Attribute::Float(f)) if *f > 0.0 => *f as f32,
                     _ => 65504.0_f32,
                 };
                 get_v(inputs[0])?

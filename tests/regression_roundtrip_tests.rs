@@ -353,7 +353,7 @@ fn test_dce_preserves_nested_stablehlo_return_terminators() {
     castforge::passes::DeadCodeEliminationPass::default()
         .run(&mut mr_mod)
         .expect("dce runs");
-    let after_dce = castforge::ir::print_mlir(&mr_mod);
+    let after_dce = print_mlir(&mr_mod);
     assert_eq!(after_dce.matches("stablehlo.return").count(), 2);
 
     let diff = castforge::ir::diff_mlir_strings("a\nb\nc\n", "a\nx\nb\nc\n");

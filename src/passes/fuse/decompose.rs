@@ -1127,7 +1127,7 @@ impl Pass for DecomposeCompositesPass {
                             }
                             if ok {
                                 for (idx, (short, args)) in parsed.iter().enumerate() {
-                                    let mut ops_in: Vec<crate::ir::ValueId> = Vec::new();
+                                    let mut ops_in: Vec<ValueId> = Vec::new();
                                     for a in args {
                                         if let Some(si) = a
                                             .strip_prefix('s')

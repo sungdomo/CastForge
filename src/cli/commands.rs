@@ -1702,10 +1702,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
             "--stats" | "--stats=true" => {
                 quiet = false;
             }
-            kv if !kv.starts_with('-')
-                && kv.contains('=')
-                && !std::path::Path::new(kv).exists() =>
-            {
+            kv if !kv.starts_with('-') && kv.contains('=') && !Path::new(kv).exists() => {
                 extra_opts.push(kv.to_string());
             }
             positional if !positional.starts_with('-') && input_path.is_none() => {
@@ -2574,7 +2571,7 @@ fn resolve_schedule_from_records_or_autotune(
     );
 }
 
-fn open_exclusive_temp(path: &std::path::Path) -> std::io::Result<fs::File> {
+fn open_exclusive_temp(path: &Path) -> std::io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -2585,13 +2582,13 @@ fn open_exclusive_temp(path: &std::path::Path) -> std::io::Result<fs::File> {
     opts.open(path)
 }
 
-fn atomic_write_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     const MAX_TMP_ATTEMPTS: usize = 64;
 
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())

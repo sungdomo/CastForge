@@ -12,7 +12,9 @@ resolver = "3"
 version = "1.0.0"
 
 [workspace.lints.rust]
+redundant_imports = "warn"
 unsafe_op_in_unsafe_fn = "warn"
+unused_qualifications = "warn"
 
 [workspace.lints.clippy]
 borrow_as_ptr = "warn"

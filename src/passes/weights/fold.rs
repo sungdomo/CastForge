@@ -171,7 +171,7 @@ fn store_folded_f32_constant(
         let allow_overwrite = existing_ref_key
             .as_deref()
             .is_some_and(|key| can_overwrite_tensor_ref(module, key, tensor_ref_counts));
-        let new_bytes = new_vals.len().checked_mul(std::mem::size_of::<f32>())?;
+        let new_bytes = new_vals.len().checked_mul(size_of::<f32>())?;
         if !allow_overwrite && new_bytes > module.tensor_store.remaining_bytes() {
             if existing_ref_key.is_some() || new_vals.len() > MAX_INLINE_DENSE_ELEMENTS {
                 return None;
@@ -716,7 +716,7 @@ fn try_pack_weight_at_op(
         let Some(expected_len) = k.checked_mul(n) else {
             return 0;
         };
-        let Some(packed_bytes) = expected_len.checked_mul(std::mem::size_of::<f32>()) else {
+        let Some(packed_bytes) = expected_len.checked_mul(size_of::<f32>()) else {
             return 0;
         };
         let existing_ref_key = match w_op.attributes.get("value") {

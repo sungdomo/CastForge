@@ -60,7 +60,7 @@ impl TensorBacking {
     pub fn materialized_bytes(&self) -> usize {
         match self {
             Self::InMemory(bytes) => bytes.len(),
-            Self::F32Data(vals) => vals.len().saturating_mul(std::mem::size_of::<f32>()),
+            Self::F32Data(vals) => vals.len().saturating_mul(size_of::<f32>()),
             Self::SplatF32(_) => 0,
             Self::QuantizedI8 { data, .. } => data.len(),
             Self::QuantizedBlocks { storage, .. } => match storage {
@@ -127,7 +127,7 @@ impl TensorEntry {
                 usize::try_from(*length).unwrap_or(usize::MAX)
             }
             TensorBacking::InMemory(bytes) => bytes.len(),
-            TensorBacking::F32Data(vals) => vals.len().saturating_mul(std::mem::size_of::<f32>()),
+            TensorBacking::F32Data(vals) => vals.len().saturating_mul(size_of::<f32>()),
             TensorBacking::SplatF32(_) | TensorBacking::Symbolic => {
                 let elems = self.ty.num_elements().unwrap_or(1).max(1) as u64;
                 usize::try_from(
@@ -897,7 +897,7 @@ impl TensorStore {
     ) -> Option<Cow<'a, [f32]>> {
         match attr {
             Attribute::DenseElements { raw_literal, .. } => {
-                let byte_len = expected_len.saturating_mul(std::mem::size_of::<f32>());
+                let byte_len = expected_len.saturating_mul(size_of::<f32>());
                 if byte_len > self.max_bytes {
                     return None;
                 }
@@ -931,7 +931,7 @@ impl TensorStore {
     pub fn resolve_f32_attr(&self, attr: &Attribute, expected_len: usize) -> Option<Vec<f32>> {
         match attr {
             Attribute::DenseElements { raw_literal, .. } => {
-                let byte_len = expected_len.saturating_mul(std::mem::size_of::<f32>());
+                let byte_len = expected_len.saturating_mul(size_of::<f32>());
                 if byte_len > self.max_bytes {
                     return None;
                 }
@@ -942,7 +942,7 @@ impl TensorStore {
                 match &entry.backing {
                     TensorBacking::F32Data(vals) => Some(vals.clone()),
                     TensorBacking::SplatF32(val) => {
-                        let byte_len = expected_len.saturating_mul(std::mem::size_of::<f32>());
+                        let byte_len = expected_len.saturating_mul(size_of::<f32>());
                         if expected_len > MAX_INLINE_DENSE_ELEMENTS || byte_len > self.max_bytes {
                             return None;
                         }
@@ -2656,7 +2656,6 @@ fn decode_npy_payload(bytes: &[u8], kind: NpyScalarKind, endian: NpyEndian) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Dim;
 
     #[test]
     fn test_safetensors_roundtrip_dtypes_and_header_validation() {

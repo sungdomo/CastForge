@@ -326,7 +326,7 @@ pub(crate) fn emit_horizontal_dot_group(
         .try_fold(0usize, |acc, c| acc.checked_add(c.n_cols));
     let est_fused_bytes = est_total_n
         .and_then(|tn| k.checked_mul(tn))
-        .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()));
+        .and_then(|elems| elems.checked_mul(size_of::<f32>()));
     if est_fused_bytes.is_none_or(|b| b > module.tensor_store.remaining_bytes()) {
         return (0, 0);
     }
@@ -369,7 +369,7 @@ pub(crate) fn emit_horizontal_dot_group(
         let Some(fused_elems) = k.checked_mul(total_n) else {
             return (0, 0);
         };
-        let Some(fused_bytes) = fused_elems.checked_mul(std::mem::size_of::<f32>()) else {
+        let Some(fused_bytes) = fused_elems.checked_mul(size_of::<f32>()) else {
             return (0, 0);
         };
         if (any_ref || fused_elems > INLINE_WEIGHT_PROMOTION_THRESHOLD)

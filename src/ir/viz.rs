@@ -146,7 +146,7 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
     #[allow(clippy::too_many_arguments)]
     fn recurse_block(
         module: &Module,
-        block_id: crate::ir::BlockId,
+        block_id: BlockId,
         fn_name: &str,
         nodes: &mut Vec<GraphNodeJson>,
         edges: &mut Vec<GraphEdgeJson>,
@@ -942,7 +942,7 @@ impl crate::ir::Translator for SnapshotIrTranslator {
         if let Some(&fn_op) = module.functions().first() {
             module.ops[fn_op].attributes.insert(
                 "castforge.snapshot_mlir".to_string(),
-                crate::ir::Attribute::String(snap),
+                Attribute::String(snap),
             );
         }
         Ok(crate::ir::Payload::from_ir(module))
@@ -990,7 +990,7 @@ impl crate::ir::Translator for IrDiffTranslator {
         let after_txt = print_mlir(&module);
         let before_txt = if let Some(base) = &self.baseline {
             print_mlir(base)
-        } else if let Some(crate::ir::Attribute::String(s)) = snap_attr {
+        } else if let Some(Attribute::String(s)) = snap_attr {
             s
         } else {
             after_txt.clone()

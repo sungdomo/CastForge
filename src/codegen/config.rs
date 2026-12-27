@@ -266,7 +266,7 @@ pub(crate) fn splat_f32_attr(attr: &Attribute) -> Option<f32> {
 }
 
 pub(crate) fn module_has_native_non_f32_signature(module: &Module) -> bool {
-    let is_native_non_f32 = |val: crate::ir::ValueId| {
+    let is_native_non_f32 = |val: ValueId| {
         module.values[val].ty.as_tensor().is_some_and(|t| {
             !matches!(
                 t.dtype,

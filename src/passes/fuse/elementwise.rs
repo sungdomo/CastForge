@@ -131,14 +131,13 @@ impl Pass for FuseMapReducePass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, _, mut removed) =
-            super::activations::fuse_elementwise_and_activations_single_traversal(
-                module,
-                super::activations::ElementwiseFusionOptions {
-                    do_map_reduce: true,
-                    ..Default::default()
-                },
-            );
+        let (created, _, mut removed) = fuse_elementwise_and_activations_single_traversal(
+            module,
+            ElementwiseFusionOptions {
+                do_map_reduce: true,
+                ..Default::default()
+            },
+        );
         if created > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
             removed += dce_res.ops_removed;
@@ -239,14 +238,13 @@ impl Pass for FuseAddMaxPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, _, removed) =
-            super::activations::fuse_elementwise_and_activations_single_traversal(
-                module,
-                super::activations::ElementwiseFusionOptions {
-                    do_add_max: true,
-                    ..Default::default()
-                },
-            );
+        let (created, _, removed) = fuse_elementwise_and_activations_single_traversal(
+            module,
+            ElementwiseFusionOptions {
+                do_add_max: true,
+                ..Default::default()
+            },
+        );
 
         Ok(PassResult {
             pass_name: self.name().to_string(),

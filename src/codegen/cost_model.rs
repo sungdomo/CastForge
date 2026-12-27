@@ -1216,7 +1216,7 @@ impl TargetConfig {
 
     /// Scans `module` for any IR schedule attributes and returns an updated module-level
     /// [`TargetConfig`] (used for emitting top-level SIMD headers or module banners).
-    pub fn with_module_attributes(&self, module: &crate::ir::Module) -> Self {
+    pub fn with_module_attributes(&self, module: &Module) -> Self {
         let mut cfg = *self;
         for op_id in module.live_ops() {
             cfg = cfg.with_op_attributes(&module.ops[op_id]);

@@ -1,6 +1,6 @@
 //! Built-in [`PassRegistry`] family pass factory registrations.
 
-use super::{leaf, lowering, *};
+use super::*;
 use crate::passes::*;
 
 impl Default for PassRegistry {

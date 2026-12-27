@@ -1420,7 +1420,7 @@ fn emit_rust_hlo_op(
                 let packed = op
                     .attributes
                     .get("packed_rhs")
-                    .is_some_and(|a| matches!(a, crate::ir::Attribute::Bool(true)));
+                    .is_some_and(|a| matches!(a, Attribute::Bool(true)));
                 let (m, k, n) = matmul_dims_ex(module, inputs[0], inputs[1], packed);
                 let b_idx = packed_rhs_index_expr(packed, k, n);
                 let a = r_idx(
@@ -1502,7 +1502,7 @@ fn emit_rust_hlo_op(
                 let cols = *dims.last().unwrap_or(&res_len).max(&1);
                 let rows = (res_len / cols).max(1);
                 let eps = match op.attributes.get("eps") {
-                    Some(crate::ir::Attribute::Float(f)) => *f as f32,
+                    Some(Attribute::Float(f)) => *f as f32,
                     _ => 1e-5_f32,
                 };
                 let src = r_idx(
