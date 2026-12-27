@@ -252,7 +252,7 @@ import sys
 sys.path.insert(0, "bindings/python")
 from castforge import CastForge
 cf = CastForge()
-assert cf.abi_version() == 1
+assert cf.abi_version() == 2
 src = (
     "module @m {\n"
     "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n"

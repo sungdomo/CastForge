@@ -856,7 +856,7 @@ mod tests {
         }
 
         // 5. FFI ABI version & aliasing output pointer rejection
-        assert_eq!(crate::ffi::castforge_abi_version(), 1);
+        assert_eq!(crate::ffi::castforge_abi_version(), 2);
         let good_cstr = CString::new("module {}").expect("good_cstr");
         let mut aliased: *mut std::ffi::c_char = std::ptr::null_mut();
         let alias_rc = unsafe {
