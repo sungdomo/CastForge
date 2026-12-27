@@ -78,7 +78,7 @@ fn emit_hf_weight(
     dst_ssa: &str,
     rows: i64,
     cols: i64,
-    layout: WeightLayout,
+    layout: &WeightLayout,
     seed: usize,
 ) -> Result<()> {
     let target_dims = vec![Dim::Static(rows), Dim::Static(cols)];
@@ -124,12 +124,12 @@ fn emit_hf_weight(
         _ => bail!(
             "HuggingFace weight tensor `{key}` has incompatible shape {stored_shape:?}, \
              expected {}",
-            format_expected_shapes(rows, cols, &layout)
+            format_expected_shapes(rows, cols, layout)
         ),
     };
 
     // Determine lazy transformation pipeline: transpose [d0, d1] -> [d1, d0], then optional GQA.
-    let (needs_transpose, gqa_expand) = match &layout {
+    let (needs_transpose, gqa_expand) = match layout {
         WeightLayout::Square => {
             if d0 == rows && d1 == cols {
                 (false, None)
@@ -149,7 +149,7 @@ fn emit_hf_weight(
                 bail!(
                     "HuggingFace weight tensor `{key}` has incompatible shape [{d0}, {d1}], \
                      expected {}",
-                    format_expected_shapes(rows, cols, &layout)
+                    format_expected_shapes(rows, cols, layout)
                 );
             }
         }
@@ -169,7 +169,7 @@ fn emit_hf_weight(
                 bail!(
                     "HuggingFace weight tensor `{key}` has incompatible shape [{d0}, {d1}], \
                      expected {}",
-                    format_expected_shapes(rows, cols, &layout)
+                    format_expected_shapes(rows, cols, layout)
                 );
             }
         }
@@ -379,7 +379,7 @@ pub fn import_hf_config_json_with_options(
             &format!("%wq{l}"),
             h,
             h,
-            WeightLayout::Square,
+            &WeightLayout::Square,
             l * 7 + 1,
         )?;
         emit_hf_weight(
@@ -391,7 +391,7 @@ pub fn import_hf_config_json_with_options(
             &format!("%wk{l}"),
             h,
             h,
-            kv_layout(),
+            &kv_layout(),
             l * 7 + 2,
         )?;
         emit_hf_weight(
@@ -403,7 +403,7 @@ pub fn import_hf_config_json_with_options(
             &format!("%wv{l}"),
             h,
             h,
-            kv_layout(),
+            &kv_layout(),
             l * 7 + 3,
         )?;
         emit_hf_weight(
@@ -415,7 +415,7 @@ pub fn import_hf_config_json_with_options(
             &format!("%wo{l}"),
             h,
             h,
-            WeightLayout::Square,
+            &WeightLayout::Square,
             l * 7 + 4,
         )?;
 
@@ -519,7 +519,7 @@ pub fn import_hf_config_json_with_options(
             &format!("%wg{l}"),
             h,
             inter,
-            WeightLayout::LinearTranspose,
+            &WeightLayout::LinearTranspose,
             l * 7 + 5,
         )?;
         emit_hf_weight(
@@ -531,7 +531,7 @@ pub fn import_hf_config_json_with_options(
             &format!("%wu{l}"),
             h,
             inter,
-            WeightLayout::LinearTranspose,
+            &WeightLayout::LinearTranspose,
             l * 7 + 6,
         )?;
         emit_hf_weight(
@@ -543,7 +543,7 @@ pub fn import_hf_config_json_with_options(
             &format!("%wd{l}"),
             inter,
             h,
-            WeightLayout::LinearTranspose,
+            &WeightLayout::LinearTranspose,
             l * 7 + 7,
         )?;
         writeln!(
