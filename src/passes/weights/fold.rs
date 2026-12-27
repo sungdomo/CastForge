@@ -5,13 +5,13 @@
 
 use super::PruneWeightsPass;
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, MAX_INLINE_DENSE_ELEMENTS, Module, OpId, TensorBacking,
-    TensorType, Type, ValueDef, ValueId,
+    Attribute, BlockId, DType, Dim, INLINE_WEIGHT_PROMOTION_THRESHOLD, MAX_INLINE_DENSE_ELEMENTS,
+    Module, OpId, TensorBacking, TensorType, Type, ValueDef, ValueId,
 };
 use crate::passes::{DeadCodeEliminationPass, Pass, PassResult};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Unified Compile-Time Weight Folding, Pre-Packing, Externalization & Pruning Pass
 /// (`fold-weights`).
@@ -104,6 +104,102 @@ impl Pass for FoldWeightsPass {
     }
 }
 
+fn build_tensor_ref_counts(module: &Module) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for op in module.ops.values() {
+        if op.is_op("stablehlo", "constant")
+            && let Some(Attribute::TensorRef { key, .. }) = op.attributes.get("value")
+        {
+            *counts.entry(key.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn can_overwrite_tensor_ref(
+    module: &Module,
+    key: &str,
+    tensor_ref_counts: &HashMap<String, usize>,
+) -> bool {
+    let ref_count = tensor_ref_counts.get(key).copied().unwrap_or(0);
+    let in_mem_f32 = module.tensor_store.get(key).is_some_and(|e| {
+        !matches!(
+            e.backing,
+            TensorBacking::ExternalFile { .. } | TensorBacking::QuantizedBlocks { .. }
+        )
+    });
+    ref_count <= 1 && in_mem_f32
+}
+
+fn update_tensor_ref_counts(
+    tensor_ref_counts: &mut HashMap<String, usize>,
+    old_ref_key: Option<&str>,
+    new_attr: &Attribute,
+) {
+    let new_ref_key = match new_attr {
+        Attribute::TensorRef { key, .. } => Some(key.as_str()),
+        _ => None,
+    };
+    if old_ref_key == new_ref_key {
+        return;
+    }
+    if let Some(old_key) = old_ref_key
+        && let Some(cnt) = tensor_ref_counts.get_mut(old_key)
+    {
+        *cnt = cnt.saturating_sub(1);
+    }
+    if let Some(new_key) = new_ref_key {
+        *tensor_ref_counts.entry(new_key.to_string()).or_insert(0) += 1;
+    }
+}
+
+fn store_folded_f32_constant(
+    module: &mut Module,
+    ssa_name: Option<&str>,
+    old_attr: &Attribute,
+    new_ty: TensorType,
+    new_vals: Vec<f32>,
+    tensor_ref_counts: &mut HashMap<String, usize>,
+) -> Option<Attribute> {
+    let existing_ref_key = match old_attr {
+        Attribute::TensorRef { key, .. } => Some(key.clone()),
+        _ => None,
+    };
+    let should_promote =
+        existing_ref_key.is_some() || new_vals.len() > INLINE_WEIGHT_PROMOTION_THRESHOLD;
+    let new_attr = if should_promote {
+        let allow_overwrite = existing_ref_key
+            .as_deref()
+            .is_some_and(|key| can_overwrite_tensor_ref(module, key, tensor_ref_counts));
+        let new_bytes = new_vals.len().checked_mul(std::mem::size_of::<f32>())?;
+        if !allow_overwrite && new_bytes > module.tensor_store.remaining_bytes() {
+            if existing_ref_key.is_some() || new_vals.len() > MAX_INLINE_DENSE_ELEMENTS {
+                return None;
+            }
+            module
+                .tensor_store
+                .update_f32_constant(ssa_name, old_attr, new_ty, new_vals)
+        } else {
+            match module.tensor_store.promote_f32_constant(
+                ssa_name,
+                existing_ref_key.as_deref(),
+                new_ty,
+                new_vals,
+                allow_overwrite,
+            ) {
+                Ok(attr) => attr,
+                Err(_) => return None,
+            }
+        }
+    } else {
+        module
+            .tensor_store
+            .update_f32_constant(ssa_name, old_attr, new_ty, new_vals)
+    };
+    update_tensor_ref_counts(tensor_ref_counts, existing_ref_key.as_deref(), &new_attr);
+    Some(new_attr)
+}
+
 fn fold_weights_single_traversal(
     module: &mut Module,
     do_norm: bool,
@@ -113,19 +209,25 @@ fn fold_weights_single_traversal(
     let mut modified = 0usize;
     let mut removed = 0usize;
     let mut packed_const_ops: HashSet<OpId> = HashSet::new();
+    let mut tensor_ref_counts = build_tensor_ref_counts(module);
     let blocks: Vec<BlockId> = module.blocks.keys().collect();
 
     for block_id in blocks {
         let ops = module.block_ops(block_id);
         for op_id in ops {
-            if do_norm && try_fold_norm_weight_at_op(module, op_id) {
+            if do_norm && try_fold_norm_weight_at_op(module, op_id, &mut tensor_ref_counts) {
                 modified += 2;
             }
-            if do_bn && try_fold_bn_at_op(module, op_id) {
+            if do_bn && try_fold_bn_at_op(module, op_id, &mut tensor_ref_counts) {
                 modified += 1;
             }
             if do_pack {
-                modified += try_pack_weight_at_op(module, op_id, &mut packed_const_ops);
+                modified += try_pack_weight_at_op(
+                    module,
+                    op_id,
+                    &mut packed_const_ops,
+                    &mut tensor_ref_counts,
+                );
             }
         }
     }
@@ -162,7 +264,11 @@ impl Pass for FoldNormWeightsPass {
     }
 }
 
-fn try_fold_norm_weight_at_op(module: &mut Module, op_id: OpId) -> bool {
+fn try_fold_norm_weight_at_op(
+    module: &mut Module,
+    op_id: OpId,
+    tensor_ref_counts: &mut HashMap<String, usize>,
+) -> bool {
     let Some(op) = module.ops.get(op_id) else {
         return false;
     };
@@ -241,9 +347,16 @@ fn try_fold_norm_weight_at_op(module: &mut Module, op_id: OpId) -> bool {
     }
 
     let ssa = module.values[rhs].ssa_name.clone();
-    let new_w_attr = module
-        .tensor_store
-        .update_f32_constant(ssa.as_deref(), &w_attr, w_ty, w_vals);
+    let Some(new_w_attr) = store_folded_f32_constant(
+        module,
+        ssa.as_deref(),
+        &w_attr,
+        w_ty,
+        w_vals,
+        tensor_ref_counts,
+    ) else {
+        return false;
+    };
     module.ops[w_op_id]
         .attributes
         .insert("value".to_string(), new_w_attr);
@@ -330,7 +443,11 @@ impl Pass for FoldBatchNormPass {
     }
 }
 
-fn try_fold_bn_at_op(module: &mut Module, op_id: OpId) -> bool {
+fn try_fold_bn_at_op(
+    module: &mut Module,
+    op_id: OpId,
+    tensor_ref_counts: &mut HashMap<String, usize>,
+) -> bool {
     let Some(op) = module.ops.get(op_id).cloned() else {
         return false;
     };
@@ -342,8 +459,8 @@ fn try_fold_bn_at_op(module: &mut Module, op_id: OpId) -> bool {
     else {
         return false;
     };
-    try_fold_bn_scale(module, a, b, mul_out)
-        .or_else(|| try_fold_bn_scale(module, b, a, mul_out))
+    try_fold_bn_scale(module, a, b, mul_out, tensor_ref_counts)
+        .or_else(|| try_fold_bn_scale(module, b, a, mul_out, tensor_ref_counts))
         .is_some()
 }
 
@@ -352,6 +469,7 @@ fn try_fold_bn_scale(
     linear_val: ValueId,
     scale_val: ValueId,
     mul_out: ValueId,
+    tensor_ref_counts: &mut HashMap<String, usize>,
 ) -> Option<()> {
     if module.use_count(linear_val) != 1 {
         return None;
@@ -384,7 +502,6 @@ fn try_fold_bn_scale(
     let w_ty = module.values[w_val].ty.as_tensor()?.clone();
     let w_elems = w_ty.num_elements()? as usize;
     let w_attr = w_op.attributes.get("value")?.clone();
-    let mut w_data = module.tensor_store.resolve_f32_attr(&w_attr, w_elems)?;
 
     let ValueDef::OpResult { op: s_op_id, .. } = module.values[scale_val].def else {
         return None;
@@ -438,6 +555,7 @@ fn try_fold_bn_scale(
     let sc_elems = sc_ty.num_elements()? as usize;
     let sc_attr = sc_op.attributes.get("value")?.clone();
     let sc_data = module.tensor_store.resolve_f32_attr(&sc_attr, sc_elems)?;
+    let mut w_data = module.tensor_store.resolve_f32_attr(&w_attr, w_elems)?;
 
     let is_valid_channel_scale = |out_channels: usize| -> bool {
         if sc_data.len() == 1 || sc_data.len() == out_channels {
@@ -485,9 +603,14 @@ fn try_fold_bn_scale(
     }
 
     let ssa = module.values[w_val].ssa_name.clone();
-    let new_w_attr = module
-        .tensor_store
-        .update_f32_constant(ssa.as_deref(), &w_attr, w_ty, w_data);
+    let new_w_attr = store_folded_f32_constant(
+        module,
+        ssa.as_deref(),
+        &w_attr,
+        w_ty,
+        w_data,
+        tensor_ref_counts,
+    )?;
     module.ops[w_op_id]
         .attributes
         .insert("value".to_string(), new_w_attr);
@@ -527,6 +650,7 @@ fn try_pack_weight_at_op(
     module: &mut Module,
     op_id: OpId,
     packed_const_ops: &mut HashSet<OpId>,
+    tensor_ref_counts: &mut HashMap<String, usize>,
 ) -> usize {
     let Some(op) = module.ops.get(op_id) else {
         return 0;
@@ -599,28 +723,12 @@ fn try_pack_weight_at_op(
             Some(Attribute::TensorRef { key, .. }) => Some(key.clone()),
             _ => None,
         };
-        let allow_overwrite = existing_ref_key.as_deref().is_some_and(|key| {
-            let ref_count = module
-                .ops
-                .values()
-                .filter(|other| {
-                    other.is_op("stablehlo", "constant")
-                        && matches!(
-                            other.attributes.get("value"),
-                            Some(Attribute::TensorRef { key: k_ref, .. }) if k_ref == key
-                        )
-                })
-                .count();
-            let in_mem_f32 = module.tensor_store.get(key).is_some_and(|e| {
-                !matches!(
-                    e.backing,
-                    TensorBacking::ExternalFile { .. } | TensorBacking::QuantizedBlocks { .. }
-                )
-            });
-            ref_count <= 1 && in_mem_f32
-        });
-        let needs_new_store_entry = (existing_ref_key.is_some() && !allow_overwrite)
-            || expected_len > MAX_INLINE_DENSE_ELEMENTS;
+        let allow_overwrite = existing_ref_key
+            .as_deref()
+            .is_some_and(|key| can_overwrite_tensor_ref(module, key, tensor_ref_counts));
+        let should_promote =
+            existing_ref_key.is_some() || expected_len > INLINE_WEIGHT_PROMOTION_THRESHOLD;
+        let needs_new_store_entry = should_promote && !allow_overwrite;
         if needs_new_store_entry && packed_bytes > module.tensor_store.remaining_bytes() {
             return 0;
         }
@@ -645,12 +753,11 @@ fn try_pack_weight_at_op(
                     packed_vals[col_n * k + row_k] = w_vals[row_k * n + col_n];
                 }
             }
-            let old_attr =
-                if existing_ref_key.is_none() && expected_len <= MAX_INLINE_DENSE_ELEMENTS {
-                    Some(w_attr.clone())
-                } else {
-                    None
-                };
+            let old_attr = if !should_promote {
+                Some(w_attr.clone())
+            } else {
+                None
+            };
             (packed_vals, old_attr)
         };
 
@@ -679,6 +786,7 @@ fn try_pack_weight_at_op(
                 Err(_) => return 0,
             }
         };
+        update_tensor_ref_counts(tensor_ref_counts, existing_ref_key.as_deref(), &new_w_attr);
         module.ops[w_op_id]
             .attributes
             .insert("value".to_string(), new_w_attr);
