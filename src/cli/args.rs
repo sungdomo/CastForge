@@ -77,7 +77,9 @@ pub enum Commands {
         #[arg(long = "bisect")]
         bisect: bool,
 
-        /// Optional external command predicate for `--bisect` (non-zero exit marks failure)
+        /// Optional external command predicate for `--bisect` (exit 0 = pass, non-zero = fail).
+        /// Candidate MLIR path replaces `{}`, is passed as `$1`/`${1}`, or is appended as a
+        /// trailing argument.
         #[arg(long = "bisect-cmd")]
         bisect_cmd: Option<String>,
 
@@ -176,7 +178,9 @@ pub enum Commands {
         #[arg(long = "bisect")]
         bisect: bool,
 
-        /// Optional external command predicate for `--bisect` (non-zero exit marks failure)
+        /// Optional external command predicate for `--bisect` (exit 0 = pass, non-zero = fail).
+        /// Candidate MLIR path replaces `{}`, is passed as `$1`/`${1}`, or is appended as a
+        /// trailing argument.
         #[arg(long = "bisect-cmd")]
         bisect_cmd: Option<String>,
 
@@ -647,7 +651,9 @@ pub enum Commands {
         /// Input MLIR file path (reads from stdin if omitted or "-")
         input: Option<PathBuf>,
 
-        /// External interestingness command (exits 0 when candidate reproduces the failure)
+        /// External interestingness command (exit 0 = reproduces failure, non-zero = does not).
+        /// Candidate MLIR path replaces `{}`, is passed as `$1`/`${1}`, or is appended as a
+        /// trailing argument; `-w/--weights` is exposed via `CASTFORGE_WEIGHTS` and `{weights}`.
         #[arg(long = "test")]
         test: String,
 
@@ -655,15 +661,20 @@ pub enum Commands {
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
 
-        /// Optional input `.safetensors` file to load into TensorStore before reduction
+        /// Optional `.safetensors` weights path validated on disk and forwarded to `--test` via
+        /// `CASTFORGE_WEIGHTS` and `{weights}` (not loaded into memory during reduction)
         #[arg(short = 'w', long = "weights")]
         weights: Option<PathBuf>,
 
-        /// Per-invocation timeout in seconds for `--test` (default: 30)
-        #[arg(long = "timeout", default_value_t = 30)]
+        /// Per-invocation timeout in seconds for `--test` (must be >= 1)
+        #[arg(
+            long = "timeout",
+            default_value_t = 30,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
         timeout: u64,
 
-        /// Maximum number of candidate evaluations during reduction (default: 500)
+        /// Maximum number of candidate evaluations during reduction
         #[arg(long = "max-steps", default_value_t = 500)]
         max_steps: usize,
 

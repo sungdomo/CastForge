@@ -12,9 +12,12 @@ pub use outline::{
     ComposeFunctionsPass, OutlineKernelsPass, OutlineSubgraphsPass, UnrollCallsPass, link_modules,
 };
 pub use reduce::{
-    ExternalCmdStatus, ReduceConfig, ReduceReport, TempMlirFile, build_reduced_block_candidate,
+    EXTERNAL_CMD_OUTPUT_LIMIT, ExternalCmdOutput, ExternalCmdStatus, InterestingnessResult,
+    ReduceConfig, ReduceReport, TempMlirFile, build_reduced_block_candidate,
     build_reduced_functions_candidate, count_compute_ops, ddmin_reduce_module,
-    run_external_command_on_mlir, run_external_command_on_path,
+    ddmin_reduce_module_with_diagnostics, run_external_command_on_mlir,
+    run_external_command_on_mlir_with_weights, run_external_command_on_path,
+    run_external_command_on_path_with_weights,
 };
 pub use surgery::{
     FreezeInputsPass, NormalizeIrPass, NormalizeSsaPass, ParameterizeConstantsPass,
