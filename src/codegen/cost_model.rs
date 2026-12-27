@@ -1,5 +1,6 @@
 //! Roofline, FLOPs, and memory bandwidth cost model for CastForge IR modules.
 
+use super::table_format::{format_result_cell, format_scaled_ns, write_seven_col_table};
 use crate::codegen::memory_plan::build_memory_plan;
 use crate::ir::{Attribute, BlockId, Dim, Module, OpId, ValueId};
 use serde::{Deserialize, Serialize};
@@ -144,28 +145,6 @@ fn format_scaled_bytes(bytes: u64) -> String {
     }
 }
 
-fn format_scaled_ns(ns: f64) -> String {
-    if ns >= 1e9 {
-        format!("{:.2} s", ns / 1e9)
-    } else if ns >= 1e6 {
-        format!("{:.2} ms", ns / 1e6)
-    } else if ns >= 1e3 {
-        format!("{:.2} us", ns / 1e3)
-    } else {
-        format!("{ns:.2} ns")
-    }
-}
-
-fn format_result_cell(result_name: &str) -> String {
-    if result_name == "()" || result_name.is_empty() {
-        "()".to_string()
-    } else if result_name.starts_with('%') {
-        result_name.to_string()
-    } else {
-        format!("%{result_name}")
-    }
-}
-
 impl ModuleCostReport {
     /// Renders a human-readable Roofline & cost summary table.
     pub fn summary_table(&self) -> String {
@@ -204,70 +183,12 @@ impl ModuleCostReport {
             })
             .collect();
 
-        let mut widths = [
-            headers[0].len(),
-            headers[1].len(),
-            headers[2].len(),
-            headers[3].len(),
-            headers[4].len(),
-            headers[5].len(),
-            headers[6].len(),
-        ];
-        for row in &rows {
-            for (idx, cell) in row.iter().enumerate() {
-                widths[idx] = widths[idx].max(cell.len());
-            }
-        }
-        let divider_width = widths.iter().sum::<usize>() + (widths.len() - 1) * 2;
-        let divider = "-".repeat(divider_width);
-
-        let _ = writeln!(
-            out,
-            "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}  {:>w5$}  {:>w6$}",
-            headers[0],
-            headers[1],
-            headers[2],
-            headers[3],
-            headers[4],
-            headers[5],
-            headers[6],
-            w0 = widths[0],
-            w1 = widths[1],
-            w2 = widths[2],
-            w3 = widths[3],
-            w4 = widths[4],
-            w5 = widths[5],
-            w6 = widths[6],
+        write_seven_col_table(
+            &mut out,
+            headers,
+            &rows,
+            "(no runtime compute or memory operations; all operations are metadata-only)",
         );
-        let _ = writeln!(out, "{divider}");
-        if rows.is_empty() {
-            let _ = writeln!(
-                out,
-                "(no runtime compute or memory operations; all operations are metadata-only)"
-            );
-        } else {
-            for row in &rows {
-                let _ = writeln!(
-                    out,
-                    "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}  {:>w5$}  {:>w6$}",
-                    row[0],
-                    row[1],
-                    row[2],
-                    row[3],
-                    row[4],
-                    row[5],
-                    row[6],
-                    w0 = widths[0],
-                    w1 = widths[1],
-                    w2 = widths[2],
-                    w3 = widths[3],
-                    w4 = widths[4],
-                    w5 = widths[5],
-                    w6 = widths[6],
-                );
-            }
-        }
-        let _ = writeln!(out, "{divider}");
         let _ = writeln!(
             out,
             "Total FLOPs: {} | Traffic: {} B | AI: {:.2} FLOP/B | {} | Est: {}",
