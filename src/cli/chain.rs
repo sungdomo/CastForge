@@ -303,6 +303,7 @@ pub fn build_translator_chain_with_input(
                     options: PrintOptions {
                         generic_form: generic,
                         print_locations: locations,
+                        ..PrintOptions::default()
                     },
                 }));
                 last_out = "text";

@@ -6,8 +6,8 @@
 //! `Module::verify_strict()` invariants.
 
 use crate::ir::{
-    Attribute, BlockId, Module, OpId, RegionId, Type, ValueDef, ValueId, print_mlir,
-    verify_stablehlo_shapes,
+    Attribute, BlockId, Module, OpId, PrintOptions, RegionId, Type, ValueDef, ValueId,
+    print_mlir_with_options, verify_stablehlo_shapes,
 };
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -266,7 +266,25 @@ pub fn run_external_command_on_mlir_with_weights(
     timeout: Duration,
     weights: Option<&Path>,
 ) -> Result<ExternalCmdOutput> {
-    let mlir_text = print_mlir(module);
+    run_external_command_on_mlir_with_options(
+        cmd,
+        module,
+        timeout,
+        weights,
+        PrintOptions::default(),
+    )
+}
+
+/// Like [`run_external_command_on_mlir_with_weights`], serializing the candidate module using
+/// custom [`PrintOptions`] (e.g., `dialect_resources` policy and byte cap).
+pub fn run_external_command_on_mlir_with_options(
+    cmd: &str,
+    module: &Module,
+    timeout: Duration,
+    weights: Option<&Path>,
+    print_opts: PrintOptions,
+) -> Result<ExternalCmdOutput> {
+    let mlir_text = print_mlir_with_options(module, print_opts);
     let temp = TempMlirFile::create("cand", &mlir_text)?;
     run_external_command_on_path_with_weights(cmd, temp.path(), timeout, weights)
 }

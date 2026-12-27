@@ -1,7 +1,8 @@
 //! Clap command-line argument definitions (`Cli` and `Commands`) for `castforge`.
 
 use crate::codegen::validate_workgroup_size;
-use clap::{ArgAction, ArgGroup, Parser, Subcommand};
+use crate::ir::{DEFAULT_MAX_INLINE_RESOURCE_BYTES, ResourceEmitPolicy};
+use clap::{ArgAction, ArgGroup, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 fn parse_non_empty_split_marker(raw: &str) -> Result<String, String> {
@@ -19,6 +20,27 @@ fn parse_workgroup_size_arg(raw: &str) -> Result<u32, String> {
     validate_workgroup_size(parsed).map_err(|e| e.to_string())
 }
 
+/// CLI policy for emitting trailing MLIR 17+ `dialect_resources` blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EmitResourcesArg {
+    /// Emit eligible in-memory resources up to `--max-inline-resource-bytes` (skipped when
+    /// `--save-weights` is set).
+    Auto,
+    /// Emit all eligible in-memory resources regardless of `--max-inline-resource-bytes`.
+    Always,
+    /// Never emit `dialect_resources` blocks.
+    Never,
+}
+
+impl From<EmitResourcesArg> for ResourceEmitPolicy {
+    fn from(arg: EmitResourcesArg) -> Self {
+        match arg {
+            EmitResourcesArg::Auto => Self::Auto,
+            EmitResourcesArg::Always => Self::Always,
+            EmitResourcesArg::Never => Self::Never,
+        }
+    }
+}
 /// Top-level `castforge` command-line parser.
 #[derive(Parser)]
 #[command(
@@ -71,6 +93,21 @@ pub enum Commands {
         /// Emit source location annotations (`loc(...)`) in printed MLIR
         #[arg(long = "locations")]
         locations: bool,
+
+        /// Policy for emitting `dialect_resources` in printed MLIR: auto, always, or never
+        #[arg(
+            long = "emit-resources",
+            value_enum,
+            default_value_t = EmitResourcesArg::Auto
+        )]
+        emit_resources: EmitResourcesArg,
+
+        /// Maximum cumulative raw bytes emitted inline in `dialect_resources` under `auto` mode
+        #[arg(
+            long = "max-inline-resource-bytes",
+            default_value_t = DEFAULT_MAX_INLINE_RESOURCE_BYTES
+        )]
+        max_inline_resource_bytes: usize,
 
         /// Verify StableHLO shape & type inference rules after passes
         #[arg(long = "verify-shapes")]
@@ -306,6 +343,21 @@ pub enum Commands {
         /// Emit source location annotations (`loc(...)`) in printed MLIR
         #[arg(long = "locations")]
         locations: bool,
+
+        /// Policy for emitting `dialect_resources` in printed MLIR: auto, always, or never
+        #[arg(
+            long = "emit-resources",
+            value_enum,
+            default_value_t = EmitResourcesArg::Auto
+        )]
+        emit_resources: EmitResourcesArg,
+
+        /// Maximum cumulative raw bytes emitted inline in `dialect_resources` under `auto` mode
+        #[arg(
+            long = "max-inline-resource-bytes",
+            default_value_t = DEFAULT_MAX_INLINE_RESOURCE_BYTES
+        )]
+        max_inline_resource_bytes: usize,
 
         /// Verify StableHLO shape & type inference rules in addition to SSA dominance
         #[arg(long = "verify-shapes")]
@@ -748,6 +800,21 @@ pub enum Commands {
         /// Generate deterministic synthetic weights when HuggingFace safetensors are absent
         #[arg(long = "synthetic-weights")]
         synthetic_weights: bool,
+
+        /// Policy for emitting `dialect_resources` in printed MLIR: auto, always, or never
+        #[arg(
+            long = "emit-resources",
+            value_enum,
+            default_value_t = EmitResourcesArg::Auto
+        )]
+        emit_resources: EmitResourcesArg,
+
+        /// Maximum cumulative raw bytes emitted inline in `dialect_resources` under `auto` mode
+        #[arg(
+            long = "max-inline-resource-bytes",
+            default_value_t = DEFAULT_MAX_INLINE_RESOURCE_BYTES
+        )]
+        max_inline_resource_bytes: usize,
     },
 
     /// Export a CastForge MLIR module to an external format (ONNX, ONNX-JSON, GGUF v3, SafeTensors)
@@ -891,6 +958,22 @@ pub enum Commands {
         /// Verify StableHLO shape & type inference rules on every candidate
         #[arg(long = "verify-shapes")]
         verify_shapes: bool,
+
+        /// Policy for emitting `dialect_resources` in candidate and reduced MLIR: auto, always,
+        /// or never
+        #[arg(
+            long = "emit-resources",
+            value_enum,
+            default_value_t = EmitResourcesArg::Auto
+        )]
+        emit_resources: EmitResourcesArg,
+
+        /// Maximum cumulative raw bytes emitted inline in `dialect_resources` under `auto` mode
+        #[arg(
+            long = "max-inline-resource-bytes",
+            default_value_t = DEFAULT_MAX_INLINE_RESOURCE_BYTES
+        )]
+        max_inline_resource_bytes: usize,
     },
 
     /// Dynamically invoke a single pass or preset directly by subcommand name

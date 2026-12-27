@@ -1,15 +1,143 @@
 //! Pure-Rust MLIR printer and `MlirPrintTranslator` (`castforge::ir::printer`).
 
-use crate::{Attribute, Module, OpId, Type, ValueId};
+use crate::{
+    Attribute, BlockId, DType, MAX_INLINE_DENSE_ELEMENTS, Module, OpId, TensorBacking, TensorEntry,
+    TensorType, Type, ValueId, f32_to_bf16_bits, f32_to_f16_bits,
+};
+use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write};
+use std::str::FromStr;
 
-#[derive(Debug, Clone, Copy, Default)]
+/// Default cumulative byte cap for inline `dialect_resources` emission under
+/// [`ResourceEmitPolicy::Auto`] (16 MiB).
+pub const DEFAULT_MAX_INLINE_RESOURCE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Policy controlling emission of trailing MLIR 17+ `{-# dialect_resources: ... #-}` blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResourceEmitPolicy {
+    /// Emit eligible in-memory resources up to [`PrintOptions::max_inline_resource_bytes`].
+    #[default]
+    Auto,
+    /// Emit all eligible in-memory resources regardless of
+    /// [`PrintOptions::max_inline_resource_bytes`].
+    Always,
+    /// Never emit `dialect_resources` blocks.
+    Never,
+}
+
+impl ResourceEmitPolicy {
+    /// Returns the canonical lowercase CLI string for this policy.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+impl fmt::Display for ResourceEmitPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ResourceEmitPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            other => Err(format!(
+                "Invalid `--emit-resources` policy `{other}` (expected: auto, always, or never)"
+            )),
+        }
+    }
+}
+
+/// Reason a referenced `TensorRef` entry was omitted from `dialect_resources`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OmittedResourceReason {
+    /// Omitted because [`PrintOptions::emit_resources`] is [`ResourceEmitPolicy::Never`].
+    PolicyNever,
+    /// Omitted because the tensor is backed by an external file (`TensorBacking::ExternalFile`).
+    ExternalFile,
+    /// Omitted because the tensor is symbolic (`TensorBacking::Symbolic`).
+    Symbolic,
+    /// Omitted because the tensor uses GGML block-quantized storage
+    /// (`TensorBacking::QuantizedBlocks`).
+    QuantizedBlocks,
+    /// Omitted because serializing the tensor would exceed
+    /// [`PrintOptions::max_inline_resource_bytes`] or the splat materialization bound.
+    ExceedsByteCap,
+}
+
+impl fmt::Display for OmittedResourceReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PolicyNever => f.write_str("policy=never"),
+            Self::ExternalFile => f.write_str("external-file"),
+            Self::Symbolic => f.write_str("symbolic"),
+            Self::QuantizedBlocks => f.write_str("quantized-blocks"),
+            Self::ExceedsByteCap => f.write_str("over-byte-cap"),
+        }
+    }
+}
+
+/// Diagnostic entry for a referenced `TensorRef` omitted from printed `dialect_resources`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmittedResource {
+    pub key: String,
+    pub byte_len: usize,
+    pub reason: OmittedResourceReason,
+}
+
+/// Summary of `dialect_resources` emission returned by [`print_mlir_with_report`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResourcePrintReport {
+    /// Number of referenced resources serialized into `dialect_resources`.
+    pub emitted_count: usize,
+    /// Cumulative raw payload bytes serialized into `dialect_resources`.
+    pub emitted_bytes: usize,
+    /// Referenced `TensorStore` entries omitted from `dialect_resources`.
+    pub omitted: Vec<OmittedResource>,
+}
+
+impl ResourcePrintReport {
+    /// Total raw payload bytes across all omitted referenced resources.
+    pub fn omitted_bytes(&self) -> usize {
+        self.omitted
+            .iter()
+            .map(|r| r.byte_len)
+            .fold(0usize, usize::saturating_add)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrintOptions {
     /// Print all operations in canonical MLIR Generic syntax (`"dialect.op"(...) : ...`).
     pub generic_form: bool,
     /// Include `loc(...)` annotations on operations.
     pub print_locations: bool,
+    /// Policy controlling emission of trailing `{-# dialect_resources: ... #-}` blocks.
+    pub emit_resources: ResourceEmitPolicy,
+    /// Maximum cumulative inline payload bytes emitted under [`ResourceEmitPolicy::Auto`]
+    /// (default: 16 MiB).
+    pub max_inline_resource_bytes: usize,
+}
+
+impl Default for PrintOptions {
+    fn default() -> Self {
+        Self {
+            generic_form: false,
+            print_locations: false,
+            emit_resources: ResourceEmitPolicy::Auto,
+            max_inline_resource_bytes: DEFAULT_MAX_INLINE_RESOURCE_BYTES,
+        }
+    }
 }
 
 pub struct MlirPrinter<'a> {
@@ -32,6 +160,13 @@ impl<'a> MlirPrinter<'a> {
     }
 
     pub fn print_module(&mut self) -> Result<String, fmt::Error> {
+        let (out, _) = self.print_module_with_report()?;
+        Ok(out)
+    }
+
+    pub fn print_module_with_report(
+        &mut self,
+    ) -> Result<(String, ResourcePrintReport), fmt::Error> {
         let mut out = String::new();
         if let Some(name) = &self.module.name {
             writeln!(out, "module @{name} {{")?;
@@ -43,7 +178,115 @@ impl<'a> MlirPrinter<'a> {
             self.print_op(&mut out, op_id, 1)?;
         }
         writeln!(out, "}}")?;
-        Ok(out)
+        let report = self.emit_dialect_resources(&mut out)?;
+        Ok((out, report))
+    }
+
+    fn emit_dialect_resources(&self, out: &mut String) -> Result<ResourcePrintReport, fmt::Error> {
+        let mut referenced: IndexMap<String, TensorType> = IndexMap::new();
+        collect_referenced_tensor_refs_in_block(
+            self.module,
+            self.module.body_block(),
+            &mut referenced,
+        );
+        if referenced.is_empty() {
+            return Ok(ResourcePrintReport::default());
+        }
+
+        let mut report = ResourcePrintReport::default();
+        let mut entries_to_emit: Vec<(&str, &TensorEntry)> = Vec::new();
+
+        for (key, _ref_ty) in &referenced {
+            let Some(entry) = self.module.tensor_store.get(key) else {
+                continue;
+            };
+            if self.opts.emit_resources == ResourceEmitPolicy::Never {
+                report.omitted.push(OmittedResource {
+                    key: key.clone(),
+                    byte_len: entry.storage_bytes(),
+                    reason: OmittedResourceReason::PolicyNever,
+                });
+                continue;
+            }
+            match &entry.backing {
+                TensorBacking::ExternalFile { .. } => {
+                    report.omitted.push(OmittedResource {
+                        key: key.clone(),
+                        byte_len: entry.storage_bytes(),
+                        reason: OmittedResourceReason::ExternalFile,
+                    });
+                }
+                TensorBacking::Symbolic => {
+                    report.omitted.push(OmittedResource {
+                        key: key.clone(),
+                        byte_len: entry.storage_bytes(),
+                        reason: OmittedResourceReason::Symbolic,
+                    });
+                }
+                TensorBacking::QuantizedBlocks { .. } => {
+                    report.omitted.push(OmittedResource {
+                        key: key.clone(),
+                        byte_len: entry.storage_bytes(),
+                        reason: OmittedResourceReason::QuantizedBlocks,
+                    });
+                }
+                TensorBacking::InMemory(_)
+                | TensorBacking::F32Data(_)
+                | TensorBacking::SplatF32(_)
+                | TensorBacking::QuantizedI8 { .. } => {
+                    let Some(payload_len) = serialized_resource_byte_len(entry) else {
+                        report.omitted.push(OmittedResource {
+                            key: key.clone(),
+                            byte_len: entry.storage_bytes(),
+                            reason: OmittedResourceReason::ExceedsByteCap,
+                        });
+                        continue;
+                    };
+                    let within_cap = match self.opts.emit_resources {
+                        ResourceEmitPolicy::Auto => report
+                            .emitted_bytes
+                            .checked_add(payload_len)
+                            .is_some_and(|total| total <= self.opts.max_inline_resource_bytes),
+                        ResourceEmitPolicy::Always => true,
+                        ResourceEmitPolicy::Never => false,
+                    };
+                    if !within_cap {
+                        report.omitted.push(OmittedResource {
+                            key: key.clone(),
+                            byte_len: payload_len,
+                            reason: OmittedResourceReason::ExceedsByteCap,
+                        });
+                        continue;
+                    }
+                    report.emitted_count += 1;
+                    report.emitted_bytes = report.emitted_bytes.saturating_add(payload_len);
+                    entries_to_emit.push((key.as_str(), entry));
+                }
+            }
+        }
+
+        if entries_to_emit.is_empty() {
+            return Ok(report);
+        }
+
+        writeln!(out, "{{-#")?;
+        writeln!(out, "  dialect_resources: {{")?;
+        writeln!(out, "    builtin: {{")?;
+        for (idx, (key, entry)) in entries_to_emit.iter().enumerate() {
+            write!(out, "      ")?;
+            write_metadata_key(out, key)?;
+            write!(out, ": \"0x")?;
+            write_entry_hex_payload(out, entry)?;
+            if idx + 1 < entries_to_emit.len() {
+                writeln!(out, "\",")?;
+            } else {
+                writeln!(out, "\"")?;
+            }
+        }
+        writeln!(out, "    }}")?;
+        writeln!(out, "  }}")?;
+        writeln!(out, "#-}}")?;
+        Ok(report)
     }
 
     fn assign_value_name(&mut self, val_id: ValueId) -> String {
@@ -491,7 +734,7 @@ impl<'a> MlirPrinter<'a> {
 
     fn print_extra_attrs(
         out: &mut String,
-        attrs: &indexmap::IndexMap<String, Attribute>,
+        attrs: &IndexMap<String, Attribute>,
         skip_keys: &[&str],
     ) -> fmt::Result {
         let extra: Vec<(&String, &Attribute)> = attrs
@@ -511,10 +754,7 @@ impl<'a> MlirPrinter<'a> {
         write!(out, "}}")
     }
 
-    fn print_attr_dict(
-        out: &mut String,
-        attrs: &indexmap::IndexMap<String, Attribute>,
-    ) -> fmt::Result {
+    fn print_attr_dict(out: &mut String, attrs: &IndexMap<String, Attribute>) -> fmt::Result {
         write!(out, "{{")?;
         for (i, (k, v)) in attrs.iter().enumerate() {
             if i > 0 {
@@ -536,6 +776,263 @@ pub fn print_mlir(module: &Module) -> String {
 pub fn print_mlir_with_options(module: &Module, opts: PrintOptions) -> String {
     let mut printer = MlirPrinter::new(module, opts);
     printer.print_module().unwrap_or_default()
+}
+
+/// Format a CastForge `Module` into MLIR text with custom `PrintOptions` and return a
+/// [`ResourcePrintReport`] summarizing emitted and omitted `dialect_resources` entries.
+pub fn print_mlir_with_report(
+    module: &Module,
+    opts: PrintOptions,
+) -> (String, ResourcePrintReport) {
+    let mut printer = MlirPrinter::new(module, opts);
+    printer.print_module_with_report().unwrap_or_default()
+}
+
+fn collect_referenced_tensor_refs_in_block(
+    module: &Module,
+    block_id: BlockId,
+    out: &mut IndexMap<String, TensorType>,
+) {
+    let Some(block) = module.blocks.get(block_id) else {
+        return;
+    };
+    for &op_id in &block.ops {
+        let Some(op) = module.ops.get(op_id) else {
+            continue;
+        };
+        for attr in op.attributes.values() {
+            collect_referenced_tensor_refs_in_attr(attr, out);
+        }
+        for &reg_id in &op.regions {
+            if let Some(reg) = module.regions.get(reg_id) {
+                for &child_blk in &reg.blocks {
+                    collect_referenced_tensor_refs_in_block(module, child_blk, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_referenced_tensor_refs_in_attr(
+    attr: &Attribute,
+    out: &mut IndexMap<String, TensorType>,
+) {
+    match attr {
+        Attribute::TensorRef { key, ty } => {
+            out.entry(key.clone()).or_insert_with(|| ty.clone());
+        }
+        Attribute::Array(items) => {
+            for item in items {
+                collect_referenced_tensor_refs_in_attr(item, out);
+            }
+        }
+        Attribute::Dictionary(map) => {
+            for val in map.values() {
+                collect_referenced_tensor_refs_in_attr(val, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn serialized_resource_byte_len(entry: &TensorEntry) -> Option<usize> {
+    match &entry.backing {
+        TensorBacking::InMemory(bytes) => Some(bytes.len()),
+        TensorBacking::F32Data(vals) => {
+            let elem_bytes = match entry.ty.dtype {
+                DType::F16 | DType::BF16 => 2usize,
+                DType::F64 => 8usize,
+                _ => 4usize,
+            };
+            vals.len().checked_mul(elem_bytes)
+        }
+        TensorBacking::SplatF32(_) => {
+            let count = usize::try_from(entry.ty.num_elements()?).ok()?;
+            if count > MAX_INLINE_DENSE_ELEMENTS {
+                return None;
+            }
+            let elem_bytes = match entry.ty.dtype {
+                DType::I1 | DType::I4 | DType::I8 | DType::U8 | DType::QuantUniform { .. } => 1,
+                DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 2,
+                DType::F64 | DType::I64 | DType::U64 | DType::Index => 8,
+                _ => 4,
+            };
+            count.checked_mul(elem_bytes)
+        }
+        TensorBacking::QuantizedI8 { data, .. } => Some(data.len()),
+        TensorBacking::ExternalFile { .. }
+        | TensorBacking::Symbolic
+        | TensorBacking::QuantizedBlocks { .. } => None,
+    }
+}
+
+fn is_valid_metadata_bare_id(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
+}
+
+fn write_metadata_key(out: &mut String, key: &str) -> fmt::Result {
+    if is_valid_metadata_bare_id(key) {
+        out.push_str(key);
+        Ok(())
+    } else {
+        write!(out, "\"{}\"", key.escape_default())
+    }
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn push_hex_bytes(out: &mut String, bytes: &[u8]) {
+    out.reserve(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        out.push(HEX_DIGITS[(b >> 4) as usize] as char);
+        out.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
+    }
+}
+
+fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) -> fmt::Result {
+    match &entry.backing {
+        TensorBacking::InMemory(bytes) => {
+            push_hex_bytes(out, bytes);
+        }
+        TensorBacking::F32Data(vals) => match entry.ty.dtype {
+            DType::F16 => {
+                out.reserve(vals.len().saturating_mul(4));
+                for &v in vals {
+                    push_hex_bytes(out, &f32_to_f16_bits(v).to_le_bytes());
+                }
+            }
+            DType::BF16 => {
+                out.reserve(vals.len().saturating_mul(4));
+                for &v in vals {
+                    push_hex_bytes(out, &f32_to_bf16_bits(v).to_le_bytes());
+                }
+            }
+            DType::F64 => {
+                out.reserve(vals.len().saturating_mul(16));
+                for &v in vals {
+                    push_hex_bytes(out, &(v as f64).to_le_bytes());
+                }
+            }
+            _ => {
+                out.reserve(vals.len().saturating_mul(8));
+                for &v in vals {
+                    push_hex_bytes(out, &v.to_le_bytes());
+                }
+            }
+        },
+        TensorBacking::SplatF32(val) => {
+            let count = entry
+                .ty
+                .num_elements()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0);
+            match entry.ty.dtype {
+                DType::F16 => {
+                    let bytes = f32_to_f16_bits(*val).to_le_bytes();
+                    out.reserve(count.saturating_mul(4));
+                    for _ in 0..count {
+                        push_hex_bytes(out, &bytes);
+                    }
+                }
+                DType::BF16 => {
+                    let bytes = f32_to_bf16_bits(*val).to_le_bytes();
+                    out.reserve(count.saturating_mul(4));
+                    for _ in 0..count {
+                        push_hex_bytes(out, &bytes);
+                    }
+                }
+                DType::F64 => {
+                    let bytes = (*val as f64).to_le_bytes();
+                    out.reserve(count.saturating_mul(16));
+                    for _ in 0..count {
+                        push_hex_bytes(out, &bytes);
+                    }
+                }
+                DType::I8 | DType::QuantUniform { .. } => {
+                    let bytes = [(*val as i8) as u8];
+                    out.reserve(count.saturating_mul(2));
+                    for _ in 0..count {
+                        push_hex_bytes(out, &bytes);
+                    }
+                }
+                DType::U8 | DType::I1 | DType::I4 => {
+                    let bytes = [*val as u8];
+                    out.reserve(count.saturating_mul(2));
+                    for _ in 0..count {
+                        push_hex_bytes(out, &bytes);
+                    }
+                }
+                DType::I16 => {
+                    let bytes = (*val as i16).to_le_bytes();
+                    out.reserve(count.saturating_mul(4));
+                    for _ in 0..count {
+                        push_hex_bytes(out, &bytes);
+                    }
+                }
+                DType::U16 => {
+                    let bytes = (*val as u16).to_le_bytes();
+                    out.reserve(count.saturating_mul(4));
+                    for _ in 0..count {
+                        push_hex_bytes(out, &bytes);
+                    }
+                }
+                DType::I32 => {
+                    let bytes = (*val as i32).to_le_bytes();
+                    out.reserve(count.saturating_mul(8));
+                    for _ in 0..count {
+                        push_hex_bytes(out, &bytes);
+                    }
+                }
+                DType::U32 => {
+                    let bytes = (*val as u32).to_le_bytes();
+                    out.reserve(count.saturating_mul(8));
+                    for _ in 0..count {
+                        push_hex_bytes(out, &bytes);
+                    }
+                }
+                DType::I64 | DType::Index => {
+                    let bytes = (*val as i64).to_le_bytes();
+                    out.reserve(count.saturating_mul(16));
+                    for _ in 0..count {
+                        push_hex_bytes(out, &bytes);
+                    }
+                }
+                DType::U64 => {
+                    let bytes = (*val as u64).to_le_bytes();
+                    out.reserve(count.saturating_mul(16));
+                    for _ in 0..count {
+                        push_hex_bytes(out, &bytes);
+                    }
+                }
+                _ => {
+                    let bytes = val.to_le_bytes();
+                    out.reserve(count.saturating_mul(8));
+                    for _ in 0..count {
+                        push_hex_bytes(out, &bytes);
+                    }
+                }
+            }
+        }
+        TensorBacking::QuantizedI8 { data, .. } => {
+            out.reserve(data.len().saturating_mul(2));
+            for &q in data {
+                let b = q as u8;
+                out.push(HEX_DIGITS[(b >> 4) as usize] as char);
+                out.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
+            }
+        }
+        TensorBacking::ExternalFile { .. }
+        | TensorBacking::Symbolic
+        | TensorBacking::QuantizedBlocks { .. } => {}
+    }
+    Ok(())
 }
 
 /// A-to-B Translator (`Ir(Module) -> Text(MLIR)`).
@@ -563,5 +1060,265 @@ impl crate::Translator for MlirPrintTranslator {
             &module,
             self.options,
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GgmlBlockStorage, GgmlType, parse_mlir};
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_dialect_resources_roundtrip_all_eligible_backings_and_filters_dead_weights() {
+        let src = concat!(
+            "module @res_roundtrip {\n",
+            "  func.func @main() -> tensor<4xf32> {\n",
+            "    %a = stablehlo.constant dense_resource<w_f32> : tensor<4xf32>\n",
+            "    %b = stablehlo.constant dense_resource<w_splat> : tensor<4xf32>\n",
+            "    %c = stablehlo.constant dense_resource<w_mem> : tensor<4xf16>\n",
+            "    %q = stablehlo.constant dense_resource<w_q8> : ",
+            "tensor<4x!quant.uniform<i8:f32,0.5:1>>\n",
+            "    %k = stablehlo.constant dense_resource<layer-0/w> : tensor<2xf32>\n",
+            "    %s = stablehlo.add %a, %b : tensor<4xf32>\n",
+            "    return %s : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut module = parse_mlir(src).expect("parse template");
+
+        let f32_vals = vec![1.0_f32, -2.5, 3.25, 0.0];
+        let f16_bytes: Vec<u8> = [1.0_f32, 2.0, -0.5, 4.0]
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let q8_vals = vec![-2_i8, 0, 3, 5];
+
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "w_f32",
+            TensorType::static_shape(&[4], DType::F32),
+            f32_vals.clone(),
+        ));
+        module.tensor_store.insert(TensorEntry::from_splat_f32(
+            "w_splat",
+            TensorType::static_shape(&[4], DType::F32),
+            2.25,
+        ));
+        module.tensor_store.insert(TensorEntry {
+            name: "w_mem".to_string(),
+            ty: TensorType::static_shape(&[4], DType::F16),
+            backing: TensorBacking::InMemory(f16_bytes.clone()),
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_q8".to_string(),
+            ty: TensorType::static_shape(
+                &[4],
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I8),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.5".to_string(),
+                    zero_point: 1,
+                },
+            ),
+            backing: TensorBacking::QuantizedI8 {
+                data: q8_vals.clone(),
+                scale: 0.5,
+                zero_point: 1,
+            },
+        });
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "layer-0/w",
+            TensorType::static_shape(&[2], DType::F32),
+            vec![7.0, -8.0],
+        ));
+        // Unreferenced weight must be excluded from dialect_resources.
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "dead_unused_weight",
+            TensorType::static_shape(&[4], DType::F32),
+            vec![99.0; 4],
+        ));
+
+        let (printed, report) = print_mlir_with_report(&module, PrintOptions::default());
+        assert_eq!(report.emitted_count, 5);
+        assert!(report.omitted.is_empty());
+        assert!(printed.contains("dialect_resources"));
+        assert!(printed.contains("\"layer-0/w\": \"0x"));
+        assert!(!printed.contains("dead_unused_weight"));
+
+        let reparsed = parse_mlir(&printed).expect("reparse printed MLIR with dialect_resources");
+        assert!(reparsed.tensor_store.get("dead_unused_weight").is_none());
+
+        let w_f32 = reparsed.tensor_store.get("w_f32").expect("w_f32 present");
+        assert_eq!(w_f32.ty, TensorType::static_shape(&[4], DType::F32));
+        assert_eq!(w_f32.to_f32_vec().expect("decode w_f32"), f32_vals);
+
+        let w_splat = reparsed
+            .tensor_store
+            .get("w_splat")
+            .expect("w_splat present");
+        assert_eq!(w_splat.to_f32_vec().expect("decode w_splat"), vec![2.25; 4]);
+
+        let w_mem = reparsed.tensor_store.get("w_mem").expect("w_mem present");
+        assert_eq!(w_mem.ty, TensorType::static_shape(&[4], DType::F16));
+        assert_eq!(w_mem.backing, TensorBacking::InMemory(f16_bytes));
+
+        let q8_attr = Attribute::TensorRef {
+            key: "w_q8".to_string(),
+            ty: reparsed
+                .tensor_store
+                .get("w_q8")
+                .expect("w_q8 present")
+                .ty
+                .clone(),
+        };
+        assert_eq!(
+            reparsed.tensor_store.resolve_i8_attr(&q8_attr, 4),
+            Some(q8_vals)
+        );
+        assert_eq!(
+            reparsed
+                .tensor_store
+                .get("w_q8")
+                .expect("w_q8")
+                .to_f32_vec()
+                .expect("dequantize w_q8"),
+            vec![-1.5, -0.5, 1.0, 2.0]
+        );
+
+        let w_quoted = reparsed
+            .tensor_store
+            .get("layer-0/w")
+            .expect("quoted key present");
+        assert_eq!(
+            w_quoted.to_f32_vec().expect("decode quoted key"),
+            vec![7.0, -8.0]
+        );
+    }
+
+    #[test]
+    fn test_dialect_resources_omission_reasons_cap_and_policies() {
+        let src = concat!(
+            "module @omissions {\n",
+            "  func.func @main() -> tensor<4xf32> {\n",
+            "    %a = stablehlo.constant dense_resource<small_w> : tensor<2xf32>\n",
+            "    %b = stablehlo.constant dense_resource<big_w> : tensor<4xf32>\n",
+            "    %c = stablehlo.constant dense_resource<ext_w> : tensor<4xf32>\n",
+            "    %d = stablehlo.constant dense_resource<sym_w> : tensor<4xf32>\n",
+            "    %e = stablehlo.constant dense_resource<qblk_w> : tensor<4xf32>\n",
+            "    return %b : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut module = parse_mlir(src).expect("parse template");
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "small_w",
+            TensorType::static_shape(&[2], DType::F32),
+            vec![1.0, 2.0],
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "big_w",
+            TensorType::static_shape(&[4], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+        module.tensor_store.insert(TensorEntry {
+            name: "ext_w".to_string(),
+            ty: TensorType::static_shape(&[4], DType::F32),
+            backing: TensorBacking::ExternalFile {
+                path: PathBuf::from("/tmp/nonexistent.safetensors"),
+                offset: 0,
+                length: 16,
+            },
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "sym_w".to_string(),
+            ty: TensorType::static_shape(&[4], DType::F32),
+            backing: TensorBacking::Symbolic,
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "qblk_w".to_string(),
+            ty: TensorType::static_shape(&[4], DType::F32),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_0,
+                storage: GgmlBlockStorage::InMemory(vec![0u8; 18]),
+            },
+        });
+
+        // Auto with 8-byte cap emits only small_w (8 bytes) and omits the rest with exact reasons.
+        let (auto_mlir, auto_rep) = print_mlir_with_report(
+            &module,
+            PrintOptions {
+                emit_resources: ResourceEmitPolicy::Auto,
+                max_inline_resource_bytes: 8,
+                ..PrintOptions::default()
+            },
+        );
+        assert_eq!(auto_rep.emitted_count, 1);
+        assert_eq!(auto_rep.emitted_bytes, 8);
+        assert!(auto_mlir.contains("small_w: \"0x"));
+        assert!(!auto_mlir.contains("big_w: \"0x"));
+        assert_eq!(auto_rep.omitted.len(), 4);
+        assert_eq!(auto_rep.omitted[0].key, "big_w");
+        assert_eq!(
+            auto_rep.omitted[0].reason,
+            OmittedResourceReason::ExceedsByteCap
+        );
+        assert_eq!(
+            auto_rep.omitted[1].reason,
+            OmittedResourceReason::ExternalFile
+        );
+        assert_eq!(auto_rep.omitted[2].reason, OmittedResourceReason::Symbolic);
+        assert_eq!(
+            auto_rep.omitted[3].reason,
+            OmittedResourceReason::QuantizedBlocks
+        );
+
+        // Always bypasses the 8-byte cap for eligible in-memory tensors.
+        let (always_mlir, always_rep) = print_mlir_with_report(
+            &module,
+            PrintOptions {
+                emit_resources: ResourceEmitPolicy::Always,
+                max_inline_resource_bytes: 8,
+                ..PrintOptions::default()
+            },
+        );
+        assert_eq!(always_rep.emitted_count, 2);
+        assert_eq!(always_rep.emitted_bytes, 24);
+        assert!(always_mlir.contains("big_w: \"0x"));
+        assert_eq!(always_rep.omitted.len(), 3);
+
+        // Never omits all referenced entries with PolicyNever and prints no metadata block.
+        let (never_mlir, never_rep) = print_mlir_with_report(
+            &module,
+            PrintOptions {
+                emit_resources: ResourceEmitPolicy::Never,
+                ..PrintOptions::default()
+            },
+        );
+        assert_eq!(never_rep.emitted_count, 0);
+        assert!(!never_mlir.contains("dialect_resources"));
+        assert_eq!(never_rep.omitted.len(), 5);
+        assert!(
+            never_rep
+                .omitted
+                .iter()
+                .all(|o| o.reason == OmittedResourceReason::PolicyNever)
+        );
+    }
+
+    #[test]
+    fn test_module_without_tensor_refs_emits_no_dialect_resources() {
+        let src = concat!(
+            "module @plain {\n",
+            "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %c = stablehlo.constant dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>\n",
+            "    %y = stablehlo.add %x, %c : tensor<4xf32>\n",
+            "    return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = parse_mlir(src).expect("parse plain");
+        let (printed, report) = print_mlir_with_report(&module, PrintOptions::default());
+        assert_eq!(report, ResourcePrintReport::default());
+        assert!(!printed.contains("dialect_resources"));
     }
 }
