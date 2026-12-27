@@ -2760,3 +2760,277 @@ module @multi_out {
         "{multi_stderr}"
     );
 }
+
+#[test]
+fn test_cli_tuning_db_resume_and_downstream_consumption() {
+    let mlir_path = unique_tmp_path("tuning_db_matmul", "mlir");
+    let db_path = unique_tmp_path("tuning_db_records", "jsonl");
+    let mlir_src = concat!(
+        "module @tdb_e2e {\n",
+        "  func.func @forward(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>) -> tensor<4x4xf32> {\n",
+        "    %c = stablehlo.dot_general %a, %b : ",
+        "(tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>\n",
+        "    func.return %c : tensor<4x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    fs::write(&mlir_path, mlir_src).expect("write mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir path utf8");
+    let db_s = db_path.to_str().expect("db path utf8");
+
+    // 1. autotune --bench-jit --target c --tuning-db db.jsonl --top-k 2
+    let run1 = run_cli(
+        &[
+            "autotune",
+            mlir_s,
+            "--bench-jit",
+            "--target",
+            "c",
+            "--tuning-db",
+            db_s,
+            "--top-k",
+            "2",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        run1.status.success(),
+        "autotune run1 failed: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let rep1: serde_json::Value = serde_json::from_slice(&run1.stdout).expect("parse run1 json");
+    let lines1 = fs::read_to_string(&db_path)
+        .expect("read db after run1")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(lines1, 3, "expected baseline + 2 candidates in db.jsonl");
+
+    // 2. Re-run with same --top-k 2: zero new records and identical ranked report.
+    let run2 = run_cli(
+        &[
+            "autotune",
+            mlir_s,
+            "--bench-jit",
+            "--target",
+            "c",
+            "--tuning-db",
+            db_s,
+            "--top-k",
+            "2",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        run2.status.success(),
+        "autotune run2 failed: {}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    let rep2: serde_json::Value = serde_json::from_slice(&run2.stdout).expect("parse run2 json");
+    assert_eq!(rep1, rep2, "cached re-run must produce identical report");
+    let lines2 = fs::read_to_string(&db_path)
+        .expect("read db after run2")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(lines2, lines1, "re-run with same top-k must not append");
+
+    // 3. Re-run with larger --top-k 3: appends only the 1 newly added candidate.
+    let run3 = run_cli(
+        &[
+            "autotune",
+            mlir_s,
+            "--bench-jit",
+            "--target",
+            "c",
+            "--tuning-db",
+            db_s,
+            "--top-k",
+            "3",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        run3.status.success(),
+        "autotune run3 failed: {}",
+        String::from_utf8_lossy(&run3.stderr)
+    );
+    let lines3 = fs::read_to_string(&db_path)
+        .expect("read db after run3")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(lines3, 4, "top-k=3 must append only 1 new candidate");
+
+    // 4. codegen --target c --tuning-records db.jsonl succeeds without mutating input MLIR.
+    let cg_c = run_cli(
+        &["codegen", mlir_s, "--target", "c", "--tuning-records", db_s],
+        None,
+    );
+    assert!(
+        cg_c.status.success(),
+        "codegen --tuning-records failed: {}",
+        String::from_utf8_lossy(&cg_c.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&mlir_path).expect("read mlir after codegen"),
+        mlir_src,
+        "input MLIR must not be mutated"
+    );
+
+    // 5. Cache miss without --autotune errors with workload hash and target; with --autotune falls
+    //    back to analytical search.
+    let miss = run_cli(
+        &[
+            "codegen",
+            mlir_s,
+            "--target",
+            "rust",
+            "--tuning-records",
+            db_s,
+        ],
+        None,
+    );
+    assert!(
+        !miss.status.success(),
+        "cache miss without --autotune fails"
+    );
+    let miss_stderr = String::from_utf8_lossy(&miss.stderr);
+    assert!(miss_stderr.contains("workload_hash="), "{miss_stderr}");
+    assert!(miss_stderr.contains("target=rust"), "{miss_stderr}");
+
+    let fallback = run_cli(
+        &[
+            "codegen",
+            mlir_s,
+            "--target",
+            "rust",
+            "--tuning-records",
+            db_s,
+            "--autotune",
+        ],
+        None,
+    );
+    assert!(
+        fallback.status.success(),
+        "cache miss with --autotune should fall back: {}",
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+
+    // 6. bench --target c --tuning-records db.jsonl succeeds and verifies numerics.
+    let bench_c = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "--tuning-records",
+            db_s,
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        bench_c.status.success(),
+        "bench --tuning-records failed: {}",
+        String::from_utf8_lossy(&bench_c.stderr)
+    );
+    let bench_json: serde_json::Value =
+        serde_json::from_slice(&bench_c.stdout).expect("parse bench json");
+    assert_eq!(bench_json["numerics_verified"], serde_json::json!(true));
+
+    // 7. Manual schedule override precedence in codegen (--tuning-records + explicit flags) and
+    //    chain autotune-schedule(tuning_records=...,target=rust).
+    let custom_db = unique_tmp_path("tuning_db_custom", "jsonl");
+    let custom_db_s = custom_db.to_str().expect("custom db utf8");
+    let module = castforge::ir::parse_mlir(mlir_src).expect("parse mlir");
+    let hash = castforge::codegen::compute_workload_hash(&module);
+    let mkn_cfg = castforge::codegen::TargetConfig {
+        loop_order: castforge::codegen::GemmLoopOrder::Mkn,
+        vectorize: true,
+        ..castforge::codegen::TargetConfig::default()
+    };
+    let rec = castforge::codegen::TuningRecord {
+        schema_version: castforge::codegen::TUNING_RECORD_SCHEMA_VERSION,
+        workload_hash: hash,
+        target: castforge::codegen::CodegenTarget::Rust,
+        roofline: castforge::codegen::HardwareRoofline::default(),
+        config: mkn_cfg,
+        min_latency_ns: Some(12.5),
+        avg_latency_ns: Some(14.0),
+        status: castforge::codegen::AutotuneCandidateStatus::JitVerified,
+        recorded_at_unix_s: 1_700_000_000,
+    };
+    castforge::codegen::TuningDatabase::append_record_to_path(&custom_db, &rec)
+        .expect("write custom db");
+
+    // Without override: loop_order=mkn from custom_db (Broadcast-A MKN schedule).
+    let cg_from_db = run_cli(
+        &[
+            "codegen",
+            mlir_s,
+            "--target",
+            "rust",
+            "--tuning-records",
+            custom_db_s,
+        ],
+        None,
+    );
+    assert!(
+        cg_from_db.status.success(),
+        "codegen rust from custom db failed: {}",
+        String::from_utf8_lossy(&cg_from_db.stderr)
+    );
+    let cg_db_code = String::from_utf8_lossy(&cg_from_db.stdout);
+
+    // With explicit --loop-order nkm override: emitted Rust code differs from MKN schedule.
+    let cg_override = run_cli(
+        &[
+            "codegen",
+            mlir_s,
+            "--target",
+            "rust",
+            "--tuning-records",
+            custom_db_s,
+            "--loop-order",
+            "nkm",
+        ],
+        None,
+    );
+    assert!(
+        cg_override.status.success(),
+        "codegen rust with manual override failed: {}",
+        String::from_utf8_lossy(&cg_override.stderr)
+    );
+    let cg_override_code = String::from_utf8_lossy(&cg_override.stdout);
+    assert_ne!(
+        cg_db_code, cg_override_code,
+        "explicit --loop-order must override --tuning-records"
+    );
+
+    // Chain stage autotune-schedule(tuning_records=...,target=rust) stamps the DB schedule.
+    let chain_spec =
+        format!("autotune-schedule(tuning_records={custom_db_s},target=rust) | print-mlir");
+    let chain_out = run_cli(&["chain", mlir_s, "-s", &chain_spec], None);
+    assert!(
+        chain_out.status.success(),
+        "chain autotune-schedule failed: {}",
+        String::from_utf8_lossy(&chain_out.stderr)
+    );
+    let chain_mlir = String::from_utf8_lossy(&chain_out.stdout);
+    assert!(
+        chain_mlir.contains("loop_order = \"mkn\""),
+        "expected stamped loop_order=\"mkn\" from DB: {chain_mlir}"
+    );
+
+    let _ = fs::remove_file(&mlir_path);
+    let _ = fs::remove_file(&db_path);
+    let _ = fs::remove_file(&custom_db);
+}

@@ -12,11 +12,12 @@ use crate::cli::{
 };
 use crate::codegen::{
     CodegenTarget, GemmLoopOrder, HardwareRoofline, JitBenchmarkOptions, ModuleCostReport,
-    OptimizeLoopIrPass, TargetConfig, analyze_module_cost_with_roofline, apply_schedule_to_module,
-    autotune_module, autotune_module_jit_with_fallback, build_memory_plan,
-    compare_output_tensors_with_tol, compile_shared_lib, emit_c_header, evaluate_function,
-    evaluate_module, generate_code_with_config, generate_synthetic_inputs,
-    jit_execute_and_benchmark_with_options, lower_to_loop_ir, tensor_len,
+    OptimizeLoopIrPass, TargetConfig, TuningDatabase, analyze_module_cost_with_roofline,
+    apply_schedule_to_module, autotune_module, autotune_module_jit_with_fallback,
+    build_memory_plan, compare_output_tensors_with_tol, compile_shared_lib, compute_workload_hash,
+    emit_c_header, evaluate_function, evaluate_module, generate_code_with_config,
+    generate_synthetic_inputs, jit_execute_and_benchmark_with_options, lower_to_loop_ir,
+    tensor_len,
 };
 use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
@@ -427,6 +428,7 @@ pub fn run() -> Result<()> {
             output,
             emit_header,
             autotune,
+            tuning_records,
             tile_size,
             workgroup_size,
             loop_order,
@@ -458,6 +460,7 @@ pub fn run() -> Result<()> {
                 warn_non_rewrite_tiers(&registry, &results);
             }
 
+            let target_lower = target.trim().to_ascii_lowercase();
             let mut cfg = match &arch {
                 Some(arch_name) => {
                     validate_arch_profile(arch_name)?;
@@ -465,17 +468,27 @@ pub fn run() -> Result<()> {
                 }
                 None => TargetConfig::default(),
             };
-            if autotune {
+            if let Some(records_path) = tuning_records.as_ref() {
+                let lookup_target = match target_lower.as_str() {
+                    "lib" | "shared-lib" | "so" | "dylib" | "header" | "c-header" => {
+                        CodegenTarget::C
+                    }
+                    "loop-ir" | "loops" => CodegenTarget::Rust,
+                    _ => parse_codegen_target_strict(&target)?,
+                };
+                resolve_schedule_from_records_or_autotune(
+                    &module,
+                    &mut cfg,
+                    records_path,
+                    lookup_target,
+                    autotune,
+                    arch.as_deref(),
+                )?;
+            } else if autotune {
                 let roofline = build_roofline(arch.as_deref(), None, None)?;
                 let report = autotune_module(&module, &roofline);
                 apply_schedule_to_module(&mut module, &report.best.config);
-                let simd_isa_base = cfg.simd_isa;
-                let simd_w_base = cfg.simd_width;
-                cfg = report.best.config;
-                if arch.is_some() {
-                    cfg.simd_isa = simd_isa_base;
-                    cfg.simd_width = simd_w_base;
-                }
+                apply_tuned_config_preserving_arch(&mut cfg, report.best.config, arch.is_some());
             }
             if let Some(ts) = tile_size {
                 cfg.tile_m = ts;
@@ -533,7 +546,6 @@ pub fn run() -> Result<()> {
             }
 
             let plan = build_memory_plan(&module);
-            let target_lower = target.trim().to_ascii_lowercase();
             match target_lower.as_str() {
                 "header" | "c-header" => {
                     let hdr = emit_c_header(&module)?;
@@ -602,6 +614,7 @@ pub fn run() -> Result<()> {
             rtol,
             arch,
             autotune,
+            tuning_records,
             warmup,
             iters,
             json,
@@ -633,17 +646,20 @@ pub fn run() -> Result<()> {
                 }
                 None => TargetConfig::default(),
             };
-            if autotune {
+            if let Some(records_path) = tuning_records.as_ref() {
+                resolve_schedule_from_records_or_autotune(
+                    &module,
+                    &mut cfg,
+                    records_path,
+                    tgt,
+                    autotune,
+                    arch.as_deref(),
+                )?;
+            } else if autotune {
                 let rf = build_roofline(arch.as_deref(), None, None)?;
                 let rep = autotune_module(&module, &rf);
                 apply_schedule_to_module(&mut module, &rep.best.config);
-                let simd_isa_base = cfg.simd_isa;
-                let simd_w_base = cfg.simd_width;
-                cfg = rep.best.config;
-                if arch.is_some() {
-                    cfg.simd_isa = simd_isa_base;
-                    cfg.simd_width = simd_w_base;
-                }
+                apply_tuned_config_preserving_arch(&mut cfg, rep.best.config, arch.is_some());
             }
             let opts = JitBenchmarkOptions {
                 func: Some(fn_id),
@@ -742,6 +758,8 @@ pub fn run() -> Result<()> {
             peak_bw_gbps,
             top_k,
             bench_jit,
+            target,
+            tuning_db,
             allow_analytical_fallback,
             arch,
             json,
@@ -756,13 +774,24 @@ pub fn run() -> Result<()> {
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
+            let parsed_target = parse_codegen_target_strict(&target)?;
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let report = if bench_jit {
+                let jit_target = match parsed_target {
+                    CodegenTarget::Rust => CodegenTarget::Rust,
+                    CodegenTarget::C => CodegenTarget::C,
+                    other => anyhow::bail!(
+                        "Native CPU JIT autotuning supports `rust` or `c` targets \
+                         (got `{other:?}`)"
+                    ),
+                };
                 autotune_module_jit_with_fallback(
                     &module,
                     &roofline,
                     top_k,
                     allow_analytical_fallback,
+                    jit_target,
+                    tuning_db.as_deref(),
                 )?
             } else {
                 autotune_module(&module, &roofline)
@@ -2167,6 +2196,44 @@ fn build_roofline(
         roofline.peak_bandwidth_gbps = bw.max(1e-3);
     }
     Ok(roofline)
+}
+
+fn apply_tuned_config_preserving_arch(cfg: &mut TargetConfig, tuned: TargetConfig, has_arch: bool) {
+    let simd_isa_base = cfg.simd_isa;
+    let simd_w_base = cfg.simd_width;
+    *cfg = tuned;
+    if has_arch {
+        cfg.simd_isa = simd_isa_base;
+        cfg.simd_width = simd_w_base;
+    }
+}
+
+fn resolve_schedule_from_records_or_autotune(
+    module: &Module,
+    cfg: &mut TargetConfig,
+    records_path: &Path,
+    target: CodegenTarget,
+    fallback_to_autotune: bool,
+    arch: Option<&str>,
+) -> Result<()> {
+    let db = TuningDatabase::load_from_path(records_path)?;
+    let workload_hash = compute_workload_hash(module);
+    if let Some(best_cfg) = db.best_verified_config(&workload_hash, target) {
+        apply_tuned_config_preserving_arch(cfg, best_cfg, arch.is_some());
+        return Ok(());
+    }
+    if fallback_to_autotune {
+        let roofline = build_roofline(arch, None, None)?;
+        let report = autotune_module(module, &roofline);
+        apply_tuned_config_preserving_arch(cfg, report.best.config, arch.is_some());
+        return Ok(());
+    }
+    anyhow::bail!(
+        "No JitVerified tuning record found in {} for workload_hash={workload_hash} and \
+         target={} (pass --autotune to fall back to analytical schedule search)",
+        records_path.display(),
+        target.as_str()
+    );
 }
 
 fn open_exclusive_temp(path: &std::path::Path) -> std::io::Result<fs::File> {
