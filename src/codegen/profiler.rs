@@ -1,6 +1,7 @@
 //! Per-operator runtime profiling data structures, interpreter collector ([`OpProfiler`]),
 //! deterministic ASCII latency table formatting, and Chrome Trace Event Format export.
 
+use super::table_format::{format_result_cell, format_scaled_ns, write_seven_col_table};
 use crate::ir::{Attribute, Dim, Module, OpId, Operation};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -366,28 +367,6 @@ pub fn trace_spans_from_records(records: &[OpProfileRecord], target: &str) -> Ve
     spans
 }
 
-fn format_result_cell(result_name: &str) -> String {
-    if result_name == "()" || result_name.is_empty() {
-        "()".to_string()
-    } else if result_name.starts_with('%') {
-        result_name.to_string()
-    } else {
-        format!("%{result_name}")
-    }
-}
-
-fn format_scaled_ns(ns: f64) -> String {
-    if ns >= 1e9 {
-        format!("{:.2} s", ns / 1e9)
-    } else if ns >= 1e6 {
-        format!("{:.2} ms", ns / 1e6)
-    } else if ns >= 1e3 {
-        format!("{:.2} us", ns / 1e3)
-    } else {
-        format!("{ns:.2} ns")
-    }
-}
-
 /// Renders a deterministic ASCII table of per-operator runtime timings sorted by `total_ns`
 /// descending.
 ///
@@ -425,69 +404,14 @@ pub fn format_op_profile_table(
         })
         .collect();
 
-    let mut widths = [
-        headers[0].len(),
-        headers[1].len(),
-        headers[2].len(),
-        headers[3].len(),
-        headers[4].len(),
-        headers[5].len(),
-        headers[6].len(),
-    ];
-    for row in &rows {
-        for (idx, cell) in row.iter().enumerate() {
-            widths[idx] = widths[idx].max(cell.len());
-        }
-    }
-    let divider_width = widths.iter().sum::<usize>() + (widths.len() - 1) * 2;
-    let divider = "-".repeat(divider_width);
-
     let mut out = String::new();
     let _ = writeln!(out, "=== Per-Operator Runtime Profile ===");
-    let _ = writeln!(
-        out,
-        "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}  {:>w5$}  {:>w6$}",
-        headers[0],
-        headers[1],
-        headers[2],
-        headers[3],
-        headers[4],
-        headers[5],
-        headers[6],
-        w0 = widths[0],
-        w1 = widths[1],
-        w2 = widths[2],
-        w3 = widths[3],
-        w4 = widths[4],
-        w5 = widths[5],
-        w6 = widths[6],
+    write_seven_col_table(
+        &mut out,
+        headers,
+        &rows,
+        "(no timed non-metadata operations recorded)",
     );
-    let _ = writeln!(out, "{divider}");
-    if rows.is_empty() {
-        let _ = writeln!(out, "(no timed non-metadata operations recorded)");
-    } else {
-        for row in &rows {
-            let _ = writeln!(
-                out,
-                "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}  {:>w5$}  {:>w6$}",
-                row[0],
-                row[1],
-                row[2],
-                row[3],
-                row[4],
-                row[5],
-                row[6],
-                w0 = widths[0],
-                w1 = widths[1],
-                w2 = widths[2],
-                w3 = widths[3],
-                w4 = widths[4],
-                w5 = widths[5],
-                w6 = widths[6],
-            );
-        }
-    }
-    let _ = writeln!(out, "{divider}");
 
     let sum_total_ns: f64 = sorted.iter().map(|r| r.total_ns).sum();
     let sum_avg_ns: f64 = sorted.iter().map(|r| r.avg_ns).sum();

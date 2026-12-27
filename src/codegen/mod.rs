@@ -12,6 +12,7 @@ pub mod inspect;
 pub mod memory_plan;
 mod op_helpers;
 pub mod profiler;
+mod table_format;
 pub mod targets;
 
 pub use crate::ir::loops::{
