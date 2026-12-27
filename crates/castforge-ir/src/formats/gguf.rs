@@ -11,9 +11,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor, Read};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const GGUF_DEFAULT_ALIGNMENT: usize = 32;
@@ -21,7 +22,9 @@ const MAX_GGUF_ALIGNMENT: usize = 1 << 20;
 const MAX_GGUF_HEADER_COUNTS: u64 = 65_536;
 const MAX_GGUF_ARRAY_DEPTH: usize = 32;
 const MAX_GGUF_ARRAY_LEN: usize = 1_000_000;
+const MAX_GGUF_SPLIT_COUNT: u32 = 99_999;
 const QK_K: usize = 256;
+const GGUF_SPLIT_METADATA_KEYS: [&str; 3] = ["split.no", "split.count", "split.tensors.count"];
 
 /// Maximum aggregate decoded elements allowed across all tensors in a single GGUF import.
 pub const MAX_GGUF_TOTAL_ELEMENTS: usize = crate::MAX_INLINE_DENSE_ELEMENTS;
@@ -44,7 +47,18 @@ pub enum GgmlType {
     Q5_K = 13,
     Q6_K = 14,
     Q8_K = 15,
+    IQ2_XXS = 16,
+    IQ2_XS = 17,
+    IQ3_XXS = 18,
+    IQ1_S = 19,
+    IQ4_NL = 20,
+    IQ3_S = 21,
+    IQ2_S = 22,
+    IQ4_XS = 23,
+    IQ1_M = 29,
     BF16 = 30,
+    TQ1_0 = 34,
+    TQ2_0 = 35,
 }
 
 impl GgmlType {
@@ -64,7 +78,18 @@ impl GgmlType {
             13 => Ok(Self::Q5_K),
             14 => Ok(Self::Q6_K),
             15 => Ok(Self::Q8_K),
+            16 => Ok(Self::IQ2_XXS),
+            17 => Ok(Self::IQ2_XS),
+            18 => Ok(Self::IQ3_XXS),
+            19 => Ok(Self::IQ1_S),
+            20 => Ok(Self::IQ4_NL),
+            21 => Ok(Self::IQ3_S),
+            22 => Ok(Self::IQ2_S),
+            23 => Ok(Self::IQ4_XS),
+            29 => Ok(Self::IQ1_M),
             30 => Ok(Self::BF16),
+            34 => Ok(Self::TQ1_0),
+            35 => Ok(Self::TQ2_0),
             other => bail!("Unsupported GGML tensor type id: {other}"),
         }
     }
@@ -73,8 +98,23 @@ impl GgmlType {
     pub const fn block_elements(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => 32,
-            Self::Q2_K | Self::Q3_K | Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::Q8_K => QK_K,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::IQ4_NL => 32,
+            Self::Q2_K
+            | Self::Q3_K
+            | Self::Q4_K
+            | Self::Q5_K
+            | Self::Q6_K
+            | Self::Q8_K
+            | Self::IQ2_XXS
+            | Self::IQ2_XS
+            | Self::IQ3_XXS
+            | Self::IQ1_S
+            | Self::IQ3_S
+            | Self::IQ2_S
+            | Self::IQ4_XS
+            | Self::IQ1_M
+            | Self::TQ1_0
+            | Self::TQ2_0 => QK_K,
         }
     }
 
@@ -83,17 +123,25 @@ impl GgmlType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
-            Self::Q4_0 => 18,
+            Self::Q4_0 | Self::IQ4_NL => 18,
             Self::Q4_1 => 20,
             Self::Q5_0 => 22,
             Self::Q5_1 => 24,
             Self::Q8_0 => 34,
             Self::Q2_K => 84,
-            Self::Q3_K => 110,
+            Self::Q3_K | Self::IQ3_S => 110,
             Self::Q4_K => 144,
             Self::Q5_K => 176,
             Self::Q6_K => 210,
             Self::Q8_K => 292,
+            Self::IQ2_XXS | Self::TQ2_0 => 66,
+            Self::IQ2_XS => 74,
+            Self::IQ3_XXS => 98,
+            Self::IQ1_S => 50,
+            Self::IQ2_S => 82,
+            Self::IQ4_XS => 136,
+            Self::IQ1_M => 56,
+            Self::TQ1_0 => 54,
         }
     }
 
@@ -214,6 +262,27 @@ impl GgufMetadataValue {
             _ => None,
         }
     }
+
+    fn as_non_neg_u64(&self) -> Option<u64> {
+        match self {
+            Self::UInt8(v) => Some(u64::from(*v)),
+            Self::UInt16(v) => Some(u64::from(*v)),
+            Self::UInt32(v) => Some(u64::from(*v)),
+            Self::UInt64(v) => Some(*v),
+            Self::Int8(v) => u64::try_from(*v).ok(),
+            Self::Int16(v) => u64::try_from(*v).ok(),
+            Self::Int32(v) => u64::try_from(*v).ok(),
+            Self::Int64(v) => u64::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct GgufSplitInfo {
+    split_no: Option<u32>,
+    split_count: Option<u32>,
+    tensors_count: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -230,6 +299,7 @@ struct ParsedGgufHeader {
     model_name: String,
     metadata: IndexMap<String, GgufMetadataValue>,
     tensors: Vec<GgufTensorInfo>,
+    split: GgufSplitInfo,
 }
 
 struct CountingReader<R> {
@@ -375,6 +445,7 @@ fn parse_gguf_header<R: Read>(inner: R, total_len: u64) -> Result<ParsedGgufHead
 
     let mut model_name = "gguf_model".to_string();
     let mut alignment = GGUF_DEFAULT_ALIGNMENT;
+    let mut split = GgufSplitInfo::default();
     let mut metadata = IndexMap::with_capacity(kv_count.min(256));
     for _ in 0..kv_count {
         let key = reader.read_gguf_string()?;
@@ -391,6 +462,25 @@ fn parse_gguf_header<R: Read>(inner: R, total_len: u64) -> Result<ParsedGgufHead
                 bail!("GGUF general.alignment {a} is invalid or exceeds 1 MiB");
             }
             alignment = a;
+        } else if key == "split.no" {
+            let n = val
+                .as_non_neg_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| anyhow!("Invalid GGUF split.no metadata value"))?;
+            split.split_no = Some(n);
+        } else if key == "split.count" {
+            let c = val
+                .as_non_neg_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| (1..=MAX_GGUF_SPLIT_COUNT).contains(&v))
+                .ok_or_else(|| anyhow!("Invalid GGUF split.count metadata value"))?;
+            split.split_count = Some(c);
+        } else if key == "split.tensors.count" {
+            let tc = val
+                .as_non_neg_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| anyhow!("Invalid GGUF split.tensors.count metadata value"))?;
+            split.tensors_count = Some(tc);
         }
         metadata.insert(key, val);
     }
@@ -478,6 +568,7 @@ fn parse_gguf_header<R: Read>(inner: R, total_len: u64) -> Result<ParsedGgufHead
         model_name,
         metadata,
         tensors,
+        split,
     })
 }
 
@@ -649,55 +740,336 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
     module
 }
 
-/// Lazily imports a binary `.gguf` file from disk into a CastForge [`Module`] + [`TensorStore`].
-///
-/// Reads only the GGUF header, metadata KV entries, and tensor table; tensor payloads remain on
-/// disk as external file slices until requested via [`TensorStore::resolve_f32_attr`] or export.
-pub fn import_gguf_file(path: impl AsRef<Path>) -> Result<Module> {
-    let path_ref = path.as_ref();
-    let file = File::open(path_ref)
-        .with_context(|| format!("Failed to open GGUF file {}", path_ref.display()))?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSplitFilename<'a> {
+    prefix: &'a str,
+    shard_index_1based: u32,
+    total_shards: u32,
+    ext: &'a str,
+}
+
+fn parse_split_gguf_filename(file_name: &str) -> Option<ParsedSplitFilename<'_>> {
+    if file_name.len() <= 5 {
+        return None;
+    }
+    let ext_pos = file_name.len() - 5;
+    let ext = &file_name[ext_pos..];
+    if !ext.eq_ignore_ascii_case(".gguf") {
+        return None;
+    }
+    let stem = &file_name[..ext_pos];
+    // Suffix format: "-XXXXX-of-YYYYY" (15 ASCII bytes) with a non-empty prefix.
+    if stem.len() <= 15 || !stem.is_char_boundary(stem.len() - 15) {
+        return None;
+    }
+    let suffix_start = stem.len() - 15;
+    let suffix = &stem[suffix_start..];
+    let bytes = suffix.as_bytes();
+    if bytes[0] != b'-' || &suffix[6..10] != "-of-" {
+        return None;
+    }
+    let idx_str = &suffix[1..6];
+    let total_str = &suffix[10..15];
+    if !idx_str.bytes().all(|b| b.is_ascii_digit())
+        || !total_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let shard_index_1based = idx_str.parse::<u32>().ok()?;
+    let total_shards = total_str.parse::<u32>().ok()?;
+    if shard_index_1based == 0 || total_shards == 0 || shard_index_1based > total_shards {
+        return None;
+    }
+    Some(ParsedSplitFilename {
+        prefix: &stem[..suffix_start],
+        shard_index_1based,
+        total_shards,
+        ext,
+    })
+}
+
+fn resolve_gguf_shard_path(canonical_base: &Path, shard_name: &str) -> Result<PathBuf> {
+    if shard_name.is_empty() || shard_name.contains('\\') {
+        bail!("Invalid GGUF shard filename `{shard_name}`");
+    }
+    let rel = Path::new(shard_name);
+    if rel.is_absolute() {
+        bail!("GGUF shard path `{shard_name}` must be relative to the checkpoint directory");
+    }
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("GGUF shard path `{shard_name}` escapes checkpoint directory via traversal");
+            }
+        }
+    }
+    if !has_normal {
+        bail!("Invalid GGUF shard filename `{shard_name}`");
+    }
+    let candidate = canonical_base.join(rel);
+    let canonical_shard = fs::canonicalize(&candidate).with_context(|| {
+        format!(
+            "Missing or unreadable GGUF shard `{shard_name}` in {}",
+            canonical_base.display()
+        )
+    })?;
+    if !canonical_shard.starts_with(canonical_base) {
+        bail!("GGUF shard `{shard_name}` resolves outside checkpoint directory");
+    }
+    if !canonical_shard.is_file() {
+        bail!("GGUF shard `{shard_name}` is not a regular file");
+    }
+    Ok(canonical_shard)
+}
+
+fn parse_gguf_file_header(path: &Path) -> Result<ParsedGgufHeader> {
+    let file =
+        File::open(path).with_context(|| format!("Failed to open GGUF file {}", path.display()))?;
     let file_len = file
         .metadata()
-        .with_context(|| format!("Failed to stat GGUF file {}", path_ref.display()))?
+        .with_context(|| format!("Failed to stat GGUF file {}", path.display()))?
         .len();
-    let header = parse_gguf_header(BufReader::new(file), file_len)?;
+    parse_gguf_header(BufReader::new(file), file_len)
+        .with_context(|| format!("Failed to parse GGUF header in {}", path.display()))
+}
 
-    let mut store = TensorStore::new();
-    for info in &header.tensors {
-        let dims: Vec<Dim> = info.shape.iter().map(|&d| Dim::Static(d)).collect();
-        let entry = if info.ggml_type.is_block_quantized() {
-            TensorEntry {
-                name: info.name.clone(),
-                ty: TensorType::new(dims, DType::F32),
-                backing: TensorBacking::QuantizedBlocks {
-                    ggml_type: info.ggml_type,
-                    storage: GgmlBlockStorage::ExternalFile {
-                        path: path_ref.to_path_buf(),
-                        offset: info.abs_offset,
-                        length: info.byte_len as u64,
-                    },
-                },
-            }
-        } else {
-            let dtype = match info.ggml_type {
-                GgmlType::F16 => DType::F16,
-                GgmlType::BF16 => DType::BF16,
-                _ => DType::F32,
-            };
-            TensorEntry {
-                name: info.name.clone(),
-                ty: TensorType::new(dims, dtype),
-                backing: TensorBacking::ExternalFile {
-                    path: path_ref.to_path_buf(),
+fn insert_gguf_external_tensor(
+    store: &mut TensorStore,
+    info: &GgufTensorInfo,
+    shard_path: &Path,
+) -> Result<()> {
+    let dims: Vec<Dim> = info.shape.iter().map(|&d| Dim::Static(d)).collect();
+    let entry = if info.ggml_type.is_block_quantized() {
+        TensorEntry {
+            name: info.name.clone(),
+            ty: TensorType::new(dims, DType::F32),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: info.ggml_type,
+                storage: GgmlBlockStorage::ExternalFile {
+                    path: shard_path.to_path_buf(),
                     offset: info.abs_offset,
                     length: info.byte_len as u64,
                 },
-            }
+            },
+        }
+    } else {
+        let dtype = match info.ggml_type {
+            GgmlType::F16 => DType::F16,
+            GgmlType::BF16 => DType::BF16,
+            _ => DType::F32,
         };
-        store
-            .try_insert(entry)
-            .context("GGUF import exceeded TensorStore budget")?;
+        TensorEntry {
+            name: info.name.clone(),
+            ty: TensorType::new(dims, dtype),
+            backing: TensorBacking::ExternalFile {
+                path: shard_path.to_path_buf(),
+                offset: info.abs_offset,
+                length: info.byte_len as u64,
+            },
+        }
+    };
+    store
+        .try_insert(entry)
+        .context("GGUF import exceeded TensorStore budget")
+}
+
+fn import_split_gguf_files(
+    path_ref: &Path,
+    initial_header: ParsedGgufHeader,
+    parsed_name: Option<ParsedSplitFilename<'_>>,
+) -> Result<Module> {
+    let split_name = parsed_name.ok_or_else(|| {
+        let count = initial_header.split.split_count.unwrap_or(0);
+        anyhow!(
+            "GGUF file `{}` declares split.count={count} but filename does not match \
+             `<prefix>-XXXXX-of-YYYYY.gguf`",
+            path_ref.display()
+        )
+    })?;
+
+    let expected_count = match initial_header.split.split_count {
+        Some(c) if c != split_name.total_shards => {
+            bail!(
+                "GGUF split.count mismatch in `{}`: header has split.count={c}, \
+                 filename indicates {} shards",
+                path_ref.display(),
+                split_name.total_shards
+            );
+        }
+        Some(c) => c,
+        None => split_name.total_shards,
+    };
+
+    let raw_base = path_ref
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical_base = fs::canonicalize(raw_base).with_context(|| {
+        format!(
+            "Failed to resolve GGUF checkpoint directory `{}`",
+            raw_base.display()
+        )
+    })?;
+
+    let mut shard_entries: Vec<(u32, PathBuf, ParsedGgufHeader)> =
+        Vec::with_capacity(expected_count as usize);
+    let mut any_has_split_count = initial_header.split.split_count.is_some();
+    let mut any_has_split_no = initial_header.split.split_no.is_some();
+    let mut expected_total_tensors: Option<usize> = None;
+
+    for idx_1based in 1..=expected_count {
+        let shard_filename = format!(
+            "{}-{idx_1based:05}-of-{expected_count:05}{}",
+            split_name.prefix, split_name.ext
+        );
+        let canonical_shard = resolve_gguf_shard_path(&canonical_base, &shard_filename)?;
+        let header = parse_gguf_file_header(&canonical_shard)?;
+
+        if header.split.split_count.is_some() {
+            any_has_split_count = true;
+        }
+        if header.split.split_no.is_some() {
+            any_has_split_no = true;
+        }
+        if let Some(c) = header.split.split_count
+            && c != expected_count
+        {
+            bail!(
+                "GGUF shard `{shard_filename}` has mismatched split.count={c} \
+                 (expected {expected_count})"
+            );
+        }
+        if let Some(tc) = header.split.tensors_count {
+            if let Some(prev_tc) = expected_total_tensors
+                && prev_tc != tc
+            {
+                bail!(
+                    "GGUF shard `{shard_filename}` has mismatched split.tensors.count={tc} \
+                     (expected {prev_tc})"
+                );
+            }
+            expected_total_tensors = Some(tc);
+        }
+
+        shard_entries.push((idx_1based - 1, canonical_shard, header));
+    }
+
+    let mut seen_split_nos: HashSet<u32> = HashSet::with_capacity(expected_count as usize);
+    let mut ordered_shards: Vec<(u32, PathBuf, ParsedGgufHeader)> =
+        Vec::with_capacity(expected_count as usize);
+    for (fallback_no, shard_path, header) in shard_entries {
+        if any_has_split_count && header.split.split_count != Some(expected_count) {
+            bail!(
+                "GGUF shard `{}` is missing split.count metadata (expected {expected_count})",
+                shard_path.display()
+            );
+        }
+        let shard_no = match header.split.split_no {
+            Some(no) => {
+                if no >= expected_count {
+                    bail!(
+                        "GGUF shard `{}` has out-of-range split.no={no} \
+                         for split.count={expected_count}",
+                        shard_path.display()
+                    );
+                }
+                no
+            }
+            None if any_has_split_no || any_has_split_count => {
+                bail!(
+                    "GGUF shard `{}` is missing split.no metadata",
+                    shard_path.display()
+                );
+            }
+            None => fallback_no,
+        };
+        if !seen_split_nos.insert(shard_no) {
+            bail!("Duplicate GGUF split.no={shard_no} across split checkpoint shards");
+        }
+        ordered_shards.push((shard_no, shard_path, header));
+    }
+
+    ordered_shards.sort_by_key(|(no, _, _)| *no);
+
+    let mut store = TensorStore::new();
+    let mut seen_tensors: HashSet<String> = HashSet::new();
+    let mut merged_tensors: Vec<GgufTensorInfo> = Vec::new();
+    let mut merged_model_name = "gguf_model".to_string();
+    let mut merged_metadata: IndexMap<String, GgufMetadataValue> = IndexMap::new();
+
+    for (idx, (_, shard_path, header)) in ordered_shards.into_iter().enumerate() {
+        if idx == 0 {
+            merged_model_name = header.model_name;
+            merged_metadata = header.metadata;
+        } else {
+            for (k, v) in header.metadata {
+                if !is_split_metadata_key(&k) {
+                    merged_metadata.entry(k).or_insert(v);
+                }
+            }
+        }
+        for info in header.tensors {
+            if !seen_tensors.insert(info.name.clone()) {
+                bail!(
+                    "Duplicate GGUF tensor `{}` across split checkpoint shards",
+                    info.name
+                );
+            }
+            insert_gguf_external_tensor(&mut store, &info, &shard_path)?;
+            merged_tensors.push(info);
+        }
+    }
+
+    if let Some(expected_total) = expected_total_tensors
+        && merged_tensors.len() != expected_total
+    {
+        bail!(
+            "GGUF split checkpoint tensor count mismatch: found {}, expected {} \
+             (split.tensors.count)",
+            merged_tensors.len(),
+            expected_total
+        );
+    }
+
+    let unified_header = ParsedGgufHeader {
+        model_name: merged_model_name,
+        metadata: merged_metadata,
+        tensors: merged_tensors,
+        split: GgufSplitInfo {
+            split_no: Some(0),
+            split_count: Some(expected_count),
+            tensors_count: expected_total_tensors,
+        },
+    };
+    Ok(build_gguf_module(unified_header, store))
+}
+
+/// Lazily imports a binary `.gguf` file (or multi-file split GGUF checkpoint) from disk into a
+/// CastForge [`Module`] + [`TensorStore`].
+///
+/// Reads only the GGUF header, metadata KV entries, and tensor table; tensor payloads remain on
+/// disk as external file slices until requested via [`TensorStore::resolve_f32_attr`] or export.
+/// When `split.count > 1` or the filename matches `-XXXXX-of-YYYYY.gguf` with `YYYYY > 1`, all
+/// sibling shards in the checkpoint directory are automatically discovered and indexed lazily.
+pub fn import_gguf_file(path: impl AsRef<Path>) -> Result<Module> {
+    let path_ref = path.as_ref();
+    let header = parse_gguf_file_header(path_ref)?;
+
+    let file_name_opt = path_ref.file_name().and_then(|n| n.to_str());
+    let parsed_name = file_name_opt.and_then(parse_split_gguf_filename);
+    let is_multi_shard = header.split.split_count.is_some_and(|c| c > 1)
+        || parsed_name.as_ref().is_some_and(|n| n.total_shards > 1);
+
+    if is_multi_shard {
+        return import_split_gguf_files(path_ref, header, parsed_name);
+    }
+
+    let mut store = TensorStore::new();
+    for info in &header.tensors {
+        insert_gguf_external_tensor(&mut store, info, path_ref)?;
     }
 
     Ok(build_gguf_module(header, store))
@@ -765,6 +1137,10 @@ pub fn export_gguf_bytes_with_target(module: &Module, f32_target: GgmlType) -> R
     export_gguf_bytes_impl(module, Some(f32_target))
 }
 
+fn is_split_metadata_key(key: &str) -> bool {
+    GGUF_SPLIT_METADATA_KEYS.contains(&key)
+}
+
 fn export_gguf_bytes_impl(module: &Module, f32_target: Option<GgmlType>) -> Result<Vec<u8>> {
     let store = collect_module_tensors(module);
     let mut out = Vec::new();
@@ -774,11 +1150,19 @@ fn export_gguf_bytes_impl(module: &Module, f32_target: Option<GgmlType>) -> Resu
     out.extend_from_slice(&tensor_count.to_le_bytes());
 
     let has_general_name = module.gguf_metadata.contains_key("general.name");
-    let kv_count = (module.gguf_metadata.len() + usize::from(!has_general_name)) as u64;
+    let exported_kv_count = module
+        .gguf_metadata
+        .keys()
+        .filter(|k| !is_split_metadata_key(k))
+        .count();
+    let kv_count = (exported_kv_count + usize::from(!has_general_name)) as u64;
     out.extend_from_slice(&kv_count.to_le_bytes());
 
     let mut alignment = GGUF_DEFAULT_ALIGNMENT;
     for (k, v) in &module.gguf_metadata {
+        if is_split_metadata_key(k) {
+            continue;
+        }
         if k == "general.alignment"
             && let Some(a) = v.as_alignment_usize()
             && a > 0
@@ -1384,6 +1768,22 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                 }
             }
         }
+        GgmlType::IQ2_XXS
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ3_XXS
+        | GgmlType::IQ1_S
+        | GgmlType::IQ4_NL
+        | GgmlType::IQ3_S
+        | GgmlType::IQ2_S
+        | GgmlType::IQ4_XS
+        | GgmlType::IQ1_M
+        | GgmlType::TQ1_0
+        | GgmlType::TQ2_0 => {
+            bail!(
+                "f32 dequantization is not supported for GGML type {ggml_type:?}; \
+                 use GGUF pass-through to preserve raw quantized blocks"
+            );
+        }
     }
 
     Ok(out)
@@ -1629,5 +2029,391 @@ mod tests {
         // Offset overflow: data_base + u64::MAX overflows usize.
         let gguf_overflow = build_gguf_v3(&[("bad", &[4], GgmlType::F32, u64::MAX)], &[]);
         assert!(import_gguf_bytes(&gguf_overflow).is_err());
+    }
+
+    fn build_gguf_v3_with_meta(
+        metadata: &[(&str, GgufMetadataValue)],
+        tensors: &[(&str, &[u64], GgmlType, u64)],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+        for (k, v) in metadata {
+            write_gguf_string(&mut buf, k);
+            buf.extend_from_slice(&(v.value_type() as u32).to_le_bytes());
+            write_gguf_value(&mut buf, v);
+        }
+        for &(name, dims, ggml_type, offset) in tensors {
+            write_gguf_string(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&(ggml_type as u32).to_le_bytes());
+            buf.extend_from_slice(&offset.to_le_bytes());
+        }
+        let aligned = buf.len().div_ceil(GGUF_DEFAULT_ALIGNMENT) * GGUF_DEFAULT_ALIGNMENT;
+        buf.resize(aligned, 0);
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_gguf_test_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn iq_and_tq_types_metadata_and_roundtrip_passthrough() {
+        let specs: [(u32, GgmlType, usize, usize); 11] = [
+            (16, GgmlType::IQ2_XXS, 256, 66),
+            (17, GgmlType::IQ2_XS, 256, 74),
+            (18, GgmlType::IQ3_XXS, 256, 98),
+            (19, GgmlType::IQ1_S, 256, 50),
+            (20, GgmlType::IQ4_NL, 32, 18),
+            (21, GgmlType::IQ3_S, 256, 110),
+            (22, GgmlType::IQ2_S, 256, 82),
+            (23, GgmlType::IQ4_XS, 256, 136),
+            (29, GgmlType::IQ1_M, 256, 56),
+            (34, GgmlType::TQ1_0, 256, 54),
+            (35, GgmlType::TQ2_0, 256, 66),
+        ];
+
+        let dir = make_temp_dir("iq_tq_roundtrip");
+        for (idx, (type_id, ty, blk_elems, blk_bytes)) in specs.iter().enumerate() {
+            assert_eq!(GgmlType::from_u32(*type_id).expect("from_u32"), *ty);
+            assert_eq!(ty.block_elements(), *blk_elems);
+            assert_eq!(ty.block_byte_size(), *blk_bytes);
+            assert!(ty.is_block_quantized());
+            assert_eq!(
+                ty.tensor_byte_size(*blk_elems).expect("1 block"),
+                *blk_bytes
+            );
+            assert_eq!(
+                ty.tensor_byte_size(*blk_elems * 2).expect("2 blocks"),
+                *blk_bytes * 2
+            );
+
+            let raw_block: Vec<u8> = (0..*blk_bytes)
+                .map(|i| ((i + idx * 7 + 1) & 0xff) as u8)
+                .collect();
+            let tname = format!("blk.{idx}.weight");
+            let dims = [*blk_elems as u64];
+            let gguf_bytes = build_gguf_v3(&[(tname.as_str(), &dims, *ty, 0)], &raw_block);
+            let file_path = dir.join(format!("model_{idx}.gguf"));
+            fs::write(&file_path, &gguf_bytes).expect("write gguf");
+
+            let module = import_gguf_file(&file_path).expect("import iq/tq gguf");
+            assert_eq!(module.tensor_store.materialized_bytes(), 0);
+            let entry = module.tensor_store.get(&tname).expect("tensor present");
+            match &entry.backing {
+                TensorBacking::QuantizedBlocks {
+                    ggml_type,
+                    storage: GgmlBlockStorage::ExternalFile { length, .. },
+                } => {
+                    assert_eq!(*ggml_type, *ty);
+                    assert_eq!(*length as usize, *blk_bytes);
+                }
+                other => panic!("expected ExternalFile QuantizedBlocks, got {other:?}"),
+            }
+
+            // Calling to_f32_vec must fail clearly with tensor name and GGML type.
+            let err = entry
+                .to_f32_vec()
+                .expect_err("IQ/TQ to_f32_vec must return unsupported error");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&tname) && msg.contains(&format!("{ty:?}")),
+                "unexpected to_f32_vec error: {msg}"
+            );
+
+            // Verbatim pass-through round-trip via export_gguf_bytes.
+            let exported = export_gguf_bytes(&module).expect("export iq/tq gguf");
+            let reimported = import_gguf_bytes(&exported).expect("reimport iq/tq gguf");
+            let rt_entry = reimported.tensor_store.get(&tname).expect("rt tensor");
+            match &rt_entry.backing {
+                TensorBacking::QuantizedBlocks {
+                    ggml_type,
+                    storage: GgmlBlockStorage::InMemory(bytes),
+                } => {
+                    assert_eq!(*ggml_type, *ty);
+                    assert_eq!(bytes.as_slice(), raw_block.as_slice());
+                }
+                other => panic!("expected InMemory QuantizedBlocks, got {other:?}"),
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_gguf_discovers_shards_from_any_shard_and_strips_split_keys_on_export() {
+        let dir = make_temp_dir("split_ok");
+        let shard1_path = dir.join("tiny-llama-00001-of-00002.gguf");
+        let shard2_path = dir.join("tiny-llama-00002-of-00002.gguf");
+
+        let iq4_xs_raw: Vec<u8> = (0..136u8)
+            .map(|i| i.wrapping_mul(3).wrapping_add(1))
+            .collect();
+        let f32_vals = [1.5f32, -2.25, 3.0, 4.75];
+        let mut f32_raw = Vec::new();
+        for v in f32_vals {
+            f32_raw.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let meta1 = vec![
+            (
+                "general.name",
+                GgufMetadataValue::String("TinyLlama-Split".to_string()),
+            ),
+            (
+                "general.architecture",
+                GgufMetadataValue::String("llama".to_string()),
+            ),
+            (
+                "tokenizer.ggml.model",
+                GgufMetadataValue::String("llama".to_string()),
+            ),
+            ("split.no", GgufMetadataValue::UInt16(0)),
+            ("split.count", GgufMetadataValue::UInt16(2)),
+            ("split.tensors.count", GgufMetadataValue::Int32(2)),
+        ];
+        let meta2 = vec![
+            ("split.no", GgufMetadataValue::UInt16(1)),
+            ("split.count", GgufMetadataValue::UInt16(2)),
+            ("split.tensors.count", GgufMetadataValue::Int32(2)),
+        ];
+
+        let shard1_bytes = build_gguf_v3_with_meta(
+            &meta1,
+            &[("blk.0.attn_q.weight", &[256], GgmlType::IQ4_XS, 0)],
+            &iq4_xs_raw,
+        );
+        let shard2_bytes = build_gguf_v3_with_meta(
+            &meta2,
+            &[("output_norm.weight", &[4], GgmlType::F32, 0)],
+            &f32_raw,
+        );
+        fs::write(&shard1_path, &shard1_bytes).expect("write shard 1");
+        fs::write(&shard2_path, &shard2_bytes).expect("write shard 2");
+
+        let canon1 = fs::canonicalize(&shard1_path).expect("canon shard 1");
+        let canon2 = fs::canonicalize(&shard2_path).expect("canon shard 2");
+
+        for entry_path in [&shard1_path, &shard2_path] {
+            let module = import_gguf_file(entry_path).expect("import split gguf");
+            assert_eq!(module.name.as_deref(), Some("TinyLlama_Split"));
+            assert_eq!(module.tensor_store.len(), 2);
+            assert_eq!(module.tensor_store.materialized_bytes(), 0);
+            assert_eq!(
+                module.gguf_metadata.get("general.architecture"),
+                Some(&GgufMetadataValue::String("llama".to_string()))
+            );
+            assert_eq!(
+                module.gguf_metadata.get("tokenizer.ggml.model"),
+                Some(&GgufMetadataValue::String("llama".to_string()))
+            );
+
+            match &module
+                .tensor_store
+                .get("blk.0.attn_q.weight")
+                .expect("shard 0 tensor")
+                .backing
+            {
+                TensorBacking::QuantizedBlocks {
+                    ggml_type,
+                    storage: GgmlBlockStorage::ExternalFile { path, length, .. },
+                } => {
+                    assert_eq!(*ggml_type, GgmlType::IQ4_XS);
+                    assert_eq!(path, &canon1);
+                    assert_eq!(*length, 136);
+                }
+                other => panic!("unexpected shard 0 backing: {other:?}"),
+            }
+            match &module
+                .tensor_store
+                .get("output_norm.weight")
+                .expect("shard 1 tensor")
+                .backing
+            {
+                TensorBacking::ExternalFile { path, length, .. } => {
+                    assert_eq!(path, &canon2);
+                    assert_eq!(*length, 16);
+                }
+                other => panic!("unexpected shard 1 backing: {other:?}"),
+            }
+
+            // Single-file export merges both shards and strips split.* keys.
+            let exported = export_gguf_bytes(&module).expect("export merged gguf");
+            let reimported = import_gguf_bytes(&exported).expect("reimport merged gguf");
+            assert_eq!(reimported.tensor_store.len(), 2);
+            assert!(!reimported.gguf_metadata.contains_key("split.no"));
+            assert!(!reimported.gguf_metadata.contains_key("split.count"));
+            assert!(!reimported.gguf_metadata.contains_key("split.tensors.count"));
+            assert_eq!(
+                reimported.gguf_metadata.get("general.architecture"),
+                Some(&GgufMetadataValue::String("llama".to_string()))
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_gguf_rejects_missing_mismatched_duplicate_and_escaping_shards() {
+        let payload = vec![0u8; 16];
+
+        // 1. Missing sibling shard
+        let dir_missing = make_temp_dir("split_missing");
+        let s1 = dir_missing.join("m-00001-of-00002.gguf");
+        let b1 = build_gguf_v3_with_meta(
+            &[
+                ("split.no", GgufMetadataValue::UInt16(0)),
+                ("split.count", GgufMetadataValue::UInt16(2)),
+            ],
+            &[("w0", &[4], GgmlType::F32, 0)],
+            &payload,
+        );
+        fs::write(&s1, &b1).expect("write s1");
+        let err = import_gguf_file(&s1).expect_err("missing sibling must fail");
+        assert!(
+            err.to_string().contains("Missing or unreadable GGUF shard"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir_missing);
+
+        // 2. Mismatched split.count between shards
+        let dir_mismatch = make_temp_dir("split_mismatch");
+        let m1 = dir_mismatch.join("m-00001-of-00002.gguf");
+        let m2 = dir_mismatch.join("m-00002-of-00002.gguf");
+        fs::write(&m1, &b1).expect("write m1");
+        let b2_bad_count = build_gguf_v3_with_meta(
+            &[
+                ("split.no", GgufMetadataValue::UInt16(1)),
+                ("split.count", GgufMetadataValue::UInt16(3)),
+            ],
+            &[("w1", &[4], GgmlType::F32, 0)],
+            &payload,
+        );
+        fs::write(&m2, &b2_bad_count).expect("write m2");
+        let err = import_gguf_file(&m1).expect_err("mismatched split.count must fail");
+        assert!(
+            err.to_string().contains("mismatched split.count"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir_mismatch);
+
+        // 3. Duplicate split.no across shards
+        let dir_dup_no = make_temp_dir("split_dup_no");
+        let d1 = dir_dup_no.join("m-00001-of-00002.gguf");
+        let d2 = dir_dup_no.join("m-00002-of-00002.gguf");
+        fs::write(&d1, &b1).expect("write d1");
+        let b2_dup_no = build_gguf_v3_with_meta(
+            &[
+                ("split.no", GgufMetadataValue::UInt16(0)),
+                ("split.count", GgufMetadataValue::UInt16(2)),
+            ],
+            &[("w1", &[4], GgmlType::F32, 0)],
+            &payload,
+        );
+        fs::write(&d2, &b2_dup_no).expect("write d2");
+        let err = import_gguf_file(&d1).expect_err("duplicate split.no must fail");
+        assert!(
+            err.to_string().contains("Duplicate GGUF split.no"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir_dup_no);
+
+        // 4. Duplicate tensor name across shards
+        let dir_dup_t = make_temp_dir("split_dup_tensor");
+        let t1 = dir_dup_t.join("m-00001-of-00002.gguf");
+        let t2 = dir_dup_t.join("m-00002-of-00002.gguf");
+        fs::write(&t1, &b1).expect("write t1");
+        let b2_dup_t = build_gguf_v3_with_meta(
+            &[
+                ("split.no", GgufMetadataValue::UInt16(1)),
+                ("split.count", GgufMetadataValue::UInt16(2)),
+            ],
+            &[("w0", &[4], GgmlType::F32, 0)],
+            &payload,
+        );
+        fs::write(&t2, &b2_dup_t).expect("write t2");
+        let err = import_gguf_file(&t1).expect_err("duplicate tensor name must fail");
+        assert!(
+            err.to_string().contains("Duplicate GGUF tensor `w0`"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir_dup_t);
+
+        // 5. Mismatched split.tensors.count
+        let dir_tc = make_temp_dir("split_tc");
+        let tc1 = dir_tc.join("m-00001-of-00002.gguf");
+        let tc2 = dir_tc.join("m-00002-of-00002.gguf");
+        let b1_tc = build_gguf_v3_with_meta(
+            &[
+                ("split.no", GgufMetadataValue::UInt16(0)),
+                ("split.count", GgufMetadataValue::UInt16(2)),
+                ("split.tensors.count", GgufMetadataValue::Int32(5)),
+            ],
+            &[("w0", &[4], GgmlType::F32, 0)],
+            &payload,
+        );
+        let b2_tc = build_gguf_v3_with_meta(
+            &[
+                ("split.no", GgufMetadataValue::UInt16(1)),
+                ("split.count", GgufMetadataValue::UInt16(2)),
+                ("split.tensors.count", GgufMetadataValue::Int32(5)),
+            ],
+            &[("w1", &[4], GgmlType::F32, 0)],
+            &payload,
+        );
+        fs::write(&tc1, &b1_tc).expect("write tc1");
+        fs::write(&tc2, &b2_tc).expect("write tc2");
+        let err = import_gguf_file(&tc1).expect_err("mismatched split.tensors.count must fail");
+        assert!(
+            err.to_string().contains("tensor count mismatch"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir_tc);
+
+        // 6. Symlink escaping checkpoint directory
+        #[cfg(unix)]
+        {
+            let dir_outer = make_temp_dir("split_outer");
+            let dir_ckpt = dir_outer.join("ckpt");
+            fs::create_dir_all(&dir_ckpt).expect("create ckpt dir");
+            let outside_shard = dir_outer.join("outside.gguf");
+            let b2_ok = build_gguf_v3_with_meta(
+                &[
+                    ("split.no", GgufMetadataValue::UInt16(1)),
+                    ("split.count", GgufMetadataValue::UInt16(2)),
+                ],
+                &[("w1", &[4], GgmlType::F32, 0)],
+                &payload,
+            );
+            fs::write(&outside_shard, &b2_ok).expect("write outside shard");
+            let inside_s1 = dir_ckpt.join("m-00001-of-00002.gguf");
+            let inside_s2 = dir_ckpt.join("m-00002-of-00002.gguf");
+            fs::write(&inside_s1, &b1).expect("write inside s1");
+            std::os::unix::fs::symlink(&outside_shard, &inside_s2).expect("create symlink");
+
+            let err = import_gguf_file(&inside_s1).expect_err("escaping symlink must fail");
+            assert!(
+                err.to_string()
+                    .contains("resolves outside checkpoint directory"),
+                "unexpected error: {err}"
+            );
+            let _ = fs::remove_dir_all(&dir_outer);
+        }
     }
 }

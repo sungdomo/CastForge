@@ -683,3 +683,206 @@ fn test_kquant_lazy_file_import_metadata_roundtrip_and_safetensors() {
 
     let _ = fs::remove_file(&tmp_path);
 }
+
+fn write_split_gguf_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "castforge_split_e2e_{tag}_{}_{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create split fixture dir");
+
+    let shard1_bytes = build_raw_split_gguf_shard(
+        &[
+            (
+                "general.name",
+                GgufMetadataValue::String("SplitE2EModel".to_string()),
+            ),
+            (
+                "general.architecture",
+                GgufMetadataValue::String("llama".to_string()),
+            ),
+            ("split.no", GgufMetadataValue::UInt16(0)),
+            ("split.count", GgufMetadataValue::UInt16(2)),
+            ("split.tensors.count", GgufMetadataValue::Int32(2)),
+        ],
+        "blk.0.attn_q.weight",
+        &[256],
+        GgmlType::TQ2_0,
+        &[0x5Au8; 66],
+    );
+    let mut f32_bytes = Vec::new();
+    for v in [1.0f32, 2.0, 3.0, 4.0] {
+        f32_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let shard2_bytes = build_raw_split_gguf_shard(
+        &[
+            ("split.no", GgufMetadataValue::UInt16(1)),
+            ("split.count", GgufMetadataValue::UInt16(2)),
+            ("split.tensors.count", GgufMetadataValue::Int32(2)),
+        ],
+        "blk.1.ffn_norm.weight",
+        &[4],
+        GgmlType::F32,
+        &f32_bytes,
+    );
+
+    let shard1 = dir.join("model-00001-of-00002.gguf");
+    let shard2 = dir.join("model-00002-of-00002.gguf");
+    fs::write(&shard1, &shard1_bytes).expect("write shard1");
+    fs::write(&shard2, &shard2_bytes).expect("write shard2");
+    (dir, shard1, shard2)
+}
+
+fn build_raw_split_gguf_shard(
+    metadata: &[(&str, GgufMetadataValue)],
+    tensor_name: &str,
+    dims: &[u64],
+    ggml_type: GgmlType,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+    for (k, v) in metadata {
+        out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(&(v.value_type() as u32).to_le_bytes());
+        match v {
+            GgufMetadataValue::UInt16(n) => out.extend_from_slice(&n.to_le_bytes()),
+            GgufMetadataValue::Int32(n) => out.extend_from_slice(&n.to_le_bytes()),
+            GgufMetadataValue::String(s) => {
+                out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+            _ => panic!("unsupported test metadata variant"),
+        }
+    }
+    out.extend_from_slice(&(tensor_name.len() as u64).to_le_bytes());
+    out.extend_from_slice(tensor_name.as_bytes());
+    out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+    for &d in dims {
+        out.extend_from_slice(&d.to_le_bytes());
+    }
+    out.extend_from_slice(&(ggml_type as u32).to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    let aligned = out.len().div_ceil(32) * 32;
+    out.resize(aligned, 0);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn split_gguf_ffi_import_from_shard1_and_shard2() {
+    use std::ffi::{CStr, CString};
+    use std::ptr;
+
+    let (dir, shard1, shard2) = write_split_gguf_fixture("ffi");
+    for shard in [&shard1, &shard2] {
+        let c_path = CString::new(shard.to_string_lossy().as_ref()).expect("c path");
+        let mut out_mlir: *mut std::ffi::c_char = ptr::null_mut();
+        let mut out_err: *mut std::ffi::c_char = ptr::null_mut();
+        let rc = unsafe {
+            castforge::ffi::castforge_import_model(
+                c_path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                &raw mut out_mlir,
+                &raw mut out_err,
+            )
+        };
+        if !out_err.is_null() {
+            let err_msg = unsafe { CStr::from_ptr(out_err).to_string_lossy().into_owned() };
+            unsafe { castforge::ffi::castforge_free_string(out_err) };
+            panic!(
+                "castforge_import_model failed for {}: {err_msg}",
+                shard.display()
+            );
+        }
+        assert_eq!(
+            rc,
+            0,
+            "castforge_import_model failed for {}",
+            shard.display()
+        );
+        assert!(!out_mlir.is_null());
+        let mlir = unsafe { CStr::from_ptr(out_mlir).to_string_lossy().into_owned() };
+        unsafe { castforge::ffi::castforge_free_string(out_mlir) };
+        assert!(
+            mlir.contains("@SplitE2EModel"),
+            "missing model name: {mlir}"
+        );
+        assert!(
+            mlir.contains("blk.0.attn_q.weight"),
+            "missing shard 0 tensor: {mlir}"
+        );
+        assert!(
+            mlir.contains("blk.1.ffn_norm.weight"),
+            "missing shard 1 tensor: {mlir}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn split_gguf_cli_import_and_inspect_from_shard1_and_shard2() {
+    use std::process::Command;
+
+    let (dir, shard1, shard2) = write_split_gguf_fixture("cli");
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    for shard in [&shard1, &shard2] {
+        let import_out = Command::new(bin)
+            .args(["import", shard.to_str().expect("utf8 shard path")])
+            .output()
+            .expect("run castforge import");
+        assert!(
+            import_out.status.success(),
+            "CLI import failed: {}",
+            String::from_utf8_lossy(&import_out.stderr)
+        );
+        let mlir = String::from_utf8_lossy(&import_out.stdout);
+        assert!(mlir.contains("@SplitE2EModel"), "missing model name");
+        assert!(
+            mlir.contains("blk.0.attn_q.weight"),
+            "missing shard 0 tensor"
+        );
+        assert!(
+            mlir.contains("blk.1.ffn_norm.weight"),
+            "missing shard 1 tensor"
+        );
+
+        let inspect_out = Command::new(bin)
+            .args([
+                "inspect",
+                shard.to_str().expect("utf8 shard path"),
+                "--json",
+            ])
+            .output()
+            .expect("run castforge inspect");
+        assert!(
+            inspect_out.status.success(),
+            "CLI inspect failed: {}",
+            String::from_utf8_lossy(&inspect_out.stderr)
+        );
+        let inspect_json = String::from_utf8_lossy(&inspect_out.stdout);
+        assert!(
+            inspect_json.contains("SplitE2EModel"),
+            "inspect missing model name: {inspect_json}"
+        );
+        assert!(
+            inspect_json.contains("blk.0.attn_q.weight"),
+            "inspect missing shard 0 tensor: {inspect_json}"
+        );
+        assert!(
+            inspect_json.contains("blk.1.ffn_norm.weight"),
+            "inspect missing shard 1 tensor: {inspect_json}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

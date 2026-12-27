@@ -38,9 +38,8 @@ pub enum TensorBacking {
         scale: f32,
         zero_point: i64,
     },
-    /// GGML block-quantized tensor payload (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`,
-    /// `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`), stored compressed in memory
-    /// or as a lazy external file slice.
+    /// GGML block-quantized tensor payload (`Q4_0`..`Q8_K`, `IQ1_S`..`IQ4_XS`, `TQ1_0`, `TQ2_0`),
+    /// stored compressed in memory or as a lazy external file slice.
     QuantizedBlocks {
         ggml_type: crate::GgmlType,
         storage: GgmlBlockStorage,
@@ -175,8 +174,17 @@ impl TensorEntry {
                         owned.as_slice()
                     }
                 };
-                crate::formats::gguf::decode_ggml_blocks(raw, expected_len, *ggml_type)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                crate::formats::gguf::decode_ggml_blocks(raw, expected_len, *ggml_type).map_err(
+                    |e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "Failed to decode tensor `{}` ({ggml_type:?}): {e}",
+                                self.name
+                            ),
+                        )
+                    },
+                )
             }
             TensorBacking::F32Data(vals) => Ok(vals.clone()),
             TensorBacking::QuantizedI8 {
