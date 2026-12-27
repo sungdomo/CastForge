@@ -407,6 +407,8 @@ enum LaunchSyntax {
 #[derive(Clone, Copy)]
 struct HostLauncherSpec {
     always_emit: bool,
+    error_type: &'static str,
+    get_last_error_fn: &'static str,
     malloc_fn: &'static str,
     memcpy_fn: &'static str,
     memcpy_h2d: &'static str,
@@ -460,7 +462,9 @@ const CUDA_SPEC: GpuDialectSpec = GpuDialectSpec {
     tid_var: "tid",
     use_grid_stride_for_top_level_for: true,
     host_launcher: Some(HostLauncherSpec {
-        always_emit: false,
+        always_emit: true,
+        error_type: "cudaError_t",
+        get_last_error_fn: "cudaGetLastError",
         malloc_fn: "cudaMalloc",
         memcpy_fn: "cudaMemcpy",
         memcpy_h2d: "cudaMemcpyHostToDevice",
@@ -497,6 +501,8 @@ const HIP_SPEC: GpuDialectSpec = GpuDialectSpec {
     use_grid_stride_for_top_level_for: false,
     host_launcher: Some(HostLauncherSpec {
         always_emit: true,
+        error_type: "hipError_t",
+        get_last_error_fn: "hipGetLastError",
         malloc_fn: "hipMalloc",
         memcpy_fn: "hipMemcpy",
         memcpy_h2d: "hipMemcpyHostToDevice",
@@ -812,9 +818,10 @@ fn emit_host_const_upload(
             let arr_name = host_const_array_name(kernel_name, idx);
             writeln!(
                 out,
-                "    if ({}(cf_consts + {off}u, {arr_name}, sizeof({arr_name}), {}) != {}) {{",
-                launcher.memcpy_fn, launcher.memcpy_h2d, launcher.success_code
+                "    cf_err = {}(cf_consts + {off}u, {arr_name}, sizeof({arr_name}), {});",
+                launcher.memcpy_fn, launcher.memcpy_h2d
             )?;
+            writeln!(out, "    if (cf_err != {}) {{", launcher.success_code)?;
             writeln!(out, "        goto cf_cleanup;")?;
             writeln!(out, "    }}")?;
         }
@@ -825,9 +832,10 @@ fn emit_host_const_upload(
         {
             writeln!(
                 out,
-                "    if ({}(cf_consts + {off}u, 0, {}u * sizeof({ty})) != {}) {{",
-                launcher.memset_fn, hc.len, launcher.success_code
+                "    cf_err = {}(cf_consts + {off}u, 0, {}u * sizeof({ty}));",
+                launcher.memset_fn, hc.len
             )?;
+            writeln!(out, "    if (cf_err != {}) {{", launcher.success_code)?;
             writeln!(out, "        goto cf_cleanup;")?;
             writeln!(out, "    }}")?;
         }
@@ -873,10 +881,10 @@ where
         writeln!(out, "; }}")?;
         writeln!(
             out,
-            "        if ({}(cf_consts + {byte_offset}u, _cf_splat, sizeof(_cf_splat), {}) != {}) \
-             {{",
-            launcher.memcpy_fn, launcher.memcpy_h2d, launcher.success_code
+            "        cf_err = {}(cf_consts + {byte_offset}u, _cf_splat, sizeof(_cf_splat), {});",
+            launcher.memcpy_fn, launcher.memcpy_h2d
         )?;
+        writeln!(out, "        if (cf_err != {}) {{", launcher.success_code)?;
         writeln!(out, "            goto cf_cleanup;")?;
         writeln!(out, "        }}")?;
     } else {
@@ -898,9 +906,14 @@ where
         )?;
         writeln!(
             out,
-            "            if ({}(cf_consts + {byte_offset}u + _off * sizeof({ty}), \
-             _cf_splat, _cnt * sizeof({ty}), {}) != {}) {{",
-            launcher.memcpy_fn, launcher.memcpy_h2d, launcher.success_code
+            "            cf_err = {}(cf_consts + {byte_offset}u + _off * sizeof({ty}), \
+             _cf_splat, _cnt * sizeof({ty}), {});",
+            launcher.memcpy_fn, launcher.memcpy_h2d
+        )?;
+        writeln!(
+            out,
+            "            if (cf_err != {}) {{",
+            launcher.success_code
         )?;
         writeln!(out, "                goto cf_cleanup;")?;
         writeln!(out, "            }}")?;
@@ -968,10 +981,16 @@ fn emit_host_launcher(
 
     writeln!(
         out,
-        "extern \"C\" void {}_{}_launch({}) {{",
+        "extern \"C\" {} {}_{}_launch({}) {{",
+        launcher.error_type,
         kernel.name,
         spec.kernel_suffix,
         host_params.join(", ")
+    )?;
+    writeln!(
+        out,
+        "    {} cf_err = {};",
+        launcher.error_type, launcher.success_code
     )?;
     for (name, ty, _) in &dev_allocs {
         writeln!(out, "    {ty}* {name} = nullptr;")?;
@@ -979,9 +998,10 @@ fn emit_host_launcher(
     for (name, _, size_expr) in &dev_allocs {
         writeln!(
             out,
-            "    if ({}((void**)&{name}, {size_expr}) != {}) {{",
-            launcher.malloc_fn, launcher.success_code
+            "    cf_err = {}((void**)&{name}, {size_expr});",
+            launcher.malloc_fn
         )?;
+        writeln!(out, "    if (cf_err != {}) {{", launcher.success_code)?;
         writeln!(out, "        goto cf_cleanup;")?;
         writeln!(out, "    }}")?;
     }
@@ -1001,37 +1021,58 @@ fn emit_host_launcher(
         writeln!(out, "#endif")?;
     }
     writeln!(out, "{pad}const unsigned int threads = {block_dim}u;")?;
-    let emit_launch = |out: &mut String, fn_name: &str, grid: &str, args: &str| -> Result<()> {
-        match launcher.launch_syntax {
-            LaunchSyntax::TripleChevron => {
-                writeln!(out, "{pad}{fn_name}<<<{grid}, threads>>>({args});")?;
-            }
-            LaunchSyntax::HipGgl => {
-                if args.is_empty() {
-                    writeln!(
-                        out,
-                        "{pad}hipLaunchKernelGGL({fn_name}, dim3({grid}), dim3(threads), \
-                         0, 0);"
-                    )?;
-                } else {
-                    writeln!(
-                        out,
-                        "{pad}hipLaunchKernelGGL({fn_name}, dim3({grid}), dim3(threads), \
-                         0, 0, {args});"
-                    )?;
+    let emit_launch =
+        |out: &mut String, indent: &str, fn_name: &str, grid: &str, args: &str| -> Result<()> {
+            match launcher.launch_syntax {
+                LaunchSyntax::TripleChevron => {
+                    writeln!(out, "{indent}{fn_name}<<<{grid}, threads>>>({args});")?;
+                }
+                LaunchSyntax::HipGgl => {
+                    if args.is_empty() {
+                        writeln!(
+                            out,
+                            "{indent}hipLaunchKernelGGL({fn_name}, dim3({grid}), dim3(threads), \
+                             0, 0);"
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "{indent}hipLaunchKernelGGL({fn_name}, dim3({grid}), dim3(threads), \
+                             0, 0, {args});"
+                        )?;
+                    }
                 }
             }
-        }
-        Ok(())
-    };
+            writeln!(out, "{indent}cf_err = {}();", launcher.get_last_error_fn)?;
+            Ok(())
+        };
     if multi_stage {
         let total_stages = gpu_plan.stages.len();
-        for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
-            let fn_name = stage_kernel_name(&kernel.name, spec.kernel_suffix, s_idx, total_stages);
+        if total_stages > 1 {
+            let stage_pad = format!("{pad}    ");
+            writeln!(out, "{pad}do {{")?;
+            for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
+                let fn_name =
+                    stage_kernel_name(&kernel.name, spec.kernel_suffix, s_idx, total_stages);
+                let stage_elems = stage.extent.max(1);
+                let grid = format!("({stage_elems}u + threads - 1u) / threads");
+                let stage_args = stage.referenced_bufs.join(", ");
+                emit_launch(out, &stage_pad, &fn_name, &grid, &stage_args)?;
+                writeln!(
+                    out,
+                    "{stage_pad}if (cf_err != {}) {{",
+                    launcher.success_code
+                )?;
+                writeln!(out, "{stage_pad}    break;")?;
+                writeln!(out, "{stage_pad}}}")?;
+            }
+            writeln!(out, "{pad}}} while (0);")?;
+        } else if let Some(stage) = gpu_plan.stages.first() {
+            let fn_name = stage_kernel_name(&kernel.name, spec.kernel_suffix, 0, total_stages);
             let stage_elems = stage.extent.max(1);
             let grid = format!("({stage_elems}u + threads - 1u) / threads");
             let stage_args = stage.referenced_bufs.join(", ");
-            emit_launch(out, &fn_name, &grid, &stage_args)?;
+            emit_launch(out, pad, &fn_name, &grid, &stage_args)?;
         }
     } else {
         let total = kernel.output.1.max(1);
@@ -1046,7 +1087,7 @@ fn emit_host_launcher(
             .map(|(n, _)| n.as_str())
             .chain(std::iter::once(kernel.output.0.as_str()))
             .collect();
-        emit_launch(out, &fn_name, "blocks", &single_args.join(", "))?;
+        emit_launch(out, pad, &fn_name, "blocks", &single_args.join(", "))?;
     }
     if !prof_labels.is_empty() {
         writeln!(out, "#ifdef {}", launcher.prof_guard)?;
@@ -1064,6 +1105,7 @@ fn emit_host_launcher(
             )?;
         }
     }
+    writeln!(out, "    return cf_err;")?;
     writeln!(out, "}}\n")?;
     Ok(())
 }

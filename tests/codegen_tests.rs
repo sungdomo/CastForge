@@ -1779,7 +1779,7 @@ fn test_gpu_c_dialect_unification_all_backends() {
 
     let cfg = TargetConfig::default();
 
-    // 1. Single-stage F32: CUDA omits launcher; HIP always emits launcher; MSL uses [[buffer(i)]]
+    // 1. Single-stage F32: CUDA and HIP both emit status-returning launchers; MSL uses [[buffer]]
     let f32_mod = parse_mlir(
         r#"
 module @single_f32 {
@@ -1798,12 +1798,18 @@ module @single_f32 {
     let ocl_f32 = emit_opencl_from_loop_ir(&f32_loop).expect("ocl f32");
 
     assert!(cuda_f32.contains("extern \"C\" __global__ void forward_cuda_kernel("));
-    assert!(!cuda_f32.contains("forward_cuda_launch("));
+    assert!(cuda_f32.contains("extern \"C\" cudaError_t forward_cuda_launch("));
+    assert!(cuda_f32.contains("cudaError_t cf_err = cudaSuccess;"));
+    assert!(cuda_f32.contains("cf_err = cudaGetLastError();"));
+    assert!(cuda_f32.contains("return cf_err;"));
     assert!(cuda_f32.contains("const int tid = blockIdx.x * blockDim.x + threadIdx.x;"));
     assert!(cuda_f32.contains("blockDim.x * gridDim.x"));
 
     assert!(hip_f32.contains("extern \"C\" __global__ void forward_hip_kernel("));
-    assert!(hip_f32.contains("extern \"C\" void forward_hip_launch("));
+    assert!(hip_f32.contains("extern \"C\" hipError_t forward_hip_launch("));
+    assert!(hip_f32.contains("hipError_t cf_err = hipSuccess;"));
+    assert!(hip_f32.contains("cf_err = hipGetLastError();"));
+    assert!(hip_f32.contains("return cf_err;"));
     assert!(hip_f32.contains("const int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);"));
     assert!(hip_f32.contains("hipLaunchKernelGGL(forward_hip_kernel, dim3(blocks),"));
 
@@ -1835,7 +1841,8 @@ module @multi_ws {
     let msl_ws = emit_msl_from_loop_ir(&ws_loop).expect("msl ws");
     let ocl_ws = emit_opencl_from_loop_ir(&ws_loop).expect("ocl ws");
 
-    assert!(cuda_ws.contains("extern \"C\" void forward_cuda_launch("));
+    assert!(cuda_ws.contains("extern \"C\" cudaError_t forward_cuda_launch("));
+    assert!(hip_ws.contains("extern \"C\" hipError_t forward_hip_launch("));
     assert_eq!(cuda_ws.matches("cudaMalloc(").count(), 1);
     assert_eq!(cuda_ws.matches("cudaFree(").count(), 1);
     assert!(cuda_ws.contains("if (cf_arena) cudaFree(cf_arena);"));
@@ -1929,9 +1936,10 @@ module @prof_mod {
     let cuda_prof = emit_cuda_from_loop_ir(&prof_loop, &cfg).expect("cuda prof");
     let hip_prof = emit_hip_from_loop_ir(&prof_loop, &cfg).expect("hip prof");
     assert!(cuda_prof.contains("#include <nvToolsExt.h>"));
-    assert!(cuda_prof.contains("extern \"C\" void main_cuda_launch("));
+    assert!(cuda_prof.contains("extern \"C\" cudaError_t main_cuda_launch("));
     assert!(cuda_prof.contains("nvtxRangePushA(\"main:stablehlo.add\");"));
     assert!(hip_prof.contains("#include <roctx.h>"));
+    assert!(hip_prof.contains("extern \"C\" hipError_t main_hip_launch("));
     assert!(hip_prof.contains("roctxRangePushA(\"main:stablehlo.add\");"));
 }
 
@@ -2429,8 +2437,8 @@ fn test_gpu_host_const_upload_and_single_arena_llama_8l() {
         "CUDA stage kernels must accept cf_arena and cf_consts"
     );
     assert!(
-        cuda.contains("extern \"C\" void forward_cuda_launch("),
-        "CUDA stateless host launcher ABI must be preserved"
+        cuda.contains("extern \"C\" cudaError_t forward_cuda_launch("),
+        "CUDA stateless host launcher ABI must return cudaError_t"
     );
 
     let hip = emit_hip_module_with_config(&module, &cfg).expect("emit hip 8L LLaMA");
@@ -2453,8 +2461,8 @@ fn test_gpu_host_const_upload_and_single_arena_llama_8l() {
         "HIP host launcher must upload dense constants via hipMemcpy"
     );
     assert!(
-        hip.contains("extern \"C\" void forward_hip_launch("),
-        "HIP stateless host launcher ABI must be preserved"
+        hip.contains("extern \"C\" hipError_t forward_hip_launch("),
+        "HIP stateless host launcher ABI must return hipError_t"
     );
 }
 
@@ -3056,4 +3064,197 @@ fn test_target_catalog_consistency_and_centralized_parsers() {
         .to_string();
     assert!(arch_err.contains("Unknown hardware architecture profile `webgp`"));
     assert!(arch_err.contains("Did you mean `webgpu`?"));
+}
+
+#[test]
+fn test_cuda_hip_launcher_status_codes_and_error_propagation() {
+    use castforge::codegen::{emit_cuda_module_with_config, emit_hip_module_with_config};
+    use castforge::passes::{PassManager, PassRegistry};
+
+    let cfg = TargetConfig::default();
+
+    // 1. Single-stage kernel without workspaces: both CUDA and HIP emit status launchers.
+    let single_mlir = r#"
+module @single_status {
+  func.func @forward(%a: tensor<8xf32>, %b: tensor<8xf32>) -> tensor<8xf32> {
+    %c = stablehlo.add %a, %b : tensor<8xf32>
+    func.return %c : tensor<8xf32>
+  }
+}
+"#;
+    let single_mod = parse_mlir(single_mlir).expect("parse single");
+    let single_cuda = emit_cuda_module_with_config(&single_mod, &cfg).expect("single cuda");
+    let single_hip = emit_hip_module_with_config(&single_mod, &cfg).expect("single hip");
+
+    for (label, src, err_ty, ok, get_err, sync_fn) in [
+        (
+            "cuda",
+            &single_cuda,
+            "cudaError_t",
+            "cudaSuccess",
+            "cudaGetLastError",
+            "cudaDeviceSynchronize",
+        ),
+        (
+            "hip",
+            &single_hip,
+            "hipError_t",
+            "hipSuccess",
+            "hipGetLastError",
+            "hipDeviceSynchronize",
+        ),
+    ] {
+        assert!(
+            src.contains(&format!("extern \"C\" {err_ty} forward_{label}_launch(")),
+            "{label} missing single-stage launcher:\n{src}"
+        );
+        assert!(
+            src.contains(&format!("{err_ty} cf_err = {ok};")),
+            "{label} missing cf_err init:\n{src}"
+        );
+        assert!(
+            src.contains(&format!("cf_err = {get_err}();")),
+            "{label} missing last-error check:\n{src}"
+        );
+        assert!(
+            src.contains("return cf_err;"),
+            "{label} missing return cf_err:\n{src}"
+        );
+        assert!(
+            !src.contains("cf_cleanup:"),
+            "{label} single-stage without allocs should not emit unused cf_cleanup:\n{src}"
+        );
+        assert!(
+            !src.contains(sync_fn),
+            "{label} must not emit {sync_fn}:\n{src}"
+        );
+    }
+
+    // 2. Multi-stage profiled kernel with dense const, zero splat, small splat, chunked splat,
+    //    and mixed-dtype workspaces (cf_arena + cf_consts + non-arena i32 workspace).
+    let multi_mlir = r#"
+module @multi_status {
+  func.func @forward(%x: tensor<300xf32>, %idx: tensor<300xi32>) -> tensor<300xf32> {
+    %z = stablehlo.constant dense<0.0> : tensor<300xf32>
+    %one = stablehlo.constant dense<1.0> : tensor<300xf32>
+    %small = stablehlo.constant dense<2.0> : tensor<4xf32>
+    %d = stablehlo.constant dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>
+    %s0 = stablehlo.add %small, %d : tensor<4xf32>
+    %idx1 = stablehlo.add %idx, %idx : tensor<300xi32>
+    %idx2 = stablehlo.add %idx1, %idx : tensor<300xi32>
+    %a = stablehlo.add %x, %z : tensor<300xf32>
+    %b = stablehlo.add %a, %one : tensor<300xf32>
+    %c = stablehlo.tanh %b : tensor<300xf32>
+    func.return %c : tensor<300xf32>
+  }
+}
+"#;
+    let mut multi_mod = parse_mlir(multi_mlir).expect("parse multi");
+    let pass_reg = PassRegistry::with_builtin_passes();
+    let mut pm = PassManager::from_pipeline_str(&pass_reg, "instrument-profiling(filter=all)")
+        .expect("profiling pipeline");
+    pm.run(&mut multi_mod).expect("run profiling");
+
+    let multi_cuda = emit_cuda_module_with_config(&multi_mod, &cfg).expect("multi cuda");
+    let multi_hip = emit_hip_module_with_config(&multi_mod, &cfg).expect("multi hip");
+
+    for (label, src, err_ty, ok, malloc_fn, memcpy_fn, memset_fn, get_err, pop_fn, free_pfx) in [
+        (
+            "cuda",
+            &multi_cuda,
+            "cudaError_t",
+            "cudaSuccess",
+            "cudaMalloc",
+            "cudaMemcpy",
+            "cudaMemset",
+            "cudaGetLastError",
+            "nvtxRangePop",
+            "cudaFree",
+        ),
+        (
+            "hip",
+            &multi_hip,
+            "hipError_t",
+            "hipSuccess",
+            "hipMalloc",
+            "hipMemcpy",
+            "hipMemset",
+            "hipGetLastError",
+            "roctxRangePop",
+            "(void)hipFree",
+        ),
+    ] {
+        let launch_start = src
+            .find(&format!("extern \"C\" {err_ty} forward_{label}_launch("))
+            .expect("launcher start");
+        let launcher = &src[launch_start..];
+
+        assert!(
+            launcher.contains(&format!("{err_ty} cf_err = {ok};")),
+            "{label} missing cf_err init"
+        );
+        // Every malloc, memcpy, and memset call must assign into cf_err.
+        assert_eq!(
+            launcher.matches(&format!("{malloc_fn}(")).count(),
+            launcher.matches(&format!("cf_err = {malloc_fn}(")).count(),
+            "{label} every {malloc_fn} must assign to cf_err:\n{launcher}"
+        );
+        assert_eq!(
+            launcher.matches(&format!("{memcpy_fn}(")).count(),
+            launcher.matches(&format!("cf_err = {memcpy_fn}(")).count(),
+            "{label} every {memcpy_fn} must assign to cf_err:\n{launcher}"
+        );
+        assert_eq!(
+            launcher.matches(&format!("{memset_fn}(")).count(),
+            launcher.matches(&format!("cf_err = {memset_fn}(")).count(),
+            "{label} every {memset_fn} must assign to cf_err:\n{launcher}"
+        );
+        assert!(
+            launcher.contains(&format!("cf_err = {memset_fn}("))
+                && launcher.contains(&format!("cf_err = {memcpy_fn}(")),
+            "{label} expected both memset and memcpy uploads:\n{launcher}"
+        );
+
+        // Multi-stage launches abort remaining stages via do { ... break; } while (0);
+        // and keep prof_pop_fn before cf_cleanup:.
+        let do_pos = launcher.find("do {\n").expect("do loop");
+        let while_pos = launcher.find("} while (0);\n").expect("while(0)");
+        let pop_pos = launcher.find(&format!("{pop_fn}();")).expect("prof pop");
+        let cleanup_pos = launcher.find("cf_cleanup:\n").expect("cf_cleanup");
+        let ret_pos = launcher.rfind("return cf_err;").expect("return cf_err");
+        assert!(
+            do_pos < while_pos && while_pos < pop_pos && pop_pos < cleanup_pos,
+            "{label} prof_pop must execute after launch loop and before cf_cleanup:\n{launcher}"
+        );
+        assert!(
+            cleanup_pos < ret_pos,
+            "{label} return cf_err must follow cf_cleanup:\n{launcher}"
+        );
+
+        let loop_body = &launcher[do_pos..while_pos];
+        let err_checks = loop_body.matches(&format!("cf_err = {get_err}();")).count();
+        let breaks = loop_body.matches("break;").count();
+        assert!(
+            err_checks >= 2 && err_checks == breaks,
+            "{label} every stage must check {get_err}() and break on error:\n{loop_body}"
+        );
+
+        // Cleanup frees in reverse order without overwriting cf_err.
+        let cleanup = &launcher[cleanup_pos..ret_pos];
+        assert!(
+            !cleanup.contains("cf_err ="),
+            "{label} cleanup must not overwrite cf_err:\n{cleanup}"
+        );
+        assert!(
+            cleanup.contains(&format!("if (cf_consts) {free_pfx}(cf_consts);"))
+                && cleanup.contains(&format!("if (cf_arena) {free_pfx}(cf_arena);")),
+            "{label} cleanup must free allocated buffers:\n{cleanup}"
+        );
+        let consts_free = cleanup.find("cf_consts").expect("free cf_consts");
+        let arena_free = cleanup.find("cf_arena").expect("free cf_arena");
+        assert!(
+            consts_free < arena_free,
+            "{label} cleanup must free buffers in reverse allocation order:\n{cleanup}"
+        );
+    }
 }
