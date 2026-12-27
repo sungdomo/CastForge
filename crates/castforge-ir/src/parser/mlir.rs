@@ -63,9 +63,72 @@ impl ParseError {
     }
 }
 
+/// Undo-log-backed SSA scope table that avoids cloning `value_map` on nested region entry.
+#[derive(Default)]
+struct SsaScope {
+    value_map: HashMap<String, ValueId>,
+    undo_log: Vec<(String, Option<ValueId>)>,
+    tracking_depth: usize,
+}
+
+impl SsaScope {
+    fn clear(&mut self) {
+        self.value_map.clear();
+        self.undo_log.clear();
+        self.tracking_depth = 0;
+    }
+
+    fn get(&self, name: &str) -> Option<ValueId> {
+        self.value_map.get(name).copied()
+    }
+
+    fn define(&mut self, name: String, val_id: ValueId) {
+        if self.tracking_depth > 0 {
+            let prev = self.value_map.insert(name.clone(), val_id);
+            self.undo_log.push((name, prev));
+        } else {
+            self.value_map.insert(name, val_id);
+        }
+    }
+
+    fn enter_region(&mut self) -> usize {
+        self.tracking_depth += 1;
+        self.undo_log.len()
+    }
+
+    fn exit_region(&mut self, mark: usize) {
+        self.tracking_depth = self.tracking_depth.saturating_sub(1);
+        while self.undo_log.len() > mark {
+            if let Some((key, prev)) = self.undo_log.pop() {
+                match prev {
+                    Some(val) => {
+                        self.value_map.insert(key, val);
+                    }
+                    None => {
+                        self.value_map.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_isolated(&mut self) -> Self {
+        std::mem::take(self)
+    }
+
+    fn restore_isolated(&mut self, saved: Self) {
+        *self = saved;
+    }
+}
+
+enum RegionScopeGuard {
+    Isolated(SsaScope),
+    Tracked(usize),
+}
+
 /// Recursive-descent MLIR and StableHLO parser.
 pub struct MlirParser {
-    pub(crate) value_map: HashMap<String, ValueId>,
+    ssa_scope: SsaScope,
     loc_aliases: HashMap<String, Location>,
     attr_aliases: HashMap<String, Attribute>,
     max_tensor_store_bytes: usize,
@@ -86,7 +149,7 @@ impl MlirParser {
     /// materialized byte budget.
     pub fn with_max_tensor_store_bytes(max_tensor_store_bytes: usize) -> Self {
         Self {
-            value_map: HashMap::new(),
+            ssa_scope: SsaScope::default(),
             loc_aliases: HashMap::new(),
             attr_aliases: HashMap::new(),
             max_tensor_store_bytes,
@@ -95,7 +158,7 @@ impl MlirParser {
 
     /// Parses a full MLIR textual module into a CastForge [`Module`].
     pub fn parse_module(&mut self, input: &str) -> Result<Module, ParseError> {
-        self.value_map.clear();
+        self.ssa_scope.clear();
         self.loc_aliases.clear();
         self.attr_aliases.clear();
 
@@ -105,7 +168,7 @@ impl MlirParser {
             tokens,
             pos: 0,
             line_offset: 0,
-            value_map: &mut self.value_map,
+            ssa_scope: &mut self.ssa_scope,
             loc_aliases: &mut self.loc_aliases,
             attr_aliases: &mut self.attr_aliases,
         };
@@ -138,7 +201,7 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
         }
         other => other,
     })?;
-    let mut vm = HashMap::new();
+    let mut ssa_scope = SsaScope::default();
     let mut locs = HashMap::new();
     let mut attrs = HashMap::new();
     let mut cursor = ParserCursor {
@@ -146,7 +209,7 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
         tokens,
         pos: 0,
         line_offset: line_no.saturating_sub(1),
-        value_map: &mut vm,
+        ssa_scope: &mut ssa_scope,
         loc_aliases: &mut locs,
         attr_aliases: &mut attrs,
     };
@@ -169,7 +232,7 @@ pub(crate) fn parse_attribute_value(val_str: &str) -> Attribute {
     let Ok(tokens) = tokenize(val_str) else {
         return Attribute::Opaque(val_str.to_string());
     };
-    let mut vm = HashMap::new();
+    let mut ssa_scope = SsaScope::default();
     let mut locs = HashMap::new();
     let mut attrs = HashMap::new();
     let mut cursor = ParserCursor {
@@ -177,7 +240,7 @@ pub(crate) fn parse_attribute_value(val_str: &str) -> Attribute {
         tokens,
         pos: 0,
         line_offset: 0,
-        value_map: &mut vm,
+        ssa_scope: &mut ssa_scope,
         loc_aliases: &mut locs,
         attr_aliases: &mut attrs,
     };
@@ -191,7 +254,7 @@ struct ParserCursor<'a, 's> {
     tokens: Vec<Token<'a>>,
     pos: usize,
     line_offset: usize,
-    value_map: &'s mut HashMap<String, ValueId>,
+    ssa_scope: &'s mut SsaScope,
     loc_aliases: &'s mut HashMap<String, Location>,
     attr_aliases: &'s mut HashMap<String, Attribute>,
 }
@@ -291,9 +354,8 @@ impl<'a, 's> ParserCursor<'a, 's> {
     }
 
     fn lookup_ssa(&self, name: &str, sp: Span) -> Result<ValueId, ParseError> {
-        self.value_map
+        self.ssa_scope
             .get(name)
-            .copied()
             .ok_or_else(|| self.undefined_err(sp, name))
     }
 
@@ -493,7 +555,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
 
         for (ssa, _arg_sp, ty) in parsed_args {
             let val_id = module.add_block_argument(target_blk, Some(ssa.clone()), ty);
-            self.value_map.insert(ssa, val_id);
+            self.ssa_scope.define(ssa, val_id);
         }
         Ok(target_blk)
     }
@@ -513,10 +575,10 @@ impl<'a, 's> ParserCursor<'a, 's> {
             ));
         }
         let open_sp = self.expect(&TokenKind::LBrace, "`{` opening region")?;
-        let saved_map = if clear_scope {
-            std::mem::take(self.value_map)
+        let saved_scope = if clear_scope {
+            RegionScopeGuard::Isolated(self.ssa_scope.take_isolated())
         } else {
-            self.value_map.clone()
+            RegionScopeGuard::Tracked(self.ssa_scope.enter_region())
         };
 
         let (region_id, mut cur_blk) = if let Some(blk) = initial_blk {
@@ -552,7 +614,10 @@ impl<'a, 's> ParserCursor<'a, 's> {
             Ok(())
         })();
 
-        *self.value_map = saved_map;
+        match saved_scope {
+            RegionScopeGuard::Isolated(saved) => self.ssa_scope.restore_isolated(saved),
+            RegionScopeGuard::Tracked(mark) => self.ssa_scope.exit_region(mark),
+        }
         res?;
         Ok(region_id)
     }
@@ -645,16 +710,16 @@ impl<'a, 's> ParserCursor<'a, 's> {
         let input_types: Vec<Type> = arg_specs.iter().map(|(_, ty)| ty.clone()).collect();
 
         let regions = if self.matches(&TokenKind::LBrace) {
-            let outer_map = std::mem::take(self.value_map);
+            let outer_scope = self.ssa_scope.take_isolated();
             let fn_block = module.create_block(None);
             for (ssa_opt, ty) in arg_specs {
                 let val_id = module.add_block_argument(fn_block, ssa_opt.clone(), ty);
                 if let Some(ssa) = ssa_opt {
-                    self.value_map.insert(ssa, val_id);
+                    self.ssa_scope.define(ssa, val_id);
                 }
             }
             let reg_res = self.parse_region(module, Some(fn_block), false, depth + 1);
-            *self.value_map = outer_map;
+            self.ssa_scope.restore_isolated(outer_scope);
             let fn_reg = reg_res?;
             if let Some(post_loc) = self.try_parse_trailing_loc()? {
                 fn_loc = post_loc;
@@ -843,7 +908,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
     fn bind_results(&mut self, module: &Module, op_id: crate::OpId, lhs_names: Vec<String>) {
         for (i, name) in lhs_names.into_iter().enumerate() {
             if let Some(&val_id) = module.ops[op_id].results.get(i) {
-                self.value_map.insert(name, val_id);
+                self.ssa_scope.define(name, val_id);
             }
         }
     }
@@ -1003,7 +1068,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
             loc,
         );
         if let Some(name) = res_name {
-            self.value_map.insert(name, module.ops[op_id].results[0]);
+            self.ssa_scope.define(name, module.ops[op_id].results[0]);
         }
         Ok(())
     }
@@ -2229,5 +2294,246 @@ mod tests {
             .parse_module(dense_over)
             .expect_err("48 bytes must exceed 32-byte budget");
         assert!(matches!(err, ParseError::MemoryBudgetExceeded { .. }));
+    }
+
+    #[test]
+    fn test_ssa_scope_single_level_shadowing() {
+        let src = concat!(
+            "module @shadow_single {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %r = \"test.region\"(%x) ({\n",
+            "    ^bb0(%x: tensor<4xf32>):\n",
+            "      %inner = stablehlo.tanh %x : tensor<4xf32>\n",
+            "      stablehlo.return %inner : tensor<4xf32>\n",
+            "    }) : (tensor<4xf32>) -> tensor<4xf32>\n",
+            "    %after = stablehlo.negate %x : tensor<4xf32>\n",
+            "    %sum = stablehlo.add %r, %after : tensor<4xf32>\n",
+            "    return %sum : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let m = parse_mlir(src).expect("parse single-level shadowing");
+        let fn_id = m.functions()[0];
+        let fn_blk = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let outer_x = m.blocks[fn_blk].arguments[0];
+
+        let region_op = &m.ops[m.blocks[fn_blk].ops[0]];
+        let inner_blk = m.regions[region_op.regions[0]].blocks[0];
+        let inner_x = m.blocks[inner_blk].arguments[0];
+        assert_ne!(outer_x, inner_x);
+
+        let inner_tanh = &m.ops[m.blocks[inner_blk].ops[0]];
+        assert_eq!(inner_tanh.operands[0], inner_x);
+
+        let outer_neg = &m.ops[m.blocks[fn_blk].ops[1]];
+        assert_eq!(outer_neg.operands[0], outer_x);
+    }
+
+    #[test]
+    fn test_ssa_scope_repeated_shadowing_within_region() {
+        let src = concat!(
+            "module @shadow_repeat {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %r = \"test.region\"(%x) ({\n",
+            "      %x = stablehlo.tanh %x : tensor<4xf32>\n",
+            "      %u1 = stablehlo.abs %x : tensor<4xf32>\n",
+            "      %x = stablehlo.negate %u1 : tensor<4xf32>\n",
+            "      %local = stablehlo.constant dense<1.0> : tensor<4xf32>\n",
+            "      %local = stablehlo.add %local, %x : tensor<4xf32>\n",
+            "      stablehlo.return %local : tensor<4xf32>\n",
+            "    }) : (tensor<4xf32>) -> tensor<4xf32>\n",
+            "    %after = stablehlo.add %r, %x : tensor<4xf32>\n",
+            "    return %after : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let m = parse_mlir(src).expect("parse repeated shadowing");
+        let fn_id = m.functions()[0];
+        let fn_blk = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let outer_x = m.blocks[fn_blk].arguments[0];
+
+        let region_op = &m.ops[m.blocks[fn_blk].ops[0]];
+        let inner_blk = m.regions[region_op.regions[0]].blocks[0];
+        let inner_ops = &m.blocks[inner_blk].ops;
+
+        // First %x = tanh(%x) reads outer_x, produces x1
+        assert_eq!(m.ops[inner_ops[0]].operands[0], outer_x);
+        let x1 = m.ops[inner_ops[0]].results[0];
+        // %u1 = abs(%x) reads x1
+        assert_eq!(m.ops[inner_ops[1]].operands[0], x1);
+        // Second %x = negate(%u1) produces x2
+        let x2 = m.ops[inner_ops[2]].results[0];
+        assert_ne!(x1, x2);
+        // Second %local = add(%local, %x) reads first %local and x2
+        let local1 = m.ops[inner_ops[3]].results[0];
+        assert_eq!(m.ops[inner_ops[4]].operands[0], local1);
+        assert_eq!(m.ops[inner_ops[4]].operands[1], x2);
+        let local2 = m.ops[inner_ops[4]].results[0];
+        assert_eq!(m.ops[inner_ops[5]].operands[0], local2);
+
+        // After region exits, %x resolves back to outer_x
+        let outer_add = &m.ops[m.blocks[fn_blk].ops[1]];
+        assert_eq!(outer_add.operands[1], outer_x);
+
+        // Region-local name defined twice must not leak outside the region
+        let leak_src = concat!(
+            "module @leak_check {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    \"test.region\"(%x) ({\n",
+            "      %local = stablehlo.tanh %x : tensor<4xf32>\n",
+            "      %local = stablehlo.negate %local : tensor<4xf32>\n",
+            "      stablehlo.return %local : tensor<4xf32>\n",
+            "    }) : (tensor<4xf32>) -> ()\n",
+            "    return %local : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let err = parse_mlir(leak_src).expect_err("inner-only SSA must not leak");
+        assert!(matches!(
+            err,
+            ParseError::UndefinedValue { name, .. } if name == "local"
+        ));
+    }
+
+    #[test]
+    fn test_ssa_scope_multilevel_nesting() {
+        let src = concat!(
+            "module @nested_scopes {\n",
+            "  func.func @f(%v: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %r1 = \"test.l1\"(%v) ({\n",
+            "    ^bb0(%v: tensor<4xf32>):\n",
+            "      %r2 = \"test.l2\"(%v) ({\n",
+            "      ^bb0(%v: tensor<4xf32>):\n",
+            "        %r3 = \"test.l3\"(%v) ({\n",
+            "        ^bb0(%v: tensor<4xf32>):\n",
+            "          %l3_out = stablehlo.tanh %v : tensor<4xf32>\n",
+            "          stablehlo.return %l3_out : tensor<4xf32>\n",
+            "        }) : (tensor<4xf32>) -> tensor<4xf32>\n",
+            "        %l2_out = stablehlo.add %r3, %v : tensor<4xf32>\n",
+            "        stablehlo.return %l2_out : tensor<4xf32>\n",
+            "      }) : (tensor<4xf32>) -> tensor<4xf32>\n",
+            "      %l1_out = stablehlo.add %r2, %v : tensor<4xf32>\n",
+            "      stablehlo.return %l1_out : tensor<4xf32>\n",
+            "    }) : (tensor<4xf32>) -> tensor<4xf32>\n",
+            "    %l0_out = stablehlo.add %r1, %v : tensor<4xf32>\n",
+            "    return %l0_out : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let m = parse_mlir(src).expect("parse 3-level nested shadowing");
+        let fn_id = m.functions()[0];
+        let b0 = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let v0 = m.blocks[b0].arguments[0];
+
+        let op_l1 = &m.ops[m.blocks[b0].ops[0]];
+        let b1 = m.regions[op_l1.regions[0]].blocks[0];
+        let v1 = m.blocks[b1].arguments[0];
+
+        let op_l2 = &m.ops[m.blocks[b1].ops[0]];
+        let b2 = m.regions[op_l2.regions[0]].blocks[0];
+        let v2 = m.blocks[b2].arguments[0];
+
+        let op_l3 = &m.ops[m.blocks[b2].ops[0]];
+        let b3 = m.regions[op_l3.regions[0]].blocks[0];
+        let v3 = m.blocks[b3].arguments[0];
+
+        // All four bindings must be distinct
+        assert_ne!(v0, v1);
+        assert_ne!(v1, v2);
+        assert_ne!(v2, v3);
+
+        // Level 3 uses v3; after exiting each level, %v resolves to v2, v1, v0 respectively
+        assert_eq!(m.ops[m.blocks[b3].ops[0]].operands[0], v3);
+        assert_eq!(m.ops[m.blocks[b2].ops[1]].operands[1], v2);
+        assert_eq!(m.ops[m.blocks[b1].ops[1]].operands[1], v1);
+        assert_eq!(m.ops[m.blocks[b0].ops[1]].operands[1], v0);
+    }
+
+    #[test]
+    fn test_ssa_scope_func_isolation_from_outer_values() {
+        // A func.func body must not resolve SSA values defined in an outer scope.
+        let cross_ref = concat!(
+            "module @iso_err {\n",
+            "  %outer = stablehlo.constant dense<1.0> : tensor<4xf32>\n",
+            "  func.func @f() -> tensor<4xf32> {\n",
+            "    return %outer : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let err = parse_mlir(cross_ref).expect_err("func.func must not see outer SSA values");
+        assert!(matches!(
+            err,
+            ParseError::UndefinedValue { name, .. } if name == "outer"
+        ));
+
+        // Defining the same name inside func.func must not clobber the outer scope binding.
+        let preserve_outer = concat!(
+            "module @iso_ok {\n",
+            "  %outer = stablehlo.constant dense<1.0> : tensor<4xf32>\n",
+            "  func.func @f(%outer: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %inner = stablehlo.tanh %outer : tensor<4xf32>\n",
+            "    return %inner : tensor<4xf32>\n",
+            "  }\n",
+            "  %use_outer = stablehlo.negate %outer : tensor<4xf32>\n",
+            "}\n",
+        );
+        let m = parse_mlir(preserve_outer).expect("func.func preserves outer SSA scope");
+        let root_blk = m.body_block();
+        let outer_val = m.ops[m.blocks[root_blk].ops[0]].results[0];
+        let fn_op = &m.ops[m.blocks[root_blk].ops[1]];
+        let fn_blk = m.regions[fn_op.regions[0]].blocks[0];
+        let fn_arg = m.blocks[fn_blk].arguments[0];
+        assert_ne!(outer_val, fn_arg);
+
+        let use_outer = &m.ops[m.blocks[root_blk].ops[2]];
+        assert_eq!(use_outer.operands[0], outer_val);
+    }
+
+    #[test]
+    fn test_ssa_scope_restores_on_parse_error_and_parser_reuse() {
+        let mut parser = MlirParser::new();
+
+        // Top-level %outer is defined, then a nested region shadows %outer, defines %leaked,
+        // and fails with a ParseError.
+        let failing = concat!(
+            "module @err_unwind {\n",
+            "  %outer = stablehlo.constant dense<1.0> : tensor<4xf32>\n",
+            "  \"test.wrap\"(%outer) ({\n",
+            "    %outer = stablehlo.tanh %outer : tensor<4xf32>\n",
+            "    %leaked = stablehlo.negate %outer : tensor<4xf32>\n",
+            "    %bad = stablehlo.add %leaked, %missing : tensor<4xf32>\n",
+            "    stablehlo.return %bad : tensor<4xf32>\n",
+            "  }) : (tensor<4xf32>) -> ()\n",
+            "}\n",
+        );
+        let err = parser
+            .parse_module(failing)
+            .expect_err("undefined value inside nested region must fail");
+        assert!(matches!(
+            err,
+            ParseError::UndefinedValue { name, .. } if name == "missing"
+        ));
+
+        // Undo log must be completely unwound and no inner bindings may remain.
+        assert!(parser.ssa_scope.undo_log.is_empty());
+        assert_eq!(parser.ssa_scope.tracking_depth, 0);
+        assert!(parser.ssa_scope.get("leaked").is_none());
+        assert!(parser.ssa_scope.get("outer").is_some());
+
+        // Reusing the same MlirParser instance must cleanly parse a valid module.
+        let valid = concat!(
+            "module @reuse_ok {\n",
+            "  func.func @f(%a: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %b = stablehlo.tanh %a : tensor<4xf32>\n",
+            "    return %b : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let m = parser
+            .parse_module(valid)
+            .expect("reused parser should parse valid module");
+        assert!(m.verify_strict().is_ok());
+        assert!(parser.ssa_scope.undo_log.is_empty());
+        assert_eq!(parser.ssa_scope.tracking_depth, 0);
     }
 }
