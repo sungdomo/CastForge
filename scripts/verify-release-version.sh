@@ -26,7 +26,7 @@ case "$1" in
 esac
 
 tag="$1"
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo_root"
 
 python3 - "$tag" <<'PY'

@@ -18,14 +18,14 @@ git config core.hooksPath .githooks
 You can also run the shared check script manually at any time:
 
 ```sh
-./scripts/check.sh --fast      # fmt, 100-column limit, zero .unwrap(), mod.rs, SHA pinning
+./scripts/check.sh --fast      # fmt, 100-col limit, zero .unwrap(), mod.rs, SHA pin, sh -n
 ./scripts/check.sh --full      # all --fast + tests, Clippy, Rustdoc, fuzz, HTML/JS trace,
                                # C99/FFI/Python SDK, and optional node, deny, pkg-config,
-                               # ruff/mypy, naga
+                               # ruff/mypy, shellcheck/actionlint, naga
 ./scripts/check.sh --wgsl-only # emit and validate all four WGSL shaders (requires naga)
-./scripts/check.sh --full --strict                               # fail if optional tools missing
+./scripts/check.sh --full --strict  # fail if optional tools are missing
 # Matches the CI `check` job (run together; enforces node and pkg-config):
-./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python
+./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python --skip-workflow-shell
 CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 ```
 
@@ -96,6 +96,13 @@ Every pull request is validated against strict repository checks:
     validate cleanly with `naga` (enforced in the CI `wgsl-validate` job via
     `./scripts/check.sh --wgsl-only`; runs in `--full` when `naga` is installed, warns if missing
     unless `--strict` is set).
+17. **Workflow & Shell Linting (`sh -n`, `shellcheck`, `actionlint`)**: All tracked POSIX scripts
+    (`scripts/*.sh` and `.githooks/*`) must pass `sh -n` (run unconditionally in `--fast`) and
+    `shellcheck -S style scripts/*.sh .githooks/*`, and all `.github/workflows/*.yml` files must
+    pass `actionlint` with `shellcheck` on `PATH` (enforced in the CI `workflow-shell-lint` job;
+    runs in `--full` when installed, warns if missing unless `--strict` is set, and skipped via
+    `--skip-workflow-shell`). Install on Debian/Ubuntu with `sudo apt-get install -y shellcheck`
+    and `go install github.com/rhysd/actionlint/cmd/actionlint@latest`.
 
 CI also runs a separate `coverage` job (not part of `scripts/check.sh`). To run it locally when
 `cargo-llvm-cov` and `llvm-tools-preview` are installed:
