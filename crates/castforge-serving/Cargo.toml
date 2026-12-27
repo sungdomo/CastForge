@@ -7,7 +7,7 @@ description = "Optional pure-Rust KV-cache codecs and cryptographic framing util
 
 [dependencies]
 castforge-ir = { version = "1.0.0", path = "../castforge-ir" }
-indexmap = { version = "2.7", features = ["serde"] }
+indexmap = "2.7"
 thiserror = "2.0"
 anyhow = "1.0"
 aes-gcm = { version = "0.10", features = ["zeroize"] }
