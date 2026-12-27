@@ -463,7 +463,7 @@ fn test_binary_onnx_mixed_precision_dtypes_and_translator_chain() {
         &[n_mm, n_cast, n_add],
     );
 
-    let mut chain = TranslatorChain::new().then(OnnxBinaryImportTranslator);
+    let mut chain = TranslatorChain::new().then(OnnxBinaryImportTranslator::default());
     let module = chain
         .execute(Payload::Bytes(bytes))
         .expect("TranslatorChain binary ONNX")
@@ -953,7 +953,7 @@ module @multi_op_onnx {\n\
     let mut chain = TranslatorChain::new()
         .then(MlirParseTranslator)
         .then(OnnxBinaryExportTranslator)
-        .then(OnnxBinaryImportTranslator);
+        .then(OnnxBinaryImportTranslator::default());
     let rt = chain
         .execute(Payload::Text(mlir_src.to_string()))
         .expect("TranslatorChain MLIR -> ONNX bytes -> IR")

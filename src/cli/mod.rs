@@ -10,7 +10,8 @@ mod io;
 
 pub use args::{Cli, Commands};
 pub use chain::{
-    LoadWeightsTranslator, build_translator_chain, build_translator_chain_with_weights,
+    LoadWeightsTranslator, build_translator_chain, build_translator_chain_with_input,
+    build_translator_chain_with_weights,
 };
 pub use commands::run;
 pub(crate) use diagnostics::{

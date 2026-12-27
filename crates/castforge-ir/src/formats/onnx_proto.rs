@@ -977,8 +977,8 @@ pub(crate) fn decode_tensor_entry_with_base_dir(
             let Some(canonical_base) = base_dir else {
                 bail!(
                     "ONNX tensor `{label}` uses external data \
-                     (TensorProto.data_location == 1 [EXTERNAL]), which requires a filesystem \
-                     base directory via `import_onnx_file`"
+                     (TensorProto.data_location == 1 [EXTERNAL]), which requires loading the \
+                     model from an on-disk file path rather than stdin or raw bytes"
                 );
             };
             decode_external_tensor(

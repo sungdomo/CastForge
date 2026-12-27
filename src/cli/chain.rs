@@ -183,6 +183,18 @@ pub fn build_translator_chain_with_weights(
     spec: &str,
     weights: Option<PathBuf>,
 ) -> Result<(TranslatorChain, &'static str, &'static str)> {
+    build_translator_chain_with_input(registry, spec, weights, None)
+}
+
+/// Parses a translator chain specification, optionally injects a [`LoadWeightsTranslator`] right
+/// after the initial frontend import/parse stage, and attaches `input_path` to index-0 binary
+/// import stages when `input_path` points to a real file on disk (neither `None` nor `"-"`).
+pub fn build_translator_chain_with_input(
+    registry: &PassRegistry,
+    spec: &str,
+    weights: Option<PathBuf>,
+    input_path: Option<PathBuf>,
+) -> Result<(TranslatorChain, &'static str, &'static str)> {
     let mut chain = TranslatorChain::new();
     let items: Vec<&str> = split_pipeline_spec(spec)
         .into_iter()
@@ -192,6 +204,8 @@ pub fn build_translator_chain_with_weights(
     if items.is_empty() {
         anyhow::bail!("Empty translator chain specification");
     }
+
+    let disk_input_path = input_path.filter(|p| p.as_os_str() != "-");
 
     let (first_name, _) = parse_pass_spec_item(items[0])?;
     let starts_with_frontend = matches!(
@@ -244,10 +258,13 @@ pub fn build_translator_chain_with_weights(
             }
             "import-onnx-bytes" => {
                 OptionParser::new(&name, &opts).finish()?;
-                if idx == 0 {
+                let source_path = if idx == 0 {
                     first_in = "bytes";
-                }
-                chain.push(Box::new(OnnxBinaryImportTranslator));
+                    disk_input_path.clone()
+                } else {
+                    None
+                };
+                chain.push(Box::new(OnnxBinaryImportTranslator { source_path }));
                 if idx == 0
                     && let Some(w_path) = weights.clone()
                 {
@@ -270,10 +287,13 @@ pub fn build_translator_chain_with_weights(
             }
             "import-gguf" => {
                 OptionParser::new(&name, &opts).finish()?;
-                if idx == 0 {
+                let source_path = if idx == 0 {
                     first_in = "bytes";
-                }
-                chain.push(Box::new(GgufImportTranslator));
+                    disk_input_path.clone()
+                } else {
+                    None
+                };
+                chain.push(Box::new(GgufImportTranslator { source_path }));
                 if idx == 0
                     && let Some(w_path) = weights.clone()
                 {
@@ -283,10 +303,13 @@ pub fn build_translator_chain_with_weights(
             }
             "import-safetensors" => {
                 OptionParser::new(&name, &opts).finish()?;
-                if idx == 0 {
+                let source_path = if idx == 0 {
                     first_in = "bytes";
-                }
-                chain.push(Box::new(SafetensorsImportTranslator));
+                    disk_input_path.clone()
+                } else {
+                    None
+                };
+                chain.push(Box::new(SafetensorsImportTranslator { source_path }));
                 if idx == 0
                     && let Some(w_path) = weights.clone()
                 {
@@ -1220,5 +1243,173 @@ mod tests {
 
         assert!(build_translator_chain(&reg, "compile-lib(emit_format=bogus)").is_err());
         assert!(build_translator_chain(&reg, "compile-lib(unknown_key=1)").is_err());
+    }
+
+    #[test]
+    fn test_build_translator_chain_with_input_source_path_attachment() {
+        use crate::ir::TensorBacking;
+        use std::fs;
+
+        fn pb_varint(buf: &mut Vec<u8>, mut val: u64) {
+            loop {
+                let mut b = (val & 0x7f) as u8;
+                val >>= 7;
+                if val != 0 {
+                    b |= 0x80;
+                }
+                buf.push(b);
+                if val == 0 {
+                    break;
+                }
+            }
+        }
+        fn pb_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+            pb_varint(buf, u64::from((field << 3) | 2));
+            pb_varint(buf, data.len() as u64);
+            buf.extend_from_slice(data);
+        }
+        fn pb_i64(buf: &mut Vec<u8>, field: u32, v: i64) {
+            pb_varint(buf, u64::from(field << 3));
+            pb_varint(buf, v as u64);
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("castforge_chain_input_path_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut raw = Vec::new();
+        for v in [1.0_f32, 2.0, 3.0, 4.0] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        fs::write(dir.join("weights.onnx_data"), &raw).expect("write sidecar");
+
+        let enc_vi = |name: &str| {
+            let mut shape = Vec::new();
+            for d in [2_i64, 2_i64] {
+                let mut dim = Vec::new();
+                pb_i64(&mut dim, 1, d);
+                pb_bytes(&mut shape, 1, &dim);
+            }
+            let mut tty = Vec::new();
+            pb_i64(&mut tty, 1, 1);
+            pb_bytes(&mut tty, 2, &shape);
+            let mut ty = Vec::new();
+            pb_bytes(&mut ty, 1, &tty);
+            let mut vi = Vec::new();
+            pb_bytes(&mut vi, 1, name.as_bytes());
+            pb_bytes(&mut vi, 2, &ty);
+            vi
+        };
+        let mut init = Vec::new();
+        pb_i64(&mut init, 1, 2);
+        pb_i64(&mut init, 1, 2);
+        pb_i64(&mut init, 2, 1);
+        pb_bytes(&mut init, 8, b"ext_weight");
+        let mut kv_loc = Vec::new();
+        pb_bytes(&mut kv_loc, 1, b"location");
+        pb_bytes(&mut kv_loc, 2, b"weights.onnx_data");
+        pb_bytes(&mut init, 13, &kv_loc);
+        pb_i64(&mut init, 14, 1);
+        let mut node = Vec::new();
+        pb_bytes(&mut node, 1, b"x");
+        pb_bytes(&mut node, 1, b"ext_weight");
+        pb_bytes(&mut node, 2, b"y");
+        pb_bytes(&mut node, 3, b"mm0");
+        pb_bytes(&mut node, 4, b"MatMul");
+        let mut graph = Vec::new();
+        pb_bytes(&mut graph, 1, &node);
+        pb_bytes(&mut graph, 2, b"chain_ext");
+        pb_bytes(&mut graph, 5, &init);
+        pb_bytes(&mut graph, 11, &enc_vi("x"));
+        pb_bytes(&mut graph, 12, &enc_vi("y"));
+        let mut model_bytes = Vec::new();
+        pb_i64(&mut model_bytes, 1, 9);
+        pb_bytes(&mut model_bytes, 7, &graph);
+
+        let model_path = dir.join("model.onnx");
+        fs::write(&model_path, &model_bytes).expect("write model.onnx");
+
+        let reg = PassRegistry::with_builtin_passes();
+
+        // 1. Disk path attaches to index-0 import-onnx-bytes and loads lazily.
+        let (mut chain, first_in, last_out) = build_translator_chain_with_input(
+            &reg,
+            "import-onnx-bytes",
+            None,
+            Some(model_path.clone()),
+        )
+        .expect("build file-backed chain");
+        assert_eq!(first_in, "bytes");
+        assert_eq!(last_out, "text");
+        let printed = chain
+            .execute(Payload::Bytes(Vec::new()))
+            .expect("execute file-backed chain")
+            .into_text()
+            .expect("MLIR text payload");
+        assert!(
+            printed.contains("ext_weight") && printed.contains("stablehlo.dot_general"),
+            "expected external weight and MatMul in printed MLIR: {printed}"
+        );
+
+        // Also confirm zero materialized bytes directly via OnnxBinaryImportTranslator.
+        let mut tr = OnnxBinaryImportTranslator {
+            source_path: Some(model_path.clone()),
+        };
+        let module = tr
+            .translate(Payload::Bytes(Vec::new()))
+            .expect("file-backed translator")
+            .into_ir()
+            .expect("IR payload");
+        assert_eq!(module.tensor_store.materialized_bytes(), 0);
+        let entry = module
+            .tensor_store
+            .get("ext_weight")
+            .expect("ext_weight present");
+        assert!(matches!(entry.backing, TensorBacking::ExternalFile { .. }));
+
+        // 2. "-" and None do not attach a disk path, so external-data bytes fail cleanly.
+        for stdin_path in [None, Some(PathBuf::from("-"))] {
+            let (mut stdin_chain, stdin_first, _) =
+                build_translator_chain_with_input(&reg, "import-onnx-bytes", None, stdin_path)
+                    .expect("build stdin chain");
+            assert_eq!(stdin_first, "bytes");
+            let err = stdin_chain
+                .execute(Payload::Bytes(model_bytes.clone()))
+                .expect_err("external-data bytes must fail without disk path");
+            let msg = err.to_string();
+            assert!(msg.contains("on-disk file path"), "unexpected: {msg}");
+            assert!(!msg.contains("import_onnx_file"), "unexpected: {msg}");
+        }
+
+        // 3. Mid-chain import-onnx-bytes does NOT attach source_path (imports piped bytes).
+        let mlir = concat!(
+            "module @mid_chain {\n",
+            "  func.func @main(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+            "    %y = stablehlo.add %x, %x : tensor<2x2xf32>\n",
+            "    func.return %y : tensor<2x2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let (mut mid_chain, mid_first, mid_last) = build_translator_chain_with_input(
+            &reg,
+            "export-onnx-bytes | import-onnx-bytes",
+            None,
+            Some(model_path),
+        )
+        .expect("build mid-chain");
+        assert_eq!(mid_first, "text");
+        assert_eq!(mid_last, "text");
+        let mid_printed = mid_chain
+            .execute(Payload::Text(mlir.to_string()))
+            .expect("execute mid-chain")
+            .into_text()
+            .expect("mid-chain MLIR text");
+        assert!(
+            !mid_printed.contains("ext_weight") && mid_printed.contains("stablehlo.add"),
+            "mid-chain import-onnx-bytes must not load disk source_path: {mid_printed}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

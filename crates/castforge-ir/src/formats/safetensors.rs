@@ -195,7 +195,10 @@ pub fn import_safetensors_file(path: impl AsRef<std::path::Path>) -> Result<Modu
 
 /// A-to-B Weight Import Translator (`Bytes(SafeTensors) -> Ir(Module)`).
 #[derive(Default)]
-pub struct SafetensorsImportTranslator;
+pub struct SafetensorsImportTranslator {
+    /// Optional on-disk SafeTensors file or sharded index manifest path for lazy loading.
+    pub source_path: Option<std::path::PathBuf>,
+}
 
 impl crate::Translator for SafetensorsImportTranslator {
     fn name(&self) -> &str {
@@ -212,7 +215,10 @@ impl crate::Translator for SafetensorsImportTranslator {
 
     fn translate(&mut self, input: crate::Payload) -> Result<crate::Payload> {
         let bytes = input.into_bytes()?;
-        let module = import_safetensors_bytes(&bytes)?;
+        let module = match &self.source_path {
+            Some(path) => import_safetensors_file(path)?,
+            None => import_safetensors_bytes(&bytes)?,
+        };
         Ok(crate::Payload::from_ir(module))
     }
 }

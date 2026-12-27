@@ -2,7 +2,7 @@
 
 use crate::cli::args::{Cli, Commands};
 use crate::cli::chain::{
-    build_translator_chain_with_weights, parse_codegen_target_strict, parse_loop_order_strict,
+    build_translator_chain_with_input, parse_codegen_target_strict, parse_loop_order_strict,
     parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
 use crate::cli::inspect::{run_inspect, run_list_targets};
@@ -1030,12 +1030,17 @@ pub fn run() -> Result<()> {
         } => {
             let registry = PassRegistry::with_builtin_passes();
             let (mut chain, first_in, last_out) =
-                build_translator_chain_with_weights(&registry, &stages, weights)?;
+                build_translator_chain_with_input(&registry, &stages, weights, input.clone())?;
             for (idx, desc) in chain.describe_stages().iter().enumerate() {
                 eprintln!("[castforge:chain] stage #{}: {desc}", idx + 1);
             }
+            let disk_input = input.as_ref().is_some_and(|p| p.as_os_str() != "-");
             let initial = if first_in == "bytes" {
-                Payload::Bytes(read_input_bytes(input.as_ref())?)
+                if disk_input {
+                    Payload::Bytes(Vec::new())
+                } else {
+                    Payload::Bytes(read_input_bytes(input.as_ref())?)
+                }
             } else {
                 Payload::Text(read_input_text(input.as_ref())?)
             };
