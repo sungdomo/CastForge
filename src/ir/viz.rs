@@ -2019,6 +2019,35 @@ function jumpToDiffChange(index) {{
   updateDiffNavButtons();
 }}
 
+function isFocusableElement(el) {{
+  if (!el || !el.isConnected || el.disabled) return false;
+  if (el.hidden || el.closest('[hidden]')) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden') return false;
+  return el.getClientRects().length > 0;
+}}
+
+function resolveFallbackTarget(entry) {{
+  if (!entry) return null;
+  if (typeof entry === 'string') return document.querySelector(entry);
+  return entry;
+}}
+
+function withFocusHandoff(target, mutate, fallbacks) {{
+  const hadFocus = Boolean(target && document.activeElement === target);
+  const result = mutate();
+  if (hadFocus && !isFocusableElement(target)) {{
+    for (const entry of (fallbacks || [])) {{
+      const candidate = resolveFallbackTarget(entry);
+      if (isFocusableElement(candidate)) {{
+        candidate.focus();
+        break;
+      }}
+    }}
+  }}
+  return result;
+}}
+
 function updateDiffNavButtons() {{
   const prevC = document.getElementById('prevChangeBtn');
   const nextC = document.getElementById('nextChangeBtn');
@@ -2026,8 +2055,19 @@ function updateDiffNavButtons() {{
   const total = diffChangeEls.length;
   const text = total > 0 ? `Change ${{currentChangeIdx + 1}} of ${{total}}` : 'No changes';
   setStatusText(pos, text);
-  if (prevC) prevC.disabled = total === 0 || currentChangeIdx <= 0;
-  if (nextC) nextC.disabled = total === 0 || currentChangeIdx >= total - 1;
+  const disablePrev = total === 0 || currentChangeIdx <= 0;
+  const disableNext = total === 0 || currentChangeIdx >= total - 1;
+  const apply = () => {{
+    if (prevC) prevC.disabled = disablePrev;
+    if (nextC) nextC.disabled = disableNext;
+  }};
+  if (prevC && document.activeElement === prevC) {{
+    withFocusHandoff(prevC, apply, [nextC, '#diffToggleBtn', '#mlirCode']);
+  }} else if (nextC && document.activeElement === nextC) {{
+    withFocusHandoff(nextC, apply, [prevC, '#diffToggleBtn', '#mlirCode']);
+  }} else {{
+    apply();
+  }}
 }}
 
 function renderSnapshotLines(codeEl, text) {{
@@ -2047,15 +2087,27 @@ function renderSnapshotLines(codeEl, text) {{
 
 function expandFoldButton(btn) {{
   if (!btn || !btn._hiddenEntries || !btn.parentNode) return [];
-  const frag = document.createDocumentFragment();
-  const inserted = [];
-  btn._hiddenEntries.forEach(entry => {{
-    const sp = createDiffLineSpan(entry);
-    inserted.push(sp);
-    frag.appendChild(sp);
-  }});
-  btn.parentNode.replaceChild(frag, btn);
-  return inserted;
+  const codeEl = document.getElementById('mlirCode');
+  const folds = codeEl
+    ? Array.from(codeEl.querySelectorAll('.diff-fold-btn'))
+    : [];
+  const idx = folds.indexOf(btn);
+  const nextFold = idx >= 0 && idx + 1 < folds.length ? folds[idx + 1] : null;
+  return withFocusHandoff(
+    btn,
+    () => {{
+      const frag = document.createDocumentFragment();
+      const inserted = [];
+      btn._hiddenEntries.forEach(entry => {{
+        const sp = createDiffLineSpan(entry);
+        inserted.push(sp);
+        frag.appendChild(sp);
+      }});
+      btn.parentNode.replaceChild(frag, btn);
+      return inserted;
+    }},
+    [nextFold, '#mlirCode']
+  );
 }}
 
 function renderMlirPane(f, autoScrollDiff) {{
@@ -2507,11 +2559,17 @@ function renderGraph(debounceCount = false) {{
     clr.style.marginTop = '10px';
     clr.textContent = 'Clear filters';
     clr.onclick = () => {{
-      searchQuery = '';
-      activeCategories.clear();
-      const inp = document.getElementById('graphSearchInput');
-      if (inp) inp.value = '';
-      renderGraph();
+      withFocusHandoff(
+        clr,
+        () => {{
+          searchQuery = '';
+          activeCategories.clear();
+          const inp = document.getElementById('graphSearchInput');
+          if (inp) inp.value = '';
+          renderGraph();
+        }},
+        ['#graphSearchInput', '#changedOnlyBtn']
+      );
     }};
     empty.appendChild(clr);
     canvas.appendChild(empty);
@@ -2662,23 +2720,30 @@ function renderMain() {{
 
   const f = FRAMES[currentIdx];
   const total = FRAMES.length - 1;
-  const hadPrevFocus = document.activeElement === prevBtn;
-  const hadNextFocus = document.activeElement === nextBtn;
   const disablePrev = currentIdx <= 0;
   const disableNext = currentIdx >= total;
-  prevBtn.disabled = disablePrev;
-  nextBtn.disabled = disableNext;
   const ind = document.getElementById('stepIndicator');
   ind.textContent = isSingle
     ? f.pass_name
     : `Step ${{f.step_index}} / ${{total}}: ${{f.pass_name}}`;
-  if (!isSingle && ((hadPrevFocus && disablePrev) || (hadNextFocus && disableNext))) {{
-    const target = (hadPrevFocus && !disableNext)
-      ? nextBtn
-      : (hadNextFocus && !disablePrev)
-        ? prevBtn
-        : document.querySelector('#sidebarList .step-item.active');
-    if (target) target.focus();
+  const applyNavState = () => {{
+    prevBtn.disabled = disablePrev;
+    nextBtn.disabled = disableNext;
+  }};
+  if (!isSingle && document.activeElement === prevBtn) {{
+    withFocusHandoff(
+      prevBtn,
+      applyNavState,
+      [nextBtn, '#sidebarList .step-item.active']
+    );
+  }} else if (!isSingle && document.activeElement === nextBtn) {{
+    withFocusHandoff(
+      nextBtn,
+      applyNavState,
+      [prevBtn, '#sidebarList .step-item.active']
+    );
+  }} else {{
+    applyNavState();
   }}
 
   renderMlirPane(f, showDiff);
