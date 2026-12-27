@@ -434,6 +434,32 @@ pub enum Commands {
         #[arg(short = 'w', long = "weights")]
         weights: Option<PathBuf>,
 
+        /// Optional target function name to benchmark (defaults to first `func.func`)
+        #[arg(long = "func")]
+        func: Option<String>,
+
+        /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
+        /// overriding synthetic inputs
+        #[arg(long = "inputs")]
+        inputs: Option<String>,
+
+        /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
+        /// inputs
+        #[arg(long = "input-file")]
+        input_files: Vec<PathBuf>,
+
+        /// Numerical verification tolerance against the reference interpreter
+        #[arg(long = "tolerance", default_value_t = 1e-3, allow_hyphen_values = true)]
+        tolerance: f32,
+
+        /// Absolute tolerance against the reference interpreter (defaults to --tolerance)
+        #[arg(long = "atol", allow_hyphen_values = true)]
+        atol: Option<f32>,
+
+        /// Relative tolerance against the reference interpreter (defaults to 0.0)
+        #[arg(long = "rtol", allow_hyphen_values = true)]
+        rtol: Option<f32>,
+
         /// Optional hardware architecture profile (e.g. x86_64-avx2, aarch64-neon)
         #[arg(long = "arch")]
         arch: Option<String>,

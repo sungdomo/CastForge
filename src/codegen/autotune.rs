@@ -9,10 +9,11 @@ use crate::codegen::cost_model::{
     GemmLoopOrder, HardwareRoofline, TargetConfig, analyze_module_cost_with_roofline,
 };
 use crate::codegen::{
-    CodegenTarget, create_secure_temp_dir, evaluate_module, generate_code_with_config,
-    generate_synthetic_inputs, run_command_with_timeout, sanitize_ident, tensor_len,
+    CodegenTarget, NumericMismatchDetail, compare_output_tensors_with_tol, create_secure_temp_dir,
+    evaluate_function, format_rust_f32, generate_code_with_config, generate_synthetic_inputs,
+    run_command_with_timeout, sanitize_ident, tensor_len,
 };
-use crate::ir::{Dim, Module};
+use crate::ir::{Dim, Module, OpId};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -595,6 +596,36 @@ impl crate::ir::Translator for AutotuneScheduleTranslator {
     }
 }
 
+/// Configuration options for [`jit_execute_and_benchmark_with_options`].
+#[derive(Debug, Clone)]
+pub struct JitBenchmarkOptions {
+    /// Target `func.func` operation to benchmark (defaults to the first function in the module).
+    pub func: Option<OpId>,
+    /// Optional explicit input tensors overriding deterministic synthetic inputs.
+    pub inputs: Option<Vec<Vec<f32>>>,
+    /// Number of warmup iterations before timing (clamped to at least 1).
+    pub warmup: usize,
+    /// Number of timed benchmark iterations (clamped to at least 1).
+    pub iterations: usize,
+    /// Absolute tolerance used when verifying JIT outputs against the reference interpreter.
+    pub atol: f32,
+    /// Relative tolerance used when verifying JIT outputs against the reference interpreter.
+    pub rtol: f32,
+}
+
+impl Default for JitBenchmarkOptions {
+    fn default() -> Self {
+        Self {
+            func: None,
+            inputs: None,
+            warmup: 3,
+            iterations: 20,
+            atol: 1e-3,
+            rtol: 0.0,
+        }
+    }
+}
+
 /// Result of compiling and benchmarking a generated kernel on the native host CPU.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JitBenchmarkResult {
@@ -614,10 +645,97 @@ pub struct JitBenchmarkResult {
     pub numerics_verified: bool,
     /// Maximum absolute difference between native binary output and reference interpreter.
     pub max_abs_diff: f32,
+    /// Maximum relative difference between native binary output and reference interpreter.
+    #[serde(default)]
+    pub max_rel_diff: f32,
+    /// Absolute tolerance applied during numerical verification.
+    #[serde(default)]
+    pub atol: f32,
+    /// Relative tolerance applied during numerical verification.
+    #[serde(default)]
+    pub rtol: f32,
+    /// Pinpoint details for the worst finite difference or first non-finite mismatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_mismatch: Option<NumericMismatchDetail>,
+    /// Formatted root-cause diagnostic when `numerics_verified` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_detail: Option<String>,
+}
+
+impl JitBenchmarkResult {
+    /// Returns a formatted diagnostic describing the root cause of a numerical verification
+    /// failure, including exact coordinates and any non-finite classification when available.
+    pub fn format_failure(&self) -> String {
+        if let Some(detail) = &self.failure_detail {
+            return detail.clone();
+        }
+        if let Some(m) = self.worst_mismatch {
+            if let Some(kind) = m.non_finite_kind {
+                return format!(
+                    "Numerical verification failed: non-finite {kind} mismatch at \
+                     output[{}][{}] (expected={}, actual={}, abs_diff={:.6e})",
+                    m.output_index, m.element_index, m.expected, m.actual, m.abs_diff
+                );
+            }
+            return format!(
+                "Numerical verification failed: max_abs_diff {:.6e} \
+                 (max_rel_diff {:.6e}, atol {:.2e}, rtol {:.2e}) at \
+                 output[{}][{}] (expected={}, actual={}, abs_diff={:.6e})",
+                self.max_abs_diff,
+                self.max_rel_diff,
+                self.atol,
+                self.rtol,
+                m.output_index,
+                m.element_index,
+                m.expected,
+                m.actual,
+                m.abs_diff
+            );
+        }
+        format!(
+            "Numerical verification failed: max_abs_diff {:.6e} (atol {:.2e}, rtol {:.2e})",
+            self.max_abs_diff, self.atol, self.rtol
+        )
+    }
+}
+
+/// Strictly parses comma-separated 8-digit IEEE-754 hexadecimal bit patterns emitted after
+/// `OUTPUTS:` by a native JIT benchmark binary.
+fn parse_jit_outputs_hex(rest: &str, expected_len: usize) -> Result<Vec<f32>> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        if expected_len == 0 {
+            return Ok(Vec::new());
+        }
+        bail!("JIT output element count mismatch: expected {expected_len}, got 0");
+    }
+
+    let mut outputs = Vec::with_capacity(expected_len);
+    for (idx, raw_tok) in trimmed.split(',').enumerate() {
+        let tok = raw_tok.trim();
+        if tok.len() != 8 || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!(
+                "Malformed JIT output hex token at index {idx}: `{tok}` \
+                 (expected 8 hexadecimal digits)"
+            );
+        }
+        let bits = u32::from_str_radix(tok, 16).map_err(|e| {
+            anyhow!("Failed to parse JIT output hex token `{tok}` at index {idx}: {e}")
+        })?;
+        outputs.push(f32::from_bits(bits));
+    }
+
+    if outputs.len() != expected_len {
+        bail!(
+            "JIT output element count mismatch: expected {expected_len}, got {}",
+            outputs.len()
+        );
+    }
+    Ok(outputs)
 }
 
 /// Compiles the generated Rust or C99 code for `module` into a native binary, executes it with
-/// synthetic inputs, verifies numerical equivalence against [`evaluate_module`], and measures
+/// synthetic inputs, verifies numerical equivalence against [`evaluate_function`], and measures
 /// real hardware execution latency.
 pub fn jit_execute_and_benchmark(
     module: &Module,
@@ -626,10 +744,53 @@ pub fn jit_execute_and_benchmark(
     warmup: usize,
     iterations: usize,
 ) -> Result<JitBenchmarkResult> {
+    jit_execute_and_benchmark_with_options(
+        module,
+        target,
+        config,
+        &JitBenchmarkOptions {
+            warmup,
+            iterations,
+            ..JitBenchmarkOptions::default()
+        },
+    )
+}
+
+/// Compiles the generated Rust or C99 code for `module` into a native binary using `options`
+/// (target function, explicit or synthetic inputs, warmup/timed iterations, and `atol`/`rtol`),
+/// verifies numerical equivalence via [`compare_output_tensors_with_tol`], and measures real
+/// hardware execution latency.
+pub fn jit_execute_and_benchmark_with_options(
+    module: &Module,
+    target: CodegenTarget,
+    config: &TargetConfig,
+    options: &JitBenchmarkOptions,
+) -> Result<JitBenchmarkResult> {
+    if !options.atol.is_finite() || options.atol < 0.0 {
+        bail!(
+            "Invalid absolute tolerance `atol`: {} (must be finite and >= 0)",
+            options.atol
+        );
+    }
+    if !options.rtol.is_finite() || options.rtol < 0.0 {
+        bail!(
+            "Invalid relative tolerance `rtol`: {} (must be finite and >= 0)",
+            options.rtol
+        );
+    }
+
     let funcs = module.functions();
-    let fn_op_id = *funcs
-        .first()
-        .ok_or_else(|| anyhow!("Module contains no functions for JIT execution"))?;
+    let fn_op_id = match options.func {
+        Some(id) => {
+            if !funcs.contains(&id) {
+                bail!("Target function OpId not found in module for JIT execution");
+            }
+            id
+        }
+        None => *funcs
+            .first()
+            .ok_or_else(|| anyhow!("Module contains no functions for JIT execution"))?,
+    };
     let fn_op = &module.ops[fn_op_id];
     let fn_name = sanitize_ident(
         fn_op
@@ -638,23 +799,61 @@ pub fn jit_execute_and_benchmark(
             .and_then(|a| a.as_str())
             .unwrap_or("forward"),
     );
-    let region_id = fn_op.regions[0];
-    let block_id = module.regions[region_id].blocks[0];
+    let region_id = *fn_op
+        .regions
+        .first()
+        .ok_or_else(|| anyhow!("Function `@{fn_name}` has no body region for JIT execution"))?;
+    let block_id = *module.regions[region_id]
+        .blocks
+        .first()
+        .ok_or_else(|| anyhow!("Function `@{fn_name}` has no entry block for JIT execution"))?;
     let block = &module.blocks[block_id];
 
-    let mut ret_len = 1usize;
-    for &op_id in &block.ops {
-        let op = &module.ops[op_id];
-        if op.is_op("func", "return")
-            && let Some(&ret_val) = op.operands.first()
-        {
-            ret_len = tensor_len(module, ret_val);
-        }
+    let Some(ret_op_id) = block
+        .ops
+        .iter()
+        .copied()
+        .find(|&op_id| module.ops[op_id].is_op("func", "return"))
+    else {
+        bail!(
+            "Function `@{fn_name}` has no `func.return` terminator; \
+             native JIT benchmarking currently verifies single-output functions only"
+        );
+    };
+    let ret_op = &module.ops[ret_op_id];
+    if ret_op.operands.len() != 1 {
+        bail!(
+            "Native JIT benchmarking currently verifies single-output functions only, \
+             but `@{fn_name}` returns {} value(s)",
+            ret_op.operands.len()
+        );
     }
+    let ret_len = tensor_len(module, ret_op.operands[0]);
 
-    let synth_inputs = generate_synthetic_inputs(module, None)?;
-    let ref_outputs_all = evaluate_module(module, &synth_inputs)?;
-    let ref_out = ref_outputs_all.first().cloned().unwrap_or_default();
+    let bench_inputs = match &options.inputs {
+        Some(explicit) => {
+            if explicit.len() != block.arguments.len() {
+                bail!(
+                    "Input tensor count mismatch for `@{fn_name}`: expected {}, got {}",
+                    block.arguments.len(),
+                    explicit.len()
+                );
+            }
+            for (idx, (&arg_id, vals)) in block.arguments.iter().zip(explicit.iter()).enumerate() {
+                let expected_elems = tensor_len(module, arg_id);
+                if vals.len() != expected_elems {
+                    bail!(
+                        "Input[{idx}] element count mismatch for `@{fn_name}`: \
+                         expected {expected_elems}, got {}",
+                        vals.len()
+                    );
+                }
+            }
+            explicit.clone()
+        }
+        None => generate_synthetic_inputs(module, Some(fn_op_id))?,
+    };
+    let ref_outputs_all = evaluate_function(module, fn_op_id, &bench_inputs)?;
 
     let mut code = generate_code_with_config(module, target, config)?;
     let call_fn = if fn_name == "main" {
@@ -665,8 +864,8 @@ pub fn jit_execute_and_benchmark(
     } else {
         fn_name
     };
-    let iters = iterations.max(1);
-    let warm = warmup.max(1);
+    let iters = options.iterations.max(1);
+    let warm = options.warmup.max(1);
 
     let tmp_dir = create_secure_temp_dir("castforge_jit")?;
     struct TempDirGuard(std::path::PathBuf);
@@ -684,14 +883,14 @@ pub fn jit_execute_and_benchmark(
             let mut call_args = Vec::new();
             for (idx, &arg_id) in block.arguments.iter().enumerate() {
                 let len = tensor_len(module, arg_id);
-                let vals = synth_inputs
+                let vals = bench_inputs
                     .get(idx)
                     .cloned()
                     .unwrap_or_else(|| vec![0.1; len]);
                 let lit = vals
                     .iter()
                     .take(len)
-                    .map(|v| format!("{v:.6}_f32"))
+                    .map(|v| format_rust_f32(*v))
                     .collect::<Vec<_>>()
                     .join(", ");
                 writeln!(code, "    let arg_{idx}: [f32; {len}] = [{lit}];")?;
@@ -724,7 +923,7 @@ pub fn jit_execute_and_benchmark(
             writeln!(code, "    print!(\"OUTPUTS:\");")?;
             writeln!(code, "    for (i, v) in last_out.iter().enumerate() {{")?;
             writeln!(code, "        if i > 0 {{ print!(\",\"); }}")?;
-            writeln!(code, "        print!(\"{{v:.6}}\");")?;
+            writeln!(code, "        print!(\"{{:08x}}\", v.to_bits());")?;
             writeln!(code, "    }}")?;
             writeln!(code, "    println!();")?;
             writeln!(code, "}}")?;
@@ -748,14 +947,19 @@ pub fn jit_execute_and_benchmark(
             }
         }
         CodegenTarget::C => {
-            let mut full_c = String::from("#define _POSIX_C_SOURCE 199309L\n#include <stdio.h>\n");
-            full_c.push_str("#include <time.h>\n");
+            let mut full_c = String::from(
+                "#define _POSIX_C_SOURCE 199309L\n\
+                 #include <stdint.h>\n\
+                 #include <stdio.h>\n\
+                 #include <string.h>\n\
+                 #include <time.h>\n",
+            );
             full_c.push_str(&code);
             writeln!(full_c, "\nint main(void) {{")?;
             let mut call_args = Vec::new();
             for (idx, &arg_id) in block.arguments.iter().enumerate() {
                 let len = tensor_len(module, arg_id);
-                let vals = synth_inputs
+                let vals = bench_inputs
                     .get(idx)
                     .cloned()
                     .unwrap_or_else(|| vec![0.1; len]);
@@ -795,7 +999,9 @@ pub fn jit_execute_and_benchmark(
             writeln!(full_c, "    printf(\"OUTPUTS:\");")?;
             writeln!(full_c, "    for (int i = 0; i < {ret_len}; ++i) {{")?;
             writeln!(full_c, "        if (i > 0) printf(\",\");")?;
-            writeln!(full_c, "        printf(\"%.6f\", out_buf[i]);")?;
+            writeln!(full_c, "        uint32_t bits = 0;")?;
+            writeln!(full_c, "        memcpy(&bits, &out_buf[i], sizeof(bits));")?;
+            writeln!(full_c, "        printf(\"%08x\", (unsigned int)bits);")?;
             writeln!(full_c, "    }}")?;
             writeln!(full_c, "    printf(\"\\n\");")?;
             writeln!(full_c, "    return 0;")?;
@@ -840,7 +1046,7 @@ pub fn jit_execute_and_benchmark(
     let stdout = String::from_utf8_lossy(&run_out.stdout);
     let mut avg_latency_ns = 1.0_f64;
     let mut min_latency_ns = 1.0_f64;
-    let mut outputs = Vec::new();
+    let mut parsed_outputs: Option<Vec<f32>> = None;
     for line in stdout.lines() {
         if let Some(rest) = line.strip_prefix("LATENCY_NS:") {
             let parts: Vec<&str> = rest.split(':').collect();
@@ -849,26 +1055,23 @@ pub fn jit_execute_and_benchmark(
                 min_latency_ns = parts[1].parse::<f64>().unwrap_or(1.0).max(0.1);
             }
         } else if let Some(rest) = line.strip_prefix("OUTPUTS:") {
-            outputs = rest
-                .split(',')
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| s.parse::<f32>().ok())
-                .collect();
+            parsed_outputs = Some(parse_jit_outputs_hex(rest, ret_len)?);
         }
     }
+    let outputs = parsed_outputs
+        .ok_or_else(|| anyhow!("Compiled JIT binary stdout did not contain an `OUTPUTS:` line"))?;
 
-    let (max_abs_diff, has_non_finite) = if outputs.len() == ref_out.len() {
-        crate::codegen::eval::compute_slice_max_abs_diff(
-            std::slice::from_ref(&outputs),
-            std::slice::from_ref(&ref_out),
-        )
-        .map(|s| (s.max_abs_diff, s.has_non_finite_mismatch))
-        .unwrap_or((f32::INFINITY, true))
+    let report = compare_output_tensors_with_tol(
+        &ref_outputs_all,
+        std::slice::from_ref(&outputs),
+        options.atol,
+        options.rtol,
+    )?;
+    let failure_detail = if report.passed {
+        None
     } else {
-        (f32::INFINITY, true)
+        Some(report.format_failure())
     };
-    let numerics_verified =
-        outputs.len() == ref_out.len() && !has_non_finite && max_abs_diff <= 1e-3;
 
     Ok(JitBenchmarkResult {
         target,
@@ -877,8 +1080,13 @@ pub fn jit_execute_and_benchmark(
         min_latency_ns,
         iterations: iters,
         outputs,
-        numerics_verified,
-        max_abs_diff,
+        numerics_verified: report.passed,
+        max_abs_diff: report.max_abs_diff,
+        max_rel_diff: report.max_rel_diff,
+        atol: report.atol,
+        rtol: report.rtol,
+        worst_mismatch: report.worst_mismatch,
+        failure_detail,
     })
 }
 
@@ -936,10 +1144,8 @@ where
         }
         Ok(bench) if !allow_analytical_fallback => {
             bail!(
-                "Baseline JIT numeric verification failed \
-                 (max_abs_diff={:.6e}, tol=1.00e-3); pass --allow-analytical-fallback to \
-                 accept analytical estimates",
-                bench.max_abs_diff
+                "Baseline JIT {}: pass --allow-analytical-fallback to accept analytical estimates",
+                bench.format_failure()
             );
         }
         Err(err) if !allow_analytical_fallback => return Err(err),
@@ -963,10 +1169,7 @@ where
             }
             Ok(bench) => {
                 cand.status = AutotuneCandidateStatus::JitNumericFailed {
-                    reason: format!(
-                        "numeric verification failed (max_abs_diff={:.6e}, tol=1.00e-3)",
-                        bench.max_abs_diff
-                    ),
+                    reason: bench.format_failure(),
                 };
             }
             Err(err) => {
@@ -1046,6 +1249,11 @@ mod tests {
             outputs: vec![0.0; 16],
             numerics_verified,
             max_abs_diff,
+            max_rel_diff: 0.0,
+            atol: 1e-3,
+            rtol: 0.0,
+            worst_mismatch: None,
+            failure_detail: None,
         }
     }
 
@@ -1234,5 +1442,200 @@ mod tests {
         assert!(lines[2].contains("--loop-order mkn"));
         assert!(lines[2].contains("--reg-tile 2x4"));
         assert!(lines[5].contains("jit-ok"));
+    }
+
+    #[test]
+    fn test_parse_jit_outputs_hex_roundtrip_and_errors() {
+        let samples = [
+            0.0_f32,
+            -0.0_f32,
+            1.25_f32,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x0000_0001), // subnormal
+        ];
+        let encoded = samples
+            .iter()
+            .map(|v| format!("{:08x}", v.to_bits()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let parsed = parse_jit_outputs_hex(&encoded, samples.len()).expect("roundtrip hex");
+        assert_eq!(parsed.len(), samples.len());
+        for (expected, actual) in samples.iter().zip(parsed.iter()) {
+            assert_eq!(expected.to_bits(), actual.to_bits());
+        }
+
+        let err_malformed = parse_jit_outputs_hex("3f800000,not_hex!", 2)
+            .expect_err("malformed hex token must fail");
+        assert!(
+            err_malformed
+                .to_string()
+                .contains("Malformed JIT output hex token at index 1"),
+            "{err_malformed}"
+        );
+
+        let err_empty_tok =
+            parse_jit_outputs_hex("3f800000,,3f800000", 3).expect_err("empty token must fail");
+        assert!(
+            err_empty_tok
+                .to_string()
+                .contains("Malformed JIT output hex token at index 1"),
+            "{err_empty_tok}"
+        );
+
+        let err_count =
+            parse_jit_outputs_hex("3f800000,40000000", 3).expect_err("count mismatch must fail");
+        assert!(
+            err_count.to_string().contains("expected 3, got 2"),
+            "{err_count}"
+        );
+    }
+
+    #[test]
+    fn test_jit_divide_by_zero_matches_interpreter_rust_and_c() {
+        let mlir = r#"
+module @div_zero {
+  func.func @forward(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %out = stablehlo.divide %a, %b : tensor<4xf32>
+    func.return %out : tensor<4xf32>
+  }
+}
+"#;
+        let module = parse_mlir(mlir).expect("parse divide module");
+        let cfg = TargetConfig::default();
+
+        // Pure +/-inf case: interpreter and native JIT both produce +inf and -inf and pass.
+        let inf_inputs = vec![vec![1.0, -1.0, 6.0, -8.0], vec![0.0, 0.0, 2.0, 4.0]];
+        let inf_opts = JitBenchmarkOptions {
+            inputs: Some(inf_inputs.clone()),
+            warmup: 1,
+            iterations: 2,
+            atol: 0.0,
+            rtol: 0.0,
+            ..JitBenchmarkOptions::default()
+        };
+        let ref_inf = crate::codegen::evaluate_module(&module, &inf_inputs).expect("ref inf");
+        for tgt in [CodegenTarget::Rust, CodegenTarget::C] {
+            let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &inf_opts)
+                .expect("jit inf bench");
+            assert!(
+                bench.numerics_verified,
+                "{tgt:?}: {:?}",
+                bench.failure_detail
+            );
+            assert_eq!(bench.outputs.len(), ref_inf[0].len());
+            for (r, j) in ref_inf[0].iter().zip(bench.outputs.iter()) {
+                assert_eq!(r.to_bits(), j.to_bits(), "{tgt:?}");
+            }
+        }
+
+        // NaN case (0.0 / 0.0): interpreter and native JIT both produce NaN.
+        let nan_inputs = vec![vec![1.0, -1.0, 0.0, 6.0], vec![0.0, 0.0, 0.0, 2.0]];
+        let nan_opts = JitBenchmarkOptions {
+            inputs: Some(nan_inputs.clone()),
+            warmup: 1,
+            iterations: 2,
+            ..JitBenchmarkOptions::default()
+        };
+        let ref_nan = crate::codegen::evaluate_module(&module, &nan_inputs).expect("ref nan");
+        assert!(ref_nan[0][2].is_nan());
+        for tgt in [CodegenTarget::Rust, CodegenTarget::C] {
+            let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &nan_opts)
+                .expect("jit nan bench");
+            assert!(bench.outputs[0].is_infinite() && bench.outputs[0].is_sign_positive());
+            assert!(bench.outputs[1].is_infinite() && bench.outputs[1].is_sign_negative());
+            assert!(bench.outputs[2].is_nan(), "{tgt:?} expected NaN");
+            assert_eq!(bench.outputs[3], 3.0);
+            assert!(!bench.numerics_verified);
+            let detail = bench.worst_mismatch.expect("nan mismatch detail");
+            assert_eq!(detail.output_index, 0);
+            assert_eq!(detail.element_index, 2);
+            assert_eq!(
+                detail.non_finite_kind,
+                Some(crate::codegen::NonFiniteKind::Nan)
+            );
+        }
+    }
+
+    #[test]
+    fn test_jit_rejects_multi_output_and_zero_output_functions() {
+        let multi_mlir = r#"
+module @multi_out {
+  func.func @forward(%x: tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>) {
+    %a = stablehlo.negate %x : tensor<2xf32>
+    %b = stablehlo.abs %x : tensor<2xf32>
+    func.return %a, %b : tensor<2xf32>, tensor<2xf32>
+  }
+}
+"#;
+        let multi_mod = parse_mlir(multi_mlir).expect("parse multi output");
+        let err = jit_execute_and_benchmark_with_options(
+            &multi_mod,
+            CodegenTarget::Rust,
+            &TargetConfig::default(),
+            &JitBenchmarkOptions::default(),
+        )
+        .expect_err("multi-output must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("single-output functions only"), "{msg}");
+        assert!(msg.contains("returns 2 value(s)"), "{msg}");
+
+        let zero_mlir = r#"
+module @zero_out {
+  func.func @forward(%x: tensor<2xf32>) {
+    func.return
+  }
+}
+"#;
+        let zero_mod = parse_mlir(zero_mlir).expect("parse zero output");
+        let err_zero = jit_execute_and_benchmark_with_options(
+            &zero_mod,
+            CodegenTarget::Rust,
+            &TargetConfig::default(),
+            &JitBenchmarkOptions::default(),
+        )
+        .expect_err("zero-output must be rejected");
+        assert!(
+            err_zero.to_string().contains("returns 0 value(s)"),
+            "{err_zero}"
+        );
+    }
+
+    #[test]
+    fn test_jit_options_custom_func_inputs_and_tolerances() {
+        let mlir = r#"
+module @two_funcs {
+  func.func @first(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %y = stablehlo.negate %x : tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+  func.func @second(%x: tensor<2xf32>, %y: tensor<2xf32>) -> tensor<2xf32> {
+    %z = stablehlo.add %x, %y : tensor<2xf32>
+    func.return %z : tensor<2xf32>
+  }
+}
+"#;
+        let module = parse_mlir(mlir).expect("parse two funcs");
+        let second_fn = module.functions()[1];
+        let opts = JitBenchmarkOptions {
+            func: Some(second_fn),
+            inputs: Some(vec![vec![1.5, -2.5], vec![3.0, 4.5]]),
+            warmup: 1,
+            iterations: 2,
+            atol: 1e-6,
+            rtol: 1e-5,
+        };
+        let bench = jit_execute_and_benchmark_with_options(
+            &module,
+            CodegenTarget::Rust,
+            &TargetConfig::default(),
+            &opts,
+        )
+        .expect("benchmark second func");
+        assert!(bench.numerics_verified);
+        assert_eq!(bench.outputs, vec![4.5, 2.0]);
+        assert_eq!(bench.atol, 1e-6);
+        assert_eq!(bench.rtol, 1e-5);
     }
 }
