@@ -352,6 +352,10 @@ pub enum Commands {
         #[arg(long = "autotune")]
         autotune: bool,
 
+        /// Optional JSONL tuning database path to load the best verified schedule for this module
+        #[arg(long = "tuning-records")]
+        tuning_records: Option<PathBuf>,
+
         /// Optional cache/register tile size for GEMM loops (0 = untiled)
         #[arg(long = "tile-size")]
         tile_size: Option<usize>,
@@ -468,6 +472,11 @@ pub enum Commands {
         #[arg(long = "autotune")]
         autotune: bool,
 
+        /// Optional JSONL tuning database path to load the best verified schedule before
+        /// benchmarking
+        #[arg(long = "tuning-records")]
+        tuning_records: Option<PathBuf>,
+
         /// Number of warmup iterations before timing
         #[arg(long = "warmup", default_value_t = 3)]
         warmup: usize,
@@ -547,6 +556,14 @@ pub enum Commands {
         /// Compile and empirically benchmark top schedules via native JIT
         #[arg(long = "bench-jit")]
         bench_jit: bool,
+
+        /// Native JIT target for --bench-jit: rust or c
+        #[arg(short = 't', long = "target", default_value = "rust")]
+        target: String,
+
+        /// Optional JSONL tuning database path for caching and resuming --bench-jit measurements
+        #[arg(long = "tuning-db")]
+        tuning_db: Option<PathBuf>,
 
         /// Fall back to the analytical Roofline winner if all --bench-jit candidates fail
         #[arg(long = "allow-analytical-fallback")]

@@ -9,17 +9,20 @@ use crate::codegen::cost_model::{
     GemmLoopOrder, HardwareRoofline, TargetConfig, analyze_module_cost_with_roofline,
 };
 use crate::codegen::{
-    CodegenTarget, NumericMismatchDetail, compare_output_tensors_with_tol, create_secure_temp_dir,
-    evaluate_function, format_rust_f32, generate_code_with_config, generate_synthetic_inputs,
-    run_command_with_timeout, sanitize_ident, tensor_len,
+    CodegenTarget, NumericMismatchDetail, compare_output_tensors_with_tol,
+    compute_module_structural_hash, create_secure_temp_dir, evaluate_function, format_rust_f32,
+    generate_code_with_config, generate_synthetic_inputs, run_command_with_timeout, sanitize_ident,
+    tensor_len,
 };
 use crate::ir::{Dim, Module, OpId};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Verification and measurement provenance for an [`AutotuneCandidate`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -564,15 +567,255 @@ pub fn apply_schedule_to_module(module: &mut Module, config: &TargetConfig) {
     }
 }
 
+/// Current schema version for JSONL [`TuningRecord`] entries.
+pub const TUNING_RECORD_SCHEMA_VERSION: u32 = 1;
+
+const SCHEDULE_ATTR_KEYS: &[&str] = &[
+    "loop_tile_m",
+    "loop_tile_n",
+    "loop_tile_k",
+    "loop_l2_tile",
+    "loop_reg_m",
+    "loop_reg_n",
+    "loop_order",
+    "loop_collapse",
+    "loop_skew",
+    "loop_unroll",
+    "loop_prefetch",
+    "loop_split_k",
+    "loop_double_buffer",
+    "simd_vectorize",
+    "simd_width",
+    "simd_isa",
+    "loop_parallel",
+];
+
+/// Computes a deterministic 16-character lowercase hex workload hash for `module`, ignoring any
+/// schedule attributes stamped by [`apply_schedule_to_module`] so clean and schedule-stamped IR
+/// produce identical database keys.
+pub fn compute_workload_hash(module: &Module) -> String {
+    let has_schedule_attrs = module.live_ops().into_iter().any(|op_id| {
+        let attrs = &module.ops[op_id].attributes;
+        SCHEDULE_ATTR_KEYS.iter().any(|k| attrs.contains_key(*k))
+    });
+    let hash = if has_schedule_attrs {
+        let mut clean = module.clone();
+        for op_id in clean.live_ops() {
+            let attrs = &mut clean.ops[op_id].attributes;
+            for key in SCHEDULE_ATTR_KEYS {
+                attrs.shift_remove(*key);
+            }
+        }
+        compute_module_structural_hash(&clean)
+    } else {
+        compute_module_structural_hash(module)
+    };
+    format!("{hash:016x}")
+}
+
+fn current_unix_timestamp_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A single persistent tuning measurement serialized as one JSON object per line (JSONL).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TuningRecord {
+    /// Schema version for forward/backward compatibility.
+    pub schema_version: u32,
+    /// Deterministic structural hash of the module (from [`compute_module_structural_hash`]).
+    pub workload_hash: String,
+    /// Codegen target measured (`Rust`, `C`, etc.).
+    pub target: CodegenTarget,
+    /// Hardware Roofline parameters used during tuning.
+    pub roofline: HardwareRoofline,
+    /// Evaluated loop/hardware schedule configuration.
+    pub config: TargetConfig,
+    /// Minimum measured execution latency in nanoseconds (`None` if JIT execution failed).
+    pub min_latency_ns: Option<f64>,
+    /// Average measured execution latency in nanoseconds (`None` if JIT execution failed).
+    pub avg_latency_ns: Option<f64>,
+    /// Verification and measurement provenance for this record.
+    pub status: AutotuneCandidateStatus,
+    /// Unix timestamp in seconds when this record was written.
+    pub recorded_at_unix_s: u64,
+}
+
+/// Append-only JSONL tuning record database for resumable empirical JIT autotuning and
+/// decoupled schedule reuse across CastForge CLI workflows.
+#[derive(Debug, Clone, Default)]
+pub struct TuningDatabase {
+    records: Vec<TuningRecord>,
+}
+
+impl TuningDatabase {
+    /// Creates an empty in-memory [`TuningDatabase`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns all records currently loaded in this database.
+    pub fn records(&self) -> &[TuningRecord] {
+        &self.records
+    }
+
+    /// Parses a JSONL string into a [`TuningDatabase`], rejecting malformed lines or unsupported
+    /// schema versions with a 1-based line-numbered error message.
+    pub fn parse_jsonl(input: &str, source_name: &str) -> Result<Self> {
+        let mut records = Vec::new();
+        for (idx, raw_line) in input.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let line_no = idx + 1;
+            let record: TuningRecord = serde_json::from_str(trimmed).map_err(|err| {
+                anyhow!("Malformed tuning record in {source_name} at line {line_no}: {err}")
+            })?;
+            if record.schema_version != TUNING_RECORD_SCHEMA_VERSION {
+                bail!(
+                    "Unsupported tuning record schema_version {} in {source_name} at line \
+                     {line_no} (expected {TUNING_RECORD_SCHEMA_VERSION})",
+                    record.schema_version
+                );
+            }
+            records.push(record);
+        }
+        Ok(Self { records })
+    }
+
+    /// Loads an existing JSONL tuning database from `path`, returning an error if the file
+    /// cannot be read or contains any malformed line.
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read tuning database {}", path.display()))?;
+        Self::parse_jsonl(&content, &path.display().to_string())
+    }
+
+    /// Loads a JSONL tuning database from `path`, or returns an empty database if the file does
+    /// not yet exist.
+    pub fn load_or_create_empty(path: &Path) -> Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(content) => Self::parse_jsonl(&content, &path.display().to_string()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
+            Err(err) => Err(err)
+                .with_context(|| format!("Failed to read tuning database {}", path.display())),
+        }
+    }
+
+    /// Appends a single [`TuningRecord`] as one JSONL line to `path` and flushes immediately so
+    /// interrupted tuning runs preserve all completed measurements.
+    pub fn append_record_to_path(path: &Path, record: &TuningRecord) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed to create parent directory {} for tuning database",
+                    parent.display()
+                )
+            })?;
+        }
+        let line = serde_json::to_string(record)
+            .context("Failed to serialize TuningRecord to JSONL line")?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("Failed to open tuning database {}", path.display()))?;
+        writeln!(file, "{line}")
+            .with_context(|| format!("Failed to write tuning record to {}", path.display()))?;
+        file.flush()
+            .with_context(|| format!("Failed to flush tuning database {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Pushes a record into the in-memory database.
+    pub fn push(&mut self, record: TuningRecord) {
+        self.records.push(record);
+    }
+
+    /// Finds the most recently recorded entry matching `(workload_hash, target, config)`.
+    pub fn find_cached(
+        &self,
+        workload_hash: &str,
+        target: CodegenTarget,
+        config: &TargetConfig,
+    ) -> Option<&TuningRecord> {
+        self.records
+            .iter()
+            .rev()
+            .find(|r| r.workload_hash == workload_hash && r.target == target && r.config == *config)
+    }
+
+    /// Returns the `JitVerified` record with the lowest finite `min_latency_ns` matching
+    /// `(workload_hash, target)`.
+    pub fn best_verified_record(
+        &self,
+        workload_hash: &str,
+        target: CodegenTarget,
+    ) -> Option<&TuningRecord> {
+        self.records
+            .iter()
+            .filter(|r| {
+                r.workload_hash == workload_hash
+                    && r.target == target
+                    && r.status.is_jit_verified()
+                    && r.min_latency_ns.is_some_and(f64::is_finite)
+            })
+            .min_by(|a, b| {
+                let la = a.min_latency_ns.unwrap_or(f64::INFINITY);
+                let lb = b.min_latency_ns.unwrap_or(f64::INFINITY);
+                la.total_cmp(&lb)
+            })
+    }
+
+    /// Returns the [`TargetConfig`] of the fastest `JitVerified` record matching
+    /// `(workload_hash, target)`.
+    pub fn best_verified_config(
+        &self,
+        workload_hash: &str,
+        target: CodegenTarget,
+    ) -> Option<TargetConfig> {
+        self.best_verified_record(workload_hash, target)
+            .map(|r| r.config)
+    }
+
+    /// Looks up the fastest `JitVerified` [`TargetConfig`] for `module` and `target`, returning
+    /// a descriptive error naming the missing workload hash and target on a cache miss.
+    pub fn lookup_best_verified_for_module(
+        &self,
+        module: &Module,
+        target: CodegenTarget,
+    ) -> Result<TargetConfig> {
+        let workload_hash = compute_workload_hash(module);
+        self.best_verified_config(&workload_hash, target)
+            .ok_or_else(|| {
+                anyhow!(
+                    "No JitVerified tuning record found for workload_hash={workload_hash} \
+                     and target={}",
+                    target.as_str()
+                )
+            })
+    }
+}
+
 /// Pipeable Auto-Tuning Schedule Translator (`Ir(Module) -> Ir(Module)`).
 ///
-/// Evaluates the Roofline-guided polyhedral schedule search space (`autotune_module`) and
-/// stamps the winning [`TargetConfig`] attributes directly onto the IR so downstream
-/// `codegen-*` translators automatically emit the optimal schedule.
+/// Evaluates the Roofline-guided polyhedral schedule search space (`autotune_module`)—or loads
+/// the best `JitVerified` schedule from [`Self::tuning_records`] when configured—and stamps the
+/// winning [`TargetConfig`] attributes directly onto the IR so downstream `codegen-*` translators
+/// automatically emit the optimal schedule.
 #[derive(Default)]
 pub struct AutotuneScheduleTranslator {
-    /// Target hardware Roofline model used for schedule scoring.
+    /// Target hardware Roofline model used for analytical schedule scoring.
     pub roofline: HardwareRoofline,
+    /// Optional JSONL tuning database path to load a saved verified schedule from.
+    pub tuning_records: Option<PathBuf>,
+    /// Target codegen backend used when looking up records in [`Self::tuning_records`].
+    pub target: Option<CodegenTarget>,
 }
 
 impl crate::ir::Translator for AutotuneScheduleTranslator {
@@ -590,8 +833,15 @@ impl crate::ir::Translator for AutotuneScheduleTranslator {
 
     fn translate(&mut self, input: crate::ir::Payload) -> anyhow::Result<crate::ir::Payload> {
         let mut module = input.into_ir()?;
-        let report = autotune_module(&module, &self.roofline);
-        apply_schedule_to_module(&mut module, &report.best.config);
+        let config = if let Some(ref records_path) = self.tuning_records {
+            let db = TuningDatabase::load_from_path(records_path)?;
+            let target = self.target.unwrap_or(CodegenTarget::Rust);
+            db.lookup_best_verified_for_module(&module, target)?
+        } else {
+            let report = autotune_module(&module, &self.roofline);
+            report.best.config
+        };
+        apply_schedule_to_module(&mut module, &config);
         Ok(crate::ir::Payload::from_ir(module))
     }
 }
@@ -1101,25 +1351,96 @@ pub fn autotune_module_jit(
     roofline: &HardwareRoofline,
     top_k_empirically: usize,
 ) -> Result<AutotuneReport> {
-    autotune_module_jit_with_fallback(module, roofline, top_k_empirically, false)
+    autotune_module_jit_with_fallback(
+        module,
+        roofline,
+        top_k_empirically,
+        false,
+        CodegenTarget::Rust,
+        None,
+    )
 }
 
 /// Runs Roofline analytical schedule search followed by hardware-in-the-loop native JIT
-/// compilation and empirical timing of the top `top_k_empirically` candidate schedules,
-/// with optional analytical fallback if all tested candidates fail.
+/// compilation and empirical timing of the top `top_k_empirically` candidate schedules for
+/// `target` (`CodegenTarget::Rust` or `CodegenTarget::C`), with optional analytical fallback
+/// and optional persistent JSONL tuning database caching/resume at `tuning_db_path`.
 pub fn autotune_module_jit_with_fallback(
     module: &Module,
     roofline: &HardwareRoofline,
     top_k_empirically: usize,
     allow_analytical_fallback: bool,
+    target: CodegenTarget,
+    tuning_db_path: Option<&Path>,
 ) -> Result<AutotuneReport> {
+    if !matches!(target, CodegenTarget::Rust | CodegenTarget::C) {
+        bail!("Native CPU JIT execution supports Rust and C99 targets");
+    }
     autotune_module_jit_with_runner(
         module,
         roofline,
         top_k_empirically,
         allow_analytical_fallback,
-        |cfg| jit_execute_and_benchmark(module, CodegenTarget::Rust, cfg, 3, 15),
+        target,
+        tuning_db_path,
+        |cfg| jit_execute_and_benchmark(module, target, cfg, 3, 15),
     )
+}
+
+fn measure_or_load_cached<F>(
+    db: &mut TuningDatabase,
+    tuning_db_path: Option<&Path>,
+    workload_hash: &str,
+    target: CodegenTarget,
+    roofline: &HardwareRoofline,
+    config: &TargetConfig,
+    runner: &mut F,
+) -> Result<(AutotuneCandidateStatus, Option<f64>)>
+where
+    F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
+{
+    if let Some(cached) = db.find_cached(workload_hash, target, config) {
+        return Ok((cached.status.clone(), cached.min_latency_ns));
+    }
+
+    let (status, min_latency_ns, avg_latency_ns) = match runner(config) {
+        Ok(bench) if bench.numerics_verified => (
+            AutotuneCandidateStatus::JitVerified,
+            Some(bench.min_latency_ns.max(0.1)),
+            Some(bench.avg_latency_ns.max(0.1)),
+        ),
+        Ok(bench) => (
+            AutotuneCandidateStatus::JitNumericFailed {
+                reason: bench.format_failure(),
+            },
+            Some(bench.min_latency_ns.max(0.1)),
+            Some(bench.avg_latency_ns.max(0.1)),
+        ),
+        Err(err) => (
+            AutotuneCandidateStatus::JitCompileFailed {
+                reason: err.to_string(),
+            },
+            None,
+            None,
+        ),
+    };
+
+    let record = TuningRecord {
+        schema_version: TUNING_RECORD_SCHEMA_VERSION,
+        workload_hash: workload_hash.to_string(),
+        target,
+        roofline: *roofline,
+        config: *config,
+        min_latency_ns,
+        avg_latency_ns,
+        status: status.clone(),
+        recorded_at_unix_s: current_unix_timestamp_s(),
+    };
+    if let Some(db_path) = tuning_db_path {
+        TuningDatabase::append_record_to_path(db_path, &record)?;
+    }
+    db.push(record);
+    Ok((status, min_latency_ns))
 }
 
 fn autotune_module_jit_with_runner<F>(
@@ -1127,29 +1448,49 @@ fn autotune_module_jit_with_runner<F>(
     roofline: &HardwareRoofline,
     top_k_empirically: usize,
     allow_analytical_fallback: bool,
+    target: CodegenTarget,
+    tuning_db_path: Option<&Path>,
     mut runner: F,
 ) -> Result<AutotuneReport>
 where
     F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
 {
+    let workload_hash = compute_workload_hash(module);
+    let mut db = match tuning_db_path {
+        Some(path) => TuningDatabase::load_or_create_empty(path)?,
+        None => TuningDatabase::new(),
+    };
+
     let mut report = autotune_module(module, roofline);
     let base_cost = analyze_module_cost_with_roofline(module, roofline);
     let flops = base_cost.total_flops.max(1) as f64;
 
-    let base_ns = match runner(&TargetConfig::default()) {
-        Ok(bench) if bench.numerics_verified => {
-            let measured = bench.min_latency_ns.max(0.1);
+    let baseline_cfg = TargetConfig::default();
+    let (base_status, base_min_ns) = measure_or_load_cached(
+        &mut db,
+        tuning_db_path,
+        &workload_hash,
+        target,
+        roofline,
+        &baseline_cfg,
+        &mut runner,
+    )?;
+    let base_ns = match (base_status, base_min_ns) {
+        (AutotuneCandidateStatus::JitVerified, Some(min_ns)) => {
+            let measured = min_ns.max(0.1);
             report.baseline_latency_ns = measured;
             measured
         }
-        Ok(bench) if !allow_analytical_fallback => {
+        (AutotuneCandidateStatus::JitNumericFailed { reason }, _) if !allow_analytical_fallback => {
             bail!(
-                "Baseline JIT {}: pass --allow-analytical-fallback to accept analytical estimates",
-                bench.format_failure()
+                "Baseline JIT {reason}; pass --allow-analytical-fallback to accept analytical \
+                 estimates"
             );
         }
-        Err(err) if !allow_analytical_fallback => return Err(err),
-        Ok(_) | Err(_) => {
+        (AutotuneCandidateStatus::JitCompileFailed { reason }, _) if !allow_analytical_fallback => {
+            bail!("{reason}");
+        }
+        _ => {
             // Keep analytical baseline latency when fallback is explicitly allowed.
             report.baseline_latency_ns.max(0.1)
         }
@@ -1158,24 +1499,26 @@ where
     let k_count = top_k_empirically.max(1).min(report.candidates.len());
     let mut verified_count = 0usize;
     for cand in report.candidates.iter_mut().take(k_count) {
-        match runner(&cand.config) {
-            Ok(bench) if bench.numerics_verified => {
-                let measured_ns = bench.min_latency_ns.max(0.1);
+        let (status, min_ns) = measure_or_load_cached(
+            &mut db,
+            tuning_db_path,
+            &workload_hash,
+            target,
+            roofline,
+            &cand.config,
+            &mut runner,
+        )?;
+        match (status, min_ns) {
+            (AutotuneCandidateStatus::JitVerified, Some(min_latency)) => {
+                let measured_ns = min_latency.max(0.1);
                 cand.estimated_latency_ns = measured_ns;
                 cand.effective_gflops = flops / measured_ns;
                 cand.speedup_over_baseline = base_ns / measured_ns;
                 cand.status = AutotuneCandidateStatus::JitVerified;
                 verified_count += 1;
             }
-            Ok(bench) => {
-                cand.status = AutotuneCandidateStatus::JitNumericFailed {
-                    reason: bench.format_failure(),
-                };
-            }
-            Err(err) => {
-                cand.status = AutotuneCandidateStatus::JitCompileFailed {
-                    reason: err.to_string(),
-                };
+            (other_status, _) => {
+                cand.status = other_status;
             }
         }
     }
@@ -1263,16 +1606,24 @@ mod tests {
         let roofline = HardwareRoofline::default();
         let mut call_idx = 0usize;
 
-        let report = autotune_module_jit_with_runner(&module, &roofline, 3, false, |cfg| {
-            let idx = call_idx;
-            call_idx += 1;
-            match idx {
-                0 => Ok(fake_bench(cfg, 100.0, true, 0.0)), // baseline
-                1 => Err(anyhow!("rustc failed on candidate 1")),
-                2 => Ok(fake_bench(cfg, 20.0, false, 2.5e-2)),
-                _ => Ok(fake_bench(cfg, 25.0, true, 1e-6)),
-            }
-        })
+        let report = autotune_module_jit_with_runner(
+            &module,
+            &roofline,
+            3,
+            false,
+            CodegenTarget::Rust,
+            None,
+            |cfg| {
+                let idx = call_idx;
+                call_idx += 1;
+                match idx {
+                    0 => Ok(fake_bench(cfg, 100.0, true, 0.0)), // baseline
+                    1 => Err(anyhow!("rustc failed on candidate 1")),
+                    2 => Ok(fake_bench(cfg, 20.0, false, 2.5e-2)),
+                    _ => Ok(fake_bench(cfg, 25.0, true, 1e-6)),
+                }
+            },
+        )
         .expect("at least one candidate verified");
 
         assert_eq!(report.best.status, AutotuneCandidateStatus::JitVerified);
@@ -1326,15 +1677,23 @@ mod tests {
         let roofline = HardwareRoofline::default();
 
         let mut call_idx = 0usize;
-        let err = autotune_module_jit_with_runner(&module, &roofline, 2, false, |cfg| {
-            let idx = call_idx;
-            call_idx += 1;
-            match idx {
-                0 => Ok(fake_bench(cfg, 100.0, true, 0.0)),
-                1 => Err(anyhow!("compile failure")),
-                _ => Ok(fake_bench(cfg, 10.0, false, f32::INFINITY)),
-            }
-        })
+        let err = autotune_module_jit_with_runner(
+            &module,
+            &roofline,
+            2,
+            false,
+            CodegenTarget::Rust,
+            None,
+            |cfg| {
+                let idx = call_idx;
+                call_idx += 1;
+                match idx {
+                    0 => Ok(fake_bench(cfg, 100.0, true, 0.0)),
+                    1 => Err(anyhow!("compile failure")),
+                    _ => Ok(fake_bench(cfg, 10.0, false, f32::INFINITY)),
+                }
+            },
+        )
         .expect_err("all failed must return error");
         let msg = err.to_string();
         assert!(
@@ -1345,15 +1704,23 @@ mod tests {
         assert!(msg.contains("num-err"), "{msg}");
 
         let mut fb_idx = 0usize;
-        let fb_report = autotune_module_jit_with_runner(&module, &roofline, 2, true, |cfg| {
-            let idx = fb_idx;
-            fb_idx += 1;
-            match idx {
-                0 => Ok(fake_bench(cfg, 100.0, true, 0.0)),
-                1 => Err(anyhow!("compile failure")),
-                _ => Ok(fake_bench(cfg, 10.0, false, 0.5)),
-            }
-        })
+        let fb_report = autotune_module_jit_with_runner(
+            &module,
+            &roofline,
+            2,
+            true,
+            CodegenTarget::Rust,
+            None,
+            |cfg| {
+                let idx = fb_idx;
+                fb_idx += 1;
+                match idx {
+                    0 => Ok(fake_bench(cfg, 100.0, true, 0.0)),
+                    1 => Err(anyhow!("compile failure")),
+                    _ => Ok(fake_bench(cfg, 10.0, false, 0.5)),
+                }
+            },
+        )
         .expect("fallback should succeed");
         assert!(matches!(
             fb_report.candidates[0].status,
@@ -1637,5 +2004,242 @@ module @two_funcs {
         assert_eq!(bench.outputs, vec![4.5, 2.0]);
         assert_eq!(bench.atol, 1e-6);
         assert_eq!(bench.rtol, 1e-5);
+    }
+
+    fn temp_tuning_db_path(tag: &str) -> PathBuf {
+        let dir = create_secure_temp_dir(tag).expect("create secure temp dir");
+        dir.join("tuning_records.jsonl")
+    }
+
+    #[test]
+    fn test_tuning_db_roundtrip_best_selection_and_malformed_rejection() {
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let clean_hash = compute_workload_hash(&module);
+
+        // Stamping schedule attributes must not change compute_workload_hash.
+        let mut stamped = module.clone();
+        let tiled_cfg = TargetConfig {
+            tile_m: 16,
+            tile_n: 16,
+            tile_k: 16,
+            loop_order: GemmLoopOrder::Mkn,
+            vectorize: true,
+            ..TargetConfig::default()
+        };
+        apply_schedule_to_module(&mut stamped, &tiled_cfg);
+        assert_eq!(clean_hash, compute_workload_hash(&stamped));
+
+        let db_path = temp_tuning_db_path("castforge_tdb_rt");
+        let slow_cfg = TargetConfig::default();
+        let fast_cfg = TargetConfig {
+            loop_order: GemmLoopOrder::Mkn,
+            vectorize: true,
+            ..TargetConfig::default()
+        };
+        let failed_cfg = TargetConfig {
+            loop_order: GemmLoopOrder::Nkm,
+            ..TargetConfig::default()
+        };
+        let records = [
+            TuningRecord {
+                schema_version: TUNING_RECORD_SCHEMA_VERSION,
+                workload_hash: clean_hash.clone(),
+                target: CodegenTarget::Rust,
+                roofline: HardwareRoofline::default(),
+                config: slow_cfg,
+                min_latency_ns: Some(90.0),
+                avg_latency_ns: Some(95.0),
+                status: AutotuneCandidateStatus::JitVerified,
+                recorded_at_unix_s: 1_700_000_001,
+            },
+            TuningRecord {
+                schema_version: TUNING_RECORD_SCHEMA_VERSION,
+                workload_hash: clean_hash.clone(),
+                target: CodegenTarget::Rust,
+                roofline: HardwareRoofline::default(),
+                config: failed_cfg,
+                min_latency_ns: Some(1.0),
+                avg_latency_ns: Some(1.0),
+                status: AutotuneCandidateStatus::JitNumericFailed {
+                    reason: "bad numerics".to_string(),
+                },
+                recorded_at_unix_s: 1_700_000_002,
+            },
+            TuningRecord {
+                schema_version: TUNING_RECORD_SCHEMA_VERSION,
+                workload_hash: clean_hash.clone(),
+                target: CodegenTarget::Rust,
+                roofline: HardwareRoofline::default(),
+                config: fast_cfg,
+                min_latency_ns: Some(25.0),
+                avg_latency_ns: Some(28.0),
+                status: AutotuneCandidateStatus::JitVerified,
+                recorded_at_unix_s: 1_700_000_003,
+            },
+            TuningRecord {
+                schema_version: TUNING_RECORD_SCHEMA_VERSION,
+                workload_hash: clean_hash.clone(),
+                target: CodegenTarget::C,
+                roofline: HardwareRoofline::default(),
+                config: tiled_cfg,
+                min_latency_ns: Some(10.0),
+                avg_latency_ns: Some(12.0),
+                status: AutotuneCandidateStatus::JitVerified,
+                recorded_at_unix_s: 1_700_000_004,
+            },
+        ];
+        for rec in &records {
+            TuningDatabase::append_record_to_path(&db_path, rec).expect("append record");
+        }
+
+        let loaded = TuningDatabase::load_from_path(&db_path).expect("load db");
+        assert_eq!(loaded.records().len(), 4);
+        assert_eq!(
+            loaded
+                .lookup_best_verified_for_module(&module, CodegenTarget::Rust)
+                .expect("best rust"),
+            fast_cfg
+        );
+        assert_eq!(
+            loaded
+                .lookup_best_verified_for_module(&module, CodegenTarget::C)
+                .expect("best c"),
+            tiled_cfg
+        );
+        let miss = loaded
+            .lookup_best_verified_for_module(&module, CodegenTarget::Wgsl)
+            .expect_err("wgsl miss");
+        let miss_msg = miss.to_string();
+        assert!(miss_msg.contains(&clean_hash), "{miss_msg}");
+        assert!(miss_msg.contains("wgsl"), "{miss_msg}");
+
+        // Malformed line produces a 1-based line-numbered error.
+        let valid_line = serde_json::to_string(&records[0]).expect("serialize");
+        let bad_jsonl = format!("{valid_line}\n{{not-valid-json\n");
+        let err = TuningDatabase::parse_jsonl(&bad_jsonl, "broken.jsonl")
+            .expect_err("malformed line must fail");
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("broken.jsonl"), "{err_msg}");
+        assert!(err_msg.contains("line 2"), "{err_msg}");
+
+        // Unsupported schema_version is rejected with line number.
+        let mut bad_ver = records[0].clone();
+        bad_ver.schema_version = 99;
+        let bad_ver_line = serde_json::to_string(&bad_ver).expect("serialize bad ver");
+        let err_ver = TuningDatabase::parse_jsonl(&bad_ver_line, "ver.jsonl")
+            .expect_err("unsupported schema_version must fail");
+        assert!(err_ver.to_string().contains("line 1"));
+        assert!(err_ver.to_string().contains("schema_version 99"));
+
+        if let Some(parent) = db_path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn test_autotune_jit_tuning_db_resume_and_top_k_expansion() {
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let roofline = HardwareRoofline::default();
+        let db_path = temp_tuning_db_path("castforge_tdb_resume");
+
+        // Run 1: top_k = 2 -> benchmarks baseline + 2 candidates (3 runner calls).
+        let mut run1_calls = 0usize;
+        let report1 = autotune_module_jit_with_runner(
+            &module,
+            &roofline,
+            2,
+            false,
+            CodegenTarget::C,
+            Some(&db_path),
+            |cfg| {
+                let idx = run1_calls;
+                run1_calls += 1;
+                let lat = match idx {
+                    0 => 100.0, // baseline
+                    1 => 40.0,
+                    _ => 20.0,
+                };
+                Ok(JitBenchmarkResult {
+                    target: CodegenTarget::C,
+                    ..fake_bench(cfg, lat, true, 1e-6)
+                })
+            },
+        )
+        .expect("run1 succeeds");
+        assert_eq!(run1_calls, 3);
+        let db_after_run1 = TuningDatabase::load_from_path(&db_path).expect("load after run1");
+        assert_eq!(db_after_run1.records().len(), 3);
+
+        // Run 2: same top_k = 2 -> 0 runner calls, identical ranked report.
+        let mut run2_calls = 0usize;
+        let report2 = autotune_module_jit_with_runner(
+            &module,
+            &roofline,
+            2,
+            false,
+            CodegenTarget::C,
+            Some(&db_path),
+            |_cfg| {
+                run2_calls += 1;
+                bail!("runner must not be invoked on full cache hit")
+            },
+        )
+        .expect("run2 succeeds from cache");
+        assert_eq!(run2_calls, 0);
+        assert_eq!(report1.baseline_latency_ns, report2.baseline_latency_ns);
+        assert_eq!(report1.best.config, report2.best.config);
+        assert_eq!(
+            report1.best.estimated_latency_ns,
+            report2.best.estimated_latency_ns
+        );
+
+        // Run 3: larger top_k = 4 -> benchmarks only the 2 newly added candidates.
+        let mut run3_calls = 0usize;
+        let report3 = autotune_module_jit_with_runner(
+            &module,
+            &roofline,
+            4,
+            false,
+            CodegenTarget::C,
+            Some(&db_path),
+            |cfg| {
+                run3_calls += 1;
+                let lat = if run3_calls == 1 { 15.0 } else { 50.0 };
+                Ok(JitBenchmarkResult {
+                    target: CodegenTarget::C,
+                    ..fake_bench(cfg, lat, true, 1e-6)
+                })
+            },
+        )
+        .expect("run3 succeeds");
+        assert_eq!(run3_calls, 2);
+        assert_eq!(report3.best.estimated_latency_ns, 15.0);
+        let db_after_run3 = TuningDatabase::load_from_path(&db_path).expect("load after run3");
+        assert_eq!(db_after_run3.records().len(), 5);
+
+        // AutotuneScheduleTranslator loads the best C schedule from the DB.
+        let mut translator = AutotuneScheduleTranslator {
+            roofline,
+            tuning_records: Some(db_path.clone()),
+            target: Some(CodegenTarget::C),
+        };
+        use crate::ir::Translator;
+        let out = translator
+            .translate(crate::ir::Payload::from_ir(module))
+            .expect("translator lookup");
+        let stamped_mod = out.into_ir().expect("ir payload");
+        let expected_order = report3.best.config.loop_order.as_str();
+        let has_order = stamped_mod.live_ops().into_iter().any(|op_id| {
+            stamped_mod.ops[op_id]
+                .attributes
+                .get("loop_order")
+                .and_then(|a| a.as_str())
+                == Some(expected_order)
+        });
+        assert!(has_order, "expected stamped loop_order={expected_order}");
+
+        if let Some(parent) = db_path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
     }
 }

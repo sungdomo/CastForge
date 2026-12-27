@@ -373,8 +373,16 @@ pub fn build_translator_chain_with_weights(
             "autotune-schedule" => {
                 let mut p = OptionParser::new(&name, &opts);
                 let roofline = parse_roofline_opts(&mut p)?;
+                let tuning_records = p
+                    .string_opt(&["tuning_records", "tuning-records", "records"])
+                    .map(PathBuf::from);
+                let target = p.parse_opt(&["target"], parse_codegen_target_strict)?;
                 p.finish()?;
-                chain.push(Box::new(AutotuneScheduleTranslator { roofline }));
+                chain.push(Box::new(AutotuneScheduleTranslator {
+                    roofline,
+                    tuning_records,
+                    target,
+                }));
                 last_out = "ir";
             }
             "roofline-report" => {
@@ -973,5 +981,95 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tuning_db_cli_flags_and_autotune_schedule_chain_opts() {
+        let cli_auto = Cli::try_parse_from([
+            "castforge",
+            "autotune",
+            "model.mlir",
+            "--bench-jit",
+            "--target",
+            "c",
+            "--tuning-db",
+            "records.jsonl",
+        ])
+        .expect("autotune tuning-db flags parse");
+        if let Commands::Autotune {
+            bench_jit,
+            target,
+            tuning_db,
+            ..
+        } = cli_auto.command
+        {
+            assert!(bench_jit);
+            assert_eq!(target, "c");
+            assert_eq!(tuning_db, Some(PathBuf::from("records.jsonl")));
+        } else {
+            panic!("expected Commands::Autotune");
+        }
+
+        let cli_cg = Cli::try_parse_from([
+            "castforge",
+            "codegen",
+            "model.mlir",
+            "--target",
+            "rust",
+            "--tuning-records",
+            "records.jsonl",
+            "--loop-order",
+            "nkm",
+        ])
+        .expect("codegen tuning-records flags parse");
+        if let Commands::Codegen {
+            tuning_records,
+            loop_order,
+            ..
+        } = cli_cg.command
+        {
+            assert_eq!(tuning_records, Some(PathBuf::from("records.jsonl")));
+            assert_eq!(loop_order.as_deref(), Some("nkm"));
+        } else {
+            panic!("expected Commands::Codegen");
+        }
+
+        let cli_bench = Cli::try_parse_from([
+            "castforge",
+            "bench",
+            "model.mlir",
+            "--target",
+            "c",
+            "--tuning-records",
+            "records.jsonl",
+        ])
+        .expect("bench tuning-records flags parse");
+        if let Commands::Bench {
+            target,
+            tuning_records,
+            ..
+        } = cli_bench.command
+        {
+            assert_eq!(target, "c");
+            assert_eq!(tuning_records, Some(PathBuf::from("records.jsonl")));
+        } else {
+            panic!("expected Commands::Bench");
+        }
+
+        let reg = PassRegistry::with_builtin_passes();
+        assert!(
+            build_translator_chain(
+                &reg,
+                "autotune-schedule(tuning_records=records.jsonl,target=rust) | codegen-rust",
+            )
+            .is_ok()
+        );
+        assert!(
+            build_translator_chain(
+                &reg,
+                "autotune-schedule(tuning_records=records.jsonl,target=bogus) | codegen-rust",
+            )
+            .is_err()
+        );
     }
 }
