@@ -7,8 +7,9 @@ use crate::codegen::targets::loop_emit::{
 };
 use crate::codegen::{
     FusedAttentionParams, FusedGatedMlpParams, LoopDType, LoopModule, MemoryPlan, QMatmulParams,
-    format_rust_f32, fused_attention_params, fused_gated_mlp_params, parse_fused_loop_chain_steps,
-    qmatmul_params, resolve_fused_loop_args, tensor_len, tensor_shape_dims, write_rust_f32,
+    format_rust_f32, fused_attention_params, fused_gated_mlp_params, norm_params,
+    parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args, tensor_len,
+    write_rust_f32,
 };
 use crate::ir::{Module, ValueId};
 use anyhow::Result;
@@ -35,7 +36,7 @@ pub(super) fn emit_rust_fused_attention(
         d_v,
         scale,
         k_idx: k_idx_str,
-    } = fused_attention_params(module, op, q_id, v_id);
+    } = fused_attention_params(module, op, q_id, v_id, None);
     let q_idx = r_idx(
         module,
         plan,
@@ -171,7 +172,7 @@ pub(super) fn emit_rust_qmatmul(
         zp,
         b_idx,
         epilogue,
-    } = qmatmul_params(module, op, inputs[0], inputs[1]);
+    } = qmatmul_params(module, op, inputs[0], inputs[1], false);
     let a = r_idx(
         module,
         plan,
@@ -256,17 +257,7 @@ pub(super) fn emit_rust_residual_rmsnorm(
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
-    let dims = module.values[res_val]
-        .ty
-        .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, res_len]);
-    let cols = *dims.last().unwrap_or(&res_len).max(&1);
-    let rows = (res_len / cols).max(1);
-    let eps = match op.attributes.get("eps") {
-        Some(crate::ir::Attribute::Float(f)) => *f as f32,
-        _ => 1e-5_f32,
-    };
+    let (rows, cols, eps) = norm_params(module, op, res_val, res_len);
     let idx_s = format!("r * {cols} + c");
     let x = r_idx(module, plan, inputs[0], &idx_s, names, counter);
     let res_in = r_idx(module, plan, inputs[1], &idx_s, names, counter);
@@ -313,17 +304,7 @@ pub(super) fn emit_rust_layernorm(
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
-    let dims = module.values[res_val]
-        .ty
-        .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, res_len]);
-    let cols = *dims.last().unwrap_or(&res_len).max(&1);
-    let rows = (res_len / cols).max(1);
-    let eps = match op.attributes.get("eps") {
-        Some(crate::ir::Attribute::Float(f)) => *f as f32,
-        _ => 1e-5_f32,
-    };
+    let (rows, cols, eps) = norm_params(module, op, res_val, res_len);
     let idx_s = format!("r * {cols} + c");
     let x = r_idx(module, plan, inputs[0], &idx_s, names, counter);
     let dst = r_idx(module, plan, res_val, &idx_s, names, counter);
@@ -389,7 +370,7 @@ pub(super) fn emit_rust_gated_mlp(
         activation: act,
         w_gate_idx,
         w_up_idx,
-    } = fused_gated_mlp_params(module, op, x_id, w_id);
+    } = fused_gated_mlp_params(module, op, x_id, w_id, false);
     let _ = res_len;
     let a = r_idx(module, plan, x_id, &format!("m * {k} + k"), names, counter);
     let wg = r_idx(module, plan, w_id, &w_gate_idx, names, counter);

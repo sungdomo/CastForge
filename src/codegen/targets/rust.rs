@@ -11,10 +11,10 @@ use crate::codegen::{
     broadcast_in_dim_index_expr, build_function_memory_plan, build_memory_plan,
     collect_module_profiled_ops, compute_strides, concatenate_plan, conv2d_params,
     dot_general_plan, estimate_module_output_capacity, format_rust_f32, im2col_params,
-    is_profiled_codegen_op, matmul_dims_ex, packed_rhs_index_expr, parse_matmul_epilogue,
-    reduce_non_trailing_index_expr, reverse_index_expr, sanitize_ident, scatter_update_kind,
-    slice_plan, tensor_len, tensor_shape_dims, transpose_nd_index_expr, value_ident,
-    write_rust_f32,
+    is_profiled_codegen_op, matmul_dims_ex, norm_params, packed_rhs_index_expr,
+    parse_matmul_epilogue, reduce_non_trailing_index_expr, reverse_index_expr, rowwise_shape,
+    sanitize_ident, scatter_update_kind, slice_plan, tensor_len, tensor_shape_dims,
+    transpose_nd_index_expr, value_ident, write_rust_f32,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -39,13 +39,7 @@ fn emit_rust_rowwise_softmax(
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
-    let dims = module.values[res_val]
-        .ty
-        .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, res_len]);
-    let cols = *dims.last().unwrap_or(&res_len).max(&1);
-    let rows = (res_len / cols).max(1);
+    let (rows, cols) = rowwise_shape(module, res_val, res_len);
     let src0 = r_idx(module, plan, input, &format!("r * {cols}"), names, counter);
     let src = r_idx(
         module,
@@ -1494,17 +1488,7 @@ fn emit_rust_hlo_op(
                     module, plan, inputs[0], res_val, res_len, false, names, counter, out,
                 )?;
             } else if name == "castforge.fused_rmsnorm" && !inputs.is_empty() {
-                let dims = module.values[res_val]
-                    .ty
-                    .as_tensor()
-                    .map(tensor_shape_dims)
-                    .unwrap_or_else(|| vec![1, res_len]);
-                let cols = *dims.last().unwrap_or(&res_len).max(&1);
-                let rows = (res_len / cols).max(1);
-                let eps = match op.attributes.get("eps") {
-                    Some(Attribute::Float(f)) => *f as f32,
-                    _ => 1e-5_f32,
-                };
+                let (rows, cols, eps) = norm_params(module, op, res_val, res_len);
                 let src = r_idx(
                     module,
                     plan,

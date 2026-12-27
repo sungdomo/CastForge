@@ -11,9 +11,9 @@ use crate::codegen::targets::loop_emit::{
 use crate::codegen::{
     CodegenTarget, FusedAttentionParams, FusedGatedMlpParams, LoopDType, QMatmulParams, SimdIsa,
     TargetConfig, create_secure_temp_dir, format_c_f32, fused_attention_params,
-    fused_gated_mlp_params, generate_code_with_config, lower_to_loop_ir,
+    fused_gated_mlp_params, generate_code_with_config, lower_to_loop_ir, norm_params,
     parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args,
-    run_command_with_timeout, sanitize_ident, tensor_len, tensor_shape_dims, value_ident,
+    run_command_with_timeout, sanitize_ident, tensor_len, value_ident,
 };
 use crate::ir::{LoopModule, Module, Payload, Translator, ValueId};
 use anyhow::{Context, Result, bail};
@@ -46,7 +46,7 @@ pub(super) fn emit_c_fused_attention(
         d_v,
         scale,
         k_idx,
-    } = fused_attention_params(module, op, q_id, v_id);
+    } = fused_attention_params(module, op, q_id, v_id, None);
     let mask_info = op.operands.get(3).map(|&mask_id| {
         let m_ident = value_ident(module, mask_id, names, counter);
         let m_len = tensor_len(module, mask_id).max(1);
@@ -162,7 +162,7 @@ pub(super) fn emit_c_qmatmul(
         zp,
         b_idx,
         epilogue,
-    } = qmatmul_params(module, op, inputs[0], inputs[1]);
+    } = qmatmul_params(module, op, inputs[0], inputs[1], false);
     let a = value_ident(module, inputs[0], names, counter);
     let w_q = value_ident(module, inputs[1], names, counter);
     let sc_s = format_c_f32(scale);
@@ -240,17 +240,7 @@ pub(super) fn emit_c_residual_rmsnorm(
 ) -> Result<()> {
     let x = value_ident(module, inputs[0], names, counter);
     let res_in = value_ident(module, inputs[1], names, counter);
-    let dims = module.values[inputs[0]]
-        .ty
-        .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, res_len]);
-    let cols = *dims.last().unwrap_or(&res_len).max(&1);
-    let rows = (res_len / cols).max(1);
-    let eps = match op.attributes.get("eps") {
-        Some(crate::ir::Attribute::Float(f)) => *f as f32,
-        _ => 1e-5_f32,
-    };
+    let (rows, cols, eps) = norm_params(module, op, inputs[0], res_len);
     writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;
     writeln!(out, "        float sq = 0.0f;")?;
     writeln!(out, "        for (int c = 0; c < {cols}; ++c) {{")?;
@@ -301,17 +291,7 @@ pub(super) fn emit_c_layernorm(
     out: &mut String,
 ) -> Result<()> {
     let x = value_ident(module, inputs[0], names, counter);
-    let dims = module.values[inputs[0]]
-        .ty
-        .as_tensor()
-        .map(tensor_shape_dims)
-        .unwrap_or_else(|| vec![1, res_len]);
-    let cols = *dims.last().unwrap_or(&res_len).max(&1);
-    let rows = (res_len / cols).max(1);
-    let eps = match op.attributes.get("eps") {
-        Some(crate::ir::Attribute::Float(f)) => *f as f32,
-        _ => 1e-5_f32,
-    };
+    let (rows, cols, eps) = norm_params(module, op, inputs[0], res_len);
     writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;
     writeln!(out, "        float sum = 0.0f;")?;
     writeln!(
@@ -375,7 +355,7 @@ pub(super) fn emit_c_gated_mlp(
         activation: act,
         w_gate_idx: wg_idx,
         w_up_idx: wu_idx,
-    } = fused_gated_mlp_params(module, op, x_id, w_id);
+    } = fused_gated_mlp_params(module, op, x_id, w_id, false);
     let a = value_ident(module, x_id, names, counter);
     let w = value_ident(module, w_id, names, counter);
     writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
