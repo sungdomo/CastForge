@@ -586,12 +586,8 @@ pub(crate) struct ConcatenateInput {
 /// Lowering plan for `StableHloOp::Concatenate` shared across C, Rust, and WGSL backends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConcatenatePlan {
-    #[allow(dead_code)]
-    pub(crate) dim: usize,
     pub(crate) outer: usize,
     pub(crate) out_cat_stride: usize,
-    #[allow(dead_code)]
-    pub(crate) inner: usize,
     pub(crate) inputs: Vec<ConcatenateInput>,
 }
 
@@ -622,10 +618,8 @@ pub(crate) fn concatenate_plan(
         cat_offset += chunk;
     }
     ConcatenatePlan {
-        dim,
         outer,
         out_cat_stride,
-        inner,
         inputs: plan_inputs,
     }
 }
@@ -1065,10 +1059,8 @@ mod tests {
         assert_eq!(
             plan,
             ConcatenatePlan {
-                dim: 1,
                 outer: 2,
                 out_cat_stride: 36,
-                inner: 4,
                 inputs: vec![
                     ConcatenateInput {
                         value: a,
