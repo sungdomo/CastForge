@@ -2600,3 +2600,163 @@ fn test_cli_inspect_single_file_safetensors_is_lazy() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_bench_func_inputs_input_file_tolerances_and_mismatch_details() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let multi_func_mlir = r#"
+module @bench_cli {
+  func.func @first(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %y = stablehlo.negate %x : tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+  func.func @div_fn(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %q = stablehlo.divide %a, %b : tensor<4xf32>
+    func.return %q : tensor<4xf32>
+  }
+}
+"#;
+
+    // 1. --func + --inputs + --tolerance/--atol/--rtol + --json
+    let ok_out = run_cli(
+        &[
+            "bench",
+            "-",
+            "--target",
+            "rust",
+            "--func",
+            "div_fn",
+            "--inputs",
+            "1.0,-1.0,6.0,-8.0;0.0,0.0,2.0,4.0",
+            "--tolerance",
+            "1e-5",
+            "--atol",
+            "1e-6",
+            "--rtol",
+            "1e-5",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--json",
+        ],
+        Some(multi_func_mlir),
+    );
+    assert!(
+        ok_out.status.success(),
+        "bench --func --inputs failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&ok_out.stdout).expect("parse bench json");
+    assert_eq!(ok_json["numerics_verified"], true);
+    assert!((ok_json["atol"].as_f64().expect("atol") - 1e-6).abs() < 1e-9);
+    assert!((ok_json["rtol"].as_f64().expect("rtol") - 1e-5).abs() < 1e-9);
+    assert_eq!(ok_json["outputs"][2], 3.0);
+    assert_eq!(ok_json["outputs"][3], -2.0);
+
+    // 2. --input-file using a safetensors file
+    let inp_path = unique_tmp_path("bench_inputs", "safetensors");
+    let mut store = TensorStore::new();
+    store.insert(TensorEntry::from_f32(
+        "a",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![10.0, 20.0, 30.0, 40.0],
+    ));
+    store.insert(TensorEntry::from_f32(
+        "b",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![2.0, 4.0, 5.0, 8.0],
+    ));
+    store
+        .save_safetensors_file(&inp_path)
+        .expect("save safetensors inputs");
+
+    let file_out = run_cli(
+        &[
+            "bench",
+            "-",
+            "--target",
+            "c",
+            "--func",
+            "div_fn",
+            "--input-file",
+            inp_path.to_str().expect("input path utf8"),
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--json",
+        ],
+        Some(multi_func_mlir),
+    );
+    let _ = fs::remove_file(&inp_path);
+    assert!(
+        file_out.status.success(),
+        "bench --input-file failed: {}",
+        String::from_utf8_lossy(&file_out.stderr)
+    );
+    let file_json: serde_json::Value =
+        serde_json::from_slice(&file_out.stdout).expect("parse bench file json");
+    assert_eq!(file_json["numerics_verified"], true);
+    assert_eq!(
+        file_json["outputs"],
+        serde_json::json!([5.0, 5.0, 6.0, 5.0])
+    );
+
+    // 3. Failure diagnostic prints structured mismatch details (output/element/NaN)
+    let fail_out = run_cli(
+        &[
+            "bench",
+            "-",
+            "--target",
+            "rust",
+            "--func",
+            "div_fn",
+            "--inputs",
+            "1.0,-1.0,0.0,6.0;0.0,0.0,0.0,2.0",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+        ],
+        Some(multi_func_mlir),
+    );
+    assert!(
+        !fail_out.status.success(),
+        "bench on 0.0/0.0 NaN should fail numeric verification"
+    );
+    let fail_stdout = String::from_utf8_lossy(&fail_out.stdout);
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(fail_stdout.contains("Mismatch Detail:"), "{fail_stdout}");
+    assert!(fail_stdout.contains("output[0][2]"), "{fail_stdout}");
+    assert!(fail_stdout.contains("NaN"), "{fail_stdout}");
+    assert!(fail_stderr.contains("output[0][2]"), "{fail_stderr}");
+    assert!(
+        fail_stderr.contains("non-finite NaN mismatch"),
+        "{fail_stderr}"
+    );
+
+    // 4. Multi-output function is rejected before compilation
+    let multi_out_mlir = r#"
+module @multi_out {
+  func.func @forward(%x: tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>) {
+    %a = stablehlo.negate %x : tensor<2xf32>
+    %b = stablehlo.abs %x : tensor<2xf32>
+    func.return %a, %b : tensor<2xf32>, tensor<2xf32>
+  }
+}
+"#;
+    let multi_err = run_cli(&["bench", "-", "--target", "rust"], Some(multi_out_mlir));
+    assert!(!multi_err.status.success());
+    let multi_stderr = String::from_utf8_lossy(&multi_err.stderr);
+    assert!(
+        multi_stderr.contains("single-output functions only"),
+        "{multi_stderr}"
+    );
+    assert!(
+        multi_stderr.contains("returns 2 value(s)"),
+        "{multi_stderr}"
+    );
+}

@@ -23,8 +23,9 @@ pub use crate::passes::loops::{
 };
 pub use autotune::{
     AutotuneCandidate, AutotuneCandidateStatus, AutotuneReport, AutotuneScheduleTranslator,
-    JitBenchmarkResult, apply_schedule_to_module, autotune_module, autotune_module_jit,
-    autotune_module_jit_with_fallback, jit_execute_and_benchmark,
+    JitBenchmarkOptions, JitBenchmarkResult, apply_schedule_to_module, autotune_module,
+    autotune_module_jit, autotune_module_jit_with_fallback, jit_execute_and_benchmark,
+    jit_execute_and_benchmark_with_options,
 };
 pub use backend::{
     BackendRegistry, C99Backend, CodegenBackend, CompilationCache, CudaBackend,

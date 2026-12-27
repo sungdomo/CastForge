@@ -11,12 +11,12 @@ use crate::cli::{
     read_input_text, split_input_chunks,
 };
 use crate::codegen::{
-    CodegenTarget, GemmLoopOrder, HardwareRoofline, ModuleCostReport, OptimizeLoopIrPass,
-    TargetConfig, analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
-    autotune_module_jit_with_fallback, build_memory_plan, compare_output_tensors_with_tol,
-    compile_shared_lib, emit_c_header, evaluate_function, evaluate_module,
-    generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark,
-    lower_to_loop_ir, tensor_len,
+    CodegenTarget, GemmLoopOrder, HardwareRoofline, JitBenchmarkOptions, ModuleCostReport,
+    OptimizeLoopIrPass, TargetConfig, analyze_module_cost_with_roofline, apply_schedule_to_module,
+    autotune_module, autotune_module_jit_with_fallback, build_memory_plan,
+    compare_output_tensors_with_tol, compile_shared_lib, emit_c_header, evaluate_function,
+    evaluate_module, generate_code_with_config, generate_synthetic_inputs,
+    jit_execute_and_benchmark_with_options, lower_to_loop_ir, tensor_len,
 };
 use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
@@ -594,6 +594,12 @@ pub fn run() -> Result<()> {
             target,
             passes,
             weights,
+            func,
+            inputs: raw_inputs,
+            input_files,
+            tolerance,
+            atol,
+            rtol,
             arch,
             autotune,
             warmup,
@@ -601,6 +607,7 @@ pub fn run() -> Result<()> {
             json,
             output,
         } => {
+            let (atol_val, rtol_val) = resolve_tolerances(Some(tolerance), atol, rtol)?;
             let src = read_input_text(input.as_ref())?;
             let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
@@ -609,6 +616,9 @@ pub fn run() -> Result<()> {
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
+            let fn_id = resolve_target_func(&module, func.as_deref())?;
+            let resolved_inputs =
+                resolve_eval_inputs(&module, Some(fn_id), raw_inputs.as_deref(), &input_files)?;
             let tgt = match parse_codegen_target_strict(&target)? {
                 CodegenTarget::Rust => CodegenTarget::Rust,
                 CodegenTarget::C => CodegenTarget::C,
@@ -635,15 +645,24 @@ pub fn run() -> Result<()> {
                     cfg.simd_width = simd_w_base;
                 }
             }
-            let bench = jit_execute_and_benchmark(&module, tgt, &cfg, warmup, iters)?;
+            let opts = JitBenchmarkOptions {
+                func: Some(fn_id),
+                inputs: Some(resolved_inputs),
+                warmup,
+                iterations: iters,
+                atol: atol_val,
+                rtol: rtol_val,
+            };
+            let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &opts)?;
             let text = if json {
                 format!("{}\n", serde_json::to_string_pretty(&bench)?)
             } else {
-                format!(
+                let mut out = format!(
                     "=== CastForge Native JIT Benchmark ({:?}) ===\n\
                      Iterations: {} (Warmup: {})\n\
                      Min Latency: {:.2} ns | Avg Latency: {:.2} ns\n\
-                     Numerics Verified: {} (max_abs_diff = {:.6e})\n",
+                     Numerics Verified: {} (max_abs_diff = {:.6e}, max_rel_diff = {:.6e}, \
+                     atol = {:.2e}, rtol = {:.2e})\n",
                     bench.target,
                     bench.iterations,
                     warmup,
@@ -654,15 +673,19 @@ pub fn run() -> Result<()> {
                     } else {
                         "FAILED"
                     },
-                    bench.max_abs_diff
-                )
+                    bench.max_abs_diff,
+                    bench.max_rel_diff,
+                    bench.atol,
+                    bench.rtol
+                );
+                if !bench.numerics_verified {
+                    out.push_str(&format!("Mismatch Detail: {}\n", bench.format_failure()));
+                }
+                out
             };
             write_text_output(output.as_ref(), &text)?;
             if !bench.numerics_verified {
-                anyhow::bail!(
-                    "JIT benchmark numerical check failed: max_abs_diff {:.6e}",
-                    bench.max_abs_diff
-                );
+                anyhow::bail!("JIT benchmark {}", bench.format_failure());
             }
         }
 
