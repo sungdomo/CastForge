@@ -113,6 +113,52 @@ impl TensorEntry {
         }
     }
 
+    /// Returns the actual storage byte length of this tensor according to its backing.
+    pub fn storage_bytes(&self) -> usize {
+        match &self.backing {
+            TensorBacking::QuantizedBlocks { storage, .. } => match storage {
+                GgmlBlockStorage::InMemory(bytes) => bytes.len(),
+                GgmlBlockStorage::ExternalFile { length, .. } => {
+                    usize::try_from(*length).unwrap_or(usize::MAX)
+                }
+            },
+            TensorBacking::QuantizedI8 { data, .. } => data.len(),
+            TensorBacking::ExternalFile { length, .. } => {
+                usize::try_from(*length).unwrap_or(usize::MAX)
+            }
+            TensorBacking::InMemory(bytes) => bytes.len(),
+            TensorBacking::F32Data(vals) => vals.len().saturating_mul(std::mem::size_of::<f32>()),
+            TensorBacking::SplatF32(_) | TensorBacking::Symbolic => {
+                let elems = self.ty.num_elements().unwrap_or(1).max(1) as u64;
+                usize::try_from(
+                    elems
+                        .saturating_mul(self.ty.dtype.bit_width() as u64)
+                        .div_ceil(8),
+                )
+                .unwrap_or(usize::MAX)
+            }
+        }
+    }
+
+    /// Returns a human-readable storage dtype label reflecting the tensor's actual backing
+    /// encoding (e.g., `"Q4_K"` for block-quantized GGML weights instead of logical `"f32"`).
+    pub fn storage_dtype_label(&self) -> String {
+        match &self.backing {
+            TensorBacking::QuantizedBlocks { ggml_type, .. } => format!("{ggml_type:?}"),
+            TensorBacking::QuantizedI8 { .. }
+                if !matches!(self.ty.dtype, DType::I8 | DType::QuantUniform { .. }) =>
+            {
+                "i8".to_string()
+            }
+            TensorBacking::QuantizedI8 { .. }
+            | TensorBacking::InMemory(_)
+            | TensorBacking::F32Data(_)
+            | TensorBacking::SplatF32(_)
+            | TensorBacking::ExternalFile { .. }
+            | TensorBacking::Symbolic => self.ty.dtype.to_string(),
+        }
+    }
+
     /// Decode this tensor entry into a flat `Vec<f32>` according to its backing and dtype.
     pub fn to_f32_vec(&self) -> Result<Vec<f32>, std::io::Error> {
         use std::io;
@@ -3500,5 +3546,118 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tensor_entry_storage_helpers_cover_all_backings() {
+        let q4_ty = TensorType::new(vec![Dim::Static(1), Dim::Static(256)], DType::F32);
+        let q4_mem = TensorEntry {
+            name: "q4_mem".to_string(),
+            ty: q4_ty.clone(),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: crate::GgmlType::Q4_K,
+                storage: GgmlBlockStorage::InMemory(vec![0u8; 144]),
+            },
+        };
+        assert_eq!(q4_mem.storage_bytes(), 144);
+        assert_eq!(q4_mem.storage_dtype_label(), "Q4_K");
+
+        let q4_ext = TensorEntry {
+            name: "q4_ext".to_string(),
+            ty: q4_ty,
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: crate::GgmlType::Q4_K,
+                storage: GgmlBlockStorage::ExternalFile {
+                    path: PathBuf::from("model.gguf"),
+                    offset: 64,
+                    length: 144,
+                },
+            },
+        };
+        assert_eq!(q4_ext.storage_bytes(), 144);
+        assert_eq!(q4_ext.storage_dtype_label(), "Q4_K");
+
+        let qi8 = TensorEntry {
+            name: "qi8".to_string(),
+            ty: TensorType::new(vec![Dim::Static(8)], DType::I8),
+            backing: TensorBacking::QuantizedI8 {
+                data: vec![1i8; 8],
+                scale: 0.25,
+                zero_point: 0,
+            },
+        };
+        assert_eq!(qi8.storage_bytes(), 8);
+        assert_eq!(qi8.storage_dtype_label(), "i8");
+
+        let ext_f16 = TensorEntry {
+            name: "ext_f16".to_string(),
+            ty: TensorType::new(vec![Dim::Static(4)], DType::F16),
+            backing: TensorBacking::ExternalFile {
+                path: PathBuf::from("weights.safetensors"),
+                offset: 128,
+                length: 8,
+            },
+        };
+        assert_eq!(ext_f16.storage_bytes(), 8);
+        assert_eq!(ext_f16.storage_dtype_label(), "f16");
+
+        let f32_entry = TensorEntry::from_f32(
+            "f32_w",
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        );
+        assert_eq!(f32_entry.storage_bytes(), 16);
+        assert_eq!(f32_entry.storage_dtype_label(), "f32");
+
+        let splat_entry = TensorEntry::from_splat_f32(
+            "splat_w",
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            1.0,
+        );
+        assert_eq!(splat_entry.storage_bytes(), 16);
+        assert_eq!(splat_entry.storage_dtype_label(), "f32");
+    }
+
+    #[test]
+    fn load_safetensors_path_indexes_single_and_sharded_files() {
+        let dir =
+            std::env::temp_dir().join(format!("castforge_auto_lazy_st_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let single_path = dir.join("single.safetensors");
+        let mut src = TensorStore::new();
+        src.insert(TensorEntry::from_f32(
+            "w0",
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+        src.save_safetensors_file(&single_path)
+            .expect("save single safetensors");
+
+        let mut single_store = TensorStore::new();
+        let count = single_store
+            .load_safetensors_path(&single_path)
+            .expect("auto lazy single");
+        assert_eq!(count, 1);
+        assert_eq!(single_store.materialized_bytes(), 0);
+        assert!(matches!(
+            single_store.get("w0").map(|e| &e.backing),
+            Some(TensorBacking::ExternalFile { length: 16, .. })
+        ));
+
+        let index_path = dir.join("model.safetensors.index.json");
+        std::fs::write(&index_path, r#"{"weight_map":{"w0":"single.safetensors"}}"#)
+            .expect("write sharded index");
+        let mut sharded_store = TensorStore::new();
+        let sharded_count = sharded_store
+            .load_safetensors_path(&index_path)
+            .expect("auto lazy sharded");
+        assert_eq!(sharded_count, 1);
+        assert_eq!(sharded_store.materialized_bytes(), 0);
+        assert!(matches!(
+            sharded_store.get("w0").map(|e| &e.backing),
+            Some(TensorBacking::ExternalFile { length: 16, .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

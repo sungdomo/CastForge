@@ -418,7 +418,11 @@ fn read_gguf_value<R: Read>(
     }
 }
 
-fn parse_gguf_header<R: Read>(inner: R, total_len: u64) -> Result<ParsedGgufHeader> {
+fn parse_gguf_header<R: Read>(
+    inner: R,
+    total_len: u64,
+    max_total_elements: Option<usize>,
+) -> Result<ParsedGgufHeader> {
     if total_len < 24 {
         bail!("Invalid GGUF header magic (expected 'GGUF')");
     }
@@ -513,10 +517,12 @@ fn parse_gguf_header<R: Read>(inner: R, total_len: u64) -> Result<ParsedGgufHead
         total_elems = total_elems
             .checked_add(checked_elems)
             .ok_or_else(|| anyhow!("GGUF aggregate tensor element count overflow"))?;
-        if total_elems > MAX_GGUF_TOTAL_ELEMENTS {
+        if let Some(limit) = max_total_elements
+            && total_elems > limit
+        {
             bail!(
                 "GGUF aggregate decoded elements ({total_elems}) exceed safety limit \
-                 ({MAX_GGUF_TOTAL_ELEMENTS})"
+                 ({limit})"
             );
         }
         // GGUF stores dimensions inner-most first; reverse into row-major [M, N]
@@ -832,7 +838,7 @@ fn parse_gguf_file_header(path: &Path) -> Result<ParsedGgufHeader> {
         .metadata()
         .with_context(|| format!("Failed to stat GGUF file {}", path.display()))?
         .len();
-    parse_gguf_header(BufReader::new(file), file_len)
+    parse_gguf_header(BufReader::new(file), file_len, None)
         .with_context(|| format!("Failed to parse GGUF header in {}", path.display()))
 }
 
@@ -1079,7 +1085,11 @@ pub fn import_gguf_file(path: impl AsRef<Path>) -> Result<Module> {
 /// preserves all typed metadata KV entries, and constructs a StableHLO forward graph using
 /// `dense_resource<...>` (`Attribute::TensorRef`) constants.
 pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
-    let header = parse_gguf_header(Cursor::new(bytes), bytes.len() as u64)?;
+    let header = parse_gguf_header(
+        Cursor::new(bytes),
+        bytes.len() as u64,
+        Some(MAX_GGUF_TOTAL_ELEMENTS),
+    )?;
 
     let mut store = TensorStore::new();
     for info in &header.tensors {
@@ -2414,6 +2424,65 @@ mod tests {
                 "unexpected error: {err}"
             );
             let _ = fs::remove_dir_all(&dir_outer);
+        }
+    }
+
+    #[test]
+    fn lazy_gguf_file_import_exceeds_eager_element_budget_with_zero_heap_bytes() {
+        use std::io::Write;
+        // Two Q4_K tensors whose combined element count exceeds MAX_GGUF_TOTAL_ELEMENTS (16M),
+        // while each individual tensor stays below TensorType::max_tensor_elements().
+        let elems_per_tensor = ((MAX_GGUF_TOTAL_ELEMENTS / 2) + QK_K) as u64;
+        let bytes_per_tensor = GgmlType::Q4_K
+            .tensor_byte_size(elems_per_tensor as usize)
+            .expect("Q4_K byte size") as u64;
+        assert!((elems_per_tensor as usize) * 2 > MAX_GGUF_TOTAL_ELEMENTS);
+
+        let header = build_gguf_v3(
+            &[
+                (
+                    "blk.0.attn_q.weight",
+                    &[elems_per_tensor],
+                    GgmlType::Q4_K,
+                    0,
+                ),
+                (
+                    "blk.0.attn_k.weight",
+                    &[elems_per_tensor],
+                    GgmlType::Q4_K,
+                    bytes_per_tensor,
+                ),
+            ],
+            &[],
+        );
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "castforge_lazy_gguf_over_budget_{}.gguf",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&tmp_path).expect("create temp gguf file");
+            f.write_all(&header).expect("write gguf header");
+            f.set_len(header.len() as u64 + bytes_per_tensor * 2)
+                .expect("extend sparse gguf file");
+        }
+
+        let module = import_gguf_file(&tmp_path).expect("lazy GGUF file import must succeed");
+        let _ = fs::remove_file(&tmp_path);
+
+        assert_eq!(module.tensor_store.len(), 2);
+        assert_eq!(module.tensor_store.materialized_bytes(), 0);
+        for key in ["blk.0.attn_q.weight", "blk.0.attn_k.weight"] {
+            let entry = module.tensor_store.get(key).expect("tensor present");
+            assert_eq!(entry.storage_dtype_label(), "Q4_K");
+            assert_eq!(entry.storage_bytes(), bytes_per_tensor as usize);
+            assert!(matches!(
+                entry.backing,
+                TensorBacking::QuantizedBlocks {
+                    ggml_type: GgmlType::Q4_K,
+                    storage: GgmlBlockStorage::ExternalFile { .. }
+                }
+            ));
         }
     }
 }

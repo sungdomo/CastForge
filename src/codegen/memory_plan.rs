@@ -347,6 +347,17 @@ fn collect_ordered_region_values(
     }
 }
 
+fn constant_storage_bytes(module: &Module, def: ValueDef, default_bytes: usize) -> usize {
+    if let ValueDef::OpResult { op: op_id, .. } = def
+        && let Some(op) = module.ops.get(op_id)
+        && let Some(Attribute::TensorRef { key, .. }) = op.attributes.get("value")
+        && let Some(entry) = module.tensor_store.get(key)
+    {
+        return entry.storage_bytes();
+    }
+    default_bytes
+}
+
 fn build_memory_plan_from_liveness(
     module: &Module,
     liveness: &HashMap<ValueId, LiveInterval>,
@@ -376,12 +387,13 @@ fn build_memory_plan_from_liveness(
             .unwrap_or_else(|| format!("v_{:?}", val_id));
 
         if iv.is_constant {
-            plan.total_constant_bytes += storage_bytes;
+            let const_bytes = constant_storage_bytes(module, val.def, storage_bytes);
+            plan.total_constant_bytes = plan.total_constant_bytes.saturating_add(const_bytes);
             plan.push_allocation(BufferAllocation {
                 value_id: Some(val_id),
                 name,
                 num_elements: elems,
-                byte_size: storage_bytes,
+                byte_size: const_bytes,
                 is_constant: true,
                 first_def: iv.first_def,
                 last_use: iv.last_use,
