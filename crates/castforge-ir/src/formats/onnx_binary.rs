@@ -2,9 +2,8 @@
 //! shape inference, multi-output graphs/nodes, and transformer/vision operator coverage.
 
 use super::onnx_proto::{
-    OnnxAttributeProto, OnnxDim, OnnxGraphProto, OnnxNodeProto, OnnxTensorProto,
-    OnnxValueInfoProto, decode_model_proto, decode_tensor_entry_with_base_dir, dtype_byte_width,
-    onnx_dtype_to_ir, validate_static_dims,
+    OnnxDim, OnnxGraphProto, OnnxNodeProto, OnnxTensorProto, OnnxValueInfoProto,
+    decode_model_proto, decode_tensor_entry_with_base_dir, onnx_dtype_to_ir, validate_static_dims,
 };
 use super::sanitize_name;
 use crate::{DType, Dim, Module, TensorBacking, TensorEntry, TensorStore, TensorType, parse_mlir};
@@ -2707,11 +2706,6 @@ fn fmt_i64_list(vals: &[i64]) -> String {
         .map(|d| d.to_string())
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-#[allow(dead_code)]
-fn _assert_helpers_used(_a: &OnnxAttributeProto, _b: &DType) {
-    let _ = dtype_byte_width(_b);
 }
 
 #[cfg(test)]

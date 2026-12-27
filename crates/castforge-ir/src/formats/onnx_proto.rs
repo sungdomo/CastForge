@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::path::Path;
 
 /// Maximum nested protobuf message depth allowed to prevent stack overflow on crafted inputs.
-pub(crate) const MAX_PROTO_DEPTH: usize = 64;
+const MAX_PROTO_DEPTH: usize = 64;
 
 /// Maximum number of repeated items in a single ONNX collection to guard against OOM.
 const MAX_REPEATED_ITEMS: usize = 1_048_576;
@@ -22,7 +22,7 @@ fn push_capped<T>(out: &mut Vec<T>, val: T, ctx: &str) -> Result<()> {
 
 /// Protobuf v3 wire types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WireType {
+enum WireType {
     Varint = 0,
     Fixed64 = 1,
     LengthDelimited = 2,
@@ -42,21 +42,21 @@ impl WireType {
 }
 
 /// Safe, bounds-checked protobuf v3 wire reader operating on a byte slice.
-pub(crate) struct WireReader<'a> {
+struct WireReader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> WireReader<'a> {
-    pub(crate) fn new(buf: &'a [u8]) -> Self {
+    fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
-    pub(crate) fn is_eof(&self) -> bool {
+    fn is_eof(&self) -> bool {
         self.pos >= self.buf.len()
     }
 
-    pub(crate) fn read_varint(&mut self) -> Result<u64> {
+    fn read_varint(&mut self) -> Result<u64> {
         let mut result: u64 = 0;
         let mut shift: u32 = 0;
         for _ in 0..10 {
@@ -78,7 +78,7 @@ impl<'a> WireReader<'a> {
         bail!("Protobuf varint exceeds 10 bytes at offset {}", self.pos)
     }
 
-    pub(crate) fn read_tag(&mut self) -> Result<(u32, WireType)> {
+    fn read_tag(&mut self) -> Result<(u32, WireType)> {
         let raw = self.read_varint()?;
         let wire = WireType::from_u64(raw & 0x07)?;
         let field_u64 = raw >> 3;
@@ -88,7 +88,7 @@ impl<'a> WireReader<'a> {
         Ok((field_u64 as u32, wire))
     }
 
-    pub(crate) fn read_fixed32(&mut self) -> Result<[u8; 4]> {
+    fn read_fixed32(&mut self) -> Result<[u8; 4]> {
         let end = self
             .pos
             .checked_add(4)
@@ -101,7 +101,7 @@ impl<'a> WireReader<'a> {
         Ok([slice[0], slice[1], slice[2], slice[3]])
     }
 
-    pub(crate) fn read_fixed64(&mut self) -> Result<[u8; 8]> {
+    fn read_fixed64(&mut self) -> Result<[u8; 8]> {
         let end = self
             .pos
             .checked_add(8)
@@ -116,15 +116,15 @@ impl<'a> WireReader<'a> {
         ])
     }
 
-    pub(crate) fn read_f32(&mut self) -> Result<f32> {
+    fn read_f32(&mut self) -> Result<f32> {
         Ok(f32::from_le_bytes(self.read_fixed32()?))
     }
 
-    pub(crate) fn read_f64(&mut self) -> Result<f64> {
+    fn read_f64(&mut self) -> Result<f64> {
         Ok(f64::from_le_bytes(self.read_fixed64()?))
     }
 
-    pub(crate) fn read_bytes(&mut self) -> Result<&'a [u8]> {
+    fn read_bytes(&mut self) -> Result<&'a [u8]> {
         let len_u64 = self.read_varint()?;
         let len = usize::try_from(len_u64)
             .map_err(|_| anyhow!("Protobuf length-delimited size {len_u64} overflows usize"))?;
@@ -144,14 +144,14 @@ impl<'a> WireReader<'a> {
         Ok(slice)
     }
 
-    pub(crate) fn read_string(&mut self) -> Result<String> {
+    fn read_string(&mut self) -> Result<String> {
         let bytes = self.read_bytes()?;
         let s = std::str::from_utf8(bytes)
             .map_err(|e| anyhow!("Invalid UTF-8 in protobuf string field: {e}"))?;
         Ok(s.to_string())
     }
 
-    pub(crate) fn skip_field(&mut self, wire: WireType) -> Result<()> {
+    fn skip_field(&mut self, wire: WireType) -> Result<()> {
         match wire {
             WireType::Varint => {
                 let _ = self.read_varint()?;
@@ -1334,20 +1334,20 @@ pub(crate) fn ir_dtype_to_onnx(dtype: &DType) -> Result<i32> {
 
 /// Pure-Rust protobuf v3 wire writer.
 #[derive(Default)]
-pub(crate) struct WireWriter {
+struct WireWriter {
     buf: Vec<u8>,
 }
 
 impl WireWriter {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self { buf: Vec::new() }
     }
 
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
+    fn into_bytes(self) -> Vec<u8> {
         self.buf
     }
 
-    pub(crate) fn write_varint(&mut self, mut val: u64) {
+    fn write_varint(&mut self, mut val: u64) {
         loop {
             let mut b = (val & 0x7f) as u8;
             val >>= 7;
@@ -1361,32 +1361,32 @@ impl WireWriter {
         }
     }
 
-    pub(crate) fn write_tag(&mut self, field: u32, wire: WireType) {
+    fn write_tag(&mut self, field: u32, wire: WireType) {
         self.write_varint((u64::from(field) << 3) | (wire as u64));
     }
 
-    pub(crate) fn write_i64(&mut self, field: u32, val: i64) {
+    fn write_i64(&mut self, field: u32, val: i64) {
         self.write_tag(field, WireType::Varint);
         self.write_varint(val as u64);
     }
 
-    pub(crate) fn write_i32(&mut self, field: u32, val: i32) {
+    fn write_i32(&mut self, field: u32, val: i32) {
         self.write_tag(field, WireType::Varint);
         self.write_varint(i64::from(val) as u64);
     }
 
-    pub(crate) fn write_f32(&mut self, field: u32, val: f32) {
+    fn write_f32(&mut self, field: u32, val: f32) {
         self.write_tag(field, WireType::Fixed32);
         self.buf.extend_from_slice(&val.to_le_bytes());
     }
 
-    pub(crate) fn write_bytes(&mut self, field: u32, data: &[u8]) {
+    fn write_bytes(&mut self, field: u32, data: &[u8]) {
         self.write_tag(field, WireType::LengthDelimited);
         self.write_varint(data.len() as u64);
         self.buf.extend_from_slice(data);
     }
 
-    pub(crate) fn write_string(&mut self, field: u32, s: &str) {
+    fn write_string(&mut self, field: u32, s: &str) {
         self.write_bytes(field, s.as_bytes());
     }
 
