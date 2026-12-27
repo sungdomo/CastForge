@@ -6,9 +6,8 @@ import base64
 import hashlib
 import os
 import platform
-import re
-import sys
 import tarfile
+import tomllib
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -19,23 +18,12 @@ PKG_NAME = "castforge"
 
 def _read_project_meta() -> dict[str, str]:
     text = (PKG_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    if sys.version_info >= (3, 11):
-        import tomllib
-
-        project = tomllib.loads(text).get("project", {})
-        return {
-            key: str(project[key])
-            for key in ("name", "version", "description", "requires-python")
-            if key in project
-        }
-    proj_match = re.search(r"^\[project\]\s*(.*?)(?=^\[|\Z)", text, re.MULTILINE | re.DOTALL)
-    section = proj_match.group(1) if proj_match else text
-    meta: dict[str, str] = {}
-    for key in ("name", "version", "description", "requires-python"):
-        match = re.search(rf'^{key}\s*=\s*"([^"]+)"', section, re.MULTILINE)
-        if match:
-            meta[key] = match.group(1)
-    return meta
+    project = tomllib.loads(text).get("project", {})
+    return {
+        key: str(project[key])
+        for key in ("name", "version", "description", "requires-python", "license")
+        if key in project
+    }
 
 
 def _default_lib_name() -> str:
@@ -84,12 +72,12 @@ def _render_metadata(meta: dict[str, str]) -> str:
     readme_path = PKG_ROOT / "README.md"
     readme = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else ""
     lines = [
-        "Metadata-Version: 2.1",
+        "Metadata-Version: 2.4",
         f"Name: {meta['name']}",
         f"Version: {meta['version']}",
         f"Summary: {meta.get('description', '')}",
-        "License: MIT OR Apache-2.0",
-        f"Requires-Python: {meta.get('requires-python', '>=3.9')}",
+        f"License-Expression: {meta.get('license', 'MIT OR Apache-2.0')}",
+        f"Requires-Python: {meta.get('requires-python', '>=3.11')}",
         "Description-Content-Type: text/markdown",
         "",
         readme,

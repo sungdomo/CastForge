@@ -302,7 +302,7 @@ class CastForgeSdkTests(unittest.TestCase):
             _write_safetensors(weights_path, {"bias": ([2, 3], bias)})
 
             x_vals = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
-            expected = [a + b for a, b in zip(x_vals, bias)]
+            expected = [a + b for a, b in zip(x_vals, bias, strict=True)]
             ref = self.cf.run(
                 WEIGHTED_2D_RESOURCE_MLIR,
                 inputs=[x_vals],
@@ -342,7 +342,7 @@ class CastForgeSdkTests(unittest.TestCase):
                         out = outs[0]
                         self.assertEqual(tuple(out.shape), (2, 3))
                         flat = [float(v) for v in memoryview(out).cast("B").cast("f")]
-                        for got, exp in zip(flat, ref):
+                        for got, exp in zip(flat, ref, strict=True):
                             self.assertAlmostEqual(got, exp, places=5)
 
                     # Also test dict-keyed input lookup
@@ -365,7 +365,7 @@ class CastForgeSdkTests(unittest.TestCase):
             self.assertEqual(len(outs), 1)
             self.assertEqual(tuple(outs[0].shape), (1, 2, 2, 2))
             flat = [float(v) for v in memoryview(outs[0]).cast("B").cast("f")]
-            for got, exp in zip(flat, ref):
+            for got, exp in zip(flat, ref, strict=True):
                 self.assertAlmostEqual(got, exp, places=5)
 
             # Shape mismatch (1D instead of 4D)
