@@ -3709,6 +3709,144 @@ fn test_cli_run_profile_ops_straight_line_while_and_case() {
 }
 
 #[test]
+fn test_cli_conflicting_profiling_flags_and_csv_trace_out() {
+    let chunk_one = concat!(
+        "module @chunk1 {\n",
+        "  func.func @main() -> tensor<2xf32> {\n",
+        "    %a = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>\n",
+        "    %b = stablehlo.constant dense<[3.0, 4.0]> : tensor<2xf32>\n",
+        "    %c = stablehlo.add %a, %b : tensor<2xf32>\n",
+        "    func.return %c : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let chunk_two = concat!(
+        "module @chunk2 {\n",
+        "  func.func @main() -> tensor<2xf32> {\n",
+        "    %a = stablehlo.constant dense<[2.0, 3.0]> : tensor<2xf32>\n",
+        "    %b = stablehlo.constant dense<[4.0, 5.0]> : tensor<2xf32>\n",
+        "    %c = stablehlo.multiply %a, %b : tensor<2xf32>\n",
+        "    func.return %c : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    // 1. Multi-chunk `run --split-input-file --trace-out` fails up front without writing trace
+    let two_chunk_mlir = format!("{chunk_one}// -----\n{chunk_two}");
+    let multi_trace = unique_tmp_path("run_multi_split_trace", "json");
+    let multi_trace_s = multi_trace.to_str().expect("multi trace path utf8");
+    let multi_out = run_cli(
+        &["run", "--split-input-file", "--trace-out", multi_trace_s],
+        Some(&two_chunk_mlir),
+    );
+    assert!(
+        !multi_out.status.success(),
+        "expected multi-chunk run --split-input-file --trace-out to fail"
+    );
+    assert!(
+        !multi_trace.exists(),
+        "multi-chunk rejection must not create trace file"
+    );
+    let multi_err = String::from_utf8_lossy(&multi_out.stderr);
+    assert!(
+        multi_err.contains("--trace-out") && multi_err.contains("--split-input-file"),
+        "expected conflicting flags in error, got: {multi_err}"
+    );
+    assert!(
+        multi_err.contains("--profile-ops") && multi_err.contains("--json"),
+        "expected recovery guidance in error, got: {multi_err}"
+    );
+
+    // 2. Single-chunk `run --split-input-file --trace-out` succeeds and writes Chrome Trace JSON
+    let single_trace = unique_tmp_path("run_single_split_trace", "json");
+    let single_trace_s = single_trace.to_str().expect("single trace path utf8");
+    let single_out = run_cli(
+        &["run", "--split-input-file", "--trace-out", single_trace_s],
+        Some(chunk_one),
+    );
+    assert!(
+        single_out.status.success(),
+        "single-chunk run --split-input-file --trace-out failed: {}",
+        String::from_utf8_lossy(&single_out.stderr)
+    );
+    let single_events = validate_chrome_trace_file(&single_trace);
+    assert!(
+        !single_events.is_empty(),
+        "expected trace events in single-chunk Chrome Trace JSON"
+    );
+    let _ = fs::remove_file(&single_trace);
+
+    // 3. `bench --csv --profile-ops` fails up front before loading inputs or JIT compiling
+    let missing_path = unique_tmp_path("nonexistent_bench_conflict", "mlir");
+    let missing_s = missing_path.to_str().expect("missing path utf8");
+    let bench_conflict = run_cli(&["bench", missing_s, "--csv", "--profile-ops"], None);
+    assert!(
+        !bench_conflict.status.success(),
+        "expected bench --csv --profile-ops to fail"
+    );
+    let conflict_err = String::from_utf8_lossy(&bench_conflict.stderr);
+    assert!(
+        conflict_err.contains("--profile-ops") && conflict_err.contains("--csv"),
+        "expected conflicting flags in error, got: {conflict_err}"
+    );
+    assert!(
+        conflict_err.contains("--json")
+            && conflict_err.contains("default text")
+            && conflict_err.contains("--trace-out"),
+        "expected recovery guidance in error, got: {conflict_err}"
+    );
+
+    // 4. `bench --csv --trace-out` (without `--profile-ops`) writes trace, emits clean CSV on
+    //    stdout, and prints the trace notice to stderr
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+    let csv_trace = unique_tmp_path("bench_csv_trace", "json");
+    let csv_trace_s = csv_trace.to_str().expect("csv trace path utf8");
+    let csv_out = run_cli(
+        &[
+            "bench",
+            llama_s,
+            "--target",
+            "rust",
+            "--iters",
+            "2",
+            "--warmup",
+            "1",
+            "--csv",
+            "--trace-out",
+            csv_trace_s,
+        ],
+        None,
+    );
+    assert!(
+        csv_out.status.success(),
+        "bench --csv --trace-out failed: {}",
+        String::from_utf8_lossy(&csv_out.stderr)
+    );
+    let csv_stdout = String::from_utf8_lossy(&csv_out.stdout);
+    let csv_stderr = String::from_utf8_lossy(&csv_out.stderr);
+    assert!(
+        csv_stdout.starts_with("kind,target,function,repetition,iterations,"),
+        "expected valid CSV header on stdout, got: {csv_stdout}"
+    );
+    assert!(
+        csv_stdout.contains("\nrepetition,rust,"),
+        "expected CSV repetition row on stdout, got: {csv_stdout}"
+    );
+    assert!(
+        !csv_stdout.contains("Chrome Trace written to:"),
+        "trace notice must not pollute CSV stdout: {csv_stdout}"
+    );
+    assert!(
+        csv_stderr.contains("Chrome Trace written to:") && csv_stderr.contains(csv_trace_s),
+        "expected Chrome Trace notice on stderr, got: {csv_stderr}"
+    );
+    let csv_events = validate_chrome_trace_file(&csv_trace);
+    assert!(csv_events.len() >= 10);
+    let _ = fs::remove_file(&csv_trace);
+}
+
+#[test]
 fn test_cli_codegen_loop_ir_and_chain_surface_weight_errors() {
     use castforge::ir::{
         DType, Dim, GgmlBlockStorage, GgmlType, Module, TensorBacking, TensorEntry, TensorStore,

@@ -500,11 +500,21 @@ pub fn run() -> Result<()> {
                     anyhow::anyhow!("Failed to read input as UTF-8 MLIR text: {err}")
                 })?;
                 let chunks = split_input_chunks(&src, marker)?;
-                if chunks.len() > 1 && bisect {
-                    anyhow::bail!(
-                        "--bisect is not supported with --split-input-file when the input \
-                         contains multiple chunks"
-                    );
+                if chunks.len() > 1 {
+                    if bisect {
+                        anyhow::bail!(
+                            "--bisect is not supported with --split-input-file when the input \
+                             contains multiple chunks"
+                        );
+                    }
+                    if trace_out.is_some() {
+                        anyhow::bail!(
+                            "--trace-out is not supported with --split-input-file when the input \
+                             contains multiple chunks because --trace-out writes a single trace \
+                             file; run each chunk individually with --trace-out, or use \
+                             --profile-ops with --json for multi-chunk profiling"
+                        );
+                    }
                 }
                 let mut text_outputs = Vec::with_capacity(chunks.len());
                 let mut json_outputs = Vec::with_capacity(chunks.len());
@@ -1014,6 +1024,13 @@ pub fn run() -> Result<()> {
             if json && csv {
                 anyhow::bail!("Conflicting flags: specify either --json or --csv, not both");
             }
+            if csv && profile_ops {
+                anyhow::bail!(
+                    "Conflicting flags: --profile-ops cannot be combined with --csv because CSV \
+                     output omits per-operator profiling tables; use --json or default text \
+                     output with --profile-ops, or use --trace-out to write a Chrome Trace file"
+                );
+            }
             if repetitions == 0 {
                 anyhow::bail!("Invalid --repetitions `0`: must be >= 1");
             }
@@ -1136,15 +1153,20 @@ pub fn run() -> Result<()> {
                 cache_dir,
             };
             let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &bench_opts)?;
+            let mut written_trace: Option<&PathBuf> = None;
             if let (Some(trace_path), Some(records)) =
                 (trace_out.as_ref(), bench.op_profiles.as_deref())
             {
                 let spans = trace_spans_from_records(records, tgt.as_str());
                 write_chrome_trace(trace_path, &spans, tgt.as_str())?;
+                written_trace = Some(trace_path);
             }
             let text = if json {
                 format!("{}\n", serde_json::to_string_pretty(&bench)?)
             } else if csv {
+                if let Some(trace_path) = written_trace {
+                    eprintln!("Chrome Trace written to: {}", trace_path.display());
+                }
                 format_bench_csv(&bench)
             } else {
                 let mut s = format_bench_human(&bench, warmup);
