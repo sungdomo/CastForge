@@ -1250,3 +1250,342 @@ fn test_run_prefix_and_failure_instrumentation_capture_ir_and_timing() {
     assert_eq!(parsed.len(), 1);
     assert!(!parsed[0].failed);
 }
+
+#[test]
+fn test_schedule_min_memory_exact_equivalence_and_edge_cases() {
+    use castforge::ir::{Module, OpId, ValueDef, ValueId};
+    use std::collections::{HashMap, HashSet};
+
+    fn ref_collect_op_operands(module: &Module, op_id: OpId) -> Vec<ValueId> {
+        let mut vals = Vec::new();
+        let Some(op) = module.ops.get(op_id) else {
+            return vals;
+        };
+        vals.extend(op.operands.iter().copied());
+        let mut region_stack = op.regions.clone();
+        while let Some(reg_id) = region_stack.pop() {
+            let Some(reg) = module.regions.get(reg_id) else {
+                continue;
+            };
+            for &blk_id in &reg.blocks {
+                let Some(blk) = module.blocks.get(blk_id) else {
+                    continue;
+                };
+                for &inner_op_id in &blk.ops {
+                    if let Some(inner_op) = module.ops.get(inner_op_id) {
+                        vals.extend(inner_op.operands.iter().copied());
+                        region_stack.extend(inner_op.regions.iter().copied());
+                    }
+                }
+            }
+        }
+        vals
+    }
+
+    fn ref_val_bytes(module: &Module, val_id: ValueId) -> i64 {
+        module.values[val_id]
+            .ty
+            .as_tensor()
+            .and_then(|t| {
+                let elems = t.num_elements()?;
+                Some(((elems.max(1) * (t.dtype.bit_width() as i64)) + 7) / 8)
+            })
+            .unwrap_or(4)
+    }
+
+    // Reference implementation matching the original O(N^2 log N) scheduler.
+    fn reference_schedule_min_memory(module: &Module, orig_ops: &[OpId]) -> Vec<OpId> {
+        let block_op_set: HashSet<OpId> = orig_ops.iter().copied().collect();
+        let mut non_term_ops: Vec<OpId> = Vec::new();
+        let mut terminators: Vec<OpId> = Vec::new();
+        for &op_id in orig_ops {
+            let is_term = module
+                .ops
+                .get(op_id)
+                .is_some_and(|o| o.is_op("func", "return") || o.is_op("stablehlo", "return"));
+            if is_term {
+                terminators.push(op_id);
+            } else {
+                non_term_ops.push(op_id);
+            }
+        }
+
+        let mut in_degree: HashMap<OpId, usize> = HashMap::new();
+        let mut users: HashMap<OpId, Vec<OpId>> = HashMap::new();
+        let mut remaining_uses: HashMap<ValueId, usize> = HashMap::new();
+
+        for &op_id in &non_term_ops {
+            in_degree.insert(op_id, 0);
+            if module.ops.contains_key(op_id) {
+                let mut preds: HashSet<OpId> = HashSet::new();
+                for v in ref_collect_op_operands(module, op_id) {
+                    *remaining_uses.entry(v).or_insert(0) += 1;
+                    if let ValueDef::OpResult { op: prod_op, .. } = module.values[v].def
+                        && block_op_set.contains(&prod_op)
+                        && prod_op != op_id
+                    {
+                        preds.insert(prod_op);
+                    }
+                }
+                if let Some(deg) = in_degree.get_mut(&op_id) {
+                    *deg = preds.len();
+                }
+                for p in preds {
+                    users.entry(p).or_default().push(op_id);
+                }
+            }
+        }
+        for &term_id in &terminators {
+            for v in ref_collect_op_operands(module, term_id) {
+                *remaining_uses.entry(v).or_insert(0) += 1;
+            }
+        }
+
+        let orig_pos: HashMap<OpId, usize> = non_term_ops
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i))
+            .collect();
+        let mut ready: Vec<OpId> = non_term_ops
+            .iter()
+            .copied()
+            .filter(|id| in_degree.get(id).copied().unwrap_or(0) == 0)
+            .collect();
+        let mut scheduled: Vec<OpId> = Vec::with_capacity(orig_ops.len());
+
+        while !ready.is_empty() {
+            ready.sort_by_key(|&op_id| {
+                let op = &module.ops[op_id];
+                let is_const = op.is_op("stablehlo", "constant");
+                let alloc_bytes: i64 = if is_const {
+                    0
+                } else {
+                    op.results.iter().map(|&r| ref_val_bytes(module, r)).sum()
+                };
+                let mut freed_bytes: i64 = 0;
+                for v in ref_collect_op_operands(module, op_id) {
+                    if remaining_uses.get(&v).copied().unwrap_or(0) == 1 {
+                        freed_bytes += ref_val_bytes(module, v);
+                    }
+                }
+                let net_delta = alloc_bytes - freed_bytes;
+                let const_rank = i32::from(!is_const);
+                (
+                    const_rank,
+                    net_delta,
+                    orig_pos.get(&op_id).copied().unwrap_or(0),
+                )
+            });
+
+            let chosen = ready.remove(0);
+            scheduled.push(chosen);
+
+            for v in ref_collect_op_operands(module, chosen) {
+                if let Some(cnt) = remaining_uses.get_mut(&v) {
+                    *cnt = cnt.saturating_sub(1);
+                }
+            }
+            if let Some(succs) = users.get(&chosen) {
+                for &succ in succs {
+                    if let Some(deg) = in_degree.get_mut(&succ) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready.push(succ);
+                        }
+                    }
+                }
+            }
+        }
+
+        for &op_id in &non_term_ops {
+            if !scheduled.contains(&op_id) {
+                scheduled.push(op_id);
+            }
+        }
+        scheduled.extend(terminators);
+        scheduled
+    }
+
+    fn assert_matches_reference(module: &Module, pipeline: &str) {
+        let expected: Vec<_> = module
+            .blocks
+            .keys()
+            .filter_map(|blk| {
+                let ops = module.block_ops(blk);
+                (ops.len() > 1).then(|| (blk, reference_schedule_min_memory(module, &ops)))
+            })
+            .collect();
+
+        let registry = PassRegistry::with_builtin_passes();
+        let mut actual_mod = module.clone();
+        let mut pm = PassManager::from_pipeline_str(&registry, pipeline).unwrap();
+        let r1 = pm.run(&mut actual_mod).unwrap();
+        assert!(r1[0].changed);
+
+        for (blk, exp_ops) in &expected {
+            assert_eq!(actual_mod.block_ops(*blk), *exp_ops);
+        }
+        assert!(print_mlir(&actual_mod).contains("castforge.min_memory_scheduled = true"));
+
+        let r2 = pm.run(&mut actual_mod).unwrap();
+        assert!(!r2[0].changed);
+    }
+
+    // 1. Constants, shared operands (3->2->1 lazy updates), duplicate operands (2->1->0 & 3->2->1),
+    //    varied tensor byte sizes, tie-breaking, and nested regions capturing outer values.
+    let complex_mlir = r#"
+module @min_mem_complex {
+  func.func @main(%x: tensor<16xf32>, %y: tensor<16xf32>) -> tensor<16xf32> {
+    %c_large = stablehlo.constant dense<1.0> : tensor<64xf32>
+    %c_small = stablehlo.constant dense<2.0> : tensor<16xf32>
+    %dup_self = stablehlo.add %x, %x : tensor<16xf32>
+    %shared = stablehlo.multiply %x, %y : tensor<16xf32>
+    %dup_three = stablehlo.add %shared, %shared : tensor<16xf32>
+    %big_use = stablehlo.abs %c_large : tensor<64xf32>
+    %big_use2 = stablehlo.negate %big_use : tensor<64xf32>
+    %big_slice = stablehlo.slice %big_use2 [0:16] : (tensor<64xf32>) -> tensor<16xf32>
+    %late_shared = stablehlo.add %shared, %c_small : tensor<16xf32>
+    %loop_out = stablehlo.while %dup_self : (tensor<16xf32>) -> tensor<16xf32> {
+      ^bb0(%w: tensor<16xf32>):
+        %inner_add = stablehlo.add %w, %late_shared : tensor<16xf32>
+        %inner_mul = stablehlo.multiply %inner_add, %dup_three : tensor<16xf32>
+        stablehlo.return %inner_mul : tensor<16xf32>
+    }
+    %merged = stablehlo.add %loop_out, %big_slice : tensor<16xf32>
+    %final_val = stablehlo.add %merged, %y : tensor<16xf32>
+    func.return %final_val : tensor<16xf32>
+  }
+}
+"#;
+    let complex_mod = parse_mlir(complex_mlir).unwrap();
+    complex_mod.verify().unwrap();
+    assert_matches_reference(&complex_mod, "topological-sort(schedule=min_memory)");
+    assert_matches_reference(&complex_mod, "canonicalize(mode=min_memory)");
+
+    // 2. Cyclic / malformed block fallback preserves unscheduled ops in original order
+    //    before terminators (run pass directly since cyclic IR intentionally fails SSA verify).
+    let mut cyclic_mod = parse_mlir(
+        "module @cyclic {\n  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n    \
+         %a = stablehlo.add %x, %x : tensor<4xf32>\n    \
+         %b = stablehlo.multiply %a, %x : tensor<4xf32>\n    \
+         %c = stablehlo.constant dense<1.0> : tensor<4xf32>\n    \
+         func.return %b : tensor<4xf32>\n  }\n}\n",
+    )
+    .unwrap();
+    let fn_id = cyclic_mod.functions()[0];
+    let blk_id = cyclic_mod.regions[cyclic_mod.ops[fn_id].regions[0]].blocks[0];
+    let ops = cyclic_mod.block_ops(blk_id);
+    let op_a = ops[0];
+    let op_b = ops[1];
+    let res_b = cyclic_mod.ops[op_b].results[0];
+    cyclic_mod.ops[op_a].operands[1] = res_b;
+    let expected_cyclic = reference_schedule_min_memory(&cyclic_mod, &cyclic_mod.block_ops(blk_id));
+    let mut topo_pass = castforge::passes::TopologicalSortPass {
+        mode: "min_memory".to_string(),
+    };
+    castforge::passes::Pass::run(&mut topo_pass, &mut cyclic_mod).unwrap();
+    assert_eq!(cyclic_mod.block_ops(blk_id), expected_cyclic);
+}
+
+#[test]
+fn test_schedule_min_memory_scaling_8_to_64_layers() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    fn build_synthetic_llama_mlir(layers: usize) -> String {
+        let mut s = String::new();
+        s.push_str(
+            "module @synth_llama {\n  func.func @main(%h0: tensor<4x64xf32>) \
+             -> tensor<4x64xf32> {\n",
+        );
+        for l in 0..layers {
+            let prev = format!("%h{l}");
+            let next = format!("%h{}", l + 1);
+            let _ = writeln!(
+                s,
+                "    %wq_{l} = stablehlo.constant dense<0.1> : tensor<64x64xf32>\n    \
+                 %wk_{l} = stablehlo.constant dense<0.2> : tensor<64x64xf32>\n    \
+                 %wv_{l} = stablehlo.constant dense<0.3> : tensor<64x64xf32>\n    \
+                 %wo_{l} = stablehlo.constant dense<0.4> : tensor<64x64xf32>\n    \
+                 %wg_{l} = stablehlo.constant dense<0.5> : tensor<64x64xf32>\n    \
+                 %wu_{l} = stablehlo.constant dense<0.6> : tensor<64x64xf32>\n    \
+                 %wd_{l} = stablehlo.constant dense<0.7> : tensor<64x64xf32>\n    \
+                 %eps_{l} = stablehlo.constant dense<1.0e-5> : tensor<4x64xf32>\n    \
+                 %sq_{l} = stablehlo.multiply {prev}, {prev} : tensor<4x64xf32>\n    \
+                 %norm_{l} = stablehlo.add %sq_{l}, %eps_{l} : tensor<4x64xf32>\n    \
+                 %n_{l} = stablehlo.multiply {prev}, %norm_{l} : tensor<4x64xf32>\n    \
+                 %q_{l} = stablehlo.dot_general %n_{l}, %wq_{l}, \
+                   contracting_dims = [1] x [0] : (tensor<4x64xf32>, tensor<64x64xf32>) \
+                   -> tensor<4x64xf32>\n    \
+                 %k_{l} = stablehlo.dot_general %n_{l}, %wk_{l}, \
+                   contracting_dims = [1] x [0] : (tensor<4x64xf32>, tensor<64x64xf32>) \
+                   -> tensor<4x64xf32>\n    \
+                 %v_{l} = stablehlo.dot_general %n_{l}, %wv_{l}, \
+                   contracting_dims = [1] x [0] : (tensor<4x64xf32>, tensor<64x64xf32>) \
+                   -> tensor<4x64xf32>\n    \
+                 %qk_{l} = stablehlo.add %q_{l}, %k_{l} : tensor<4x64xf32>\n    \
+                 %att_{l} = stablehlo.multiply %qk_{l}, %v_{l} : tensor<4x64xf32>\n    \
+                 %o_{l} = stablehlo.dot_general %att_{l}, %wo_{l}, \
+                   contracting_dims = [1] x [0] : (tensor<4x64xf32>, tensor<64x64xf32>) \
+                   -> tensor<4x64xf32>\n    \
+                 %res1_{l} = stablehlo.add {prev}, %o_{l} : tensor<4x64xf32>\n    \
+                 %g_{l} = stablehlo.dot_general %res1_{l}, %wg_{l}, \
+                   contracting_dims = [1] x [0] : (tensor<4x64xf32>, tensor<64x64xf32>) \
+                   -> tensor<4x64xf32>\n    \
+                 %u_{l} = stablehlo.dot_general %res1_{l}, %wu_{l}, \
+                   contracting_dims = [1] x [0] : (tensor<4x64xf32>, tensor<64x64xf32>) \
+                   -> tensor<4x64xf32>\n    \
+                 %act_{l} = stablehlo.tanh %g_{l} : tensor<4x64xf32>\n    \
+                 %mlp_{l} = stablehlo.multiply %act_{l}, %u_{l} : tensor<4x64xf32>\n    \
+                 %down_{l} = stablehlo.dot_general %mlp_{l}, %wd_{l}, \
+                   contracting_dims = [1] x [0] : (tensor<4x64xf32>, tensor<64x64xf32>) \
+                   -> tensor<4x64xf32>\n    \
+                 {next} = stablehlo.add %res1_{l}, %down_{l} : tensor<4x64xf32>"
+            );
+        }
+        let _ = writeln!(s, "    func.return %h{layers} : tensor<4x64xf32>\n  }}\n}}");
+        s
+    }
+
+    let registry = PassRegistry::with_builtin_passes();
+    let mod_8 = parse_mlir(&build_synthetic_llama_mlir(8)).unwrap();
+    let mod_64 = parse_mlir(&build_synthetic_llama_mlir(64)).unwrap();
+
+    // Warmup + verify idempotency on 64 layers.
+    let mut pm =
+        PassManager::from_pipeline_str(&registry, "canonicalize(mode=min_memory)").unwrap();
+    let mut check_64 = mod_64.clone();
+    let r1 = pm.run(&mut check_64).unwrap();
+    assert!(r1[0].changed);
+    check_64.verify().unwrap();
+    let r2 = pm.run(&mut check_64).unwrap();
+    assert!(!r2[0].changed);
+
+    // Measure median of 5 runs for 8 layers vs 64 layers (scheduler only, no per-pass verify).
+    let measure_median_us = |base: &castforge::ir::Module| -> u128 {
+        use castforge::passes::Pass;
+        let mut samples = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let mut m = base.clone();
+            let mut pass = castforge::passes::TopologicalSortPass {
+                mode: "min_memory".to_string(),
+            };
+            let t0 = Instant::now();
+            let _ = pass.run(&mut m).unwrap();
+            let elapsed = t0.elapsed().as_micros();
+            m.verify().unwrap();
+            samples.push(elapsed);
+        }
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    };
+
+    let t8 = measure_median_us(&mod_8).max(1);
+    let t64 = measure_median_us(&mod_64);
+    let ratio = (t64 as f64) / (t8 as f64);
+    assert!(
+        ratio < 20.0,
+        "expected near-linear scaling from 8 to 64 layers, got {ratio:.2}x \
+         (8L={t8}us, 64L={t64}us)"
+    );
+}
