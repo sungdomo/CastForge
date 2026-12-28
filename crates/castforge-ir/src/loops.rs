@@ -12,6 +12,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::{Add, Div, Mul, Rem, Sub};
+use std::sync::Arc;
 
 /// Scalar element storage/compute dtype inside [`LoopKernel`] and [`ConstFillValues`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -771,7 +772,7 @@ impl fmt::Display for LoopCond {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ConstFillValues {
     Splat { value: f32, len: usize },
-    Dense(Vec<f32>),
+    Dense(Arc<[f32]>),
     SplatF64 { value: f64, len: usize },
     DenseF64(Vec<f64>),
     SplatInt { value: i64, len: usize },

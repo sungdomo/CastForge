@@ -2,12 +2,12 @@
 //! Apple Metal Shading Language (`.metal`), and Khronos OpenCL C (`.cl`).
 
 use crate::codegen::targets::loop_emit::{
-    LoopDialect, emit_c_family_loop_stmt, emit_half_conversion_helpers,
+    LoopDialect, emit_c_family_loop_stmt_with_threshold, emit_half_conversion_helpers,
     estimate_loop_module_output_capacity, target_type_name, write_const_elem_lit,
 };
 use crate::codegen::{
     IndexExpr, LoopCond, LoopDType, LoopExpr, LoopKernel, LoopModule, LoopStmt, TargetConfig,
-    try_lower_to_loop_ir,
+    try_lower_to_loop_ir, write_c_f32_hex_array,
 };
 use crate::ir::{ConstFillValues, Module};
 use anyhow::Result;
@@ -638,6 +638,7 @@ fn emit_kernel_workgroup_attr(
 fn emit_gpu_c_from_loop_ir(
     loop_mod: &LoopModule,
     block_dim: u32,
+    dense_const_fast_threshold: usize,
     spec: &GpuDialectSpec,
 ) -> Result<String> {
     let has_prof = spec.host_launcher.is_some()
@@ -701,7 +702,7 @@ fn emit_gpu_c_from_loop_ir(
         let emit_stmt = |out: &mut String, stmt: &LoopStmt| -> Result<()> {
             let grid_stride =
                 spec.use_grid_stride_for_top_level_for && matches!(stmt, LoopStmt::For { .. });
-            emit_c_family_loop_stmt(
+            emit_c_family_loop_stmt_with_threshold(
                 out,
                 stmt,
                 &kernel.output.0,
@@ -712,6 +713,7 @@ fn emit_gpu_c_from_loop_ir(
                 grid_stride,
                 &kernel.buffer_dtypes,
                 None,
+                dense_const_fast_threshold,
             )
         };
 
@@ -833,7 +835,15 @@ fn emit_gpu_c_from_loop_ir(
         }
 
         if let Some(launcher) = &spec.host_launcher {
-            emit_host_launcher(&mut out, kernel, &gpu_plan, block_dim, spec, launcher)?;
+            emit_host_launcher(
+                &mut out,
+                kernel,
+                &gpu_plan,
+                block_dim,
+                dense_const_fast_threshold,
+                spec,
+                launcher,
+            )?;
         }
     }
     Ok(out)
@@ -849,6 +859,7 @@ fn emit_host_dense_const_array(
     idx: usize,
     hc: &HostConstBuf<'_>,
     dialect: LoopDialect,
+    dense_const_fast_threshold: usize,
 ) -> Result<()> {
     if hc.len == 0 {
         return Ok(());
@@ -858,11 +869,15 @@ fn emit_host_dense_const_array(
     match hc.values {
         ConstFillValues::Dense(vals) => {
             write!(out, "static const {ty} {arr_name}[{}] = {{ ", vals.len())?;
-            for (i, &v) in vals.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
+            if hc.dtype == LoopDType::F32 && vals.len() >= dense_const_fast_threshold {
+                write_c_f32_hex_array(out, vals);
+            } else {
+                for (i, &v) in vals.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_const_elem_lit(out, Some(v), None, None, hc.dtype, dialect)?;
                 }
-                write_const_elem_lit(out, Some(v), None, None, hc.dtype, dialect)?;
             }
             writeln!(out, " }};")?;
         }
@@ -1021,6 +1036,7 @@ fn emit_host_launcher(
     kernel: &LoopKernel,
     gpu_plan: &GpuKernelPlan<'_>,
     block_dim: u32,
+    dense_const_fast_threshold: usize,
     spec: &GpuDialectSpec,
     launcher: &HostLauncherSpec,
 ) -> Result<()> {
@@ -1034,7 +1050,14 @@ fn emit_host_launcher(
     }
 
     for (idx, hc) in gpu_plan.host_consts.iter().enumerate() {
-        emit_host_dense_const_array(out, &kernel.name, idx, hc, spec.dialect)?;
+        emit_host_dense_const_array(
+            out,
+            &kernel.name,
+            idx,
+            hc,
+            spec.dialect,
+            dense_const_fast_threshold,
+        )?;
     }
 
     let out_ty = target_type_name(kernel.buffer_dtype(&kernel.output.0), spec.dialect);
@@ -1205,7 +1228,12 @@ fn emit_host_launcher(
 
 /// Emits CUDA C++ (`.cu`) GPU kernels (`__global__ void`) from a lowered [`LoopModule`].
 pub fn emit_cuda_from_loop_ir(loop_mod: &LoopModule, cfg: &TargetConfig) -> Result<String> {
-    emit_gpu_c_from_loop_ir(loop_mod, cfg.wgsl_workgroup_size.max(1), &CUDA_SPEC)
+    emit_gpu_c_from_loop_ir(
+        loop_mod,
+        cfg.wgsl_workgroup_size.max(1),
+        cfg.dense_const_fast_threshold,
+        &CUDA_SPEC,
+    )
 }
 
 /// Emits AMD ROCm HIP C++ (`.hip.cpp`) GPU kernels for `module`.
@@ -1217,7 +1245,12 @@ pub fn emit_hip_module_with_config(module: &Module, base_config: &TargetConfig) 
 
 /// Emits AMD ROCm HIP C++ (`.hip.cpp`) GPU kernels from a lowered [`LoopModule`].
 pub fn emit_hip_from_loop_ir(loop_mod: &LoopModule, config: &TargetConfig) -> Result<String> {
-    emit_gpu_c_from_loop_ir(loop_mod, config.wgsl_workgroup_size.max(1), &HIP_SPEC)
+    emit_gpu_c_from_loop_ir(
+        loop_mod,
+        config.wgsl_workgroup_size.max(1),
+        config.dense_const_fast_threshold,
+        &HIP_SPEC,
+    )
 }
 
 /// Emits Apple Metal Shading Language (`.metal`) GPU compute kernels for `module`.
@@ -1239,7 +1272,12 @@ pub fn emit_msl_from_loop_ir_with_config(
     loop_mod: &LoopModule,
     config: &TargetConfig,
 ) -> Result<String> {
-    emit_gpu_c_from_loop_ir(loop_mod, config.wgsl_workgroup_size.max(1), &MSL_SPEC)
+    emit_gpu_c_from_loop_ir(
+        loop_mod,
+        config.wgsl_workgroup_size.max(1),
+        config.dense_const_fast_threshold,
+        &MSL_SPEC,
+    )
 }
 
 /// Emits Khronos OpenCL C (`.cl`) compute kernels for `module`.
@@ -1264,5 +1302,10 @@ pub fn emit_opencl_from_loop_ir_with_config(
     loop_mod: &LoopModule,
     config: &TargetConfig,
 ) -> Result<String> {
-    emit_gpu_c_from_loop_ir(loop_mod, config.wgsl_workgroup_size.max(1), &OPENCL_SPEC)
+    emit_gpu_c_from_loop_ir(
+        loop_mod,
+        config.wgsl_workgroup_size.max(1),
+        config.dense_const_fast_threshold,
+        &OPENCL_SPEC,
+    )
 }

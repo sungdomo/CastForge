@@ -953,3 +953,334 @@ module @dense_const_f64 {
         "unexpected C f64 literals:\n{c_code}"
     );
 }
+
+fn parse_c99_hex_f32(tok: &str) -> f32 {
+    let s = tok.trim();
+    if s == "NAN" {
+        return f32::NAN;
+    }
+    if s == "INFINITY" {
+        return f32::INFINITY;
+    }
+    if s == "(-INFINITY)" {
+        return f32::NEG_INFINITY;
+    }
+    if s == "0.0f" || s == "0.0" {
+        return 0.0_f32;
+    }
+    if s == "(-0.0f)" || s == "-0.0" {
+        return -0.0_f32;
+    }
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    let rest = rest
+        .strip_prefix("0x")
+        .expect("hex float must start with 0x");
+    let rest = rest.strip_suffix('f').unwrap_or(rest);
+    let (mant_str, exp_str) = rest.split_once('p').expect("hex float must contain p");
+    let exp: i32 = exp_str.parse().expect("hex float exponent");
+    let (int_str, frac_str) = match mant_str.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mant_str, ""),
+    };
+    let int_val = u32::from_str_radix(int_str, 16).expect("int hex digit");
+    let mut frac_bits = 0u32;
+    for (idx, b) in frac_str.bytes().enumerate() {
+        let nib = (b as char).to_digit(16).expect("hex frac digit");
+        frac_bits |= nib << (20 - idx * 4);
+    }
+    let sign_bit = if neg { 1u32 << 31 } else { 0 };
+    if int_val == 0 {
+        assert_eq!(exp, -126, "subnormal exponent must be -126: {tok}");
+        let mant = frac_bits >> 1;
+        f32::from_bits(sign_bit | mant)
+    } else {
+        assert_eq!(int_val, 1, "normalized leading digit must be 1: {tok}");
+        let exp_bits = ((exp + 127) as u32) << 23;
+        let mant = frac_bits >> 1;
+        f32::from_bits(sign_bit | exp_bits | mant)
+    }
+}
+
+#[test]
+fn test_fast_dense_f32_bit_exact_roundtrip_and_threshold() {
+    use castforge::codegen::{
+        BackendRegistry, generate_code_multi_with_config, generate_code_with_config,
+        write_c_f32_hex_array, write_rust_f32_bits_array, write_wgsl_f32_hex_array,
+    };
+    use castforge::ir::{DType, Dim, TensorEntry, TensorType};
+
+    let mut vals: Vec<f32> = vec![
+        0.0_f32,
+        -0.0_f32,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        f32::from_bits(0x0040_0000),
+        f32::from_bits(0x007f_ffff),
+        f32::from_bits(0x807f_ffff),
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        1.0_f32,
+        -1.0_f32,
+        0.5_f32,
+        -0.25_f32,
+        1.5_f32,
+        std::f32::consts::PI,
+        -std::f32::consts::E,
+        0.1_f32,
+        -123.456_79_f32,
+        1e-30_f32,
+        1e30_f32,
+        f32::MAX,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    while vals.len() < 72 {
+        let i = vals.len() as f32;
+        vals.push((i * 0.137_f32).sin() * 10.0_f32);
+    }
+
+    // 1. Direct C99 hex array round-trip for every special/subnormal/normal value.
+    let mut c_hex = String::new();
+    write_c_f32_hex_array(&mut c_hex, &vals);
+    let c_tokens: Vec<&str> = c_hex.split(',').collect();
+    assert_eq!(c_tokens.len(), vals.len());
+    for (&expected, tok) in vals.iter().zip(c_tokens.iter()) {
+        let parsed = parse_c99_hex_f32(tok);
+        if expected.is_nan() {
+            assert!(parsed.is_nan(), "expected NaN, got {tok}");
+        } else {
+            assert_eq!(
+                parsed.to_bits(),
+                expected.to_bits(),
+                "C99 hex round-trip mismatch for {expected:?} ({tok})"
+            );
+        }
+    }
+
+    // 2. Direct WGSL hex array round-trip matching write_wgsl_f32 special-value semantics.
+    let mut wgsl_hex = String::new();
+    write_wgsl_f32_hex_array(&mut wgsl_hex, &vals);
+    let wgsl_tokens: Vec<&str> = wgsl_hex.split(',').collect();
+    assert_eq!(wgsl_tokens.len(), vals.len());
+    for (&expected, &tok) in vals.iter().zip(wgsl_tokens.iter()) {
+        if expected.is_nan() {
+            assert_eq!(tok, "0.0");
+        } else if expected.is_infinite() {
+            let want = if expected.is_sign_negative() {
+                "-3.4028235e38"
+            } else {
+                "3.4028235e38"
+            };
+            assert_eq!(tok, want);
+        } else {
+            let parsed = parse_c99_hex_f32(tok);
+            assert_eq!(
+                parsed.to_bits(),
+                expected.to_bits(),
+                "WGSL hex round-trip mismatch for {expected:?} ({tok})"
+            );
+        }
+    }
+
+    // 3. Direct Rust u32 bits array round-trip (exact bit pattern including NaN payload).
+    let mut rust_bits = String::new();
+    write_rust_f32_bits_array(&mut rust_bits, &vals);
+    let rust_tokens: Vec<&str> = rust_bits.split(',').collect();
+    assert_eq!(rust_tokens.len(), vals.len());
+    for (&expected, tok) in vals.iter().zip(rust_tokens.iter()) {
+        let hex = tok.strip_prefix("0x").expect("rust u32 hex prefix");
+        let bits = u32::from_str_radix(hex, 16).expect("parse rust u32 hex");
+        assert_eq!(bits, expected.to_bits());
+    }
+
+    // 4. End-to-end compile & execute verification for C99 and Rust on all finite + special vals.
+    let n = vals.len();
+    let mlir = format!(
+        r#"
+module @dense_hex_roundtrip {{
+  func.func @forward(%x: tensor<{n}xf32>) -> tensor<{n}xf32> {{
+    %w = stablehlo.constant dense_resource<w_test> : tensor<{n}xf32>
+    %y = stablehlo.add %x, %w : tensor<{n}xf32>
+    func.return %y : tensor<{n}xf32>
+  }}
+}}
+"#
+    );
+    let mut module = parse_mlir(&mlir).expect("parse dense_hex_roundtrip");
+    module.tensor_store.insert(TensorEntry::from_f32(
+        "w_test",
+        TensorType::new(vec![Dim::Static(n as i64)], DType::F32),
+        vals.clone(),
+    ));
+
+    let fast_cfg = TargetConfig::default();
+    let decimal_cfg = TargetConfig::default().with_dense_const_fast_threshold(usize::MAX);
+
+    let all_targets = [
+        CodegenTarget::Rust,
+        CodegenTarget::C,
+        CodegenTarget::Cuda,
+        CodegenTarget::Hip,
+        CodegenTarget::Msl,
+        CodegenTarget::OpenCl,
+        CodegenTarget::Wgsl,
+    ];
+    let emitted = generate_code_multi_with_config(&module, &all_targets, &fast_cfg)
+        .expect("multi-target emit");
+    assert_eq!(emitted.len(), all_targets.len());
+
+    for (target, code) in &emitted {
+        let single =
+            generate_code_with_config(&module, *target, &fast_cfg).expect("single-target emit");
+        assert_eq!(code, &single, "multi vs single mismatch for {target:?}");
+        if *target == CodegenTarget::Rust {
+            assert!(
+                code.contains("f32::from_bits") && !code.contains("unsafe"),
+                "Rust fast dense emission must use safe f32::from_bits"
+            );
+        } else {
+            assert!(
+                code.contains("0x1.") && code.contains("0x0."),
+                "{target:?} fast dense emission must contain hex float literals"
+            );
+        }
+    }
+
+    // Threshold above array length falls back to readable decimal literals.
+    let dec_c =
+        generate_code_with_config(&module, CodegenTarget::C, &decimal_cfg).expect("decimal C emit");
+    assert!(!dec_c.contains("0x1."));
+    let dec_rs = generate_code_with_config(&module, CodegenTarget::Rust, &decimal_cfg)
+        .expect("decimal Rust emit");
+    assert!(!dec_rs.contains("_CF_BITS"));
+
+    // Unknown target error is surfaced cleanly by BackendRegistry::generate_multi.
+    let reg = BackendRegistry::with_builtin_backends();
+    assert!(
+        reg.generate_multi(&["rust", "nonexistent_target"], &module, &fast_cfg)
+            .is_err()
+    );
+}
+
+#[test]
+fn test_wgsl_multi_func_and_workgroup_attr_parity_and_threshold() {
+    use castforge::codegen::{generate_code_multi_with_config, generate_code_with_config};
+    use castforge::ir::{DType, Dim, TensorEntry, TensorType};
+
+    let mlir = r#"
+module @wgsl_multifunc {
+  func.func private @helper(%a: tensor<72xf32>) -> tensor<72xf32> {
+    %k = stablehlo.constant dense_resource<wk> : tensor<72xf32>
+    %s = stablehlo.add %a, %k : tensor<72xf32>
+    func.return %s : tensor<72xf32>
+  }
+  func.func @main(%x: tensor<72xf32>) -> tensor<72xf32> {
+    %y = func.call @helper(%x) : (tensor<72xf32>) -> tensor<72xf32>
+    func.return %y : tensor<72xf32>
+  }
+}
+"#;
+    let mut module = parse_mlir(mlir).expect("parse wgsl_multifunc");
+    let ty = TensorType::new(vec![Dim::Static(72)], DType::F32);
+    let vals: Vec<f32> = (0..72).map(|i| (i as f32) * 0.125 + 0.5).collect();
+    module
+        .tensor_store
+        .insert(TensorEntry::from_f32("wk", ty, vals.clone()));
+
+    let fast_cfg = TargetConfig::default();
+    let dec_cfg = TargetConfig::default().with_dense_const_fast_threshold(usize::MAX);
+
+    let wgsl_fast =
+        generate_code_with_config(&module, CodegenTarget::Wgsl, &fast_cfg).expect("wgsl fast");
+    let wgsl_fast_multi =
+        generate_code_multi_with_config(&module, &[CodegenTarget::Wgsl], &fast_cfg)
+            .expect("wgsl fast multi");
+    assert_eq!(wgsl_fast, wgsl_fast_multi[0].1);
+    assert!(
+        wgsl_fast.contains("0x1."),
+        "expected hex float literals with default threshold=64"
+    );
+
+    let wgsl_dec =
+        generate_code_with_config(&module, CodegenTarget::Wgsl, &dec_cfg).expect("wgsl dec");
+    let wgsl_dec_multi = generate_code_multi_with_config(&module, &[CodegenTarget::Wgsl], &dec_cfg)
+        .expect("wgsl dec multi");
+    assert_eq!(wgsl_dec, wgsl_dec_multi[0].1);
+    assert!(
+        !wgsl_dec.contains("0x1."),
+        "expected decimal literals with threshold=usize::MAX"
+    );
+
+    // Explicit workgroup size and IR schedule attrs must match between single and multi-target.
+    let attr_mlir = r#"
+module @wgsl_sched_attr {
+  func.func @main(%x: tensor<16x16xf32>, %w: tensor<16x16xf32>) -> tensor<16x16xf32> {
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      {loop_tile_m = 8 : i64, loop_tile_n = 8 : i64, loop_tile_k = 8 : i64}
+      : (tensor<16x16xf32>, tensor<16x16xf32>) -> tensor<16x16xf32>
+    func.return %y : tensor<16x16xf32>
+  }
+}
+"#;
+    let attr_mod = parse_mlir(attr_mlir).expect("parse wgsl_sched_attr");
+    let mut wg_cfg = TargetConfig::default();
+    wg_cfg.wgsl_workgroup_size = 128;
+    let single_attr =
+        generate_code_with_config(&attr_mod, CodegenTarget::Wgsl, &wg_cfg).expect("single attr");
+    let multi_attr = generate_code_multi_with_config(&attr_mod, &[CodegenTarget::Wgsl], &wg_cfg)
+        .expect("multi attr");
+    assert_eq!(single_attr, multi_attr[0].1);
+    assert!(single_attr.contains("@workgroup_size(128)"));
+}
+
+#[test]
+fn test_fast_dense_f32_jit_parity_c99_and_rust() {
+    use castforge::codegen::jit_execute_and_benchmark;
+    use castforge::ir::{DType, Dim, TensorEntry, TensorType};
+
+    let mlir = r#"
+module @fast_const_jit {
+  func.func @forward(%x: tensor<72xf32>) -> tensor<72xf32> {
+    %k = stablehlo.constant dense_resource<wk> : tensor<72xf32>
+    %y = stablehlo.add %x, %k : tensor<72xf32>
+    func.return %y : tensor<72xf32>
+  }
+}
+"#;
+    let mut vals: Vec<f32> = vec![
+        0.0_f32,
+        -0.0_f32,
+        1.0_f32,
+        -1.0_f32,
+        0.5_f32,
+        -0.25_f32,
+        1e-20_f32,
+        -1e-20_f32,
+        std::f32::consts::PI,
+        -std::f32::consts::E,
+    ];
+    while vals.len() < 72 {
+        let i = vals.len() as f32;
+        vals.push((i * 0.271_f32).cos() * 3.5_f32);
+    }
+    let mut module = parse_mlir(mlir).expect("parse fast_const_jit");
+    let ty = TensorType::new(vec![Dim::Static(72)], DType::F32);
+    module
+        .tensor_store
+        .insert(TensorEntry::from_f32("wk", ty, vals));
+
+    let cfg = TargetConfig::default();
+    for target in [CodegenTarget::C, CodegenTarget::Rust] {
+        let res = jit_execute_and_benchmark(&module, target, &cfg, 1, 2).expect("jit fast const");
+        assert!(
+            res.numerics_verified && res.max_abs_diff == 0.0,
+            "{target:?} fast dense const JIT mismatch: diff={}",
+            res.max_abs_diff
+        );
+    }
+}

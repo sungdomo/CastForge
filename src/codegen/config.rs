@@ -150,6 +150,24 @@ pub fn generate_code_with_config(
     reg.generate(target.as_str(), module, config)
 }
 
+/// Generates executable source code for multiple `CodegenTarget`s, running
+/// [`try_lower_to_loop_ir`] at most once and reusing the lowered [`LoopModule`] across GPU
+/// targets (`Cuda`, `Hip`, `Msl`, `OpenCl`, and `Wgsl`).
+pub fn generate_code_multi_with_config(
+    module: &Module,
+    targets: &[CodegenTarget],
+    config: &TargetConfig,
+) -> Result<Vec<(CodegenTarget, String)>> {
+    let reg = BackendRegistry::with_builtin_backends();
+    let names: Vec<&str> = targets.iter().map(CodegenTarget::as_str).collect();
+    let emitted = reg.generate_multi(&names, module, config)?;
+    Ok(targets
+        .iter()
+        .copied()
+        .zip(emitted.into_iter().map(|(_, code)| code))
+        .collect())
+}
+
 /// A-to-B Backend Codegen Translator (`Ir(Module) -> Text(Rust|C99|WGSL|CUDA|MSL|HIP|OpenCL)`).
 pub struct CodegenTranslator {
     pub target: CodegenTarget,
@@ -561,8 +579,259 @@ pub fn format_wgsl_f32(v: f32) -> String {
     out
 }
 
+const HEX_PAIRS_U16: [u16; 256] = {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut table = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        table[i] = u16::from_ne_bytes([DIGITS[i >> 4], DIGITS[i & 0x0f]]);
+        i += 1;
+    }
+    table
+};
+
+/// Precomputed `p<exp>f` suffixes for IEEE-754 biased exponents `1..=254` (`exp = exp_bits - 127`).
+const EXP_SUFFIX: [([u8; 8], u8); 256] = {
+    let mut table = [([0u8; 8], 0u8); 256];
+    let mut i = 1usize;
+    while i < 255 {
+        let exp = (i as i32) - 127;
+        let mut buf = [0u8; 8];
+        let mut pos = 0usize;
+        buf[pos] = b'p';
+        pos += 1;
+        let mag = if exp < 0 {
+            buf[pos] = b'-';
+            pos += 1;
+            (-exp) as u32
+        } else {
+            exp as u32
+        };
+        if mag >= 100 {
+            buf[pos] = b'0' + (mag / 100) as u8;
+            buf[pos + 1] = b'0' + ((mag / 10) % 10) as u8;
+            buf[pos + 2] = b'0' + (mag % 10) as u8;
+            pos += 3;
+        } else if mag >= 10 {
+            buf[pos] = b'0' + (mag / 10) as u8;
+            buf[pos + 1] = b'0' + (mag % 10) as u8;
+            pos += 2;
+        } else {
+            buf[pos] = b'0' + mag as u8;
+            pos += 1;
+        }
+        buf[pos] = b'f';
+        pos += 1;
+        table[i] = (buf, pos as u8);
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+unsafe fn write_hex_f32_ptr(mut dst: *mut u8, v: f32, wgsl_semantics: bool) -> *mut u8 {
+    let bits = v.to_bits();
+    let sign = (bits >> 31) as usize;
+    let exp_bits = ((bits >> 23) & 0xff) as usize;
+    let mant = bits & 0x007f_ffff;
+
+    if exp_bits != 0 && exp_bits != 0xff {
+        // SAFETY: Caller reserves at least 26 bytes of spare capacity at `dst`, and every
+        // byte written below is valid ASCII.
+        unsafe {
+            *dst = b'-';
+            dst = dst.add(sign);
+            *dst = b'0';
+            *dst.add(1) = b'x';
+            *dst.add(2) = b'1';
+            dst = dst.add(3);
+            if mant != 0 {
+                *dst = b'.';
+                let frac = mant << 1;
+                std::ptr::write_unaligned(
+                    dst.add(1).cast::<u16>(),
+                    HEX_PAIRS_U16[((frac >> 16) & 0xff) as usize],
+                );
+                std::ptr::write_unaligned(
+                    dst.add(3).cast::<u16>(),
+                    HEX_PAIRS_U16[((frac >> 8) & 0xff) as usize],
+                );
+                std::ptr::write_unaligned(
+                    dst.add(5).cast::<u16>(),
+                    HEX_PAIRS_U16[(frac & 0xff) as usize],
+                );
+                dst = dst.add(7 - (frac.trailing_zeros() as usize >> 2));
+            }
+            let (exp_bytes, exp_len) = EXP_SUFFIX[exp_bits];
+            std::ptr::copy_nonoverlapping(exp_bytes.as_ptr(), dst, 8);
+            return dst.add(exp_len as usize);
+        }
+    }
+
+    let mut slot = [0u8; 24];
+    let n = write_hex_f32_special_into_slot(&mut slot, sign, exp_bits, mant, wgsl_semantics);
+    // SAFETY: Caller reserves at least 26 bytes at `dst`, and `n <= 24`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(slot.as_ptr(), dst, n);
+        dst.add(n)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn write_hex_f32_special_into_slot(
+    slot: &mut [u8; 24],
+    sign: usize,
+    exp_bits: usize,
+    mant: u32,
+    wgsl_semantics: bool,
+) -> usize {
+    if exp_bits == 0 {
+        if mant == 0 {
+            let lit: &[u8] = match (wgsl_semantics, sign != 0) {
+                (true, true) => b"-0.0",
+                (true, false) => b"0.0",
+                (false, true) => b"(-0.0f)",
+                (false, false) => b"0.0f",
+            };
+            slot[..lit.len()].copy_from_slice(lit);
+            lit.len()
+        } else {
+            slot[0] = b'-';
+            let mut p = sign;
+            slot[p] = b'0';
+            slot[p + 1] = b'x';
+            slot[p + 2] = b'0';
+            slot[p + 3] = b'.';
+            let frac = mant << 1;
+            let p0 = HEX_PAIRS_U16[((frac >> 16) & 0xff) as usize].to_ne_bytes();
+            let p1 = HEX_PAIRS_U16[((frac >> 8) & 0xff) as usize].to_ne_bytes();
+            let p2 = HEX_PAIRS_U16[(frac & 0xff) as usize].to_ne_bytes();
+            slot[p + 4] = p0[0];
+            slot[p + 5] = p0[1];
+            slot[p + 6] = p1[0];
+            slot[p + 7] = p1[1];
+            slot[p + 8] = p2[0];
+            slot[p + 9] = p2[1];
+            p += 10 - (frac.trailing_zeros() as usize >> 2);
+            slot[p..p + 6].copy_from_slice(b"p-126f");
+            p + 6
+        }
+    } else if mant != 0 {
+        let lit: &[u8] = if wgsl_semantics { b"0.0" } else { b"NAN" };
+        slot[..lit.len()].copy_from_slice(lit);
+        lit.len()
+    } else {
+        let lit: &[u8] = match (wgsl_semantics, sign != 0) {
+            (true, true) => b"-3.4028235e38",
+            (true, false) => b"3.4028235e38",
+            (false, true) => b"(-INFINITY)",
+            (false, false) => b"INFINITY",
+        };
+        slot[..lit.len()].copy_from_slice(lit);
+        lit.len()
+    }
+}
+
+fn write_hex_f32_array_inner(out: &mut String, vals: &[f32], wgsl_semantics: bool) {
+    let Some((&first, rest)) = vals.split_first() else {
+        return;
+    };
+    // Maximum bytes per element: 1 byte separator `,` + 17 bytes literal (`-0x0.fffffep-126f`),
+    // plus 10 bytes slack for the unconditional 8-byte exponent store.
+    let needed = vals.len().saturating_mul(18).saturating_add(10);
+    // SAFETY: Every byte written into `vec` is valid ASCII (`0-9`, `a-f`, `x`, `p`, `.`, `-`,
+    // `,`, `(`, `)`, `N`, `A`, `I`, `F`, `T`, `Y`, `e`), preserving UTF-8 invariants.
+    unsafe {
+        let vec = out.as_mut_vec();
+        vec.reserve(needed);
+        let start = vec.len();
+        let base = vec.as_mut_ptr().add(start);
+        let mut dst = write_hex_f32_ptr(base, first, wgsl_semantics);
+        for &v in rest {
+            *dst = b',';
+            dst = write_hex_f32_ptr(dst.add(1), v, wgsl_semantics);
+        }
+        let written = dst.offset_from(base) as usize;
+        vec.set_len(start + written);
+    }
+}
+
+/// Writes a comma-separated dense `f32` array as bit-exact C99 hexadecimal float literals
+/// (`0x1.<hex>p<exp>f`), matching [`write_c_f32`] semantics for `0.0`, `-0.0`, `NAN`, and
+/// `INFINITY`.
+pub fn write_c_f32_hex_array(out: &mut String, vals: &[f32]) {
+    write_hex_f32_array_inner(out, vals, false);
+}
+
+/// Writes a comma-separated dense `f32` array as bit-exact WGSL hexadecimal float literals
+/// (`0x1.<hex>p<exp>f`), matching [`write_wgsl_f32`] semantics for `0.0`, `-0.0`, `NAN`, and
+/// `INFINITY`.
+pub fn write_wgsl_f32_hex_array(out: &mut String, vals: &[f32]) {
+    write_hex_f32_array_inner(out, vals, true);
+}
+
+/// Writes a comma-separated dense `f32` array as bit-exact `0xXXXXXXXX` `u32` hex literals for
+/// safe `f32::from_bits` Rust initialization.
+pub fn write_rust_f32_bits_array(out: &mut String, vals: &[f32]) {
+    let Some((&first, rest)) = vals.split_first() else {
+        return;
+    };
+    let exact_bytes = 10usize.saturating_add(rest.len().saturating_mul(11));
+    // SAFETY: Every byte written into `vec` is ASCII (`0-9`, `a-f`, `x`, `,`), and `reserve`
+    // guarantees at least `exact_bytes` of spare capacity.
+    unsafe {
+        let vec = out.as_mut_vec();
+        vec.reserve(exact_bytes);
+        let start = vec.len();
+        let mut dst = vec.as_mut_ptr().add(start);
+        let fb = first.to_bits();
+        *dst = b'0';
+        *dst.add(1) = b'x';
+        std::ptr::write_unaligned(dst.add(2).cast::<u16>(), HEX_PAIRS_U16[(fb >> 24) as usize]);
+        std::ptr::write_unaligned(
+            dst.add(4).cast::<u16>(),
+            HEX_PAIRS_U16[((fb >> 16) & 0xff) as usize],
+        );
+        std::ptr::write_unaligned(
+            dst.add(6).cast::<u16>(),
+            HEX_PAIRS_U16[((fb >> 8) & 0xff) as usize],
+        );
+        std::ptr::write_unaligned(
+            dst.add(8).cast::<u16>(),
+            HEX_PAIRS_U16[(fb & 0xff) as usize],
+        );
+        dst = dst.add(10);
+
+        for &v in rest {
+            let bits = v.to_bits();
+            *dst = b',';
+            *dst.add(1) = b'0';
+            *dst.add(2) = b'x';
+            std::ptr::write_unaligned(
+                dst.add(3).cast::<u16>(),
+                HEX_PAIRS_U16[(bits >> 24) as usize],
+            );
+            std::ptr::write_unaligned(
+                dst.add(5).cast::<u16>(),
+                HEX_PAIRS_U16[((bits >> 16) & 0xff) as usize],
+            );
+            std::ptr::write_unaligned(
+                dst.add(7).cast::<u16>(),
+                HEX_PAIRS_U16[((bits >> 8) & 0xff) as usize],
+            );
+            std::ptr::write_unaligned(
+                dst.add(9).cast::<u16>(),
+                HEX_PAIRS_U16[(bits & 0xff) as usize],
+            );
+            dst = dst.add(11);
+        }
+        vec.set_len(start + exact_bytes);
+    }
+}
+
 pub(crate) fn estimate_module_output_capacity(module: &Module) -> usize {
-    const MAX_OUTPUT_CAPACITY_ESTIMATE: usize = 16 * 1024 * 1024;
+    const MAX_OUTPUT_CAPACITY_ESTIMATE: usize = 256 * 1024 * 1024;
     let mut inline_const_elems = 0usize;
     for op in module.ops.values() {
         if op.name.dialect != "stablehlo" || op.name.name != "constant" {
@@ -591,7 +860,7 @@ pub(crate) fn estimate_module_output_capacity(module: &Module) -> usize {
         inline_const_elems = inline_const_elems.saturating_add(len);
     }
     inline_const_elems
-        .saturating_mul(16)
+        .saturating_mul(18)
         .saturating_add(module.ops.len().saturating_mul(256))
         .saturating_add(4096)
         .min(MAX_OUTPUT_CAPACITY_ESTIMATE)

@@ -14,6 +14,7 @@ use crate::ir::{
 use anyhow::{Result, bail};
 use indexmap::IndexMap;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Lowers a tensor-level CastForge [`Module`] into a typed progressive [`LoopModule`], falling
 /// back gracefully on opaque or external placeholder operations for non-strict inspection.
@@ -831,11 +832,11 @@ fn lower_constant(ctx: &LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
         if let Some(vals) = ctx
             .module
             .tensor_store
-            .try_resolve_f32_attr(val_attr, ctx.len)?
+            .try_resolve_f32_attr_cow(val_attr, ctx.len)?
         {
             body.push(LoopStmt::ConstFill {
                 dst: ctx.dst.to_string(),
-                values: ConstFillValues::Dense(vals),
+                values: ConstFillValues::Dense(Arc::from(vals.as_ref())),
             });
             return Ok(());
         }
@@ -888,7 +889,7 @@ fn lower_constant(ctx: &LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
             Some(ParsedDenseF32::Dense(vals)) => {
                 body.push(LoopStmt::ConstFill {
                     dst: ctx.dst.to_string(),
-                    values: ConstFillValues::Dense(vals),
+                    values: ConstFillValues::Dense(Arc::from(vals)),
                 });
                 return Ok(());
             }
@@ -914,10 +915,10 @@ fn lower_constant(ctx: &LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
             });
             return Ok(());
         }
-        if let Some(vals) = entry.as_f32_slice().map(<[f32]>::to_vec) {
+        if let Some(vals) = entry.as_f32_slice() {
             body.push(LoopStmt::ConstFill {
                 dst: ctx.dst.to_string(),
-                values: ConstFillValues::Dense(vals),
+                values: ConstFillValues::Dense(Arc::from(vals)),
             });
             return Ok(());
         }
@@ -925,7 +926,7 @@ fn lower_constant(ctx: &LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
             let vals = entry.to_f32_vec()?;
             body.push(LoopStmt::ConstFill {
                 dst: ctx.dst.to_string(),
-                values: ConstFillValues::Dense(vals),
+                values: ConstFillValues::Dense(Arc::from(vals)),
             });
             return Ok(());
         }

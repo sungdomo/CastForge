@@ -6,11 +6,10 @@
 //! `Alloc`, `For`, `Assign`) and registering the struct with [`BackendRegistry::register`].
 
 use crate::codegen::targets::{
-    emit_c_from_loop_ir, emit_c_module_with_config, emit_cuda_from_loop_ir,
-    emit_cuda_module_with_config, emit_hip_from_loop_ir, emit_hip_module_with_config,
-    emit_msl_from_loop_ir_with_config, emit_msl_module_with_config,
-    emit_opencl_from_loop_ir_with_config, emit_opencl_module_with_config, emit_rust_from_loop_ir,
-    emit_rust_module_with_config, emit_wgsl_from_loop_ir_with_workgroup,
+    emit_c_module_with_config, emit_cuda_from_loop_ir, emit_cuda_module_with_config,
+    emit_hip_from_loop_ir, emit_hip_module_with_config, emit_msl_from_loop_ir_with_config,
+    emit_msl_module_with_config, emit_opencl_from_loop_ir_with_config,
+    emit_opencl_module_with_config, emit_rust_module_with_config,
 };
 pub use crate::codegen::targets::{emit_wgsl_module, emit_wgsl_module_with_config};
 use crate::codegen::{LoopModule, LoopStmt, TargetConfig, try_lower_to_loop_ir};
@@ -37,6 +36,13 @@ pub trait CodegenBackend: Send + Sync {
 
     /// Emits target source code from a lowered [`LoopModule`] and [`TargetConfig`].
     fn emit_from_loop_ir(&self, loop_mod: &LoopModule, config: &TargetConfig) -> Result<String>;
+
+    /// Returns `true` when this backend lowers `module` through [`LoopModule`] during
+    /// [`CodegenBackend::emit_module`], allowing [`BackendRegistry::generate_multi`] to share a
+    /// single [`try_lower_to_loop_ir`] invocation across backends.
+    fn uses_loop_ir_for_module(&self, _module: &Module) -> bool {
+        true
+    }
 
     /// Emits target source code from a Tensor-level [`Module`] and [`TargetConfig`].
     ///
@@ -65,8 +71,15 @@ impl CodegenBackend for RustBackend {
         "Standalone Rust (Scalar / AVX2 / AVX-512 / NEON / SVE / RVV / WASM SIMD128)"
     }
 
-    fn emit_from_loop_ir(&self, loop_mod: &LoopModule, _config: &TargetConfig) -> Result<String> {
-        emit_rust_from_loop_ir(loop_mod)
+    fn emit_from_loop_ir(&self, loop_mod: &LoopModule, config: &TargetConfig) -> Result<String> {
+        crate::codegen::targets::emit_rust_from_loop_ir_with_threshold(
+            loop_mod,
+            config.dense_const_fast_threshold,
+        )
+    }
+
+    fn uses_loop_ir_for_module(&self, _module: &Module) -> bool {
+        false
     }
 
     fn emit_module(&self, module: &Module, config: &TargetConfig) -> Result<String> {
@@ -91,8 +104,15 @@ impl CodegenBackend for C99Backend {
         "Portable C99 with OpenMP & multi-arch SIMD intrinsics (AVX2/AVX-512/NEON/SVE/RVV/WASM)"
     }
 
-    fn emit_from_loop_ir(&self, loop_mod: &LoopModule, _config: &TargetConfig) -> Result<String> {
-        emit_c_from_loop_ir(loop_mod)
+    fn emit_from_loop_ir(&self, loop_mod: &LoopModule, config: &TargetConfig) -> Result<String> {
+        crate::codegen::targets::emit_c_from_loop_ir_with_threshold(
+            loop_mod,
+            config.dense_const_fast_threshold,
+        )
+    }
+
+    fn uses_loop_ir_for_module(&self, _module: &Module) -> bool {
+        false
     }
 
     fn emit_module(&self, module: &Module, config: &TargetConfig) -> Result<String> {
@@ -118,7 +138,14 @@ impl CodegenBackend for WgslBackend {
     }
 
     fn emit_from_loop_ir(&self, loop_mod: &LoopModule, config: &TargetConfig) -> Result<String> {
-        emit_wgsl_from_loop_ir_with_workgroup(loop_mod, config.wgsl_workgroup_size)
+        crate::codegen::targets::wgsl::emit_wgsl_from_loop_ir_with_config(loop_mod, config)
+    }
+
+    fn uses_loop_ir_for_module(&self, module: &Module) -> bool {
+        let funcs = module.functions();
+        let has_calls = module.ops.values().any(|op| op.is_op("func", "call"));
+        crate::codegen::module_has_native_non_f32_signature(module)
+            || (funcs.len() == 1 && !has_calls)
     }
 
     fn emit_module(&self, module: &Module, config: &TargetConfig) -> Result<String> {
@@ -329,6 +356,71 @@ impl BackendRegistry {
             )
         })?;
         backend.emit_module(module, config)
+    }
+
+    /// Generates target code for multiple `target_names` from `module`, running
+    /// [`try_lower_to_loop_ir`] at most once and reusing the lowered [`LoopModule`] across
+    /// CUDA, HIP, MSL, OpenCL, WGSL, and any custom Loop-IR backends.
+    pub fn generate_multi(
+        &self,
+        target_names: &[&str],
+        module: &Module,
+        config: &TargetConfig,
+    ) -> Result<Vec<(&'static str, String)>> {
+        let mut resolved: Vec<&dyn CodegenBackend> = Vec::with_capacity(target_names.len());
+        for &target_name in target_names {
+            let backend = self.get(target_name).ok_or_else(|| {
+                anyhow!(
+                    "Unknown codegen target `{target_name}`. Available targets: {}",
+                    self.order.join(", ")
+                )
+            })?;
+            resolved.push(backend);
+        }
+
+        let effective_cfg = config.with_module_attributes(module);
+        let any_loop_ir = resolved.iter().any(|b| b.uses_loop_ir_for_module(module));
+        let shared_loop_mod = any_loop_ir.then(|| try_lower_to_loop_ir(module, &effective_cfg));
+        let has_non_f32_sig = crate::codegen::module_has_native_non_f32_signature(module);
+
+        let emit_one = |backend: &dyn CodegenBackend| -> Result<(&'static str, String)> {
+            let code = if backend.uses_loop_ir_for_module(module) {
+                match shared_loop_mod.as_ref() {
+                    Some(Ok(loop_mod)) => backend.emit_from_loop_ir(loop_mod, &effective_cfg)?,
+                    Some(Err(_)) if backend.name() == "wgsl" && !has_non_f32_sig => {
+                        backend.emit_module(module, config)?
+                    }
+                    Some(Err(err)) => return Err(anyhow!("{err}")),
+                    None => backend.emit_module(module, config)?,
+                }
+            } else {
+                backend.emit_module(module, config)?
+            };
+            Ok((backend.name(), code))
+        };
+
+        if resolved.len() <= 1 {
+            let mut results = Vec::with_capacity(resolved.len());
+            for backend in resolved {
+                results.push(emit_one(backend)?);
+            }
+            return Ok(results);
+        }
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = resolved
+                .into_iter()
+                .map(|backend| scope.spawn(move || emit_one(backend)))
+                .collect();
+            let mut results = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let res = handle
+                    .join()
+                    .map_err(|_| anyhow!("Codegen worker thread panicked"))??;
+                results.push(res);
+            }
+            Ok(results)
+        })
     }
 
     /// Generates target code for `target_name` with structural subgraph hash caching via

@@ -2,14 +2,14 @@
 
 use super::rust::{r_bcast_idx, r_idx};
 use crate::codegen::targets::loop_emit::{
-    LoopDialect, emit_half_conversion_helpers, emit_rust_loop_stmt,
+    LoopDialect, emit_half_conversion_helpers, emit_rust_loop_stmt_with_threshold,
     estimate_loop_module_output_capacity, target_type_name, target_zero_lit,
 };
 use crate::codegen::{
-    FusedAttentionParams, FusedGatedMlpParams, LoopDType, LoopModule, MemoryPlan, QMatmulParams,
-    format_rust_f32, fused_attention_params, fused_gated_mlp_params, norm_params,
-    parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args, tensor_len,
-    write_rust_f32,
+    DEFAULT_DENSE_CONST_FAST_THRESHOLD, FusedAttentionParams, FusedGatedMlpParams, LoopDType,
+    LoopModule, MemoryPlan, QMatmulParams, format_rust_f32, fused_attention_params,
+    fused_gated_mlp_params, norm_params, parse_fused_loop_chain_steps, qmatmul_params,
+    resolve_fused_loop_args, tensor_len, write_rust_f32, write_rust_f32_bits_array,
 };
 use crate::ir::{Module, ValueId};
 use anyhow::Result;
@@ -412,6 +412,15 @@ pub(super) fn emit_rust_gated_mlp(
 
 /// Emits standalone Rust source code from a lowered [`LoopModule`].
 pub fn emit_rust_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
+    emit_rust_from_loop_ir_with_threshold(loop_mod, DEFAULT_DENSE_CONST_FAST_THRESHOLD)
+}
+
+/// Emits standalone Rust source code from a lowered [`LoopModule`] with a custom dense-constant
+/// fast emission threshold.
+pub(crate) fn emit_rust_from_loop_ir_with_threshold(
+    loop_mod: &LoopModule,
+    dense_const_fast_threshold: usize,
+) -> Result<String> {
     let mut out = String::with_capacity(estimate_loop_module_output_capacity(loop_mod));
     writeln!(
         out,
@@ -495,18 +504,31 @@ pub fn emit_rust_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
                         let len = vals.len();
                         let end = off + len;
                         writeln!(out, "    {{")?;
-                        write!(out, "        static _CF_DATA: [f32; {len}] = [")?;
-                        for (i, &v) in vals.iter().enumerate() {
-                            if i > 0 {
-                                out.push_str(", ");
+                        if len >= dense_const_fast_threshold {
+                            write!(out, "        static _CF_BITS: [u32; {len}] = [")?;
+                            write_rust_f32_bits_array(&mut out, vals);
+                            writeln!(out, "];")?;
+                            writeln!(out, "        for cf_i in 0..{len} {{")?;
+                            writeln!(
+                                out,
+                                "            cf_arena[{off} + cf_i] = \
+                                 f32::from_bits(_CF_BITS[cf_i]);"
+                            )?;
+                            writeln!(out, "        }}")?;
+                        } else {
+                            write!(out, "        static _CF_DATA: [f32; {len}] = [")?;
+                            for (i, &v) in vals.iter().enumerate() {
+                                if i > 0 {
+                                    out.push_str(", ");
+                                }
+                                write_rust_f32(&mut out, v)?;
                             }
-                            write_rust_f32(&mut out, v)?;
+                            writeln!(out, "];")?;
+                            writeln!(
+                                out,
+                                "        cf_arena[{off}..{end}].copy_from_slice(&_CF_DATA);"
+                            )?;
                         }
-                        writeln!(out, "];")?;
-                        writeln!(
-                            out,
-                            "        cf_arena[{off}..{end}].copy_from_slice(&_CF_DATA);"
-                        )?;
                         writeln!(out, "    }}")?;
                     }
                     _ => {}
@@ -518,11 +540,12 @@ pub fn emit_rust_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
             } else {
                 stmt.clone()
             };
-            emit_rust_loop_stmt(
+            emit_rust_loop_stmt_with_threshold(
                 &effective,
                 &kernel.output.0,
                 1,
                 &kernel.buffer_dtypes,
+                dense_const_fast_threshold,
                 &mut out,
             )?;
         }

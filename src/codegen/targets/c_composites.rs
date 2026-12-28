@@ -4,16 +4,16 @@
 use super::c::{c_idx, checked_mul_i32, checked_tensor_len, ensure_positive_i32_extent};
 use crate::codegen::config::target_catalog;
 use crate::codegen::targets::loop_emit::{
-    LoopDialect, emit_c_family_loop_stmt, emit_half_conversion_helpers,
+    LoopDialect, emit_c_family_loop_stmt_with_threshold, emit_half_conversion_helpers,
     estimate_loop_module_output_capacity, stmts_use_dense_const_fill, stmts_use_heap_alloc,
     target_type_name,
 };
 use crate::codegen::{
-    CodegenTarget, FusedAttentionParams, FusedGatedMlpParams, LoopDType, QMatmulParams,
-    STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig, create_secure_temp_dir, format_c_f32,
-    fused_attention_params, fused_gated_mlp_params, generate_code_with_config, lower_to_loop_ir,
-    norm_params, parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args,
-    run_command_with_timeout, sanitize_ident, value_ident,
+    CodegenTarget, DEFAULT_DENSE_CONST_FAST_THRESHOLD, FusedAttentionParams, FusedGatedMlpParams,
+    LoopDType, QMatmulParams, STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig, create_secure_temp_dir,
+    format_c_f32, fused_attention_params, fused_gated_mlp_params, generate_code_with_config,
+    lower_to_loop_ir, norm_params, parse_fused_loop_chain_steps, qmatmul_params,
+    resolve_fused_loop_args, run_command_with_timeout, sanitize_ident, value_ident,
 };
 use crate::ir::{LoopModule, Module, Payload, Translator, ValueId};
 use anyhow::{Context, Result, bail};
@@ -1204,6 +1204,15 @@ pub fn compile_shared_lib_cached(
 
 /// Emits portable C99 source code from a lowered [`LoopModule`].
 pub fn emit_c_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
+    emit_c_from_loop_ir_with_threshold(loop_mod, DEFAULT_DENSE_CONST_FAST_THRESHOLD)
+}
+
+/// Emits portable C99 source code from a lowered [`LoopModule`] with a custom dense-constant
+/// fast emission threshold.
+pub(crate) fn emit_c_from_loop_ir_with_threshold(
+    loop_mod: &LoopModule,
+    dense_const_fast_threshold: usize,
+) -> Result<String> {
     let need_f16 = loop_mod
         .kernels
         .iter()
@@ -1285,7 +1294,7 @@ pub fn emit_c_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
                 writeln!(out, "    float* {name} = cf_arena + {off};")?;
                 continue;
             }
-            emit_c_family_loop_stmt(
+            emit_c_family_loop_stmt_with_threshold(
                 &mut out,
                 stmt,
                 &kernel.output.0,
@@ -1296,6 +1305,7 @@ pub fn emit_c_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
                 false,
                 &kernel.buffer_dtypes,
                 Some(&mut heap_allocs),
+                dense_const_fast_threshold,
             )?;
         }
         for name in heap_allocs {

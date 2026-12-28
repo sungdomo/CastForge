@@ -42,8 +42,9 @@ pub use backend::{
 };
 pub use config::{
     CodegenTarget, CodegenTranslator, MemoryPlanTranslator, RooflineReportTranslator, format_c_f32,
-    format_rust_f32, format_wgsl_f32, generate_code, generate_code_with_config, write_c_f32,
-    write_rust_f32, write_wgsl_f32,
+    format_rust_f32, format_wgsl_f32, generate_code, generate_code_multi_with_config,
+    generate_code_with_config, write_c_f32, write_c_f32_hex_array, write_rust_f32,
+    write_rust_f32_bits_array, write_wgsl_f32, write_wgsl_f32_hex_array,
 };
 pub(crate) use config::{
     MAX_INLINE_CONST_ELEMS, STACK_ARENA_MAX_ELEMS, compute_strides, conv2d_params,
@@ -53,9 +54,10 @@ pub(crate) use config::{
     tensor_shape_dims, value_ident,
 };
 pub use cost_model::{
-    BottleneckKind, GemmLoopOrder, HardwareRoofline, MAX_GPU_WORKGROUP_SIZE, ModuleCostReport,
-    OpCostProfile, SimdIsa, TargetConfig, analyze_module_cost, analyze_module_cost_with_roofline,
-    validate_thread_count, validate_workgroup_size,
+    BottleneckKind, DEFAULT_DENSE_CONST_FAST_THRESHOLD, GemmLoopOrder, HardwareRoofline,
+    MAX_GPU_WORKGROUP_SIZE, ModuleCostReport, OpCostProfile, SimdIsa, TargetConfig,
+    analyze_module_cost, analyze_module_cost_with_roofline, validate_thread_count,
+    validate_workgroup_size,
 };
 pub use disk_cache::{
     ArtifactMetadata, ArtifactTensorSpec, CACHE_DIR_ENV, CompiledArtifact, DiskArtifactCache,

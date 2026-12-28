@@ -1203,16 +1203,17 @@ impl TensorStore {
             .map(Cow::into_owned)
     }
     /// Resolve `f32` values from either an inline `DenseElements` literal or a `TensorRef`
-    /// (`dense_resource<key>`) stored inside this `TensorStore`, returning a typed error if
-    /// external file I/O, GGML dequantization, raw byte decoding, or budget checks fail.
+    /// (`dense_resource<key>`) stored inside this `TensorStore`, borrowing
+    /// [`TensorBacking::F32Data`] slices without cloning and returning a typed error if external
+    /// file I/O, GGML dequantization, raw byte decoding, or budget checks fail.
     ///
     /// Returns `Ok(None)` when the attribute is not a resolvable tensor literal, the `TensorRef`
     /// key is absent from this store, or its backing is [`TensorBacking::Symbolic`].
-    pub fn try_resolve_f32_attr(
-        &self,
+    pub fn try_resolve_f32_attr_cow<'a>(
+        &'a self,
         attr: &Attribute,
         expected_len: usize,
-    ) -> Result<Option<Vec<f32>>, TensorResolveError> {
+    ) -> Result<Option<Cow<'a, [f32]>>, TensorResolveError> {
         match attr {
             Attribute::DenseElements { raw_literal, .. } => {
                 let byte_len = expected_len.saturating_mul(size_of::<f32>());
@@ -1225,14 +1226,14 @@ impl TensorStore {
                         max_elements: MAX_INLINE_DENSE_ELEMENTS,
                     });
                 }
-                Ok(parse_dense_f32_literal(raw_literal, expected_len))
+                Ok(parse_dense_f32_literal(raw_literal, expected_len).map(Cow::Owned))
             }
             Attribute::TensorRef { key, .. } => {
                 let Some(entry) = self.get(key) else {
                     return Ok(None);
                 };
                 match &entry.backing {
-                    TensorBacking::F32Data(vals) => Ok(Some(vals.clone())),
+                    TensorBacking::F32Data(vals) => Ok(Some(Cow::Borrowed(vals.as_slice()))),
                     TensorBacking::SplatF32(val) => {
                         let byte_len = expected_len.saturating_mul(size_of::<f32>());
                         if expected_len > MAX_INLINE_DENSE_ELEMENTS || byte_len > self.max_bytes {
@@ -1244,17 +1245,17 @@ impl TensorStore {
                                 max_elements: MAX_INLINE_DENSE_ELEMENTS,
                             });
                         }
-                        Ok(Some(vec![*val; expected_len.max(1)]))
+                        Ok(Some(Cow::Owned(vec![*val; expected_len.max(1)])))
                     }
                     TensorBacking::QuantizedI8 {
                         data,
                         scale,
                         zero_point,
-                    } => Ok(Some(
+                    } => Ok(Some(Cow::Owned(
                         data.iter()
                             .map(|&q| (q as i64 - *zero_point) as f32 * *scale)
                             .collect(),
-                    )),
+                    ))),
                     TensorBacking::QuantizedBlocks { ggml_type, storage } => match storage {
                         GgmlBlockStorage::InMemory(bytes) => {
                             crate::formats::gguf::decode_ggml_blocks(
@@ -1262,7 +1263,7 @@ impl TensorStore {
                                 expected_len,
                                 *ggml_type,
                             )
-                            .map(Some)
+                            .map(|vals| Some(Cow::Owned(vals)))
                             .map_err(|e| {
                                 TensorResolveError::GgmlDecode {
                                     key: key.clone(),
@@ -1290,7 +1291,7 @@ impl TensorStore {
                                 expected_len,
                                 *ggml_type,
                             )
-                            .map(Some)
+                            .map(|vals| Some(Cow::Owned(vals)))
                             .map_err(|e| {
                                 TensorResolveError::GgmlDecode {
                                     key: key.clone(),
@@ -1302,7 +1303,7 @@ impl TensorStore {
                     },
                     TensorBacking::InMemory(bytes) => {
                         Self::decode_raw_bytes_to_f32(bytes, &entry.ty.dtype, expected_len)
-                            .map(Some)
+                            .map(|vals| Some(Cow::Owned(vals)))
                             .ok_or_else(|| TensorResolveError::RawDecodeMismatch {
                                 key: key.clone(),
                                 dtype: entry.ty.dtype.to_string(),
@@ -1327,7 +1328,7 @@ impl TensorStore {
                             },
                         )?;
                         Self::decode_raw_bytes_to_f32(&slice, &entry.ty.dtype, expected_len)
-                            .map(Some)
+                            .map(|vals| Some(Cow::Owned(vals)))
                             .ok_or_else(|| TensorResolveError::RawDecodeMismatch {
                                 key: key.clone(),
                                 dtype: entry.ty.dtype.to_string(),
@@ -1342,6 +1343,21 @@ impl TensorStore {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Resolve `f32` values from either an inline `DenseElements` literal or a `TensorRef`
+    /// (`dense_resource<key>`) stored inside this `TensorStore`, returning a typed error if
+    /// external file I/O, GGML dequantization, raw byte decoding, or budget checks fail.
+    ///
+    /// Returns `Ok(None)` when the attribute is not a resolvable tensor literal, the `TensorRef`
+    /// key is absent from this store, or its backing is [`TensorBacking::Symbolic`].
+    pub fn try_resolve_f32_attr(
+        &self,
+        attr: &Attribute,
+        expected_len: usize,
+    ) -> Result<Option<Vec<f32>>, TensorResolveError> {
+        self.try_resolve_f32_attr_cow(attr, expected_len)
+            .map(|opt| opt.map(Cow::into_owned))
     }
 
     /// Resolve `f32` values from either an inline `DenseElements` literal or a `TensorRef`
@@ -4988,6 +5004,131 @@ mod tests {
         assert_eq!(
             budget_store.get("k").map(|e| &e.backing),
             Some(&TensorBacking::F32Data(vec![1.0; 4]))
+        );
+    }
+
+    #[test]
+    fn test_try_resolve_f32_attr_cow_borrows_f32_and_covers_variants() {
+        let mut store = TensorStore::with_max_bytes(128);
+        let f32_ty = TensorType::new(vec![Dim::Static(4)], DType::F32);
+        let big_ty = TensorType::new(vec![Dim::Static(64)], DType::F32);
+
+        store.insert(TensorEntry::from_f32(
+            "w_dense",
+            f32_ty.clone(),
+            vec![1.0, -2.5, 0.0, 3.25],
+        ));
+        store.insert(TensorEntry::from_splat_f32("w_splat", f32_ty.clone(), 0.75));
+        store.insert(TensorEntry::from_splat_f32(
+            "w_big_splat",
+            big_ty.clone(),
+            1.0,
+        ));
+        store.insert(TensorEntry {
+            name: "w_q8".to_string(),
+            ty: f32_ty.clone(),
+            backing: TensorBacking::QuantizedI8 {
+                data: vec![-2, 0, 4, 8],
+                scale: 0.5,
+                zero_point: 0,
+            },
+        });
+        store.insert(TensorEntry {
+            name: "w_sym".to_string(),
+            ty: f32_ty.clone(),
+            backing: TensorBacking::Symbolic,
+        });
+
+        // 1. F32Data returns Cow::Borrowed pointing to the exact backing slice.
+        let dense_attr = Attribute::TensorRef {
+            key: "w_dense".to_string(),
+            ty: f32_ty.clone(),
+        };
+        let resolved = store
+            .try_resolve_f32_attr_cow(&dense_attr, 4)
+            .expect("resolve F32Data")
+            .expect("present");
+        assert!(
+            matches!(resolved, Cow::Borrowed(_)),
+            "expected Cow::Borrowed for TensorBacking::F32Data"
+        );
+        let backing_ptr = store
+            .get("w_dense")
+            .and_then(TensorEntry::as_f32_slice)
+            .expect("backing slice")
+            .as_ptr();
+        assert_eq!(resolved.as_ptr(), backing_ptr);
+        assert_eq!(resolved.as_ref(), &[1.0, -2.5, 0.0, 3.25]);
+
+        // 2. Inline DenseElements returns Cow::Owned and enforces budget.
+        let inline_attr = Attribute::DenseElements {
+            raw_literal: Arc::from("[1.0, 2.0, 3.0, 4.0]"),
+            ty: f32_ty.clone(),
+        };
+        let inline = store
+            .try_resolve_f32_attr_cow(&inline_attr, 4)
+            .expect("resolve inline")
+            .expect("present");
+        assert!(matches!(inline, Cow::Owned(_)));
+        assert_eq!(inline.as_ref(), &[1.0, 2.0, 3.0, 4.0]);
+        assert!(matches!(
+            store.try_resolve_f32_attr_cow(&inline_attr, 64),
+            Err(TensorResolveError::BudgetExceeded { .. })
+        ));
+
+        // 3. SplatF32 returns Cow::Owned within budget and BudgetExceeded above budget.
+        let splat_attr = Attribute::TensorRef {
+            key: "w_splat".to_string(),
+            ty: f32_ty.clone(),
+        };
+        let splat = store
+            .try_resolve_f32_attr_cow(&splat_attr, 4)
+            .expect("resolve splat")
+            .expect("present");
+        assert!(matches!(splat, Cow::Owned(_)));
+        assert_eq!(splat.as_ref(), &[0.75, 0.75, 0.75, 0.75]);
+
+        let big_splat_attr = Attribute::TensorRef {
+            key: "w_big_splat".to_string(),
+            ty: big_ty,
+        };
+        assert!(matches!(
+            store.try_resolve_f32_attr_cow(&big_splat_attr, 64),
+            Err(TensorResolveError::BudgetExceeded { .. })
+        ));
+
+        // 4. QuantizedI8 dequantizes into Cow::Owned.
+        let q8_attr = Attribute::TensorRef {
+            key: "w_q8".to_string(),
+            ty: f32_ty.clone(),
+        };
+        let q8 = store
+            .try_resolve_f32_attr_cow(&q8_attr, 4)
+            .expect("resolve quantized")
+            .expect("present");
+        assert!(matches!(q8, Cow::Owned(_)));
+        assert_eq!(q8.as_ref(), &[-1.0, 0.0, 2.0, 4.0]);
+
+        // 5. Symbolic and absent keys return Ok(None).
+        let sym_attr = Attribute::TensorRef {
+            key: "w_sym".to_string(),
+            ty: f32_ty.clone(),
+        };
+        assert_eq!(
+            store
+                .try_resolve_f32_attr_cow(&sym_attr, 4)
+                .expect("symbolic"),
+            None
+        );
+        let absent_attr = Attribute::TensorRef {
+            key: "missing".to_string(),
+            ty: f32_ty,
+        };
+        assert_eq!(
+            store
+                .try_resolve_f32_attr_cow(&absent_attr, 4)
+                .expect("absent"),
+            None
         );
     }
 }
