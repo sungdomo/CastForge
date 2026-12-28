@@ -2327,3 +2327,770 @@ module @two_spilled {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&outside_dir);
 }
+
+fn enc_graph(
+    name: &str,
+    inputs: &[Vec<u8>],
+    outputs: &[Vec<u8>],
+    inits: &[Vec<u8>],
+    nodes: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut g = Vec::new();
+    for n in nodes {
+        pb_bytes(&mut g, 1, n);
+    }
+    pb_str(&mut g, 2, name);
+    for t in inits {
+        pb_bytes(&mut g, 5, t);
+    }
+    for i in inputs {
+        pb_bytes(&mut g, 11, i);
+    }
+    for o in outputs {
+        pb_bytes(&mut g, 12, o);
+    }
+    g
+}
+
+fn enc_attr_graph(name: &str, graph_bytes: &[u8]) -> Vec<u8> {
+    let mut a = Vec::new();
+    pb_str(&mut a, 1, name);
+    pb_bytes(&mut a, 6, graph_bytes);
+    pb_i64(&mut a, 20, 5); // GRAPH
+    a
+}
+
+fn enc_tensor_i32(name: &str, dims: &[i64], vals: &[i32]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    enc_tensor_raw(name, 6, dims, &raw)
+}
+
+fn enc_tensor_u8(name: &str, dims: &[i64], vals: &[u8]) -> Vec<u8> {
+    enc_tensor_raw(name, 2, dims, vals)
+}
+
+fn enc_tensor_i8(name: &str, dims: &[i64], vals: &[i8]) -> Vec<u8> {
+    let raw: Vec<u8> = vals.iter().map(|&v| v as u8).collect();
+    enc_tensor_raw(name, 3, dims, &raw)
+}
+
+fn assert_approx_eq(actual: &[f32], expected: &[f32], tol: f32, ctx: &str) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{ctx}: length mismatch {} vs {}",
+        actual.len(),
+        expected.len()
+    );
+    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (a - e).abs() <= tol,
+            "{ctx}[{i}]: actual={a} != expected={e} (tol={tol})"
+        );
+    }
+}
+
+#[test]
+fn test_binary_onnx_if_nested_and_outer_scope_capture_eval() {
+    // Nested If capturing outer-scope tensor `x` and `bias`:
+    // if c1 {
+    //   if c2 { x + bias } else { x - bias }
+    // } else {
+    //   x * bias
+    // }
+    let inner_then = enc_graph(
+        "inner_then",
+        &[],
+        &[enc_value_info("r_add", 1, &[4])],
+        &[],
+        &[enc_node("Add", "add0", &["x", "bias"], &["r_add"], &[])],
+    );
+    let inner_else = enc_graph(
+        "inner_else",
+        &[],
+        &[enc_value_info("r_sub", 1, &[4])],
+        &[],
+        &[enc_node("Sub", "sub0", &["x", "bias"], &["r_sub"], &[])],
+    );
+    let outer_then = enc_graph(
+        "outer_then",
+        &[],
+        &[enc_value_info("inner_out", 1, &[4])],
+        &[],
+        &[enc_node(
+            "If",
+            "inner_if",
+            &["c2"],
+            &["inner_out"],
+            &[
+                enc_attr_graph("then_branch", &inner_then),
+                enc_attr_graph("else_branch", &inner_else),
+            ],
+        )],
+    );
+    let outer_else = enc_graph(
+        "outer_else",
+        &[],
+        &[enc_value_info("r_mul", 1, &[4])],
+        &[],
+        &[enc_node("Mul", "mul0", &["x", "bias"], &["r_mul"], &[])],
+    );
+
+    let model = enc_model(
+        "nested_if_model",
+        &[
+            enc_value_info("c1", 9, &[]),
+            enc_value_info("c2", 9, &[]),
+            enc_value_info("x", 1, &[4]),
+        ],
+        &[enc_value_info("y", 1, &[4])],
+        &[enc_tensor_f32("bias", &[4], &[1.0, 2.0, 3.0, 4.0])],
+        &[enc_node(
+            "If",
+            "outer_if",
+            &["c1"],
+            &["y"],
+            &[
+                enc_attr_graph("then_branch", &outer_then),
+                enc_attr_graph("else_branch", &outer_else),
+            ],
+        )],
+    );
+
+    let module = import_onnx_bytes(&model).expect("import nested If ONNX");
+    module.verify_strict().expect("verify_strict nested If");
+    let mlir = print_mlir(&module);
+    assert!(
+        mlir.contains("stablehlo.case"),
+        "expected stablehlo.case: {mlir}"
+    );
+
+    let x = vec![10.0, 20.0, 30.0, 40.0];
+    let out_tt = castforge::codegen::evaluate_module(&module, &[vec![1.0], vec![1.0], x.clone()])
+        .expect("eval then-then");
+    assert_approx_eq(&out_tt[0], &[11.0, 22.0, 33.0, 44.0], 1e-5, "If(1,1)");
+
+    let out_tf = castforge::codegen::evaluate_module(&module, &[vec![1.0], vec![0.0], x.clone()])
+        .expect("eval then-else");
+    assert_approx_eq(&out_tf[0], &[9.0, 18.0, 27.0, 36.0], 1e-5, "If(1,0)");
+
+    let out_f = castforge::codegen::evaluate_module(&module, &[vec![0.0], vec![1.0], x])
+        .expect("eval else");
+    assert_approx_eq(&out_f[0], &[10.0, 40.0, 90.0, 160.0], 1e-5, "If(0,*)");
+}
+
+#[test]
+fn test_binary_onnx_loop_carried_state_outer_capture_and_scan_output_eval() {
+    // Loop for M=4 steps: v_next = v + step (outer-scope tensor), scan_out = v_next.
+    // Starting from v=[1, 2], step=[3, 4]:
+    // iter 0 -> [4, 6], iter 1 -> [7, 10], iter 2 -> [10, 14], iter 3 -> [13, 18].
+    let body = enc_graph(
+        "loop_body",
+        &[
+            enc_value_info("iter_i", 7, &[]),
+            enc_value_info("cond_in", 9, &[]),
+            enc_value_info("v_in", 1, &[2]),
+        ],
+        &[
+            enc_value_info("cond_out", 9, &[]),
+            enc_value_info("v_out", 1, &[2]),
+            enc_value_info("scan_o", 1, &[2]),
+        ],
+        &[],
+        &[
+            enc_node("Identity", "id_c", &["cond_in"], &["cond_out"], &[]),
+            enc_node("Add", "add_v", &["v_in", "step"], &["v_out"], &[]),
+            enc_node("Identity", "id_s", &["v_out"], &["scan_o"], &[]),
+        ],
+    );
+
+    let model = enc_model(
+        "loop_model",
+        &[
+            enc_value_info("v0", 1, &[2]),
+            enc_value_info("step", 1, &[2]),
+        ],
+        &[
+            enc_value_info("v_final", 1, &[2]),
+            enc_value_info("history", 1, &[4, 2]),
+        ],
+        &[
+            enc_tensor_i64("trip_count", &[], &[4]),
+            enc_tensor_raw("cond0", 9, &[], &[1]),
+        ],
+        &[enc_node(
+            "Loop",
+            "loop0",
+            &["trip_count", "cond0", "v0"],
+            &["v_final", "history"],
+            &[enc_attr_graph("body", &body)],
+        )],
+    );
+
+    let module = import_onnx_bytes(&model).expect("import Loop ONNX");
+    module.verify_strict().expect("verify_strict Loop");
+    let mlir = print_mlir(&module);
+    assert!(
+        mlir.contains("stablehlo.while"),
+        "expected stablehlo.while: {mlir}"
+    );
+
+    let outs = castforge::codegen::evaluate_module(&module, &[vec![1.0, 2.0], vec![3.0, 4.0]])
+        .expect("eval Loop");
+    assert_approx_eq(&outs[0], &[13.0, 18.0], 1e-5, "Loop v_final");
+    assert_approx_eq(
+        &outs[1],
+        &[4.0, 6.0, 7.0, 10.0, 10.0, 14.0, 13.0, 18.0],
+        1e-5,
+        "Loop scan history",
+    );
+}
+
+#[test]
+fn test_binary_onnx_scan_forward_and_reverse_eval() {
+    // Cumulative sum over sequence xs: [3, 2] with initial state s0: [2].
+    // body: s_next = s + x_t; y_t = s_next.
+    let body = enc_graph(
+        "scan_body",
+        &[
+            enc_value_info("s_in", 1, &[2]),
+            enc_value_info("x_t", 1, &[2]),
+        ],
+        &[
+            enc_value_info("s_out", 1, &[2]),
+            enc_value_info("y_t", 1, &[2]),
+        ],
+        &[],
+        &[
+            enc_node("Add", "acc", &["s_in", "x_t"], &["s_out"], &[]),
+            enc_node("Identity", "id_y", &["s_out"], &["y_t"], &[]),
+        ],
+    );
+
+    let model_fwd = enc_model(
+        "scan_fwd",
+        &[
+            enc_value_info("s0", 1, &[2]),
+            enc_value_info("xs", 1, &[3, 2]),
+        ],
+        &[
+            enc_value_info("s_final", 1, &[2]),
+            enc_value_info("ys", 1, &[3, 2]),
+        ],
+        &[],
+        &[enc_node(
+            "Scan",
+            "scan0",
+            &["s0", "xs"],
+            &["s_final", "ys"],
+            &[
+                enc_attr_graph("body", &body),
+                enc_attr_i64("num_scan_inputs", 1),
+            ],
+        )],
+    );
+
+    let mod_fwd = import_onnx_bytes(&model_fwd).expect("import Scan fwd");
+    mod_fwd.verify_strict().expect("verify_strict Scan fwd");
+    let outs_fwd = castforge::codegen::evaluate_module(
+        &mod_fwd,
+        &[vec![10.0, 20.0], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]],
+    )
+    .expect("eval Scan fwd");
+    assert_approx_eq(&outs_fwd[0], &[19.0, 32.0], 1e-5, "Scan fwd s_final");
+    assert_approx_eq(
+        &outs_fwd[1],
+        &[11.0, 22.0, 14.0, 26.0, 19.0, 32.0],
+        1e-5,
+        "Scan fwd ys",
+    );
+
+    // Reverse input scan: processes [5,6], then [3,4], then [1,2]
+    let model_rev = enc_model(
+        "scan_rev",
+        &[
+            enc_value_info("s0", 1, &[2]),
+            enc_value_info("xs", 1, &[3, 2]),
+        ],
+        &[
+            enc_value_info("s_final", 1, &[2]),
+            enc_value_info("ys", 1, &[3, 2]),
+        ],
+        &[],
+        &[enc_node(
+            "Scan",
+            "scan_rev",
+            &["s0", "xs"],
+            &["s_final", "ys"],
+            &[
+                enc_attr_graph("body", &body),
+                enc_attr_i64("num_scan_inputs", 1),
+                enc_attr_ints("scan_input_directions", &[1]),
+            ],
+        )],
+    );
+    let mod_rev = import_onnx_bytes(&model_rev).expect("import Scan rev");
+    mod_rev.verify_strict().expect("verify_strict Scan rev");
+    let outs_rev = castforge::codegen::evaluate_module(
+        &mod_rev,
+        &[vec![0.0, 0.0], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]],
+    )
+    .expect("eval Scan rev");
+    assert_approx_eq(&outs_rev[0], &[9.0, 12.0], 1e-5, "Scan rev s_final");
+    assert_approx_eq(
+        &outs_rev[1],
+        &[5.0, 6.0, 8.0, 10.0, 9.0, 12.0],
+        1e-5,
+        "Scan rev ys",
+    );
+}
+
+#[test]
+fn test_binary_onnx_matmul_integer_qlinear_matmul_and_matmul_nbits_eval() {
+    // 1. MatMulInteger: (A - a_zp) @ (B - b_zp)
+    // A = [[10, 12], [14, 16]] u8, a_zp = 10 -> [[0, 2], [4, 6]]
+    // B = [[3, 1], [2, 4]] u8, b_zp = 1 -> [[2, 0], [1, 3]]
+    // Result = [[2, 6], [14, 18]] i32
+    let mmi_model = enc_model(
+        "mmi_model",
+        &[enc_value_info("A", 2, &[2, 2])],
+        &[enc_value_info("Y", 6, &[2, 2])],
+        &[
+            enc_tensor_u8("B", &[2, 2], &[3, 1, 2, 4]),
+            enc_tensor_u8("a_zp", &[], &[10]),
+            enc_tensor_u8("b_zp", &[], &[1]),
+        ],
+        &[enc_node(
+            "MatMulInteger",
+            "mmi0",
+            &["A", "B", "a_zp", "b_zp"],
+            &["Y"],
+            &[],
+        )],
+    );
+    let mmi_mod = import_onnx_bytes(&mmi_model).expect("import MatMulInteger");
+    mmi_mod
+        .verify_strict()
+        .expect("verify_strict MatMulInteger");
+    let mmi_out = castforge::codegen::evaluate_module(&mmi_mod, &[vec![10.0, 12.0, 14.0, 16.0]])
+        .expect("eval MatMulInteger");
+    assert_approx_eq(&mmi_out[0], &[2.0, 6.0, 14.0, 18.0], 1e-5, "MatMulInteger");
+
+    // 2. QLinearMatMul:
+    // a_dq = (A - 10) * 0.5 = [[0, 1], [2, 3]]
+    // b_dq = (B - 0) * 2.0  = [[2, 4], [6, 8]]
+    // dot = [[6, 8], [22, 32]]
+    // y = dot / 2.0 + 10 = [[13, 14], [21, 26]] u8
+    let qlmm_model = enc_model(
+        "qlmm_model",
+        &[enc_value_info("a", 2, &[2, 2])],
+        &[enc_value_info("y", 2, &[2, 2])],
+        &[
+            enc_tensor_f32("a_sc", &[], &[0.5]),
+            enc_tensor_u8("a_zp", &[], &[10]),
+            enc_tensor_u8("b", &[2, 2], &[1, 2, 3, 4]),
+            enc_tensor_f32("b_sc", &[], &[2.0]),
+            enc_tensor_u8("b_zp", &[], &[0]),
+            enc_tensor_f32("y_sc", &[], &[2.0]),
+            enc_tensor_u8("y_zp", &[], &[10]),
+        ],
+        &[enc_node(
+            "QLinearMatMul",
+            "qlmm0",
+            &["a", "a_sc", "a_zp", "b", "b_sc", "b_zp", "y_sc", "y_zp"],
+            &["y"],
+            &[],
+        )],
+    );
+    let qlmm_mod = import_onnx_bytes(&qlmm_model).expect("import QLinearMatMul");
+    qlmm_mod
+        .verify_strict()
+        .expect("verify_strict QLinearMatMul");
+    let qlmm_out = castforge::codegen::evaluate_module(&qlmm_mod, &[vec![10.0, 12.0, 14.0, 16.0]])
+        .expect("eval QLinearMatMul");
+    assert_approx_eq(
+        &qlmm_out[0],
+        &[13.0, 14.0, 21.0, 26.0],
+        1e-5,
+        "QLinearMatMul",
+    );
+
+    // 3. com.microsoft.MatMulNBits (4-bit packed weights, K=4, N=2, block_size=2):
+    // Row 0 block 0: [9, 10] (packed 0xA9), zp=8, scale=0.5 -> [0.5, 1.0]
+    // Row 0 block 1: [6, 12] (packed 0xC6), zp=8, scale=1.0 -> [-2.0, 4.0]
+    // Row 1 block 0: [8, 9]  (packed 0x98), zp=8, scale=2.0 -> [0.0, 2.0]
+    // Row 1 block 1: [10, 7] (packed 0x7A), zp=8, scale=0.5 -> [1.0, -0.5]
+    // A = [[2.0, 3.0, 1.0, 2.0]]
+    // A @ B^T = [[2*0.5 + 3*1.0 + 1*(-2.0) + 2*4.0, 2*0.0 + 3*2.0 + 1*1.0 + 2*(-0.5)]]
+    //         = [[10.0, 6.0]] + bias [1.0, -1.0] = [[11.0, 5.0]]
+    let mut nbits_node = enc_node(
+        "MatMulNBits",
+        "mmnb0",
+        &["A", "B_packed", "scales", "", "", "bias"],
+        &["Y"],
+        &[
+            enc_attr_i64("K", 4),
+            enc_attr_i64("N", 2),
+            enc_attr_i64("bits", 4),
+            enc_attr_i64("block_size", 2),
+        ],
+    );
+    pb_str(&mut nbits_node, 7, "com.microsoft");
+    let mmnb_model = enc_model(
+        "mmnb_model",
+        &[enc_value_info("A", 1, &[1, 4])],
+        &[enc_value_info("Y", 1, &[1, 2])],
+        &[
+            enc_tensor_u8("B_packed", &[2, 2, 1], &[0xA9, 0xC6, 0x98, 0x7A]),
+            enc_tensor_f32("scales", &[2, 2], &[0.5, 1.0, 2.0, 0.5]),
+            enc_tensor_f32("bias", &[2], &[1.0, -1.0]),
+        ],
+        &[nbits_node],
+    );
+    let mmnb_mod = import_onnx_bytes(&mmnb_model).expect("import MatMulNBits");
+    mmnb_mod.verify_strict().expect("verify_strict MatMulNBits");
+    let mmnb_out = castforge::codegen::evaluate_module(&mmnb_mod, &[vec![2.0, 3.0, 1.0, 2.0]])
+        .expect("eval MatMulNBits");
+    assert_approx_eq(&mmnb_out[0], &[11.0, 5.0], 1e-5, "MatMulNBits");
+}
+
+#[test]
+fn test_binary_onnx_conv_integer_and_qlinear_conv_eval() {
+    // 1. ConvInteger: x [1, 1, 3, 3] u8 (zp=1), w [1, 1, 2, 2] i8 (zp=0),
+    // stride=[1,1], pads=[0,0,0,0].
+    // x - 1 = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+    // w = [[1, 0], [0, 1]]
+    // out [1, 1, 2, 2] = [[1+5, 2+6], [4+8, 5+9]] = [[6, 8], [12, 14]]
+    let ci_model = enc_model(
+        "ci_model",
+        &[enc_value_info("x", 2, &[1, 1, 3, 3])],
+        &[enc_value_info("y", 6, &[1, 1, 2, 2])],
+        &[
+            enc_tensor_i8("w", &[1, 1, 2, 2], &[1, 0, 0, 1]),
+            enc_tensor_u8("x_zp", &[], &[1]),
+            enc_tensor_i8("w_zp", &[], &[0]),
+        ],
+        &[enc_node(
+            "ConvInteger",
+            "ci0",
+            &["x", "w", "x_zp", "w_zp"],
+            &["y"],
+            &[
+                enc_attr_ints("strides", &[1, 1]),
+                enc_attr_ints("pads", &[0, 0, 0, 0]),
+            ],
+        )],
+    );
+    let ci_mod = import_onnx_bytes(&ci_model).expect("import ConvInteger");
+    ci_mod.verify_strict().expect("verify_strict ConvInteger");
+    let x_u8: Vec<f32> = (2..=10).map(|v| v as f32).collect();
+    let ci_out = castforge::codegen::evaluate_module(&ci_mod, std::slice::from_ref(&x_u8))
+        .expect("eval ConvInteger");
+    assert_approx_eq(&ci_out[0], &[6.0, 8.0, 12.0, 14.0], 1e-5, "ConvInteger");
+
+    // 2. QLinearConv with int32 bias:
+    // x_dq = (x - 1) * 0.5, w_dq = (w - 0) * 2.0 -> conv_f = [[6, 8], [12, 14]]
+    // bias = [2] * (0.5 * 2.0) = [2.0] -> biased = [[8, 10], [14, 16]]
+    // y = biased / 2.0 + 10 = [[14, 15], [17, 18]] u8
+    let qlc_model = enc_model(
+        "qlc_model",
+        &[enc_value_info("x", 2, &[1, 1, 3, 3])],
+        &[enc_value_info("y", 2, &[1, 1, 2, 2])],
+        &[
+            enc_tensor_f32("x_sc", &[], &[0.5]),
+            enc_tensor_u8("x_zp", &[], &[1]),
+            enc_tensor_i8("w", &[1, 1, 2, 2], &[1, 0, 0, 1]),
+            enc_tensor_f32("w_sc", &[], &[2.0]),
+            enc_tensor_i8("w_zp", &[], &[0]),
+            enc_tensor_f32("y_sc", &[], &[2.0]),
+            enc_tensor_u8("y_zp", &[], &[10]),
+            enc_tensor_i32("B", &[1], &[2]),
+        ],
+        &[enc_node(
+            "QLinearConv",
+            "qlc0",
+            &[
+                "x", "x_sc", "x_zp", "w", "w_sc", "w_zp", "y_sc", "y_zp", "B",
+            ],
+            &["y"],
+            &[
+                enc_attr_ints("strides", &[1, 1]),
+                enc_attr_ints("pads", &[0, 0, 0, 0]),
+            ],
+        )],
+    );
+    let qlc_mod = import_onnx_bytes(&qlc_model).expect("import QLinearConv");
+    qlc_mod.verify_strict().expect("verify_strict QLinearConv");
+    let qlc_out = castforge::codegen::evaluate_module(&qlc_mod, &[x_u8]).expect("eval QLinearConv");
+    assert_approx_eq(&qlc_out[0], &[14.0, 15.0, 17.0, 18.0], 1e-5, "QLinearConv");
+}
+
+#[test]
+fn test_binary_onnx_opset21_blocked_qdq_i8_and_i4_roundtrip_eval() {
+    // 1. Blocked I8 QDQ: x [2, 4] with axis=1, block_size=2 -> scales [2, 2]
+    let model_i8 = enc_model(
+        "blocked_qdq_i8",
+        &[enc_value_info("x", 1, &[2, 4])],
+        &[enc_value_info("y", 1, &[2, 4])],
+        &[
+            enc_tensor_f32("sc", &[2, 2], &[0.5, 1.0, 2.0, 0.25]),
+            enc_tensor_i8("zp", &[2, 2], &[0, 1, -1, 0]),
+        ],
+        &[
+            enc_node(
+                "QuantizeLinear",
+                "ql0",
+                &["x", "sc", "zp"],
+                &["q"],
+                &[enc_attr_i64("axis", 1), enc_attr_i64("block_size", 2)],
+            ),
+            enc_node(
+                "DequantizeLinear",
+                "dql0",
+                &["q", "sc", "zp"],
+                &["y"],
+                &[enc_attr_i64("axis", 1), enc_attr_i64("block_size", 2)],
+            ),
+        ],
+    );
+    let mod_i8 = import_onnx_bytes(&model_i8).expect("import blocked I8 QDQ");
+    mod_i8
+        .verify_strict()
+        .expect("verify_strict blocked I8 QDQ");
+    let x_i8 = vec![1.0, -2.0, 3.0, -4.0, 4.0, -6.0, 0.5, -1.25];
+    let out_i8 = castforge::codegen::evaluate_module(&mod_i8, std::slice::from_ref(&x_i8))
+        .expect("eval blocked I8 QDQ");
+    assert_approx_eq(&out_i8[0], &x_i8, 1e-5, "blocked I8 QDQ roundtrip");
+
+    // 2. Blocked I4 QDQ with non-divisible axis length: x [1, 5] with axis=1, block_size=2
+    // -> n_blocks = 3, scales [1, 3], output_dtype = 22 (INT4, range -8..=7)
+    let model_i4 = enc_model(
+        "blocked_qdq_i4",
+        &[enc_value_info("x", 1, &[1, 5])],
+        &[enc_value_info("y", 1, &[1, 5])],
+        &[
+            enc_tensor_f32("sc", &[1, 3], &[0.5, 1.0, 2.0]),
+            // Packed INT4 zero points [0, 0, 0] -> 2 bytes
+            enc_tensor_raw("zp", 22, &[1, 3], &[0x00, 0x00]),
+        ],
+        &[
+            enc_node(
+                "QuantizeLinear",
+                "ql4",
+                &["x", "sc", "zp"],
+                &["q4"],
+                &[
+                    enc_attr_i64("axis", 1),
+                    enc_attr_i64("block_size", 2),
+                    enc_attr_i64("output_dtype", 22),
+                ],
+            ),
+            enc_node(
+                "DequantizeLinear",
+                "dql4",
+                &["q4", "sc", "zp"],
+                &["y"],
+                &[enc_attr_i64("axis", 1), enc_attr_i64("block_size", 2)],
+            ),
+        ],
+    );
+    let mod_i4 = import_onnx_bytes(&model_i4).expect("import blocked I4 QDQ");
+    mod_i4
+        .verify_strict()
+        .expect("verify_strict blocked I4 QDQ");
+    // Values chosen inside INT4 range [-8..=7] * scale:
+    // block 0 (scale 0.5): [3.5 (=7*0.5), -4.0 (=-8*0.5)]
+    // block 1 (scale 1.0): [5.0 (=5*1.0), -3.0 (=-3*1.0)]
+    // block 2 (scale 2.0): [6.0 (=3*2.0)]
+    let x_i4 = vec![3.5, -4.0, 5.0, -3.0, 6.0];
+    let out_i4 = castforge::codegen::evaluate_module(&mod_i4, std::slice::from_ref(&x_i4))
+        .expect("eval blocked I4 QDQ");
+    assert_approx_eq(&out_i4[0], &x_i4, 1e-5, "blocked I4 QDQ roundtrip");
+}
+
+#[test]
+fn test_binary_onnx_uint4_range_and_safety_rejections() {
+    // 1. UINT4 (output_dtype = 21) roundtrip must preserve values 8..=15 (not clamp to 7).
+    let model_u4 = enc_model(
+        "qdq_u4_high_range",
+        &[enc_value_info("x", 1, &[4])],
+        &[enc_value_info("y", 1, &[4])],
+        &[
+            enc_tensor_f32("sc", &[1], &[1.0]),
+            enc_tensor_raw("zp", 21, &[1], &[0x00]),
+        ],
+        &[
+            enc_node(
+                "QuantizeLinear",
+                "ql_u4",
+                &["x", "sc", "zp"],
+                &["q_u4"],
+                &[enc_attr_i64("output_dtype", 21)],
+            ),
+            enc_node(
+                "DequantizeLinear",
+                "dql_u4",
+                &["q_u4", "sc", "zp"],
+                &["y"],
+                &[],
+            ),
+        ],
+    );
+    let mod_u4 = import_onnx_bytes(&model_u4).expect("import UINT4 QDQ");
+    mod_u4.verify_strict().expect("verify_strict UINT4 QDQ");
+    let x_u4 = vec![8.0, 9.0, 12.0, 15.0];
+    let out_u4 = castforge::codegen::evaluate_module(&mod_u4, std::slice::from_ref(&x_u4))
+        .expect("eval UINT4 QDQ");
+    assert_approx_eq(&out_u4[0], &x_u4, 1e-5, "UINT4 high range 8..=15");
+
+    // 2a. MatMulNBits rejects g_idx (input 4).
+    let mmnb_gidx = enc_model(
+        "mmnb_gidx",
+        &[enc_value_info("a", 1, &[1, 16])],
+        &[enc_value_info("y", 1, &[1, 2])],
+        &[
+            enc_tensor_raw("b", 2, &[2, 1, 8], &[0u8; 16]),
+            enc_tensor_f32("sc", &[2, 1], &[1.0, 1.0]),
+            enc_tensor_raw("zp", 2, &[2, 1], &[0, 0]),
+            enc_tensor_raw("g_idx", 6, &[16], &[0u8; 64]),
+        ],
+        &[enc_node(
+            "MatMulNBits",
+            "mmnb",
+            &["a", "b", "sc", "zp", "g_idx"],
+            &["y"],
+            &[
+                enc_attr_i64("K", 16),
+                enc_attr_i64("N", 2),
+                enc_attr_i64("bits", 4),
+                enc_attr_i64("block_size", 16),
+            ],
+        )],
+    );
+    let err_gidx = import_onnx_bytes(&mmnb_gidx).expect_err("MatMulNBits g_idx must fail");
+    assert!(
+        err_gidx.to_string().contains("g_idx"),
+        "expected g_idx rejection, got: {err_gidx}"
+    );
+
+    // 2b. MatMulNBits rejects truncated packed 4-bit zero_points.
+    let mmnb_trunc_zp = enc_model(
+        "mmnb_trunc_zp",
+        &[enc_value_info("a", 1, &[1, 32])],
+        &[enc_value_info("y", 1, &[1, 2])],
+        &[
+            enc_tensor_raw("b", 2, &[2, 2, 8], &[0u8; 32]),
+            enc_tensor_f32("sc", &[2, 2], &[1.0, 1.0, 1.0, 1.0]),
+            enc_tensor_raw("zp", 2, &[1], &[0u8; 1]), // too short for 2x2 packed zp (needs 2B)
+        ],
+        &[enc_node(
+            "MatMulNBits",
+            "mmnb_zp",
+            &["a", "b", "sc", "zp"],
+            &["y"],
+            &[
+                enc_attr_i64("K", 32),
+                enc_attr_i64("N", 2),
+                enc_attr_i64("bits", 4),
+                enc_attr_i64("block_size", 16),
+            ],
+        )],
+    );
+    let err_zp = import_onnx_bytes(&mmnb_trunc_zp).expect_err("truncated packed zp must fail");
+    assert!(
+        err_zp.to_string().contains("zero_points"),
+        "expected zero_points length error, got: {err_zp}"
+    );
+
+    // 3a. Scan rejects zero sequence length (trip_count == 0).
+    let scan_body = enc_graph(
+        "scan_body",
+        &[
+            enc_value_info("s_in", 1, &[2]),
+            enc_value_info("x_t", 1, &[2]),
+        ],
+        &[
+            enc_value_info("s_out", 1, &[2]),
+            enc_value_info("y_t", 1, &[2]),
+        ],
+        &[],
+        &[enc_node("Add", "add_s", &["s_in", "x_t"], &["s_out"], &[])],
+    );
+    let scan_zero = enc_model(
+        "scan_zero",
+        &[
+            enc_value_info("s0", 1, &[2]),
+            enc_value_info("xs", 1, &[0, 2]),
+        ],
+        &[
+            enc_value_info("s_final", 1, &[2]),
+            enc_value_info("ys", 1, &[0, 2]),
+        ],
+        &[],
+        &[enc_node(
+            "Scan",
+            "sc0",
+            &["s0", "xs"],
+            &["s_final", "ys"],
+            &[
+                enc_attr_i64("num_scan_inputs", 1),
+                enc_attr_graph("body", &scan_body),
+            ],
+        )],
+    );
+    let err_scan0 = import_onnx_bytes(&scan_zero).expect_err("Scan trip_count=0 must fail");
+    assert!(
+        err_scan0.to_string().contains("positive sequence length"),
+        "unexpected Scan error: {err_scan0}"
+    );
+
+    // 3b. Scan rejects mismatched body carried-state output type.
+    let bad_state_body = enc_graph(
+        "bad_st_body",
+        &[
+            enc_value_info("s_in", 1, &[2]),
+            enc_value_info("x_t", 1, &[2]),
+        ],
+        &[
+            enc_value_info("s_out", 1, &[3]), // mismatched shape vs [2]
+            enc_value_info("y_t", 1, &[2]),
+        ],
+        &[enc_tensor_f32("bad_s", &[3], &[1.0, 2.0, 3.0])],
+        &[
+            enc_node("Identity", "id_s", &["bad_s"], &["s_out"], &[]),
+            enc_node("Identity", "id_y", &["x_t"], &["y_t"], &[]),
+        ],
+    );
+    let scan_bad_st = enc_model(
+        "scan_bad_st",
+        &[
+            enc_value_info("s0", 1, &[2]),
+            enc_value_info("xs", 1, &[2, 2]),
+        ],
+        &[
+            enc_value_info("s_final", 1, &[2]),
+            enc_value_info("ys", 1, &[2, 2]),
+        ],
+        &[],
+        &[enc_node(
+            "Scan",
+            "sc_bad",
+            &["s0", "xs"],
+            &["s_final", "ys"],
+            &[
+                enc_attr_i64("num_scan_inputs", 1),
+                enc_attr_graph("body", &bad_state_body),
+            ],
+        )],
+    );
+    let err_st = import_onnx_bytes(&scan_bad_st).expect_err("mismatched state type must fail");
+    assert!(
+        err_st
+            .to_string()
+            .contains("does not match initial state type"),
+        "unexpected state mismatch error: {err_st}"
+    );
+}

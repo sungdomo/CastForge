@@ -1274,7 +1274,7 @@ impl TensorStore {
                     .map(|c| u16::from_le_bytes(*c) as f32)
                     .collect(),
             ),
-            DType::I8 if bytes.len() == expected_len => {
+            DType::I8 | DType::I4 if bytes.len() == expected_len => {
                 Some(bytes.iter().map(|&b| (b as i8) as f32).collect())
             }
             DType::U8 | DType::I1 if bytes.len() == expected_len => {
