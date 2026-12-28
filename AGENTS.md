@@ -167,6 +167,8 @@ and run the release test suite (matching `.github/workflows/release.yml`):
 cargo test --locked --release --workspace --all-features
 ```
 
+On headless Linux without a hardware GPU, ensure the Vulkan prerequisite above is satisfied first.
+
 ## Repository Coding Rules
 
 - **100-Column Line Limit**: Every tracked file (Rust, Markdown, YAML, TOML, shell, etc.) must
