@@ -3500,6 +3500,130 @@ impl Module {
             a.checked_mul(b)
                 .ok_or_else(|| shape_err(format!("{label} overflow")))
         };
+        let verify_matmul_2d = || -> Result<Option<(usize, usize)>, VerifyError> {
+            let res_id = require_result()?;
+            let packed = op
+                .attributes
+                .get("packed_rhs")
+                .is_some_and(|a| matches!(a, Attribute::Bool(true)));
+            let (Some(ld), Some(rd), Some(out_elems)) = (
+                static_dims(op.operands[0])?,
+                static_dims(op.operands[1])?,
+                static_elems(res_id)?,
+            ) else {
+                return Ok(None);
+            };
+            if ld.len() != 2 || rd.len() != 2 {
+                return Err(shape_err(format!(
+                    "requires 2D lhs and rhs tensors, got ranks {} and {}",
+                    ld.len(),
+                    rd.len()
+                )));
+            }
+            let (m, k) = (ld[0], ld[1]);
+            let (rhs_k, n) = if packed {
+                (rd[1], rd[0])
+            } else {
+                (rd[0], rd[1])
+            };
+            if m == 0 || k == 0 || n == 0 {
+                return Err(shape_err(format!(
+                    "matrix dimensions must be > 0, got m={m}, k={k}, n={n}"
+                )));
+            }
+            if k != rhs_k {
+                return Err(shape_err(format!(
+                    "contracting dim mismatch: lhs k={k} vs rhs k={rhs_k}"
+                )));
+            }
+            let out_ext = checked_mul(m, n, "output extent")?;
+            if out_elems != out_ext {
+                return Err(shape_err(format!(
+                    "expected output length {out_ext} ({m}x{n}), got {out_elems}"
+                )));
+            }
+            Ok(Some((n, out_ext)))
+        };
+        let verify_norm_io =
+            |residual_id: Option<ValueId>| -> Result<Option<(usize, usize)>, VerifyError> {
+                let res_id = require_result()?;
+                let xd = static_dims(op.operands[0])?;
+                let re = match residual_id {
+                    Some(rid) => Some(static_elems(rid)?),
+                    None => None,
+                };
+                let oe = static_elems(res_id)?;
+                let (Some(xd), Some(oe)) = (xd, oe) else {
+                    return Ok(None);
+                };
+                let re = match re {
+                    Some(Some(re)) => Some(re),
+                    Some(None) => return Ok(None),
+                    None => None,
+                };
+                let xe = xd
+                    .iter()
+                    .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| shape_err("input element count overflow".into()))?;
+                if xe == 0 || oe == 0 {
+                    return Err(shape_err("tensor must be non-empty".into()));
+                }
+                match re {
+                    Some(re) => {
+                        if xe != oe || re != oe {
+                            return Err(shape_err(format!(
+                                "operand lengths ({xe}, {re}) must match result {oe}"
+                            )));
+                        }
+                    }
+                    None => {
+                        if xe != oe {
+                            return Err(shape_err(format!(
+                                "input elements {xe} != result elements {oe}"
+                            )));
+                        }
+                    }
+                }
+                let cols = xd.last().copied().unwrap_or(oe);
+                Ok(Some((cols, oe)))
+            };
+        let verify_norm_param = |param_id: ValueId,
+                                 cols: usize,
+                                 oe: usize,
+                                 param_index: Option<usize>|
+         -> Result<(), VerifyError> {
+            if let Some(pe) = static_elems(param_id)?
+                && pe != cols
+                && pe != oe
+            {
+                let msg = match param_index {
+                    Some(idx) => format!(
+                        "norm parameter {idx} length {pe} must match cols {cols} or result {oe}"
+                    ),
+                    None => format!("weight length {pe} must match cols {cols} or result {oe}"),
+                };
+                return Err(shape_err(msg));
+            }
+            Ok(())
+        };
+        let verify_elementwise_operands = || -> Result<(), VerifyError> {
+            let res_id = require_result()?;
+            if let Some(oe) = static_elems(res_id)? {
+                if oe == 0 {
+                    return Err(shape_err("tensor must be non-empty".into()));
+                }
+                for (idx, &oid) in op.operands.iter().enumerate() {
+                    if let Some(ie) = static_elems(oid)?
+                        && ie != oe
+                    {
+                        return Err(shape_err(format!(
+                            "operand {idx} elements {ie} != result elements {oe}"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        };
 
         match short {
             "im2col" => {
@@ -3552,47 +3676,9 @@ impl Module {
                         op.operands.len()
                     )));
                 }
-                let res_id = require_result()?;
-                let packed = op
-                    .attributes
-                    .get("packed_rhs")
-                    .is_some_and(|a| matches!(a, Attribute::Bool(true)));
-                let (Some(ld), Some(rd), Some(out_elems)) = (
-                    static_dims(op.operands[0])?,
-                    static_dims(op.operands[1])?,
-                    static_elems(res_id)?,
-                ) else {
+                let Some((n, out_ext)) = verify_matmul_2d()? else {
                     return Ok(());
                 };
-                if ld.len() != 2 || rd.len() != 2 {
-                    return Err(shape_err(format!(
-                        "requires 2D lhs and rhs tensors, got ranks {} and {}",
-                        ld.len(),
-                        rd.len()
-                    )));
-                }
-                let (m, k) = (ld[0], ld[1]);
-                let (rhs_k, n) = if packed {
-                    (rd[1], rd[0])
-                } else {
-                    (rd[0], rd[1])
-                };
-                if m == 0 || k == 0 || n == 0 {
-                    return Err(shape_err(format!(
-                        "matrix dimensions must be > 0, got m={m}, k={k}, n={n}"
-                    )));
-                }
-                if k != rhs_k {
-                    return Err(shape_err(format!(
-                        "contracting dim mismatch: lhs k={k} vs rhs k={rhs_k}"
-                    )));
-                }
-                let out_ext = checked_mul(m, n, "output extent")?;
-                if out_elems != out_ext {
-                    return Err(shape_err(format!(
-                        "expected output length {out_ext} ({m}x{n}), got {out_elems}"
-                    )));
-                }
                 for (idx, &extra_id) in op.operands[2..].iter().enumerate() {
                     if let Some(elems) = static_elems(extra_id)?
                         && elems != 1
@@ -3723,47 +3809,9 @@ impl Module {
                         op.operands.len()
                     )));
                 }
-                let res_id = require_result()?;
-                let packed = op
-                    .attributes
-                    .get("packed_rhs")
-                    .is_some_and(|a| matches!(a, Attribute::Bool(true)));
-                let (Some(ld), Some(rd), Some(out_elems)) = (
-                    static_dims(op.operands[0])?,
-                    static_dims(op.operands[1])?,
-                    static_elems(res_id)?,
-                ) else {
+                let Some((n, out_ext)) = verify_matmul_2d()? else {
                     return Ok(());
                 };
-                if ld.len() != 2 || rd.len() != 2 {
-                    return Err(shape_err(format!(
-                        "requires 2D lhs and rhs tensors, got ranks {} and {}",
-                        ld.len(),
-                        rd.len()
-                    )));
-                }
-                let (m, k) = (ld[0], ld[1]);
-                let (rhs_k, n) = if packed {
-                    (rd[1], rd[0])
-                } else {
-                    (rd[0], rd[1])
-                };
-                if m == 0 || k == 0 || n == 0 {
-                    return Err(shape_err(format!(
-                        "matrix dimensions must be > 0, got m={m}, k={k}, n={n}"
-                    )));
-                }
-                if k != rhs_k {
-                    return Err(shape_err(format!(
-                        "contracting dim mismatch: lhs k={k} vs rhs k={rhs_k}"
-                    )));
-                }
-                let out_ext = checked_mul(m, n, "output extent")?;
-                if out_elems != out_ext {
-                    return Err(shape_err(format!(
-                        "expected output length {out_ext} ({m}x{n}), got {out_elems}"
-                    )));
-                }
                 if let Some(&bias_id) = op.operands.get(2)
                     && let Some(be) = static_elems(bias_id)?
                     && be != 1
@@ -3889,31 +3937,10 @@ impl Module {
                         op.operands.len()
                     )));
                 }
-                let res_id = require_result()?;
-                if let (Some(xd), Some(oe)) = (static_dims(op.operands[0])?, static_elems(res_id)?)
+                if let Some((cols, oe)) = verify_norm_io(None)?
+                    && let Some(&w_id) = op.operands.get(1)
                 {
-                    let xe = xd
-                        .iter()
-                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                        .ok_or_else(|| shape_err("input element count overflow".into()))?;
-                    if xe == 0 || oe == 0 {
-                        return Err(shape_err("tensor must be non-empty".into()));
-                    }
-                    if xe != oe {
-                        return Err(shape_err(format!(
-                            "input elements {xe} != result elements {oe}"
-                        )));
-                    }
-                    let cols = xd.last().copied().unwrap_or(oe);
-                    if let Some(&w_id) = op.operands.get(1)
-                        && let Some(we) = static_elems(w_id)?
-                        && we != cols
-                        && we != oe
-                    {
-                        return Err(shape_err(format!(
-                            "weight length {we} must match cols {cols} or result {oe}"
-                        )));
-                    }
+                    verify_norm_param(w_id, cols, oe, None)?;
                 }
             }
             "fused_residual_rmsnorm" => {
@@ -3923,34 +3950,10 @@ impl Module {
                         op.operands.len()
                     )));
                 }
-                let res_id = require_result()?;
-                if let (Some(xd), Some(re), Some(oe)) = (
-                    static_dims(op.operands[0])?,
-                    static_elems(op.operands[1])?,
-                    static_elems(res_id)?,
-                ) {
-                    let xe = xd
-                        .iter()
-                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                        .ok_or_else(|| shape_err("input element count overflow".into()))?;
-                    if xe == 0 || oe == 0 {
-                        return Err(shape_err("tensor must be non-empty".into()));
-                    }
-                    if xe != oe || re != oe {
-                        return Err(shape_err(format!(
-                            "operand lengths ({xe}, {re}) must match result {oe}"
-                        )));
-                    }
-                    let cols = xd.last().copied().unwrap_or(oe);
-                    if let Some(&w_id) = op.operands.get(2)
-                        && let Some(we) = static_elems(w_id)?
-                        && we != cols
-                        && we != oe
-                    {
-                        return Err(shape_err(format!(
-                            "weight length {we} must match cols {cols} or result {oe}"
-                        )));
-                    }
+                if let Some((cols, oe)) = verify_norm_io(Some(op.operands[1]))?
+                    && let Some(&w_id) = op.operands.get(2)
+                {
+                    verify_norm_param(w_id, cols, oe, None)?;
                 }
             }
             "fused_layernorm" => {
@@ -3960,33 +3963,9 @@ impl Module {
                         op.operands.len()
                     )));
                 }
-                let res_id = require_result()?;
-                if let (Some(xd), Some(oe)) = (static_dims(op.operands[0])?, static_elems(res_id)?)
-                {
-                    let xe = xd
-                        .iter()
-                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                        .ok_or_else(|| shape_err("input element count overflow".into()))?;
-                    if xe == 0 || oe == 0 {
-                        return Err(shape_err("tensor must be non-empty".into()));
-                    }
-                    if xe != oe {
-                        return Err(shape_err(format!(
-                            "input elements {xe} != result elements {oe}"
-                        )));
-                    }
-                    let cols = xd.last().copied().unwrap_or(oe);
+                if let Some((cols, oe)) = verify_norm_io(None)? {
                     for (idx, &param_id) in op.operands[1..].iter().enumerate() {
-                        if let Some(pe) = static_elems(param_id)?
-                            && pe != cols
-                            && pe != oe
-                        {
-                            return Err(shape_err(format!(
-                                "norm parameter {} length {pe} must match cols {cols} \
-                                 or result {oe}",
-                                idx + 1
-                            )));
-                        }
+                        verify_norm_param(param_id, cols, oe, Some(idx + 1))?;
                     }
                 }
             }
@@ -4051,21 +4030,7 @@ impl Module {
                         op.operands.len()
                     )));
                 }
-                let res_id = require_result()?;
-                if let Some(oe) = static_elems(res_id)? {
-                    if oe == 0 {
-                        return Err(shape_err("tensor must be non-empty".into()));
-                    }
-                    for (idx, &oid) in op.operands.iter().enumerate() {
-                        if let Some(ie) = static_elems(oid)?
-                            && ie != oe
-                        {
-                            return Err(shape_err(format!(
-                                "operand {idx} elements {ie} != result elements {oe}"
-                            )));
-                        }
-                    }
-                }
+                verify_elementwise_operands()?;
             }
             "fused_add_relu" => {
                 if op.operands.len() < 2 || op.operands.len() > 3 {
@@ -4074,21 +4039,7 @@ impl Module {
                         op.operands.len()
                     )));
                 }
-                let res_id = require_result()?;
-                if let Some(oe) = static_elems(res_id)? {
-                    if oe == 0 {
-                        return Err(shape_err("tensor must be non-empty".into()));
-                    }
-                    for (idx, &oid) in op.operands.iter().enumerate() {
-                        if let Some(ie) = static_elems(oid)?
-                            && ie != oe
-                        {
-                            return Err(shape_err(format!(
-                                "operand {idx} elements {ie} != result elements {oe}"
-                            )));
-                        }
-                    }
-                }
+                verify_elementwise_operands()?;
             }
             "fused_map_reduce" => {
                 if op.operands.len() < 2 {
@@ -4966,6 +4917,314 @@ mod tests {
                 matches!(err, VerifyError::ShapeOrAttributeMismatch { .. }),
                 "{label}: expected ShapeOrAttributeMismatch, got {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_composite_verifier_refactored_shape_helpers() {
+        let exact_error_cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "fused_matmul_epilogue_rank",
+                "castforge.fused_matmul_epilogue",
+                "requires 2D lhs and rhs tensors, got ranks 1 and 2",
+                r#"module @mm_rank {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<4x3xf32>, %bias: tensor<3xf32>)
+      -> tensor<3xf32> {
+    %0 = stablehlo.composite %a, %b, %bias {name = "castforge.fused_matmul_epilogue"}
+      : (tensor<4xf32>, tensor<4x3xf32>, tensor<3xf32>) -> tensor<3xf32>
+    func.return %0 : tensor<3xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_matmul_epilogue_packed_k_mismatch",
+                "castforge.fused_matmul_epilogue",
+                "contracting dim mismatch: lhs k=4 vs rhs k=3",
+                r#"module @mm_packed_k {
+  func.func @main(%a: tensor<2x4xf32>, %b: tensor<5x3xf32>, %bias: tensor<5xf32>)
+      -> tensor<2x5xf32> {
+    %0 = stablehlo.composite %a, %b, %bias
+      {name = "castforge.fused_matmul_epilogue", packed_rhs = true}
+      : (tensor<2x4xf32>, tensor<5x3xf32>, tensor<5xf32>) -> tensor<2x5xf32>
+    func.return %0 : tensor<2x5xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_matmul_epilogue_bad_trailing_operand",
+                "castforge.fused_matmul_epilogue",
+                "epilogue operand 2 length 5 must be 1, 3, or 6",
+                r#"module @mm_epilogue_len {
+  func.func @main(%a: tensor<2x4xf32>, %b: tensor<4x3xf32>, %bias: tensor<5xf32>)
+      -> tensor<2x3xf32> {
+    %0 = stablehlo.composite %a, %b, %bias {name = "castforge.fused_matmul_epilogue"}
+      : (tensor<2x4xf32>, tensor<4x3xf32>, tensor<5xf32>) -> tensor<2x3xf32>
+    func.return %0 : tensor<2x3xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_qmatmul_packed_out_mismatch",
+                "castforge.fused_qmatmul",
+                "expected output length 6 (2x3), got 4",
+                r#"module @qmm_packed_out {
+  func.func @main(%a: tensor<2x4xf32>, %w: tensor<3x4xi8>) -> tensor<2x2xf32> {
+    %0 = stablehlo.composite %a, %w
+      {name = "castforge.fused_qmatmul", packed_rhs = true}
+      : (tensor<2x4xf32>, tensor<3x4xi8>) -> tensor<2x2xf32>
+    func.return %0 : tensor<2x2xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_qmatmul_bad_bias",
+                "castforge.fused_qmatmul",
+                "bias length 5 must be 1, 3, or 6",
+                r#"module @qmm_bias {
+  func.func @main(%a: tensor<2x4xf32>, %w: tensor<4x3xi8>, %b: tensor<5xf32>)
+      -> tensor<2x3xf32> {
+    %0 = stablehlo.composite %a, %w, %b {name = "castforge.fused_qmatmul"}
+      : (tensor<2x4xf32>, tensor<4x3xi8>, tensor<5xf32>) -> tensor<2x3xf32>
+    func.return %0 : tensor<2x3xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_qmatmul_empty_epilogue_operand_3",
+                "castforge.fused_qmatmul",
+                "epilogue operand 3 must be non-empty",
+                r#"module @qmm_z_empty {
+  func.func @main(%a: tensor<2x4xf32>, %w: tensor<4x3xi8>, %b: tensor<3xf32>,
+      %z: tensor<0xf32>) -> tensor<2x3xf32> {
+    %0 = stablehlo.composite %a, %w, %b, %z {name = "castforge.fused_qmatmul"}
+      : (tensor<2x4xf32>, tensor<4x3xi8>, tensor<3xf32>, tensor<0xf32>) -> tensor<2x3xf32>
+    func.return %0 : tensor<2x3xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_rmsnorm_io_mismatch",
+                "castforge.fused_rmsnorm",
+                "input elements 8 != result elements 4",
+                r#"module @rms_io {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x2xf32> {
+    %0 = stablehlo.composite %x {name = "castforge.fused_rmsnorm"}
+      : (tensor<2x4xf32>) -> tensor<2x2xf32>
+    func.return %0 : tensor<2x2xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_rmsnorm_bad_weight",
+                "castforge.fused_rmsnorm",
+                "weight length 2 must match cols 4 or result 8",
+                r#"module @rms_w {
+  func.func @main(%x: tensor<2x4xf32>, %w: tensor<2xf32>) -> tensor<2x4xf32> {
+    %0 = stablehlo.composite %x, %w {name = "castforge.fused_rmsnorm"}
+      : (tensor<2x4xf32>, tensor<2xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_residual_rmsnorm_bad_residual",
+                "castforge.fused_residual_rmsnorm",
+                "operand lengths (8, 4) must match result 8",
+                r#"module @rrms_res {
+  func.func @main(%x: tensor<2x4xf32>, %r: tensor<2x2xf32>) -> tensor<2x4xf32> {
+    %0 = stablehlo.composite %x, %r {name = "castforge.fused_residual_rmsnorm"}
+      : (tensor<2x4xf32>, tensor<2x2xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_residual_rmsnorm_bad_weight",
+                "castforge.fused_residual_rmsnorm",
+                "weight length 3 must match cols 4 or result 8",
+                r#"module @rrms_w {
+  func.func @main(%x: tensor<2x4xf32>, %r: tensor<2x4xf32>, %w: tensor<3xf32>)
+      -> tensor<2x4xf32> {
+    %0 = stablehlo.composite %x, %r, %w {name = "castforge.fused_residual_rmsnorm"}
+      : (tensor<2x4xf32>, tensor<2x4xf32>, tensor<3xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_layernorm_bad_param_2",
+                "castforge.fused_layernorm",
+                "norm parameter 2 length 5 must match cols 4 or result 8",
+                r#"module @ln_beta {
+  func.func @main(%x: tensor<2x4xf32>, %g: tensor<4xf32>, %b: tensor<5xf32>)
+      -> tensor<2x4xf32> {
+    %0 = stablehlo.composite %x, %g, %b {name = "castforge.fused_layernorm"}
+      : (tensor<2x4xf32>, tensor<4xf32>, tensor<5xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_add_max_mismatch",
+                "castforge.fused_add_max",
+                "operand 2 elements 2 != result elements 4",
+                r#"module @add_max_bad {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<4xf32>, %c: tensor<2xf32>)
+      -> tensor<4xf32> {
+    %0 = stablehlo.composite %a, %b, %c {name = "castforge.fused_add_max"}
+      : (tensor<4xf32>, tensor<4xf32>, tensor<2xf32>) -> tensor<4xf32>
+    func.return %0 : tensor<4xf32>
+  }
+}"#,
+            ),
+            (
+                "fma_empty_result",
+                "castforge.fma",
+                "tensor must be non-empty",
+                r#"module @fma_empty {
+  func.func @main(%a: tensor<0xf32>, %b: tensor<0xf32>, %c: tensor<0xf32>)
+      -> tensor<0xf32> {
+    %0 = stablehlo.composite %a, %b, %c {name = "castforge.fma"}
+      : (tensor<0xf32>, tensor<0xf32>, tensor<0xf32>) -> tensor<0xf32>
+    func.return %0 : tensor<0xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_fma_arity",
+                "castforge.fused_fma",
+                "requires 3 operands, got 2",
+                r#"module @fma_arity {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.composite %a, %b {name = "castforge.fused_fma"}
+      : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+    func.return %0 : tensor<4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_add_relu_mismatch",
+                "castforge.fused_add_relu",
+                "operand 1 elements 2 != result elements 4",
+                r#"module @add_relu_bad {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<2xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.composite %a, %b {name = "castforge.fused_add_relu"}
+      : (tensor<4xf32>, tensor<2xf32>) -> tensor<4xf32>
+    func.return %0 : tensor<4xf32>
+  }
+}"#,
+            ),
+        ];
+
+        for (label, expected_op, expected_detail, src) in exact_error_cases {
+            let m = parse_mlir(src).expect(label);
+            let err = m.verify_strict().expect_err(label);
+            match err {
+                VerifyError::ShapeOrAttributeMismatch {
+                    op_name, detail, ..
+                } => {
+                    assert_eq!(op_name, *expected_op, "{label}: op_name mismatch");
+                    assert_eq!(detail, *expected_detail, "{label}: detail mismatch");
+                }
+                other => panic!("{label}: expected ShapeOrAttributeMismatch, got {other:?}"),
+            }
+        }
+
+        let dynamic_and_valid_cases: &[(&str, &str)] = &[
+            (
+                "fused_matmul_epilogue_dynamic_early_return",
+                r#"module @mm_dyn {
+  func.func @main(%a: tensor<?x4xf32>, %b: tensor<4x3xf32>, %bias: tensor<99xf32>)
+      -> tensor<?x3xf32> {
+    %0 = stablehlo.composite %a, %b, %bias {name = "castforge.fused_matmul_epilogue"}
+      : (tensor<?x4xf32>, tensor<4x3xf32>, tensor<99xf32>) -> tensor<?x3xf32>
+    func.return %0 : tensor<?x3xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_qmatmul_dynamic_early_return",
+                r#"module @qmm_dyn {
+  func.func @main(%a: tensor<2x4xf32>, %w: tensor<4x?xi8>, %b: tensor<99xf32>,
+      %z: tensor<0xf32>) -> tensor<2x?xf32> {
+    %0 = stablehlo.composite %a, %w, %b, %z {name = "castforge.fused_qmatmul"}
+      : (tensor<2x4xf32>, tensor<4x?xi8>, tensor<99xf32>, tensor<0xf32>) -> tensor<2x?xf32>
+    func.return %0 : tensor<2x?xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_qmatmul_valid_packed",
+                r#"module @qmm_ok {
+  func.func @main(%a: tensor<2x4xf32>, %w: tensor<3x4xi8>, %b: tensor<3xf32>)
+      -> tensor<2x3xf32> {
+    %0 = stablehlo.composite %a, %w, %b
+      {name = "castforge.fused_qmatmul", packed_rhs = true}
+      : (tensor<2x4xf32>, tensor<3x4xi8>, tensor<3xf32>) -> tensor<2x3xf32>
+    func.return %0 : tensor<2x3xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_rmsnorm_dynamic_early_return",
+                r#"module @rms_dyn {
+  func.func @main(%x: tensor<?x4xf32>, %w: tensor<99xf32>) -> tensor<?x4xf32> {
+    %0 = stablehlo.composite %x, %w {name = "castforge.fused_rmsnorm"}
+      : (tensor<?x4xf32>, tensor<99xf32>) -> tensor<?x4xf32>
+    func.return %0 : tensor<?x4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_residual_rmsnorm_dynamic_residual_early_return",
+                r#"module @rrms_dyn {
+  func.func @main(%x: tensor<2x4xf32>, %r: tensor<?x4xf32>, %w: tensor<99xf32>)
+      -> tensor<2x4xf32> {
+    %0 = stablehlo.composite %x, %r, %w {name = "castforge.fused_residual_rmsnorm"}
+      : (tensor<2x4xf32>, tensor<?x4xf32>, tensor<99xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_layernorm_dynamic_early_return",
+                r#"module @ln_dyn {
+  func.func @main(%x: tensor<2x4xf32>, %g: tensor<99xf32>, %b: tensor<99xf32>)
+      -> tensor<?x4xf32> {
+    %0 = stablehlo.composite %x, %g, %b {name = "castforge.fused_layernorm"}
+      : (tensor<2x4xf32>, tensor<99xf32>, tensor<99xf32>) -> tensor<?x4xf32>
+    func.return %0 : tensor<?x4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_fma_dynamic_result_early_return",
+                r#"module @fma_dyn {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<2xf32>, %c: tensor<8xf32>)
+      -> tensor<?xf32> {
+    %0 = stablehlo.composite %a, %b, %c {name = "castforge.fused_fma"}
+      : (tensor<4xf32>, tensor<2xf32>, tensor<8xf32>) -> tensor<?xf32>
+    func.return %0 : tensor<?xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_add_relu_dynamic_operand_ok",
+                r#"module @add_relu_dyn {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<?xf32>, %c: tensor<4xf32>)
+      -> tensor<4xf32> {
+    %0 = stablehlo.composite %a, %b, %c {name = "castforge.fused_add_relu"}
+      : (tensor<4xf32>, tensor<?xf32>, tensor<4xf32>) -> tensor<4xf32>
+    func.return %0 : tensor<4xf32>
+  }
+}"#,
+            ),
+        ];
+
+        for (label, src) in dynamic_and_valid_cases {
+            let m = parse_mlir(src).expect(label);
+            m.verify_strict()
+                .unwrap_or_else(|e| panic!("{label}: expected Ok(()), got {e:?}"));
         }
     }
 
