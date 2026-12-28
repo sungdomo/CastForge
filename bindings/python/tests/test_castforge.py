@@ -992,10 +992,10 @@ class CastForgeSdkTests(unittest.TestCase):
             "  }\n"
             "}\n"
         )
-        with InferenceSession(bf16_mlir, client=self.cf) as sess:
-            bf16_in = _MockDLPackTensor(struct.pack("<2H", 0x3F80, 0x4000), (2,), (4, 16, 1))
-            fake_np = type("_FakeNP", (), {"ndarray": ()})()
-            with mock.patch("castforge._import_numpy", return_value=fake_np):
+        fake_np = type("_FakeNP", (), {"ndarray": ()})()
+        with mock.patch("castforge._import_numpy", return_value=fake_np):
+            with InferenceSession(bf16_mlir, client=self.cf) as sess:
+                bf16_in = _MockDLPackTensor(struct.pack("<2H", 0x3F80, 0x4000), (2,), (4, 16, 1))
                 with self.assertRaisesRegex(TypeError, "BF16"):
                     sess.run([bf16_in], output_format="numpy")
 
@@ -1151,6 +1151,154 @@ class CastForgeSdkTests(unittest.TestCase):
                     Path(tmpdir) / "missing.so", metadata_path=bad_sidecar, client=self.cf
                 )
             self.assertIn("ABI version", str(ctx.exception))
+
+
+    def test_session_input_variants_without_numpy_and_numpy_cache(self) -> None:
+        import castforge as cf_mod
+
+        a_vals = [1.0, 2.0, 3.0, 4.0]
+        b_vals = [10.0, 20.0, 30.0, 40.0]
+        expected = [11.0, 22.0, 33.0, 44.0]
+
+        a_arr = array.array("f", a_vals)
+        b_arr = array.array("f", b_vals)
+        a_mv = memoryview(a_arr)
+        b_mv = memoryview(b_arr)
+        a_bytes = struct.pack("<4f", *a_vals)
+        b_bytes = struct.pack("<4f", *b_vals)
+        a_ba = bytearray(a_bytes)
+        b_ba = bytearray(b_bytes)
+        a_ro_mv = memoryview(a_bytes).cast("f")
+        b_ro_mv = memoryview(b_bytes).cast("f")
+        a_nc_mv = memoryview(array.array("f", [1.0, 99.0, 2.0, 99.0, 3.0, 99.0, 4.0, 99.0]))[::2]
+        b_nc_mv = memoryview(array.array("f", [10.0, -1.0, 20.0, -1.0, 30.0, -1.0, 40.0, -1.0]))[
+            ::2
+        ]
+        # Non-contiguous slice containing 0.0 (embedded NUL bytes) guards c_char_p truncation.
+        a_nul_nc_mv = memoryview(
+            array.array("f", [0.0, 99.0, 2.0, 99.0, 0.0, 99.0, 4.0, 99.0])
+        )[::2]
+        self.assertFalse(a_nc_mv.c_contiguous)
+        self.assertFalse(a_nul_nc_mv.c_contiguous)
+        self.assertTrue(a_ro_mv.readonly)
+
+        variants: list[tuple[Any, Any, list[float]]] = [
+            (a_mv, b_mv, expected),
+            (a_bytes, b_bytes, expected),
+            (a_ba, b_ba, expected),
+            (a_ro_mv, b_ro_mv, expected),
+            (a_nc_mv, b_nc_mv, expected),
+            (a_nul_nc_mv, b_mv, [10.0, 22.0, 30.0, 44.0]),
+        ]
+
+        # Verify without NumPy installed (explicitly force cached NumPy to None).
+        with mock.patch.object(cf_mod, "_NUMPY_CACHE", None):
+            for mode in ("interpreter", "compiled"):
+                with InferenceSession(ADD_MLIR, execution_mode=mode, client=self.cf) as sess:
+                    with mock.patch.object(
+                        cf_mod, "_import_numpy", side_effect=AssertionError("should not re-import")
+                    ):
+                        for lhs, rhs, exp_vals in variants:
+                            outs = sess.run([lhs, rhs])
+                            self.assertEqual(len(outs), 1)
+                            self.assertIsInstance(outs[0], memoryview)
+                            self.assertEqual(tuple(outs[0].shape), (4,))
+                            got = [float(v) for v in outs[0]]
+                            for g, e in zip(got, exp_vals, strict=True):
+                                self.assertAlmostEqual(g, e, places=5)
+
+    def test_session_numpy_path_and_single_import_cache(self) -> None:
+        import castforge as cf_mod
+
+        class _FakeDType:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+        class _FakeCtypes:
+            def __init__(self, data: int) -> None:
+                self.data = data
+
+        class _FakeNDArray:
+            def __init__(
+                self,
+                buf: bytearray,
+                shape: tuple[int, ...],
+                dtype: _FakeDType,
+                base: Any = None,
+            ) -> None:
+                self._buf = buf
+                self._base = base
+                self._c_view = (ctypes.c_char * len(buf)).from_buffer(buf) if len(buf) > 0 else None
+                self.shape = shape
+                self.dtype = dtype
+                self.nbytes = len(buf)
+                self.ctypes = _FakeCtypes(
+                    ctypes.addressof(self._c_view) if self._c_view is not None else 0
+                )
+
+            def to_f32_list(self) -> list[float]:
+                return list(struct.unpack(f"<{self.nbytes // 4}f", self._buf))
+
+        class _FakeNumPy:
+            ndarray = _FakeNDArray
+            float32 = _FakeDType("float32")
+
+            @staticmethod
+            def ascontiguousarray(val: Any, dtype: Any = None) -> _FakeNDArray:
+                if isinstance(val, _FakeNDArray):
+                    return val
+                raw = bytearray(struct.pack(f"<{len(val)}f", *val))
+                return _FakeNDArray(raw, (len(val),), dtype or _FakeNumPy.float32)
+
+            @staticmethod
+            def asarray(val: Any) -> _FakeNDArray:
+                if isinstance(val, _FakeNDArray):
+                    return val
+                iface = val.__array_interface__
+                shape = tuple(int(d) for d in iface["shape"])
+                elems = 1
+                for dim in shape:
+                    elems *= dim
+                nbytes = elems * 4
+                buf = bytearray(nbytes)
+                data_ptr = int(iface["data"][0])
+                if nbytes > 0 and data_ptr:
+                    ctypes.memmove((ctypes.c_char * nbytes).from_buffer(buf), data_ptr, nbytes)
+                return _FakeNDArray(buf, shape, _FakeNumPy.float32, base=val)
+
+            @staticmethod
+            def empty(shape: tuple[int, ...], dtype: Any = None) -> _FakeNDArray:
+                elems = 1
+                for dim in shape:
+                    elems *= dim
+                return _FakeNDArray(bytearray(elems * 4), shape, dtype or _FakeNumPy.float32)
+
+        fake_np = _FakeNumPy()
+        # Verify _import_numpy caches the module after a single importlib.import_module call.
+        with (
+            mock.patch.object(cf_mod, "_NUMPY_CACHE", cf_mod._UNSET),
+            mock.patch.object(importlib, "import_module", return_value=fake_np) as imp_mock,
+        ):
+            with InferenceSession(ADD_MLIR, execution_mode="compiled", client=self.cf) as sess:
+                a_np = fake_np.ascontiguousarray([1.0, 2.0, 3.0, 4.0])
+                b_np = fake_np.ascontiguousarray([10.0, 20.0, 30.0, 40.0])
+                for _ in range(3):
+                    outs = sess.run([a_np, b_np])
+                    self.assertEqual(len(outs), 1)
+                    self.assertIsInstance(outs[0], _FakeNDArray)
+                    self.assertEqual(outs[0].shape, (4,))
+                    self.assertEqual(outs[0].to_f32_list(), [11.0, 22.0, 33.0, 44.0])
+
+                # Non-contiguous memoryview and bytes also produce identical NumPy outputs.
+                a_bytes = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+                b_nc = memoryview(array.array("f", [10.0, 0.0, 20.0, 0.0, 30.0, 0.0, 40.0, 0.0]))[
+                    ::2
+                ]
+                outs_mix = sess.run([a_bytes, b_nc])
+                self.assertIsInstance(outs_mix[0], _FakeNDArray)
+                self.assertEqual(outs_mix[0].to_f32_list(), [11.0, 22.0, 33.0, 44.0])
+
+            imp_mock.assert_called_once_with("numpy")
 
 
 def _current_test_host_triple() -> str:

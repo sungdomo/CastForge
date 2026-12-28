@@ -243,12 +243,19 @@ _NP_NAME_TO_DTYPE: dict[str, int] = {
 }
 
 
+_UNSET: Any = object()
+_NUMPY_CACHE: Any = _UNSET
+
+
 def _import_numpy() -> Any | None:
-    """Lazily import optional NumPy dependency without requiring it at install time."""
-    try:
-        return importlib.import_module("numpy")
-    except ImportError:
-        return None
+    """Lazily import and cache optional NumPy without requiring it at install time."""
+    global _NUMPY_CACHE
+    if _NUMPY_CACHE is _UNSET:
+        try:
+            _NUMPY_CACHE = importlib.import_module("numpy")
+        except ImportError:
+            _NUMPY_CACHE = None
+    return _NUMPY_CACHE
 
 
 def _dtype_from_format(fmt: str, itemsize: int) -> int | None:
@@ -1339,6 +1346,7 @@ class InferenceSession:
         self._outputs: tuple[TensorSpec, ...] = tuple(
             self._parse_spec(item) for item in meta.get("outputs", [])
         )
+        self._np_mod: Any | None = _import_numpy()
 
     @staticmethod
     def _parse_spec(raw: Mapping[str, Any]) -> TensorSpec:
@@ -1609,18 +1617,20 @@ class InferenceSession:
             is_raw_bytes = isinstance(value, (bytes, bytearray))
             if not mv.c_contiguous:
                 raw_copy = mv.tobytes()
-                keepalive.append(raw_copy)
-                buf_holder: Any = ctypes.create_string_buffer(raw_copy, len(raw_copy))
-                keepalive.append(buf_holder)
-                data_ptr = ctypes.addressof(buf_holder) if len(raw_copy) > 0 else 0
                 byte_len = len(raw_copy)
+                if byte_len > 0:
+                    keepalive.append(raw_copy)
+                    data_ptr = ctypes.cast(ctypes.c_char_p(raw_copy), ctypes.c_void_p).value or 0
+                else:
+                    data_ptr = 0
             elif mv.readonly:
-                raw_copy = mv.tobytes()
-                keepalive.append(raw_copy)
-                buf_holder = ctypes.create_string_buffer(raw_copy, len(raw_copy))
-                keepalive.append(buf_holder)
-                data_ptr = ctypes.addressof(buf_holder) if len(raw_copy) > 0 else 0
-                byte_len = len(raw_copy)
+                byte_len = int(mv.nbytes)
+                if byte_len > 0:
+                    c_buf = (ctypes.c_char * byte_len).from_buffer_copy(mv)
+                    keepalive.append(c_buf)
+                    data_ptr = ctypes.addressof(c_buf)
+                else:
+                    data_ptr = 0
             else:
                 byte_len = int(mv.nbytes)
                 if byte_len > 0:
@@ -1728,7 +1738,7 @@ class InferenceSession:
                 "expected 'auto', 'numpy', or 'dlpack'"
             )
 
-        np_mod = _import_numpy()
+        np_mod = self._np_mod
         if resolved_format == "numpy" and np_mod is None:
             raise CastForgeError("output_format='numpy' requires NumPy to be installed")
 
