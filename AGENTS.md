@@ -38,8 +38,18 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 # Run only the four WGSL shader emission and naga validation checks (requires naga)
 ./scripts/check.sh --wgsl-only
 
-# CI-equivalent check job (skips tools run in dedicated CI jobs; enforces node & pkg-config)
-./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python --skip-workflow-shell
+# Run individual CI lanes locally (matching the parallel jobs in .github/workflows/ci.yml):
+# - static-checks job:
+./scripts/check.sh --fast
+# - rust-workspace job (Clippy, Rustdoc, --all-features tests, showcase trace HTML/JS):
+./scripts/check.sh --rust-workspace --strict
+# - rust-no-default-features job:
+./scripts/check.sh --no-default-features
+# - fuzz-check job:
+./scripts/check.sh --fuzz-only
+# - capi-python job (pass --skip-python-tests when verify_python_wheel.sh runs next):
+./scripts/check.sh --capi-python --strict --skip-python-tests
+CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 
 # Build C-ABI library and verify Python wheel packaging in a clean venv
 # Pass --auditwheel (requires auditwheel==6.8.2 & patchelf==0.19.3.0) to match CI & release repair
@@ -72,10 +82,10 @@ sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulk
 
 ### Optional Tools & Separate CI Jobs (`node`, `cargo-deny`, `naga`)
 
-- **`node` (`check` job)**: `./scripts/check.sh --full` extracts the single embedded `<script>`
-  block from the generated `examples/weight_surgery_trace.html` and runs `node --check` when
-  `node` is installed, warns if it is missing, and fails when `--strict` is set. CI passes
-  `--strict` to the `check` job using the runner's preinstalled `node` binary.
+- **`node` (`rust-workspace` job)**: `./scripts/check.sh --full` and `--rust-workspace` extract the
+  single embedded `<script>` block from the generated `examples/weight_surgery_trace.html` and run
+  `node --check` when `node` is installed, warn if it is missing, and fail when `--strict` is set.
+  CI passes `--strict` to the `rust-workspace` job using the runner's preinstalled `node` binary.
 - **`cargo-deny` (`deny` job)**: CI runs `cargo deny check --all-features --locked` against
   `deny.toml`. `./scripts/check.sh --full` runs it automatically when `cargo-deny` is installed,
   warns if it is missing, and fails when `--strict` is set.
