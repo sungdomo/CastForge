@@ -1701,6 +1701,16 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     outline: 2px dashed #10b981;
     outline-offset: 3px;
   }}
+  .node-card.is-producer:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #f59e0b, 0 4px 12px rgba(0,0,0,0.25);
+  }}
+  .node-card.is-consumer:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);
+  }}
   .rel-tag {{
     padding: 1px 6px;
     border-radius: 4px;
@@ -4020,5 +4030,68 @@ mod tests {
                 "rendered HTML missing compact pane switcher invariant `{needle}`"
             );
         }
+    }
+
+    #[test]
+    fn timeline_html_preserves_focus_outlines_on_producer_and_consumer_cards() {
+        let html = render_timeline_html(&[]);
+
+        let producer_pos = html
+            .find(".node-card.is-producer {")
+            .expect(".node-card.is-producer rule must exist");
+        let consumer_pos = html
+            .find(".node-card.is-consumer {")
+            .expect(".node-card.is-consumer rule must exist");
+        let producer_focus_pos = html
+            .find(".node-card.is-producer:focus-visible {")
+            .expect(".node-card.is-producer:focus-visible rule must exist");
+        let consumer_focus_pos = html
+            .find(".node-card.is-consumer:focus-visible {")
+            .expect(".node-card.is-consumer:focus-visible rule must exist");
+
+        assert!(
+            producer_focus_pos > producer_pos && producer_focus_pos > consumer_pos,
+            "producer :focus-visible rule must appear after unfocused relation outline rules"
+        );
+        assert!(
+            consumer_focus_pos > producer_pos && consumer_focus_pos > consumer_pos,
+            "consumer :focus-visible rule must appear after unfocused relation outline rules"
+        );
+
+        let producer_focus_block = html[producer_focus_pos..]
+            .split('}')
+            .next()
+            .expect("producer :focus-visible block must be terminated");
+        assert!(
+            producer_focus_block.contains("outline: 2px solid var(--accent);"),
+            "producer :focus-visible rule must restore the shared accent focus outline"
+        );
+        assert!(
+            producer_focus_block.contains("outline-offset: 4px;"),
+            "producer :focus-visible rule must offset the focus outline outside the ring"
+        );
+        assert!(
+            producer_focus_block
+                .contains("box-shadow: 0 0 0 2px #f59e0b, 0 4px 12px rgba(0,0,0,0.25);"),
+            "producer :focus-visible rule must preserve the amber producer highlight"
+        );
+
+        let consumer_focus_block = html[consumer_focus_pos..]
+            .split('}')
+            .next()
+            .expect("consumer :focus-visible block must be terminated");
+        assert!(
+            consumer_focus_block.contains("outline: 2px solid var(--accent);"),
+            "consumer :focus-visible rule must restore the shared accent focus outline"
+        );
+        assert!(
+            consumer_focus_block.contains("outline-offset: 4px;"),
+            "consumer :focus-visible rule must offset the focus outline outside the ring"
+        );
+        assert!(
+            consumer_focus_block
+                .contains("box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);"),
+            "consumer :focus-visible rule must preserve the emerald consumer highlight"
+        );
     }
 }

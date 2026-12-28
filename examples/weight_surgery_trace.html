@@ -638,6 +638,16 @@
     outline: 2px dashed #10b981;
     outline-offset: 3px;
   }
+  .node-card.is-producer:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #f59e0b, 0 4px 12px rgba(0,0,0,0.25);
+  }
+  .node-card.is-consumer:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);
+  }
   .rel-tag {
     padding: 1px 6px;
     border-radius: 4px;
