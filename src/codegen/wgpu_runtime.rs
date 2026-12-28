@@ -123,14 +123,77 @@ mod imp {
     };
     use crate::ir::Module;
     use anyhow::{Context, Result, anyhow, bail};
-    use std::sync::mpsc;
+    use std::sync::{Mutex, OnceLock, mpsc};
     use std::time::Instant;
+
+    struct SharedWgpuContext {
+        _instance: wgpu::Instance,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_name: String,
+        dispatch_limits: WgpuDispatchLimits,
+        is_cpu_adapter: bool,
+    }
+
+    static SHARED_CONTEXT: OnceLock<std::result::Result<SharedWgpuContext, String>> =
+        OnceLock::new();
+    // Serialize pipeline compilation and execution on CPU software adapters (Mesa Lavapipe /
+    // LLVM JIT) to avoid concurrent-device/thread crashes observed in coverage/CI runs.
+    static CPU_ADAPTER_LOCK: Mutex<()> = Mutex::new(());
+
+    fn shared_wgpu_context() -> Result<&'static SharedWgpuContext> {
+        let res = SHARED_CONTEXT.get_or_init(|| {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+
+            let adapter = request_best_adapter(&instance).map_err(|e| e.to_string())?;
+            let adapter_info = adapter.get_info();
+            let adapter_name = format!("{} ({:?})", adapter_info.name, adapter_info.backend);
+            let is_cpu_adapter = adapter_info.device_type == wgpu::DeviceType::Cpu;
+            let adapter_limits = adapter.limits();
+
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("castforge_wgpu_device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: adapter_limits,
+                    memory_hints: wgpu::MemoryHints::Performance,
+                    trace: wgpu::Trace::Off,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    ..wgpu::DeviceDescriptor::default()
+                }))
+                .map_err(|e| format!("Failed to create wgpu device on `{adapter_name}`: {e}"))?;
+
+            let limits = device.limits();
+            let dispatch_limits = WgpuDispatchLimits {
+                max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage,
+                max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+                max_buffer_size: limits.max_buffer_size,
+                max_compute_workgroup_size_x: limits.max_compute_workgroup_size_x,
+                max_compute_invocations_per_workgroup: limits.max_compute_invocations_per_workgroup,
+                max_compute_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
+            };
+
+            Ok(SharedWgpuContext {
+                _instance: instance,
+                device,
+                queue,
+                adapter_name,
+                dispatch_limits,
+                is_cpu_adapter,
+            })
+        });
+        res.as_ref().map_err(|msg| anyhow!("{msg}"))
+    }
 
     /// Compiled, reusable `wgpu` compute pipeline and storage buffers for a WGSL kernel.
     pub struct WgpuExecutor {
         adapter_name: String,
         device: wgpu::Device,
         queue: wgpu::Queue,
+        is_cpu_adapter: bool,
         plan: WgslKernelDispatchPlan,
         pipelines: Vec<wgpu::ComputePipeline>,
         empty_bind_groups: Vec<wgpu::BindGroup>,
@@ -160,38 +223,16 @@ mod imp {
                 );
             }
 
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                ..wgpu::InstanceDescriptor::new_without_display_handle()
-            });
+            let ctx = shared_wgpu_context()?;
+            validate_dispatch_plan_limits(&plan, &ctx.dispatch_limits)?;
 
-            let adapter = request_best_adapter(&instance)?;
-            let adapter_info = adapter.get_info();
-            let adapter_name = format!("{} ({:?})", adapter_info.name, adapter_info.backend);
-            let adapter_limits = adapter.limits();
-
-            let (device, queue) =
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                    label: Some("castforge_wgpu_device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: adapter_limits,
-                    memory_hints: wgpu::MemoryHints::Performance,
-                    trace: wgpu::Trace::Off,
-                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                    ..wgpu::DeviceDescriptor::default()
-                }))
-                .map_err(|e| anyhow!("Failed to create wgpu device on `{adapter_name}`: {e}"))?;
-
-            let limits = device.limits();
-            let dispatch_limits = WgpuDispatchLimits {
-                max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage,
-                max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
-                max_buffer_size: limits.max_buffer_size,
-                max_compute_workgroup_size_x: limits.max_compute_workgroup_size_x,
-                max_compute_invocations_per_workgroup: limits.max_compute_invocations_per_workgroup,
-                max_compute_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
-            };
-            validate_dispatch_plan_limits(&plan, &dispatch_limits)?;
+            let _guard = ctx
+                .is_cpu_adapter
+                .then(|| CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+            let device = ctx.device.clone();
+            let queue = ctx.queue.clone();
+            let adapter_name = ctx.adapter_name.clone();
+            let is_cpu_adapter = ctx.is_cpu_adapter;
 
             let shader = create_validated_shader(&device, &compiled.shader_source)?;
 
@@ -323,6 +364,7 @@ mod imp {
                 adapter_name,
                 device,
                 queue,
+                is_cpu_adapter,
                 plan,
                 pipelines,
                 empty_bind_groups,
@@ -355,6 +397,10 @@ mod imp {
                     inputs.len()
                 );
             }
+
+            let _guard = self
+                .is_cpu_adapter
+                .then(|| CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
 
             for (param_index, storage_type, expected_elems, buf) in &self.input_buffers {
                 let vals = inputs.get(*param_index).ok_or_else(|| {

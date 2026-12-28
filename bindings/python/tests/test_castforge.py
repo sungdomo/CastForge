@@ -1152,7 +1152,6 @@ class CastForgeSdkTests(unittest.TestCase):
                 )
             self.assertIn("ABI version", str(ctx.exception))
 
-
     def test_session_input_variants_without_numpy_and_numpy_cache(self) -> None:
         import castforge as cf_mod
 
@@ -1175,9 +1174,9 @@ class CastForgeSdkTests(unittest.TestCase):
             ::2
         ]
         # Non-contiguous slice containing 0.0 (embedded NUL bytes) guards c_char_p truncation.
-        a_nul_nc_mv = memoryview(
-            array.array("f", [0.0, 99.0, 2.0, 99.0, 0.0, 99.0, 4.0, 99.0])
-        )[::2]
+        a_nul_nc_mv = memoryview(array.array("f", [0.0, 99.0, 2.0, 99.0, 0.0, 99.0, 4.0, 99.0]))[
+            ::2
+        ]
         self.assertFalse(a_nc_mv.c_contiguous)
         self.assertFalse(a_nul_nc_mv.c_contiguous)
         self.assertTrue(a_ro_mv.readonly)

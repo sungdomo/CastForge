@@ -1,20 +1,25 @@
 //! Integration tests for the content-addressed disk artifact cache and AOT `.so` loader.
 
 use castforge::codegen::{
-    ArtifactMetadata, CodegenTarget, DiskArtifactCache, JitBenchmarkOptions, NativeCompileOptions,
-    TargetConfig, compile_native_artifact, compute_artifact_cache_key, current_host_triple,
-    jit_execute_and_benchmark_with_options, sidecar_path_for_lib,
+    ArtifactMetadata, DiskArtifactCache, NativeCompileOptions, TargetConfig,
+    compile_native_artifact, compute_artifact_cache_key, current_host_triple, sidecar_path_for_lib,
+};
+#[cfg(feature = "cli")]
+use castforge::codegen::{
+    CodegenTarget, JitBenchmarkOptions, jit_execute_and_benchmark_with_options,
 };
 use castforge::ffi::{
     CASTFORGE_ABI_VERSION, CastForgeDType, CastForgeSession, CastForgeTensor,
     castforge_free_string, castforge_free_tensors, castforge_session_create,
-    castforge_session_create_from_lib, castforge_session_destroy, castforge_session_metadata,
-    castforge_session_run,
+    castforge_session_destroy, castforge_session_run,
 };
+#[cfg(feature = "cli")]
+use castforge::ffi::{castforge_session_create_from_lib, castforge_session_metadata};
 use castforge::ir::{DType, Dim, TensorEntry, TensorType, parse_mlir};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "cli")]
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -327,6 +332,7 @@ fn test_session_create_compiled_cache_hit_and_preserves_so_on_drop() {
     );
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn test_session_create_from_lib_validation_and_execution() {
     let dir = fresh_temp_dir("from_lib");
@@ -449,6 +455,7 @@ fn test_session_create_from_lib_validation_and_execution() {
     );
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn test_cli_codegen_run_and_bench_artifact_without_cc_in_path() {
     let dir = fresh_temp_dir("cli_aot_no_cc");
@@ -520,6 +527,7 @@ fn test_cli_codegen_run_and_bench_artifact_without_cc_in_path() {
     assert_eq!(bench_json["iterations"], 3);
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn test_cli_bench_cache_dir_skips_recompilation_on_second_run() {
     let dir = fresh_temp_dir("bench_cache_dir");
