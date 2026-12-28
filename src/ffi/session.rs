@@ -1081,36 +1081,58 @@ unsafe fn session_run_inner(
                 .ok_or_else(|| "Compiled session has no output specification".to_string())?;
             let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
             // Generated C99 kernels take `const float* restrict` / `float* restrict`.
-            // Materialize into dedicated, 4-byte-aligned `Vec<f32>` buffers to prevent:
-            //   - alignment UB on unaligned caller buffers,
-            //   - OOB reads/writes for non-f32 dtypes (e.g. i8, f16, i1),
-            //   - `restrict` aliasing UB if the caller passes the same pointer twice.
-            let mut aligned_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
-            for (bytes, _, dtype) in &validated_inputs {
-                aligned_inputs.push(bytes_to_f32_vec(bytes, *dtype)?);
+            // Pass aligned, non-overlapping caller `f32` buffers directly on little-endian
+            // hosts; stage only unaligned, aliased, or non-f32 inputs into owned `Vec<f32>`.
+            let prepared_inputs = prepare_compiled_inputs(&validated_inputs)?;
+            let dummy_ins = [0.0_f32; 8];
+            let mut input_ptrs = [std::ptr::null::<c_void>(); 8];
+            if prepared_inputs.len() > input_ptrs.len() {
+                return Err(format!(
+                    "Compiled session supports up to {} input tensors, got {}",
+                    input_ptrs.len(),
+                    prepared_inputs.len()
+                ));
             }
-            let mut out_f32 = vec![0.0_f32; out_spec.num_elements];
-            let mut dummy_in: f32 = 0.0;
+            for (idx, input) in prepared_inputs.iter().enumerate() {
+                input_ptrs[idx] = input.as_kernel_ptr(&dummy_ins[idx]);
+            }
+            let input_ptr_slice = &input_ptrs[..prepared_inputs.len()];
+
             let mut dummy_out: f32 = 0.0;
-            let input_ptrs: Vec<*const c_void> = aligned_inputs
-                .iter()
-                .map(|buf| {
-                    if buf.is_empty() {
-                        (&raw mut dummy_in).cast::<c_void>().cast_const()
-                    } else {
-                        buf.as_ptr().cast::<c_void>()
+            let out_bytes = if out_spec.byte_len == 0 {
+                let out_ptr = (&raw mut dummy_out).cast::<c_void>();
+                unsafe {
+                    lib.invoke(input_ptr_slice, out_ptr)?;
+                }
+                Vec::new()
+            } else if cfg!(target_endian = "little")
+                && out_dtype == CastForgeDType::F32
+                && out_spec.num_elements.checked_mul(size_of::<f32>()) == Some(out_spec.byte_len)
+            {
+                let mut out_bytes = vec![0u8; out_spec.byte_len];
+                if out_bytes.as_mut_ptr().cast::<f32>().is_aligned() {
+                    let out_ptr = out_bytes.as_mut_ptr().cast::<c_void>();
+                    unsafe {
+                        lib.invoke(input_ptr_slice, out_ptr)?;
                     }
-                })
-                .collect();
-            let out_ptr = if out_f32.is_empty() {
-                (&raw mut dummy_out).cast::<c_void>()
+                    out_bytes
+                } else {
+                    drop(out_bytes);
+                    let mut out_f32 = vec![0.0_f32; out_spec.num_elements];
+                    let out_ptr = out_f32.as_mut_ptr().cast::<c_void>();
+                    unsafe {
+                        lib.invoke(input_ptr_slice, out_ptr)?;
+                    }
+                    f32_slice_to_bytes(&out_f32, out_dtype)?
+                }
             } else {
-                out_f32.as_mut_ptr().cast::<c_void>()
+                let mut out_f32 = vec![0.0_f32; out_spec.num_elements];
+                let out_ptr = out_f32.as_mut_ptr().cast::<c_void>();
+                unsafe {
+                    lib.invoke(input_ptr_slice, out_ptr)?;
+                }
+                f32_slice_to_bytes(&out_f32, out_dtype)?
             };
-            unsafe {
-                lib.invoke(&input_ptrs, out_ptr)?;
-            }
-            let out_bytes = f32_slice_to_bytes(&out_f32, out_dtype)?;
             vec![build_owned_tensor(out_bytes, &out_spec.shape, out_dtype)]
         }
     };
@@ -1450,6 +1472,60 @@ fn resolve_output_shape(
     }
 }
 
+enum CompiledInput<'a> {
+    Empty,
+    Direct(&'a [u8]),
+    Staged(Vec<f32>),
+}
+
+impl CompiledInput<'_> {
+    fn as_kernel_ptr(&self, dummy: &f32) -> *const c_void {
+        match self {
+            Self::Empty => std::ptr::from_ref(dummy).cast::<c_void>(),
+            Self::Direct(bytes) => bytes.as_ptr().cast::<c_void>(),
+            Self::Staged(buf) => buf.as_ptr().cast::<c_void>(),
+        }
+    }
+}
+
+fn byte_ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+fn prepare_compiled_inputs<'a>(
+    validated_inputs: &[(&'a [u8], &[i64], CastForgeDType)],
+) -> Result<Vec<CompiledInput<'a>>, String> {
+    let mut prepared = Vec::with_capacity(validated_inputs.len());
+    for &(bytes, _, dtype) in validated_inputs {
+        if bytes.is_empty() {
+            prepared.push(CompiledInput::Empty);
+            continue;
+        }
+        let can_direct = cfg!(target_endian = "little")
+            && dtype == CastForgeDType::F32
+            && bytes.as_ptr().cast::<f32>().is_aligned();
+        if can_direct {
+            let start = bytes.as_ptr().addr();
+            let end = start.saturating_add(bytes.len());
+            let range = (start, end);
+            let overlaps_direct = prepared.iter().any(|existing| match existing {
+                CompiledInput::Direct(prev) => {
+                    let prev_start = prev.as_ptr().addr();
+                    let prev_end = prev_start.saturating_add(prev.len());
+                    byte_ranges_overlap((prev_start, prev_end), range)
+                }
+                CompiledInput::Empty | CompiledInput::Staged(_) => false,
+            });
+            if !overlaps_direct {
+                prepared.push(CompiledInput::Direct(bytes));
+                continue;
+            }
+        }
+        prepared.push(CompiledInput::Staged(bytes_to_f32_vec(bytes, dtype)?));
+    }
+    Ok(prepared)
+}
+
 fn build_owned_tensor(data: Vec<u8>, shape: &[i64], dtype: CastForgeDType) -> CastForgeTensor {
     let byte_len = data.len();
     let data_ptr = if byte_len == 0 {
@@ -1482,11 +1558,30 @@ fn bytes_to_f32_vec(bytes: &[u8], dtype: CastForgeDType) -> Result<Vec<f32>, Str
         ));
     }
     let count = bytes.len() / elem_size;
-    let mut out = Vec::with_capacity(count);
+    let mut out: Vec<f32> = Vec::with_capacity(count);
     match dtype {
         CastForgeDType::F32 => {
-            for &chunk in bytes.as_chunks::<4>().0 {
-                out.push(f32::from_le_bytes(chunk));
+            #[cfg(target_endian = "little")]
+            {
+                if count > 0 {
+                    // SAFETY: `out` has capacity >= `count`, `bytes.len() == count * 4`,
+                    // `bytes` and `out` do not overlap, and all `count` elements are
+                    // initialized before `set_len(count)`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            out.as_mut_ptr().cast::<u8>(),
+                            bytes.len(),
+                        );
+                        out.set_len(count);
+                    }
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for &chunk in bytes.as_chunks::<4>().0 {
+                    out.push(f32::from_le_bytes(chunk));
+                }
             }
         }
         CastForgeDType::F64 => {
@@ -1566,8 +1661,23 @@ fn f32_slice_to_bytes(values: &[f32], dtype: CastForgeDType) -> Result<Vec<u8>, 
     let mut out = Vec::with_capacity(values.len() * dtype.byte_size());
     match dtype {
         CastForgeDType::F32 => {
-            for &v in values {
-                out.extend_from_slice(&v.to_le_bytes());
+            #[cfg(target_endian = "little")]
+            {
+                let byte_len = size_of_val(values);
+                if byte_len > 0 {
+                    // SAFETY: `values` is a valid slice of initialized `f32` values
+                    // spanning `byte_len` bytes, and `out` does not overlap `values`.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), byte_len)
+                    };
+                    out.extend_from_slice(src);
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for &v in values {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
             }
         }
         CastForgeDType::F64 => {
@@ -2778,6 +2888,294 @@ mod tests {
                 castforge_free_tensors(out_ptr, out_len);
                 castforge_session_destroy(sess);
             }
+        }
+    }
+
+    #[test]
+    fn test_prepare_compiled_inputs_aligned_unaligned_aliased_empty_and_non_f32() {
+        let shape = [4_i64];
+        let a_vals = [1.0_f32, 2.0, 3.0, 4.0];
+        let b_vals = [10.0_f32, 20.0, 30.0, 40.0];
+        let a_bytes = unsafe {
+            std::slice::from_raw_parts(a_vals.as_ptr().cast::<u8>(), size_of_val(&a_vals))
+        };
+        let b_bytes = unsafe {
+            std::slice::from_raw_parts(b_vals.as_ptr().cast::<u8>(), size_of_val(&b_vals))
+        };
+
+        // 1. Aligned, non-aliasing f32 inputs take the zero-copy Direct path on little-endian.
+        let prepared = prepare_compiled_inputs(&[
+            (a_bytes, &shape, CastForgeDType::F32),
+            (b_bytes, &shape, CastForgeDType::F32),
+        ])
+        .expect("prepare aligned inputs");
+        assert_eq!(prepared.len(), 2);
+        let dummies = [0.0_f32; 8];
+        if cfg!(target_endian = "little") {
+            assert!(matches!(prepared[0], CompiledInput::Direct(_)));
+            assert!(matches!(prepared[1], CompiledInput::Direct(_)));
+            assert_eq!(
+                prepared[0].as_kernel_ptr(&dummies[0]),
+                a_bytes.as_ptr().cast::<c_void>()
+            );
+            assert_eq!(
+                prepared[1].as_kernel_ptr(&dummies[1]),
+                b_bytes.as_ptr().cast::<c_void>()
+            );
+        }
+
+        // 2. Unaligned f32 input falls back to an aligned Staged Vec<f32>.
+        let mut padded = vec![0xCCu8; 1 + a_bytes.len()];
+        padded[1..].copy_from_slice(a_bytes);
+        let unaligned = &padded[1..];
+        assert!(!unaligned.as_ptr().cast::<f32>().is_aligned());
+        let prep_unaligned = prepare_compiled_inputs(&[(unaligned, &shape, CastForgeDType::F32)])
+            .expect("prepare unaligned");
+        assert!(matches!(prep_unaligned[0], CompiledInput::Staged(ref v) if v == &a_vals));
+        let unaligned_ptr = prep_unaligned[0].as_kernel_ptr(&dummies[0]);
+        assert_ne!(unaligned_ptr, unaligned.as_ptr().cast::<c_void>());
+        assert!(unaligned_ptr.cast::<f32>().is_aligned());
+
+        // 3. Exact aliased aligned inputs: first stays Direct, second is Staged.
+        let prep_exact_alias = prepare_compiled_inputs(&[
+            (a_bytes, &shape, CastForgeDType::F32),
+            (a_bytes, &shape, CastForgeDType::F32),
+        ])
+        .expect("prepare exact alias");
+        if cfg!(target_endian = "little") {
+            assert!(matches!(prep_exact_alias[0], CompiledInput::Direct(_)));
+        }
+        assert!(matches!(prep_exact_alias[1], CompiledInput::Staged(ref v) if v == &a_vals));
+        assert_ne!(
+            prep_exact_alias[0].as_kernel_ptr(&dummies[0]),
+            prep_exact_alias[1].as_kernel_ptr(&dummies[1])
+        );
+
+        // 4. Partially overlapping vs adjacent slices of the same aligned buffer.
+        let combined = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let combined_bytes = unsafe {
+            std::slice::from_raw_parts(combined.as_ptr().cast::<u8>(), size_of_val(&combined))
+        };
+        let slice_0_4 = &combined_bytes[0..16];
+        let slice_2_6 = &combined_bytes[8..24];
+        let slice_4_8 = &combined_bytes[16..32];
+
+        let prep_partial = prepare_compiled_inputs(&[
+            (slice_0_4, &shape, CastForgeDType::F32),
+            (slice_2_6, &shape, CastForgeDType::F32),
+        ])
+        .expect("prepare partial overlap");
+        if cfg!(target_endian = "little") {
+            assert!(matches!(prep_partial[0], CompiledInput::Direct(_)));
+        }
+        assert!(matches!(
+            prep_partial[1],
+            CompiledInput::Staged(ref v) if v == &[3.0, 4.0, 5.0, 6.0]
+        ));
+
+        let prep_adjacent = prepare_compiled_inputs(&[
+            (slice_0_4, &shape, CastForgeDType::F32),
+            (slice_4_8, &shape, CastForgeDType::F32),
+        ])
+        .expect("prepare adjacent");
+        if cfg!(target_endian = "little") {
+            assert!(matches!(prep_adjacent[0], CompiledInput::Direct(_)));
+            assert!(matches!(prep_adjacent[1], CompiledInput::Direct(_)));
+        }
+
+        // 5. Zero-element tensors use Empty without staging and get distinct aligned pointers.
+        let zero_shape = [0_i64];
+        let prep_empty = prepare_compiled_inputs(&[
+            (&[], &zero_shape, CastForgeDType::F32),
+            (&[], &zero_shape, CastForgeDType::F32),
+        ])
+        .expect("prepare empty");
+        assert!(matches!(prep_empty[0], CompiledInput::Empty));
+        assert!(matches!(prep_empty[1], CompiledInput::Empty));
+        let p0 = prep_empty[0].as_kernel_ptr(&dummies[0]);
+        let p1 = prep_empty[1].as_kernel_ptr(&dummies[1]);
+        assert!(!p0.is_null() && !p1.is_null());
+        assert_ne!(p0, p1);
+        assert!(p0.cast::<f32>().is_aligned() && p1.cast::<f32>().is_aligned());
+
+        // 6. Non-F32 fallback staging path.
+        let i8_raw = [1i8 as u8, (-2i8) as u8, 3i8 as u8, 4i8 as u8];
+        let prep_i8 = prepare_compiled_inputs(&[(&i8_raw, &shape, CastForgeDType::I8)])
+            .expect("prepare i8 fallback");
+        assert!(matches!(
+            prep_i8[0],
+            CompiledInput::Staged(ref v) if v == &[1.0, -2.0, 3.0, 4.0]
+        ));
+    }
+
+    #[test]
+    fn test_compiled_session_run_aligned_partial_overlap_and_bulk_f32_copy() {
+        // Bulk f32 conversion roundtrip with empty, aligned, and unaligned buffers.
+        let empty_in = bytes_to_f32_vec(&[], CastForgeDType::F32).expect("empty bytes_to_f32");
+        assert!(empty_in.is_empty());
+        let empty_out = f32_slice_to_bytes(&[], CastForgeDType::F32).expect("empty f32_to_bytes");
+        assert!(empty_out.is_empty());
+
+        let special = [
+            -0.0_f32,
+            0.0,
+            1.5,
+            -42.25,
+            f32::MIN,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+        ];
+        let encoded = f32_slice_to_bytes(&special, CastForgeDType::F32).expect("encode special");
+        let mut padded = vec![0x5Au8; 1 + encoded.len()];
+        padded[1..].copy_from_slice(&encoded);
+        let decoded =
+            bytes_to_f32_vec(&padded[1..], CastForgeDType::F32).expect("decode unaligned");
+        for (got, exp) in decoded.iter().zip(special.iter()) {
+            assert_eq!(got.to_bits(), exp.to_bits());
+        }
+
+        // End-to-end compiled session with aligned non-aliasing and partially overlapping slices.
+        let add_mlir = CString::new(
+            "module @add_mod {\n\
+               func.func @add_fn(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n\
+                 %c = stablehlo.add %a, %b : tensor<4xf32>\n\
+                 func.return %c : tensor<4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("add mlir");
+        let cfg = CString::new(r#"{"execution_mode":"compiled"}"#).expect("cfg");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                add_mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg.as_ptr(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "create failed: {}", take_c_string(err));
+
+        let mut buf = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mut shape = [4_i64];
+        let base_ptr = buf.as_mut_ptr().cast::<u8>();
+
+        // Partially overlapping: buf[0..4] + buf[2..6] = [4, 6, 8, 10]
+        let overlap_inputs = [
+            CastForgeTensor {
+                data: base_ptr,
+                byte_len: 16,
+                shape: shape.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+            CastForgeTensor {
+                data: unsafe { base_ptr.add(8) },
+                byte_len: 16,
+                shape: shape.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+        ];
+        let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let rc_run = unsafe {
+            castforge_session_run(
+                sess,
+                overlap_inputs.as_ptr(),
+                overlap_inputs.len(),
+                &raw mut out_ptr,
+                &raw mut out_len,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_run, 0, "overlap run failed: {}", take_c_string(err));
+        assert_eq!(out_len, 1);
+        let out_t = unsafe { &*out_ptr };
+        assert_eq!(read_f32_tensor(out_t), vec![4.0, 6.0, 8.0, 10.0]);
+        unsafe { castforge_free_tensors(out_ptr, out_len) };
+
+        // Aligned non-aliasing: [1, 2, 3, 4] + [10, 20, 30, 40] = [11, 22, 33, 44]
+        let mut rhs = [10.0_f32, 20.0, 30.0, 40.0];
+        let aligned_inputs = [
+            CastForgeTensor {
+                data: base_ptr,
+                byte_len: 16,
+                shape: shape.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+            CastForgeTensor {
+                data: rhs.as_mut_ptr().cast::<u8>(),
+                byte_len: 16,
+                shape: shape.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+        ];
+        let rc_aligned = unsafe {
+            castforge_session_run(
+                sess,
+                aligned_inputs.as_ptr(),
+                aligned_inputs.len(),
+                &raw mut out_ptr,
+                &raw mut out_len,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_aligned, 0, "aligned run failed: {}", take_c_string(err));
+        assert_eq!(out_len, 1);
+        let out_t2 = unsafe { &*out_ptr };
+        assert_eq!(read_f32_tensor(out_t2), vec![11.0, 22.0, 33.0, 44.0]);
+        unsafe { castforge_free_tensors(out_ptr, out_len) };
+
+        // Unaligned f32 input pointer: [1, 2, 3, 4] + [10, 20, 30, 40] = [11, 22, 33, 44]
+        let lhs_bytes = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
+        let mut unaligned_lhs = vec![0xAAu8; 1 + lhs_bytes.len()];
+        unaligned_lhs[1..17].copy_from_slice(&lhs_bytes);
+        assert!(!unaligned_lhs[1..].as_ptr().cast::<f32>().is_aligned());
+        let unaligned_inputs = [
+            CastForgeTensor {
+                data: unaligned_lhs[1..].as_mut_ptr(),
+                byte_len: 16,
+                shape: shape.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+            CastForgeTensor {
+                data: rhs.as_mut_ptr().cast::<u8>(),
+                byte_len: 16,
+                shape: shape.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+        ];
+        let rc_unaligned = unsafe {
+            castforge_session_run(
+                sess,
+                unaligned_inputs.as_ptr(),
+                unaligned_inputs.len(),
+                &raw mut out_ptr,
+                &raw mut out_len,
+                &raw mut err,
+            )
+        };
+        assert_eq!(
+            rc_unaligned,
+            0,
+            "unaligned run failed: {}",
+            take_c_string(err)
+        );
+        assert_eq!(out_len, 1);
+        let out_t3 = unsafe { &*out_ptr };
+        assert_eq!(read_f32_tensor(out_t3), vec![11.0, 22.0, 33.0, 44.0]);
+        unsafe {
+            castforge_free_tensors(out_ptr, out_len);
+            castforge_session_destroy(sess);
         }
     }
 }
