@@ -14,7 +14,7 @@ use crate::codegen::{
     is_profiled_codegen_op, matmul_dims_ex, norm_params, packed_rhs_index_expr,
     parse_matmul_epilogue, reduce_non_trailing_index_expr, reverse_index_expr, rowwise_shape,
     sanitize_ident, scatter_update_kind, slice_plan, tensor_len, tensor_shape_dims,
-    transpose_nd_index_expr, value_ident, write_rust_f32,
+    transpose_nd_index_expr, value_ident, write_rust_f32, write_rust_f32_bits_array,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -90,12 +90,15 @@ fn emit_rust_rowwise_softmax(
 
 /// Standalone Rust Code Generator parameterized by `TargetConfig`.
 pub fn emit_rust_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Result<String> {
-    if crate::codegen::module_has_native_non_f32_signature(module) {
-        let loop_mod = crate::codegen::try_lower_to_loop_ir(module, base_cfg)?;
-        return emit_rust_from_loop_ir(&loop_mod);
-    }
     let mod_cfg = base_cfg.with_module_attributes(module);
     let config = &mod_cfg;
+    if crate::codegen::module_has_native_non_f32_signature(module) {
+        let loop_mod = crate::codegen::try_lower_to_loop_ir(module, config)?;
+        return crate::codegen::targets::rust_composites::emit_rust_from_loop_ir_with_threshold(
+            &loop_mod,
+            config.dense_const_fast_threshold,
+        );
+    }
     let plan = build_memory_plan(module);
     let mut out = String::with_capacity(estimate_module_output_capacity(module));
     let mod_name =
@@ -463,7 +466,7 @@ fn emit_rust_func(
                 writeln!(out, "];")?;
             } else {
                 let resolved = match val_attr {
-                    Some(a) => module.tensor_store.try_resolve_f32_attr(a, res_len)?,
+                    Some(a) => module.tensor_store.try_resolve_f32_attr_cow(a, res_len)?,
                     None => None,
                 };
                 if resolved.is_none()
@@ -471,15 +474,40 @@ fn emit_rust_func(
                 {
                     bail!("Unresolved external weight resource `{key}`");
                 }
-                let vals = resolved.unwrap_or_else(|| vec![0.0; res_len]);
-                write!(out, "    let {res_name}: [f32; {res_len}] = [")?;
-                for (i, &v) in vals.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
+                let vals_owned;
+                let vals: &[f32] = match resolved.as_deref() {
+                    Some(slice) => slice,
+                    None => {
+                        vals_owned = vec![0.0; res_len];
+                        &vals_owned
                     }
-                    write_rust_f32(out, v)?;
+                };
+                if vals.len() == res_len && vals.len() >= config.dense_const_fast_threshold {
+                    writeln!(out, "    let {res_name}: [f32; {res_len}] = {{")?;
+                    write!(out, "        static _CF_BITS: [u32; {}] = [", vals.len())?;
+                    write_rust_f32_bits_array(out, vals);
+                    writeln!(out, "];")?;
+                    writeln!(out, "        let mut _cf_arr = [0.0_f32; {res_len}];")?;
+                    writeln!(out, "        let mut _cf_i = 0usize;")?;
+                    writeln!(out, "        while _cf_i < {res_len} {{")?;
+                    writeln!(
+                        out,
+                        "            _cf_arr[_cf_i] = f32::from_bits(_CF_BITS[_cf_i]);"
+                    )?;
+                    writeln!(out, "            _cf_i += 1;")?;
+                    writeln!(out, "        }}")?;
+                    writeln!(out, "        _cf_arr")?;
+                    writeln!(out, "    }};")?;
+                } else {
+                    write!(out, "    let {res_name}: [f32; {res_len}] = [")?;
+                    for (i, &v) in vals.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        write_rust_f32(out, v)?;
+                    }
+                    writeln!(out, "];")?;
                 }
-                writeln!(out, "];")?;
             }
             continue;
         }

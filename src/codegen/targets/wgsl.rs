@@ -1,15 +1,17 @@
 //! WebGPU WGSL Compute Shader Code Generator (`CodegenTarget::Wgsl`).
 
 use crate::codegen::targets::loop_emit::{
-    LoopDialect, emit_wgsl_loop_stmt, estimate_loop_module_output_capacity, target_type_name,
+    LoopDialect, emit_wgsl_loop_stmt_with_threshold, estimate_loop_module_output_capacity,
+    target_type_name,
 };
 use crate::codegen::{
-    ConcatenateInput, FusedAttentionParams, FusedGatedMlpParams, LoopModule,
-    MAX_INLINE_CONST_ELEMS, QMatmulParams, SlicePlan, TargetConfig, build_memory_plan,
-    concatenate_plan, estimate_module_output_capacity, format_wgsl_f32, fused_attention_params,
-    fused_gated_mlp_params, matmul_dims_ex, norm_params, parse_fused_loop_chain_steps,
-    qmatmul_params, resolve_fused_loop_args, rowwise_shape, sanitize_ident, slice_plan, tensor_len,
-    tensor_shape_dims, value_ident, write_wgsl_f32,
+    ConcatenateInput, DEFAULT_DENSE_CONST_FAST_THRESHOLD, FusedAttentionParams,
+    FusedGatedMlpParams, LoopModule, MAX_INLINE_CONST_ELEMS, QMatmulParams, SlicePlan,
+    TargetConfig, build_memory_plan, concatenate_plan, estimate_module_output_capacity,
+    format_wgsl_f32, fused_attention_params, fused_gated_mlp_params, matmul_dims_ex, norm_params,
+    parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args, rowwise_shape,
+    sanitize_ident, slice_plan, tensor_len, tensor_shape_dims, value_ident, write_wgsl_f32,
+    write_wgsl_f32_hex_array,
 };
 use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
 use crate::stablehlo::StableHloOp;
@@ -24,19 +26,19 @@ pub fn emit_wgsl_module(module: &Module) -> Result<String> {
 
 /// WebGPU WGSL Compute Shader Generator parameterized by [`TargetConfig`].
 pub fn emit_wgsl_module_with_config(module: &Module, config: &TargetConfig) -> Result<String> {
+    let effective_cfg = config.with_module_attributes(module);
+    let config = &effective_cfg;
     let funcs = module.functions();
     let has_calls = module.ops.values().any(|op| op.is_op("func", "call"));
     if crate::codegen::module_has_native_non_f32_signature(module)
         || (funcs.len() == 1 && !has_calls)
     {
         if let Ok(loop_mod) = crate::codegen::try_lower_to_loop_ir(module, config) {
-            let wg_size = config.wgsl_workgroup_size.max(1);
-            return emit_wgsl_from_loop_ir_with_workgroup(&loop_mod, wg_size);
+            return emit_wgsl_from_loop_ir_with_config(&loop_mod, config);
         }
         if crate::codegen::module_has_native_non_f32_signature(module) {
             let loop_mod = crate::codegen::try_lower_to_loop_ir(module, config)?;
-            let wg_size = config.wgsl_workgroup_size.max(1);
-            return emit_wgsl_from_loop_ir_with_workgroup(&loop_mod, wg_size);
+            return emit_wgsl_from_loop_ir_with_config(&loop_mod, config);
         }
     }
     let plan = build_memory_plan(module);
@@ -83,7 +85,7 @@ pub fn emit_wgsl_module_with_config(module: &Module, config: &TargetConfig) -> R
         }
         for &fid in &funcs {
             if fid != entry_id {
-                emit_wgsl_helper_func(module, fid, &helper_fns, &mut out)?;
+                emit_wgsl_helper_func(module, fid, config, &helper_fns, &mut out)?;
             }
         }
         emit_wgsl_func(module, entry_id, config, &helper_fns, &mut out)?;
@@ -92,6 +94,7 @@ pub fn emit_wgsl_module_with_config(module: &Module, config: &TargetConfig) -> R
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_wgsl_const_decl(
     module: &Module,
     op: &Operation,
@@ -99,6 +102,7 @@ fn emit_wgsl_const_decl(
     res_name: &str,
     res_len: usize,
     module_scope: bool,
+    dense_const_fast_threshold: usize,
     out: &mut String,
 ) -> Result<()> {
     let Some(t_ty) = module.values[res_val].ty.as_tensor() else {
@@ -137,7 +141,7 @@ fn emit_wgsl_const_decl(
         writeln!(out, ");")?;
     } else {
         let resolved = match val_attr {
-            Some(a) => module.tensor_store.try_resolve_f32_attr(a, res_len)?,
+            Some(a) => module.tensor_store.try_resolve_f32_attr_cow(a, res_len)?,
             None => None,
         };
         if resolved.is_none()
@@ -145,16 +149,27 @@ fn emit_wgsl_const_decl(
         {
             bail!("Unresolved external weight resource `{key}`");
         }
-        let vals = resolved.unwrap_or_else(|| vec![0.0; res_len]);
+        let vals_owned;
+        let vals: &[f32] = match resolved.as_deref() {
+            Some(slice) => slice,
+            None => {
+                vals_owned = vec![0.0; res_len];
+                &vals_owned
+            }
+        };
         write!(
             out,
             "{indent}{kw} {res_name}: array<f32, {res_len}> = array<f32, {res_len}>("
         )?;
-        for (i, &v) in vals.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
+        if vals.len() >= dense_const_fast_threshold {
+            write_wgsl_f32_hex_array(out, vals);
+        } else {
+            for (i, &v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_wgsl_f32(out, v)?;
             }
-            write_wgsl_f32(out, v)?;
         }
         writeln!(out, ");")?;
     }
@@ -175,6 +190,7 @@ fn wgsl_idx(module: &Module, vid: ValueId, res_len: usize, name: &str, idx_var: 
 fn emit_wgsl_helper_func(
     module: &Module,
     fn_op_id: OpId,
+    config: &TargetConfig,
     helper_fns: &HashMap<String, String>,
     out: &mut String,
 ) -> Result<()> {
@@ -222,7 +238,16 @@ fn emit_wgsl_helper_func(
             if let Some(&res_val) = op.results.first() {
                 let res_name = value_ident(module, res_val, &mut names, &mut counter);
                 let res_len = tensor_len(module, res_val);
-                emit_wgsl_const_decl(module, op, res_val, &res_name, res_len, false, out)?;
+                emit_wgsl_const_decl(
+                    module,
+                    op,
+                    res_val,
+                    &res_name,
+                    res_len,
+                    false,
+                    config.dense_const_fast_threshold,
+                    out,
+                )?;
             }
             continue;
         }
@@ -296,7 +321,16 @@ fn emit_wgsl_func(
         };
         let res_name = value_ident(module, res_val, &mut names, &mut counter);
         let res_len = tensor_len(module, res_val);
-        emit_wgsl_const_decl(module, op, res_val, &res_name, res_len, true, out)?;
+        emit_wgsl_const_decl(
+            module,
+            op,
+            res_val,
+            &res_name,
+            res_len,
+            true,
+            config.dense_const_fast_threshold,
+            out,
+        )?;
     }
 
     let wg_size = config.wgsl_workgroup_size.max(1);
@@ -1548,6 +1582,27 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
     loop_mod: &LoopModule,
     wg_size: u32,
 ) -> Result<String> {
+    emit_wgsl_from_loop_ir_inner(loop_mod, wg_size, DEFAULT_DENSE_CONST_FAST_THRESHOLD)
+}
+
+/// Emits WebGPU WGSL compute shader code from a lowered [`LoopModule`] parameterized by
+/// [`TargetConfig`].
+pub(crate) fn emit_wgsl_from_loop_ir_with_config(
+    loop_mod: &LoopModule,
+    config: &TargetConfig,
+) -> Result<String> {
+    emit_wgsl_from_loop_ir_inner(
+        loop_mod,
+        config.wgsl_workgroup_size,
+        config.dense_const_fast_threshold,
+    )
+}
+
+fn emit_wgsl_from_loop_ir_inner(
+    loop_mod: &LoopModule,
+    wg_size: u32,
+    dense_const_fast_threshold: usize,
+) -> Result<String> {
     let wg_size = wg_size.max(1);
     let mut out = String::with_capacity(estimate_loop_module_output_capacity(loop_mod));
     writeln!(
@@ -1637,13 +1692,14 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
                     writeln!(out, "    // {safe}")?;
                 }
                 for stmt in &stage.stmts {
-                    emit_wgsl_loop_stmt(
+                    emit_wgsl_loop_stmt_with_threshold(
                         stmt,
                         out_name,
                         1,
                         true,
                         &kernel.buffer_dtypes,
                         arena_map,
+                        dense_const_fast_threshold,
                         &mut out,
                     )?;
                 }
@@ -1657,13 +1713,14 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
                 kernel.name
             )?;
             for stmt in &kernel.body {
-                emit_wgsl_loop_stmt(
+                emit_wgsl_loop_stmt_with_threshold(
                     stmt,
                     out_name,
                     1,
                     true,
                     &kernel.buffer_dtypes,
                     arena_map,
+                    dense_const_fast_threshold,
                     &mut out,
                 )?;
             }

@@ -2,7 +2,7 @@
 
 use castforge::codegen::{
     CodegenTarget, LoopPass, OptimizeLoopIrPass, SimdIsa, TargetConfig, build_memory_plan,
-    generate_code_with_config, jit_execute_and_benchmark, lower_to_loop_ir,
+    generate_code_multi_with_config, jit_execute_and_benchmark, lower_to_loop_ir,
 };
 use castforge::ir::{import_hf_config_json_with_options, parse_mlir, print_mlir};
 use castforge::passes::{PassManager, PassRegistry};
@@ -85,14 +85,19 @@ fn main() {
     );
 
     bench_op("5. Multi-Target Codegen (Rust/C/CUDA/WGSL/MSL)", 20, || {
-        for target in [
-            CodegenTarget::Rust,
-            CodegenTarget::C,
-            CodegenTarget::Cuda,
-            CodegenTarget::Wgsl,
-            CodegenTarget::Msl,
-        ] {
-            let code = generate_code_with_config(&opt_mod, target, &cfg).unwrap();
+        let outputs = generate_code_multi_with_config(
+            &opt_mod,
+            &[
+                CodegenTarget::Rust,
+                CodegenTarget::C,
+                CodegenTarget::Cuda,
+                CodegenTarget::Wgsl,
+                CodegenTarget::Msl,
+            ],
+            &cfg,
+        )
+        .unwrap();
+        for (_, code) in outputs {
             std::hint::black_box(code.len());
         }
     });

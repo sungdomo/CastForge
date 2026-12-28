@@ -407,6 +407,7 @@ pub fn autotune_module_with_search_space(
                                         double_buffer: l1 >= 16,
                                         simd_isa: search_space.simd_isa,
                                         profile_ops: false,
+                                        ..TargetConfig::default()
                                     };
                                     let cand = score_candidate(
                                         &cfg,

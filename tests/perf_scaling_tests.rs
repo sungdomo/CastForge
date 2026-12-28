@@ -3,8 +3,8 @@
 
 use castforge::codegen::{
     CodegenTarget, HardwareRoofline, LoopPass, OptimizeLoopIrPass, TargetConfig,
-    analyze_module_cost_with_roofline, build_memory_plan, generate_code_with_config,
-    lower_to_loop_ir,
+    analyze_module_cost_with_roofline, build_memory_plan, generate_code_multi_with_config,
+    generate_code_with_config, lower_to_loop_ir,
 };
 use castforge::ir::import_hf_config_json_with_options;
 use castforge::passes::{PassManager, PassRegistry};
@@ -115,4 +115,60 @@ fn test_multi_layer_transformer_compile_scaling_and_arena_compression() {
         let code = generate_code_with_config(&mod_12l, target, &cfg).expect("codegen 12L");
         assert!(!code.is_empty());
     }
+}
+
+#[test]
+fn test_multi_target_codegen_and_64l_rust_no_reallocation() {
+    let registry = PassRegistry::with_builtin_passes();
+    let cfg = TargetConfig::default();
+
+    // 1. 8L LLaMA multi-target parity & per-target timing diagnostic.
+    let cfg_8l = build_llama_config_json(8, 64, 128);
+    let mut mod_8l = import_hf_config_json_with_options(&cfg_8l, None, true).expect("import 8L");
+    PassManager::from_pipeline_str(&registry, "O3")
+        .expect("O3")
+        .run(&mut mod_8l)
+        .expect("run O3");
+
+    let targets = [
+        CodegenTarget::Rust,
+        CodegenTarget::C,
+        CodegenTarget::Cuda,
+        CodegenTarget::Wgsl,
+        CodegenTarget::Msl,
+    ];
+    let multi = generate_code_multi_with_config(&mod_8l, &targets, &cfg).expect("multi");
+    assert_eq!(multi.len(), targets.len());
+    for (target, code) in &multi {
+        let single = generate_code_with_config(&mod_8l, *target, &cfg).expect("single");
+        assert_eq!(
+            code, &single,
+            "multi-target output diverged from single-target for {target:?}"
+        );
+    }
+
+    // 2. 64L LLaMA Rust emission must fit inside its pre-allocated capacity without reallocation.
+    let cfg_64l = build_llama_config_json(64, 64, 128);
+    let mut mod_64l = import_hf_config_json_with_options(&cfg_64l, None, true).expect("import 64L");
+    PassManager::from_pipeline_str(&registry, "O3")
+        .expect("O3")
+        .run(&mut mod_64l)
+        .expect("run O3 64L");
+    let rust_64l = generate_code_with_config(&mod_64l, CodegenTarget::Rust, &cfg).expect("64L rs");
+    assert!(
+        rust_64l.len() > 16 * 1024 * 1024,
+        "expected 64L Rust output > 16 MiB, got {} B",
+        rust_64l.len()
+    );
+    assert!(
+        rust_64l.len() <= rust_64l.capacity(),
+        "64L Rust output length {} exceeded capacity {}",
+        rust_64l.len(),
+        rust_64l.capacity()
+    );
+    assert!(
+        rust_64l.capacity() <= 256 * 1024 * 1024,
+        "unexpectedly large 64L Rust capacity: {}",
+        rust_64l.capacity()
+    );
 }

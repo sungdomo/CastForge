@@ -925,6 +925,18 @@ pub fn validate_thread_count(threads: usize) -> Result<usize> {
     Ok(threads)
 }
 
+/// Default element-count threshold at or above which dense `f32` constant arrays use fast
+/// bit-exact hexadecimal/bits literal emission instead of decimal formatting.
+pub const DEFAULT_DENSE_CONST_FAST_THRESHOLD: usize = 64;
+
+fn default_dense_const_fast_threshold() -> usize {
+    DEFAULT_DENSE_CONST_FAST_THRESHOLD
+}
+
+fn is_default_dense_const_fast_threshold(v: &usize) -> bool {
+    *v == DEFAULT_DENSE_CONST_FAST_THRESHOLD
+}
+
 /// Hardware target descriptor parameterizing cache tiling, loop permutation, unrolling,
 /// SIMD vectorization, and GPU workgroup dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -972,6 +984,14 @@ pub struct TargetConfig {
     /// Opt-in per-operator monotonic timer instrumentation for native Rust/C99 codegen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub profile_ops: bool,
+    /// Element-count threshold at or above which dense `f32` constant arrays use fast bit-exact
+    /// hexadecimal/bits emission instead of decimal formatting (`usize::MAX` forces decimal
+    /// everywhere; `0` enables fast emission for all dense arrays).
+    #[serde(
+        default = "default_dense_const_fast_threshold",
+        skip_serializing_if = "is_default_dense_const_fast_threshold"
+    )]
+    pub dense_const_fast_threshold: usize,
 }
 
 impl Default for TargetConfig {
@@ -997,6 +1017,7 @@ impl Default for TargetConfig {
             double_buffer: false,
             simd_isa: SimdIsa::Scalar,
             profile_ops: false,
+            dense_const_fast_threshold: DEFAULT_DENSE_CONST_FAST_THRESHOLD,
         }
     }
 }
@@ -1077,6 +1098,12 @@ impl TargetConfig {
         self.parallel && !matches!(self.intra_op_num_threads, Some(0 | 1))
     }
 
+    /// Configure the element-count threshold at or above which dense `f32` constant arrays use
+    /// fast bit-exact hexadecimal/bits literal emission instead of decimal formatting.
+    pub fn with_dense_const_fast_threshold(mut self, threshold: usize) -> Self {
+        self.dense_const_fast_threshold = threshold;
+        self
+    }
     /// Configure hierarchical L2 cache tile size wrapping L1 `tile_m`/`tile_n`/`tile_k` blocks.
     pub fn with_l2_tile_size(mut self, l2_tile: usize) -> Self {
         self.l2_tile_size = l2_tile;

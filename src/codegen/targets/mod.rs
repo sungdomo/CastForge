@@ -13,6 +13,7 @@ pub use c::{
     compile_native_artifact, compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir,
     emit_c_header, emit_c_module, emit_c_module_with_config,
 };
+pub(crate) use c_composites::emit_c_from_loop_ir_with_threshold;
 pub use gpu_c::{
     emit_cuda_from_loop_ir, emit_cuda_module_with_config, emit_hip_from_loop_ir,
     emit_hip_module_with_config, emit_msl_from_loop_ir, emit_msl_from_loop_ir_with_config,
@@ -20,6 +21,7 @@ pub use gpu_c::{
     emit_opencl_module_with_config,
 };
 pub use rust::{emit_rust_from_loop_ir, emit_rust_module, emit_rust_module_with_config};
+pub(crate) use rust_composites::emit_rust_from_loop_ir_with_threshold;
 pub use wgsl::{
     emit_wgsl_from_loop_ir, emit_wgsl_from_loop_ir_with_workgroup, emit_wgsl_module,
     emit_wgsl_module_with_config,
