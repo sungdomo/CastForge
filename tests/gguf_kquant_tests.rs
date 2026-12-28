@@ -455,6 +455,18 @@ fn test_all_kquant_and_legacy_block_decoders_and_bounds_checks() {
     let enc_q4_0 = encode_ggml_blocks(&vals_256, GgmlType::Q4_0).expect("encode Q4_0");
     let dec_q4_0 = decode_ggml_blocks(&enc_q4_0, 256, GgmlType::Q4_0).expect("decode Q4_0");
     assert_close(&dec_q4_0, &vals_256, 0.6, "Q4_0 roundtrip");
+
+    let enc_q4_k = encode_ggml_blocks(&vals_256, GgmlType::Q4_K).expect("encode Q4_K");
+    let dec_q4_k = decode_ggml_blocks(&enc_q4_k, 256, GgmlType::Q4_K).expect("decode Q4_K");
+    assert_close(&dec_q4_k, &vals_256, 0.35, "Q4_K roundtrip");
+
+    let enc_q5_k = encode_ggml_blocks(&vals_256, GgmlType::Q5_K).expect("encode Q5_K");
+    let dec_q5_k = decode_ggml_blocks(&enc_q5_k, 256, GgmlType::Q5_K).expect("decode Q5_K");
+    assert_close(&dec_q5_k, &vals_256, 0.18, "Q5_K roundtrip");
+
+    let enc_q6_k = encode_ggml_blocks(&vals_256, GgmlType::Q6_K).expect("encode Q6_K");
+    let dec_q6_k = decode_ggml_blocks(&enc_q6_k, 256, GgmlType::Q6_K).expect("decode Q6_K");
+    assert_close(&dec_q6_k, &vals_256, 0.08, "Q6_K roundtrip");
 }
 
 #[test]

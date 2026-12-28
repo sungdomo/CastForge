@@ -3757,7 +3757,7 @@ fn test_cli_codegen_loop_ir_and_chain_surface_weight_errors() {
         "stdout must not emit 0.0 splat: {stdout}"
     );
 
-    // 2. `castforge chain -s "import-gguf | lower-to-loops"` surfaces IQ4_XS decode error.
+    // 2. `castforge chain -s "import-gguf | lower-to-loops"` now lowers valid IQ4_XS cleanly.
     let gguf_path = unique_tmp_path("iq4_xs_loop_ir", "gguf");
     let mut module = Module::new(Some("iq4_xs_cli".to_string()));
     module.tensor_store.insert(TensorEntry {
@@ -3779,22 +3779,9 @@ fn test_cli_codegen_loop_ir_and_chain_surface_weight_errors() {
     let _ = fs::remove_file(&gguf_path);
 
     assert!(
-        !chain_out.status.success(),
-        "chain import-gguf | lower-to-loops must fail on IQ4_XS tensor"
-    );
-    let chain_stderr = String::from_utf8_lossy(&chain_out.stderr);
-    let chain_stdout = String::from_utf8_lossy(&chain_out.stdout);
-    assert!(
-        chain_stderr.contains("IQ4_XS"),
-        "stderr missing IQ4_XS: {chain_stderr}"
-    );
-    assert!(
-        chain_stderr.contains("GGUF pass-through"),
-        "stderr missing pass-through guidance: {chain_stderr}"
-    );
-    assert!(
-        !chain_stdout.contains("splat(0.0"),
-        "stdout must not emit 0.0 splat: {chain_stdout}"
+        chain_out.status.success(),
+        "chain import-gguf | lower-to-loops must succeed on valid IQ4_XS tensor: {}",
+        String::from_utf8_lossy(&chain_out.stderr)
     );
 }
 

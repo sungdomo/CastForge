@@ -1784,29 +1784,24 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                 }
             }
         }
-        GgmlType::IQ2_XXS
-        | GgmlType::IQ2_XS
-        | GgmlType::IQ3_XXS
-        | GgmlType::IQ1_S
-        | GgmlType::IQ4_NL
-        | GgmlType::IQ3_S
-        | GgmlType::IQ2_S
-        | GgmlType::IQ4_XS
-        | GgmlType::IQ1_M
-        | GgmlType::TQ1_0
-        | GgmlType::TQ2_0 => {
-            bail!(
-                "f32 dequantization is not supported for GGML type {ggml_type:?}; \
-                 use GGUF pass-through to preserve raw quantized blocks"
-            );
-        }
+        GgmlType::IQ2_XXS => super::gguf_quants::decode_iq2_xxs(slice, num_elems, &mut out),
+        GgmlType::IQ2_XS => super::gguf_quants::decode_iq2_xs(slice, num_elems, &mut out),
+        GgmlType::IQ3_XXS => super::gguf_quants::decode_iq3_xxs(slice, num_elems, &mut out),
+        GgmlType::IQ1_S => super::gguf_quants::decode_iq1_s(slice, num_elems, &mut out),
+        GgmlType::IQ4_NL => super::gguf_quants::decode_iq4_nl(slice, num_elems, &mut out),
+        GgmlType::IQ3_S => super::gguf_quants::decode_iq3_s(slice, num_elems, &mut out),
+        GgmlType::IQ2_S => super::gguf_quants::decode_iq2_s(slice, num_elems, &mut out),
+        GgmlType::IQ4_XS => super::gguf_quants::decode_iq4_xs(slice, num_elems, &mut out),
+        GgmlType::IQ1_M => super::gguf_quants::decode_iq1_m(slice, num_elems, &mut out),
+        GgmlType::TQ1_0 => super::gguf_quants::decode_tq1_0(slice, num_elems, &mut out),
+        GgmlType::TQ2_0 => super::gguf_quants::decode_tq2_0(slice, num_elems, &mut out),
     }
 
     Ok(out)
 }
 
 /// Encodes `f32` tensor values into raw GGML block bytes for `F32`, `F16`, `BF16`, `Q4_0`,
-/// `Q8_0`, or `Q8_K`.
+/// `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, or `Q8_K`.
 pub fn encode_ggml_blocks(vals: &[f32], ggml_type: GgmlType) -> Result<Vec<u8>> {
     match ggml_type {
         GgmlType::F32 => {
@@ -1908,6 +1903,9 @@ pub fn encode_ggml_blocks(vals: &[f32], ggml_type: GgmlType) -> Result<Vec<u8>> 
             }
             Ok(b)
         }
+        GgmlType::Q4_K => Ok(super::gguf_quants::encode_q4_k(vals)),
+        GgmlType::Q5_K => Ok(super::gguf_quants::encode_q5_k(vals)),
+        GgmlType::Q6_K => Ok(super::gguf_quants::encode_q6_k(vals)),
         other => bail!("Direct f32 encoding to {other:?} is not supported"),
     }
 }
@@ -2144,15 +2142,11 @@ mod tests {
                 other => panic!("expected ExternalFile QuantizedBlocks, got {other:?}"),
             }
 
-            // Calling to_f32_vec must fail clearly with tensor name and GGML type.
-            let err = entry
+            // Calling to_f32_vec now decodes all 11 IQ/TQ types to f32.
+            let decoded = entry
                 .to_f32_vec()
-                .expect_err("IQ/TQ to_f32_vec must return unsupported error");
-            let msg = err.to_string();
-            assert!(
-                msg.contains(&tname) && msg.contains(&format!("{ty:?}")),
-                "unexpected to_f32_vec error: {msg}"
-            );
+                .expect("IQ/TQ to_f32_vec must decode cleanly");
+            assert_eq!(decoded.len(), *blk_elems, "decoded length for {ty:?}");
 
             // Verbatim pass-through round-trip via export_gguf_bytes.
             let exported = export_gguf_bytes(&module).expect("export iq/tq gguf");

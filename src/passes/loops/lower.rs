@@ -2942,13 +2942,13 @@ module @loop_err_test {
         let ty = TensorType::new(vec![Dim::Static(256)], DType::F32);
         let cfg = TargetConfig::default();
 
-        // 1. IQ4_XS and TQ1_0 errors propagate in strict, non-strict, and translator paths.
+        // 1. Valid IQ4_XS/TQ1_0 lower cleanly; truncated payloads propagate GgmlDecode errors.
         for (ggml_type, name, bytes) in [
             (GgmlType::IQ4_XS, "IQ4_XS", 136usize),
             (GgmlType::TQ1_0, "TQ1_0", 54usize),
         ] {
-            let mut m = parse_mlir(mlir).expect("parse mlir");
-            m.tensor_store.insert(TensorEntry {
+            let mut m_ok = parse_mlir(mlir).expect("parse mlir");
+            m_ok.tensor_store.insert(TensorEntry {
                 name: "w".to_string(),
                 ty: ty.clone(),
                 backing: TensorBacking::QuantizedBlocks {
@@ -2956,28 +2956,34 @@ module @loop_err_test {
                     storage: GgmlBlockStorage::InMemory(vec![0u8; bytes]),
                 },
             });
+            try_lower_to_loop_ir(&m_ok, &cfg).expect("valid IQ/TQ must lower cleanly");
+
+            let mut m = parse_mlir(mlir).expect("parse mlir");
+            m.tensor_store.insert(TensorEntry {
+                name: "w".to_string(),
+                ty: ty.clone(),
+                backing: TensorBacking::QuantizedBlocks {
+                    ggml_type,
+                    storage: GgmlBlockStorage::InMemory(vec![0u8; bytes - 1]),
+                },
+            });
 
             let strict_err = try_lower_to_loop_ir(&m, &cfg)
-                .expect_err("strict lowering must fail on IQ/TQ")
+                .expect_err("strict lowering must fail on truncated IQ/TQ")
                 .to_string();
             assert!(strict_err.contains(name), "got: {strict_err}");
-            assert!(
-                strict_err.contains("GGUF pass-through"),
-                "got: {strict_err}"
-            );
 
             let nonstrict_err = try_lower_to_loop_ir_nonstrict(&m, &cfg)
-                .expect_err("non-strict lowering must fail on IQ/TQ")
+                .expect_err("non-strict lowering must fail on truncated IQ/TQ")
                 .to_string();
             assert!(nonstrict_err.contains(name), "got: {nonstrict_err}");
 
             let mut translator = TensorToLoopTranslator::default();
             let tr_err = translator
                 .translate(Payload::Ir(Box::new(m.clone())))
-                .expect_err("TensorToLoopTranslator must fail on IQ/TQ")
+                .expect_err("TensorToLoopTranslator must fail on truncated IQ/TQ")
                 .to_string();
             assert!(tr_err.contains(name), "got: {tr_err}");
-            assert!(tr_err.contains("GGUF pass-through"), "got: {tr_err}");
 
             assert_no_zero_splat(&lower_to_loop_ir(&m, &cfg));
         }
