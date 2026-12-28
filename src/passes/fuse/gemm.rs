@@ -461,7 +461,7 @@ pub(crate) fn emit_horizontal_dot_group(
     };
 
     let mut w_attrs = IndexMap::new();
-    let w_val_attr = match module.tensor_store.write_f32_constant(
+    let Ok(w_val_attr) = module.tensor_store.write_f32_constant(
         "fused_horiz_w",
         None,
         w_fused_ty.clone(),
@@ -470,9 +470,8 @@ pub(crate) fn emit_horizontal_dot_group(
             force_tensor_ref: any_tensor_ref,
             allow_overwrite_existing: false,
         },
-    ) {
-        Ok(attr) => attr,
-        Err(_) => return (0, 0),
+    ) else {
+        return (0, 0);
     };
     w_attrs.insert("value".to_string(), w_val_attr);
 

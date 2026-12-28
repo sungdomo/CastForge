@@ -3072,9 +3072,9 @@ impl Module {
             }
             "slice" => {
                 let op_name = "stablehlo.slice";
-                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
-                    (Some(s), Some(r)) => (s, r),
-                    _ => return Err(shape_err(op_name, "requires 1 operand and 1 result".into())),
+                let (Some(&src_id), Some(&res_id)) = (op.operands.first(), op.results.first())
+                else {
+                    return Err(shape_err(op_name, "requires 1 operand and 1 result".into()));
                 };
                 let (Some(in_ty), Some(out_ty)) = (
                     self.values[src_id].ty.as_tensor(),
@@ -3171,9 +3171,9 @@ impl Module {
             }
             "transpose" => {
                 let op_name = "stablehlo.transpose";
-                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
-                    (Some(s), Some(r)) => (s, r),
-                    _ => return Err(shape_err(op_name, "requires 1 operand and 1 result".into())),
+                let (Some(&src_id), Some(&res_id)) = (op.operands.first(), op.results.first())
+                else {
+                    return Err(shape_err(op_name, "requires 1 operand and 1 result".into()));
                 };
                 let (Some(in_ty), Some(out_ty)) = (
                     self.values[src_id].ty.as_tensor(),
@@ -3327,9 +3327,9 @@ impl Module {
             }
             "uniform_dequantize" => {
                 let op_name = "stablehlo.uniform_dequantize";
-                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
-                    (Some(s), Some(r)) => (s, r),
-                    _ => return Err(shape_err(op_name, "requires 1 operand and 1 result".into())),
+                let (Some(&src_id), Some(&res_id)) = (op.operands.first(), op.results.first())
+                else {
+                    return Err(shape_err(op_name, "requires 1 operand and 1 result".into()));
                 };
                 if let (Some(in_ty), Some(out_ty)) = (
                     self.values[src_id].ty.as_tensor(),
@@ -3630,9 +3630,9 @@ impl Module {
 
         match short {
             "im2col" => {
-                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
-                    (Some(s), Some(r)) => (s, r),
-                    _ => return Err(shape_err("requires >= 1 operand and 1 result".into())),
+                let (Some(&src_id), Some(&res_id)) = (op.operands.first(), op.results.first())
+                else {
+                    return Err(shape_err("requires >= 1 operand and 1 result".into()));
                 };
                 let (Some(in_dims), Some(res_elems)) =
                     (static_dims(src_id)?, static_elems(res_id)?)

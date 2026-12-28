@@ -1204,9 +1204,8 @@ mod tests {
         );
 
         // target= without tuning_records= is rejected with a clear error.
-        let err_no_rec = match build_translator_chain(&reg, "autotune-schedule(target=c)") {
-            Ok(_) => panic!("target= without tuning_records= must fail"),
-            Err(e) => e,
+        let Err(err_no_rec) = build_translator_chain(&reg, "autotune-schedule(target=c)") else {
+            panic!("target= without tuning_records= must fail");
         };
         assert!(
             err_no_rec.to_string().contains("tuning_records"),
@@ -1214,12 +1213,11 @@ mod tests {
         );
 
         // tuning_records= without target= and without downstream codegen-* stage is rejected.
-        let err_no_tgt = match build_translator_chain(
+        let Err(err_no_tgt) = build_translator_chain(
             &reg,
             "autotune-schedule(tuning_records=records.jsonl) | print-mlir",
-        ) {
-            Ok(_) => panic!("tuning_records= without target= or downstream codegen must fail"),
-            Err(e) => e,
+        ) else {
+            panic!("tuning_records= without target= or downstream codegen must fail");
         };
         assert!(err_no_tgt.to_string().contains("target="), "{err_no_tgt}");
 
