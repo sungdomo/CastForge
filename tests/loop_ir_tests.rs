@@ -1190,7 +1190,7 @@ module @wgsl_multifunc {
     let vals: Vec<f32> = (0..72).map(|i| (i as f32) * 0.125 + 0.5).collect();
     module
         .tensor_store
-        .insert(TensorEntry::from_f32("wk", ty, vals.clone()));
+        .insert(TensorEntry::from_f32("wk", ty, vals));
 
     let fast_cfg = TargetConfig::default();
     let dec_cfg = TargetConfig::default().with_dense_const_fast_threshold(usize::MAX);
@@ -1228,8 +1228,10 @@ module @wgsl_sched_attr {
 }
 "#;
     let attr_mod = parse_mlir(attr_mlir).expect("parse wgsl_sched_attr");
-    let mut wg_cfg = TargetConfig::default();
-    wg_cfg.wgsl_workgroup_size = 128;
+    let wg_cfg = TargetConfig {
+        wgsl_workgroup_size: 128,
+        ..TargetConfig::default()
+    };
     let single_attr =
         generate_code_with_config(&attr_mod, CodegenTarget::Wgsl, &wg_cfg).expect("single attr");
     let multi_attr = generate_code_multi_with_config(&attr_mod, &[CodegenTarget::Wgsl], &wg_cfg)
