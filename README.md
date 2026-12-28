@@ -183,12 +183,15 @@ See [**`docs/PASSES.md`**](docs/PASSES.md) for the complete catalog, tiers, and 
 | :--- | :--- | :--- |
 | **Model Formats** | MLIR, ONNX (`.onnx`/`.onnx.json`), GGUF, SafeTensors, HF | CI-validated |
 | **CPU Codegen** | **Rust** (`scalar`/`avx2`/`avx512`/`neon`/`sve`/`rvv`), C99 | CI-validated |
-| **WebGPU Codegen** | **WGSL** (parallel O3 compute shaders) | `naga` in CI |
-| **GPU Source Emission** | **CUDA**, **Metal**, **HIP**, **OpenCL** | Experimental |
+| **WebGPU WGSL** | **WGSL** (O3 shaders + `wgpu` runtime, `--features gpu-wgpu`) | CI-validated |
+| **GPU Source Emission** | **CUDA**, **Metal**, **HIP**, **OpenCL** | Experimental (emit-only) |
 | **Visualizers** | HTML Timeline, Mermaid, DOT, JSON, Roofline & Arena Reports | CI-validated |
 
-> **Note:** Experimental GPU backends (`CUDA`, `Metal`, `HIP`, `OpenCL`) emit readable kernel
-> source strings but are not compiled against vendor SDK toolchains in CI.
+> **Note:** Enable `--features gpu-wgpu` to execute, verify, and benchmark `wgsl` targets via
+> `castforge run --target wgsl`, `castforge bench -t wgsl`,
+> `castforge autotune --bench-jit -t wgsl`, and `CastForgeSession` (`"execution_mode": "wgpu"`).
+> Experimental GPU backends (`CUDA`, `Metal`, `HIP`, `OpenCL`) remain emit-only source generators
+> without vendor SDK runtimes.
 
 ## Benchmarks & Quality Gates
 

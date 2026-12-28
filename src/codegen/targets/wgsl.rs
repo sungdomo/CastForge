@@ -6,7 +6,7 @@ use crate::codegen::targets::loop_emit::{
 };
 use crate::codegen::{
     ConcatenateInput, DEFAULT_DENSE_CONST_FAST_THRESHOLD, FusedAttentionParams,
-    FusedGatedMlpParams, LoopModule, MAX_INLINE_CONST_ELEMS, QMatmulParams, SlicePlan,
+    FusedGatedMlpParams, LoopDType, LoopModule, MAX_INLINE_CONST_ELEMS, QMatmulParams, SlicePlan,
     TargetConfig, build_memory_plan, concatenate_plan, estimate_module_output_capacity,
     format_wgsl_f32, fused_attention_params, fused_gated_mlp_params, matmul_dims_ex, norm_params,
     parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args, rowwise_shape,
@@ -19,6 +19,134 @@ use anyhow::{Result, bail};
 use std::collections::HashMap;
 use std::fmt::Write;
 
+/// Scalar element type stored in a WGSL `var<storage>` buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WgslStorageType {
+    /// 32-bit IEEE 754 floating-point (`array<f32>`).
+    F32,
+    /// 32-bit signed integer (`array<i32>`).
+    I32,
+    /// 32-bit unsigned integer (`array<u32>`).
+    U32,
+}
+
+impl WgslStorageType {
+    /// Maps a [`LoopDType`] to the corresponding 4-byte WGSL storage element type.
+    pub fn from_loop_dtype(dt: LoopDType) -> Self {
+        match dt {
+            LoopDType::F32 | LoopDType::F64 | LoopDType::F16 | LoopDType::BF16 => Self::F32,
+            LoopDType::I8 | LoopDType::I16 | LoopDType::I32 | LoopDType::I64 => Self::I32,
+            LoopDType::U8 | LoopDType::U16 | LoopDType::U32 | LoopDType::U64 | LoopDType::Bool => {
+                Self::U32
+            }
+        }
+    }
+
+    /// Size of one storage element in bytes.
+    pub fn byte_size(self) -> usize {
+        4
+    }
+}
+
+/// Logical role of a WGSL storage buffer binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WgslBindingKind {
+    /// Read-only function input tensor at `param_index`.
+    Input {
+        /// Zero-based function parameter index.
+        param_index: usize,
+    },
+    /// Shared read-write `cf_arena` activation workspace (`array<f32>`).
+    Arena,
+    /// Dedicated read-write non-arena workspace buffer.
+    Workspace,
+    /// Read-write function output tensor buffer.
+    Output,
+}
+
+/// Structured descriptor for a single `@group(g) @binding(b)` WGSL storage buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgslBindingDesc {
+    /// Bind group index (`@group(...)`).
+    pub group: u32,
+    /// Binding index within `group` (`@binding(...)`).
+    pub binding: u32,
+    /// Buffer identifier emitted in the WGSL shader.
+    pub name: String,
+    /// Role of the buffer in kernel execution.
+    pub kind: WgslBindingKind,
+    /// WGSL element type stored in this buffer.
+    pub storage_type: WgslStorageType,
+    /// Logical element count of the buffer.
+    pub elem_count: usize,
+    /// Allocation size in bytes (at least 4 bytes for WebGPU validity).
+    pub byte_size: u64,
+    /// Whether the binding is declared `var<storage, read>`.
+    pub read_only: bool,
+}
+
+/// Structured dispatch descriptor for one ordered `@compute` stage entry point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgslStageDispatch {
+    /// WGSL `@compute` entry point function name.
+    pub entry_point: String,
+    /// Logical 1-D thread extent required for this stage.
+    pub extent: usize,
+    /// Number of X-dimension workgroups (`ceil(extent / workgroup_size)`).
+    pub workgroups_x: u32,
+}
+
+/// Complete WGSL dispatch metadata for a single lowered kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgslKernelDispatchPlan {
+    /// Sanitized kernel / function name.
+    pub kernel_name: String,
+    /// Bind group index used by this kernel's storage bindings.
+    pub group: u32,
+    /// Configured `@workgroup_size(X)` thread count.
+    pub workgroup_size: u32,
+    /// Ordered storage buffer bindings for this kernel.
+    pub bindings: Vec<WgslBindingDesc>,
+    /// Shared `cf_arena` workspace length in `f32` elements (`0` if unused).
+    pub arena_elems: usize,
+    /// Dedicated non-arena workspaces as `(name, elem_count, storage_type)`.
+    pub non_arena_workspaces: Vec<(String, usize, WgslStorageType)>,
+    /// Output tensor element count.
+    pub output_elems: usize,
+    /// Output tensor WGSL storage element type.
+    pub output_storage_type: WgslStorageType,
+    /// Ordered compute stages to dispatch sequentially.
+    pub stages: Vec<WgslStageDispatch>,
+}
+
+/// Emitted WGSL shader source paired with structured per-kernel dispatch metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgslCompiledModule {
+    /// Complete WGSL shader source text.
+    pub shader_source: String,
+    /// Dispatch plans for each kernel emitted in `shader_source`.
+    pub kernels: Vec<WgslKernelDispatchPlan>,
+}
+
+fn storage_buffer_byte_size(elem_count: usize, storage_type: WgslStorageType) -> Result<u64> {
+    let elems = elem_count.max(1) as u64;
+    elems
+        .checked_mul(storage_type.byte_size() as u64)
+        .ok_or_else(|| anyhow::anyhow!("WGSL storage buffer byte size overflow"))
+}
+
+fn compute_workgroups_x(extent: usize, wg_size: u32) -> Result<u32> {
+    let wg = usize::try_from(wg_size.max(1))
+        .map_err(|_| anyhow::anyhow!("Workgroup size {wg_size} overflows usize"))?;
+    let groups = extent.max(1).div_ceil(wg);
+    u32::try_from(groups).map_err(|_| {
+        anyhow::anyhow!(
+            "WGSL dispatch workgroup count {groups} (extent={extent}, wg_size={wg_size}) \
+             overflows u32"
+        )
+    })
+}
+
 /// WebGPU WGSL Compute Shader Generator (`CodegenTarget::Wgsl`).
 pub fn emit_wgsl_module(module: &Module) -> Result<String> {
     emit_wgsl_module_with_config(module, &TargetConfig::default())
@@ -26,6 +154,15 @@ pub fn emit_wgsl_module(module: &Module) -> Result<String> {
 
 /// WebGPU WGSL Compute Shader Generator parameterized by [`TargetConfig`].
 pub fn emit_wgsl_module_with_config(module: &Module, config: &TargetConfig) -> Result<String> {
+    emit_wgsl_module_with_metadata(module, config).map(|compiled| compiled.shader_source)
+}
+
+/// Emits WebGPU WGSL compute shader code together with structured [`WgslCompiledModule`]
+/// dispatch metadata.
+pub fn emit_wgsl_module_with_metadata(
+    module: &Module,
+    config: &TargetConfig,
+) -> Result<WgslCompiledModule> {
     let effective_cfg = config.with_module_attributes(module);
     let config = &effective_cfg;
     let funcs = module.functions();
@@ -34,11 +171,19 @@ pub fn emit_wgsl_module_with_config(module: &Module, config: &TargetConfig) -> R
         || (funcs.len() == 1 && !has_calls)
     {
         if let Ok(loop_mod) = crate::codegen::try_lower_to_loop_ir(module, config) {
-            return emit_wgsl_from_loop_ir_with_config(&loop_mod, config);
+            return emit_wgsl_with_metadata_from_loop_ir_inner(
+                &loop_mod,
+                config.wgsl_workgroup_size,
+                config.dense_const_fast_threshold,
+            );
         }
         if crate::codegen::module_has_native_non_f32_signature(module) {
             let loop_mod = crate::codegen::try_lower_to_loop_ir(module, config)?;
-            return emit_wgsl_from_loop_ir_with_config(&loop_mod, config);
+            return emit_wgsl_with_metadata_from_loop_ir_inner(
+                &loop_mod,
+                config.wgsl_workgroup_size,
+                config.dense_const_fast_threshold,
+            );
         }
     }
     let plan = build_memory_plan(module);
@@ -58,6 +203,7 @@ pub fn emit_wgsl_module_with_config(module: &Module, config: &TargetConfig) -> R
         plan.reusable_slot_count
     )?;
 
+    let mut kernels = Vec::new();
     let funcs = module.functions();
     if !funcs.is_empty() {
         let is_private = |fid: OpId| {
@@ -88,10 +234,14 @@ pub fn emit_wgsl_module_with_config(module: &Module, config: &TargetConfig) -> R
                 emit_wgsl_helper_func(module, fid, config, &helper_fns, &mut out)?;
             }
         }
-        emit_wgsl_func(module, entry_id, config, &helper_fns, &mut out)?;
+        let kernel_plan = emit_wgsl_func(module, entry_id, config, &helper_fns, &mut out)?;
+        kernels.push(kernel_plan);
     }
 
-    Ok(out)
+    Ok(WgslCompiledModule {
+        shader_source: out,
+        kernels,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -287,17 +437,38 @@ fn emit_wgsl_func(
     config: &TargetConfig,
     helper_fns: &HashMap<String, String>,
     out: &mut String,
-) -> Result<()> {
+) -> Result<WgslKernelDispatchPlan> {
     let fn_op = &module.ops[fn_op_id];
+    let kernel_name = sanitize_ident(
+        fn_op
+            .attributes
+            .get("sym_name")
+            .and_then(|a| a.as_str())
+            .unwrap_or("forward"),
+    );
     let region_id = fn_op.regions[0];
     let block_id = module.regions[region_id].blocks[0];
     let block = &module.blocks[block_id];
 
     let mut names: HashMap<ValueId, String> = HashMap::new();
     let mut counter = 0usize;
+    let mut bindings = Vec::with_capacity(block.arguments.len() + 1);
 
     for (b_idx, &arg_id) in block.arguments.iter().enumerate() {
         let name = format!("input_{b_idx}");
+        let elem_count = tensor_len(module, arg_id);
+        let binding = u32::try_from(b_idx)
+            .map_err(|_| anyhow::anyhow!("WGSL binding index {b_idx} overflows u32"))?;
+        bindings.push(WgslBindingDesc {
+            group: 0,
+            binding,
+            name: name.clone(),
+            kind: WgslBindingKind::Input { param_index: b_idx },
+            storage_type: WgslStorageType::F32,
+            elem_count,
+            byte_size: storage_buffer_byte_size(elem_count, WgslStorageType::F32)?,
+            read_only: true,
+        });
         names.insert(arg_id, name.clone());
         writeln!(
             out,
@@ -305,6 +476,26 @@ fn emit_wgsl_func(
         )?;
     }
     let out_binding = block.arguments.len();
+    let out_elems = block
+        .ops
+        .iter()
+        .copied()
+        .find(|&op_id| module.ops[op_id].is_op("func", "return"))
+        .and_then(|op_id| module.ops[op_id].operands.first().copied())
+        .map(|vid| tensor_len(module, vid))
+        .unwrap_or(1);
+    let out_binding_u32 = u32::try_from(out_binding)
+        .map_err(|_| anyhow::anyhow!("WGSL output binding index {out_binding} overflows u32"))?;
+    bindings.push(WgslBindingDesc {
+        group: 0,
+        binding: out_binding_u32,
+        name: "output_0".to_string(),
+        kind: WgslBindingKind::Output,
+        storage_type: WgslStorageType::F32,
+        elem_count: out_elems,
+        byte_size: storage_buffer_byte_size(out_elems, WgslStorageType::F32)?,
+        read_only: false,
+    });
     writeln!(
         out,
         "@group(0) @binding({out_binding}) var<storage, read_write> output_0: array<f32>;\n"
@@ -381,7 +572,22 @@ fn emit_wgsl_func(
     }
 
     writeln!(out, "}}")?;
-    Ok(())
+    let extent = out_elems.max(1);
+    Ok(WgslKernelDispatchPlan {
+        kernel_name,
+        group: 0,
+        workgroup_size: wg_size,
+        bindings,
+        arena_elems: 0,
+        non_arena_workspaces: Vec::new(),
+        output_elems: out_elems,
+        output_storage_type: WgslStorageType::F32,
+        stages: vec![WgslStageDispatch {
+            entry_point: "main".to_string(),
+            extent,
+            workgroups_x: compute_workgroups_x(extent, wg_size)?,
+        }],
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1582,7 +1788,12 @@ pub fn emit_wgsl_from_loop_ir_with_workgroup(
     loop_mod: &LoopModule,
     wg_size: u32,
 ) -> Result<String> {
-    emit_wgsl_from_loop_ir_inner(loop_mod, wg_size, DEFAULT_DENSE_CONST_FAST_THRESHOLD)
+    emit_wgsl_with_metadata_from_loop_ir_inner(
+        loop_mod,
+        wg_size,
+        DEFAULT_DENSE_CONST_FAST_THRESHOLD,
+    )
+    .map(|compiled| compiled.shader_source)
 }
 
 /// Emits WebGPU WGSL compute shader code from a lowered [`LoopModule`] parameterized by
@@ -1591,25 +1802,42 @@ pub(crate) fn emit_wgsl_from_loop_ir_with_config(
     loop_mod: &LoopModule,
     config: &TargetConfig,
 ) -> Result<String> {
-    emit_wgsl_from_loop_ir_inner(
+    emit_wgsl_with_metadata_from_loop_ir_inner(
         loop_mod,
         config.wgsl_workgroup_size,
         config.dense_const_fast_threshold,
     )
+    .map(|compiled| compiled.shader_source)
 }
 
-fn emit_wgsl_from_loop_ir_inner(
+/// Emits WebGPU WGSL compute shader code and structured [`WgslCompiledModule`] dispatch metadata
+/// from a lowered [`LoopModule`] with a configurable `@workgroup_size`.
+pub fn emit_wgsl_with_metadata_from_loop_ir(
+    loop_mod: &LoopModule,
+    wg_size: u32,
+) -> Result<WgslCompiledModule> {
+    emit_wgsl_with_metadata_from_loop_ir_inner(
+        loop_mod,
+        wg_size,
+        DEFAULT_DENSE_CONST_FAST_THRESHOLD,
+    )
+}
+
+fn emit_wgsl_with_metadata_from_loop_ir_inner(
     loop_mod: &LoopModule,
     wg_size: u32,
     dense_const_fast_threshold: usize,
-) -> Result<String> {
+) -> Result<WgslCompiledModule> {
     let wg_size = wg_size.max(1);
     let mut out = String::with_capacity(estimate_loop_module_output_capacity(loop_mod));
+    let mut kernels = Vec::with_capacity(loop_mod.kernels.len());
     writeln!(
         out,
         "// Auto-generated by CastForge Loop-IR Codegen (Target: WebGPU WGSL)"
     )?;
     for (group_idx, kernel) in loop_mod.kernels.iter().enumerate() {
+        let group = u32::try_from(group_idx)
+            .map_err(|_| anyhow::anyhow!("WGSL bind group index {group_idx} overflows u32"))?;
         let gpu_plan = crate::codegen::targets::gpu_c::split_gpu_stages(kernel);
         let has_workspaces = gpu_plan.arena_len > 0 || !gpu_plan.non_arena_bufs.is_empty();
         let multi_stage = gpu_plan.stages.len() > 1 || has_workspaces;
@@ -1626,9 +1854,30 @@ fn emit_wgsl_from_loop_ir_inner(
         let arena_map =
             (!arena_offsets.is_empty()).then_some((arena_name.as_str(), &arena_offsets));
 
+        let mut bindings = Vec::with_capacity(
+            kernel.params.len()
+                + usize::from(gpu_plan.arena_len > 0)
+                + gpu_plan.non_arena_bufs.len()
+                + 1,
+        );
+        let mut non_arena_workspaces = Vec::with_capacity(gpu_plan.non_arena_bufs.len());
         let mut binding_idx = 0usize;
-        for (name, _) in &kernel.params {
-            let ty = target_type_name(kernel.buffer_dtype(name), LoopDialect::Wgsl);
+        for (param_index, (name, len)) in kernel.params.iter().enumerate() {
+            let dt = kernel.buffer_dtype(name);
+            let storage_type = WgslStorageType::from_loop_dtype(dt);
+            let ty = target_type_name(dt, LoopDialect::Wgsl);
+            let binding = u32::try_from(binding_idx)
+                .map_err(|_| anyhow::anyhow!("WGSL binding index {binding_idx} overflows u32"))?;
+            bindings.push(WgslBindingDesc {
+                group,
+                binding,
+                name: name.clone(),
+                kind: WgslBindingKind::Input { param_index },
+                storage_type,
+                elem_count: *len,
+                byte_size: storage_buffer_byte_size(*len, storage_type)?,
+                read_only: true,
+            });
             writeln!(
                 out,
                 "@group({group_idx}) @binding({binding_idx}) \
@@ -1637,6 +1886,18 @@ fn emit_wgsl_from_loop_ir_inner(
             binding_idx += 1;
         }
         if gpu_plan.arena_len > 0 {
+            let binding = u32::try_from(binding_idx)
+                .map_err(|_| anyhow::anyhow!("WGSL binding index {binding_idx} overflows u32"))?;
+            bindings.push(WgslBindingDesc {
+                group,
+                binding,
+                name: arena_name.clone(),
+                kind: WgslBindingKind::Arena,
+                storage_type: WgslStorageType::F32,
+                elem_count: gpu_plan.arena_len,
+                byte_size: storage_buffer_byte_size(gpu_plan.arena_len, WgslStorageType::F32)?,
+                read_only: false,
+            });
             writeln!(
                 out,
                 "@group({group_idx}) @binding({binding_idx}) \
@@ -1644,8 +1905,23 @@ fn emit_wgsl_from_loop_ir_inner(
             )?;
             binding_idx += 1;
         }
-        for (ws_name, _) in &gpu_plan.non_arena_bufs {
-            let ty = target_type_name(kernel.buffer_dtype(ws_name), LoopDialect::Wgsl);
+        for (ws_name, ws_len) in &gpu_plan.non_arena_bufs {
+            let dt = kernel.buffer_dtype(ws_name);
+            let storage_type = WgslStorageType::from_loop_dtype(dt);
+            let ty = target_type_name(dt, LoopDialect::Wgsl);
+            let binding = u32::try_from(binding_idx)
+                .map_err(|_| anyhow::anyhow!("WGSL binding index {binding_idx} overflows u32"))?;
+            non_arena_workspaces.push((ws_name.clone(), *ws_len, storage_type));
+            bindings.push(WgslBindingDesc {
+                group,
+                binding,
+                name: ws_name.clone(),
+                kind: WgslBindingKind::Workspace,
+                storage_type,
+                elem_count: *ws_len,
+                byte_size: storage_buffer_byte_size(*ws_len, storage_type)?,
+                read_only: false,
+            });
             writeln!(
                 out,
                 "@group({group_idx}) @binding({binding_idx}) \
@@ -1653,14 +1929,29 @@ fn emit_wgsl_from_loop_ir_inner(
             )?;
             binding_idx += 1;
         }
-        let (out_name, _) = &kernel.output;
-        let out_ty = target_type_name(kernel.buffer_dtype(out_name), LoopDialect::Wgsl);
+        let (out_name, out_len) = &kernel.output;
+        let out_dt = kernel.buffer_dtype(out_name);
+        let output_storage_type = WgslStorageType::from_loop_dtype(out_dt);
+        let out_ty = target_type_name(out_dt, LoopDialect::Wgsl);
+        let out_binding = u32::try_from(binding_idx)
+            .map_err(|_| anyhow::anyhow!("WGSL binding index {binding_idx} overflows u32"))?;
+        bindings.push(WgslBindingDesc {
+            group,
+            binding: out_binding,
+            name: out_name.clone(),
+            kind: WgslBindingKind::Output,
+            storage_type: output_storage_type,
+            elem_count: *out_len,
+            byte_size: storage_buffer_byte_size(*out_len, output_storage_type)?,
+            read_only: false,
+        });
         writeln!(
             out,
             "@group({group_idx}) @binding({binding_idx}) \
              var<storage, read_write> {out_name}: array<{out_ty}>;\n"
         )?;
 
+        let mut stages = Vec::new();
         if multi_stage {
             let mut ws_desc: Vec<String> = Vec::new();
             if gpu_plan.arena_len > 0 {
@@ -1682,6 +1973,11 @@ fn emit_wgsl_from_loop_ir_inner(
                 } else {
                     format!("{}_stage_{s_idx}_wgsl", kernel.name)
                 };
+                stages.push(WgslStageDispatch {
+                    entry_point: entry_name.clone(),
+                    extent: stage.extent.max(1),
+                    workgroups_x: compute_workgroups_x(stage.extent, wg_size)?,
+                });
                 writeln!(out, "@compute @workgroup_size({wg_size})")?;
                 writeln!(
                     out,
@@ -1706,11 +2002,22 @@ fn emit_wgsl_from_loop_ir_inner(
                 writeln!(out, "}}")?;
             }
         } else {
+            let entry_name = format!("{}_wgsl", kernel.name);
+            let extent = gpu_plan
+                .stages
+                .first()
+                .map(|s| s.extent)
+                .unwrap_or(*out_len)
+                .max(1);
+            stages.push(WgslStageDispatch {
+                entry_point: entry_name.clone(),
+                extent,
+                workgroups_x: compute_workgroups_x(extent, wg_size)?,
+            });
             writeln!(out, "@compute @workgroup_size({wg_size})")?;
             writeln!(
                 out,
-                "fn {}_wgsl(@builtin(global_invocation_id) gid: vec3<u32>) {{",
-                kernel.name
+                "fn {entry_name}(@builtin(global_invocation_id) gid: vec3<u32>) {{"
             )?;
             for stmt in &kernel.body {
                 emit_wgsl_loop_stmt_with_threshold(
@@ -1726,6 +2033,21 @@ fn emit_wgsl_from_loop_ir_inner(
             }
             writeln!(out, "}}")?;
         }
+
+        kernels.push(WgslKernelDispatchPlan {
+            kernel_name: kernel.name.clone(),
+            group,
+            workgroup_size: wg_size,
+            bindings,
+            arena_elems: gpu_plan.arena_len,
+            non_arena_workspaces,
+            output_elems: *out_len,
+            output_storage_type,
+            stages,
+        });
     }
-    Ok(out)
+    Ok(WgslCompiledModule {
+        shader_source: out,
+        kernels,
+    })
 }

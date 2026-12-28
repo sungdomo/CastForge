@@ -15,6 +15,7 @@ mod op_helpers;
 pub mod profiler;
 mod table_format;
 pub mod targets;
+pub mod wgpu_runtime;
 
 pub use crate::ir::loops::{
     BinaryLoopOp, CmpLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopDType, LoopExpr, LoopKernel,
@@ -95,11 +96,18 @@ pub use profiler::{
 pub(crate) use profiler::{collect_module_profiled_ops, is_profiled_codegen_op};
 pub use targets::{
     CHeaderTranslator, NativeCompileOptions, NativeEmitFormat, SharedLibTranslator,
-    compile_native_artifact, compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir,
-    emit_c_header, emit_c_module, emit_c_module_with_config, emit_cuda_from_loop_ir,
-    emit_cuda_module_with_config, emit_hip_from_loop_ir, emit_hip_module_with_config,
-    emit_msl_from_loop_ir, emit_msl_from_loop_ir_with_config, emit_msl_module_with_config,
-    emit_opencl_from_loop_ir, emit_opencl_from_loop_ir_with_config, emit_opencl_module_with_config,
-    emit_rust_from_loop_ir, emit_rust_module, emit_rust_module_with_config, emit_wgsl_from_loop_ir,
-    emit_wgsl_module, emit_wgsl_module_with_config,
+    WgslBindingDesc, WgslBindingKind, WgslCompiledModule, WgslKernelDispatchPlan,
+    WgslStageDispatch, WgslStorageType, compile_native_artifact, compile_shared_lib,
+    compile_shared_lib_cached, emit_c_from_loop_ir, emit_c_header, emit_c_module,
+    emit_c_module_with_config, emit_cuda_from_loop_ir, emit_cuda_module_with_config,
+    emit_hip_from_loop_ir, emit_hip_module_with_config, emit_msl_from_loop_ir,
+    emit_msl_from_loop_ir_with_config, emit_msl_module_with_config, emit_opencl_from_loop_ir,
+    emit_opencl_from_loop_ir_with_config, emit_opencl_module_with_config, emit_rust_from_loop_ir,
+    emit_rust_module, emit_rust_module_with_config, emit_wgsl_from_loop_ir,
+    emit_wgsl_from_loop_ir_with_workgroup, emit_wgsl_module, emit_wgsl_module_with_config,
+    emit_wgsl_module_with_metadata, emit_wgsl_with_metadata_from_loop_ir,
+};
+pub use wgpu_runtime::{
+    WgpuDispatchLimits, WgpuExecutor, benchmark_wgsl_module, emit_only_gpu_target_error,
+    execute_wgsl_module, validate_dispatch_plan_limits,
 };

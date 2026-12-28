@@ -341,6 +341,11 @@ pub enum Commands {
         #[arg(long = "artifact")]
         artifact: Option<PathBuf>,
 
+        /// Optional execution target (`wgsl` for portable wgpu GPU execution; defaults to CPU
+        /// reference interpreter)
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
+
         /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
         /// overriding synthetic inputs
         #[arg(long = "inputs")]
