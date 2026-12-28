@@ -321,7 +321,7 @@ fn run_bake_dora(module: &mut Module, alpha: f32) -> Result<PassResult> {
     for block_id in blocks {
         let ops = module.block_ops(block_id);
         for op_id in ops {
-            let Some(op) = module.ops.get(op_id).cloned() else {
+            let Some(op) = module.ops.get(op_id) else {
                 continue;
             };
             if !op.is_op("stablehlo", "constant")

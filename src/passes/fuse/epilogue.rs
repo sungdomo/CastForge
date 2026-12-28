@@ -249,7 +249,7 @@ pub(super) fn try_fuse_epilogue_at_op(
                     continue;
                 }
                 if let ValueDef::OpResult { op: epi_id, .. } = module.values[cand_epi].def
-                    && let Some(epi_op) = module.ops.get(epi_id).cloned()
+                    && let Some(epi_op) = module.ops.get(epi_id)
                     && epi_op.is_op("stablehlo", "composite")
                     && epi_op.attributes.get("name").and_then(|a| a.as_str())
                         == Some("castforge.fused_matmul_epilogue")
@@ -259,8 +259,7 @@ pub(super) fn try_fuse_epilogue_at_op(
                         .attributes
                         .get("epilogue")
                         .and_then(|a| a.as_str())
-                        .unwrap_or("bias")
-                        .to_string();
+                        .unwrap_or("bias");
                     if prev_ep != "bias" {
                         let mut new_attrs = epi_op.attributes.clone();
                         new_attrs.insert(
@@ -269,7 +268,7 @@ pub(super) fn try_fuse_epilogue_at_op(
                         );
                         new_attrs
                             .insert("castforge.has_residual".to_string(), Attribute::Bool(true));
-                        let mut new_operands = epi_op.operands;
+                        let mut new_operands = epi_op.operands.clone();
                         new_operands.push(cand_res);
 
                         module.set_operands(op_id, new_operands);

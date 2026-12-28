@@ -303,12 +303,16 @@ fn try_egraph_and_fma_op(
     op_id: OpId,
     fuse_fma: bool,
 ) -> (usize, usize) {
-    let Some(op) = module.ops.get(op_id).cloned() else {
+    let Some(op) = module.ops.get(op_id) else {
         return (0, 0);
     };
-    let (lhs, rhs, is_sub) = match StableHloOp::from_op(&op) {
-        Some(StableHloOp::Add { lhs, rhs, .. }) => (lhs, rhs, false),
-        Some(StableHloOp::Subtract { lhs, rhs, .. }) => (lhs, rhs, true),
+    let (lhs, rhs, is_sub, res_val) = match StableHloOp::from_op(op) {
+        Some(StableHloOp::Add {
+            lhs, rhs, result, ..
+        }) => (lhs, rhs, false, result),
+        Some(StableHloOp::Subtract {
+            lhs, rhs, result, ..
+        }) => (lhs, rhs, true, result),
         _ => return (0, 0),
     };
 
@@ -328,7 +332,7 @@ fn try_egraph_and_fma_op(
             None
         };
         if let Some((common, b_val, c_val)) = factored {
-            let out_ty = module.values[op.results[0]].ty.clone();
+            let out_ty = module.values[res_val].ty.clone();
             let inner_op_name = if is_sub {
                 OpName::new("stablehlo", "subtract")
             } else {

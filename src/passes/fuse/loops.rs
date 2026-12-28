@@ -210,15 +210,18 @@ impl Pass for SplitLoopsPass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
+                if !op.is_op("stablehlo", "composite") {
+                    continue;
+                }
                 let Some(StableHloOp::Composite {
                     name,
                     inputs,
                     results,
                     ..
-                }) = StableHloOp::from_op(&op)
+                }) = StableHloOp::from_op(op)
                 else {
                     continue;
                 };
@@ -228,7 +231,9 @@ impl Pass for SplitLoopsPass {
                 let Some(steps_str) = op.attributes.get("steps").and_then(|a| a.as_str()) else {
                     continue;
                 };
-                let raw_steps: Vec<&str> = steps_str.split(';').filter(|s| !s.is_empty()).collect();
+                let steps_owned = steps_str.to_string();
+                let raw_steps: Vec<&str> =
+                    steps_owned.split(';').filter(|s| !s.is_empty()).collect();
                 if raw_steps.len() <= limit {
                     continue;
                 }

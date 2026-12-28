@@ -59,7 +59,7 @@ pub(crate) fn run_convert_layout(
         let ops = module.blocks[block_id].ops.clone();
 
         for op_id in ops {
-            let Some(op) = module.ops.get(op_id).cloned() else {
+            let Some(op) = module.ops.get(op_id) else {
                 continue;
             };
             if !op.is_op("stablehlo", "convolution") && !op.is_op("stablehlo", "dot_general") {
@@ -74,6 +74,7 @@ pub(crate) fn run_convert_layout(
             let Some(in_tensor) = module.values[in_val].ty.as_tensor().cloned() else {
                 continue;
             };
+            let op_loc = (in_tensor.shape.len() == 2).then(|| op.location.clone());
 
             module.ops[op_id].attributes.insert(
                 "data_layout".to_string(),
@@ -87,7 +88,7 @@ pub(crate) fn run_convert_layout(
             }
             modified += 1;
 
-            if in_tensor.shape.len() == 2 {
+            if let Some(op_loc) = op_loc {
                 let mid_ty = Type::Tensor(TensorType {
                     shape: vec![in_tensor.shape[1].clone(), in_tensor.shape[0].clone()],
                     dtype: in_tensor.dtype.clone(),
@@ -109,7 +110,7 @@ pub(crate) fn run_convert_layout(
                     p_attrs.clone(),
                     Vec::new(),
                     true,
-                    op.location.clone(),
+                    op_loc.clone(),
                 );
                 let t1_res = module.ops[t1_id].results[0];
 
@@ -122,7 +123,7 @@ pub(crate) fn run_convert_layout(
                     p_attrs,
                     Vec::new(),
                     true,
-                    op.location,
+                    op_loc,
                 );
                 let t2_res = module.ops[t2_id].results[0];
 
@@ -142,7 +143,7 @@ pub(crate) fn run_convert_layout(
             };
             let ops = module.blocks[block_id].ops.clone();
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if op.name.dialect != "stablehlo" || op.is_op("stablehlo", "constant") {

@@ -203,7 +203,7 @@ fn sweep_block_reverse(
     let ops = module.blocks[block_id].ops.clone();
 
     for op_id in ops.into_iter().rev() {
-        let Some(op) = module.ops.get(op_id).cloned() else {
+        let Some(op) = module.ops.get(op_id) else {
             continue;
         };
         let is_dead = !op.is_terminator()
@@ -232,15 +232,18 @@ fn sweep_block_reverse(
                 referenced_symbols.insert(d.to_string());
             }
         }
-        for reg_id in op.regions.into_iter().rev() {
-            removed += sweep_region_reverse(
-                module,
-                reg_id,
-                include_symbols,
-                live_values,
-                referenced_symbols,
-                visited_blocks,
-            );
+        if !op.regions.is_empty() {
+            let regions = op.regions.clone();
+            for reg_id in regions.into_iter().rev() {
+                removed += sweep_region_reverse(
+                    module,
+                    reg_id,
+                    include_symbols,
+                    live_values,
+                    referenced_symbols,
+                    visited_blocks,
+                );
+            }
         }
     }
 

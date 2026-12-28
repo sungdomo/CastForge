@@ -256,14 +256,14 @@ impl Pass for EliminateConcatCopiesPass {
 }
 
 fn try_eliminate_concat_copy_at_op(module: &mut Module, op_id: OpId) -> usize {
-    let Some(op) = module.ops.get(op_id).cloned() else {
+    let Some(op) = module.ops.get(op_id) else {
         return 0;
     };
     let Some(StableHloOp::Concatenate {
         inputs,
         dimension,
         result,
-    }) = StableHloOp::from_op(&op)
+    }) = StableHloOp::from_op(op)
     else {
         return 0;
     };

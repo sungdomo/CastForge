@@ -58,15 +58,30 @@ impl Pass for FuseNormPass {
             }
             .run(module)?
             .with_name(self.name())),
-            _ => PassResult::run_sequence(
-                self.name(),
-                module,
-                &mut [
-                    &mut FuseResidualNormPass,
-                    &mut FuseLayerNormPass,
-                    &mut FuseSoftmaxPass::default(),
-                ],
-            ),
+            _ => {
+                let (created, modified) = fuse_norm_single_traversal(
+                    module,
+                    NormFusionOptions {
+                        do_rms: true,
+                        do_res_rms: true,
+                        do_ln: true,
+                        do_sm: true,
+                        ..NormFusionOptions::default()
+                    },
+                );
+                let mut removed = 0usize;
+                if created > 0 || modified > 0 {
+                    let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
+                    removed += dce_res.ops_removed;
+                }
+                Ok(PassResult {
+                    pass_name: self.name().to_string(),
+                    changed: created > 0 || modified > 0,
+                    ops_removed: removed,
+                    ops_modified: modified,
+                    ops_created: created,
+                })
+            }
         }
     }
 }
@@ -93,186 +108,236 @@ pub(super) fn fuse_norm_single_traversal(
         let ops = module.block_ops(block_id);
 
         for &op_id in &ops {
-            let Some(op) = module.ops.get(op_id).cloned() else {
+            let Some(op) = module.ops.get(op_id) else {
                 continue;
             };
-
-            if opts.do_res_rms
-                && let Some(StableHloOp::Composite { name, inputs, .. }) = StableHloOp::from_op(&op)
-                && name == "castforge.fused_rmsnorm"
-                && !inputs.is_empty()
-                && let ValueDef::OpResult { op: add_op_id, .. } = module.values[inputs[0]].def
-                && let Some(add_op) = module.ops.get(add_op_id)
-                && let Some(StableHloOp::Add {
-                    lhs: x, rhs: res, ..
-                }) = StableHloOp::from_op(add_op)
-            {
-                let mut new_operands = SmallVec::from_slice(&[x, res]);
-                for &extra in inputs.iter().skip(1) {
-                    new_operands.push(extra);
-                }
-                module.set_operands(op_id, new_operands);
-                let op_mut = &mut module.ops[op_id];
-                op_mut.attributes.insert(
-                    "name".to_string(),
-                    Attribute::String("castforge.fused_residual_rmsnorm".to_string()),
-                );
-                op_mut.attributes.insert(
-                    "decomposition".to_string(),
-                    Attribute::SymbolRef("fused_residual_rmsnorm_impl".to_string()),
-                );
-                modified += 1;
-                created += 1;
+            if op.name.dialect != "stablehlo" {
                 continue;
             }
 
-            if opts.do_rms
-                && let Some(StableHloOp::Multiply { lhs, rhs, .. }) = StableHloOp::from_op(&op)
-            {
-                if try_upgrade_unscaled_rmsnorm(module, op_id, lhs, rhs)
-                    || try_upgrade_unscaled_rmsnorm(module, op_id, rhs, lhs)
-                {
-                    modified += 1;
-                    continue;
-                }
-                if let Some((x_val, weight_val, eps_f64)) = match_scaled_rmsnorm(module, lhs, rhs)
-                    .or_else(|| match_scaled_rmsnorm(module, rhs, lhs))
-                {
-                    let (m_res, c_res) = rewrite_rmsnorm_or_residual(
-                        module,
-                        op_id,
-                        x_val,
-                        Some(weight_val),
-                        eps_f64,
-                        opts.do_res_rms,
-                    );
-                    modified += m_res;
-                    created += c_res;
-                    continue;
-                }
-                if let Some((x_val, eps_f64)) = match_x_and_rsqrt(module, lhs, rhs)
-                    .or_else(|| match_x_and_rsqrt(module, rhs, lhs))
-                {
-                    let (m_res, c_res) = rewrite_rmsnorm_or_residual(
-                        module,
-                        op_id,
-                        x_val,
-                        None,
-                        eps_f64,
-                        opts.do_res_rms,
-                    );
-                    modified += m_res;
-                    created += c_res;
-                    continue;
-                }
-            }
-
-            if opts.do_ln {
-                if let Some(StableHloOp::Add { lhs, rhs, .. }) = StableHloOp::from_op(&op) {
-                    if try_upgrade_layernorm_beta(module, op_id, lhs, rhs)
-                        || try_upgrade_layernorm_beta(module, op_id, rhs, lhs)
-                    {
-                        modified += 1;
-                        continue;
-                    }
-                    if let Some((x_val, gamma_opt, beta_opt, eps)) =
-                        match_scaled_layernorm(module, lhs)
-                            .map(|(x, g, eps)| (x, Some(g), Some(rhs), eps))
-                            .or_else(|| {
-                                match_scaled_layernorm(module, rhs)
-                                    .map(|(x, g, eps)| (x, Some(g), Some(lhs), eps))
-                            })
-                    {
-                        rewrite_to_layernorm(module, op_id, x_val, gamma_opt, beta_opt, eps);
-                        created += 1;
-                        continue;
-                    }
-                }
-                if let Some(StableHloOp::Multiply { lhs, rhs, .. }) = StableHloOp::from_op(&op) {
-                    if try_upgrade_layernorm_gamma(module, op_id, lhs, rhs)
-                        || try_upgrade_layernorm_gamma(module, op_id, rhs, lhs)
-                    {
-                        modified += 1;
-                        continue;
-                    }
-                    if let Some((x_val, gamma_val, eps)) = match_core_layernorm_val(module, lhs)
-                        .map(|(x, e)| (x, rhs, e))
-                        .or_else(|| match_core_layernorm_val(module, rhs).map(|(x, e)| (x, lhs, e)))
-                    {
-                        rewrite_to_layernorm(module, op_id, x_val, Some(gamma_val), None, eps);
-                        created += 1;
-                        continue;
-                    }
-                    if let Some((x_val, eps)) = match_core_layernorm_op(module, &op) {
-                        rewrite_to_layernorm(module, op_id, x_val, None, None, eps);
-                        created += 1;
-                        continue;
-                    }
-                }
-            }
-
-            if opts.do_sm {
-                if try_fuse_softmax_at_op(module, op_id, &op) {
-                    created += 1;
-                    continue;
-                }
-
-                if op.is_op("stablehlo", "log") && op.operands.len() == 1 {
-                    let sm_val = op.operands[0];
-                    if let ValueDef::OpResult { op: sm_id, .. } = module.values[sm_val].def
-                        && let Some(sm_op) = module.ops.get(sm_id)
+            match op.name.name.as_str() {
+                "composite" => {
+                    if opts.do_res_rms
                         && let Some(StableHloOp::Composite { name, inputs, .. }) =
-                            StableHloOp::from_op(sm_op)
-                        && name == "castforge.fused_softmax"
+                            StableHloOp::from_op(op)
+                        && name == "castforge.fused_rmsnorm"
                         && !inputs.is_empty()
+                        && let ValueDef::OpResult { op: add_op_id, .. } =
+                            module.values[inputs[0]].def
+                        && let Some(add_op) = module.ops.get(add_op_id)
+                        && let Some(StableHloOp::Add {
+                            lhs: x, rhs: res, ..
+                        }) = StableHloOp::from_op(add_op)
                     {
-                        let x_val = inputs[0];
-                        let axis = match sm_op.attributes.get("axis") {
-                            Some(Attribute::Int(a)) => *a,
-                            _ => 1,
-                        };
+                        let mut new_operands = SmallVec::from_slice(&[x, res]);
+                        for &extra in inputs.iter().skip(1) {
+                            new_operands.push(extra);
+                        }
+                        module.set_operands(op_id, new_operands);
+                        let op_mut = &mut module.ops[op_id];
+                        op_mut.attributes.insert(
+                            "name".to_string(),
+                            Attribute::String("castforge.fused_residual_rmsnorm".to_string()),
+                        );
+                        op_mut.attributes.insert(
+                            "decomposition".to_string(),
+                            Attribute::SymbolRef("fused_residual_rmsnorm_impl".to_string()),
+                        );
+                        modified += 1;
+                        created += 1;
+                        continue;
+                    }
+                    if opts.do_ce
+                        && op
+                            .attributes
+                            .get("name")
+                            .and_then(|a| a.as_str())
+                            .is_some_and(|n| n.contains("log_softmax") || n.contains("matmul"))
+                        && let Some(op_mut) = module.ops.get_mut(op_id)
+                    {
+                        let chunk_val = opts.ce_chunk_size.max(64);
+                        let mut ch = false;
+                        ch |= op_mut.attributes.insert(
+                            "castforge.fused_linear_cross_entropy".to_string(),
+                            Attribute::Bool(true),
+                        ) != Some(Attribute::Bool(true));
+                        ch |= op_mut.attributes.insert(
+                            "castforge.ce_chunk_size".to_string(),
+                            Attribute::Int(chunk_val),
+                        ) != Some(Attribute::Int(chunk_val));
+                        ch |= op_mut.attributes.insert(
+                            "castforge.materialize_logits".to_string(),
+                            Attribute::Bool(false),
+                        ) != Some(Attribute::Bool(false));
+                        if ch {
+                            modified += 1;
+                        }
+                    }
+                }
+                "multiply" => {
+                    if !opts.do_rms && !opts.do_ln {
+                        continue;
+                    }
+                    let Some(StableHloOp::Multiply { lhs, rhs, .. }) = StableHloOp::from_op(op)
+                    else {
+                        continue;
+                    };
+                    if opts.do_ln {
+                        if try_upgrade_layernorm_gamma(module, op_id, lhs, rhs)
+                            || try_upgrade_layernorm_gamma(module, op_id, rhs, lhs)
+                        {
+                            modified += 1;
+                            continue;
+                        }
+                        if let Some((x_val, gamma_val, eps)) = match_core_layernorm_val(module, lhs)
+                            .map(|(x, e)| (x, rhs, e))
+                            .or_else(|| {
+                                match_core_layernorm_val(module, rhs).map(|(x, e)| (x, lhs, e))
+                            })
+                        {
+                            rewrite_to_layernorm(module, op_id, x_val, Some(gamma_val), None, eps);
+                            created += 1;
+                            continue;
+                        }
+                        let core_ln = module
+                            .ops
+                            .get(op_id)
+                            .and_then(|cur_op| match_core_layernorm_op(module, cur_op));
+                        if let Some((x_val, eps)) = core_ln {
+                            rewrite_to_layernorm(module, op_id, x_val, None, None, eps);
+                            created += 1;
+                            continue;
+                        }
+                    }
+                    if opts.do_rms {
+                        if try_upgrade_unscaled_rmsnorm(module, op_id, lhs, rhs)
+                            || try_upgrade_unscaled_rmsnorm(module, op_id, rhs, lhs)
+                        {
+                            modified += 1;
+                            continue;
+                        }
+                        if let Some((x_val, weight_val, eps_f64)) =
+                            match_scaled_rmsnorm(module, lhs, rhs)
+                                .or_else(|| match_scaled_rmsnorm(module, rhs, lhs))
+                        {
+                            let (m_res, c_res) = rewrite_rmsnorm_or_residual(
+                                module,
+                                op_id,
+                                x_val,
+                                Some(weight_val),
+                                eps_f64,
+                                opts.do_res_rms,
+                            );
+                            modified += m_res;
+                            created += c_res;
+                            continue;
+                        }
+                        if let Some((x_val, eps_f64)) = match_x_and_rsqrt(module, lhs, rhs)
+                            .or_else(|| match_x_and_rsqrt(module, rhs, lhs))
+                        {
+                            let (m_res, c_res) = rewrite_rmsnorm_or_residual(
+                                module,
+                                op_id,
+                                x_val,
+                                None,
+                                eps_f64,
+                                opts.do_res_rms,
+                            );
+                            modified += m_res;
+                            created += c_res;
+                            continue;
+                        }
+                    }
+                }
+                "add" => {
+                    if opts.do_ln
+                        && let Some(StableHloOp::Add { lhs, rhs, .. }) = StableHloOp::from_op(op)
+                    {
+                        if try_upgrade_layernorm_beta(module, op_id, lhs, rhs)
+                            || try_upgrade_layernorm_beta(module, op_id, rhs, lhs)
+                        {
+                            modified += 1;
+                            continue;
+                        }
+                        if let Some((x_val, gamma_opt, beta_opt, eps)) =
+                            match_scaled_layernorm(module, lhs)
+                                .map(|(x, g, eps)| (x, Some(g), Some(rhs), eps))
+                                .or_else(|| {
+                                    match_scaled_layernorm(module, rhs)
+                                        .map(|(x, g, eps)| (x, Some(g), Some(lhs), eps))
+                                })
+                        {
+                            rewrite_to_layernorm(module, op_id, x_val, gamma_opt, beta_opt, eps);
+                            created += 1;
+                            continue;
+                        }
+                    }
+                }
+                "divide" => {
+                    if opts.do_sm {
+                        let op_owned = op.clone();
+                        if try_fuse_softmax_at_op(module, op_id, &op_owned) {
+                            created += 1;
+                            continue;
+                        }
+                    }
+                }
+                "log" => {
+                    if opts.do_sm && op.operands.len() == 1 {
+                        let sm_val = op.operands[0];
+                        if let ValueDef::OpResult { op: sm_id, .. } = module.values[sm_val].def
+                            && let Some(sm_op) = module.ops.get(sm_id)
+                            && let Some(StableHloOp::Composite { name, inputs, .. }) =
+                                StableHloOp::from_op(sm_op)
+                            && name == "castforge.fused_softmax"
+                            && !inputs.is_empty()
+                        {
+                            let x_val = inputs[0];
+                            let axis = match sm_op.attributes.get("axis") {
+                                Some(Attribute::Int(a)) => *a,
+                                _ => 1,
+                            };
+                            rewrite_to_log_softmax(module, op_id, x_val, axis);
+                            created += 1;
+                            continue;
+                        }
+                    }
+                }
+                "subtract" => {
+                    if opts.do_sm
+                        && let Some(StableHloOp::Subtract { lhs, rhs, .. }) =
+                            StableHloOp::from_op(op)
+                        && let Some((x_val, axis)) = match_log_sum_exp_sub(module, lhs, rhs)
+                    {
                         rewrite_to_log_softmax(module, op_id, x_val, axis);
                         created += 1;
                         continue;
                     }
                 }
-
-                if let Some(StableHloOp::Subtract { lhs, rhs, .. }) = StableHloOp::from_op(&op)
-                    && let Some((x_val, axis)) = match_log_sum_exp_sub(module, lhs, rhs)
-                {
-                    rewrite_to_log_softmax(module, op_id, x_val, axis);
-                    created += 1;
-                    continue;
-                }
-            }
-
-            if opts.do_ce {
-                let is_ce_target = op.is_op("stablehlo", "dot_general")
-                    || (op.is_op("stablehlo", "composite")
-                        && op
-                            .attributes
-                            .get("name")
-                            .and_then(|a| a.as_str())
-                            .is_some_and(|n| n.contains("log_softmax") || n.contains("matmul")));
-                if is_ce_target && let Some(op_mut) = module.ops.get_mut(op_id) {
-                    let chunk_val = opts.ce_chunk_size.max(64);
-                    let mut ch = false;
-                    ch |= op_mut.attributes.insert(
-                        "castforge.fused_linear_cross_entropy".to_string(),
-                        Attribute::Bool(true),
-                    ) != Some(Attribute::Bool(true));
-                    ch |= op_mut.attributes.insert(
-                        "castforge.ce_chunk_size".to_string(),
-                        Attribute::Int(chunk_val),
-                    ) != Some(Attribute::Int(chunk_val));
-                    ch |= op_mut.attributes.insert(
-                        "castforge.materialize_logits".to_string(),
-                        Attribute::Bool(false),
-                    ) != Some(Attribute::Bool(false));
-                    if ch {
-                        modified += 1;
+                "dot_general" => {
+                    if opts.do_ce
+                        && let Some(op_mut) = module.ops.get_mut(op_id)
+                    {
+                        let chunk_val = opts.ce_chunk_size.max(64);
+                        let mut ch = false;
+                        ch |= op_mut.attributes.insert(
+                            "castforge.fused_linear_cross_entropy".to_string(),
+                            Attribute::Bool(true),
+                        ) != Some(Attribute::Bool(true));
+                        ch |= op_mut.attributes.insert(
+                            "castforge.ce_chunk_size".to_string(),
+                            Attribute::Int(chunk_val),
+                        ) != Some(Attribute::Int(chunk_val));
+                        ch |= op_mut.attributes.insert(
+                            "castforge.materialize_logits".to_string(),
+                            Attribute::Bool(false),
+                        ) != Some(Attribute::Bool(false));
+                        if ch {
+                            modified += 1;
+                        }
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -292,10 +357,10 @@ fn try_upgrade_unscaled_rmsnorm(
     let ValueDef::OpResult { op: norm_op_id, .. } = module.values[norm_cand].def else {
         return false;
     };
-    let Some(norm_op) = module.ops.get(norm_op_id).cloned() else {
+    let Some(norm_op) = module.ops.get(norm_op_id) else {
         return false;
     };
-    let Some(StableHloOp::Composite { name, inputs, .. }) = StableHloOp::from_op(&norm_op) else {
+    let Some(StableHloOp::Composite { name, inputs, .. }) = StableHloOp::from_op(norm_op) else {
         return false;
     };
     let is_unscaled_rms = name == "castforge.fused_rmsnorm" && inputs.len() == 1;
@@ -304,11 +369,12 @@ fn try_upgrade_unscaled_rmsnorm(
         return false;
     }
     let mut new_operands = norm_op.operands.clone();
+    let new_attrs = norm_op.attributes.clone();
     new_operands.push(weight_val);
     module.set_operands(op_id, new_operands);
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.attributes = norm_op.attributes;
+    op_mut.attributes = new_attrs;
     true
 }
 
@@ -324,21 +390,22 @@ fn try_upgrade_layernorm_gamma(
     let ValueDef::OpResult { op: ln_op_id, .. } = module.values[ln_cand].def else {
         return false;
     };
-    let Some(ln_op) = module.ops.get(ln_op_id).cloned() else {
+    let Some(ln_op) = module.ops.get(ln_op_id) else {
         return false;
     };
-    let Some(StableHloOp::Composite { name, inputs, .. }) = StableHloOp::from_op(&ln_op) else {
+    let Some(StableHloOp::Composite { name, inputs, .. }) = StableHloOp::from_op(ln_op) else {
         return false;
     };
     if name != "castforge.fused_layernorm" || inputs.len() != 1 {
         return false;
     }
     let mut new_operands = ln_op.operands.clone();
+    let new_attrs = ln_op.attributes.clone();
     new_operands.push(gamma_val);
     module.set_operands(op_id, new_operands);
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.attributes = ln_op.attributes;
+    op_mut.attributes = new_attrs;
     true
 }
 
@@ -354,21 +421,22 @@ fn try_upgrade_layernorm_beta(
     let ValueDef::OpResult { op: ln_op_id, .. } = module.values[ln_cand].def else {
         return false;
     };
-    let Some(ln_op) = module.ops.get(ln_op_id).cloned() else {
+    let Some(ln_op) = module.ops.get(ln_op_id) else {
         return false;
     };
-    let Some(StableHloOp::Composite { name, inputs, .. }) = StableHloOp::from_op(&ln_op) else {
+    let Some(StableHloOp::Composite { name, inputs, .. }) = StableHloOp::from_op(ln_op) else {
         return false;
     };
     if name != "castforge.fused_layernorm" || inputs.len() != 2 {
         return false;
     }
     let mut new_operands = ln_op.operands.clone();
+    let new_attrs = ln_op.attributes.clone();
     new_operands.push(beta_val);
     module.set_operands(op_id, new_operands);
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "composite");
-    op_mut.attributes = ln_op.attributes;
+    op_mut.attributes = new_attrs;
     true
 }
 

@@ -566,7 +566,7 @@ impl Pass for SanitizeNumericsPass {
             let mut candidate_idx = 0usize;
 
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if op.is_op("func", "return")
@@ -610,6 +610,7 @@ impl Pass for SanitizeNumericsPass {
                 if already_guarded {
                     continue;
                 }
+                let op = op.clone();
                 let res_ty = module.values[orig_res].ty.clone();
                 let base_ssa = module.values[orig_res]
                     .ssa_name
@@ -924,7 +925,7 @@ impl Pass for InstrumentProfilingPass {
             let ops = module.blocks[block_id].ops.clone();
 
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if op.is_op("func", "return")
@@ -946,11 +947,13 @@ impl Pass for InstrumentProfilingPass {
                 if !is_target || op.results.is_empty() {
                     continue;
                 }
+                let orig_res = op.results[0];
+                let op_label = op.name.to_string();
+                let op_loc = op.location.clone();
                 module.ops[op_id]
                     .attributes
                     .insert("castforge.profiled".to_string(), Attribute::Bool(true));
 
-                let orig_res = op.results[0];
                 let already_guarded = module.blocks[block_id].ops.iter().any(|&other_id| {
                     let o = &module.ops[other_id];
                     o.is_op("stablehlo", "composite")
@@ -968,10 +971,7 @@ impl Pass for InstrumentProfilingPass {
                     Attribute::String("castforge.profile_region".to_string()),
                 );
                 attrs.insert("profile_id".to_string(), Attribute::Int(created as i64));
-                attrs.insert(
-                    "profile_label".to_string(),
-                    Attribute::String(op.name.to_string()),
-                );
+                attrs.insert("profile_label".to_string(), Attribute::String(op_label));
 
                 let downstream: Vec<_> = module.blocks[block_id]
                     .ops
@@ -989,7 +989,7 @@ impl Pass for InstrumentProfilingPass {
                     attrs,
                     Vec::new(),
                     false,
-                    op.location,
+                    op_loc,
                 );
                 let prof_res = module.ops[prof_op_id].results[0];
 

@@ -154,7 +154,7 @@ impl Pass for FuseMapReducePass {
 }
 
 pub(crate) fn try_fuse_map_reduce_at_op(module: &mut Module, op_id: OpId) -> bool {
-    let Some(op) = module.ops.get(op_id).cloned() else {
+    let Some(op) = module.ops.get(op_id) else {
         return false;
     };
     let Some(StableHloOp::Reduce {
@@ -162,16 +162,10 @@ pub(crate) fn try_fuse_map_reduce_at_op(module: &mut Module, op_id: OpId) -> boo
         init_values,
         dimensions,
         ..
-    }) = StableHloOp::from_op(&op)
+    }) = StableHloOp::from_op(op)
     else {
         return false;
     };
-    let reducer = op
-        .attributes
-        .get("reducer")
-        .and_then(|a| a.as_str())
-        .unwrap_or("stablehlo.add")
-        .to_string();
     let Some(&mapped_val) = inputs.first() else {
         return false;
     };
@@ -184,6 +178,12 @@ pub(crate) fn try_fuse_map_reduce_at_op(module: &mut Module, op_id: OpId) -> boo
     let Some((src_x, map_kind)) = match_map_producer(module, mapped_val) else {
         return false;
     };
+    let reducer = op
+        .attributes
+        .get("reducer")
+        .and_then(|a| a.as_str())
+        .unwrap_or("stablehlo.add")
+        .to_string();
 
     let mut attrs = IndexMap::new();
     attrs.insert(

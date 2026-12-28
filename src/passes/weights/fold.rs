@@ -438,14 +438,14 @@ fn try_fold_bn_at_op(
     op_id: OpId,
     tensor_ref_counts: &mut HashMap<String, usize>,
 ) -> bool {
-    let Some(op) = module.ops.get(op_id).cloned() else {
+    let Some(op) = module.ops.get(op_id) else {
         return false;
     };
     let Some(StableHloOp::Multiply {
         lhs: a,
         rhs: b,
         result: mul_out,
-    }) = StableHloOp::from_op(&op)
+    }) = StableHloOp::from_op(op)
     else {
         return false;
     };

@@ -230,12 +230,13 @@ impl Pass for InlineCallsPass {
             let caller_fn_name = block_to_fn_name.get(&block_id).cloned();
             let ops = module.block_ops(block_id);
             for call_op_id in ops {
-                let Some(call_op) = module.ops.get(call_op_id).cloned() else {
+                let Some(call_op_ref) = module.ops.get(call_op_id) else {
                     continue;
                 };
-                if !call_op.is_op("func", "call") {
+                if !call_op_ref.is_op("func", "call") {
                     continue;
                 }
+                let call_op = call_op_ref.clone();
                 let Some(callee_name) = call_op.attributes.get("callee").and_then(|a| a.as_str())
                 else {
                     continue;

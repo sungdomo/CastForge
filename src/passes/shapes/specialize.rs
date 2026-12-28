@@ -158,15 +158,16 @@ pub(crate) fn specialize_and_resize_single_traversal(
         }
 
         for op_id in ops {
-            let Some(op) = module.ops.get(op_id).cloned() else {
+            if !module.ops.contains_key(op_id) {
                 continue;
-            };
+            }
 
             if do_specialize
+                && let Some(op) = module.ops.get(op_id)
                 && let Some(&res_val) = op.results.first()
                 && let Some(cur_res_ty) = module.values[res_val].ty.as_tensor().cloned()
             {
-                let inferred_shape = infer_op_result_shape(module, &op, &cur_res_ty);
+                let inferred_shape = infer_op_result_shape(module, op, &cur_res_ty);
                 let candidate_ty = TensorType {
                     shape: inferred_shape.unwrap_or_else(|| cur_res_ty.shape.clone()),
                     dtype: cur_res_ty.dtype.clone(),
@@ -180,9 +181,11 @@ pub(crate) fn specialize_and_resize_single_traversal(
             }
 
             if let (Some(ob), Some(nb)) = (old_batch, new_batch)
+                && let Some(op) = module.ops.get(op_id)
                 && !op.is_op("func", "return")
             {
-                for &res_id in &op.results {
+                let results = op.results.clone();
+                for res_id in results {
                     if !weight_rhs_vals.contains(&res_id) && set_leading_dim(module, res_id, ob, nb)
                     {
                         modified += 1;
@@ -196,7 +199,9 @@ pub(crate) fn specialize_and_resize_single_traversal(
                 }
             }
 
-            if let Some(r) = prune_r {
+            if let Some(r) = prune_r
+                && let Some(op) = module.ops.get(op_id)
+            {
                 let is_target = op.is_op("stablehlo", "dot_general")
                     || (op.is_op("stablehlo", "composite")
                         && op
