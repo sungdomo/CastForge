@@ -3362,6 +3362,161 @@ fn emit_dynamic_update_slice_axis(
     Ok(next_buf)
 }
 
+type WhileBodyOutputs = (Vec<String>, Vec<(String, TensorType)>);
+
+fn collect_while_body_outputs(
+    ctx: &LowerCtx,
+    op_name: &str,
+    idx: usize,
+    body_outputs: &[OnnxValueInfoProto],
+    expected_state_tys: &[TensorType],
+    n_state: usize,
+    n_scan: usize,
+) -> Result<WhileBodyOutputs> {
+    let mut next_states = Vec::with_capacity(n_state);
+    for (i, out) in body_outputs.iter().take(n_state).enumerate() {
+        let (out_ty, expected_ty) = (ctx.type_of(&out.name)?, &expected_state_tys[i]);
+        if out_ty != *expected_ty {
+            bail!(
+                "ONNX {op_name} node {idx} body state output {i} type {out_ty} \
+                 does not match initial state type {expected_ty}"
+            );
+        }
+        next_states.push(ctx.ssa_of(&out.name)?);
+    }
+    let mut scan_vals = Vec::with_capacity(n_scan);
+    for so in &body_outputs[n_state..n_state + n_scan] {
+        scan_vals.push((ctx.ssa_of(&so.name)?, ctx.type_of(&so.name)?));
+    }
+    Ok((next_states, scan_vals))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn alloc_scan_output_buffers(
+    ctx: &mut LowerCtx,
+    trip_count: i64,
+    scan_vals: &[(String, TensorType)],
+    axes: impl IntoIterator<Item = usize>,
+    arg_prefix: &str,
+    state_inits: &mut Vec<String>,
+    state_tys: &mut Vec<TensorType>,
+    b_all_args: &mut Vec<String>,
+) -> Result<()> {
+    for ((_, elem_ty), axis) in scan_vals.iter().zip(axes) {
+        let mut buf_shape = elem_ty.shape.clone();
+        buf_shape.insert(axis, Dim::Static(trip_count));
+        let buf_ty = TensorType::new(buf_shape.clone(), elem_ty.dtype.clone());
+        state_inits.push(ctx.emit_scalar_const(0.0, &elem_ty.dtype, &buf_shape)?);
+        state_tys.push(buf_ty);
+        b_all_args.push(ctx.fresh_tmp(arg_prefix));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_while_body_epilogue(
+    ctx: &mut LowerCtx,
+    body_ops_mlir: &mut String,
+    prefix: &str,
+    b_all_args: &[String],
+    next_states: &[String],
+    scan_vals: &[(String, TensorType)],
+    scan_targets: &[(usize, &str)],
+    state_tys: &[TensorType],
+) -> Result<String> {
+    let b_iter = &b_all_args[0];
+    let saved_after = ctx.take_buffer();
+    ctx.mlir = std::mem::take(body_ops_mlir);
+    let one = ctx.emit_scalar_const(1.0, &DType::I64, &[])?;
+    let next_iter = ctx.fresh_tmp(&format!("{prefix}_next_iter"));
+    writeln!(
+        ctx.mlir,
+        "    %{next_iter} = stablehlo.add %{b_iter}, %{one} : tensor<i64>"
+    )?;
+    let mut body_rets = vec![format!("%{next_iter}")];
+    body_rets.extend(next_states.iter().map(|s| format!("%{s}")));
+    let scan_off = state_tys.len() - scan_targets.len();
+    for (k, &(ax, idx_ssa)) in scan_targets.iter().enumerate() {
+        let (buf, bty) = (&b_all_args[scan_off + k], &state_tys[scan_off + k]);
+        let (val, vty) = (&scan_vals[k].0, &scan_vals[k].1);
+        let nb = emit_dynamic_update_slice_axis(ctx, buf, bty, val, vty, ax, idx_ssa)?;
+        body_rets.push(format!("%{nb}"));
+    }
+    let state_tys_csv = state_tys
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rets_csv = body_rets.join(", ");
+    writeln!(
+        ctx.mlir,
+        "    stablehlo.return {rets_csv} : {state_tys_csv}"
+    )?;
+    *body_ops_mlir = ctx.restore_buffer(saved_after);
+    Ok(state_tys_csv)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_stablehlo_while(
+    ctx: &mut LowerCtx,
+    prefix: &str,
+    leading_res_names: &[&str],
+    node_outputs: &[String],
+    state_inits: &[String],
+    state_tys: &[TensorType],
+    state_tys_csv: &str,
+    b_all_args: &[String],
+    body_ops_mlir: &str,
+    build_cond: impl FnOnce(&mut LowerCtx, &[String]) -> Result<()>,
+) -> Result<()> {
+    let c_args: Vec<String> = (0..state_tys.len())
+        .map(|i| ctx.fresh_tmp(&format!("{prefix}_c_{i}")))
+        .collect();
+    let saved_cond = ctx.take_buffer();
+    build_cond(ctx, &c_args)?;
+    let cond_ops_mlir = ctx.restore_buffer(saved_cond);
+
+    let leading = leading_res_names.len();
+    let mut while_res_ssas: Vec<String> =
+        leading_res_names.iter().map(|n| ctx.fresh_tmp(n)).collect();
+    for (i, out) in node_outputs.iter().enumerate() {
+        while_res_ssas.push(if out.is_empty() {
+            ctx.fresh_tmp(&format!("{prefix}_unused_{i}"))
+        } else {
+            ctx.types
+                .insert(out.clone(), state_tys[leading + i].clone());
+            ctx.bind_ssa(out)
+        });
+    }
+
+    let fmt_args = |args: &[String]| {
+        args.iter()
+            .zip(state_tys)
+            .map(|(a, t)| format!("%{a}: {t}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let fmt_ssas = |ssas: &[String]| {
+        ssas.iter()
+            .map(|s| format!("%{s}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let state_sig = fmt_type_list(state_tys);
+    writeln!(
+        ctx.mlir,
+        "    {} = \"stablehlo.while\"({}) ({{\n    ^bb0({}):",
+        fmt_ssas(&while_res_ssas),
+        fmt_ssas(state_inits),
+        fmt_args(&c_args)
+    )?;
+    ctx.mlir.push_str(&cond_ops_mlir);
+    writeln!(ctx.mlir, "    }}, {{\n    ^bb0({}):", fmt_args(b_all_args))?;
+    ctx.mlir.push_str(body_ops_mlir);
+    writeln!(ctx.mlir, "    }}) : ({state_tys_csv}) -> {state_sig}")?;
+    Ok(())
+}
+
 fn lower_loop(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
     let body = attr_graph(node, "body")
         .ok_or_else(|| anyhow!("ONNX Loop node {idx} missing `body` graph attribute"))?;
@@ -3517,37 +3672,25 @@ fn lower_loop(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
             c
         };
 
-        let mut next_vs = Vec::with_capacity(n_state);
-        for i in 0..n_state {
-            let vo = &body.output[1 + i];
-            let vo_ty = ctx.type_of(&vo.name)?;
-            let expected_ty = &state_tys[2 + i];
-            if vo_ty != *expected_ty {
-                bail!(
-                    "ONNX Loop node {idx} body state output {i} type {vo_ty} \
-                     does not match initial state type {expected_ty}"
-                );
-            }
-            next_vs.push(ctx.ssa_of(&vo.name)?);
-        }
-
-        let mut scan_vals = Vec::with_capacity(n_scan);
-        for k in 0..n_scan {
-            let so = &body.output[1 + n_state + k];
-            let ssa = ctx.ssa_of(&so.name)?;
-            let ty = ctx.type_of(&so.name)?;
-            scan_vals.push((ssa, ty));
-        }
+        let (next_vs, scan_vals) = collect_while_body_outputs(
+            ctx,
+            "Loop",
+            idx,
+            &body.output[1..],
+            &state_tys[2..],
+            n_state,
+            n_scan,
+        )?;
 
         Ok((next_cond, next_vs, scan_vals))
     })();
     ctx.pop_scope();
     let mut body_ops_mlir = ctx.restore_buffer(saved_mlir);
-    let (next_cond, next_vs, scan_vals) = body_res?;
+    let (next_cond, mut next_vs, scan_vals) = body_res?;
 
     // Resolve scan output buffer shapes and append dynamic_update_slice to body_ops_mlir.
-    let mut b_scan_args = Vec::with_capacity(n_scan);
-    let mut scan_buf_tys = Vec::with_capacity(n_scan);
+    let mut b_all_args = vec![b_iter, b_cond];
+    b_all_args.extend(b_v_args);
     if n_scan > 0 {
         let trip_count = m_opt
             .and_then(|m| ctx.const_ints.get(m))
@@ -3574,142 +3717,77 @@ fn lower_loop(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
                  got {trip_count}"
             );
         }
-        for (_, elem_ty) in &scan_vals {
-            let mut buf_shape = Vec::with_capacity(elem_ty.shape.len() + 1);
-            buf_shape.push(Dim::Static(trip_count));
-            buf_shape.extend_from_slice(&elem_ty.shape);
-            let buf_ty = TensorType::new(buf_shape.clone(), elem_ty.dtype.clone());
-            let buf_init = ctx.emit_scalar_const(0.0, &elem_ty.dtype, &buf_shape)?;
-            state_inits.push(buf_init);
-            state_tys.push(buf_ty.clone());
-            scan_buf_tys.push(buf_ty);
-            b_scan_args.push(ctx.fresh_tmp("loop_b_scan"));
-        }
+        alloc_scan_output_buffers(
+            ctx,
+            trip_count,
+            &scan_vals,
+            std::iter::repeat_n(0, n_scan),
+            "loop_b_scan",
+            &mut state_inits,
+            &mut state_tys,
+            &mut b_all_args,
+        )?;
     }
 
     // Finish body region: increment iter, update scan buffers, return next state.
-    let saved_after = ctx.take_buffer();
-    ctx.mlir = body_ops_mlir;
-    let one_i64 = ctx.emit_scalar_const(1.0, &DType::I64, &[])?;
-    let next_iter = ctx.fresh_tmp("loop_next_iter");
-    writeln!(
-        ctx.mlir,
-        "    %{next_iter} = stablehlo.add %{b_iter}, %{one_i64} : {i64_ty}"
-    )?;
-    let mut next_scans = Vec::with_capacity(n_scan);
-    if n_scan > 0 {
-        let i32_ty = TensorType::new(Vec::new(), DType::I32);
-        let iter_i32 = ctx.fresh_tmp("loop_iter_i32");
+    let loop_iter_i32 = if n_scan > 0 {
+        let t = ctx.fresh_tmp("loop_iter_i32");
+        let bi = &b_all_args[0];
         writeln!(
-            ctx.mlir,
-            "    %{iter_i32} = stablehlo.convert %{b_iter} : ({i64_ty}) -> {i32_ty}"
+            body_ops_mlir,
+            "    %{t} = stablehlo.convert %{bi} : ({i64_ty}) -> tensor<i32>"
         )?;
-        for k in 0..n_scan {
-            let (ref val_ssa, ref val_ty) = scan_vals[k];
-            let next_buf = emit_dynamic_update_slice_axis(
-                ctx,
-                &b_scan_args[k],
-                &scan_buf_tys[k],
-                val_ssa,
-                val_ty,
-                0,
-                &iter_i32,
-            )?;
-            next_scans.push(next_buf);
-        }
-    }
-    let mut body_rets = vec![format!("%{next_iter}"), format!("%{next_cond}")];
-    body_rets.extend(next_vs.iter().map(|s| format!("%{s}")));
-    body_rets.extend(next_scans.iter().map(|s| format!("%{s}")));
-    let state_tys_csv = state_tys
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    writeln!(
-        ctx.mlir,
-        "    stablehlo.return {} : {state_tys_csv}",
-        body_rets.join(", ")
-    )?;
-    body_ops_mlir = ctx.restore_buffer(saved_after);
-
-    // Build condition region.
-    let mut c_args = Vec::with_capacity(state_tys.len());
-    for (i, ty) in state_tys.iter().enumerate() {
-        let arg = ctx.fresh_tmp(&format!("loop_c_{i}"));
-        c_args.push((arg, ty.clone()));
-    }
-    let saved_cond = ctx.take_buffer();
-    let c_iter = c_args[0].0.clone();
-    let c_cond = c_args[1].0.clone();
-    if let Some(m_sc) = &m_scalar_opt {
-        let lt = ctx.fresh_tmp("loop_lt");
-        writeln!(
-            ctx.mlir,
-            "    %{lt} = stablehlo.compare %{c_iter}, %{m_sc}, LT : ({i64_ty}, {i64_ty}) -> {i1_ty}"
-        )?;
-        let keep = ctx.fresh_tmp("loop_keep");
-        writeln!(
-            ctx.mlir,
-            "    %{keep} = stablehlo.multiply %{lt}, %{c_cond} : {i1_ty}"
-        )?;
-        writeln!(ctx.mlir, "    stablehlo.return %{keep} : {i1_ty}")?;
+        Some(t)
     } else {
-        writeln!(ctx.mlir, "    stablehlo.return %{c_cond} : {i1_ty}")?;
-    }
-    let cond_ops_mlir = ctx.restore_buffer(saved_cond);
-
-    // Emit stablehlo.while
-    let mut while_res_ssas = vec![ctx.fresh_tmp("loop_w_iter"), ctx.fresh_tmp("loop_w_cond")];
-    for (i, out_orig) in node.output.iter().take(n_state + n_scan).enumerate() {
-        let ssa = if out_orig.is_empty() {
-            ctx.fresh_tmp(&format!("loop_unused_{i}"))
-        } else {
-            ctx.bind_ssa(out_orig)
-        };
-        if !out_orig.is_empty() {
-            ctx.types.insert(out_orig.clone(), state_tys[2 + i].clone());
-        }
-        while_res_ssas.push(ssa);
-    }
-
-    let c_arg_hdr = c_args
-        .iter()
-        .map(|(a, t)| format!("%{a}: {t}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut b_all_args = vec![b_iter, b_cond];
-    b_all_args.extend(b_v_args);
-    b_all_args.extend(b_scan_args);
-    let b_arg_hdr = b_all_args
-        .iter()
-        .zip(state_tys.iter())
-        .map(|(a, t)| format!("%{a}: {t}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let lhs_str = while_res_ssas
-        .iter()
-        .map(|s| format!("%{s}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let init_str = state_inits
-        .iter()
-        .map(|s| format!("%{s}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let state_sig = fmt_type_list(&state_tys);
-    writeln!(
-        ctx.mlir,
-        "    {lhs_str} = \"stablehlo.while\"({init_str}) ({{"
+        None
+    };
+    next_vs.insert(0, next_cond);
+    let scan_targets = loop_iter_i32
+        .as_deref()
+        .map_or_else(Vec::new, |s| vec![(0, s); n_scan]);
+    let state_tys_csv = emit_while_body_epilogue(
+        ctx,
+        &mut body_ops_mlir,
+        "loop",
+        &b_all_args,
+        &next_vs,
+        &scan_vals,
+        &scan_targets,
+        &state_tys,
     )?;
-    writeln!(ctx.mlir, "    ^bb0({c_arg_hdr}):")?;
-    ctx.mlir.push_str(&cond_ops_mlir);
-    writeln!(ctx.mlir, "    }}, {{")?;
-    writeln!(ctx.mlir, "    ^bb0({b_arg_hdr}):")?;
-    ctx.mlir.push_str(&body_ops_mlir);
-    writeln!(ctx.mlir, "    }}) : ({state_tys_csv}) -> {state_sig}")?;
-    Ok(())
+
+    // Build condition region and emit stablehlo.while.
+    emit_stablehlo_while(
+        ctx,
+        "loop",
+        &["loop_w_iter", "loop_w_cond"],
+        &node.output[..n_state + n_scan],
+        &state_inits,
+        &state_tys,
+        &state_tys_csv,
+        &b_all_args,
+        &body_ops_mlir,
+        |ctx, c_args| {
+            let (c_iter, c_cond) = (&c_args[0], &c_args[1]);
+            if let Some(m_sc) = &m_scalar_opt {
+                let lt = ctx.fresh_tmp("loop_lt");
+                writeln!(
+                    ctx.mlir,
+                    "    %{lt} = stablehlo.compare %{c_iter}, %{m_sc}, LT : \
+                     ({i64_ty}, {i64_ty}) -> {i1_ty}"
+                )?;
+                let keep = ctx.fresh_tmp("loop_keep");
+                writeln!(
+                    ctx.mlir,
+                    "    %{keep} = stablehlo.multiply %{lt}, %{c_cond} : {i1_ty}"
+                )?;
+                writeln!(ctx.mlir, "    stablehlo.return %{keep} : {i1_ty}")?;
+            } else {
+                writeln!(ctx.mlir, "    stablehlo.return %{c_cond} : {i1_ty}")?;
+            }
+            Ok(())
+        },
+    )
 }
 
 fn lower_scan(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
@@ -3857,163 +3935,81 @@ fn lower_scan(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
             lower_node(ctx, sub_node, sub_idx)?;
         }
 
-        let mut next_states = Vec::with_capacity(n_state);
-        for (i, out) in body.output.iter().take(n_state).enumerate() {
-            let out_ty = ctx.type_of(&out.name)?;
-            let expected_ty = &state_tys[1 + i];
-            if out_ty != *expected_ty {
-                bail!(
-                    "ONNX Scan node {idx} body state output {i} type {out_ty} \
-                     does not match initial state type {expected_ty}"
-                );
-            }
-            next_states.push(ctx.ssa_of(&out.name)?);
-        }
-        let mut scan_vals = Vec::with_capacity(n_scan_out);
-        for k in 0..n_scan_out {
-            let so = &body.output[n_state + k];
-            let ssa = ctx.ssa_of(&so.name)?;
-            let ty = ctx.type_of(&so.name)?;
-            scan_vals.push((ssa, ty));
-        }
+        let (next_states, scan_vals) = collect_while_body_outputs(
+            ctx,
+            "Scan",
+            idx,
+            &body.output,
+            &state_tys[1..],
+            n_state,
+            n_scan_out,
+        )?;
         Ok((fwd_idx, rev_idx, next_states, scan_vals))
     })();
     ctx.pop_scope();
     let mut body_ops_mlir = ctx.restore_buffer(saved_mlir);
     let (fwd_idx, rev_idx, next_states, scan_vals) = body_res?;
 
-    let mut b_buf_args = Vec::with_capacity(n_scan_out);
-    let mut scan_buf_tys = Vec::with_capacity(n_scan_out);
-    let mut scan_out_axes = Vec::with_capacity(n_scan_out);
-    for (k, (_, elem_ty)) in scan_vals.iter().enumerate() {
-        let out_rank = elem_ty.shape.len() + 1;
-        let out_ax = checked_axis(
-            out_axes_raw.get(k).copied().unwrap_or(0),
-            out_rank,
-            "Scan",
-            idx,
-        )?;
-        let mut buf_shape = elem_ty.shape.clone();
-        buf_shape.insert(out_ax, Dim::Static(trip_count));
-        let buf_ty = TensorType::new(buf_shape.clone(), elem_ty.dtype.clone());
-        let buf_init = ctx.emit_scalar_const(0.0, &elem_ty.dtype, &buf_shape)?;
-        state_inits.push(buf_init);
-        state_tys.push(buf_ty.clone());
-        scan_buf_tys.push(buf_ty);
-        scan_out_axes.push(out_ax);
-        b_buf_args.push(ctx.fresh_tmp("scan_b_buf"));
-    }
-
-    let saved_after = ctx.take_buffer();
-    ctx.mlir = body_ops_mlir;
-    let one_i64 = ctx.emit_scalar_const(1.0, &DType::I64, &[])?;
-    let next_iter = ctx.fresh_tmp("scan_next_iter");
-    writeln!(
-        ctx.mlir,
-        "    %{next_iter} = stablehlo.add %{b_iter}, %{one_i64} : {i64_ty}"
-    )?;
-    let mut next_bufs = Vec::with_capacity(n_scan_out);
-    for k in 0..n_scan_out {
-        let (ref val_ssa, ref val_ty) = scan_vals[k];
+    let mut b_all_args = vec![b_iter];
+    b_all_args.extend(b_state_args);
+    let mut scan_targets = Vec::with_capacity(n_scan_out);
+    for (k, (_, ty)) in scan_vals.iter().enumerate() {
+        let raw_ax = out_axes_raw.get(k).copied().unwrap_or(0);
+        let ax = checked_axis(raw_ax, ty.shape.len() + 1, "Scan", idx)?;
         let dir = out_dirs.get(k).copied().unwrap_or(0);
-        let upd_idx = if dir != 0 {
+        let idx_ssa = if dir != 0 {
             rev_idx.as_deref().unwrap_or(&fwd_idx)
         } else {
             &fwd_idx
         };
-        let next_buf = emit_dynamic_update_slice_axis(
-            ctx,
-            &b_buf_args[k],
-            &scan_buf_tys[k],
-            val_ssa,
-            val_ty,
-            scan_out_axes[k],
-            upd_idx,
-        )?;
-        next_bufs.push(next_buf);
+        scan_targets.push((ax, idx_ssa));
     }
-    let mut body_rets = vec![format!("%{next_iter}")];
-    body_rets.extend(next_states.iter().map(|s| format!("%{s}")));
-    body_rets.extend(next_bufs.iter().map(|s| format!("%{s}")));
-    let state_tys_csv = state_tys
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    writeln!(
-        ctx.mlir,
-        "    stablehlo.return {} : {state_tys_csv}",
-        body_rets.join(", ")
+    alloc_scan_output_buffers(
+        ctx,
+        trip_count,
+        &scan_vals,
+        scan_targets.iter().map(|&(ax, _)| ax),
+        "scan_b_buf",
+        &mut state_inits,
+        &mut state_tys,
+        &mut b_all_args,
     )?;
-    body_ops_mlir = ctx.restore_buffer(saved_after);
 
-    // Condition region: iter < trip_count
-    let mut c_args = Vec::with_capacity(state_tys.len());
-    for (i, ty) in state_tys.iter().enumerate() {
-        c_args.push((ctx.fresh_tmp(&format!("scan_c_{i}")), ty.clone()));
-    }
-    let saved_cond = ctx.take_buffer();
-    let limit_c = ctx.emit_scalar_const(trip_count as f64, &DType::I64, &[])?;
-    let c_iter = c_args[0].0.clone();
-    let keep = ctx.fresh_tmp("scan_keep");
-    writeln!(
-        ctx.mlir,
-        "    %{keep} = stablehlo.compare %{c_iter}, %{limit_c}, LT : \
-         ({i64_ty}, {i64_ty}) -> {i1_ty}"
+    let state_tys_csv = emit_while_body_epilogue(
+        ctx,
+        &mut body_ops_mlir,
+        "scan",
+        &b_all_args,
+        &next_states,
+        &scan_vals,
+        &scan_targets,
+        &state_tys,
     )?;
-    writeln!(ctx.mlir, "    stablehlo.return %{keep} : {i1_ty}")?;
-    let cond_ops_mlir = ctx.restore_buffer(saved_cond);
 
-    let mut while_res_ssas = vec![ctx.fresh_tmp("scan_w_iter")];
-    for (i, out_orig) in node.output.iter().enumerate() {
-        let ssa = if out_orig.is_empty() {
-            ctx.fresh_tmp(&format!("scan_unused_{i}"))
-        } else {
-            ctx.bind_ssa(out_orig)
-        };
-        if !out_orig.is_empty() {
-            ctx.types.insert(out_orig.clone(), state_tys[1 + i].clone());
-        }
-        while_res_ssas.push(ssa);
-    }
-
-    let c_arg_hdr = c_args
-        .iter()
-        .map(|(a, t)| format!("%{a}: {t}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut b_all_args = vec![b_iter];
-    b_all_args.extend(b_state_args);
-    b_all_args.extend(b_buf_args);
-    let b_arg_hdr = b_all_args
-        .iter()
-        .zip(state_tys.iter())
-        .map(|(a, t)| format!("%{a}: {t}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let lhs_str = while_res_ssas
-        .iter()
-        .map(|s| format!("%{s}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let init_str = state_inits
-        .iter()
-        .map(|s| format!("%{s}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let state_sig = fmt_type_list(&state_tys);
-    writeln!(
-        ctx.mlir,
-        "    {lhs_str} = \"stablehlo.while\"({init_str}) ({{"
-    )?;
-    writeln!(ctx.mlir, "    ^bb0({c_arg_hdr}):")?;
-    ctx.mlir.push_str(&cond_ops_mlir);
-    writeln!(ctx.mlir, "    }}, {{")?;
-    writeln!(ctx.mlir, "    ^bb0({b_arg_hdr}):")?;
-    ctx.mlir.push_str(&body_ops_mlir);
-    writeln!(ctx.mlir, "    }}) : ({state_tys_csv}) -> {state_sig}")?;
-    Ok(())
+    // Condition region: iter < trip_count; emit stablehlo.while.
+    emit_stablehlo_while(
+        ctx,
+        "scan",
+        &["scan_w_iter"],
+        &node.output,
+        &state_inits,
+        &state_tys,
+        &state_tys_csv,
+        &b_all_args,
+        &body_ops_mlir,
+        |ctx, c_args| {
+            let limit_c = ctx.emit_scalar_const(trip_count as f64, &DType::I64, &[])?;
+            let c_iter = &c_args[0];
+            let keep = ctx.fresh_tmp("scan_keep");
+            writeln!(
+                ctx.mlir,
+                "    %{keep} = stablehlo.compare %{c_iter}, %{limit_c}, LT : \
+                 ({i64_ty}, {i64_ty}) -> {i1_ty}"
+            )?;
+            writeln!(ctx.mlir, "    stablehlo.return %{keep} : {i1_ty}")?;
+            Ok(())
+        },
+    )
 }
 
 fn emit_broadcast_quant_param(
