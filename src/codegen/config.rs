@@ -8,12 +8,45 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::OnceLock;
 
+/// Hardware device class for a declarative [`ArchProfileSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchDeviceClass {
+    /// CPU architecture supporting native C99 library compilation (`-t lib`).
+    Cpu,
+    /// GPU accelerator architecture targeting GPU kernel codegen (`-t cuda`, `-t hip`, etc.).
+    Gpu,
+}
+
+impl ArchDeviceClass {
+    /// Returns the canonical lowercase device class name (`"cpu"` or `"gpu"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+
+    /// Returns `true` when the profile represents a CPU target.
+    pub fn is_cpu(self) -> bool {
+        self == Self::Cpu
+    }
+
+    /// Returns `true` when the profile represents a GPU target.
+    pub fn is_gpu(self) -> bool {
+        self == Self::Gpu
+    }
+}
+
 /// Declarative hardware architecture profile entry from `config/targets.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchProfileSpec {
     pub arch: String,
     #[serde(default)]
     pub aliases: Vec<String>,
+    pub device_class: ArchDeviceClass,
+    #[serde(default)]
+    pub recommended_target: Option<String>,
     pub peak_gflops: f64,
     pub peak_bandwidth_gbps: f64,
     pub simd_isa: String,

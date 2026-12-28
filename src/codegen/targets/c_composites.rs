@@ -2,7 +2,7 @@
 //! C99 backend.
 
 use super::c::{c_idx, checked_mul_i32, checked_tensor_len, ensure_positive_i32_extent};
-use crate::codegen::config::target_catalog;
+use crate::codegen::config::{ArchProfileSpec, target_catalog};
 use crate::codegen::targets::loop_emit::{
     LoopDialect, emit_c_family_loop_stmt_with_threshold, emit_half_conversion_helpers,
     estimate_loop_module_output_capacity, stmts_use_dense_const_fill, stmts_use_heap_alloc,
@@ -695,6 +695,18 @@ fn arch_from_simd_isa(isa: SimdIsa) -> Option<&'static str> {
     }
 }
 
+fn arch_from_profile(profile: &ArchProfileSpec) -> Option<&str> {
+    profile
+        .default_target_triple
+        .as_deref()
+        .and_then(arch_from_triple)
+        .or_else(|| {
+            SimdIsa::try_parse(&profile.simd_isa)
+                .ok()
+                .and_then(arch_from_simd_isa)
+        })
+}
+
 fn portable_flags_for_simd_isa(isa: SimdIsa) -> &'static [&'static str] {
     match isa {
         SimdIsa::Avx2 => &["-mavx2", "-mfma"],
@@ -881,14 +893,62 @@ pub(crate) fn plan_native_compile(
         .filter(|s| !s.is_empty());
 
     let profile = explicit_arch.and_then(|a| target_catalog().find_arch_profile(a));
-    let requested_arch = explicit_triple
-        .and_then(arch_from_triple)
-        .or_else(|| {
-            profile
-                .and_then(|p| p.default_target_triple.as_deref())
-                .and_then(arch_from_triple)
-        })
-        .or_else(|| arch_from_simd_isa(config.simd_isa));
+    if let Some(p) = profile
+        && !p.device_class.is_cpu()
+    {
+        let target_hint = match p.recommended_target.as_deref() {
+            Some(target) => format!("`-t {target}`"),
+            None => "a GPU codegen target (such as `-t cuda`, `-t hip`, `-t msl`, or `-t wgsl`)"
+                .to_string(),
+        };
+        let cpu_profiles: Vec<&str> = target_catalog()
+            .arch_profile
+            .iter()
+            .filter(|spec| spec.device_class.is_cpu())
+            .map(|spec| spec.arch.as_str())
+            .collect();
+        let requested_label = explicit_arch.unwrap_or(p.arch.as_str());
+        let profile_label = if requested_label.eq_ignore_ascii_case(&p.arch) {
+            format!("`{}`", p.arch)
+        } else {
+            format!("`{requested_label}` (profile `{}`)", p.arch)
+        };
+        bail!(
+            "Architecture profile {profile_label} is a GPU profile and cannot be compiled into a \
+             native CPU library (`-t lib`). Use {target_hint} for GPU kernel codegen, or choose a \
+             CPU `--arch` profile ({}).",
+            cpu_profiles.join(", ")
+        );
+    }
+
+    let triple_arch = explicit_triple.and_then(arch_from_triple);
+    let profile_arch = profile.and_then(arch_from_profile);
+    let simd_arch = arch_from_simd_isa(config.simd_isa);
+
+    let mut arch_sources: Vec<(String, &str)> = Vec::with_capacity(3);
+    if let (Some(triple), Some(arch)) = (explicit_triple, triple_arch) {
+        arch_sources.push((format!("--target-triple {triple}"), arch));
+    }
+    if let (Some(arch_arg), Some(arch)) = (explicit_arch, profile_arch) {
+        arch_sources.push((format!("--arch {arch_arg}"), arch));
+    }
+    if let Some(arch) = simd_arch {
+        arch_sources.push((format!("--simd-isa {}", config.simd_isa.as_str()), arch));
+    }
+    if let Some((first_opt, first_arch)) = arch_sources.first()
+        && let Some((other_opt, other_arch)) = arch_sources
+            .iter()
+            .skip(1)
+            .find(|(_, arch)| *arch != *first_arch)
+    {
+        bail!(
+            "Conflicting target architectures: `{first_opt}` resolves to `{first_arch}`, but \
+             `{other_opt}` resolves to `{other_arch}`. Align `--arch`, `--target-triple`, and \
+             `--simd-isa` to the same CPU architecture (or pass `--simd-isa scalar`)."
+        );
+    }
+
+    let requested_arch = arch_sources.first().map(|(_, arch)| *arch);
     let host = normalize_arch_name(host_arch);
 
     if is_default_host_cc(&cc, explicit_cc)
@@ -960,8 +1020,10 @@ pub(crate) fn plan_native_compile(
             push_unique(&mut cc_args, cpu_flag);
         }
 
+        let profile_default_simd = profile.and_then(|p| SimdIsa::try_parse(&p.simd_isa).ok());
         let profile_flags: Vec<&str> = if let Some(p) = profile
             && !p.cc_flags.is_empty()
+            && profile_default_simd == Some(config.simd_isa)
         {
             p.cc_flags.iter().map(String::as_str).collect()
         } else {
@@ -1372,6 +1434,7 @@ impl Translator for SharedLibTranslator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::config::ArchDeviceClass;
 
     #[test]
     fn test_native_emit_format_parse() {
@@ -1737,5 +1800,196 @@ mod tests {
         let plan = plan_native_compile(&cfg, &static_opts, "x86_64")
             .expect("--ar should be accepted for static format");
         assert_eq!(plan.ar.as_deref(), Some("llvm-ar"));
+    }
+
+    #[test]
+    fn test_arch_profile_catalog_device_class_metadata() {
+        let catalog = target_catalog();
+        for cpu_name in [
+            "x86_64-avx2",
+            "x86_64-avx512",
+            "aarch64-neon",
+            "aarch64-sve",
+            "apple-m-series",
+            "riscv64-rvv",
+            "wasm32-simd128",
+        ] {
+            let spec = catalog
+                .find_arch_profile(cpu_name)
+                .unwrap_or_else(|| panic!("missing CPU profile {cpu_name}"));
+            assert_eq!(spec.device_class, ArchDeviceClass::Cpu);
+            assert!(spec.device_class.is_cpu());
+            assert!(!spec.device_class.is_gpu());
+            assert_eq!(spec.device_class.as_str(), "cpu");
+        }
+        for (gpu_name, expected_target) in [
+            ("cuda-sm80", "cuda"),
+            ("nvidia-hopper", "cuda"),
+            ("nvidia-blackwell", "cuda"),
+            ("rocm-gfx90a", "hip"),
+        ] {
+            let spec = catalog
+                .find_arch_profile(gpu_name)
+                .unwrap_or_else(|| panic!("missing GPU profile {gpu_name}"));
+            assert_eq!(spec.device_class, ArchDeviceClass::Gpu);
+            assert!(spec.device_class.is_gpu());
+            assert!(!spec.device_class.is_cpu());
+            assert_eq!(spec.device_class.as_str(), "gpu");
+            assert_eq!(spec.recommended_target.as_deref(), Some(expected_target));
+        }
+    }
+
+    #[test]
+    fn test_plan_rejects_gpu_profiles_with_target_recommendation() {
+        for (profile_name, expected_target) in [
+            ("cuda-sm80", "-t cuda"),
+            ("nvidia-hopper", "-t cuda"),
+            ("nvidia-blackwell", "-t cuda"),
+            ("rocm-gfx90a", "-t hip"),
+            ("h100", "-t cuda"),
+        ] {
+            let cfg = TargetConfig::for_arch(profile_name);
+            let opts = NativeCompileOptions {
+                arch: Some(profile_name.to_string()),
+                ..NativeCompileOptions::default()
+            };
+            let err = plan_native_compile(&cfg, &opts, "x86_64")
+                .expect_err("GPU profile must be rejected for native CPU library build");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(profile_name),
+                "expected profile `{profile_name}` in `{msg}`"
+            );
+            assert!(
+                msg.contains("GPU profile"),
+                "expected GPU profile explanation in `{msg}`"
+            );
+            assert!(
+                msg.contains(expected_target),
+                "expected `{expected_target}` recommendation in `{msg}`"
+            );
+            assert!(
+                msg.contains("x86_64-avx2"),
+                "expected CPU profile suggestions in `{msg}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_plan_rejects_conflicting_arch_triple_and_simd_isa() {
+        // 1. --arch x86_64-avx2 --cc clang --target-triple aarch64-linux-gnu
+        let cfg_x86 = TargetConfig::for_arch("x86_64-avx2");
+        let opts_conflict = NativeCompileOptions {
+            arch: Some("x86_64-avx2".to_string()),
+            cc: Some("clang".to_string()),
+            target_triple: Some("aarch64-linux-gnu".to_string()),
+            ..NativeCompileOptions::default()
+        };
+        let err = plan_native_compile(&cfg_x86, &opts_conflict, "x86_64")
+            .expect_err("conflicting --arch and --target-triple must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("x86_64"), "expected x86_64 in `{msg}`");
+        assert!(msg.contains("aarch64"), "expected aarch64 in `{msg}`");
+        assert!(
+            msg.contains("--target-triple aarch64-linux-gnu") && msg.contains("--arch x86_64-avx2"),
+            "expected both conflicting flags in `{msg}`"
+        );
+
+        // 2. --arch aarch64-neon --simd-isa avx2
+        let cfg_arm_avx2 = TargetConfig::for_arch("aarch64-neon").with_simd_isa(SimdIsa::Avx2);
+        let opts_arm = NativeCompileOptions {
+            arch: Some("aarch64-neon".to_string()),
+            cc: Some("clang".to_string()),
+            ..NativeCompileOptions::default()
+        };
+        let err_arm = plan_native_compile(&cfg_arm_avx2, &opts_arm, "x86_64")
+            .expect_err("conflicting --arch aarch64-neon and --simd-isa avx2 must fail");
+        let msg_arm = err_arm.to_string();
+        assert!(
+            msg_arm.contains("aarch64") && msg_arm.contains("x86_64"),
+            "expected both architectures in `{msg_arm}`"
+        );
+        assert!(
+            msg_arm.contains("--arch aarch64-neon") && msg_arm.contains("--simd-isa avx2"),
+            "expected both conflicting flags in `{msg_arm}`"
+        );
+
+        // 3. --target-triple aarch64-linux-gnu --simd-isa avx2
+        let cfg_avx2 = TargetConfig::default().with_simd_isa(SimdIsa::Avx2);
+        let opts_triple = NativeCompileOptions {
+            target_triple: Some("aarch64-linux-gnu".to_string()),
+            cc: Some("clang".to_string()),
+            ..NativeCompileOptions::default()
+        };
+        let err_triple = plan_native_compile(&cfg_avx2, &opts_triple, "x86_64")
+            .expect_err("conflicting --target-triple and --simd-isa avx2 must fail");
+        let msg_triple = err_triple.to_string();
+        assert!(
+            msg_triple.contains("aarch64") && msg_triple.contains("x86_64"),
+            "expected both architectures in `{msg_triple}`"
+        );
+        assert!(
+            msg_triple.contains("--target-triple aarch64-linux-gnu")
+                && msg_triple.contains("--simd-isa avx2"),
+            "expected both conflicting flags in `{msg_triple}`"
+        );
+    }
+
+    #[test]
+    fn test_plan_compatible_simd_isa_override_replaces_profile_cc_flags() {
+        // --arch x86_64-avx2 --simd-isa scalar omits -mavx2 and -mfma
+        let cfg_scalar = TargetConfig::for_arch("x86_64-avx2").with_simd_isa(SimdIsa::Scalar);
+        let opts_x86 = NativeCompileOptions {
+            arch: Some("x86_64-avx2".to_string()),
+            ..NativeCompileOptions::default()
+        };
+        let plan_scalar =
+            plan_native_compile(&cfg_scalar, &opts_x86, "x86_64").expect("scalar override plan");
+        assert!(
+            !plan_scalar.cc_args.contains(&"-mavx2".to_string()),
+            "scalar override must omit -mavx2: {:?}",
+            plan_scalar.cc_args
+        );
+        assert!(
+            !plan_scalar.cc_args.contains(&"-mfma".to_string()),
+            "scalar override must omit -mfma: {:?}",
+            plan_scalar.cc_args
+        );
+        assert!(
+            !plan_scalar.cc_args.contains(&"-march=native".to_string()),
+            "explicit --arch must still omit -march=native: {:?}",
+            plan_scalar.cc_args
+        );
+
+        // --arch x86_64-avx2 --simd-isa avx512 uses portable AVX-512 flags
+        let cfg_avx512 = TargetConfig::for_arch("x86_64-avx2").with_simd_isa(SimdIsa::Avx512);
+        let plan_avx512 =
+            plan_native_compile(&cfg_avx512, &opts_x86, "x86_64").expect("avx512 override plan");
+        assert!(plan_avx512.cc_args.contains(&"-mavx512f".to_string()));
+        assert!(plan_avx512.cc_args.contains(&"-mfma".to_string()));
+        assert!(!plan_avx512.cc_args.contains(&"-mavx2".to_string()));
+
+        // --arch aarch64-neon --simd-isa scalar --cc clang --target-triple aarch64-linux-gnu
+        let cfg_arm_scalar = TargetConfig::for_arch("aarch64-neon").with_simd_isa(SimdIsa::Scalar);
+        let opts_arm_clang = NativeCompileOptions {
+            arch: Some("aarch64-neon".to_string()),
+            target_triple: Some("aarch64-linux-gnu".to_string()),
+            cc: Some("clang".to_string()),
+            ..NativeCompileOptions::default()
+        };
+        let plan_arm_scalar = plan_native_compile(&cfg_arm_scalar, &opts_arm_clang, "x86_64")
+            .expect("aarch64 scalar override plan");
+        assert!(
+            plan_arm_scalar
+                .cc_args
+                .contains(&"--target=aarch64-linux-gnu".to_string())
+        );
+        assert!(
+            !plan_arm_scalar
+                .cc_args
+                .contains(&"-march=armv8-a+simd".to_string()),
+            "scalar override must omit profile NEON flag: {:?}",
+            plan_arm_scalar.cc_args
+        );
     }
 }

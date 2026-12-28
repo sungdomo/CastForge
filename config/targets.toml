@@ -64,6 +64,7 @@ description = "Compiled native shared library via host C compiler (`cc -O3 -shar
 [[arch_profile]]
 arch = "x86_64-avx2"
 aliases = ["x86_64", "avx2"]
+device_class = "cpu"
 peak_gflops = 1024.0
 peak_bandwidth_gbps = 100.0
 simd_isa = "avx2"
@@ -77,6 +78,7 @@ cc_flags = ["-mavx2", "-mfma"]
 [[arch_profile]]
 arch = "x86_64-avx512"
 aliases = ["avx512", "avx-512"]
+device_class = "cpu"
 peak_gflops = 2048.0
 peak_bandwidth_gbps = 200.0
 simd_isa = "avx512"
@@ -90,6 +92,7 @@ cc_flags = ["-mavx512f", "-mfma"]
 [[arch_profile]]
 arch = "aarch64-neon"
 aliases = ["aarch64", "arm64", "neon"]
+device_class = "cpu"
 peak_gflops = 768.0
 peak_bandwidth_gbps = 100.0
 simd_isa = "neon"
@@ -103,6 +106,7 @@ cc_flags = ["-march=armv8-a+simd"]
 [[arch_profile]]
 arch = "aarch64-sve"
 aliases = ["sve", "sve2", "armv9"]
+device_class = "cpu"
 peak_gflops = 1536.0
 peak_bandwidth_gbps = 160.0
 simd_isa = "sve"
@@ -116,6 +120,7 @@ cc_flags = ["-march=armv8.2-a+sve"]
 [[arch_profile]]
 arch = "apple-m-series"
 aliases = ["metal-apple", "metal", "msl", "m1", "m2", "m3", "m3-max", "m4"]
+device_class = "cpu"
 peak_gflops = 14000.0
 peak_bandwidth_gbps = 400.0
 simd_isa = "neon"
@@ -127,6 +132,8 @@ unroll_factor = 4
 [[arch_profile]]
 arch = "cuda-sm80"
 aliases = ["nvidia-ampere", "cuda", "a100", "sm80"]
+device_class = "gpu"
+recommended_target = "cuda"
 peak_gflops = 19500.0
 peak_bandwidth_gbps = 1555.0
 simd_isa = "scalar"
@@ -138,6 +145,8 @@ unroll_factor = 4
 [[arch_profile]]
 arch = "nvidia-hopper"
 aliases = ["hopper", "sm90", "h100"]
+device_class = "gpu"
+recommended_target = "cuda"
 peak_gflops = 67000.0
 peak_bandwidth_gbps = 3350.0
 simd_isa = "scalar"
@@ -149,6 +158,8 @@ unroll_factor = 4
 [[arch_profile]]
 arch = "nvidia-blackwell"
 aliases = ["blackwell", "sm100", "b200"]
+device_class = "gpu"
+recommended_target = "cuda"
 peak_gflops = 140000.0
 peak_bandwidth_gbps = 8000.0
 simd_isa = "scalar"
@@ -160,6 +171,8 @@ unroll_factor = 8
 [[arch_profile]]
 arch = "rocm-gfx90a"
 aliases = ["amd-cdna3", "hip", "rocm", "mi250", "mi300", "mi300x"]
+device_class = "gpu"
+recommended_target = "hip"
 peak_gflops = 45000.0
 peak_bandwidth_gbps = 3200.0
 simd_isa = "scalar"
@@ -171,6 +184,7 @@ unroll_factor = 4
 [[arch_profile]]
 arch = "riscv64-rvv"
 aliases = ["riscv64", "rvv"]
+device_class = "cpu"
 peak_gflops = 512.0
 peak_bandwidth_gbps = 64.0
 simd_isa = "rvv"
@@ -184,6 +198,7 @@ cc_flags = ["-march=rv64gcv"]
 [[arch_profile]]
 arch = "wasm32-simd128"
 aliases = ["wasm32", "wasm"]
+device_class = "cpu"
 peak_gflops = 256.0
 peak_bandwidth_gbps = 32.0
 simd_isa = "wasm_simd128"
