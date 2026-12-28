@@ -912,6 +912,19 @@ pub fn validate_workgroup_size(size: u32) -> Result<u32> {
     Ok(size)
 }
 
+/// Validates that a user-supplied intra-op worker thread count is in `1..=i32::MAX`.
+///
+/// The upper bound guards C99 OpenMP `num_threads(int)` clauses against integer overflow/UB.
+pub fn validate_thread_count(threads: usize) -> Result<usize> {
+    if threads == 0 || i32::try_from(threads).is_err() {
+        anyhow::bail!(
+            "Invalid intra-op thread count {threads}: expected an integer in 1..={}",
+            i32::MAX
+        );
+    }
+    Ok(threads)
+}
+
 /// Hardware target descriptor parameterizing cache tiling, loop permutation, unrolling,
 /// SIMD vectorization, and GPU workgroup dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -940,6 +953,10 @@ pub struct TargetConfig {
     pub collapse_loops: bool,
     /// Emit multicore parallel outer-loop work-sharing (`#pragma omp parallel for`).
     pub parallel: bool,
+    /// Optional explicit intra-op worker thread limit (`None` = runtime default; `Some(1)` =
+    /// single-threaded; `Some(N >= 2)` = OpenMP `num_threads(N)` clause).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intra_op_num_threads: Option<usize>,
     /// Outer L2/L3 cache tile size (`0` disables hierarchical 2-level L2->L1 cache blocking).
     pub l2_tile_size: usize,
     /// Software pipelining / hardware prefetch distance in iterations (`0` disables prefetching).
@@ -972,6 +989,7 @@ impl Default for TargetConfig {
             reg_tile_n: 0,
             collapse_loops: false,
             parallel: false,
+            intra_op_num_threads: None,
             l2_tile_size: 0,
             prefetch_distance: 0,
             split_k: 1,
@@ -1040,6 +1058,23 @@ impl TargetConfig {
     pub fn with_parallel(mut self, enabled: bool) -> Self {
         self.parallel = enabled;
         self
+    }
+
+    /// Configure an explicit intra-op worker thread limit (`1..=i32::MAX`).
+    ///
+    /// Values outside `1..=i32::MAX` are clamped (use [`validate_thread_count`] for strict
+    /// validation). Setting `1` disables OpenMP parallelization; values `>= 2` enable
+    /// `parallel = true`.
+    pub fn with_intra_op_num_threads(mut self, threads: usize) -> Self {
+        let clamped = threads.clamp(1, i32::MAX as usize);
+        self.intra_op_num_threads = Some(clamped);
+        self.parallel = clamped > 1;
+        self
+    }
+
+    /// Returns `true` when OpenMP outer-loop parallelization is effectively enabled.
+    pub fn uses_openmp_parallel(&self) -> bool {
+        self.parallel && !matches!(self.intra_op_num_threads, Some(0 | 1))
     }
 
     /// Configure hierarchical L2 cache tile size wrapping L1 `tile_m`/`tile_n`/`tile_k` blocks.
@@ -1234,5 +1269,29 @@ impl TargetConfig {
             cfg = cfg.with_op_attributes(&module.ops[op_id]);
         }
         cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TargetConfig, validate_thread_count};
+
+    #[test]
+    fn test_validate_thread_count_and_clamp_bounds() {
+        assert!(validate_thread_count(0).is_err());
+        assert_eq!(validate_thread_count(1).ok(), Some(1));
+        assert_eq!(
+            validate_thread_count(i32::MAX as usize).ok(),
+            Some(i32::MAX as usize)
+        );
+        assert!(validate_thread_count((i32::MAX as usize).saturating_add(1)).is_err());
+
+        let low = TargetConfig::default().with_intra_op_num_threads(0);
+        assert_eq!(low.intra_op_num_threads, Some(1));
+        assert!(!low.parallel);
+
+        let high = TargetConfig::default().with_intra_op_num_threads(usize::MAX);
+        assert_eq!(high.intra_op_num_threads, Some(i32::MAX as usize));
+        assert!(high.parallel);
     }
 }

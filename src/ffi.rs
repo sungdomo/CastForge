@@ -3,7 +3,7 @@
 
 use crate::codegen::{
     BackendRegistry, GemmLoopOrder, SimdIsa, TargetConfig, evaluate_function,
-    generate_synthetic_inputs, inspect_module, validate_workgroup_size,
+    generate_synthetic_inputs, inspect_module, validate_thread_count, validate_workgroup_size,
 };
 use crate::ir::{
     Module, OpId, collect_module_tensors, detect_export_format, detect_import_format,
@@ -45,6 +45,7 @@ struct CompileConfigOverrides {
     reg_tile_n: Option<usize>,
     collapse_loops: Option<bool>,
     parallel: Option<bool>,
+    intra_op_num_threads: Option<usize>,
     l2_tile_size: Option<usize>,
     prefetch_distance: Option<usize>,
     split_k: Option<usize>,
@@ -735,6 +736,21 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
     }
     if let Some(v) = req.parallel {
         cfg.parallel = v;
+    }
+    if let Some(v) = req.intra_op_num_threads {
+        let valid = validate_thread_count(v).map_err(|e| e.to_string())?;
+        if req.parallel == Some(false) && valid > 1 {
+            return Err(format!(
+                "Conflicting config_json options: `parallel: false` cannot be combined with \
+                 `intra_op_num_threads: {valid}` (expected 1 or `parallel: true`)"
+            ));
+        }
+        cfg.intra_op_num_threads = Some(valid);
+        if valid == 1 {
+            cfg.parallel = false;
+        } else if req.parallel.is_none() {
+            cfg.parallel = true;
+        }
     }
     if let Some(v) = req.l2_tile_size {
         cfg.l2_tile_size = v;
@@ -1606,5 +1622,66 @@ mod tests {
         let ok = resolve_target_config(r#"{"wgsl_workgroup_size": 32}"#)
             .expect("FFI must accept wgsl_workgroup_size=32");
         assert_eq!(ok.wgsl_workgroup_size, 32);
+    }
+
+    #[test]
+    fn test_ffi_intra_op_num_threads_validation_and_codegen() {
+        let err_zero = resolve_target_config(r#"{"intra_op_num_threads": 0}"#)
+            .expect_err("FFI must reject intra_op_num_threads=0");
+        assert!(
+            err_zero.contains("Invalid intra-op thread count 0"),
+            "unexpected FFI error: {err_zero}"
+        );
+
+        let err_conflict =
+            resolve_target_config(r#"{"parallel": false, "intra_op_num_threads": 4}"#)
+                .expect_err("FFI must reject parallel=false with intra_op_num_threads=4");
+        assert!(
+            err_conflict.contains("Conflicting config_json options"),
+            "unexpected conflict error: {err_conflict}"
+        );
+
+        // N > 1 auto-enables parallel when parallel is omitted.
+        let par4 = resolve_target_config(r#"{"intra_op_num_threads": 4}"#)
+            .expect("FFI must accept intra_op_num_threads=4");
+        assert!(par4.parallel);
+        assert_eq!(par4.intra_op_num_threads, Some(4));
+
+        // N = 1 disables parallel even if arch enables it by default.
+        let single = resolve_target_config(r#"{"arch": "x86_64-avx2", "intra_op_num_threads": 1}"#)
+            .expect("FFI must accept intra_op_num_threads=1");
+        assert!(!single.parallel);
+        assert_eq!(single.intra_op_num_threads, Some(1));
+
+        // Verify castforge_compile_mlir_with_config emits num_threads(3).
+        let mlir = CString::new(
+            "module @m {\n  func.func @gemm(%a: tensor<8x8xf32>, %b: tensor<8x8xf32>) -> \
+             tensor<8x8xf32> {\n    %c = stablehlo.dot_general %a, %b, \
+             contracting_dims = [1] x [0] : (tensor<8x8xf32>, tensor<8x8xf32>) -> \
+             tensor<8x8xf32>\n    func.return %c : tensor<8x8xf32>\n  }\n}\n",
+        )
+        .expect("mlir");
+        let target = CString::new("c").expect("target");
+        let cfg = CString::new(r#"{"intra_op_num_threads": 3}"#).expect("cfg");
+        let mut out_code: *mut c_char = std::ptr::null_mut();
+        let mut out_err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_compile_mlir_with_config(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                target.as_ptr(),
+                cfg.as_ptr(),
+                std::ptr::null(),
+                &raw mut out_code,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert!(out_err.is_null());
+        let code = take_c_string(out_code);
+        assert!(
+            code.contains("num_threads(3)"),
+            "missing num_threads(3):\n{code}"
+        );
     }
 }

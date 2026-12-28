@@ -220,6 +220,33 @@ unsafe extern "C" {
 const RTLD_NOW: c_int = 2;
 #[cfg(unix)]
 const RTLD_LOCAL: c_int = 0;
+#[cfg(target_os = "linux")]
+const RTLD_NOLOAD: c_int = 0x00004;
+#[cfg(target_os = "linux")]
+const RTLD_NODELETE: c_int = 0x01000;
+
+/// Pins any OpenMP runtime (`libgomp` / `libomp`) pulled in by a compiled session `.so` so
+/// `dlclose` on the session kernel does not unmap the runtime while its worker pool is alive.
+#[cfg(target_os = "linux")]
+unsafe fn pin_loaded_openmp_runtime() -> bool {
+    const OMP_LIBS: &[&[u8]] = &[b"libgomp.so.1\0", b"libomp.so.5\0", b"libomp.so\0"];
+    let mut pinned = false;
+    for name in OMP_LIBS {
+        let h = unsafe {
+            dlopen(
+                name.as_ptr().cast::<c_char>(),
+                RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE,
+            )
+        };
+        if !h.is_null() {
+            unsafe {
+                let _ = dlclose(h);
+            }
+            pinned = true;
+        }
+    }
+    pinned
+}
 
 struct CompiledNativeLib {
     handle: *mut c_void,
@@ -246,7 +273,7 @@ impl Drop for CompiledNativeLib {
 
 impl CompiledNativeLib {
     #[cfg(unix)]
-    fn load(so_bytes: &[u8], symbol_name: &str) -> Result<Self, String> {
+    fn load(so_bytes: &[u8], symbol_name: &str, uses_openmp: bool) -> Result<Self, String> {
         let temp_dir = create_secure_temp_dir("castforge_session_lib")
             .map_err(|e| format!("Failed to create temporary library directory: {e}"))?;
         let lib_path = temp_dir.join("libcastforge_session_kernel.so");
@@ -271,6 +298,19 @@ impl CompiledNativeLib {
             return Err(format!("dlopen failed for compiled session: {err_msg}"));
         }
 
+        #[cfg(target_os = "linux")]
+        if uses_openmp && !unsafe { pin_loaded_openmp_runtime() } {
+            let pinned =
+                unsafe { dlopen(path_cstr.as_ptr(), RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) };
+            if !pinned.is_null() {
+                unsafe {
+                    let _ = dlclose(pinned);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = uses_openmp;
+
         let fn_ptr = unsafe { dlsym(handle, sym_cstr.as_ptr()) };
         if fn_ptr.is_null() {
             let err_msg = unsafe { last_dlerror() };
@@ -291,7 +331,7 @@ impl CompiledNativeLib {
     }
 
     #[cfg(not(unix))]
-    fn load(_so_bytes: &[u8], _symbol_name: &str) -> Result<Self, String> {
+    fn load(_so_bytes: &[u8], _symbol_name: &str, _uses_openmp: bool) -> Result<Self, String> {
         Err("Compiled native session execution is only supported on Unix/Linux hosts".to_string())
     }
 
@@ -616,7 +656,11 @@ unsafe fn session_create_inner(
         }
         let so_bytes = compile_shared_lib(&module, &target_cfg).map_err(|e| e.to_string())?;
         let sym = sanitize_ident(&function_name);
-        Some(CompiledNativeLib::load(&so_bytes, &sym)?)
+        Some(CompiledNativeLib::load(
+            &so_bytes,
+            &sym,
+            target_cfg.uses_openmp_parallel(),
+        )?)
     } else {
         None
     };
@@ -2335,6 +2379,103 @@ mod tests {
         unsafe {
             castforge_free_tensors(out_ptr, out_len);
             castforge_session_destroy(sess);
+        }
+    }
+
+    #[test]
+    fn test_session_intra_op_num_threads_config_and_compiled_execution() {
+        let (mode, cfg2) =
+            parse_session_config(r#"{"execution_mode": "compiled", "intra_op_num_threads": 2}"#)
+                .expect("valid session config");
+        assert_eq!(mode, ExecutionMode::Compiled);
+        assert!(cfg2.parallel);
+        assert_eq!(cfg2.intra_op_num_threads, Some(2));
+
+        let (_, cfg1) =
+            parse_session_config(r#"{"execution_mode": "compiled", "intra_op_num_threads": 1}"#)
+                .expect("single-thread session config");
+        assert!(!cfg1.parallel);
+        assert_eq!(cfg1.intra_op_num_threads, Some(1));
+
+        let err0 = parse_session_config(r#"{"intra_op_num_threads": 0}"#)
+            .expect_err("zero threads must fail");
+        assert!(err0.contains("Invalid intra-op thread count 0"), "{err0}");
+
+        let mlir = CString::new(
+            "module @sess_thr {\n  func.func @gemm(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>) -> \
+             tensor<4x4xf32> {\n    %c = stablehlo.dot_general %a, %b, \
+             contracting_dims = [1] x [0] : (tensor<4x4xf32>, tensor<4x4xf32>) -> \
+             tensor<4x4xf32>\n    func.return %c : tensor<4x4xf32>\n  }\n}\n",
+        )
+        .expect("mlir");
+
+        for cfg_json in [
+            r#"{"execution_mode": "compiled", "intra_op_num_threads": 1}"#,
+            r#"{"execution_mode": "compiled", "intra_op_num_threads": 2}"#,
+        ] {
+            let cfg_c = CString::new(cfg_json).expect("cfg");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create(
+                    mlir.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg_c.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc, 0, "failed for {cfg_json}");
+            assert!(err.is_null());
+            assert!(!sess.is_null());
+
+            // Identity * [1..16] = [1..16]
+            let mut a_bytes = f32_bytes(&[
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ]);
+            let b_vals: Vec<f32> = (1..=16).map(|i| i as f32).collect();
+            let mut b_bytes = f32_bytes(&b_vals);
+            let mut shape: [i64; 2] = [4, 4];
+            let inputs = [
+                CastForgeTensor {
+                    data: a_bytes.as_mut_ptr(),
+                    byte_len: a_bytes.len(),
+                    shape: shape.as_mut_ptr(),
+                    rank: 2,
+                    dtype: CastForgeDType::F32 as i32,
+                },
+                CastForgeTensor {
+                    data: b_bytes.as_mut_ptr(),
+                    byte_len: b_bytes.len(),
+                    shape: shape.as_mut_ptr(),
+                    rank: 2,
+                    dtype: CastForgeDType::F32 as i32,
+                },
+            ];
+            let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let mut run_err: *mut c_char = std::ptr::null_mut();
+            let rc_run = unsafe {
+                castforge_session_run(
+                    sess,
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    &raw mut out_ptr,
+                    &raw mut out_len,
+                    &raw mut run_err,
+                )
+            };
+            assert_eq!(rc_run, 0);
+            assert!(run_err.is_null());
+            assert_eq!(out_len, 1);
+            let out_slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+            assert_eq!(read_f32_tensor(&out_slice[0]), b_vals);
+            unsafe {
+                castforge_free_tensors(out_ptr, out_len);
+                castforge_session_destroy(sess);
+            }
         }
     }
 }

@@ -52,7 +52,7 @@ pub(crate) use config::{
 pub use cost_model::{
     BottleneckKind, GemmLoopOrder, HardwareRoofline, MAX_GPU_WORKGROUP_SIZE, ModuleCostReport,
     OpCostProfile, SimdIsa, TargetConfig, analyze_module_cost, analyze_module_cost_with_roofline,
-    validate_workgroup_size,
+    validate_thread_count, validate_workgroup_size,
 };
 pub use eval::{
     BisectReport, BisectStep, NonFiniteKind, NumericMismatchDetail, NumericVerificationReport,

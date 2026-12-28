@@ -697,6 +697,7 @@ class TargetConfig:
     reg_tile_n: int | None = None
     collapse_loops: bool | None = None
     parallel: bool | None = None
+    intra_op_num_threads: int | None = None
     l2_tile_size: int | None = None
     prefetch_distance: int | None = None
     split_k: int | None = None
@@ -721,6 +722,7 @@ class TargetConfig:
             "reg_tile_n",
             "collapse_loops",
             "parallel",
+            "intra_op_num_threads",
             "l2_tile_size",
             "prefetch_distance",
             "split_k",
@@ -1196,6 +1198,7 @@ class CastForge:
         execution_mode: str = "interpreter",
         config: TargetConfig | Mapping[str, Any] | None = None,
         arch: str | None = None,
+        intra_op_num_threads: int | None = None,
     ) -> InferenceSession:
         """Create a reusable `InferenceSession` backed by this `CastForge` native library."""
         return InferenceSession(
@@ -1206,6 +1209,7 @@ class CastForge:
             execution_mode=execution_mode,
             config=config,
             arch=arch,
+            intra_op_num_threads=intra_op_num_threads,
             client=self,
         )
 
@@ -1223,6 +1227,7 @@ class InferenceSession:
         execution_mode: str = "interpreter",
         config: TargetConfig | Mapping[str, Any] | None = None,
         arch: str | None = None,
+        intra_op_num_threads: int | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> None:
@@ -1236,6 +1241,10 @@ class InferenceSession:
             cfg_dict.update({k: v for k, v in config.items() if v is not None})
         if arch is not None:
             cfg_dict["arch"] = arch
+        if intra_op_num_threads is not None:
+            if isinstance(intra_op_num_threads, bool) or not isinstance(intra_op_num_threads, int):
+                raise CastForgeError("Invalid intra_op_num_threads: expected an integer >= 1")
+            cfg_dict["intra_op_num_threads"] = intra_op_num_threads
         cfg_dict["execution_mode"] = execution_mode
 
         src_bytes = self._client._encode_c_str(mlir_source, "mlir_source")

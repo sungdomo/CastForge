@@ -1007,7 +1007,7 @@ fn emit_rust_hlo_op(
                     names,
                     counter,
                 );
-                if config.parallel {
+                if config.uses_openmp_parallel() {
                     writeln!(out, "    // [loop:parallel(collapse=2, schedule=static)]")?;
                 }
                 if config.l2_tile_size > 0 {

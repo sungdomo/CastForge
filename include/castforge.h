@@ -73,10 +73,10 @@ int32_t castforge_compile_mlir(
 
 /**
  * Compiles an MLIR text string with optional `pipeline_spec` (NULL or empty for no passes),
- * optional JSON `TargetConfig` overrides (`config_json`, supporting `arch` and any `TargetConfig`
- * fields), and optional `weights_path` (accepts both single `.safetensors` files and sharded
- * `.safetensors.index.json` manifests), emitting target code into `*out_code`. Non-null output
- * pointers are initialized to NULL on entry and must not alias.
+ * optional JSON `TargetConfig` overrides (`config_json`, supporting `arch`, `intra_op_num_threads`
+ * [`>= 1`], and any `TargetConfig` fields), and optional `weights_path` (accepts both single
+ * `.safetensors` files and sharded `.safetensors.index.json` manifests), emitting target code
+ * into `*out_code`. Non-null output pointers are initialized to NULL on entry and must not alias.
  */
 int32_t castforge_compile_mlir_with_config(
     const char *input_mlir,
@@ -194,7 +194,9 @@ typedef struct CastForgeTensor {
 /**
  * Creates a reusable inference session by parsing `input_mlir`, optionally loading `.safetensors`
  * weights (`weights_path`), optionally running `pipeline_spec`, and optionally compiling a native
- * shared library when `config_json` sets `"execution_mode": "compiled"`.
+ * shared library when `config_json` sets `"execution_mode": "compiled"`. `config_json` also
+ * accepts `TargetConfig` overrides including `"intra_op_num_threads"` (`>= 1`) to bound OpenMP
+ * worker threads per compiled session.
  * Non-null output pointers are initialized to NULL on entry and must not alias one another.
  */
 int32_t castforge_session_create(

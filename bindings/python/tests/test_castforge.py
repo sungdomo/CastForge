@@ -999,6 +999,56 @@ class CastForgeSdkTests(unittest.TestCase):
                 with self.assertRaisesRegex(TypeError, "BF16"):
                     sess.run([bf16_in], output_format="numpy")
 
+    def test_intra_op_num_threads_compile_and_session(self) -> None:
+        cfg_par = TargetConfig(intra_op_num_threads=4)
+        self.assertEqual(cfg_par.to_dict(), {"intra_op_num_threads": 4})
+        code_par = self.cf.compile(GEMM_MLIR, target="c", pipeline="", config=cfg_par)
+        self.assertIn("num_threads(4)", code_par)
+
+        cfg_single = TargetConfig(arch="x86_64-avx2", intra_op_num_threads=1)
+        code_single = self.cf.compile(GEMM_MLIR, target="c", pipeline="", config=cfg_single)
+        self.assertNotIn("#pragma omp parallel for", code_single)
+
+        with self.assertRaises(CastForgeError):
+            self.cf.compile(
+                GEMM_MLIR,
+                target="c",
+                pipeline="",
+                config=TargetConfig(intra_op_num_threads=0),
+            )
+
+        with self.assertRaises(CastForgeError):
+            self.cf.create_session(
+                GEMM_MLIR,
+                execution_mode="compiled",
+                intra_op_num_threads=0,
+            )
+
+        with self.assertRaises(CastForgeError):
+            self.cf.create_session(
+                GEMM_MLIR,
+                execution_mode="compiled",
+                intra_op_num_threads=True,
+            )
+
+        a_vals = [1.0 if i // 16 == i % 16 else 0.0 for i in range(256)]
+        b_vals = [float(i + 1) for i in range(256)]
+        a_mv = memoryview(array.array("f", a_vals)).cast("B").cast("f", shape=(16, 16))
+        b_mv = memoryview(array.array("f", b_vals)).cast("B").cast("f", shape=(16, 16))
+
+        for threads in (1, 2):
+            with self.cf.create_session(
+                GEMM_MLIR,
+                execution_mode="compiled",
+                intra_op_num_threads=threads,
+            ) as sess:
+                outs = sess.run([a_mv, b_mv])
+                self.assertEqual(len(outs), 1)
+                self.assertEqual(tuple(outs[0].shape), (16, 16))
+                flat = [float(v) for v in memoryview(outs[0]).cast("B").cast("f")]
+                for got, exp in zip(flat, b_vals, strict=True):
+                    self.assertAlmostEqual(got, exp, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -957,8 +957,9 @@ pub fn compile_native_artifact(
         let label = format!("{} ({})", plan.cc, plan.emit_format.as_str());
         run_command_with_timeout(&mut cmd, Duration::from_secs(30), &label)
     };
-    let mut out = run_cc(config.parallel)?;
-    if !out.status.success() && config.parallel {
+    let use_omp = config.uses_openmp_parallel();
+    let mut out = run_cc(use_omp)?;
+    if !out.status.success() && use_omp {
         out = run_cc(false)?;
     }
     if !out.status.success() {
