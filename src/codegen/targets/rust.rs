@@ -88,6 +88,179 @@ fn emit_rust_rowwise_softmax(
     Ok(())
 }
 
+struct RustSimdMknPlan {
+    cfg_pred: &'static str,
+    helper: &'static str,
+    lanes: usize,
+    c_off: Option<usize>,
+    b_off: Option<usize>,
+    c_name: Option<String>,
+    b_name: Option<String>,
+}
+
+fn arena_offset_expr(off: usize, idx: &str) -> String {
+    if off == 0 {
+        idx.to_string()
+    } else {
+        format!("{off} + {idx}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_rust_simd_mkn_plan(
+    module: &Module,
+    plan: &MemoryPlan,
+    config: &TargetConfig,
+    rhs: ValueId,
+    res_val: ValueId,
+    res_len: usize,
+    (m, k, n): (usize, usize, usize),
+    packed: bool,
+    n_cap: usize,
+    names: &mut HashMap<ValueId, String>,
+    counter: &mut usize,
+) -> Option<RustSimdMknPlan> {
+    let (cfg_pred, helper, lanes) = match config.simd_isa {
+        SimdIsa::Avx2 if n_cap >= 8 => (
+            "all(target_arch = \"x86_64\", target_feature = \"avx2\", \
+             target_feature = \"fma\")",
+            "castforge_avx2_fmadd_sv8",
+            8usize,
+        ),
+        SimdIsa::Neon if n_cap >= 4 => (
+            "target_arch = \"aarch64\"",
+            "castforge_neon_fmadd_sv4",
+            4usize,
+        ),
+        _ => return None,
+    };
+    let c_off = plan.arena_f32_offset(res_val);
+    let b_off = plan.arena_f32_offset(rhs);
+    let rhs_is_f32 = matches!(
+        module.values[rhs].ty.as_tensor().map(|t| &t.dtype),
+        Some(DType::F32)
+    );
+    let res_is_f32 = matches!(
+        module.values[res_val].ty.as_tensor().map(|t| &t.dtype),
+        Some(DType::F32)
+    );
+    let simd_bounds_ok = !packed
+        && rhs_is_f32
+        && res_is_f32
+        && k.checked_mul(n)
+            .is_some_and(|kn| tensor_len(module, rhs) >= kn)
+        && m.checked_mul(n).is_some_and(|mn| res_len >= mn)
+        && (c_off != b_off || c_off.is_none());
+    if !simd_bounds_ok {
+        return None;
+    }
+    let c_name = c_off
+        .is_none()
+        .then(|| value_ident(module, res_val, names, counter));
+    let b_name = b_off
+        .is_none()
+        .then(|| value_ident(module, rhs, names, counter));
+    Some(RustSimdMknPlan {
+        cfg_pred,
+        helper,
+        lanes,
+        c_off,
+        b_off,
+        c_name,
+        b_name,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rust_simd_mkn_inner(
+    out: &mut String,
+    simd: &RustSimdMknPlan,
+    n: usize,
+    (dst, b): (&str, &str),
+    indent: &str,
+    vec_var: &str,
+    (col_start, vec_end, col_end): (&str, &str, &str),
+    emit_tail: bool,
+) -> Result<()> {
+    let RustSimdMknPlan {
+        cfg_pred,
+        helper,
+        lanes,
+        ..
+    } = *simd;
+    writeln!(out, "{indent}#[cfg({cfg_pred})]")?;
+    writeln!(out, "{indent}{{")?;
+    writeln!(out, "{indent}    unsafe {{")?;
+    if let (Some(co), Some(bo)) = (simd.c_off, simd.b_off) {
+        let c_idx = arena_offset_expr(co, &format!("m * {n}"));
+        let b_idx = arena_offset_expr(bo, &format!("k * {n}"));
+        writeln!(out, "{indent}        let ap = arena.as_mut_ptr();")?;
+        writeln!(out, "{indent}        let c_row = ap.add({c_idx});")?;
+        writeln!(
+            out,
+            "{indent}        let b_row = ap.add({b_idx}) as *const f32;"
+        )?;
+    } else {
+        match simd.c_off {
+            Some(co) => {
+                let c_idx = arena_offset_expr(co, &format!("m * {n}"));
+                writeln!(
+                    out,
+                    "{indent}        let c_row = arena.as_mut_ptr().add({c_idx});"
+                )?;
+            }
+            None => {
+                let cn = simd.c_name.as_deref().unwrap_or("dst");
+                writeln!(
+                    out,
+                    "{indent}        let c_row = {cn}.as_mut_ptr().add(m * {n});"
+                )?;
+            }
+        }
+        match simd.b_off {
+            Some(bo) => {
+                let b_idx = arena_offset_expr(bo, &format!("k * {n}"));
+                writeln!(
+                    out,
+                    "{indent}        let b_row = arena.as_ptr().add({b_idx});"
+                )?;
+            }
+            None => {
+                let bn = simd.b_name.as_deref().unwrap_or("rhs");
+                writeln!(
+                    out,
+                    "{indent}        let b_row = {bn}.as_ptr().add(k * {n});"
+                )?;
+            }
+        }
+    }
+    writeln!(
+        out,
+        "{indent}        for {vec_var} in ({col_start}..{vec_end}).step_by({lanes}) {{"
+    )?;
+    writeln!(
+        out,
+        "{indent}            {helper}(c_row.add({vec_var}), a_s, b_row.add({vec_var}));"
+    )?;
+    writeln!(out, "{indent}        }}")?;
+    writeln!(out, "{indent}    }}")?;
+    if emit_tail {
+        writeln!(
+            out,
+            "{indent}    for n in {vec_end}..{col_end} {{ {dst} += a_s * {b}; }}"
+        )?;
+    }
+    writeln!(out, "{indent}}}")?;
+    writeln!(out, "{indent}#[cfg(not({cfg_pred}))]")?;
+    writeln!(out, "{indent}{{")?;
+    writeln!(
+        out,
+        "{indent}    for n in {col_start}..{col_end} {{ {dst} += a_s * {b}; }}"
+    )?;
+    writeln!(out, "{indent}}}")?;
+    Ok(())
+}
+
 /// Standalone Rust Code Generator parameterized by `TargetConfig`.
 pub fn emit_rust_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Result<String> {
     let mod_cfg = base_cfg.with_module_attributes(module);
@@ -1172,49 +1345,19 @@ fn emit_rust_hlo_op(
                     }
                 } else if config.is_tiled() {
                     let (tm, tn, tk) = (config.tile_m, config.tile_n, config.tile_k);
-                    let tile_n_cap = tn.min(n);
-                    let simd_lanes = match config.simd_isa {
-                        SimdIsa::Avx2 if tile_n_cap >= 8 => Some((
-                            "all(target_arch = \"x86_64\", target_feature = \"avx2\", \
-                             target_feature = \"fma\")",
-                            "castforge_avx2_fmadd_sv8",
-                            8usize,
-                        )),
-                        SimdIsa::Neon if tile_n_cap >= 4 => Some((
-                            "target_arch = \"aarch64\"",
-                            "castforge_neon_fmadd_sv4",
-                            4usize,
-                        )),
-                        _ => None,
-                    };
-                    let c_off = plan.arena_f32_offset(res_val);
-                    let b_off = plan.arena_f32_offset(rhs);
-                    let rhs_is_f32 = matches!(
-                        module.values[rhs].ty.as_tensor().map(|t| &t.dtype),
-                        Some(DType::F32)
+                    let simd_plan = resolve_rust_simd_mkn_plan(
+                        module,
+                        plan,
+                        config,
+                        rhs,
+                        res_val,
+                        res_len,
+                        (m, k, n),
+                        packed,
+                        tn.min(n),
+                        names,
+                        counter,
                     );
-                    let res_is_f32 = matches!(
-                        module.values[res_val].ty.as_tensor().map(|t| &t.dtype),
-                        Some(DType::F32)
-                    );
-                    let simd_bounds_ok = !packed
-                        && rhs_is_f32
-                        && res_is_f32
-                        && k.checked_mul(n)
-                            .is_some_and(|kn| tensor_len(module, rhs) >= kn)
-                        && m.checked_mul(n).is_some_and(|mn| res_len >= mn)
-                        && (c_off != b_off || c_off.is_none());
-                    let c_name = (simd_bounds_ok && simd_lanes.is_some() && c_off.is_none())
-                        .then(|| value_ident(module, res_val, names, counter));
-                    let b_name = (simd_bounds_ok && simd_lanes.is_some() && b_off.is_none())
-                        .then(|| value_ident(module, rhs, names, counter));
-                    let off_idx = |off: usize, idx: &str| {
-                        if off == 0 {
-                            idx.to_string()
-                        } else {
-                            format!("{off} + {idx}")
-                        }
-                    };
                     if config.double_buffer {
                         writeln!(
                             out,
@@ -1225,11 +1368,12 @@ fn emit_rust_hlo_op(
                     writeln!(out, "        let m_end = (m0 + {tm}).min({m});")?;
                     writeln!(out, "        for n0 in (0..{n}).step_by({tn}) {{")?;
                     writeln!(out, "            let n_end = (n0 + {tn}).min({n});")?;
-                    if simd_bounds_ok && let Some((cfg_pred, _, lanes)) = simd_lanes {
-                        writeln!(out, "            #[cfg({cfg_pred})]")?;
+                    if let Some(simd) = &simd_plan {
+                        writeln!(out, "            #[cfg({})]", simd.cfg_pred)?;
                         writeln!(
                             out,
-                            "            let n_vec = n0 + ((n_end - n0) / {lanes}) * {lanes};"
+                            "            let n_vec = n0 + ((n_end - n0) / {}) * {};",
+                            simd.lanes, simd.lanes
                         )?;
                     }
                     if config.double_buffer {
@@ -1251,97 +1395,17 @@ fn emit_rust_hlo_op(
                     writeln!(out, "                for m in m0..m_end {{")?;
                     writeln!(out, "                    for k in k0..k_end {{")?;
                     writeln!(out, "                        let a_s = {a};")?;
-                    if simd_bounds_ok && let Some((cfg_pred, helper, lanes)) = simd_lanes {
-                        writeln!(out, "                        #[cfg({cfg_pred})]")?;
-                        writeln!(out, "                        {{")?;
-                        writeln!(out, "                            unsafe {{")?;
-                        match (c_off, b_off) {
-                            (Some(co), Some(bo)) => {
-                                let c_idx = off_idx(co, &format!("m * {n}"));
-                                let b_idx_expr = off_idx(bo, &format!("k * {n}"));
-                                writeln!(
-                                    out,
-                                    "                                let ap = arena.as_mut_ptr();"
-                                )?;
-                                writeln!(
-                                    out,
-                                    "                                let c_row = ap.add({c_idx});"
-                                )?;
-                                writeln!(
-                                    out,
-                                    "                                let b_row = \
-                                     ap.add({b_idx_expr}) as *const f32;"
-                                )?;
-                            }
-                            (Some(co), None) => {
-                                let c_idx = off_idx(co, &format!("m * {n}"));
-                                let bn = b_name.as_deref().unwrap_or("rhs");
-                                writeln!(
-                                    out,
-                                    "                                let c_row = \
-                                     arena.as_mut_ptr().add({c_idx});"
-                                )?;
-                                writeln!(
-                                    out,
-                                    "                                let b_row = \
-                                     {bn}.as_ptr().add(k * {n});"
-                                )?;
-                            }
-                            (None, Some(bo)) => {
-                                let b_idx_expr = off_idx(bo, &format!("k * {n}"));
-                                let cn = c_name.as_deref().unwrap_or("dst");
-                                writeln!(
-                                    out,
-                                    "                                let c_row = \
-                                     {cn}.as_mut_ptr().add(m * {n});"
-                                )?;
-                                writeln!(
-                                    out,
-                                    "                                let b_row = \
-                                     arena.as_ptr().add({b_idx_expr});"
-                                )?;
-                            }
-                            (None, None) => {
-                                let cn = c_name.as_deref().unwrap_or("dst");
-                                let bn = b_name.as_deref().unwrap_or("rhs");
-                                writeln!(
-                                    out,
-                                    "                                let c_row = \
-                                     {cn}.as_mut_ptr().add(m * {n});"
-                                )?;
-                                writeln!(
-                                    out,
-                                    "                                let b_row = \
-                                     {bn}.as_ptr().add(k * {n});"
-                                )?;
-                            }
-                        }
-                        writeln!(
+                    if let Some(simd) = &simd_plan {
+                        emit_rust_simd_mkn_inner(
                             out,
-                            "                                for nv in \
-                             (n0..n_vec).step_by({lanes}) {{"
+                            simd,
+                            n,
+                            (&dst, &b),
+                            "                        ",
+                            "nv",
+                            ("n0", "n_vec", "n_end"),
+                            true,
                         )?;
-                        writeln!(
-                            out,
-                            "                                    \
-                             {helper}(c_row.add(nv), a_s, b_row.add(nv));"
-                        )?;
-                        writeln!(out, "                                }}")?;
-                        writeln!(out, "                            }}")?;
-                        writeln!(
-                            out,
-                            "                            for n in n_vec..n_end \
-                             {{ {dst} += a_s * {b}; }}"
-                        )?;
-                        writeln!(out, "                        }}")?;
-                        writeln!(out, "                        #[cfg(not({cfg_pred}))]")?;
-                        writeln!(out, "                        {{")?;
-                        writeln!(
-                            out,
-                            "                            for n in n0..n_end \
-                             {{ {dst} += a_s * {b}; }}"
-                        )?;
-                        writeln!(out, "                        }}")?;
                     } else {
                         writeln!(
                             out,
@@ -1423,136 +1487,36 @@ fn emit_rust_hlo_op(
                     if config.vectorize {
                         writeln!(out, "    // [simd:vectorize(width={})]", config.simd_width)?;
                     }
-                    let simd_lanes = match config.simd_isa {
-                        SimdIsa::Avx2 if n >= 8 => Some((
-                            "all(target_arch = \"x86_64\", target_feature = \"avx2\", \
-                             target_feature = \"fma\")",
-                            "castforge_avx2_fmadd_sv8",
-                            8usize,
-                        )),
-                        SimdIsa::Neon if n >= 4 => Some((
-                            "target_arch = \"aarch64\"",
-                            "castforge_neon_fmadd_sv4",
-                            4usize,
-                        )),
-                        _ => None,
-                    };
-                    let c_off = plan.arena_f32_offset(res_val);
-                    let b_off = plan.arena_f32_offset(rhs);
-                    let rhs_is_f32 = matches!(
-                        module.values[rhs].ty.as_tensor().map(|t| &t.dtype),
-                        Some(DType::F32)
-                    );
-                    let res_is_f32 = matches!(
-                        module.values[res_val].ty.as_tensor().map(|t| &t.dtype),
-                        Some(DType::F32)
-                    );
-                    let simd_bounds_ok = !packed
-                        && rhs_is_f32
-                        && res_is_f32
-                        && k.checked_mul(n)
-                            .is_some_and(|kn| tensor_len(module, rhs) >= kn)
-                        && m.checked_mul(n).is_some_and(|mn| res_len >= mn)
-                        && (c_off != b_off || c_off.is_none());
-                    if simd_bounds_ok && let Some((cfg_pred, helper, lanes)) = simd_lanes {
-                        let n_vec = (n / lanes) * lanes;
-                        let c_name = c_off
-                            .is_none()
-                            .then(|| value_ident(module, res_val, names, counter));
-                        let b_name = b_off
-                            .is_none()
-                            .then(|| value_ident(module, rhs, names, counter));
-                        let off_idx = |off: usize, idx: &str| {
-                            if off == 0 {
-                                idx.to_string()
-                            } else {
-                                format!("{off} + {idx}")
-                            }
-                        };
+                    if let Some(simd) = resolve_rust_simd_mkn_plan(
+                        module,
+                        plan,
+                        config,
+                        rhs,
+                        res_val,
+                        res_len,
+                        (m, k, n),
+                        packed,
+                        n,
+                        names,
+                        counter,
+                    ) {
+                        let n_vec = (n / simd.lanes) * simd.lanes;
+                        let n_vec_s = n_vec.to_string();
+                        let n_s = n.to_string();
                         writeln!(out, "    for m in 0..{m} {{")?;
                         writeln!(out, "        for n in 0..{n} {{ {dst} = 0.0_f32; }}")?;
                         writeln!(out, "        for k in 0..{k} {{")?;
                         writeln!(out, "            let a_s = {a};")?;
-                        writeln!(out, "            #[cfg({cfg_pred})]")?;
-                        writeln!(out, "            {{")?;
-                        writeln!(out, "                unsafe {{")?;
-                        match (c_off, b_off) {
-                            (Some(co), Some(bo)) => {
-                                let c_idx = off_idx(co, &format!("m * {n}"));
-                                let b_idx_expr = off_idx(bo, &format!("k * {n}"));
-                                writeln!(out, "                    let ap = arena.as_mut_ptr();")?;
-                                writeln!(out, "                    let c_row = ap.add({c_idx});")?;
-                                writeln!(
-                                    out,
-                                    "                    let b_row = \
-                                     ap.add({b_idx_expr}) as *const f32;"
-                                )?;
-                            }
-                            (Some(co), None) => {
-                                let c_idx = off_idx(co, &format!("m * {n}"));
-                                let bn = b_name.as_deref().unwrap_or("rhs");
-                                writeln!(
-                                    out,
-                                    "                    let c_row = \
-                                     arena.as_mut_ptr().add({c_idx});"
-                                )?;
-                                writeln!(
-                                    out,
-                                    "                    let b_row = {bn}.as_ptr().add(k * {n});"
-                                )?;
-                            }
-                            (None, Some(bo)) => {
-                                let b_idx_expr = off_idx(bo, &format!("k * {n}"));
-                                let cn = c_name.as_deref().unwrap_or("dst");
-                                writeln!(
-                                    out,
-                                    "                    let c_row = \
-                                     {cn}.as_mut_ptr().add(m * {n});"
-                                )?;
-                                writeln!(
-                                    out,
-                                    "                    let b_row = \
-                                     arena.as_ptr().add({b_idx_expr});"
-                                )?;
-                            }
-                            (None, None) => {
-                                let cn = c_name.as_deref().unwrap_or("dst");
-                                let bn = b_name.as_deref().unwrap_or("rhs");
-                                writeln!(
-                                    out,
-                                    "                    let c_row = \
-                                     {cn}.as_mut_ptr().add(m * {n});"
-                                )?;
-                                writeln!(
-                                    out,
-                                    "                    let b_row = {bn}.as_ptr().add(k * {n});"
-                                )?;
-                            }
-                        }
-                        writeln!(
+                        emit_rust_simd_mkn_inner(
                             out,
-                            "                    for n0 in (0..{n_vec}).step_by({lanes}) {{"
+                            &simd,
+                            n,
+                            (&dst, &b),
+                            "            ",
+                            "n0",
+                            ("0", &n_vec_s, &n_s),
+                            n_vec < n,
                         )?;
-                        writeln!(
-                            out,
-                            "                        {helper}(c_row.add(n0), a_s, b_row.add(n0));"
-                        )?;
-                        writeln!(out, "                    }}")?;
-                        writeln!(out, "                }}")?;
-                        if n_vec < n {
-                            writeln!(
-                                out,
-                                "                for n in {n_vec}..{n} {{ {dst} += a_s * {b}; }}"
-                            )?;
-                        }
-                        writeln!(out, "            }}")?;
-                        writeln!(out, "            #[cfg(not({cfg_pred}))]")?;
-                        writeln!(out, "            {{")?;
-                        writeln!(
-                            out,
-                            "                for n in 0..{n} {{ {dst} += a_s * {b}; }}"
-                        )?;
-                        writeln!(out, "            }}")?;
                         writeln!(out, "        }}")?;
                         writeln!(out, "    }}")?;
                     } else {
