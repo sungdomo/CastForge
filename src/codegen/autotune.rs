@@ -275,6 +275,7 @@ pub fn autotune_module(module: &Module, roofline: &HardwareRoofline) -> Autotune
                                         reg_tile_n: nr,
                                         collapse_loops: par_en,
                                         parallel: par_en,
+                                        intra_op_num_threads: None,
                                         l2_tile_size: l2,
                                         prefetch_distance: pf,
                                         split_k: sk,
@@ -1516,8 +1517,9 @@ pub fn jit_execute_and_benchmark_with_options(
                 cmd.arg(&src_path).arg("-o").arg(&bin_path).arg("-lm");
                 run_command_with_timeout(&mut cmd, Duration::from_secs(30), "cc JIT")
             };
-            let mut status = run_cc(config.parallel)?;
-            if !status.status.success() && config.parallel {
+            let use_omp = config.uses_openmp_parallel();
+            let mut status = run_cc(use_omp)?;
+            if !status.status.success() && use_omp {
                 status = run_cc(false)?;
             }
             if !status.status.success() {
@@ -1543,6 +1545,9 @@ pub fn jit_execute_and_benchmark_with_options(
         .arg(&inputs_path)
         .arg(&samples_path)
         .arg(&outputs_path);
+    if let Some(threads) = config.intra_op_num_threads {
+        run_cmd.env("OMP_NUM_THREADS", threads.to_string());
+    }
     let run_out = run_command_with_timeout(&mut run_cmd, exec_timeout, "compiled JIT binary")?;
     if !run_out.status.success() {
         let stderr = String::from_utf8_lossy(&run_out.stderr);

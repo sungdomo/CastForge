@@ -1,6 +1,6 @@
 //! Clap command-line argument definitions (`Cli` and `Commands`) for `castforge`.
 
-use crate::codegen::validate_workgroup_size;
+use crate::codegen::{validate_thread_count, validate_workgroup_size};
 use crate::ir::{
     DEFAULT_MAX_INLINE_RESOURCE_BYTES, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, OnnxExternalDataMode,
     ResourceEmitPolicy,
@@ -21,6 +21,13 @@ fn parse_workgroup_size_arg(raw: &str) -> Result<u32, String> {
         .parse()
         .map_err(|_| format!("Invalid workgroup size `{raw}`: expected an integer in 1..=1024"))?;
     validate_workgroup_size(parsed).map_err(|e| e.to_string())
+}
+
+fn parse_threads_arg(raw: &str) -> Result<usize, String> {
+    let parsed: usize = raw
+        .parse()
+        .map_err(|_| format!("Invalid thread count `{raw}`: expected an integer >= 1"))?;
+    validate_thread_count(parsed).map_err(|e| e.to_string())
 }
 
 /// CLI policy for emitting trailing MLIR 17+ `dialect_resources` blocks.
@@ -349,6 +356,10 @@ pub enum Commands {
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
 
+        /// Maximum intra-op worker threads (must be >= 1; interpreter execution is single-threaded)
+        #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
+        threads: Option<usize>,
+
         /// Split the input buffer into independent MLIR chunks on lines matching MARKER
         /// (defaults to `// -----`; use `--split-input-file=<MARKER>` for a custom delimiter)
         #[arg(
@@ -518,6 +529,11 @@ pub enum Commands {
         #[arg(long = "parallel", num_args = 0..=1, default_missing_value = "true")]
         parallel: Option<bool>,
 
+        /// Maximum intra-op OpenMP worker threads (must be >= 1; > 1 enables --parallel unless
+        /// --parallel=false)
+        #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
+        threads: Option<usize>,
+
         /// Outer L2 cache tile size (0 = disabled)
         #[arg(long = "l2-tile-size")]
         l2_tile_size: Option<usize>,
@@ -609,6 +625,10 @@ pub enum Commands {
         /// Optional hardware architecture profile (e.g. x86_64-avx2, aarch64-neon)
         #[arg(long = "arch")]
         arch: Option<String>,
+
+        /// Maximum intra-op OpenMP worker threads for native JIT benchmarking (must be >= 1)
+        #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
+        threads: Option<usize>,
 
         /// Automatically search and apply the Roofline-optimal loop schedule before benchmarking
         #[arg(long = "autotune")]

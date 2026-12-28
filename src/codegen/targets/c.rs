@@ -31,6 +31,23 @@ pub fn emit_c_module(module: &Module) -> Result<String> {
     emit_c_module_with_config(module, &TargetConfig::default())
 }
 
+fn write_omp_parallel_for(out: &mut String, config: &TargetConfig, collapse_2: bool) -> Result<()> {
+    if !config.uses_openmp_parallel() {
+        return Ok(());
+    }
+    out.push_str("    #pragma omp parallel for");
+    if collapse_2 {
+        out.push_str(" collapse(2)");
+    }
+    out.push_str(" schedule(static)");
+    if let Some(threads) = config.intra_op_num_threads.filter(|&n| n >= 2) {
+        writeln!(out, " num_threads({threads})")?;
+    } else {
+        out.push('\n');
+    }
+    Ok(())
+}
+
 fn ensure_i32_extent(op_name: &str, label: &str, val: usize) -> Result<()> {
     if i32::try_from(val).is_err() {
         bail!(
@@ -1204,12 +1221,7 @@ fn emit_c_hlo_op(
                         let sk = config.split_k;
                         let chunk = k.div_ceil(sk).max(1);
                         writeln!(out, "    /* [loop:split_k(splits={sk}, chunk={chunk})] */")?;
-                        if config.parallel {
-                            writeln!(
-                                out,
-                                "    #pragma omp parallel for collapse(2) schedule(static)"
-                            )?;
-                        }
+                        write_omp_parallel_for(out, config, true)?;
                         writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                         writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
                         writeln!(out, "            float acc_parts[{sk}] = {{0}};")?;
@@ -1240,9 +1252,7 @@ fn emit_c_hlo_op(
                     } else if config.loop_skew {
                         let waves = (m + n).saturating_sub(1).max(1);
                         writeln!(out, "    /* [loop:skew(wavefront=\"w = m + n\")] */")?;
-                        if config.parallel {
-                            writeln!(out, "    #pragma omp parallel for schedule(static)")?;
-                        }
+                        write_omp_parallel_for(out, config, false)?;
                         writeln!(out, "    for (int w = 0; w < {waves}; ++w) {{")?;
                         writeln!(out, "        int m_min = (w >= {n}) ? (w - {n} + 1) : 0;")?;
                         writeln!(out, "        int m_max = (w + 1 < {m}) ? (w + 1) : {m};")?;
@@ -1261,16 +1271,7 @@ fn emit_c_hlo_op(
                         let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
                         let (m_main, n_main) = ((m / mr) * mr, (n / nr) * nr);
                         writeln!(out, "    /* [loop:unroll_and_jam(mr={mr}, nr={nr})] */")?;
-                        if config.parallel {
-                            if n_main == n {
-                                writeln!(
-                                    out,
-                                    "    #pragma omp parallel for collapse(2) schedule(static)"
-                                )?;
-                            } else {
-                                writeln!(out, "    #pragma omp parallel for schedule(static)")?;
-                            }
-                        }
+                        write_omp_parallel_for(out, config, n_main == n)?;
                         writeln!(out, "    for (int m0 = 0; m0 < {m_main}; m0 += {mr}) {{")?;
                         writeln!(
                             out,
@@ -1341,12 +1342,7 @@ fn emit_c_hlo_op(
                                 "    /* [loop:double_buffer(stages=2, ping_pong, tile_k={tk})] */"
                             )?;
                         }
-                        if config.parallel {
-                            writeln!(
-                                out,
-                                "    #pragma omp parallel for collapse(2) schedule(static)"
-                            )?;
-                        }
+                        write_omp_parallel_for(out, config, true)?;
                         writeln!(out, "    for (int m0 = 0; m0 < {m}; m0 += {tm}) {{")?;
                         writeln!(out, "        for (int n0 = 0; n0 < {n}; n0 += {tn}) {{")?;
                         writeln!(
@@ -1384,9 +1380,7 @@ fn emit_c_hlo_op(
                             out,
                             "    /* [loop:interchange(MKN)] Broadcast-A row-streaming */"
                         )?;
-                        if config.parallel {
-                            writeln!(out, "    #pragma omp parallel for schedule(static)")?;
-                        }
+                        write_omp_parallel_for(out, config, false)?;
                         writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                         writeln!(
                             out,
@@ -1406,9 +1400,7 @@ fn emit_c_hlo_op(
                         writeln!(out, "    }}")?;
                     } else if config.loop_order == GemmLoopOrder::Nkm {
                         writeln!(out, "    /* [loop:interchange(NKM)] Column-stationary */")?;
-                        if config.parallel {
-                            writeln!(out, "    #pragma omp parallel for schedule(static)")?;
-                        }
+                        write_omp_parallel_for(out, config, false)?;
                         writeln!(out, "    for (int n = 0; n < {n}; ++n) {{")?;
                         writeln!(
                             out,
@@ -1426,12 +1418,7 @@ fn emit_c_hlo_op(
                         let uf = config.unroll_factor;
                         let k_main = (k / uf) * uf;
                         writeln!(out, "    /* [loop:unroll(factor={uf})] */")?;
-                        if config.parallel {
-                            writeln!(
-                                out,
-                                "    #pragma omp parallel for collapse(2) schedule(static)"
-                            )?;
-                        }
+                        write_omp_parallel_for(out, config, true)?;
                         writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                         writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
                         writeln!(out, "            float acc = 0.0f;")?;
@@ -1510,9 +1497,7 @@ fn emit_c_hlo_op(
                             }
                         {
                             let n_vec = (n / lanes) * lanes;
-                            if config.parallel {
-                                writeln!(out, "    #pragma omp parallel for schedule(static)")?;
-                            }
+                            write_omp_parallel_for(out, config, false)?;
                             writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                             writeln!(
                                 out,
@@ -1544,12 +1529,7 @@ fn emit_c_hlo_op(
                             writeln!(out, "        }}")?;
                             writeln!(out, "    }}")?;
                         } else {
-                            if config.parallel {
-                                writeln!(
-                                    out,
-                                    "    #pragma omp parallel for collapse(2) schedule(static)"
-                                )?;
-                            }
+                            write_omp_parallel_for(out, config, true)?;
                             writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                             writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
                             writeln!(out, "            float acc = 0.0f;")?;
@@ -2497,4 +2477,92 @@ fn emit_c_hlo_op(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::validate_thread_count;
+    use crate::ir::parse_mlir;
+
+    const GEMM_MLIR: &str = r#"
+module @omp_threads_test {
+  func.func @gemm(%a: tensor<16x16xf32>, %b: tensor<16x16xf32>) -> tensor<16x16xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<16x16xf32>, tensor<16x16xf32>) -> tensor<16x16xf32>
+    func.return %c : tensor<16x16xf32>
+  }
+}
+"#;
+
+    #[test]
+    fn test_c_openmp_num_threads_emission_across_schedules() {
+        let module = parse_mlir(GEMM_MLIR).expect("parse gemm mlir");
+
+        let schedules = [
+            TargetConfig::default().with_intra_op_num_threads(4),
+            TargetConfig::cpu_tiled(8).with_intra_op_num_threads(4),
+            TargetConfig::default()
+                .with_loop_order(GemmLoopOrder::Mkn)
+                .with_intra_op_num_threads(4),
+            TargetConfig::default()
+                .with_loop_order(GemmLoopOrder::Nkm)
+                .with_intra_op_num_threads(4),
+            TargetConfig::default()
+                .with_unroll(2)
+                .with_intra_op_num_threads(4),
+            TargetConfig::default()
+                .with_register_tile(2, 2)
+                .with_intra_op_num_threads(4),
+            TargetConfig::default()
+                .with_split_k(2)
+                .with_intra_op_num_threads(4),
+            TargetConfig::default()
+                .with_loop_skew(true)
+                .with_intra_op_num_threads(4),
+            TargetConfig::default()
+                .with_simd_isa(SimdIsa::Avx2)
+                .with_intra_op_num_threads(4),
+        ];
+
+        for cfg in schedules {
+            assert!(cfg.uses_openmp_parallel());
+            let code = emit_c_module_with_config(&module, &cfg).expect("emit c");
+            assert!(
+                code.contains("num_threads(4)"),
+                "expected num_threads(4) for {cfg:?}, got:\n{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_c_openmp_single_thread_omits_parallel_pragma_and_none_preserves_legacy() {
+        let module = parse_mlir(GEMM_MLIR).expect("parse gemm mlir");
+
+        // N = 1 must omit `#pragma omp parallel for` even if `parallel` was set manually.
+        let single_cfg = TargetConfig {
+            parallel: true,
+            intra_op_num_threads: Some(1),
+            ..TargetConfig::default()
+        };
+        assert!(!single_cfg.uses_openmp_parallel());
+        let single_code = emit_c_module_with_config(&module, &single_cfg).expect("emit single");
+        assert!(
+            !single_code.contains("#pragma omp parallel for"),
+            "single-threaded config must omit OpenMP parallel pragma:\n{single_code}"
+        );
+
+        // None + parallel=true preserves exact existing pragma without num_threads(...).
+        let legacy_cfg = TargetConfig::default().with_parallel(true);
+        assert!(legacy_cfg.uses_openmp_parallel());
+        let legacy_code = emit_c_module_with_config(&module, &legacy_cfg).expect("emit legacy");
+        assert!(
+            legacy_code.contains("#pragma omp parallel for collapse(2) schedule(static)\n"),
+            "legacy parallel pragma mismatch:\n{legacy_code}"
+        );
+        assert!(!legacy_code.contains("num_threads("));
+
+        assert!(validate_thread_count(0).is_err());
+        assert_eq!(validate_thread_count(1).expect("1 valid"), 1);
+    }
 }

@@ -18,7 +18,8 @@ use crate::codegen::{
     compare_output_tensors_with_tol, compile_native_artifact, compute_workload_hash, emit_c_header,
     evaluate_function, evaluate_function_profiled, evaluate_module, format_op_profile_table,
     generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark_with_options,
-    tensor_len, trace_spans_from_records, validate_workgroup_size, write_chrome_trace,
+    tensor_len, trace_spans_from_records, validate_thread_count, validate_workgroup_size,
+    write_chrome_trace,
 };
 use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
@@ -360,9 +361,13 @@ pub fn run() -> Result<()> {
             profile_ops,
             trace_out,
             output,
+            threads,
             split_input_file,
             output_split_marker,
         } => {
+            if let Some(n) = threads {
+                validate_thread_count(n)?;
+            }
             let enable_profile = profile_ops || trace_out.is_some();
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
             let src = read_input_text(input.as_ref())?;
@@ -581,6 +586,7 @@ pub fn run() -> Result<()> {
             reg_tile,
             collapse_loops,
             parallel,
+            threads,
             l2_tile_size,
             prefetch,
             split_k,
@@ -706,6 +712,21 @@ pub fn run() -> Result<()> {
             if let Some(par_flag) = parallel {
                 cfg.parallel = par_flag;
             }
+            if let Some(n) = threads {
+                let valid = validate_thread_count(n)?;
+                if parallel == Some(false) && valid > 1 {
+                    anyhow::bail!(
+                        "Conflicting flags: `--parallel=false` cannot be combined with \
+                         `--threads {valid}` (expected 1 or `--parallel=true`)"
+                    );
+                }
+                cfg.intra_op_num_threads = Some(valid);
+                if valid == 1 {
+                    cfg.parallel = false;
+                } else if parallel.is_none() {
+                    cfg.parallel = true;
+                }
+            }
             if let Some(l2) = l2_tile_size {
                 cfg.l2_tile_size = l2;
             }
@@ -746,7 +767,7 @@ pub fn run() -> Result<()> {
                         fuse_loops: true,
                         vectorize: cfg.vectorize,
                         unroll_factor: cfg.unroll_factor.max(1),
-                        parallel: cfg.parallel,
+                        parallel: cfg.uses_openmp_parallel(),
                         interchange: cfg.loop_order == GemmLoopOrder::Mkn,
                     };
                     use crate::codegen::LoopPass;
@@ -809,6 +830,7 @@ pub fn run() -> Result<()> {
             inputs: raw_inputs,
             input_files,
             arch,
+            threads,
             autotune,
             tuning_records,
             warmup,
@@ -891,6 +913,11 @@ pub fn run() -> Result<()> {
                 apply_tuned_config_preserving_arch(&mut cfg, rep.best.config, arch.is_some());
             }
             cfg.profile_ops = enable_profile;
+            if let Some(n) = threads {
+                let valid = validate_thread_count(n)?;
+                cfg.intra_op_num_threads = Some(valid);
+                cfg.parallel = valid > 1;
+            }
             let bench_opts = JitBenchmarkOptions {
                 func: Some(fn_id),
                 inputs: Some(resolved_inputs),
@@ -3769,5 +3796,47 @@ mod tests {
         assert!(warn_str.contains("200.0 GB/s"), "{warn_str}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_threads_flag_parsing_and_validation() {
+        use crate::cli::Commands;
+        use clap::Parser;
+
+        let cg = Cli::try_parse_from(["castforge", "codegen", "-t", "c", "--threads", "4"])
+            .expect("codegen --threads 4");
+        match cg.command {
+            Commands::Codegen { threads, .. } => assert_eq!(threads, Some(4)),
+            _ => panic!("expected Codegen"),
+        }
+
+        let bench = Cli::try_parse_from(["castforge", "bench", "-t", "c", "--threads", "2"])
+            .expect("bench --threads 2");
+        match bench.command {
+            Commands::Bench { threads, .. } => assert_eq!(threads, Some(2)),
+            _ => panic!("expected Bench"),
+        }
+
+        let run =
+            Cli::try_parse_from(["castforge", "run", "--threads", "1"]).expect("run --threads 1");
+        match run.command {
+            Commands::Run { threads, .. } => assert_eq!(threads, Some(1)),
+            _ => panic!("expected Run"),
+        }
+
+        for cmd in [
+            vec!["castforge", "codegen", "--threads", "0"],
+            vec!["castforge", "bench", "--threads", "0"],
+            vec!["castforge", "run", "--threads", "0"],
+        ] {
+            let err = Cli::try_parse_from(cmd)
+                .err()
+                .expect("zero threads must be rejected by CLI");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Invalid intra-op thread count 0"),
+                "unexpected CLI error: {msg}"
+            );
+        }
     }
 }

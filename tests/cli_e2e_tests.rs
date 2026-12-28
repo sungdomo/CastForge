@@ -5050,3 +5050,36 @@ module @bad_verify_repro {
     assert!(dump_stderr.contains("//   2. quantize(bits=8)"));
     assert!(!String::from_utf8_lossy(&dump_out.stdout).contains("// Pass pipeline:"));
 }
+
+#[test]
+fn test_cli_codegen_parallel_false_conflicts_with_threads() {
+    let mlir = r#"
+module @thr_conflict {
+  func.func @main(%x: tensor<4x4xf32>, %y: tensor<4x4xf32>) -> tensor<4x4xf32> {
+    %z = stablehlo.add %x, %y : tensor<4x4xf32>
+    func.return %z : tensor<4x4xf32>
+  }
+}
+"#;
+    let out = run_cli(
+        &[
+            "codegen",
+            "-",
+            "-t",
+            "c",
+            "--parallel=false",
+            "--threads",
+            "4",
+        ],
+        Some(mlir),
+    );
+    assert!(
+        !out.status.success(),
+        "codegen --parallel=false --threads 4 must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Conflicting flags"),
+        "expected conflicting flags diagnostic, got: {stderr}"
+    );
+}
