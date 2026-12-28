@@ -1049,6 +1049,122 @@ class CastForgeSdkTests(unittest.TestCase):
                 for got, exp in zip(flat, b_vals, strict=True):
                     self.assertAlmostEqual(got, exp, places=4)
 
+    def test_session_compiled_cache_dir_and_from_lib_without_cc(self) -> None:
+        a_vals = [float(i) for i in range(1, 9)]
+        b_vals = [float(i * 10) for i in range(1, 9)]
+        ref = self.cf.run(TENSOR_4D_MLIR, inputs=[a_vals, b_vals])["outputs"][0]
+
+        a_mv = memoryview(array.array("f", a_vals)).cast("B").cast("f", shape=(1, 2, 2, 2))
+        b_mv = memoryview(array.array("f", b_vals)).cast("B").cast("f", shape=(1, 2, 2, 2))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_dir = Path(tmpdir) / "disk_cache"
+            # Cold run populates cache_dir
+            with self.cf.create_session(
+                TENSOR_4D_MLIR, execution_mode="compiled", cache_dir=cache_dir
+            ) as sess1:
+                outs1 = sess1.run([a_mv, b_mv])
+                flat1 = [float(v) for v in memoryview(outs1[0]).cast("B").cast("f")]
+                for got, exp in zip(flat1, ref, strict=True):
+                    self.assertAlmostEqual(got, exp, places=5)
+
+            cached_sos = list(cache_dir.glob("*.so"))
+            self.assertEqual(len(cached_sos), 1)
+            so_file = cached_sos[0]
+            self.assertTrue(so_file.is_file())
+
+            # Warm run reuses cached `.so` even with `cc` removed from PATH
+            prev_path = os.environ.get("PATH")
+            os.environ["PATH"] = ""
+            try:
+                with self.cf.create_session(
+                    TENSOR_4D_MLIR, execution_mode="compiled", cache_dir=cache_dir
+                ) as sess2:
+                    outs2 = sess2.run([a_mv, b_mv])
+                    flat2 = [float(v) for v in memoryview(outs2[0]).cast("B").cast("f")]
+                    for got, exp in zip(flat2, ref, strict=True):
+                        self.assertAlmostEqual(got, exp, places=5)
+            finally:
+                if prev_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = prev_path
+            self.assertTrue(so_file.is_file())
+
+            # Build AOT `.so` + JSON sidecar using castforge CLI if available, or reuse cached
+            # `.so` with a companion sidecar to test `InferenceSession.from_lib` without `cc`.
+            sidecar_path = Path(f"{so_file}.castforge.json")
+            meta_obj = {
+                "abi_version": 1,
+                "host_triple": _current_test_host_triple(),
+                "function": sess1.function_name,
+                "symbol": sess1.function_name,
+                "lib_sha256": __import__("hashlib").sha256(so_file.read_bytes()).hexdigest(),
+                "inputs": [
+                    {
+                        "name": spec.name,
+                        "shape": list(spec.shape),
+                        "dtype": spec.dtype,
+                        "dtype_code": spec.dtype_code,
+                        "num_elements": spec.num_elements,
+                        "byte_len": spec.byte_len,
+                    }
+                    for spec in sess1.get_inputs()
+                ],
+                "outputs": [
+                    {
+                        "name": spec.name,
+                        "shape": list(spec.shape),
+                        "dtype": spec.dtype,
+                        "dtype_code": spec.dtype_code,
+                        "num_elements": spec.num_elements,
+                        "byte_len": spec.byte_len,
+                    }
+                    for spec in sess1.get_outputs()
+                ],
+            }
+            sidecar_path.write_text(json.dumps(meta_obj), encoding="utf-8")
+
+            prev_path = os.environ.get("PATH")
+            os.environ["PATH"] = ""
+            try:
+                with InferenceSession.from_lib(so_file, client=self.cf) as aot_sess:
+                    self.assertEqual(aot_sess.execution_mode, "compiled")
+                    outs3 = aot_sess.run([a_mv, b_mv])
+                    flat3 = [float(v) for v in memoryview(outs3[0]).cast("B").cast("f")]
+                    for got, exp in zip(flat3, ref, strict=True):
+                        self.assertAlmostEqual(got, exp, places=5)
+            finally:
+                if prev_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = prev_path
+            self.assertTrue(so_file.is_file())
+
+            # Mismatched ABI version fails cleanly before dlopen
+            bad_sidecar = Path(tmpdir) / "bad_abi.json"
+            bad_meta = dict(meta_obj)
+            bad_meta["abi_version"] = 999
+            bad_sidecar.write_text(json.dumps(bad_meta), encoding="utf-8")
+            with self.assertRaises(CastForgeError) as ctx:
+                InferenceSession.from_lib(
+                    Path(tmpdir) / "missing.so", metadata_path=bad_sidecar, client=self.cf
+                )
+            self.assertIn("ABI version", str(ctx.exception))
+
+
+def _current_test_host_triple() -> str:
+    import platform
+
+    machine = platform.machine().lower()
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    sysname = platform.system().lower()
+    if sysname == "linux":
+        return f"{arch}-unknown-linux-gnu"
+    if sysname == "darwin":
+        return f"{arch}-apple-darwin"
+    return f"{arch}-unknown-{sysname}"
+
 
 if __name__ == "__main__":
     unittest.main()

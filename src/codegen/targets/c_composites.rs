@@ -653,6 +653,8 @@ pub struct NativeCompileOptions {
     pub ar: Option<String>,
     /// Output binary format (`shared`, `object`, or `static`).
     pub emit_format: NativeEmitFormat,
+    /// Optional persistent disk cache directory (falls back to `CASTFORGE_CACHE_DIR`).
+    pub cache_dir: Option<std::path::PathBuf>,
 }
 
 /// Resolved compiler and archiver invocation plan produced by [`plan_native_compile`].
@@ -1042,14 +1044,41 @@ pub(crate) fn plan_native_compile(
     })
 }
 
-/// Compiles `module` into a native shared library (`.so`), relocatable object (`.o`), or static
-/// archive (`.a`) byte vector using `config` and cross-compilation `options`.
-pub fn compile_native_artifact(
+fn native_artifact_cache_key(
     module: &Module,
     config: &TargetConfig,
-    options: &NativeCompileOptions,
+    plan: &NativeCompilePlan,
+) -> String {
+    let cc_args = plan.cc_args.join("\0");
+    let link_libs = plan.link_libs.join("\0");
+    let ar = plan.ar.as_deref().unwrap_or("");
+    crate::codegen::compute_artifact_cache_key(
+        "native-c",
+        module,
+        config,
+        &[
+            ("emit_format", plan.emit_format.as_str()),
+            ("cc", &plan.cc),
+            ("cc_args", &cc_args),
+            ("link_libs", &link_libs),
+            ("ar", ar),
+        ],
+    )
+}
+
+fn native_artifact_ext(emit_format: NativeEmitFormat) -> &'static str {
+    match emit_format {
+        NativeEmitFormat::Shared => "so",
+        NativeEmitFormat::Object => "o",
+        NativeEmitFormat::Static => "a",
+    }
+}
+
+fn compile_native_artifact_uncached(
+    module: &Module,
+    config: &TargetConfig,
+    plan: &NativeCompilePlan,
 ) -> Result<Vec<u8>> {
-    let plan = plan_native_compile(config, options, std::env::consts::ARCH)?;
     let c_src = generate_code_with_config(module, CodegenTarget::C, config)?;
     let tmp_dir = create_secure_temp_dir("castforge_shlib")?;
     struct TempDirGuard(std::path::PathBuf);
@@ -1116,9 +1145,61 @@ pub fn compile_native_artifact(
     Ok(bytes)
 }
 
+/// Compiles `module` into a native shared library (`.so`), relocatable object (`.o`), or static
+/// archive (`.a`) byte vector using `config` and cross-compilation `options`.
+///
+/// When `options.cache_dir` or `CASTFORGE_CACHE_DIR` is configured, checks and populates the
+/// content-addressed disk artifact cache so warm hits skip C99 codegen and `cc` invocation.
+pub fn compile_native_artifact(
+    module: &Module,
+    config: &TargetConfig,
+    options: &NativeCompileOptions,
+) -> Result<Vec<u8>> {
+    let plan = plan_native_compile(config, options, std::env::consts::ARCH)?;
+    if let Some(cache_root) = crate::codegen::resolve_cache_dir(options.cache_dir.as_deref()) {
+        let cache = crate::codegen::DiskArtifactCache::new(cache_root);
+        let key = native_artifact_cache_key(module, config, &plan);
+        let ext = native_artifact_ext(plan.emit_format);
+        if let Some(bytes) = cache.get_bytes(&key, ext)? {
+            return Ok(bytes);
+        }
+        let bytes = compile_native_artifact_uncached(module, config, &plan)?;
+        let executable = plan.emit_format == NativeEmitFormat::Shared;
+        let _ = cache.put_atomic(&key, ext, &bytes, executable)?;
+        return Ok(bytes);
+    }
+    compile_native_artifact_uncached(module, config, &plan)
+}
+
 /// Compiles `module` into a native shared library (`.so`) byte vector.
 pub fn compile_shared_lib(module: &Module, config: &TargetConfig) -> Result<Vec<u8>> {
     compile_native_artifact(module, config, &NativeCompileOptions::default())
+}
+
+/// Compiles `module` into a native shared library (`.so`), returning a persistent disk-cached
+/// path when `cache_dir` (or `CASTFORGE_CACHE_DIR`) is configured, or in-memory bytes otherwise.
+pub fn compile_shared_lib_cached(
+    module: &Module,
+    config: &TargetConfig,
+    cache_dir: Option<&Path>,
+) -> Result<crate::codegen::CompiledArtifact> {
+    let options = NativeCompileOptions {
+        cache_dir: cache_dir.map(Path::to_path_buf),
+        ..NativeCompileOptions::default()
+    };
+    let plan = plan_native_compile(config, &options, std::env::consts::ARCH)?;
+    if let Some(cache_root) = crate::codegen::resolve_cache_dir(cache_dir) {
+        let cache = crate::codegen::DiskArtifactCache::new(cache_root);
+        let key = native_artifact_cache_key(module, config, &plan);
+        if let Some(path) = cache.get_path(&key, "so") {
+            return Ok(crate::codegen::CompiledArtifact::CachedPath(path));
+        }
+        let bytes = compile_native_artifact_uncached(module, config, &plan)?;
+        let path = cache.put_atomic(&key, "so", &bytes, true)?;
+        return Ok(crate::codegen::CompiledArtifact::CachedPath(path));
+    }
+    let bytes = compile_native_artifact_uncached(module, config, &plan)?;
+    Ok(crate::codegen::CompiledArtifact::InMemory(bytes))
 }
 
 /// Emits portable C99 source code from a lowered [`LoopModule`].
@@ -1383,6 +1464,7 @@ mod tests {
             cc: Some("clang".to_string()),
             ar: None,
             emit_format: NativeEmitFormat::Object,
+            cache_dir: None,
         };
         let plan = plan_native_compile(&cfg, &opts, "x86_64").expect("clang aarch64 plan");
         assert_eq!(plan.cc, "clang");

@@ -19,9 +19,9 @@ use std::path::Path;
 mod session;
 
 pub use session::{
-    CastForgeDType, CastForgeSession, CastForgeTensor, castforge_free_tensors,
-    castforge_session_create, castforge_session_destroy, castforge_session_metadata,
-    castforge_session_run,
+    CastForgeDType, CastForgeSession, CastForgeTensor, build_artifact_metadata,
+    castforge_free_tensors, castforge_session_create, castforge_session_create_from_lib,
+    castforge_session_destroy, castforge_session_metadata, castforge_session_run,
 };
 
 /// ABI version exported by [`castforge_abi_version`] (matches `CASTFORGE_ABI_VERSION`).
