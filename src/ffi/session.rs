@@ -178,6 +178,7 @@ pub struct CastForgeTensor {
 enum ExecutionMode {
     Interpreter,
     Compiled,
+    Wgpu,
 }
 
 impl ExecutionMode {
@@ -185,6 +186,7 @@ impl ExecutionMode {
         match self {
             Self::Interpreter => "interpreter",
             Self::Compiled => "compiled",
+            Self::Wgpu => "wgpu",
         }
     }
 }
@@ -439,6 +441,7 @@ pub struct CastForgeSession {
     inputs: Vec<SessionTensorSpec>,
     outputs: Vec<SessionTensorSpec>,
     compiled_lib: Option<CompiledNativeLib>,
+    wgpu_executor: Option<crate::codegen::WgpuExecutor>,
 }
 
 impl CastForgeSession {
@@ -499,6 +502,7 @@ impl CastForgeSession {
             inputs,
             outputs,
             compiled_lib: Some(lib),
+            wgpu_executor: None,
         })
     }
 
@@ -926,6 +930,39 @@ unsafe fn session_create_inner(
         None
     };
 
+    let wgpu_executor = if execution_mode == ExecutionMode::Wgpu {
+        for (idx, spec) in inputs.iter().enumerate() {
+            if spec.shape.iter().any(|&d| d < 0) {
+                return Err(format!(
+                    "Wgpu execution mode requires static shapes; input {idx} (`{}`) \
+                     has dynamic shape {:?}",
+                    spec.name, spec.shape
+                ));
+            }
+        }
+        for (idx, spec) in outputs.iter().enumerate() {
+            if spec.shape.iter().any(|&d| d < 0) {
+                return Err(format!(
+                    "Wgpu execution mode requires static shapes; output {idx} (`{}`) \
+                     has dynamic shape {:?}",
+                    spec.name, spec.shape
+                ));
+            }
+        }
+        if outputs.len() != 1 {
+            return Err(format!(
+                "Wgpu execution mode requires exactly 1 function output, got {}",
+                outputs.len()
+            ));
+        }
+        let exec =
+            crate::codegen::WgpuExecutor::compile(&module, &target_cfg, Some(&function_name))
+                .map_err(|e| e.to_string())?;
+        Some(exec)
+    } else {
+        None
+    };
+
     let session = Box::new(CastForgeSession {
         interpreter_state: Some((module, fn_id)),
         function_name,
@@ -933,6 +970,7 @@ unsafe fn session_create_inner(
         inputs,
         outputs,
         compiled_lib,
+        wgpu_executor,
     });
     unsafe {
         *out_session = Box::into_raw(session);
@@ -1135,6 +1173,24 @@ unsafe fn session_run_inner(
             };
             vec![build_owned_tensor(out_bytes, &out_spec.shape, out_dtype)]
         }
+        ExecutionMode::Wgpu => {
+            let executor = sess
+                .wgpu_executor
+                .as_ref()
+                .ok_or_else(|| "Wgpu compute executor is not initialized".to_string())?;
+            let out_spec = sess
+                .outputs
+                .first()
+                .ok_or_else(|| "Wgpu session has no output specification".to_string())?;
+            let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
+            let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
+            for (bytes, _, dtype) in &validated_inputs {
+                f32_inputs.push(bytes_to_f32_vec(bytes, *dtype)?);
+            }
+            let out_f32 = executor.execute(&f32_inputs).map_err(|e| e.to_string())?;
+            let out_bytes = f32_slice_to_bytes(&out_f32, out_dtype)?;
+            vec![build_owned_tensor(out_bytes, &out_spec.shape, out_dtype)]
+        }
     };
 
     let out_count = owned_outputs.len();
@@ -1171,9 +1227,11 @@ fn parse_session_config(
         Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "" | "interpreter" | "eval" | "reference" => ExecutionMode::Interpreter,
             "compiled" | "native" | "jit" => ExecutionMode::Compiled,
+            "wgpu" | "wgsl" => ExecutionMode::Wgpu,
             other => {
                 return Err(format!(
-                    "Unknown execution_mode `{other}` (expected: `interpreter` or `compiled`)"
+                    "Unknown execution_mode `{other}` \
+                     (expected: `interpreter`, `compiled`, or `wgpu`)"
                 ));
             }
         },

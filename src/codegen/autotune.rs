@@ -140,6 +140,9 @@ impl AutotuneCandidate {
         if cfg.simd_isa != SimdIsa::Scalar {
             flags.push(format!("--simd-isa {}", cfg.simd_isa.as_str()));
         }
+        if cfg.wgsl_workgroup_size != 64 {
+            flags.push(format!("--workgroup-size {}", cfg.wgsl_workgroup_size));
+        }
         flags.join(" ")
     }
 }
@@ -1517,6 +1520,20 @@ pub fn compile_jit_benchmark(
         bail!("Invalid rtol `{}`: must be finite and >= 0", options.rtol);
     }
 
+    match target {
+        CodegenTarget::Rust | CodegenTarget::C => {}
+        CodegenTarget::Wgsl => {
+            bail!(
+                "WGSL benchmarks execute via `jit_execute_and_benchmark_with_options`, not \
+                 `compile_jit_benchmark`"
+            );
+        }
+        CodegenTarget::Cuda | CodegenTarget::Msl | CodegenTarget::Hip | CodegenTarget::OpenCl => {
+            return Err(crate::codegen::wgpu_runtime::emit_only_gpu_target_error(
+                target.as_str(),
+            ));
+        }
+    }
     let funcs = module.functions();
     let fn_op_id = match options.func {
         Some(id) => {
@@ -1895,8 +1912,115 @@ pub fn jit_execute_and_benchmark_with_options(
     config: &TargetConfig,
     options: &JitBenchmarkOptions,
 ) -> Result<JitBenchmarkResult> {
-    let compiled = compile_jit_benchmark(module, target, config, options)?;
-    execute_compiled_jit_benchmark(module, compiled)
+    match target {
+        CodegenTarget::Rust | CodegenTarget::C => {
+            let compiled = compile_jit_benchmark(module, target, config, options)?;
+            execute_compiled_jit_benchmark(module, compiled)
+        }
+        CodegenTarget::Wgsl => benchmark_wgsl_jit_result(module, config, options),
+        CodegenTarget::Cuda | CodegenTarget::Msl | CodegenTarget::Hip | CodegenTarget::OpenCl => {
+            Err(crate::codegen::wgpu_runtime::emit_only_gpu_target_error(
+                target.as_str(),
+            ))
+        }
+    }
+}
+
+fn benchmark_wgsl_jit_result(
+    module: &Module,
+    config: &TargetConfig,
+    options: &JitBenchmarkOptions,
+) -> Result<JitBenchmarkResult> {
+    if options.iterations == 0 {
+        bail!("Invalid iterations `0`: must be >= 1");
+    }
+    if options.repetitions == 0 {
+        bail!("Invalid repetitions `0`: must be >= 1");
+    }
+    if let Some(min_time) = options.min_time_secs {
+        if !min_time.is_finite() || min_time <= 0.0 || min_time > MAX_BENCH_MIN_TIME_SECS {
+            bail!(
+                "Invalid min_time `{min_time}`: must be finite, > 0, and <= \
+                 {MAX_BENCH_MIN_TIME_SECS}"
+            );
+        }
+        let total = min_time * (options.repetitions as f64);
+        if !total.is_finite() || total > MAX_BENCH_TOTAL_SECS {
+            bail!(
+                "Invalid min_time `{min_time}` with repetitions `{}`: \
+                 total duration exceeds {MAX_BENCH_TOTAL_SECS}s",
+                options.repetitions
+            );
+        }
+    }
+    if !options.atol.is_finite() || options.atol < 0.0 {
+        bail!("Invalid atol `{}`: must be finite and >= 0", options.atol);
+    }
+    if !options.rtol.is_finite() || options.rtol < 0.0 {
+        bail!("Invalid rtol `{}`: must be finite and >= 0", options.rtol);
+    }
+
+    let funcs = module.functions();
+    let fn_op_id = match options.func {
+        Some(id) => {
+            if !funcs.contains(&id) {
+                bail!("Target function OpId not found in module for WGSL execution");
+            }
+            id
+        }
+        None => *funcs
+            .first()
+            .ok_or_else(|| anyhow!("Module contains no functions for WGSL execution"))?,
+    };
+    let fn_name = module.ops[fn_op_id]
+        .attributes
+        .get("sym_name")
+        .and_then(|a| a.as_str())
+        .unwrap_or("forward")
+        .to_string();
+    let eval_inputs = match &options.inputs {
+        Some(custom) => custom.clone(),
+        None => generate_synthetic_inputs(module, Some(fn_op_id))?,
+    };
+    let min_time_ns = options.min_time_secs.map(|s| s * 1e9_f64).unwrap_or(0.0);
+    if !min_time_ns.is_finite() {
+        bail!("Invalid min_time: nanosecond conversion overflowed");
+    }
+
+    let (rep_samples, outputs) = crate::codegen::wgpu_runtime::benchmark_wgsl_module(
+        module,
+        config,
+        Some(&fn_name),
+        &eval_inputs,
+        options.warmup,
+        options.iterations,
+        options.repetitions,
+        min_time_ns,
+    )?;
+
+    let mut result = build_benchmark_result_from_samples(
+        fn_name,
+        &rep_samples,
+        outputs,
+        options.atol,
+        options.rtol,
+    );
+    result.target = CodegenTarget::Wgsl;
+    if !options.skip_verify {
+        let ref_outputs_all = evaluate_function(module, fn_op_id, &eval_inputs)?;
+        let report = compare_output_tensors_with_tol(
+            &ref_outputs_all,
+            std::slice::from_ref(&result.outputs),
+            options.atol,
+            options.rtol,
+        )?;
+        result.numerics_verified = report.passed;
+        result.max_abs_diff = report.max_abs_diff;
+        result.max_rel_diff = report.max_rel_diff;
+        result.worst_mismatch = report.worst_mismatch;
+        result.failure_detail = (!report.passed).then(|| report.format_failure());
+    }
+    Ok(result)
 }
 
 /// Builds a [`JitBenchmarkResult`] from externally measured per-repetition nanosecond sample
@@ -2443,14 +2567,37 @@ pub fn autotune_module_jit_with_options(
     roofline: &HardwareRoofline,
     options: &JitAutotuneOptions<'_>,
 ) -> Result<AutotuneReport> {
-    if !matches!(options.target, CodegenTarget::Rust | CodegenTarget::C) {
-        bail!("Native CPU JIT execution supports Rust and C99 targets");
+    match options.target {
+        CodegenTarget::Rust | CodegenTarget::C | CodegenTarget::Wgsl => {}
+        CodegenTarget::Cuda | CodegenTarget::Msl | CodegenTarget::Hip | CodegenTarget::OpenCl => {
+            return Err(crate::codegen::wgpu_runtime::emit_only_gpu_target_error(
+                options.target.as_str(),
+            ));
+        }
     }
     let bench_opts = JitBenchmarkOptions {
         warmup: 3,
         iterations: 15,
         ..JitBenchmarkOptions::default()
     };
+    if options.target == CodegenTarget::Wgsl {
+        let mut wgsl_opts = options.clone();
+        wgsl_opts.jobs = 1;
+        return autotune_module_jit_with_phases(
+            module,
+            roofline,
+            &wgsl_opts,
+            |_cfg| Ok(()),
+            |cfg, ()| {
+                jit_execute_and_benchmark_with_options(
+                    module,
+                    CodegenTarget::Wgsl,
+                    cfg,
+                    &bench_opts,
+                )
+            },
+        );
+    }
     autotune_module_jit_with_phases(
         module,
         roofline,
@@ -2549,6 +2696,53 @@ where
     record_measurement(db, ctx, config, outcome)
 }
 
+fn build_wgsl_autotune_report(
+    module: &Module,
+    roofline: &HardwareRoofline,
+    base_cost: &crate::codegen::ModuleCostReport,
+) -> AutotuneReport {
+    let (max_m, max_n, max_k) = dominant_gemm_dims(module);
+    let baseline_cfg = TargetConfig::default();
+    let baseline_cand = score_candidate(
+        &baseline_cfg,
+        &base_cost.total_flops,
+        &base_cost.total_memory_traffic_bytes,
+        (max_m, max_n, max_k),
+        roofline,
+        None,
+    );
+    let baseline_ns = baseline_cand.estimated_latency_ns.max(1e-6);
+
+    let wg_sizes: [u32; 5] = [64, 32, 128, 256, 16];
+    let mut candidates = Vec::with_capacity(wg_sizes.len());
+    for wg in wg_sizes {
+        let cfg = TargetConfig {
+            wgsl_workgroup_size: wg,
+            ..TargetConfig::default()
+        };
+        let mut cand = score_candidate(
+            &cfg,
+            &base_cost.total_flops,
+            &base_cost.total_memory_traffic_bytes,
+            (max_m, max_n, max_k),
+            roofline,
+            Some(baseline_ns),
+        );
+        cand.label = format!("wgsl_workgroup_size={wg}");
+        candidates.push(cand);
+    }
+
+    let total_evaluated = candidates.len();
+    let best = candidates.first().cloned().unwrap_or(baseline_cand);
+    AutotuneReport {
+        roofline: *roofline,
+        baseline_latency_ns: baseline_ns,
+        best,
+        candidates,
+        total_evaluated,
+    }
+}
+
 #[cfg(test)]
 fn measure_or_load_cached<F>(
     db: &mut TuningDatabase,
@@ -2607,9 +2801,13 @@ where
         cache_compile_failures: options.cache_compile_failures,
     };
 
-    let mut report = autotune_module_with_search_space(module, roofline, search_space);
     let base_cost = analyze_module_cost_with_roofline(module, roofline);
     let flops = base_cost.total_flops.max(1) as f64;
+    let mut report = if options.target == CodegenTarget::Wgsl {
+        build_wgsl_autotune_report(module, roofline, &base_cost)
+    } else {
+        autotune_module_with_search_space(module, roofline, search_space)
+    };
 
     let baseline_cfg = TargetConfig::default();
     let (base_status, base_min_ns) =

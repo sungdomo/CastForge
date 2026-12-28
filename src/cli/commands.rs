@@ -381,6 +381,7 @@ pub fn run() -> Result<()> {
             weights,
             func,
             artifact,
+            target,
             inputs: raw_inputs,
             input_files,
             bisect,
@@ -399,6 +400,25 @@ pub fn run() -> Result<()> {
             if let Some(n) = threads {
                 validate_thread_count(n)?;
             }
+            let run_target = match target.as_deref() {
+                None => None,
+                Some(raw) => match parse_codegen_target_strict(raw)? {
+                    CodegenTarget::Wgsl => Some(CodegenTarget::Wgsl),
+                    other @ (CodegenTarget::Cuda
+                    | CodegenTarget::Msl
+                    | CodegenTarget::Hip
+                    | CodegenTarget::OpenCl) => {
+                        return Err(crate::codegen::emit_only_gpu_target_error(other.as_str()));
+                    }
+                    other @ (CodegenTarget::Rust | CodegenTarget::C) => {
+                        anyhow::bail!(
+                            "`castforge run --target` supports `wgsl` for GPU execution; \
+                             use `castforge bench -t {}` to run compiled CPU targets",
+                            other.as_str()
+                        );
+                    }
+                },
+            };
             let enable_profile = profile_ops || trace_out.is_some();
             if let Some(artifact_path) = artifact.as_ref() {
                 if input.is_some()
@@ -408,10 +428,12 @@ pub fn run() -> Result<()> {
                     || weights.is_some()
                     || split_input_file.is_some()
                     || enable_profile
+                    || run_target.is_some()
                 {
                     anyhow::bail!(
                         "--artifact cannot be combined with input MLIR, --func, --passes, \
-                         --bisect, --weights, --split-input-file, --profile-ops, or --trace-out"
+                         --bisect, --weights, --target, --split-input-file, --profile-ops, or \
+                         --trace-out"
                     );
                 }
                 let session =
@@ -438,6 +460,7 @@ pub fn run() -> Result<()> {
                 passes: passes.as_deref(),
                 weights: weights.as_ref(),
                 func: func.as_deref(),
+                target: run_target,
                 raw_inputs: raw_inputs.as_deref(),
                 input_files: &input_files,
                 bisect,
@@ -1038,9 +1061,10 @@ pub fn run() -> Result<()> {
             let tgt = match parse_codegen_target_strict(&target)? {
                 CodegenTarget::Rust => CodegenTarget::Rust,
                 CodegenTarget::C => CodegenTarget::C,
-                other => anyhow::bail!(
-                    "Native CPU JIT benchmarking supports `rust` or `c` targets (got `{other:?}`)"
-                ),
+                CodegenTarget::Wgsl => CodegenTarget::Wgsl,
+                other => {
+                    return Err(crate::codegen::emit_only_gpu_target_error(other.as_str()));
+                }
             };
             let mut cfg = match &arch {
                 Some(a) => {
@@ -1204,10 +1228,10 @@ pub fn run() -> Result<()> {
                 match parse_codegen_target_strict(raw_target)? {
                     CodegenTarget::Rust => Some(CodegenTarget::Rust),
                     CodegenTarget::C => Some(CodegenTarget::C),
-                    other => anyhow::bail!(
-                        "Native CPU JIT autotuning supports `rust` or `c` targets \
-                         (got `{other:?}`)"
-                    ),
+                    CodegenTarget::Wgsl => Some(CodegenTarget::Wgsl),
+                    other => {
+                        return Err(crate::codegen::emit_only_gpu_target_error(other.as_str()));
+                    }
                 }
             } else {
                 None
@@ -3610,6 +3634,7 @@ struct RunExecConfig<'a> {
     passes: Option<&'a str>,
     weights: Option<&'a PathBuf>,
     func: Option<&'a str>,
+    target: Option<CodegenTarget>,
     raw_inputs: Option<&'a str>,
     input_files: &'a [PathBuf],
     bisect: bool,
@@ -3633,6 +3658,75 @@ fn execute_run_module(
     load_optional_weights(module, cfg.weights, false)?;
     let fn_id = resolve_target_func(module, cfg.func)?;
     let inputs = resolve_eval_inputs(module, Some(fn_id), cfg.raw_inputs, cfg.input_files)?;
+    if cfg.target == Some(CodegenTarget::Wgsl) {
+        let baseline = evaluate_function(module, fn_id, &inputs)?;
+        if let Some(spec) = cfg.passes {
+            let registry = PassRegistry::with_builtin_passes();
+            let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
+            if cfg.bisect {
+                run_pipeline_with_bisect_func(
+                    &registry,
+                    &mut pm,
+                    module,
+                    cfg.func,
+                    Some((&inputs, &baseline)),
+                    cfg.atol_val,
+                    cfg.rtol_val,
+                    false,
+                    cfg.bisect_cmd,
+                    true,
+                )?;
+            } else {
+                pm.run(module)?;
+            }
+        }
+        let target_fn_id = resolve_target_func(module, cfg.func)?;
+        let fn_name = module.ops[target_fn_id]
+            .attributes
+            .get("sym_name")
+            .and_then(|a| a.as_str());
+        let wgsl_out = crate::codegen::execute_wgsl_module(
+            module,
+            &TargetConfig::default(),
+            fn_name,
+            &inputs,
+        )?;
+        let wgsl_outputs = vec![wgsl_out];
+        let rep =
+            compare_output_tensors_with_tol(&baseline, &wgsl_outputs, cfg.atol_val, cfg.rtol_val)?;
+        let chunk_out = if cfg.json {
+            let payload = serde_json::json!({
+                "target": "wgsl",
+                "passed": rep.passed,
+                "max_abs_diff": rep.max_abs_diff,
+                "max_rel_diff": rep.max_rel_diff,
+                "tolerance": rep.tolerance,
+                "atol": rep.atol,
+                "rtol": rep.rtol,
+                "outputs": wgsl_outputs,
+            });
+            RunChunkOutput::Json(payload)
+        } else {
+            let s = format!(
+                "Target: wgsl\n\
+                 Numerical verification: {} (max_abs_diff = {:.6e}, \
+                 max_rel_diff = {:.6e}, atol = {:.2e}, rtol = {:.2e})\n\
+                 Outputs: {wgsl_outputs:?}\n",
+                if rep.passed { "PASSED" } else { "FAILED" },
+                rep.max_abs_diff,
+                rep.max_rel_diff,
+                rep.atol,
+                rep.rtol
+            );
+            RunChunkOutput::Text(s)
+        };
+        let failure = if rep.passed {
+            None
+        } else {
+            Some(rep.format_failure())
+        };
+        return Ok((chunk_out, failure));
+    }
     if let Some(spec) = cfg.passes {
         let baseline = evaluate_function(module, fn_id, &inputs)?;
         let registry = PassRegistry::with_builtin_passes();

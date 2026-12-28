@@ -1,0 +1,709 @@
+//! Portable WebGPU (`wgpu`) compute execution runtime for emitted WGSL shaders.
+//!
+//! Enabled via the optional `gpu-wgpu` Cargo feature (`--features gpu-wgpu`). When compiled
+//! without `gpu-wgpu`, every entry point returns a clear, non-panicking error instructing the
+//! user to rebuild with `--features gpu-wgpu`.
+
+use crate::codegen::WgslKernelDispatchPlan;
+use anyhow::{Result, bail};
+
+/// Clear diagnostic message returned when an emit-only GPU target is passed to an execution path.
+pub fn emit_only_gpu_target_error(target_name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "GPU target `{target_name}` is emit-only and has no host execution runtime; \
+         use `wgsl` (with `--features gpu-wgpu`) for portable GPU execution"
+    )
+}
+
+/// Adapter compute limits validated against a [`WgslKernelDispatchPlan`] before allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WgpuDispatchLimits {
+    /// Maximum number of storage buffers allowed in a single compute shader stage.
+    pub max_storage_buffers_per_shader_stage: u32,
+    /// Maximum size in bytes of a single storage buffer binding.
+    pub max_storage_buffer_binding_size: u64,
+    /// Maximum size in bytes of any allocated GPU buffer.
+    pub max_buffer_size: u64,
+    /// Maximum `@workgroup_size(X)` X-dimension.
+    pub max_compute_workgroup_size_x: u32,
+    /// Maximum total invocations per compute workgroup.
+    pub max_compute_invocations_per_workgroup: u32,
+    /// Maximum workgroups dispatched along a single dimension.
+    pub max_compute_workgroups_per_dimension: u32,
+}
+
+/// Validates a [`WgslKernelDispatchPlan`] against adapter [`WgpuDispatchLimits`], failing fast
+/// with an actionable error message if any binding, buffer size, workgroup size, or dispatch
+/// extent exceeds the adapter's limits.
+pub fn validate_dispatch_plan_limits(
+    plan: &WgslKernelDispatchPlan,
+    limits: &WgpuDispatchLimits,
+) -> Result<()> {
+    let binding_count = u32::try_from(plan.bindings.len()).map_err(|_| {
+        anyhow::anyhow!(
+            "WGSL kernel `{}` storage binding count {} overflows u32",
+            plan.kernel_name,
+            plan.bindings.len()
+        )
+    })?;
+    if binding_count > limits.max_storage_buffers_per_shader_stage {
+        bail!(
+            "WGSL kernel `{}` requires {binding_count} storage buffer bindings, exceeding \
+             adapter limit max_storage_buffers_per_shader_stage ({})",
+            plan.kernel_name,
+            limits.max_storage_buffers_per_shader_stage
+        );
+    }
+
+    for b in &plan.bindings {
+        if b.byte_size > limits.max_buffer_size {
+            bail!(
+                "WGSL kernel `{}` buffer `{}` ({} bytes) exceeds adapter limit \
+                 max_buffer_size ({} bytes)",
+                plan.kernel_name,
+                b.name,
+                b.byte_size,
+                limits.max_buffer_size
+            );
+        }
+        if b.byte_size > limits.max_storage_buffer_binding_size {
+            bail!(
+                "WGSL kernel `{}` storage binding `{}` ({} bytes) exceeds adapter limit \
+                 max_storage_buffer_binding_size ({} bytes)",
+                plan.kernel_name,
+                b.name,
+                b.byte_size,
+                limits.max_storage_buffer_binding_size
+            );
+        }
+    }
+
+    if plan.workgroup_size > limits.max_compute_workgroup_size_x {
+        bail!(
+            "WGSL kernel `{}` workgroup_size {} exceeds adapter limit \
+             max_compute_workgroup_size_x ({})",
+            plan.kernel_name,
+            plan.workgroup_size,
+            limits.max_compute_workgroup_size_x
+        );
+    }
+    if plan.workgroup_size > limits.max_compute_invocations_per_workgroup {
+        bail!(
+            "WGSL kernel `{}` workgroup_size {} exceeds adapter limit \
+             max_compute_invocations_per_workgroup ({})",
+            plan.kernel_name,
+            plan.workgroup_size,
+            limits.max_compute_invocations_per_workgroup
+        );
+    }
+
+    for stage in &plan.stages {
+        if stage.workgroups_x > limits.max_compute_workgroups_per_dimension {
+            bail!(
+                "WGSL stage `{}` dispatches {} workgroups (extent={}, workgroup_size={}), \
+                 exceeding adapter limit max_compute_workgroups_per_dimension ({})",
+                stage.entry_point,
+                stage.workgroups_x,
+                stage.extent,
+                plan.workgroup_size,
+                limits.max_compute_workgroups_per_dimension
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "gpu-wgpu")]
+mod imp {
+    use super::{WgpuDispatchLimits, validate_dispatch_plan_limits};
+    use crate::codegen::{
+        TargetConfig, WgslBindingKind, WgslKernelDispatchPlan, WgslStorageType,
+        emit_wgsl_module_with_metadata, sanitize_ident,
+    };
+    use crate::ir::Module;
+    use anyhow::{Context, Result, anyhow, bail};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    /// Compiled, reusable `wgpu` compute pipeline and storage buffers for a WGSL kernel.
+    pub struct WgpuExecutor {
+        adapter_name: String,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        plan: WgslKernelDispatchPlan,
+        pipelines: Vec<wgpu::ComputePipeline>,
+        empty_bind_groups: Vec<wgpu::BindGroup>,
+        bind_group: wgpu::BindGroup,
+        input_buffers: Vec<(usize, WgslStorageType, usize, wgpu::Buffer)>,
+        workspace_buffers: Vec<wgpu::Buffer>,
+        output_buffer: wgpu::Buffer,
+        output_byte_size: u64,
+    }
+
+    impl WgpuExecutor {
+        /// Lowers `module` to WGSL, validates adapter limits, and compiles compute pipelines once.
+        pub fn compile(
+            module: &Module,
+            config: &TargetConfig,
+            func_name: Option<&str>,
+        ) -> Result<Self> {
+            let compiled = emit_wgsl_module_with_metadata(module, config)?;
+            if compiled.kernels.is_empty() {
+                bail!("Module emitted no WGSL kernels for wgpu execution");
+            }
+            let plan = select_kernel_plan(&compiled.kernels, func_name)?.clone();
+            if plan.stages.is_empty() {
+                bail!(
+                    "WGSL kernel `{}` has no compute stages to dispatch",
+                    plan.kernel_name
+                );
+            }
+
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+
+            let adapter = request_best_adapter(&instance)?;
+            let adapter_info = adapter.get_info();
+            let adapter_name = format!("{} ({:?})", adapter_info.name, adapter_info.backend);
+            let adapter_limits = adapter.limits();
+
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("castforge_wgpu_device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: adapter_limits,
+                    memory_hints: wgpu::MemoryHints::Performance,
+                    trace: wgpu::Trace::Off,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    ..wgpu::DeviceDescriptor::default()
+                }))
+                .map_err(|e| anyhow!("Failed to create wgpu device on `{adapter_name}`: {e}"))?;
+
+            let limits = device.limits();
+            let dispatch_limits = WgpuDispatchLimits {
+                max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage,
+                max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+                max_buffer_size: limits.max_buffer_size,
+                max_compute_workgroup_size_x: limits.max_compute_workgroup_size_x,
+                max_compute_invocations_per_workgroup: limits.max_compute_invocations_per_workgroup,
+                max_compute_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
+            };
+            validate_dispatch_plan_limits(&plan, &dispatch_limits)?;
+
+            let shader = create_validated_shader(&device, &compiled.shader_source)?;
+
+            let layout_entries: Vec<wgpu::BindGroupLayoutEntry> = plan
+                .bindings
+                .iter()
+                .map(|b| wgpu::BindGroupLayoutEntry {
+                    binding: b.binding,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage {
+                            read_only: b.read_only,
+                        },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                })
+                .collect();
+
+            let bind_group_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("castforge_wgsl_bgl"),
+                    entries: &layout_entries,
+                });
+
+            let mut empty_bgls = Vec::with_capacity(plan.group as usize);
+            let mut empty_bind_groups = Vec::with_capacity(plan.group as usize);
+            for g in 0..plan.group {
+                let empty_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("castforge_wgsl_empty_bgl"),
+                    entries: &[],
+                });
+                let empty_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("castforge_wgsl_empty_bg"),
+                    layout: &empty_bgl,
+                    entries: &[],
+                });
+                let _ = g;
+                empty_bgls.push(empty_bgl);
+                empty_bind_groups.push(empty_bg);
+            }
+
+            let mut all_bgls: Vec<Option<&wgpu::BindGroupLayout>> =
+                empty_bgls.iter().map(Some).collect();
+            all_bgls.push(Some(&bind_group_layout));
+
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("castforge_wgsl_pipeline_layout"),
+                bind_group_layouts: &all_bgls,
+                immediate_size: 0,
+            });
+
+            let mut pipelines = Vec::with_capacity(plan.stages.len());
+            for stage in &plan.stages {
+                let pipeline = create_validated_pipeline(
+                    &device,
+                    &pipeline_layout,
+                    &shader,
+                    &stage.entry_point,
+                )?;
+                pipelines.push(pipeline);
+            }
+
+            let mut input_buffers = Vec::new();
+            let mut workspace_buffers = Vec::new();
+            let mut output_buffer_opt: Option<(wgpu::Buffer, u64)> = None;
+            let mut binding_refs: Vec<(u32, wgpu::Buffer)> =
+                Vec::with_capacity(plan.bindings.len());
+
+            for b in &plan.bindings {
+                let usage = match b.kind {
+                    WgslBindingKind::Input { .. } => {
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+                    }
+                    WgslBindingKind::Arena | WgslBindingKind::Workspace => {
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+                    }
+                    WgslBindingKind::Output => {
+                        wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_SRC
+                            | wgpu::BufferUsages::COPY_DST
+                    }
+                };
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&b.name),
+                    size: b.byte_size,
+                    usage,
+                    mapped_at_creation: false,
+                });
+                binding_refs.push((b.binding, buf));
+            }
+
+            let bind_group_entries: Vec<wgpu::BindGroupEntry<'_>> = binding_refs
+                .iter()
+                .map(|(binding, buf)| wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: buf.as_entire_binding(),
+                })
+                .collect();
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("castforge_wgsl_bg"),
+                layout: &bind_group_layout,
+                entries: &bind_group_entries,
+            });
+
+            for (desc, (_, buf)) in plan.bindings.iter().zip(binding_refs) {
+                match desc.kind {
+                    WgslBindingKind::Input { param_index } => {
+                        input_buffers.push((param_index, desc.storage_type, desc.elem_count, buf));
+                    }
+                    WgslBindingKind::Arena | WgslBindingKind::Workspace => {
+                        workspace_buffers.push(buf);
+                    }
+                    WgslBindingKind::Output => {
+                        output_buffer_opt = Some((buf, desc.byte_size));
+                    }
+                }
+            }
+
+            let (output_buffer, output_byte_size) = output_buffer_opt.ok_or_else(|| {
+                anyhow!(
+                    "WGSL kernel `{}` dispatch plan has no output buffer binding",
+                    plan.kernel_name
+                )
+            })?;
+
+            Ok(Self {
+                adapter_name,
+                device,
+                queue,
+                plan,
+                pipelines,
+                empty_bind_groups,
+                bind_group,
+                input_buffers,
+                workspace_buffers,
+                output_buffer,
+                output_byte_size,
+            })
+        }
+
+        /// Returns the compiled WGSL kernel dispatch plan.
+        pub fn plan(&self) -> &WgslKernelDispatchPlan {
+            &self.plan
+        }
+
+        /// Returns the human-readable name and backend of the active `wgpu` adapter.
+        pub fn adapter_name(&self) -> &str {
+            &self.adapter_name
+        }
+
+        /// Uploads `inputs`, dispatches all ordered WGSL compute stages, synchronizes completion,
+        /// and reads back the output tensor.
+        pub fn execute(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>> {
+            if inputs.len() != self.input_buffers.len() {
+                bail!(
+                    "WGSL kernel `{}` expects {} input tensor(s), got {}",
+                    self.plan.kernel_name,
+                    self.input_buffers.len(),
+                    inputs.len()
+                );
+            }
+
+            for (param_index, storage_type, expected_elems, buf) in &self.input_buffers {
+                let vals = inputs.get(*param_index).ok_or_else(|| {
+                    anyhow!(
+                        "Missing input tensor at parameter index {param_index} for WGSL \
+                         kernel `{}`",
+                        self.plan.kernel_name
+                    )
+                })?;
+                if vals.len() != *expected_elems {
+                    bail!(
+                        "WGSL kernel `{}` input[{param_index}] element count mismatch: \
+                         expected {expected_elems}, got {}",
+                        self.plan.kernel_name,
+                        vals.len()
+                    );
+                }
+                let bytes = encode_f32_to_storage_bytes(vals, *storage_type);
+                self.queue.write_buffer(buf, 0, &bytes);
+            }
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("castforge_wgsl_encoder"),
+                });
+
+            for ws_buf in &self.workspace_buffers {
+                encoder.clear_buffer(ws_buf, 0, None);
+            }
+            encoder.clear_buffer(&self.output_buffer, 0, None);
+
+            for (stage, pipeline) in self.plan.stages.iter().zip(self.pipelines.iter()) {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(&stage.entry_point),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                for (g_idx, empty_bg) in self.empty_bind_groups.iter().enumerate() {
+                    let g = u32::try_from(g_idx).map_err(|_| anyhow!("Bind group overflow"))?;
+                    pass.set_bind_group(g, empty_bg, &[]);
+                }
+                pass.set_bind_group(self.plan.group, &self.bind_group, &[]);
+                pass.dispatch_workgroups(stage.workgroups_x, 1, 1);
+            }
+
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("castforge_wgsl_readback"),
+                size: self.output_byte_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(
+                &self.output_buffer,
+                0,
+                &staging,
+                0,
+                self.output_byte_size,
+            );
+
+            self.queue.submit(std::iter::once(encoder.finish()));
+
+            let slice = staging.slice(..);
+            let (tx, rx) = mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| anyhow!("wgpu device poll failed: {e}"))?;
+            rx.recv()
+                .context("wgpu readback channel closed unexpectedly")?
+                .map_err(|e| anyhow!("wgpu staging buffer map_async failed: {e}"))?;
+
+            let output = {
+                let mapped = slice
+                    .get_mapped_range()
+                    .map_err(|e| anyhow!("wgpu staging buffer get_mapped_range failed: {e}"))?;
+                decode_storage_bytes_to_f32(
+                    &mapped,
+                    self.plan.output_elems,
+                    self.plan.output_storage_type,
+                )?
+            };
+            staging.unmap();
+            drop(staging);
+
+            Ok(output)
+        }
+    }
+
+    fn select_kernel_plan<'a>(
+        kernels: &'a [WgslKernelDispatchPlan],
+        func_name: Option<&str>,
+    ) -> Result<&'a WgslKernelDispatchPlan> {
+        if let Some(name) = func_name {
+            let sanitized = sanitize_ident(name);
+            if let Some(found) = kernels.iter().find(|k| k.kernel_name == sanitized) {
+                return Ok(found);
+            }
+            if kernels.len() == 1 {
+                return Ok(&kernels[0]);
+            }
+            bail!(
+                "Function `@{name}` not found in emitted WGSL kernels ({:?})",
+                kernels.iter().map(|k| &k.kernel_name).collect::<Vec<_>>()
+            );
+        }
+        kernels
+            .first()
+            .ok_or_else(|| anyhow!("No WGSL kernels available for execution"))
+    }
+
+    fn request_best_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter> {
+        let primary = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..wgpu::RequestAdapterOptions::default()
+        }));
+        if let Ok(adapter) = primary {
+            return Ok(adapter);
+        }
+
+        let fallback = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            ..wgpu::RequestAdapterOptions::default()
+        }));
+        match fallback {
+            Ok(adapter) => Ok(adapter),
+            Err(err) => bail!(
+                "No compatible GPU or software Vulkan adapter found for wgpu WGSL execution \
+                 ({err}). On headless Linux hosts, install a software Vulkan driver such as \
+                 Mesa Lavapipe (`mesa-vulkan-drivers`)."
+            ),
+        }
+    }
+
+    fn create_validated_shader(device: &wgpu::Device, source: &str) -> Result<wgpu::ShaderModule> {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("castforge_wgsl_shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(source)),
+        });
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            bail!("WGSL shader validation failed in wgpu: {err}");
+        }
+        Ok(shader)
+    }
+
+    fn create_validated_pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        shader: &wgpu::ShaderModule,
+        entry_point: &str,
+    ) -> Result<wgpu::ComputePipeline> {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry_point),
+            layout: Some(layout),
+            module: shader,
+            entry_point: Some(entry_point),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            bail!("wgpu compute pipeline creation failed for `{entry_point}`: {err}");
+        }
+        Ok(pipeline)
+    }
+
+    fn encode_f32_to_storage_bytes(vals: &[f32], storage_type: WgslStorageType) -> Vec<u8> {
+        if vals.is_empty() {
+            return vec![0u8; 4];
+        }
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        match storage_type {
+            WgslStorageType::F32 => {
+                for &v in vals {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            WgslStorageType::I32 => {
+                for &v in vals {
+                    bytes.extend_from_slice(&(v.round() as i32).to_le_bytes());
+                }
+            }
+            WgslStorageType::U32 => {
+                for &v in vals {
+                    bytes.extend_from_slice(&(v.round().max(0.0) as u32).to_le_bytes());
+                }
+            }
+        }
+        bytes
+    }
+
+    fn decode_storage_bytes_to_f32(
+        bytes: &[u8],
+        elem_count: usize,
+        storage_type: WgslStorageType,
+    ) -> Result<Vec<f32>> {
+        if elem_count == 0 {
+            return Ok(Vec::new());
+        }
+        let needed = elem_count
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("Output element count {elem_count} overflows byte size"))?;
+        if bytes.len() < needed {
+            bail!(
+                "wgpu readback buffer too small: expected at least {needed} bytes, got {}",
+                bytes.len()
+            );
+        }
+        let mut out = Vec::with_capacity(elem_count);
+        for &arr in bytes[..needed].as_chunks::<4>().0 {
+            let val = match storage_type {
+                WgslStorageType::F32 => f32::from_le_bytes(arr),
+                WgslStorageType::I32 => i32::from_le_bytes(arr) as f32,
+                WgslStorageType::U32 => u32::from_le_bytes(arr) as f32,
+            };
+            out.push(val);
+        }
+        Ok(out)
+    }
+
+    /// Compiles and executes `module` once on a `wgpu` adapter and returns the output tensor.
+    pub fn execute_wgsl_module(
+        module: &Module,
+        config: &TargetConfig,
+        func_name: Option<&str>,
+        inputs: &[Vec<f32>],
+    ) -> Result<Vec<f32>> {
+        let executor = WgpuExecutor::compile(module, config, func_name)?;
+        executor.execute(inputs)
+    }
+
+    /// Compiles `module` once on a `wgpu` adapter, runs warmup and timed repetitions, and returns
+    /// `(per_repetition_latency_ns, last_output_tensor)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn benchmark_wgsl_module(
+        module: &Module,
+        config: &TargetConfig,
+        func_name: Option<&str>,
+        inputs: &[Vec<f32>],
+        warmup: usize,
+        iterations: usize,
+        repetitions: usize,
+        min_time_ns: f64,
+    ) -> Result<(Vec<Vec<f64>>, Vec<f32>)> {
+        let executor = WgpuExecutor::compile(module, config, func_name)?;
+        let reps = repetitions.max(1);
+        let min_iters = iterations.max(1);
+
+        for _ in 0..warmup {
+            let _ = executor.execute(inputs)?;
+        }
+
+        let mut rep_samples = Vec::with_capacity(reps);
+        let mut last_output = Vec::new();
+        for _ in 0..reps {
+            let mut samples = Vec::with_capacity(min_iters);
+            let mut rep_elapsed_ns = 0.0_f64;
+            loop {
+                let start = Instant::now();
+                last_output = executor.execute(inputs)?;
+                let elapsed_ns = start.elapsed().as_nanos() as f64;
+                samples.push(elapsed_ns);
+                rep_elapsed_ns += elapsed_ns;
+                if samples.len() >= min_iters && rep_elapsed_ns >= min_time_ns {
+                    break;
+                }
+            }
+            rep_samples.push(samples);
+        }
+
+        Ok((rep_samples, last_output))
+    }
+}
+
+#[cfg(not(feature = "gpu-wgpu"))]
+mod imp {
+    use crate::codegen::{TargetConfig, WgslKernelDispatchPlan};
+    use crate::ir::Module;
+    use anyhow::{Result, bail};
+
+    fn missing_feature_error() -> anyhow::Error {
+        anyhow::anyhow!(
+            "WGSL GPU execution requires the `gpu-wgpu` Cargo feature; \
+             rebuild CastForge with `--features gpu-wgpu`"
+        )
+    }
+
+    /// Stub `wgpu` compute executor when built without the `gpu-wgpu` feature.
+    pub struct WgpuExecutor {
+        _private: (),
+    }
+
+    impl WgpuExecutor {
+        /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+        pub fn compile(
+            _module: &Module,
+            _config: &TargetConfig,
+            _func_name: Option<&str>,
+        ) -> Result<Self> {
+            Err(missing_feature_error())
+        }
+
+        /// Unreachable stub; compiling without `gpu-wgpu` always fails in [`Self::compile`].
+        pub fn plan(&self) -> &WgslKernelDispatchPlan {
+            unreachable!("WgpuExecutor cannot be constructed without the `gpu-wgpu` feature")
+        }
+
+        /// Unreachable stub; compiling without `gpu-wgpu` always fails in [`Self::compile`].
+        pub fn adapter_name(&self) -> &str {
+            "unavailable"
+        }
+
+        /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+        pub fn execute(&self, _inputs: &[Vec<f32>]) -> Result<Vec<f32>> {
+            Err(missing_feature_error())
+        }
+    }
+
+    /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+    pub fn execute_wgsl_module(
+        _module: &Module,
+        _config: &TargetConfig,
+        _func_name: Option<&str>,
+        _inputs: &[Vec<f32>],
+    ) -> Result<Vec<f32>> {
+        bail!("{}", missing_feature_error())
+    }
+
+    /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+    #[allow(clippy::too_many_arguments)]
+    pub fn benchmark_wgsl_module(
+        _module: &Module,
+        _config: &TargetConfig,
+        _func_name: Option<&str>,
+        _inputs: &[Vec<f32>],
+        _warmup: usize,
+        _iterations: usize,
+        _repetitions: usize,
+        _min_time_ns: f64,
+    ) -> Result<(Vec<Vec<f64>>, Vec<f32>)> {
+        bail!("{}", missing_feature_error())
+    }
+}
+
+pub use imp::{WgpuExecutor, benchmark_wgsl_module, execute_wgsl_module};

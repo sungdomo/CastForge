@@ -23,6 +23,8 @@ pub use gpu_c::{
 pub use rust::{emit_rust_from_loop_ir, emit_rust_module, emit_rust_module_with_config};
 pub(crate) use rust_composites::emit_rust_from_loop_ir_with_threshold;
 pub use wgsl::{
-    emit_wgsl_from_loop_ir, emit_wgsl_from_loop_ir_with_workgroup, emit_wgsl_module,
-    emit_wgsl_module_with_config,
+    WgslBindingDesc, WgslBindingKind, WgslCompiledModule, WgslKernelDispatchPlan,
+    WgslStageDispatch, WgslStorageType, emit_wgsl_from_loop_ir,
+    emit_wgsl_from_loop_ir_with_workgroup, emit_wgsl_module, emit_wgsl_module_with_config,
+    emit_wgsl_module_with_metadata, emit_wgsl_with_metadata_from_loop_ir,
 };

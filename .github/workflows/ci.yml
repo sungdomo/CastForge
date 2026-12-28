@@ -35,6 +35,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Install Mesa Lavapipe Vulkan software adapter
+        run: >-
+          sudo apt-get update &&
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
       - name: Run workspace, trace HTML/JS, C99, and Python SDK checks
         run: >-
           ./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python
@@ -126,6 +130,10 @@ jobs:
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-llvm-cov
+      - name: Install Mesa Lavapipe Vulkan software adapter
+        run: >-
+          sudo apt-get update &&
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
       - name: Run instrumented workspace tests
         run: cargo llvm-cov --no-report --workspace --all-features --locked
       - name: Export LCOV and check coverage threshold

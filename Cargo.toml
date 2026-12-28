@@ -55,6 +55,7 @@ harness = false
 default = ["cli"]
 cli = ["dep:clap", "dep:getrandom"]
 serving = ["dep:castforge-serving"]
+gpu-wgpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
 castforge-ir = { version = "1.0.0", path = "crates/castforge-ir" }
@@ -67,7 +68,13 @@ toml = "1.2"
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"], optional = true }
 getrandom = { version = "0.2", optional = true }
+pollster = { version = "1.0.3", optional = true }
 strsim = "0.11"
+wgpu = { version = "31.0.1", default-features = false, features = [
+    "std",
+    "wgsl",
+    "vulkan",
+], optional = true }
 zmij = "1.0"
 
 [profile.release]

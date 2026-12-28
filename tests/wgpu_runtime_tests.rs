@@ -1,0 +1,635 @@
+//! Tests for WGSL dispatch metadata export, limit validation, emit-only GPU diagnostics,
+//! and end-to-end `wgpu` execution across library APIs, `CastForgeSession` FFI, and CLI.
+
+use castforge::codegen::{
+    CodegenTarget, HardwareRoofline, JitAutotuneOptions, TargetConfig, WgpuDispatchLimits,
+    WgslBindingKind, WgslStorageType, autotune_module_jit_with_options,
+    emit_wgsl_module_with_metadata, jit_execute_and_benchmark, validate_dispatch_plan_limits,
+};
+use castforge::ir::parse_mlir;
+
+const SINGLE_STAGE_ADD_MLIR: &str = r#"
+module @single_stage_add {
+  func.func @forward(%a: tensor<8xf32>, %b: tensor<8xf32>) -> tensor<8xf32> {
+    %c = stablehlo.add %a, %b : tensor<8xf32>
+    func.return %c : tensor<8xf32>
+  }
+}
+"#;
+
+const MULTI_STAGE_ARENA_MLIR: &str = r#"
+module @multi_stage_arena {
+  func.func @forward(%x: tensor<4x4xf32>, %w: tensor<4x4xf32>, %b: tensor<4x4xf32>)
+      -> tensor<4x4xf32> {
+    %mm = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    %sum = stablehlo.add %mm, %b : tensor<4x4xf32>
+    %zero = stablehlo.constant dense<0.0> : tensor<4x4xf32>
+    %relu = stablehlo.maximum %sum, %zero : tensor<4x4xf32>
+    %scaled = stablehlo.multiply %relu, %b : tensor<4x4xf32>
+    func.return %scaled : tensor<4x4xf32>
+  }
+}
+"#;
+
+const I32_ADD_MLIR: &str = r#"
+module @i32_add {
+  func.func @forward(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> {
+    %c = stablehlo.add %a, %b : tensor<4xi32>
+    func.return %c : tensor<4xi32>
+  }
+}
+"#;
+
+#[test]
+fn test_wgsl_metadata_single_stage_and_i32() {
+    let module = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse single-stage MLIR");
+    let cfg = TargetConfig {
+        wgsl_workgroup_size: 32,
+        ..TargetConfig::default()
+    };
+    let compiled = emit_wgsl_module_with_metadata(&module, &cfg).expect("emit WGSL metadata");
+    assert_eq!(compiled.kernels.len(), 1);
+    let plan = &compiled.kernels[0];
+    assert_eq!(plan.kernel_name, "forward");
+    assert_eq!(plan.workgroup_size, 32);
+    assert_eq!(plan.arena_elems, 0);
+    assert!(plan.non_arena_workspaces.is_empty());
+    assert_eq!(plan.output_elems, 8);
+    assert_eq!(plan.output_storage_type, WgslStorageType::F32);
+    assert_eq!(plan.bindings.len(), 3);
+    assert_eq!(plan.bindings[0].binding, 0);
+    assert_eq!(
+        plan.bindings[0].kind,
+        WgslBindingKind::Input { param_index: 0 }
+    );
+    assert!(plan.bindings[0].read_only);
+    assert_eq!(plan.bindings[1].binding, 1);
+    assert_eq!(
+        plan.bindings[1].kind,
+        WgslBindingKind::Input { param_index: 1 }
+    );
+    assert_eq!(plan.bindings[2].binding, 2);
+    assert_eq!(plan.bindings[2].kind, WgslBindingKind::Output);
+    assert!(!plan.bindings[2].read_only);
+    assert_eq!(plan.stages.len(), 1);
+    assert_eq!(plan.stages[0].entry_point, "forward_wgsl");
+    assert_eq!(plan.stages[0].workgroups_x, 1);
+    assert!(compiled.shader_source.contains("fn forward_wgsl("));
+
+    let i32_mod = parse_mlir(I32_ADD_MLIR).expect("parse i32 MLIR");
+    let i32_compiled =
+        emit_wgsl_module_with_metadata(&i32_mod, &TargetConfig::default()).expect("emit i32 WGSL");
+    let i32_plan = &i32_compiled.kernels[0];
+    assert_eq!(i32_plan.output_storage_type, WgslStorageType::I32);
+    assert!(
+        i32_plan
+            .bindings
+            .iter()
+            .all(|b| b.storage_type == WgslStorageType::I32)
+    );
+}
+
+#[test]
+fn test_wgsl_metadata_multi_stage_with_arena() {
+    let module = parse_mlir(MULTI_STAGE_ARENA_MLIR).expect("parse multi-stage MLIR");
+    let compiled = emit_wgsl_module_with_metadata(&module, &TargetConfig::default())
+        .expect("emit multi-stage WGSL");
+    assert_eq!(compiled.kernels.len(), 1);
+    let plan = &compiled.kernels[0];
+    assert!(
+        plan.arena_elems > 0 || !plan.non_arena_workspaces.is_empty(),
+        "expected workspace or cf_arena allocation for multi-stage module"
+    );
+    assert!(
+        plan.stages.len() >= 2,
+        "expected multiple compute stages, got {}",
+        plan.stages.len()
+    );
+    for stage in &plan.stages {
+        assert!(
+            compiled
+                .shader_source
+                .contains(&format!("fn {}(", stage.entry_point)),
+            "missing emitted entry point `{}`",
+            stage.entry_point
+        );
+        assert!(stage.extent >= 1);
+        assert!(stage.workgroups_x >= 1);
+    }
+}
+
+#[test]
+fn test_wgsl_dispatch_plan_limit_validation() {
+    let module = parse_mlir(MULTI_STAGE_ARENA_MLIR).expect("parse multi-stage MLIR");
+    let compiled =
+        emit_wgsl_module_with_metadata(&module, &TargetConfig::default()).expect("emit WGSL");
+    let plan = &compiled.kernels[0];
+
+    let generous = WgpuDispatchLimits {
+        max_storage_buffers_per_shader_stage: 16,
+        max_storage_buffer_binding_size: 1 << 20,
+        max_buffer_size: 1 << 20,
+        max_compute_workgroup_size_x: 256,
+        max_compute_invocations_per_workgroup: 256,
+        max_compute_workgroups_per_dimension: 65535,
+    };
+    validate_dispatch_plan_limits(plan, &generous).expect("generous limits should pass");
+
+    let low_bindings = WgpuDispatchLimits {
+        max_storage_buffers_per_shader_stage: 2,
+        ..generous
+    };
+    let err = validate_dispatch_plan_limits(plan, &low_bindings)
+        .expect_err("should fail on binding count limit");
+    assert!(
+        err.to_string()
+            .contains("max_storage_buffers_per_shader_stage")
+    );
+
+    let low_buf_size = WgpuDispatchLimits {
+        max_storage_buffer_binding_size: 4,
+        ..generous
+    };
+    let err = validate_dispatch_plan_limits(plan, &low_buf_size)
+        .expect_err("should fail on storage binding size limit");
+    assert!(err.to_string().contains("max_storage_buffer_binding_size"));
+
+    let low_wg = WgpuDispatchLimits {
+        max_compute_workgroup_size_x: 16,
+        ..generous
+    };
+    let err = validate_dispatch_plan_limits(plan, &low_wg)
+        .expect_err("should fail on workgroup size limit");
+    assert!(err.to_string().contains("max_compute_workgroup_size_x"));
+}
+
+#[test]
+fn test_emit_only_gpu_targets_return_clear_diagnostic() {
+    let module = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse MLIR");
+    let roofline = HardwareRoofline::default();
+    for target in [
+        CodegenTarget::Cuda,
+        CodegenTarget::Msl,
+        CodegenTarget::Hip,
+        CodegenTarget::OpenCl,
+    ] {
+        let bench_err = jit_execute_and_benchmark(&module, target, &TargetConfig::default(), 1, 1)
+            .expect_err("emit-only GPU target should fail in bench");
+        let bench_msg = bench_err.to_string();
+        assert!(bench_msg.contains("emit-only"), "got: {bench_msg}");
+        assert!(bench_msg.contains("wgsl"), "got: {bench_msg}");
+
+        let tune_err = autotune_module_jit_with_options(
+            &module,
+            &roofline,
+            &JitAutotuneOptions {
+                top_k_empirically: 1,
+                allow_analytical_fallback: false,
+                target,
+                tuning_db_path: None,
+                cache_compile_failures: false,
+                ..JitAutotuneOptions::default()
+            },
+        )
+        .expect_err("emit-only GPU target should fail in autotune");
+        let tune_msg = tune_err.to_string();
+        assert!(tune_msg.contains("emit-only"), "got: {tune_msg}");
+        assert!(tune_msg.contains("wgsl"), "got: {tune_msg}");
+    }
+}
+
+#[cfg(not(feature = "gpu-wgpu"))]
+#[test]
+fn test_wgsl_execution_without_feature_returns_actionable_error() {
+    use castforge::codegen::execute_wgsl_module;
+    use castforge::ffi::{CastForgeSession, castforge_free_string, castforge_session_create};
+    use std::ffi::{CStr, CString};
+
+    let module = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse MLIR");
+    let err = execute_wgsl_module(
+        &module,
+        &TargetConfig::default(),
+        Some("forward"),
+        &[vec![1.0; 8], vec![2.0; 8]],
+    )
+    .expect_err("should require gpu-wgpu feature");
+    assert!(
+        err.to_string().contains("--features gpu-wgpu"),
+        "unexpected error: {err}"
+    );
+
+    let mlir_c = CString::new(SINGLE_STAGE_ADD_MLIR).expect("CString");
+    let cfg_c = CString::new(r#"{"execution_mode":"wgpu"}"#).expect("CString");
+    let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+    let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc = unsafe {
+        castforge_session_create(
+            mlir_c.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            cfg_c.as_ptr(),
+            &raw mut sess,
+            &raw mut err_ptr,
+        )
+    };
+    assert_ne!(rc, 0);
+    assert!(sess.is_null());
+    assert!(!err_ptr.is_null());
+    let msg = unsafe { CStr::from_ptr(err_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { castforge_free_string(err_ptr) };
+    assert!(
+        msg.contains("--features gpu-wgpu"),
+        "unexpected FFI error: {msg}"
+    );
+}
+
+#[cfg(feature = "gpu-wgpu")]
+mod gpu_tests {
+    use super::*;
+    use castforge::codegen::{
+        AutotuneCandidateStatus, JitBenchmarkOptions, WgpuExecutor,
+        compare_output_tensors_with_tol, evaluate_function, generate_synthetic_inputs,
+        jit_execute_and_benchmark_with_options,
+    };
+    use castforge::ffi::{
+        CastForgeDType, CastForgeSession, CastForgeTensor, castforge_free_string,
+        castforge_free_tensors, castforge_session_create, castforge_session_destroy,
+        castforge_session_metadata, castforge_session_run,
+    };
+    use std::ffi::{CStr, CString};
+
+    fn run_session_f32_case(mlir: &str, input_sets: &[Vec<(Vec<i64>, Vec<f32>)>]) {
+        let module = parse_mlir(mlir).expect("parse MLIR");
+        let fn_id = module.functions()[0];
+
+        let mlir_c = CString::new(mlir).expect("CString");
+        let cfg_c = CString::new(r#"{"execution_mode":"wgpu"}"#).expect("CString");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+
+        let rc = unsafe {
+            castforge_session_create(
+                mlir_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg_c.as_ptr(),
+                &raw mut sess,
+                &raw mut err_ptr,
+            )
+        };
+        if rc != 0 {
+            let msg = if err_ptr.is_null() {
+                "unknown error".to_string()
+            } else {
+                let s = unsafe { CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { castforge_free_string(err_ptr) };
+                s
+            };
+            panic!("castforge_session_create(wgpu) failed: {msg}");
+        }
+        assert!(!sess.is_null());
+
+        let mut meta_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let meta_rc =
+            unsafe { castforge_session_metadata(sess, &raw mut meta_ptr, &raw mut err_ptr) };
+        assert_eq!(meta_rc, 0);
+        let meta_str = unsafe { CStr::from_ptr(meta_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { castforge_free_string(meta_ptr) };
+        let meta_json: serde_json::Value =
+            serde_json::from_str(&meta_str).expect("parse session metadata JSON");
+        assert_eq!(meta_json["execution_mode"], "wgpu");
+
+        for inputs in input_sets {
+            let ref_inputs: Vec<Vec<f32>> = inputs.iter().map(|(_, v)| v.clone()).collect();
+            let expected = evaluate_function(&module, fn_id, &ref_inputs).expect("CPU eval");
+
+            let mut byte_bufs: Vec<Vec<u8>> = inputs
+                .iter()
+                .map(|(_, vals)| vals.iter().flat_map(|v| v.to_le_bytes()).collect())
+                .collect();
+            let mut shapes: Vec<Vec<i64>> = inputs.iter().map(|(s, _)| s.clone()).collect();
+            let tensors: Vec<CastForgeTensor> = byte_bufs
+                .iter_mut()
+                .zip(shapes.iter_mut())
+                .map(|(bytes, shape)| CastForgeTensor {
+                    data: bytes.as_mut_ptr(),
+                    byte_len: bytes.len(),
+                    shape: shape.as_mut_ptr(),
+                    rank: shape.len(),
+                    dtype: CastForgeDType::F32 as i32,
+                })
+                .collect();
+
+            let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+            let mut out_num: usize = 0;
+            let run_rc = unsafe {
+                castforge_session_run(
+                    sess,
+                    tensors.as_ptr(),
+                    tensors.len(),
+                    &raw mut out_ptr,
+                    &raw mut out_num,
+                    &raw mut err_ptr,
+                )
+            };
+            assert_eq!(run_rc, 0, "castforge_session_run failed");
+            assert_eq!(out_num, 1);
+            assert!(!out_ptr.is_null());
+
+            let out_tensor = unsafe { &*out_ptr };
+            let out_bytes =
+                unsafe { std::slice::from_raw_parts(out_tensor.data, out_tensor.byte_len) };
+            let actual: Vec<f32> = out_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect();
+            unsafe { castforge_free_tensors(out_ptr, out_num) };
+
+            let rep = compare_output_tensors_with_tol(&expected, &[actual], 1e-4, 1e-4)
+                .expect("compare outputs");
+            assert!(
+                rep.passed,
+                "session output mismatch: {}",
+                rep.format_failure()
+            );
+        }
+
+        unsafe { castforge_session_destroy(sess) };
+    }
+
+    #[test]
+    fn test_wgpu_executor_single_stage_multi_stage_and_i32() {
+        let add_mod = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse add MLIR");
+        let add_exec = WgpuExecutor::compile(&add_mod, &TargetConfig::default(), Some("forward"))
+            .expect("compile add");
+        let a = vec![1.0, 2.0, 3.0, 4.0, -1.5, 0.25, 10.0, 0.0];
+        let b = vec![0.5, -2.0, 1.0, 2.0, 1.5, 0.75, -3.0, 42.0];
+        let out = add_exec
+            .execute(&[a.clone(), b.clone()])
+            .expect("execute add");
+        let expected =
+            evaluate_function(&add_mod, add_mod.functions()[0], &[a, b]).expect("CPU eval");
+        let rep = compare_output_tensors_with_tol(&expected, &[out], 1e-5, 1e-5).expect("cmp");
+        assert!(rep.passed, "{}", rep.format_failure());
+
+        let i32_mod = parse_mlir(I32_ADD_MLIR).expect("parse i32 MLIR");
+        let i32_exec = WgpuExecutor::compile(&i32_mod, &TargetConfig::default(), Some("forward"))
+            .expect("compile i32 add");
+        let i32_out = i32_exec
+            .execute(&[vec![1.0, -5.0, 10.0, 100.0], vec![2.0, 8.0, -3.0, 23.0]])
+            .expect("execute i32 add");
+        assert_eq!(i32_out, vec![3.0, 3.0, 7.0, 123.0]);
+
+        let arena_mod = parse_mlir(MULTI_STAGE_ARENA_MLIR).expect("parse arena MLIR");
+        let arena_exec =
+            WgpuExecutor::compile(&arena_mod, &TargetConfig::default(), Some("forward"))
+                .expect("compile multi-stage arena");
+        let synth = generate_synthetic_inputs(&arena_mod, Some(arena_mod.functions()[0]))
+            .expect("synthetic inputs");
+        let arena_out = arena_exec.execute(&synth).expect("execute multi-stage");
+        let arena_expected =
+            evaluate_function(&arena_mod, arena_mod.functions()[0], &synth).expect("CPU eval");
+        let arena_rep = compare_output_tensors_with_tol(&arena_expected, &[arena_out], 1e-4, 1e-4)
+            .expect("cmp");
+        assert!(arena_rep.passed, "{}", arena_rep.format_failure());
+    }
+
+    #[test]
+    fn test_wgpu_bench_and_autotune_with_tuning_db() {
+        let module = parse_mlir(MULTI_STAGE_ARENA_MLIR).expect("parse MLIR");
+        let bench = jit_execute_and_benchmark_with_options(
+            &module,
+            CodegenTarget::Wgsl,
+            &TargetConfig::default(),
+            &JitBenchmarkOptions {
+                warmup: 1,
+                iterations: 3,
+                repetitions: 1,
+                ..JitBenchmarkOptions::default()
+            },
+        )
+        .expect("WGSL bench should succeed");
+        assert_eq!(bench.target, CodegenTarget::Wgsl);
+        assert!(bench.numerics_verified);
+        assert!(bench.min_latency_ns > 0.0);
+
+        let db_path =
+            std::env::temp_dir().join(format!("castforge_wgsl_tune_{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        let report = autotune_module_jit_with_options(
+            &module,
+            &HardwareRoofline::default(),
+            &JitAutotuneOptions {
+                top_k_empirically: 2,
+                allow_analytical_fallback: false,
+                target: CodegenTarget::Wgsl,
+                tuning_db_path: Some(&db_path),
+                cache_compile_failures: false,
+                ..JitAutotuneOptions::default()
+            },
+        )
+        .expect("WGSL autotune should succeed");
+        assert_eq!(report.best.status, AutotuneCandidateStatus::JitVerified);
+        assert!(db_path.exists(), "expected JSONL tuning DB to be written");
+        let db_text = std::fs::read_to_string(&db_path).expect("read tuning DB");
+        assert!(db_text.contains("\"Wgsl\""));
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn test_wgpu_session_single_and_multi_stage_repeated_runs() {
+        run_session_f32_case(
+            SINGLE_STAGE_ADD_MLIR,
+            &[
+                vec![
+                    (vec![8], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+                    (vec![8], vec![8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]),
+                ],
+                vec![
+                    (vec![8], vec![-1.0, 0.5, 2.5, -3.0, 4.0, 0.0, 1.25, -0.75]),
+                    (vec![8], vec![2.0, 1.5, -0.5, 3.0, -4.0, 9.0, 0.75, 0.75]),
+                ],
+            ],
+        );
+
+        run_session_f32_case(
+            MULTI_STAGE_ARENA_MLIR,
+            &[
+                vec![
+                    (vec![4, 4], (0..16).map(|i| (i as f32) * 0.1).collect()),
+                    (
+                        vec![4, 4],
+                        (0..16).map(|i| ((i % 5) as f32) * 0.2).collect(),
+                    ),
+                    (vec![4, 4], vec![0.5; 16]),
+                ],
+                vec![
+                    (
+                        vec![4, 4],
+                        (0..16).map(|i| -0.5 + (i as f32) * 0.15).collect(),
+                    ),
+                    (
+                        vec![4, 4],
+                        (0..16).map(|i| 0.3 - ((i % 4) as f32) * 0.1).collect(),
+                    ),
+                    (vec![4, 4], vec![-0.25; 16]),
+                ],
+            ],
+        );
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_cli_wgsl_run_bench_and_autotune() {
+        use std::process::Command;
+
+        let bin = env!("CARGO_BIN_EXE_castforge");
+        let model_path =
+            std::env::temp_dir().join(format!("castforge_wgsl_cli_{}.mlir", std::process::id()));
+        std::fs::write(&model_path, MULTI_STAGE_ARENA_MLIR).expect("write temp MLIR");
+
+        let run_out = Command::new(bin)
+            .args([
+                "run",
+                model_path.to_str().expect("path"),
+                "--target",
+                "wgsl",
+                "--json",
+            ])
+            .output()
+            .expect("run castforge run --target wgsl");
+        assert!(
+            run_out.status.success(),
+            "castforge run failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let run_json: serde_json::Value =
+            serde_json::from_slice(&run_out.stdout).expect("parse run JSON");
+        assert_eq!(run_json["target"], "wgsl");
+        assert_eq!(run_json["passed"], true);
+
+        let bench_out = Command::new(bin)
+            .args([
+                "bench",
+                model_path.to_str().expect("path"),
+                "-t",
+                "wgsl",
+                "--warmup",
+                "1",
+                "--iters",
+                "2",
+                "--json",
+            ])
+            .output()
+            .expect("run castforge bench -t wgsl");
+        assert!(
+            bench_out.status.success(),
+            "castforge bench failed: {}",
+            String::from_utf8_lossy(&bench_out.stderr)
+        );
+        let bench_json: serde_json::Value =
+            serde_json::from_slice(&bench_out.stdout).expect("parse bench JSON");
+        assert_eq!(bench_json["numerics_verified"], true);
+
+        let tune_out = Command::new(bin)
+            .args([
+                "autotune",
+                model_path.to_str().expect("path"),
+                "--bench-jit",
+                "-t",
+                "wgsl",
+                "--top-k",
+                "2",
+                "--json",
+            ])
+            .output()
+            .expect("run castforge autotune --bench-jit -t wgsl");
+        assert!(
+            tune_out.status.success(),
+            "castforge autotune failed: {}",
+            String::from_utf8_lossy(&tune_out.stderr)
+        );
+        let tune_json: serde_json::Value =
+            serde_json::from_slice(&tune_out.stdout).expect("parse autotune JSON");
+        assert_eq!(tune_json["best"]["status"]["kind"], "jit_verified");
+
+        let cuda_err = Command::new(bin)
+            .args([
+                "run",
+                model_path.to_str().expect("path"),
+                "--target",
+                "cuda",
+            ])
+            .output()
+            .expect("run castforge run --target cuda");
+        assert!(!cuda_err.status.success());
+        let stderr = String::from_utf8_lossy(&cuda_err.stderr);
+        assert!(stderr.contains("emit-only"), "got: {stderr}");
+        assert!(stderr.contains("wgsl"), "got: {stderr}");
+
+        let _ = std::fs::remove_file(&model_path);
+    }
+
+    #[test]
+    fn test_wgpu_fast_dense_f32_hex_const_execution_on_lavapipe() {
+        use castforge::ir::{DType, Dim, TensorEntry, TensorType};
+
+        let mlir = r#"
+module @wgpu_fast_hex_const {
+  func.func @forward(%x: tensor<72xf32>) -> tensor<72xf32> {
+    %k = stablehlo.constant dense_resource<wk> : tensor<72xf32>
+    %y = stablehlo.add %x, %k : tensor<72xf32>
+    func.return %y : tensor<72xf32>
+  }
+}
+"#;
+        let mut vals: Vec<f32> = vec![
+            0.0_f32,
+            -0.0_f32,
+            1.0_f32,
+            -1.0_f32,
+            0.5_f32,
+            -0.25_f32,
+            1e-20_f32,
+            -1e-20_f32,
+            std::f32::consts::PI,
+            -std::f32::consts::E,
+        ];
+        while vals.len() < 72 {
+            let i = vals.len() as f32;
+            vals.push((i * 0.271_f32).cos() * 3.5_f32);
+        }
+        let inputs: Vec<Vec<f32>> = vec![(0..72).map(|i| (i as f32) * 0.125 - 2.0).collect()];
+        let expected: Vec<f32> = inputs[0]
+            .iter()
+            .zip(vals.iter())
+            .map(|(a, b)| a + b)
+            .collect();
+
+        let mut module = parse_mlir(mlir).expect("parse wgpu_fast_hex_const");
+        let ty = TensorType::new(vec![Dim::Static(72)], DType::F32);
+        module
+            .tensor_store
+            .insert(TensorEntry::from_f32("wk", ty, vals));
+
+        let cfg = TargetConfig::default();
+        let exec = WgpuExecutor::compile(&module, &cfg, Some("forward")).expect("compile wgpu");
+        let got = exec.execute(&inputs).expect("execute wgpu");
+        assert_eq!(got.len(), expected.len());
+        for (idx, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+            let diff = (g - e).abs();
+            assert!(diff < 1e-5, "idx={idx}: got={g} expected={e} diff={diff}");
+        }
+    }
+}
