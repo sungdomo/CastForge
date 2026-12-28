@@ -408,6 +408,7 @@ pub fn build_translator_chain_with_input(
                     cc,
                     ar,
                     emit_format,
+                    cache_dir: None,
                 };
                 chain.push(Box::new(SharedLibTranslator { config, options }));
                 last_out = "bytes";

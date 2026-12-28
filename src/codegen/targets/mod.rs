@@ -10,8 +10,8 @@ pub mod wgsl;
 
 pub use c::{
     CHeaderTranslator, NativeCompileOptions, NativeEmitFormat, SharedLibTranslator,
-    compile_native_artifact, compile_shared_lib, emit_c_from_loop_ir, emit_c_header, emit_c_module,
-    emit_c_module_with_config,
+    compile_native_artifact, compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir,
+    emit_c_header, emit_c_module, emit_c_module_with_config,
 };
 pub use gpu_c::{
     emit_cuda_from_loop_ir, emit_cuda_module_with_config, emit_hip_from_loop_ir,

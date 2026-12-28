@@ -336,6 +336,11 @@ pub enum Commands {
         #[arg(long = "func")]
         func: Option<String>,
 
+        /// Precompiled native `.so` artifact (with `.castforge.json` sidecar) to execute without
+        /// MLIR parsing or a host C compiler
+        #[arg(long = "artifact")]
+        artifact: Option<PathBuf>,
+
         /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
         /// overriding synthetic inputs
         #[arg(long = "inputs")]
@@ -738,6 +743,16 @@ pub enum Commands {
         /// Optional output file path (defaults to stdout)
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
+
+        /// Persistent disk cache directory for compiled benchmark binaries (overrides
+        /// `CASTFORGE_CACHE_DIR`)
+        #[arg(long = "cache-dir")]
+        cache_dir: Option<PathBuf>,
+
+        /// Precompiled native `.so` artifact (with `.castforge.json` sidecar) to benchmark
+        /// without MLIR parsing or a host compiler
+        #[arg(long = "artifact")]
+        artifact: Option<PathBuf>,
     },
 
     /// Analyze FLOPs, memory bandwidth traffic, arithmetic intensity, and Roofline bottlenecks

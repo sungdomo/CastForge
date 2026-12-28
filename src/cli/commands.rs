@@ -380,6 +380,7 @@ pub fn run() -> Result<()> {
             passes,
             weights,
             func,
+            artifact,
             inputs: raw_inputs,
             input_files,
             bisect,
@@ -399,6 +400,38 @@ pub fn run() -> Result<()> {
                 validate_thread_count(n)?;
             }
             let enable_profile = profile_ops || trace_out.is_some();
+            if let Some(artifact_path) = artifact.as_ref() {
+                if input.is_some()
+                    || func.is_some()
+                    || passes.is_some()
+                    || bisect
+                    || weights.is_some()
+                    || split_input_file.is_some()
+                    || enable_profile
+                {
+                    anyhow::bail!(
+                        "--artifact cannot be combined with input MLIR, --func, --passes, \
+                         --bisect, --weights, --split-input-file, --profile-ops, or --trace-out"
+                    );
+                }
+                let session =
+                    crate::ffi::CastForgeSession::from_precompiled_lib(artifact_path, None)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let resolved_inputs =
+                    resolve_aot_inputs(&session, raw_inputs.as_deref(), &input_files)?;
+                let out_vals = session
+                    .run_f32(&resolved_inputs)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let outputs_vec = vec![out_vals];
+                let text = if json {
+                    let payload = serde_json::json!({ "outputs": outputs_vec });
+                    format!("{}\n", serde_json::to_string_pretty(&payload)?)
+                } else {
+                    format!("Outputs: {outputs_vec:?}\n")
+                };
+                write_text_output(output.as_ref(), &text)?;
+                return Ok(());
+            }
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
             let raw_bytes = read_input_bytes(input.as_ref())?;
             let run_cfg = RunExecConfig {
@@ -840,9 +873,30 @@ pub fn run() -> Result<()> {
                         cc,
                         ar,
                         emit_format: parsed_format,
+                        cache_dir: None,
                     };
                     let bytes = compile_native_artifact(&module, &cfg, &native_opts)?;
                     write_binary_output(output.as_ref(), &bytes)?;
+                    if parsed_format == NativeEmitFormat::Shared
+                        && let Some(out_path) = output.as_ref()
+                    {
+                        let sidecar_path = crate::codegen::sidecar_path_for_lib(out_path);
+                        match crate::ffi::build_artifact_metadata(
+                            &module,
+                            None,
+                            native_opts.target_triple.as_deref(),
+                        ) {
+                            Ok(mut meta) => {
+                                meta.lib_sha256 = crate::codegen::sha256_hex(&bytes);
+                                let meta_json =
+                                    format!("{}\n", serde_json::to_string_pretty(&meta)?);
+                                fs::write(&sidecar_path, meta_json)?;
+                            }
+                            Err(_) => {
+                                let _ = fs::remove_file(&sidecar_path);
+                            }
+                        }
+                    }
                 }
                 _ => {
                     let tgt = match parse_codegen_target_strict(&target) {
@@ -902,6 +956,8 @@ pub fn run() -> Result<()> {
             profile_ops,
             trace_out,
             output,
+            cache_dir,
+            artifact,
         } => {
             if json && csv {
                 anyhow::bail!("Conflicting flags: specify either --json or --csv, not both");
@@ -928,6 +984,47 @@ pub fn run() -> Result<()> {
             }
             let enable_profile = profile_ops || trace_out.is_some();
             let (atol_val, rtol_val) = resolve_tolerances(Some(tolerance), atol, rtol)?;
+            if let Some(artifact_path) = artifact.as_ref() {
+                if input.is_some()
+                    || func.is_some()
+                    || passes.is_some()
+                    || weights.is_some()
+                    || arch.is_some()
+                    || autotune
+                    || tuning_records.is_some()
+                    || enable_profile
+                    || cache_dir.is_some()
+                {
+                    anyhow::bail!(
+                        "--artifact cannot be combined with input MLIR, --func, --passes, \
+                         --weights, --arch, --autotune, --tuning-records, --profile-ops, \
+                         --trace-out, or --cache-dir"
+                    );
+                }
+                if let Some(n) = threads {
+                    validate_thread_count(n)?;
+                }
+                let bench = benchmark_precompiled_artifact(
+                    artifact_path,
+                    raw_inputs.as_deref(),
+                    &input_files,
+                    warmup,
+                    iters,
+                    min_time,
+                    repetitions,
+                    atol_val,
+                    rtol_val,
+                )?;
+                let text = if json {
+                    format!("{}\n", serde_json::to_string_pretty(&bench)?)
+                } else if csv {
+                    format_bench_csv(&bench)
+                } else {
+                    format_bench_human(&bench, warmup)
+                };
+                write_text_output(output.as_ref(), &text)?;
+                return Ok(());
+            }
             let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
@@ -983,6 +1080,7 @@ pub fn run() -> Result<()> {
                 skip_verify,
                 atol: atol_val,
                 rtol: rtol_val,
+                cache_dir,
             };
             let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &bench_opts)?;
             if let (Some(trace_path), Some(records)) =
@@ -2610,6 +2708,102 @@ fn parse_cli_inputs(spec: &str) -> Result<Vec<LoadedInputTensor>> {
         });
     }
     Ok(tensors)
+}
+
+fn resolve_aot_inputs(
+    session: &crate::ffi::CastForgeSession,
+    raw_inputs: Option<&str>,
+    input_files: &[PathBuf],
+) -> Result<Vec<Vec<f32>>> {
+    if raw_inputs.is_some() && !input_files.is_empty() {
+        anyhow::bail!("Conflicting flags: specify either --inputs or --input-file, not both");
+    }
+    let specs = session.input_specs_summary();
+    if raw_inputs.is_none() && input_files.is_empty() {
+        let mut synthetic = Vec::with_capacity(specs.len());
+        for (arg_idx, (_, _, len)) in specs.iter().enumerate() {
+            let vals: Vec<f32> = (0..*len)
+                .map(|i| {
+                    let raw = ((i * 7 + arg_idx * 13 + 3) % 19) as f32;
+                    (raw - 9.0) * 0.1
+                })
+                .collect();
+            synthetic.push(vals);
+        }
+        return Ok(synthetic);
+    }
+    let tensors = if let Some(spec) = raw_inputs {
+        parse_cli_inputs(spec)?
+    } else {
+        let mut loaded = Vec::new();
+        for path in input_files {
+            loaded.extend(load_input_tensor_file(path)?);
+        }
+        loaded
+    };
+    if tensors.len() != specs.len() {
+        anyhow::bail!(
+            "Input tensor count mismatch: artifact expects {} input(s), got {}",
+            specs.len(),
+            tensors.len()
+        );
+    }
+    for (idx, ((name, _, expected_len), tensor)) in specs.iter().zip(tensors.iter()).enumerate() {
+        if tensor.values.len() != *expected_len {
+            anyhow::bail!(
+                "Input tensor #{idx} (`{name}`) length mismatch: expected {expected_len} \
+                 element(s), got {}",
+                tensor.values.len()
+            );
+        }
+    }
+    Ok(tensors.into_iter().map(|t| t.values).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn benchmark_precompiled_artifact(
+    artifact_path: &Path,
+    raw_inputs: Option<&str>,
+    input_files: &[PathBuf],
+    warmup: usize,
+    iters: usize,
+    min_time: Option<f64>,
+    repetitions: usize,
+    atol: f32,
+    rtol: f32,
+) -> Result<JitBenchmarkResult> {
+    let session = crate::ffi::CastForgeSession::from_precompiled_lib(artifact_path, None)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let resolved_inputs = resolve_aot_inputs(&session, raw_inputs, input_files)?;
+    for _ in 0..warmup {
+        let _ = session
+            .run_f32(&resolved_inputs)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    let min_time_ns = min_time.map(|s| s * 1e9_f64).unwrap_or(0.0);
+    let mut rep_samples: Vec<Vec<f64>> = Vec::with_capacity(repetitions);
+    let mut last_out = Vec::new();
+    for _ in 0..repetitions {
+        let mut samples = Vec::with_capacity(iters);
+        let mut elapsed_total = 0.0_f64;
+        while samples.len() < iters || elapsed_total < min_time_ns {
+            let t0 = std::time::Instant::now();
+            last_out = session
+                .run_f32(&resolved_inputs)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let dt = t0.elapsed().as_nanos() as f64;
+            samples.push(dt);
+            elapsed_total += dt;
+        }
+        rep_samples.push(samples);
+    }
+    Ok(crate::codegen::build_benchmark_result_from_samples(
+        session.function_name().to_string(),
+        &rep_samples,
+        last_out,
+        atol,
+        rtol,
+    ))
 }
 
 fn resolve_eval_inputs(

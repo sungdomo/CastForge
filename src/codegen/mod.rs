@@ -7,6 +7,7 @@ pub mod autotune;
 pub mod backend;
 pub mod config;
 pub mod cost_model;
+pub mod disk_cache;
 pub mod eval;
 pub mod inspect;
 pub mod memory_plan;
@@ -29,8 +30,8 @@ pub use autotune::{
     JitBenchmarkResult, JitRepetitionAggregates, JitRepetitionResult, TUNING_RECORD_SCHEMA_VERSION,
     TuningDatabase, TuningRecord, apply_schedule_to_module, autotune_module, autotune_module_jit,
     autotune_module_jit_with_fallback, autotune_module_jit_with_options,
-    autotune_module_with_search_space, compile_jit_benchmark, compute_workload_hash,
-    execute_compiled_jit_benchmark, jit_execute_and_benchmark,
+    autotune_module_with_search_space, build_benchmark_result_from_samples, compile_jit_benchmark,
+    compute_workload_hash, execute_compiled_jit_benchmark, jit_execute_and_benchmark,
     jit_execute_and_benchmark_with_options,
 };
 pub use backend::{
@@ -55,6 +56,11 @@ pub use cost_model::{
     BottleneckKind, GemmLoopOrder, HardwareRoofline, MAX_GPU_WORKGROUP_SIZE, ModuleCostReport,
     OpCostProfile, SimdIsa, TargetConfig, analyze_module_cost, analyze_module_cost_with_roofline,
     validate_thread_count, validate_workgroup_size,
+};
+pub use disk_cache::{
+    ArtifactMetadata, ArtifactTensorSpec, CACHE_DIR_ENV, CompiledArtifact, DiskArtifactCache,
+    compute_artifact_cache_key, current_host_triple, resolve_cache_dir, sha256_hex,
+    sidecar_path_for_lib,
 };
 pub use eval::{
     BisectReport, BisectStep, NonFiniteKind, NumericMismatchDetail, NumericVerificationReport,
@@ -87,11 +93,11 @@ pub use profiler::{
 pub(crate) use profiler::{collect_module_profiled_ops, is_profiled_codegen_op};
 pub use targets::{
     CHeaderTranslator, NativeCompileOptions, NativeEmitFormat, SharedLibTranslator,
-    compile_native_artifact, compile_shared_lib, emit_c_from_loop_ir, emit_c_header, emit_c_module,
-    emit_c_module_with_config, emit_cuda_from_loop_ir, emit_cuda_module_with_config,
-    emit_hip_from_loop_ir, emit_hip_module_with_config, emit_msl_from_loop_ir,
-    emit_msl_from_loop_ir_with_config, emit_msl_module_with_config, emit_opencl_from_loop_ir,
-    emit_opencl_from_loop_ir_with_config, emit_opencl_module_with_config, emit_rust_from_loop_ir,
-    emit_rust_module, emit_rust_module_with_config, emit_wgsl_from_loop_ir, emit_wgsl_module,
-    emit_wgsl_module_with_config,
+    compile_native_artifact, compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir,
+    emit_c_header, emit_c_module, emit_c_module_with_config, emit_cuda_from_loop_ir,
+    emit_cuda_module_with_config, emit_hip_from_loop_ir, emit_hip_module_with_config,
+    emit_msl_from_loop_ir, emit_msl_from_loop_ir_with_config, emit_msl_module_with_config,
+    emit_opencl_from_loop_ir, emit_opencl_from_loop_ir_with_config, emit_opencl_module_with_config,
+    emit_rust_from_loop_ir, emit_rust_module, emit_rust_module_with_config, emit_wgsl_from_loop_ir,
+    emit_wgsl_module, emit_wgsl_module_with_config,
 };

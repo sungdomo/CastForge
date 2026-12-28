@@ -1025,6 +1025,8 @@ pub struct JitBenchmarkOptions {
     pub atol: f32,
     /// Relative tolerance used when verifying JIT outputs against the reference interpreter.
     pub rtol: f32,
+    /// Optional persistent disk cache directory (falls back to `CASTFORGE_CACHE_DIR`).
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for JitBenchmarkOptions {
@@ -1039,6 +1041,7 @@ impl Default for JitBenchmarkOptions {
             skip_verify: false,
             atol: 1e-3,
             rtol: 0.0,
+            cache_dir: None,
         }
     }
 }
@@ -1593,11 +1596,7 @@ pub fn compile_jit_benchmark(
         None => generate_synthetic_inputs(module, Some(fn_op_id))?,
     };
 
-    let mut code = generate_code_with_config(module, target, config)?;
     let call_fn = if fn_name == "main" {
-        code = code
-            .replace("pub fn main(", "pub fn castforge_entry(")
-            .replace("void main(", "void castforge_entry(");
         "castforge_entry".to_string()
     } else {
         fn_name.clone()
@@ -1617,95 +1616,150 @@ pub fn compile_jit_benchmark(
 
     let tmp_dir = create_secure_temp_dir("castforge_jit")?;
     let tmp_guard = TempDirGuard(tmp_dir.clone());
-    let bin_path = tmp_dir.join("kernel_bench");
     let inputs_path = tmp_dir.join("inputs.bin");
     let samples_path = tmp_dir.join("samples.bin");
     let outputs_path = tmp_dir.join("outputs.bin");
 
     write_inputs_binary(&inputs_path, &eval_inputs)?;
 
-    match target {
-        CodegenTarget::Rust => {
-            emit_rust_bench_harness(
-                &mut code,
-                &call_fn,
-                &arg_lens,
-                ret_len,
-                warm,
-                iters,
-                reps,
-                min_time_ns,
-                config.profile_ops,
-            )?;
+    let cache_lookup = crate::codegen::resolve_cache_dir(options.cache_dir.as_deref()).map(|dir| {
+        let arg_lens_str = arg_lens
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let ret_len_str = ret_len.to_string();
+        let warm_str = warm.to_string();
+        let iters_str = iters.to_string();
+        let reps_str = reps.to_string();
+        let min_time_bits = min_time_ns.to_bits().to_string();
+        let compiler_flags = match target {
+            CodegenTarget::Rust => "opt-level=3,target-cpu=native",
+            CodegenTarget::C => "-std=c99,-O3,-march=native",
+            _ => "",
+        };
+        let key = crate::codegen::compute_artifact_cache_key(
+            "jit-bench",
+            module,
+            config,
+            &[
+                ("target", target.as_str()),
+                ("compiler_flags", compiler_flags),
+                ("call_fn", &call_fn),
+                ("arg_lens", &arg_lens_str),
+                ("ret_len", &ret_len_str),
+                ("warmup", &warm_str),
+                ("iters", &iters_str),
+                ("reps", &reps_str),
+                ("min_time_bits", &min_time_bits),
+            ],
+        );
+        (crate::codegen::DiskArtifactCache::new(dir), key)
+    });
 
-            let src_path = tmp_dir.join("kernel_bench.rs");
-            fs::write(&src_path, &code)?;
-            let mut cmd = Command::new("rustc");
-            cmd.arg("-C")
-                .arg("opt-level=3")
-                .arg("-C")
-                .arg("target-cpu=native")
-                .arg("-A")
-                .arg("warnings")
-                .arg(&src_path)
-                .arg("-o")
-                .arg(&bin_path);
-            let status = run_command_with_timeout(&mut cmd, Duration::from_secs(30), "rustc JIT")?;
-            if !status.status.success() {
-                let stderr = String::from_utf8_lossy(&status.stderr);
-                bail!("rustc JIT compilation failed: {stderr}");
-            }
+    let exec_bin_path = if let Some((cache, key)) = &cache_lookup
+        && let Some(cached_path) = cache.get_path(key, "bench")
+    {
+        cached_path
+    } else {
+        let mut code = generate_code_with_config(module, target, config)?;
+        if fn_name == "main" {
+            code = code
+                .replace("pub fn main(", "pub fn castforge_entry(")
+                .replace("void main(", "void castforge_entry(");
         }
-        CodegenTarget::C => {
-            let mut full_c = String::from(
-                "#define _POSIX_C_SOURCE 199309L\n\
-                 #include <stdint.h>\n\
-                 #include <stdio.h>\n\
-                 #include <stdlib.h>\n\
-                 #include <time.h>\n",
-            );
-            full_c.push_str(&code);
-            emit_c_bench_harness(
-                &mut full_c,
-                &call_fn,
-                &arg_lens,
-                ret_len,
-                warm,
-                iters,
-                reps,
-                min_time_ns,
-                config.profile_ops,
-            )?;
+        let bin_path = tmp_dir.join("kernel_bench");
+        match target {
+            CodegenTarget::Rust => {
+                emit_rust_bench_harness(
+                    &mut code,
+                    &call_fn,
+                    &arg_lens,
+                    ret_len,
+                    warm,
+                    iters,
+                    reps,
+                    min_time_ns,
+                    config.profile_ops,
+                )?;
 
-            let src_path = tmp_dir.join("kernel_bench.c");
-            fs::write(&src_path, &full_c)?;
-            let run_cc = |use_omp: bool| -> Result<std::process::Output> {
-                let mut cmd = Command::new("cc");
-                cmd.arg("-std=c99").arg("-O3").arg("-march=native");
-                if use_omp {
-                    cmd.arg("-fopenmp");
+                let src_path = tmp_dir.join("kernel_bench.rs");
+                fs::write(&src_path, &code)?;
+                let mut cmd = Command::new("rustc");
+                cmd.arg("-C")
+                    .arg("opt-level=3")
+                    .arg("-C")
+                    .arg("target-cpu=native")
+                    .arg("-A")
+                    .arg("warnings")
+                    .arg(&src_path)
+                    .arg("-o")
+                    .arg(&bin_path);
+                let status =
+                    run_command_with_timeout(&mut cmd, Duration::from_secs(30), "rustc JIT")?;
+                if !status.status.success() {
+                    let stderr = String::from_utf8_lossy(&status.stderr);
+                    bail!("rustc JIT compilation failed: {stderr}");
                 }
-                cmd.arg(&src_path).arg("-o").arg(&bin_path).arg("-lm");
-                run_command_with_timeout(&mut cmd, Duration::from_secs(30), "cc JIT")
-            };
-            let use_omp = config.uses_openmp_parallel();
-            let mut status = run_cc(use_omp)?;
-            if !status.status.success() && use_omp {
-                status = run_cc(false)?;
             }
-            if !status.status.success() {
-                let stderr = String::from_utf8_lossy(&status.stderr);
-                bail!("cc JIT compilation failed: {stderr}");
+            CodegenTarget::C => {
+                let mut full_c = String::from(
+                    "#define _POSIX_C_SOURCE 199309L\n\
+                     #include <stdint.h>\n\
+                     #include <stdio.h>\n\
+                     #include <stdlib.h>\n\
+                     #include <time.h>\n",
+                );
+                full_c.push_str(&code);
+                emit_c_bench_harness(
+                    &mut full_c,
+                    &call_fn,
+                    &arg_lens,
+                    ret_len,
+                    warm,
+                    iters,
+                    reps,
+                    min_time_ns,
+                    config.profile_ops,
+                )?;
+
+                let src_path = tmp_dir.join("kernel_bench.c");
+                fs::write(&src_path, &full_c)?;
+                let run_cc = |use_omp: bool| -> Result<std::process::Output> {
+                    let mut cmd = Command::new("cc");
+                    cmd.arg("-std=c99").arg("-O3").arg("-march=native");
+                    if use_omp {
+                        cmd.arg("-fopenmp");
+                    }
+                    cmd.arg(&src_path).arg("-o").arg(&bin_path).arg("-lm");
+                    run_command_with_timeout(&mut cmd, Duration::from_secs(30), "cc JIT")
+                };
+                let use_omp = config.uses_openmp_parallel();
+                let mut status = run_cc(use_omp)?;
+                if !status.status.success() && use_omp {
+                    status = run_cc(false)?;
+                }
+                if !status.status.success() {
+                    let stderr = String::from_utf8_lossy(&status.stderr);
+                    bail!("cc JIT compilation failed: {stderr}");
+                }
+            }
+            CodegenTarget::Wgsl
+            | CodegenTarget::Cuda
+            | CodegenTarget::Msl
+            | CodegenTarget::Hip
+            | CodegenTarget::OpenCl => {
+                bail!("Native CPU JIT execution supports Rust and C99 targets");
             }
         }
-        CodegenTarget::Wgsl
-        | CodegenTarget::Cuda
-        | CodegenTarget::Msl
-        | CodegenTarget::Hip
-        | CodegenTarget::OpenCl => {
-            bail!("Native CPU JIT execution supports Rust and C99 targets");
+        if let Some((cache, key)) = &cache_lookup {
+            let bin_bytes = fs::read(&bin_path)
+                .context("Failed to read compiled JIT benchmark binary for caching")?;
+            cache.put_atomic(key, "bench", &bin_bytes, true)?
+        } else {
+            bin_path
         }
-    }
+    };
 
     Ok(CompiledJitBinary {
         _tmp_guard: tmp_guard,
@@ -1715,7 +1769,7 @@ pub fn compile_jit_benchmark(
         fn_name,
         ret_len,
         eval_inputs,
-        bin_path,
+        bin_path: exec_bin_path,
         inputs_path,
         samples_path,
         outputs_path,
@@ -1842,6 +1896,65 @@ pub fn jit_execute_and_benchmark_with_options(
 ) -> Result<JitBenchmarkResult> {
     let compiled = compile_jit_benchmark(module, target, config, options)?;
     execute_compiled_jit_benchmark(module, compiled)
+}
+
+/// Builds a [`JitBenchmarkResult`] from externally measured per-repetition nanosecond sample
+/// lists (used when benchmarking precompiled AOT `.so` artifacts without invoking a compiler).
+pub fn build_benchmark_result_from_samples(
+    function_name: String,
+    rep_samples: &[Vec<f64>],
+    outputs: Vec<f32>,
+    atol: f32,
+    rtol: f32,
+) -> JitBenchmarkResult {
+    let mut all_samples = Vec::new();
+    let mut repetition_results = Vec::with_capacity(rep_samples.len());
+    for (rep_idx, samples) in rep_samples.iter().enumerate() {
+        let stats = compute_latency_stats(samples);
+        repetition_results.push(JitRepetitionResult {
+            repetition: rep_idx,
+            iterations: samples.len(),
+            min_latency_ns: stats.min_ns,
+            max_latency_ns: stats.max_ns,
+            avg_latency_ns: stats.mean_ns,
+            p50_latency_ns: stats.p50_ns,
+            p90_latency_ns: stats.p90_ns,
+            p95_latency_ns: stats.p95_ns,
+            p99_latency_ns: stats.p99_ns,
+            stddev_ns: stats.stddev_ns,
+            throughput_ips: stats.throughput_ips,
+        });
+        all_samples.extend_from_slice(samples);
+    }
+    let overall = compute_latency_stats(&all_samples);
+    let repetition_aggregates = compute_repetition_aggregates(&repetition_results);
+    JitBenchmarkResult {
+        target: CodegenTarget::C,
+        config: TargetConfig::default(),
+        function_name,
+        avg_latency_ns: overall.mean_ns,
+        min_latency_ns: overall.min_ns,
+        max_latency_ns: overall.max_ns,
+        p50_latency_ns: overall.p50_ns,
+        p90_latency_ns: overall.p90_ns,
+        p95_latency_ns: overall.p95_ns,
+        p99_latency_ns: overall.p99_ns,
+        stddev_ns: overall.stddev_ns,
+        throughput_ips: overall.throughput_ips,
+        iterations: all_samples.len(),
+        repetition_results,
+        repetition_aggregates,
+        outputs,
+        verification_skipped: true,
+        numerics_verified: false,
+        max_abs_diff: 0.0,
+        max_rel_diff: 0.0,
+        atol,
+        rtol,
+        worst_mismatch: None,
+        failure_detail: None,
+        op_profiles: None,
+    }
 }
 
 fn parse_jit_op_profiles(module: &Module, stdout: &[u8]) -> Vec<crate::codegen::OpProfileRecord> {
@@ -3822,6 +3935,7 @@ module @two_funcs {
             skip_verify: true,
             atol: 1e-3,
             rtol: 0.0,
+            cache_dir: None,
         };
         for target in [CodegenTarget::Rust, CodegenTarget::C] {
             let res = jit_execute_and_benchmark_with_options(&module, target, &cfg, &opts)

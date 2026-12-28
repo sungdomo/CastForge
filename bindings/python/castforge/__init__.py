@@ -904,6 +904,15 @@ class CastForge:
             ]
             self._lib.castforge_session_create.restype = ctypes.c_int32
 
+            if hasattr(self._lib, "castforge_session_create_from_lib"):
+                self._lib.castforge_session_create_from_lib.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                self._lib.castforge_session_create_from_lib.restype = ctypes.c_int32
+
             self._lib.castforge_session_destroy.argtypes = [ctypes.c_void_p]
             self._lib.castforge_session_destroy.restype = None
 
@@ -1199,6 +1208,7 @@ class CastForge:
         config: TargetConfig | Mapping[str, Any] | None = None,
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
     ) -> InferenceSession:
         """Create a reusable `InferenceSession` backed by this `CastForge` native library."""
         return InferenceSession(
@@ -1210,6 +1220,7 @@ class CastForge:
             config=config,
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
+            cache_dir=cache_dir,
             client=self,
         )
 
@@ -1228,6 +1239,7 @@ class InferenceSession:
         config: TargetConfig | Mapping[str, Any] | None = None,
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> None:
@@ -1245,6 +1257,8 @@ class InferenceSession:
             if isinstance(intra_op_num_threads, bool) or not isinstance(intra_op_num_threads, int):
                 raise CastForgeError("Invalid intra_op_num_threads: expected an integer >= 1")
             cfg_dict["intra_op_num_threads"] = intra_op_num_threads
+        if cache_dir is not None:
+            cfg_dict["cache_dir"] = os.fspath(cache_dir)
         cfg_dict["execution_mode"] = execution_mode
 
         src_bytes = self._client._encode_c_str(mlir_source, "mlir_source")
@@ -1272,9 +1286,53 @@ class InferenceSession:
         finally:
             self._client._free_ptr(out_err)
 
+        self._init_metadata(execution_mode)
+
+    @classmethod
+    def from_lib(
+        cls,
+        artifact_path: str | os.PathLike[str],
+        *,
+        metadata_path: str | os.PathLike[str] | None = None,
+        lib_path: str | os.PathLike[str] | None = None,
+        client: CastForge | None = None,
+    ) -> InferenceSession:
+        """Load a precompiled `.so` artifact and JSON sidecar without MLIR or a C compiler."""
+        self = cls.__new__(cls)
+        self._client = client if client is not None else CastForge(lib_path=lib_path)
+        self._handle = ctypes.c_void_p()
+
+        if not hasattr(self._client._lib, "castforge_session_create_from_lib"):
+            raise CastForgeError(
+                "Loaded libcastforge does not export `castforge_session_create_from_lib`"
+            )
+        art_bytes = self._client._encode_c_str(os.fspath(artifact_path), "artifact_path")
+        meta_bytes = self._client._encode_optional_c_str(metadata_path, "metadata_path")
+        out_sess = ctypes.c_void_p()
+        out_err = ctypes.c_void_p()
+        try:
+            rc = self._client._lib.castforge_session_create_from_lib(
+                art_bytes,
+                meta_bytes,
+                ctypes.byref(out_sess),
+                ctypes.byref(out_err),
+            )
+            if rc != 0:
+                err_msg = self._client._take_string(out_err)
+                raise CastForgeError(
+                    err_msg or f"castforge_session_create_from_lib failed (rc={rc})"
+                )
+            self._handle = out_sess
+        finally:
+            self._client._free_ptr(out_err)
+
+        self._init_metadata("compiled")
+        return self
+
+    def _init_metadata(self, default_mode: str) -> None:
         meta = self._fetch_metadata()
         self._function_name: str = str(meta.get("function", ""))
-        self._execution_mode: str = str(meta.get("execution_mode", execution_mode))
+        self._execution_mode: str = str(meta.get("execution_mode", default_mode))
         self._inputs: tuple[TensorSpec, ...] = tuple(
             self._parse_spec(item) for item in meta.get("inputs", [])
         )

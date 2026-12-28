@@ -6,13 +6,15 @@ use super::{
     resolve_target_config, resolve_target_func, run_ffi_checked, write_c_string,
 };
 use crate::codegen::{
-    compile_shared_lib, create_secure_temp_dir, evaluate_function, sanitize_ident,
+    ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, compile_shared_lib_cached,
+    create_secure_temp_dir, current_host_triple, evaluate_function, sanitize_ident,
+    sidecar_path_for_lib,
 };
 use crate::ir::{DType, Dim, Module, OpId, Type};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Element data type tag matching `CastForgeDType` in `include/castforge.h` and [`DType`].
 #[repr(i32)]
@@ -251,7 +253,7 @@ unsafe fn pin_loaded_openmp_runtime() -> bool {
 struct CompiledNativeLib {
     handle: *mut c_void,
     fn_ptr: *mut c_void,
-    temp_dir: PathBuf,
+    temp_dir: Option<PathBuf>,
 }
 
 // SAFETY: Compiled native kernels are pure stateless C functions loaded from an immutable `.so`.
@@ -267,34 +269,47 @@ impl Drop for CompiledNativeLib {
             }
             self.handle = std::ptr::null_mut();
         }
-        let _ = std::fs::remove_dir_all(&self.temp_dir);
+        if let Some(temp_dir) = &self.temp_dir {
+            let _ = std::fs::remove_dir_all(temp_dir);
+        }
     }
 }
 
 impl CompiledNativeLib {
     #[cfg(unix)]
-    fn load(so_bytes: &[u8], symbol_name: &str, uses_openmp: bool) -> Result<Self, String> {
-        let temp_dir = create_secure_temp_dir("castforge_session_lib")
-            .map_err(|e| format!("Failed to create temporary library directory: {e}"))?;
-        let lib_path = temp_dir.join("libcastforge_session_kernel.so");
-        if let Err(e) = std::fs::write(&lib_path, so_bytes) {
-            let _ = std::fs::remove_dir_all(&temp_dir);
-            return Err(format!("Failed to write compiled shared library: {e}"));
-        }
+    fn load_path_with_temp(
+        lib_path: &Path,
+        symbol_name: &str,
+        temp_dir: Option<PathBuf>,
+        uses_openmp: bool,
+    ) -> Result<Self, String> {
+        let resolved_path = if let Ok(canon) = std::fs::canonicalize(lib_path) {
+            canon
+        } else if lib_path.components().count() == 1 {
+            Path::new(".").join(lib_path)
+        } else {
+            lib_path.to_path_buf()
+        };
 
-        let path_cstr = CString::new(lib_path.to_string_lossy().as_bytes()).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&temp_dir);
+        let cleanup = |dir: &Option<PathBuf>| {
+            if let Some(d) = dir {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        };
+
+        let path_cstr = CString::new(resolved_path.to_string_lossy().as_bytes()).map_err(|e| {
+            cleanup(&temp_dir);
             format!("Invalid compiled library path: {e}")
         })?;
         let sym_cstr = CString::new(symbol_name).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&temp_dir);
+            cleanup(&temp_dir);
             format!("Invalid compiled symbol name `{symbol_name}`: {e}")
         })?;
 
         let handle = unsafe { dlopen(path_cstr.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
         if handle.is_null() {
             let err_msg = unsafe { last_dlerror() };
-            let _ = std::fs::remove_dir_all(&temp_dir);
+            cleanup(&temp_dir);
             return Err(format!("dlopen failed for compiled session: {err_msg}"));
         }
 
@@ -317,7 +332,7 @@ impl CompiledNativeLib {
             unsafe {
                 let _ = dlclose(handle);
             }
-            let _ = std::fs::remove_dir_all(&temp_dir);
+            cleanup(&temp_dir);
             return Err(format!(
                 "dlsym failed for symbol `{symbol_name}` in compiled session: {err_msg}"
             ));
@@ -328,6 +343,28 @@ impl CompiledNativeLib {
             fn_ptr,
             temp_dir,
         })
+    }
+
+    #[cfg(unix)]
+    fn load_path(lib_path: &Path, symbol_name: &str, uses_openmp: bool) -> Result<Self, String> {
+        Self::load_path_with_temp(lib_path, symbol_name, None, uses_openmp)
+    }
+
+    #[cfg(unix)]
+    fn load(so_bytes: &[u8], symbol_name: &str, uses_openmp: bool) -> Result<Self, String> {
+        let temp_dir = create_secure_temp_dir("castforge_session_lib")
+            .map_err(|e| format!("Failed to create temporary library directory: {e}"))?;
+        let lib_path = temp_dir.join("libcastforge_session_kernel.so");
+        if let Err(e) = std::fs::write(&lib_path, so_bytes) {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            return Err(format!("Failed to write compiled shared library: {e}"));
+        }
+        Self::load_path_with_temp(&lib_path, symbol_name, Some(temp_dir), uses_openmp)
+    }
+
+    #[cfg(not(unix))]
+    fn load_path(_lib_path: &Path, _symbol_name: &str, _uses_openmp: bool) -> Result<Self, String> {
+        Err("Compiled native session execution is only supported on Unix/Linux hosts".to_string())
     }
 
     #[cfg(not(unix))]
@@ -393,16 +430,247 @@ unsafe fn last_dlerror() -> String {
         .into_owned()
 }
 
-/// Opaque reusable inference session handle holding prepared IR, cached weights, target function
-/// metadata, and an optional compiled native shared library.
+/// Opaque reusable inference session handle holding optional prepared IR/weights, target
+/// function metadata, and an optional compiled native shared library.
 pub struct CastForgeSession {
-    module: Module,
-    fn_id: OpId,
+    interpreter_state: Option<(Module, OpId)>,
     function_name: String,
     execution_mode: ExecutionMode,
     inputs: Vec<SessionTensorSpec>,
     outputs: Vec<SessionTensorSpec>,
     compiled_lib: Option<CompiledNativeLib>,
+}
+
+impl CastForgeSession {
+    /// Opens a precompiled native `.so` artifact and its companion JSON metadata sidecar without
+    /// parsing MLIR or invoking a host compiler.
+    pub fn from_precompiled_lib(
+        lib_path: &Path,
+        metadata_path: Option<&Path>,
+    ) -> Result<Self, String> {
+        let sidecar = metadata_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| sidecar_path_for_lib(lib_path));
+        let meta_raw = std::fs::read_to_string(&sidecar).map_err(|e| {
+            format!(
+                "Failed to read artifact metadata sidecar `{}`: {e}",
+                sidecar.display()
+            )
+        })?;
+        let meta: ArtifactMetadata = serde_json::from_str(&meta_raw).map_err(|e| {
+            format!(
+                "Invalid artifact metadata sidecar `{}`: {e}",
+                sidecar.display()
+            )
+        })?;
+        meta.validate_for_runtime()?;
+        let lib_bytes = std::fs::read(lib_path).map_err(|e| {
+            format!(
+                "Failed to read precompiled shared library `{}` for integrity check: {e}",
+                lib_path.display()
+            )
+        })?;
+        let actual_sha = crate::codegen::sha256_hex(&lib_bytes);
+        if !actual_sha.eq_ignore_ascii_case(&meta.lib_sha256) {
+            return Err(format!(
+                "Artifact integrity mismatch for `{}`: sidecar lib_sha256 is `{}`, actual is \
+                 `{actual_sha}`",
+                lib_path.display(),
+                meta.lib_sha256
+            ));
+        }
+
+        let lib = CompiledNativeLib::load_path(lib_path, &meta.symbol, true)?;
+        let inputs = meta
+            .inputs
+            .into_iter()
+            .map(session_spec_from_artifact)
+            .collect();
+        let outputs = meta
+            .outputs
+            .into_iter()
+            .map(session_spec_from_artifact)
+            .collect();
+
+        Ok(Self {
+            interpreter_state: None,
+            function_name: meta.function,
+            execution_mode: ExecutionMode::Compiled,
+            inputs,
+            outputs,
+            compiled_lib: Some(lib),
+        })
+    }
+
+    /// Returns the target function name bound to this session.
+    pub fn function_name(&self) -> &str {
+        &self.function_name
+    }
+
+    /// Returns `(name, shape, num_elements)` for each session input tensor.
+    pub fn input_specs_summary(&self) -> Vec<(String, Vec<i64>, usize)> {
+        self.inputs
+            .iter()
+            .map(|s| (s.name.clone(), s.shape.clone(), s.num_elements))
+            .collect()
+    }
+
+    /// Executes a compiled session directly on `f32` input slices, returning the `f32` output
+    /// vector without requiring FFI pointer marshaling.
+    pub fn run_f32(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>, String> {
+        if inputs.len() != self.inputs.len() {
+            return Err(format!(
+                "Expected {} input tensor(s) for `@{}` but got {}",
+                self.inputs.len(),
+                self.function_name,
+                inputs.len()
+            ));
+        }
+        for (idx, (vals, spec)) in inputs.iter().zip(self.inputs.iter()).enumerate() {
+            if vals.len() != spec.num_elements {
+                return Err(format!(
+                    "Input tensor #{idx} (`{}`) length mismatch: expected {} element(s), got {}",
+                    spec.name,
+                    spec.num_elements,
+                    vals.len()
+                ));
+            }
+        }
+        let lib = self
+            .compiled_lib
+            .as_ref()
+            .ok_or_else(|| "Compiled native library is not loaded".to_string())?;
+        let out_spec = self
+            .outputs
+            .first()
+            .ok_or_else(|| "Compiled session has no output specification".to_string())?;
+        let mut out_f32 = vec![0.0_f32; out_spec.num_elements];
+        let mut dummy_in: f32 = 0.0;
+        let mut dummy_out: f32 = 0.0;
+        let input_ptrs: Vec<*const c_void> = inputs
+            .iter()
+            .map(|buf| {
+                if buf.is_empty() {
+                    (&raw mut dummy_in).cast::<c_void>().cast_const()
+                } else {
+                    buf.as_ptr().cast::<c_void>()
+                }
+            })
+            .collect();
+        let out_ptr = if out_f32.is_empty() {
+            (&raw mut dummy_out).cast::<c_void>()
+        } else {
+            out_f32.as_mut_ptr().cast::<c_void>()
+        };
+        unsafe {
+            lib.invoke(&input_ptrs, out_ptr)?;
+        }
+        Ok(out_f32)
+    }
+}
+
+/// Builds companion [`ArtifactMetadata`] for a module's target function suitable for emitting
+/// `<lib_path>.castforge.json` alongside `castforge codegen -t lib`.
+pub fn build_artifact_metadata(
+    module: &Module,
+    fn_opt: Option<&str>,
+    target_triple: Option<&str>,
+) -> Result<ArtifactMetadata, String> {
+    let (fn_id, function_name) = resolve_target_func(module, fn_opt)?;
+    let (inputs, outputs) = extract_function_specs(module, fn_id)?;
+    validate_compiled_specs(&inputs, &outputs)?;
+    let host_triple = target_triple
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(current_host_triple);
+    Ok(ArtifactMetadata {
+        abi_version: super::CASTFORGE_ABI_VERSION,
+        host_triple,
+        symbol: sanitize_ident(&function_name),
+        lib_sha256: String::new(),
+        function: function_name,
+        inputs: inputs.into_iter().map(artifact_spec_from_session).collect(),
+        outputs: outputs
+            .into_iter()
+            .map(artifact_spec_from_session)
+            .collect(),
+    })
+}
+
+fn artifact_spec_from_session(spec: SessionTensorSpec) -> ArtifactTensorSpec {
+    ArtifactTensorSpec {
+        name: spec.name,
+        shape: spec.shape,
+        dtype: spec.dtype,
+        dtype_code: spec.dtype_code,
+        num_elements: spec.num_elements,
+        byte_len: spec.byte_len,
+    }
+}
+
+fn session_spec_from_artifact(spec: ArtifactTensorSpec) -> SessionTensorSpec {
+    let dims = spec.shape.iter().copied().map(Dim::Static).collect();
+    SessionTensorSpec {
+        name: spec.name,
+        shape: spec.shape,
+        dims,
+        dtype: spec.dtype,
+        dtype_code: spec.dtype_code,
+        num_elements: spec.num_elements,
+        byte_len: spec.byte_len,
+    }
+}
+
+fn validate_compiled_specs(
+    inputs: &[SessionTensorSpec],
+    outputs: &[SessionTensorSpec],
+) -> Result<(), String> {
+    for (idx, spec) in inputs.iter().enumerate() {
+        if spec.shape.iter().any(|&d| d < 0) {
+            return Err(format!(
+                "Compiled execution mode requires static shapes; input {idx} (`{}`) \
+                 has dynamic shape {:?}",
+                spec.name, spec.shape
+            ));
+        }
+        if spec.dtype_code != CastForgeDType::F32 as i32 {
+            return Err(format!(
+                "Compiled execution mode currently supports `f32` tensors only; \
+                 input {idx} (`{}`) has dtype `{}` (use `execution_mode=\"interpreter\"`)",
+                spec.name, spec.dtype
+            ));
+        }
+    }
+    for (idx, spec) in outputs.iter().enumerate() {
+        if spec.shape.iter().any(|&d| d < 0) {
+            return Err(format!(
+                "Compiled execution mode requires static shapes; output {idx} (`{}`) \
+                 has dynamic shape {:?}",
+                spec.name, spec.shape
+            ));
+        }
+        if spec.dtype_code != CastForgeDType::F32 as i32 {
+            return Err(format!(
+                "Compiled execution mode currently supports `f32` tensors only; \
+                 output {idx} (`{}`) has dtype `{}` (use `execution_mode=\"interpreter\"`)",
+                spec.name, spec.dtype
+            ));
+        }
+    }
+    if outputs.len() != 1 {
+        return Err(format!(
+            "Compiled execution mode requires exactly 1 function output, got {}",
+            outputs.len()
+        ));
+    }
+    if inputs.len() > 8 {
+        return Err(format!(
+            "Compiled execution mode supports at most 8 inputs, got {}",
+            inputs.len()
+        ));
+    }
+    Ok(())
 }
 
 /// Creates a reusable inference session by parsing `input_mlir`, optionally loading `.safetensors`
@@ -447,8 +715,38 @@ pub unsafe extern "C" fn castforge_session_create(
     )
 }
 
-/// Destroys a [`CastForgeSession`] created by [`castforge_session_create`], freeing cached IR,
-/// weights, and any loaded native shared library and temporary files. Safe to call with null.
+/// Creates a compiled inference session directly from a precompiled native shared library
+/// (`lib_path`) and its companion JSON metadata sidecar (`metadata_path`, or
+/// `<lib_path>.castforge.json` when null or empty), without parsing MLIR or invoking a compiler.
+///
+/// # Safety
+///
+/// - `lib_path` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `metadata_path` may be null or a valid UTF-8 C string.
+/// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+pub unsafe extern "C" fn castforge_session_create_from_lib(
+    lib_path: *const c_char,
+    metadata_path: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_session);
+        init_out_ptr(out_error);
+    }
+    run_ffi_checked(
+        "castforge_session_create_from_lib",
+        &[out_session.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe { session_create_from_lib_inner(lib_path, metadata_path, out_session) },
+    )
+}
+
+/// Destroys a [`CastForgeSession`] created by [`castforge_session_create`] or
+/// [`castforge_session_create_from_lib`], freeing cached IR, weights, and any loaded native
+/// shared library and temporary files. Safe to call with null.
 ///
 /// # Safety
 ///
@@ -581,7 +879,7 @@ unsafe fn session_create_inner(
         .unwrap_or("")
         .trim();
 
-    let (execution_mode, target_cfg) = parse_session_config(cfg_str)?;
+    let (execution_mode, target_cfg, cache_dir) = parse_session_config(cfg_str)?;
 
     let module = prepare_mlir_module(src, weights, spec, WeightLoadMode::EagerSingleFile)?;
 
@@ -610,64 +908,26 @@ unsafe fn session_create_inner(
     }
 
     let compiled_lib = if execution_mode == ExecutionMode::Compiled {
-        for (idx, spec) in inputs.iter().enumerate() {
-            if spec.shape.iter().any(|&d| d < 0) {
-                return Err(format!(
-                    "Compiled execution mode requires static shapes; input {idx} (`{}`) \
-                     has dynamic shape {:?}",
-                    spec.name, spec.shape
-                ));
-            }
-            if spec.dtype_code != CastForgeDType::F32 as i32 {
-                return Err(format!(
-                    "Compiled execution mode currently supports `f32` tensors only; \
-                     input {idx} (`{}`) has dtype `{}` (use `execution_mode=\"interpreter\"`)",
-                    spec.name, spec.dtype
-                ));
-            }
-        }
-        for (idx, spec) in outputs.iter().enumerate() {
-            if spec.shape.iter().any(|&d| d < 0) {
-                return Err(format!(
-                    "Compiled execution mode requires static shapes; output {idx} (`{}`) \
-                     has dynamic shape {:?}",
-                    spec.name, spec.shape
-                ));
-            }
-            if spec.dtype_code != CastForgeDType::F32 as i32 {
-                return Err(format!(
-                    "Compiled execution mode currently supports `f32` tensors only; \
-                     output {idx} (`{}`) has dtype `{}` (use `execution_mode=\"interpreter\"`)",
-                    spec.name, spec.dtype
-                ));
-            }
-        }
-        if outputs.len() != 1 {
-            return Err(format!(
-                "Compiled execution mode requires exactly 1 function output, got {}",
-                outputs.len()
-            ));
-        }
-        if inputs.len() > 8 {
-            return Err(format!(
-                "Compiled execution mode supports at most 8 inputs, got {}",
-                inputs.len()
-            ));
-        }
-        let so_bytes = compile_shared_lib(&module, &target_cfg).map_err(|e| e.to_string())?;
+        validate_compiled_specs(&inputs, &outputs)?;
+        let artifact = compile_shared_lib_cached(&module, &target_cfg, cache_dir.as_deref())
+            .map_err(|e| e.to_string())?;
         let sym = sanitize_ident(&function_name);
-        Some(CompiledNativeLib::load(
-            &so_bytes,
-            &sym,
-            target_cfg.uses_openmp_parallel(),
-        )?)
+        let use_omp = target_cfg.uses_openmp_parallel();
+        let loaded = match artifact {
+            CompiledArtifact::CachedPath(path) => {
+                CompiledNativeLib::load_path(&path, &sym, use_omp)?
+            }
+            CompiledArtifact::InMemory(so_bytes) => {
+                CompiledNativeLib::load(&so_bytes, &sym, use_omp)?
+            }
+        };
+        Some(loaded)
     } else {
         None
     };
 
     let session = Box::new(CastForgeSession {
-        module,
-        fn_id,
+        interpreter_state: Some((module, fn_id)),
         function_name,
         execution_mode,
         inputs,
@@ -676,6 +936,29 @@ unsafe fn session_create_inner(
     });
     unsafe {
         *out_session = Box::into_raw(session);
+    }
+    Ok(())
+}
+
+unsafe fn session_create_from_lib_inner(
+    lib_path: *const c_char,
+    metadata_path: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+) -> Result<(), String> {
+    if lib_path.is_null() || out_session.is_null() {
+        return Err("Null pointer passed to castforge_session_create_from_lib".to_string());
+    }
+    let lib_str = unsafe { read_required_c_str(lib_path, "lib_path") }?.trim();
+    if lib_str.is_empty() {
+        return Err("Empty `lib_path` passed to castforge_session_create_from_lib".to_string());
+    }
+    let meta_opt = unsafe { read_optional_c_str(metadata_path, "metadata_path") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let session = CastForgeSession::from_precompiled_lib(Path::new(lib_str), meta_opt)?;
+    unsafe {
+        *out_session = Box::into_raw(Box::new(session));
     }
     Ok(())
 }
@@ -757,12 +1040,15 @@ unsafe fn session_run_inner(
 
     let owned_outputs: Vec<CastForgeTensor> = match sess.execution_mode {
         ExecutionMode::Interpreter => {
+            let (module, fn_id) = sess.interpreter_state.as_ref().ok_or_else(|| {
+                "Interpreter IR module is not loaded for this session".to_string()
+            })?;
             let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
             for (bytes, _, dtype) in &validated_inputs {
                 f32_inputs.push(bytes_to_f32_vec(bytes, *dtype)?);
             }
-            let f32_outputs = evaluate_function(&sess.module, sess.fn_id, &f32_inputs)
-                .map_err(|e| e.to_string())?;
+            let f32_outputs =
+                evaluate_function(module, *fn_id, &f32_inputs).map_err(|e| e.to_string())?;
             if f32_outputs.len() != sess.outputs.len() {
                 return Err(format!(
                     "Interpreter returned {} output(s), expected {}",
@@ -844,11 +1130,12 @@ unsafe fn session_run_inner(
 
 fn parse_session_config(
     cfg_str: &str,
-) -> Result<(ExecutionMode, crate::codegen::TargetConfig), String> {
+) -> Result<(ExecutionMode, crate::codegen::TargetConfig, Option<PathBuf>), String> {
     if cfg_str.is_empty() {
         return Ok((
             ExecutionMode::Interpreter,
             crate::codegen::TargetConfig::default(),
+            None,
         ));
     }
     let mut val: serde_json::Value =
@@ -873,13 +1160,28 @@ fn parse_session_config(
         }
     };
 
+    let cache_dir = match obj.remove("cache_dir") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        Some(_) => {
+            return Err("Invalid `cache_dir` in config_json: expected string".to_string());
+        }
+    };
+
     let target_cfg = if obj.is_empty() {
         crate::codegen::TargetConfig::default()
     } else {
         let rem = serde_json::to_string(&val).map_err(|e| e.to_string())?;
         resolve_target_config(&rem)?
     };
-    Ok((mode, target_cfg))
+    Ok((mode, target_cfg, cache_dir))
 }
 
 fn extract_function_specs(
@@ -2384,14 +2686,14 @@ mod tests {
 
     #[test]
     fn test_session_intra_op_num_threads_config_and_compiled_execution() {
-        let (mode, cfg2) =
+        let (mode, cfg2, _) =
             parse_session_config(r#"{"execution_mode": "compiled", "intra_op_num_threads": 2}"#)
                 .expect("valid session config");
         assert_eq!(mode, ExecutionMode::Compiled);
         assert!(cfg2.parallel);
         assert_eq!(cfg2.intra_op_num_threads, Some(2));
 
-        let (_, cfg1) =
+        let (_, cfg1, _) =
             parse_session_config(r#"{"execution_mode": "compiled", "intra_op_num_threads": 1}"#)
                 .expect("single-thread session config");
         assert!(!cfg1.parallel);

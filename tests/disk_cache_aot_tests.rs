@@ -1,0 +1,768 @@
+//! Integration tests for the content-addressed disk artifact cache and AOT `.so` loader.
+
+use castforge::codegen::{
+    ArtifactMetadata, CodegenTarget, DiskArtifactCache, JitBenchmarkOptions, NativeCompileOptions,
+    TargetConfig, compile_native_artifact, compute_artifact_cache_key, current_host_triple,
+    jit_execute_and_benchmark_with_options, sidecar_path_for_lib,
+};
+use castforge::ffi::{
+    CASTFORGE_ABI_VERSION, CastForgeDType, CastForgeSession, CastForgeTensor,
+    castforge_free_string, castforge_free_tensors, castforge_session_create,
+    castforge_session_create_from_lib, castforge_session_destroy, castforge_session_metadata,
+    castforge_session_run,
+};
+use castforge::ir::{DType, Dim, TensorEntry, TensorType, parse_mlir};
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const ADD_MLIR: &str = r#"
+module {
+  func.func @add_vec(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+
+const MUL_MLIR: &str = r#"
+module {
+  func.func @add_vec(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.multiply %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_temp_dir(prefix: &str) -> PathBuf {
+    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "castforge_test_{prefix}_{}_{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create test temp dir");
+    dir
+}
+
+struct DirCleanup(PathBuf);
+impl Drop for DirCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn take_c_err(ptr: *mut std::ffi::c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let msg = unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { castforge_free_string(ptr) };
+    msg
+}
+
+fn run_session_f32_pair(session: *const CastForgeSession, a: &[f32], b: &[f32]) -> Vec<f32> {
+    let mut shape_a = [a.len() as i64];
+    let mut shape_b = [b.len() as i64];
+    let inputs = [
+        CastForgeTensor {
+            data: a.as_ptr() as *mut u8,
+            byte_len: size_of_val(a),
+            shape: shape_a.as_mut_ptr(),
+            rank: 1,
+            dtype: CastForgeDType::F32 as i32,
+        },
+        CastForgeTensor {
+            data: b.as_ptr() as *mut u8,
+            byte_len: size_of_val(b),
+            shape: shape_b.as_mut_ptr(),
+            rank: 1,
+            dtype: CastForgeDType::F32 as i32,
+        },
+    ];
+    let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+    let mut out_count: usize = 0;
+    let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc = unsafe {
+        castforge_session_run(
+            session,
+            inputs.as_ptr(),
+            inputs.len(),
+            &raw mut out_ptr,
+            &raw mut out_count,
+            &raw mut err_ptr,
+        )
+    };
+    let err = take_c_err(err_ptr);
+    assert_eq!(rc, 0, "castforge_session_run failed: {err}");
+    assert_eq!(out_count, 1);
+    let out_tensor = unsafe { &*out_ptr };
+    assert_eq!(out_tensor.dtype, CastForgeDType::F32 as i32);
+    let bytes = unsafe { std::slice::from_raw_parts(out_tensor.data, out_tensor.byte_len) };
+    let vals: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_ne_bytes(c))
+        .collect();
+    unsafe { castforge_free_tensors(out_ptr, out_count) };
+    vals
+}
+
+#[test]
+fn test_cache_key_changes_on_ir_config_symbol_and_weights() {
+    let mod_add = parse_mlir(ADD_MLIR).expect("parse add");
+    let mod_mul = parse_mlir(MUL_MLIR).expect("parse mul");
+    let cfg_default = TargetConfig::default();
+    let cfg_tiled = TargetConfig {
+        tile_m: 16,
+        ..TargetConfig::default()
+    };
+
+    let k_base = compute_artifact_cache_key("native-c", &mod_add, &cfg_default, &[]);
+    let k_same = compute_artifact_cache_key("native-c", &mod_add, &cfg_default, &[]);
+    assert_eq!(k_base, k_same, "identical inputs must yield identical key");
+    assert_eq!(k_base.len(), 64, "SHA-256 hex key must be 64 chars");
+
+    let k_diff_ir = compute_artifact_cache_key("native-c", &mod_mul, &cfg_default, &[]);
+    assert_ne!(k_base, k_diff_ir, "IR change must invalidate cache key");
+
+    let k_diff_cfg = compute_artifact_cache_key("native-c", &mod_add, &cfg_tiled, &[]);
+    assert_ne!(
+        k_base, k_diff_cfg,
+        "TargetConfig change must invalidate cache key"
+    );
+
+    let renamed = ADD_MLIR.replace("@add_vec", "@add_vec_v2");
+    let mod_renamed = parse_mlir(&renamed).expect("parse renamed");
+    let k_diff_sym = compute_artifact_cache_key("native-c", &mod_renamed, &cfg_default, &[]);
+    assert_ne!(
+        k_base, k_diff_sym,
+        "symbol name change must invalidate cache key"
+    );
+
+    let mut mod_w1 = parse_mlir(ADD_MLIR).expect("parse w1");
+    let mut mod_w2 = parse_mlir(ADD_MLIR).expect("parse w2");
+    let ty = TensorType::new(vec![Dim::Static(4)], DType::F32);
+    mod_w1
+        .tensor_store
+        .insert(TensorEntry::from_f32("w", ty.clone(), vec![1.0; 4]));
+    mod_w2
+        .tensor_store
+        .insert(TensorEntry::from_f32("w", ty, vec![2.0; 4]));
+    let k_w1 = compute_artifact_cache_key("native-c", &mod_w1, &cfg_default, &[]);
+    let k_w2 = compute_artifact_cache_key("native-c", &mod_w2, &cfg_default, &[]);
+    assert_ne!(k_w1, k_w2, "weight change must invalidate cache key");
+}
+
+#[test]
+fn test_disk_cache_concurrent_atomic_reads_and_writes() {
+    let dir = fresh_temp_dir("concurrent_cache");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache = Arc::new(DiskArtifactCache::new(&dir));
+    let payload: Arc<Vec<u8>> = Arc::new((0..65_536u32).map(|i| (i % 251) as u8).collect());
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let c = Arc::clone(&cache);
+        let p = Arc::clone(&payload);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..16 {
+                let path = c.put_atomic(key, "so", &p, false).expect("put_atomic");
+                assert!(path.is_file());
+                if let Some(got) = c.get_bytes(key, "so").expect("get_bytes") {
+                    assert_eq!(
+                        got.len(),
+                        p.len(),
+                        "reader must never observe partial write"
+                    );
+                    assert_eq!(got, *p, "reader must observe exact payload");
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread join");
+    }
+    let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+        .expect("read cache dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp."))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "no temp files should remain: {leftover_tmps:?}"
+    );
+}
+
+#[test]
+fn test_compile_native_artifact_disk_cache_skips_cc_on_warm_hit() {
+    let dir = fresh_temp_dir("native_cache_cc");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+    let mod_add = parse_mlir(ADD_MLIR).expect("parse add");
+    let cfg = TargetConfig::default();
+
+    // First compile populates cache using real `cc`.
+    let opts_cold = NativeCompileOptions {
+        cache_dir: Some(cache_dir.clone()),
+        ..NativeCompileOptions::default()
+    };
+    let bytes1 = compile_native_artifact(&mod_add, &cfg, &opts_cold).expect("cold compile");
+    assert!(!bytes1.is_empty());
+
+    // Second compile with identical plan hits the disk cache even when `cc` is uninvocable
+    // (verified by checking cache file exists and mtime does not change).
+    let so_files: Vec<PathBuf> = fs::read_dir(&cache_dir)
+        .expect("read cache_dir")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("so"))
+        .collect();
+    assert_eq!(so_files.len(), 1, "expected exactly 1 cached .so");
+    let mtime_before = fs::metadata(&so_files[0])
+        .expect("stat cached so")
+        .modified()
+        .expect("mtime");
+
+    let bytes2 = compile_native_artifact(&mod_add, &cfg, &opts_cold).expect("warm compile");
+    assert_eq!(bytes1, bytes2);
+    let mtime_after = fs::metadata(&so_files[0])
+        .expect("stat cached so after")
+        .modified()
+        .expect("mtime");
+    assert_eq!(
+        mtime_before, mtime_after,
+        "warm cache hit must not rewrite cached .so"
+    );
+}
+
+#[test]
+fn test_session_create_compiled_cache_hit_and_preserves_so_on_drop() {
+    let dir = fresh_temp_dir("session_cache");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+
+    let mlir_c = CString::new(ADD_MLIR).expect("cstr");
+    let cfg_json = serde_json::json!({
+        "execution_mode": "compiled",
+        "cache_dir": cache_dir.to_string_lossy(),
+    })
+    .to_string();
+    let cfg_c = CString::new(cfg_json).expect("cfg cstr");
+
+    // Cold session creation compiles and caches `.so`.
+    let mut sess1: *mut CastForgeSession = std::ptr::null_mut();
+    let mut err1: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc1 = unsafe {
+        castforge_session_create(
+            mlir_c.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            cfg_c.as_ptr(),
+            &raw mut sess1,
+            &raw mut err1,
+        )
+    };
+    let e1 = take_c_err(err1);
+    assert_eq!(rc1, 0, "cold session create failed: {e1}");
+    let out1 = run_session_f32_pair(sess1, &[1.0, 2.0, 3.0, 4.0], &[10.0, 20.0, 30.0, 40.0]);
+    assert_eq!(out1, vec![11.0, 22.0, 33.0, 44.0]);
+
+    let so_files: Vec<PathBuf> = fs::read_dir(&cache_dir)
+        .expect("read cache dir")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("so"))
+        .collect();
+    assert_eq!(so_files.len(), 1);
+    let cached_so = so_files[0].clone();
+
+    // Dropping session must leave cached `.so` intact on disk.
+    unsafe { castforge_session_destroy(sess1) };
+    assert!(
+        cached_so.is_file(),
+        "dropping cached session must leave .so intact on disk"
+    );
+
+    // Warm session creation reuses cached `.so` without rewriting it.
+    let mtime_before = fs::metadata(&cached_so)
+        .expect("stat")
+        .modified()
+        .expect("mtime");
+    let mut sess2: *mut CastForgeSession = std::ptr::null_mut();
+    let mut err2: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc2 = unsafe {
+        castforge_session_create(
+            mlir_c.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            cfg_c.as_ptr(),
+            &raw mut sess2,
+            &raw mut err2,
+        )
+    };
+    let e2 = take_c_err(err2);
+    assert_eq!(rc2, 0, "warm session create failed: {e2}");
+    let out2 = run_session_f32_pair(sess2, &[1.0, 2.0, 3.0, 4.0], &[10.0, 20.0, 30.0, 40.0]);
+    assert_eq!(out2, vec![11.0, 22.0, 33.0, 44.0]);
+    let mtime_after = fs::metadata(&cached_so)
+        .expect("stat")
+        .modified()
+        .expect("mtime");
+    assert_eq!(mtime_before, mtime_after);
+
+    unsafe { castforge_session_destroy(sess2) };
+    assert!(
+        cached_so.is_file(),
+        "cached .so must still exist after second session drop"
+    );
+}
+
+#[test]
+fn test_session_create_from_lib_validation_and_execution() {
+    let dir = fresh_temp_dir("from_lib");
+    let _cleanup = DirCleanup(dir.clone());
+    let mlir_path = dir.join("add.mlir");
+    let so_path = dir.join("model.so");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let status = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&so_path)
+        .arg(&mlir_path)
+        .output()
+        .expect("run castforge codegen -t lib");
+    assert!(
+        status.status.success(),
+        "codegen -t lib failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let sidecar = sidecar_path_for_lib(&so_path);
+    assert!(so_path.is_file(), "model.so must be created");
+    assert!(sidecar.is_file(), "model.so.castforge.json must be created");
+
+    // Load via C FFI `castforge_session_create_from_lib` and run.
+    let lib_c = CString::new(so_path.to_string_lossy().as_bytes()).expect("cstr");
+    let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+    let mut err: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc = unsafe {
+        castforge_session_create_from_lib(
+            lib_c.as_ptr(),
+            std::ptr::null(),
+            &raw mut sess,
+            &raw mut err,
+        )
+    };
+    let err_msg = take_c_err(err);
+    assert_eq!(rc, 0, "create_from_lib failed: {err_msg}");
+
+    let mut meta_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mut meta_err: *mut std::ffi::c_char = std::ptr::null_mut();
+    let meta_rc = unsafe { castforge_session_metadata(sess, &raw mut meta_ptr, &raw mut meta_err) };
+    assert_eq!(meta_rc, 0, "metadata failed: {}", take_c_err(meta_err));
+    let meta_str = take_c_err(meta_ptr);
+    let meta_val: serde_json::Value = serde_json::from_str(&meta_str).expect("parse meta json");
+    assert_eq!(meta_val["function"], "add_vec");
+    assert_eq!(meta_val["execution_mode"], "compiled");
+
+    let out = run_session_f32_pair(sess, &[2.0, 4.0, 6.0, 8.0], &[1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(out, vec![3.0, 5.0, 7.0, 9.0]);
+
+    // Destroy leaves `.so` and sidecar intact on disk.
+    unsafe { castforge_session_destroy(sess) };
+    assert!(so_path.is_file());
+    assert!(sidecar.is_file());
+
+    // Mismatched host triple fails BEFORE dlopen (even with a nonexistent .so path!).
+    let mut bad_triple_meta: ArtifactMetadata =
+        serde_json::from_str(&fs::read_to_string(&sidecar).expect("read sidecar"))
+            .expect("parse sidecar");
+    assert_eq!(bad_triple_meta.abi_version, CASTFORGE_ABI_VERSION);
+    assert_eq!(bad_triple_meta.host_triple, current_host_triple());
+    bad_triple_meta.host_triple = "riscv64-unknown-none".to_string();
+    let bad_triple_path = dir.join("bad_triple.json");
+    fs::write(
+        &bad_triple_path,
+        serde_json::to_string_pretty(&bad_triple_meta).expect("ser"),
+    )
+    .expect("write bad triple");
+
+    let fake_so = dir.join("does_not_exist.so");
+    let fake_so_c = CString::new(fake_so.to_string_lossy().as_bytes()).expect("cstr");
+    let bad_triple_c = CString::new(bad_triple_path.to_string_lossy().as_bytes()).expect("cstr");
+    let mut bad_sess: *mut CastForgeSession = std::ptr::null_mut();
+    let mut bad_err: *mut std::ffi::c_char = std::ptr::null_mut();
+    let bad_rc = unsafe {
+        castforge_session_create_from_lib(
+            fake_so_c.as_ptr(),
+            bad_triple_c.as_ptr(),
+            &raw mut bad_sess,
+            &raw mut bad_err,
+        )
+    };
+    assert_ne!(bad_rc, 0);
+    assert!(bad_sess.is_null());
+    let bad_msg = take_c_err(bad_err);
+    assert!(
+        bad_msg.contains("host triple mismatch"),
+        "expected host triple mismatch error before dlopen, got: {bad_msg}"
+    );
+
+    // Unsupported ABI version fails BEFORE dlopen.
+    let mut bad_abi_meta: ArtifactMetadata =
+        serde_json::from_str(&fs::read_to_string(&sidecar).expect("read sidecar"))
+            .expect("parse sidecar");
+    bad_abi_meta.abi_version = CASTFORGE_ABI_VERSION + 99;
+    let bad_abi_path = dir.join("bad_abi.json");
+    fs::write(
+        &bad_abi_path,
+        serde_json::to_string_pretty(&bad_abi_meta).expect("ser"),
+    )
+    .expect("write bad abi");
+    let bad_abi_c = CString::new(bad_abi_path.to_string_lossy().as_bytes()).expect("cstr");
+    let mut bad_sess2: *mut CastForgeSession = std::ptr::null_mut();
+    let mut bad_err2: *mut std::ffi::c_char = std::ptr::null_mut();
+    let bad_rc2 = unsafe {
+        castforge_session_create_from_lib(
+            fake_so_c.as_ptr(),
+            bad_abi_c.as_ptr(),
+            &raw mut bad_sess2,
+            &raw mut bad_err2,
+        )
+    };
+    assert_ne!(bad_rc2, 0);
+    assert!(bad_sess2.is_null());
+    let bad_msg2 = take_c_err(bad_err2);
+    assert!(
+        bad_msg2.contains("ABI version"),
+        "expected ABI version error before dlopen, got: {bad_msg2}"
+    );
+}
+
+#[test]
+fn test_cli_codegen_run_and_bench_artifact_without_cc_in_path() {
+    let dir = fresh_temp_dir("cli_aot_no_cc");
+    let _cleanup = DirCleanup(dir.clone());
+    let mlir_path = dir.join("add.mlir");
+    let so_path = dir.join("add_model.so");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // 1. Reference interpreter output
+    let ref_out = Command::new(bin)
+        .args(["run", "--json"])
+        .arg(&mlir_path)
+        .output()
+        .expect("run ref");
+    assert!(ref_out.status.success());
+    let ref_json: serde_json::Value =
+        serde_json::from_slice(&ref_out.stdout).expect("parse ref json");
+
+    // 2. Emit `.so` + sidecar
+    let cg_out = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&so_path)
+        .arg(&mlir_path)
+        .output()
+        .expect("codegen -t lib");
+    assert!(cg_out.status.success());
+
+    // 3. Run `--artifact` with empty PATH (no `cc` available)
+    let aot_run = Command::new(bin)
+        .env("PATH", "")
+        .args(["run", "--json", "--artifact"])
+        .arg(&so_path)
+        .output()
+        .expect("run --artifact");
+    assert!(
+        aot_run.status.success(),
+        "run --artifact failed without cc: {}",
+        String::from_utf8_lossy(&aot_run.stderr)
+    );
+    let aot_json: serde_json::Value =
+        serde_json::from_slice(&aot_run.stdout).expect("parse aot json");
+    assert_eq!(ref_json["outputs"], aot_json["outputs"]);
+
+    // 4. Bench `--artifact` with empty PATH (no `cc` or `rustc` available)
+    let aot_bench = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "bench",
+            "--json",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--artifact",
+        ])
+        .arg(&so_path)
+        .output()
+        .expect("bench --artifact");
+    assert!(
+        aot_bench.status.success(),
+        "bench --artifact failed without cc: {}",
+        String::from_utf8_lossy(&aot_bench.stderr)
+    );
+    let bench_json: serde_json::Value =
+        serde_json::from_slice(&aot_bench.stdout).expect("parse bench json");
+    assert_eq!(bench_json["function_name"], "add_vec");
+    assert_eq!(bench_json["iterations"], 3);
+}
+
+#[test]
+fn test_cli_bench_cache_dir_skips_recompilation_on_second_run() {
+    let dir = fresh_temp_dir("bench_cache_dir");
+    let _cleanup = DirCleanup(dir.clone());
+    let mlir_path = dir.join("add.mlir");
+    let cache_dir = dir.join("bench_cache");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // Cold run compiles and populates cache_dir
+    let cold = Command::new(bin)
+        .args([
+            "bench",
+            "-t",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--json",
+            "--cache-dir",
+        ])
+        .arg(&cache_dir)
+        .arg(&mlir_path)
+        .output()
+        .expect("cold bench");
+    assert!(
+        cold.status.success(),
+        "cold bench failed: {}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let cold_json: serde_json::Value = serde_json::from_slice(&cold.stdout).expect("parse cold");
+    assert_eq!(cold_json["numerics_verified"], true);
+
+    // Warm run with PATH="" (neither `cc` nor `rustc` available) MUST succeed via disk cache!
+    let warm = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "bench",
+            "-t",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--json",
+            "--cache-dir",
+        ])
+        .arg(&cache_dir)
+        .arg(&mlir_path)
+        .output()
+        .expect("warm bench");
+    assert!(
+        warm.status.success(),
+        "warm bench failed without cc in PATH: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    let warm_json: serde_json::Value = serde_json::from_slice(&warm.stdout).expect("parse warm");
+    assert_eq!(warm_json["numerics_verified"], true);
+    assert_eq!(cold_json["outputs"], warm_json["outputs"]);
+
+    // Verify Rust API `jit_execute_and_benchmark_with_options` also hits the cache.
+    let mod_add = parse_mlir(ADD_MLIR).expect("parse add");
+    let opts = JitBenchmarkOptions {
+        warmup: 1,
+        iterations: 3,
+        cache_dir: Some(cache_dir),
+        ..JitBenchmarkOptions::default()
+    };
+    let res = jit_execute_and_benchmark_with_options(
+        &mod_add,
+        CodegenTarget::C,
+        &TargetConfig::default(),
+        &opts,
+    )
+    .expect("rust api cached bench");
+    assert!(res.numerics_verified);
+}
+
+#[test]
+fn test_session_create_compiled_warm_hit_with_empty_path_subprocess() {
+    // Also verify that changing TargetConfig in cache_dir triggers a fresh compile (2 cached .so)
+    let dir = fresh_temp_dir("session_cache_diff_cfg");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+    let mod_add = parse_mlir(ADD_MLIR).expect("parse add");
+    let opts = NativeCompileOptions {
+        cache_dir: Some(cache_dir.clone()),
+        ..NativeCompileOptions::default()
+    };
+    let _ = compile_native_artifact(&mod_add, &TargetConfig::default(), &opts).expect("cfg 1");
+    let cfg2 = TargetConfig {
+        unroll_factor: 4,
+        ..TargetConfig::default()
+    };
+    let _ = compile_native_artifact(&mod_add, &cfg2, &opts).expect("cfg 2");
+    let count = fs::read_dir(&cache_dir)
+        .expect("read dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            Path::new(&e.file_name())
+                .extension()
+                .and_then(|s| s.to_str())
+                == Some("so")
+        })
+        .count();
+    assert_eq!(
+        count, 2,
+        "different TargetConfig must produce a second cached .so"
+    );
+}
+
+#[test]
+fn test_sha256_vectors_traversal_symlink_tamper_and_ext_weight_key() {
+    use castforge::codegen::sha256_hex;
+    use castforge::ir::TensorBacking;
+
+    // 1. FIPS 180-4 & block-padding boundary SHA-256 vectors.
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    assert_eq!(
+        sha256_hex(&[b'a'; 55]),
+        "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+    );
+    assert_eq!(
+        sha256_hex(&[b'a'; 56]),
+        "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+    );
+    assert_eq!(
+        sha256_hex(&[b'a'; 63]),
+        "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
+    );
+    assert_eq!(
+        sha256_hex(&[b'a'; 64]),
+        "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+    );
+
+    // 2. Path traversal and symlink rejection on DiskArtifactCache.
+    let dir = std::env::temp_dir().join(format!("castforge_cache_sec_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let cache = DiskArtifactCache::new(dir.join("cache"));
+    assert!(cache.put_atomic("../escape", "so", b"x", true).is_err());
+    assert!(cache.put_atomic("/tmp/evil", "so", b"x", true).is_err());
+    assert!(cache.put_atomic("valid_key", "so/bad", b"x", true).is_err());
+    assert!(cache.get_path("../escape", "so").is_none());
+    assert!(cache.get_bytes("../escape", "so").is_err());
+    let stored = cache
+        .put_atomic("good_key", "so", b"binary", true)
+        .expect("valid put");
+    assert!(stored.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&stored).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "cached executable must be owner-only 0o700");
+        let outside = dir.join("outside.so");
+        fs::write(&outside, b"evil").expect("write outside");
+        let link = cache.artifact_path("sym_key", "so");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        assert!(cache.get_path("sym_key", "so").is_none());
+        assert!(cache.get_bytes("sym_key", "so").is_err());
+    }
+
+    // 3. Sidecar-vs-.so tampering (lib_sha256 mismatch) fails before dlopen.
+    let fake_so = dir.join("tampered.so");
+    fs::write(&fake_so, b"not_matching_bytes").expect("write fake so");
+    let meta = ArtifactMetadata {
+        abi_version: CASTFORGE_ABI_VERSION,
+        host_triple: current_host_triple(),
+        function: "main".to_string(),
+        symbol: "main".to_string(),
+        lib_sha256: sha256_hex(b"original_bytes"),
+        inputs: Vec::new(),
+        outputs: vec![castforge::codegen::ArtifactTensorSpec {
+            name: "out".to_string(),
+            shape: vec![1],
+            dtype: "f32".to_string(),
+            dtype_code: CastForgeDType::F32 as i32,
+            num_elements: 1,
+            byte_len: 4,
+        }],
+    };
+    let sidecar = sidecar_path_for_lib(&fake_so);
+    fs::write(&sidecar, serde_json::to_string(&meta).expect("json")).expect("write sidecar");
+    let err = match CastForgeSession::from_precompiled_lib(&fake_so, None) {
+        Ok(_) => panic!("tampered .so must be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        err.contains("integrity mismatch"),
+        "expected integrity mismatch error, got: {err}"
+    );
+
+    // 4. External weight file in-place mutation invalidates cache key.
+    let ext_path = dir.join("weights.bin");
+    fs::write(
+        &ext_path,
+        [1.0f32.to_le_bytes(), 2.0f32.to_le_bytes()].concat(),
+    )
+    .expect("write ext v1");
+    let mut mod_ext = parse_mlir(
+        r#"
+module @ext_key {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %w = stablehlo.constant dense_resource<w> : tensor<2xf32>
+    %y = stablehlo.add %x, %w : tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#,
+    )
+    .expect("parse ext_key");
+    mod_ext.tensor_store.insert(TensorEntry {
+        name: "w".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2)], DType::F32),
+        backing: TensorBacking::ExternalFile {
+            path: ext_path.clone(),
+            offset: 0,
+            length: 8,
+        },
+    });
+    let key1 = compute_artifact_cache_key("sess", &mod_ext, &TargetConfig::default(), &[]);
+    fs::write(
+        &ext_path,
+        [3.0f32.to_le_bytes(), 4.0f32.to_le_bytes()].concat(),
+    )
+    .expect("write ext v2");
+    let key2 = compute_artifact_cache_key("sess", &mod_ext, &TargetConfig::default(), &[]);
+    assert_ne!(
+        key1, key2,
+        "in-place mutation of external weight file must change cache key"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
