@@ -2,7 +2,8 @@
 //! infrastructure (`src/ir/pass_manager.rs`).
 
 use crate::ir::{
-    Module, Payload, PrintOptions, Translator, TranslatorChain, print_mlir_with_options,
+    Module, Payload, PrintOptions, ResourcePrintReport, Translator, TranslatorChain,
+    print_mlir_with_options, print_mlir_with_report,
 };
 use anyhow::{Context, Result, anyhow};
 use indexmap::IndexMap;
@@ -429,6 +430,52 @@ pub enum CrashReproducerMode {
     Local,
 }
 
+/// Execution and verification context recorded alongside a [`CrashReproducerArtifact`]
+/// so the formatted `// Replay:` header accurately reproduces the failing invocation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrashReplayContext {
+    /// Whether `PassManager::verify_after_each_pass` was enabled.
+    pub verify_after_each_pass: bool,
+    /// Configured `PassManager::max_iterations` (minimum 1).
+    pub max_iterations: usize,
+    /// Zero-based pass-manager iteration index active when the failure occurred.
+    pub failing_iteration: Option<usize>,
+    /// Optional `--config` path used to construct the `PassManager`.
+    pub config_path: Option<PathBuf>,
+    /// Optional external `-w` / `--weights` path loaded into the module.
+    pub weights_path: Option<PathBuf>,
+    /// Whether post-pass `--verify-shapes` was enabled.
+    pub verify_shapes: bool,
+    /// Whether post-pass `--verify-numerics` was enabled.
+    pub verify_numerics: bool,
+    /// Optional explicit `--atol` / `--tolerance` value for `--verify-numerics`.
+    pub atol: Option<f32>,
+    /// Optional explicit `--rtol` value for `--verify-numerics`.
+    pub rtol: Option<f32>,
+    /// Optional raw `--inputs` specification passed for `--verify-numerics`.
+    pub raw_inputs: Option<String>,
+    /// Optional `--input-file` paths passed for `--verify-numerics`.
+    pub input_files: Vec<PathBuf>,
+}
+
+impl Default for CrashReplayContext {
+    fn default() -> Self {
+        Self {
+            verify_after_each_pass: true,
+            max_iterations: 1,
+            failing_iteration: None,
+            config_path: None,
+            weights_path: None,
+            verify_shapes: false,
+            verify_numerics: false,
+            atol: None,
+            rtol: None,
+            raw_inputs: None,
+            input_files: Vec::new(),
+        }
+    }
+}
+
 /// Captured crash reproducer payload generated when a pass or post-pass verifier fails.
 #[derive(Debug, Clone)]
 pub struct CrashReproducerArtifact {
@@ -436,48 +483,141 @@ pub struct CrashReproducerArtifact {
     pub error_summary: String,
     pub replay_pipeline: String,
     pub mode: CrashReproducerMode,
+    pub replay_context: CrashReplayContext,
     pub module: Module,
+}
+
+fn sanitize_reproducer_comment(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn escape_reproducer_quoted(s: &str) -> String {
+    sanitize_reproducer_comment(s)
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 impl CrashReproducerArtifact {
     /// Formats this reproducer as a standalone, parseable `.mlir` document with a leading
-    /// comment header describing the failing pass, error summary, and canonical replay pipeline.
-    pub fn format_mlir(&self, print_options: PrintOptions) -> String {
+    /// comment header describing the failing pass, error summary, and canonical replay command,
+    /// and returns the [`ResourcePrintReport`] describing any inlined or omitted weights.
+    pub fn format_mlir_with_report(
+        &self,
+        print_options: PrintOptions,
+    ) -> (String, ResourcePrintReport) {
         let mode_label = match self.mode {
             CrashReproducerMode::Global => "global",
             CrashReproducerMode::Local => "local",
         };
-        let sanitize_comment_line = |s: &str| {
-            s.replace("\r\n", "\n")
-                .replace('\r', "\n")
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .collect::<Vec<_>>()
-                .join(" | ")
-        };
-        let sanitized_pass = sanitize_comment_line(&self.failing_pass);
-        let sanitized_err = sanitize_comment_line(&self.error_summary);
-        let sanitized_pipeline = sanitize_comment_line(&self.replay_pipeline);
-        let escaped_replay = sanitized_pipeline
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        let ir = print_mlir_with_options(&self.module, print_options);
-        let mut out = String::with_capacity(ir.len() + 256);
+        let sanitized_pass = sanitize_reproducer_comment(&self.failing_pass);
+        let sanitized_err = sanitize_reproducer_comment(&self.error_summary);
+        let sanitized_pipeline = sanitize_reproducer_comment(&self.replay_pipeline);
+        let escaped_replay = escape_reproducer_quoted(&self.replay_pipeline);
+        let (ir, report) = print_mlir_with_report(&self.module, print_options);
+        let ctx = &self.replay_context;
+        let max_iters = ctx.max_iterations.max(1);
+
+        let mut replay_cmd = String::from("castforge opt <reproducer.mlir>");
+        if self.mode == CrashReproducerMode::Global
+            && let Some(ref cfg_path) = ctx.config_path
+        {
+            let escaped_cfg = escape_reproducer_quoted(&cfg_path.display().to_string());
+            let _ = write!(replay_cmd, " --config \"{escaped_cfg}\"");
+        } else {
+            let _ = write!(replay_cmd, " -p \"{escaped_replay}\"");
+        }
+        if !ctx.verify_after_each_pass {
+            replay_cmd.push_str(" --verify-each=false");
+        }
+        if !report.omitted.is_empty()
+            && let Some(ref weights_path) = ctx.weights_path
+        {
+            let escaped_weights = escape_reproducer_quoted(&weights_path.display().to_string());
+            let _ = write!(replay_cmd, " -w \"{escaped_weights}\"");
+        }
+        if ctx.verify_shapes {
+            replay_cmd.push_str(" --verify-shapes");
+        }
+        if ctx.verify_numerics {
+            replay_cmd.push_str(" --verify-numerics");
+            if let Some(atol) = ctx.atol {
+                let _ = write!(replay_cmd, " --atol {atol}");
+            }
+            if let Some(rtol) = ctx.rtol {
+                let _ = write!(replay_cmd, " --rtol {rtol}");
+            }
+            if let Some(ref raw_inputs) = ctx.raw_inputs {
+                let escaped_inputs = escape_reproducer_quoted(raw_inputs);
+                let _ = write!(replay_cmd, " --inputs \"{escaped_inputs}\"");
+            }
+            for input_file in &ctx.input_files {
+                let escaped_file = escape_reproducer_quoted(&input_file.display().to_string());
+                let _ = write!(replay_cmd, " --input-file \"{escaped_file}\"");
+            }
+        }
+
+        let mut out = String::with_capacity(ir.len() + 384);
         let _ = writeln!(out, "// -----// CastForge Crash Reproducer //----- //");
         let _ = writeln!(out, "// Mode: {mode_label}");
         let _ = writeln!(out, "// Failing pass: {sanitized_pass}");
+        if let Some(iter) = ctx.failing_iteration {
+            let _ = writeln!(out, "// Iteration: {iter} (max_iterations={max_iters})");
+        } else if max_iters > 1 {
+            let _ = writeln!(out, "// Max iterations: {max_iters}");
+        }
+        let _ = writeln!(out, "// Verify each pass: {}", ctx.verify_after_each_pass);
+        if let Some(ref weights_path) = ctx.weights_path {
+            let sanitized_weights =
+                sanitize_reproducer_comment(&weights_path.display().to_string());
+            if !report.omitted.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "// Weights: {sanitized_weights} (external; {} resource(s) omitted from \
+                     inline IR)",
+                    report.omitted.len()
+                );
+            } else if report.emitted_count > 0 {
+                let _ = writeln!(
+                    out,
+                    "// Weights: {sanitized_weights} (inlined {} resource(s))",
+                    report.emitted_count
+                );
+            } else {
+                let _ = writeln!(out, "// Weights: {sanitized_weights}");
+            }
+        } else if !report.omitted.is_empty() {
+            let _ = writeln!(
+                out,
+                "// Weights: {} resource(s) omitted from inline IR",
+                report.omitted.len()
+            );
+        } else if report.emitted_count > 0 {
+            let _ = writeln!(
+                out,
+                "// Weights: inlined {} resource(s)",
+                report.emitted_count
+            );
+        }
         let _ = writeln!(out, "// Error: {sanitized_err}");
         let _ = writeln!(out, "// Pass pipeline: {sanitized_pipeline}");
-        let _ = writeln!(
-            out,
-            "// Replay: castforge opt <reproducer.mlir> -p \"{escaped_replay}\""
-        );
+        let _ = writeln!(out, "// Replay: {replay_cmd}");
         out.push_str(&ir);
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        out
+        (out, report)
+    }
+
+    /// Formats this reproducer as a standalone, parseable `.mlir` document with a leading
+    /// comment header describing the failing pass, error summary, and canonical replay pipeline.
+    pub fn format_mlir(&self, print_options: PrintOptions) -> String {
+        self.format_mlir_with_report(print_options).0
     }
 }
 
@@ -487,7 +627,9 @@ pub struct CrashReproducerInstrumentation {
     mode: CrashReproducerMode,
     pipeline_steps: Vec<PassStepConfig>,
     full_pipeline: String,
+    current_iteration: usize,
     current_step_index: usize,
+    replay_context: CrashReplayContext,
     snapshot: Option<Module>,
     captured: Arc<Mutex<Option<CrashReproducerArtifact>>>,
 }
@@ -509,10 +651,18 @@ impl CrashReproducerInstrumentation {
             mode,
             pipeline_steps,
             full_pipeline,
+            current_iteration: 0,
             current_step_index: 0,
+            replay_context: CrashReplayContext::default(),
             snapshot: None,
             captured,
         }
+    }
+
+    /// Attaches execution and verification replay metadata to captured artifacts.
+    pub fn with_replay_context(mut self, replay_context: CrashReplayContext) -> Self {
+        self.replay_context = replay_context;
+        self
     }
 
     /// Returns a cloned handle to the shared captured reproducer slot.
@@ -540,7 +690,8 @@ impl CrashReproducerInstrumentation {
 }
 
 impl PassInstrumentation for CrashReproducerInstrumentation {
-    fn run_before_iteration(&mut self, _iteration: usize) {
+    fn run_before_iteration(&mut self, iteration: usize) {
+        self.current_iteration = iteration;
         self.current_step_index = 0;
     }
 
@@ -563,11 +714,14 @@ impl PassInstrumentation for CrashReproducerInstrumentation {
 
     fn run_after_pass_failed(&mut self, pass_name: &str, module: &Module, err: &anyhow::Error) {
         let snapshot = self.snapshot.clone().unwrap_or_else(|| module.clone());
+        let mut replay_context = self.replay_context.clone();
+        replay_context.failing_iteration = Some(self.current_iteration);
         let artifact = CrashReproducerArtifact {
             failing_pass: pass_name.to_string(),
             error_summary: format!("{err:#}"),
             replay_pipeline: self.replay_pipeline_for_failure(pass_name),
             mode: self.mode,
+            replay_context,
             module: snapshot,
         };
         if let Ok(mut guard) = self.captured.lock() {
@@ -2345,6 +2499,7 @@ pass = "dce"
             error_summary: "line1\nline2".to_string(),
             replay_pipeline: "p(k=\"v\")\ninjected_op".to_string(),
             mode: CrashReproducerMode::Local,
+            replay_context: CrashReplayContext::default(),
             module,
         };
         let mlir = artifact.format_mlir(PrintOptions::default());
@@ -2358,5 +2513,127 @@ pass = "dce"
         assert!(mlir.contains(
             r#"// Replay: castforge opt <reproducer.mlir> -p "p(k=\"v\") | injected_op""#
         ));
+    }
+
+    #[test]
+    fn test_crash_reproducer_replay_context_iterations_weights_and_post_pass_flags() {
+        struct FailOnSecondIterPass {
+            runs: usize,
+        }
+
+        impl Pass for FailOnSecondIterPass {
+            fn name(&self) -> &'static str {
+                "fail-second-iter"
+            }
+
+            fn description(&self) -> &'static str {
+                "fails on iteration 1"
+            }
+
+            fn run(&mut self, _module: &mut Module) -> Result<PassResult> {
+                self.runs += 1;
+                if self.runs == 1 {
+                    let mut res = PassResult::unchanged(self.name());
+                    res.changed = true;
+                    Ok(res)
+                } else {
+                    Err(anyhow!("boom on iteration 1"))
+                }
+            }
+        }
+
+        let src = r#"
+module @iter_repro {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %w = stablehlo.constant dense_resource<w0> : tensor<4xf32>
+    %y = stablehlo.add %x, %w : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+        let mut module = parse_mlir(src).expect("parse mlir");
+        module.tensor_store.insert(crate::ir::TensorEntry::from_f32(
+            "w0",
+            crate::ir::TensorType::new(vec![crate::ir::Dim::Static(4)], crate::ir::DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+
+        let step = PassStepConfig {
+            pass: "fail-second-iter".to_string(),
+            options: IndexMap::new(),
+        };
+        let slot = Arc::new(Mutex::new(None));
+        let mut pm = PassManager::new();
+        pm.verify_after_each_pass = false;
+        pm.max_iterations = 3;
+        pm.push_boxed_with_config(Box::new(FailOnSecondIterPass { runs: 0 }), step.clone());
+
+        let replay_ctx = CrashReplayContext {
+            verify_after_each_pass: pm.verify_after_each_pass,
+            max_iterations: pm.max_iterations,
+            failing_iteration: None,
+            config_path: Some(PathBuf::from("cfg/custom.toml")),
+            weights_path: Some(PathBuf::from("weights/model.safetensors")),
+            verify_shapes: true,
+            verify_numerics: true,
+            atol: Some(1e-5),
+            rtol: Some(1e-3),
+            raw_inputs: Some("1,2,3,4".to_string()),
+            input_files: vec![PathBuf::from("inputs/x.npy")],
+        };
+        pm.add_instrumentation(
+            CrashReproducerInstrumentation::new(
+                CrashReproducerMode::Global,
+                vec![step],
+                Arc::clone(&slot),
+            )
+            .with_replay_context(replay_ctx),
+        );
+
+        assert!(pm.run(&mut module).is_err());
+        let artifact = slot
+            .lock()
+            .expect("lock slot")
+            .clone()
+            .expect("artifact captured");
+        assert_eq!(artifact.replay_context.failing_iteration, Some(1));
+
+        // With generous inline budget, weights are inlined and `-w` is omitted from Replay.
+        let (inlined_mlir, inlined_report) = artifact.format_mlir_with_report(PrintOptions {
+            emit_resources: crate::ir::ResourceEmitPolicy::Auto,
+            max_inline_resource_bytes: 1024,
+            ..PrintOptions::default()
+        });
+        assert!(inlined_report.omitted.is_empty());
+        assert_eq!(inlined_report.emitted_count, 1);
+        assert!(inlined_mlir.contains("// Iteration: 1 (max_iterations=3)"));
+        assert!(inlined_mlir.contains("// Verify each pass: false"));
+        assert!(
+            inlined_mlir.contains("// Weights: weights/model.safetensors (inlined 1 resource(s))")
+        );
+        assert!(inlined_mlir.contains("--config \"cfg/custom.toml\""));
+        assert!(inlined_mlir.contains("--verify-each=false"));
+        assert!(!inlined_mlir.contains("-w \"weights/model.safetensors\""));
+        assert!(inlined_mlir.contains("--verify-shapes"));
+        assert!(inlined_mlir.contains("--verify-numerics"));
+        assert!(inlined_mlir.contains("--atol 0.00001"));
+        assert!(inlined_mlir.contains("--rtol 0.001"));
+        assert!(inlined_mlir.contains("--inputs \"1,2,3,4\""));
+        assert!(inlined_mlir.contains("--input-file \"inputs/x.npy\""));
+        assert!(inlined_mlir.contains("dialect_resources"));
+        parse_mlir(&inlined_mlir).expect("inlined reproducer must parse");
+
+        // With 0-byte inline budget, weight is omitted and `-w` is included in Replay.
+        let (omitted_mlir, omitted_report) = artifact.format_mlir_with_report(PrintOptions {
+            emit_resources: crate::ir::ResourceEmitPolicy::Auto,
+            max_inline_resource_bytes: 0,
+            ..PrintOptions::default()
+        });
+        assert_eq!(omitted_report.omitted.len(), 1);
+        assert!(omitted_mlir.contains(
+            "// Weights: weights/model.safetensors (external; 1 resource(s) omitted from inline IR)"
+        ));
+        assert!(omitted_mlir.contains("-w \"weights/model.safetensors\""));
+        parse_mlir(&omitted_mlir).expect("omitted-resource reproducer must parse");
     }
 }

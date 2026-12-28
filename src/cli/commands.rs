@@ -40,10 +40,11 @@ use crate::ir::{
     verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
 use crate::passes::{
-    ComposeFunctionsPass, CrashReproducerInstrumentation, CrashReproducerMode, ExternalCmdStatus,
-    InterestingnessResult, IrPrintConfig, IrPrintingInstrumentation, IrTreeDumpInstrumentation,
-    Pass, PassManager, PassRegistry, PassResult, PassTimingInstrumentation, PrefixCheckResult,
-    ReduceConfig, ddmin_reduce_module_with_diagnostics, format_pass_timing_table, link_modules,
+    ComposeFunctionsPass, CrashReplayContext, CrashReproducerArtifact,
+    CrashReproducerInstrumentation, CrashReproducerMode, ExternalCmdStatus, InterestingnessResult,
+    IrPrintConfig, IrPrintingInstrumentation, IrTreeDumpInstrumentation, Pass, PassManager,
+    PassRegistry, PassResult, PassTimingInstrumentation, PrefixCheckResult, ReduceConfig,
+    ddmin_reduce_module_with_diagnostics, format_pass_timing_table, link_modules,
     run_external_command_on_mlir, run_external_command_on_mlir_with_options,
 };
 use anyhow::{Context, Result};
@@ -183,14 +184,23 @@ pub fn run() -> Result<()> {
                 _ => None,
             };
 
-            let mut pm = if let Some(cfg_path) = config {
-                let toml_str = fs::read_to_string(&cfg_path)
-                    .with_context(|| format!("Failed to read config {}", cfg_path.display()))?;
-                PassManager::from_toml_str(&registry, &toml_str)?
+            let pm_result = if let Some(ref cfg_path) = config {
+                fs::read_to_string(cfg_path)
+                    .with_context(|| format!("Failed to read config {}", cfg_path.display()))
+                    .and_then(|toml_str| PassManager::from_toml_str(&registry, &toml_str))
             } else if let Some(ref spec) = passes {
-                PassManager::from_pipeline_str(&registry, spec)?
+                PassManager::from_pipeline_str(&registry, spec)
             } else {
-                PassManager::from_pipeline_str(&registry, "canonicalize")?
+                PassManager::from_pipeline_str(&registry, "canonicalize")
+            };
+            let mut pm = match pm_result {
+                Ok(pm) => pm,
+                Err(err) => {
+                    if let Some(ref repro_path) = crash_reproducer {
+                        note_no_crash_reproducer(repro_path);
+                    }
+                    return Err(err);
+                }
             };
 
             if let Some(verify) = verify_each {
@@ -226,6 +236,12 @@ pub fn run() -> Result<()> {
                     emit_resources.into(),
                     save_weights.is_some(),
                 ),
+                max_inline_resource_bytes,
+            };
+            let repro_print_opts = PrintOptions {
+                generic_form: generic,
+                print_locations: locations,
+                emit_resources: emit_resources.into(),
                 max_inline_resource_bytes,
             };
             let has_explicit_ir_print = print_ir_before_all
@@ -266,6 +282,24 @@ pub fn run() -> Result<()> {
                 }));
             }
 
+            let crash_replay_context = CrashReplayContext {
+                verify_after_each_pass: pm.verify_after_each_pass,
+                max_iterations: pm.max_iterations.max(1),
+                failing_iteration: None,
+                config_path: config,
+                weights_path: weights.clone(),
+                verify_shapes,
+                verify_numerics,
+                atol: (verify_numerics && (atol.is_some() || tolerance.is_some()))
+                    .then_some(atol_val),
+                rtol: (verify_numerics && rtol.is_some()).then_some(rtol_val),
+                raw_inputs: verify_numerics.then(|| raw_inputs.clone()).flatten(),
+                input_files: if verify_numerics {
+                    input_files.clone()
+                } else {
+                    Vec::new()
+                },
+            };
             let crash_repro_slot = crash_reproducer.as_ref().map(|_| {
                 let slot = Arc::new(Mutex::new(None));
                 let mode = if local_reproducer {
@@ -273,11 +307,14 @@ pub fn run() -> Result<()> {
                 } else {
                     CrashReproducerMode::Global
                 };
-                pm.add_instrumentation(CrashReproducerInstrumentation::new(
-                    mode,
-                    pm.step_configs().to_vec(),
-                    Arc::clone(&slot),
-                ));
+                pm.add_instrumentation(
+                    CrashReproducerInstrumentation::new(
+                        mode,
+                        pm.step_configs().to_vec(),
+                        Arc::clone(&slot),
+                    )
+                    .with_replay_context(crash_replay_context.clone()),
+                );
                 slot
             });
 
@@ -302,6 +339,8 @@ pub fn run() -> Result<()> {
                 rtol_val,
                 raw_inputs: raw_inputs.as_deref(),
                 input_files: &input_files,
+                crash_repro_slot: crash_repro_slot.as_ref(),
+                crash_replay_context: &crash_replay_context,
             };
 
             let exec_result: Result<OptOutput> = (|| -> Result<OptOutput> {
@@ -367,7 +406,15 @@ pub fn run() -> Result<()> {
                         {
                             Ok(mut guard) => {
                                 if let Some(artifact) = guard.take() {
-                                    let repro_text = artifact.format_mlir(print_opts);
+                                    let (repro_text, repro_report) =
+                                        artifact.format_mlir_with_report(repro_print_opts);
+                                    warn_omitted_resources(
+                                        "reproducer",
+                                        &repro_report,
+                                        false,
+                                        ResourceWarningMode::Reproducer(weights.as_deref()),
+                                        false,
+                                    );
                                     match atomic_write_bytes(&repro_path, repro_text.as_bytes()) {
                                         Ok(()) => eprintln!(
                                             "[castforge:reproducer] Saved crash reproducer to {}",
@@ -379,6 +426,8 @@ pub fn run() -> Result<()> {
                                             repro_path.display()
                                         ),
                                     }
+                                } else {
+                                    note_no_crash_reproducer(&repro_path);
                                 }
                             }
                             Err(lock_err) => eprintln!(
@@ -646,7 +695,13 @@ pub fn run() -> Result<()> {
                         verify_all_stablehlo_shapes(&module)?;
                     }
                     let (formatted, report) = print_mlir_with_report(&module, print_opts);
-                    warn_omitted_resources("parse", &report, false, false, false);
+                    warn_omitted_resources(
+                        "parse",
+                        &report,
+                        false,
+                        ResourceWarningMode::InlineOnly,
+                        false,
+                    );
                     formatted_chunks.push(formatted);
                 }
                 let out_marker = output_split_marker.as_deref().unwrap_or("// -----");
@@ -1591,7 +1646,13 @@ pub fn run() -> Result<()> {
                         ..BytecodeWriteOptions::default()
                     };
                     let (bytes, report) = write_mlir_bytecode_with_report(&module, bc_opts)?;
-                    warn_omitted_resources("export", &report, saved_weights, true, true);
+                    warn_omitted_resources(
+                        "export",
+                        &report,
+                        saved_weights,
+                        ResourceWarningMode::SaveWeights,
+                        true,
+                    );
                     atomic_write_bytes(&output, &bytes)?;
                 }
                 "gguf" => match gguf_quant {
@@ -3678,6 +3739,38 @@ struct OptExecConfig<'a> {
     rtol_val: f32,
     raw_inputs: Option<&'a str>,
     input_files: &'a [PathBuf],
+    crash_repro_slot: Option<&'a Arc<Mutex<Option<CrashReproducerArtifact>>>>,
+    crash_replay_context: &'a CrashReplayContext,
+}
+
+fn note_no_crash_reproducer(repro_path: &Path) {
+    eprintln!(
+        "[castforge:reproducer] No crash reproducer written to {}: no pass or post-pass \
+         verification failure was captured",
+        repro_path.display()
+    );
+}
+
+fn record_post_pass_reproducer(
+    slot: Option<&Arc<Mutex<Option<CrashReproducerArtifact>>>>,
+    snapshot: Option<&Module>,
+    failing_stage: &str,
+    pm: &PassManager,
+    replay_context: &CrashReplayContext,
+    err: &anyhow::Error,
+) {
+    if let (Some(slot), Some(snapshot)) = (slot, snapshot)
+        && let Ok(mut guard) = slot.lock()
+    {
+        *guard = Some(CrashReproducerArtifact {
+            failing_pass: failing_stage.to_string(),
+            error_summary: format!("{err:#}"),
+            replay_pipeline: pm.canonical_pipeline_spec(),
+            mode: CrashReproducerMode::Global,
+            replay_context: replay_context.clone(),
+            module: snapshot.clone(),
+        });
+    }
 }
 
 fn execute_opt_module(
@@ -3687,6 +3780,9 @@ fn execute_opt_module(
     cfg: &OptExecConfig<'_>,
 ) -> Result<OptOutput> {
     load_optional_weights(module, cfg.weights, cfg.show_stats)?;
+    let pre_pipeline_snapshot = (cfg.crash_repro_slot.is_some()
+        && (cfg.verify_numerics || cfg.verify_shapes))
+        .then(|| module.clone());
 
     let baseline_eval = if cfg.verify_numerics {
         let inputs = resolve_eval_inputs(module, None, cfg.raw_inputs, cfg.input_files)?;
@@ -3738,37 +3834,65 @@ fn execute_opt_module(
             warn_non_rewrite_tiers(registry, &results);
         }
         if let Some((inputs, out_before)) = &baseline_eval {
-            let out_after = evaluate_module(module, inputs)?;
-            let rep = compare_output_tensors_with_tol(
-                out_before,
-                &out_after,
-                cfg.atol_val,
-                cfg.rtol_val,
-            )?;
-            if rep.passed {
-                if cfg.show_stats {
-                    eprintln!(
-                        "[castforge:verify] passed: true | max_abs_diff: {:.6e} | \
-                         max_rel_diff: {:.6e} (atol: {:.2e}, rtol: {:.2e}, \
-                         checked {} elements)",
-                        rep.max_abs_diff,
-                        rep.max_rel_diff,
-                        rep.atol,
-                        rep.rtol,
-                        rep.num_outputs_checked
-                    );
+            let numeric_check: Result<()> = (|| {
+                let out_after = evaluate_module(module, inputs)?;
+                let rep = compare_output_tensors_with_tol(
+                    out_before,
+                    &out_after,
+                    cfg.atol_val,
+                    cfg.rtol_val,
+                )?;
+                if rep.passed {
+                    if cfg.show_stats {
+                        eprintln!(
+                            "[castforge:verify] passed: true | max_abs_diff: {:.6e} | \
+                             max_rel_diff: {:.6e} (atol: {:.2e}, rtol: {:.2e}, \
+                             checked {} elements)",
+                            rep.max_abs_diff,
+                            rep.max_rel_diff,
+                            rep.atol,
+                            rep.rtol,
+                            rep.num_outputs_checked
+                        );
+                    }
+                    Ok(())
+                } else {
+                    let detail = rep.format_failure();
+                    eprintln!("[castforge:verify] {detail}");
+                    anyhow::bail!("{detail}");
                 }
-            } else {
-                let detail = rep.format_failure();
-                eprintln!("[castforge:verify] {detail}");
-                anyhow::bail!("{detail}");
+            })();
+            if let Err(err) = numeric_check {
+                record_post_pass_reproducer(
+                    cfg.crash_repro_slot,
+                    pre_pipeline_snapshot.as_ref(),
+                    "verify-numerics",
+                    pm,
+                    cfg.crash_replay_context,
+                    &err,
+                );
+                return Err(err);
             }
         }
     }
 
     if cfg.verify_shapes {
-        module.verify()?;
-        verify_all_stablehlo_shapes(module)?;
+        let shape_check: Result<()> = (|| {
+            module.verify()?;
+            verify_all_stablehlo_shapes(module)?;
+            Ok(())
+        })();
+        if let Err(err) = shape_check {
+            record_post_pass_reproducer(
+                cfg.crash_repro_slot,
+                pre_pipeline_snapshot.as_ref(),
+                "verify-shapes",
+                pm,
+                cfg.crash_replay_context,
+                &err,
+            );
+            return Err(err);
+        }
     }
 
     if let Some(sw_path) = cfg.save_weights {
@@ -3793,11 +3917,23 @@ fn execute_opt_module(
             ..BytecodeWriteOptions::default()
         };
         let (bytes, report) = write_mlir_bytecode_with_report(module, bc_opts)?;
-        warn_omitted_resources("opt", &report, cfg.save_weights.is_some(), true, true);
+        warn_omitted_resources(
+            "opt",
+            &report,
+            cfg.save_weights.is_some(),
+            ResourceWarningMode::SaveWeights,
+            true,
+        );
         Ok(OptOutput::Bytes(bytes))
     } else {
         let (formatted, report) = print_mlir_with_report(module, cfg.print_opts);
-        warn_omitted_resources("opt", &report, cfg.save_weights.is_some(), true, false);
+        warn_omitted_resources(
+            "opt",
+            &report,
+            cfg.save_weights.is_some(),
+            ResourceWarningMode::SaveWeights,
+            false,
+        );
         Ok(OptOutput::Text(formatted))
     }
 }
@@ -3813,11 +3949,33 @@ fn effective_resource_policy(
     }
 }
 
+enum ResourceWarningMode<'a> {
+    SaveWeights,
+    InlineOnly,
+    Reproducer(Option<&'a Path>),
+}
+
+#[cfg(test)]
 fn format_omitted_resources_warning(
     cmd_label: &str,
     report: &ResourcePrintReport,
     saved_weights: bool,
     supports_save_weights: bool,
+    is_bytecode: bool,
+) -> Option<String> {
+    let mode = if supports_save_weights {
+        ResourceWarningMode::SaveWeights
+    } else {
+        ResourceWarningMode::InlineOnly
+    };
+    format_omitted_resources_warning_with_mode(cmd_label, report, saved_weights, mode, is_bytecode)
+}
+
+fn format_omitted_resources_warning_with_mode(
+    cmd_label: &str,
+    report: &ResourcePrintReport,
+    saved_weights: bool,
+    mode: ResourceWarningMode<'_>,
     is_bytecode: bool,
 ) -> Option<String> {
     if saved_weights || report.omitted.is_empty() {
@@ -3853,40 +4011,70 @@ fn format_omitted_resources_warning(
             OmittedResourceReason::ExternalFile | OmittedResourceReason::QuantizedBlocks
         )
     });
-    let remediation = match (
-        has_inlineable,
-        has_external_or_quantized,
-        supports_save_weights,
-    ) {
-        (true, false, true) => {
+    let remediation = match (has_inlineable, has_external_or_quantized, mode) {
+        (true, false, ResourceWarningMode::SaveWeights) => {
             "Pass `--save-weights <path>` to export weights to `.safetensors`, or \
              `--emit-resources=always` / `--max-inline-resource-bytes <bytes>` to inline them."
+                .to_string()
         }
-        (true, false, false) => {
+        (true, false, ResourceWarningMode::InlineOnly) => {
             "Pass `--emit-resources=always` or increase `--max-inline-resource-bytes <bytes>` \
              to inline eligible weights."
+                .to_string()
         }
-        (false, true, true) => {
+        (false, true, ResourceWarningMode::SaveWeights) => {
             "External-file and quantized-block weights stay out-of-line; keep the source weight \
              file alongside the output or pass `--save-weights <path>` to export a companion \
              `.safetensors` file."
+                .to_string()
         }
-        (false, true, false) => {
+        (false, true, ResourceWarningMode::InlineOnly) => {
             "External-file and quantized-block weights stay out-of-line; keep the source weight \
              file alongside the output."
+                .to_string()
         }
-        (true, true, true) => {
+        (true, true, ResourceWarningMode::SaveWeights) => {
             "Pass `--save-weights <path>` to export weights to `.safetensors` (or keep the \
              source weight file for external/quantized tensors), or pass `--emit-resources=always` \
              / `--max-inline-resource-bytes <bytes>` to inline eligible in-memory weights."
+                .to_string()
         }
-        (true, true, false) => {
+        (true, true, ResourceWarningMode::InlineOnly) => {
             "Keep the source weight file for external/quantized tensors, and pass \
              `--emit-resources=always` or increase `--max-inline-resource-bytes <bytes>` to \
              inline eligible in-memory weights."
+                .to_string()
+        }
+        (true, false, ResourceWarningMode::Reproducer(weights_path)) => {
+            let weights_flag = weights_path
+                .map(|p| format!("-w \"{}\"", p.display()))
+                .unwrap_or_else(|| "-w <weights.safetensors>".to_string());
+            format!(
+                "Replay with `{weights_flag}`, or pass `--emit-resources=always` / increase \
+                 `--max-inline-resource-bytes <bytes>` to inline eligible weights."
+            )
+        }
+        (false, true, ResourceWarningMode::Reproducer(weights_path)) => {
+            let weights_flag = weights_path
+                .map(|p| format!("-w \"{}\"", p.display()))
+                .unwrap_or_else(|| "-w <weights.safetensors>".to_string());
+            format!(
+                "External-file and quantized-block weights stay out-of-line; keep the source \
+                 weight file and replay with `{weights_flag}`."
+            )
+        }
+        (true, true, ResourceWarningMode::Reproducer(weights_path)) => {
+            let weights_flag = weights_path
+                .map(|p| format!("-w \"{}\"", p.display()))
+                .unwrap_or_else(|| "-w <weights.safetensors>".to_string());
+            format!(
+                "Replay with `{weights_flag}` (keeping source files for external/quantized \
+                 tensors), or pass `--emit-resources=always` / increase \
+                 `--max-inline-resource-bytes <bytes>` to inline eligible in-memory weights."
+            )
         }
         (false, false, _) => {
-            "Symbolic weight tensors have no concrete payload to serialize inline."
+            "Symbolic weight tensors have no concrete payload to serialize inline.".to_string()
         }
     };
     Some(format!(
@@ -3900,14 +4088,14 @@ fn warn_omitted_resources(
     cmd_label: &str,
     report: &ResourcePrintReport,
     saved_weights: bool,
-    supports_save_weights: bool,
+    mode: ResourceWarningMode<'_>,
     is_bytecode: bool,
 ) {
-    if let Some(msg) = format_omitted_resources_warning(
+    if let Some(msg) = format_omitted_resources_warning_with_mode(
         cmd_label,
         report,
         saved_weights,
-        supports_save_weights,
+        mode,
         is_bytecode,
     ) {
         eprintln!("{msg}");
@@ -4181,17 +4369,21 @@ fn emit_module_output(
             ..BytecodeWriteOptions::default()
         };
         let (bytes, report) = write_mlir_bytecode_with_report(module, bc_opts)?;
-        warn_omitted_resources(cmd_name, &report, saved_weights, suggest_save_weights, true);
+        let warning_mode = if suggest_save_weights {
+            ResourceWarningMode::SaveWeights
+        } else {
+            ResourceWarningMode::InlineOnly
+        };
+        warn_omitted_resources(cmd_name, &report, saved_weights, warning_mode, true);
         write_bytecode_output(output, &bytes)
     } else {
         let (formatted, report) = print_mlir_with_report(module, print_opts);
-        warn_omitted_resources(
-            cmd_name,
-            &report,
-            saved_weights,
-            suggest_save_weights,
-            false,
-        );
+        let warning_mode = if suggest_save_weights {
+            ResourceWarningMode::SaveWeights
+        } else {
+            ResourceWarningMode::InlineOnly
+        };
+        warn_omitted_resources(cmd_name, &report, saved_weights, warning_mode, false);
         write_text_output(output, &formatted)
     }
 }

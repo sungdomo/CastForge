@@ -5697,3 +5697,365 @@ fn test_cli_viz_html_expands_o2_preset_and_pins_baseline_controls() {
 
     let _ = fs::remove_file(&out_html);
 }
+
+#[test]
+fn test_cli_crash_reproducer_weights_replay_and_post_pass_capture() {
+    // 1. Weighted runs with --save-weights and --crash-reproducer:
+    //    (a) In-memory weights within --max-inline-resource-bytes: preserved inline despite
+    //        --save-weights, with no omitted-resource warning.
+    //    (b) In-memory weights exceeding --max-inline-resource-bytes: warns with -w remediation.
+    //    (c) External -w weights: warns with -w <path> remediation and includes -w in Replay.
+    let weights_path = unique_tmp_path("repro_weights", "safetensors");
+    let save_weights_path = unique_tmp_path("repro_save_weights", "safetensors");
+    let mut store = castforge::ir::TensorStore::new();
+    store.insert(castforge::ir::TensorEntry::from_f32(
+        "w_bias",
+        castforge::ir::TensorType::new(
+            vec![castforge::ir::Dim::Static(4)],
+            castforge::ir::DType::F32,
+        ),
+        vec![1.0, 2.0, 3.0, 4.0],
+    ));
+    store
+        .save_safetensors_file(&weights_path)
+        .expect("save safetensors weights");
+    let weights_s = weights_path.to_str().expect("weights path utf8");
+    let save_weights_s = save_weights_path.to_str().expect("save_weights path utf8");
+
+    let inline_weight_mlir = concat!(
+        "module @inline_weighted_repro {\n",
+        "  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %w = stablehlo.constant dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>\n",
+        "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+        "    func.return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    let inlined_repro = unique_tmp_path("repro_weighted_inline", "mlir");
+    let inlined_repro_s = inlined_repro.to_str().expect("inlined_repro utf8");
+    let inlined_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "--save-weights",
+            save_weights_s,
+            "-p",
+            "fold-weights(mode=externalize),compose-functions(first=missing_fn)",
+            "--crash-reproducer",
+            inlined_repro_s,
+            "--local-reproducer",
+        ],
+        Some(inline_weight_mlir),
+    );
+    assert!(!inlined_out.status.success());
+    let inlined_stderr = String::from_utf8_lossy(&inlined_out.stderr);
+    assert!(
+        !inlined_stderr.contains("[castforge:reproducer] warning: omitted"),
+        "unexpected omitted-resource warning when within inline budget:\n{inlined_stderr}"
+    );
+    let inlined_text = fs::read_to_string(&inlined_repro).expect("read inlined_repro");
+    assert!(
+        inlined_text.contains("dialect_resources"),
+        "expected inline dialect_resources despite --save-weights:\n{inlined_text}"
+    );
+    assert!(
+        inlined_text.contains("inlined 1 resource(s)"),
+        "expected inlined weights header:\n{inlined_text}"
+    );
+    let inlined_mod = castforge::ir::parse_mlir(&inlined_text).expect("parse inlined repro");
+    assert!(
+        !inlined_mod.tensor_store.is_empty(),
+        "parsed reproducer must preserve externalized inline tensor payload"
+    );
+    let _ = fs::remove_file(&inlined_repro);
+
+    let capped_repro = unique_tmp_path("repro_weighted_capped", "mlir");
+    let capped_repro_s = capped_repro.to_str().expect("capped_repro utf8");
+    let capped_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "--save-weights",
+            save_weights_s,
+            "--max-inline-resource-bytes",
+            "4",
+            "-p",
+            "fold-weights(mode=externalize),compose-functions(first=missing_fn)",
+            "--crash-reproducer",
+            capped_repro_s,
+            "--local-reproducer",
+        ],
+        Some(inline_weight_mlir),
+    );
+    assert!(!capped_out.status.success());
+    let capped_stderr = String::from_utf8_lossy(&capped_out.stderr);
+    assert!(
+        capped_stderr.contains("[castforge:reproducer] warning: omitted 1 referenced weight"),
+        "expected omitted-resource warning when exceeding byte cap:\n{capped_stderr}"
+    );
+    assert!(
+        capped_stderr.contains("-w "),
+        "expected -w remediation in stderr warning:\n{capped_stderr}"
+    );
+    let capped_text = fs::read_to_string(&capped_repro).expect("read capped_repro");
+    castforge::ir::parse_mlir(&capped_text).expect("parse capped repro");
+    let _ = fs::remove_file(&capped_repro);
+
+    let weighted_mlir = concat!(
+        "module @weighted_repro {\n",
+        "  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %w = stablehlo.constant dense_resource<w_bias> : tensor<4xf32>\n",
+        "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+        "    func.return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let omitted_repro = unique_tmp_path("repro_weighted_omitted", "mlir");
+    let omitted_repro_s = omitted_repro.to_str().expect("omitted_repro utf8");
+    let omitted_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-w",
+            weights_s,
+            "--save-weights",
+            save_weights_s,
+            "-p",
+            "compose-functions(first=missing_fn)",
+            "--crash-reproducer",
+            omitted_repro_s,
+        ],
+        Some(weighted_mlir),
+    );
+    assert!(!omitted_out.status.success());
+    let omitted_stderr = String::from_utf8_lossy(&omitted_out.stderr);
+    assert!(
+        omitted_stderr.contains("[castforge:reproducer] warning: omitted 1 referenced weight"),
+        "expected omitted-resource warning on stderr:\n{omitted_stderr}"
+    );
+    assert!(
+        omitted_stderr.contains(&format!("-w \"{weights_s}\"")),
+        "expected -w remediation in stderr warning:\n{omitted_stderr}"
+    );
+    let omitted_text = fs::read_to_string(&omitted_repro).expect("read omitted_repro");
+    assert!(
+        omitted_text.contains(&format!("-w \"{weights_s}\"")),
+        "expected -w in Replay header:\n{omitted_text}"
+    );
+    castforge::ir::parse_mlir(&omitted_text).expect("parse omitted repro");
+    let _ = fs::remove_file(&omitted_repro);
+    let _ = fs::remove_file(&weights_path);
+    let _ = fs::remove_file(&save_weights_path);
+
+    // 2. --verify-each=false and --config with max_iterations > 1 preserve replay settings.
+    let bad_verify_mlir = concat!(
+        "module @bad_verify_repro {\n",
+        "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %bad = stablehlo.add %x : tensor<4xf32>\n",
+        "    func.return %bad : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let no_verify_repro = unique_tmp_path("repro_no_verify_each", "mlir");
+    let no_verify_repro_s = no_verify_repro.to_str().expect("no_verify_repro utf8");
+    let no_verify_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "dce,compose-functions(first=missing_fn)",
+            "--verify-each=false",
+            "--crash-reproducer",
+            no_verify_repro_s,
+        ],
+        Some(bad_verify_mlir),
+    );
+    assert!(!no_verify_out.status.success());
+    let no_verify_text = fs::read_to_string(&no_verify_repro).expect("read no_verify_repro");
+    assert!(no_verify_text.contains("// Failing pass: compose-functions"));
+    assert!(no_verify_text.contains("// Verify each pass: false"));
+    assert!(no_verify_text.contains("--verify-each=false"));
+    let replay_no_verify = run_cli(
+        &[
+            "opt",
+            no_verify_repro_s,
+            "-p",
+            "dce,compose-functions(first=missing_fn)",
+            "--verify-each=false",
+        ],
+        None,
+    );
+    assert!(!replay_no_verify.status.success());
+    assert!(
+        String::from_utf8_lossy(&replay_no_verify.stderr).contains("missing_fn"),
+        "replaying with --verify-each=false must reproduce compose-functions failure"
+    );
+    let _ = fs::remove_file(&no_verify_repro);
+
+    let cfg_path = unique_tmp_path("repro_cfg", "toml");
+    let cfg_s = cfg_path.to_str().expect("cfg_path utf8");
+    fs::write(
+        &cfg_path,
+        concat!(
+            "[settings]\n",
+            "verify_after_each_pass = true\n",
+            "max_iterations = 2\n",
+            "\n",
+            "[[pipeline]]\n",
+            "pass = \"compose-functions\"\n",
+            "[pipeline.options]\n",
+            "first = \"missing_cfg_fn\"\n",
+        ),
+    )
+    .expect("write config toml");
+    let cfg_repro = unique_tmp_path("repro_cfg_out", "mlir");
+    let cfg_repro_s = cfg_repro.to_str().expect("cfg_repro utf8");
+    let cfg_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "--config",
+            cfg_s,
+            "--crash-reproducer",
+            cfg_repro_s,
+        ],
+        Some(bad_verify_mlir),
+    );
+    assert!(!cfg_out.status.success());
+    let cfg_repro_text = fs::read_to_string(&cfg_repro).expect("read cfg_repro");
+    assert!(cfg_repro_text.contains("// Iteration: 0 (max_iterations=2)"));
+    assert!(cfg_repro_text.contains(&format!("--config \"{cfg_s}\"")));
+    let replay_cfg = run_cli(&["opt", cfg_repro_s, "--config", cfg_s], None);
+    assert!(!replay_cfg.status.success());
+    assert!(String::from_utf8_lossy(&replay_cfg.stderr).contains("missing_cfg_fn"));
+    let _ = fs::remove_file(&cfg_repro);
+    let _ = fs::remove_file(&cfg_path);
+
+    // 3. Post-pass --verify-numerics and --verify-shapes failures write valid reproducers.
+    let quant_mlir = concat!(
+        "module @quant_repro {\n",
+        "  func.func @forward(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+        "    %w = stablehlo.constant dense<[[0.13, -0.77], [0.41, 0.92]]> : tensor<2x2xf32>\n",
+        "    %y = stablehlo.dot_general %x, %w : ",
+        "(tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>\n",
+        "    func.return %y : tensor<2x2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let num_repro = unique_tmp_path("repro_numerics", "mlir");
+    let num_repro_s = num_repro.to_str().expect("num_repro utf8");
+    let num_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "quantize(bits=4)",
+            "--verify-numerics",
+            "--tolerance",
+            "1e-6",
+            "--inputs",
+            "1,2,3,4",
+            "--crash-reproducer",
+            num_repro_s,
+        ],
+        Some(quant_mlir),
+    );
+    assert!(!num_out.status.success());
+    let num_stderr = String::from_utf8_lossy(&num_out.stderr);
+    assert!(
+        num_stderr.contains(&format!(
+            "[castforge:reproducer] Saved crash reproducer to {num_repro_s}"
+        )),
+        "expected reproducer saved message for --verify-numerics:\n{num_stderr}"
+    );
+    let num_text = fs::read_to_string(&num_repro).expect("read num_repro");
+    assert!(num_text.contains("// Failing pass: verify-numerics"));
+    assert!(num_text.contains("--verify-numerics"));
+    assert!(num_text.contains("--atol "));
+    assert!(num_text.contains("--inputs \"1,2,3,4\""));
+    castforge::ir::parse_mlir(&num_text).expect("parse numeric reproducer");
+    let _ = fs::remove_file(&num_repro);
+
+    let bad_shape_mlir = concat!(
+        "module @shape_repro {\n",
+        "  func.func @forward(%a: tensor<2xf32>, %b: tensor<3xf32>) -> tensor<2xf32> {\n",
+        "    %c = stablehlo.add %a, %b : (tensor<2xf32>, tensor<3xf32>) -> tensor<2xf32>\n",
+        "    func.return %c : tensor<2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let shape_repro = unique_tmp_path("repro_shapes", "mlir");
+    let shape_repro_s = shape_repro.to_str().expect("shape_repro utf8");
+    let shape_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "dce",
+            "--verify-each=false",
+            "--verify-shapes",
+            "--crash-reproducer",
+            shape_repro_s,
+        ],
+        Some(bad_shape_mlir),
+    );
+    assert!(!shape_out.status.success());
+    let shape_stderr = String::from_utf8_lossy(&shape_out.stderr);
+    assert!(
+        shape_stderr.contains(&format!(
+            "[castforge:reproducer] Saved crash reproducer to {shape_repro_s}"
+        )),
+        "expected reproducer saved message for --verify-shapes:\n{shape_stderr}"
+    );
+    let shape_text = fs::read_to_string(&shape_repro).expect("read shape_repro");
+    assert!(shape_text.contains("// Failing pass: verify-shapes"));
+    assert!(shape_text.contains("--verify-each=false"));
+    assert!(shape_text.contains("--verify-shapes"));
+    castforge::ir::parse_mlir(&shape_text).expect("parse shape reproducer");
+    let _ = fs::remove_file(&shape_repro);
+
+    // 4. Pre-pipeline parse and config errors print a clear notice and write no reproducer.
+    let parse_repro = unique_tmp_path("repro_parse_err", "mlir");
+    let parse_repro_s = parse_repro.to_str().expect("parse_repro utf8");
+    let parse_err_out = run_cli(
+        &["opt", "-", "-p", "dce", "--crash-reproducer", parse_repro_s],
+        Some("module @broken { func.func @f( "),
+    );
+    assert!(!parse_err_out.status.success());
+    let parse_err_stderr = String::from_utf8_lossy(&parse_err_out.stderr);
+    assert!(
+        parse_err_stderr.contains("No crash reproducer written")
+            && parse_err_stderr.contains("no pass or post-pass verification failure was captured"),
+        "expected pre-pipeline reproducer notice on parse error:\n{parse_err_stderr}"
+    );
+    assert!(
+        !parse_repro.exists(),
+        "no reproducer file should be created on parse error"
+    );
+
+    let bad_cfg_repro = unique_tmp_path("repro_cfg_err", "mlir");
+    let bad_cfg_repro_s = bad_cfg_repro.to_str().expect("bad_cfg_repro utf8");
+    let bad_cfg_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "--config",
+            "/nonexistent/castforge_repro_missing.toml",
+            "--crash-reproducer",
+            bad_cfg_repro_s,
+        ],
+        Some(bad_verify_mlir),
+    );
+    assert!(!bad_cfg_out.status.success());
+    let bad_cfg_stderr = String::from_utf8_lossy(&bad_cfg_out.stderr);
+    assert!(
+        bad_cfg_stderr.contains("No crash reproducer written")
+            && bad_cfg_stderr.contains("no pass or post-pass verification failure was captured"),
+        "expected pre-pipeline reproducer notice on config error:\n{bad_cfg_stderr}"
+    );
+    assert!(
+        !bad_cfg_repro.exists(),
+        "no reproducer file should be created on config error"
+    );
+}
