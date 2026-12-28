@@ -14,8 +14,8 @@ use crate::codegen::{
     MatmulEpilogue, STACK_ARENA_MAX_ELEMS, SimdIsa, SlicePlan, TargetConfig,
     broadcast_in_dim_index_expr, build_function_memory_plan, build_memory_plan,
     collect_module_profiled_ops, compute_strides, concatenate_plan, conv2d_params,
-    dot_general_plan, estimate_module_output_capacity, format_c_f32, im2col_params,
-    is_profiled_codegen_op, matmul_dims_ex, norm_params, packed_rhs_index_expr,
+    dot_general_plan, estimate_module_output_capacity, format_c_f32, fused_attention_params,
+    im2col_params, is_profiled_codegen_op, matmul_dims_ex, norm_params, packed_rhs_index_expr,
     parse_matmul_epilogue, reduce_non_trailing_index_expr, reverse_index_expr, rowwise_shape,
     sanitize_ident, scatter_update_kind, slice_plan, tensor_len, tensor_shape_dims,
     transpose_nd_index_expr, value_ident, write_c_f32,
@@ -76,6 +76,17 @@ fn validate_dot_general_extents(
     Ok(())
 }
 
+fn is_fused_attention_op(op: &crate::ir::Operation) -> bool {
+    op.operands.len() >= 3
+        && (op.is_op("castforge", "fused_attention")
+            || (op.is_op("stablehlo", "composite")
+                && op
+                    .attributes
+                    .get("name")
+                    .and_then(|a| a.as_str())
+                    .is_some_and(|n| n == "castforge.fused_attention")))
+}
+
 /// Portable C99 Code Generator parameterized by `TargetConfig`.
 pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Result<String> {
     module.verify_strict()?;
@@ -102,6 +113,13 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
                 op.results.first().is_some_and(|&rv| {
                     if op.is_op("stablehlo", "constant") {
                         return tensor_len(module, rv) > MAX_INLINE_CONST_ELEMS;
+                    }
+                    if is_fused_attention_op(op)
+                        && fused_attention_params(module, op, op.operands[0], op.operands[2], None)
+                            .d_v
+                            > STACK_ARENA_MAX_ELEMS
+                    {
+                        return true;
                     }
                     fn_plan
                         .allocation_for(rv)
@@ -699,6 +717,8 @@ fn emit_c_func(
             res_len,
             &mut names,
             &mut counter,
+            &heap_temps,
+            heap_arena,
             out,
         )?;
         if let Some(slot) = active_prof_slot {
@@ -745,6 +765,8 @@ fn emit_c_hlo_op(
     res_len: usize,
     names: &mut HashMap<ValueId, String>,
     counter: &mut usize,
+    heap_temps: &[String],
+    heap_arena: bool,
     out: &mut String,
 ) -> Result<()> {
     let op = &module.ops[op_id];
@@ -1731,7 +1753,8 @@ fn emit_c_hlo_op(
                 }
             } else if name == "castforge.fused_attention" && inputs.len() >= 3 {
                 emit_c_fused_attention(
-                    module, op, inputs[0], inputs[1], inputs[2], res_name, names, counter, out,
+                    module, op, inputs[0], inputs[1], inputs[2], res_name, names, counter,
+                    heap_temps, heap_arena, out,
                 )?;
             } else if name == "castforge.fused_loop_chain" {
                 let steps_str = op

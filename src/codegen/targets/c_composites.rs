@@ -9,10 +9,10 @@ use crate::codegen::targets::loop_emit::{
     target_type_name,
 };
 use crate::codegen::{
-    CodegenTarget, FusedAttentionParams, FusedGatedMlpParams, LoopDType, QMatmulParams, SimdIsa,
-    TargetConfig, create_secure_temp_dir, format_c_f32, fused_attention_params,
-    fused_gated_mlp_params, generate_code_with_config, lower_to_loop_ir, norm_params,
-    parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args,
+    CodegenTarget, FusedAttentionParams, FusedGatedMlpParams, LoopDType, QMatmulParams,
+    STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig, create_secure_temp_dir, format_c_f32,
+    fused_attention_params, fused_gated_mlp_params, generate_code_with_config, lower_to_loop_ir,
+    norm_params, parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args,
     run_command_with_timeout, sanitize_ident, tensor_len, value_ident,
 };
 use crate::ir::{LoopModule, Module, Payload, Translator, ValueId};
@@ -34,6 +34,8 @@ pub(super) fn emit_c_fused_attention(
     res_name: &str,
     names: &mut HashMap<ValueId, String>,
     counter: &mut usize,
+    heap_temps: &[String],
+    heap_arena: bool,
     out: &mut String,
 ) -> Result<()> {
     let q = value_ident(module, q_id, names, counter);
@@ -57,15 +59,49 @@ pub(super) fn emit_c_fused_attention(
         out,
         "    /* [attention:flash_online_softmax(O(1)_workspace, d_v={d_v})] */"
     )?;
-    writeln!(out, "    for (int r = 0; r < {seq_q}; ++r) {{")?;
-    writeln!(out, "        float o_acc[{d_v}] = {{0}};")?;
-    writeln!(out, "        float m_prev = -1e30f;")?;
-    writeln!(out, "        float l_prev = 0.0f;")?;
-    writeln!(out, "        for (int c = 0; c < {seq_kv}; ++c) {{")?;
-    writeln!(out, "            float acc = 0.0f;")?;
+    if d_v == 0 {
+        return Ok(());
+    }
+    let use_heap = d_v > STACK_ARENA_MAX_ELEMS;
+    let ind = if use_heap { "        " } else { "    " };
+    if use_heap {
+        writeln!(out, "    {{")?;
+        writeln!(
+            out,
+            "{ind}float* o_acc = (float*)calloc({d_v}, sizeof(float));"
+        )?;
+        if heap_temps.is_empty() && !heap_arena {
+            writeln!(out, "{ind}if (!o_acc) return;")?;
+        } else {
+            writeln!(out, "{ind}if (!o_acc) {{")?;
+            for prev in heap_temps.iter().rev() {
+                writeln!(out, "{ind}    free({prev});")?;
+            }
+            if heap_arena {
+                writeln!(out, "{ind}    free(arena);")?;
+            }
+            writeln!(out, "{ind}    return;")?;
+            writeln!(out, "{ind}}}")?;
+        }
+    }
+    writeln!(out, "{ind}for (int r = 0; r < {seq_q}; ++r) {{")?;
+    if use_heap {
+        if seq_q > 1 {
+            writeln!(
+                out,
+                "{ind}    if (r > 0) {{ for (int d = 0; d < {d_v}; ++d) o_acc[d] = 0.0f; }}"
+            )?;
+        }
+    } else {
+        writeln!(out, "{ind}    float o_acc[{d_v}] = {{0}};")?;
+    }
+    writeln!(out, "{ind}    float m_prev = -1e30f;")?;
+    writeln!(out, "{ind}    float l_prev = 0.0f;")?;
+    writeln!(out, "{ind}    for (int c = 0; c < {seq_kv}; ++c) {{")?;
+    writeln!(out, "{ind}        float acc = 0.0f;")?;
     writeln!(
         out,
-        "            for (int kd = 0; kd < {d_k}; ++kd) acc += {q}[r * {d_k} + kd] * {k}[{k_idx}];"
+        "{ind}        for (int kd = 0; kd < {d_k}; ++kd) acc += {q}[r * {d_k} + kd] * {k}[{k_idx}];"
     )?;
     if let Some((m_ident, m_len)) = mask_info {
         let m_idx = if m_len >= seq_q * seq_kv {
@@ -75,27 +111,31 @@ pub(super) fn emit_c_fused_attention(
         };
         writeln!(
             out,
-            "            float s = acc * {sc_s} + {m_ident}[{m_idx}];"
+            "{ind}        float s = acc * {sc_s} + {m_ident}[{m_idx}];"
         )?;
     } else {
-        writeln!(out, "            float s = acc * {sc_s};")?;
+        writeln!(out, "{ind}        float s = acc * {sc_s};")?;
     }
-    writeln!(out, "            float m_new = fmaxf(m_prev, s);")?;
-    writeln!(out, "            float alpha = expf(m_prev - m_new);")?;
-    writeln!(out, "            float beta = expf(s - m_new);")?;
-    writeln!(out, "            l_prev = l_prev * alpha + beta;")?;
+    writeln!(out, "{ind}        float m_new = fmaxf(m_prev, s);")?;
+    writeln!(out, "{ind}        float alpha = expf(m_prev - m_new);")?;
+    writeln!(out, "{ind}        float beta = expf(s - m_new);")?;
+    writeln!(out, "{ind}        l_prev = l_prev * alpha + beta;")?;
     writeln!(
         out,
-        "            for (int d = 0; d < {d_v}; ++d) \
+        "{ind}        for (int d = 0; d < {d_v}; ++d) \
          o_acc[d] = o_acc[d] * alpha + beta * {v}[c * {d_v} + d];"
     )?;
-    writeln!(out, "            m_prev = m_new;")?;
-    writeln!(out, "        }}")?;
+    writeln!(out, "{ind}        m_prev = m_new;")?;
+    writeln!(out, "{ind}    }}")?;
     writeln!(
         out,
-        "        for (int d = 0; d < {d_v}; ++d) {res_name}[r * {d_v} + d] = o_acc[d] / l_prev;"
+        "{ind}    for (int d = 0; d < {d_v}; ++d) {res_name}[r * {d_v} + d] = o_acc[d] / l_prev;"
     )?;
-    writeln!(out, "    }}")?;
+    writeln!(out, "{ind}}}")?;
+    if use_heap {
+        writeln!(out, "{ind}free(o_acc);")?;
+        writeln!(out, "    }}")?;
+    }
     Ok(())
 }
 
