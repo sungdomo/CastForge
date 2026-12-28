@@ -446,16 +446,8 @@ fn emit_rust_func(
             }
 
             if let DType::QuantUniform { .. } = &t_ty.dtype {
-                let resolved = match val_attr {
-                    Some(a) => module.tensor_store.try_resolve_i8_attr(a, res_len)?,
-                    None => None,
-                };
-                if resolved.is_none()
-                    && let Some(Attribute::TensorRef { key, .. }) = val_attr
-                {
-                    bail!("Unresolved external weight resource `{key}`");
-                }
-                let q_vals = resolved.unwrap_or_else(|| vec![0; res_len]);
+                let q_vals =
+                    super::resolve_const_i8_values(&module.tensor_store, val_attr, res_len)?;
                 write!(out, "    let {res_name}: [i8; {res_len}] = [")?;
                 for (i, &v) in q_vals.iter().enumerate() {
                     if i > 0 {
@@ -465,27 +457,12 @@ fn emit_rust_func(
                 }
                 writeln!(out, "];")?;
             } else {
-                let resolved = match val_attr {
-                    Some(a) => module.tensor_store.try_resolve_f32_attr_cow(a, res_len)?,
-                    None => None,
-                };
-                if resolved.is_none()
-                    && let Some(Attribute::TensorRef { key, .. }) = val_attr
-                {
-                    bail!("Unresolved external weight resource `{key}`");
-                }
-                let vals_owned;
-                let vals: &[f32] = match resolved.as_deref() {
-                    Some(slice) => slice,
-                    None => {
-                        vals_owned = vec![0.0; res_len];
-                        &vals_owned
-                    }
-                };
+                let vals =
+                    super::resolve_const_f32_values(&module.tensor_store, val_attr, res_len)?;
                 if vals.len() == res_len && vals.len() >= config.dense_const_fast_threshold {
                     writeln!(out, "    let {res_name}: [f32; {res_len}] = {{")?;
                     write!(out, "        static _CF_BITS: [u32; {}] = [", vals.len())?;
-                    write_rust_f32_bits_array(out, vals);
+                    write_rust_f32_bits_array(out, &vals);
                     writeln!(out, "];")?;
                     writeln!(out, "        let mut _cf_arr = [0.0_f32; {res_len}];")?;
                     writeln!(out, "        let mut _cf_i = 0usize;")?;

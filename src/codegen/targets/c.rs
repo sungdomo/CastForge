@@ -591,16 +591,8 @@ fn emit_c_func(
                 );
             }
             if let DType::QuantUniform { .. } = &t_ty.dtype {
-                let resolved = match val_attr {
-                    Some(a) => module.tensor_store.try_resolve_i8_attr(a, res_len)?,
-                    None => None,
-                };
-                if resolved.is_none()
-                    && let Some(Attribute::TensorRef { key, .. }) = val_attr
-                {
-                    bail!("Unresolved external weight resource `{key}`");
-                }
-                let q_vals = resolved.unwrap_or_else(|| vec![0; res_len]);
+                let q_vals =
+                    super::resolve_const_i8_values(&module.tensor_store, val_attr, res_len)?;
                 write!(out, "    static const int8_t {res_name}[{res_len}] = {{ ")?;
                 for (i, &v) in q_vals.iter().enumerate() {
                     if i > 0 {
@@ -610,26 +602,11 @@ fn emit_c_func(
                 }
                 writeln!(out, " }};")?;
             } else {
-                let resolved = match val_attr {
-                    Some(a) => module.tensor_store.try_resolve_f32_attr_cow(a, res_len)?,
-                    None => None,
-                };
-                if resolved.is_none()
-                    && let Some(Attribute::TensorRef { key, .. }) = val_attr
-                {
-                    bail!("Unresolved external weight resource `{key}`");
-                }
-                let vals_owned;
-                let vals: &[f32] = match resolved.as_deref() {
-                    Some(slice) => slice,
-                    None => {
-                        vals_owned = vec![0.0; res_len];
-                        &vals_owned
-                    }
-                };
+                let vals =
+                    super::resolve_const_f32_values(&module.tensor_store, val_attr, res_len)?;
                 write!(out, "    static const float {res_name}[{res_len}] = {{ ")?;
                 if vals.len() >= config.dense_const_fast_threshold {
-                    write_c_f32_hex_array(out, vals);
+                    write_c_f32_hex_array(out, &vals);
                 } else {
                     for (i, &v) in vals.iter().enumerate() {
                         if i > 0 {
