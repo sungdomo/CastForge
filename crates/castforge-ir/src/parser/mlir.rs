@@ -541,8 +541,10 @@ impl<'a, 's> ParserCursor<'a, 's> {
                     "`:` after resource key in `dialect_resources`",
                 )?;
                 let val_sp = self.span();
-                if let TokenKind::StringLit(raw) = &self.cur().kind {
-                    let raw_val = raw.clone();
+                if let Some(TokenKind::StringLit(raw)) =
+                    self.tokens.get_mut(self.pos).map(|t| &mut t.kind)
+                {
+                    let raw_val = std::mem::take(raw);
                     self.bump();
                     self.insert_dialect_resource_entry(module, res_key, &raw_val, val_sp)?;
                 } else {
@@ -573,19 +575,14 @@ impl<'a, 's> ParserCursor<'a, 's> {
             .strip_prefix("0x")
             .or_else(|| raw_val.strip_prefix("0X"))
         {
-            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(self.syntax_err(
-                    val_sp,
-                    format!("Invalid hex literal in `dialect_resources` for `{res_key}`"),
-                ));
-            }
-            if !hex.len().is_multiple_of(2) {
+            let hex_bytes = hex.as_bytes();
+            if !hex_bytes.len().is_multiple_of(2) {
                 return Err(self.syntax_err(
                     val_sp,
                     format!("Odd-length hex blob in `dialect_resources` for `{res_key}`"),
                 ));
             }
-            let raw_len = hex.len() / 2;
+            let raw_len = hex_bytes.len() / 2;
             let expected_ty_bytes = ref_ty.as_ref().and_then(|t| t.checked_byte_len());
             let strip_align_header = raw_len >= 4
                 && expected_ty_bytes.is_some_and(|exp| raw_len == exp.saturating_add(4));
@@ -606,12 +603,22 @@ impl<'a, 's> ParserCursor<'a, 's> {
                     ),
                 ));
             }
-            let hex_slice = if strip_align_header {
-                hex.get(8..).unwrap_or("")
+            let payload_hex = if strip_align_header {
+                let (header_hex, rest_hex) = hex_bytes.split_at(8);
+                if header_hex
+                    .iter()
+                    .any(|&b| HEX_NIBBLE_LUT[b as usize] == HEX_INVALID)
+                {
+                    return Err(self.syntax_err(
+                        val_sp,
+                        format!("Invalid hex literal in `dialect_resources` for `{res_key}`"),
+                    ));
+                }
+                rest_hex
             } else {
-                hex
+                hex_bytes
             };
-            decode_hex_bytes(hex_slice).ok_or_else(|| {
+            decode_hex_bytes(payload_hex).ok_or_else(|| {
                 self.syntax_err(
                     val_sp,
                     format!("Invalid hex literal in `dialect_resources` for `{res_key}`"),
@@ -2692,16 +2699,53 @@ impl<'a, 's> ParserCursor<'a, 's> {
     }
 }
 
-fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+const HEX_INVALID: u8 = 0xff;
+
+const HEX_NIBBLE_LUT: [u8; 256] = {
+    let mut table = [HEX_INVALID; 256];
+    let mut b = b'0';
+    while b <= b'9' {
+        table[b as usize] = b - b'0';
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'f' {
+        table[b as usize] = b - b'a' + 10;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'F' {
+        table[b as usize] = b - b'A' + 10;
+        b += 1;
+    }
+    table
+};
+
+fn decode_hex_bytes(hex: &[u8]) -> Option<Vec<u8>> {
     if !hex.len().is_multiple_of(2) {
         return None;
     }
+    const DECODE_CHUNK_BYTES: usize = 4096;
     let mut out = Vec::with_capacity(hex.len() / 2);
-    let bytes = hex.as_bytes();
-    for pair in bytes.as_chunks::<2>().0 {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
+    let mut buf = [0u8; DECODE_CHUNK_BYTES];
+    for chunk in hex.chunks(DECODE_CHUNK_BYTES * 2) {
+        let out_len = chunk.len() / 2;
+        let mut invalid = 0u8;
+        for (&[h, l], dst) in chunk
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(buf[..out_len].iter_mut())
+        {
+            let hi = HEX_NIBBLE_LUT[h as usize];
+            let lo = HEX_NIBBLE_LUT[l as usize];
+            invalid |= hi | lo;
+            *dst = (hi << 4) | lo;
+        }
+        if (invalid & 0xf0) != 0 {
+            return None;
+        }
+        out.extend_from_slice(&buf[..out_len]);
     }
     Some(out)
 }
@@ -3892,6 +3936,49 @@ mod tests {
         assert!(matches!(
             parse_mlir(&mk_src("0x0000803")),
             Err(ParseError::Syntax { .. })
+        ));
+        // Invalid hex character in payload (after valid 4-byte alignment header and without header)
+        assert!(matches!(
+            parse_mlir(&mk_src("0x040000000000803G")),
+            Err(ParseError::Syntax { message, .. })
+                if message.contains("Invalid hex literal")
+        ));
+        assert!(matches!(
+            parse_mlir(&mk_src("0X0000803g")),
+            Err(ParseError::Syntax { message, .. })
+                if message.contains("Invalid hex literal")
+        ));
+
+        // Valid 4-byte alignment header is stripped to exact 4-byte payload and fits 4-byte budget.
+        let valid_with_header = mk_src("0x040000000000803F");
+        let mut exact_budget_parser = MlirParser::with_max_tensor_store_bytes(4);
+        let parsed = exact_budget_parser
+            .parse_module(&valid_with_header)
+            .expect("4-byte payload after stripped alignment header fits 4-byte budget");
+        let w = parsed.tensor_store.get("w").expect("w present");
+        assert_eq!(
+            w.backing,
+            TensorBacking::InMemory(vec![0x00, 0x00, 0x80, 0x3f])
+        );
+
+        // Budget exhaustion fires before decoding oversized payload.
+        let mut tiny_budget_parser = MlirParser::with_max_tensor_store_bytes(3);
+        let budget_err = tiny_budget_parser
+            .parse_module(&valid_with_header)
+            .expect_err("4-byte payload must exceed 3-byte budget");
+        assert!(matches!(
+            budget_err,
+            ParseError::MemoryBudgetExceeded { .. }
+        ));
+
+        // Odd-length hex still reports Syntax error before MemoryBudgetExceeded.
+        let odd_err = tiny_budget_parser
+            .parse_module(&mk_src("0x0000803"))
+            .expect_err("odd-length hex must fail with Syntax");
+        assert!(matches!(
+            odd_err,
+            ParseError::Syntax { message, .. }
+                if message.contains("Odd-length hex blob")
         ));
     }
 }

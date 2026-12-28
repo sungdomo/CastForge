@@ -72,6 +72,16 @@ impl<'a> Token<'a> {
     }
 }
 
+const STRING_PLAIN_ASCII: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0x20usize;
+    while b <= 0x7e {
+        table[b] = b != b'"' as usize && b != b'\\' as usize;
+        b += 1;
+    }
+    table
+};
+
 /// Decodes standard MLIR string escape sequences inside `"..."`.
 pub(crate) fn unescape_mlir_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -388,45 +398,73 @@ impl<'a> Lexer<'a> {
         start_col: usize,
         start_pos: usize,
     ) -> Result<String, ParseError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
         // Opening `"` already verified at `self.pos`.
         self.advance_ascii(1);
         let raw_start = self.pos;
+        let mut pos = self.pos;
+        let mut line = self.line;
+        let mut col = self.col;
         let mut has_escape = false;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'\\' {
-                has_escape = true;
-                self.advance_ascii(1);
-                if self.pos < self.bytes.len() {
-                    let ch = self.src[self.pos..].chars().next().unwrap_or(' ');
-                    self.pos += ch.len_utf8();
-                    if ch == '\n' {
-                        self.line += 1;
-                        self.col = 1;
-                    } else {
-                        self.col += 1;
-                    }
-                }
-                continue;
+        while pos < len {
+            let run_start = pos;
+            while pos < len && STRING_PLAIN_ASCII[bytes[pos] as usize] {
+                pos += 1;
             }
+            col += pos - run_start;
+            if pos >= len {
+                break;
+            }
+            let b = bytes[pos];
             if b == b'"' {
-                let raw_inner = &self.src[raw_start..self.pos];
-                self.advance_ascii(1);
+                let raw_inner = &self.src[raw_start..pos];
+                self.pos = pos + 1;
+                self.line = line;
+                self.col = col + 1;
                 return Ok(if has_escape {
                     unescape_mlir_string(raw_inner)
                 } else {
                     raw_inner.to_string()
                 });
             }
-            let ch = self.src[self.pos..].chars().next().unwrap_or(' ');
-            self.pos += ch.len_utf8();
-            if ch == '\n' {
-                self.line += 1;
-                self.col = 1;
+            if b == b'\\' {
+                has_escape = true;
+                pos += 1;
+                col += 1;
+                if pos < len {
+                    let eb = bytes[pos];
+                    if eb == b'\n' {
+                        pos += 1;
+                        line += 1;
+                        col = 1;
+                    } else if eb < 0x80 {
+                        pos += 1;
+                        col += 1;
+                    } else {
+                        let ch = self.src[pos..].chars().next().unwrap_or(' ');
+                        pos += ch.len_utf8();
+                        col += 1;
+                    }
+                }
+                continue;
+            }
+            if b == b'\n' {
+                pos += 1;
+                line += 1;
+                col = 1;
+            } else if b < 0x80 {
+                pos += 1;
+                col += 1;
             } else {
-                self.col += 1;
+                let ch = self.src[pos..].chars().next().unwrap_or(' ');
+                pos += ch.len_utf8();
+                col += 1;
             }
         }
+        self.pos = pos;
+        self.line = line;
+        self.col = col;
         Err(ParseError::Syntax {
             line: start_line,
             col: start_col,
@@ -949,5 +987,74 @@ mod tests {
         assert_eq!(nm_tokens[2].kind, TokenKind::Number("1"));
         assert_eq!(nm_tokens[3].kind, TokenKind::RBrace);
         assert_eq!(nm_tokens[4].kind, TokenKind::HashId("alias-1"));
+    }
+
+    #[test]
+    fn test_lexer_string_literal_spans_escaped_multiline_and_utf8() {
+        // Escaped quotes/backslashes/newlines, raw multiline, and multi-byte UTF-8 scalars.
+        let src = concat!(
+            "\"plain_ascii\" ",
+            "\"esc\\\"\\\\\\nend\" ",
+            "\"line1\n  line2\" ",
+            "\"héllo 🚀\" ",
+            "\"esc_nl\\\nnext\" ",
+            "after\n",
+        );
+        let tokens = tokenize(src).expect("tokenize varied string literals");
+
+        assert_eq!(
+            tokens[0].kind,
+            TokenKind::StringLit("plain_ascii".to_string())
+        );
+        assert_eq!(tokens[0].span.line, 1);
+        assert_eq!(tokens[0].span.col, 1);
+
+        assert_eq!(
+            tokens[1].kind,
+            TokenKind::StringLit("esc\"\\\nend".to_string())
+        );
+        assert_eq!(tokens[1].span.line, 1);
+        assert_eq!(tokens[1].span.col, 15);
+
+        assert_eq!(
+            tokens[2].kind,
+            TokenKind::StringLit("line1\n  line2".to_string())
+        );
+        assert_eq!(tokens[2].span.line, 1);
+        assert_eq!(tokens[2].span.col, 30);
+
+        // After "line1\n  line2" (line 2, col 1..=8), space at col 9, UTF-8 string starts col 10.
+        assert_eq!(tokens[3].kind, TokenKind::StringLit("héllo 🚀".to_string()));
+        assert_eq!(tokens[3].span.line, 2);
+        assert_eq!(tokens[3].span.col, 10);
+
+        // "héllo 🚀" has 9 Unicode scalar values (opening quote + 7 chars + closing quote),
+        // so it occupies cols 10..=18, space at col 19, next string starts at col 20.
+        assert_eq!(tokens[4].span.line, 2);
+        assert_eq!(tokens[4].span.col, 20);
+
+        // After escaped raw newline inside tokens[4], "next\"" occupies cols 1..=5 on line 3,
+        // space at col 6, `after` starts at line 3, col 7.
+        assert_eq!(tokens[5].kind, TokenKind::BareId("after"));
+        assert_eq!(tokens[5].span.line, 3);
+        assert_eq!(tokens[5].span.col, 7);
+
+        // Unterminated multiline string with trailing backslash reports exact opening quote span.
+        let bad = "foo\n  \"unterminated\n  trailing\\";
+        let err = tokenize(bad).expect_err("unterminated string must fail");
+        assert!(matches!(
+            err,
+            ParseError::Syntax {
+                line: 2,
+                col: 3,
+                span: Span {
+                    line: 2,
+                    col: 3,
+                    start: 6,
+                    end,
+                },
+                ..
+            } if end == bad.len()
+        ));
     }
 }
