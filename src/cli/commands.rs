@@ -32,10 +32,10 @@ use crate::ir::{
     load_safetensors_f32_file, print_mlir, print_mlir_with_report, verify_module_stablehlo_shapes,
 };
 use crate::passes::{
-    ComposeFunctionsPass, ExternalCmdStatus, InterestingnessResult, IrPrintConfig,
-    IrPrintingInstrumentation, Pass, PassManager, PassRegistry, PassResult,
-    PassTimingInstrumentation, PrefixCheckResult, ReduceConfig,
-    ddmin_reduce_module_with_diagnostics, format_pass_timing_table, link_modules,
+    ComposeFunctionsPass, CrashReproducerInstrumentation, CrashReproducerMode, ExternalCmdStatus,
+    InterestingnessResult, IrPrintConfig, IrPrintingInstrumentation, IrTreeDumpInstrumentation,
+    Pass, PassManager, PassRegistry, PassResult, PassTimingInstrumentation, PrefixCheckResult,
+    ReduceConfig, ddmin_reduce_module_with_diagnostics, format_pass_timing_table, link_modules,
     run_external_command_on_mlir, run_external_command_on_mlir_with_options,
 };
 use anyhow::{Context, Result};
@@ -74,6 +74,11 @@ pub fn run() -> Result<()> {
             print_ir_after,
             print_ir_after_all,
             print_ir_after_change,
+            print_ir_after_failure,
+            print_ir_tree_dir,
+            crash_reproducer,
+            local_reproducer,
+            dump_pass_pipeline,
             pass_timing,
             telemetry_json,
             verify_each,
@@ -116,6 +121,18 @@ pub fn run() -> Result<()> {
                                  contains multiple chunks"
                             );
                         }
+                        if crash_reproducer.is_some() {
+                            anyhow::bail!(
+                                "--crash-reproducer is not supported with --split-input-file when \
+                                 the input contains multiple chunks"
+                            );
+                        }
+                        if print_ir_tree_dir.is_some() {
+                            anyhow::bail!(
+                                "--print-ir-tree-dir is not supported with --split-input-file \
+                                 when the input contains multiple chunks"
+                            );
+                        }
                     }
                     Some(chunks)
                 }
@@ -154,6 +171,10 @@ pub fn run() -> Result<()> {
                 validate_strict_rewrites(&registry, &pm, passes.as_deref())?;
             }
 
+            if dump_pass_pipeline {
+                eprint!("{}", pm.format_pass_pipeline(&registry));
+            }
+
             let print_opts = PrintOptions {
                 generic_form: generic,
                 print_locations: locations,
@@ -163,21 +184,58 @@ pub fn run() -> Result<()> {
                 ),
                 max_inline_resource_bytes,
             };
-            let enable_ir_print = print_ir_before_all
+            let has_explicit_ir_print = print_ir_before_all
                 || print_ir_after_all
                 || print_ir_after_change
                 || !validated_before.is_empty()
                 || !validated_after.is_empty();
-            if enable_ir_print {
+            if let Some(tree_dir) = print_ir_tree_dir {
+                fs::create_dir_all(&tree_dir).with_context(|| {
+                    format!("Failed to create IR dump directory {}", tree_dir.display())
+                })?;
+                let effective_after_all = if has_explicit_ir_print {
+                    print_ir_after_all
+                } else {
+                    !print_ir_after_failure
+                };
+                pm.add_instrumentation(IrTreeDumpInstrumentation::new(
+                    tree_dir,
+                    IrPrintConfig {
+                        print_before_all: print_ir_before_all,
+                        print_after_all: effective_after_all,
+                        print_after_change: print_ir_after_change,
+                        print_after_failure: print_ir_after_failure,
+                        print_before: validated_before,
+                        print_after: validated_after,
+                        print_options: print_opts,
+                    },
+                ));
+            } else if has_explicit_ir_print || print_ir_after_failure {
                 pm.add_instrumentation(IrPrintingInstrumentation::to_stderr(IrPrintConfig {
                     print_before_all: print_ir_before_all,
                     print_after_all: print_ir_after_all,
                     print_after_change: print_ir_after_change,
+                    print_after_failure: print_ir_after_failure,
                     print_before: validated_before,
                     print_after: validated_after,
                     print_options: print_opts,
                 }));
             }
+
+            let crash_repro_slot = crash_reproducer.as_ref().map(|_| {
+                let slot = Arc::new(Mutex::new(None));
+                let mode = if local_reproducer {
+                    CrashReproducerMode::Local
+                } else {
+                    CrashReproducerMode::Global
+                };
+                pm.add_instrumentation(CrashReproducerInstrumentation::new(
+                    mode,
+                    pm.step_configs().to_vec(),
+                    Arc::clone(&slot),
+                ));
+                slot
+            });
 
             let telemetry_records = (pass_timing || telemetry_json.is_some()).then(|| {
                 let records = Arc::new(Mutex::new(Vec::new()));
@@ -251,6 +309,32 @@ pub fn run() -> Result<()> {
                 Err(exec_err) => {
                     if let Err(flush_err) = flush_result {
                         eprintln!("[castforge:warn] Failed to flush pass telemetry: {flush_err}");
+                    }
+                    if let (Some(repro_path), Some(slot)) = (crash_reproducer, crash_repro_slot) {
+                        match slot
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("Failed to lock crash reproducer buffer"))
+                        {
+                            Ok(mut guard) => {
+                                if let Some(artifact) = guard.take() {
+                                    let repro_text = artifact.format_mlir(print_opts);
+                                    match atomic_write_bytes(&repro_path, repro_text.as_bytes()) {
+                                        Ok(()) => eprintln!(
+                                            "[castforge:reproducer] Saved crash reproducer to {}",
+                                            repro_path.display()
+                                        ),
+                                        Err(repro_err) => eprintln!(
+                                            "[castforge:warn] Failed to write crash reproducer \
+                                             {}: {repro_err}",
+                                            repro_path.display()
+                                        ),
+                                    }
+                                }
+                            }
+                            Err(lock_err) => eprintln!(
+                                "[castforge:warn] Failed to write crash reproducer: {lock_err}"
+                            ),
+                        }
                     }
                     return Err(exec_err);
                 }

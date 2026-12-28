@@ -7,8 +7,11 @@ use crate::ir::{
 use anyhow::{Context, Result, anyhow};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::fs;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Declarative specification of a single `key=value` option accepted by a pass in
@@ -182,8 +185,8 @@ pub trait PassInstrumentation: Send {
     fn run_after_pass_failed(&mut self, _pass_name: &str, _module: &Module, _err: &anyhow::Error) {}
 }
 
-/// Configuration controlling which passes trigger streaming IR dumps in
-/// [`IrPrintingInstrumentation`].
+/// Configuration controlling which passes trigger IR dumps in [`IrPrintingInstrumentation`]
+/// and [`IrTreeDumpInstrumentation`].
 #[derive(Debug, Clone, Default)]
 pub struct IrPrintConfig {
     /// Print IR before every executed pass.
@@ -192,12 +195,50 @@ pub struct IrPrintConfig {
     pub print_after_all: bool,
     /// Print IR after passes only when [`PassResult::changed`] is `true`.
     pub print_after_change: bool,
+    /// Print IR after a pass fails or post-pass verification fails, even when no other print
+    /// flags are enabled.
+    pub print_after_failure: bool,
     /// Print IR before any pass whose name is in this list.
     pub print_before: Vec<String>,
     /// Print IR after any pass whose name is in this list.
     pub print_after: Vec<String>,
     /// Formatting options forwarded to [`print_mlir_with_options`].
     pub print_options: PrintOptions,
+}
+
+impl IrPrintConfig {
+    /// Returns `true` if IR should be dumped before `pass_name` executes.
+    pub fn should_print_before(&self, pass_name: &str) -> bool {
+        self.print_before_all || self.print_before.iter().any(|p| p == pass_name)
+    }
+
+    /// Returns `true` if IR should be dumped after `pass_name` succeeds with `result`.
+    pub fn should_print_after(&self, pass_name: &str, result: &PassResult) -> bool {
+        let matches_pass = if self.print_after_all {
+            true
+        } else if !self.print_after.is_empty() {
+            self.print_after.iter().any(|p| p == pass_name)
+        } else {
+            self.print_after_change
+        };
+        if !matches_pass {
+            return false;
+        }
+        if self.print_after_change {
+            result.changed
+        } else {
+            true
+        }
+    }
+
+    /// Returns `true` if IR should be dumped when `pass_name` fails or fails verification.
+    pub fn should_print_after_failure(&self, pass_name: &str) -> bool {
+        self.print_after_failure
+            || self.print_after_all
+            || self.print_after.iter().any(|p| p == pass_name)
+            || (self.print_after_change && self.print_after.is_empty())
+            || self.should_print_before(pass_name)
+    }
 }
 
 /// Built-in [`PassInstrumentation`] that streams formatted MLIR snapshots to a writer without
@@ -214,32 +255,15 @@ impl<W: Write + Send> IrPrintingInstrumentation<W> {
     }
 
     fn should_print_before(&self, pass_name: &str) -> bool {
-        self.config.print_before_all || self.config.print_before.iter().any(|p| p == pass_name)
+        self.config.should_print_before(pass_name)
     }
 
     fn should_print_after(&self, pass_name: &str, result: &PassResult) -> bool {
-        let matches_pass = if self.config.print_after_all {
-            true
-        } else if !self.config.print_after.is_empty() {
-            self.config.print_after.iter().any(|p| p == pass_name)
-        } else {
-            self.config.print_after_change
-        };
-        if !matches_pass {
-            return false;
-        }
-        if self.config.print_after_change {
-            result.changed
-        } else {
-            true
-        }
+        self.config.should_print_after(pass_name, result)
     }
 
     fn should_print_after_failure(&self, pass_name: &str) -> bool {
-        self.config.print_after_all
-            || self.config.print_after.iter().any(|p| p == pass_name)
-            || (self.config.print_after_change && self.config.print_after.is_empty())
-            || self.should_print_before(pass_name)
+        self.config.should_print_after_failure(pass_name)
     }
 
     fn write_dump(&mut self, banner: &str, module: &Module) {
@@ -281,6 +305,272 @@ impl<W: Write + Send> PassInstrumentation for IrPrintingInstrumentation<W> {
             self.write_dump(&banner, module);
         } else {
             let _ = self.writer.flush();
+        }
+    }
+}
+
+fn sanitize_pass_filename_component(pass_name: &str) -> String {
+    let sanitized: String = pass_name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "pass".to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// Built-in [`PassInstrumentation`] that writes ordered, zero-padded `.mlir` snapshots into a
+/// target directory without cloning the [`Module`] or flooding `stderr`.
+pub struct IrTreeDumpInstrumentation {
+    dir: PathBuf,
+    config: IrPrintConfig,
+    counter: usize,
+    dir_created: bool,
+}
+
+impl IrTreeDumpInstrumentation {
+    /// Creates a directory-backed IR dump instrumentation targeting `dir`.
+    pub fn new(dir: impl Into<PathBuf>, config: IrPrintConfig) -> Self {
+        Self {
+            dir: dir.into(),
+            config,
+            counter: 0,
+            dir_created: false,
+        }
+    }
+
+    /// Returns the target directory path for IR snapshots.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn write_snapshot(&mut self, stage: &str, pass_name: &str, banner: &str, module: &Module) {
+        if !self.dir_created {
+            if let Err(err) = fs::create_dir_all(&self.dir) {
+                eprintln!(
+                    "[castforge:warn] failed to create IR dump directory {}: {err}",
+                    self.dir.display()
+                );
+                return;
+            }
+            self.dir_created = true;
+        }
+        let sanitized = sanitize_pass_filename_component(pass_name);
+        let filename = format!("{:03}_{stage}_{sanitized}.mlir", self.counter);
+        let path = self.dir.join(&filename);
+        let tmp_path = self
+            .dir
+            .join(format!(".{filename}.{}.tmp", std::process::id()));
+        let ir = print_mlir_with_options(module, self.config.print_options);
+        let mut content = String::with_capacity(banner.len() + ir.len() + 2);
+        let _ = writeln!(content, "{banner}");
+        content.push_str(&ir);
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        if let Err(err) = fs::write(&tmp_path, content.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
+            eprintln!(
+                "[castforge:warn] failed to write IR dump {}: {err}",
+                path.display()
+            );
+            return;
+        }
+        if let Err(err) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            eprintln!(
+                "[castforge:warn] failed to commit IR dump {}: {err}",
+                path.display()
+            );
+            return;
+        }
+        self.counter += 1;
+    }
+}
+
+impl PassInstrumentation for IrTreeDumpInstrumentation {
+    fn run_before_pass(&mut self, pass_name: &str, module: &Module) {
+        if self.config.should_print_before(pass_name) {
+            let banner = format!("// -----// IR Dump Before {pass_name} //----- //");
+            self.write_snapshot("before", pass_name, &banner, module);
+        }
+    }
+
+    fn run_after_pass(&mut self, pass_name: &str, module: &Module, result: &PassResult) {
+        if self.config.should_print_after(pass_name, result) {
+            let banner = format!("// -----// IR Dump After {pass_name} //----- //");
+            self.write_snapshot("after", pass_name, &banner, module);
+        }
+    }
+
+    fn run_after_pass_failed(&mut self, pass_name: &str, module: &Module, _err: &anyhow::Error) {
+        if self.config.should_print_after_failure(pass_name) {
+            let banner = format!("// -----// IR Dump After {pass_name} Failed //----- //");
+            self.write_snapshot("failed", pass_name, &banner, module);
+        }
+    }
+}
+
+/// Snapshot granularity for [`CrashReproducerInstrumentation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashReproducerMode {
+    /// Snapshot the initial module once before the first pass runs and emit the full pipeline.
+    Global,
+    /// Snapshot the module before every pass and emit only the failing pass step.
+    Local,
+}
+
+/// Captured crash reproducer payload generated when a pass or post-pass verifier fails.
+#[derive(Debug, Clone)]
+pub struct CrashReproducerArtifact {
+    pub failing_pass: String,
+    pub error_summary: String,
+    pub replay_pipeline: String,
+    pub mode: CrashReproducerMode,
+    pub module: Module,
+}
+
+impl CrashReproducerArtifact {
+    /// Formats this reproducer as a standalone, parseable `.mlir` document with a leading
+    /// comment header describing the failing pass, error summary, and canonical replay pipeline.
+    pub fn format_mlir(&self, print_options: PrintOptions) -> String {
+        let mode_label = match self.mode {
+            CrashReproducerMode::Global => "global",
+            CrashReproducerMode::Local => "local",
+        };
+        let sanitize_comment_line = |s: &str| {
+            s.replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let sanitized_pass = sanitize_comment_line(&self.failing_pass);
+        let sanitized_err = sanitize_comment_line(&self.error_summary);
+        let sanitized_pipeline = sanitize_comment_line(&self.replay_pipeline);
+        let escaped_replay = sanitized_pipeline
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let ir = print_mlir_with_options(&self.module, print_options);
+        let mut out = String::with_capacity(ir.len() + 256);
+        let _ = writeln!(out, "// -----// CastForge Crash Reproducer //----- //");
+        let _ = writeln!(out, "// Mode: {mode_label}");
+        let _ = writeln!(out, "// Failing pass: {sanitized_pass}");
+        let _ = writeln!(out, "// Error: {sanitized_err}");
+        let _ = writeln!(out, "// Pass pipeline: {sanitized_pipeline}");
+        let _ = writeln!(
+            out,
+            "// Replay: castforge opt <reproducer.mlir> -p \"{escaped_replay}\""
+        );
+        out.push_str(&ir);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Built-in [`PassInstrumentation`] that captures a pre-pipeline (global) or pre-pass (local)
+/// [`Module`] snapshot whenever a pass or post-pass `verify_strict()` check fails.
+pub struct CrashReproducerInstrumentation {
+    mode: CrashReproducerMode,
+    pipeline_steps: Vec<PassStepConfig>,
+    full_pipeline: String,
+    current_step_index: usize,
+    snapshot: Option<Module>,
+    captured: Arc<Mutex<Option<CrashReproducerArtifact>>>,
+}
+
+impl CrashReproducerInstrumentation {
+    /// Creates a new crash reproducer instrumentation writing any captured
+    /// [`CrashReproducerArtifact`] into `captured`.
+    pub fn new(
+        mode: CrashReproducerMode,
+        pipeline_steps: Vec<PassStepConfig>,
+        captured: Arc<Mutex<Option<CrashReproducerArtifact>>>,
+    ) -> Self {
+        let full_pipeline = pipeline_steps
+            .iter()
+            .map(format_pass_step_spec)
+            .collect::<Vec<_>>()
+            .join(",");
+        Self {
+            mode,
+            pipeline_steps,
+            full_pipeline,
+            current_step_index: 0,
+            snapshot: None,
+            captured,
+        }
+    }
+
+    /// Returns a cloned handle to the shared captured reproducer slot.
+    pub fn captured(&self) -> Arc<Mutex<Option<CrashReproducerArtifact>>> {
+        Arc::clone(&self.captured)
+    }
+
+    fn replay_pipeline_for_failure(&self, pass_name: &str) -> String {
+        match self.mode {
+            CrashReproducerMode::Global => {
+                if self.full_pipeline.is_empty() {
+                    pass_name.to_string()
+                } else {
+                    self.full_pipeline.clone()
+                }
+            }
+            CrashReproducerMode::Local => self
+                .pipeline_steps
+                .get(self.current_step_index)
+                .filter(|step| step.pass == pass_name)
+                .map(format_pass_step_spec)
+                .unwrap_or_else(|| pass_name.to_string()),
+        }
+    }
+}
+
+impl PassInstrumentation for CrashReproducerInstrumentation {
+    fn run_before_iteration(&mut self, _iteration: usize) {
+        self.current_step_index = 0;
+    }
+
+    fn run_before_pass(&mut self, _pass_name: &str, module: &Module) {
+        match self.mode {
+            CrashReproducerMode::Global => {
+                if self.snapshot.is_none() {
+                    self.snapshot = Some(module.clone());
+                }
+            }
+            CrashReproducerMode::Local => {
+                self.snapshot = Some(module.clone());
+            }
+        }
+    }
+
+    fn run_after_pass(&mut self, _pass_name: &str, _module: &Module, _result: &PassResult) {
+        self.current_step_index += 1;
+    }
+
+    fn run_after_pass_failed(&mut self, pass_name: &str, module: &Module, err: &anyhow::Error) {
+        let snapshot = self.snapshot.clone().unwrap_or_else(|| module.clone());
+        let artifact = CrashReproducerArtifact {
+            failing_pass: pass_name.to_string(),
+            error_summary: format!("{err:#}"),
+            replay_pipeline: self.replay_pipeline_for_failure(pass_name),
+            mode: self.mode,
+            module: snapshot,
+        };
+        if let Ok(mut guard) = self.captured.lock() {
+            *guard = Some(artifact);
         }
     }
 }
@@ -632,9 +922,64 @@ struct PassTimingSample {
     live_ops_before: usize,
 }
 
+/// Formats a single [`PassStepConfig`] into a canonical replayable pass specification string
+/// (for example, `quantize(bits=8)` or `dce`).
+pub fn format_pass_step_spec(step: &PassStepConfig) -> String {
+    if step.options.is_empty() {
+        return step.pass.clone();
+    }
+    let formatted_opts: Vec<String> = step
+        .options
+        .iter()
+        .map(|(k, v)| {
+            let needs_quote = v.is_empty()
+                || v.chars()
+                    .any(|c| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '|' | '"' | '\''));
+            if needs_quote {
+                if v.contains('"') && !v.contains('\'') {
+                    format!("{k}='{v}'")
+                } else {
+                    let escaped = v
+                        .replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace('\r', "\\r")
+                        .replace('\n', "\\n");
+                    format!("{k}=\"{escaped}\"")
+                }
+            } else {
+                format!("{k}={v}")
+            }
+        })
+        .collect();
+    format!("{}({})", step.pass, formatted_opts.join(","))
+}
+
+fn format_child_pass_tree(
+    out: &mut String,
+    registry: &PassRegistry,
+    children: &[&str],
+    depth: usize,
+    ancestors: &mut HashSet<String>,
+) {
+    let indent = "   ".repeat(depth);
+    for &child in children {
+        let _ = writeln!(out, "// {indent}-> {child}");
+        if ancestors.insert(child.to_string()) {
+            if let Some(entry) = registry.catalog_entry(child)
+                && !entry.child_passes.is_empty()
+            {
+                let nested: Vec<&str> = entry.child_passes.iter().map(String::as_str).collect();
+                format_child_pass_tree(out, registry, &nested, depth + 1, ancestors);
+            }
+            ancestors.remove(child);
+        }
+    }
+}
+
 /// Orchestrates static, CLI-driven, or config-file-driven pass execution.
 pub struct PassManager {
     passes: Vec<Box<dyn Pass>>,
+    step_configs: Vec<PassStepConfig>,
     instrumentations: Vec<Box<dyn PassInstrumentation>>,
     pub verify_after_each_pass: bool,
     pub max_iterations: usize,
@@ -650,6 +995,7 @@ impl PassManager {
     pub fn new() -> Self {
         Self {
             passes: Vec::new(),
+            step_configs: Vec::new(),
             instrumentations: Vec::new(),
             verify_after_each_pass: true,
             max_iterations: 1,
@@ -658,13 +1004,28 @@ impl PassManager {
 
     /// Add a pass statically in Rust code.
     pub fn add_pass<P: Pass + 'static>(mut self, pass: P) -> Self {
+        let name = pass.name().to_string();
         self.passes.push(Box::new(pass));
+        self.step_configs.push(PassStepConfig {
+            pass: name,
+            options: IndexMap::new(),
+        });
         self
     }
 
     /// Add a boxed pass dynamically.
     pub fn push_boxed(&mut self, pass: Box<dyn Pass>) {
+        let name = pass.name().to_string();
         self.passes.push(pass);
+        self.step_configs.push(PassStepConfig {
+            pass: name,
+            options: IndexMap::new(),
+        });
+    }
+
+    fn push_boxed_with_config(&mut self, pass: Box<dyn Pass>, step: PassStepConfig) {
+        self.passes.push(pass);
+        self.step_configs.push(step);
     }
 
     /// Registers a [`PassInstrumentation`] hook on this [`PassManager`].
@@ -689,6 +1050,47 @@ impl PassManager {
     /// Returns the registered names of all passes scheduled in this [`PassManager`].
     pub fn pass_names(&self) -> Vec<&'static str> {
         self.passes.iter().map(|p| Pass::name(p.as_ref())).collect()
+    }
+
+    /// Returns the recorded canonical [`PassStepConfig`] entries for all scheduled passes.
+    pub fn step_configs(&self) -> &[PassStepConfig] {
+        &self.step_configs
+    }
+
+    /// Formats the scheduled passes and their configured options into a canonical, replayable
+    /// pipeline string suitable for `castforge opt -p`.
+    pub fn canonical_pipeline_spec(&self) -> String {
+        self.step_configs
+            .iter()
+            .map(format_pass_step_spec)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Formats the canonical pass pipeline along with configured options and recursively expanded
+    /// composite child passes for `--dump-pass-pipeline`.
+    pub fn format_pass_pipeline(&self, registry: &PassRegistry) -> String {
+        let mut out = String::new();
+        let canonical = self.canonical_pipeline_spec();
+        let _ = writeln!(out, "// Pass pipeline: {canonical}");
+        for (idx, (pass, step)) in self.passes.iter().zip(&self.step_configs).enumerate() {
+            let step_spec = format_pass_step_spec(step);
+            let _ = writeln!(out, "//   {}. {step_spec}", idx + 1);
+            let direct_children = pass.child_passes();
+            if !direct_children.is_empty() {
+                let mut ancestors = HashSet::new();
+                ancestors.insert(pass.name().to_string());
+                format_child_pass_tree(&mut out, registry, direct_children, 2, &mut ancestors);
+            } else if let Some(entry) = registry.catalog_entry(pass.name())
+                && !entry.child_passes.is_empty()
+            {
+                let mut ancestors = HashSet::new();
+                ancestors.insert(pass.name().to_string());
+                let child_refs: Vec<&str> = entry.child_passes.iter().map(String::as_str).collect();
+                format_child_pass_tree(&mut out, registry, &child_refs, 2, &mut ancestors);
+            }
+        }
+        out
     }
 
     /// Returns `(pass_name, child_passes)` pairs for all passes scheduled in this [`PassManager`].
@@ -719,7 +1121,13 @@ impl PassManager {
             }
             let (name, opts) = parse_pass_spec_item(item)?;
             let pass = registry.create_pass(&name, &opts)?;
-            pm.push_boxed(pass);
+            pm.push_boxed_with_config(
+                pass,
+                PassStepConfig {
+                    pass: name,
+                    options: opts,
+                },
+            );
         }
         Ok(pm)
     }
@@ -731,7 +1139,7 @@ impl PassManager {
         pm.max_iterations = config.settings.max_iterations.max(1);
         for step in &config.pipeline {
             let pass = registry.create_pass(&step.pass, &step.options)?;
-            pm.push_boxed(pass);
+            pm.push_boxed_with_config(pass, step.clone());
         }
         Ok(pm)
     }
@@ -1643,5 +2051,252 @@ module @prefix_bad {
             inst_records[0].elapsed_us
         );
         assert!(telemetry[0].elapsed_us < inst_records[0].elapsed_us);
+    }
+
+    #[test]
+    fn test_print_after_failure_quiet_on_pass_and_prints_once_on_failure() {
+        let ok_src = r#"
+module @quiet_ok {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    func.return %x : tensor<2xf32>
+  }
+}
+"#;
+        let mut ok_mod = parse_mlir(ok_src).expect("parse ok mlir");
+        let ok_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        struct SharedVecWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedVecWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.extend_from_slice(buf);
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut ok_pm = PassManager::new().add_pass(CustomTestPass);
+        ok_pm.add_instrumentation(IrPrintingInstrumentation::new(
+            SharedVecWriter(Arc::clone(&ok_buf)),
+            IrPrintConfig {
+                print_after_failure: true,
+                ..IrPrintConfig::default()
+            },
+        ));
+        ok_pm.run(&mut ok_mod).expect("passing pipeline");
+        assert!(
+            ok_buf.lock().expect("lock ok buf").is_empty(),
+            "print_after_failure must stay silent on passing runs"
+        );
+
+        let mut fail_mod = parse_mlir(ok_src).expect("parse fail mlir");
+        let fail_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut fail_pm = PassManager::new()
+            .add_pass(CustomTestPass)
+            .add_pass(FailingTestPass);
+        fail_pm.add_instrumentation(IrPrintingInstrumentation::new(
+            SharedVecWriter(Arc::clone(&fail_buf)),
+            IrPrintConfig {
+                print_after_failure: true,
+                ..IrPrintConfig::default()
+            },
+        ));
+        assert!(fail_pm.run(&mut fail_mod).is_err());
+        let dumped =
+            String::from_utf8(fail_buf.lock().expect("lock fail buf").clone()).expect("utf8 dump");
+        assert_eq!(
+            dumped
+                .matches("// -----// IR Dump After failing-test-pass Failed //----- //")
+                .count(),
+            1
+        );
+        assert!(dumped.contains("module @quiet_ok"));
+    }
+
+    #[test]
+    fn test_ir_tree_dump_instrumentation_writes_ordered_sanitized_files() {
+        let src = r#"
+module @tree_unit {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    func.return %x : tensor<2xf32>
+  }
+}
+"#;
+        let mut module = parse_mlir(src).expect("parse mlir");
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_tree_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut pm = PassManager::new()
+            .add_pass(CustomTestPass)
+            .add_pass(FailingTestPass);
+        pm.add_instrumentation(IrTreeDumpInstrumentation::new(
+            &dir,
+            IrPrintConfig {
+                print_before_all: true,
+                print_after_all: true,
+                ..IrPrintConfig::default()
+            },
+        ));
+        assert!(pm.run(&mut module).is_err());
+
+        let mut files: Vec<String> = fs::read_dir(&dir)
+            .expect("read dump dir")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            vec![
+                "000_before_custom-uncataloged-pass.mlir",
+                "001_after_custom-uncataloged-pass.mlir",
+                "002_before_failing-test-pass.mlir",
+                "003_failed_failing-test-pass.mlir",
+            ]
+        );
+        for fname in &files {
+            let text = fs::read_to_string(dir.join(fname)).expect("read dumped mlir");
+            parse_mlir(&text).expect("dumped mlir must be parseable");
+        }
+        assert_eq!(sanitize_pass_filename_component("a/b:c d"), "a_b_c_d");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_crash_reproducer_instrumentation_global_and_local_modes() {
+        let src = r#"
+module @repro_unit {
+  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %dead = stablehlo.add %x, %x : tensor<2xf32>
+    func.return %x : tensor<2xf32>
+  }
+}
+"#;
+        let reg = PassRegistry::with_builtin_passes();
+        let dce_step = PassStepConfig {
+            pass: "dce".to_string(),
+            options: IndexMap::new(),
+        };
+        let fail_step = PassStepConfig {
+            pass: "failing-test-pass".to_string(),
+            options: IndexMap::new(),
+        };
+
+        // Global mode keeps initial module (including %dead) and full pipeline.
+        let mut global_mod = parse_mlir(src).expect("parse mlir");
+        let global_slot = Arc::new(Mutex::new(None));
+        let mut global_pm = PassManager::from_pipeline_str(&reg, "dce").expect("build dce");
+        global_pm.push_boxed_with_config(Box::new(FailingTestPass), fail_step.clone());
+        global_pm.add_instrumentation(CrashReproducerInstrumentation::new(
+            CrashReproducerMode::Global,
+            vec![dce_step.clone(), fail_step.clone()],
+            Arc::clone(&global_slot),
+        ));
+        assert!(global_pm.run(&mut global_mod).is_err());
+        let global_art = global_slot
+            .lock()
+            .expect("lock global slot")
+            .clone()
+            .expect("global artifact captured");
+        assert_eq!(global_art.failing_pass, "failing-test-pass");
+        assert_eq!(global_art.replay_pipeline, "dce,failing-test-pass");
+        let global_text = global_art.format_mlir(PrintOptions::default());
+        assert!(global_text.contains("// Mode: global"));
+        assert!(global_text.contains("// Pass pipeline: dce,failing-test-pass"));
+        assert!(global_text.contains("stablehlo.add"));
+        parse_mlir(&global_text).expect("global reproducer must be parseable");
+
+        // Local mode captures post-dce module (no %dead) and single-pass pipeline.
+        let mut local_mod = parse_mlir(src).expect("parse mlir");
+        let local_slot = Arc::new(Mutex::new(None));
+        let mut local_pm = PassManager::from_pipeline_str(&reg, "dce").expect("build dce");
+        local_pm.push_boxed_with_config(Box::new(FailingTestPass), fail_step.clone());
+        local_pm.add_instrumentation(CrashReproducerInstrumentation::new(
+            CrashReproducerMode::Local,
+            vec![dce_step, fail_step],
+            Arc::clone(&local_slot),
+        ));
+        assert!(local_pm.run(&mut local_mod).is_err());
+        let local_art = local_slot
+            .lock()
+            .expect("lock local slot")
+            .clone()
+            .expect("local artifact captured");
+        assert_eq!(local_art.failing_pass, "failing-test-pass");
+        assert_eq!(local_art.replay_pipeline, "failing-test-pass");
+        let local_text = local_art.format_mlir(PrintOptions::default());
+        assert!(local_text.contains("// Mode: local"));
+        assert!(local_text.contains("// Pass pipeline: failing-test-pass"));
+        assert!(!local_text.contains("stablehlo.add"));
+        parse_mlir(&local_text).expect("local reproducer must be parseable");
+    }
+
+    #[test]
+    fn test_canonical_pipeline_spec_and_format_pass_pipeline() {
+        let reg = PassRegistry::with_builtin_passes();
+        let pm = PassManager::from_pipeline_str(&reg, "O1 | quantize(bits=8) | dce")
+            .expect("build pass manager");
+        assert_eq!(pm.canonical_pipeline_spec(), "O1,quantize(bits=8),dce");
+        let dump = pm.format_pass_pipeline(&reg);
+        assert!(dump.contains("// Pass pipeline: O1,quantize(bits=8),dce"));
+        assert!(dump.contains("//   1. O1"));
+        assert!(dump.contains("-> inline-calls"));
+        assert!(dump.contains("-> canonicalize"));
+        assert!(dump.contains("-> fold-constants"));
+        assert!(dump.contains("//   2. quantize(bits=8)"));
+        assert!(dump.contains("//   3. dce"));
+
+        let toml_cfg = r#"
+[settings]
+verify_after_each_pass = true
+
+[[pipeline]]
+pass = "quantize"
+[pipeline.options]
+bits = "8"
+
+[[pipeline]]
+pass = "dce"
+"#;
+        let cfg_pm = PassManager::from_toml_str(&reg, toml_cfg).expect("from_toml_str");
+        assert_eq!(cfg_pm.canonical_pipeline_spec(), "quantize(bits=8),dce");
+    }
+
+    #[test]
+    fn test_crash_reproducer_sanitizes_newlines_and_quotes() {
+        let mut opts = IndexMap::new();
+        opts.insert("note".to_string(), "a\"b'c\nd\re".to_string());
+        let step = PassStepConfig {
+            pass: "custom-pass".to_string(),
+            options: opts,
+        };
+        let spec = format_pass_step_spec(&step);
+        assert_eq!(spec, r#"custom-pass(note="a\"b'c\nd\re")"#);
+
+        let module = Module::new(Some("repro_san".to_string()));
+        let artifact = CrashReproducerArtifact {
+            failing_pass: "bad\npass\rname".to_string(),
+            error_summary: "line1\nline2".to_string(),
+            replay_pipeline: "p(k=\"v\")\ninjected_op".to_string(),
+            mode: CrashReproducerMode::Local,
+            module,
+        };
+        let mlir = artifact.format_mlir(PrintOptions::default());
+        for line in mlir.lines().take(6) {
+            assert!(
+                line.starts_with("// "),
+                "header line must stay commented: {line}"
+            );
+        }
+        assert!(mlir.contains("// Failing pass: bad | pass | name"));
+        assert!(mlir.contains(
+            r#"// Replay: castforge opt <reproducer.mlir> -p "p(k=\"v\") | injected_op""#
+        ));
     }
 }
