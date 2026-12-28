@@ -26,7 +26,8 @@ You can also run the shared check script manually at any time:
 ./scripts/check.sh --full --strict  # fail if optional tools are missing
 # Matches the CI `check` job (run together; enforces node and pkg-config):
 ./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python --skip-workflow-shell
-CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
+# Pass --auditwheel (requires auditwheel & patchelf) to match CI manylinux repair
+CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh --auditwheel
 ```
 
 **Vulkan Prerequisite (`gpu-wgpu`)**: `./scripts/check.sh --full` and other `--all-features`
@@ -90,9 +91,10 @@ Every pull request is validated against strict repository checks:
     under `--strict` or `CI`), the Python FFI smoke test, and
     `python3 -m unittest discover -s bindings/python/tests -v` must pass.
 13. **Python Wheel Packaging Verification**:
-    `CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh` must build,
-    install, and smoke-test the Python wheel in a clean virtual environment (enforced in the CI
-    `check` job after `scripts/check.sh`).
+    `CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh --auditwheel`
+    must build, repair (manylinux via `auditwheel` & `patchelf`), install, and smoke-test the
+    Python wheel in a clean virtual environment (enforced in the CI `check` job after
+    `scripts/check.sh`; omit `--auditwheel` locally if `auditwheel`/`patchelf` are not installed).
 14. **Advisories & License Policy (`cargo-deny`)**: `cargo deny check --all-features --locked`
     must pass against `deny.toml` (enforced in the CI `deny` job; runs in `--full` when
     `cargo-deny` is installed, warns if missing unless `--strict` is set).

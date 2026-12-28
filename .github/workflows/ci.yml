@@ -35,6 +35,17 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Verify workspace and Python version consistency
+        run: |
+          version="$(python3 -c '
+          import pathlib, tomllib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ver = data.get("workspace", {}).get("package", {}).get("version", "")
+          if not isinstance(ver, str) or not ver:
+              raise SystemExit("Could not read [workspace.package].version from Cargo.toml")
+          print(ver)
+          ')"
+          ./scripts/verify-release-version.sh "v${version}"
       - name: Install Mesa Lavapipe Vulkan software adapter
         run: >-
           sudo apt-get update &&
@@ -43,8 +54,12 @@ jobs:
         run: >-
           ./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python
           --skip-workflow-shell
+      - name: Install auditwheel and patchelf
+        run: python3 -m pip install auditwheel==6.8.2 patchelf==0.19.3.0
       - name: Verify Python wheel packaging
-        run: CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
+        env:
+          CASTFORGE_LIB_PATH: target/debug/libcastforge.so
+        run: ./scripts/verify_python_wheel.sh --auditwheel
 
   workflow-shell-lint:
     name: Workflow & Shell Lint
