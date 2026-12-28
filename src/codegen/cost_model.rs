@@ -939,7 +939,7 @@ fn is_default_dense_const_fast_threshold(v: &usize) -> bool {
 
 /// Hardware target descriptor parameterizing cache tiling, loop permutation, unrolling,
 /// SIMD vectorization, and GPU workgroup dimensions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, Serialize, Deserialize)]
 pub struct TargetConfig {
     /// Cache / register tile size along the M (row) dimension (`0` disables loop tiling).
     pub tile_m: usize,
@@ -965,6 +965,14 @@ pub struct TargetConfig {
     pub collapse_loops: bool,
     /// Emit multicore parallel outer-loop work-sharing (`#pragma omp parallel for`).
     pub parallel: bool,
+    /// Whether OpenMP parallelism was explicitly requested by the caller (e.g. via
+    /// `--parallel=true`, `--threads N >= 2`, `with_parallel(true)`, or FFI `parallel: true`).
+    ///
+    /// Default architecture profiles and autotuner candidates leave this `false` so hosts
+    /// without OpenMP warn and fall back to single-threaded code without poisoning
+    /// multi-threaded disk cache keys.
+    #[serde(skip)]
+    pub parallel_explicit: bool,
     /// Optional explicit intra-op worker thread limit (`None` = runtime default; `Some(1)` =
     /// single-threaded; `Some(N >= 2)` = OpenMP `num_threads(N)` clause).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -994,6 +1002,35 @@ pub struct TargetConfig {
     pub dense_const_fast_threshold: usize,
 }
 
+impl PartialEq for TargetConfig {
+    fn eq(&self, other: &Self) -> bool {
+        // `parallel_explicit` is skipped during serialization and only controls fail-fast vs
+        // warning behavior, so exclude it to keep JSON round-trips and TuningDatabase lookups
+        // consistent.
+        self.tile_m == other.tile_m
+            && self.tile_n == other.tile_n
+            && self.tile_k == other.tile_k
+            && self.simd_width == other.simd_width
+            && self.wgsl_workgroup_size == other.wgsl_workgroup_size
+            && self.loop_order == other.loop_order
+            && self.unroll_factor == other.unroll_factor
+            && self.vectorize == other.vectorize
+            && self.reg_tile_m == other.reg_tile_m
+            && self.reg_tile_n == other.reg_tile_n
+            && self.collapse_loops == other.collapse_loops
+            && self.parallel == other.parallel
+            && self.intra_op_num_threads == other.intra_op_num_threads
+            && self.l2_tile_size == other.l2_tile_size
+            && self.prefetch_distance == other.prefetch_distance
+            && self.split_k == other.split_k
+            && self.loop_skew == other.loop_skew
+            && self.double_buffer == other.double_buffer
+            && self.simd_isa == other.simd_isa
+            && self.profile_ops == other.profile_ops
+            && self.dense_const_fast_threshold == other.dense_const_fast_threshold
+    }
+}
+
 impl Default for TargetConfig {
     fn default() -> Self {
         Self {
@@ -1009,6 +1046,7 @@ impl Default for TargetConfig {
             reg_tile_n: 0,
             collapse_loops: false,
             parallel: false,
+            parallel_explicit: false,
             intra_op_num_threads: None,
             l2_tile_size: 0,
             prefetch_distance: 0,
@@ -1075,9 +1113,16 @@ impl TargetConfig {
         self
     }
 
-    /// Enable or disable multicore parallel outer-loop work-sharing.
+    /// Enable or disable multicore parallel outer-loop work-sharing explicitly.
     pub fn with_parallel(mut self, enabled: bool) -> Self {
         self.parallel = enabled;
+        self.parallel_explicit = enabled;
+        self
+    }
+
+    fn with_default_parallel(mut self, enabled: bool) -> Self {
+        self.parallel = enabled;
+        self.parallel_explicit = false;
         self
     }
 
@@ -1085,17 +1130,26 @@ impl TargetConfig {
     ///
     /// Values outside `1..=i32::MAX` are clamped (use [`validate_thread_count`] for strict
     /// validation). Setting `1` disables OpenMP parallelization; values `>= 2` enable
-    /// `parallel = true`.
+    /// `parallel = true` and mark parallelism as explicitly requested.
     pub fn with_intra_op_num_threads(mut self, threads: usize) -> Self {
         let clamped = threads.clamp(1, i32::MAX as usize);
         self.intra_op_num_threads = Some(clamped);
         self.parallel = clamped > 1;
+        self.parallel_explicit = clamped > 1;
         self
     }
 
     /// Returns `true` when OpenMP outer-loop parallelization is effectively enabled.
     pub fn uses_openmp_parallel(&self) -> bool {
         self.parallel && !matches!(self.intra_op_num_threads, Some(0 | 1))
+    }
+
+    /// Returns `true` when OpenMP multi-threading was explicitly requested
+    /// (`intra_op_num_threads >= 2` or explicit `parallel = true`) and must fail fast if
+    /// `-fopenmp` compilation fails.
+    pub fn requires_openmp_parallel(&self) -> bool {
+        self.uses_openmp_parallel()
+            && (self.parallel_explicit || self.intra_op_num_threads.is_some_and(|n| n >= 2))
     }
 
     /// Configure the element-count threshold at or above which dense `f32` constant arrays use
@@ -1163,22 +1217,22 @@ impl TargetConfig {
                 .with_simd_isa(SimdIsa::Avx512)
                 .with_loop_order(GemmLoopOrder::Mkn)
                 .with_unroll(4)
-                .with_parallel(true)),
+                .with_default_parallel(true)),
             "x86_64-avx2" | "x86_64" | "avx2" => Ok(Self::cpu_tiled(16)
                 .with_simd_isa(SimdIsa::Avx2)
                 .with_loop_order(GemmLoopOrder::Mkn)
                 .with_unroll(4)
-                .with_parallel(true)),
+                .with_default_parallel(true)),
             "aarch64-sve" | "sve" | "sve2" | "armv9" => Ok(Self::cpu_tiled(16)
                 .with_simd_isa(SimdIsa::Sve)
                 .with_loop_order(GemmLoopOrder::Mkn)
                 .with_unroll(4)
-                .with_parallel(true)),
+                .with_default_parallel(true)),
             "aarch64-neon" | "aarch64" | "arm64" | "neon" => Ok(Self::cpu_tiled(16)
                 .with_simd_isa(SimdIsa::Neon)
                 .with_loop_order(GemmLoopOrder::Mkn)
                 .with_unroll(4)
-                .with_parallel(true)),
+                .with_default_parallel(true)),
             "riscv64-rvv" | "riscv64" | "rvv" => Ok(Self::cpu_tiled(16)
                 .with_simd_isa(SimdIsa::Rvv)
                 .with_loop_order(GemmLoopOrder::Mkn)
@@ -1320,5 +1374,53 @@ mod tests {
         let high = TargetConfig::default().with_intra_op_num_threads(usize::MAX);
         assert_eq!(high.intra_op_num_threads, Some(i32::MAX as usize));
         assert!(high.parallel);
+        assert!(high.requires_openmp_parallel());
+    }
+
+    #[test]
+    fn test_requires_openmp_parallel_distinguishes_explicit_vs_default() {
+        let default_cfg = TargetConfig::default();
+        assert!(!default_cfg.uses_openmp_parallel());
+        assert!(!default_cfg.requires_openmp_parallel());
+
+        let arch_cfg = TargetConfig::for_arch("x86_64-avx2");
+        assert!(arch_cfg.uses_openmp_parallel());
+        assert!(
+            !arch_cfg.requires_openmp_parallel(),
+            "arch profile default parallelism must not be marked explicit"
+        );
+
+        let explicit_par = TargetConfig::default().with_parallel(true);
+        assert!(explicit_par.uses_openmp_parallel());
+        assert!(explicit_par.requires_openmp_parallel());
+
+        let explicit_threads = TargetConfig::default().with_intra_op_num_threads(4);
+        assert!(explicit_threads.uses_openmp_parallel());
+        assert!(explicit_threads.requires_openmp_parallel());
+
+        let single_from_arch = TargetConfig::for_arch("x86_64-avx2").with_intra_op_num_threads(1);
+        assert!(!single_from_arch.uses_openmp_parallel());
+        assert!(!single_from_arch.requires_openmp_parallel());
+
+        let literal_threads = TargetConfig {
+            parallel: true,
+            intra_op_num_threads: Some(2),
+            ..TargetConfig::default()
+        };
+        assert!(literal_threads.requires_openmp_parallel());
+    }
+
+    #[test]
+    fn test_target_config_serde_roundtrip_eq_ignores_parallel_explicit() {
+        for cfg in [
+            TargetConfig::default().with_parallel(true),
+            TargetConfig::default().with_intra_op_num_threads(4),
+        ] {
+            let json = serde_json::to_string(&cfg).expect("serialize TargetConfig");
+            let decoded: TargetConfig =
+                serde_json::from_str(&json).expect("deserialize TargetConfig");
+            assert!(!decoded.parallel_explicit);
+            assert_eq!(cfg, decoded);
+        }
     }
 }

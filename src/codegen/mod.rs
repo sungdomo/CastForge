@@ -62,8 +62,8 @@ pub use cost_model::{
 };
 pub use disk_cache::{
     ArtifactMetadata, ArtifactTensorSpec, CACHE_DIR_ENV, CompiledArtifact, DiskArtifactCache,
-    compute_artifact_cache_key, current_host_triple, resolve_cache_dir, sha256_hex,
-    sidecar_path_for_lib,
+    compute_artifact_cache_key, compute_artifact_cache_key_with_openmp, current_host_triple,
+    resolve_cache_dir, sha256_hex, sidecar_path_for_lib,
 };
 pub use eval::{
     BisectReport, BisectStep, NonFiniteKind, NumericMismatchDetail, NumericVerificationReport,
@@ -95,17 +95,18 @@ pub use profiler::{
 };
 pub(crate) use profiler::{collect_module_profiled_ops, is_profiled_codegen_op};
 pub use targets::{
-    CHeaderTranslator, NativeCompileOptions, NativeEmitFormat, SharedLibTranslator,
-    WgslBindingDesc, WgslBindingKind, WgslCompiledModule, WgslKernelDispatchPlan,
-    WgslStageDispatch, WgslStorageType, compile_native_artifact, compile_shared_lib,
-    compile_shared_lib_cached, emit_c_from_loop_ir, emit_c_header, emit_c_module,
-    emit_c_module_with_config, emit_cuda_from_loop_ir, emit_cuda_module_with_config,
-    emit_hip_from_loop_ir, emit_hip_module_with_config, emit_msl_from_loop_ir,
-    emit_msl_from_loop_ir_with_config, emit_msl_module_with_config, emit_opencl_from_loop_ir,
-    emit_opencl_from_loop_ir_with_config, emit_opencl_module_with_config, emit_rust_from_loop_ir,
-    emit_rust_module, emit_rust_module_with_config, emit_wgsl_from_loop_ir,
-    emit_wgsl_from_loop_ir_with_workgroup, emit_wgsl_module, emit_wgsl_module_with_config,
-    emit_wgsl_module_with_metadata, emit_wgsl_with_metadata_from_loop_ir,
+    CHeaderTranslator, CompiledNativeOutput, NativeCompileOptions, NativeEmitFormat,
+    SharedLibTranslator, WgslBindingDesc, WgslBindingKind, WgslCompiledModule,
+    WgslKernelDispatchPlan, WgslStageDispatch, WgslStorageType, compile_native_artifact,
+    compile_native_artifact_detailed, compile_shared_lib, compile_shared_lib_cached,
+    emit_c_from_loop_ir, emit_c_header, emit_c_module, emit_c_module_with_config,
+    emit_cuda_from_loop_ir, emit_cuda_module_with_config, emit_hip_from_loop_ir,
+    emit_hip_module_with_config, emit_msl_from_loop_ir, emit_msl_from_loop_ir_with_config,
+    emit_msl_module_with_config, emit_opencl_from_loop_ir, emit_opencl_from_loop_ir_with_config,
+    emit_opencl_module_with_config, emit_rust_from_loop_ir, emit_rust_module,
+    emit_rust_module_with_config, emit_wgsl_from_loop_ir, emit_wgsl_from_loop_ir_with_workgroup,
+    emit_wgsl_module, emit_wgsl_module_with_config, emit_wgsl_module_with_metadata,
+    emit_wgsl_with_metadata_from_loop_ir,
 };
 pub use wgpu_runtime::{
     WgpuDispatchLimits, WgpuExecutor, benchmark_wgsl_module, emit_only_gpu_target_error,

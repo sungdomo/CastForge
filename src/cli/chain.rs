@@ -582,6 +582,7 @@ pub(crate) fn parse_target_config_and_arch_opts(
     }
     if let Some(v) = p.bool_opt(&["parallel"])? {
         cfg.parallel = v;
+        cfg.parallel_explicit = v;
     }
     if let Some(n) = p.usize_opt(&["l2_tile_size"])? {
         cfg.l2_tile_size = n;

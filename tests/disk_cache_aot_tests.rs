@@ -8,6 +8,10 @@ use castforge::codegen::{
 use castforge::codegen::{
     CodegenTarget, JitBenchmarkOptions, jit_execute_and_benchmark_with_options,
 };
+#[cfg(unix)]
+use castforge::codegen::{
+    compile_native_artifact_detailed, compute_artifact_cache_key_with_openmp,
+};
 use castforge::ffi::{
     CASTFORGE_ABI_VERSION, CastForgeDType, CastForgeSession, CastForgeTensor,
     castforge_free_string, castforge_free_tensors, castforge_session_create,
@@ -720,6 +724,8 @@ fn test_sha256_vectors_traversal_symlink_tamper_and_ext_weight_key() {
             num_elements: 1,
             byte_len: 4,
         }],
+        openmp_enabled: false,
+        intra_op_num_threads: None,
     };
     let sidecar = sidecar_path_for_lib(&fake_so);
     fs::write(&sidecar, serde_json::to_string(&meta).expect("json")).expect("write sidecar");
@@ -772,4 +778,491 @@ module @ext_key {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+fn write_toggleable_openmp_cc_wrapper(wrapper_path: &Path, fail_openmp: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = if fail_openmp {
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = \"-fopenmp\" ]; then\n\
+             echo \"mock-cc: fatal error: omp.h: No such file or directory\" >&2\n\
+             exit 1\n\
+           fi\n\
+         done\n\
+         exec /usr/bin/cc \"$@\"\n"
+    } else {
+        "#!/bin/sh\n\
+         exec /usr/bin/cc \"$@\"\n"
+    };
+    fs::write(wrapper_path, script).expect("write wrapper cc");
+    fs::set_permissions(wrapper_path, fs::Permissions::from_mode(0o755)).expect("chmod wrapper cc");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_openmp_explicit_fail_fast_with_stderr_and_recovery_guidance() {
+    let dir = fresh_temp_dir("omp_fail_fast");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+    let fake_cc = dir.join("cc");
+    write_toggleable_openmp_cc_wrapper(&fake_cc, true);
+
+    let mod_add = parse_mlir(ADD_MLIR).expect("parse add");
+    let opts = NativeCompileOptions {
+        cc: Some(fake_cc.to_string_lossy().into_owned()),
+        cache_dir: Some(cache_dir.clone()),
+        ..NativeCompileOptions::default()
+    };
+
+    for cfg in [
+        TargetConfig::default().with_intra_op_num_threads(2),
+        TargetConfig::default().with_parallel(true),
+    ] {
+        let err = compile_native_artifact_detailed(&mod_add, &cfg, &opts)
+            .expect_err("explicit OpenMP build must fail fast when -fopenmp fails");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("omp.h: No such file or directory"),
+            "error must include compiler stderr, got: {msg}"
+        );
+        assert!(
+            msg.contains("intra_op_num_threads = 1") && msg.contains("install OpenMP"),
+            "error must include recovery guidance, got: {msg}"
+        );
+    }
+    assert!(
+        !cache_dir.exists()
+            || fs::read_dir(&cache_dir)
+                .expect("read cache")
+                .next()
+                .is_none(),
+        "failed explicit OpenMP builds must not write anything to disk cache"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_openmp_default_fallback_cache_separation_and_recovery() {
+    let dir = fresh_temp_dir("omp_fallback_cache");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+    let fake_cc = dir.join("cc");
+    write_toggleable_openmp_cc_wrapper(&fake_cc, true);
+
+    let mod_add = parse_mlir(ADD_MLIR).expect("parse add");
+    let default_par_cfg = TargetConfig {
+        parallel: true,
+        ..TargetConfig::default()
+    };
+    assert!(default_par_cfg.uses_openmp_parallel());
+    assert!(!default_par_cfg.requires_openmp_parallel());
+
+    let k_omp =
+        compute_artifact_cache_key_with_openmp("native-c", &mod_add, &default_par_cfg, true, &[]);
+    let k_no_omp =
+        compute_artifact_cache_key_with_openmp("native-c", &mod_add, &default_par_cfg, false, &[]);
+    assert_ne!(
+        k_omp, k_no_omp,
+        "effective openmp_enabled must separate multi-threaded and single-threaded cache keys"
+    );
+
+    let opts = NativeCompileOptions {
+        cc: Some(fake_cc.to_string_lossy().into_owned()),
+        cache_dir: Some(cache_dir.clone()),
+        ..NativeCompileOptions::default()
+    };
+
+    // Run 1: default parallel build with failing -fopenmp falls back to single-threaded.
+    let fallback =
+        compile_native_artifact_detailed(&mod_add, &default_par_cfg, &opts).expect("fallback");
+    assert!(!fallback.bytes.is_empty());
+    assert!(
+        !fallback.openmp_enabled,
+        "fallback build must report openmp_enabled = false"
+    );
+    let so_after_fallback: Vec<PathBuf> = fs::read_dir(&cache_dir)
+        .expect("read cache after fallback")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("so"))
+        .collect();
+    assert_eq!(
+        so_after_fallback.len(),
+        1,
+        "fallback must store only under the single-threaded key"
+    );
+
+    // Run 2: OpenMP becomes available at the same compiler path -> compiles & caches OpenMP build
+    // without manual cache clearing.
+    write_toggleable_openmp_cc_wrapper(&fake_cc, false);
+    let recovered =
+        compile_native_artifact_detailed(&mod_add, &default_par_cfg, &opts).expect("recovered");
+    assert!(!recovered.bytes.is_empty());
+    assert!(
+        recovered.openmp_enabled,
+        "subsequent build with working OpenMP must compile with openmp_enabled = true"
+    );
+    let so_after_recovery: Vec<PathBuf> = fs::read_dir(&cache_dir)
+        .expect("read cache after recovery")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("so"))
+        .collect();
+    assert_eq!(
+        so_after_recovery.len(),
+        2,
+        "single-threaded fallback and OpenMP-linked builds must occupy distinct cache entries"
+    );
+}
+
+#[cfg(all(unix, feature = "cli"))]
+#[test]
+fn test_cli_openmp_fail_fast_default_warning_and_metadata_reporting() {
+    let dir = fresh_temp_dir("cli_omp_e2e");
+    let _cleanup = DirCleanup(dir.clone());
+    let mlir_path = dir.join("add.mlir");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let fake_bin = dir.join("bin");
+    fs::create_dir_all(&fake_bin).expect("create fake bin");
+    let fake_cc = fake_bin.join("cc");
+    write_toggleable_openmp_cc_wrapper(&fake_cc, true);
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let wrapped_path = format!("{}:{orig_path}", fake_bin.display());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let bench_cache = dir.join("bench_cache");
+
+    // 1. Explicit `bench -t c --threads 2` fails fast with compiler stderr & recovery steps.
+    let bench_fail = Command::new(bin)
+        .args([
+            "bench",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "c",
+            "--threads",
+            "2",
+            "--iters",
+            "2",
+            "--warmup",
+            "1",
+            "--cache-dir",
+            bench_cache.to_str().expect("cache"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run bench fail");
+    assert!(
+        !bench_fail.status.success(),
+        "explicit --threads 2 bench must fail fast when -fopenmp fails"
+    );
+    let bench_fail_stderr = String::from_utf8_lossy(&bench_fail.stderr);
+    assert!(
+        bench_fail_stderr.contains("omp.h: No such file or directory"),
+        "bench failure must surface compiler stderr, got: {bench_fail_stderr}"
+    );
+    assert!(
+        bench_fail_stderr.contains("intra_op_num_threads = 1"),
+        "bench failure must include recovery guidance, got: {bench_fail_stderr}"
+    );
+
+    // 2. Explicit `codegen -t lib --parallel=true` fails fast.
+    let explicit_so = dir.join("explicit.so");
+    let cg_fail = Command::new(bin)
+        .args([
+            "codegen",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "lib",
+            "--parallel=true",
+            "-o",
+            explicit_so.to_str().expect("so"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run codegen fail");
+    assert!(!cg_fail.status.success());
+    let cg_fail_stderr = String::from_utf8_lossy(&cg_fail.stderr);
+    assert!(cg_fail_stderr.contains("omp.h: No such file or directory"));
+    assert!(cg_fail_stderr.contains("intra_op_num_threads = 1"));
+
+    // 3. Default parallelism via host arch profile warns and falls back cleanly, writing
+    //    `openmp_enabled: false` into the sidecar.
+    let host_par_arch = if cfg!(target_arch = "aarch64") {
+        "aarch64-neon"
+    } else {
+        "x86_64-avx2"
+    };
+    let fallback_so = dir.join("fallback.so");
+    let cg_fallback = Command::new(bin)
+        .args([
+            "codegen",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "lib",
+            "--arch",
+            host_par_arch,
+            "-o",
+            fallback_so.to_str().expect("so"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run codegen fallback");
+    assert!(
+        cg_fallback.status.success(),
+        "default arch build must fall back cleanly: {}",
+        String::from_utf8_lossy(&cg_fallback.stderr)
+    );
+    let fallback_stderr = String::from_utf8_lossy(&cg_fallback.stderr);
+    assert!(
+        fallback_stderr.contains("[castforge:warning]")
+            && fallback_stderr.contains("falling back to single-threaded"),
+        "default fallback must emit warning, got: {fallback_stderr}"
+    );
+    let fallback_sidecar: ArtifactMetadata = serde_json::from_str(
+        &fs::read_to_string(sidecar_path_for_lib(&fallback_so)).expect("read sidecar"),
+    )
+    .expect("parse fallback sidecar");
+    assert!(!fallback_sidecar.openmp_enabled);
+    assert_eq!(fallback_sidecar.intra_op_num_threads, Some(1));
+
+    // 3b. Default parallelism in `bench -t c --arch <host_par_arch>` warns, falls back cleanly,
+    //     and does not poison the OpenMP-enabled `jit-bench` cache key.
+    let bench_fallback = Command::new(bin)
+        .args([
+            "bench",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "c",
+            "--arch",
+            host_par_arch,
+            "--iters",
+            "2",
+            "--warmup",
+            "1",
+            "--json",
+            "--cache-dir",
+            bench_cache.to_str().expect("cache"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run bench fallback");
+    assert!(
+        bench_fallback.status.success(),
+        "default arch bench must fall back cleanly: {}",
+        String::from_utf8_lossy(&bench_fallback.stderr)
+    );
+    let bench_fallback_stderr = String::from_utf8_lossy(&bench_fallback.stderr);
+    assert!(
+        bench_fallback_stderr.contains("[castforge:warning]")
+            && bench_fallback_stderr.contains("falling back to single-threaded"),
+        "default bench fallback must emit warning, got: {bench_fallback_stderr}"
+    );
+    let bench_fallback_json: serde_json::Value =
+        serde_json::from_slice(&bench_fallback.stdout).expect("parse bench fallback json");
+    assert_eq!(bench_fallback_json["openmp_enabled"], false);
+    assert_eq!(bench_fallback_json["intra_op_num_threads"], 1);
+
+    // 4. Enable OpenMP on wrapper `cc` -> default arch bench recovers with OpenMP enabled without
+    //    manual cache clearing, and explicit `--threads 2` succeeds and reports
+    //    `openmp_enabled: true` in both AOT sidecar, session metadata, and JIT bench JSON.
+    write_toggleable_openmp_cc_wrapper(&fake_cc, false);
+    let bench_recovered = Command::new(bin)
+        .args([
+            "bench",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "c",
+            "--arch",
+            host_par_arch,
+            "--iters",
+            "2",
+            "--warmup",
+            "1",
+            "--json",
+            "--cache-dir",
+            bench_cache.to_str().expect("cache"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run bench recovered");
+    assert!(
+        bench_recovered.status.success(),
+        "recovered arch bench must succeed: {}",
+        String::from_utf8_lossy(&bench_recovered.stderr)
+    );
+    let bench_recovered_json: serde_json::Value =
+        serde_json::from_slice(&bench_recovered.stdout).expect("parse bench recovered json");
+    assert_eq!(bench_recovered_json["openmp_enabled"], true);
+    let omp_so = dir.join("omp.so");
+    let cg_ok = Command::new(bin)
+        .args([
+            "codegen",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "lib",
+            "--threads",
+            "2",
+            "-o",
+            omp_so.to_str().expect("so"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run codegen ok");
+    assert!(
+        cg_ok.status.success(),
+        "codegen --threads 2 must succeed with working OpenMP: {}",
+        String::from_utf8_lossy(&cg_ok.stderr)
+    );
+    let omp_sidecar: ArtifactMetadata = serde_json::from_str(
+        &fs::read_to_string(sidecar_path_for_lib(&omp_so)).expect("read omp sidecar"),
+    )
+    .expect("parse omp sidecar");
+    assert!(omp_sidecar.openmp_enabled);
+    assert_eq!(omp_sidecar.intra_op_num_threads, Some(2));
+
+    let loaded_omp =
+        CastForgeSession::from_precompiled_lib(&omp_so, None).expect("load omp precompiled lib");
+    assert!(loaded_omp.openmp_enabled());
+    assert_eq!(loaded_omp.intra_op_num_threads(), Some(2));
+
+    let bench_ok = Command::new(bin)
+        .args([
+            "bench",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "c",
+            "--threads",
+            "2",
+            "--iters",
+            "2",
+            "--warmup",
+            "1",
+            "--json",
+            "--cache-dir",
+            bench_cache.to_str().expect("cache"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run bench ok");
+    assert!(
+        bench_ok.status.success(),
+        "bench --threads 2 must succeed with working OpenMP: {}",
+        String::from_utf8_lossy(&bench_ok.stderr)
+    );
+    let bench_json: serde_json::Value =
+        serde_json::from_slice(&bench_ok.stdout).expect("parse bench json");
+    assert_eq!(bench_json["openmp_enabled"], true);
+    assert_eq!(bench_json["intra_op_num_threads"], 2);
+}
+
+#[cfg(all(unix, feature = "cli"))]
+#[test]
+fn test_legacy_sidecar_compatibility_and_session_metadata_openmp_fields() {
+    let dir = fresh_temp_dir("legacy_sidecar_omp");
+    let _cleanup = DirCleanup(dir.clone());
+    let mlir_path = dir.join("add.mlir");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+    let lib_path = dir.join("legacy_add.so");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let cg = Command::new(bin)
+        .args([
+            "codegen",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "lib",
+            "--threads",
+            "1",
+            "-o",
+            lib_path.to_str().expect("so"),
+        ])
+        .output()
+        .expect("run codegen");
+    assert!(
+        cg.status.success(),
+        "codegen failed: {}",
+        String::from_utf8_lossy(&cg.stderr)
+    );
+
+    // Strip the new OpenMP fields to simulate a legacy `<lib_path>.castforge.json` sidecar.
+    let sidecar_path = sidecar_path_for_lib(&lib_path);
+    let mut raw_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&sidecar_path).expect("read sidecar"))
+            .expect("parse json");
+    let obj = raw_val.as_object_mut().expect("json object");
+    obj.remove("openmp_enabled");
+    obj.remove("intra_op_num_threads");
+    fs::write(
+        &sidecar_path,
+        serde_json::to_string_pretty(&raw_val).expect("serialize legacy sidecar"),
+    )
+    .expect("write legacy sidecar");
+
+    let parsed: ArtifactMetadata =
+        serde_json::from_str(&fs::read_to_string(&sidecar_path).expect("read legacy"))
+            .expect("legacy sidecar must deserialize cleanly");
+    assert!(!parsed.openmp_enabled);
+    assert_eq!(parsed.intra_op_num_threads, None);
+
+    let lib_c = CString::new(lib_path.to_str().expect("so")).expect("cstr");
+    let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+    let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc = unsafe {
+        castforge_session_create_from_lib(
+            lib_c.as_ptr(),
+            std::ptr::null(),
+            &raw mut sess,
+            &raw mut err_ptr,
+        )
+    };
+    let err = take_c_err(err_ptr);
+    assert_eq!(rc, 0, "legacy sidecar load must succeed: {err}");
+    let out = run_session_f32_pair(sess, &[1.0, 2.0, 3.0, 4.0], &[5.0, 6.0, 7.0, 8.0]);
+    assert_eq!(out, vec![6.0, 8.0, 10.0, 12.0]);
+
+    let mut meta_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mut meta_err: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mrc = unsafe { castforge_session_metadata(sess, &raw mut meta_ptr, &raw mut meta_err) };
+    assert_eq!(mrc, 0, "metadata error: {}", take_c_err(meta_err));
+    let meta_json: serde_json::Value =
+        serde_json::from_str(&take_c_err(meta_ptr)).expect("parse session metadata");
+    assert_eq!(meta_json["openmp_enabled"], false);
+    assert_eq!(meta_json["intra_op_num_threads"], 1);
+    unsafe { castforge_session_destroy(sess) };
+
+    // Also verify compiled FFI session with explicit threads reports `openmp_enabled: true`.
+    let mlir_c = CString::new(ADD_MLIR).expect("mlir cstr");
+    let cfg_c = CString::new(r#"{"execution_mode":"compiled","intra_op_num_threads":2}"#)
+        .expect("cfg cstr");
+    let mut omp_sess: *mut CastForgeSession = std::ptr::null_mut();
+    let mut omp_err: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc2 = unsafe {
+        castforge_session_create(
+            mlir_c.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            cfg_c.as_ptr(),
+            &raw mut omp_sess,
+            &raw mut omp_err,
+        )
+    };
+    assert_eq!(
+        rc2,
+        0,
+        "compiled omp session failed: {}",
+        take_c_err(omp_err)
+    );
+    let mut omp_meta_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mut omp_meta_err: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mrc2 = unsafe {
+        castforge_session_metadata(omp_sess, &raw mut omp_meta_ptr, &raw mut omp_meta_err)
+    };
+    assert_eq!(mrc2, 0, "omp metadata error: {}", take_c_err(omp_meta_err));
+    let omp_meta_json: serde_json::Value =
+        serde_json::from_str(&take_c_err(omp_meta_ptr)).expect("parse omp session metadata");
+    assert_eq!(omp_meta_json["openmp_enabled"], true);
+    assert_eq!(omp_meta_json["intra_op_num_threads"], 2);
+    unsafe { castforge_session_destroy(omp_sess) };
 }

@@ -10,11 +10,15 @@ mod rust_composites;
 pub mod wgsl;
 
 pub use c::{
-    CHeaderTranslator, NativeCompileOptions, NativeEmitFormat, SharedLibTranslator,
-    compile_native_artifact, compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir,
-    emit_c_header, emit_c_module, emit_c_module_with_config,
+    CHeaderTranslator, CompiledNativeOutput, NativeCompileOptions, NativeEmitFormat,
+    SharedLibTranslator, compile_native_artifact, compile_native_artifact_detailed,
+    compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir, emit_c_header,
+    emit_c_module, emit_c_module_with_config,
 };
-pub(crate) use c_composites::emit_c_from_loop_ir_with_threshold;
+pub(crate) use c_composites::{
+    emit_c_from_loop_ir_with_threshold, format_openmp_explicit_error,
+    format_openmp_fallback_warning,
+};
 pub(super) use const_resolve::{resolve_const_f32_values, resolve_const_i8_values};
 pub use gpu_c::{
     emit_cuda_from_loop_ir, emit_cuda_module_with_config, emit_hip_from_loop_ir,
