@@ -123,7 +123,7 @@ mod imp {
     };
     use crate::ir::Module;
     use anyhow::{Context, Result, anyhow, bail};
-    use std::sync::{Mutex, OnceLock, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Instant;
 
     struct SharedWgpuContext {
@@ -135,57 +135,69 @@ mod imp {
         is_cpu_adapter: bool,
     }
 
-    static SHARED_CONTEXT: OnceLock<std::result::Result<SharedWgpuContext, String>> =
-        OnceLock::new();
+    static SHARED_CONTEXT: Mutex<Option<Arc<SharedWgpuContext>>> = Mutex::new(None);
     // Serialize pipeline compilation and execution on CPU software adapters (Mesa Lavapipe /
     // LLVM JIT) to avoid concurrent-device/thread crashes observed in coverage/CI runs.
     static CPU_ADAPTER_LOCK: Mutex<()> = Mutex::new(());
 
-    fn shared_wgpu_context() -> Result<&'static SharedWgpuContext> {
-        let res = SHARED_CONTEXT.get_or_init(|| {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                ..wgpu::InstanceDescriptor::new_without_display_handle()
-            });
+    fn get_or_try_init_context<T, F>(cell: &Mutex<Option<Arc<T>>>, init: F) -> Result<Arc<T>>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctx) = guard.as_ref() {
+            return Ok(Arc::clone(ctx));
+        }
+        let initialized = Arc::new(init()?);
+        *guard = Some(Arc::clone(&initialized));
+        Ok(initialized)
+    }
 
-            let adapter = request_best_adapter(&instance).map_err(|e| e.to_string())?;
-            let adapter_info = adapter.get_info();
-            let adapter_name = format!("{} ({:?})", adapter_info.name, adapter_info.backend);
-            let is_cpu_adapter = adapter_info.device_type == wgpu::DeviceType::Cpu;
-            let adapter_limits = adapter.limits();
-
-            let (device, queue) =
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                    label: Some("castforge_wgpu_device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: adapter_limits,
-                    memory_hints: wgpu::MemoryHints::Performance,
-                    trace: wgpu::Trace::Off,
-                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                    ..wgpu::DeviceDescriptor::default()
-                }))
-                .map_err(|e| format!("Failed to create wgpu device on `{adapter_name}`: {e}"))?;
-
-            let limits = device.limits();
-            let dispatch_limits = WgpuDispatchLimits {
-                max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage,
-                max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
-                max_buffer_size: limits.max_buffer_size,
-                max_compute_workgroup_size_x: limits.max_compute_workgroup_size_x,
-                max_compute_invocations_per_workgroup: limits.max_compute_invocations_per_workgroup,
-                max_compute_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
-            };
-
-            Ok(SharedWgpuContext {
-                _instance: instance,
-                device,
-                queue,
-                adapter_name,
-                dispatch_limits,
-                is_cpu_adapter,
-            })
+    fn init_shared_wgpu_context() -> Result<SharedWgpuContext> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        res.as_ref().map_err(|msg| anyhow!("{msg}"))
+
+        let adapter = request_best_adapter(&instance)?;
+        let adapter_info = adapter.get_info();
+        let adapter_name = format!("{} ({:?})", adapter_info.name, adapter_info.backend);
+        let is_cpu_adapter = adapter_info.device_type == wgpu::DeviceType::Cpu;
+        let adapter_limits = adapter.limits();
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("castforge_wgpu_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter_limits,
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .map_err(|e| anyhow!("Failed to create wgpu device on `{adapter_name}`: {e}"))?;
+
+        let limits = device.limits();
+        let dispatch_limits = WgpuDispatchLimits {
+            max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage,
+            max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+            max_buffer_size: limits.max_buffer_size,
+            max_compute_workgroup_size_x: limits.max_compute_workgroup_size_x,
+            max_compute_invocations_per_workgroup: limits.max_compute_invocations_per_workgroup,
+            max_compute_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
+        };
+
+        Ok(SharedWgpuContext {
+            _instance: instance,
+            device,
+            queue,
+            adapter_name,
+            dispatch_limits,
+            is_cpu_adapter,
+        })
+    }
+
+    fn shared_wgpu_context() -> Result<Arc<SharedWgpuContext>> {
+        get_or_try_init_context(&SHARED_CONTEXT, init_shared_wgpu_context)
     }
 
     /// Compiled, reusable `wgpu` compute pipeline and storage buffers for a WGSL kernel.
@@ -194,6 +206,7 @@ mod imp {
         device: wgpu::Device,
         queue: wgpu::Queue,
         is_cpu_adapter: bool,
+        exec_lock: Mutex<()>,
         plan: WgslKernelDispatchPlan,
         pipelines: Vec<wgpu::ComputePipeline>,
         empty_bind_groups: Vec<wgpu::BindGroup>,
@@ -365,6 +378,7 @@ mod imp {
                 device,
                 queue,
                 is_cpu_adapter,
+                exec_lock: Mutex::new(()),
                 plan,
                 pipelines,
                 empty_bind_groups,
@@ -398,7 +412,8 @@ mod imp {
                 );
             }
 
-            let _guard = self
+            let _exec_guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _cpu_guard = self
                 .is_cpu_adapter
                 .then(|| CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
 
@@ -680,6 +695,57 @@ mod imp {
 
         Ok((rep_samples, last_output))
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[test]
+        fn test_retryable_context_init_does_not_cache_errors() {
+            let cell: Mutex<Option<Arc<usize>>> = Mutex::new(None);
+            let attempts = AtomicUsize::new(0);
+
+            let first = get_or_try_init_context(&cell, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                bail!("transient adapter error")
+            });
+            assert!(first.is_err());
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+            let second = get_or_try_init_context(&cell, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(42usize)
+            })
+            .expect("second attempt should succeed");
+            assert_eq!(*second, 42);
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+            let third = get_or_try_init_context(&cell, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(99usize)
+            })
+            .expect("third attempt should reuse cached context");
+            assert_eq!(*third, 42);
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            assert!(Arc::ptr_eq(&second, &third));
+        }
+
+        #[test]
+        fn test_retryable_context_init_recovers_from_poisoned_mutex() {
+            let cell = Arc::new(Mutex::new(None::<Arc<usize>>));
+            let cell_clone = Arc::clone(&cell);
+            let handle = std::thread::spawn(move || {
+                let _guard = cell_clone.lock().expect("lock mutex");
+                panic!("simulate panic while holding context lock");
+            });
+            assert!(handle.join().is_err());
+
+            let recovered = get_or_try_init_context(&cell, || Ok(7usize))
+                .expect("should recover from poisoned mutex");
+            assert_eq!(*recovered, 7);
+        }
+    }
 }
 
 #[cfg(not(feature = "gpu-wgpu"))]
@@ -691,7 +757,8 @@ mod imp {
     fn missing_feature_error() -> anyhow::Error {
         anyhow::anyhow!(
             "WGSL GPU execution requires the `gpu-wgpu` Cargo feature; \
-             rebuild CastForge with `--features gpu-wgpu`"
+             rebuild CastForge with `--features gpu-wgpu` \
+             (or `cargo build -p castforge-capi --features gpu-wgpu` for the C/Python library)"
         )
     }
 
