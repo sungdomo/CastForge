@@ -10,11 +10,13 @@ use crate::cli::{
     parse_mlir_with_diagnostics, parse_mlir_with_diagnostics_at_offset, read_input_bytes,
     read_input_text, split_input_chunks,
 };
+use crate::codegen::config::target_catalog;
 use crate::codegen::{
-    CodegenTarget, GemmLoopOrder, HardwareRoofline, JitAutotuneOptions, JitBenchmarkOptions,
-    JitBenchmarkResult, ModuleCostReport, NativeCompileOptions, NativeEmitFormat, OpProfiler,
-    OptimizeLoopIrPass, TargetConfig, TuningDatabase, analyze_module_cost_with_roofline,
-    apply_schedule_to_module, autotune_module, autotune_module_jit_with_options, build_memory_plan,
+    AutotuneSearchSpace, CodegenTarget, GemmLoopOrder, HardwareRoofline, JitAutotuneOptions,
+    JitBenchmarkOptions, JitBenchmarkResult, ModuleCostReport, NativeCompileOptions,
+    NativeEmitFormat, OpProfiler, OptimizeLoopIrPass, TargetConfig, TuningDatabase,
+    analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
+    autotune_module_jit_with_options, autotune_module_with_search_space, build_memory_plan,
     compare_output_tensors_with_tol, compile_native_artifact, compute_workload_hash, emit_c_header,
     evaluate_function, evaluate_function_profiled, evaluate_module, format_op_profile_table,
     generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark_with_options,
@@ -1020,12 +1022,33 @@ pub fn run() -> Result<()> {
             tuning_db,
             cache_compile_failures,
             allow_analytical_fallback,
+            jobs,
+            tile_sizes,
+            l2_tile_sizes,
+            unrolls,
+            split_k_values,
+            simd_isa,
+            max_candidates,
             arch,
             json,
             output,
             report_out,
         } => {
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
+            let worker_jobs = match jobs {
+                Some(0) => anyhow::bail!("Invalid --jobs `0`: worker count must be >= 1"),
+                Some(n) => n,
+                None => 1,
+            };
+            let search_space = build_autotune_search_space(
+                arch.as_deref(),
+                tile_sizes.as_deref(),
+                l2_tile_sizes.as_deref(),
+                unrolls.as_deref(),
+                split_k_values.as_deref(),
+                simd_isa.as_deref(),
+                max_candidates,
+            )?;
             let jit_target = if bench_jit {
                 let raw_target = target.as_deref().unwrap_or("rust");
                 match parse_codegen_target_strict(raw_target)? {
@@ -1057,13 +1080,25 @@ pub fn run() -> Result<()> {
                         target: jit_target,
                         tuning_db_path: tuning_db.as_deref(),
                         cache_compile_failures,
+                        jobs: worker_jobs,
+                        search_space: Some(&search_space),
                     },
                 )?
             } else {
-                autotune_module(&module, &roofline)
+                autotune_module_with_search_space(&module, &roofline, &search_space)
             };
             if let Some(out_path) = output {
-                apply_schedule_to_module(&mut module, &report.best.config);
+                let mut best_cfg = TargetConfig {
+                    simd_isa: search_space.simd_isa,
+                    simd_width: search_space.simd_width,
+                    ..TargetConfig::default()
+                };
+                apply_tuned_config_preserving_arch(
+                    &mut best_cfg,
+                    report.best.config,
+                    arch.is_some() || simd_isa.is_some(),
+                );
+                apply_schedule_to_module(&mut module, &best_cfg);
                 let mlir_out = print_mlir(&module);
                 write_text_output(Some(&out_path), &mlir_out)?;
             }
@@ -2786,6 +2821,72 @@ fn build_roofline(
         roofline.peak_bandwidth_gbps = bw;
     }
     Ok(roofline)
+}
+
+fn parse_usize_csv_list(flag: &str, raw: &str, min_value: usize) -> Result<Vec<usize>> {
+    if raw.trim().is_empty() {
+        anyhow::bail!(
+            "Invalid {flag}: expected a comma-separated list of integers >= {min_value}, \
+             got empty list"
+        );
+    }
+    let mut values = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Invalid {flag} `{raw}`: contains an empty list entry");
+        }
+        let val = trimmed.parse::<usize>().map_err(|_| {
+            anyhow::anyhow!("Invalid {flag} entry `{trimmed}`: expected an integer >= {min_value}")
+        })?;
+        if val < min_value {
+            anyhow::bail!("Invalid {flag} entry `{val}`: must be >= {min_value}");
+        }
+        if !values.contains(&val) {
+            values.push(val);
+        }
+    }
+    Ok(values)
+}
+
+fn build_autotune_search_space(
+    arch: Option<&str>,
+    tile_sizes: Option<&str>,
+    l2_tile_sizes: Option<&str>,
+    unrolls: Option<&str>,
+    split_k_values: Option<&str>,
+    simd_isa: Option<&str>,
+    max_candidates: Option<usize>,
+) -> Result<AutotuneSearchSpace> {
+    let mut space = match arch.and_then(|a| target_catalog().find_arch_profile(a)) {
+        Some(profile) => AutotuneSearchSpace::from_arch_profile(profile),
+        None => AutotuneSearchSpace::default(),
+    };
+    if let Some(raw) = tile_sizes {
+        space.l1_tiles = parse_usize_csv_list("--tile-sizes", raw, 0)?;
+    }
+    if let Some(raw) = l2_tile_sizes {
+        space.l2_tiles = parse_usize_csv_list("--l2-tile-sizes", raw, 0)?;
+    }
+    if let Some(raw) = unrolls {
+        space.unroll_factors = parse_usize_csv_list("--unrolls", raw, 1)?;
+    }
+    if let Some(raw) = split_k_values {
+        space.split_k_values = parse_usize_csv_list("--split-k-values", raw, 1)?;
+    }
+    if let Some(raw_isa) = simd_isa {
+        let parsed = parse_simd_isa_strict(raw_isa)?;
+        space.simd_isa = parsed;
+        space.simd_width = parsed.default_lanes().max(1);
+    }
+    if let Some(max_cands) = max_candidates {
+        if max_cands == 0 {
+            anyhow::bail!("Invalid --max-candidates `0`: must be >= 1");
+        }
+        space.max_candidates = max_cands;
+    }
+    space.validate()?;
+    Ok(space)
 }
 
 fn apply_tuned_config_preserving_arch(cfg: &mut TargetConfig, tuned: TargetConfig, has_arch: bool) {
