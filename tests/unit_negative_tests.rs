@@ -2621,3 +2621,287 @@ module @ssa_identity_viz {
     assert_eq!(n4.result_names, vec!["%w_merged"]);
     assert_eq!(n4.target_name.as_deref(), Some("castforge.merge"));
 }
+
+#[test]
+fn test_oob_write_composites_and_oob_read_elementwise_rejected_by_verifier_and_c99() {
+    use castforge::codegen::emit_c_module;
+
+    let bad_cases: &[(&str, &str)] = &[
+        (
+            "oob_write_fused_matmul_epilogue",
+            r#"
+module @oob_write {
+  func.func @main(
+    %a: tensor<64x1xf32>,
+    %b: tensor<1x64xf32>,
+    %bias: tensor<4096xf32>
+  ) -> tensor<1xf32> {
+    %0 = stablehlo.composite %a, %b, %bias
+      {name = "castforge.fused_matmul_epilogue", epilogue = "bias"}
+      : (tensor<64x1xf32>, tensor<1x64xf32>, tensor<4096xf32>) -> tensor<1xf32>
+    func.return %0 : tensor<1xf32>
+  }
+}
+"#,
+        ),
+        (
+            "oob_read_reshape",
+            r#"
+module @oob_read {
+  func.func @main(%x: tensor<1xf32>) -> tensor<1024xf32> {
+    %0 = stablehlo.reshape %x : (tensor<1xf32>) -> tensor<1024xf32>
+    func.return %0 : tensor<1024xf32>
+  }
+}
+"#,
+        ),
+        (
+            "oob_read_convert",
+            r#"
+module @oob_convert {
+  func.func @main(%x: tensor<2xf32>) -> tensor<16xf32> {
+    %0 = stablehlo.convert %x : (tensor<2xf32>) -> tensor<16xf32>
+    func.return %0 : tensor<16xf32>
+  }
+}
+"#,
+        ),
+        (
+            "oob_read_unary_exp",
+            r#"
+module @oob_exp {
+  func.func @main(%x: tensor<1xf32>) -> tensor<32xf32> {
+    %0 = "stablehlo.exponential"(%x) : (tensor<1xf32>) -> tensor<32xf32>
+    func.return %0 : tensor<32xf32>
+  }
+}
+"#,
+        ),
+        (
+            "oob_write_fused_moe",
+            r#"
+module @oob_moe {
+  func.func @main(
+    %x: tensor<8x4xf32>,
+    %w0: tensor<4x8xf32>,
+    %w1: tensor<4x8xf32>,
+    %g0: tensor<8x8xf32>,
+    %g1: tensor<8x8xf32>
+  ) -> tensor<1xf32> {
+    %0 = stablehlo.composite %x, %w0, %w1, %g0, %g1 {name = "castforge.fused_moe"}
+      : (tensor<8x4xf32>, tensor<4x8xf32>, tensor<4x8xf32>,
+         tensor<8x8xf32>, tensor<8x8xf32>) -> tensor<1xf32>
+    func.return %0 : tensor<1xf32>
+  }
+}
+"#,
+        ),
+        (
+            "oob_write_fused_attention",
+            r#"
+module @oob_attn {
+  func.func @main(
+    %q: tensor<4x4xf32>,
+    %k: tensor<4x4xf32>,
+    %v: tensor<4x4xf32>
+  ) -> tensor<1xf32> {
+    %0 = stablehlo.composite %q, %k, %v
+      {name = "castforge.fused_attention", k_transposed = true}
+      : (tensor<4x4xf32>, tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<1xf32>
+    func.return %0 : tensor<1xf32>
+  }
+}
+"#,
+        ),
+        (
+            "oob_write_fused_qmatmul",
+            r#"
+module @oob_qmm {
+  func.func @main(%a: tensor<4x4xf32>, %w: tensor<4x4xi8>) -> tensor<1xf32> {
+    %0 = stablehlo.composite %a, %w {name = "castforge.fused_qmatmul"}
+      : (tensor<4x4xf32>, tensor<4x4xi8>) -> tensor<1xf32>
+    func.return %0 : tensor<1xf32>
+  }
+}
+"#,
+        ),
+        (
+            "oob_write_fused_gated_mlp",
+            r#"
+module @oob_mlp {
+  func.func @main(%x: tensor<4x4xf32>, %w: tensor<4x8xf32>) -> tensor<1xf32> {
+    %0 = stablehlo.composite %x, %w {name = "castforge.fused_gated_mlp"}
+      : (tensor<4x4xf32>, tensor<4x8xf32>) -> tensor<1xf32>
+    func.return %0 : tensor<1xf32>
+  }
+}
+"#,
+        ),
+        (
+            "oob_read_fused_layernorm_gamma",
+            r#"
+module @oob_ln {
+  func.func @main(%x: tensor<2x8xf32>, %g: tensor<1xf32>) -> tensor<2x8xf32> {
+    %0 = stablehlo.composite %x, %g {name = "castforge.fused_layernorm"}
+      : (tensor<2x8xf32>, tensor<1xf32>) -> tensor<2x8xf32>
+    func.return %0 : tensor<2x8xf32>
+  }
+}
+"#,
+        ),
+        (
+            "oob_read_fused_residual_rmsnorm",
+            r#"
+module @oob_rrms {
+  func.func @main(%x: tensor<2x8xf32>, %r: tensor<1xf32>) -> tensor<2x8xf32> {
+    %0 = stablehlo.composite %x, %r {name = "castforge.fused_residual_rmsnorm"}
+      : (tensor<2x8xf32>, tensor<1xf32>) -> tensor<2x8xf32>
+    func.return %0 : tensor<2x8xf32>
+  }
+}
+"#,
+        ),
+        (
+            "oob_read_fused_rope_short_cos",
+            r#"
+module @oob_rope {
+  func.func @main(
+    %x: tensor<2x4xf32>,
+    %c: tensor<1xf32>,
+    %s: tensor<2x4xf32>
+  ) -> tensor<2x4xf32> {
+    %0 = stablehlo.composite %x, %c, %s {name = "castforge.fused_rope"}
+      : (tensor<2x4xf32>, tensor<1xf32>, tensor<2x4xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+}
+"#,
+        ),
+        (
+            "i32_overflow_fused_matmul_epilogue",
+            r#"
+module @overflow_mm {
+  func.func @main(
+    %a: tensor<65536x1xf32>,
+    %b: tensor<1x65536xf32>,
+    %bias: tensor<1xf32>
+  ) -> tensor<1xf32> {
+    %0 = stablehlo.composite %a, %b, %bias
+      {name = "castforge.fused_matmul_epilogue", epilogue = "bias"}
+      : (tensor<65536x1xf32>, tensor<1x65536xf32>, tensor<1xf32>) -> tensor<1xf32>
+    func.return %0 : tensor<1xf32>
+  }
+}
+"#,
+        ),
+        (
+            "dynamic_slice_oob",
+            r#"
+module @oob_dslice {
+  func.func @main(%x: tensor<4xf32>, %s: tensor<i32>) -> tensor<8xf32> {
+    %0 = stablehlo.dynamic_slice %x, %s {slice_sizes = array<i64: 8>}
+      : (tensor<4xf32>, tensor<i32>) -> tensor<8xf32>
+    func.return %0 : tensor<8xf32>
+  }
+}
+"#,
+        ),
+        (
+            "fused_gated_mlp_4_operands_rejected",
+            r#"
+module @bad_gmlp4 {
+  func.func @main(
+    %x: tensor<2x4xf32>,
+    %w_gate: tensor<4x3xf32>,
+    %w_up: tensor<4x3xf32>,
+    %w_down: tensor<3x4xf32>
+  ) -> tensor<2x4xf32> {
+    %0 = stablehlo.composite %x, %w_gate, %w_up, %w_down
+      {name = "castforge.fused_gated_mlp"}
+      : (tensor<2x4xf32>, tensor<4x3xf32>, tensor<4x3xf32>, tensor<3x4xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+}
+"#,
+        ),
+    ];
+
+    for (label, src) in bad_cases {
+        let m = parse_mlir(src).expect(label);
+        let c_res = emit_c_module(&m);
+        let err = c_res.expect_err(&format!(
+            "{label}: emit_c_module must reject malformed shapes"
+        ));
+        let msg = err.to_string();
+        if *label == "fused_gated_mlp_4_operands_rejected" {
+            assert!(
+                msg.contains("Unsupported composite"),
+                "{label}: expected Unsupported composite error, got: {msg}"
+            );
+        }
+    }
+
+    // Programmatically set result type to tensor<65536x65536xf32> (bypassing parser's global 1e9
+    // limit without mutating global state) to verify C99 rejects int32 overflow directly.
+    let mut m_ovf = parse_mlir(
+        r#"
+module @overflow_mm_c99 {
+  func.func @main(
+    %a: tensor<65536x1xf32>,
+    %b: tensor<1x65536xf32>,
+    %bias: tensor<1xf32>
+  ) -> tensor<1xf32> {
+    %0 = stablehlo.composite %a, %b, %bias
+      {name = "castforge.fused_matmul_epilogue", epilogue = "bias"}
+      : (tensor<65536x1xf32>, tensor<1x65536xf32>, tensor<1xf32>) -> tensor<1xf32>
+    func.return %bias : tensor<1xf32>
+  }
+}
+"#,
+    )
+    .expect("parse overflow_mm_c99");
+    let comp_res = m_ovf
+        .ops
+        .values()
+        .find(|op| op.is_op("stablehlo", "composite"))
+        .map(|op| op.results[0])
+        .expect("find composite op");
+    m_ovf.values[comp_res].ty = castforge::ir::Type::Tensor(castforge::ir::TensorType::new(
+        vec![
+            castforge::ir::Dim::Static(65536),
+            castforge::ir::Dim::Static(65536),
+        ],
+        castforge::ir::DType::F32,
+    ));
+    assert!(
+        m_ovf.verify_strict().is_ok(),
+        "overflow_mm_c99 should pass IR verify_strict(): {:?}",
+        m_ovf.verify_strict()
+    );
+    let ovf_err = emit_c_module(&m_ovf).expect_err("emit_c_module must reject i32 overflow");
+    assert!(
+        ovf_err.to_string().contains("int32"),
+        "expected int32 overflow error, got: {ovf_err}"
+    );
+
+    // Non-transposed fused_attention expects k = [d_k, seq_kv], not [seq_kv, d_k].
+    let attn_nontrans_bad_k = r#"
+module @attn_nontrans_bad_k {
+  func.func @main(
+    %q: tensor<2x4xf32>,
+    %k: tensor<6x4xf32>,
+    %v: tensor<6x8xf32>
+  ) -> tensor<2x8xf32> {
+    %0 = stablehlo.composite %q, %k, %v
+      {name = "castforge.fused_attention", k_transposed = false}
+      : (tensor<2x4xf32>, tensor<6x4xf32>, tensor<6x8xf32>) -> tensor<2x8xf32>
+    func.return %0 : tensor<2x8xf32>
+  }
+}
+"#;
+    let m_attn = parse_mlir(attn_nontrans_bad_k).expect("parse attn_nontrans_bad_k");
+    assert!(
+        m_attn.verify_strict().is_err(),
+        "non-transposed fused_attention with k=[seq_kv, d_k] must fail verify_strict()"
+    );
+}

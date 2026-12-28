@@ -48,7 +48,7 @@ fn write_omp_parallel_for(out: &mut String, config: &TargetConfig, collapse_2: b
     Ok(())
 }
 
-fn ensure_i32_extent(op_name: &str, label: &str, val: usize) -> Result<()> {
+pub(super) fn ensure_i32_extent(op_name: &str, label: &str, val: usize) -> Result<()> {
     if i32::try_from(val).is_err() {
         bail!(
             "{op_name}: {label} ({val}) exceeds C99 int32 range ({})",
@@ -56,6 +56,46 @@ fn ensure_i32_extent(op_name: &str, label: &str, val: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub(super) fn ensure_positive_i32_extent(op_name: &str, label: &str, val: usize) -> Result<()> {
+    if val == 0 {
+        bail!("{op_name}: {label} must be > 0");
+    }
+    ensure_i32_extent(op_name, label, val)
+}
+
+pub(super) fn checked_mul_i32(op_name: &str, label: &str, a: usize, b: usize) -> Result<usize> {
+    let prod = a
+        .checked_mul(b)
+        .ok_or_else(|| anyhow!("{op_name}: {label} overflow ({a} * {b})"))?;
+    ensure_positive_i32_extent(op_name, label, prod)?;
+    Ok(prod)
+}
+
+pub(super) fn checked_tensor_len(
+    module: &Module,
+    val_id: ValueId,
+    op_name: &str,
+    label: &str,
+) -> Result<usize> {
+    let len = if let Some(ty) = module.values[val_id].ty.as_tensor() {
+        if let Some(n) = ty.num_elements() {
+            usize::try_from(n).map_err(|_| anyhow!("{op_name}: {label} ({n}) is negative"))?
+        } else if ty
+            .shape
+            .iter()
+            .all(|d| matches!(d, crate::ir::Dim::Static(_)))
+        {
+            bail!("{op_name}: {label} element count overflow");
+        } else {
+            tensor_len(module, val_id)
+        }
+    } else {
+        tensor_len(module, val_id)
+    };
+    ensure_positive_i32_extent(op_name, label, len)?;
+    Ok(len)
 }
 
 fn ensure_i32_attr_range(op_name: &str, key: &str, val: i64, min: i64) -> Result<()> {
@@ -811,6 +851,7 @@ fn emit_c_hlo_op(
         | StableHloOp::Divide { lhs, rhs, .. }
         | StableHloOp::Maximum { lhs, rhs, .. }
         | StableHloOp::Minimum { lhs, rhs, .. } => {
+            ensure_i32_extent(&op.name.full_name(), "result extent", res_len)?;
             let a_n = value_ident(module, lhs, names, counter);
             let b_n = value_ident(module, rhs, names, counter);
             let a = c_idx(module, lhs, res_len, &a_n, "i");
@@ -840,6 +881,12 @@ fn emit_c_hlo_op(
         | StableHloOp::Logistic { operand, .. }
         | StableHloOp::Convert { operand, .. }
         | StableHloOp::Reshape { operand, .. } => {
+            let op_name = op.name.full_name();
+            let src_len = tensor_len(module, operand);
+            if res_len > src_len {
+                bail!("{op_name}: result length {res_len} exceeds operand length {src_len}");
+            }
+            ensure_i32_extent(&op_name, "result extent", res_len)?;
             let x = value_ident(module, operand, names, counter);
             let expr = match op.name.name.as_str() {
                 "exponential" => format!("expf({x}[i])"),
@@ -860,6 +907,7 @@ fn emit_c_hlo_op(
             )?;
         }
         StableHloOp::Power { lhs, rhs, .. } => {
+            ensure_i32_extent("stablehlo.power", "result extent", res_len)?;
             let a_n = value_ident(module, lhs, names, counter);
             let b_n = value_ident(module, rhs, names, counter);
             let a = c_idx(module, lhs, res_len, &a_n, "i");
@@ -873,6 +921,11 @@ fn emit_c_hlo_op(
         StableHloOp::Clamp {
             min, operand, max, ..
         } => {
+            let src_len = tensor_len(module, operand);
+            if res_len > src_len {
+                bail!("stablehlo.clamp: result length {res_len} exceeds operand length {src_len}");
+            }
+            ensure_i32_extent("stablehlo.clamp", "result extent", res_len)?;
             let lo = value_ident(module, min, names, counter);
             let x = value_ident(module, operand, names, counter);
             let hi = value_ident(module, max, names, counter);
@@ -1551,6 +1604,13 @@ fn emit_c_hlo_op(
         }
         StableHloOp::Composite { name, inputs, .. } => {
             if name == "castforge.fused_add_max" && inputs.len() == 3 {
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                for (idx, &inp) in inputs.iter().enumerate() {
+                    let len = checked_tensor_len(module, inp, &name, "operand extent")?;
+                    if len < res_len {
+                        bail!("{name}: operand {idx} length {len} < result length {res_len}");
+                    }
+                }
                 let a = value_ident(module, inputs[0], names, counter);
                 let b = value_ident(module, inputs[1], names, counter);
                 let c = value_ident(module, inputs[2], names, counter);
@@ -1564,10 +1624,28 @@ fn emit_c_hlo_op(
                     .attributes
                     .get("packed_rhs")
                     .is_some_and(|a| matches!(a, Attribute::Bool(true)));
+                let (m, k, n) = matmul_dims_ex(module, inputs[0], inputs[1], packed);
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                let a_ext = checked_mul_i32(&name, "lhs extent (m * k)", m, k)?;
+                let b_ext = checked_mul_i32(&name, "rhs extent (k * n)", k, n)?;
+                let out_ext = checked_mul_i32(&name, "output extent (m * n)", m, n)?;
+                let a_len = checked_tensor_len(module, inputs[0], &name, "lhs length")?;
+                let b_len = checked_tensor_len(module, inputs[1], &name, "rhs length")?;
+                if a_len < a_ext {
+                    bail!("{name}: lhs length {a_len} < required {a_ext} ({m}x{k})");
+                }
+                if b_len < b_ext {
+                    bail!("{name}: rhs length {b_len} < required {b_ext} ({k}x{n})");
+                }
+                if out_ext > res_len {
+                    bail!("{name}: loop extent {out_ext} ({m}x{n}) > result length {res_len}");
+                }
+                for &extra_id in &inputs[2..] {
+                    let _ = checked_tensor_len(module, extra_id, &name, "epilogue operand")?;
+                }
                 let a = value_ident(module, inputs[0], names, counter);
                 let b = value_ident(module, inputs[1], names, counter);
                 let bias = value_ident(module, inputs[2], names, counter);
-                let (m, k, n) = matmul_dims_ex(module, inputs[0], inputs[1], packed);
                 let b_idx = packed_rhs_index_expr(packed, k, n);
                 let MatmulEpilogue {
                     base: base_ep,
@@ -1582,12 +1660,12 @@ fn emit_c_hlo_op(
                      acc += {a}[m * {k} + k] * {b}[{b_idx}];"
                 )?;
                 writeln!(out, "            int idx = m * {n} + n;")?;
-                let bias_expr = c_idx(module, inputs[2], res_len, &bias, "idx");
+                let bias_expr = c_idx(module, inputs[2], out_ext, &bias, "idx");
                 writeln!(out, "            float val = acc + {bias_expr};")?;
                 match base_ep {
                     "bias_relu" | "relu" if inputs.len() >= 4 => {
                         let z = value_ident(module, inputs[3], names, counter);
-                        let z_expr = c_idx(module, inputs[3], res_len, &z, "idx");
+                        let z_expr = c_idx(module, inputs[3], out_ext, &z, "idx");
                         writeln!(out, "            float act = fmaxf(val, {z_expr});")?;
                     }
                     "bias_tanh" | "tanh" => {
@@ -1605,7 +1683,7 @@ fn emit_c_hlo_op(
                     }
                     "bias_scale" if inputs.len() >= 4 => {
                         let s = value_ident(module, inputs[3], names, counter);
-                        let s_expr = c_idx(module, inputs[3], res_len, &s, "idx");
+                        let s_expr = c_idx(module, inputs[3], out_ext, &s, "idx");
                         writeln!(out, "            float act = val * {s_expr};")?;
                     }
                     _ => {
@@ -1614,7 +1692,7 @@ fn emit_c_hlo_op(
                 }
                 if has_res && let Some(&res_id) = inputs.last() {
                     let r = value_ident(module, res_id, names, counter);
-                    let r_expr = c_idx(module, res_id, res_len, &r, "idx");
+                    let r_expr = c_idx(module, res_id, out_ext, &r, "idx");
                     writeln!(out, "            {res_name}[idx] = act + {r_expr};")?;
                 } else {
                     writeln!(out, "            {res_name}[idx] = act;")?;
@@ -1622,8 +1700,17 @@ fn emit_c_hlo_op(
                 writeln!(out, "        }}")?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_softmax" && !inputs.is_empty() {
-                let x = value_ident(module, inputs[0], names, counter);
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
                 let (rows, cols) = rowwise_shape(module, inputs[0], res_len);
+                let ext = checked_mul_i32(&name, "rows * cols", rows, cols)?;
+                if ext > res_len {
+                    bail!("{name}: loop extent {ext} ({rows}x{cols}) > result length {res_len}");
+                }
+                let x_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
+                if x_len < ext {
+                    bail!("{name}: input length {x_len} < required {ext}");
+                }
+                let x = value_ident(module, inputs[0], names, counter);
                 writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;
                 writeln!(out, "        float max_v = {x}[r * {cols}];")?;
                 writeln!(
@@ -1647,8 +1734,17 @@ fn emit_c_hlo_op(
                 )?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_rmsnorm" && !inputs.is_empty() {
-                let x = value_ident(module, inputs[0], names, counter);
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
                 let (rows, cols, eps) = norm_params(module, op, inputs[0], res_len);
+                let ext = checked_mul_i32(&name, "rows * cols", rows, cols)?;
+                if ext > res_len {
+                    bail!("{name}: loop extent {ext} ({rows}x{cols}) > result length {res_len}");
+                }
+                let x_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
+                if x_len < ext {
+                    bail!("{name}: input length {x_len} < required {ext}");
+                }
+                let x = value_ident(module, inputs[0], names, counter);
                 writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;
                 writeln!(out, "        float sq = 0.0f;")?;
                 writeln!(out, "        for (int c = 0; c < {cols}; ++c) {{")?;
@@ -1661,12 +1757,19 @@ fn emit_c_hlo_op(
                     "        float inv = 1.0f / sqrtf(sq / {cols}.0f + {eps_s});"
                 )?;
                 if let Some(&w_id) = inputs.get(1) {
-                    let w = value_ident(module, w_id, names, counter);
-                    let w_idx = if tensor_len(module, w_id) <= cols {
+                    let w_len = checked_tensor_len(module, w_id, &name, "weight length")?;
+                    let w_idx = if w_len <= cols {
+                        if w_len < cols {
+                            bail!("{name}: weight length {w_len} < cols {cols}");
+                        }
                         "c".to_string()
                     } else {
+                        if w_len < ext {
+                            bail!("{name}: weight length {w_len} < required {ext}");
+                        }
                         format!("r * {cols} + c")
                     };
+                    let w = value_ident(module, w_id, names, counter);
                     writeln!(
                         out,
                         "        for (int c = 0; c < {cols}; ++c) \
@@ -1682,6 +1785,12 @@ fn emit_c_hlo_op(
                 }
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_swiglu" && inputs.len() >= 2 {
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                let g_len = checked_tensor_len(module, inputs[0], &name, "gate length")?;
+                let u_len = checked_tensor_len(module, inputs[1], &name, "up length")?;
+                if g_len < res_len || u_len < res_len {
+                    bail!("{name}: operand lengths ({g_len}, {u_len}) < result length {res_len}");
+                }
                 let g = value_ident(module, inputs[0], names, counter);
                 let u = value_ident(module, inputs[1], names, counter);
                 writeln!(
@@ -1690,16 +1799,30 @@ fn emit_c_hlo_op(
                      {res_name}[i] = ({g}[i] / (1.0f + expf(-{g}[i]))) * {u}[i];"
                 )?;
             } else if name == "castforge.fused_rope" && inputs.len() >= 3 {
-                let x = value_ident(module, inputs[0], names, counter);
-                let c_arr = value_ident(module, inputs[1], names, counter);
-                let s_arr = value_ident(module, inputs[2], names, counter);
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
                 let dims = module.values[inputs[0]]
                     .ty
                     .as_tensor()
                     .map(tensor_shape_dims)
                     .unwrap_or_else(|| vec![1, res_len]);
-                let cols = *dims.last().unwrap_or(&res_len).max(&2);
-                let rows = (res_len / cols).max(1);
+                let cols = *dims.last().unwrap_or(&res_len);
+                if cols < 2 || !cols.is_multiple_of(2) || !res_len.is_multiple_of(cols) {
+                    bail!("{name}: trailing dim {cols} must be even, >= 2, and divide {res_len}");
+                }
+                let rows = res_len / cols;
+                let ext = checked_mul_i32(&name, "rows * cols", rows, cols)?;
+                if ext != res_len {
+                    bail!("{name}: loop extent {ext} != result length {res_len}");
+                }
+                for (idx, &inp) in inputs[..3].iter().enumerate() {
+                    let len = checked_tensor_len(module, inp, &name, "operand length")?;
+                    if len < ext {
+                        bail!("{name}: operand {idx} length {len} < required {ext}");
+                    }
+                }
+                let x = value_ident(module, inputs[0], names, counter);
+                let c_arr = value_ident(module, inputs[1], names, counter);
+                let s_arr = value_ident(module, inputs[2], names, counter);
                 let half = cols / 2;
                 if config.collapse_loops {
                     writeln!(out, "    /* [loop:coalesce(2D->1D, len={res_len})] */")?;
@@ -1733,7 +1856,7 @@ fn emit_c_hlo_op(
                 }
             } else if name == "castforge.fused_attention" && inputs.len() >= 3 {
                 emit_c_fused_attention(
-                    module, op, inputs[0], inputs[1], inputs[2], res_name, names, counter,
+                    module, op, inputs[0], inputs[1], inputs[2], res_name, res_len, names, counter,
                     heap_temps, heap_arena, out,
                 )?;
             } else if name == "castforge.fused_loop_chain" {
@@ -1746,7 +1869,7 @@ fn emit_c_hlo_op(
                     module, &inputs, res_name, res_len, steps_str, names, counter, out,
                 )?;
             } else if name == "castforge.fused_qmatmul" && inputs.len() >= 2 {
-                emit_c_qmatmul(module, op, &inputs, res_name, names, counter, out)?;
+                emit_c_qmatmul(module, op, &inputs, res_name, res_len, names, counter, out)?;
             } else if name == "castforge.fused_residual_rmsnorm" && inputs.len() >= 2 {
                 emit_c_residual_rmsnorm(
                     module, op, &inputs, res_name, res_len, names, counter, out,
@@ -1754,6 +1877,11 @@ fn emit_c_hlo_op(
             } else if name == "castforge.fused_layernorm" && !inputs.is_empty() {
                 emit_c_layernorm(module, op, &inputs, res_name, res_len, names, counter, out)?;
             } else if name == "castforge.fused_gelu" && !inputs.is_empty() {
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                let x_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
+                if x_len < res_len {
+                    bail!("{name}: input length {x_len} < result length {res_len}");
+                }
                 let x = value_ident(module, inputs[0], names, counter);
                 writeln!(out, "    for (int i = 0; i < {res_len}; ++i) {{")?;
                 writeln!(out, "        float v = {x}[i];")?;
@@ -1764,6 +1892,12 @@ fn emit_c_hlo_op(
                 )?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_geglu" && inputs.len() >= 2 {
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                let g_len = checked_tensor_len(module, inputs[0], &name, "gate length")?;
+                let u_len = checked_tensor_len(module, inputs[1], &name, "up length")?;
+                if g_len < res_len || u_len < res_len {
+                    bail!("{name}: operand lengths ({g_len}, {u_len}) < result length {res_len}");
+                }
                 let g = value_ident(module, inputs[0], names, counter);
                 let u = value_ident(module, inputs[1], names, counter);
                 writeln!(out, "    for (int i = 0; i < {res_len}; ++i) {{")?;
@@ -1775,15 +1909,21 @@ fn emit_c_hlo_op(
                 )?;
                 writeln!(out, "        {res_name}[i] = gv * {u}[i];")?;
                 writeln!(out, "    }}")?;
-            } else if name == "castforge.fused_gated_mlp" && inputs.len() >= 2 {
+            } else if name == "castforge.fused_gated_mlp" && inputs.len() == 2 {
                 emit_c_gated_mlp(
-                    module, op, inputs[0], inputs[1], res_name, names, counter, out,
+                    module, op, inputs[0], inputs[1], res_name, res_len, names, counter, out,
                 )?;
             } else if name == "castforge.fused_map_reduce" && inputs.len() >= 2 {
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                let in_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
+                let _ = checked_tensor_len(module, inputs[1], &name, "init length")?;
+                if in_len < res_len || !in_len.is_multiple_of(res_len) {
+                    bail!("{name}: input length {in_len} must be a positive multiple of {res_len}");
+                }
+                let inner = in_len / res_len;
+                let _ = checked_mul_i32(&name, "res_len * inner", res_len, inner)?;
                 let x = value_ident(module, inputs[0], names, counter);
                 let init = value_ident(module, inputs[1], names, counter);
-                let in_len = tensor_len(module, inputs[0]);
-                let inner = (in_len / res_len.max(1)).max(1);
                 let map_op = op
                     .attributes
                     .get("map_op")
@@ -1806,8 +1946,17 @@ fn emit_c_hlo_op(
                 writeln!(out, "        {res_name}[o] = acc;")?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_log_softmax" && !inputs.is_empty() {
-                let x = value_ident(module, inputs[0], names, counter);
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
                 let (rows, cols) = rowwise_shape(module, inputs[0], res_len);
+                let ext = checked_mul_i32(&name, "rows * cols", rows, cols)?;
+                if ext > res_len {
+                    bail!("{name}: loop extent {ext} ({rows}x{cols}) > result length {res_len}");
+                }
+                let x_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
+                if x_len < ext {
+                    bail!("{name}: input length {x_len} < required {ext}");
+                }
+                let x = value_ident(module, inputs[0], names, counter);
                 writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;
                 writeln!(out, "        float max_v = {x}[r * {cols}];")?;
                 writeln!(
@@ -1899,6 +2048,13 @@ fn emit_c_hlo_op(
                 writeln!(out, "        }}")?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fma" && inputs.len() >= 3 {
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                for (idx, &inp) in inputs[..3].iter().enumerate() {
+                    let len = checked_tensor_len(module, inp, &name, "operand length")?;
+                    if len < res_len {
+                        bail!("{name}: operand {idx} length {len} < result length {res_len}");
+                    }
+                }
                 let a = value_ident(module, inputs[0], names, counter);
                 let b = value_ident(module, inputs[1], names, counter);
                 let c = value_ident(module, inputs[2], names, counter);
@@ -1909,6 +2065,27 @@ fn emit_c_hlo_op(
                 )?;
             } else if name == "castforge.fused_moe" && inputs.len() >= 5 {
                 let (m, k, n) = matmul_dims_ex(module, inputs[0], inputs[1], false);
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                let x_ext = checked_mul_i32(&name, "x extent (m * k)", m, k)?;
+                let w_ext = checked_mul_i32(&name, "weight extent (k * n)", k, n)?;
+                let out_ext = checked_mul_i32(&name, "output extent (m * n)", m, n)?;
+                if out_ext > res_len {
+                    bail!("{name}: loop extent {out_ext} ({m}x{n}) > result length {res_len}");
+                }
+                let x_len = checked_tensor_len(module, inputs[0], &name, "x length")?;
+                let w0_len = checked_tensor_len(module, inputs[1], &name, "w0 length")?;
+                let w1_len = checked_tensor_len(module, inputs[2], &name, "w1 length")?;
+                let g0_len = checked_tensor_len(module, inputs[3], &name, "g0 length")?;
+                let g1_len = checked_tensor_len(module, inputs[4], &name, "g1 length")?;
+                if x_len < x_ext {
+                    bail!("{name}: x length {x_len} < required {x_ext}");
+                }
+                if w0_len < w_ext || w1_len < w_ext {
+                    bail!("{name}: weight lengths ({w0_len}, {w1_len}) < required {w_ext}");
+                }
+                if g0_len < out_ext || g1_len < out_ext {
+                    bail!("{name}: gate lengths ({g0_len}, {g1_len}) < required {out_ext}");
+                }
                 let x = value_ident(module, inputs[0], names, counter);
                 let w0 = value_ident(module, inputs[1], names, counter);
                 let w1 = value_ident(module, inputs[2], names, counter);
@@ -1931,6 +2108,11 @@ fn emit_c_hlo_op(
                 writeln!(out, "        }}")?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.static_quantize" && !inputs.is_empty() {
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                let src_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
+                if src_len < res_len {
+                    bail!("{name}: input length {src_len} < result length {res_len}");
+                }
                 let sc = match op.attributes.get("scale") {
                     Some(Attribute::Float(f)) if *f > 0.0 => *f as f32,
                     _ => 1.0 / 127.0,
@@ -1950,6 +2132,11 @@ fn emit_c_hlo_op(
                 writeln!(out, "        {res_name}[i] = q * {sc_s};")?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.stream_wait" && !inputs.is_empty() {
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                let src_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
+                if src_len < res_len {
+                    bail!("{name}: input length {src_len} < result length {res_len}");
+                }
                 let ws = match op.attributes.get("wait_stream") {
                     Some(Attribute::Int(s)) => *s,
                     _ => 1,
@@ -1968,6 +2155,11 @@ fn emit_c_hlo_op(
                     "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {src}[i];"
                 )?;
             } else if name == "castforge.nan_guard" && !inputs.is_empty() {
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                let src_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
+                if src_len < res_len {
+                    bail!("{name}: input length {src_len} < result length {res_len}");
+                }
                 let cmax = match op.attributes.get("clamp_max") {
                     Some(Attribute::Float(f)) if *f > 0.0 => *f as f32,
                     _ => 65504.0_f32,
@@ -1983,6 +2175,11 @@ fn emit_c_hlo_op(
                 )?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.host_offload" && !inputs.is_empty() {
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                let src_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
+                if src_len < res_len {
+                    bail!("{name}: input length {src_len} < result length {res_len}");
+                }
                 let bytes = match op.attributes.get("bytes") {
                     Some(Attribute::Int(b)) => *b,
                     _ => (res_len * 4) as i64,
@@ -2001,6 +2198,11 @@ fn emit_c_hlo_op(
                     "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {src}[i];"
                 )?;
             } else if name == "castforge.profile_region" && !inputs.is_empty() {
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                let src_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
+                if src_len < res_len {
+                    bail!("{name}: input length {src_len} < result length {res_len}");
+                }
                 let pid = match op.attributes.get("profile_id") {
                     Some(Attribute::Int(v)) => *v,
                     _ => 0,
@@ -2031,6 +2233,11 @@ fn emit_c_hlo_op(
                 "castforge.kv_cache_update" | "castforge.stream_wait" | "castforge.all_reduce"
             ) && !inputs.is_empty()
             {
+                ensure_positive_i32_extent(&name, "result extent", res_len)?;
+                let src_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
+                if src_len < res_len {
+                    bail!("{name}: input length {src_len} < result length {res_len}");
+                }
                 let src = value_ident(module, inputs[0], names, counter);
                 writeln!(
                     out,
@@ -2046,6 +2253,7 @@ fn emit_c_hlo_op(
             direction,
             ..
         } => {
+            ensure_i32_extent("stablehlo.compare", "output extent", res_len)?;
             let a_n = value_ident(module, lhs, names, counter);
             let b_n = value_ident(module, rhs, names, counter);
             let a = c_idx(module, lhs, res_len, &a_n, "i");
@@ -2071,6 +2279,7 @@ fn emit_c_hlo_op(
             on_false,
             ..
         } => {
+            ensure_i32_extent("stablehlo.select", "output extent", res_len)?;
             let p_n = value_ident(module, pred, names, counter);
             let t_n = value_ident(module, on_true, names, counter);
             let f_n = value_ident(module, on_false, names, counter);
@@ -2084,6 +2293,7 @@ fn emit_c_hlo_op(
             )?;
         }
         StableHloOp::Iota { iota_dimension, .. } => {
+            ensure_i32_extent("stablehlo.iota", "output extent", res_len)?;
             let dims = module.values[op.results[0]]
                 .ty
                 .as_tensor()
@@ -2154,8 +2364,17 @@ fn emit_c_hlo_op(
             start_indices,
             ..
         } => {
+            let raw_x_len = tensor_len(module, operand);
+            ensure_i32_extent("stablehlo.dynamic_slice", "input extent", raw_x_len)?;
+            ensure_i32_extent("stablehlo.dynamic_slice", "output extent", res_len)?;
+            if res_len > raw_x_len {
+                bail!(
+                    "stablehlo.dynamic_slice: output extent ({res_len}) exceeds \
+                     input extent ({raw_x_len})"
+                );
+            }
             let x = value_ident(module, operand, names, counter);
-            let x_len = tensor_len(module, operand).max(1);
+            let x_len = raw_x_len.max(1);
             let max_start = x_len.saturating_sub(res_len);
             if let Some(&s_id) = start_indices.first() {
                 let s0 = value_ident(module, s_id, names, counter);
@@ -2193,6 +2412,8 @@ fn emit_c_hlo_op(
             let x = value_ident(module, operand, names, counter);
             let pv = value_ident(module, padding_value, names, counter);
             let x_len = tensor_len(module, operand);
+            ensure_i32_extent("stablehlo.pad", "input extent", x_len)?;
+            ensure_i32_extent("stablehlo.pad", "output extent", res_len)?;
             let raw_in = module.values[operand]
                 .ty
                 .as_tensor()
@@ -2242,6 +2463,14 @@ fn emit_c_hlo_op(
             start_indices,
             ..
         } => {
+            let src_len = tensor_len(module, operand);
+            if res_len > src_len {
+                bail!(
+                    "stablehlo.dynamic_update_slice: result length {res_len} \
+                     exceeds operand length {src_len}"
+                );
+            }
+            ensure_i32_extent("stablehlo.dynamic_update_slice", "result extent", res_len)?;
             let x = value_ident(module, operand, names, counter);
             let u = value_ident(module, update, names, counter);
             let u_len = tensor_len(module, update).min(res_len);
