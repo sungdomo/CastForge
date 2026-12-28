@@ -591,8 +591,8 @@ pub(super) fn run_fp4_quantize(
                 "castforge.fp4_num_blocks".to_string(),
                 Attribute::Int(num_blocks),
             );
-            for (_, user_op) in module.ops.iter_mut() {
-                if user_op.operands.contains(&res_id) {
+            for user_id in module.users_of(res_id) {
+                if let Some(user_op) = module.ops.get_mut(user_id) {
                     user_op.attributes.insert(
                         "castforge.quant_scheme".to_string(),
                         Attribute::String(scheme_label.to_string()),
@@ -868,8 +868,10 @@ pub(super) fn run_qat_ste(module: &mut Module, bits: u8) -> Result<PassResult> {
                 "castforge.qat_scale".to_string(),
                 Attribute::Float(scale as f64),
             );
-            for (_, user_op) in module.ops.iter_mut() {
-                if user_op.is_op("stablehlo", "dot_general") && user_op.operands.contains(&res_id) {
+            for user_id in module.users_of(res_id) {
+                if let Some(user_op) = module.ops.get_mut(user_id)
+                    && user_op.is_op("stablehlo", "dot_general")
+                {
                     user_op
                         .attributes
                         .insert("castforge.qat_ste".to_string(), Attribute::Bool(true));

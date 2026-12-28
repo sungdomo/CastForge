@@ -5,13 +5,14 @@
 
 use super::formats::*;
 use crate::ir::{
-    Attribute, BlockId, DType, Location, Module, OpName, TensorBacking, TensorEntry, TensorType,
-    Type, format_dense_i8_literal,
+    Attribute, BlockId, DType, Location, Module, OpId, OpName, TensorBacking, TensorEntry,
+    TensorType, Type, ValueId, format_dense_i8_literal,
 };
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
+use std::collections::HashMap;
 
 /// Unified Quantization, Precision Lowering & Outlier Rotation Pass (`quantize`).
 ///
@@ -201,6 +202,11 @@ fn run_smoothquant(
 
     for block_id in blocks {
         let ops = module.block_ops(block_id);
+        let block_pos: HashMap<OpId, usize> =
+            ops.iter().enumerate().map(|(pos, &id)| (id, pos)).collect();
+        let mut insert_before: Vec<Vec<OpId>> = vec![Vec::new(); ops.len()];
+        let mut block_inserted = 0usize;
+
         for &op_id in &ops {
             let Some(op) = module.ops.get(op_id).cloned() else {
                 continue;
@@ -233,19 +239,22 @@ fn run_smoothquant(
                 continue;
             };
 
-            let mut dot_consumers: Vec<(crate::ir::OpId, crate::ir::ValueId)> = Vec::new();
-            for &other_id in &ops {
-                if let Some(other_op) = module.ops.get(other_id)
+            let users = module.users_of(res_id);
+            let mut dot_consumers: Vec<(usize, OpId, ValueId)> = Vec::new();
+            for &other_id in &users {
+                if let Some(&pos) = block_pos.get(&other_id)
+                    && let Some(other_op) = module.ops.get(other_id)
                     && other_op.is_op("stablehlo", "dot_general")
                     && other_op.operands.len() == 2
                     && other_op.operands[1] == res_id
                 {
-                    dot_consumers.push((other_id, other_op.operands[0]));
+                    dot_consumers.push((pos, other_id, other_op.operands[0]));
                 }
             }
+            dot_consumers.sort_unstable_by_key(|&(pos, _, _)| pos);
             let act_max = dot_consumers
                 .iter()
-                .filter_map(|&(_, act_id)| ranges.get(&act_id).copied())
+                .filter_map(|&(_, _, act_id)| ranges.get(&act_id).copied())
                 .fold(0.0_f64, f64::max) as f32;
             let eff_act_max = if act_max > 0.0 {
                 act_max
@@ -275,7 +284,7 @@ fn run_smoothquant(
 
             if can_scale_act {
                 let inv_s = 1.0_f32 / smooth_scale;
-                for (dot_id, act_id) in dot_consumers {
+                for (dot_pos, dot_id, act_id) in dot_consumers {
                     let act_ty = module.values[act_id].ty.clone();
                     let Some(act_tt) = act_ty.as_tensor().cloned() else {
                         continue;
@@ -314,7 +323,9 @@ fn run_smoothquant(
                         op.location.clone(),
                     );
                     let scaled_act = module.ops[mul_op].results[0];
-                    module.move_ops_before(block_id, &[c_op, mul_op], dot_id);
+                    insert_before[dot_pos].push(c_op);
+                    insert_before[dot_pos].push(mul_op);
+                    block_inserted += 2;
                     module.set_operand(dot_id, 0, scaled_act);
                 }
             }
@@ -340,8 +351,8 @@ fn run_smoothquant(
                 Attribute::Int(bits as i64),
             );
 
-            for (_, user_op) in module.ops.iter_mut() {
-                if user_op.operands.contains(&res_id) {
+            for user_id in users {
+                if let Some(user_op) = module.ops.get_mut(user_id) {
                     user_op.attributes.insert(
                         "castforge.quant_scheme".to_string(),
                         Attribute::String("smoothquant".to_string()),
@@ -357,6 +368,17 @@ fn run_smoothquant(
                 }
             }
             modified += 1;
+        }
+
+        if block_inserted > 0 {
+            let mut new_ops = Vec::with_capacity(ops.len() + block_inserted);
+            for (idx, &orig_op_id) in ops.iter().enumerate() {
+                if !insert_before[idx].is_empty() {
+                    new_ops.extend_from_slice(&insert_before[idx]);
+                }
+                new_ops.push(orig_op_id);
+            }
+            module.set_block_ops(block_id, new_ops);
         }
     }
 
@@ -656,8 +678,8 @@ impl Pass for QuantizeGroupwisePass {
                     );
                 }
 
-                for (_, user_op) in module.ops.iter_mut() {
-                    if user_op.operands.contains(&res_id) {
+                for user_id in module.users_of(res_id) {
+                    if let Some(user_op) = module.ops.get_mut(user_id) {
                         user_op.attributes.insert(
                             "castforge.quant_scheme".to_string(),
                             Attribute::String(scheme_str.to_string()),
@@ -796,8 +818,8 @@ impl Pass for QuantizeFp8Pass {
                     "castforge.fp8_format".to_string(),
                     Attribute::String(fmt_str.to_string()),
                 );
-                for (_, user_op) in module.ops.iter_mut() {
-                    if user_op.operands.contains(&res_id) {
+                for user_id in module.users_of(res_id) {
+                    if let Some(user_op) = module.ops.get_mut(user_id) {
                         user_op.attributes.insert(
                             "castforge.fp8_format".to_string(),
                             Attribute::String(fmt_str.to_string()),
