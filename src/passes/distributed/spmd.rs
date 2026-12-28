@@ -179,9 +179,9 @@ fn shard_tp_ring_and_coalesce_single_traversal(
         let mut gemm_idx = 0usize;
 
         for (pos_idx, &op_id) in ops.iter().enumerate() {
-            let Some(op) = module.ops.get(op_id).cloned() else {
+            if !module.ops.contains_key(op_id) {
                 continue;
-            };
+            }
 
             if do_tp && is_unsharded_gemm(module, op_id) {
                 let is_only_gemm = gemm_idx == 0
@@ -195,7 +195,7 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                 } else {
                     "column_parallel"
                 };
-                if let Some(out_val) = op.results.first().copied() {
+                if let Some(out_val) = module.ops[op_id].results.first().copied() {
                     module.ops[op_id]
                         .attributes
                         .insert("spmd_sharding".to_string(), Attribute::String(role.into()));
@@ -220,6 +220,7 @@ fn shard_tp_ring_and_coalesce_single_traversal(
             }
 
             if do_ring
+                && let Some(op) = module.ops.get(op_id)
                 && op.is_op("stablehlo", "composite")
                 && op
                     .attributes
@@ -241,19 +242,26 @@ fn shard_tp_ring_and_coalesce_single_traversal(
             }
 
             if do_coalesce {
-                if is_all_reduce(&op) {
-                    if op.attributes.get("async_overlap") != Some(&Attribute::Bool(true)) {
+                let Some(op) = module.ops.get(op_id) else {
+                    continue;
+                };
+                if is_all_reduce(op) {
+                    let needs_overlap =
+                        op.attributes.get("async_overlap") != Some(&Attribute::Bool(true));
+                    let first_src = op.operands.first().copied();
+                    let first_res = op.results.first().copied();
+                    if needs_overlap {
                         module.ops[op_id]
                             .attributes
                             .insert("async_overlap".to_string(), Attribute::Bool(true));
                         modified += 1;
                     }
-                    if let Some(&src) = op.operands.first()
+                    if let Some(src) = first_src
                         && let ValueDef::OpResult { op: prod_id, .. } = module.values[src].def
                         && let Some(prod_op) = module.ops.get(prod_id)
                         && is_all_reduce(prod_op)
+                        && let Some(op) = module.ops.get(op_id)
                     {
-                        let res = op.results[0];
                         let prod_red = prod_op
                             .attributes
                             .get("reduction")
@@ -265,6 +273,7 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                             .and_then(|a| a.as_str())
                             .unwrap_or("sum");
                         let is_sum_ar = prod_red == "sum" && cur_red == "sum";
+                        let is_idempotent = prod_red == cur_red && matches!(cur_red, "min" | "max");
                         let n_devs = op
                             .attributes
                             .get("num_devices")
@@ -274,16 +283,14 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                                 _ => None,
                             })
                             .unwrap_or(devices);
+                        let cur_scale = op.attributes.get("castforge.coalesced_ar_scale").and_then(
+                            |a| match a {
+                                Attribute::Int(n) => Some(*n),
+                                _ => None,
+                            },
+                        );
                         if is_sum_ar && n_devs > 1 {
-                            if op
-                                .attributes
-                                .get("castforge.coalesced_ar_scale")
-                                .and_then(|a| match a {
-                                    Attribute::Int(n) => Some(*n),
-                                    _ => None,
-                                })
-                                != Some(n_devs)
-                            {
+                            if cur_scale != Some(n_devs) {
                                 if let Some(op_mut) = module.ops.get_mut(op_id) {
                                     op_mut.attributes.insert(
                                         "castforge.coalesced_ar_scale".to_string(),
@@ -294,17 +301,18 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                             }
                             continue;
                         }
-                        if prod_red == cur_red && matches!(cur_red, "min" | "max") {
+                        if is_idempotent && let Some(res) = first_res {
                             module.replace_all_uses(res, src);
                             module.remove_op(block_id, op_id);
                             removed += 1;
                         }
                         continue;
                     }
-                }
-
-                if op.is_op("stablehlo", "add") && op.operands.len() == 2 && op.results.len() == 1 {
-                    let (lhs, rhs) = (op.operands[0], op.operands[1]);
+                } else if op.is_op("stablehlo", "add")
+                    && op.operands.len() == 2
+                    && op.results.len() == 1
+                {
+                    let (lhs, rhs, add_res) = (op.operands[0], op.operands[1], op.results[0]);
                     let (
                         ValueDef::OpResult { op: l_op_id, .. },
                         ValueDef::OpResult { op: r_op_id, .. },
@@ -315,14 +323,13 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                     if l_op_id == r_op_id {
                         continue;
                     }
-                    let (Some(l_op), Some(r_op)) = (
-                        module.ops.get(l_op_id).cloned(),
-                        module.ops.get(r_op_id).cloned(),
-                    ) else {
+                    let (Some(l_op), Some(r_op)) =
+                        (module.ops.get(l_op_id), module.ops.get(r_op_id))
+                    else {
                         continue;
                     };
-                    if !is_all_reduce(&l_op)
-                        || !is_all_reduce(&r_op)
+                    if !is_all_reduce(l_op)
+                        || !is_all_reduce(r_op)
                         || l_op.operands.is_empty()
                         || r_op.operands.is_empty()
                     {
@@ -348,12 +355,14 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                     }
                     let raw_a = l_op.operands[0];
                     let raw_b = r_op.operands[0];
-                    let add_res = op.results[0];
+                    let mut ar_attrs = l_op.attributes.clone();
+                    let l_name = l_op.name.clone();
+                    let l_custom_syntax = l_op.custom_syntax;
+                    let op_loc = op.location.clone();
 
                     module.set_operand(op_id, 0, raw_a);
                     module.set_operand(op_id, 1, raw_b);
 
-                    let mut ar_attrs = l_op.attributes.clone();
                     ar_attrs.insert("async_overlap".to_string(), Attribute::Bool(true));
                     ar_attrs.insert("coalesced_collectives".to_string(), Attribute::Int(2));
                     let out_ty = module.values[add_res].ty.clone();
@@ -361,13 +370,13 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                     let ar_id = module.insert_operation_after(
                         block_id,
                         op_id,
-                        l_op.name.clone(),
+                        l_name,
                         SmallVec::from_slice(&[add_res]),
                         vec![(Some("ar_coalesced".to_string()), out_ty)],
                         ar_attrs,
                         Vec::new(),
-                        l_op.custom_syntax,
-                        op.location,
+                        l_custom_syntax,
+                        op_loc,
                     );
                     let ar_res = module.ops[ar_id].results[0];
 
@@ -636,7 +645,7 @@ impl Pass for ScheduleStreamsPass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if op.operands.len() < 2

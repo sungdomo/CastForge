@@ -229,9 +229,13 @@ impl Pass for DecomposeCompositesPass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op_ref) = module.ops.get(op_id) else {
                     continue;
                 };
+                if !op_ref.is_op("stablehlo", "composite") {
+                    continue;
+                }
+                let op = op_ref.clone();
                 let Some(StableHloOp::Composite {
                     name,
                     inputs,

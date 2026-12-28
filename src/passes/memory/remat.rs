@@ -71,24 +71,27 @@ impl Pass for RematerializePass {
             let mut insert_before: Vec<Vec<OpId>> = vec![Vec::new(); ops.len()];
             let mut block_inserted = 0usize;
             for (def_op_id, old_val, last_pos, user_op_id) in remat_plans {
-                let Some(orig_op) = module.ops.get(def_op_id).cloned() else {
+                let Some(orig_op) = module.ops.get(def_op_id) else {
                     continue;
                 };
+                let orig_name = orig_op.name.clone();
+                let orig_operands = orig_op.operands.clone();
+                let mut new_attrs = orig_op.attributes.clone();
+                let custom_syntax = orig_op.custom_syntax;
                 module.ops[def_op_id]
                     .attributes
                     .insert("castforge.remat_source".to_string(), Attribute::Bool(true));
                 let out_ty = module.values[old_val].ty.clone();
-                let mut new_attrs = orig_op.attributes;
                 new_attrs.insert("rematerialized".to_string(), Attribute::Bool(true));
 
                 let new_op_id = module.add_operation(
                     block_id,
-                    orig_op.name,
-                    orig_op.operands,
+                    orig_name,
+                    orig_operands,
                     vec![(None, out_ty)],
                     new_attrs,
                     Vec::new(),
-                    orig_op.custom_syntax,
+                    custom_syntax,
                     Location::Unknown,
                 );
                 let new_val = module.ops[new_op_id].results[0];

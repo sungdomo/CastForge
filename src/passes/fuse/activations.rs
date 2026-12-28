@@ -625,10 +625,10 @@ impl Pass for FuseGatedMlpPass {
 }
 
 fn try_fuse_gated_mlp_at_op(module: &mut Module, op_id: OpId) -> bool {
-    let Some(op) = module.ops.get(op_id).cloned() else {
+    let Some(op) = module.ops.get(op_id) else {
         return false;
     };
-    let Some(StableHloOp::Composite { name, inputs, .. }) = StableHloOp::from_op(&op) else {
+    let Some(StableHloOp::Composite { name, inputs, .. }) = StableHloOp::from_op(op) else {
         return false;
     };
     let act_kind = if name == "castforge.fused_swiglu" {
@@ -768,10 +768,10 @@ fn try_fuse_moe_at_op(
     top_k: usize,
     capacity_factor: f32,
 ) -> bool {
-    let Some(op) = module.ops.get(op_id).cloned() else {
+    let Some(op) = module.ops.get(op_id) else {
         return false;
     };
-    let Some(StableHloOp::Add { lhs, rhs, .. }) = StableHloOp::from_op(&op) else {
+    let Some(StableHloOp::Add { lhs, rhs, .. }) = StableHloOp::from_op(op) else {
         return false;
     };
     let Some((x0, w0, g0)) = match_gated_expert(module, lhs) else {

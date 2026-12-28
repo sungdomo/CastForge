@@ -1589,3 +1589,206 @@ fn test_schedule_min_memory_scaling_8_to_64_layers() {
          (8L={t8}us, 64L={t64}us)"
     );
 }
+
+#[test]
+fn test_sink_transpose_through_broadcast_in_dim() {
+    use castforge::passes::Pass;
+
+    let mlir = r#"
+module @sink_bcast {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<3x4x2xf32> {
+    %t = stablehlo.transpose %x, dims = [1, 0] : (tensor<2x4xf32>) -> tensor<4x2xf32>
+    %b = stablehlo.broadcast_in_dim %t, dims = [1, 2]
+      : (tensor<4x2xf32>) -> tensor<3x4x2xf32>
+    func.return %b : tensor<3x4x2xf32>
+  }
+}
+"#;
+    let mut module = parse_mlir(mlir).unwrap();
+    let mut pass = castforge::passes::SinkTransposesPass;
+    let res = pass.run(&mut module).unwrap();
+    assert!(
+        res.changed,
+        "expected transpose to sink past broadcast_in_dim"
+    );
+    module.verify().unwrap();
+
+    let printed = print_mlir(&module);
+    let bcast_pos = printed
+        .find("stablehlo.broadcast_in_dim")
+        .expect("broadcast");
+    let trans_pos = printed.find("stablehlo.transpose").expect("transpose");
+    assert!(
+        bcast_pos < trans_pos,
+        "expected broadcast_in_dim before transpose after sinking:\n{printed}"
+    );
+}
+
+#[test]
+fn test_fuse_gemm_dequant_with_bias_relu_and_residual() {
+    use castforge::passes::Pass;
+
+    // 1. dot_general(x, uniform_dequantize(w_q)) + bias + ReLU
+    let relu_mlir = r#"
+module @qmatmul_relu {
+  func.func @main(
+    %x: tensor<2x4xf32>,
+    %wq: tensor<4x4x!quant.uniform<i8:f32, 0.5:0>>,
+    %bias: tensor<2x4xf32>
+  ) -> tensor<2x4xf32> {
+    %w = stablehlo.uniform_dequantize %wq
+      : (tensor<4x4x!quant.uniform<i8:f32, 0.5:0>>) -> tensor<4x4xf32>
+    %mm = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    %biased = stablehlo.add %mm, %bias : tensor<2x4xf32>
+    %zero = stablehlo.constant dense<0.0> : tensor<2x4xf32>
+    %out = stablehlo.maximum %biased, %zero : tensor<2x4xf32>
+    func.return %out : tensor<2x4xf32>
+  }
+}
+"#;
+    let mut mod_relu = parse_mlir(relu_mlir).unwrap();
+    let res_relu = castforge::passes::FuseGemmPass::default()
+        .run(&mut mod_relu)
+        .unwrap();
+    assert!(res_relu.changed);
+    mod_relu.verify().unwrap();
+    let p_relu = print_mlir(&mod_relu);
+    assert!(
+        p_relu.contains("castforge.fused_qmatmul"),
+        "expected fused_qmatmul for bias+relu:\n{p_relu}"
+    );
+    assert!(
+        !p_relu.contains("stablehlo.uniform_dequantize"),
+        "expected uniform_dequantize to be fused away:\n{p_relu}"
+    );
+
+    // 2. dot_general(x, uniform_dequantize(w_q)) + residual
+    let res_mlir = r#"
+module @qmatmul_res {
+  func.func @main(
+    %x: tensor<2x4xf32>,
+    %wq: tensor<4x4x!quant.uniform<i8:f32, 0.5:0>>,
+    %res: tensor<2x4xf32>
+  ) -> tensor<2x4xf32> {
+    %w = stablehlo.uniform_dequantize %wq
+      : (tensor<4x4x!quant.uniform<i8:f32, 0.5:0>>) -> tensor<4x4xf32>
+    %mm = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    %out = stablehlo.add %mm, %res : tensor<2x4xf32>
+    func.return %out : tensor<2x4xf32>
+  }
+}
+"#;
+    let mut mod_res = parse_mlir(res_mlir).unwrap();
+    let res_out = castforge::passes::FuseGemmPass::default()
+        .run(&mut mod_res)
+        .unwrap();
+    assert!(res_out.changed);
+    mod_res.verify().unwrap();
+    let p_res = print_mlir(&mod_res);
+    assert!(
+        p_res.contains("castforge.fused_qmatmul"),
+        "expected fused_qmatmul for residual:\n{p_res}"
+    );
+}
+
+#[test]
+fn test_fuse_norm_single_traversal_all_patterns() {
+    use castforge::passes::Pass;
+
+    let mlir = r#"
+module @norm_all {
+  func.func @main(
+    %xr: tensor<2x4xf32>,
+    %wr: tensor<2x4xf32>,
+    %xl: tensor<2x4xf32>,
+    %gl: tensor<2x4xf32>,
+    %bl: tensor<2x4xf32>,
+    %xs: tensor<2x4xf32>,
+    %xlog: tensor<2x4xf32>
+  ) -> tensor<2x4xf32> {
+    %z = stablehlo.constant dense<0.0> : tensor<f32>
+    %n = stablehlo.constant dense<4.0> : tensor<2xf32>
+    %eps = stablehlo.constant dense<0.00001> : tensor<2xf32>
+
+    // RMSNorm
+    %r_sq = stablehlo.multiply %xr, %xr : tensor<2x4xf32>
+    %r_sum = stablehlo.reduce(%r_sq init: %z)
+      applies stablehlo.add across dimensions = [1]
+      : (tensor<2x4xf32>, tensor<f32>) -> tensor<2xf32>
+    %r_mean = stablehlo.divide %r_sum, %n : tensor<2xf32>
+    %r_ve = stablehlo.add %r_mean, %eps : tensor<2xf32>
+    %r_inv = stablehlo.rsqrt %r_ve : tensor<2xf32>
+    %r_b = stablehlo.broadcast_in_dim %r_inv, dims = [0]
+      : (tensor<2xf32>) -> tensor<2x4xf32>
+    %r_norm = stablehlo.multiply %xr, %r_b : tensor<2x4xf32>
+    %r_out = stablehlo.multiply %r_norm, %wr : tensor<2x4xf32>
+
+    // LayerNorm
+    %l_sum = stablehlo.reduce(%xl init: %z)
+      applies stablehlo.add across dimensions = [1]
+      : (tensor<2x4xf32>, tensor<f32>) -> tensor<2xf32>
+    %l_mean = stablehlo.divide %l_sum, %n : tensor<2xf32>
+    %l_mb = stablehlo.broadcast_in_dim %l_mean, dims = [0]
+      : (tensor<2xf32>) -> tensor<2x4xf32>
+    %l_xc = stablehlo.subtract %xl, %l_mb : tensor<2x4xf32>
+    %l_sq = stablehlo.multiply %l_xc, %l_xc : tensor<2x4xf32>
+    %l_vsum = stablehlo.reduce(%l_sq init: %z)
+      applies stablehlo.add across dimensions = [1]
+      : (tensor<2x4xf32>, tensor<f32>) -> tensor<2xf32>
+    %l_var = stablehlo.divide %l_vsum, %n : tensor<2xf32>
+    %l_ve = stablehlo.add %l_var, %eps : tensor<2xf32>
+    %l_inv = stablehlo.rsqrt %l_ve : tensor<2xf32>
+    %l_ib = stablehlo.broadcast_in_dim %l_inv, dims = [0]
+      : (tensor<2xf32>) -> tensor<2x4xf32>
+    %l_norm = stablehlo.multiply %l_xc, %l_ib : tensor<2x4xf32>
+    %l_scaled = stablehlo.multiply %l_norm, %gl : tensor<2x4xf32>
+    %l_out = stablehlo.add %l_scaled, %bl : tensor<2x4xf32>
+
+    // Softmax
+    %s_e = stablehlo.exponential %xs : tensor<2x4xf32>
+    %s_sum = stablehlo.reduce(%s_e init: %z)
+      applies stablehlo.add across dimensions = [1]
+      : (tensor<2x4xf32>, tensor<f32>) -> tensor<2xf32>
+    %s_sb = stablehlo.broadcast_in_dim %s_sum, dims = [0]
+      : (tensor<2xf32>) -> tensor<2x4xf32>
+    %s_out = stablehlo.divide %s_e, %s_sb : tensor<2x4xf32>
+
+    // LogSoftmax
+    %g_e = stablehlo.exponential %xlog : tensor<2x4xf32>
+    %g_sum = stablehlo.reduce(%g_e init: %z)
+      applies stablehlo.add across dimensions = [1]
+      : (tensor<2x4xf32>, tensor<f32>) -> tensor<2xf32>
+    %g_sb = stablehlo.broadcast_in_dim %g_sum, dims = [0]
+      : (tensor<2xf32>) -> tensor<2x4xf32>
+    %g_sm = stablehlo.divide %g_e, %g_sb : tensor<2x4xf32>
+    %g_out = stablehlo.log %g_sm : tensor<2x4xf32>
+
+    %t0 = stablehlo.add %r_out, %l_out : tensor<2x4xf32>
+    %t1 = stablehlo.add %s_out, %g_out : tensor<2x4xf32>
+    %out = stablehlo.add %t0, %t1 : tensor<2x4xf32>
+    func.return %out : tensor<2x4xf32>
+  }
+}
+"#;
+    let mut module = parse_mlir(mlir).unwrap();
+    let res = castforge::passes::FuseNormPass::default()
+        .run(&mut module)
+        .unwrap();
+    assert!(res.changed);
+    module.verify().unwrap();
+
+    let printed = print_mlir(&module);
+    for expected in [
+        "castforge.fused_rmsnorm",
+        "castforge.fused_layernorm",
+        "castforge.fused_softmax",
+        "castforge.fused_log_softmax",
+    ] {
+        assert!(
+            printed.contains(expected),
+            "missing {expected} after FuseNormPass::default():\n{printed}"
+        );
+    }
+}

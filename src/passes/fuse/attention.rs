@@ -142,20 +142,32 @@ impl Pass for FuseAttentionPass {
             let mut donor_kv: Option<(ValueId, ValueId)> = None;
             let mut attn_idx = 0usize;
 
+            let need_post_attrs = has_rope_scaling
+                || self.logit_softcap.is_some()
+                || self.qk_norm
+                || do_kv_cache
+                || kv_dt_low.is_some()
+                || do_window
+                || do_kv_share
+                || do_ssm;
+
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
 
-                if do_sdpa {
-                    if try_fuse_softmax_at_op(module, op_id, &op) {
-                        continue;
-                    }
-                    if let Some(StableHloOp::DotGeneral {
-                        lhs: probs_val,
-                        rhs: v_val,
-                        ..
-                    }) = StableHloOp::from_op(&op)
+                if do_sdpa && op.name.dialect == "stablehlo" {
+                    if op.name.name == "divide" {
+                        let op_owned = op.clone();
+                        if try_fuse_softmax_at_op(module, op_id, &op_owned) {
+                            continue;
+                        }
+                    } else if op.name.name == "dot_general"
+                        && let Some(StableHloOp::DotGeneral {
+                            lhs: probs_val,
+                            rhs: v_val,
+                            ..
+                        }) = StableHloOp::from_op(op)
                         && let Some(AttentionMatch {
                             q,
                             k: k_in,
@@ -195,6 +207,10 @@ impl Pass for FuseAttentionPass {
                         op_mut.attributes = attrs;
                         created += 1;
                     }
+                }
+
+                if !need_post_attrs {
+                    continue;
                 }
 
                 // Single-traversal post-fusion serving & hardware attribute lowering on `op_id`

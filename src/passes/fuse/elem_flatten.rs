@@ -53,10 +53,10 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
         let orig_ops = module.blocks[block_id].ops.clone();
 
         for &op_id in &orig_ops {
-            let Some(op) = module.ops.get(op_id).cloned() else {
+            let Some(op) = module.ops.get(op_id) else {
                 continue;
             };
-            if !is_flattenable_elemwise_op(&op) {
+            if !is_flattenable_elemwise_op(op) {
                 continue;
             }
             let res_val = op.results[0];
@@ -83,9 +83,11 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
             if !all_same_vol {
                 continue;
             }
+            let orig_operands = op.operands.clone();
+            let op_location = op.location.clone();
 
             let mut new_operands: SmallVec<[ValueId; 4]> = SmallVec::new();
-            for &opnd in &op.operands {
+            for &opnd in &orig_operands {
                 let opnd_dt = module.values[opnd]
                     .ty
                     .as_tensor()
@@ -105,7 +107,7 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
                         IndexMap::new(),
                         Vec::new(),
                         true,
-                        op.location.clone(),
+                        op_location.clone(),
                     );
                     new_operands.push(module.ops[r_op].results[0]);
                 }
@@ -127,7 +129,7 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
                 IndexMap::new(),
                 Vec::new(),
                 true,
-                op.location,
+                op_location,
             );
             let restored_val = module.ops[exit_r_op].results[0];
 
@@ -153,7 +155,7 @@ fn fold_adjacent_reshapes(module: &mut Module, block_id: crate::ir::BlockId) {
         let mut changed = false;
         let cur_ops = module.blocks[block_id].ops.clone();
         for &r_id in &cur_ops {
-            let Some(r_op) = module.ops.get(r_id).cloned() else {
+            let Some(r_op) = module.ops.get(r_id) else {
                 continue;
             };
             if !r_op.is_op("stablehlo", "reshape") || r_op.operands.len() != 1 {
@@ -162,7 +164,7 @@ fn fold_adjacent_reshapes(module: &mut Module, block_id: crate::ir::BlockId) {
             let inp = r_op.operands[0];
             let out = r_op.results[0];
             if let ValueDef::OpResult { op: prev_id, .. } = module.values[inp].def
-                && let Some(prev_op) = module.ops.get(prev_id).cloned()
+                && let Some(prev_op) = module.ops.get(prev_id)
                 && prev_op.is_op("stablehlo", "reshape")
                 && prev_op.operands.len() == 1
             {
@@ -211,7 +213,7 @@ where
             let ops = module.blocks[block_id].ops.clone();
 
             for &cons_id in &ops {
-                let Some(cons_op) = module.ops.get(cons_id).cloned() else {
+                let Some(cons_op) = module.ops.get(cons_id) else {
                     continue;
                 };
                 if cons_op.name.dialect != "stablehlo" || cons_op.results.len() != 1 {
@@ -237,13 +239,14 @@ where
                 }
 
                 let r_val = cons_op.operands[0];
+                let other_val_opt = is_binary.then(|| cons_op.operands[1]);
                 if module.use_count(r_val) != 1 {
                     continue;
                 }
                 let ValueDef::OpResult { op: resh_id, .. } = module.values[r_val].def else {
                     continue;
                 };
-                let Some(resh_op) = module.ops.get(resh_id).cloned() else {
+                let Some(resh_op) = module.ops.get(resh_id) else {
                     continue;
                 };
                 if !resh_op.is_op("stablehlo", "reshape") || resh_op.operands.len() != 1 {
@@ -266,13 +269,13 @@ where
 
                 let mut new_operands: SmallVec<[ValueId; 4]> = smallvec::smallvec![src_val];
                 let mut dead_other_resh: Option<OpId> = None;
-                if is_binary {
-                    let other_val = cons_op.operands[1];
+                let mut retype_other_const: Option<ValueId> = None;
+                if let Some(other_val) = other_val_opt {
                     let ValueDef::OpResult { op: other_def, .. } = module.values[other_val].def
                     else {
                         continue;
                     };
-                    let Some(other_op) = module.ops.get(other_def).cloned() else {
+                    let Some(other_op) = module.ops.get(other_def) else {
                         continue;
                     };
                     if other_op.is_op("stablehlo", "reshape")
@@ -286,25 +289,34 @@ where
                     } else if other_op.is_op("stablehlo", "constant")
                         && module.use_count(other_val) == 1
                     {
-                        module.values[other_val].ty = src_ty.clone();
+                        retype_other_const = Some(other_val);
                         new_operands.push(other_val);
                     } else {
                         continue;
                     }
                 }
 
+                let cons_name = cons_op.name.clone();
+                let cons_attrs = cons_op.attributes.clone();
+                let cons_loc = cons_op.location.clone();
+                let resh_attrs = resh_op.attributes.clone();
+                let resh_loc = resh_op.location.clone();
+
+                if let Some(other_val) = retype_other_const {
+                    module.values[other_val].ty = src_ty.clone();
+                }
                 module.values[r_val].ty = src_ty;
-                let merged_locs = [resh_op.location.clone(), cons_op.location.clone()];
+                let merged_locs = [resh_loc, cons_loc];
                 module.set_operands(resh_id, new_operands);
                 if let Some(elem_mut) = module.ops.get_mut(resh_id) {
-                    elem_mut.name = cons_op.name.clone();
-                    elem_mut.attributes = cons_op.attributes.clone();
+                    elem_mut.name = cons_name;
+                    elem_mut.attributes = cons_attrs;
                     stamp_fused_provenance(elem_mut, &merged_locs);
                 }
                 module.set_operands(cons_id, smallvec::smallvec![r_val]);
                 if let Some(resh_mut) = module.ops.get_mut(cons_id) {
                     resh_mut.name = OpName::new("stablehlo", "reshape");
-                    resh_mut.attributes = resh_op.attributes;
+                    resh_mut.attributes = resh_attrs;
                     stamp_fused_provenance(resh_mut, &merged_locs);
                 }
                 if let Some(dead_id) = dead_other_resh {

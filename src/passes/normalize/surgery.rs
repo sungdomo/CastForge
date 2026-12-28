@@ -390,7 +390,7 @@ impl Pass for ParameterizeConstantsPass {
         let mut hoisted = 0usize;
 
         for op_id in ops {
-            let Some(op) = module.ops.get(op_id).cloned() else {
+            let Some(op) = module.ops.get(op_id) else {
                 continue;
             };
             if !op.is_op("stablehlo", "constant") || op.results.is_empty() {

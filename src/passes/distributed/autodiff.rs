@@ -66,7 +66,7 @@ impl Pass for AutodiffPass {
                 if op_id == ret_op_id {
                     continue;
                 }
-                let Some(op) = builder.module.ops.get(op_id).cloned() else {
+                let Some(op) = builder.module.ops.get(op_id) else {
                     continue;
                 };
                 let Some(&out_val) = op.results.first() else {
@@ -75,11 +75,11 @@ impl Pass for AutodiffPass {
                 let Some(&dy) = builder.grads.get(&out_val) else {
                     continue;
                 };
-                let out_ty = builder.module.values[out_val].ty.clone();
-
-                let Some(hlo) = StableHloOp::from_op(&op) else {
+                let is_max_op = op.name.name == "maximum";
+                let Some(hlo) = StableHloOp::from_op(op) else {
                     continue;
                 };
+                let out_ty = builder.module.values[out_val].ty.clone();
 
                 match hlo {
                     StableHloOp::Add { lhs, rhs, .. } => {
@@ -162,7 +162,7 @@ impl Pass for AutodiffPass {
                     }
                     StableHloOp::Maximum { lhs, rhs, .. }
                     | StableHloOp::Minimum { lhs, rhs, .. } => {
-                        let is_max = op.name.name == "maximum";
+                        let is_max = is_max_op;
                         let pred_dims = out_ty
                             .as_tensor()
                             .map(|t| t.shape.clone())

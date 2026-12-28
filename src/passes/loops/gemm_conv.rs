@@ -39,14 +39,15 @@ impl Pass for PadForTilingPass {
             let ops = module.blocks[block_id].ops.clone();
 
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if !op.is_op("stablehlo", "dot_general") || op.operands.len() < 2 {
                     continue;
                 }
-                let lhs_ty = module.values[op.operands[0]].ty.as_tensor().cloned();
-                let rhs_ty = module.values[op.operands[1]].ty.as_tensor().cloned();
+                let (lhs_id, rhs_id) = (op.operands[0], op.operands[1]);
+                let lhs_ty = module.values[lhs_id].ty.as_tensor().cloned();
+                let rhs_ty = module.values[rhs_id].ty.as_tensor().cloned();
                 let (Some(lt), Some(rt)) = (lhs_ty, rhs_ty) else {
                     continue;
                 };
@@ -116,7 +117,7 @@ impl Pass for SplitLargeGemmPass {
             let ops = module.blocks[block_id].ops.clone();
 
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if !op.is_op("stablehlo", "dot_general")
@@ -145,6 +146,8 @@ impl Pass for SplitLargeGemmPass {
                 if *k != *k2 || *n <= max_n || *n < 2 {
                     continue;
                 }
+                let op_attrs = op.attributes.clone();
+                let op_loc = op.location.clone();
 
                 let n_left = *n / 2;
                 let n_right = *n - n_left;
@@ -172,7 +175,7 @@ impl Pass for SplitLargeGemmPass {
                     sl_l_attrs,
                     Vec::new(),
                     true,
-                    op.location.clone(),
+                    op_loc.clone(),
                 );
                 let w_l_val = module.ops[sl_l_op].results[0];
 
@@ -198,7 +201,7 @@ impl Pass for SplitLargeGemmPass {
                     sl_r_attrs,
                     Vec::new(),
                     true,
-                    op.location.clone(),
+                    op_loc.clone(),
                 );
                 let w_r_val = module.ops[sl_r_op].results[0];
 
@@ -211,10 +214,10 @@ impl Pass for SplitLargeGemmPass {
                     OpName::new("stablehlo", "dot_general"),
                     smallvec![lhs_id, w_l_val],
                     vec![(Some("gemm_l".to_string()), out_l_ty)],
-                    op.attributes.clone(),
+                    op_attrs.clone(),
                     Vec::new(),
                     true,
-                    op.location.clone(),
+                    op_loc.clone(),
                 );
                 let dot_l_val = module.ops[dot_l_op].results[0];
 
@@ -227,10 +230,10 @@ impl Pass for SplitLargeGemmPass {
                     OpName::new("stablehlo", "dot_general"),
                     smallvec![lhs_id, w_r_val],
                     vec![(Some("gemm_r".to_string()), out_r_ty)],
-                    op.attributes.clone(),
+                    op_attrs,
                     Vec::new(),
                     true,
-                    op.location.clone(),
+                    op_loc.clone(),
                 );
                 let dot_r_val = module.ops[dot_r_op].results[0];
 
@@ -245,7 +248,7 @@ impl Pass for SplitLargeGemmPass {
                     cat_attrs,
                     Vec::new(),
                     true,
-                    op.location,
+                    op_loc,
                 );
                 let cat_val = module.ops[cat_op].results[0];
 
@@ -291,10 +294,10 @@ impl Pass for LowerConvToGemmPass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
-                let Some(StableHloOp::Convolution { lhs, rhs, result }) = StableHloOp::from_op(&op)
+                let Some(StableHloOp::Convolution { lhs, rhs, result }) = StableHloOp::from_op(op)
                 else {
                     continue;
                 };

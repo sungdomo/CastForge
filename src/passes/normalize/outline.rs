@@ -177,17 +177,21 @@ impl Pass for OutlineKernelsPass {
         let mod_body = module.body_block();
 
         for op_id in ops {
-            let Some(op) = module.ops.get(op_id).cloned() else {
+            let Some(op_ref) = module.ops.get(op_id) else {
                 continue;
             };
             let is_match = match mode_lc.as_str() {
-                "gemm" | "dot" => op.is_op("stablehlo", "dot_general"),
-                "composite" | "composites" => op.is_op("stablehlo", "composite"),
-                _ => op.is_op("stablehlo", "dot_general") || op.is_op("stablehlo", "composite"),
+                "gemm" | "dot" => op_ref.is_op("stablehlo", "dot_general"),
+                "composite" | "composites" => op_ref.is_op("stablehlo", "composite"),
+                _ => {
+                    op_ref.is_op("stablehlo", "dot_general")
+                        || op_ref.is_op("stablehlo", "composite")
+                }
             };
-            if !is_match || op.results.is_empty() {
+            if !is_match || op_ref.results.is_empty() {
                 continue;
             }
+            let op = op_ref.clone();
 
             let kernel_sym = format!("outlined_kernel_{outlined_count}");
             outlined_count += 1;
@@ -717,22 +721,23 @@ impl Pass for UnrollCallsPass {
             let ops = module.blocks[block_id].ops.clone();
 
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op_ref) = module.ops.get(op_id) else {
                     continue;
                 };
-                if !op.is_op("func", "call")
-                    || op.operands.is_empty()
-                    || op.results.len() != 1
-                    || op.attributes.contains_key("unroll_step")
-                    || op.attributes.contains_key("castforge.unrolled")
+                if !op_ref.is_op("func", "call")
+                    || op_ref.operands.is_empty()
+                    || op_ref.results.len() != 1
+                    || op_ref.attributes.contains_key("unroll_step")
+                    || op_ref.attributes.contains_key("castforge.unrolled")
                 {
                     continue;
                 }
-                let orig_res = op.results[0];
+                let orig_res = op_ref.results[0];
                 let res_ty = module.values[orig_res].ty.clone();
-                if module.values[op.operands[0]].ty != res_ty {
+                if module.values[op_ref.operands[0]].ty != res_ty {
                     continue;
                 }
+                let op = op_ref.clone();
 
                 module.ops[op_id]
                     .attributes

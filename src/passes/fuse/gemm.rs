@@ -49,15 +49,27 @@ impl Pass for FuseGemmPass {
             "horizontal" => Ok(FuseHorizontalDotPass.run(module)?.with_name(self.name())),
             "dequant" => Ok(FuseDequantMatmulPass.run(module)?.with_name(self.name())),
             "epilogue" => Ok(FuseMatmulEpiloguePass.run(module)?.with_name(self.name())),
-            _ => PassResult::run_sequence(
-                self.name(),
-                module,
-                &mut [
-                    &mut FuseHorizontalDotPass,
-                    &mut FuseDequantMatmulPass,
-                    &mut FuseMatmulEpiloguePass,
-                ],
-            ),
+            _ => {
+                let (created, modified, mut removed) = fuse_gemm_single_traversal(
+                    module,
+                    GemmFusionOptions {
+                        do_horiz: true,
+                        do_deq: true,
+                        do_epi: true,
+                    },
+                )?;
+                if created > 0 || modified > 0 || removed > 0 {
+                    let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
+                    removed += dce_res.ops_removed;
+                }
+                Ok(PassResult {
+                    pass_name: self.name().to_string(),
+                    changed: created > 0 || modified > 0 || removed > 0,
+                    ops_removed: removed,
+                    ops_modified: modified,
+                    ops_created: created,
+                })
+            }
         }
     }
 }
@@ -195,36 +207,49 @@ pub(crate) fn fuse_gemm_single_traversal(
     for block_id in blocks {
         let ops = module.block_ops(block_id);
         let mut groups: IndexMap<(ValueId, usize, usize), Vec<DotCandidate>> = IndexMap::new();
+        let mut epi_ops: Vec<OpId> = Vec::new();
+        let mut deq_ops: Vec<OpId> = Vec::new();
 
         for &op_id in &ops {
-            let Some(op) = module.ops.get(op_id).cloned() else {
+            let Some(op) = module.ops.get(op_id) else {
                 continue;
             };
+            if op.name.dialect != "stablehlo" {
+                continue;
+            }
 
             // 1. Collect horizontal constant-weight 2D dot_general candidates during the walk.
             if opts.do_horiz
-                && let Some(cand_entry) = try_collect_horizontal_candidate(module, &op)
+                && op.name.name == "dot_general"
+                && let Some(cand_entry) = try_collect_horizontal_candidate(module, op)
             {
                 let (key, cand) = cand_entry;
                 groups.entry(key).or_default().push(cand);
             }
 
-            // 2. Top-down GEMM epilogue fusion (`bias`, activations, and chained `*_residual`).
-            if opts.do_epi {
-                let (epi_c, epi_r) = try_fuse_epilogue_at_op(module, block_id, op_id, &op);
-                created += epi_c;
-                removed += epi_r;
+            // 2. Collect top-down GEMM epilogue candidates (`bias`, activations, `*_residual`).
+            if opts.do_epi
+                && matches!(
+                    op.name.name.as_str(),
+                    "divide" | "multiply" | "maximum" | "tanh" | "add"
+                )
+            {
+                epi_ops.push(op_id);
             }
 
-            // 3. On-the-fly weight dequantization (`uniform_dequantize` -> `fused_qmatmul`).
+            // 3. Collect on-the-fly weight dequantization candidates.
             if opts.do_deq
-                && let Some(cur_op) = module.ops.get(op_id).cloned()
+                && (op.name.name == "dot_general"
+                    || (op.name.name == "composite"
+                        && op.attributes.get("name").and_then(|a| a.as_str())
+                            == Some("castforge.fused_matmul_epilogue")))
             {
-                created += try_fuse_dequant_at_op(module, op_id, &cur_op);
+                deq_ops.push(op_id);
             }
         }
 
-        // Emit horizontal concat for any `(lhs, m, k)` group with >= 2 live dot_general candidates.
+        // Apply horizontal concat first so parallel projections sharing an LHS are fused
+        // before epilogue fusion can consume one of the individual dot_general ops.
         if opts.do_horiz {
             for ((lhs_val, m, k), cands) in groups {
                 let live_cands: Vec<DotCandidate> = cands
@@ -243,6 +268,37 @@ pub(crate) fn fuse_gemm_single_traversal(
                     emit_horizontal_dot_group(module, block_id, lhs_val, m, k, &live_cands);
                 created += hc;
                 modified += hm;
+            }
+        }
+
+        // Apply top-down GEMM epilogue fusion on the collected candidate ops.
+        if opts.do_epi {
+            for op_id in epi_ops {
+                let Some(op) = module.ops.get(op_id) else {
+                    continue;
+                };
+                let op_owned = op.clone();
+                let (epi_c, epi_r) = try_fuse_epilogue_at_op(module, block_id, op_id, &op_owned);
+                created += epi_c;
+                removed += epi_r;
+                if (epi_c > 0 || epi_r > 0) && opts.do_deq {
+                    deq_ops.push(op_id);
+                }
+            }
+        }
+
+        // Apply on-the-fly weight dequantization (`uniform_dequantize` -> `fused_qmatmul`).
+        if opts.do_deq {
+            for op_id in deq_ops {
+                if let Some(cur_op) = module.ops.get(op_id)
+                    && (cur_op.is_op("stablehlo", "dot_general")
+                        || (cur_op.is_op("stablehlo", "composite")
+                            && cur_op.attributes.get("name").and_then(|a| a.as_str())
+                                == Some("castforge.fused_matmul_epilogue")))
+                {
+                    let cur_op_owned = cur_op.clone();
+                    created += try_fuse_dequant_at_op(module, op_id, &cur_op_owned);
+                }
             }
         }
     }

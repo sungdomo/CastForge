@@ -208,7 +208,7 @@ fn run_smoothquant(
         let mut block_inserted = 0usize;
 
         for &op_id in &ops {
-            let Some(op) = module.ops.get(op_id).cloned() else {
+            let Some(op) = module.ops.get(op_id) else {
                 continue;
             };
             if !op.is_op("stablehlo", "constant")
@@ -282,6 +282,7 @@ fn run_smoothquant(
                 };
             }
 
+            let op_loc = op.location.clone();
             if can_scale_act {
                 let inv_s = 1.0_f32 / smooth_scale;
                 for (dot_pos, dot_id, act_id) in dot_consumers {
@@ -309,7 +310,7 @@ fn run_smoothquant(
                         c_attrs,
                         Vec::new(),
                         true,
-                        op.location.clone(),
+                        op_loc.clone(),
                     );
                     let c_val = module.ops[c_op].results[0];
                     let mul_op = module.add_operation(
@@ -320,7 +321,7 @@ fn run_smoothquant(
                         IndexMap::new(),
                         Vec::new(),
                         true,
-                        op.location.clone(),
+                        op_loc.clone(),
                     );
                     let scaled_act = module.ops[mul_op].results[0];
                     insert_before[dot_pos].push(c_op);
@@ -574,10 +575,22 @@ impl Pass for QuantizeGroupwisePass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
-                if !op.is_op("stablehlo", "constant") || op.results.is_empty() {
+                let scheme_str = if self.awq_salient {
+                    "awq_groupwise"
+                } else {
+                    "gptq_groupwise"
+                };
+                if !op.is_op("stablehlo", "constant")
+                    || op.results.is_empty()
+                    || op
+                        .attributes
+                        .get("castforge.quant_scheme")
+                        .and_then(|a| a.as_str())
+                        == Some(scheme_str)
+                {
                     continue;
                 }
                 let res_id = op.results[0];
@@ -640,19 +653,6 @@ impl Pass for QuantizeGroupwisePass {
                     }
                 }
 
-                let scheme_str = if self.awq_salient {
-                    "awq_groupwise"
-                } else {
-                    "gptq_groupwise"
-                };
-                if op
-                    .attributes
-                    .get("castforge.quant_scheme")
-                    .and_then(|a| a.as_str())
-                    == Some(scheme_str)
-                {
-                    continue;
-                }
                 let ssa = module.values[res_id].ssa_name.clone();
                 let new_val = module.tensor_store.update_f32_constant(
                     ssa.as_deref(),
@@ -759,7 +759,7 @@ impl Pass for QuantizeFp8Pass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if !op.is_op("stablehlo", "constant")

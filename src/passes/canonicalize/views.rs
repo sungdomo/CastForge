@@ -507,10 +507,10 @@ fn try_sink_transpose_through_elementwise(
     {
         return false;
     }
-    let Some(prod_op) = module.ops.get(prod_op_id).cloned() else {
+    let Some(prod_op) = module.ops.get(prod_op_id) else {
         return false;
     };
-    let Some(prod_hlo) = StableHloOp::from_op(&prod_op) else {
+    let Some(prod_hlo) = StableHloOp::from_op(prod_op) else {
         return false;
     };
 
@@ -521,6 +521,9 @@ fn try_sink_transpose_through_elementwise(
         | StableHloOp::Tanh { operand: x, .. }
         | StableHloOp::Rsqrt { operand: x, .. }
         | StableHloOp::Convert { operand: x, .. } => {
+            let prod_name = prod_op.name.clone();
+            let prod_attrs = prod_op.attributes.clone();
+            let prod_custom_syntax = prod_op.custom_syntax;
             let sunk_ty = match (module.values[x].ty.as_tensor(), trans_ty.as_tensor()) {
                 (Some(in_t), Some(out_t)) => crate::ir::Type::Tensor(crate::ir::TensorType {
                     shape: out_t.shape.clone(),
@@ -534,9 +537,9 @@ fn try_sink_transpose_through_elementwise(
             );
             module.set_operands(op_id, SmallVec::from_slice(&[tx]));
             let op_mut = &mut module.ops[op_id];
-            op_mut.name = prod_op.name;
-            op_mut.attributes = prod_op.attributes;
-            op_mut.custom_syntax = prod_op.custom_syntax;
+            op_mut.name = prod_name;
+            op_mut.attributes = prod_attrs;
+            op_mut.custom_syntax = prod_custom_syntax;
             dead_ops.insert(prod_op_id);
             *modified += 1;
             *removed += 1;
@@ -548,6 +551,9 @@ fn try_sink_transpose_through_elementwise(
         | StableHloOp::Divide { lhs, rhs, .. }
         | StableHloOp::Maximum { lhs, rhs, .. }
         | StableHloOp::Minimum { lhs, rhs, .. } => {
+            let prod_name = prod_op.name.clone();
+            let prod_attrs = prod_op.attributes.clone();
+            let prod_custom_syntax = prod_op.custom_syntax;
             let tlhs = insert_folded_transpose_before(
                 module,
                 block_id,
@@ -568,9 +574,9 @@ fn try_sink_transpose_through_elementwise(
             };
             module.set_operands(op_id, SmallVec::from_slice(&[tlhs, trhs]));
             let op_mut = &mut module.ops[op_id];
-            op_mut.name = prod_op.name;
-            op_mut.attributes = prod_op.attributes;
-            op_mut.custom_syntax = prod_op.custom_syntax;
+            op_mut.name = prod_name;
+            op_mut.attributes = prod_attrs;
+            op_mut.custom_syntax = prod_custom_syntax;
             dead_ops.insert(prod_op_id);
             *modified += 1;
             *removed += 1;

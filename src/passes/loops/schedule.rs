@@ -314,11 +314,11 @@ impl Pass for TileLoopsPass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 let is_gemm = matches!(
-                    StableHloOp::from_op(&op),
+                    StableHloOp::from_op(op),
                     Some(StableHloOp::DotGeneral { .. } | StableHloOp::Convolution { .. })
                 );
                 if !is_gemm {
@@ -405,14 +405,14 @@ impl Pass for PermuteLoopsPass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if op.is_op("func", "return") || op.is_op("stablehlo", "constant") {
                     continue;
                 }
                 let is_gemm = matches!(
-                    StableHloOp::from_op(&op),
+                    StableHloOp::from_op(op),
                     Some(StableHloOp::DotGeneral { .. })
                 );
                 let attrs = &mut module.ops[op_id].attributes;
@@ -483,11 +483,11 @@ impl Pass for UnrollLoopsPass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 let is_target = matches!(
-                    StableHloOp::from_op(&op),
+                    StableHloOp::from_op(op),
                     Some(StableHloOp::DotGeneral { .. } | StableHloOp::Reduce { .. })
                 );
                 if !is_target {
@@ -569,7 +569,7 @@ impl Pass for VectorizeLoopsPass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if op.is_op("func", "return") || op.is_op("stablehlo", "constant") {

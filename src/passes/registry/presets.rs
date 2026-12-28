@@ -2,12 +2,11 @@
 
 use crate::ir::Module;
 use crate::passes::{
-    CanonicalizePass, CsePass, DeadCodeEliminationPass, FlattenElementwisePass, FoldViewsPass,
-    FoldWeightsPass, FuseActivationsPass, FuseAddMaxPass, FuseAttentionPass, FuseGemmPass,
-    FuseNormPass, FuseReshapeEpiloguePass, FuseSoftmaxPass, InjectKvCachePass, InlineCallsPass,
-    LowerPagedAttentionPass, MergeWeightsPass, OptimizeMemoryPass, Pass, PassResult,
-    PromoteNarrowAccumulatorsPass, ShardDistributedPass, SimplifyAlgebraicPass, SinkTransposesPass,
-    SpecializeShapesPass, TopologicalSortPass,
+    CanonicalizePass, FlattenElementwisePass, FoldWeightsPass, FuseActivationsPass, FuseAddMaxPass,
+    FuseAttentionPass, FuseGemmPass, FuseNormPass, FuseReshapeEpiloguePass, InjectKvCachePass,
+    InlineCallsPass, LowerPagedAttentionPass, MergeWeightsPass, OptimizeMemoryPass, Pass,
+    PassResult, PromoteNarrowAccumulatorsPass, ShardDistributedPass, SimplifyAlgebraicPass,
+    SinkTransposesPass, SpecializeShapesPass, TopologicalSortPass,
 };
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -41,11 +40,7 @@ impl Pass for OptO1Pass {
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let steps = [
             InlineCallsPass.run(module)?,
-            SimplifyAlgebraicPass::default().run(module)?,
-            CsePass::default().run(module)?,
-            FoldViewsPass::default().run(module)?,
             CanonicalizePass::default().run(module)?,
-            DeadCodeEliminationPass::default().run(module)?,
             TopologicalSortPass::default().run(module)?,
         ];
         Ok(PassResult::aggregate(self.name(), &steps))
@@ -87,7 +82,6 @@ impl Pass for OptO2Pass {
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let steps = [
             OptO1Pass.run(module)?,
-            FoldViewsPass::default().run(module)?,
             MergeWeightsPass {
                 method: "lora".to_string(),
                 alpha: 1.0,
@@ -106,16 +100,6 @@ impl Pass for OptO2Pass {
             }
             .run(module)?,
             FuseActivationsPass {
-                kind: "swiglu".to_string(),
-                ..Default::default()
-            }
-            .run(module)?,
-            FuseActivationsPass {
-                kind: "gelu".to_string(),
-                ..Default::default()
-            }
-            .run(module)?,
-            FuseActivationsPass {
                 kind: "gated_mlp".to_string(),
                 ..Default::default()
             }
@@ -125,11 +109,9 @@ impl Pass for OptO2Pass {
                 ..Default::default()
             }
             .run(module)?,
-            FuseSoftmaxPass::default().run(module)?,
             FuseGemmPass::default().run(module)?,
             FuseAddMaxPass.run(module)?,
             CanonicalizePass::default().run(module)?,
-            DeadCodeEliminationPass::default().run(module)?,
         ];
         Ok(PassResult::aggregate(self.name(), &steps))
     }

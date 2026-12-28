@@ -184,13 +184,19 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
             let op_ids = module.blocks[block_id].ops.clone();
 
             for &op_id in &op_ids {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if op.results.len() != 1 {
                     continue;
                 }
                 let orig_res_val = op.results[0];
+                let is_unary = is_sinkable_unary_elementwise(op);
+                let is_binary = !is_unary && is_sinkable_binary_elementwise(op);
+                let is_broadcast = !is_unary && !is_binary && is_sinkable_broadcast_op(op);
+                if !is_unary && !is_binary && !is_broadcast {
+                    continue;
+                }
                 let Some(orig_res_tt) = module
                     .values
                     .get(orig_res_val)
@@ -200,15 +206,15 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                     continue;
                 };
 
-                if is_sinkable_unary_elementwise(&op) {
+                if is_unary {
                     let trans_val = op.operands[0];
                     if module.use_count(trans_val) != 1 {
                         continue;
                     }
-                    let Some(trans_op) = def_op_of(module, trans_val).cloned() else {
+                    let Some(trans_op) = def_op_of(module, trans_val) else {
                         continue;
                     };
-                    if extract_transpose_perm(&trans_op).is_none() {
+                    if extract_transpose_perm(trans_op).is_none() {
                         continue;
                     }
                     if trans_op.attributes.get("castforge.device")
@@ -216,6 +222,7 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                     {
                         continue;
                     }
+                    let trans_op_id = trans_op.id;
                     let raw_in = trans_op.operands[0];
                     let Some(raw_in_tt) = module
                         .values
@@ -243,7 +250,7 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                         module,
                         block_id,
                         op_id,
-                        trans_op.id,
+                        trans_op_id,
                         trans_val,
                         raw_in,
                         inter_val,
@@ -254,7 +261,7 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                     break;
                 }
 
-                if is_sinkable_binary_elementwise(&op) {
+                if is_binary {
                     let lhs_val = op.operands[0];
                     let rhs_val = op.operands[1];
                     if lhs_val == rhs_val
@@ -263,16 +270,14 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                     {
                         continue;
                     }
-                    let (Some(t1_op), Some(t2_op)) = (
-                        def_op_of(module, lhs_val).cloned(),
-                        def_op_of(module, rhs_val).cloned(),
-                    ) else {
+                    let (Some(t1_op), Some(t2_op)) =
+                        (def_op_of(module, lhs_val), def_op_of(module, rhs_val))
+                    else {
                         continue;
                     };
-                    let (Some(perm1), Some(perm2)) = (
-                        extract_transpose_perm(&t1_op),
-                        extract_transpose_perm(&t2_op),
-                    ) else {
+                    let (Some(perm1), Some(perm2)) =
+                        (extract_transpose_perm(t1_op), extract_transpose_perm(t2_op))
+                    else {
                         continue;
                     };
                     if perm1 != perm2 {
@@ -284,8 +289,11 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                     {
                         continue;
                     }
+                    let t1_id = t1_op.id;
                     let in1 = t1_op.operands[0];
                     let in2 = t2_op.operands[0];
+                    let t2_id = t2_op.id;
+                    let locs = vec![t1_op.location.clone(), t2_op.location.clone()];
                     let (Some(in1_tt), Some(in2_tt)) = (
                         module
                             .values
@@ -322,27 +330,26 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                     if let Some(b_mut) = module.ops.get_mut(op_id) {
                         b_mut.results[0] = inter_val;
                     }
-                    let locs = vec![t1_op.location.clone(), t2_op.location.clone()];
-                    module.set_operand(t1_op.id, 0, inter_val);
-                    if let Some(t1_mut) = module.ops.get_mut(t1_op.id) {
+                    module.set_operand(t1_id, 0, inter_val);
+                    if let Some(t1_mut) = module.ops.get_mut(t1_id) {
                         t1_mut.results[0] = orig_res_val;
                         stamp_fused_provenance(t1_mut, &locs);
                     }
                     if let Some(v_mut) = module.values.get_mut(orig_res_val) {
                         v_mut.def = ValueDef::OpResult {
-                            op: t1_op.id,
+                            op: t1_id,
                             index: 0,
                         };
                     }
                     module.values.remove(lhs_val);
-                    module.remove_op(block_id, t2_op.id);
-                    move_op_after(module, block_id, t1_op.id, op_id);
+                    module.remove_op(block_id, t2_id);
+                    move_op_after(module, block_id, t1_id, op_id);
                     sunk_count += 1;
                     changed_in_pass = true;
                     break;
                 }
 
-                if is_sinkable_broadcast_op(&op) {
+                if is_broadcast {
                     let trans_val = op.operands[0];
                     if module.use_count(trans_val) != 1 {
                         continue;
@@ -371,7 +378,7 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
                         continue;
                     }
                     let extra_dims = orig_res_tt.shape.len() - trans_tt.shape.len();
-                    if let Some(bcast_dims) = extract_int_list_attr(&op, "broadcast_dimensions") {
+                    if let Some(bcast_dims) = extract_int_list_attr(op, "broadcast_dimensions") {
                         let expected: Vec<i64> =
                             (extra_dims as i64..orig_res_tt.shape.len() as i64).collect();
                         if bcast_dims != expected {

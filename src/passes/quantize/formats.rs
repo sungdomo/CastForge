@@ -46,14 +46,14 @@ impl Pass for CalibrateQuantizePass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if op.attributes.contains_key("quant_mode") {
                     continue;
                 }
                 let is_target = matches!(
-                    StableHloOp::from_op(&op),
+                    StableHloOp::from_op(op),
                     Some(StableHloOp::DotGeneral { .. } | StableHloOp::Convolution { .. })
                 );
                 if !is_target || op.operands.len() < 2 {
@@ -250,7 +250,7 @@ impl Pass for RotateHadamardPass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if !op.is_op("stablehlo", "constant")
@@ -332,6 +332,7 @@ impl Pass for RotateHadamardPass {
                 let Some(val_attr) = op.attributes.get("value").cloned() else {
                     continue;
                 };
+                let op_loc = op.location.clone();
                 let Some(mut w_data) = module.tensor_store.resolve_f32_attr(&val_attr, k * n)
                 else {
                     continue;
@@ -419,7 +420,7 @@ impl Pass for RotateHadamardPass {
                     h_attrs,
                     Vec::new(),
                     true,
-                    op.location,
+                    op_loc,
                 );
                 let h_val = module.ops[h_const_id].results[0];
                 module.move_op_after(block_id, h_const_id, op_id);
@@ -561,7 +562,7 @@ pub(super) fn run_fp4_quantize(
     for block_id in blocks {
         let ops = module.block_ops(block_id);
         for op_id in ops {
-            let Some(op) = module.ops.get(op_id).cloned() else {
+            let Some(op) = module.ops.get(op_id) else {
                 continue;
             };
             if !op.is_op("stablehlo", "constant")
@@ -687,21 +688,21 @@ impl Pass for LowerMixedPrecisionPass {
         for block_id in blocks {
             let ops = module.block_ops(block_id);
             for op_id in ops {
-                let Some(op) = module.ops.get(op_id).cloned() else {
+                let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 if op.attributes.contains_key("compute_precision") {
                     continue;
                 }
                 let is_compute_heavy = matches!(
-                    StableHloOp::from_op(&op),
+                    StableHloOp::from_op(op),
                     Some(StableHloOp::DotGeneral { .. } | StableHloOp::Convolution { .. })
                 );
                 if !is_compute_heavy || op.operands.len() < 2 {
                     continue;
                 }
 
-                let mut new_operands = op.operands;
+                let mut new_operands = op.operands.clone();
                 for opnd_slot in new_operands.iter_mut().take(2) {
                     let orig_val = *opnd_slot;
                     let Some(t_ty) = module.values[orig_val].ty.as_tensor().cloned() else {
@@ -844,7 +845,7 @@ pub(super) fn run_qat_ste(module: &mut Module, bits: u8) -> Result<PassResult> {
     for block_id in blocks {
         let ops = module.block_ops(block_id);
         for op_id in ops {
-            let Some(op) = module.ops.get(op_id).cloned() else {
+            let Some(op) = module.ops.get(op_id) else {
                 continue;
             };
             if !op.is_op("stablehlo", "constant")
