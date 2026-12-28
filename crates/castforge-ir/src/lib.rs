@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bytecode;
 pub mod diagnostic;
 pub mod formats;
 pub mod hash;
@@ -20,6 +21,13 @@ pub mod stablehlo;
 pub mod tensor_store;
 pub mod translator;
 
+pub use bytecode::{
+    BytecodeError, BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, MAX_BYTECODE_VERSION,
+    MIN_BYTECODE_VERSION, MLIR_BYTECODE_MAGIC, MlirBytecodeParseTranslator, MlirBytecodeReader,
+    MlirBytecodeWriteTranslator, MlirBytecodeWriter, SectionId, is_mlir_bytecode,
+    parse_mlir_bytecode, parse_mlir_bytecode_with_max_tensor_store, write_mlir_bytecode,
+    write_mlir_bytecode_with_options, write_mlir_bytecode_with_report,
+};
 pub use diagnostic::{
     render_parse_error, render_parse_error_with_color, render_parse_error_with_line_offset,
     render_span_snippet, render_span_snippet_with_line_offset, should_use_color,

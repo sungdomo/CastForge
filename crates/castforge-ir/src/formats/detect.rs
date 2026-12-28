@@ -6,13 +6,15 @@ use std::path::Path;
 
 /// Detects the import format from a file or directory path.
 ///
-/// Recognizes `.gguf`, `.safetensors`, `.st`, sharded `.safetensors.index.json`,
+/// Recognizes `.mlirbc`, `.gguf`, `.safetensors`, `.st`, sharded `.safetensors.index.json`,
 /// HuggingFace `config.json` / directories, and `.onnx` / `.onnx.json` / `.json`.
 /// Returns an explicit error for unrecognized extensions.
 pub fn detect_import_format(path: impl AsRef<Path>) -> Result<&'static str> {
     let path_ref = path.as_ref();
     let lower = path_ref.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(".gguf") {
+    if lower.ends_with(".mlirbc") {
+        Ok("mlirbc")
+    } else if lower.ends_with(".gguf") {
         Ok("gguf")
     } else if lower.ends_with(".safetensors")
         || lower.ends_with(".st")
@@ -27,7 +29,7 @@ pub fn detect_import_format(path: impl AsRef<Path>) -> Result<&'static str> {
     } else {
         anyhow::bail!(
             "Unrecognized import file extension for `{}`. \
-             Supported formats: onnx (.onnx, .onnx.json, .json), \
+             Supported formats: mlirbc (.mlirbc), onnx (.onnx, .onnx.json, .json), \
              gguf (.gguf), safetensors (.safetensors, .st, .safetensors.index.json), \
              hf (directory or config.json). \
              Specify the format explicitly (e.g., `-f/--format <format>`).",
@@ -38,12 +40,14 @@ pub fn detect_import_format(path: impl AsRef<Path>) -> Result<&'static str> {
 
 /// Detects the export format from an output file path.
 ///
-/// Recognizes `.gguf`, `.safetensors`, `.st`, `.onnx` (binary protobuf), and
+/// Recognizes `.mlirbc`, `.gguf`, `.safetensors`, `.st`, `.onnx` (binary protobuf), and
 /// `.onnx.json` / `.json` (`onnx-json`). Returns an explicit error for unrecognized extensions.
 pub fn detect_export_format(path: impl AsRef<Path>) -> Result<&'static str> {
     let path_ref = path.as_ref();
     let lower = path_ref.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(".gguf") {
+    if lower.ends_with(".mlirbc") {
+        Ok("mlirbc")
+    } else if lower.ends_with(".gguf") {
         Ok("gguf")
     } else if lower.ends_with(".safetensors") || lower.ends_with(".st") {
         Ok("safetensors")
@@ -54,7 +58,7 @@ pub fn detect_export_format(path: impl AsRef<Path>) -> Result<&'static str> {
     } else {
         anyhow::bail!(
             "Unrecognized export file extension for `{}`. \
-             Supported formats: onnx (.onnx), onnx-json (.onnx.json, .json), \
+             Supported formats: mlirbc (.mlirbc), onnx (.onnx), onnx-json (.onnx.json, .json), \
              gguf (.gguf), safetensors (.safetensors, .st). \
              Specify the format explicitly (e.g., `-f/--format <format>`).",
             path_ref.display()
@@ -68,6 +72,10 @@ mod tests {
 
     #[test]
     fn test_detect_import_format_supported_and_unknown() {
+        assert_eq!(
+            detect_import_format("model.mlirbc").expect("mlirbc"),
+            "mlirbc"
+        );
         assert_eq!(detect_import_format("model.gguf").expect("gguf"), "gguf");
         assert_eq!(
             detect_import_format("weights.safetensors").expect("st"),
@@ -100,6 +108,10 @@ mod tests {
 
     #[test]
     fn test_detect_export_format_supported_and_unknown() {
+        assert_eq!(
+            detect_export_format("out.mlirbc").expect("mlirbc"),
+            "mlirbc"
+        );
         assert_eq!(detect_export_format("out.gguf").expect("gguf"), "gguf");
         assert_eq!(
             detect_export_format("out.safetensors").expect("st"),

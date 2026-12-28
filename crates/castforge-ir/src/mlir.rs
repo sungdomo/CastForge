@@ -1207,6 +1207,13 @@ impl Module {
         }
     }
 
+    pub(crate) fn attach_region_to_op(&mut self, op_id: OpId, region_id: RegionId) {
+        if let Some(op) = self.ops.get_mut(op_id) {
+            op.regions.push(region_id);
+        }
+        self.register_op_regions(&[region_id]);
+    }
+
     fn locate_op_in_block(&self, block: BlockId, op_id: OpId) -> Option<usize> {
         let blk = self.blocks.get(block)?;
         let len = blk.ops.len();

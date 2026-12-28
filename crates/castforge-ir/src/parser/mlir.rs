@@ -229,7 +229,6 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
     Ok(ty)
 }
 
-#[cfg(test)]
 pub(crate) fn parse_attribute_value(val_str: &str) -> Attribute {
     let Ok(tokens) = tokenize(val_str) else {
         return Attribute::Opaque(val_str.to_string());

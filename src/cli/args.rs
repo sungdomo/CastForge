@@ -2,11 +2,27 @@
 
 use crate::codegen::{validate_thread_count, validate_workgroup_size};
 use crate::ir::{
-    DEFAULT_MAX_INLINE_RESOURCE_BYTES, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, OnnxExternalDataMode,
-    ResourceEmitPolicy,
+    DEFAULT_MAX_INLINE_RESOURCE_BYTES, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, MAX_BYTECODE_VERSION,
+    MIN_BYTECODE_VERSION, OnnxExternalDataMode, ResourceEmitPolicy,
 };
 use clap::{ArgAction, ArgGroup, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+fn parse_bytecode_version_arg(raw: &str) -> Result<u64, String> {
+    let parsed: u64 = raw.parse().map_err(|_| {
+        format!(
+            "Invalid bytecode version `{raw}`: expected an integer in \
+             {MIN_BYTECODE_VERSION}..={MAX_BYTECODE_VERSION}"
+        )
+    })?;
+    if !(MIN_BYTECODE_VERSION..=MAX_BYTECODE_VERSION).contains(&parsed) {
+        return Err(format!(
+            "Unsupported bytecode version `{parsed}`: expected \
+             {MIN_BYTECODE_VERSION}..={MAX_BYTECODE_VERSION}"
+        ));
+    }
+    Ok(parsed)
+}
 
 fn parse_non_empty_split_marker(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
@@ -121,6 +137,18 @@ pub enum Commands {
         /// Emit canonical MLIR Generic Form ("dialect.op"(...) : ...)
         #[arg(long)]
         generic: bool,
+
+        /// Emit binary MLIR bytecode (`.mlirbc`) instead of textual MLIR
+        #[arg(long = "emit-bytecode")]
+        emit_bytecode: bool,
+
+        /// Target MLIR bytecode format version (0..=6, default: 6; requires --emit-bytecode)
+        #[arg(
+            long = "bytecode-version",
+            requires = "emit_bytecode",
+            value_parser = parse_bytecode_version_arg
+        )]
+        bytecode_version: Option<u64>,
 
         /// Emit source location annotations (`loc(...)`) in printed MLIR
         #[arg(long = "locations")]
@@ -395,6 +423,18 @@ pub enum Commands {
         /// Emit canonical MLIR Generic Form
         #[arg(long)]
         generic: bool,
+
+        /// Emit binary MLIR bytecode (`.mlirbc`) instead of textual MLIR
+        #[arg(long = "emit-bytecode")]
+        emit_bytecode: bool,
+
+        /// Target MLIR bytecode format version (0..=6, default: 6; requires --emit-bytecode)
+        #[arg(
+            long = "bytecode-version",
+            requires = "emit_bytecode",
+            value_parser = parse_bytecode_version_arg
+        )]
+        bytecode_version: Option<u64>,
 
         /// Emit source location annotations (`loc(...)`) in printed MLIR
         #[arg(long = "locations")]
@@ -849,7 +889,7 @@ pub enum Commands {
     /// Inspect a model, MLIR module, or `.safetensors` weight file (functions, ops, weights, arena)
     #[command(visible_alias = "info")]
     Inspect {
-        /// Input path (.mlir, .gguf, .onnx, .onnx.json, config.json, or .safetensors)
+        /// Input path (.mlir, .mlirbc, .gguf, .onnx, .onnx.json, config.json, or .safetensors)
         input: Option<PathBuf>,
 
         /// Optional `.safetensors` weights file to include in inspection
@@ -869,12 +909,12 @@ pub enum Commands {
         output: Option<PathBuf>,
     },
 
-    /// Import an external model (GGUF, SafeTensors, ONNX/.onnx.json, or HF config.json) into IR
+    /// Import an external model (MLIRBC, GGUF, SafeTensors, ONNX/.onnx.json, or HF config.json)
     Import {
-        /// Input model path (.gguf, .safetensors, .onnx, .onnx.json, config.json, or HF dir)
+        /// Input model path (.mlirbc, .gguf, .safetensors, .onnx, .onnx.json, config.json, HF dir)
         input: PathBuf,
 
-        /// Frontend format: gguf, safetensors, onnx, or hf (auto-detected by default)
+        /// Frontend format: mlirbc, gguf, safetensors, onnx, or hf (auto-detected by default)
         #[arg(short = 'f', long = "format")]
         format: Option<String>,
 
@@ -894,6 +934,18 @@ pub enum Commands {
         #[arg(long = "synthetic-weights")]
         synthetic_weights: bool,
 
+        /// Emit binary MLIR bytecode (`.mlirbc`) instead of textual MLIR
+        #[arg(long = "emit-bytecode")]
+        emit_bytecode: bool,
+
+        /// Target MLIR bytecode format version (0..=6, default: 6; requires --emit-bytecode)
+        #[arg(
+            long = "bytecode-version",
+            requires = "emit_bytecode",
+            value_parser = parse_bytecode_version_arg
+        )]
+        bytecode_version: Option<u64>,
+
         /// Policy for emitting `dialect_resources` in printed MLIR: auto, always, or never
         #[arg(
             long = "emit-resources",
@@ -910,16 +962,16 @@ pub enum Commands {
         max_inline_resource_bytes: usize,
     },
 
-    /// Export a CastForge MLIR module to an external format (ONNX, ONNX-JSON, GGUF v3, SafeTensors)
+    /// Export a CastForge MLIR module to an external format (MLIRBC, ONNX, GGUF v3, SafeTensors)
     Export {
         /// Input MLIR file path (reads from stdin if omitted or "-")
         input: Option<PathBuf>,
 
-        /// Output model file path (.onnx, .onnx.json, .gguf, or .safetensors)
+        /// Output model file path (.mlirbc, .onnx, .onnx.json, .gguf, or .safetensors)
         #[arg(short = 'o', long = "output")]
         output: PathBuf,
 
-        /// Export format: onnx, onnx-json, gguf, or safetensors (auto-detected from -o by default)
+        /// Export format: mlirbc, onnx, onnx-json, gguf, or safetensors (auto-detected from -o)
         #[arg(short = 'f', long = "format")]
         format: Option<String>,
 
@@ -996,6 +1048,18 @@ pub enum Commands {
         /// Optional output MLIR file path (defaults to stdout)
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
+
+        /// Emit binary MLIR bytecode (`.mlirbc`) instead of textual MLIR
+        #[arg(long = "emit-bytecode")]
+        emit_bytecode: bool,
+
+        /// Target MLIR bytecode format version (0..=6, default: 6; requires --emit-bytecode)
+        #[arg(
+            long = "bytecode-version",
+            requires = "emit_bytecode",
+            value_parser = parse_bytecode_version_arg
+        )]
+        bytecode_version: Option<u64>,
     },
 
     /// List all registered transformation and optimization passes (from `config/passes.toml`)
@@ -1090,6 +1154,18 @@ pub enum Commands {
             default_value_t = DEFAULT_MAX_INLINE_RESOURCE_BYTES
         )]
         max_inline_resource_bytes: usize,
+
+        /// Emit binary MLIR bytecode (`.mlirbc`) instead of textual MLIR
+        #[arg(long = "emit-bytecode")]
+        emit_bytecode: bool,
+
+        /// Target MLIR bytecode format version (0..=6, default: 6; requires --emit-bytecode)
+        #[arg(
+            long = "bytecode-version",
+            requires = "emit_bytecode",
+            value_parser = parse_bytecode_version_arg
+        )]
+        bytecode_version: Option<u64>,
     },
 
     /// Dynamically invoke a single pass or preset directly by subcommand name

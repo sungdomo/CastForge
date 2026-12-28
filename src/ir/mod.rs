@@ -6,8 +6,8 @@
 
 pub use castforge_ir::*;
 pub use castforge_ir::{
-    diagnostic, formats, hash, kv_layout, loops, mlir, parser, printer, stablehlo, tensor_store,
-    translator,
+    bytecode, diagnostic, formats, hash, kv_layout, loops, mlir, parser, printer, stablehlo,
+    tensor_store, translator,
 };
 
 pub mod viz;

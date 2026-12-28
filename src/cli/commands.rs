@@ -7,8 +7,8 @@ use crate::cli::chain::{
 };
 use crate::cli::inspect::{run_inspect, run_list_targets};
 use crate::cli::{
-    parse_mlir_with_diagnostics, parse_mlir_with_diagnostics_at_offset, read_input_bytes,
-    read_input_text, split_input_chunks,
+    load_mlir_module, parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset,
+    read_input_bytes, split_input_chunks,
 };
 use crate::codegen::config::target_catalog;
 use crate::codegen::{
@@ -27,13 +27,15 @@ use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
 };
 use crate::ir::{
-    DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim, Module, OnnxExportOptions, OpId, Payload, PrintOptions,
-    ResourceEmitPolicy, ResourcePrintReport, TensorType, collect_module_tensors,
+    BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim,
+    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OnnxExportOptions, OpId, Payload,
+    PrintOptions, ResourceEmitPolicy, ResourcePrintReport, TensorType, collect_module_tensors,
     detect_export_format, detect_import_format, export_gguf_file,
     export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
     import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
-    load_npy_f32_file, load_safetensors_f32_file, print_mlir, print_mlir_with_report,
-    verify_module_stablehlo_shapes,
+    is_mlir_bytecode, load_npy_f32_file, load_safetensors_f32_file, parse_mlir_bytecode,
+    print_mlir, print_mlir_with_report, verify_module_stablehlo_shapes, write_mlir_bytecode,
+    write_mlir_bytecode_with_report,
 };
 use crate::passes::{
     ComposeFunctionsPass, CrashReproducerInstrumentation, CrashReproducerMode, ExternalCmdStatus,
@@ -63,6 +65,8 @@ pub fn run() -> Result<()> {
             weights,
             save_weights,
             generic,
+            emit_bytecode,
+            bytecode_version,
             locations,
             emit_resources,
             max_inline_resource_bytes,
@@ -95,6 +99,7 @@ pub fn run() -> Result<()> {
             output_split_marker,
         } => {
             let show_stats = stats && !quiet;
+            validate_emit_bytecode_flags(emit_bytecode, generic, split_input_file.is_some())?;
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
             if raw_inputs.is_some() && !input_files.is_empty() {
                 anyhow::bail!(
@@ -102,10 +107,24 @@ pub fn run() -> Result<()> {
                 );
             }
             let registry = PassRegistry::with_builtin_passes();
-            let src = read_input_text(input.as_ref())?;
-            let split_chunks = match split_input_file.as_deref() {
-                Some(marker) => {
-                    let chunks = split_input_chunks(&src, marker)?;
+            let raw_bytes = read_input_bytes(input.as_ref())?;
+            let split_src: Option<String> = if split_input_file.is_some() {
+                if is_mlir_bytecode(&raw_bytes) {
+                    anyhow::bail!(
+                        "--split-input-file is not supported for binary MLIR bytecode (.mlirbc) \
+                         inputs"
+                    );
+                }
+                let text = String::from_utf8(raw_bytes.clone()).map_err(|err| {
+                    anyhow::anyhow!("Failed to read input as UTF-8 MLIR text: {err}")
+                })?;
+                Some(text)
+            } else {
+                None
+            };
+            let split_chunks = match (split_input_file.as_deref(), split_src.as_deref()) {
+                (Some(marker), Some(src)) => {
+                    let chunks = split_input_chunks(src, marker)?;
                     if chunks.len() > 1 {
                         if save_weights.is_some() {
                             anyhow::bail!(
@@ -140,7 +159,7 @@ pub fn run() -> Result<()> {
                     }
                     Some(chunks)
                 }
-                None => None,
+                _ => None,
             };
 
             let mut pm = if let Some(cfg_path) = config {
@@ -251,6 +270,8 @@ pub fn run() -> Result<()> {
                 weights: weights.as_ref(),
                 save_weights: save_weights.as_ref(),
                 print_opts,
+                emit_bytecode,
+                bytecode_version,
                 verify_shapes,
                 show_stats,
                 verify_numerics,
@@ -262,7 +283,7 @@ pub fn run() -> Result<()> {
                 input_files: &input_files,
             };
 
-            let exec_result: Result<String> = (|| -> Result<String> {
+            let exec_result: Result<OptOutput> = (|| -> Result<OptOutput> {
                 if let Some(chunks) = split_chunks {
                     let mut formatted_chunks = Vec::with_capacity(chunks.len());
                     for chunk in chunks {
@@ -271,17 +292,21 @@ pub fn run() -> Result<()> {
                             input.as_ref(),
                             chunk.line_offset,
                         )?;
-                        formatted_chunks.push(execute_opt_module(
-                            &registry,
-                            &mut pm,
-                            &mut module,
-                            &opt_cfg,
-                        )?);
+                        match execute_opt_module(&registry, &mut pm, &mut module, &opt_cfg)? {
+                            OptOutput::Text(s) => formatted_chunks.push(s),
+                            OptOutput::Bytes(_) => {
+                                anyhow::bail!(
+                                    "--emit-bytecode is not supported with --split-input-file"
+                                );
+                            }
+                        }
                     }
                     let out_marker = output_split_marker.as_deref().unwrap_or("// -----");
-                    Ok(formatted_chunks.join(&format!("{out_marker}\n")))
+                    Ok(OptOutput::Text(
+                        formatted_chunks.join(&format!("{out_marker}\n")),
+                    ))
                 } else {
-                    let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+                    let mut module = parse_mlir_bytes_with_diagnostics(&raw_bytes, input.as_ref())?;
                     execute_opt_module(&registry, &mut pm, &mut module, &opt_cfg)
                 }
             })();
@@ -305,10 +330,10 @@ pub fn run() -> Result<()> {
                 Ok(())
             };
 
-            let output_text = match exec_result {
-                Ok(text) => {
+            let output_payload = match exec_result {
+                Ok(payload) => {
                     flush_result?;
-                    text
+                    payload
                 }
                 Err(exec_err) => {
                     if let Err(flush_err) = flush_result {
@@ -344,7 +369,10 @@ pub fn run() -> Result<()> {
                 }
             };
 
-            write_text_output(output.as_ref(), &output_text)?;
+            match output_payload {
+                OptOutput::Text(text) => write_text_output(output.as_ref(), &text)?,
+                OptOutput::Bytes(bytes) => write_bytecode_output(output.as_ref(), &bytes)?,
+            }
         }
 
         Commands::Run {
@@ -372,7 +400,7 @@ pub fn run() -> Result<()> {
             }
             let enable_profile = profile_ops || trace_out.is_some();
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
-            let src = read_input_text(input.as_ref())?;
+            let raw_bytes = read_input_bytes(input.as_ref())?;
             let run_cfg = RunExecConfig {
                 passes: passes.as_deref(),
                 weights: weights.as_ref(),
@@ -389,6 +417,15 @@ pub fn run() -> Result<()> {
             };
 
             if let Some(marker) = split_input_file.as_deref() {
+                if is_mlir_bytecode(&raw_bytes) {
+                    anyhow::bail!(
+                        "--split-input-file is not supported for binary MLIR bytecode (.mlirbc) \
+                         inputs"
+                    );
+                }
+                let src = String::from_utf8(raw_bytes).map_err(|err| {
+                    anyhow::anyhow!("Failed to read input as UTF-8 MLIR text: {err}")
+                })?;
                 let chunks = split_input_chunks(&src, marker)?;
                 if chunks.len() > 1 && bisect {
                     anyhow::bail!(
@@ -427,7 +464,7 @@ pub fn run() -> Result<()> {
                     anyhow::bail!("{detail}");
                 }
             } else {
-                let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+                let mut module = parse_mlir_bytes_with_diagnostics(&raw_bytes, input.as_ref())?;
                 let (chunk_out, failure) = execute_run_module(&mut module, &run_cfg)?;
                 let text = match chunk_out {
                     RunChunkOutput::Text(t) => t,
@@ -446,6 +483,8 @@ pub fn run() -> Result<()> {
             input,
             output,
             generic,
+            emit_bytecode,
+            bytecode_version,
             locations,
             emit_resources,
             max_inline_resource_bytes,
@@ -453,7 +492,8 @@ pub fn run() -> Result<()> {
             split_input_file,
             output_split_marker,
         } => {
-            let src = read_input_text(input.as_ref())?;
+            validate_emit_bytecode_flags(emit_bytecode, generic, split_input_file.is_some())?;
+            let raw_bytes = read_input_bytes(input.as_ref())?;
             let print_opts = PrintOptions {
                 generic_form: generic,
                 print_locations: locations,
@@ -461,6 +501,15 @@ pub fn run() -> Result<()> {
                 max_inline_resource_bytes,
             };
             if let Some(marker) = split_input_file.as_deref() {
+                if is_mlir_bytecode(&raw_bytes) {
+                    anyhow::bail!(
+                        "--split-input-file is not supported for binary MLIR bytecode (.mlirbc) \
+                         inputs"
+                    );
+                }
+                let src = String::from_utf8(raw_bytes).map_err(|err| {
+                    anyhow::anyhow!("Failed to read input as UTF-8 MLIR text: {err}")
+                })?;
                 let chunks = split_input_chunks(&src, marker)?;
                 let mut formatted_chunks = Vec::with_capacity(chunks.len());
                 for chunk in chunks {
@@ -481,14 +530,21 @@ pub fn run() -> Result<()> {
                 let joined = formatted_chunks.join(&format!("{out_marker}\n"));
                 write_text_output(output.as_ref(), &joined)?;
             } else {
-                let module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+                let module = parse_mlir_bytes_with_diagnostics(&raw_bytes, input.as_ref())?;
                 module.verify()?;
                 if verify_shapes {
                     verify_all_stablehlo_shapes(&module)?;
                 }
-                let (formatted, report) = print_mlir_with_report(&module, print_opts);
-                warn_omitted_resources("parse", &report, false, false);
-                write_text_output(output.as_ref(), &formatted)?;
+                emit_module_output(
+                    "parse",
+                    &module,
+                    output.as_ref(),
+                    print_opts,
+                    emit_bytecode,
+                    bytecode_version,
+                    false,
+                    false,
+                )?;
             }
         }
 
@@ -500,8 +556,7 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let fmt = parse_viz_format_strict(&format)?;
-            let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+            let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
 
             let rendered = if fmt == VizFormat::Html {
@@ -643,8 +698,7 @@ pub fn run() -> Result<()> {
                 None
             };
 
-            let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+            let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
 
             if let Some(spec) = passes {
@@ -874,8 +928,7 @@ pub fn run() -> Result<()> {
             }
             let enable_profile = profile_ops || trace_out.is_some();
             let (atol_val, rtol_val) = resolve_tolerances(Some(tolerance), atol, rtol)?;
-            let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+            let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -976,8 +1029,7 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
-            let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+            let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             let before = analyze_module_cost_with_roofline(&module, &roofline);
             if let Some(spec) = passes {
@@ -1062,8 +1114,7 @@ pub fn run() -> Result<()> {
             } else {
                 None
             };
-            let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+            let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -1117,12 +1168,10 @@ pub fn run() -> Result<()> {
             weights,
             output,
         } => {
-            let src_a = read_input_text(input.as_ref())?;
-            let mut mod_a = parse_mlir_with_diagnostics(&src_a, input.as_ref())?;
+            let mut mod_a = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut mod_a, weights.as_ref(), false)?;
             let mod_b = if let Some(sec_path) = second {
-                let src_b = read_input_text(Some(&sec_path))?;
-                let mut parsed_b = parse_mlir_with_diagnostics(&src_b, Some(&sec_path))?;
+                let mut parsed_b = load_mlir_module(Some(&sec_path))?;
                 load_optional_weights(&mut parsed_b, weights.as_ref(), false)?;
                 parsed_b
             } else {
@@ -1160,6 +1209,8 @@ pub fn run() -> Result<()> {
             output,
             save_weights,
             synthetic_weights,
+            emit_bytecode,
+            bytecode_version,
             emit_resources,
             max_inline_resource_bytes,
         } => {
@@ -1168,6 +1219,13 @@ pub fn run() -> Result<()> {
                 None => detect_import_format(&input)?.to_string(),
             };
             let mut module = match fmt.trim().to_ascii_lowercase().as_str() {
+                "mlirbc" => {
+                    let bytes = fs::read(&input)
+                        .with_context(|| format!("Failed to read {}", input.display()))?;
+                    parse_mlir_bytecode(&bytes).with_context(|| {
+                        format!("Failed to decode MLIR bytecode {}", input.display())
+                    })?
+                }
                 "gguf" => import_gguf_file(&input)?,
                 "safetensors" | "st" => import_safetensors_file(&input)?,
                 "hf" | "huggingface" | "config.json" => {
@@ -1183,7 +1241,7 @@ pub fn run() -> Result<()> {
                 other => {
                     anyhow::bail!(
                         "Unknown import format `{other}` \
-                         (expected: gguf, safetensors, onnx, or hf)"
+                         (expected: mlirbc, gguf, safetensors, onnx, or hf)"
                     )
                 }
             };
@@ -1201,9 +1259,16 @@ pub fn run() -> Result<()> {
                 max_inline_resource_bytes,
                 ..PrintOptions::default()
             };
-            let (formatted, report) = print_mlir_with_report(&module, print_opts);
-            warn_omitted_resources("import", &report, saved_weights, true);
-            write_text_output(output.as_ref(), &formatted)?;
+            emit_module_output(
+                "import",
+                &module,
+                output.as_ref(),
+                print_opts,
+                emit_bytecode,
+                bytecode_version,
+                saved_weights,
+                true,
+            )?;
         }
 
         Commands::Export {
@@ -1216,8 +1281,7 @@ pub fn run() -> Result<()> {
             external_data_threshold,
             external_data_location,
         } => {
-            let src = read_input_text(input.as_ref())?;
-            let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+            let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -1229,6 +1293,10 @@ pub fn run() -> Result<()> {
                 None => detect_export_format(&output)?.to_string(),
             };
             match fmt.trim().to_ascii_lowercase().as_str() {
+                "mlirbc" => {
+                    let bytes = write_mlir_bytecode(&module)?;
+                    atomic_write_bytes(&output, &bytes)?;
+                }
                 "gguf" => export_gguf_file(&module, &output)?,
                 "safetensors" | "st" => {
                     let store = collect_module_tensors(&module);
@@ -1246,7 +1314,7 @@ pub fn run() -> Result<()> {
                 "onnx-json" | "onnx.json" | "json" => export_onnx_file(&module, &output)?,
                 other => anyhow::bail!(
                     "Unknown export format `{other}` \
-                     (expected: onnx, onnx-json, gguf, or safetensors)"
+                     (expected: mlirbc, onnx, onnx-json, gguf, or safetensors)"
                 ),
             }
         }
@@ -1258,25 +1326,54 @@ pub fn run() -> Result<()> {
             output,
         } => {
             let registry = PassRegistry::with_builtin_passes();
-            let (mut chain, first_in, last_out) =
-                build_translator_chain_with_input(&registry, &stages, weights, input.clone())?;
-            for (idx, desc) in chain.describe_stages().iter().enumerate() {
-                eprintln!("[castforge:chain] stage #{}: {desc}", idx + 1);
-            }
+            let (mut chain, first_in, last_out) = build_translator_chain_with_input(
+                &registry,
+                &stages,
+                weights.clone(),
+                input.clone(),
+            )?;
             let disk_input = input.as_ref().is_some_and(|p| p.as_os_str() != "-");
+            let first_stage_is_mlirbc = chain
+                .describe_stages()
+                .first()
+                .is_some_and(|d| d.starts_with("parse-mlirbc "));
+            let first_stage_is_mlir_text = chain
+                .describe_stages()
+                .first()
+                .is_some_and(|d| d.starts_with("parse-mlir "));
+
             let initial = if first_in == "bytes" {
-                if disk_input {
+                if disk_input && !first_stage_is_mlirbc {
                     Payload::Bytes(Vec::new())
                 } else {
                     Payload::Bytes(read_input_bytes(input.as_ref())?)
                 }
             } else {
-                Payload::Text(read_input_text(input.as_ref())?)
+                let raw = read_input_bytes(input.as_ref())?;
+                if is_mlir_bytecode(&raw) && first_stage_is_mlir_text {
+                    let rewritten = format!("parse-mlirbc | {stages}");
+                    let (bc_chain, _, _) =
+                        build_translator_chain_with_input(&registry, &rewritten, weights, input)?;
+                    chain = bc_chain;
+                    Payload::Bytes(raw)
+                } else {
+                    let text = String::from_utf8(raw).map_err(|err| {
+                        anyhow::anyhow!("Failed to read chain input as UTF-8 text: {err}")
+                    })?;
+                    Payload::Text(text)
+                }
             };
+            for (idx, desc) in chain.describe_stages().iter().enumerate() {
+                eprintln!("[castforge:chain] stage #{}: {desc}", idx + 1);
+            }
             let result = chain.execute(initial)?;
             match result {
                 Payload::Bytes(b) => {
-                    write_binary_output(output.as_ref(), &b)?;
+                    if is_mlir_bytecode(&b) {
+                        write_bytecode_output(output.as_ref(), &b)?;
+                    } else {
+                        write_binary_output(output.as_ref(), &b)?;
+                    }
                 }
                 Payload::Text(s) => {
                     write_text_output(output.as_ref(), &s)?;
@@ -1295,12 +1392,12 @@ pub fn run() -> Result<()> {
             passes,
             weights,
             output,
+            emit_bytecode,
+            bytecode_version,
         } => {
-            let first_src = read_input_text(inputs.first())?;
-            let mut base = parse_mlir_with_diagnostics(&first_src, inputs.first())?;
+            let mut base = load_mlir_module(inputs.first())?;
             for path in inputs.iter().skip(1) {
-                let src = read_input_text(Some(path))?;
-                let other = parse_mlir_with_diagnostics(&src, Some(path))?;
+                let other = load_mlir_module(Some(path))?;
                 link_modules(&mut base, &other)?;
             }
             load_optional_weights(&mut base, weights.as_ref(), false)?;
@@ -1350,8 +1447,16 @@ pub fn run() -> Result<()> {
                     anyhow::bail!("Linked module contains duplicate function symbol `@{sym}`");
                 }
             }
-            let formatted = print_mlir(&base);
-            write_text_output(output.as_ref(), &formatted)?;
+            emit_module_output(
+                "link",
+                &base,
+                output.as_ref(),
+                PrintOptions::default(),
+                emit_bytecode,
+                bytecode_version,
+                false,
+                false,
+            )?;
         }
 
         Commands::ListPasses {
@@ -1520,9 +1625,10 @@ pub fn run() -> Result<()> {
             verify_shapes,
             emit_resources,
             max_inline_resource_bytes,
+            emit_bytecode,
+            bytecode_version,
         } => {
-            let src = read_input_text(input.as_ref())?;
-            let module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
+            let module = load_mlir_module(input.as_ref())?;
             if let Some(ref weights_path) = weights {
                 if !weights_path.exists() {
                     anyhow::bail!("Weights file not found: {}", weights_path.display());
@@ -1567,9 +1673,16 @@ pub fn run() -> Result<()> {
                         is_baseline.then(|| cmd_out.format_failure_details(&test, timeout_dur));
                     Ok(InterestingnessResult::NotInteresting(detail))
                 })?;
-            let (formatted, res_report) = print_mlir_with_report(&reduced, print_opts);
-            warn_omitted_resources("reduce", &res_report, false, false);
-            write_text_output(output.as_ref(), &formatted)?;
+            emit_module_output(
+                "reduce",
+                &reduced,
+                output.as_ref(),
+                print_opts,
+                emit_bytecode,
+                bytecode_version,
+                false,
+                false,
+            )?;
         }
 
         Commands::DirectPass(args) => {
@@ -1808,6 +1921,8 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let mut save_weights_path: Option<PathBuf> = None;
     let mut extra_opts: Vec<String> = Vec::new();
     let mut generic = false;
+    let mut emit_bytecode = false;
+    let mut bytecode_version: Option<u64> = None;
     let mut locations = false;
     let mut emit_resources = ResourceEmitPolicy::Auto;
     let mut max_inline_resource_bytes = DEFAULT_MAX_INLINE_RESOURCE_BYTES;
@@ -1922,6 +2037,38 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
             "--generic" => {
                 generic = true;
             }
+            "--emit-bytecode" => {
+                emit_bytecode = true;
+            }
+            "--bytecode-version" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    anyhow::anyhow!("Missing version number after `--bytecode-version`")
+                })?;
+                let parsed: u64 = val
+                    .parse()
+                    .with_context(|| format!("Invalid `--bytecode-version` `{val}`"))?;
+                if !(MIN_BYTECODE_VERSION..=MAX_BYTECODE_VERSION).contains(&parsed) {
+                    anyhow::bail!(
+                        "Unsupported `--bytecode-version` `{parsed}` \
+                         (expected {MIN_BYTECODE_VERSION}..={MAX_BYTECODE_VERSION})"
+                    );
+                }
+                bytecode_version = Some(parsed);
+            }
+            arg if arg.starts_with("--bytecode-version=") => {
+                let val = arg.strip_prefix("--bytecode-version=").unwrap_or("");
+                let parsed: u64 = val
+                    .parse()
+                    .with_context(|| format!("Invalid `--bytecode-version` `{val}`"))?;
+                if !(MIN_BYTECODE_VERSION..=MAX_BYTECODE_VERSION).contains(&parsed) {
+                    anyhow::bail!(
+                        "Unsupported `--bytecode-version` `{parsed}` \
+                         (expected {MIN_BYTECODE_VERSION}..={MAX_BYTECODE_VERSION})"
+                    );
+                }
+                bytecode_version = Some(parsed);
+            }
             "--locations" => {
                 locations = true;
             }
@@ -1999,6 +2146,10 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     }
 
     let (atol_val, rtol_val) = resolve_tolerances(Some(tolerance), atol, rtol)?;
+    if bytecode_version.is_some() && !emit_bytecode {
+        anyhow::bail!("--bytecode-version requires --emit-bytecode");
+    }
+    validate_emit_bytecode_flags(emit_bytecode, generic, false)?;
     if raw_inputs.is_some() && !input_files.is_empty() {
         anyhow::bail!("Conflicting flags: specify either --inputs or --input-file, not both");
     }
@@ -2011,8 +2162,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
         format!("{pass_name}({})", extra_opts.join(","))
     };
 
-    let src = read_input_text(input_path.as_ref())?;
-    let mut module = parse_mlir_with_diagnostics(&src, input_path.as_ref())?;
+    let mut module = load_mlir_module(input_path.as_ref())?;
     load_optional_weights(&mut module, weights_path.as_ref(), !quiet)?;
     let baseline_eval = if verify_numerics {
         let inputs = resolve_eval_inputs(&module, None, raw_inputs.as_deref(), &input_files)?;
@@ -2083,17 +2233,21 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
             .save_safetensors_file(&sw_path)
             .with_context(|| format!("Failed to save weights {}", sw_path.display()))?;
     }
-    let (formatted, report) = print_mlir_with_report(
+    emit_module_output(
+        "direct-pass",
         &module,
+        output_path.as_ref(),
         PrintOptions {
             generic_form: generic,
             print_locations: locations,
             emit_resources: effective_resource_policy(emit_resources, saved_weights),
             max_inline_resource_bytes,
         },
-    );
-    warn_omitted_resources("direct-pass", &report, saved_weights, true);
-    write_text_output(output_path.as_ref(), &formatted)
+        emit_bytecode,
+        bytecode_version,
+        saved_weights,
+        true,
+    )
 }
 
 fn csv_escape_field(value: &str) -> String {
@@ -3067,10 +3221,17 @@ fn format_profile_comparison(before: &ModuleCostReport, after: &ModuleCostReport
     format!("{traffic_str} | Est. Speedup: {speedup_str}")
 }
 
+enum OptOutput {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
 struct OptExecConfig<'a> {
     weights: Option<&'a PathBuf>,
     save_weights: Option<&'a PathBuf>,
     print_opts: PrintOptions,
+    emit_bytecode: bool,
+    bytecode_version: Option<u64>,
     verify_shapes: bool,
     show_stats: bool,
     verify_numerics: bool,
@@ -3087,7 +3248,7 @@ fn execute_opt_module(
     pm: &mut PassManager,
     module: &mut Module,
     cfg: &OptExecConfig<'_>,
-) -> Result<String> {
+) -> Result<OptOutput> {
     load_optional_weights(module, cfg.weights, cfg.show_stats)?;
 
     let baseline_eval = if cfg.verify_numerics {
@@ -3187,9 +3348,21 @@ fn execute_opt_module(
         }
     }
 
-    let (formatted, report) = print_mlir_with_report(module, cfg.print_opts);
-    warn_omitted_resources("opt", &report, cfg.save_weights.is_some(), true);
-    Ok(formatted)
+    if cfg.emit_bytecode {
+        let bc_opts = BytecodeWriteOptions {
+            version: cfg.bytecode_version.unwrap_or(DEFAULT_BYTECODE_VERSION),
+            emit_resources: cfg.print_opts.emit_resources,
+            max_inline_resource_bytes: cfg.print_opts.max_inline_resource_bytes,
+            ..BytecodeWriteOptions::default()
+        };
+        let (bytes, report) = write_mlir_bytecode_with_report(module, bc_opts)?;
+        warn_omitted_resources("opt", &report, cfg.save_weights.is_some(), true);
+        Ok(OptOutput::Bytes(bytes))
+    } else {
+        let (formatted, report) = print_mlir_with_report(module, cfg.print_opts);
+        warn_omitted_resources("opt", &report, cfg.save_weights.is_some(), true);
+        Ok(OptOutput::Text(formatted))
+    }
 }
 
 fn effective_resource_policy(
@@ -3383,6 +3556,59 @@ fn verify_all_stablehlo_shapes(module: &Module) -> Result<()> {
         anyhow::bail!("{}", format_shape_verify_errors(&errors));
     }
     Ok(())
+}
+
+fn validate_emit_bytecode_flags(
+    emit_bytecode: bool,
+    generic: bool,
+    split_input_file: bool,
+) -> Result<()> {
+    if emit_bytecode && generic {
+        anyhow::bail!("--emit-bytecode cannot be combined with --generic");
+    }
+    if emit_bytecode && split_input_file {
+        anyhow::bail!("--emit-bytecode is not supported with --split-input-file");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_module_output(
+    cmd_name: &str,
+    module: &Module,
+    output: Option<&PathBuf>,
+    print_opts: PrintOptions,
+    emit_bytecode: bool,
+    bytecode_version: Option<u64>,
+    saved_weights: bool,
+    suggest_save_weights: bool,
+) -> Result<()> {
+    if emit_bytecode {
+        let bc_opts = BytecodeWriteOptions {
+            version: bytecode_version.unwrap_or(DEFAULT_BYTECODE_VERSION),
+            emit_resources: print_opts.emit_resources,
+            max_inline_resource_bytes: print_opts.max_inline_resource_bytes,
+            ..BytecodeWriteOptions::default()
+        };
+        let (bytes, report) = write_mlir_bytecode_with_report(module, bc_opts)?;
+        warn_omitted_resources(cmd_name, &report, saved_weights, suggest_save_weights);
+        write_bytecode_output(output, &bytes)
+    } else {
+        let (formatted, report) = print_mlir_with_report(module, print_opts);
+        warn_omitted_resources(cmd_name, &report, saved_weights, suggest_save_weights);
+        write_text_output(output, &formatted)
+    }
+}
+
+fn write_bytecode_output(output: Option<&PathBuf>, bytes: &[u8]) -> Result<()> {
+    if output.is_none() && std::io::stdout().is_terminal() {
+        anyhow::bail!(
+            "Refusing to write binary MLIR bytecode ({} bytes) to an interactive terminal; \
+             pass `-o <FILE>` or pipe stdout",
+            bytes.len()
+        );
+    }
+    write_binary_output(output, bytes)
 }
 
 fn write_binary_output(output: Option<&PathBuf>, bytes: &[u8]) -> Result<()> {

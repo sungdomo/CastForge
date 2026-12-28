@@ -5,16 +5,6 @@ use std::fs;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 
-/// Reads UTF-8 text from `input`, or from stdin when `input` is `None` or `"-"`.
-///
-/// Fails immediately with usage guidance when `input` is omitted and stdin is an interactive
-/// terminal; explicit `"-"` still reads from stdin even on a terminal.
-pub(crate) fn read_input_text(input: Option<&PathBuf>) -> Result<String> {
-    let stdin = std::io::stdin();
-    let is_tty = stdin.is_terminal();
-    read_input_text_with(input, is_tty, &mut stdin.lock())
-}
-
 /// Reads raw bytes from `input`, or from stdin when `input` is `None` or `"-"`.
 ///
 /// Fails immediately with usage guidance when `input` is omitted and stdin is an interactive
@@ -25,6 +15,7 @@ pub(crate) fn read_input_bytes(input: Option<&PathBuf>) -> Result<Vec<u8>> {
     read_input_bytes_with(input, is_tty, &mut stdin.lock())
 }
 
+#[cfg(test)]
 fn read_input_text_with<R: Read>(
     input: Option<&PathBuf>,
     stdin_is_terminal: bool,
