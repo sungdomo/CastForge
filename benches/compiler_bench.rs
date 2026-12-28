@@ -132,6 +132,58 @@ module @gemm_bench {
         }
     }
 
+    let gemm128_mlir = r#"
+module @gemm128_bench {
+  func.func @forward(%a: tensor<128x128xf32>, %b: tensor<128x128xf32>) -> tensor<128x128xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<128x128xf32>, tensor<128x128xf32>) -> tensor<128x128xf32>
+    func.return %c : tensor<128x128xf32>
+  }
+}
+"#;
+    let gemm128_mod = parse_mlir(gemm128_mlir).expect("parse gemm128_bench");
+    let tiled_simd_cfg = TargetConfig::cpu_tiled(32).with_simd_isa(SimdIsa::Avx2);
+    let flops128 = (2u64 * 128 * 128 * 128) as f64;
+    for (label, target, cfg) in [
+        (
+            "6c. C99 SIMD GEMM 128x128 Runtime",
+            CodegenTarget::C,
+            &simd_cfg,
+        ),
+        (
+            "6d. C99 SIMD+Tile(32) GEMM 128x128 Runtime",
+            CodegenTarget::C,
+            &tiled_simd_cfg,
+        ),
+        (
+            "6e. Rust SIMD GEMM 128x128 Runtime",
+            CodegenTarget::Rust,
+            &simd_cfg,
+        ),
+        (
+            "6f. Rust SIMD+Tile(32) GEMM 128x128 Runtime",
+            CodegenTarget::Rust,
+            &tiled_simd_cfg,
+        ),
+    ] {
+        match jit_execute_and_benchmark(&gemm128_mod, target, cfg, 5, 20) {
+            Ok(res) => {
+                assert!(
+                    res.max_abs_diff < 1e-3,
+                    "{label} max_abs_diff={}",
+                    res.max_abs_diff
+                );
+                let gflops = flops128 / (res.min_latency_ns.max(1.0) * 1e-9) / 1e9;
+                println!(
+                    "{label:<48} | min {:>7.2} us | {:>6.2} GFLOP/s",
+                    res.min_latency_ns / 1e3,
+                    gflops
+                );
+            }
+            Err(e) => println!("{label:<48} | skipped: {e}"),
+        }
+    }
+
     // 7. O3 Pipeline Compile-Time Scaling (8L / 32L / 64L LLaMA)
     println!("----------------------------------------------------------------------------");
     let mut us_8l = 0.0f64;

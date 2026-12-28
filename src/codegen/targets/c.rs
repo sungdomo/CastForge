@@ -1271,6 +1271,31 @@ fn emit_c_hlo_op(
                              __builtin_prefetch */"
                         )?;
                     }
+                    match config.simd_isa {
+                        SimdIsa::Avx2 => {
+                            writeln!(
+                                out,
+                                "    /* [simd:isa(avx2, intrinsic=\"_mm256_fmadd_ps\", \
+                                 width=8)] */"
+                            )?;
+                        }
+                        SimdIsa::Neon => {
+                            writeln!(
+                                out,
+                                "    /* [simd:isa(neon, intrinsic=\"vfmaq_f32\", width=4)] */"
+                            )?;
+                        }
+                        SimdIsa::Avx512 | SimdIsa::Sve | SimdIsa::Rvv | SimdIsa::WasmSimd128 => {
+                            writeln!(
+                                out,
+                                "    /* [simd:isa({}, intrinsic=\"{}\", width={})] */",
+                                config.simd_isa.as_str(),
+                                config.simd_isa.intrinsic_name(),
+                                config.simd_isa.default_lanes()
+                            )?;
+                        }
+                        SimdIsa::Scalar => {}
+                    }
                     if config.split_k > 1 {
                         let sk = config.split_k;
                         let chunk = k.div_ceil(sk).max(1);
@@ -1390,6 +1415,29 @@ fn emit_c_hlo_op(
                         }
                     } else if config.is_tiled() {
                         let (tm, tn, tk) = (config.tile_m, config.tile_n, config.tile_k);
+                        let tile_n_cap = tn.min(n);
+                        let simd_info = if !packed {
+                            match config.simd_isa {
+                                SimdIsa::Avx2 if tile_n_cap >= 8 => Some((
+                                    "defined(__AVX2__) && defined(__FMA__)",
+                                    "castforge_avx2_fmadd_sv8",
+                                    8usize,
+                                )),
+                                SimdIsa::Neon if tile_n_cap >= 4 => Some((
+                                    "defined(__ARM_NEON)",
+                                    "castforge_neon_fmadd_sv4",
+                                    4usize,
+                                )),
+                                SimdIsa::Avx512 if tile_n_cap >= 16 => Some((
+                                    "defined(__AVX512F__)",
+                                    "castforge_avx512_fmadd_sv16",
+                                    16usize,
+                                )),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                         if config.double_buffer {
                             writeln!(
                                 out,
@@ -1397,34 +1445,104 @@ fn emit_c_hlo_op(
                             )?;
                         }
                         write_omp_parallel_for(out, config, true)?;
+                        let n_tile_aligned = n.is_multiple_of(tn);
                         writeln!(out, "    for (int m0 = 0; m0 < {m}; m0 += {tm}) {{")?;
                         writeln!(out, "        for (int n0 = 0; n0 < {n}; n0 += {tn}) {{")?;
-                        writeln!(
-                            out,
-                            "            for (int m = m0; m < m0 + {tm} && m < {m}; ++m) {{"
-                        )?;
-                        writeln!(
-                            out,
-                            "                for (int n = n0; n < n0 + {tn} && n < {n}; ++n) {{"
-                        )?;
-                        writeln!(out, "                    float acc = 0.0f;")?;
-                        if config.double_buffer {
-                            writeln!(out, "                    int stage = 0;")?;
+                        if m.is_multiple_of(tm) {
+                            writeln!(out, "            int m_end = m0 + {tm};")?;
+                        } else {
+                            writeln!(
+                                out,
+                                "            int m_end = (m0 + {tm} < {m}) ? (m0 + {tm}) : {m};"
+                            )?;
                         }
-                        writeln!(
-                            out,
-                            "                    for (int k0 = 0; k0 < {k}; k0 += {tk}) {{"
-                        )?;
-                        if config.double_buffer {
-                            writeln!(out, "                        stage ^= 1;")?;
+                        if n_tile_aligned {
+                            writeln!(out, "            int n_end = n0 + {tn};")?;
+                        } else {
+                            writeln!(
+                                out,
+                                "            int n_end = (n0 + {tn} < {n}) ? (n0 + {tn}) : {n};"
+                            )?;
                         }
+                        if let Some((guard, _, lanes)) = simd_info
+                            && !(n_tile_aligned && tn.is_multiple_of(lanes))
+                        {
+                            writeln!(out, "#if {guard}")?;
+                            writeln!(
+                                out,
+                                "            int n_vec = n0 + ((n_end - n0) / {lanes}) * {lanes};"
+                            )?;
+                            writeln!(out, "#endif")?;
+                        }
+                        writeln!(out, "            for (int m = m0; m < m_end; ++m) {{")?;
                         writeln!(
                             out,
-                            "                        for (int k = k0; k < k0 + {tk} \
-                             && k < {k}; ++k) acc += {a}[m * {k} + k] * {b}[{b_idx}];"
+                            "                for (int n = n0; n < n_end; ++n) \
+                             {res_name}[m * {n} + n] = 0.0f;"
                         )?;
+                        writeln!(out, "            }}")?;
+                        if config.double_buffer {
+                            writeln!(out, "            int stage = 0;")?;
+                        }
+                        writeln!(out, "            for (int k0 = 0; k0 < {k}; k0 += {tk}) {{")?;
+                        if config.double_buffer {
+                            writeln!(out, "                stage ^= 1;")?;
+                        }
+                        if k.is_multiple_of(tk) {
+                            writeln!(out, "                int k_end = k0 + {tk};")?;
+                        } else {
+                            writeln!(
+                                out,
+                                "                int k_end = (k0 + {tk} < {k}) ? (k0 + {tk}) : {k};"
+                            )?;
+                        }
+                        writeln!(out, "                for (int m = m0; m < m_end; ++m) {{")?;
+                        writeln!(
+                            out,
+                            "                    for (int k = k0; k < k_end; ++k) {{"
+                        )?;
+                        writeln!(
+                            out,
+                            "                        const float a_s = {a}[m * {k} + k];"
+                        )?;
+                        if let Some((guard, helper, lanes)) = simd_info {
+                            writeln!(out, "#if {guard}")?;
+                            if n_tile_aligned && tn.is_multiple_of(lanes) {
+                                writeln!(
+                                    out,
+                                    "                        for (int j = 0; j < {tn}; \
+                                     j += {lanes}) \
+                                     {helper}(&{res_name}[m * {n} + n0 + j], a_s, \
+                                     &{b}[k * {n} + n0 + j]);"
+                                )?;
+                            } else {
+                                writeln!(
+                                    out,
+                                    "                        for (int n = n0; n < n_vec; \
+                                     n += {lanes}) \
+                                     {helper}(&{res_name}[m * {n} + n], a_s, &{b}[k * {n} + n]);"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                        for (int n = n_vec; n < n_end; ++n) \
+                                     {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
+                                )?;
+                            }
+                            writeln!(out, "#else")?;
+                            writeln!(
+                                out,
+                                "                        for (int n = n0; n < n_end; ++n) \
+                                 {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
+                            )?;
+                            writeln!(out, "#endif")?;
+                        } else {
+                            writeln!(
+                                out,
+                                "                        for (int n = n0; n < n_end; ++n) \
+                                 {res_name}[m * {n} + n] += a_s * {b}[{b_idx}];"
+                            )?;
+                        }
                         writeln!(out, "                    }}")?;
-                        writeln!(out, "                    {res_name}[m * {n} + n] = acc;")?;
                         writeln!(out, "                }}")?;
                         writeln!(out, "            }}")?;
                         writeln!(out, "        }}")?;
@@ -1502,34 +1620,6 @@ fn emit_c_hlo_op(
                         writeln!(out, "        }}")?;
                         writeln!(out, "    }}")?;
                     } else {
-                        match config.simd_isa {
-                            SimdIsa::Avx2 => {
-                                writeln!(
-                                    out,
-                                    "    /* [simd:isa(avx2, intrinsic=\"_mm256_fmadd_ps\", \
-                                     width=8)] */"
-                                )?;
-                            }
-                            SimdIsa::Neon => {
-                                writeln!(
-                                    out,
-                                    "    /* [simd:isa(neon, intrinsic=\"vfmaq_f32\", width=4)] */"
-                                )?;
-                            }
-                            SimdIsa::Avx512
-                            | SimdIsa::Sve
-                            | SimdIsa::Rvv
-                            | SimdIsa::WasmSimd128 => {
-                                writeln!(
-                                    out,
-                                    "    /* [simd:isa({}, intrinsic=\"{}\", width={})] */",
-                                    config.simd_isa.as_str(),
-                                    config.simd_isa.intrinsic_name(),
-                                    config.simd_isa.default_lanes()
-                                )?;
-                            }
-                            SimdIsa::Scalar => {}
-                        }
                         if !packed
                             && let Some((guard, helper, lanes)) = match config.simd_isa {
                                 SimdIsa::Avx2 if n >= 8 => Some((

@@ -3799,3 +3799,231 @@ module @gpu_c_alias_order {
         );
     }
 }
+
+#[test]
+fn test_tiled_gemm_composes_with_simd_mkn_codegen() {
+    use castforge::codegen::{CodegenTarget, SimdIsa, TargetConfig, generate_code_with_config};
+
+    let gemm_src = r#"
+module @tiled_simd_gemm {
+  func.func @forward(%a: tensor<128x128xf32>, %b: tensor<128x128xf32>) -> tensor<128x128xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<128x128xf32>, tensor<128x128xf32>) -> tensor<128x128xf32>
+    func.return %c : tensor<128x128xf32>
+  }
+}
+"#;
+    let module = parse_mlir(gemm_src).expect("parse tiled_simd_gemm");
+
+    // 1. Avx2 + Tile(32) in C99 and Rust
+    let avx2_tiled = TargetConfig::cpu_tiled(32).with_simd_isa(SimdIsa::Avx2);
+    let c_avx2 =
+        generate_code_with_config(&module, CodegenTarget::C, &avx2_tiled).expect("c avx2 tiled");
+    assert!(c_avx2.contains("[simd:isa(avx2, intrinsic=\"_mm256_fmadd_ps\", width=8)]"));
+    assert!(c_avx2.contains("for (int m0 = 0; m0 < 128; m0 += 32)"));
+    assert!(c_avx2.contains("for (int n0 = 0; n0 < 128; n0 += 32)"));
+    assert!(c_avx2.contains("for (int k0 = 0; k0 < 128; k0 += 32)"));
+    assert!(c_avx2.contains("castforge_avx2_fmadd_sv8("));
+    assert!(c_avx2.contains("#if defined(__AVX2__) && defined(__FMA__)"));
+    assert!(c_avx2.contains("#else"));
+
+    let r_avx2 = generate_code_with_config(&module, CodegenTarget::Rust, &avx2_tiled)
+        .expect("rust avx2 tiled");
+    assert!(r_avx2.contains("[simd:isa(avx2, intrinsic=\"_mm256_fmadd_ps\", width=8)]"));
+    assert!(r_avx2.contains("for m0 in (0..128).step_by(32)"));
+    assert!(r_avx2.contains("for n0 in (0..128).step_by(32)"));
+    assert!(r_avx2.contains("for k0 in (0..128).step_by(32)"));
+    assert!(r_avx2.contains("castforge_avx2_fmadd_sv8("));
+    assert!(r_avx2.contains("#[cfg(not(all(target_arch = \"x86_64\""));
+
+    // 2. Neon + Tile(16) in C99 and Rust, Avx512 + Tile(32) in C99
+    let neon_tiled = TargetConfig::cpu_tiled(16).with_simd_isa(SimdIsa::Neon);
+    let c_neon =
+        generate_code_with_config(&module, CodegenTarget::C, &neon_tiled).expect("c neon tiled");
+    assert!(c_neon.contains("[simd:isa(neon, intrinsic=\"vfmaq_f32\", width=4)]"));
+    assert!(c_neon.contains("castforge_neon_fmadd_sv4("));
+    assert!(c_neon.contains("#if defined(__ARM_NEON)"));
+
+    let r_neon = generate_code_with_config(&module, CodegenTarget::Rust, &neon_tiled)
+        .expect("rust neon tiled");
+    assert!(r_neon.contains("[simd:isa(neon, intrinsic=\"vfmaq_f32\", width=4)]"));
+    assert!(r_neon.contains("castforge_neon_fmadd_sv4("));
+    assert!(r_neon.contains("#[cfg(not(target_arch = \"aarch64\"))]"));
+
+    let avx512_tiled = TargetConfig::cpu_tiled(32).with_simd_isa(SimdIsa::Avx512);
+    let c_avx512 = generate_code_with_config(&module, CodegenTarget::C, &avx512_tiled)
+        .expect("c avx512 tiled");
+    assert!(c_avx512.contains("[simd:isa(avx512,"));
+    assert!(c_avx512.contains("castforge_avx512_fmadd_sv16("));
+    assert!(c_avx512.contains("#if defined(__AVX512F__)"));
+
+    // 3. Built-in CPU profiles emit active SIMD intrinsics alongside cache tiling & OpenMP
+    for (arch, c_helper, r_helper) in [
+        (
+            "x86_64-avx2",
+            "castforge_avx2_fmadd_sv8(",
+            Some("castforge_avx2_fmadd_sv8("),
+        ),
+        (
+            "aarch64-neon",
+            "castforge_neon_fmadd_sv4(",
+            Some("castforge_neon_fmadd_sv4("),
+        ),
+        ("x86_64-avx512", "castforge_avx512_fmadd_sv16(", None),
+    ] {
+        let cfg = TargetConfig::try_for_arch(arch).expect(arch);
+        let c_code = generate_code_with_config(&module, CodegenTarget::C, &cfg).expect("c arch");
+        assert!(c_code.contains(c_helper), "{arch} C missing {c_helper}");
+        assert!(
+            c_code.contains("#pragma omp parallel for collapse(2) schedule(static)"),
+            "{arch} C missing OpenMP collapse(2)"
+        );
+        let r_code =
+            generate_code_with_config(&module, CodegenTarget::Rust, &cfg).expect("rust arch");
+        assert!(
+            r_code.contains("[simd:isa("),
+            "{arch} Rust missing simd:isa"
+        );
+        if let Some(rh) = r_helper {
+            assert!(r_code.contains(rh), "{arch} Rust missing {rh}");
+        }
+    }
+}
+
+#[test]
+fn test_tiled_simd_gemm_jit_aligned_unaligned_and_arena() {
+    use castforge::codegen::{
+        CodegenTarget, SimdIsa, TargetConfig, generate_code_with_config, jit_execute_and_benchmark,
+    };
+
+    // 1. Aligned 128x128x128 with Avx2 + Tile(32)
+    let aligned_src = r#"
+module @tiled_simd_128 {
+  func.func @forward(%a: tensor<128x128xf32>, %b: tensor<128x128xf32>) -> tensor<128x128xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<128x128xf32>, tensor<128x128xf32>) -> tensor<128x128xf32>
+    func.return %c : tensor<128x128xf32>
+  }
+}
+"#;
+    let aligned_mod = parse_mlir(aligned_src).expect("parse aligned 128");
+    let tiled32_avx2 = TargetConfig::cpu_tiled(32).with_simd_isa(SimdIsa::Avx2);
+    for target in [CodegenTarget::C, CodegenTarget::Rust] {
+        let res = jit_execute_and_benchmark(&aligned_mod, target, &tiled32_avx2, 2, 5)
+            .expect("jit aligned 128");
+        assert!(
+            res.numerics_verified && res.max_abs_diff < 1e-3,
+            "aligned 128 {target:?} diff={}",
+            res.max_abs_diff
+        );
+    }
+
+    // 2. Unaligned 13x17x19 with tile sizes 8 and 16 + Avx2 (direct inputs & arena operands)
+    let unaligned_src = r#"
+module @tiled_simd_unaligned {
+  func.func @forward(
+    %a: tensor<13x17xf32>,
+    %b: tensor<17x19xf32>,
+    %bias: tensor<13x19xf32>
+  ) -> tensor<13x19xf32> {
+    %a1 = stablehlo.add %a, %a : tensor<13x17xf32>
+    %b1 = stablehlo.add %b, %b : tensor<17x19xf32>
+    %mm = stablehlo.dot_general %a1, %b1, contracting_dims = [1] x [0]
+      : (tensor<13x17xf32>, tensor<17x19xf32>) -> tensor<13x19xf32>
+    %out = stablehlo.add %mm, %bias : tensor<13x19xf32>
+    func.return %out : tensor<13x19xf32>
+  }
+}
+"#;
+    let unaligned_mod = parse_mlir(unaligned_src).expect("parse unaligned");
+    for tile in [8usize, 16usize] {
+        let cfg = TargetConfig::cpu_tiled(tile).with_simd_isa(SimdIsa::Avx2);
+        let r_code =
+            generate_code_with_config(&unaligned_mod, CodegenTarget::Rust, &cfg).expect("rust");
+        assert!(r_code.contains("castforge_avx2_fmadd_sv8("));
+        assert!(r_code.contains("arena.as_mut_ptr()"));
+        for target in [CodegenTarget::C, CodegenTarget::Rust] {
+            let res = jit_execute_and_benchmark(&unaligned_mod, target, &cfg, 2, 5)
+                .expect("jit unaligned");
+            assert!(
+                res.numerics_verified && res.max_abs_diff < 1e-3,
+                "unaligned tile={tile} {target:?} diff={}",
+                res.max_abs_diff
+            );
+        }
+    }
+}
+
+#[test]
+fn test_tiled_simd_c99_openmp_packed_double_buffer_and_tail_tiles() {
+    use castforge::codegen::{CodegenTarget, SimdIsa, TargetConfig, jit_execute_and_benchmark};
+
+    let gemm_src = r#"
+module @tiled_simd_omp {
+  func.func @forward(%a: tensor<70x66xf32>, %b: tensor<66x68xf32>) -> tensor<70x68xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<70x66xf32>, tensor<66x68xf32>) -> tensor<70x68xf32>
+    func.return %c : tensor<70x68xf32>
+  }
+}
+"#;
+    let gemm_mod = parse_mlir(gemm_src).expect("parse tiled_simd_omp");
+
+    // 1. x86_64-avx2 with OpenMP (intra_op_num_threads = 2 and 1) must compile with collapse(2).
+    for threads in [2usize, 1usize] {
+        let cfg = TargetConfig::try_for_arch("x86_64-avx2")
+            .expect("x86_64-avx2")
+            .with_intra_op_num_threads(threads);
+        let res = jit_execute_and_benchmark(&gemm_mod, CodegenTarget::C, &cfg, 1, 2)
+            .expect("jit avx2 omp");
+        assert!(
+            res.numerics_verified && res.max_abs_diff < 1e-3,
+            "avx2 threads={threads} diff={}",
+            res.max_abs_diff
+        );
+    }
+
+    // 2. double_buffer: true with tiled AVX2.
+    let mut db_cfg = TargetConfig::cpu_tiled(16).with_simd_isa(SimdIsa::Avx2);
+    db_cfg.double_buffer = true;
+    let res_db = jit_execute_and_benchmark(&gemm_mod, CodegenTarget::C, &db_cfg, 1, 2)
+        .expect("jit double_buffer");
+    assert!(
+        res_db.numerics_verified && res_db.max_abs_diff < 1e-3,
+        "double_buffer diff={}",
+        res_db.max_abs_diff
+    );
+
+    // 3. Non-multiple-of-lanes tn (12 and 4 with AVX2, 8 lanes).
+    for tn in [12usize, 4usize] {
+        let mut cfg = TargetConfig::cpu_tiled(16).with_simd_isa(SimdIsa::Avx2);
+        cfg.tile_n = tn;
+        let res = jit_execute_and_benchmark(&gemm_mod, CodegenTarget::C, &cfg, 1, 2)
+            .expect("jit tail tile");
+        assert!(
+            res.numerics_verified && res.max_abs_diff < 1e-3,
+            "tail tn={tn} diff={}",
+            res.max_abs_diff
+        );
+    }
+
+    // 4. packed == true (contracting_dims = [1] x [1]) under tiled SIMD.
+    let packed_src = r#"
+module @tiled_simd_packed {
+  func.func @forward(%a: tensor<20x18xf32>, %b: tensor<22x18xf32>) -> tensor<20x22xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [1]
+      : (tensor<20x18xf32>, tensor<22x18xf32>) -> tensor<20x22xf32>
+    func.return %c : tensor<20x22xf32>
+  }
+}
+"#;
+    let packed_mod = parse_mlir(packed_src).expect("parse packed");
+    let packed_cfg = TargetConfig::cpu_tiled(8).with_simd_isa(SimdIsa::Avx2);
+    let res_packed = jit_execute_and_benchmark(&packed_mod, CodegenTarget::C, &packed_cfg, 1, 2)
+        .expect("jit packed");
+    assert!(
+        res_packed.numerics_verified && res_packed.max_abs_diff < 1e-3,
+        "packed diff={}",
+        res_packed.max_abs_diff
+    );
+}
