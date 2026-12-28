@@ -3358,7 +3358,7 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let (tmp_path, mut file) = (|| -> std::io::Result<(PathBuf, fs::File)> {
         for _ in 0..MAX_TMP_ATTEMPTS {
             let mut rand_bytes = [0u8; 16];
-            getrandom::getrandom(&mut rand_bytes)
+            getrandom::fill(&mut rand_bytes)
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
             let rand_id = u128::from_ne_bytes(rand_bytes);
             let candidate = parent.join(format!(".{fname}.castforge_tmp.{rand_id:032x}"));
@@ -4174,7 +4174,7 @@ mod tests {
 
     fn make_test_dir(tag: &str) -> PathBuf {
         let mut rand_bytes = [0u8; 8];
-        getrandom::getrandom(&mut rand_bytes).expect("generate test dir entropy");
+        getrandom::fill(&mut rand_bytes).expect("generate test dir entropy");
         let suffix = u64::from_ne_bytes(rand_bytes);
         let dir = std::env::temp_dir().join(format!(
             "castforge_atomic_write_{tag}_{}_{suffix:016x}",
