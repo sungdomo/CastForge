@@ -7,9 +7,9 @@ use crate::codegen::{
     splat_f32_attr, tensor_len, tensor_shape_dims, value_ident,
 };
 use crate::ir::{
-    Attribute, BinaryLoopOp, CmpLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopDType, LoopExpr,
-    LoopKernel, LoopModule, LoopStmt, Module, Operation, ParsedDenseF32, Payload, TensorBacking,
-    Translator, UnaryLoopOp, ValueId, parse_dense_f32_literal_lazy,
+    Attribute, BinaryLoopOp, CmpLoopOp, ConstFillValues, DType, IndexExpr, LoopCond, LoopDType,
+    LoopExpr, LoopKernel, LoopModule, LoopStmt, Module, Operation, ParsedDenseF32, Payload,
+    TensorBacking, Translator, UnaryLoopOp, ValueId, parse_dense_f32_literal_lazy,
 };
 use anyhow::{Result, bail};
 use indexmap::IndexMap;
@@ -382,6 +382,7 @@ fn apply_prologue_op(op: &Operation, expr: LoopExpr) -> LoopExpr {
         Some("sqrt") => LoopExpr::unary(UnaryLoopOp::Sqrt, expr),
         Some("rsqrt") => LoopExpr::unary(UnaryLoopOp::Rsqrt, expr),
         Some("logistic") => LoopExpr::unary(UnaryLoopOp::Logistic, expr),
+        Some("round_nearest_even") => LoopExpr::unary(UnaryLoopOp::RoundNearestEven, expr),
         _ => expr,
     }
 }
@@ -511,13 +512,70 @@ fn lower_single_op(
             lower_iota(ctx, body);
             return Ok(());
         }
-        ("stablehlo", "reshape" | "convert" | "copy") if !ctx.op.operands.is_empty() => {
+        ("stablehlo", "reshape" | "copy") if !ctx.op.operands.is_empty() => {
             let x = ctx.ident(ctx.op.operands[0]);
             body.push(pointwise_for(
                 ctx,
                 IndexExpr::var("idx"),
                 LoopExpr::load(x, IndexExpr::var("idx")),
             ));
+            return Ok(());
+        }
+        ("stablehlo", "convert") if !ctx.op.operands.is_empty() => {
+            let x = ctx.ident(ctx.op.operands[0]);
+            let src = LoopExpr::load(x, IndexExpr::var("idx"));
+            let src_is_float = ctx.module.values[ctx.op.operands[0]]
+                .ty
+                .as_tensor()
+                .is_some_and(|t| t.dtype.is_float());
+            let dst_dtype = ctx.module.values[ctx.op.results[0]]
+                .ty
+                .as_tensor()
+                .map(|t| &t.dtype);
+            let expr = if src_is_float {
+                let clamp_trunc = |lo: f32, hi: f32| {
+                    let t = LoopExpr::unary(UnaryLoopOp::Trunc, src.clone());
+                    LoopExpr::binary(
+                        BinaryLoopOp::Min,
+                        LoopExpr::binary(BinaryLoopOp::Max, t, LoopExpr::ConstF32(lo)),
+                        LoopExpr::ConstF32(hi),
+                    )
+                };
+                match dst_dtype {
+                    Some(DType::I1) => LoopExpr::select(
+                        LoopExpr::cmp(CmpLoopOp::Ne, src, LoopExpr::ConstF32(0.0)),
+                        LoopExpr::ConstF32(1.0),
+                        LoopExpr::ConstF32(0.0),
+                    ),
+                    Some(DType::I4) => clamp_trunc(-8.0, 7.0),
+                    Some(DType::U4) => clamp_trunc(0.0, 15.0),
+                    Some(DType::I8) => clamp_trunc(-128.0, 127.0),
+                    Some(DType::U8) => clamp_trunc(0.0, 255.0),
+                    Some(DType::I16) => clamp_trunc(-32768.0, 32767.0),
+                    Some(DType::U16) => clamp_trunc(0.0, 65535.0),
+                    Some(DType::I32) => clamp_trunc(i32::MIN as f32, 2147483520.0_f32),
+                    Some(DType::U32) => clamp_trunc(0.0, 4294967040.0_f32),
+                    Some(DType::I64) => {
+                        clamp_trunc(-9223372036854775808.0_f32, 9223371487098961920.0_f32)
+                    }
+                    Some(DType::U64) => clamp_trunc(0.0, 18446742974197923840.0_f32),
+                    _ => src,
+                }
+            } else {
+                let clamp_int = |lo: f32, hi: f32| {
+                    LoopExpr::binary(
+                        BinaryLoopOp::Min,
+                        LoopExpr::binary(BinaryLoopOp::Max, src.clone(), LoopExpr::ConstF32(lo)),
+                        LoopExpr::ConstF32(hi),
+                    )
+                };
+                match dst_dtype {
+                    Some(DType::I4) => clamp_int(-8.0, 7.0),
+                    Some(DType::U4) => clamp_int(0.0, 15.0),
+                    _ => src,
+                }
+            };
+            body.push(pointwise_for(ctx, IndexExpr::var("idx"), expr));
             return Ok(());
         }
         ("stablehlo", "transpose") if !ctx.op.operands.is_empty() => {
@@ -2540,6 +2598,9 @@ fn lower_fused_loop_chain(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> R
             ("sigmoid", [a]) => {
                 LoopExpr::unary(UnaryLoopOp::Logistic, resolve_tok(a, &step_exprs)?)
             }
+            ("round_nearest_even", [a]) => {
+                LoopExpr::unary(UnaryLoopOp::RoundNearestEven, resolve_tok(a, &step_exprs)?)
+            }
             ("gelu", [a]) => gelu_expr(resolve_tok(a, &step_exprs)?),
             ("add", [a, b]) => LoopExpr::binary(
                 BinaryLoopOp::Add,
@@ -2819,6 +2880,7 @@ fn lower_elementwise_expr(
         ("logistic", [a]) => LoopExpr::unary(UnaryLoopOp::Logistic, a.clone()),
         ("floor", [a]) => LoopExpr::unary(UnaryLoopOp::Floor, a.clone()),
         ("ceil", [a]) => LoopExpr::unary(UnaryLoopOp::Ceil, a.clone()),
+        ("round_nearest_even", [a]) => LoopExpr::unary(UnaryLoopOp::RoundNearestEven, a.clone()),
         ("sign", [a]) => LoopExpr::unary(UnaryLoopOp::Sign, a.clone()),
         ("fused_gelu", [a]) => gelu_expr(a.clone()),
         ("fma" | "fused_fma", [a, b, c]) => LoopExpr::binary(
@@ -2903,7 +2965,7 @@ impl Translator for TensorToLoopTranslator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{DType, Dim, GgmlBlockStorage, GgmlType, TensorEntry, TensorType, parse_mlir};
+    use crate::ir::{Dim, GgmlBlockStorage, GgmlType, TensorEntry, TensorType, parse_mlir};
 
     fn assert_no_zero_splat(loop_mod: &LoopModule) {
         for kernel in &loop_mod.kernels {

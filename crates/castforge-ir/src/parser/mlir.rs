@@ -3017,6 +3017,7 @@ pub(crate) fn try_parse_dtype(s: &str) -> Option<DType> {
         "i16" => Some(DType::I16),
         "i32" => Some(DType::I32),
         "i64" => Some(DType::I64),
+        "ui4" => Some(DType::U4),
         "ui8" => Some(DType::U8),
         "ui16" => Some(DType::U16),
         "ui32" => Some(DType::U32),

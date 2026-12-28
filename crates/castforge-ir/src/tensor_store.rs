@@ -1576,7 +1576,7 @@ impl TensorStore {
             DType::I8 | DType::I4 if bytes.len() == expected_len => {
                 Some(bytes.iter().map(|&b| (b as i8) as f32).collect())
             }
-            DType::U8 | DType::I1 if bytes.len() == expected_len => {
+            DType::U8 | DType::U4 | DType::I1 if bytes.len() == expected_len => {
                 Some(bytes.iter().map(|&b| b as f32).collect())
             }
             DType::QuantUniform {

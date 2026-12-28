@@ -56,6 +56,8 @@ pub enum CastForgeDType {
     Index = 16,
     /// Uniform quantized type (`!quant.uniform<...>`).
     QuantUniform = 17,
+    /// 4-bit unsigned integer (`ui4`).
+    U4 = 18,
 }
 
 impl CastForgeDType {
@@ -68,6 +70,7 @@ impl CastForgeDType {
             DType::I16 => Self::I16,
             DType::I32 => Self::I32,
             DType::I64 => Self::I64,
+            DType::U4 => Self::U4,
             DType::U8 => Self::U8,
             DType::U16 => Self::U16,
             DType::U32 => Self::U32,
@@ -104,6 +107,7 @@ impl CastForgeDType {
             15 => Ok(Self::F64),
             16 => Ok(Self::Index),
             17 => Ok(Self::QuantUniform),
+            18 => Ok(Self::U4),
             other => Err(format!("Unknown CastForgeDType tag `{other}`")),
         }
     }
@@ -113,6 +117,7 @@ impl CastForgeDType {
         match self {
             Self::I1
             | Self::I4
+            | Self::U4
             | Self::I8
             | Self::U8
             | Self::F8E4M3FN
@@ -133,6 +138,7 @@ impl CastForgeDType {
             Self::I16 => "i16",
             Self::I32 => "i32",
             Self::I64 => "i64",
+            Self::U4 => "ui4",
             Self::U8 => "ui8",
             Self::U16 => "ui16",
             Self::U32 => "ui32",
@@ -153,7 +159,7 @@ impl CastForgeDType {
     fn is_supported_in_session(self) -> bool {
         !matches!(
             self,
-            Self::I4 | Self::F8E4M3FN | Self::F8E5M2 | Self::QuantUniform
+            Self::I4 | Self::U4 | Self::F8E4M3FN | Self::F8E5M2 | Self::QuantUniform
         )
     }
 }
@@ -979,7 +985,7 @@ unsafe fn session_create_inner(
         if !dtype.is_supported_in_session() {
             return Err(format!(
                 "Unsupported dtype `{}` for session input {idx} (`{}`): \
-                 FP8, I4, and quantized tensors are not supported by CastForgeSession",
+                 FP8, I4/U4, and quantized tensors are not supported by CastForgeSession",
                 spec.dtype, spec.name
             ));
         }
@@ -989,7 +995,7 @@ unsafe fn session_create_inner(
         if !dtype.is_supported_in_session() {
             return Err(format!(
                 "Unsupported dtype `{}` for session output {idx} (`{}`): \
-                 FP8, I4, and quantized tensors are not supported by CastForgeSession",
+                 FP8, I4/U4, and quantized tensors are not supported by CastForgeSession",
                 spec.dtype, spec.name
             ));
         }
@@ -1768,6 +1774,7 @@ fn bytes_to_f32_vec(bytes: &[u8], dtype: CastForgeDType) -> Result<Vec<f32>, Str
             }
         }
         CastForgeDType::I4
+        | CastForgeDType::U4
         | CastForgeDType::F8E4M3FN
         | CastForgeDType::F8E5M2
         | CastForgeDType::QuantUniform => {
@@ -1866,6 +1873,7 @@ fn f32_slice_to_bytes(values: &[f32], dtype: CastForgeDType) -> Result<Vec<u8>, 
             }
         }
         CastForgeDType::I4
+        | CastForgeDType::U4
         | CastForgeDType::F8E4M3FN
         | CastForgeDType::F8E5M2
         | CastForgeDType::QuantUniform => {
@@ -2530,6 +2538,7 @@ mod tests {
             CastForgeDType::F8E4M3FN,
             CastForgeDType::F8E5M2,
             CastForgeDType::I4,
+            CastForgeDType::U4,
             CastForgeDType::QuantUniform,
         ] {
             let err_in = bytes_to_f32_vec(&[0x3c, 0x40], unsupported)

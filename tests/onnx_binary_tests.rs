@@ -6,7 +6,6 @@ use castforge::ir::{
     TranslatorChain, export_onnx_binary_file, export_onnx_binary_file_with_options,
     export_onnx_bytes, import_onnx_bytes, import_onnx_file, parse_mlir, print_mlir,
 };
-#[cfg(feature = "cli")]
 use std::process::Command;
 
 // ---------------------------------------------------------------------------
@@ -982,19 +981,19 @@ module @bad_op {
         "expected offending op in error: {err}"
     );
 
-    // 4. Explicit rejection of unsupported dtype (i4)
+    // 4. Explicit rejection of unsupported dtype (!quant.uniform)
     let bad_dtype_mlir = r#"
 module @bad_dtype {
-  func.func @main(%x: tensor<2x2xi4>) -> tensor<2x2xi4> {
-    %y = stablehlo.add %x, %x : tensor<2x2xi4>
-    func.return %y : tensor<2x2xi4>
+  func.func @f(%x: tensor<2x!quant.uniform<i8:f32, 1.0>>) -> tensor<2x!quant.uniform<i8:f32, 1.0>> {
+    %y = stablehlo.add %x, %x : tensor<2x!quant.uniform<i8:f32, 1.0>>
+    func.return %y : tensor<2x!quant.uniform<i8:f32, 1.0>>
   }
 }
 "#;
     let bad_dtype_mod = parse_mlir(bad_dtype_mlir).expect("parse bad dtype");
-    let err = export_onnx_bytes(&bad_dtype_mod).expect_err("i4 dtype must fail");
+    let err = export_onnx_bytes(&bad_dtype_mod).expect_err("quant.uniform dtype must fail");
     assert!(
-        err.to_string().contains("i4"),
+        err.to_string().contains("quant.uniform"),
         "expected dtype in error: {err}"
     );
 
@@ -3093,4 +3092,367 @@ fn test_binary_onnx_uint4_range_and_safety_rejections() {
             .contains("does not match initial state type"),
         "unexpected state mismatch error: {err_st}"
     );
+}
+
+fn run_c99_1in_1out(
+    module: &castforge::ir::Module,
+    in_c_ty: &str,
+    out_c_ty: &str,
+    input: &[f32],
+    out_len: usize,
+    tag: &str,
+) -> Vec<f32> {
+    let c_src = castforge::codegen::emit_c_module(module)
+        .expect("emit C99")
+        .replace("void main(", "void cf_entry(");
+    let dir = std::env::temp_dir().join(format!("castforge_rne_c_{}_{}", std::process::id(), tag));
+    std::fs::create_dir_all(&dir).expect("mkdir c test dir");
+    let c_file = dir.join("test.c");
+    let bin_file = dir.join("test_bin");
+    let in_vals = input
+        .iter()
+        .map(|v| {
+            if in_c_ty == "float" {
+                format!("{v:.8e}f")
+            } else {
+                format!("({in_c_ty}){}", *v as i64)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Set FE_TOWARDZERO before invoking the kernel to verify determinism independent of fegetround.
+    let driver = format!(
+        "#include <fenv.h>\n#include <stdio.h>\n{c_src}\n\
+         int main(void) {{\n\
+             fesetround(FE_TOWARDZERO);\n\
+             {in_c_ty} inp[{in_len}] = {{ {in_vals} }};\n\
+             {out_c_ty} out[{out_len}] = {{ 0 }};\n\
+             cf_entry(inp, out);\n\
+             for (int i = 0; i < {out_len}; ++i) printf(\"%.6f\\n\", (double)out[i]);\n\
+             return 0;\n\
+         }}\n",
+        in_len = input.len()
+    );
+    std::fs::write(&c_file, driver).expect("write c driver");
+    let status = Command::new("cc")
+        .args(["-std=c99", "-O2", "-o"])
+        .arg(&bin_file)
+        .arg(&c_file)
+        .arg("-lm")
+        .status()
+        .expect("invoke cc");
+    assert!(status.success(), "cc failed for {tag}");
+    let out = Command::new(&bin_file)
+        .output()
+        .expect("run compiled C99 binary");
+    assert!(out.status.success(), "C99 binary failed for {tag}");
+    let _ = std::fs::remove_dir_all(&dir);
+    String::from_utf8(out.stdout)
+        .expect("utf8 stdout")
+        .lines()
+        .map(|l| l.trim().parse::<f32>().expect("parse f32"))
+        .collect()
+}
+
+fn run_rust_1in_1out(
+    module: &castforge::ir::Module,
+    in_rs_ty: &str,
+    out_rs_ty: &str,
+    input: &[f32],
+    out_len: usize,
+    tag: &str,
+) -> Vec<f32> {
+    let rs_src = castforge::codegen::emit_rust_module(module)
+        .expect("emit Rust")
+        .replace("pub fn main(", "pub fn cf_entry(");
+    let dir = std::env::temp_dir().join(format!("castforge_rne_rs_{}_{}", std::process::id(), tag));
+    std::fs::create_dir_all(&dir).expect("mkdir rs test dir");
+    let rs_file = dir.join("test.rs");
+    let bin_file = dir.join("test_bin");
+    let in_vals = input
+        .iter()
+        .map(|v| {
+            if in_rs_ty == "f32" {
+                format!("{v:.8e}_f32")
+            } else {
+                format!("{}_{in_rs_ty}", *v as i64)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let driver = format!(
+        "{rs_src}\n\
+         fn main() {{\n\
+             let inp: [{in_rs_ty}; {in_len}] = [{in_vals}];\n\
+             let out: [{out_rs_ty}; {out_len}] = cf_entry(&inp);\n\
+             for v in out {{ println!(\"{{:.6}}\", v as f32); }}\n\
+         }}\n",
+        in_len = input.len()
+    );
+    std::fs::write(&rs_file, driver).expect("write rs driver");
+    let status = Command::new("rustc")
+        .args(["--edition", "2021", "-O", "-o"])
+        .arg(&bin_file)
+        .arg(&rs_file)
+        .status()
+        .expect("invoke rustc");
+    assert!(status.success(), "rustc failed for {tag}");
+    let out = Command::new(&bin_file)
+        .output()
+        .expect("run compiled Rust binary");
+    assert!(out.status.success(), "Rust binary failed for {tag}");
+    let _ = std::fs::remove_dir_all(&dir);
+    String::from_utf8(out.stdout)
+        .expect("utf8 stdout")
+        .lines()
+        .map(|l| l.trim().parse::<f32>().expect("parse f32"))
+        .collect()
+}
+
+#[test]
+fn test_quantized_ops_round_nearest_even_across_all_backends() {
+    // Expected ties-to-even results for [1.5, 2.5, 1.8, -1.8, -1.5, -2.5]
+    let x_vals = vec![1.5_f32, 2.5, 1.8, -1.8, -1.5, -2.5];
+    let expected_6 = vec![2.0_f32, 2.0, 2.0, -2.0, -2.0, -2.0];
+
+    // 1. Standard QuantizeLinear (INT8)
+    let ql_bytes = enc_model(
+        "ql_rne_std",
+        &[enc_value_info("x", 1, &[6])],
+        &[enc_value_info("y", 3, &[6])],
+        &[
+            enc_tensor_f32("sc", &[1], &[1.0]),
+            enc_tensor_raw("zp", 3, &[1], &[0u8]),
+        ],
+        &[enc_node(
+            "QuantizeLinear",
+            "ql0",
+            &["x", "sc", "zp"],
+            &["y"],
+            &[],
+        )],
+    );
+    let ql_mod = import_onnx_bytes(&ql_bytes).expect("import QuantizeLinear");
+    ql_mod.verify_strict().expect("verify QuantizeLinear");
+    let eval_ql = castforge::codegen::evaluate_module(&ql_mod, std::slice::from_ref(&x_vals))
+        .expect("eval QuantizeLinear");
+    assert_approx_eq(&eval_ql[0], &expected_6, 1e-5, "eval QuantizeLinear RNE");
+    let c_ql = run_c99_1in_1out(&ql_mod, "float", "int8_t", &x_vals, 6, "ql_std");
+    assert_approx_eq(&c_ql, &expected_6, 1e-5, "C99 QuantizeLinear RNE");
+    let rs_ql = run_rust_1in_1out(&ql_mod, "f32", "i8", &x_vals, 6, "ql_std");
+    assert_approx_eq(&rs_ql, &expected_6, 1e-5, "Rust QuantizeLinear RNE");
+    let wgsl_ql = castforge::codegen::emit_wgsl_module(&ql_mod).expect("emit WGSL QL");
+    assert!(wgsl_ql.contains("round("), "WGSL must emit round()");
+    assert!(
+        wgsl_ql.contains("trunc("),
+        "WGSL must emit integer-clamped trunc()"
+    );
+
+    // 2. Blocked opset-21 QuantizeLinear (block_size = 2, INT8)
+    let x_blk = vec![1.5_f32, 2.5, 1.8, -1.8];
+    let expected_4 = vec![2.0_f32, 2.0, 2.0, -2.0];
+    let ql_blk_bytes = enc_model(
+        "ql_rne_blk",
+        &[enc_value_info("x", 1, &[4])],
+        &[enc_value_info("y", 3, &[4])],
+        &[
+            enc_tensor_f32("sc", &[2], &[1.0, 1.0]),
+            enc_tensor_raw("zp", 3, &[2], &[0u8, 0u8]),
+        ],
+        &[enc_node(
+            "QuantizeLinear",
+            "ql_blk",
+            &["x", "sc", "zp"],
+            &["y"],
+            &[enc_attr_i64("axis", 0), enc_attr_i64("block_size", 2)],
+        )],
+    );
+    let ql_blk_mod = import_onnx_bytes(&ql_blk_bytes).expect("import blocked QL");
+    ql_blk_mod.verify_strict().expect("verify blocked QL");
+    let eval_blk = castforge::codegen::evaluate_module(&ql_blk_mod, std::slice::from_ref(&x_blk))
+        .expect("eval blocked QL");
+    assert_approx_eq(&eval_blk[0], &expected_4, 1e-5, "eval blocked QL RNE");
+    let c_blk = run_c99_1in_1out(&ql_blk_mod, "float", "int8_t", &x_blk, 4, "ql_blk");
+    assert_approx_eq(&c_blk, &expected_4, 1e-5, "C99 blocked QL RNE");
+    let rs_blk = run_rust_1in_1out(&ql_blk_mod, "f32", "i8", &x_blk, 4, "ql_blk");
+    assert_approx_eq(&rs_blk, &expected_4, 1e-5, "Rust blocked QL RNE");
+    let wgsl_blk = castforge::codegen::emit_wgsl_module(&ql_blk_mod).expect("emit WGSL blocked");
+    assert!(
+        wgsl_blk.contains("round("),
+        "WGSL blocked must emit round()"
+    );
+
+    // 3. QLinearMatMul: a (INT8 [1,1] = 1, a_scale = 0.1) * b (INT8 [1,4] = [15, 25, 18, -18],
+    //    b_scale = 1.0) / y_scale(1.0) -> [1.5, 2.5, 1.8, -1.8] -> [2, 2, 2, -2].
+    let qlmm_bytes = enc_model(
+        "qlmm_rne",
+        &[enc_value_info("a", 3, &[1, 1])],
+        &[enc_value_info("y", 3, &[1, 4])],
+        &[
+            enc_tensor_f32("a_sc", &[1], &[0.1]),
+            enc_tensor_raw("a_zp", 3, &[1], &[0u8]),
+            enc_tensor_raw("b", 3, &[1, 4], &[15u8, 25u8, 18u8, (-18i8) as u8]),
+            enc_tensor_f32("b_sc", &[1], &[1.0]),
+            enc_tensor_raw("b_zp", 3, &[1], &[0u8]),
+            enc_tensor_f32("y_sc", &[1], &[1.0]),
+            enc_tensor_raw("y_zp", 3, &[1], &[0u8]),
+        ],
+        &[enc_node(
+            "QLinearMatMul",
+            "qlmm0",
+            &["a", "a_sc", "a_zp", "b", "b_sc", "b_zp", "y_sc", "y_zp"],
+            &["y"],
+            &[],
+        )],
+    );
+    let qlmm_mod = import_onnx_bytes(&qlmm_bytes).expect("import QLinearMatMul");
+    qlmm_mod.verify_strict().expect("verify QLinearMatMul");
+    let a_in = vec![1.0_f32];
+    let eval_mm = castforge::codegen::evaluate_module(&qlmm_mod, std::slice::from_ref(&a_in))
+        .expect("eval QLinearMatMul");
+    assert_approx_eq(&eval_mm[0], &expected_4, 1e-5, "eval QLinearMatMul RNE");
+    let c_mm = run_c99_1in_1out(&qlmm_mod, "int8_t", "int8_t", &a_in, 4, "qlmm");
+    assert_approx_eq(&c_mm, &expected_4, 1e-5, "C99 QLinearMatMul RNE");
+    let rs_mm = run_rust_1in_1out(&qlmm_mod, "i8", "i8", &a_in, 4, "qlmm");
+    assert_approx_eq(&rs_mm, &expected_4, 1e-5, "Rust QLinearMatMul RNE");
+    let wgsl_mm = castforge::codegen::emit_wgsl_module(&qlmm_mod).expect("emit WGSL QLMM");
+    assert!(wgsl_mm.contains("round("), "WGSL QLMM must emit round()");
+
+    // 4. QLinearConv: 1x1 conv with x=[15, 25, 18, -18] (x_scale=0.1), w=[1] (w_scale=1.0),
+    //    y_scale=1.0 -> [1.5, 2.5, 1.8, -1.8] -> [2, 2, 2, -2].
+    let qlc_bytes = enc_model(
+        "qlc_rne",
+        &[enc_value_info("x", 3, &[1, 1, 1, 4])],
+        &[enc_value_info("y", 3, &[1, 1, 1, 4])],
+        &[
+            enc_tensor_f32("x_sc", &[1], &[0.1]),
+            enc_tensor_raw("x_zp", 3, &[1], &[0u8]),
+            enc_tensor_raw("w", 3, &[1, 1, 1, 1], &[1u8]),
+            enc_tensor_f32("w_sc", &[1], &[1.0]),
+            enc_tensor_raw("w_zp", 3, &[1], &[0u8]),
+            enc_tensor_f32("y_sc", &[1], &[1.0]),
+            enc_tensor_raw("y_zp", 3, &[1], &[0u8]),
+        ],
+        &[enc_node(
+            "QLinearConv",
+            "qlc0",
+            &["x", "x_sc", "x_zp", "w", "w_sc", "w_zp", "y_sc", "y_zp"],
+            &["y"],
+            &[],
+        )],
+    );
+    let qlc_mod = import_onnx_bytes(&qlc_bytes).expect("import QLinearConv");
+    qlc_mod.verify_strict().expect("verify QLinearConv");
+    let x_conv = vec![15.0_f32, 25.0, 18.0, -18.0];
+    let eval_conv = castforge::codegen::evaluate_module(&qlc_mod, std::slice::from_ref(&x_conv))
+        .expect("eval QLinearConv");
+    assert_approx_eq(&eval_conv[0], &expected_4, 1e-5, "eval QLinearConv RNE");
+    let c_conv = run_c99_1in_1out(&qlc_mod, "int8_t", "int8_t", &x_conv, 4, "qlc");
+    assert_approx_eq(&c_conv, &expected_4, 1e-5, "C99 QLinearConv RNE");
+    let rs_conv = run_rust_1in_1out(&qlc_mod, "i8", "i8", &x_conv, 4, "qlc");
+    assert_approx_eq(&rs_conv, &expected_4, 1e-5, "Rust QLinearConv RNE");
+    let wgsl_conv = castforge::codegen::emit_wgsl_module(&qlc_mod).expect("emit WGSL QLC");
+    assert!(wgsl_conv.contains("round("), "WGSL QLC must emit round()");
+}
+
+#[test]
+fn test_quantize_linear_inferred_uint4_clamps_above_15_to_15() {
+    // QuantizeLinear WITHOUT output_dtype attribute and WITH UINT4 (code 21) y_zero_point.
+    // Values > 15 must clamp to 15 (not 255).
+    let model = enc_model(
+        "ql_inferred_u4",
+        &[enc_value_info("x", 1, &[6])],
+        &[enc_value_info("y", 21, &[6])],
+        &[
+            enc_tensor_f32("sc", &[1], &[1.0]),
+            enc_tensor_raw("zp", 21, &[1], &[0x00]),
+        ],
+        &[enc_node(
+            "QuantizeLinear",
+            "ql_u4_inferred",
+            &["x", "sc", "zp"],
+            &["y"],
+            &[],
+        )],
+    );
+    let module = import_onnx_bytes(&model).expect("import inferred UINT4 QuantizeLinear");
+    module.verify_strict().expect("verify inferred UINT4 QL");
+    let mlir_text = print_mlir(&module);
+    assert!(
+        mlir_text.contains("tensor<6xui4>"),
+        "expected inferred ui4 output type in MLIR:\n{mlir_text}"
+    );
+
+    let x_vals = vec![-5.0_f32, 0.5, 1.5, 15.0, 20.0, 200.0];
+    let expected = vec![0.0_f32, 0.0, 2.0, 15.0, 15.0, 15.0];
+    let eval_out = castforge::codegen::evaluate_module(&module, std::slice::from_ref(&x_vals))
+        .expect("eval inferred UINT4 QL");
+    assert_approx_eq(&eval_out[0], &expected, 1e-5, "eval inferred UINT4 clamp");
+    let c_out = run_c99_1in_1out(&module, "float", "uint8_t", &x_vals, 6, "inferred_u4");
+    assert_approx_eq(&c_out, &expected, 1e-5, "C99 inferred UINT4 clamp");
+    let rs_out = run_rust_1in_1out(&module, "f32", "u8", &x_vals, 6, "inferred_u4");
+    assert_approx_eq(&rs_out, &expected, 1e-5, "Rust inferred UINT4 clamp");
+    let wgsl_out = castforge::codegen::emit_wgsl_module(&module).expect("emit WGSL UINT4");
+    assert!(
+        wgsl_out.contains("trunc(") && wgsl_out.contains("15.0"),
+        "WGSL must clamp ui4 Convert to 15.0:\n{wgsl_out}"
+    );
+}
+
+#[test]
+fn test_round_nearest_even_mlir_bytecode_cse_and_onnx_roundtrip() {
+    let mlir = r#"
+module @rne_pipeline {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xui4> {
+    %r1 = stablehlo.round_nearest_even %x : tensor<4xf32>
+    %r2 = stablehlo.round_nearest_even %x : tensor<4xf32>
+    %sum = stablehlo.add %r1, %r2 : tensor<4xf32>
+    %q = stablehlo.convert %sum : (tensor<4xf32>) -> tensor<4xui4>
+    func.return %q : tensor<4xui4>
+  }
+}
+"#;
+    let mut module = parse_mlir(mlir).expect("parse round_nearest_even + ui4 MLIR");
+    module.verify_strict().expect("verify_strict");
+
+    // Printer round-trip
+    let printed = print_mlir(&module);
+    assert!(printed.contains("stablehlo.round_nearest_even"));
+    assert!(printed.contains("tensor<4xui4>"));
+    let reparsed = parse_mlir(&printed).expect("reparse printed MLIR");
+    reparsed.verify_strict().expect("verify reparsed");
+
+    // Bytecode round-trip
+    let bc = castforge::ir::bytecode::write_mlir_bytecode(&module).expect("write bytecode");
+    let from_bc = castforge::ir::bytecode::parse_mlir_bytecode(&bc).expect("read bytecode");
+    from_bc.verify_strict().expect("verify from bytecode");
+    let bc_text = print_mlir(&from_bc);
+    assert!(bc_text.contains("stablehlo.round_nearest_even"));
+    assert!(bc_text.contains("tensor<4xui4>"));
+
+    // CSE deduplicates duplicate round_nearest_even
+    let registry = castforge::passes::PassRegistry::with_builtin_passes();
+    let mut pm =
+        castforge::passes::PassManager::from_pipeline_str(&registry, "cse").expect("build cse pm");
+    pm.run(&mut module).expect("run CSE");
+    let rne_count = module
+        .live_ops()
+        .into_iter()
+        .filter(|&id| module.ops[id].is_op("stablehlo", "round_nearest_even"))
+        .count();
+    assert_eq!(rne_count, 1, "CSE should deduplicate round_nearest_even");
+
+    // Binary ONNX export & re-import round-trip (Round + Cast to UINT4)
+    let onnx_bytes = export_onnx_bytes(&module).expect("export ONNX Round + UINT4");
+    let reimported = import_onnx_bytes(&onnx_bytes).expect("reimport ONNX Round + UINT4");
+    reimported.verify_strict().expect("verify reimported ONNX");
+    let x = vec![1.5_f32, 2.5, 4.4, 9.0];
+    let eval_orig =
+        castforge::codegen::evaluate_module(&module, std::slice::from_ref(&x)).expect("eval orig");
+    let eval_rt = castforge::codegen::evaluate_module(&reimported, std::slice::from_ref(&x))
+        .expect("eval roundtrip");
+    // round([1.5, 2.5, 4.4, 9.0]) = [2, 2, 4, 9]; *2 = [4, 4, 8, 18]; clamp ui4 -> [4, 4, 8, 15]
+    let expected = vec![4.0_f32, 4.0, 8.0, 15.0];
+    assert_approx_eq(&eval_orig[0], &expected, 1e-5, "eval orig RNE+ui4");
+    assert_approx_eq(&eval_rt[0], &expected, 1e-5, "eval ONNX roundtrip RNE+ui4");
 }

@@ -685,7 +685,7 @@ fn emit_wgsl_op_stmt(
             | StableHloOp::Abs { operand, .. }
             | StableHloOp::Negate { operand, .. }
             | StableHloOp::Logistic { operand, .. }
-            | StableHloOp::Convert { operand, .. }
+            | StableHloOp::RoundNearestEven { operand, .. }
             | StableHloOp::Reshape { operand, .. } => {
                 let x = value_ident(module, operand, names, counter);
                 let expr = match op.name.name.as_str() {
@@ -699,6 +699,29 @@ fn emit_wgsl_op_stmt(
                     "abs" => format!("abs({x}[i])"),
                     "negate" => format!("-{x}[i]"),
                     "logistic" => format!("1.0 / (1.0 + exp(-{x}[i]))"),
+                    "round_nearest_even" => format!("round({x}[i])"),
+                    _ => format!("{x}[i]"),
+                };
+                writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
+                writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                writeln!(out, "        {res_name}[i] = {expr};")?;
+                writeln!(out, "    }}")?;
+            }
+            StableHloOp::Convert { operand, result } => {
+                let x = value_ident(module, operand, names, counter);
+                let dst_dtype = module.values[result].ty.as_tensor().map(|t| &t.dtype);
+                let expr = match dst_dtype {
+                    Some(DType::I1) => format!("select(0.0, 1.0, {x}[i] != 0.0)"),
+                    Some(DType::I4) => format!("clamp(trunc({x}[i]), -8.0, 7.0)"),
+                    Some(DType::U4) => format!("clamp(trunc({x}[i]), 0.0, 15.0)"),
+                    Some(DType::I8) => format!("clamp(trunc({x}[i]), -128.0, 127.0)"),
+                    Some(DType::U8) => format!("clamp(trunc({x}[i]), 0.0, 255.0)"),
+                    Some(DType::I16) => format!("clamp(trunc({x}[i]), -32768.0, 32767.0)"),
+                    Some(DType::U16) => format!("clamp(trunc({x}[i]), 0.0, 65535.0)"),
+                    Some(DType::I32) => {
+                        format!("clamp(trunc({x}[i]), -2147483648.0, 2147483520.0)")
+                    }
+                    Some(DType::U32) => format!("clamp(trunc({x}[i]), 0.0, 4294967040.0)"),
                     _ => format!("{x}[i]"),
                 };
                 writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;

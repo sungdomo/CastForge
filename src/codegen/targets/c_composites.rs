@@ -1466,6 +1466,7 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
     }
     writeln!(out)?;
     emit_half_conversion_helpers(&mut out, LoopDialect::C99, need_f16, need_bf16)?;
+    super::loop_emit::emit_round_ties_even_helpers(&mut out, LoopDialect::C99, loop_mod)?;
     let ordered: Vec<_> = loop_mod
         .kernels
         .iter()

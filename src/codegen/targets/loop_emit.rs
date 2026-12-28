@@ -323,6 +323,124 @@ pub fn emit_half_conversion_helpers(
     Ok(())
 }
 
+fn expr_uses_round_nearest_even(expr: &LoopExpr) -> bool {
+    match expr {
+        LoopExpr::Unary { op, arg } => {
+            *op == UnaryLoopOp::RoundNearestEven || expr_uses_round_nearest_even(arg)
+        }
+        LoopExpr::IsNan(arg) | LoopExpr::DequantI8 { val: arg, .. } => {
+            expr_uses_round_nearest_even(arg)
+        }
+        LoopExpr::Binary { lhs, rhs, .. } | LoopExpr::Compare { lhs, rhs, .. } => {
+            expr_uses_round_nearest_even(lhs) || expr_uses_round_nearest_even(rhs)
+        }
+        LoopExpr::Select {
+            cond,
+            on_true,
+            on_false,
+        } => {
+            expr_uses_round_nearest_even(cond)
+                || expr_uses_round_nearest_even(on_true)
+                || expr_uses_round_nearest_even(on_false)
+        }
+        LoopExpr::ConstF32(_)
+        | LoopExpr::Var(_)
+        | LoopExpr::IndexAsF32(_)
+        | LoopExpr::Load { .. } => false,
+    }
+}
+
+fn cond_uses_round_nearest_even(cond: &LoopCond) -> bool {
+    match cond {
+        LoopCond::InBounds { .. } => false,
+        LoopCond::And(a, b) => cond_uses_round_nearest_even(a) || cond_uses_round_nearest_even(b),
+        LoopCond::NonZero(e) => expr_uses_round_nearest_even(e),
+    }
+}
+
+fn stmts_use_round_nearest_even(stmts: &[LoopStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        LoopStmt::LetScalar { init: expr, .. }
+        | LoopStmt::SetScalar { expr, .. }
+        | LoopStmt::Assign { expr, .. } => expr_uses_round_nearest_even(expr),
+        LoopStmt::For { body, .. } => stmts_use_round_nearest_even(body),
+        LoopStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            cond_uses_round_nearest_even(cond)
+                || stmts_use_round_nearest_even(then_body)
+                || stmts_use_round_nearest_even(else_body)
+        }
+        LoopStmt::Comment(_)
+        | LoopStmt::Alloc { .. }
+        | LoopStmt::ConstFill { .. }
+        | LoopStmt::Call { .. } => false,
+    })
+}
+
+/// Emits deterministic round-to-nearest-even helpers (independent of host `fegetround()` state)
+/// for C-family dialects whenever `loop_mod` contains [`UnaryLoopOp::RoundNearestEven`].
+pub(crate) fn emit_round_ties_even_helpers(
+    out: &mut String,
+    dialect: LoopDialect,
+    loop_mod: &LoopModule,
+) -> Result<()> {
+    if matches!(dialect, LoopDialect::Rust | LoopDialect::Wgsl) {
+        return Ok(());
+    }
+    let needed = loop_mod
+        .kernels
+        .iter()
+        .any(|k| stmts_use_round_nearest_even(&k.body));
+    if !needed {
+        return Ok(());
+    }
+    let qual = match dialect {
+        LoopDialect::C99 | LoopDialect::OpenCl => "static inline",
+        LoopDialect::Cuda | LoopDialect::Hip => "__device__ static inline",
+        LoopDialect::Msl => "inline",
+        LoopDialect::Rust | LoopDialect::Wgsl => return Ok(()),
+    };
+    let (abs_f, floor_f, cs_f) = match dialect {
+        LoopDialect::Msl | LoopDialect::OpenCl => ("fabs", "floor", "copysign"),
+        _ => ("fabsf", "floorf", "copysignf"),
+    };
+    writeln!(
+        out,
+        "{qual} float cf_round_ties_even_f32(float x) {{\n\
+         \x20   if (!(x == x) || {abs_f}(x) >= 8388608.0f) return x;\n\
+         \x20   float a = {abs_f}(x);\n\
+         \x20   if (a < 0.5f) return {cs_f}(0.0f, x);\n\
+         \x20   float f = {floor_f}(a);\n\
+         \x20   float d = a - f;\n\
+         \x20   float r = (d > 0.5f) ? (f + 1.0f) : (d < 0.5f) ? f\n\
+         \x20       : (({floor_f}(f * 0.5f) == f * 0.5f) ? f : (f + 1.0f));\n\
+         \x20   return {cs_f}(r, x);\n\
+         }}"
+    )?;
+    if matches!(
+        dialect,
+        LoopDialect::C99 | LoopDialect::Cuda | LoopDialect::Hip | LoopDialect::OpenCl
+    ) {
+        writeln!(
+            out,
+            "{qual} double cf_round_ties_even_f64(double x) {{\n\
+             \x20   if (!(x == x) || fabs(x) >= 4503599627370496.0) return x;\n\
+             \x20   double a = fabs(x);\n\
+             \x20   if (a < 0.5) return copysign(0.0, x);\n\
+             \x20   double f = floor(a);\n\
+             \x20   double d = a - f;\n\
+             \x20   double r = (d > 0.5) ? (f + 1.0) : (d < 0.5) ? f\n\
+             \x20       : ((floor(f * 0.5) == f * 0.5) ? f : (f + 1.0));\n\
+             \x20   return copysign(r, x);\n\
+             }}"
+        )?;
+    }
+    Ok(())
+}
+
 fn write_f32_lit(out: &mut String, v: f32, dialect: LoopDialect) -> Result<()> {
     match dialect {
         LoopDialect::Rust => write_rust_f32(out, v)?,
@@ -1022,6 +1140,16 @@ fn render_expr_mode(
                         format!("{}.ceil()", paren_receiver(&a))
                     }
                     (UnaryLoopOp::Ceil, _) => format!("ceil({a})"),
+                    (UnaryLoopOp::Trunc, LoopDialect::Rust) => {
+                        format!("{}.trunc()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::Trunc, _) => format!("trunc({a})"),
+                    (UnaryLoopOp::RoundNearestEven, LoopDialect::Rust) => {
+                        format!("{}.round_ties_even()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::RoundNearestEven, _) => {
+                        format!("cf_round_ties_even_f64({a})")
+                    }
                     (UnaryLoopOp::Sign, LoopDialect::Rust) => format!(
                         "(if ({a}) > 0.0_f64 {{ 1.0_f64 }} else if ({a}) < 0.0_f64 \
                              {{ -1.0_f64 }} else {{ 0.0_f64 }})"
@@ -1087,6 +1215,23 @@ fn render_expr_mode(
                     }
                     (UnaryLoopOp::Ceil, LoopDialect::Wgsl) => format!("ceil({a})"),
                     (UnaryLoopOp::Ceil, _) => format!("ceilf({a})"),
+                    (UnaryLoopOp::Trunc, LoopDialect::Rust) => {
+                        format!("{}.trunc()", paren_receiver(&a))
+                    }
+                    (
+                        UnaryLoopOp::Trunc,
+                        LoopDialect::Wgsl | LoopDialect::Msl | LoopDialect::OpenCl,
+                    ) => {
+                        format!("trunc({a})")
+                    }
+                    (UnaryLoopOp::Trunc, _) => format!("truncf({a})"),
+                    (UnaryLoopOp::RoundNearestEven, LoopDialect::Rust) => {
+                        format!("{}.round_ties_even()", paren_receiver(&a))
+                    }
+                    (UnaryLoopOp::RoundNearestEven, LoopDialect::Wgsl) => format!("round({a})"),
+                    (UnaryLoopOp::RoundNearestEven, _) => {
+                        format!("cf_round_ties_even_f32({a})")
+                    }
                     (UnaryLoopOp::Sign, LoopDialect::Rust) => format!(
                         "(if ({a}) > 0.0_f32 {{ 1.0_f32 }} else if ({a}) < 0.0_f32 \
                          {{ -1.0_f32 }} else {{ 0.0_f32 }})"

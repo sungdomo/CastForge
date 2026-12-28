@@ -94,6 +94,10 @@ pub enum StableHloOp {
         operand: ValueId,
         result: ValueId,
     },
+    RoundNearestEven {
+        operand: ValueId,
+        result: ValueId,
+    },
     Power {
         lhs: ValueId,
         rhs: ValueId,
@@ -317,6 +321,10 @@ impl StableHloOp {
                 result: first_res?,
             }),
             "logistic" => Some(StableHloOp::Logistic {
+                operand: *op.operands.first()?,
+                result: first_res?,
+            }),
+            "round_nearest_even" => Some(StableHloOp::RoundNearestEven {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
@@ -1062,6 +1070,7 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Box<S
         | StableHloOp::Abs { operand, result }
         | StableHloOp::Negate { operand, result }
         | StableHloOp::Logistic { operand, result }
+        | StableHloOp::RoundNearestEven { operand, result }
         | StableHloOp::UniformDequantize { operand, result } => {
             if let (Some(in_ty), Some(out_ty)) = (
                 module.values[operand].ty.as_tensor(),

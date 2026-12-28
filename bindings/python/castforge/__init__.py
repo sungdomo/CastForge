@@ -42,6 +42,7 @@ class CastForgeDType(IntEnum):
     F64 = 15
     INDEX = 16
     QUANT_UNIFORM = 17
+    U4 = 18
 
 
 @dataclass(frozen=True)

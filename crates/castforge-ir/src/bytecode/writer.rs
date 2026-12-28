@@ -382,6 +382,10 @@ impl<'a> MlirBytecodeWriter<'a> {
                 encode_varint(builtin_type::INTEGER, &mut buf);
                 encode_varint(64 << 2, &mut buf);
             }
+            DType::U4 => {
+                encode_varint(builtin_type::INTEGER, &mut buf);
+                encode_varint((4 << 2) | 2, &mut buf);
+            }
             DType::U8 => {
                 encode_varint(builtin_type::INTEGER, &mut buf);
                 encode_varint((8 << 2) | 2, &mut buf);
@@ -1159,7 +1163,7 @@ fn encode_f64_as_dtype_bytes(dtype: &DType, val: f64) -> Vec<u8> {
         DType::F64 => val.to_le_bytes().to_vec(),
         DType::I1 => vec![u8::from(val != 0.0)],
         DType::I4 | DType::I8 | DType::QuantUniform { .. } => vec![(val as i8) as u8],
-        DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => vec![val as u8],
+        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => vec![val as u8],
         DType::I16 => (val as i16).to_le_bytes().to_vec(),
         DType::U16 => (val as u16).to_le_bytes().to_vec(),
         DType::I32 => (val as i32).to_le_bytes().to_vec(),
@@ -1173,7 +1177,7 @@ fn encode_i64_as_dtype_bytes(dtype: &DType, val: i64) -> Vec<u8> {
     match dtype {
         DType::I1 => vec![u8::from(val != 0)],
         DType::I4 | DType::I8 | DType::QuantUniform { .. } => vec![(val as i8) as u8],
-        DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => vec![val as u8],
+        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => vec![val as u8],
         DType::I16 => (val as i16).to_le_bytes().to_vec(),
         DType::U16 => (val as u16).to_le_bytes().to_vec(),
         DType::I32 => (val as i32).to_le_bytes().to_vec(),
