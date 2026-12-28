@@ -282,6 +282,15 @@ pub enum Attribute {
 }
 
 impl Attribute {
+    /// Constructs a scalar splat `Attribute::DenseElements` directly from a single `f32` value
+    /// without allocating or formatting a dense element vector.
+    pub fn splat_f32(ty: TensorType, value: f32) -> Self {
+        Attribute::DenseElements {
+            ty,
+            raw_literal: Arc::from(format!("{value:?}")),
+        }
+    }
+
     pub fn as_int_slice(&self) -> Option<&[i64]> {
         match self {
             Attribute::DenseIntArray(v) => Some(v.as_slice()),

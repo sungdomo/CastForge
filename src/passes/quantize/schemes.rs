@@ -5,8 +5,8 @@
 
 use super::formats::*;
 use crate::ir::{
-    Attribute, BlockId, DType, Location, Module, OpId, OpName, TensorBacking, TensorEntry,
-    TensorType, Type, ValueId, format_dense_i8_literal,
+    Attribute, BlockId, ConstantWriteOptions, DType, Location, Module, OpId, OpName, TensorType,
+    Type, ValueId,
 };
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
@@ -418,6 +418,12 @@ impl Pass for QuantizeWeightsPass {
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
         let mut created = 0usize;
+        let mut tensor_ref_counts: HashMap<String, usize> = HashMap::new();
+        for op in module.ops.values() {
+            if let Some(Attribute::TensorRef { key, .. }) = op.attributes.get("value") {
+                *tensor_ref_counts.entry(key.clone()).or_insert(0) += 1;
+            }
+        }
         let blocks: Vec<BlockId> = module.blocks.keys().collect();
 
         for block_id in blocks {
@@ -461,37 +467,38 @@ impl Pass for QuantizeWeightsPass {
                     dtype: q_dtype,
                     encoding: None,
                 };
-                let q_literal = format_dense_i8_literal(&q_data, &tensor_ty.shape);
-
-                let store_key = resource_key.clone().unwrap_or_else(|| {
-                    module.values[const_val_id]
-                        .ssa_name
-                        .clone()
-                        .unwrap_or_else(|| format!("q_weight_{modified}"))
-                });
-                module.tensor_store.insert(TensorEntry {
-                    name: store_key,
-                    ty: q_tensor_ty.clone(),
-                    backing: TensorBacking::QuantizedI8 {
-                        data: q_data,
-                        scale,
-                        zero_point: zp,
+                let key_hint = resource_key
+                    .clone()
+                    .or_else(|| module.values[const_val_id].ssa_name.clone())
+                    .unwrap_or_else(|| format!("q_weight_{modified}"));
+                let allow_overwrite_existing = resource_key
+                    .as_deref()
+                    .is_some_and(|key| tensor_ref_counts.get(key).copied().unwrap_or(0) <= 1);
+                let Ok(updated_attr) = module.tensor_store.write_quantized_i8_constant(
+                    &key_hint,
+                    Some(&val_attr),
+                    q_tensor_ty.clone(),
+                    q_data,
+                    scale,
+                    zp,
+                    ConstantWriteOptions {
+                        force_tensor_ref: false,
+                        allow_overwrite_existing,
                     },
-                });
-
-                let q_ty = Type::Tensor(q_tensor_ty.clone());
-                module.values[const_val_id].ty = q_ty;
-                let updated_attr = if let Some(key) = resource_key {
-                    Attribute::TensorRef {
-                        key,
-                        ty: q_tensor_ty,
-                    }
-                } else {
-                    Attribute::DenseElements {
-                        ty: q_tensor_ty,
-                        raw_literal: std::sync::Arc::from(q_literal),
-                    }
+                ) else {
+                    continue;
                 };
+                if let Some(old_key) = resource_key.as_deref()
+                    && let Some(count) = tensor_ref_counts.get_mut(old_key)
+                {
+                    *count = count.saturating_sub(1);
+                }
+                if let Attribute::TensorRef { key, .. } = &updated_attr {
+                    *tensor_ref_counts.entry(key.clone()).or_insert(0) += 1;
+                }
+
+                let q_ty = Type::Tensor(q_tensor_ty);
+                module.values[const_val_id].ty = q_ty;
                 module.ops[op_id]
                     .attributes
                     .insert("value".to_string(), updated_attr);

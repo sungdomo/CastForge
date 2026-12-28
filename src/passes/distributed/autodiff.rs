@@ -1,8 +1,7 @@
 //! Submodule `autodiff` of `shard_distributed`.
 
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, Module, OpId, OpName, TensorType, Type, ValueId,
-    format_dense_f32_literal,
+    Attribute, BlockId, DType, Dim, Module, OpId, OpName, TensorStore, TensorType, Type, ValueId,
 };
 use crate::passes::{Pass, PassResult, insert_op_before};
 use crate::stablehlo::StableHloOp;
@@ -500,21 +499,14 @@ impl<'a> VjpBuilder<'a> {
     }
 
     fn emit_splat_const(&mut self, ty: &Type, val: f32) -> ValueId {
-        let dims = tensor_dims(ty);
-        let dim_objs: Vec<Dim> = dims.iter().map(|&d| Dim::Static(d)).collect();
-        let num_elems: usize = dims.iter().map(|&d| d.max(1) as usize).product::<usize>();
-        let lit = format_dense_f32_literal(&vec![val; num_elems.max(1)], &dim_objs);
-        let tensor_ty = ty
-            .as_tensor()
-            .cloned()
-            .unwrap_or_else(|| TensorType::new(dim_objs, DType::F32));
+        let tensor_ty = ty.as_tensor().cloned().unwrap_or_else(|| {
+            let dim_objs: Vec<Dim> = tensor_dims(ty).into_iter().map(Dim::Static).collect();
+            TensorType::new(dim_objs, DType::F32)
+        });
         let mut attrs = IndexMap::new();
         attrs.insert(
             "value".to_string(),
-            Attribute::DenseElements {
-                ty: tensor_ty,
-                raw_literal: std::sync::Arc::from(lit),
-            },
+            TensorStore::splat_f32_attr(tensor_ty, val),
         );
         self.emit_op(OpName::new("stablehlo", "constant"), &[], attrs, ty.clone())
     }

@@ -2,8 +2,8 @@
 
 use super::{BakeDoraPass, BakeLoraPass};
 use crate::ir::{
-    Attribute, BlockId, Module, OpId, OpName, TensorEntry, TensorType, ValueDef, ValueId,
-    format_dense_f32_literal,
+    Attribute, BlockId, ConstantWriteOptions, INLINE_WEIGHT_PROMOTION_THRESHOLD, Module, OpId,
+    OpName, TensorEntry, TensorType, ValueDef, ValueId,
 };
 use crate::passes::{DeadCodeEliminationPass, Pass, PassResult};
 use anyhow::Result;
@@ -127,7 +127,7 @@ impl Pass for PairwiseMergeWeightsPass {
                 let is_resource = is_res_a || is_res_b;
 
                 let merged = merge_f32_tensors(&vals_a, &vals_b, self.method, self.t);
-                rewrite_op_as_f32_constant(
+                if rewrite_op_as_f32_constant(
                     module,
                     op_id,
                     res_val,
@@ -135,8 +135,9 @@ impl Pass for PairwiseMergeWeightsPass {
                     merged,
                     is_resource,
                     "merged_weight",
-                );
-                modified += 1;
+                ) {
+                    modified += 1;
+                }
             }
         }
 
@@ -228,7 +229,7 @@ impl Pass for MergeTaskVectorsPass {
                     }
                 }
 
-                rewrite_op_as_f32_constant(
+                if rewrite_op_as_f32_constant(
                     module,
                     op_id,
                     res_val,
@@ -236,8 +237,9 @@ impl Pass for MergeTaskVectorsPass {
                     base_vals,
                     any_resource,
                     "task_weight",
-                );
-                modified += 1;
+                ) {
+                    modified += 1;
+                }
             }
         }
 
@@ -253,27 +255,37 @@ fn rewrite_op_as_f32_constant(
     values: Vec<f32>,
     is_resource: bool,
     fallback_key: &str,
-) {
+) -> bool {
     let store_key = module.values[res_val]
         .ssa_name
         .clone()
         .unwrap_or_else(|| fallback_key.to_string());
+    let inline_store_copy =
+        (!is_resource && values.len() <= INLINE_WEIGHT_PROMOTION_THRESHOLD).then(|| values.clone());
 
-    let new_val_attr = if is_resource {
-        Attribute::TensorRef {
-            key: store_key.clone(),
-            ty: tensor_ty.clone(),
-        }
-    } else {
-        let merged_lit = format_dense_f32_literal(&values, &tensor_ty.shape);
-        Attribute::DenseElements {
-            ty: tensor_ty.clone(),
-            raw_literal: std::sync::Arc::from(merged_lit),
-        }
+    let Ok(new_val_attr) = module.tensor_store.write_f32_constant(
+        &store_key,
+        None,
+        tensor_ty.clone(),
+        values,
+        ConstantWriteOptions {
+            force_tensor_ref: is_resource,
+            allow_overwrite_existing: false,
+        },
+    ) else {
+        return false;
     };
-    module
-        .tensor_store
-        .insert(TensorEntry::from_f32(store_key, tensor_ty, values));
+    if let Some(inline_vals) = inline_store_copy
+        && matches!(new_val_attr, Attribute::DenseElements { .. })
+        && (module.tensor_store.get(&store_key).is_none()
+            || module.tensor_store.can_overwrite_in_place(&store_key))
+    {
+        let _ = module.tensor_store.try_insert(TensorEntry::from_f32(
+            store_key,
+            tensor_ty,
+            inline_vals,
+        ));
+    }
 
     let mut attrs = IndexMap::new();
     attrs.insert("value".to_string(), new_val_attr);
@@ -282,6 +294,7 @@ fn rewrite_op_as_f32_constant(
     let op_mut = &mut module.ops[op_id];
     op_mut.name = OpName::new("stablehlo", "constant");
     op_mut.attributes = attrs;
+    true
 }
 
 fn finalize_merge_pass(

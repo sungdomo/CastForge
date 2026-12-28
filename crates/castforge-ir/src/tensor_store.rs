@@ -667,6 +667,18 @@ impl PartialEq for TensorStore {
     }
 }
 
+/// Policy controlling how [`TensorStore::write_f32_constant`] and
+/// [`TensorStore::write_quantized_i8_constant`] update or promote constant weights.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConstantWriteOptions {
+    /// Force storing as [`Attribute::TensorRef`] even when the element count is at or below
+    /// [`INLINE_WEIGHT_PROMOTION_THRESHOLD`].
+    pub force_tensor_ref: bool,
+    /// Allow overwriting an existing mutable in-memory [`Attribute::TensorRef`] entry in place.
+    /// `ExternalFile` and `QuantizedBlocks` entries are never overwritten in place.
+    pub allow_overwrite_existing: bool,
+}
+
 impl TensorStore {
     pub fn new() -> Self {
         Self::default()
@@ -812,6 +824,26 @@ impl TensorStore {
         }
     }
 
+    /// Constructs a scalar splat `Attribute::DenseElements` directly from a single `f32` value
+    /// without allocating or formatting a dense element vector.
+    pub fn splat_f32_attr(ty: TensorType, value: f32) -> Attribute {
+        Attribute::splat_f32(ty, value)
+    }
+
+    fn normalize_key_stem<'a>(key_hint: &'a str, fallback: &'a str) -> &'a str {
+        let stem = key_hint.trim_start_matches('%');
+        if stem.is_empty() { fallback } else { stem }
+    }
+
+    pub fn can_overwrite_in_place(&self, key: &str) -> bool {
+        self.get(key).is_some_and(|e| {
+            !matches!(
+                e.backing,
+                TensorBacking::ExternalFile { .. } | TensorBacking::QuantizedBlocks { .. }
+            )
+        })
+    }
+
     /// Inserts `values` as `TensorBacking::F32Data` under a unique key derived from `base_key`
     /// and returns an `Attribute::TensorRef` referencing the new entry, enforcing the store's
     /// materialized byte budget.
@@ -824,6 +856,182 @@ impl TensorStore {
         let key = self.unique_key(base_key);
         self.try_insert(TensorEntry::from_f32(key.clone(), ty.clone(), values))?;
         Ok(Attribute::TensorRef { key, ty })
+    }
+
+    /// Writes `f32` constant values using CastForge's unified dual-plane policy:
+    ///
+    /// - Existing [`Attribute::TensorRef`] attributes (or `options.force_tensor_ref`) stay binary
+    ///   `TensorRef` entries without formatting dense ASCII text, enforcing the store byte budget
+    ///   and copy-on-write safety for `ExternalFile` and `QuantizedBlocks` entries.
+    /// - Inline constants exceeding [`INLINE_WEIGHT_PROMOTION_THRESHOLD`] (64 elements) are
+    ///   promoted to [`Attribute::TensorRef`] when [`Self::remaining_bytes`] allows; if the byte
+    ///   budget would be exceeded, they fall back to inline [`Attribute::DenseElements`] when
+    ///   within [`MAX_INLINE_DENSE_ELEMENTS`] or return [`TensorStoreBudgetError`] otherwise.
+    /// - Small inline constants (`<= INLINE_WEIGHT_PROMOTION_THRESHOLD`) are formatted as
+    ///   [`Attribute::DenseElements`] (also updating any existing in-store entry matching
+    ///   `key_hint`).
+    pub fn write_f32_constant(
+        &mut self,
+        key_hint: &str,
+        old_attr: Option<&Attribute>,
+        new_ty: TensorType,
+        new_vals: Vec<f32>,
+        options: ConstantWriteOptions,
+    ) -> Result<Attribute, TensorStoreBudgetError> {
+        if let Some(Attribute::TensorRef { key, .. }) = old_attr {
+            if options.allow_overwrite_existing && self.can_overwrite_in_place(key) {
+                self.try_insert(TensorEntry::from_f32(key.clone(), new_ty.clone(), new_vals))?;
+                return Ok(Attribute::TensorRef {
+                    key: key.clone(),
+                    ty: new_ty,
+                });
+            }
+            let stem = Self::normalize_key_stem(key_hint, key);
+            return self.insert_f32_tensor_ref(stem, new_ty, new_vals);
+        }
+
+        let stem = Self::normalize_key_stem(key_hint, "weight");
+        if options.force_tensor_ref {
+            return self.insert_f32_tensor_ref(stem, new_ty, new_vals);
+        }
+
+        if new_vals.len() > INLINE_WEIGHT_PROMOTION_THRESHOLD {
+            let needed_bytes = new_vals.len().checked_mul(size_of::<f32>());
+            if let Some(bytes) = needed_bytes
+                && bytes <= self.remaining_bytes()
+            {
+                return self.insert_f32_tensor_ref(stem, new_ty, new_vals);
+            }
+            if new_vals.len() > MAX_INLINE_DENSE_ELEMENTS {
+                return Err(TensorStoreBudgetError {
+                    name: self.unique_key(stem),
+                    current_bytes: self.materialized_bytes(),
+                    requested_bytes: needed_bytes.unwrap_or(usize::MAX),
+                    max_bytes: self.max_bytes,
+                });
+            }
+        }
+
+        let raw_literal = format_dense_f32_literal(&new_vals, &new_ty.shape);
+        if old_attr.is_some() && options.allow_overwrite_existing {
+            let existing_key = if !key_hint.is_empty() && self.entries.contains_key(key_hint) {
+                Some(key_hint.to_string())
+            } else if self.entries.contains_key(stem) {
+                Some(stem.to_string())
+            } else {
+                None
+            };
+            if let Some(existing) = existing_key
+                && self.can_overwrite_in_place(&existing)
+            {
+                let _ = self.try_insert(TensorEntry::from_f32(existing, new_ty.clone(), new_vals));
+            }
+        }
+        Ok(Attribute::DenseElements {
+            ty: new_ty,
+            raw_literal: Arc::from(raw_literal),
+        })
+    }
+
+    /// Writes `QuantizedI8` constant values using CastForge's unified dual-plane policy:
+    ///
+    /// - Existing [`Attribute::TensorRef`] attributes (or `options.force_tensor_ref`) stay binary
+    ///   `TensorRef` entries backed by [`TensorBacking::QuantizedI8`] without formatting dense
+    ///   ASCII text, enforcing the store byte budget and copy-on-write safety for `ExternalFile`
+    ///   and `QuantizedBlocks` entries.
+    /// - Inline constants exceeding [`INLINE_WEIGHT_PROMOTION_THRESHOLD`] (64 elements) are
+    ///   promoted to [`Attribute::TensorRef`] when [`Self::remaining_bytes`] allows; if the byte
+    ///   budget would be exceeded, they fall back to inline [`Attribute::DenseElements`] when
+    ///   within [`MAX_INLINE_DENSE_ELEMENTS`] or return [`TensorStoreBudgetError`] otherwise.
+    /// - Small inline constants (`<= INLINE_WEIGHT_PROMOTION_THRESHOLD`) are formatted as
+    ///   [`Attribute::DenseElements`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_quantized_i8_constant(
+        &mut self,
+        key_hint: &str,
+        old_attr: Option<&Attribute>,
+        new_ty: TensorType,
+        data: Vec<i8>,
+        scale: f32,
+        zero_point: i64,
+        options: ConstantWriteOptions,
+    ) -> Result<Attribute, TensorStoreBudgetError> {
+        let make_entry = |name: String, ty: TensorType, q_data: Vec<i8>| TensorEntry {
+            name,
+            ty,
+            backing: TensorBacking::QuantizedI8 {
+                data: q_data,
+                scale,
+                zero_point,
+            },
+        };
+
+        if let Some(Attribute::TensorRef { key, .. }) = old_attr {
+            if options.allow_overwrite_existing && self.can_overwrite_in_place(key) {
+                self.try_insert(make_entry(key.clone(), new_ty.clone(), data))?;
+                return Ok(Attribute::TensorRef {
+                    key: key.clone(),
+                    ty: new_ty,
+                });
+            }
+            let stem = Self::normalize_key_stem(key_hint, key);
+            let fresh_key = self.unique_key(stem);
+            self.try_insert(make_entry(fresh_key.clone(), new_ty.clone(), data))?;
+            return Ok(Attribute::TensorRef {
+                key: fresh_key,
+                ty: new_ty,
+            });
+        }
+
+        let stem = Self::normalize_key_stem(key_hint, "q_weight");
+        if options.force_tensor_ref {
+            let fresh_key = self.unique_key(stem);
+            self.try_insert(make_entry(fresh_key.clone(), new_ty.clone(), data))?;
+            return Ok(Attribute::TensorRef {
+                key: fresh_key,
+                ty: new_ty,
+            });
+        }
+
+        if data.len() > INLINE_WEIGHT_PROMOTION_THRESHOLD {
+            let needed_bytes = data.len();
+            if needed_bytes <= self.remaining_bytes() {
+                let fresh_key = self.unique_key(stem);
+                self.try_insert(make_entry(fresh_key.clone(), new_ty.clone(), data))?;
+                return Ok(Attribute::TensorRef {
+                    key: fresh_key,
+                    ty: new_ty,
+                });
+            }
+            if data.len() > MAX_INLINE_DENSE_ELEMENTS {
+                return Err(TensorStoreBudgetError {
+                    name: self.unique_key(stem),
+                    current_bytes: self.materialized_bytes(),
+                    requested_bytes: needed_bytes,
+                    max_bytes: self.max_bytes,
+                });
+            }
+        }
+
+        let raw_literal = format_dense_i8_literal(&data, &new_ty.shape);
+        if old_attr.is_some() && options.allow_overwrite_existing {
+            let existing_key = if !key_hint.is_empty() && self.entries.contains_key(key_hint) {
+                Some(key_hint.to_string())
+            } else if self.entries.contains_key(stem) {
+                Some(stem.to_string())
+            } else {
+                None
+            };
+            if let Some(existing) = existing_key
+                && self.can_overwrite_in_place(&existing)
+            {
+                let _ = self.try_insert(make_entry(existing, new_ty.clone(), data));
+            }
+        }
+        Ok(Attribute::DenseElements {
+            ty: new_ty,
+            raw_literal: Arc::from(raw_literal),
+        })
     }
 
     /// Stores `new_vals` in `TensorStore` as `TensorBacking::F32Data` and returns an
@@ -840,24 +1048,19 @@ impl TensorStore {
         new_vals: Vec<f32>,
         allow_overwrite_existing: bool,
     ) -> Result<Attribute, TensorStoreBudgetError> {
-        if allow_overwrite_existing && let Some(key) = existing_ref_key {
-            let can_overwrite = self.get(key).is_some_and(|e| {
-                !matches!(
-                    e.backing,
-                    TensorBacking::ExternalFile { .. } | TensorBacking::QuantizedBlocks { .. }
-                )
+        if allow_overwrite_existing
+            && let Some(key) = existing_ref_key
+            && self.can_overwrite_in_place(key)
+        {
+            self.try_insert(TensorEntry::from_f32(
+                key.to_string(),
+                new_ty.clone(),
+                new_vals,
+            ))?;
+            return Ok(Attribute::TensorRef {
+                key: key.to_string(),
+                ty: new_ty,
             });
-            if can_overwrite {
-                self.try_insert(TensorEntry::from_f32(
-                    key.to_string(),
-                    new_ty.clone(),
-                    new_vals,
-                ))?;
-                return Ok(Attribute::TensorRef {
-                    key: key.to_string(),
-                    ty: new_ty,
-                });
-            }
         }
         let raw_base = ssa_name
             .map(|s| s.trim_start_matches('%'))
@@ -3640,6 +3843,348 @@ mod tests {
     }
 
     #[test]
+    fn test_write_f32_constant_threshold_cow_and_budget_fallback() {
+        let mut store = TensorStore::new();
+        let small_ty = TensorType::static_shape(&[8, 8], DType::F32);
+        let large_ty = TensorType::static_shape(&[65], DType::F32);
+
+        // 1. <= 64 elements stays inline DenseElements.
+        let small_vals: Vec<f32> = (0..INLINE_WEIGHT_PROMOTION_THRESHOLD)
+            .map(|i| i as f32 * 0.25)
+            .collect();
+        let small_attr = store
+            .write_f32_constant(
+                "small_w",
+                None,
+                small_ty.clone(),
+                small_vals.clone(),
+                ConstantWriteOptions::default(),
+            )
+            .expect("small inline");
+        assert!(matches!(small_attr, Attribute::DenseElements { .. }));
+        assert_eq!(
+            store
+                .resolve_f32_attr(&small_attr, INLINE_WEIGHT_PROMOTION_THRESHOLD)
+                .expect("resolve small"),
+            small_vals
+        );
+
+        // 2. > 64 elements promotes to TensorRef.
+        let large_vals: Vec<f32> = (0..65).map(|i| i as f32 * 0.5).collect();
+        let promoted = store
+            .write_f32_constant(
+                "%large_w",
+                None,
+                large_ty.clone(),
+                large_vals.clone(),
+                ConstantWriteOptions::default(),
+            )
+            .expect("promote large");
+        let promoted_key = match &promoted {
+            Attribute::TensorRef { key, .. } => {
+                assert_eq!(key, "large_w");
+                key.clone()
+            }
+            other => panic!("expected TensorRef, got {other:?}"),
+        };
+        assert_eq!(
+            store
+                .resolve_f32_attr(&promoted, 65)
+                .expect("resolve large"),
+            large_vals
+        );
+
+        // 3. Existing mutable TensorRef updates in place when allow_overwrite_existing = true.
+        let updated_vals = vec![2.0_f32; 65];
+        let in_place = store
+            .write_f32_constant(
+                "large_w",
+                Some(&promoted),
+                large_ty.clone(),
+                updated_vals.clone(),
+                ConstantWriteOptions {
+                    force_tensor_ref: false,
+                    allow_overwrite_existing: true,
+                },
+            )
+            .expect("in-place update");
+        assert_eq!(
+            in_place,
+            Attribute::TensorRef {
+                key: promoted_key.clone(),
+                ty: large_ty.clone(),
+            }
+        );
+        assert_eq!(
+            store.resolve_f32_attr(&in_place, 65).expect("resolve upd"),
+            updated_vals
+        );
+
+        // 4. Shared TensorRef (allow_overwrite_existing = false) forks a unique key.
+        let forked = store
+            .write_f32_constant(
+                "large_w",
+                Some(&promoted),
+                large_ty.clone(),
+                vec![3.0_f32; 65],
+                ConstantWriteOptions {
+                    force_tensor_ref: false,
+                    allow_overwrite_existing: false,
+                },
+            )
+            .expect("fork shared");
+        match &forked {
+            Attribute::TensorRef { key, .. } => assert_ne!(key, &promoted_key),
+            other => panic!("expected TensorRef, got {other:?}"),
+        }
+        assert_eq!(
+            store.resolve_f32_attr(&promoted, 65).expect("orig intact"),
+            updated_vals
+        );
+
+        // 5. ExternalFile and QuantizedBlocks entries are never overwritten in place.
+        let ext_attr = Attribute::TensorRef {
+            key: "ext_f32".to_string(),
+            ty: small_ty.clone(),
+        };
+        store.insert(TensorEntry {
+            name: "ext_f32".to_string(),
+            ty: small_ty.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: PathBuf::from("ext.safetensors"),
+                offset: 0,
+                length: 256,
+            },
+        });
+        let ext_cow = store
+            .write_f32_constant(
+                "ext_f32",
+                Some(&ext_attr),
+                small_ty.clone(),
+                small_vals.clone(),
+                ConstantWriteOptions {
+                    force_tensor_ref: false,
+                    allow_overwrite_existing: true,
+                },
+            )
+            .expect("cow ext");
+        match &ext_cow {
+            Attribute::TensorRef { key, .. } => assert_ne!(key, "ext_f32"),
+            other => panic!("expected TensorRef, got {other:?}"),
+        }
+        assert!(matches!(
+            store.get("ext_f32").map(|e| &e.backing),
+            Some(TensorBacking::ExternalFile { .. })
+        ));
+
+        let qblk_attr = Attribute::TensorRef {
+            key: "qblk_f32".to_string(),
+            ty: small_ty.clone(),
+        };
+        store.insert(TensorEntry {
+            name: "qblk_f32".to_string(),
+            ty: small_ty.clone(),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: crate::GgmlType::Q4_0,
+                storage: GgmlBlockStorage::InMemory(vec![0u8; 36]),
+            },
+        });
+        let qblk_cow = store
+            .write_f32_constant(
+                "qblk_f32",
+                Some(&qblk_attr),
+                small_ty,
+                small_vals,
+                ConstantWriteOptions {
+                    force_tensor_ref: false,
+                    allow_overwrite_existing: true,
+                },
+            )
+            .expect("cow qblk");
+        match &qblk_cow {
+            Attribute::TensorRef { key, .. } => assert_ne!(key, "qblk_f32"),
+            other => panic!("expected TensorRef, got {other:?}"),
+        }
+        assert!(matches!(
+            store.get("qblk_f32").map(|e| &e.backing),
+            Some(TensorBacking::QuantizedBlocks { .. })
+        ));
+
+        // 6. Tight budget falls back to inline DenseElements for inline promotion,
+        //    and returns TensorStoreBudgetError when force_tensor_ref is true.
+        let mut tight = TensorStore::with_max_bytes(16);
+        let fallback = tight
+            .write_f32_constant(
+                "budget_inline",
+                None,
+                large_ty.clone(),
+                large_vals.clone(),
+                ConstantWriteOptions::default(),
+            )
+            .expect("budget fallback");
+        assert!(matches!(fallback, Attribute::DenseElements { .. }));
+        assert!(
+            tight
+                .write_f32_constant(
+                    "budget_forced",
+                    None,
+                    large_ty,
+                    large_vals,
+                    ConstantWriteOptions {
+                        force_tensor_ref: true,
+                        allow_overwrite_existing: false,
+                    },
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_write_quantized_i8_constant_and_splat_f32_attr() {
+        let mut store = TensorStore::new();
+        let q_dtype = DType::QuantUniform {
+            storage_type: Box::new(DType::I8),
+            expressed_type: Box::new(DType::F32),
+            scale: "0.1".to_string(),
+            zero_point: 0,
+        };
+        let small_ty = TensorType::static_shape(&[4], q_dtype.clone());
+        let large_ty = TensorType::static_shape(&[80], q_dtype);
+
+        // Small inline QuantizedI8 stays DenseElements.
+        let small_q = store
+            .write_quantized_i8_constant(
+                "small_q",
+                None,
+                small_ty.clone(),
+                vec![1, -2, 3, -4],
+                0.1,
+                0,
+                ConstantWriteOptions::default(),
+            )
+            .expect("small q");
+        assert!(matches!(small_q, Attribute::DenseElements { .. }));
+
+        // Large inline QuantizedI8 promotes to TensorRef with QuantizedI8 backing.
+        let large_data: Vec<i8> = (0..80).map(|i| (i % 17) as i8 - 8).collect();
+        let promoted_q = store
+            .write_quantized_i8_constant(
+                "large_q",
+                None,
+                large_ty.clone(),
+                large_data.clone(),
+                0.1,
+                0,
+                ConstantWriteOptions::default(),
+            )
+            .expect("promote q");
+        let q_key = match &promoted_q {
+            Attribute::TensorRef { key, .. } => key.clone(),
+            other => panic!("expected TensorRef, got {other:?}"),
+        };
+        assert!(matches!(
+            store.get(&q_key).map(|e| &e.backing),
+            Some(TensorBacking::QuantizedI8 { .. })
+        ));
+        assert_eq!(
+            store.resolve_i8_attr(&promoted_q, 80).expect("resolve q"),
+            large_data
+        );
+
+        // ExternalFile TensorRef is not overwritten in place by QuantizedI8 writeback.
+        let ext_ref = Attribute::TensorRef {
+            key: "ext_q".to_string(),
+            ty: small_ty.clone(),
+        };
+        store.insert(TensorEntry {
+            name: "ext_q".to_string(),
+            ty: small_ty.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: PathBuf::from("ext_q.safetensors"),
+                offset: 0,
+                length: 16,
+            },
+        });
+        let ext_q = store
+            .write_quantized_i8_constant(
+                "ext_q",
+                Some(&ext_ref),
+                small_ty,
+                vec![5, 6, 7, 8],
+                0.1,
+                0,
+                ConstantWriteOptions {
+                    force_tensor_ref: false,
+                    allow_overwrite_existing: true,
+                },
+            )
+            .expect("cow ext q");
+        match &ext_q {
+            Attribute::TensorRef { key, .. } => assert_ne!(key, "ext_q"),
+            other => panic!("expected TensorRef, got {other:?}"),
+        }
+        assert!(matches!(
+            store.get("ext_q").map(|e| &e.backing),
+            Some(TensorBacking::ExternalFile { .. })
+        ));
+
+        // Budget fallback for inline QuantizedI8 promotion, error on forced TensorRef.
+        let mut tiny = TensorStore::with_max_bytes(16);
+        let fallback_q = tiny
+            .write_quantized_i8_constant(
+                "tiny_q",
+                None,
+                large_ty.clone(),
+                large_data.clone(),
+                0.1,
+                0,
+                ConstantWriteOptions::default(),
+            )
+            .expect("tiny fallback q");
+        assert!(matches!(fallback_q, Attribute::DenseElements { .. }));
+        assert!(
+            tiny.write_quantized_i8_constant(
+                "tiny_q_ref",
+                None,
+                large_ty,
+                large_data,
+                0.1,
+                0,
+                ConstantWriteOptions {
+                    force_tensor_ref: true,
+                    allow_overwrite_existing: false,
+                },
+            )
+            .is_err()
+        );
+
+        // Scalar splat helper emits compact MLIR syntax and round-trips through parse_mlir.
+        let big_ty = TensorType::static_shape(&[1024, 1024], DType::F32);
+        let splat = TensorStore::splat_f32_attr(big_ty, 0.375);
+        assert_eq!(splat.as_splat_f64(), Some(0.375));
+        match &splat {
+            Attribute::DenseElements { raw_literal, .. } => {
+                assert_eq!(raw_literal.as_ref(), "0.375");
+            }
+            other => panic!("expected DenseElements splat, got {other:?}"),
+        }
+        let mlir = "module @splat_rt {\n  func.func @main() -> tensor<1024x1024xf32> {\n    \
+                    %c = stablehlo.constant dense<0.375> : tensor<1024x1024xf32>\n    \
+                    func.return %c : tensor<1024x1024xf32>\n  }\n}";
+        let parsed = crate::parse_mlir(mlir).expect("parse splat mlir");
+        let const_op = parsed
+            .ops
+            .values()
+            .find(|op| op.is_op("stablehlo", "constant"))
+            .expect("constant op");
+        assert_eq!(
+            const_op.attributes.get("value"),
+            Some(&splat),
+            "splat attribute must round-trip identically through parse_mlir"
+        );
+    }
+
+    #[test]
     fn test_load_safetensors_path_dispatches_single_and_sharded() {
         let dir =
             std::env::temp_dir().join(format!("castforge_ts_load_path_{}", std::process::id()));
@@ -4295,5 +4840,154 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_write_constant_inline_collision_and_budget_safety() {
+        let ty4 = TensorType::new(vec![Dim::Static(4)], DType::F32);
+        let ty4_i8 = TensorType::new(vec![Dim::Static(4)], DType::I8);
+        let inline_old = Attribute::DenseElements {
+            ty: ty4.clone(),
+            raw_literal: Arc::from("dense<1.0>"),
+        };
+        let inline_old_i8 = Attribute::DenseElements {
+            ty: ty4_i8.clone(),
+            raw_literal: Arc::from("dense<1>"),
+        };
+
+        // 1. ExternalFile, QuantizedBlocks, and F32Data collision checks.
+        let mut store = TensorStore::new();
+        let ext_entry = TensorEntry {
+            name: "ext_w".to_string(),
+            ty: ty4.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: PathBuf::from("weights.safetensors"),
+                offset: 0,
+                length: 16,
+            },
+        };
+        store.insert(ext_entry.clone());
+
+        let qblk_entry = TensorEntry {
+            name: "qblk_w".to_string(),
+            ty: ty4.clone(),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: crate::GgmlType::Q4_0,
+                storage: GgmlBlockStorage::InMemory(vec![0u8; 18]),
+            },
+        };
+        store.insert(qblk_entry.clone());
+
+        let f32_entry = TensorEntry::from_f32("shared_w".to_string(), ty4.clone(), vec![1.0; 4]);
+        store.insert(f32_entry.clone());
+
+        let overwrite = ConstantWriteOptions {
+            force_tensor_ref: false,
+            allow_overwrite_existing: true,
+        };
+        let no_overwrite = ConstantWriteOptions {
+            force_tensor_ref: false,
+            allow_overwrite_existing: false,
+        };
+
+        // Inline write_f32_constant must never clobber ExternalFile or QuantizedBlocks.
+        for key in ["ext_w", "qblk_w"] {
+            let attr = store
+                .write_f32_constant(key, Some(&inline_old), ty4.clone(), vec![2.0; 4], overwrite)
+                .expect("inline f32 fallback");
+            assert!(matches!(attr, Attribute::DenseElements { .. }));
+        }
+        assert_eq!(store.get("ext_w"), Some(&ext_entry));
+        assert_eq!(store.get("qblk_w"), Some(&qblk_entry));
+
+        // Inline write_f32_constant must not clobber F32Data when old_attr is None or
+        // allow_overwrite_existing is false.
+        store
+            .write_f32_constant("shared_w", None, ty4.clone(), vec![9.0; 4], overwrite)
+            .expect("old_attr None");
+        assert_eq!(store.get("shared_w"), Some(&f32_entry));
+        store
+            .write_f32_constant(
+                "shared_w",
+                Some(&inline_old),
+                ty4.clone(),
+                vec![9.0; 4],
+                no_overwrite,
+            )
+            .expect("allow_overwrite false");
+        assert_eq!(store.get("shared_w"), Some(&f32_entry));
+
+        // Same guarantees for write_quantized_i8_constant.
+        for key in ["ext_w", "qblk_w"] {
+            let attr = store
+                .write_quantized_i8_constant(
+                    key,
+                    Some(&inline_old_i8),
+                    ty4_i8.clone(),
+                    vec![7; 4],
+                    0.5,
+                    0,
+                    overwrite,
+                )
+                .expect("inline i8 fallback");
+            assert!(matches!(attr, Attribute::DenseElements { .. }));
+        }
+        assert_eq!(store.get("ext_w"), Some(&ext_entry));
+        assert_eq!(store.get("qblk_w"), Some(&qblk_entry));
+        store
+            .write_quantized_i8_constant(
+                "shared_w",
+                None,
+                ty4_i8.clone(),
+                vec![7; 4],
+                0.5,
+                0,
+                overwrite,
+            )
+            .expect("i8 old_attr None");
+        assert_eq!(store.get("shared_w"), Some(&f32_entry));
+        store
+            .write_quantized_i8_constant(
+                "shared_w",
+                Some(&inline_old_i8),
+                ty4_i8,
+                vec![7; 4],
+                0.5,
+                0,
+                no_overwrite,
+            )
+            .expect("i8 allow_overwrite false");
+        assert_eq!(store.get("shared_w"), Some(&f32_entry));
+
+        // Explicit inline update with old_attr + allow_overwrite_existing updates F32Data in place.
+        store
+            .write_f32_constant(
+                "shared_w",
+                Some(&inline_old),
+                ty4.clone(),
+                vec![3.0; 4],
+                overwrite,
+            )
+            .expect("explicit overwrite");
+        assert_eq!(
+            store.get("shared_w").map(|e| &e.backing),
+            Some(&TensorBacking::F32Data(vec![3.0; 4]))
+        );
+
+        // 2. Budget fallback: small max_bytes prevents inline mirror from exceeding budget.
+        let mut budget_store = TensorStore::with_max_bytes(16);
+        budget_store
+            .try_insert(TensorEntry::from_f32("k".to_string(), ty4, vec![1.0; 4]))
+            .expect("fits in 16 bytes");
+        let ty8 = TensorType::new(vec![Dim::Static(8)], DType::F32);
+        let attr = budget_store
+            .write_f32_constant("k", Some(&inline_old), ty8, vec![5.0; 8], overwrite)
+            .expect("falls back to inline DenseElements");
+        assert!(matches!(attr, Attribute::DenseElements { .. }));
+        assert!(budget_store.materialized_bytes() <= 16);
+        assert_eq!(
+            budget_store.get("k").map(|e| &e.backing),
+            Some(&TensorBacking::F32Data(vec![1.0; 4]))
+        );
     }
 }

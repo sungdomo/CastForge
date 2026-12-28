@@ -1,7 +1,8 @@
 //! Compile-time constant folding and conditional constant propagation (`fold-constants`).
 
 use crate::ir::{
-    Attribute, DType, Dim, Module, OpId, OpName, ValueDef, ValueId, format_dense_f32_literal,
+    Attribute, DType, Dim, Module, OpId, OpName, TensorStore, ValueDef, ValueId,
+    format_dense_f32_literal,
 };
 use crate::passes::{Pass, PassResult, SimplifyAlgebraicPass};
 use crate::stablehlo::StableHloOp;
@@ -155,6 +156,30 @@ pub(crate) fn try_fold_constant_op(
         }
     }
 
+    if let StableHloOp::BroadcastInDim {
+        operand, result, ..
+    } = &hlo
+        && let Some(val) = FoldConstantsPass::const_splat(module, *operand)
+        && val.is_finite()
+        && let Some(tensor_ty) = module.values[*result].ty.as_tensor().cloned()
+        && tensor_ty.num_elements().is_some()
+        && matches!(
+            tensor_ty.dtype,
+            DType::F32 | DType::F16 | DType::BF16 | DType::F64
+        )
+    {
+        let mut attrs = IndexMap::new();
+        attrs.insert(
+            "value".to_string(),
+            TensorStore::splat_f32_attr(tensor_ty, val as f32),
+        );
+        module.clear_operands(op_id);
+        let op_mut = &mut module.ops[op_id];
+        op_mut.name = OpName::new("stablehlo", "constant");
+        op_mut.attributes = attrs;
+        return ConstFoldOutcome::Modified;
+    }
+
     let folded_vec: Option<(ValueId, Vec<f32>)> = match hlo {
         StableHloOp::Add { lhs, rhs, result } => {
             match (
@@ -259,16 +284,6 @@ pub(crate) fn try_fold_constant_op(
                 _ => None,
             }
         }
-        StableHloOp::BroadcastInDim {
-            operand, result, ..
-        } => FoldConstantsPass::const_splat(module, operand).map(|v| {
-            let n = module.values[result]
-                .ty
-                .as_tensor()
-                .and_then(|t| t.num_elements())
-                .unwrap_or(1) as usize;
-            (result, vec![v as f32; n])
-        }),
         _ => None,
     };
 

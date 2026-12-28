@@ -1,8 +1,8 @@
 //! Submodule `formats` of `quantize`.
 
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, Module, OpId, OpName, TensorType, Type, ValueDef, ValueId,
-    format_dense_f32_literal,
+    Attribute, BlockId, ConstantWriteOptions, DType, Dim, Module, OpId, OpName, TensorType, Type,
+    ValueDef, ValueId,
 };
 use crate::passes::{Pass, PassResult, insert_op_before};
 use crate::stablehlo::StableHloOp;
@@ -240,6 +240,12 @@ impl Pass for RotateHadamardPass {
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
         let mut created = 0usize;
+        let mut tensor_ref_counts: HashMap<String, usize> = HashMap::new();
+        for o in module.ops.values() {
+            if let Some(Attribute::TensorRef { key, .. }) = o.attributes.get("value") {
+                *tensor_ref_counts.entry(key.clone()).or_insert(0) += 1;
+            }
+        }
         let blocks: Vec<BlockId> = module.blocks.keys().collect();
         for block_id in blocks {
             let ops = module.block_ops(block_id);
@@ -332,10 +338,12 @@ impl Pass for RotateHadamardPass {
                 };
 
                 let norm = 1.0_f32 / (b as f32).sqrt();
+                let mut buf = vec![0.0_f32; b];
                 for col in 0..n {
                     for k_base in (0..k).step_by(b) {
-                        let mut buf: Vec<f32> =
-                            (0..b).map(|i| w_data[(k_base + i) * n + col]).collect();
+                        for (i, slot) in buf.iter_mut().enumerate() {
+                            *slot = w_data[(k_base + i) * n + col];
+                        }
                         fwht_in_place(&mut buf);
                         for (i, &val) in buf.iter().enumerate() {
                             w_data[(k_base + i) * n + col] = val * norm;
@@ -344,13 +352,14 @@ impl Pass for RotateHadamardPass {
                 }
 
                 let mut h_mat = vec![0.0_f32; k * k];
-                for k_base in (0..k).step_by(b) {
-                    for r in 0..b {
-                        let mut basis = vec![0.0_f32; b];
-                        basis[r] = 1.0;
-                        fwht_in_place(&mut basis);
-                        for (c, &v) in basis.iter().enumerate() {
-                            h_mat[(k_base + r) * k + (k_base + c)] = v * norm;
+                for r in 0..b {
+                    buf.fill(0.0);
+                    buf[r] = 1.0;
+                    fwht_in_place(&mut buf);
+                    for (c, &v) in buf.iter().enumerate() {
+                        let scaled = v * norm;
+                        for k_base in (0..k).step_by(b) {
+                            h_mat[(k_base + r) * k + (k_base + c)] = scaled;
                         }
                     }
                 }
@@ -358,15 +367,46 @@ impl Pass for RotateHadamardPass {
                     vec![Dim::Static(k as i64), Dim::Static(k as i64)],
                     t_ty.dtype.clone(),
                 );
-                let h_lit = format_dense_f32_literal(&h_mat, &h_ty.shape);
-                let mut h_attrs = IndexMap::new();
-                h_attrs.insert(
-                    "value".to_string(),
-                    Attribute::DenseElements {
-                        ty: h_ty.clone(),
-                        raw_literal: std::sync::Arc::from(h_lit),
+                let h_name = format!("hadamard_{b}_{modified}");
+                let Ok(h_val_attr) = module.tensor_store.write_f32_constant(
+                    &h_name,
+                    None,
+                    h_ty.clone(),
+                    h_mat,
+                    ConstantWriteOptions::default(),
+                ) else {
+                    continue;
+                };
+                let ssa = module.values[res_id].ssa_name.clone();
+                let w_key_hint = match &val_attr {
+                    Attribute::TensorRef { key, .. } => key.clone(),
+                    _ => ssa.unwrap_or_else(|| format!("hadamard_w_{modified}")),
+                };
+                let w_ref_count = match &val_attr {
+                    Attribute::TensorRef { key, .. } => {
+                        tensor_ref_counts.get(key).copied().unwrap_or(0)
+                    }
+                    _ => 0,
+                };
+                let Ok(new_val) = module.tensor_store.write_f32_constant(
+                    &w_key_hint,
+                    Some(&val_attr),
+                    t_ty,
+                    w_data,
+                    ConstantWriteOptions {
+                        force_tensor_ref: false,
+                        allow_overwrite_existing: matches!(val_attr, Attribute::TensorRef { .. })
+                            && w_ref_count <= 1,
                     },
-                );
+                ) else {
+                    if let Attribute::TensorRef { key, .. } = &h_val_attr {
+                        module.tensor_store.remove(key);
+                    }
+                    continue;
+                };
+
+                let mut h_attrs = IndexMap::new();
+                h_attrs.insert("value".to_string(), h_val_attr);
                 h_attrs.insert(
                     "castforge.hadamard_matrix".to_string(),
                     Attribute::Bool(true),
@@ -375,7 +415,7 @@ impl Pass for RotateHadamardPass {
                     block_id,
                     OpName::new("stablehlo", "constant"),
                     SmallVec::new(),
-                    vec![(Some(format!("hadamard_{b}_{modified}")), Type::Tensor(h_ty))],
+                    vec![(Some(h_name), Type::Tensor(h_ty))],
                     h_attrs,
                     Vec::new(),
                     true,
@@ -385,13 +425,6 @@ impl Pass for RotateHadamardPass {
                 module.move_op_after(block_id, h_const_id, op_id);
                 created += 1;
 
-                let ssa = module.values[res_id].ssa_name.clone();
-                let new_val = module.tensor_store.update_f32_constant(
-                    ssa.as_deref(),
-                    &val_attr,
-                    t_ty,
-                    w_data,
-                );
                 let op_mut = &mut module.ops[op_id];
                 op_mut.attributes.insert("value".to_string(), new_val);
                 op_mut.attributes.insert(

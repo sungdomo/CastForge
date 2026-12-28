@@ -2,14 +2,14 @@
 //! (`prune-2to4`, `prune-weights`).
 
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, Module, ParsedDenseF32, TensorEntry, TensorType, Type,
-    ValueDef, ValueId, format_dense_f32_literal, format_dense_i8_literal,
+    Attribute, BlockId, ConstantWriteOptions, DType, Dim, Module, ParsedDenseF32, TensorEntry,
+    TensorType, Type, ValueDef, ValueId, format_dense_f32_literal, format_dense_i8_literal,
     parse_dense_f32_literal_lazy,
 };
 use crate::passes::{Pass, PassResult};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Externalize / Inline Weights Pass (`externalize-weights`).
 pub struct ExternalizeWeightsPass {
@@ -289,6 +289,12 @@ impl Pass for PruneStructuredPass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
+        let mut tensor_ref_counts: HashMap<String, usize> = HashMap::new();
+        for o in module.ops.values() {
+            if let Some(Attribute::TensorRef { key, .. }) = o.attributes.get("value") {
+                *tensor_ref_counts.entry(key.clone()).or_insert(0) += 1;
+            }
+        }
         let blocks: Vec<BlockId> = module.blocks.keys().collect();
 
         for block_id in blocks {
@@ -385,33 +391,31 @@ impl Pass for PruneStructuredPass {
                     dtype: w_ty.dtype.clone(),
                     encoding: None,
                 };
-                let new_literal = format_dense_f32_literal(&pruned_vals, &new_w_ty.shape);
-
-                let store_key = resource_key.clone().unwrap_or_else(|| {
-                    module.values[rhs]
-                        .ssa_name
-                        .clone()
-                        .unwrap_or_else(|| "pruned_weight".to_string())
-                });
-
-                module.values[rhs].ty = Type::Tensor(new_w_ty.clone());
-                let updated_attr = if let Some(key) = resource_key {
-                    Attribute::TensorRef {
-                        key,
-                        ty: new_w_ty.clone(),
-                    }
-                } else {
-                    Attribute::DenseElements {
-                        ty: new_w_ty.clone(),
-                        raw_literal: std::sync::Arc::from(new_literal),
-                    }
+                let key_hint = resource_key
+                    .clone()
+                    .or_else(|| module.values[rhs].ssa_name.clone())
+                    .unwrap_or_else(|| "pruned_weight".to_string());
+                let ref_count = resource_key
+                    .as_deref()
+                    .and_then(|key| tensor_ref_counts.get(key).copied())
+                    .unwrap_or(0);
+                let Ok(updated_attr) = module.tensor_store.write_f32_constant(
+                    &key_hint,
+                    Some(&val_attr),
+                    new_w_ty.clone(),
+                    pruned_vals,
+                    ConstantWriteOptions {
+                        force_tensor_ref: false,
+                        allow_overwrite_existing: resource_key.is_some() && ref_count <= 1,
+                    },
+                ) else {
+                    continue;
                 };
+
+                module.values[rhs].ty = Type::Tensor(new_w_ty);
                 module.ops[weight_op_id]
                     .attributes
                     .insert("value".to_string(), updated_attr);
-                module
-                    .tensor_store
-                    .insert(TensorEntry::from_f32(store_key, new_w_ty, pruned_vals));
                 module.ops[op_id].attributes.insert(
                     "castforge.structured_pruned".to_string(),
                     Attribute::Bool(true),
