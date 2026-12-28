@@ -5,7 +5,7 @@
 
 use super::PruneWeightsPass;
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, INLINE_WEIGHT_PROMOTION_THRESHOLD, MAX_INLINE_DENSE_ELEMENTS,
+    Attribute, BlockId, ConstantWriteOptions, DType, Dim, INLINE_WEIGHT_PROMOTION_THRESHOLD,
     Module, OpId, TensorBacking, TensorType, Type, ValueDef, ValueId,
 };
 use crate::passes::{DeadCodeEliminationPass, Pass, PassResult};
@@ -165,37 +165,32 @@ fn store_folded_f32_constant(
         Attribute::TensorRef { key, .. } => Some(key.clone()),
         _ => None,
     };
-    let should_promote =
-        existing_ref_key.is_some() || new_vals.len() > INLINE_WEIGHT_PROMOTION_THRESHOLD;
-    let new_attr = if should_promote {
-        let allow_overwrite = existing_ref_key
-            .as_deref()
-            .is_some_and(|key| can_overwrite_tensor_ref(module, key, tensor_ref_counts));
-        let new_bytes = new_vals.len().checked_mul(size_of::<f32>())?;
-        if !allow_overwrite && new_bytes > module.tensor_store.remaining_bytes() {
-            if existing_ref_key.is_some() || new_vals.len() > MAX_INLINE_DENSE_ELEMENTS {
-                return None;
-            }
-            module
-                .tensor_store
-                .update_f32_constant(ssa_name, old_attr, new_ty, new_vals)
+    let allow_overwrite = existing_ref_key
+        .as_deref()
+        .is_some_and(|key| can_overwrite_tensor_ref(module, key, tensor_ref_counts));
+    let raw_base = ssa_name
+        .map(|s| s.trim_start_matches('%'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("packed_weight");
+    let key_hint =
+        if existing_ref_key.is_some() || new_vals.len() > INLINE_WEIGHT_PROMOTION_THRESHOLD {
+            format!("{raw_base}_packed")
         } else {
-            match module.tensor_store.promote_f32_constant(
-                ssa_name,
-                existing_ref_key.as_deref(),
-                new_ty,
-                new_vals,
-                allow_overwrite,
-            ) {
-                Ok(attr) => attr,
-                Err(_) => return None,
-            }
-        }
-    } else {
-        module
-            .tensor_store
-            .update_f32_constant(ssa_name, old_attr, new_ty, new_vals)
-    };
+            ssa_name.unwrap_or(raw_base).to_string()
+        };
+    let new_attr = module
+        .tensor_store
+        .write_f32_constant(
+            &key_hint,
+            Some(old_attr),
+            new_ty,
+            new_vals,
+            ConstantWriteOptions {
+                force_tensor_ref: false,
+                allow_overwrite_existing: allow_overwrite,
+            },
+        )
+        .ok()?;
     update_tensor_ref_counts(tensor_ref_counts, existing_ref_key.as_deref(), &new_attr);
     Some(new_attr)
 }
@@ -748,7 +743,7 @@ fn try_pack_weight_at_op(
                     packed_vals[col_n * k + row_k] = w_vals[row_k * n + col_n];
                 }
             }
-            let old_attr = (!should_promote).then(|| w_attr.clone());
+            let old_attr = w_attr.clone();
             (packed_vals, old_attr)
         };
 
@@ -758,26 +753,16 @@ fn try_pack_weight_at_op(
             encoding: w_ty.encoding.clone(),
         };
 
-        let new_w_attr = if let Some(ref old_attr) = old_w_attr {
-            module.tensor_store.update_f32_constant(
-                ssa.as_deref(),
-                old_attr,
-                packed_ty.clone(),
-                packed_vals,
-            )
-        } else {
-            match module.tensor_store.promote_f32_constant(
-                ssa.as_deref(),
-                existing_ref_key.as_deref(),
-                packed_ty.clone(),
-                packed_vals,
-                allow_overwrite,
-            ) {
-                Ok(attr) => attr,
-                Err(_) => return 0,
-            }
+        let Some(new_w_attr) = store_folded_f32_constant(
+            module,
+            ssa.as_deref(),
+            &old_w_attr,
+            packed_ty.clone(),
+            packed_vals,
+            tensor_ref_counts,
+        ) else {
+            return 0;
         };
-        update_tensor_ref_counts(tensor_ref_counts, existing_ref_key.as_deref(), &new_w_attr);
         module.ops[w_op_id]
             .attributes
             .insert("value".to_string(), new_w_attr);

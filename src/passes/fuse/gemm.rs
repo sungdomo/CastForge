@@ -4,8 +4,8 @@
 use super::epilogue::{try_fuse_dequant_at_op, try_fuse_epilogue_at_op};
 
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, INLINE_WEIGHT_PROMOTION_THRESHOLD, Location, Module, OpId,
-    OpName, TensorType, Type, ValueDef, ValueId, format_dense_f32_literal,
+    Attribute, BlockId, ConstantWriteOptions, DType, Dim, INLINE_WEIGHT_PROMOTION_THRESHOLD,
+    Location, Module, OpId, OpName, TensorType, Type, ValueDef, ValueId,
 };
 use crate::passes::{DeadCodeEliminationPass, Pass, PassResult};
 use crate::stablehlo::StableHloOp;
@@ -405,21 +405,18 @@ pub(crate) fn emit_horizontal_dot_group(
     };
 
     let mut w_attrs = IndexMap::new();
-    let w_val_attr = if any_tensor_ref || fused_w.len() > INLINE_WEIGHT_PROMOTION_THRESHOLD {
-        match module.tensor_store.insert_f32_tensor_ref(
-            "fused_horiz_w",
-            w_fused_ty.clone(),
-            fused_w,
-        ) {
-            Ok(attr) => attr,
-            Err(_) => return (0, 0),
-        }
-    } else {
-        let raw_literal = format_dense_f32_literal(&fused_w, &w_fused_ty.shape);
-        Attribute::DenseElements {
-            ty: w_fused_ty.clone(),
-            raw_literal: std::sync::Arc::from(raw_literal),
-        }
+    let w_val_attr = match module.tensor_store.write_f32_constant(
+        "fused_horiz_w",
+        None,
+        w_fused_ty.clone(),
+        fused_w,
+        ConstantWriteOptions {
+            force_tensor_ref: any_tensor_ref,
+            allow_overwrite_existing: false,
+        },
+    ) {
+        Ok(attr) => attr,
+        Err(_) => return (0, 0),
     };
     w_attrs.insert("value".to_string(), w_val_attr);
 

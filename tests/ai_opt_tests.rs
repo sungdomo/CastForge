@@ -1150,3 +1150,184 @@ module @shared_ref_pack {
         shared_rep.max_abs_diff
     );
 }
+
+#[test]
+fn test_unified_tensor_store_writeback_and_splat_across_passes() {
+    use castforge::ir::{
+        Attribute, DType, Dim, TensorBacking, TensorType, format_dense_f32_literal,
+    };
+
+    let registry = PassRegistry::with_builtin_passes();
+
+    // 1. QuantizeWeightsPass promotes >64-element inline weights to QuantizedI8 TensorRef.
+    let vals_80: Vec<f32> = (0..80).map(|i| ((i % 19) as f32 - 9.0) * 0.125).collect();
+    let lit_80 = format_dense_f32_literal(&vals_80, &[Dim::Static(8), Dim::Static(10)]);
+    let q_mlir = format!(
+        r#"
+module @quantize_promote {{
+  func.func @forward(%x: tensor<2x8xf32>) -> tensor<2x10xf32> {{
+    %w = stablehlo.constant dense<{lit_80}> : tensor<8x10xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x8xf32>, tensor<8x10xf32>) -> tensor<2x10xf32>
+    func.return %y : tensor<2x10xf32>
+  }}
+}}
+"#
+    );
+    let mut q_mod = parse_mlir(&q_mlir).expect("parse quantize_promote");
+    let mut pm_q = PassManager::from_pipeline_str(&registry, "quantize(bits=8)").expect("q pm");
+    pm_q.run(&mut q_mod).expect("run quantize(bits=8)");
+    let q_const = q_mod
+        .ops
+        .values()
+        .find(|op| op.is_op("stablehlo", "constant"))
+        .expect("quantized const");
+    match q_const.attributes.get("value") {
+        Some(Attribute::TensorRef { key, .. }) => {
+            assert!(matches!(
+                q_mod.tensor_store.get(key).map(|e| &e.backing),
+                Some(TensorBacking::QuantizedI8 { .. })
+            ));
+        }
+        other => panic!("expected QuantizedI8 TensorRef for 80-elem weight, got {other:?}"),
+    }
+
+    // 2. RotateHadamardPass emits TensorRef for KxK > 64 rotation matrix and preserves numerics.
+    let vals_16x8: Vec<f32> = (0..128).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+    let lit_16x8 = format_dense_f32_literal(&vals_16x8, &[Dim::Static(16), Dim::Static(8)]);
+    let h_mlir = format!(
+        r#"
+module @hadamard_promote {{
+  func.func @forward(%x: tensor<2x16xf32>) -> tensor<2x8xf32> {{
+    %w = stablehlo.constant dense<{lit_16x8}> : tensor<16x8xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x16xf32>, tensor<16x8xf32>) -> tensor<2x8xf32>
+    func.return %y : tensor<2x8xf32>
+  }}
+}}
+"#
+    );
+    let h_before = parse_mlir(&h_mlir).expect("parse hadamard_promote");
+    let mut h_after = h_before.clone();
+    let mut pm_h =
+        PassManager::from_pipeline_str(&registry, "quantize(scheme=hadamard,block_size=4)")
+            .expect("hadamard pm");
+    pm_h.run(&mut h_after).expect("run hadamard");
+    let h_mat_op = h_after
+        .ops
+        .values()
+        .find(|op| {
+            op.attributes
+                .get("castforge.hadamard_matrix")
+                .and_then(|a| a.as_bool())
+                == Some(true)
+        })
+        .expect("hadamard matrix op");
+    assert!(
+        matches!(
+            h_mat_op.attributes.get("value"),
+            Some(Attribute::TensorRef { .. })
+        ),
+        "16x16 Hadamard matrix (256 > 64) must be stored as TensorRef"
+    );
+    let h_rep = verify_module_numerics(&h_before, &h_after, 1e-4).expect("verify hadamard");
+    assert!(
+        h_rep.passed,
+        "hadamard max_abs_diff = {}",
+        h_rep.max_abs_diff
+    );
+
+    // 2b. PruneStructuredPass promotes >64-element pruned weights to TensorRef.
+    let vals_16x10: Vec<f32> = (0..160).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
+    let lit_16x10 = format_dense_f32_literal(&vals_16x10, &[Dim::Static(16), Dim::Static(10)]);
+    let p_mlir = format!(
+        r#"
+module @prune_promote {{
+  func.func @forward(%x: tensor<2x16xf32>) -> tensor<2x10xf32> {{
+    %w = stablehlo.constant dense<{lit_16x10}> : tensor<16x10xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x16xf32>, tensor<16x10xf32>) -> tensor<2x10xf32>
+    func.return %y : tensor<2x10xf32>
+  }}
+}}
+"#
+    );
+    let mut p_mod = parse_mlir(&p_mlir).expect("parse prune_promote");
+    let mut pm_p =
+        PassManager::from_pipeline_str(&registry, "fold-weights(mode=prune,sparsity=0.5)")
+            .expect("prune pm");
+    pm_p.run(&mut p_mod).expect("run structured prune");
+    let p_const = p_mod
+        .ops
+        .values()
+        .find(|op| op.is_op("stablehlo", "constant"))
+        .expect("pruned const");
+    assert!(
+        matches!(
+            p_const.attributes.get("value"),
+            Some(Attribute::TensorRef { .. })
+        ),
+        "16x5 pruned weight (80 > 64) must be stored as TensorRef"
+    );
+
+    // 3. FoldConstantsPass folds BroadcastInDim scalar splats into O(1) scalar literals.
+    let bcast_mlir = r#"
+module @bcast_splat {
+  func.func @main() -> tensor<128x128xf32> {
+    %s = stablehlo.constant dense<1.5> : tensor<f32>
+    %b = stablehlo.broadcast_in_dim %s, dims = [] : (tensor<f32>) -> tensor<128x128xf32>
+    func.return %b : tensor<128x128xf32>
+  }
+}
+"#;
+    let mut bcast_mod = parse_mlir(bcast_mlir).expect("parse bcast_splat");
+    let mut pm_cf = PassManager::from_pipeline_str(&registry, "fold-constants").expect("cf pm");
+    pm_cf.run(&mut bcast_mod).expect("run fold-constants");
+    let folded_bcast = bcast_mod
+        .ops
+        .values()
+        .find(|op| {
+            op.is_op("stablehlo", "constant")
+                && op.results.first().is_some_and(|&r| {
+                    bcast_mod.values[r].ty
+                        == castforge::ir::Type::Tensor(TensorType::static_shape(
+                            &[128, 128],
+                            DType::F32,
+                        ))
+                })
+        })
+        .expect("folded broadcast constant");
+    match folded_bcast.attributes.get("value") {
+        Some(Attribute::DenseElements { raw_literal, .. }) => {
+            assert_eq!(raw_literal.as_ref(), "1.5");
+        }
+        other => panic!("expected compact scalar splat DenseElements, got {other:?}"),
+    }
+
+    // 4. AutodiffPass emits compact scalar splat literals without expanding vectors.
+    let ad_mlir = r#"
+module @ad_splat {
+  func.func @loss(%x: tensor<64x64xf32>) -> tensor<64x64xf32> {
+    %y = stablehlo.add %x, %x : tensor<64x64xf32>
+    func.return %y : tensor<64x64xf32>
+  }
+}
+"#;
+    let mut ad_mod = parse_mlir(ad_mlir).expect("parse ad_splat");
+    let mut pm_ad = PassManager::from_pipeline_str(&registry, "autodiff").expect("ad pm");
+    pm_ad.run(&mut ad_mod).expect("run autodiff");
+    let splat_const = ad_mod
+        .ops
+        .values()
+        .find(|op| op.is_op("stablehlo", "constant"))
+        .expect("autodiff splat constant");
+    match splat_const.attributes.get("value") {
+        Some(Attribute::DenseElements { raw_literal, .. }) => {
+            assert!(
+                !raw_literal.starts_with('['),
+                "autodiff splat must be compact scalar literal, got {raw_literal}"
+            );
+        }
+        other => panic!("expected compact scalar splat DenseElements, got {other:?}"),
+    }
+}
