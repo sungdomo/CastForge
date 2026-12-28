@@ -1995,6 +1995,40 @@ impl Module {
         total_replaced
     }
 
+    /// Returns the live, unique consumer `OpId`s referencing `val` in $O(\text{uses})$ time
+    /// from the incremental use-def index, filtering out stale operation IDs.
+    ///
+    /// Iteration order is unspecified (high-fanout values use `UseList::Hashed`); callers that
+    /// depend on deterministic ordering should sort by block position or `OpId`.
+    pub fn users_of(&self, val: ValueId) -> SmallVec<[OpId; 4]> {
+        let Some(entry) = self.value_uses.get(val) else {
+            return SmallVec::new();
+        };
+        if entry.total_uses == 0 {
+            return SmallVec::new();
+        }
+        match &entry.users {
+            UseList::Inline(vec) => {
+                let mut users = SmallVec::with_capacity(vec.len());
+                for &(op_id, cnt) in vec {
+                    if cnt > 0 && self.ops.contains_key(op_id) && !users.contains(&op_id) {
+                        users.push(op_id);
+                    }
+                }
+                users
+            }
+            UseList::Hashed(map) => {
+                let mut users = SmallVec::with_capacity(map.len());
+                for (&op_id, &cnt) in map {
+                    if cnt > 0 && self.ops.contains_key(op_id) {
+                        users.push(op_id);
+                    }
+                }
+                users
+            }
+        }
+    }
+
     /// Count how many operation operands reference `val` in $O(1)$ time.
     pub fn use_count(&self, val: ValueId) -> usize {
         self.value_uses.get(val).map_or(0, |entry| entry.total_uses)
@@ -4170,6 +4204,100 @@ impl StrictScope {
     }
 }
 
+/// Linear-time per-block index of non-return value uses, last-use positions, and
+/// prefix-sum barrier counts.
+#[derive(Debug, Clone)]
+pub struct BlockPositionIndex {
+    op_count: usize,
+    /// Per-value `(non_return_use_count, last_use_pos, last_use_op)`.
+    value_uses: SecondaryMap<ValueId, (usize, usize, OpId)>,
+    barrier_prefix: Vec<usize>,
+}
+
+impl BlockPositionIndex {
+    /// Builds a `BlockPositionIndex` over `ops` in a single linear pass, counting
+    /// barrier operations matched by `is_barrier`.
+    pub fn build<F>(module: &Module, ops: &[OpId], mut is_barrier: F) -> Self
+    where
+        F: FnMut(&Operation) -> bool,
+    {
+        let mut value_uses: SecondaryMap<ValueId, (usize, usize, OpId)> =
+            SecondaryMap::with_capacity(ops.len());
+        let mut barrier_prefix = Vec::with_capacity(ops.len() + 1);
+        barrier_prefix.push(0);
+
+        let mut barriers_so_far = 0usize;
+        for (pos, &op_id) in ops.iter().enumerate() {
+            if let Some(op) = module.ops.get(op_id) {
+                if is_barrier(op) {
+                    barriers_so_far += 1;
+                }
+                if !op.is_op("func", "return") {
+                    for &operand in &op.operands {
+                        if let Some((count, last_pos, last_op)) = value_uses.get_mut(operand) {
+                            if *last_pos != pos {
+                                *count += 1;
+                                *last_pos = pos;
+                                *last_op = op_id;
+                            }
+                        } else {
+                            value_uses.insert(operand, (1, pos, op_id));
+                        }
+                    }
+                }
+            }
+            barrier_prefix.push(barriers_so_far);
+        }
+
+        Self {
+            op_count: ops.len(),
+            value_uses,
+            barrier_prefix,
+        }
+    }
+
+    /// Returns the number of operations indexed in this block.
+    pub fn len(&self) -> usize {
+        self.op_count
+    }
+
+    /// Returns `true` if the indexed block contains no operations.
+    pub fn is_empty(&self) -> bool {
+        self.op_count == 0
+    }
+
+    /// Returns the number of distinct non-`func.return` operations in the block
+    /// that use `val`.
+    pub fn non_return_use_count(&self, val: ValueId) -> usize {
+        self.value_uses.get(val).map_or(0, |&(count, _, _)| count)
+    }
+
+    /// Returns the `(index, OpId)` of the last non-`func.return` operation in the
+    /// block that uses `val`, if any.
+    pub fn last_non_return_use(&self, val: ValueId) -> Option<(usize, OpId)> {
+        self.value_uses
+            .get(val)
+            .map(|&(_, last_pos, last_op)| (last_pos, last_op))
+    }
+
+    /// Returns the number of barrier operations strictly between `def_pos` and
+    /// `use_pos` (i.e., in `ops[def_pos + 1..use_pos]`) in $O(1)$ time.
+    pub fn barriers_between(&self, def_pos: usize, use_pos: usize) -> usize {
+        let start = def_pos.saturating_add(1);
+        let end = use_pos.min(self.op_count);
+        if start >= end {
+            return 0;
+        }
+        self.barrier_prefix[end] - self.barrier_prefix[start]
+    }
+
+    /// Returns `true` if at least one barrier operation lies strictly between
+    /// `def_pos` and `use_pos` in $O(1)$ time.
+    pub fn has_barrier_between(&self, def_pos: usize, use_pos: usize) -> bool {
+        self.barriers_between(def_pos, use_pos) > 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5169,5 +5297,115 @@ mod tests {
             leak_to_parent.verify_strict(),
             Err(VerifyError::UseBeforeDef { ref op_name, .. }) if op_name == "stablehlo.add"
         ));
+    }
+
+    #[test]
+    fn test_users_of_inline_hashed_dedup_and_stale_filtering() {
+        let ir = r#"
+module @users_of_test {
+  func.func @f(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+    %sq = stablehlo.multiply %x, %x : tensor<4xf32>
+    %sum = stablehlo.add %sq, %y : tensor<4xf32>
+    func.return %sum : tensor<4xf32>
+  }
+}
+"#;
+        let mut m = parse_mlir(ir).expect("parse users_of test IR");
+        let fn_id = m.functions()[0];
+        let blk = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let x = m.blocks[blk].arguments[0];
+        let sq_op = m.blocks[blk].ops[0];
+        let sum_op = m.blocks[blk].ops[1];
+        let ret_op = m.blocks[blk].ops[2];
+        let sq_val = m.ops[sq_op].results[0];
+        let f32_4 = m.values[x].ty.clone();
+
+        // Duplicate operand in a single op is deduplicated in Inline mode.
+        assert_eq!(m.use_count(x), 2);
+        assert_eq!(m.users_of(x).as_slice(), &[sq_op]);
+
+        // Promote sq_val to UseList::Hashed (>8 unique users).
+        let mut expected_users = std::collections::HashSet::from([sum_op]);
+        let mut fanout_ops = Vec::new();
+        for i in 0..10 {
+            let op_id = m.insert_operation_before(
+                blk,
+                ret_op,
+                OpName::new("stablehlo", "multiply"),
+                smallvec::smallvec![sq_val, sq_val],
+                vec![(Some(format!("fan_{i}")), f32_4.clone())],
+                IndexMap::new(),
+                Vec::new(),
+                true,
+                Location::Unknown,
+            );
+            expected_users.insert(op_id);
+            fanout_ops.push(op_id);
+        }
+        let hashed_users = m.users_of(sq_val);
+        assert_eq!(hashed_users.len(), expected_users.len());
+        let hashed_set: std::collections::HashSet<OpId> = hashed_users.into_iter().collect();
+        assert_eq!(hashed_set, expected_users);
+
+        // Removing an op directly from module.ops leaves a stale OpId in value_uses;
+        // users_of must filter it out for both Hashed and Inline entries.
+        let stale_hashed = fanout_ops[0];
+        m.ops.remove(stale_hashed);
+        expected_users.remove(&stale_hashed);
+        let filtered_hashed: std::collections::HashSet<OpId> =
+            m.users_of(sq_val).into_iter().collect();
+        assert_eq!(filtered_hashed, expected_users);
+
+        m.ops.remove(sq_op);
+        assert!(m.users_of(x).is_empty());
+    }
+
+    #[test]
+    fn test_block_position_index_uses_and_barriers() {
+        let ir = r#"
+module @block_pos_test {
+  func.func @f(%x: tensor<4x4xf32>, %w: tensor<4x4xf32>) -> tensor<4x4xf32> {
+    %a = stablehlo.tanh %x : tensor<4x4xf32>
+    %b = stablehlo.multiply %a, %a : tensor<4x4xf32>
+    %d = stablehlo.dot_general %b, %w, contracting_dims = [1] x [0]
+      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    %c = stablehlo.add %d, %a : tensor<4x4xf32>
+    func.return %c : tensor<4x4xf32>
+  }
+}
+"#;
+        let m = parse_mlir(ir).expect("parse block_pos test IR");
+        let fn_id = m.functions()[0];
+        let blk = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let ops = m.block_ops(blk);
+        let op_a = ops[0];
+        let op_b = ops[1];
+        let op_c = ops[3];
+        let val_a = m.ops[op_a].results[0];
+        let val_b = m.ops[op_b].results[0];
+        let val_c = m.ops[op_c].results[0];
+
+        let idx = BlockPositionIndex::build(&m, &ops, |op| op.is_op("stablehlo", "dot_general"));
+        assert_eq!(idx.len(), 5);
+        assert!(!idx.is_empty());
+
+        // %a is used twice by %b (counts as 1 op) and once by %c -> 2 non-return users.
+        assert_eq!(idx.non_return_use_count(val_a), 2);
+        assert_eq!(idx.last_non_return_use(val_a), Some((3, op_c)));
+        // %b is used by %d (index 2).
+        assert_eq!(idx.non_return_use_count(val_b), 1);
+        assert_eq!(idx.last_non_return_use(val_b), Some((2, ops[2])));
+        // %c is only used by func.return -> 0 non-return users.
+        assert_eq!(idx.non_return_use_count(val_c), 0);
+        assert_eq!(idx.last_non_return_use(val_c), None);
+
+        // Barrier (%d at index 2) lies strictly between %a (0) and %c (3), not between 0 and 2.
+        assert_eq!(idx.barriers_between(0, 3), 1);
+        assert!(idx.has_barrier_between(0, 3));
+        assert_eq!(idx.barriers_between(0, 2), 0);
+        assert!(!idx.has_barrier_between(0, 2));
+        assert_eq!(idx.barriers_between(2, 4), 0);
+        assert_eq!(idx.barriers_between(3, 3), 0);
+        assert_eq!(idx.barriers_between(0, 99), 1);
     }
 }

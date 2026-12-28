@@ -388,8 +388,10 @@ fn run_bake_dora(module: &mut Module, alpha: f32) -> Result<PassResult> {
                 "castforge.dora_col_norms".to_string(),
                 Attribute::DenseF64Array(col_norms.clone()),
             );
-            for (_, user_op) in module.ops.iter_mut() {
-                if user_op.is_op("stablehlo", "dot_general") && user_op.operands.contains(&res_id) {
+            for user_id in module.users_of(res_id) {
+                if let Some(user_op) = module.ops.get_mut(user_id)
+                    && user_op.is_op("stablehlo", "dot_general")
+                {
                     user_op
                         .attributes
                         .insert("castforge.dora_baked".to_string(), Attribute::Bool(true));

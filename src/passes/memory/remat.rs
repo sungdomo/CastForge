@@ -1,7 +1,9 @@
 //! Activation Rematerialization (`rematerialize`), Selective Rematerialization,
 //! and Host-Device DRAM Offloading (`offload-activations`).
 
-use crate::ir::{Attribute, BlockId, Location, Module, OpId, OpName, Operation, ValueId};
+use crate::ir::{
+    Attribute, BlockId, BlockPositionIndex, Location, Module, OpId, OpName, Operation, ValueId,
+};
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -35,6 +37,7 @@ impl Pass for RematerializePass {
 
         for block_id in blocks {
             let ops = module.block_ops(block_id);
+            let pos_index = BlockPositionIndex::build(module, &ops, is_heavy_barrier);
             let mut remat_plans = Vec::new();
 
             for (def_pos, &def_op_id) in ops.iter().enumerate() {
@@ -46,29 +49,28 @@ impl Pass for RematerializePass {
                 }
                 let val_id = def_op.results[0];
 
-                let mut use_positions = Vec::new();
-                for (u_pos, &u_op_id) in ops.iter().enumerate().skip(def_pos + 1) {
-                    if let Some(u_op) = module.ops.get(u_op_id)
-                        && !u_op.is_op("func", "return")
-                        && u_op.operands.contains(&val_id)
-                    {
-                        use_positions.push((u_pos, u_op_id));
-                    }
-                }
-                let Some(&(last_pos, last_user_op)) = use_positions.last() else {
+                let Some((last_pos, last_user_op)) = pos_index.last_non_return_use(val_id) else {
                     continue;
                 };
-                let dist = last_pos.saturating_sub(def_pos);
-                let crosses_heavy = ops[def_pos + 1..last_pos]
-                    .iter()
-                    .any(|&mid_id| module.ops.get(mid_id).is_some_and(is_heavy_barrier));
+                if last_pos <= def_pos {
+                    continue;
+                }
+                let dist = last_pos - def_pos;
+                let crosses_heavy = pos_index.has_barrier_between(def_pos, last_pos);
+                let use_count = pos_index.non_return_use_count(val_id);
 
-                if dist >= self.min_distance.max(2) && (crosses_heavy || use_positions.len() >= 2) {
-                    remat_plans.push((def_op_id, val_id, last_user_op));
+                if dist >= self.min_distance.max(2) && (crosses_heavy || use_count >= 2) {
+                    remat_plans.push((def_op_id, val_id, last_pos, last_user_op));
                 }
             }
 
-            for (def_op_id, old_val, user_op_id) in remat_plans {
+            if remat_plans.is_empty() {
+                continue;
+            }
+
+            let mut insert_before: Vec<Vec<OpId>> = vec![Vec::new(); ops.len()];
+            let mut block_inserted = 0usize;
+            for (def_op_id, old_val, last_pos, user_op_id) in remat_plans {
                 let Some(orig_op) = module.ops.get(def_op_id).cloned() else {
                     continue;
                 };
@@ -76,14 +78,13 @@ impl Pass for RematerializePass {
                     .attributes
                     .insert("castforge.remat_source".to_string(), Attribute::Bool(true));
                 let out_ty = module.values[old_val].ty.clone();
-                let mut new_attrs = orig_op.attributes.clone();
+                let mut new_attrs = orig_op.attributes;
                 new_attrs.insert("rematerialized".to_string(), Attribute::Bool(true));
 
-                let new_op_id = module.insert_operation_before(
+                let new_op_id = module.add_operation(
                     block_id,
-                    user_op_id,
-                    orig_op.name.clone(),
-                    orig_op.operands.clone(),
+                    orig_op.name,
+                    orig_op.operands,
                     vec![(None, out_ty)],
                     new_attrs,
                     Vec::new(),
@@ -92,8 +93,21 @@ impl Pass for RematerializePass {
                 );
                 let new_val = module.ops[new_op_id].results[0];
                 module.replace_operand_in_op(user_op_id, old_val, new_val);
+                insert_before[last_pos].push(new_op_id);
+                block_inserted += 1;
                 created += 1;
                 modified += 1;
+            }
+
+            if block_inserted > 0 {
+                let mut new_ops = Vec::with_capacity(ops.len() + block_inserted);
+                for (idx, &op_id) in ops.iter().enumerate() {
+                    if !insert_before[idx].is_empty() {
+                        new_ops.extend_from_slice(&insert_before[idx]);
+                    }
+                    new_ops.push(op_id);
+                }
+                module.set_block_ops(block_id, new_ops);
             }
         }
 
