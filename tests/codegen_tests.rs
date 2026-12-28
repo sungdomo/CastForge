@@ -3633,3 +3633,169 @@ fn test_c99_fused_attention_heap_fallback_and_stack_fast_path() {
         assert!(!zero_c.contains("float o_acc[0]"));
     }
 }
+
+#[test]
+fn test_gpu_c_stage_pointer_alias_order_across_backends() {
+    use castforge::codegen::{
+        emit_cuda_from_loop_ir, emit_hip_from_loop_ir, emit_msl_from_loop_ir_with_config,
+        emit_opencl_from_loop_ir_with_config, try_lower_to_loop_ir,
+    };
+
+    // Multi-stage kernel with multiple arena buffers (%a0, %a1, %a2) and multiple constants
+    // (%c0, %c1, %c2). Stage 3 references %a2 before %a0 and %c2 before %c0 to ensure emitted
+    // pointer aliases follow canonical declaration order rather than statement/HashSet order.
+    let mlir = r#"
+module @gpu_c_alias_order {
+  func.func @forward(%x: tensor<8xf32>) -> tensor<8xf32> {
+    %c0 = stablehlo.constant dense<1.5> : tensor<8xf32>
+    %c1 = stablehlo.constant dense<[0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]> : tensor<8xf32>
+    %c2 = stablehlo.constant dense<-0.25> : tensor<8xf32>
+    %a0 = stablehlo.add %x, %c0 : tensor<8xf32>
+    %a1 = stablehlo.multiply %a0, %c1 : tensor<8xf32>
+    %a2 = stablehlo.tanh %a1 : tensor<8xf32>
+    %s0 = stablehlo.add %a2, %a0 : tensor<8xf32>
+    %s1 = stablehlo.multiply %s0, %c2 : tensor<8xf32>
+    %mix = stablehlo.add %c2, %c0 : tensor<8xf32>
+    %out = stablehlo.add %s1, %mix : tensor<8xf32>
+    func.return %out : tensor<8xf32>
+  }
+}
+"#;
+    let module = parse_mlir(mlir).expect("parse gpu_c_alias_order");
+    let cfg = TargetConfig::default();
+    let loop_mod = try_lower_to_loop_ir(&module, &cfg).expect("lower gpu_c_alias_order");
+
+    let extract_stage_aliases = |src: &str, kernel_prefix: &str, arena_prefix: &str| {
+        let mut stages: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        let mut in_stage = false;
+        let mut arena_aliases = Vec::new();
+        let mut const_aliases = Vec::new();
+        for line in src.lines() {
+            if line.starts_with(kernel_prefix) && line.contains("forward_") && line.ends_with('{') {
+                in_stage = true;
+                arena_aliases.clear();
+                const_aliases.clear();
+                continue;
+            }
+            if !in_stage {
+                continue;
+            }
+            if line == "}" {
+                stages.push((
+                    std::mem::take(&mut arena_aliases),
+                    std::mem::take(&mut const_aliases),
+                ));
+                in_stage = false;
+                continue;
+            }
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix(&format!("{arena_prefix}float* "))
+                && let Some((name, rhs)) = rest.split_once(" = ")
+                && rhs.starts_with("cf_arena + ")
+            {
+                arena_aliases.push(name.to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("const float* ")
+                && let Some((name, rhs)) = rest.split_once(" = ")
+                && rhs.contains("cf_consts + ")
+            {
+                const_aliases.push(name.to_string());
+            }
+        }
+        stages
+    };
+
+    let cuda = emit_cuda_from_loop_ir(&loop_mod, &cfg).expect("emit cuda");
+    let hip = emit_hip_from_loop_ir(&loop_mod, &cfg).expect("emit hip");
+    let msl = emit_msl_from_loop_ir_with_config(&loop_mod, &cfg).expect("emit msl");
+    let opencl = emit_opencl_from_loop_ir_with_config(&loop_mod, &cfg).expect("emit opencl");
+
+    let cuda_stages = extract_stage_aliases(&cuda, "extern \"C\" __global__ void", "");
+    let hip_stages = extract_stage_aliases(&hip, "extern \"C\" __global__ void", "");
+    let msl_stages = extract_stage_aliases(&msl, "kernel void", "device ");
+    let opencl_stages = extract_stage_aliases(&opencl, "__kernel void", "__global ");
+
+    // CUDA and HIP hoist constants into cf_consts and must emit identical alias lists per stage.
+    assert_eq!(cuda_stages, hip_stages);
+    // MSL and OpenCL do not hoist constants; their arena alias lists must match each other.
+    assert_eq!(msl_stages, opencl_stages);
+
+    // The stage computing %s0 = add(%a2, %a0) writes %s0 and reads %a2 and %a0.
+    // Declaration order of arena buffers puts %a0 before %a2 before %s0.
+    let expected_s0_arena = vec!["a0".to_string(), "a2".to_string(), "s0".to_string()];
+    assert!(
+        cuda_stages
+            .iter()
+            .any(|(arena, _)| arena == &expected_s0_arena),
+        "expected CUDA stage with ordered arena aliases {expected_s0_arena:?}, got {cuda_stages:?}"
+    );
+    assert!(
+        msl_stages
+            .iter()
+            .any(|(arena, _)| arena == &expected_s0_arena),
+        "expected MSL stage with ordered arena aliases {expected_s0_arena:?}, got {msl_stages:?}"
+    );
+
+    // Every stage in CUDA/HIP with hoisted constants must emit only its referenced constants
+    // in declaration order (%c0, %c1, %c2).
+    assert!(
+        cuda_stages
+            .iter()
+            .any(|(_, consts)| consts == &vec!["c0".to_string()]),
+        "expected CUDA stage referencing only c0, got {cuda_stages:?}"
+    );
+    assert!(
+        cuda_stages
+            .iter()
+            .any(|(_, consts)| consts == &vec!["c1".to_string()]),
+        "expected CUDA stage referencing only c1, got {cuda_stages:?}"
+    );
+    assert!(
+        cuda_stages
+            .iter()
+            .any(|(_, consts)| consts == &vec!["c2".to_string()]),
+        "expected CUDA stage referencing only c2, got {cuda_stages:?}"
+    );
+    // The stage computing %mix = add(%c2, %c0) must emit c0 before c2 (declaration order).
+    let expected_mix_consts = vec!["c0".to_string(), "c2".to_string()];
+    assert!(
+        cuda_stages
+            .iter()
+            .any(|(_, consts)| consts == &expected_mix_consts),
+        "expected CUDA stage with ordered const aliases {expected_mix_consts:?}, \
+         got {cuda_stages:?}"
+    );
+    // The stage computing %a2 = tanh(%a1) references no constants at all.
+    assert!(
+        cuda_stages.iter().any(|(arena, consts)| arena
+            == &vec!["a1".to_string(), "a2".to_string()]
+            && consts.is_empty()),
+        "expected CUDA tanh stage with only [a1, a2] and no const aliases, got {cuda_stages:?}"
+    );
+
+    // Edge case: a trailing comment-only stage produces empty index vectors and no aliases.
+    let mut comment_loop_mod = loop_mod;
+    comment_loop_mod.kernels[0]
+        .body
+        .push(castforge::codegen::LoopStmt::Comment(
+            "trailing comment-only stage".into(),
+        ));
+    let cuda_c = emit_cuda_from_loop_ir(&comment_loop_mod, &cfg).expect("cuda comment stage");
+    let hip_c = emit_hip_from_loop_ir(&comment_loop_mod, &cfg).expect("hip comment stage");
+    let msl_c =
+        emit_msl_from_loop_ir_with_config(&comment_loop_mod, &cfg).expect("msl comment stage");
+    let opencl_c = emit_opencl_from_loop_ir_with_config(&comment_loop_mod, &cfg)
+        .expect("opencl comment stage");
+    for (label, src, kprefix, aprefix) in [
+        ("CUDA", &cuda_c, "extern \"C\" __global__ void", ""),
+        ("HIP", &hip_c, "extern \"C\" __global__ void", ""),
+        ("MSL", &msl_c, "kernel void", "device "),
+        ("OpenCL", &opencl_c, "__kernel void", "__global "),
+    ] {
+        let stages = extract_stage_aliases(src, kprefix, aprefix);
+        let last = stages.last().expect("at least one stage");
+        assert!(
+            last.0.is_empty() && last.1.is_empty(),
+            "{label} trailing comment-only stage should emit no aliases, got {last:?}"
+        );
+    }
+}

@@ -19,6 +19,8 @@ pub(crate) struct GpuStage<'a> {
     pub(crate) stmts: Vec<&'a LoopStmt>,
     pub(crate) extent: usize,
     pub(crate) referenced_bufs: Vec<&'a str>,
+    pub(crate) referenced_arena_indices: Vec<usize>,
+    pub(crate) referenced_const_indices: Vec<usize>,
 }
 
 pub(crate) struct HostConstBuf<'a> {
@@ -141,24 +143,40 @@ fn collect_stage_referenced_bufs<'a>(
     stmts: &[&'a LoopStmt],
     canonical_order: &HashMap<&'a str, usize>,
     alias_to_pool: &HashMap<&'a str, &'static str>,
-) -> Vec<&'a str> {
+    arena_index: &HashMap<&str, usize>,
+    const_index: &HashMap<&str, usize>,
+) -> (Vec<&'a str>, Vec<usize>, Vec<usize>) {
     let mut refs: HashSet<&'a str> = HashSet::new();
     for stmt in stmts {
         collect_loop_stmt_bufs(stmt, &mut refs);
     }
     let mut ordered_set: HashSet<&'a str> = HashSet::new();
+    let mut referenced_arena_indices: Vec<usize> = Vec::new();
+    let mut referenced_const_indices: Vec<usize> = Vec::new();
     for name in refs {
+        if let Some(&idx) = arena_index.get(name) {
+            referenced_arena_indices.push(idx);
+        } else if let Some(&idx) = const_index.get(name) {
+            referenced_const_indices.push(idx);
+        }
         let key = alias_to_pool.get(name).copied().unwrap_or(name);
         if canonical_order.contains_key(key) {
             ordered_set.insert(key);
         }
     }
+    referenced_arena_indices.sort_unstable();
+    referenced_const_indices.sort_unstable();
     let mut ordered: Vec<(usize, &'a str)> = ordered_set
         .into_iter()
         .filter_map(|name| canonical_order.get(name).map(|&rank| (rank, name)))
         .collect();
     ordered.sort_unstable_by_key(|(rank, _)| *rank);
-    ordered.into_iter().map(|(_, name)| name).collect()
+    let referenced_bufs = ordered.into_iter().map(|(_, name)| name).collect();
+    (
+        referenced_bufs,
+        referenced_arena_indices,
+        referenced_const_indices,
+    )
 }
 
 fn const_fill_len(values: &ConstFillValues) -> usize {
@@ -251,6 +269,8 @@ fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> Gpu
                         stmts: std::mem::take(&mut pending_assigns),
                         extent: pending_extent.max(kernel.output.1).max(1),
                         referenced_bufs: Vec::new(),
+                        referenced_arena_indices: Vec::new(),
+                        referenced_const_indices: Vec::new(),
                     });
                     pending_extent = 0;
                 }
@@ -259,6 +279,8 @@ fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> Gpu
                     stmts: vec![stmt],
                     extent: (*upper).max(1),
                     referenced_bufs: Vec::new(),
+                    referenced_arena_indices: Vec::new(),
+                    referenced_const_indices: Vec::new(),
                 });
             }
             LoopStmt::Assign { .. }
@@ -277,6 +299,8 @@ fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> Gpu
             stmts: pending_assigns,
             extent: pending_extent.max(kernel.output.1).max(1),
             referenced_bufs: Vec::new(),
+            referenced_arena_indices: Vec::new(),
+            referenced_const_indices: Vec::new(),
         });
     }
 
@@ -347,9 +371,29 @@ fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> Gpu
         .entry(kernel.output.0.as_str())
         .or_insert(rank);
 
+    let arena_index: HashMap<&str, usize> = arena_bufs
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, _, _))| (name.as_str(), idx))
+        .collect();
+    let const_index: HashMap<&str, usize> = host_consts
+        .iter()
+        .enumerate()
+        .map(|(idx, hc)| (hc.name.as_str(), idx))
+        .collect();
+
     for stage in &mut stages {
-        stage.referenced_bufs =
-            collect_stage_referenced_bufs(&stage.stmts, &canonical_order, &alias_to_pool);
+        let (referenced_bufs, referenced_arena_indices, referenced_const_indices) =
+            collect_stage_referenced_bufs(
+                &stage.stmts,
+                &canonical_order,
+                &alias_to_pool,
+                &arena_index,
+                &const_index,
+            );
+        stage.referenced_bufs = referenced_bufs;
+        stage.referenced_arena_indices = referenced_arena_indices;
+        stage.referenced_const_indices = referenced_const_indices;
     }
 
     GpuKernelPlan {
@@ -726,24 +770,22 @@ fn emit_gpu_c_from_loop_ir(
                 if let Some(decl) = spec.thread_decl {
                     writeln!(out, "{decl}")?;
                 }
-                for (name, _, off) in &gpu_plan.arena_bufs {
-                    if stage.stmts.iter().any(|s| s.references_buffer(name)) {
-                        writeln!(
-                            out,
-                            "    {}float* {name} = cf_arena + {off};",
-                            spec.addr_space_prefix
-                        )?;
-                    }
+                for &idx in &stage.referenced_arena_indices {
+                    let (name, _, off) = &gpu_plan.arena_bufs[idx];
+                    writeln!(
+                        out,
+                        "    {}float* {name} = cf_arena + {off};",
+                        spec.addr_space_prefix
+                    )?;
                 }
-                for hc in &gpu_plan.host_consts {
-                    if stage.stmts.iter().any(|s| s.references_buffer(&hc.name)) {
-                        let ty = target_type_name(hc.dtype, spec.dialect);
-                        writeln!(
-                            out,
-                            "    const {ty}* {} = (const {ty}*)(cf_consts + {}u);",
-                            hc.name, hc.byte_offset
-                        )?;
-                    }
+                for &idx in &stage.referenced_const_indices {
+                    let hc = &gpu_plan.host_consts[idx];
+                    let ty = target_type_name(hc.dtype, spec.dialect);
+                    writeln!(
+                        out,
+                        "    const {ty}* {} = (const {ty}*)(cf_consts + {}u);",
+                        hc.name, hc.byte_offset
+                    )?;
                 }
                 for c in &stage.comments {
                     let safe = crate::codegen::sanitize_comment(c);
