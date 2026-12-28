@@ -748,9 +748,11 @@
   }
   @media (max-width: 1024px) {
     body {
-      height: 100vh;
-      height: 100dvh;
-      overflow: hidden;
+      height: auto;
+      min-height: 100vh;
+      min-height: 100dvh;
+      overflow-y: auto;
+      overflow-x: hidden;
     }
     header {
       flex-shrink: 0;
@@ -760,9 +762,9 @@
     .workspace.single-frame {
       display: flex;
       flex-direction: column;
-      flex: 1;
+      flex: 1 0 auto;
       min-height: 0;
-      overflow: hidden;
+      overflow: visible;
     }
     .sidebar {
       flex-shrink: 0;
@@ -851,13 +853,13 @@
     }
     .canvas-pane {
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       overflow: auto;
       padding: 14px 16px 24px;
     }
     .code-pane {
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       border-left: none;
       overflow: hidden;
     }
@@ -871,7 +873,7 @@
     .workspace[data-active-pane="mlir"] .mlir-section {
       display: flex;
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
     }
     .workspace[data-active-pane="inspector"] .canvas-pane,
     .workspace[data-active-pane="inspector"] .mlir-section {
@@ -880,7 +882,7 @@
     .workspace[data-active-pane="inspector"] .inspector-section {
       display: flex;
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       overflow-y: auto;
     }
     pre {
@@ -891,6 +893,20 @@
       flex: 1;
       min-height: 0;
       max-height: none;
+    }
+  }
+  @media (max-height: 500px) {
+    body {
+      height: auto;
+      min-height: 100vh;
+      min-height: 100dvh;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }
+    .workspace,
+    .workspace.single-frame {
+      flex: 1 0 auto;
+      overflow: visible;
     }
   }
 </style>

@@ -1811,9 +1811,11 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   }}
   @media (max-width: 1024px) {{
     body {{
-      height: 100vh;
-      height: 100dvh;
-      overflow: hidden;
+      height: auto;
+      min-height: 100vh;
+      min-height: 100dvh;
+      overflow-y: auto;
+      overflow-x: hidden;
     }}
     header {{
       flex-shrink: 0;
@@ -1823,9 +1825,9 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     .workspace.single-frame {{
       display: flex;
       flex-direction: column;
-      flex: 1;
+      flex: 1 0 auto;
       min-height: 0;
-      overflow: hidden;
+      overflow: visible;
     }}
     .sidebar {{
       flex-shrink: 0;
@@ -1914,13 +1916,13 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     }}
     .canvas-pane {{
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       overflow: auto;
       padding: 14px 16px 24px;
     }}
     .code-pane {{
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       border-left: none;
       overflow: hidden;
     }}
@@ -1934,7 +1936,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     .workspace[data-active-pane="mlir"] .mlir-section {{
       display: flex;
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
     }}
     .workspace[data-active-pane="inspector"] .canvas-pane,
     .workspace[data-active-pane="inspector"] .mlir-section {{
@@ -1943,7 +1945,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     .workspace[data-active-pane="inspector"] .inspector-section {{
       display: flex;
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       overflow-y: auto;
     }}
     pre {{
@@ -1954,6 +1956,20 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
       flex: 1;
       min-height: 0;
       max-height: none;
+    }}
+  }}
+  @media (max-height: 500px) {{
+    body {{
+      height: auto;
+      min-height: 100vh;
+      min-height: 100dvh;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }}
+    .workspace,
+    .workspace.single-frame {{
+      flex: 1 0 auto;
+      overflow: visible;
     }}
   }}
 </style>
@@ -3992,19 +4008,52 @@ mod tests {
             ".workspace.single-frame must use proportional clamp() track for right code pane"
         );
 
-        // Compact viewport stays bounded (never sets overflow: visible on .canvas-pane).
+        // Compact viewport unlocks vertical document scroll while keeping inner
+        // horizontal/vertical scroll on .canvas-pane.
         let compact_block = html
             .split("@media (max-width: 1024px)")
             .nth(1)
-            .expect("@media (max-width: 1024px) block must exist");
+            .expect("@media (max-width: 1024px) block must exist")
+            .split("@media (max-height: 500px)")
+            .next()
+            .expect("@media (max-width: 1024px) must precede @media (max-height: 500px)");
         assert!(
-            !compact_block.contains("overflow: visible;"),
-            "compact layout must not set overflow: visible on .canvas-pane"
+            compact_block.contains("height: auto;")
+                && compact_block.contains("min-height: 100vh;")
+                && compact_block.contains("min-height: 100dvh;")
+                && compact_block.contains("overflow-y: auto;")
+                && compact_block.contains("overflow-x: hidden;")
+                && compact_block.contains("flex: 1 0 auto;")
+                && compact_block.contains("overflow: visible;"),
+            "compact layout must unlock vertical body scroll and allow workspace expansion"
         );
+        let compact_canvas_rule = compact_block
+            .split(".canvas-pane {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("compact .canvas-pane rule must exist");
         assert!(
-            compact_block.contains("height: 100dvh;")
-                && compact_block.contains("overflow: hidden;"),
-            "compact layout must keep a bounded viewport shell"
+            compact_canvas_rule.contains("overflow: auto;")
+                && !compact_canvas_rule.contains("overflow: visible;")
+                && compact_canvas_rule.contains("min-height: 220px;"),
+            "compact .canvas-pane must keep overflow: auto and a usable min-height"
+        );
+
+        let short_block = html
+            .split("@media (max-height: 500px)")
+            .nth(1)
+            .expect("@media (max-height: 500px) block must exist")
+            .split("</style>")
+            .next()
+            .expect("@media (max-height: 500px) must appear inside <style>");
+        assert!(
+            short_block.contains("height: auto;")
+                && short_block.contains("min-height: 100dvh;")
+                && short_block.contains("overflow-y: auto;")
+                && short_block.contains("overflow-x: hidden;")
+                && short_block.contains("flex: 1 0 auto;")
+                && short_block.contains("overflow: visible;"),
+            "short-viewport media block must unlock vertical body scroll and workspace expansion"
         );
 
         // Accessible compact tablist and collapsible timeline controls.
