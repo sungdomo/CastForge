@@ -12,6 +12,7 @@ jobs:
   preflight:
     name: Preflight Release Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
@@ -27,6 +28,7 @@ jobs:
     name: Build Release (${{ matrix.target }})
     needs: preflight
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -113,11 +115,13 @@ jobs:
           name: release-${{ matrix.target }}
           path: release-assets
           if-no-files-found: error
+          retention-days: 14
 
   publish-release:
     name: Publish GitHub Release
     needs: build-release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       id-token: write
@@ -177,6 +181,7 @@ jobs:
     needs: publish-release
     if: vars.ENABLE_PYPI_PUBLISH == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/p/castforge
