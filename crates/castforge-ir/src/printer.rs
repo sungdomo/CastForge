@@ -276,7 +276,7 @@ impl<'a> MlirPrinter<'a> {
             write!(out, "      ")?;
             write_metadata_key(out, key)?;
             write!(out, ": \"0x")?;
-            write_entry_hex_payload(out, entry)?;
+            write_entry_hex_payload(out, entry);
             if idx + 1 < entries_to_emit.len() {
                 writeln!(out, "\",")?;
             } else {
@@ -984,7 +984,7 @@ fn push_hex_repeated(out: &mut String, elem_bytes: &[u8], count: usize) {
     }
 }
 
-fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) -> fmt::Result {
+fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) {
     match &entry.backing {
         TensorBacking::InMemory(bytes) => {
             push_hex_bytes(out, bytes);
@@ -1029,7 +1029,6 @@ fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) -> fmt::Result
         | TensorBacking::Symbolic
         | TensorBacking::QuantizedBlocks { .. } => {}
     }
-    Ok(())
 }
 
 /// A-to-B Translator (`Ir(Module) -> Text(MLIR)`).

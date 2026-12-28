@@ -181,19 +181,11 @@ impl Pass for SmoothQuantizePass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        Ok(
-            run_smoothquant(module, self.bits, self.alpha, self.num_samples)?
-                .with_name(self.name()),
-        )
+        Ok(run_smoothquant(module, self.bits, self.alpha, self.num_samples).with_name(self.name()))
     }
 }
 
-fn run_smoothquant(
-    module: &mut Module,
-    bits: u8,
-    alpha: f32,
-    num_samples: usize,
-) -> Result<PassResult> {
+fn run_smoothquant(module: &mut Module, bits: u8, alpha: f32, num_samples: usize) -> PassResult {
     let alpha = alpha.clamp(0.05, 0.95);
     let (bits, qmin, qmax) = symmetric_int_quant_bounds(bits);
     let ranges = calibrate_value_ranges(module, num_samples.max(1));
@@ -383,13 +375,13 @@ fn run_smoothquant(
         }
     }
 
-    Ok(PassResult {
+    PassResult {
         pass_name: "quantize".to_string(),
         changed: modified > 0,
         ops_removed: 0,
         ops_modified: modified,
         ops_created: 0,
-    })
+    }
 }
 
 /// Weight Quantization Pass (`quantize-weights`).

@@ -57,7 +57,7 @@ impl Pass for FuseGemmPass {
                         do_deq: true,
                         do_epi: true,
                     },
-                )?;
+                );
                 if created > 0 || modified > 0 || removed > 0 {
                     let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
                     removed += dce_res.ops_removed;
@@ -102,7 +102,7 @@ impl Pass for FuseHorizontalDotPass {
                 do_horiz: true,
                 ..GemmFusionOptions::default()
             },
-        )?;
+        );
         if created > 0 || modified > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
             removed += dce_res.ops_removed;
@@ -136,7 +136,7 @@ impl Pass for FuseDequantMatmulPass {
                 do_deq: true,
                 ..GemmFusionOptions::default()
             },
-        )?;
+        );
         if created > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
             removed += dce_res.ops_removed;
@@ -170,7 +170,7 @@ impl Pass for FuseMatmulEpiloguePass {
                 do_epi: true,
                 ..GemmFusionOptions::default()
             },
-        )?;
+        );
         if created > 0 || removed > 0 {
             let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
             removed += dce_res.ops_removed;
@@ -198,7 +198,7 @@ pub(crate) struct GemmFusionOptions {
 pub(crate) fn fuse_gemm_single_traversal(
     module: &mut Module,
     opts: GemmFusionOptions,
-) -> Result<(usize, usize, usize)> {
+) -> (usize, usize, usize) {
     let mut created = 0usize;
     let mut modified = 0usize;
     let mut removed = 0usize;
@@ -303,7 +303,7 @@ pub(crate) fn fuse_gemm_single_traversal(
         }
     }
 
-    Ok((created, modified, removed))
+    (created, modified, removed)
 }
 
 pub(crate) fn try_collect_horizontal_candidate(
