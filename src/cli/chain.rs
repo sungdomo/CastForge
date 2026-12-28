@@ -8,7 +8,9 @@ use crate::codegen::{
 };
 use crate::ir::viz::{IrDiffTranslator, SnapshotIrTranslator, VizFormat, VizTranslator};
 use crate::ir::{
-    GgufExportTranslator, GgufImportTranslator, HfConfigImportTranslator, MlirParseTranslator,
+    BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, GgufExportTranslator, GgufImportTranslator,
+    HfConfigImportTranslator, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION,
+    MlirBytecodeParseTranslator, MlirBytecodeWriteTranslator, MlirParseTranslator,
     MlirPrintTranslator, OnnxBinaryExportTranslator, OnnxBinaryImportTranslator,
     OnnxExportTranslator, OnnxImportTranslator, Payload, PrintOptions, SafetensorsExportTranslator,
     SafetensorsImportTranslator, Translator, TranslatorChain,
@@ -160,6 +162,8 @@ pub fn build_translator_chain_with_input(
         first_name.as_str(),
         "parse-mlir"
             | "parse"
+            | "parse-mlirbc"
+            | "import-mlirbc"
             | "import-onnx"
             | "import-onnx-bytes"
             | "import-gguf"
@@ -184,6 +188,19 @@ pub fn build_translator_chain_with_input(
                     first_in = "text";
                 }
                 chain.push(Box::new(MlirParseTranslator));
+                if idx == 0
+                    && let Some(w_path) = weights.clone()
+                {
+                    chain.push(Box::new(LoadWeightsTranslator { path: w_path }));
+                }
+                last_out = "ir";
+            }
+            "parse-mlirbc" | "import-mlirbc" => {
+                OptionParser::new(&name, &opts).finish()?;
+                if idx == 0 {
+                    first_in = "bytes";
+                }
+                chain.push(Box::new(MlirBytecodeParseTranslator));
                 if idx == 0
                     && let Some(w_path) = weights.clone()
                 {
@@ -307,6 +324,27 @@ pub fn build_translator_chain_with_input(
                     },
                 }));
                 last_out = "text";
+            }
+            "emit-mlirbc" | "export-mlirbc" => {
+                let mut p = OptionParser::new(&name, &opts);
+                let version = p
+                    .usize_opt(&["version", "bytecode_version"])?
+                    .map(|v| v as u64)
+                    .unwrap_or(DEFAULT_BYTECODE_VERSION);
+                p.finish()?;
+                if !(MIN_BYTECODE_VERSION..=MAX_BYTECODE_VERSION).contains(&version) {
+                    anyhow::bail!(
+                        "Unsupported bytecode version `{version}` in `{name}` \
+                         (expected {MIN_BYTECODE_VERSION}..={MAX_BYTECODE_VERSION})"
+                    );
+                }
+                chain.push(Box::new(MlirBytecodeWriteTranslator {
+                    options: BytecodeWriteOptions {
+                        version,
+                        ..BytecodeWriteOptions::default()
+                    },
+                }));
+                last_out = "bytes";
             }
             "lower-to-loops" => {
                 let mut p = OptionParser::new(&name, &opts);
@@ -796,7 +834,7 @@ mod tests {
         let tcat = crate::cli::target_catalog();
         assert_eq!(tcat.target.len(), 10);
         assert_eq!(tcat.arch_profile.len(), 11);
-        assert_eq!(tcat.translator.len(), 23);
+        assert_eq!(tcat.translator.len(), 25);
     }
 
     #[test]

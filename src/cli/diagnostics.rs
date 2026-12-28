@@ -1,7 +1,11 @@
 //! CLI source-labeling, input chunk splitting, and MLIR parse-error diagnostic helpers.
 
-use crate::ir::{Module, parse_mlir, render_parse_error_with_line_offset, should_use_color};
-use anyhow::Result;
+use crate::cli::read_input_bytes;
+use crate::ir::{
+    Module, is_mlir_bytecode, parse_mlir, parse_mlir_bytecode, render_parse_error_with_line_offset,
+    should_use_color,
+};
+use anyhow::{Context, Result};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
@@ -78,6 +82,33 @@ pub(crate) fn source_label(input: Option<&PathBuf>) -> String {
 /// file path or `<stdin>` on error.
 pub(crate) fn parse_mlir_with_diagnostics(src: &str, input: Option<&PathBuf>) -> Result<Module> {
     parse_mlir_with_diagnostics_at_offset(src, input, 0)
+}
+
+/// Parses raw MLIR input bytes, auto-detecting binary MLIR bytecode (`ML\xefR`) vs. UTF-8 text.
+pub(crate) fn parse_mlir_bytes_with_diagnostics(
+    bytes: &[u8],
+    input: Option<&PathBuf>,
+) -> Result<Module> {
+    if is_mlir_bytecode(bytes) {
+        let label = source_label(input);
+        return parse_mlir_bytecode(bytes)
+            .with_context(|| format!("Failed to decode MLIR bytecode from {label}"));
+    }
+    let label = source_label(input);
+    let src = std::str::from_utf8(bytes).map_err(|err| {
+        anyhow::anyhow!(
+            "Failed to read {label} as UTF-8 MLIR text (and input does not start with \
+             `ML\\xefR` bytecode magic): {err}"
+        )
+    })?;
+    parse_mlir_with_diagnostics(src, input)
+}
+
+/// Reads raw input bytes from `input` (file path, `"-"`, or stdin) and parses either binary MLIR
+/// bytecode (`ML\xefR`) or UTF-8 MLIR text.
+pub(crate) fn load_mlir_module(input: Option<&PathBuf>) -> Result<Module> {
+    let bytes = read_input_bytes(input)?;
+    parse_mlir_bytes_with_diagnostics(&bytes, input)
 }
 
 /// Parses an MLIR chunk at 0-based `line_offset` in the original input, rendering source-snippet

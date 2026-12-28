@@ -1,7 +1,7 @@
 //! Model, IR, weight (`TensorStore`), and hardware target inspection (`castforge inspect` &
 //! `castforge list-targets`).
 
-use crate::cli::{parse_mlir_with_diagnostics, read_input_text};
+use crate::cli::load_mlir_module;
 use crate::codegen::HardwareRoofline;
 pub use crate::codegen::config::{
     ArchProfileSpec, TargetBackendInfo, TargetCatalog, TranslatorStageInfo, target_catalog,
@@ -180,11 +180,9 @@ fn load_any_module(input: Option<&PathBuf>) -> Result<Module> {
         } else if lower.ends_with(".onnx") || lower.ends_with(".onnx.json") {
             return import_onnx_file(path);
         }
-        let src = read_input_text(Some(path))?;
-        return parse_mlir_with_diagnostics(&src, Some(path));
+        return load_mlir_module(Some(path));
     }
-    let buf = read_input_text(input)?;
-    parse_mlir_with_diagnostics(&buf, None)
+    load_mlir_module(input)
 }
 
 /// Lists all codegen targets, hardware `--arch` profiles, and composable translator stages.

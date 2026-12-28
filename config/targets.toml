@@ -200,6 +200,11 @@ signature = "text -> ir"
 description = "Parse StableHLO/Func/Quant MLIR text into a Dual-Plane Module"
 
 [[translator]]
+stage = "parse-mlirbc"
+signature = "bytes -> ir"
+description = "Decode binary MLIR bytecode (.mlirbc) into a Dual-Plane Module + TensorStore"
+
+[[translator]]
 stage = "import-onnx"
 signature = "text -> ir"
 description = "Import ONNX JSON graph into StableHLO Module"
@@ -253,6 +258,11 @@ description = "Emit unified MLIR diff against upstream snapshot-ir state"
 stage = "print-mlir"
 signature = "ir -> text"
 description = "Format Module as pretty or canonical generic MLIR text"
+
+[[translator]]
+stage = "emit-mlirbc"
+signature = "ir -> bytes"
+description = "Encode Module and TensorStore resources as binary MLIR bytecode (.mlirbc)"
 
 [[translator]]
 stage = "lower-to-loops"

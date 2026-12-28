@@ -15,11 +15,12 @@ pub use chain::{
 };
 pub use commands::run;
 pub(crate) use diagnostics::{
-    parse_mlir_with_diagnostics, parse_mlir_with_diagnostics_at_offset, split_input_chunks,
+    load_mlir_module, parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset,
+    split_input_chunks,
 };
 pub use inspect::{
     ArchProfileInfo, ArchProfileSpec, FunctionSummary, ModuleInspectionReport, TargetBackendInfo,
     TargetCatalog, TranslatorStageInfo, WeightTensorSummary, inspect_module, run_inspect,
     run_list_targets, target_catalog,
 };
-pub(crate) use io::{read_input_bytes, read_input_text};
+pub(crate) use io::read_input_bytes;
