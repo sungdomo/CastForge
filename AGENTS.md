@@ -24,11 +24,12 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 # mod.rs hygiene, GitHub Actions SHA pinning, and POSIX shell syntax (sh -n)
 ./scripts/check.sh --fast
 
-# Full pre-push / CI gates: all --fast checks plus --no-default-features tests, Clippy
-# (-D warnings), Rustdoc (-D warnings), workspace tests, fuzz/Cargo.toml fmt & compile checks,
-# showcase HTML trace freshness, embedded trace JS syntax check, C99 header lint, C FFI build
-# (shared/static + pkg-config), Python SDK tests, and optional node, cargo-deny, pkg-config,
-# ruff/mypy, shellcheck/actionlint, and naga WGSL shader validation
+# Full pre-push / CI gates: all --fast checks plus --no-default-features tests and Clippy
+# (-D warnings), workspace --all-features Clippy (-D warnings), Rustdoc (-D warnings), workspace
+# tests, fuzz/Cargo.toml fmt & Clippy (-D warnings), showcase HTML trace freshness, embedded
+# trace JS syntax check, C99 header lint, C FFI build (shared/static + pkg-config), Python SDK
+# tests, and optional node, cargo-deny, pkg-config, ruff/mypy, shellcheck/actionlint, and naga
+# WGSL shader validation
 ./scripts/check.sh --full
 
 # Fail if optional tools (node, cargo-deny, pkg-config, ruff, mypy, shellcheck, actionlint, naga)
@@ -58,8 +59,9 @@ CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 CASTFORGE_LIB_PATH=target/debug/libcastforge.so \
   ./scripts/verify_python_wheel.sh --auditwheel --wheel-dir wheelhouse
 
-# Direct local compile check for all fuzz targets (stable Rust)
-cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
+# Direct local Clippy checks for --no-default-features and fuzz targets (stable Rust)
+cargo clippy --no-default-features --locked --all-targets -- -D warnings
+cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
 ```
 
 Enable the tracked Git hooks once per clone:
@@ -204,8 +206,9 @@ On headless Linux without a hardware GPU, ensure the Vulkan prerequisite above i
   must be pinned to a full 40-character commit SHA with a concise inline version comment (keeping
   each line `<= 100` characters). Enforced by `./scripts/check.sh --fast` and kept current via
   `.github/dependabot.yml`.
-- **Workspace Lints**: `redundant_imports`, `unsafe_op_in_unsafe_fn`, `unused_qualifications`,
-  `clippy::borrow_as_ptr`, `clippy::dbg_macro`, `clippy::if_then_some_else_none`,
-  `clippy::manual_let_else`, `clippy::redundant_clone`, `clippy::todo`, and
-  `clippy::unimplemented` are enabled at workspace level and treated as errors under Clippy
-  (`-D warnings`).
+- **Workspace & Fuzz Lints**: `redundant_imports`, `unsafe_op_in_unsafe_fn`,
+  `unused_qualifications`, `clippy::borrow_as_ptr`, `clippy::dbg_macro`,
+  `clippy::if_then_some_else_none`, `clippy::manual_let_else`, `clippy::redundant_clone`,
+  `clippy::todo`, and `clippy::unimplemented` are enabled in root `Cargo.toml` and
+  `fuzz/Cargo.toml`, and treated as errors under Clippy (`-D warnings`) for
+  `--no-default-features`, `--all-features`, and `fuzz/`.

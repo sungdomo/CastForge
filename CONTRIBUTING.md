@@ -70,7 +70,8 @@ Every pull request is validated against strict repository checks:
 5. **GitHub Actions SHA Pinning**: Every external `uses:` reference in `.github/workflows/*.yml`
    and `.github/workflows/*.yaml` must be pinned to a full 40-character hexadecimal commit SHA
    (local `./` actions are allowed).
-6. **No-Default-Features Tests**: `cargo test --locked --no-default-features` must pass.
+6. **No-Default-Features Tests & Clippy**: `cargo test --locked --no-default-features` and
+   `cargo clippy --no-default-features --locked --all-targets -- -D warnings` must pass.
 7. **Zero Clippy Warnings**:
    `cargo clippy --workspace --all-features --locked --all-targets -- -D warnings` must pass.
 8. **Zero Rustdoc Warnings**:
@@ -78,10 +79,10 @@ Every pull request is validated against strict repository checks:
 9. **Workspace Test Suite**: `cargo test --workspace --all-features --locked` must pass across all
    unit, integration, negative, and scaling suites (enables `gpu-wgpu`, which requires a Vulkan
    adapter or Mesa Lavapipe on systems without a hardware GPU).
-10. **Fuzz Target Formatting & Compile Checks**: `fuzz/Cargo.toml` (a standalone excluded workspace
-    without `[workspace.lints]` inheritance) must pass
+10. **Fuzz Target Formatting & Clippy Checks**: `fuzz/Cargo.toml` (a standalone excluded workspace
+    mirroring root `[workspace.lints]`) must pass
     `cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check` and
-    `cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`.
+    `cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings`.
 11. **Showcase HTML Trace Freshness & Embedded JS Syntax**: Regenerating
     `examples/weight_surgery_trace.html` from `examples/weight_surgery.mlir` must match the tracked
     file with zero `diff -u` output, and its single embedded `<script>` block must pass

@@ -31,4 +31,18 @@ name = "import_safetensors"
 path = "fuzz_targets/import_safetensors.rs"
 doc = false
 
+[lints.rust]
+redundant_imports = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+borrow_as_ptr = "warn"
+dbg_macro = "warn"
+if_then_some_else_none = "warn"
+manual_let_else = "warn"
+redundant_clone = "warn"
+todo = "warn"
+unimplemented = "warn"
+
 [workspace]
