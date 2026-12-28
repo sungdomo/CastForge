@@ -888,11 +888,94 @@ fn write_metadata_key(out: &mut String, key: &str) -> fmt::Result {
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
+const HEX_BYTE_PAIRS: [[u8; 2]; 256] = {
+    let mut table = [[0u8; 2]; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        table[i] = [HEX_DIGITS[i >> 4], HEX_DIGITS[i & 0x0f]];
+        i += 1;
+    }
+    table
+};
+
+const HEX_CHUNK_BYTES: usize = 4096;
+
 fn push_hex_bytes(out: &mut String, bytes: &[u8]) {
     out.reserve(bytes.len().saturating_mul(2));
-    for &b in bytes {
-        out.push(HEX_DIGITS[(b >> 4) as usize] as char);
-        out.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
+    let mut buf = [0u8; HEX_CHUNK_BYTES * 2];
+    for chunk in bytes.chunks(HEX_CHUNK_BYTES) {
+        let written = chunk.len() * 2;
+        for (&b, dst) in chunk.iter().zip(buf.as_chunks_mut::<2>().0.iter_mut()) {
+            *dst = HEX_BYTE_PAIRS[b as usize];
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..written]) {
+            out.push_str(s);
+        }
+    }
+}
+
+fn push_hex_mapped<T, const N: usize>(
+    out: &mut String,
+    items: &[T],
+    mut to_bytes: impl FnMut(&T) -> [u8; N],
+) {
+    const { assert!(N > 0 && N <= HEX_CHUNK_BYTES) };
+    if items.is_empty() {
+        return;
+    }
+    out.reserve(items.len().saturating_mul(N).saturating_mul(2));
+    let mut buf = [0u8; HEX_CHUNK_BYTES * 2];
+    let items_per_chunk = HEX_CHUNK_BYTES / N;
+    for chunk in items.chunks(items_per_chunk) {
+        let written = chunk.len() * N * 2;
+        let pairs = buf.as_chunks_mut::<2>().0;
+        for (item, dst_pairs) in chunk.iter().zip(pairs.as_chunks_mut::<N>().0.iter_mut()) {
+            let elem = to_bytes(item);
+            for (b, dst) in elem.into_iter().zip(dst_pairs.iter_mut()) {
+                *dst = HEX_BYTE_PAIRS[b as usize];
+            }
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..written]) {
+            out.push_str(s);
+        }
+    }
+}
+
+fn push_hex_repeated(out: &mut String, elem_bytes: &[u8], count: usize) {
+    if count == 0 || elem_bytes.is_empty() {
+        return;
+    }
+    let elem_hex_len = elem_bytes.len().saturating_mul(2);
+    out.reserve(count.saturating_mul(elem_hex_len));
+    if elem_bytes.len() > HEX_CHUNK_BYTES {
+        for _ in 0..count {
+            push_hex_bytes(out, elem_bytes);
+        }
+        return;
+    }
+
+    let mut buf = [0u8; HEX_CHUNK_BYTES * 2];
+    let reps_per_chunk = (buf.len() / elem_hex_len).min(count);
+    let mut pair_idx = 0usize;
+    {
+        let pairs = buf.as_chunks_mut::<2>().0;
+        for _ in 0..reps_per_chunk {
+            for &b in elem_bytes {
+                pairs[pair_idx] = HEX_BYTE_PAIRS[b as usize];
+                pair_idx += 1;
+            }
+        }
+    }
+    let chunk_hex_len = pair_idx * 2;
+    if let Ok(chunk_str) = std::str::from_utf8(&buf[..chunk_hex_len]) {
+        let full_chunks = count / reps_per_chunk;
+        for _ in 0..full_chunks {
+            out.push_str(chunk_str);
+        }
+        let rem = count % reps_per_chunk;
+        if rem > 0 {
+            out.push_str(&chunk_str[..rem * elem_hex_len]);
+        }
     }
 }
 
@@ -902,30 +985,10 @@ fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) -> fmt::Result
             push_hex_bytes(out, bytes);
         }
         TensorBacking::F32Data(vals) => match entry.ty.dtype {
-            DType::F16 => {
-                out.reserve(vals.len().saturating_mul(4));
-                for &v in vals {
-                    push_hex_bytes(out, &f32_to_f16_bits(v).to_le_bytes());
-                }
-            }
-            DType::BF16 => {
-                out.reserve(vals.len().saturating_mul(4));
-                for &v in vals {
-                    push_hex_bytes(out, &f32_to_bf16_bits(v).to_le_bytes());
-                }
-            }
-            DType::F64 => {
-                out.reserve(vals.len().saturating_mul(16));
-                for &v in vals {
-                    push_hex_bytes(out, &(v as f64).to_le_bytes());
-                }
-            }
-            _ => {
-                out.reserve(vals.len().saturating_mul(8));
-                for &v in vals {
-                    push_hex_bytes(out, &v.to_le_bytes());
-                }
-            }
+            DType::F16 => push_hex_mapped(out, vals, |&v| f32_to_f16_bits(v).to_le_bytes()),
+            DType::BF16 => push_hex_mapped(out, vals, |&v| f32_to_bf16_bits(v).to_le_bytes()),
+            DType::F64 => push_hex_mapped(out, vals, |&v| (v as f64).to_le_bytes()),
+            _ => push_hex_mapped(out, vals, |&v| v.to_le_bytes()),
         },
         TensorBacking::SplatF32(val) => {
             let count = entry
@@ -934,99 +997,28 @@ fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) -> fmt::Result
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(0);
             match entry.ty.dtype {
-                DType::F16 => {
-                    let bytes = f32_to_f16_bits(*val).to_le_bytes();
-                    out.reserve(count.saturating_mul(4));
-                    for _ in 0..count {
-                        push_hex_bytes(out, &bytes);
-                    }
-                }
-                DType::BF16 => {
-                    let bytes = f32_to_bf16_bits(*val).to_le_bytes();
-                    out.reserve(count.saturating_mul(4));
-                    for _ in 0..count {
-                        push_hex_bytes(out, &bytes);
-                    }
-                }
-                DType::F64 => {
-                    let bytes = (*val as f64).to_le_bytes();
-                    out.reserve(count.saturating_mul(16));
-                    for _ in 0..count {
-                        push_hex_bytes(out, &bytes);
-                    }
-                }
+                DType::F16 => push_hex_repeated(out, &f32_to_f16_bits(*val).to_le_bytes(), count),
+                DType::BF16 => push_hex_repeated(out, &f32_to_bf16_bits(*val).to_le_bytes(), count),
+                DType::F64 => push_hex_repeated(out, &(*val as f64).to_le_bytes(), count),
                 DType::I8 | DType::QuantUniform { .. } => {
-                    let bytes = [(*val as i8) as u8];
-                    out.reserve(count.saturating_mul(2));
-                    for _ in 0..count {
-                        push_hex_bytes(out, &bytes);
-                    }
+                    push_hex_repeated(out, &[(*val as i8) as u8], count);
                 }
                 DType::U8 | DType::I1 | DType::I4 => {
-                    let bytes = [*val as u8];
-                    out.reserve(count.saturating_mul(2));
-                    for _ in 0..count {
-                        push_hex_bytes(out, &bytes);
-                    }
+                    push_hex_repeated(out, &[*val as u8], count);
                 }
-                DType::I16 => {
-                    let bytes = (*val as i16).to_le_bytes();
-                    out.reserve(count.saturating_mul(4));
-                    for _ in 0..count {
-                        push_hex_bytes(out, &bytes);
-                    }
-                }
-                DType::U16 => {
-                    let bytes = (*val as u16).to_le_bytes();
-                    out.reserve(count.saturating_mul(4));
-                    for _ in 0..count {
-                        push_hex_bytes(out, &bytes);
-                    }
-                }
-                DType::I32 => {
-                    let bytes = (*val as i32).to_le_bytes();
-                    out.reserve(count.saturating_mul(8));
-                    for _ in 0..count {
-                        push_hex_bytes(out, &bytes);
-                    }
-                }
-                DType::U32 => {
-                    let bytes = (*val as u32).to_le_bytes();
-                    out.reserve(count.saturating_mul(8));
-                    for _ in 0..count {
-                        push_hex_bytes(out, &bytes);
-                    }
-                }
+                DType::I16 => push_hex_repeated(out, &(*val as i16).to_le_bytes(), count),
+                DType::U16 => push_hex_repeated(out, &(*val as u16).to_le_bytes(), count),
+                DType::I32 => push_hex_repeated(out, &(*val as i32).to_le_bytes(), count),
+                DType::U32 => push_hex_repeated(out, &(*val as u32).to_le_bytes(), count),
                 DType::I64 | DType::Index => {
-                    let bytes = (*val as i64).to_le_bytes();
-                    out.reserve(count.saturating_mul(16));
-                    for _ in 0..count {
-                        push_hex_bytes(out, &bytes);
-                    }
+                    push_hex_repeated(out, &(*val as i64).to_le_bytes(), count);
                 }
-                DType::U64 => {
-                    let bytes = (*val as u64).to_le_bytes();
-                    out.reserve(count.saturating_mul(16));
-                    for _ in 0..count {
-                        push_hex_bytes(out, &bytes);
-                    }
-                }
-                _ => {
-                    let bytes = val.to_le_bytes();
-                    out.reserve(count.saturating_mul(8));
-                    for _ in 0..count {
-                        push_hex_bytes(out, &bytes);
-                    }
-                }
+                DType::U64 => push_hex_repeated(out, &(*val as u64).to_le_bytes(), count),
+                _ => push_hex_repeated(out, &val.to_le_bytes(), count),
             }
         }
         TensorBacking::QuantizedI8 { data, .. } => {
-            out.reserve(data.len().saturating_mul(2));
-            for &q in data {
-                let b = q as u8;
-                out.push(HEX_DIGITS[(b >> 4) as usize] as char);
-                out.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
-            }
+            push_hex_mapped(out, data, |&q| [q as u8]);
         }
         TensorBacking::ExternalFile { .. }
         | TensorBacking::Symbolic
@@ -1320,5 +1312,136 @@ mod tests {
         let (printed, report) = print_mlir_with_report(&module, PrintOptions::default());
         assert_eq!(report, ResourcePrintReport::default());
         assert!(!printed.contains("dialect_resources"));
+    }
+
+    #[test]
+    fn test_dialect_resources_roundtrip_all_dtypes_and_multichunk_backings() {
+        let count = 5000usize;
+        let src = format!(
+            concat!(
+                "module @multi_chunk {{\n",
+                "  func.func @main() -> tensor<{n}xf32> {{\n",
+                "    %m = stablehlo.constant dense_resource<w_mem> : tensor<{n}xui8>\n",
+                "    %f16 = stablehlo.constant dense_resource<w_f16> : tensor<{n}xf16>\n",
+                "    %bf16 = stablehlo.constant dense_resource<w_bf16> : tensor<{n}xbf16>\n",
+                "    %f32 = stablehlo.constant dense_resource<w_f32> : tensor<{n}xf32>\n",
+                "    %f64 = stablehlo.constant dense_resource<w_f64> : tensor<{n}xf64>\n",
+                "    %sf16 = stablehlo.constant dense_resource<w_splat_f16> : tensor<{n}xf16>\n",
+                "    %sf32 = stablehlo.constant dense_resource<w_splat_f32> : tensor<{n}xf32>\n",
+                "    %si64 = stablehlo.constant dense_resource<w_splat_i64> : tensor<{n}xi64>\n",
+                "    %q8 = stablehlo.constant dense_resource<w_q8> : ",
+                "tensor<{n}x!quant.uniform<i8:f32,0.25:-3>>\n",
+                "    return %f32 : tensor<{n}xf32>\n",
+                "  }}\n",
+                "}}\n",
+            ),
+            n = count
+        );
+        let mut module = parse_mlir(&src).expect("parse multi-chunk template");
+
+        let mem_bytes: Vec<u8> = (0..count).map(|i| (i * 31 + 7) as u8).collect();
+        let vals: Vec<f32> = (0..count).map(|i| (i as f32 - 2500.0) * 0.125).collect();
+        let q8_vals: Vec<i8> = (0..count).map(|i| ((i % 251) as i16 - 125) as i8).collect();
+
+        let expected_f16: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let expected_bf16: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+        let expected_f32: Vec<u8> = vals.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        let expected_f64: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| (v as f64).to_le_bytes())
+            .collect();
+        let expected_splat_f16: Vec<u8> = f32_to_f16_bits(-1.5).to_le_bytes().repeat(count);
+        let expected_splat_f32: Vec<u8> = 3.75_f32.to_le_bytes().repeat(count);
+        let expected_splat_i64: Vec<u8> = (-42_i64).to_le_bytes().repeat(count);
+        let expected_q8: Vec<u8> = q8_vals.iter().map(|&q| q as u8).collect();
+
+        module.tensor_store.insert(TensorEntry {
+            name: "w_mem".to_string(),
+            ty: TensorType::static_shape(&[count as i64], DType::U8),
+            backing: TensorBacking::InMemory(mem_bytes.clone()),
+        });
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "w_f16",
+            TensorType::static_shape(&[count as i64], DType::F16),
+            vals.clone(),
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "w_bf16",
+            TensorType::static_shape(&[count as i64], DType::BF16),
+            vals.clone(),
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "w_f32",
+            TensorType::static_shape(&[count as i64], DType::F32),
+            vals.clone(),
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "w_f64",
+            TensorType::static_shape(&[count as i64], DType::F64),
+            vals,
+        ));
+        module.tensor_store.insert(TensorEntry::from_splat_f32(
+            "w_splat_f16",
+            TensorType::static_shape(&[count as i64], DType::F16),
+            -1.5,
+        ));
+        module.tensor_store.insert(TensorEntry::from_splat_f32(
+            "w_splat_f32",
+            TensorType::static_shape(&[count as i64], DType::F32),
+            3.75,
+        ));
+        module.tensor_store.insert(TensorEntry::from_splat_f32(
+            "w_splat_i64",
+            TensorType::static_shape(&[count as i64], DType::I64),
+            -42.0,
+        ));
+        module.tensor_store.insert(TensorEntry {
+            name: "w_q8".to_string(),
+            ty: TensorType::static_shape(
+                &[count as i64],
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I8),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.25".to_string(),
+                    zero_point: -3,
+                },
+            ),
+            backing: TensorBacking::QuantizedI8 {
+                data: q8_vals,
+                scale: 0.25,
+                zero_point: -3,
+            },
+        });
+
+        let (printed, report) = print_mlir_with_report(&module, PrintOptions::default());
+        assert_eq!(report.emitted_count, 9);
+        assert!(report.omitted.is_empty());
+
+        let reparsed = parse_mlir(&printed).expect("reparse multi-chunk resources");
+        let checks: [(&str, Vec<u8>); 9] = [
+            ("w_mem", mem_bytes),
+            ("w_f16", expected_f16),
+            ("w_bf16", expected_bf16),
+            ("w_f32", expected_f32),
+            ("w_f64", expected_f64),
+            ("w_splat_f16", expected_splat_f16),
+            ("w_splat_f32", expected_splat_f32),
+            ("w_splat_i64", expected_splat_i64),
+            ("w_q8", expected_q8),
+        ];
+        for (name, expected) in checks {
+            let entry = reparsed.tensor_store.get(name).expect("resource present");
+            assert_eq!(
+                entry.backing,
+                TensorBacking::InMemory(expected),
+                "round-trip byte mismatch for `{name}`"
+            );
+        }
     }
 }
