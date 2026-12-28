@@ -1,6 +1,8 @@
 //! Command execution handlers (`run`) for all `castforge` CLI subcommands.
 
-use crate::cli::args::{Cli, Commands};
+use crate::cli::args::{
+    BytecodeEmitArgs, Cli, Commands, MlirPrintArgs, ResourceEmitArgs, SplitInputArgs,
+};
 use crate::cli::chain::{
     build_translator_chain_with_input, parse_codegen_target_strict, parse_loop_order_strict,
     parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
@@ -64,12 +66,21 @@ pub fn run() -> Result<()> {
             output,
             weights,
             save_weights,
-            generic,
-            emit_bytecode,
-            bytecode_version,
-            locations,
-            emit_resources,
-            max_inline_resource_bytes,
+            mlir_print:
+                MlirPrintArgs {
+                    generic,
+                    bytecode:
+                        BytecodeEmitArgs {
+                            emit_bytecode,
+                            bytecode_version,
+                        },
+                    locations,
+                    resources:
+                        ResourceEmitArgs {
+                            emit_resources,
+                            max_inline_resource_bytes,
+                        },
+                },
             verify_shapes,
             stats,
             quiet,
@@ -95,8 +106,11 @@ pub fn run() -> Result<()> {
             rtol,
             inputs: raw_inputs,
             input_files,
-            split_input_file,
-            output_split_marker,
+            split_input:
+                SplitInputArgs {
+                    split_input_file,
+                    output_split_marker,
+                },
         } => {
             let show_stats = stats && !quiet;
             validate_emit_bytecode_flags(emit_bytecode, generic, split_input_file.is_some())?;
@@ -394,8 +408,11 @@ pub fn run() -> Result<()> {
             trace_out,
             output,
             threads,
-            split_input_file,
-            output_split_marker,
+            split_input:
+                SplitInputArgs {
+                    split_input_file,
+                    output_split_marker,
+                },
         } => {
             if let Some(n) = threads {
                 validate_thread_count(n)?;
@@ -538,15 +555,27 @@ pub fn run() -> Result<()> {
         Commands::Parse {
             input,
             output,
-            generic,
-            emit_bytecode,
-            bytecode_version,
-            locations,
-            emit_resources,
-            max_inline_resource_bytes,
+            mlir_print:
+                MlirPrintArgs {
+                    generic,
+                    bytecode:
+                        BytecodeEmitArgs {
+                            emit_bytecode,
+                            bytecode_version,
+                        },
+                    locations,
+                    resources:
+                        ResourceEmitArgs {
+                            emit_resources,
+                            max_inline_resource_bytes,
+                        },
+                },
             verify_shapes,
-            split_input_file,
-            output_split_marker,
+            split_input:
+                SplitInputArgs {
+                    split_input_file,
+                    output_split_marker,
+                },
         } => {
             validate_emit_bytecode_flags(emit_bytecode, generic, split_input_file.is_some())?;
             let raw_bytes = read_input_bytes(input.as_ref())?;
@@ -1331,10 +1360,16 @@ pub fn run() -> Result<()> {
             output,
             save_weights,
             synthetic_weights,
-            emit_bytecode,
-            bytecode_version,
-            emit_resources,
-            max_inline_resource_bytes,
+            bytecode:
+                BytecodeEmitArgs {
+                    emit_bytecode,
+                    bytecode_version,
+                },
+            resources:
+                ResourceEmitArgs {
+                    emit_resources,
+                    max_inline_resource_bytes,
+                },
         } => {
             let fmt = match format {
                 Some(f) => f,
@@ -1514,8 +1549,11 @@ pub fn run() -> Result<()> {
             passes,
             weights,
             output,
-            emit_bytecode,
-            bytecode_version,
+            bytecode:
+                BytecodeEmitArgs {
+                    emit_bytecode,
+                    bytecode_version,
+                },
         } => {
             let mut base = load_mlir_module(inputs.first())?;
             for path in inputs.iter().skip(1) {
@@ -1745,10 +1783,16 @@ pub fn run() -> Result<()> {
             timeout,
             max_steps,
             verify_shapes,
-            emit_resources,
-            max_inline_resource_bytes,
-            emit_bytecode,
-            bytecode_version,
+            resources:
+                ResourceEmitArgs {
+                    emit_resources,
+                    max_inline_resource_bytes,
+                },
+            bytecode:
+                BytecodeEmitArgs {
+                    emit_bytecode,
+                    bytecode_version,
+                },
         } => {
             let module = load_mlir_module(input.as_ref())?;
             if let Some(ref weights_path) = weights {

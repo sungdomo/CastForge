@@ -8,7 +8,7 @@ mod diagnostics;
 pub mod inspect;
 mod io;
 
-pub use args::{Cli, Commands};
+pub use args::{BytecodeEmitArgs, Cli, Commands, MlirPrintArgs, ResourceEmitArgs, SplitInputArgs};
 pub use chain::{
     LoadWeightsTranslator, build_translator_chain, build_translator_chain_with_input,
     build_translator_chain_with_weights,
