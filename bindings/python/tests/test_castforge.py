@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import array
+import ctypes
+import gc
 import importlib
 import json
 import os
@@ -13,6 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 # Allow running directly from the repository without pre-installing the wheel.
 _PY_ROOT = Path(__file__).resolve().parents[1]
@@ -20,13 +23,31 @@ if str(_PY_ROOT) not in sys.path:
     sys.path.append(str(_PY_ROOT))
 
 from castforge import (  # noqa: E402
+    _DL_DEVICE_CPU,
+    _DL_DTYPE_BFLOAT,
+    _DL_DTYPE_BOOL,
+    _DL_DTYPE_FLOAT,
+    _DL_DTYPE_INT,
+    _DLPACK_CAPSULE_NAME,
+    _DLPACK_USED_CAPSULE_NAME,
     SUPPORTED_ABI_VERSION,
     CastForge,
     CastForgeDType,
     CastForgeError,
+    CastForgeTensor,
     InferenceSession,
     TargetConfig,
     TensorSpec,
+    _DLDataType,
+    _DLDevice,
+    _DLManagedTensor,
+    _DLManagedTensorDeleter,
+    _DLTensor,
+    _pycapsule_get_pointer,
+    _pycapsule_is_valid,
+    _pycapsule_new,
+    _pycapsule_set_name,
+    _PyCapsuleDestructor,
 )
 
 
@@ -86,6 +107,158 @@ module @t4d_mod {
   }
 }
 """
+
+BF16_ADD_MLIR = """\
+module @bf16_mod {
+  func.func @add_bf16(%a: tensor<4xbf16>, %b: tensor<4xbf16>) -> tensor<4xbf16> {
+    %c = stablehlo.add %a, %b : tensor<4xbf16>
+    func.return %c : tensor<4xbf16>
+  }
+}
+"""
+
+F16_ADD_MLIR = """\
+module @f16_mod {
+  func.func @add_f16(%a: tensor<4xf16>, %b: tensor<4xf16>) -> tensor<4xf16> {
+    %c = stablehlo.add %a, %b : tensor<4xf16>
+    func.return %c : tensor<4xf16>
+  }
+}
+"""
+
+I32_ADD_MLIR = """\
+module @i32_mod {
+  func.func @add_i32(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> {
+    %c = stablehlo.add %a, %b : tensor<4xi32>
+    func.return %c : tensor<4xi32>
+  }
+}
+"""
+
+I64_ADD_MLIR = """\
+module @i64_mod {
+  func.func @add_i64(%a: tensor<4xi64>, %b: tensor<4xi64>) -> tensor<4xi64> {
+    %c = stablehlo.add %a, %b : tensor<4xi64>
+    func.return %c : tensor<4xi64>
+  }
+}
+"""
+
+I1_ID_MLIR = """\
+module @i1_mod {
+  func.func @id_i1(%a: tensor<4xi1>) -> tensor<4xi1> {
+    func.return %a : tensor<4xi1>
+  }
+}
+"""
+
+F32_2D_ID_MLIR = """\
+module @f32_2d_mod {
+  func.func @id_2d(%a: tensor<2x3xf32>) -> tensor<2x3xf32> {
+    func.return %a : tensor<2x3xf32>
+  }
+}
+"""
+
+F32_1X4_ID_MLIR = """\
+module @f32_1x4_mod {
+  func.func @id_1x4(%a: tensor<1x4xf32>) -> tensor<1x4xf32> {
+    func.return %a : tensor<1x4xf32>
+  }
+}
+"""
+
+
+def _f32_to_bf16_bytes(values: list[float]) -> bytes:
+    out = bytearray()
+    for val in values:
+        out.extend(struct.pack("<f", val)[2:4])
+    return bytes(out)
+
+
+def _bf16_bytes_to_f32(raw: bytes) -> list[float]:
+    return [struct.unpack("<f", b"\x00\x00" + raw[i : i + 2])[0] for i in range(0, len(raw), 2)]
+
+
+def _noop_capsule_dtor_impl(raw_cap: int) -> None:
+    _ = raw_cap
+
+
+_NOOP_CAPSULE_DTOR: Any = _PyCapsuleDestructor(_noop_capsule_dtor_impl)
+
+
+class _MockDLPackTensor:
+    """Minimal pure-Python DLPack producer for testing zero-copy import and error cases."""
+
+    def __init__(
+        self,
+        raw_bytes: bytes,
+        shape: tuple[int, ...],
+        dl_dtype: tuple[int, int, int],
+        *,
+        device: tuple[int, int] = (_DL_DEVICE_CPU, 0),
+        tensor_device: tuple[int, int] | None = None,
+        strides: tuple[int, ...] | None = None,
+        byte_offset: int = 0,
+        capsule_name: bytes = _DLPACK_CAPSULE_NAME,
+    ) -> None:
+        self._buf = ctypes.create_string_buffer(raw_bytes, len(raw_bytes))
+        self.data_addr = ctypes.addressof(self._buf) + byte_offset
+        self._shape = shape
+        self._dl_dtype = dl_dtype
+        self._device = device
+        self._tensor_device = tensor_device if tensor_device is not None else device
+        self._strides = strides
+        self._byte_offset = byte_offset
+        self._capsule_name = capsule_name
+        self.dlpack_calls = 0
+        self.deleter_calls = 0
+        self._kept_structs: list[Any] = []
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        return self._device
+
+    def __dlpack__(self, *, stream: Any | None = None) -> Any:
+        _ = stream
+        self.dlpack_calls += 1
+        rank = len(self._shape)
+        shape_arr = (ctypes.c_int64 * rank)(*self._shape) if rank > 0 else None
+        strides_arr = (
+            (ctypes.c_int64 * rank)(*self._strides)
+            if (self._strides is not None and rank > 0)
+            else None
+        )
+        code, bits, lanes = self._dl_dtype
+        dev_type, dev_id = self._tensor_device
+
+        def _on_delete(managed_ptr: Any) -> None:
+            _ = managed_ptr
+            self.deleter_calls += 1
+
+        deleter_cb = _DLManagedTensorDeleter(_on_delete)
+        managed = _DLManagedTensor(
+            dl_tensor=_DLTensor(
+                data=ctypes.c_void_p(ctypes.addressof(self._buf))
+                if len(self._buf) > 0
+                else ctypes.c_void_p(),
+                device=_DLDevice(device_type=dev_type, device_id=dev_id),
+                ndim=rank,
+                dtype=_DLDataType(code=code, bits=bits, lanes=lanes),
+                shape=shape_arr if shape_arr is not None else ctypes.POINTER(ctypes.c_int64)(),
+                strides=(
+                    strides_arr if strides_arr is not None else ctypes.POINTER(ctypes.c_int64)()
+                ),
+                byte_offset=self._byte_offset,
+            ),
+            manager_ctx=ctypes.c_void_p(),
+            deleter=deleter_cb,
+        )
+        self._kept_structs.append((shape_arr, strides_arr, deleter_cb, managed))
+        return _pycapsule_new(
+            ctypes.addressof(managed),
+            self._capsule_name,
+            _NOOP_CAPSULE_DTOR,
+        )
 
 
 def _write_safetensors(path: Path, tensors: dict[str, tuple[list[int], list[float]]]) -> None:
@@ -433,6 +606,398 @@ class CastForgeSdkTests(unittest.TestCase):
                 self.assertEqual(outs[0].shape, (1, 2, 2, 2))
                 self.assertEqual(outs[0].dtype, np.float32)
                 np.testing.assert_allclose(outs[0].reshape(-1), ref_4d, atol=1e-5)
+
+    def test_dlpack_input_dtypes_zero_copy_and_byte_offset(self) -> None:
+        # 1. f32 with non-zero byte_offset and zero-copy pointer verification
+        pad = b"\xaa\xbb\xcc\xdd"
+        a_raw = pad + struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+        b_raw = struct.pack("<4f", 10.0, 20.0, 30.0, 40.0)
+        a_dl = _MockDLPackTensor(a_raw, (4,), (_DL_DTYPE_FLOAT, 32, 1), byte_offset=4)
+        b_dl = _MockDLPackTensor(b_raw, (4,), (_DL_DTYPE_FLOAT, 32, 1), strides=(1,))
+
+        with InferenceSession(ADD_MLIR, client=self.cf) as sess:
+            # Verify _prepare_input_tensor passes the exact data + byte_offset pointer (zero copy).
+            keepalive: list[Any] = []
+            c_tensor = sess._prepare_input_tensor(a_dl, sess.get_inputs()[0], None, keepalive)
+            self.assertEqual(int(c_tensor.data or 0), a_dl.data_addr)
+            for item in keepalive:
+                if hasattr(item, "release"):
+                    item.release()
+            self.assertEqual(a_dl.deleter_calls, 1)
+
+            outs = sess.run([a_dl, b_dl])
+            self.assertEqual(a_dl.deleter_calls, 2)
+            self.assertEqual(b_dl.deleter_calls, 1)
+            got = list(memoryview(outs[0]).cast("B").cast("f"))
+            self.assertEqual(got, [11.0, 22.0, 33.0, 44.0])
+
+        # 2. f16
+        f16_a = _MockDLPackTensor(struct.pack("<4e", 1.0, 2.0, 3.0, 4.0), (4,), (2, 16, 1))
+        f16_b = _MockDLPackTensor(struct.pack("<4e", 0.5, 1.5, 2.5, 3.5), (4,), (2, 16, 1))
+        with InferenceSession(F16_ADD_MLIR, client=self.cf) as sess:
+            outs = sess.run([f16_a, f16_b])
+            self.assertEqual(f16_a.deleter_calls, 1)
+            self.assertEqual(f16_b.deleter_calls, 1)
+            got_f16 = list(struct.unpack("<4e", memoryview(outs[0]).tobytes()))
+            self.assertEqual(got_f16, [1.5, 3.5, 5.5, 7.5])
+
+        # 3. i32
+        i32_a = _MockDLPackTensor(struct.pack("<4i", 1, -2, 3, 4), (4,), (_DL_DTYPE_INT, 32, 1))
+        i32_b = _MockDLPackTensor(struct.pack("<4i", 10, 20, -30, 40), (4,), (_DL_DTYPE_INT, 32, 1))
+        with InferenceSession(I32_ADD_MLIR, client=self.cf) as sess:
+            outs = sess.run([i32_a, i32_b])
+            self.assertEqual(list(memoryview(outs[0]).cast("B").cast("i")), [11, 18, -27, 44])
+
+        # 4. i64
+        i64_a = _MockDLPackTensor(struct.pack("<4q", 100, 200, 300, 400), (4,), (0, 64, 1))
+        i64_b = _MockDLPackTensor(struct.pack("<4q", 1, 2, 3, 4), (4,), (0, 64, 1))
+        with InferenceSession(I64_ADD_MLIR, client=self.cf) as sess:
+            outs = sess.run([i64_a, i64_b])
+            self.assertEqual(list(memoryview(outs[0]).cast("B").cast("q")), [101, 202, 303, 404])
+
+        # 5. bool (i1 -> kDLBool = 6, 8 bits, 1 lane)
+        i1_a = _MockDLPackTensor(bytes([0, 1, 1, 0]), (4,), (_DL_DTYPE_BOOL, 8, 1))
+        with InferenceSession(I1_ID_MLIR, client=self.cf) as sess:
+            outs = sess.run([i1_a])
+            self.assertEqual(i1_a.deleter_calls, 1)
+            self.assertEqual(
+                list(memoryview(outs[0]).cast("B").cast("?")), [False, True, True, False]
+            )
+
+        # 6. Size-1 dimension with arbitrary stride is valid C-contiguous
+        s1_a = _MockDLPackTensor(
+            struct.pack("<4f", 1.0, 2.0, 3.0, 4.0),
+            (1, 4),
+            (_DL_DTYPE_FLOAT, 32, 1),
+            strides=(999, 1),
+        )
+        with InferenceSession(F32_1X4_ID_MLIR, client=self.cf) as sess:
+            outs = sess.run([s1_a])
+            self.assertEqual(s1_a.deleter_calls, 1)
+            self.assertEqual(list(memoryview(outs[0]).cast("B").cast("f")), [1.0, 2.0, 3.0, 4.0])
+
+    def test_bf16_round_trip_returns_castforge_tensor_and_valid_dlpack(self) -> None:
+        a_vals = [1.0, 2.0, -3.5, 4.25]
+        b_vals = [0.5, 1.5, 1.0, 0.75]
+        expected = [1.5, 3.5, -2.5, 5.0]
+        a_dl = _MockDLPackTensor(_f32_to_bf16_bytes(a_vals), (4,), (_DL_DTYPE_BFLOAT, 16, 1))
+        b_dl = _MockDLPackTensor(_f32_to_bf16_bytes(b_vals), (4,), (_DL_DTYPE_BFLOAT, 16, 1))
+
+        with InferenceSession(BF16_ADD_MLIR, client=self.cf) as sess:
+            outs = sess.run([a_dl, b_dl])
+            self.assertEqual(len(outs), 1)
+            out = outs[0]
+            self.assertIsInstance(out, CastForgeTensor)
+            self.assertEqual(out.shape, (4,))
+            self.assertEqual(out.dtype, CastForgeDType.BF16)
+            self.assertEqual(out.byte_len, 8)
+            self.assertEqual(out.__dlpack_device__(), (_DL_DEVICE_CPU, 0))
+
+            # Inspect exported DLPack capsule directly
+            cap = out.__dlpack__()
+            self.assertTrue(_pycapsule_is_valid(cap, _DLPACK_CAPSULE_NAME))
+            raw_ptr = _pycapsule_get_pointer(cap, _DLPACK_CAPSULE_NAME)
+            self.assertEqual(_pycapsule_set_name(cap, _DLPACK_USED_CAPSULE_NAME), 0)
+            self.assertTrue(_pycapsule_is_valid(cap, _DLPACK_USED_CAPSULE_NAME))
+            self.assertFalse(_pycapsule_is_valid(cap, _DLPACK_CAPSULE_NAME))
+
+            managed_ptr = ctypes.cast(raw_ptr, ctypes.POINTER(_DLManagedTensor))
+            dl = managed_ptr.contents.dl_tensor
+            self.assertEqual(dl.device.device_type, _DL_DEVICE_CPU)
+            self.assertEqual(dl.device.device_id, 0)
+            self.assertEqual(dl.ndim, 1)
+            self.assertEqual(dl.shape[0], 4)
+            self.assertEqual(dl.strides[0], 1)
+            self.assertEqual(dl.dtype.code, _DL_DTYPE_BFLOAT)
+            self.assertEqual(dl.dtype.bits, 16)
+            self.assertEqual(dl.dtype.lanes, 1)
+            self.assertEqual(int(dl.data or 0), out._data_ptr)
+
+            raw_out = ctypes.string_at(dl.data, 8)
+            self.assertEqual(_bf16_bytes_to_f32(raw_out), expected)
+            managed_ptr.contents.deleter(managed_ptr)
+
+            # Pass the CastForgeTensor directly back as a DLPack input
+            outs2 = sess.run([out, b_dl])
+            out2 = outs2[0]
+            self.assertIsInstance(out2, CastForgeTensor)
+            cap2 = out2.__dlpack__()
+            ptr2 = _pycapsule_get_pointer(cap2, _DLPACK_CAPSULE_NAME)
+            self.assertEqual(_pycapsule_set_name(cap2, _DLPACK_USED_CAPSULE_NAME), 0)
+            m2 = ctypes.cast(ptr2, ctypes.POINTER(_DLManagedTensor))
+            got2 = _bf16_bytes_to_f32(ctypes.string_at(m2.contents.dl_tensor.data, 8))
+            self.assertEqual(got2, [2.0, 5.0, -1.5, 5.75])
+            m2.contents.deleter(m2)
+            out2.close()
+            out.close()
+
+    def test_dlpack_export_lifetime_frees_native_batch_exactly_once(self) -> None:
+        a_dl = _MockDLPackTensor(struct.pack("<4f", 1.0, 2.0, 3.0, 4.0), (4,), (2, 32, 1))
+        b_dl = _MockDLPackTensor(struct.pack("<4f", 5.0, 6.0, 7.0, 8.0), (4,), (2, 32, 1))
+
+        with InferenceSession(ADD_MLIR, client=self.cf) as sess:
+            # Order A: wrapper dropped BEFORE DLPack consumer calls deleter
+            out = sess.run([a_dl, b_dl], return_tensors=True)[0]
+            self.assertIsInstance(out, CastForgeTensor)
+            owner = out._owner
+            assert owner is not None
+            orig_free = owner._lib.castforge_free_tensors
+            free_calls = 0
+
+            class _CountingLib:
+                def castforge_free_tensors(self, ptr: Any, count: int) -> None:
+                    nonlocal free_calls
+                    free_calls += 1
+                    orig_free(ptr, count)
+
+            owner._lib = _CountingLib()
+            cap = out.__dlpack__()
+            raw_ptr = _pycapsule_get_pointer(cap, _DLPACK_CAPSULE_NAME)
+            self.assertEqual(_pycapsule_set_name(cap, _DLPACK_USED_CAPSULE_NAME), 0)
+            managed_ptr = ctypes.cast(raw_ptr, ctypes.POINTER(_DLManagedTensor))
+            expected_addr = out._data_ptr
+
+            out.close()
+            self.assertEqual(free_calls, 0)
+            # Native memory must still be alive and zero-copy until consumer calls deleter
+            self.assertEqual(int(managed_ptr.contents.dl_tensor.data or 0), expected_addr)
+            vals = list(struct.unpack("<4f", ctypes.string_at(expected_addr, 16)))
+            self.assertEqual(vals, [6.0, 8.0, 10.0, 12.0])
+
+            managed_ptr.contents.deleter(managed_ptr)
+            self.assertEqual(free_calls, 1)
+
+            # Order B: DLPack consumer calls deleter BEFORE wrapper closes
+            out_b = sess.run([a_dl, b_dl], output_format="dlpack")[0]
+            self.assertIsInstance(out_b, CastForgeTensor)
+            owner_b = out_b._owner
+            assert owner_b is not None
+            free_calls_b = 0
+
+            class _CountingLibB:
+                def castforge_free_tensors(self, ptr: Any, count: int) -> None:
+                    nonlocal free_calls_b
+                    free_calls_b += 1
+                    orig_free(ptr, count)
+
+            owner_b._lib = _CountingLibB()
+            cap_b = out_b.__dlpack__()
+            raw_ptr_b = _pycapsule_get_pointer(cap_b, _DLPACK_CAPSULE_NAME)
+            self.assertEqual(_pycapsule_set_name(cap_b, _DLPACK_USED_CAPSULE_NAME), 0)
+            managed_ptr_b = ctypes.cast(raw_ptr_b, ctypes.POINTER(_DLManagedTensor))
+            managed_ptr_b.contents.deleter(managed_ptr_b)
+            self.assertEqual(free_calls_b, 0)
+            out_b.close()
+            self.assertEqual(free_calls_b, 1)
+
+            # Order C: unconsumed capsule cleaned up by PyCapsule destructor on GC
+            out_c = sess.run([a_dl, b_dl], return_tensors=True)[0]
+            owner_c = out_c._owner
+            assert owner_c is not None
+            free_calls_c = 0
+
+            class _CountingLibC:
+                def castforge_free_tensors(self, ptr: Any, count: int) -> None:
+                    nonlocal free_calls_c
+                    free_calls_c += 1
+                    orig_free(ptr, count)
+
+            owner_c._lib = _CountingLibC()
+            cap_c = out_c.__dlpack__()
+            out_c.close()
+            self.assertEqual(free_calls_c, 0)
+            del cap_c
+            gc.collect()
+            self.assertEqual(free_calls_c, 1)
+
+    def test_dlpack_rejects_non_cpu_non_contiguous_and_invalid_inputs_without_leaks(self) -> None:
+        raw_2d = struct.pack("<6f", 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+        with InferenceSession(F32_2D_ID_MLIR, client=self.cf) as sess:
+            # Non-CPU reported by __dlpack_device__ (never creates capsule)
+            cuda_dl = _MockDLPackTensor(raw_2d, (2, 3), (2, 32, 1), device=(2, 0))
+            with self.assertRaisesRegex(ValueError, "CPU"):
+                sess.run([cuda_dl])
+            self.assertEqual(cuda_dl.dlpack_calls, 0)
+
+            # Lying __dlpack_device__ (reports CPU, DLTensor has CUDA=2): must invoke deleter
+            lying_dl = _MockDLPackTensor(
+                raw_2d, (2, 3), (2, 32, 1), device=(1, 0), tensor_device=(2, 0)
+            )
+            with self.assertRaisesRegex(ValueError, "CPU"):
+                sess.run([lying_dl])
+            self.assertEqual(lying_dl.deleter_calls, 1)
+
+            # Non-contiguous (Fortran-ordered) strides: must raise ValueError and invoke deleter
+            strided_dl = _MockDLPackTensor(raw_2d, (2, 3), (2, 32, 1), strides=(1, 2))
+            with self.assertRaisesRegex(ValueError, "C-contiguous"):
+                sess.run([strided_dl])
+            self.assertEqual(strided_dl.deleter_calls, 1)
+
+            # Unsupported lanes != 1: must raise ValueError and invoke deleter
+            lanes_dl = _MockDLPackTensor(raw_2d, (2, 3), (2, 32, 2))
+            with self.assertRaisesRegex(ValueError, "lanes"):
+                sess.run([lanes_dl])
+            self.assertEqual(lanes_dl.deleter_calls, 1)
+
+            # Already-used capsule name
+            used_dl = _MockDLPackTensor(
+                raw_2d, (2, 3), (2, 32, 1), capsule_name=_DLPACK_USED_CAPSULE_NAME
+            )
+            with self.assertRaisesRegex(ValueError, "dltensor"):
+                sess.run([used_dl])
+
+            # Invalid output_format
+            with self.assertRaisesRegex(ValueError, "output_format"):
+                sess.run([_MockDLPackTensor(raw_2d, (2, 3), (2, 32, 1))], output_format="bogus")
+
+    def test_castforge_tensor_to_numpy_and_array_interface_zero_copy(self) -> None:
+        a_dl = _MockDLPackTensor(struct.pack("<4f", 1.0, 2.0, 3.0, 4.0), (4,), (2, 32, 1))
+        b_dl = _MockDLPackTensor(struct.pack("<4f", 10.0, 20.0, 30.0, 40.0), (4,), (2, 32, 1))
+
+        with InferenceSession(ADD_MLIR, client=self.cf) as sess:
+            out = sess.run([a_dl, b_dl], return_tensors=True)[0]
+            self.assertIsInstance(out, CastForgeTensor)
+
+            if _NP is not None:
+                arr = out.to_numpy()
+                self.assertEqual(int(arr.ctypes.data), out._data_ptr)
+                self.assertEqual(arr.shape, (4,))
+                self.assertEqual(arr.tolist(), [11.0, 22.0, 33.0, 44.0])
+                arr_via_proto = _NP.asarray(out)
+                self.assertEqual(int(arr_via_proto.ctypes.data), out._data_ptr)
+            else:
+                # Verify __array_interface__ zero-copy contract with a lightweight NumPy stub.
+                captured: list[Any] = []
+
+                class _FakeNumPy:
+                    float32 = "float32"
+
+                    @staticmethod
+                    def asarray(obj: Any) -> Any:
+                        captured.append(obj)
+                        return obj
+
+                with mock.patch("castforge._import_numpy", return_value=_FakeNumPy):
+                    view = out.to_numpy()
+                    self.assertEqual(len(captured), 1)
+                    iface = view.__array_interface__
+                    self.assertEqual(iface["shape"], (4,))
+                    self.assertEqual(iface["data"], (out._data_ptr, False))
+                    self.assertEqual(iface["version"], 3)
+            out.close()
+
+    def test_dlpack_scalar_empty_multi_output_guards_and_partial_cleanup(self) -> None:
+        def _consume_dlpack_bytes(tensor: CastForgeTensor) -> bytes:
+            cap = tensor.__dlpack__()
+            raw_ptr = _pycapsule_get_pointer(cap, _DLPACK_CAPSULE_NAME)
+            self.assertEqual(_pycapsule_set_name(cap, _DLPACK_USED_CAPSULE_NAME), 0)
+            managed = ctypes.cast(raw_ptr, ctypes.POINTER(_DLManagedTensor))
+            data_ptr = int(managed.contents.dl_tensor.data or 0)
+            try:
+                if tensor.byte_len == 0 or not data_ptr:
+                    return b""
+                return ctypes.string_at(data_ptr, tensor.byte_len)
+            finally:
+                managed.contents.deleter(managed)
+
+        # 1. 0-D scalar round-trip.
+        scalar_mlir = (
+            "module @scalar {\n"
+            "  func.func @id(%x: tensor<f32>) -> tensor<f32> {\n"
+            "    func.return %x : tensor<f32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with InferenceSession(scalar_mlir, client=self.cf) as sess:
+            s_in = _MockDLPackTensor(struct.pack("<f", 3.5), (), (2, 32, 1))
+            with sess.run([s_in], return_tensors=True)[0] as s_out:
+                self.assertEqual(s_out.shape, ())
+                self.assertEqual(struct.unpack("<f", _consume_dlpack_bytes(s_out))[0], 3.5)
+                with self.assertRaisesRegex(ValueError, "device"):
+                    s_out.__dlpack__(dl_device=(2, 0))
+                with self.assertRaisesRegex(ValueError, "zero-copy"):
+                    s_out.__dlpack__(copy=True)
+            with self.assertRaisesRegex(CastForgeError, "closed"):
+                s_out.__dlpack__()
+
+        # 2. 0-element tensor (shape=(0, 4), NULL data pointer).
+        empty_mlir = (
+            "module @empty {\n"
+            "  func.func @id(%x: tensor<0x4xf32>) -> tensor<0x4xf32> {\n"
+            "    func.return %x : tensor<0x4xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with InferenceSession(empty_mlir, client=self.cf) as sess:
+            e_in = _MockDLPackTensor(b"", (0, 4), (2, 32, 1))
+            with sess.run([e_in], return_tensors=True)[0] as e_out:
+                self.assertEqual(e_out.shape, (0, 4))
+                self.assertEqual(e_out.byte_len, 0)
+                self.assertEqual(_consume_dlpack_bytes(e_out), b"")
+
+        # 3. Multi-output batch refcounting: batch freed only after both outputs close.
+        multi_mlir = (
+            "module @multi {\n"
+            "  func.func @f(%a: tensor<2xf32>, %b: tensor<2xf32>) "
+            "-> (tensor<2xf32>, tensor<2xf32>) {\n"
+            "    %s = stablehlo.add %a, %b : tensor<2xf32>\n"
+            "    %d = stablehlo.subtract %a, %b : tensor<2xf32>\n"
+            "    func.return %s, %d : tensor<2xf32>, tensor<2xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with InferenceSession(multi_mlir, client=self.cf) as sess:
+            a_dl = _MockDLPackTensor(struct.pack("<2f", 5.0, 7.0), (2,), (2, 32, 1))
+            b_dl = _MockDLPackTensor(struct.pack("<2f", 2.0, 3.0), (2,), (2, 32, 1))
+            out0, out1 = sess.run([a_dl, b_dl], return_tensors=True)
+            owner = out0._owner
+            assert owner is not None
+            orig_free = owner._lib.castforge_free_tensors
+            free_calls = 0
+
+            class _CountingLib:
+                def castforge_free_tensors(self, ptr: Any, count: int) -> None:
+                    nonlocal free_calls
+                    free_calls += 1
+                    orig_free(ptr, count)
+
+            owner._lib = _CountingLib()
+            out0.close()
+            # Double-close must be idempotent and keep out1 alive.
+            out0.close()
+            self.assertEqual(free_calls, 0)
+            self.assertEqual(
+                list(struct.unpack("<2f", _consume_dlpack_bytes(out1))),
+                [3.0, 4.0],
+            )
+            self.assertEqual(free_calls, 0)
+            out1.close()
+            self.assertEqual(free_calls, 1)
+
+        # 4. Partial-failure cleanup: input #0 deleter still runs when input #1 fails.
+        with InferenceSession(ADD_MLIR, client=self.cf) as sess:
+            good_in = _MockDLPackTensor(struct.pack("<4f", 1.0, 2.0, 3.0, 4.0), (4,), (2, 32, 1))
+            bad_in = _MockDLPackTensor(
+                struct.pack("<4f", 1.0, 2.0, 3.0, 4.0), (4,), (2, 32, 1), device=(2, 0)
+            )
+            with self.assertRaisesRegex(ValueError, "CPU"):
+                sess.run([good_in, bad_in])
+            self.assertEqual(good_in.deleter_calls, 1)
+
+        # 5. output_format='numpy' rejects BF16 instead of silently returning CastForgeTensor.
+        bf16_mlir = (
+            "module @bf16_id {\n"
+            "  func.func @id(%x: tensor<2xbf16>) -> tensor<2xbf16> {\n"
+            "    func.return %x : tensor<2xbf16>\n"
+            "  }\n"
+            "}\n"
+        )
+        with InferenceSession(bf16_mlir, client=self.cf) as sess:
+            bf16_in = _MockDLPackTensor(struct.pack("<2H", 0x3F80, 0x4000), (2,), (4, 16, 1))
+            fake_np = type("_FakeNP", (), {"ndarray": ()})()
+            with mock.patch("castforge._import_numpy", return_value=fake_np):
+                with self.assertRaisesRegex(TypeError, "BF16"):
+                    sess.run([bf16_in], output_format="numpy")
 
 
 if __name__ == "__main__":

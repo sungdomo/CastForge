@@ -6,8 +6,11 @@ import ctypes
 import ctypes.util
 import importlib
 import json
+import math
 import os
 import platform
+import sys
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
@@ -61,6 +64,135 @@ class _CTensor(ctypes.Structure):
         ("rank", ctypes.c_size_t),
         ("dtype", ctypes.c_int32),
     ]
+
+
+_DL_DEVICE_CPU: int = 1
+
+_DL_DTYPE_INT: int = 0
+_DL_DTYPE_UINT: int = 1
+_DL_DTYPE_FLOAT: int = 2
+_DL_DTYPE_BFLOAT: int = 4
+_DL_DTYPE_BOOL: int = 6
+
+# Immortal module-level byte buffers: PyCapsule stores raw `const char*` pointers without copying.
+_DLPACK_CAPSULE_NAME: bytes = b"dltensor"
+_DLPACK_USED_CAPSULE_NAME: bytes = b"used_dltensor"
+
+
+class _DLDevice(ctypes.Structure):
+    _fields_ = [
+        ("device_type", ctypes.c_int32),
+        ("device_id", ctypes.c_int32),
+    ]
+
+
+class _DLDataType(ctypes.Structure):
+    _fields_ = [
+        ("code", ctypes.c_uint8),
+        ("bits", ctypes.c_uint8),
+        ("lanes", ctypes.c_uint16),
+    ]
+
+
+class _DLTensor(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("device", _DLDevice),
+        ("ndim", ctypes.c_int32),
+        ("dtype", _DLDataType),
+        ("shape", ctypes.POINTER(ctypes.c_int64)),
+        ("strides", ctypes.POINTER(ctypes.c_int64)),
+        ("byte_offset", ctypes.c_uint64),
+    ]
+
+
+class _DLManagedTensor(ctypes.Structure):
+    pass
+
+
+_DLManagedTensorDeleter = ctypes.CFUNCTYPE(None, ctypes.POINTER(_DLManagedTensor))
+
+_DLManagedTensor._fields_ = [
+    ("dl_tensor", _DLTensor),
+    ("manager_ctx", ctypes.c_void_p),
+    ("deleter", _DLManagedTensorDeleter),
+]
+
+_PyCapsuleDestructor = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+_pycapsule_is_valid: Any = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.py_object, ctypes.c_char_p)(
+    ("PyCapsule_IsValid", ctypes.pythonapi)
+)
+_pycapsule_get_pointer: Any = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.py_object, ctypes.c_char_p)(
+    ("PyCapsule_GetPointer", ctypes.pythonapi)
+)
+_pycapsule_set_name: Any = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.py_object, ctypes.c_char_p)(
+    ("PyCapsule_SetName", ctypes.pythonapi)
+)
+_pycapsule_new: Any = ctypes.PYFUNCTYPE(
+    ctypes.py_object, ctypes.c_void_p, ctypes.c_char_p, _PyCapsuleDestructor
+)(("PyCapsule_New", ctypes.pythonapi))
+
+# Raw `PyObject*` variants for use inside `PyCapsule_Destructor` during `tp_dealloc`,
+# where touching `ob_refcnt` via `ctypes.py_object` would cause recursive deallocation.
+_pycapsule_is_valid_raw: Any = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p)(
+    ("PyCapsule_IsValid", ctypes.pythonapi)
+)
+_pycapsule_get_pointer_raw: Any = ctypes.PYFUNCTYPE(
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p
+)(("PyCapsule_GetPointer", ctypes.pythonapi))
+
+
+_DTYPE_TO_DLPACK: dict[int, tuple[int, int, int]] = {
+    int(CastForgeDType.I1): (_DL_DTYPE_BOOL, 8, 1),
+    int(CastForgeDType.I8): (_DL_DTYPE_INT, 8, 1),
+    int(CastForgeDType.I16): (_DL_DTYPE_INT, 16, 1),
+    int(CastForgeDType.I32): (_DL_DTYPE_INT, 32, 1),
+    int(CastForgeDType.I64): (_DL_DTYPE_INT, 64, 1),
+    int(CastForgeDType.U8): (_DL_DTYPE_UINT, 8, 1),
+    int(CastForgeDType.U16): (_DL_DTYPE_UINT, 16, 1),
+    int(CastForgeDType.U32): (_DL_DTYPE_UINT, 32, 1),
+    int(CastForgeDType.U64): (_DL_DTYPE_UINT, 64, 1),
+    int(CastForgeDType.F16): (_DL_DTYPE_FLOAT, 16, 1),
+    int(CastForgeDType.BF16): (_DL_DTYPE_BFLOAT, 16, 1),
+    int(CastForgeDType.F32): (_DL_DTYPE_FLOAT, 32, 1),
+    int(CastForgeDType.F64): (_DL_DTYPE_FLOAT, 64, 1),
+    int(CastForgeDType.INDEX): (_DL_DTYPE_INT, 64, 1),
+}
+
+_DLPACK_TO_DTYPE: dict[tuple[int, int, int], int] = {
+    (_DL_DTYPE_BOOL, 8, 1): int(CastForgeDType.I1),
+    (_DL_DTYPE_INT, 8, 1): int(CastForgeDType.I8),
+    (_DL_DTYPE_INT, 16, 1): int(CastForgeDType.I16),
+    (_DL_DTYPE_INT, 32, 1): int(CastForgeDType.I32),
+    (_DL_DTYPE_INT, 64, 1): int(CastForgeDType.I64),
+    (_DL_DTYPE_UINT, 8, 1): int(CastForgeDType.U8),
+    (_DL_DTYPE_UINT, 16, 1): int(CastForgeDType.U16),
+    (_DL_DTYPE_UINT, 32, 1): int(CastForgeDType.U32),
+    (_DL_DTYPE_UINT, 64, 1): int(CastForgeDType.U64),
+    (_DL_DTYPE_FLOAT, 16, 1): int(CastForgeDType.F16),
+    (_DL_DTYPE_BFLOAT, 16, 1): int(CastForgeDType.BF16),
+    (_DL_DTYPE_FLOAT, 32, 1): int(CastForgeDType.F32),
+    (_DL_DTYPE_FLOAT, 64, 1): int(CastForgeDType.F64),
+}
+
+_HOST_ENDIAN: str = "<" if sys.byteorder == "little" else ">"
+
+_DTYPE_TO_ARRAY_TYPESTR: dict[int, str] = {
+    int(CastForgeDType.I1): "|b1",
+    int(CastForgeDType.I8): "|i1",
+    int(CastForgeDType.I16): f"{_HOST_ENDIAN}i2",
+    int(CastForgeDType.I32): f"{_HOST_ENDIAN}i4",
+    int(CastForgeDType.I64): f"{_HOST_ENDIAN}i8",
+    int(CastForgeDType.U8): "|u1",
+    int(CastForgeDType.U16): f"{_HOST_ENDIAN}u2",
+    int(CastForgeDType.U32): f"{_HOST_ENDIAN}u4",
+    int(CastForgeDType.U64): f"{_HOST_ENDIAN}u8",
+    int(CastForgeDType.F16): f"{_HOST_ENDIAN}f2",
+    int(CastForgeDType.F32): f"{_HOST_ENDIAN}f4",
+    int(CastForgeDType.F64): f"{_HOST_ENDIAN}f8",
+    int(CastForgeDType.INDEX): f"{_HOST_ENDIAN}i8",
+}
 
 
 _DTYPE_TO_STRUCT_FMT: dict[int, str] = {
@@ -148,6 +280,404 @@ def _dtype_from_format(fmt: str, itemsize: int) -> int | None:
 
 class CastForgeError(RuntimeError):
     """Raised when loading libcastforge or executing a CastForge FFI call fails."""
+
+
+def _c_contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    if not shape:
+        return ()
+    strides = [0] * len(shape)
+    stride = 1
+    for idx in range(len(shape) - 1, -1, -1):
+        strides[idx] = stride
+        stride *= shape[idx]
+    return tuple(strides)
+
+
+class _ImportedDLPackTensor:
+    """RAII owner for an imported `DLManagedTensor` whose deleter runs on release."""
+
+    def __init__(self, managed_ptr: Any, capsule: Any) -> None:
+        self._managed_ptr: Any = managed_ptr
+        self._capsule: Any = capsule
+        self._released: bool = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        managed_ptr = self._managed_ptr
+        self._managed_ptr = None
+        self._capsule = None
+        if managed_ptr:
+            deleter = managed_ptr.contents.deleter
+            if deleter:
+                deleter(managed_ptr)
+
+    def __del__(self) -> None:
+        try:
+            self.release()
+        except Exception:
+            pass
+
+
+class _NativeTensorBatchOwner:
+    """Reference-counted owner for an output `CastForgeTensor` array from `castforge_session_run`.
+
+    Invokes `castforge_free_tensors(ptr, count)` exactly once when all Python wrappers,
+    zero-copy NumPy views, and exported DLPack capsules have been released.
+    """
+
+    def __init__(self, lib: Any, ptr: Any, count: int) -> None:
+        self._lib: Any = lib
+        self._ptr: Any = ptr
+        self._count: int = count
+        self._lock = threading.Lock()
+        self._refcount: int = 1
+        self._freed: bool = False
+
+    def acquire(self) -> None:
+        with self._lock:
+            if self._freed:
+                raise CastForgeError("Native tensor batch has already been freed")
+            self._refcount += 1
+
+    def release(self) -> None:
+        should_free = False
+        ptr: Any = None
+        count = 0
+        with self._lock:
+            if self._freed:
+                return
+            self._refcount -= 1
+            if self._refcount <= 0:
+                self._freed = True
+                should_free = True
+                ptr = self._ptr
+                count = self._count
+                self._ptr = None
+                self._count = 0
+        if should_free and ptr and count > 0:
+            self._lib.castforge_free_tensors(ptr, count)
+
+    def __del__(self) -> None:
+        try:
+            with self._lock:
+                if self._freed:
+                    return
+                self._freed = True
+                ptr = self._ptr
+                count = self._count
+                self._ptr = None
+                self._count = 0
+            if ptr and count > 0:
+                self._lib.castforge_free_tensors(ptr, count)
+        except Exception:
+            pass
+
+
+class _BatchOwnerRef:
+    """Lightweight RAII reference token attached to zero-copy NumPy array views."""
+
+    def __init__(self, owner: _NativeTensorBatchOwner) -> None:
+        owner.acquire()
+        self._lock = threading.Lock()
+        self._owner: _NativeTensorBatchOwner | None = owner
+
+    def release(self) -> None:
+        with self._lock:
+            owner = self._owner
+            self._owner = None
+        if owner is not None:
+            owner.release()
+
+    def __del__(self) -> None:
+        try:
+            self.release()
+        except Exception:
+            pass
+
+
+class _ArrayInterfaceBuffer:
+    """Zero-copy NumPy `__array_interface__` view backed by `_NativeTensorBatchOwner`."""
+
+    def __init__(
+        self,
+        data_ptr: int,
+        shape: tuple[int, ...],
+        typestr: str,
+        owner: _NativeTensorBatchOwner,
+    ) -> None:
+        self._owner_ref = _BatchOwnerRef(owner)
+        self.__array_interface__: dict[str, Any] = {
+            "shape": shape,
+            "typestr": typestr,
+            "data": (data_ptr, False),
+            "version": 3,
+        }
+
+
+class _DLPackExportHandle:
+    """Keeps exported `DLManagedTensor` metadata and native batch ownership alive until deleted."""
+
+    def __init__(
+        self,
+        owner: _NativeTensorBatchOwner,
+        data_ptr: int,
+        shape: tuple[int, ...],
+        dl_dtype: tuple[int, int, int],
+        export_id: int,
+    ) -> None:
+        owner.acquire()
+        self._lock = threading.Lock()
+        self._owner: _NativeTensorBatchOwner | None = owner
+        rank = len(shape)
+        self._shape_arr: Any = (ctypes.c_int64 * rank)(*shape) if rank > 0 else None
+        strides = _c_contiguous_strides(shape)
+        self._strides_arr: Any = (ctypes.c_int64 * rank)(*strides) if rank > 0 else None
+        code, bits, lanes = dl_dtype
+        self.managed = _DLManagedTensor(
+            dl_tensor=_DLTensor(
+                data=ctypes.c_void_p(data_ptr) if data_ptr else ctypes.c_void_p(),
+                device=_DLDevice(device_type=_DL_DEVICE_CPU, device_id=0),
+                ndim=rank,
+                dtype=_DLDataType(code=code, bits=bits, lanes=lanes),
+                shape=self._shape_arr if rank > 0 else ctypes.POINTER(ctypes.c_int64)(),
+                strides=self._strides_arr if rank > 0 else ctypes.POINTER(ctypes.c_int64)(),
+                byte_offset=0,
+            ),
+            manager_ctx=ctypes.c_void_p(export_id),
+            deleter=_dlpack_export_deleter,
+        )
+
+    def release(self) -> None:
+        with self._lock:
+            owner = self._owner
+            self._owner = None
+        if owner is not None:
+            owner.release()
+
+
+_DLPACK_EXPORTS_LOCK = threading.Lock()
+_NEXT_DLPACK_EXPORT_ID: int = 1
+_ACTIVE_DLPACK_EXPORTS: dict[int, _DLPackExportHandle] = {}
+
+
+def _dlpack_export_deleter_impl(managed_ptr: Any) -> None:
+    try:
+        if not managed_ptr:
+            return
+        lock = _DLPACK_EXPORTS_LOCK
+        active = _ACTIVE_DLPACK_EXPORTS
+        if lock is None or active is None:
+            return
+        export_id = int(managed_ptr.contents.manager_ctx or 0)
+        if not export_id:
+            return
+        with lock:
+            handle = active.pop(export_id, None)
+        if handle is not None:
+            handle.release()
+    except Exception:
+        pass
+
+
+def _dlpack_capsule_destructor_impl(raw_capsule: int) -> None:
+    try:
+        is_valid = _pycapsule_is_valid_raw
+        get_ptr = _pycapsule_get_pointer_raw
+        ct = ctypes
+        cap_name = _DLPACK_CAPSULE_NAME
+        managed_cls = _DLManagedTensor
+        if (
+            is_valid is None
+            or get_ptr is None
+            or ct is None
+            or cap_name is None
+            or managed_cls is None
+        ):
+            return
+        if not is_valid(raw_capsule, cap_name):
+            return
+        ptr = get_ptr(raw_capsule, cap_name)
+        if not ptr:
+            return
+        managed_ptr = ct.cast(ptr, ct.POINTER(managed_cls))
+        deleter = managed_ptr.contents.deleter
+        if deleter:
+            deleter(managed_ptr)
+    except Exception:
+        pass
+
+
+_dlpack_export_deleter: Any = _DLManagedTensorDeleter(_dlpack_export_deleter_impl)
+_dlpack_capsule_destructor: Any = _PyCapsuleDestructor(_dlpack_capsule_destructor_impl)
+
+
+class CastForgeTensor:
+    """Zero-copy wrapper around a native CastForge output tensor supporting DLPack and NumPy."""
+
+    def __init__(
+        self,
+        owner: _NativeTensorBatchOwner,
+        data_ptr: int,
+        byte_len: int,
+        shape: tuple[int, ...],
+        dtype_code: int,
+    ) -> None:
+        owner.acquire()
+        self._lock = threading.Lock()
+        self._owner: _NativeTensorBatchOwner | None = owner
+        self._data_ptr: int = data_ptr
+        self._byte_len: int = byte_len
+        self._shape: tuple[int, ...] = shape
+        self._dtype: CastForgeDType = CastForgeDType(dtype_code)
+
+    def _require_open(self) -> _NativeTensorBatchOwner:
+        with self._lock:
+            owner = self._owner
+        if owner is None:
+            raise CastForgeError("CastForgeTensor is closed")
+        return owner
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Tensor dimension extents."""
+        return self._shape
+
+    @property
+    def dtype(self) -> CastForgeDType:
+        """CastForge element data type tag."""
+        return self._dtype
+
+    @property
+    def byte_len(self) -> int:
+        """Total contiguous buffer size in bytes."""
+        return self._byte_len
+
+    def close(self) -> None:
+        """Release this wrapper's reference to the underlying native output batch."""
+        with self._lock:
+            owner = self._owner
+            self._owner = None
+        if owner is not None:
+            owner.release()
+
+    def __enter__(self) -> CastForgeTensor:
+        self._require_open()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        """Return the DLPack device tuple `(kDLCPU, 0)`."""
+        return (_DL_DEVICE_CPU, 0)
+
+    def __dlpack__(
+        self,
+        *,
+        stream: Any | None = None,
+        max_version: tuple[int, int] | None = None,
+        dl_device: tuple[int, int] | None = None,
+        copy: bool | None = None,
+    ) -> Any:
+        """Export a zero-copy DLPack `dltensor` PyCapsule backed by the native output buffer."""
+        _ = (stream, max_version)
+        owner = self._require_open()
+        if dl_device is not None and tuple(dl_device) != (_DL_DEVICE_CPU, 0):
+            raise ValueError(
+                f"Unsupported DLPack target device {dl_device}; only CPU (1, 0) is supported"
+            )
+        if copy is True:
+            raise ValueError(
+                "CastForgeTensor.__dlpack__ only supports zero-copy export (copy=False or None)"
+            )
+
+        dl_dtype = _DTYPE_TO_DLPACK.get(int(self._dtype))
+        if dl_dtype is None:
+            raise TypeError(f"CastForgeDType.{self._dtype.name} is not supported for DLPack export")
+
+        global _NEXT_DLPACK_EXPORT_ID
+        with _DLPACK_EXPORTS_LOCK:
+            export_id = _NEXT_DLPACK_EXPORT_ID
+            _NEXT_DLPACK_EXPORT_ID += 1
+            handle = _DLPackExportHandle(
+                owner=owner,
+                data_ptr=self._data_ptr if self._byte_len > 0 else 0,
+                shape=self._shape,
+                dl_dtype=dl_dtype,
+                export_id=export_id,
+            )
+            _ACTIVE_DLPACK_EXPORTS[export_id] = handle
+
+        try:
+            return _pycapsule_new(
+                ctypes.addressof(handle.managed),
+                _DLPACK_CAPSULE_NAME,
+                _dlpack_capsule_destructor,
+            )
+        except BaseException:
+            with _DLPACK_EXPORTS_LOCK:
+                popped = _ACTIVE_DLPACK_EXPORTS.pop(export_id, None)
+            if popped is not None:
+                popped.release()
+            raise
+
+    def to_numpy(self, *, copy: bool = False) -> Any:
+        """Return a zero-copy NumPy ndarray view (or a copy when `copy=True`)."""
+        owner = self._require_open()
+        np_mod = _import_numpy()
+        if np_mod is None:
+            raise CastForgeError("NumPy is required for CastForgeTensor.to_numpy()")
+        dtype_code = int(self._dtype)
+        np_name = _DTYPE_TO_NP_NAME.get(dtype_code)
+        typestr = _DTYPE_TO_ARRAY_TYPESTR.get(dtype_code)
+        if np_name is None or typestr is None:
+            raise TypeError(
+                f"NumPy does not support CastForgeDType.{self._dtype.name}; "
+                "use __dlpack__() instead"
+            )
+        if self._byte_len == 0 or not self._data_ptr:
+            return np_mod.empty(self._shape, dtype=getattr(np_mod, np_name))
+        view = np_mod.asarray(
+            _ArrayInterfaceBuffer(
+                data_ptr=self._data_ptr,
+                shape=self._shape,
+                typestr=typestr,
+                owner=owner,
+            )
+        )
+        return view.copy() if copy else view
+
+    def __array__(self, dtype: Any | None = None, copy: bool | None = None) -> Any:
+        """NumPy array protocol hook returning a zero-copy view when possible."""
+        arr = self.to_numpy(copy=bool(copy))
+        if dtype is not None:
+            np_mod = _import_numpy()
+            if copy is False and np_mod is not None and np_mod.dtype(dtype) != arr.dtype:
+                raise ValueError(
+                    f"Cannot cast CastForgeTensor from {arr.dtype} to {dtype} with copy=False"
+                )
+            arr = arr.astype(dtype, copy=bool(copy) if copy is not None else False)
+        return arr
+
+    def __repr__(self) -> str:
+        status = "closed" if self._owner is None else "open"
+        return (
+            f"CastForgeTensor(shape={self._shape}, dtype={self._dtype.name}, "
+            f"byte_len={self._byte_len}, status={status})"
+        )
 
 
 @dataclass
@@ -839,6 +1369,131 @@ class InferenceSession:
         return list(inputs)
 
     @staticmethod
+    def _prepare_dlpack_input(
+        value: Any,
+        spec: TensorSpec,
+        keepalive: list[Any],
+    ) -> _CTensor:
+        device_info = value.__dlpack_device__()
+        if not isinstance(device_info, tuple) or len(device_info) != 2:
+            raise ValueError(
+                f"Input `{spec.name}` __dlpack_device__() must return a (device_type, device_id) "
+                f"tuple; got {device_info!r}"
+            )
+        device_type = int(device_info[0])
+        if device_type != _DL_DEVICE_CPU:
+            raise ValueError(
+                f"Input `{spec.name}` resides on unsupported DLPack device_type={device_type}; "
+                "only CPU (kDLCPU=1) is supported"
+            )
+
+        capsule = value.__dlpack__()
+        if not _pycapsule_is_valid(capsule, _DLPACK_CAPSULE_NAME):
+            raise ValueError(
+                f"Input `{spec.name}` __dlpack__() did not return a valid `dltensor` PyCapsule"
+            )
+        raw_ptr = _pycapsule_get_pointer(capsule, _DLPACK_CAPSULE_NAME)
+        if not raw_ptr:
+            raise ValueError(f"Input `{spec.name}` DLPack capsule contains a NULL pointer")
+
+        if _pycapsule_set_name(capsule, _DLPACK_USED_CAPSULE_NAME) != 0:
+            raise ValueError(
+                f"Failed to mark DLPack capsule for input `{spec.name}` as `used_dltensor`"
+            )
+
+        managed_ptr = ctypes.cast(raw_ptr, ctypes.POINTER(_DLManagedTensor))
+        imported = _ImportedDLPackTensor(managed_ptr, capsule)
+        try:
+            dl_tensor = managed_ptr.contents.dl_tensor
+            if int(dl_tensor.device.device_type) != _DL_DEVICE_CPU:
+                raise ValueError(
+                    f"Input `{spec.name}` DLTensor resides on unsupported "
+                    f"device_type={int(dl_tensor.device.device_type)}; "
+                    "only CPU (kDLCPU=1) is supported"
+                )
+
+            ndim = int(dl_tensor.ndim)
+            if ndim < 0:
+                raise ValueError(f"Input `{spec.name}` DLPack tensor has negative ndim={ndim}")
+
+            if ndim > 0 and not dl_tensor.shape:
+                raise ValueError(
+                    f"Input `{spec.name}` DLPack tensor has NULL shape pointer for ndim={ndim}"
+                )
+            shape = tuple(int(dl_tensor.shape[i]) for i in range(ndim)) if ndim > 0 else ()
+            for axis, dim in enumerate(shape):
+                if dim < 0:
+                    raise ValueError(
+                        f"Input `{spec.name}` DLPack tensor has negative dimension "
+                        f"{dim} at axis {axis}"
+                    )
+
+            num_elements = math.prod(shape) if ndim > 0 else 1
+            if ndim > 0 and num_elements > 0 and dl_tensor.strides:
+                expected_stride = 1
+                for axis in range(ndim - 1, -1, -1):
+                    dim = shape[axis]
+                    actual_stride = int(dl_tensor.strides[axis])
+                    if dim > 1 and actual_stride != expected_stride:
+                        actual_strides = tuple(int(dl_tensor.strides[i]) for i in range(ndim))
+                        raise ValueError(
+                            f"Input `{spec.name}` DLPack tensor must be C-contiguous; "
+                            f"got shape={shape} with strides={actual_strides}"
+                        )
+                    expected_stride *= dim
+
+            dl_code = int(dl_tensor.dtype.code)
+            dl_bits = int(dl_tensor.dtype.bits)
+            dl_lanes = int(dl_tensor.dtype.lanes)
+            if dl_lanes != 1:
+                raise ValueError(
+                    f"Input `{spec.name}` DLPack tensor has unsupported lanes={dl_lanes}; "
+                    "only lanes=1 is supported"
+                )
+            dtype_code = _DLPACK_TO_DTYPE.get((dl_code, dl_bits, dl_lanes))
+            if dtype_code is None:
+                raise ValueError(
+                    f"Input `{spec.name}` has unsupported DLPack dtype "
+                    f"(code={dl_code}, bits={dl_bits}, lanes={dl_lanes})"
+                )
+            if dtype_code == int(CastForgeDType.I64) and spec.dtype_code == int(
+                CastForgeDType.INDEX
+            ):
+                dtype_code = int(CastForgeDType.INDEX)
+
+            if dl_bits == 0 or dl_bits % 8 != 0:
+                raise ValueError(
+                    f"Input `{spec.name}` DLPack dtype bits={dl_bits} is not byte-aligned"
+                )
+            byte_len = num_elements * (dl_bits // 8)
+            base_ptr = int(dl_tensor.data or 0)
+            byte_offset = int(dl_tensor.byte_offset)
+            if byte_len > 0:
+                if base_ptr == 0:
+                    raise ValueError(
+                        f"Input `{spec.name}` DLPack tensor has NULL data pointer for "
+                        f"{byte_len} bytes"
+                    )
+                data_ptr = base_ptr + byte_offset
+            else:
+                data_ptr = 0
+
+            shape_arr = (ctypes.c_int64 * ndim)(*shape)
+        except BaseException:
+            imported.release()
+            raise
+
+        keepalive.append(imported)
+        keepalive.append(shape_arr)
+        return _CTensor(
+            data=ctypes.c_void_p(data_ptr) if data_ptr else ctypes.c_void_p(),
+            byte_len=byte_len,
+            shape=shape_arr if ndim > 0 else ctypes.POINTER(ctypes.c_int64)(),
+            rank=ndim,
+            dtype=dtype_code,
+        )
+
+    @staticmethod
     def _prepare_input_tensor(
         value: Any,
         spec: TensorSpec,
@@ -863,6 +1518,11 @@ class InferenceSession:
                 dtype=dtype_code,
             )
 
+        if callable(getattr(value, "__dlpack__", None)) and callable(
+            getattr(value, "__dlpack_device__", None)
+        ):
+            return InferenceSession._prepare_dlpack_input(value, spec, keepalive)
+
         try:
             mv = memoryview(value)
         except TypeError as exc:
@@ -873,8 +1533,9 @@ class InferenceSession:
                 )
                 return InferenceSession._prepare_input_tensor(arr, spec, np_mod, keepalive)
             raise TypeError(
-                f"Input `{spec.name}` must be a NumPy ndarray or Python buffer-protocol object "
-                f"(memoryview, array.array, bytes, bytearray); got {type(value).__name__}"
+                f"Input `{spec.name}` must be a DLPack tensor, NumPy ndarray, or Python "
+                "buffer-protocol object (memoryview, array.array, bytes, bytearray); "
+                f"got {type(value).__name__}"
             ) from exc
 
         try:
@@ -925,30 +1586,84 @@ class InferenceSession:
         )
 
     @staticmethod
-    def _decode_output_tensor(tensor: _CTensor, np_mod: Any | None) -> Any:
+    def _decode_output_tensor(
+        tensor: _CTensor,
+        batch_owner: _NativeTensorBatchOwner,
+        np_mod: Any | None,
+        output_format: str,
+    ) -> Any:
         byte_len = int(tensor.byte_len)
-        raw_bytes = ctypes.string_at(tensor.data, byte_len) if byte_len > 0 and tensor.data else b""
+        data_ptr = int(tensor.data or 0)
         rank = int(tensor.rank)
         shape = tuple(int(tensor.shape[i]) for i in range(rank)) if rank > 0 else ()
         dtype_code = int(tensor.dtype)
 
+        if output_format in ("dlpack", "tensor") or (
+            output_format == "auto" and dtype_code == int(CastForgeDType.BF16)
+        ):
+            return CastForgeTensor(
+                owner=batch_owner,
+                data_ptr=data_ptr,
+                byte_len=byte_len,
+                shape=shape,
+                dtype_code=dtype_code,
+            )
+
+        if output_format == "numpy":
+            np_name = _DTYPE_TO_NP_NAME.get(dtype_code)
+            typestr = _DTYPE_TO_ARRAY_TYPESTR.get(dtype_code)
+            if np_name is None or typestr is None:
+                dtype_name = CastForgeDType(dtype_code).name
+                raise TypeError(
+                    f"NumPy does not support CastForgeDType.{dtype_name}; "
+                    "use output_format='dlpack' instead"
+                )
+
         if np_mod is not None:
             np_name = _DTYPE_TO_NP_NAME.get(dtype_code)
-            if np_name is not None:
-                np_dtype = getattr(np_mod, np_name)
-                return np_mod.frombuffer(raw_bytes, dtype=np_dtype).reshape(shape).copy()
+            typestr = _DTYPE_TO_ARRAY_TYPESTR.get(dtype_code)
+            if np_name is not None and typestr is not None:
+                if byte_len == 0 or not data_ptr:
+                    return np_mod.empty(shape, dtype=getattr(np_mod, np_name))
+                return np_mod.asarray(
+                    _ArrayInterfaceBuffer(
+                        data_ptr=data_ptr,
+                        shape=shape,
+                        typestr=typestr,
+                        owner=batch_owner,
+                    )
+                )
 
+        buf = bytearray(byte_len)
+        if byte_len > 0 and data_ptr:
+            ctypes.memmove((ctypes.c_char * byte_len).from_buffer(buf), data_ptr, byte_len)
         fmt = _DTYPE_TO_STRUCT_FMT.get(dtype_code)
-        buf = bytearray(raw_bytes)
+        mv_out: Any = memoryview(buf)
         if fmt is not None:
-            mv_out: Any = memoryview(buf)
             return mv_out.cast(fmt, shape=shape)
-        return memoryview(buf)
+        return mv_out
 
-    def run(self, inputs: Sequence[Any] | Mapping[str, Any] | None = None) -> list[Any]:
-        """Run inference on N-D NumPy arrays or Python buffer-protocol inputs."""
+    def run(
+        self,
+        inputs: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        output_format: str = "auto",
+        return_tensors: bool = False,
+    ) -> list[Any]:
+        """Run inference on DLPack tensors, N-D NumPy arrays, or buffer-protocol inputs."""
         if not self._handle.value:
             raise CastForgeError("InferenceSession is closed")
+
+        resolved_format = "dlpack" if return_tensors else output_format
+        if resolved_format not in ("auto", "numpy", "dlpack", "tensor"):
+            raise ValueError(
+                f"Unsupported output_format `{output_format}`; "
+                "expected 'auto', 'numpy', or 'dlpack'"
+            )
+
+        np_mod = _import_numpy()
+        if resolved_format == "numpy" and np_mod is None:
+            raise CastForgeError("output_format='numpy' requires NumPy to be installed")
 
         ordered_inputs = self._resolve_input_sequence(inputs)
         if len(ordered_inputs) != len(self._inputs):
@@ -957,23 +1672,23 @@ class InferenceSession:
                 f"but got {len(ordered_inputs)}"
             )
 
-        np_mod = _import_numpy()
         keepalive: list[Any] = []
-        c_inputs_list = [
-            self._prepare_input_tensor(val, spec, np_mod, keepalive)
-            for val, spec in zip(ordered_inputs, self._inputs, strict=True)
-        ]
-
-        c_inputs_arr: Any
-        if c_inputs_list:
-            c_inputs_arr = (_CTensor * len(c_inputs_list))(*c_inputs_list)
-        else:
-            c_inputs_arr = ctypes.POINTER(_CTensor)()
-
         out_ptr = ctypes.POINTER(_CTensor)()
         out_count = ctypes.c_size_t(0)
         out_err = ctypes.c_void_p()
+        batch_owner: _NativeTensorBatchOwner | None = None
         try:
+            c_inputs_list = [
+                self._prepare_input_tensor(val, spec, np_mod, keepalive)
+                for val, spec in zip(ordered_inputs, self._inputs, strict=True)
+            ]
+
+            c_inputs_arr: Any
+            if c_inputs_list:
+                c_inputs_arr = (_CTensor * len(c_inputs_list))(*c_inputs_list)
+            else:
+                c_inputs_arr = ctypes.POINTER(_CTensor)()
+
             rc = self._client._lib.castforge_session_run(
                 self._handle,
                 c_inputs_arr,
@@ -986,13 +1701,25 @@ class InferenceSession:
                 err_msg = self._client._take_string(out_err)
                 raise CastForgeError(err_msg or f"castforge_session_run failed (rc={rc})")
 
+            count = int(out_count.value)
+            if count == 0 or not out_ptr:
+                return []
+
+            batch_owner = _NativeTensorBatchOwner(self._client._lib, out_ptr, count)
             results: list[Any] = []
-            for idx in range(int(out_count.value)):
-                results.append(self._decode_output_tensor(out_ptr[idx], np_mod))
+            for idx in range(count):
+                results.append(
+                    self._decode_output_tensor(out_ptr[idx], batch_owner, np_mod, resolved_format)
+                )
             return results
         finally:
-            if out_ptr and out_count.value > 0:
+            if batch_owner is not None:
+                batch_owner.release()
+            elif out_ptr and out_count.value > 0:
                 self._client._lib.castforge_free_tensors(out_ptr, out_count.value)
+            for item in keepalive:
+                if isinstance(item, _ImportedDLPackTensor):
+                    item.release()
             self._client._free_ptr(out_err)
 
 
@@ -1000,6 +1727,7 @@ __all__ = [
     "CastForge",
     "CastForgeDType",
     "CastForgeError",
+    "CastForgeTensor",
     "InferenceSession",
     "SUPPORTED_ABI_VERSION",
     "TargetConfig",
