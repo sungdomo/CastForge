@@ -15,8 +15,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{BufWriter, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Declarative ONNX-JSON tensor descriptor (`inputs`, `outputs`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -733,18 +736,498 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
     Ok(module)
 }
 
+/// Default minimum tensor byte size (1 KiB) eligible to spill into an ONNX external-data sidecar.
+pub const DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD: u64 = 1024;
+
+/// Default estimated initializer byte limit (1.8 GiB) at which [`OnnxExternalDataMode::Auto`]
+/// automatically spills qualifying initializers to a sibling external-data sidecar file.
+pub const DEFAULT_ONNX_AUTO_EXTERNAL_DATA_LIMIT: u64 = 1_932_735_283;
+
+/// Hard protobuf binary message size limit (2 GiB - 1 byte, i.e. `i32::MAX`).
+pub const MAX_ONNX_PROTOBUF_BYTES: usize = i32::MAX as usize;
+
+/// Policy controlling when binary ONNX export writes initializer weights to an external sidecar
+/// file instead of embedding them inline in `TensorProto.raw_data`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnnxExternalDataMode {
+    /// Automatically spill tensors meeting `size_threshold_bytes` to a sibling external-data
+    /// file when total initializer bytes exceed `auto_spill_limit_bytes` (default 1.8 GiB).
+    #[default]
+    Auto,
+    /// Always spill tensors meeting `size_threshold_bytes` to a sibling external-data file.
+    Always,
+    /// Never write an external-data sidecar file; keep all tensors inline (fails if > 2 GiB).
+    Never,
+}
+
+/// Configuration options for [`export_onnx_binary_file_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnnxExportOptions {
+    /// Policy for external-data sidecar emission (`Auto`, `Always`, or `Never`).
+    pub external_data_mode: OnnxExternalDataMode,
+    /// Minimum tensor byte size (inclusive) eligible to spill into the external-data sidecar.
+    /// Defaults to [`DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD`] (1024 bytes).
+    pub size_threshold_bytes: u64,
+    /// Optional relative path (inside the output `.onnx` directory) for the sidecar data file.
+    /// When `None`, defaults to `<onnx_filename>.data` (e.g. `model.onnx.data`).
+    pub external_data_location: Option<String>,
+    /// Initializer byte limit at which [`OnnxExternalDataMode::Auto`] enables external-data
+    /// spilling. Defaults to [`DEFAULT_ONNX_AUTO_EXTERNAL_DATA_LIMIT`] (1.8 GiB).
+    pub auto_spill_limit_bytes: u64,
+}
+
+impl Default for OnnxExportOptions {
+    fn default() -> Self {
+        Self {
+            external_data_mode: OnnxExternalDataMode::Auto,
+            size_threshold_bytes: DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD,
+            external_data_location: None,
+            auto_spill_limit_bytes: DEFAULT_ONNX_AUTO_EXTERNAL_DATA_LIMIT,
+        }
+    }
+}
+
+static ONNX_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Removes a temporary sibling file on drop unless disarmed after a successful atomic rename.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn create_sibling_temp_file(target: &Path) -> Result<(TempFileGuard, fs::File)> {
+    const MAX_ATTEMPTS: usize = 64;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = ONNX_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{fname}.castforge_tmp.{pid}.{nanos:x}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((TempFileGuard::new(candidate), file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed to create temporary sibling file for {}",
+                        target.display()
+                    )
+                });
+            }
+        }
+    }
+    bail!(
+        "Failed to allocate unique temporary sibling file for {}",
+        target.display()
+    )
+}
+
+struct ResolvedSidecarPath {
+    location: String,
+    target_path: PathBuf,
+    canonical_base: PathBuf,
+    dir_parts: Vec<String>,
+}
+
+/// Validates and resolves an ONNX external-data sidecar path relative to the `.onnx` output
+/// directory, rejecting absolute paths, `..` traversal, symlink escapes, trailing slashes, and
+/// collisions with the target `.onnx` file. Subdirectories are created lazily on first spill.
+fn resolve_sidecar_output_path(
+    onnx_path: &Path,
+    custom_location: Option<&str>,
+) -> Result<ResolvedSidecarPath> {
+    let onnx_fname = onnx_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "Invalid ONNX output path `{}`: missing file name",
+                onnx_path.display()
+            )
+        })?;
+    let out_dir = onnx_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical_base = fs::canonicalize(out_dir).with_context(|| {
+        format!(
+            "Failed to resolve ONNX output directory `{}`",
+            out_dir.display()
+        )
+    })?;
+
+    let raw_loc = match custom_location {
+        Some(loc) => loc.to_string(),
+        None => format!("{onnx_fname}.data"),
+    };
+    if raw_loc.is_empty() || raw_loc.contains('\\') || raw_loc.ends_with('/') {
+        bail!("Invalid ONNX external data path `{raw_loc}`");
+    }
+    let rel = Path::new(&raw_loc);
+    if rel.is_absolute() {
+        bail!("ONNX external data path `{raw_loc}` must be relative to the output directory");
+    }
+
+    let mut norm_parts: Vec<&str> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_str().ok_or_else(|| {
+                    anyhow!("ONNX external data path `{raw_loc}` is not valid UTF-8")
+                })?;
+                norm_parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("ONNX external data path `{raw_loc}` escapes output directory via traversal");
+            }
+        }
+    }
+    if norm_parts.is_empty() {
+        bail!("Invalid ONNX external data path `{raw_loc}`");
+    }
+
+    let normalized_loc = norm_parts.join("/");
+    let (dir_parts, file_part) = norm_parts.split_at(norm_parts.len() - 1);
+    let sidecar_fname = file_part[0];
+
+    // Walk directory prefixes to reject symlink escapes before any directory creation.
+    let mut cur_dir = canonical_base.clone();
+    let mut existing_prefix = true;
+    for &part in dir_parts {
+        cur_dir.push(part);
+        if existing_prefix && fs::symlink_metadata(&cur_dir).is_ok() {
+            let canon = fs::canonicalize(&cur_dir).with_context(|| {
+                format!(
+                    "Failed to resolve ONNX external data directory `{}`",
+                    cur_dir.display()
+                )
+            })?;
+            if !canon.starts_with(&canonical_base) {
+                bail!("ONNX external data path `{raw_loc}` resolves outside output directory");
+            }
+            if !canon.is_dir() {
+                bail!(
+                    "ONNX external data parent `{}` is not a directory",
+                    cur_dir.display()
+                );
+            }
+            cur_dir = canon;
+        } else {
+            existing_prefix = false;
+        }
+    }
+
+    let final_parent = cur_dir;
+
+    if final_parent == canonical_base && sidecar_fname == onnx_fname {
+        bail!(
+            "ONNX external data path `{raw_loc}` collides with target ONNX file `{}`",
+            onnx_path.display()
+        );
+    }
+
+    let final_path = final_parent.join(sidecar_fname);
+    if let Ok(meta) = fs::symlink_metadata(&final_path)
+        && meta.is_dir()
+    {
+        bail!("ONNX external data path `{raw_loc}` points to an existing directory");
+    }
+
+    Ok(ResolvedSidecarPath {
+        location: normalized_loc,
+        target_path: final_path,
+        canonical_base,
+        dir_parts: dir_parts.iter().map(|s| (*s).to_string()).collect(),
+    })
+}
+
+struct SidecarWriter {
+    location: String,
+    threshold_bytes: u64,
+    target_path: PathBuf,
+    canonical_base: PathBuf,
+    dir_parts: Vec<String>,
+    temp_guard: Option<TempFileGuard>,
+    writer: Option<BufWriter<fs::File>>,
+    offset: u64,
+}
+
+impl SidecarWriter {
+    fn new(resolved: ResolvedSidecarPath, threshold_bytes: u64) -> Self {
+        Self {
+            location: resolved.location,
+            threshold_bytes,
+            target_path: resolved.target_path,
+            canonical_base: resolved.canonical_base,
+            dir_parts: resolved.dir_parts,
+            temp_guard: None,
+            writer: None,
+            offset: 0,
+        }
+    }
+
+    fn should_spill(&self, byte_len: u64) -> bool {
+        byte_len > 0 && byte_len >= self.threshold_bytes
+    }
+
+    fn ensure_writer(&mut self) -> Result<&mut BufWriter<fs::File>> {
+        if self.writer.is_none() {
+            let mut cur_dir = self.canonical_base.clone();
+            for part in &self.dir_parts {
+                cur_dir.push(part);
+                if fs::symlink_metadata(&cur_dir).is_err() {
+                    fs::create_dir(&cur_dir).with_context(|| {
+                        format!(
+                            "Failed to create ONNX external data directory `{}`",
+                            cur_dir.display()
+                        )
+                    })?;
+                }
+                let canon = fs::canonicalize(&cur_dir).with_context(|| {
+                    format!(
+                        "Failed to resolve ONNX external data directory `{}`",
+                        cur_dir.display()
+                    )
+                })?;
+                if !canon.starts_with(&self.canonical_base) {
+                    bail!(
+                        "ONNX external data path `{}` resolves outside output directory",
+                        self.location
+                    );
+                }
+                if !canon.is_dir() {
+                    bail!(
+                        "ONNX external data parent `{}` is not a directory",
+                        cur_dir.display()
+                    );
+                }
+                cur_dir = canon;
+            }
+            let (guard, file) = create_sibling_temp_file(&self.target_path)?;
+            self.temp_guard = Some(guard);
+            self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
+        }
+        self.writer
+            .as_mut()
+            .ok_or_else(|| anyhow!("ONNX external-data writer failed to initialize"))
+    }
+
+    fn finish_and_sync(&mut self) -> Result<Option<TempFileGuard>> {
+        if let Some(mut writer) = self.writer.take() {
+            writer.flush().with_context(|| {
+                format!(
+                    "Failed to flush ONNX external data sidecar {}",
+                    self.target_path.display()
+                )
+            })?;
+            let file = writer.into_inner().map_err(|e| {
+                anyhow!(
+                    "Failed to finalize ONNX external data sidecar {}: {}",
+                    self.target_path.display(),
+                    e.error()
+                )
+            })?;
+            file.sync_all().with_context(|| {
+                format!(
+                    "Failed to sync ONNX external data sidecar {}",
+                    self.target_path.display()
+                )
+            })?;
+        }
+        Ok(self.temp_guard.take())
+    }
+}
+
+/// Estimates total raw initializer byte size across the primary function's `stablehlo.constant`
+/// operations without materializing any tensor buffers in memory.
+fn estimate_onnx_initializer_bytes(module: &Module) -> u64 {
+    let Some(&fn_op_id) = module.functions().first() else {
+        return 0;
+    };
+    let fn_op = &module.ops[fn_op_id];
+    let Some(&reg_id) = fn_op.regions.first() else {
+        return 0;
+    };
+    let Some(&blk_id) = module.regions[reg_id].blocks.first() else {
+        return 0;
+    };
+    let block = &module.blocks[blk_id];
+    let mut total = 0u64;
+    for &op_id in &block.ops {
+        let op = &module.ops[op_id];
+        if !op.is_op("stablehlo", "constant") || op.results.len() != 1 {
+            continue;
+        }
+        let Some(ty) = module.values[op.results[0]].ty.as_tensor() else {
+            continue;
+        };
+        let mut elems = 1u64;
+        let mut static_ok = true;
+        for d in &ty.shape {
+            match d {
+                Dim::Static(n) if *n >= 0 => {
+                    elems = elems.saturating_mul(*n as u64);
+                }
+                _ => {
+                    static_ok = false;
+                    break;
+                }
+            }
+        }
+        if !static_ok {
+            continue;
+        }
+        let bytes = elems.saturating_mul(dtype_byte_width(&ty.dtype) as u64);
+        total = total.saturating_add(bytes);
+    }
+    total
+}
+
 /// Exports a CastForge [`Module`] + [`TensorStore`] to standard binary ONNX protobuf bytes.
+///
+/// Returns an error if the serialized protobuf would exceed Protobuf's 2 GiB message limit; use
+/// [`export_onnx_binary_file_with_options`] with external data for models over 2 GiB.
 pub fn export_onnx_bytes(module: &Module) -> Result<Vec<u8>> {
-    let model = build_onnx_proto_model(module)?;
-    Ok(encode_model_proto(&model))
+    let est_init_bytes = estimate_onnx_initializer_bytes(module);
+    if est_init_bytes > MAX_ONNX_PROTOBUF_BYTES as u64 {
+        bail!(
+            "ONNX model initializer data ({est_init_bytes} bytes) exceeds the 2 GiB protobuf \
+             message limit ({MAX_ONNX_PROTOBUF_BYTES} bytes); use \
+             `export_onnx_binary_file_with_options` with external data"
+        );
+    }
+    let model = build_onnx_proto_model(module, None)?;
+    let bytes = encode_model_proto(&model);
+    if bytes.len() > MAX_ONNX_PROTOBUF_BYTES {
+        bail!(
+            "Serialized ONNX protobuf ({} bytes) exceeds the 2 GiB protobuf message limit \
+             ({MAX_ONNX_PROTOBUF_BYTES} bytes); use `export_onnx_binary_file_with_options` \
+             with external data",
+            bytes.len()
+        );
+    }
+    Ok(bytes)
 }
 
 /// Exports a CastForge [`Module`] + [`TensorStore`] to a standard binary `.onnx` protobuf file
-/// on disk.
+/// on disk using default [`OnnxExportOptions`] (`Auto` external-data mode).
 pub fn export_onnx_binary_file(module: &Module, path: impl AsRef<Path>) -> Result<()> {
-    let bytes = export_onnx_bytes(module)?;
-    fs::write(path.as_ref(), bytes)
-        .with_context(|| format!("Failed to write binary ONNX {}", path.as_ref().display()))
+    export_onnx_binary_file_with_options(module, path, &OnnxExportOptions::default())
+}
+
+/// Exports a CastForge [`Module`] + [`TensorStore`] to a standard binary `.onnx` protobuf file
+/// on disk with configurable external-data sidecar options.
+pub fn export_onnx_binary_file_with_options(
+    module: &Module,
+    path: impl AsRef<Path>,
+    options: &OnnxExportOptions,
+) -> Result<()> {
+    let onnx_path = path.as_ref();
+    let est_init_bytes = estimate_onnx_initializer_bytes(module);
+    let use_external = match options.external_data_mode {
+        OnnxExternalDataMode::Always => true,
+        OnnxExternalDataMode::Never => false,
+        OnnxExternalDataMode::Auto => est_init_bytes > options.auto_spill_limit_bytes,
+    };
+
+    // Always validate a caller-supplied sidecar location (reject traversal/collisions early).
+    let mut sidecar = if use_external {
+        let resolved =
+            resolve_sidecar_output_path(onnx_path, options.external_data_location.as_deref())?;
+        Some(SidecarWriter::new(resolved, options.size_threshold_bytes))
+    } else {
+        if let Some(custom_loc) = options.external_data_location.as_deref() {
+            let _ = resolve_sidecar_output_path(onnx_path, Some(custom_loc))?;
+        }
+        if est_init_bytes > MAX_ONNX_PROTOBUF_BYTES as u64 {
+            bail!(
+                "ONNX model initializer data ({est_init_bytes} bytes) exceeds the 2 GiB protobuf \
+                 message limit ({MAX_ONNX_PROTOBUF_BYTES} bytes); enable external-data export"
+            );
+        }
+        None
+    };
+
+    let model = build_onnx_proto_model(module, sidecar.as_mut())?;
+    let bytes = encode_model_proto(&model);
+    if bytes.len() > MAX_ONNX_PROTOBUF_BYTES {
+        bail!(
+            "Serialized ONNX protobuf ({} bytes) exceeds the 2 GiB protobuf message limit \
+             ({MAX_ONNX_PROTOBUF_BYTES} bytes); lower `--external-data-threshold` or enable \
+             external-data export",
+            bytes.len()
+        );
+    }
+
+    let sidecar_tmp = match sidecar.as_mut() {
+        Some(sc) => sc
+            .finish_and_sync()?
+            .map(|guard| (guard, sc.target_path.clone())),
+        None => None,
+    };
+
+    let (mut onnx_tmp, mut onnx_file) = create_sibling_temp_file(onnx_path)?;
+    onnx_file
+        .write_all(&bytes)
+        .with_context(|| format!("Failed to write binary ONNX {}", onnx_path.display()))?;
+    onnx_file
+        .sync_all()
+        .with_context(|| format!("Failed to sync binary ONNX {}", onnx_path.display()))?;
+    drop(onnx_file);
+
+    if let Some((mut sc_guard, sc_target)) = sidecar_tmp {
+        fs::rename(sc_guard.path(), &sc_target).with_context(|| {
+            format!(
+                "Failed to commit ONNX external data sidecar {}",
+                sc_target.display()
+            )
+        })?;
+        sc_guard.disarm();
+    }
+
+    fs::rename(onnx_tmp.path(), onnx_path)
+        .with_context(|| format!("Failed to commit binary ONNX {}", onnx_path.display()))?;
+    onnx_tmp.disarm();
+    Ok(())
 }
 
 fn onnx_attr_i64(name: &str, val: i64) -> OnnxAttributeProto {
@@ -802,39 +1285,90 @@ fn make_i64_initializer(name: String, vals: &[i64]) -> OnnxTensorProto {
 }
 
 fn encode_f32_slice_as_dtype(vals: &[f32], dtype: &DType, name: &str) -> Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(vals.len().saturating_mul(dtype_byte_width(dtype)));
+    write_f32_slice_as_dtype(vals, dtype, name, &mut raw)?;
+    Ok(raw)
+}
+
+fn write_f32_slice_as_dtype<W: std::io::Write>(
+    vals: &[f32],
+    dtype: &DType,
+    name: &str,
+    writer: &mut W,
+) -> Result<()> {
+    const CHUNK_ELEMS: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(CHUNK_ELEMS * dtype_byte_width(dtype));
     match dtype {
         DType::F32 => {
-            let mut raw = Vec::with_capacity(vals.len() * 4);
-            for &v in vals {
-                raw.extend_from_slice(&v.to_le_bytes());
+            for chunk in vals.chunks(CHUNK_ELEMS) {
+                buf.clear();
+                for &v in chunk {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                writer.write_all(&buf)?;
             }
-            Ok(raw)
+            Ok(())
         }
         DType::F64 => {
-            let mut raw = Vec::with_capacity(vals.len() * 8);
-            for &v in vals {
-                raw.extend_from_slice(&f64::from(v).to_le_bytes());
+            for chunk in vals.chunks(CHUNK_ELEMS) {
+                buf.clear();
+                for &v in chunk {
+                    buf.extend_from_slice(&f64::from(v).to_le_bytes());
+                }
+                writer.write_all(&buf)?;
             }
-            Ok(raw)
+            Ok(())
         }
         DType::F16 => {
-            let mut raw = Vec::with_capacity(vals.len() * 2);
-            for &v in vals {
-                raw.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+            for chunk in vals.chunks(CHUNK_ELEMS) {
+                buf.clear();
+                for &v in chunk {
+                    buf.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+                }
+                writer.write_all(&buf)?;
             }
-            Ok(raw)
+            Ok(())
         }
         DType::BF16 => {
-            let mut raw = Vec::with_capacity(vals.len() * 2);
-            for &v in vals {
-                raw.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            for chunk in vals.chunks(CHUNK_ELEMS) {
+                buf.clear();
+                for &v in chunk {
+                    buf.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                }
+                writer.write_all(&buf)?;
             }
-            Ok(raw)
+            Ok(())
         }
         other => {
             bail!("Cannot encode F32 backing as dtype `{other}` for ONNX initializer `{name}`")
         }
     }
+}
+
+fn write_splat_f32_as_dtype<W: std::io::Write>(
+    val: f32,
+    num_elems: usize,
+    dtype: &DType,
+    name: &str,
+    writer: &mut W,
+) -> Result<()> {
+    let elem = encode_f32_slice_as_dtype(&[val], dtype, name)?;
+    if num_elems == 0 || elem.is_empty() {
+        return Ok(());
+    }
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let elems_per_chunk = (CHUNK_BYTES / elem.len()).max(1);
+    let mut chunk = Vec::with_capacity(elems_per_chunk * elem.len());
+    for _ in 0..elems_per_chunk {
+        chunk.extend_from_slice(&elem);
+    }
+    let mut remaining = num_elems;
+    while remaining > 0 {
+        let count = remaining.min(elems_per_chunk);
+        writer.write_all(&chunk[..count * elem.len()])?;
+        remaining -= count;
+    }
+    Ok(())
 }
 
 fn parse_dense_literal_tokens(
@@ -1004,6 +1538,7 @@ fn encode_constant_initializer(
     name: String,
     ty: &TensorType,
     value_attr: Option<&Attribute>,
+    sidecar: Option<&mut SidecarWriter>,
 ) -> Result<OnnxTensorProto> {
     let data_type = ir_dtype_to_onnx(&ty.dtype)?;
     let mut dims = Vec::with_capacity(ty.shape.len());
@@ -1017,10 +1552,148 @@ fn encode_constant_initializer(
     let expected_bytes = num_elems
         .checked_mul(dtype_byte_width(&ty.dtype))
         .ok_or_else(|| anyhow!("ONNX initializer `{name}` byte length overflow"))?;
+    let expected_bytes_u64 = u64::try_from(expected_bytes)
+        .map_err(|_| anyhow!("ONNX initializer `{name}` byte length overflows u64"))?;
 
     let attr = value_attr.ok_or_else(|| {
         anyhow!("ONNX initializer `{name}` (`stablehlo.constant`) is missing `value` attribute")
     })?;
+
+    if let Some(sc) = sidecar
+        && sc.should_spill(expected_bytes_u64)
+    {
+        let start_offset = sc.offset;
+        let location = sc.location.clone();
+        let writer = sc.ensure_writer()?;
+        match attr {
+            Attribute::TensorRef { key, .. } => {
+                let entry = module.tensor_store.get(key).ok_or_else(|| {
+                    anyhow!(
+                        "Missing tensor `{key}` in TensorStore while exporting binary ONNX \
+                         initializer `{name}`"
+                    )
+                })?;
+                match &entry.backing {
+                    TensorBacking::InMemory(bytes) => {
+                        if bytes.len() != expected_bytes {
+                            bail!(
+                                "Tensor `{key}` byte length ({}) does not match expected \
+                                 {expected_bytes} bytes for {ty}",
+                                bytes.len()
+                            );
+                        }
+                        writer.write_all(bytes)?;
+                    }
+                    TensorBacking::F32Data(vals) => {
+                        if vals.len() != num_elems {
+                            bail!(
+                                "Tensor `{key}` F32 element count ({}) does not match expected \
+                                 {num_elems} for {ty}",
+                                vals.len()
+                            );
+                        }
+                        write_f32_slice_as_dtype(vals, &ty.dtype, &name, writer)?;
+                    }
+                    TensorBacking::SplatF32(v) => {
+                        write_splat_f32_as_dtype(*v, num_elems, &ty.dtype, &name, writer)?;
+                    }
+                    TensorBacking::ExternalFile {
+                        path,
+                        offset,
+                        length,
+                    } => {
+                        if *length != expected_bytes_u64 {
+                            bail!(
+                                "External tensor `{key}` byte length ({length}) does not match \
+                                 expected {expected_bytes} bytes for {ty}"
+                            );
+                        }
+                        TensorStore::stream_external_slice(path, *offset, *length, writer)
+                            .with_context(|| {
+                                format!("Failed to stream external tensor `{key}` for binary ONNX")
+                            })?;
+                    }
+                    TensorBacking::QuantizedI8 {
+                        data,
+                        scale,
+                        zero_point,
+                    } => match ty.dtype {
+                        DType::I8 => {
+                            if data.len() != num_elems {
+                                bail!(
+                                    "Tensor `{key}` I8 element count ({}) does not match \
+                                     {num_elems}",
+                                    data.len()
+                                );
+                            }
+                            let raw: Vec<u8> = data.iter().map(|&q| q as u8).collect();
+                            writer.write_all(&raw)?;
+                        }
+                        DType::F32 => {
+                            if data.len() != num_elems {
+                                bail!(
+                                    "Tensor `{key}` I8 element count ({}) does not match \
+                                     expected {num_elems} for {ty}",
+                                    data.len()
+                                );
+                            }
+                            let vals: Vec<f32> = data
+                                .iter()
+                                .map(|&q| (i64::from(q) - *zero_point) as f32 * *scale)
+                                .collect();
+                            write_f32_slice_as_dtype(&vals, &DType::F32, &name, writer)?;
+                        }
+                        _ => bail!(
+                            "Cannot export QuantizedI8 tensor `{key}` as dtype `{}`",
+                            ty.dtype
+                        ),
+                    },
+                    TensorBacking::QuantizedBlocks { .. } => {
+                        let vals = entry.to_f32_vec().with_context(|| {
+                            format!("Failed to decode quantized blocks for tensor `{key}`")
+                        })?;
+                        if vals.len() != num_elems {
+                            bail!(
+                                "Tensor `{key}` decoded element count ({}) does not match \
+                                 expected {num_elems} for {ty}",
+                                vals.len()
+                            );
+                        }
+                        write_f32_slice_as_dtype(&vals, &ty.dtype, &name, writer)?;
+                    }
+                    TensorBacking::Symbolic => {
+                        bail!("Cannot export symbolic tensor `{key}` to binary ONNX")
+                    }
+                }
+            }
+            Attribute::DenseElements { raw_literal, .. } => {
+                let raw = encode_dense_literal_bytes(raw_literal, &ty.dtype, num_elems, &name)?;
+                writer.write_all(&raw)?;
+            }
+            other => {
+                bail!(
+                    "Unsupported constant attribute `{other:?}` for binary ONNX initializer \
+                     `{name}`"
+                )
+            }
+        }
+        sc.offset = start_offset
+            .checked_add(expected_bytes_u64)
+            .ok_or_else(|| anyhow!("ONNX external-data sidecar offset overflow"))?;
+
+        return Ok(OnnxTensorProto {
+            name,
+            dims,
+            data_type,
+            data_location: 1,
+            external_data: vec![
+                ("location".to_string(), location),
+                ("offset".to_string(), start_offset.to_string()),
+                ("length".to_string(), expected_bytes_u64.to_string()),
+            ],
+            ..Default::default()
+        });
+    }
 
     let raw_data = match attr {
         Attribute::TensorRef { key, .. } => {
@@ -1088,6 +1761,13 @@ fn encode_constant_initializer(
                         data.iter().map(|&q| q as u8).collect()
                     }
                     DType::F32 => {
+                        if data.len() != num_elems {
+                            bail!(
+                                "Tensor `{key}` I8 element count ({}) does not match expected \
+                                 {num_elems} for {ty}",
+                                data.len()
+                            );
+                        }
                         let vals: Vec<f32> = data
                             .iter()
                             .map(|&q| (i64::from(q) - *zero_point) as f32 * *scale)
@@ -1103,6 +1783,13 @@ fn encode_constant_initializer(
                     let vals = entry.to_f32_vec().with_context(|| {
                         format!("Failed to decode quantized blocks for tensor `{key}`")
                     })?;
+                    if vals.len() != num_elems {
+                        bail!(
+                            "Tensor `{key}` decoded element count ({}) does not match expected \
+                             {num_elems} for {ty}",
+                            vals.len()
+                        );
+                    }
                     encode_f32_slice_as_dtype(&vals, &ty.dtype, &name)?
                 }
                 TensorBacking::Symbolic => {
@@ -1544,7 +2231,10 @@ where
     Ok(())
 }
 
-fn build_onnx_proto_model(module: &Module) -> Result<OnnxModelProto> {
+fn build_onnx_proto_model(
+    module: &Module,
+    mut sidecar: Option<&mut SidecarWriter>,
+) -> Result<OnnxModelProto> {
     use crate::ValueId;
 
     let funcs = module.functions();
@@ -1663,8 +2353,13 @@ fn build_onnx_proto_model(module: &Module) -> Result<OnnxModelProto> {
         })?;
 
         if op.is_op("stablehlo", "constant") {
-            let init =
-                encode_constant_initializer(module, out_name, out_ty, op.attributes.get("value"))?;
+            let init = encode_constant_initializer(
+                module,
+                out_name,
+                out_ty,
+                op.attributes.get("value"),
+                sidecar.as_deref_mut(),
+            )?;
             initializers.push(init);
             continue;
         }

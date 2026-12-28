@@ -1163,6 +1163,31 @@ impl TensorStore {
         Ok(buf)
     }
 
+    /// Streams `[offset .. offset + length)` from an external weight file into `writer` in
+    /// fixed-size chunks without allocating a full-tensor buffer.
+    pub(crate) fn stream_external_slice<W: std::io::Write>(
+        path: &std::path::Path,
+        offset: u64,
+        length: u64,
+        writer: &mut W,
+    ) -> std::io::Result<u64> {
+        use std::io::{Read, Seek, SeekFrom};
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; CHUNK_BYTES];
+        let mut remaining = length;
+        let mut written = 0u64;
+        while remaining > 0 {
+            let to_read = remaining.min(CHUNK_BYTES as u64) as usize;
+            file.read_exact(&mut buf[..to_read])?;
+            writer.write_all(&buf[..to_read])?;
+            remaining -= to_read as u64;
+            written += to_read as u64;
+        }
+        Ok(written)
+    }
+
     pub(crate) fn decode_raw_bytes_to_f32(
         bytes: &[u8],
         dtype: &DType,
@@ -4202,5 +4227,73 @@ mod tests {
             let vals = entry.to_f32_vec().expect("reloaded f32 values");
             assert_eq!(vals, expected_map[name]);
         }
+    }
+
+    #[test]
+    fn test_stream_external_slice_chunked() {
+        struct RecordingWriter {
+            buf: Vec<u8>,
+            max_write_len: usize,
+            write_calls: usize,
+        }
+        impl std::io::Write for RecordingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.max_write_len = self.max_write_len.max(data.len());
+                self.write_calls += 1;
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_stream_ext_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let src_path = dir.join("weights.bin");
+
+        // 200 KiB payload (> 3 chunks of 64 KiB) with a 137-byte leading prefix.
+        let prefix_len = 137usize;
+        let payload_len = 200 * 1024usize;
+        let mut full = vec![0xAAu8; prefix_len];
+        for i in 0..payload_len {
+            full.push(((i * 31 + 7) & 0xFF) as u8);
+        }
+        std::fs::write(&src_path, &full).expect("write source file");
+
+        let mut recorder = RecordingWriter {
+            buf: Vec::new(),
+            max_write_len: 0,
+            write_calls: 0,
+        };
+        let copied = TensorStore::stream_external_slice(
+            &src_path,
+            prefix_len as u64,
+            payload_len as u64,
+            &mut recorder,
+        )
+        .expect("stream external slice");
+        assert_eq!(copied, payload_len as u64);
+        assert_eq!(recorder.buf.len(), payload_len);
+        assert_eq!(recorder.buf, full[prefix_len..]);
+        assert!(
+            recorder.max_write_len <= 64 * 1024,
+            "expected chunked writes <= 64 KiB, got {}",
+            recorder.max_write_len
+        );
+        assert!(
+            recorder.write_calls >= 4,
+            "expected multiple chunked writes, got {}",
+            recorder.write_calls
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

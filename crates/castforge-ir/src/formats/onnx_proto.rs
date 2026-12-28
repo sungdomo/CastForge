@@ -1564,6 +1564,16 @@ fn encode_tensor_proto(tensor: &OnnxTensorProto) -> Vec<u8> {
     }
     w.write_packed_f64(10, &tensor.double_data);
     w.write_packed_u64(11, &tensor.uint64_data);
+    for (key, value) in &tensor.external_data {
+        let mut entry = WireWriter::new();
+        if !key.is_empty() {
+            entry.write_string(1, key);
+        }
+        if !value.is_empty() {
+            entry.write_string(2, value);
+        }
+        w.write_bytes(13, &entry.into_bytes());
+    }
     if tensor.data_location != 0 {
         w.write_i32(14, tensor.data_location);
     }
@@ -2119,5 +2129,57 @@ mod tests {
         assert_eq!(g.node[0].attribute[1].f, Some(0.5));
         assert_eq!(g.node[0].attribute[2].ints, vec![1, 0]);
         assert_eq!(g.node[0].attribute[3].s.as_deref(), Some(&b"constant"[..]));
+    }
+
+    #[test]
+    fn test_encode_decode_external_data_tensor_proto() {
+        let model = OnnxModelProto {
+            ir_version: 9,
+            producer_name: "castforge".to_string(),
+            domain: String::new(),
+            model_version: 1,
+            opset_import: vec![OnnxOpsetIdProto {
+                domain: String::new(),
+                version: 18,
+            }],
+            graph: Some(OnnxGraphProto {
+                name: "ext_graph".to_string(),
+                input: vec![],
+                output: vec![],
+                value_info: vec![],
+                node: vec![],
+                initializer: vec![OnnxTensorProto {
+                    name: "big_weight".to_string(),
+                    dims: vec![16, 32],
+                    data_type: 1, // FLOAT
+                    data_location: 1,
+                    external_data: vec![
+                        ("location".to_string(), "model.onnx.data".to_string()),
+                        ("offset".to_string(), "4096".to_string()),
+                        ("length".to_string(), "2048".to_string()),
+                    ],
+                    ..Default::default()
+                }],
+            }),
+        };
+
+        let encoded = encode_model_proto(&model);
+        let decoded = decode_model_proto(&encoded).expect("decode external_data model");
+        let g = decoded.graph.expect("graph present");
+        assert_eq!(g.initializer.len(), 1);
+        let init = &g.initializer[0];
+        assert_eq!(init.name, "big_weight");
+        assert_eq!(init.dims, vec![16, 32]);
+        assert_eq!(init.data_type, 1);
+        assert_eq!(init.data_location, 1);
+        assert!(init.raw_data.is_empty());
+        assert_eq!(
+            init.external_data,
+            vec![
+                ("location".to_string(), "model.onnx.data".to_string()),
+                ("offset".to_string(), "4096".to_string()),
+                ("length".to_string(), "2048".to_string()),
+            ]
+        );
     }
 }
