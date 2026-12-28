@@ -118,6 +118,7 @@ impl PassResult {
 pub struct PassTraceStep {
     pub step_index: usize,
     pub label: String,
+    pub preset_origin: Option<String>,
     pub result: Option<PassResult>,
     pub module: Arc<Module>,
 }
@@ -822,6 +823,12 @@ pub trait Pass: Send + Sync {
     fn is_composite(&self) -> bool {
         !self.child_passes().is_empty()
     }
+
+    /// Expands a composite preset pass into its ordered sequence of concrete child passes for
+    /// step-by-step trace execution. Returns `None` for leaf passes.
+    fn expand_for_trace(&self) -> Option<Vec<Box<dyn Pass>>> {
+        None
+    }
 }
 
 impl Translator for Box<dyn Pass> {
@@ -914,6 +921,7 @@ pub struct PassStepConfig {
 struct ExecutionOptions {
     run_hooks: bool,
     collect_timing: bool,
+    expand_presets: bool,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -1150,6 +1158,70 @@ impl PassManager {
         Self::from_config(registry, &cfg)
     }
 
+    fn execute_single_pass(
+        instrumentations: &mut [Box<dyn PassInstrumentation>],
+        verify_after_each_pass: bool,
+        pass: &mut dyn Pass,
+        module: &mut Module,
+        options: ExecutionOptions,
+    ) -> Result<(PassResult, Option<PassTimingSample>)> {
+        let pass_name = pass.name().to_string();
+        if options.run_hooks {
+            for inst in instrumentations.iter_mut() {
+                inst.run_before_pass(&pass_name, module);
+            }
+        }
+        let start = options
+            .collect_timing
+            .then(|| (module.live_ops().len(), std::time::Instant::now()));
+        let res = match pass
+            .run(module)
+            .with_context(|| format!("Pass `{pass_name}` failed"))
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if options.run_hooks {
+                    for inst in instrumentations.iter_mut().rev() {
+                        inst.run_after_pass_failed(&pass_name, module, &err);
+                    }
+                }
+                return Err(err);
+            }
+        };
+        let timing = start.map(|(live_ops_before, t0)| PassTimingSample {
+            elapsed_us: t0.elapsed().as_micros() as u64,
+            live_ops_before,
+        });
+        if verify_after_each_pass
+            && let Err(err) = module
+                .verify_strict()
+                .with_context(|| format!("IR verification failed after pass `{pass_name}`"))
+        {
+            if options.run_hooks {
+                for inst in instrumentations.iter_mut().rev() {
+                    inst.run_after_pass_failed(&pass_name, module, &err);
+                }
+            }
+            return Err(err);
+        }
+        if options.run_hooks {
+            for inst in instrumentations.iter_mut().rev() {
+                inst.run_after_pass(&pass_name, module, &res);
+            }
+        }
+        Ok((res, timing))
+    }
+
+    fn flatten_expanded_children(children: Vec<Box<dyn Pass>>, out: &mut Vec<Box<dyn Pass>>) {
+        for child in children {
+            if let Some(nested) = child.expand_for_trace() {
+                Self::flatten_expanded_children(nested, out);
+            } else {
+                out.push(child);
+            }
+        }
+    }
+
     fn execute_passes<F>(
         &mut self,
         module: &mut Module,
@@ -1158,7 +1230,7 @@ impl PassManager {
         mut on_pass: F,
     ) -> Result<()>
     where
-        F: FnMut(usize, PassResult, &Module, Option<PassTimingSample>),
+        F: FnMut(usize, PassResult, &Module, Option<PassTimingSample>, Option<&str>),
     {
         let limit = limit.min(self.passes.len());
         for iter in 0..self.max_iterations.max(1) {
@@ -1169,52 +1241,34 @@ impl PassManager {
             }
             let mut any_changed = false;
             for pass in &mut self.passes[..limit] {
-                let pass_name = pass.name().to_string();
-                if options.run_hooks {
-                    for inst in &mut self.instrumentations {
-                        inst.run_before_pass(&pass_name, module);
-                    }
-                }
-                let start = options
-                    .collect_timing
-                    .then(|| (module.live_ops().len(), std::time::Instant::now()));
-                let res = match pass
-                    .run(module)
-                    .with_context(|| format!("Pass `{pass_name}` failed"))
+                if options.expand_presets
+                    && let Some(children) = pass.expand_for_trace()
                 {
-                    Ok(res) => res,
-                    Err(err) => {
-                        if options.run_hooks {
-                            for inst in self.instrumentations.iter_mut().rev() {
-                                inst.run_after_pass_failed(&pass_name, module, &err);
-                            }
-                        }
-                        return Err(err);
+                    let preset_name = pass.name();
+                    let mut flattened = Vec::new();
+                    Self::flatten_expanded_children(children, &mut flattened);
+                    for mut leaf in flattened {
+                        let (res, timing) = Self::execute_single_pass(
+                            &mut self.instrumentations,
+                            self.verify_after_each_pass,
+                            leaf.as_mut(),
+                            module,
+                            options,
+                        )?;
+                        any_changed |= res.changed;
+                        on_pass(iter, res, module, timing, Some(preset_name));
                     }
-                };
-                let timing = start.map(|(live_ops_before, t0)| PassTimingSample {
-                    elapsed_us: t0.elapsed().as_micros() as u64,
-                    live_ops_before,
-                });
-                if self.verify_after_each_pass
-                    && let Err(err) = module
-                        .verify_strict()
-                        .with_context(|| format!("IR verification failed after pass `{pass_name}`"))
-                {
-                    if options.run_hooks {
-                        for inst in self.instrumentations.iter_mut().rev() {
-                            inst.run_after_pass_failed(&pass_name, module, &err);
-                        }
-                    }
-                    return Err(err);
+                    continue;
                 }
-                if options.run_hooks {
-                    for inst in self.instrumentations.iter_mut().rev() {
-                        inst.run_after_pass(&pass_name, module, &res);
-                    }
-                }
+                let (res, timing) = Self::execute_single_pass(
+                    &mut self.instrumentations,
+                    self.verify_after_each_pass,
+                    pass.as_mut(),
+                    module,
+                    options,
+                )?;
                 any_changed |= res.changed;
-                on_pass(iter, res, module, timing);
+                on_pass(iter, res, module, timing, None);
             }
             if !any_changed {
                 break;
@@ -1233,8 +1287,9 @@ impl PassManager {
             ExecutionOptions {
                 run_hooks: true,
                 collect_timing: false,
+                expand_presets: false,
             },
-            |_iter, res, _module, _timing| history.push(res),
+            |_iter, res, _module, _timing, _preset| history.push(res),
         )?;
         Ok(history)
     }
@@ -1257,8 +1312,9 @@ impl PassManager {
             ExecutionOptions {
                 run_hooks,
                 collect_timing: false,
+                expand_presets: false,
             },
-            |_iter, res, _module, _timing| history.push(res),
+            |_iter, res, _module, _timing, _preset| history.push(res),
         )?;
         Ok((cloned, history))
     }
@@ -1406,6 +1462,7 @@ impl PassManager {
         steps.push(PassTraceStep {
             step_index: 0,
             label: "Initial IR".to_string(),
+            preset_origin: None,
             result: None,
             module: Arc::clone(&last_snapshot),
         });
@@ -1418,8 +1475,9 @@ impl PassManager {
             ExecutionOptions {
                 run_hooks: true,
                 collect_timing: false,
+                expand_presets: true,
             },
-            |_iter, res, module, _timing| {
+            |_iter, res, module, _timing, preset| {
                 let snapshot = if res.changed {
                     let next = Arc::new(module.clone());
                     last_snapshot = Arc::clone(&next);
@@ -1430,6 +1488,7 @@ impl PassManager {
                 steps.push(PassTraceStep {
                     step_index: step_idx,
                     label: res.pass_name.clone(),
+                    preset_origin: preset.map(str::to_string),
                     result: Some(res),
                     module: snapshot,
                 });
@@ -1450,8 +1509,9 @@ impl PassManager {
             ExecutionOptions {
                 run_hooks: true,
                 collect_timing: true,
+                expand_presets: false,
             },
-            |iter, res, module, timing| {
+            |iter, res, module, timing, _preset| {
                 let timing = timing.unwrap_or_default();
                 let live_ops_after = module.live_ops().len();
                 let tier = pass_tier(&res.pass_name).to_string();

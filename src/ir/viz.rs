@@ -58,6 +58,8 @@ pub struct GraphEdgeJson {
 pub struct TimelineFrame {
     pub step_index: usize,
     pub pass_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     pub changed: bool,
     pub ops_removed: usize,
     pub ops_modified: usize,
@@ -77,6 +79,7 @@ pub fn render_module(module: &Module, format: VizFormat) -> String {
             let frame = TimelineFrame {
                 step_index: 0,
                 pass_name: "Module Snapshot".to_string(),
+                preset: None,
                 changed: false,
                 ops_removed: 0,
                 ops_modified: 0,
@@ -989,6 +992,8 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     struct HtmlTimelineFrame<'a> {
         step_index: usize,
         pass_name: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preset: Option<&'a str>,
         changed: bool,
         ops_removed: usize,
         ops_modified: usize,
@@ -1037,6 +1042,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
         html_frames.push(HtmlTimelineFrame {
             step_index: frame.step_index,
             pass_name: &frame.pass_name,
+            preset: frame.preset.as_deref(),
             changed: frame.changed,
             ops_removed: frame.ops_removed,
             ops_modified: frame.ops_modified,
@@ -1219,6 +1225,9 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     border: 1px dashed var(--border);
     border-radius: 8px;
   }}
+  .sidebar-reset-btn {{
+    margin-top: 8px;
+  }}
   .step-item {{
     display: block;
     width: 100%;
@@ -1259,6 +1268,19 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   .badge.baseline {{
     color: #cbd5e1;
     border: 1px solid var(--border);
+  }}
+  .badge.pinned {{
+    margin-left: auto;
+    color: var(--muted);
+    background: transparent;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+  }}
+  .badge.preset {{
+    color: #cbd5e1;
+    border: 1px solid var(--border);
+    font-weight: 600;
   }}
   .canvas-pane {{
     position: relative;
@@ -2846,7 +2868,7 @@ function formatEdgeSource(edge, nodeById) {{
 function getVisibleFrameIndices() {{
   const indices = [];
   for (let i = 0; i < FRAMES.length; i++) {{
-    if (!changedOnly || FRAMES[i].changed === true) {{
+    if (!changedOnly || i === 0 || FRAMES[i].changed === true) {{
       indices.push(i);
     }}
   }}
@@ -2886,7 +2908,7 @@ function updateChangedOnlyButton() {{
   if (!changedBtn) return;
   changedBtn.setAttribute('aria-pressed', changedOnly ? 'true' : 'false');
   const labelEl = document.getElementById('changedOnlyLabel');
-  const changedCount = FRAMES.filter(f => f.changed === true).length;
+  const changedCount = FRAMES.filter((f, i) => i > 0 && f.changed === true).length;
   const totalPasses = Math.max(0, FRAMES.length - 1);
   const labelText = `Changed only (${{changedCount}}/${{totalPasses}})`;
   if (labelEl) {{
@@ -2911,7 +2933,9 @@ function selectStep(idx) {{
 function renderSidebar() {{
   const sb = document.getElementById('sidebarList');
   updateChangedOnlyButton();
-  const hadSidebarFocus = sb.contains(document.activeElement);
+  const activeEl = document.activeElement;
+  const wasResetBtn = Boolean(activeEl && activeEl.id === 'showAllPassesBtn');
+  const hadSidebarFocus = !wasResetBtn && sb.contains(activeEl);
   sb.innerHTML = '';
   let activeBtn = null;
   const visibleIndices = getVisibleFrameIndices();
@@ -2929,11 +2953,17 @@ function renderSidebar() {{
     const isBaseline = idx === 0;
     let badgesHtml = '';
     if (isBaseline) {{
-      badgesHtml = '<span class="badge baseline">BASELINE</span>';
+      const pinnedHtml = changedOnly ? '<span class="badge pinned">PINNED</span>' : '';
+      badgesHtml = `<span class="badge baseline">BASELINE</span>${{pinnedHtml}}`;
     }} else {{
+      const presetHtml = f.preset
+        ? `<span class="badge preset" title="From preset ${{esc(f.preset)}}">`
+          + `${{esc(f.preset)}}</span>`
+        : '';
       const statusCls = f.changed ? 'changed' : '';
       const statusTxt = f.changed ? 'CHANGED' : 'NO-OP';
       badgesHtml = `
+        ${{presetHtml}}
         <span class="badge ${{statusCls}}">${{statusTxt}}</span>
         <span class="badge">-${{f.ops_removed}}</span>
         <span class="badge">~${{f.ops_modified}}</span>
@@ -2949,10 +2979,30 @@ function renderSidebar() {{
     `;
     sb.appendChild(btn);
   }});
-  if (visibleIndices.length === 0 && FRAMES.length > 0) {{
+  if (changedOnly && FRAMES.length > 1 && visibleIndices.length <= 1) {{
     const empty = document.createElement('div');
     empty.className = 'sidebar-empty';
-    empty.textContent = 'No changed passes in this trace.';
+    empty.setAttribute('role', 'status');
+    const msg = document.createElement('div');
+    msg.textContent = 'No passes modified the IR.';
+    const resetBtn = document.createElement('button');
+    resetBtn.id = 'showAllPassesBtn';
+    resetBtn.type = 'button';
+    resetBtn.className = 'mini-btn sidebar-reset-btn';
+    resetBtn.textContent = 'Show all passes';
+    resetBtn.onclick = () => {{
+      withFocusHandoff(
+        resetBtn,
+        () => {{
+          changedOnly = false;
+          renderSidebar();
+          renderMain();
+        }},
+        ['#changedOnlyBtn', '#sidebarList .step-item.active']
+      );
+    }};
+    empty.appendChild(msg);
+    empty.appendChild(resetBtn);
     sb.appendChild(empty);
   }}
   if (hadSidebarFocus && activeBtn) activeBtn.focus();
@@ -3204,8 +3254,10 @@ function renderMain() {{
   if (isSingle) {{
     setStatusText(ind, f.pass_name);
   }} else if (changedOnly) {{
-    const filteredNum = visiblePos >= 0 ? visiblePos + 1 : 0;
-    const prefix = `Changed ${{filteredNum}} / ${{visible.length}}`;
+    const changedCount = Math.max(0, visible.length - 1);
+    const prefix = currentIdx === 0 || visiblePos <= 0
+      ? `Baseline (${{changedCount}} changed)`
+      : `Baseline + ${{visiblePos}} / ${{changedCount}} changed`;
     setStatusText(ind, `${{prefix}} · Step #${{f.step_index}}: ${{f.pass_name}}`);
   }} else {{
     setStatusText(ind, `Step ${{f.step_index}} / ${{total}}: ${{f.pass_name}}`);
@@ -3855,17 +3907,23 @@ mod tests {
         for needle in [
             r#"id="changedOnlyLabel""#,
             "function getVisibleFrameIndices()",
+            "if (!changedOnly || i === 0 || FRAMES[i].changed === true)",
             "function findNearestVisibleIndex(visible, targetIdx)",
             "function stepVisible(delta)",
             "function updateChangedOnlyButton()",
             "Changed only (${changedCount}/${totalPasses})",
-            "Changed ${filteredNum} / ${visible.length}",
+            "Baseline (${changedCount} changed)",
+            "Baseline + ${visiblePos} / ${changedCount} changed",
             "${prefix} · Step #${f.step_index}: ${f.pass_name}",
             "document.getElementById('prevBtn').onclick = () => stepVisible(-1);",
             "document.getElementById('nextBtn').onclick = () => stepVisible(1);",
             "if (e.key === 'ArrowLeft') stepVisible(-1);",
             "if (e.key === 'ArrowRight') stepVisible(1);",
-            "No changed passes in this trace.",
+            "No passes modified the IR.",
+            "Show all passes",
+            "showAllPassesBtn",
+            "badge preset",
+            "badge pinned",
         ] {
             assert!(html.contains(needle), "rendered HTML missing `{needle}`");
         }
