@@ -1019,6 +1019,30 @@ fn emit_rust_hlo_op(
                     let pd = config.prefetch_distance;
                     writeln!(out, "    // [loop:software_pipeline(prefetch_dist={pd})]")?;
                 }
+                match config.simd_isa {
+                    SimdIsa::Avx2 => {
+                        writeln!(
+                            out,
+                            "    // [simd:isa(avx2, intrinsic=\"_mm256_fmadd_ps\", width=8)]"
+                        )?;
+                    }
+                    SimdIsa::Neon => {
+                        writeln!(
+                            out,
+                            "    // [simd:isa(neon, intrinsic=\"vfmaq_f32\", width=4)]"
+                        )?;
+                    }
+                    SimdIsa::Avx512 | SimdIsa::Sve | SimdIsa::Rvv | SimdIsa::WasmSimd128 => {
+                        writeln!(
+                            out,
+                            "    // [simd:isa({}, intrinsic=\"{}\", width={})]",
+                            config.simd_isa.as_str(),
+                            config.simd_isa.intrinsic_name(),
+                            config.simd_isa.default_lanes()
+                        )?;
+                    }
+                    SimdIsa::Scalar => {}
+                }
                 if config.split_k > 1 {
                     let sk = config.split_k;
                     let chunk = k.div_ceil(sk).max(1);
@@ -1120,6 +1144,49 @@ fn emit_rust_hlo_op(
                     }
                 } else if config.is_tiled() {
                     let (tm, tn, tk) = (config.tile_m, config.tile_n, config.tile_k);
+                    let tile_n_cap = tn.min(n);
+                    let simd_lanes = match config.simd_isa {
+                        SimdIsa::Avx2 if tile_n_cap >= 8 => Some((
+                            "all(target_arch = \"x86_64\", target_feature = \"avx2\", \
+                             target_feature = \"fma\")",
+                            "castforge_avx2_fmadd_sv8",
+                            8usize,
+                        )),
+                        SimdIsa::Neon if tile_n_cap >= 4 => Some((
+                            "target_arch = \"aarch64\"",
+                            "castforge_neon_fmadd_sv4",
+                            4usize,
+                        )),
+                        _ => None,
+                    };
+                    let c_off = plan.arena_f32_offset(res_val);
+                    let b_off = plan.arena_f32_offset(rhs);
+                    let rhs_is_f32 = matches!(
+                        module.values[rhs].ty.as_tensor().map(|t| &t.dtype),
+                        Some(DType::F32)
+                    );
+                    let res_is_f32 = matches!(
+                        module.values[res_val].ty.as_tensor().map(|t| &t.dtype),
+                        Some(DType::F32)
+                    );
+                    let simd_bounds_ok = !packed
+                        && rhs_is_f32
+                        && res_is_f32
+                        && k.checked_mul(n)
+                            .is_some_and(|kn| tensor_len(module, rhs) >= kn)
+                        && m.checked_mul(n).is_some_and(|mn| res_len >= mn)
+                        && (c_off != b_off || c_off.is_none());
+                    let c_name = (simd_bounds_ok && simd_lanes.is_some() && c_off.is_none())
+                        .then(|| value_ident(module, res_val, names, counter));
+                    let b_name = (simd_bounds_ok && simd_lanes.is_some() && b_off.is_none())
+                        .then(|| value_ident(module, rhs, names, counter));
+                    let off_idx = |off: usize, idx: &str| {
+                        if off == 0 {
+                            idx.to_string()
+                        } else {
+                            format!("{off} + {idx}")
+                        }
+                    };
                     if config.double_buffer {
                         writeln!(
                             out,
@@ -1127,32 +1194,133 @@ fn emit_rust_hlo_op(
                         )?;
                     }
                     writeln!(out, "    for m0 in (0..{m}).step_by({tm}) {{")?;
+                    writeln!(out, "        let m_end = (m0 + {tm}).min({m});")?;
                     writeln!(out, "        for n0 in (0..{n}).step_by({tn}) {{")?;
+                    writeln!(out, "            let n_end = (n0 + {tn}).min({n});")?;
+                    if simd_bounds_ok && let Some((cfg_pred, _, lanes)) = simd_lanes {
+                        writeln!(out, "            #[cfg({cfg_pred})]")?;
+                        writeln!(
+                            out,
+                            "            let n_vec = n0 + ((n_end - n0) / {lanes}) * {lanes};"
+                        )?;
+                    }
                     if config.double_buffer {
                         writeln!(out, "            let mut stage_a = [[0.0_f32; {tk}]; 2];")?;
+                        writeln!(out, "            let mut stage = 0usize;")?;
                     }
-                    writeln!(out, "            for m in m0..(m0 + {tm}).min({m}) {{")?;
-                    writeln!(out, "                for n in n0..(n0 + {tn}).min({n}) {{")?;
-                    writeln!(out, "                    let mut acc = 0.0_f32;")?;
-                    if config.double_buffer {
-                        writeln!(out, "                    let mut stage = 0usize;")?;
-                    }
+                    writeln!(out, "            for m in m0..m_end {{")?;
                     writeln!(
                         out,
-                        "                    for k0 in (0..{k}).step_by({tk}) {{"
+                        "                for n in n0..n_end {{ {dst} = 0.0_f32; }}"
                     )?;
+                    writeln!(out, "            }}")?;
+                    writeln!(out, "            for k0 in (0..{k}).step_by({tk}) {{")?;
                     if config.double_buffer {
-                        writeln!(out, "                        let _ = &mut stage_a[stage];")?;
-                        writeln!(out, "                        stage ^= 1;")?;
+                        writeln!(out, "                let _ = &mut stage_a[stage];")?;
+                        writeln!(out, "                stage ^= 1;")?;
                     }
-                    writeln!(
-                        out,
-                        "                        for k in k0..(k0 + {tk}).min({k}) {{"
-                    )?;
-                    writeln!(out, "                            acc += {a} * {b};")?;
-                    writeln!(out, "                        }}")?;
+                    writeln!(out, "                let k_end = (k0 + {tk}).min({k});")?;
+                    writeln!(out, "                for m in m0..m_end {{")?;
+                    writeln!(out, "                    for k in k0..k_end {{")?;
+                    writeln!(out, "                        let a_s = {a};")?;
+                    if simd_bounds_ok && let Some((cfg_pred, helper, lanes)) = simd_lanes {
+                        writeln!(out, "                        #[cfg({cfg_pred})]")?;
+                        writeln!(out, "                        {{")?;
+                        writeln!(out, "                            unsafe {{")?;
+                        match (c_off, b_off) {
+                            (Some(co), Some(bo)) => {
+                                let c_idx = off_idx(co, &format!("m * {n}"));
+                                let b_idx_expr = off_idx(bo, &format!("k * {n}"));
+                                writeln!(
+                                    out,
+                                    "                                let ap = arena.as_mut_ptr();"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                                let c_row = ap.add({c_idx});"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                                let b_row = \
+                                     ap.add({b_idx_expr}) as *const f32;"
+                                )?;
+                            }
+                            (Some(co), None) => {
+                                let c_idx = off_idx(co, &format!("m * {n}"));
+                                let bn = b_name.as_deref().unwrap_or("rhs");
+                                writeln!(
+                                    out,
+                                    "                                let c_row = \
+                                     arena.as_mut_ptr().add({c_idx});"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                                let b_row = \
+                                     {bn}.as_ptr().add(k * {n});"
+                                )?;
+                            }
+                            (None, Some(bo)) => {
+                                let b_idx_expr = off_idx(bo, &format!("k * {n}"));
+                                let cn = c_name.as_deref().unwrap_or("dst");
+                                writeln!(
+                                    out,
+                                    "                                let c_row = \
+                                     {cn}.as_mut_ptr().add(m * {n});"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                                let b_row = \
+                                     arena.as_ptr().add({b_idx_expr});"
+                                )?;
+                            }
+                            (None, None) => {
+                                let cn = c_name.as_deref().unwrap_or("dst");
+                                let bn = b_name.as_deref().unwrap_or("rhs");
+                                writeln!(
+                                    out,
+                                    "                                let c_row = \
+                                     {cn}.as_mut_ptr().add(m * {n});"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                                let b_row = \
+                                     {bn}.as_ptr().add(k * {n});"
+                                )?;
+                            }
+                        }
+                        writeln!(
+                            out,
+                            "                                for nv in \
+                             (n0..n_vec).step_by({lanes}) {{"
+                        )?;
+                        writeln!(
+                            out,
+                            "                                    \
+                             {helper}(c_row.add(nv), a_s, b_row.add(nv));"
+                        )?;
+                        writeln!(out, "                                }}")?;
+                        writeln!(out, "                            }}")?;
+                        writeln!(
+                            out,
+                            "                            for n in n_vec..n_end \
+                             {{ {dst} += a_s * {b}; }}"
+                        )?;
+                        writeln!(out, "                        }}")?;
+                        writeln!(out, "                        #[cfg(not({cfg_pred}))]")?;
+                        writeln!(out, "                        {{")?;
+                        writeln!(
+                            out,
+                            "                            for n in n0..n_end \
+                             {{ {dst} += a_s * {b}; }}"
+                        )?;
+                        writeln!(out, "                        }}")?;
+                    } else {
+                        writeln!(
+                            out,
+                            "                        for n in n0..n_end {{ {dst} += a_s * {b}; }}"
+                        )?;
+                    }
                     writeln!(out, "                    }}")?;
-                    writeln!(out, "                    {dst} = acc;")?;
                     writeln!(out, "                }}")?;
                     writeln!(out, "            }}")?;
                     writeln!(out, "        }}")?;
@@ -1224,30 +1392,6 @@ fn emit_rust_hlo_op(
                     writeln!(out, "        }}")?;
                     writeln!(out, "    }}")?;
                 } else {
-                    match config.simd_isa {
-                        SimdIsa::Avx2 => {
-                            writeln!(
-                                out,
-                                "    // [simd:isa(avx2, intrinsic=\"_mm256_fmadd_ps\", width=8)]"
-                            )?;
-                        }
-                        SimdIsa::Neon => {
-                            writeln!(
-                                out,
-                                "    // [simd:isa(neon, intrinsic=\"vfmaq_f32\", width=4)]"
-                            )?;
-                        }
-                        SimdIsa::Avx512 | SimdIsa::Sve | SimdIsa::Rvv | SimdIsa::WasmSimd128 => {
-                            writeln!(
-                                out,
-                                "    // [simd:isa({}, intrinsic=\"{}\", width={})]",
-                                config.simd_isa.as_str(),
-                                config.simd_isa.intrinsic_name(),
-                                config.simd_isa.default_lanes()
-                            )?;
-                        }
-                        SimdIsa::Scalar => {}
-                    }
                     if config.vectorize {
                         writeln!(out, "    // [simd:vectorize(width={})]", config.simd_width)?;
                     }
