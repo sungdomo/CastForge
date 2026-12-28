@@ -3483,3 +3483,143 @@ module @single_wgsl {
         loop_mod.kernels[0].arena_len
     )));
 }
+
+#[test]
+fn test_c99_fused_attention_heap_fallback_and_stack_fast_path() {
+    use std::process::Command;
+
+    // 1. Small d_v (<= 65_536) preserves stack accumulator without <stdlib.h>.
+    let small_mlir = concat!(
+        "module @small_attn {\n",
+        "  func.func @forward(\n",
+        "    %q: tensor<2x2xf32>, %k: tensor<2x2xf32>, %v: tensor<2x4xf32>\n",
+        "  ) -> tensor<2x4xf32> {\n",
+        "    %o = stablehlo.composite %q, %k, %v\n",
+        "      {name = \"castforge.fused_attention\", scale = 1.0 : f32}\n",
+        "      : (tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x4xf32>) -> tensor<2x4xf32>\n",
+        "    func.return %o : tensor<2x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let small_mod = parse_mlir(small_mlir).expect("parse small_attn");
+    let small_c = generate_code(&small_mod, CodegenTarget::C).expect("small_attn c");
+    assert!(!small_c.contains("#include <stdlib.h>"));
+    assert!(small_c.contains("float o_acc[4] = {0};"));
+    assert!(!small_c.contains("calloc(4, sizeof(float))"));
+
+    // 2. Large d_v (> 65_536) with seq_q = 2 uses heap calloc/free, OOM cleanup, and row reset.
+    let large_mlir = concat!(
+        "module @large_attn {\n",
+        "  func.func @forward(\n",
+        "    %q: tensor<2x1xf32>, %k: tensor<1x2xf32>, %v: tensor<2x70000xf32>\n",
+        "  ) -> tensor<2x70000xf32> {\n",
+        "    %o = stablehlo.composite %q, %k, %v\n",
+        "      {name = \"castforge.fused_attention\", scale = 1.0 : f32}\n",
+        "      : (tensor<2x1xf32>, tensor<1x2xf32>, tensor<2x70000xf32>)\n",
+        "      -> tensor<2x70000xf32>\n",
+        "    func.return %o : tensor<2x70000xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let large_mod = parse_mlir(large_mlir).expect("parse large_attn");
+    let large_c = generate_code(&large_mod, CodegenTarget::C).expect("large_attn c");
+    assert!(large_c.contains("#include <stdlib.h>"));
+    assert!(large_c.contains("float* o_acc = (float*)calloc(70000, sizeof(float));"));
+    assert!(large_c.contains("free(o_acc);"));
+    assert!(large_c.contains("if (r > 0) { for (int d = 0; d < 70000; ++d) o_acc[d] = 0.0f; }"));
+    assert!(!large_c.contains("float o_acc[70000]"));
+    assert!(large_c.contains("if (!o_acc) {\n            free(arena);\n            return;"));
+
+    // 3. Compile and execute large_attn with C99 -Wall -Werror and verify multi-row parity.
+    if Command::new("cc").arg("--version").output().is_ok() {
+        let q = vec![2.0_f32, -2.0_f32];
+        let k = vec![1.0_f32, -1.0_f32];
+        let mut v = vec![0.0_f32; 2 * 70_000];
+        for d in 0..70_000 {
+            v[d] = 1.0 + (d % 7) as f32;
+            v[70_000 + d] = 10.0 + (d % 5) as f32;
+        }
+        let expected = &evaluate_module(&large_mod, &[q, k, v]).expect("eval large_attn")[0];
+        let pid = std::process::id();
+        let harness = format!(
+            "#include <stdio.h>\n{large_c}\n\
+             int main(void) {{\n\
+               float q[2] = {{2.0f, -2.0f}};\n\
+               float k[2] = {{1.0f, -1.0f}};\n\
+               float* v = (float*)calloc(140000, sizeof(float));\n\
+               float* out = (float*)calloc(140000, sizeof(float));\n\
+               if (!v || !out) return 1;\n\
+               for (int d = 0; d < 70000; ++d) {{\n\
+                 v[d] = 1.0f + (float)(d % 7);\n\
+                 v[70000 + d] = 10.0f + (float)(d % 5);\n\
+               }}\n\
+               forward(q, k, v, out);\n\
+               printf(\"%.5f %.5f %.5f %.5f\\n\",\n\
+                      out[0], out[69999], out[70000], out[139999]);\n\
+               free(v);\n\
+               free(out);\n\
+               return 0;\n\
+             }}\n"
+        );
+        let c_file = std::env::temp_dir().join(format!("cf_attn_heap_{pid}.c"));
+        let bin_file = std::env::temp_dir().join(format!("cf_attn_heap_{pid}.out"));
+        std::fs::write(&c_file, harness).expect("write attn c");
+        let comp = Command::new("cc")
+            .args([
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Werror",
+                "-o",
+                bin_file.to_str().expect("bin"),
+                c_file.to_str().expect("c"),
+                "-lm",
+            ])
+            .output()
+            .expect("cc attn");
+        let _ = std::fs::remove_file(&c_file);
+        assert!(
+            comp.status.success(),
+            "large_attn cc failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = Command::new(&bin_file).output().expect("run attn");
+        let _ = std::fs::remove_file(&bin_file);
+        assert!(run.status.success(), "large_attn binary failed");
+        let nums: Vec<f32> = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("parse float"))
+            .collect();
+        assert_eq!(nums.len(), 4);
+        for (actual, exp) in [
+            (nums[0], expected[0]),
+            (nums[1], expected[69_999]),
+            (nums[2], expected[70_000]),
+            (nums[3], expected[139_999]),
+        ] {
+            assert!(
+                (actual - exp).abs() < 1e-3,
+                "mismatch: actual={actual}, expected={exp}"
+            );
+        }
+    }
+
+    // 4. d_v == 0 must not emit invalid C99 zero-length array `float o_acc[0]`.
+    let zero_dv_mlir = concat!(
+        "module @zero_dv_attn {\n",
+        "  func.func @forward(\n",
+        "    %q: tensor<1x1xf32>, %k: tensor<1x1xf32>, %v: tensor<1x0xf32>\n",
+        "  ) -> tensor<1x0xf32> {\n",
+        "    %o = stablehlo.composite %q, %k, %v\n",
+        "      {name = \"castforge.fused_attention\", scale = 1.0 : f32}\n",
+        "      : (tensor<1x1xf32>, tensor<1x1xf32>, tensor<1x0xf32>) -> tensor<1x0xf32>\n",
+        "    func.return %o : tensor<1x0xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    if let Ok(zero_mod) = parse_mlir(zero_dv_mlir)
+        && let Ok(zero_c) = generate_code(&zero_mod, CodegenTarget::C)
+    {
+        assert!(!zero_c.contains("float o_acc[0]"));
+    }
+}
