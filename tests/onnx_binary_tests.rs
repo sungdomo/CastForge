@@ -1,9 +1,10 @@
 #[cfg(feature = "cli")]
 use castforge::ir::TensorStore;
 use castforge::ir::{
-    DType, MlirParseTranslator, OnnxBinaryExportTranslator, OnnxBinaryImportTranslator, Payload,
-    TensorBacking, TranslatorChain, export_onnx_binary_file, export_onnx_bytes, import_onnx_bytes,
-    import_onnx_file, parse_mlir, print_mlir,
+    DType, Dim, MlirParseTranslator, OnnxBinaryExportTranslator, OnnxBinaryImportTranslator,
+    OnnxExportOptions, OnnxExternalDataMode, Payload, TensorBacking, TensorEntry, TensorType,
+    TranslatorChain, export_onnx_binary_file, export_onnx_binary_file_with_options,
+    export_onnx_bytes, import_onnx_bytes, import_onnx_file, parse_mlir, print_mlir,
 };
 #[cfg(feature = "cli")]
 use std::process::Command;
@@ -1741,4 +1742,588 @@ module @gather_batch {
     let err = export_onnx_bytes(&parse_mlir(bad_batch).expect("parse"))
         .expect_err("operand_batching_dims must fail");
     assert!(err.to_string().contains("operand_batching_dims"));
+}
+
+#[test]
+fn test_export_onnx_external_data_threshold_and_roundtrip() {
+    let dir = std::env::temp_dir().join(format!(
+        "castforge_onnx_ext_thresh_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Module with one small tensor (4 floats = 16 bytes) and one large tensor (512 floats = 2 KiB).
+    let mlir = r#"
+module @ext_threshold {
+  func.func @main(%x: tensor<1x512xf32>) -> tensor<1x512xf32> {
+    %big = stablehlo.constant dense_resource<big_w> : tensor<1x512xf32>
+    %h = stablehlo.add %x, %big : tensor<1x512xf32>
+    %small = stablehlo.constant dense_resource<small_b> : tensor<1x4xf32>
+    %zero = stablehlo.constant dense<0.0> : tensor<1x4xf32>
+    %unused_pair = stablehlo.add %small, %zero : tensor<1x4xf32>
+    %slice = stablehlo.slice %h [0:1, 0:4] : (tensor<1x512xf32>) -> tensor<1x4xf32>
+    %sum = stablehlo.add %slice, %unused_pair : tensor<1x4xf32>
+    %out = stablehlo.add %h, %big : tensor<1x512xf32>
+    func.return %out : tensor<1x512xf32>
+  }
+}
+"#;
+    let mut module = parse_mlir(mlir).expect("parse mlir");
+    let big_vals: Vec<f32> = (0..512).map(|i| (i as f32) * 0.25 - 10.0).collect();
+    let small_vals: Vec<f32> = vec![1.5, -2.5, 3.5, -4.5];
+    module.tensor_store.insert(TensorEntry::from_f32(
+        "big_w".to_string(),
+        TensorType::new(vec![Dim::Static(1), Dim::Static(512)], DType::F32),
+        big_vals.clone(),
+    ));
+    module.tensor_store.insert(TensorEntry::from_f32(
+        "small_b".to_string(),
+        TensorType::new(vec![Dim::Static(1), Dim::Static(4)], DType::F32),
+        small_vals.clone(),
+    ));
+
+    let onnx_path = dir.join("mixed.onnx");
+    let opts = OnnxExportOptions {
+        external_data_mode: OnnxExternalDataMode::Always,
+        size_threshold_bytes: 256,
+        external_data_location: Some("mixed.onnx_data".to_string()),
+        ..OnnxExportOptions::default()
+    };
+    export_onnx_binary_file_with_options(&module, &onnx_path, &opts)
+        .expect("export with external data");
+
+    let sidecar_path = dir.join("mixed.onnx_data");
+    assert!(sidecar_path.is_file(), "sidecar file must be created");
+    let sidecar_len = std::fs::metadata(&sidecar_path)
+        .expect("stat sidecar")
+        .len();
+    assert_eq!(
+        sidecar_len,
+        512 * 4,
+        "only the 2048-byte tensor should spill to the sidecar file"
+    );
+
+    // Round-trip through CastForge's ONNX importer.
+    let reimported = import_onnx_file(&onnx_path).expect("reimport exported onnx+sidecar");
+    let big_entry = reimported
+        .tensor_store
+        .get("big")
+        .expect("big initializer present");
+    assert!(
+        matches!(
+            big_entry.backing,
+            TensorBacking::ExternalFile { length: 2048, .. }
+        ),
+        "large tensor must be imported as ExternalFile, got {:?}",
+        big_entry.backing
+    );
+    assert_eq!(big_entry.to_f32_vec().expect("read big"), big_vals);
+
+    let small_entry = reimported
+        .tensor_store
+        .get("small")
+        .expect("small initializer present");
+    assert!(
+        !matches!(small_entry.backing, TensorBacking::ExternalFile { .. }),
+        "small tensor below threshold must remain inline, got {:?}",
+        small_entry.backing
+    );
+    assert_eq!(small_entry.to_f32_vec().expect("read small"), small_vals);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_export_onnx_streams_external_file_and_supports_inplace_overwrite() {
+    let dir = std::env::temp_dir().join(format!(
+        "castforge_onnx_ext_stream_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Create a >128 KiB external weight file (multiple 64 KiB streaming chunks) at non-zero offset.
+    let num_elems: usize = 40_000; // 160,000 bytes (> 2 chunks of 64 KiB)
+    let prefix_len: usize = 256;
+    let src_data_path = dir.join("model.onnx.data");
+    let mut file_bytes = vec![0x5Au8; prefix_len];
+    let mut expected_vals = Vec::with_capacity(num_elems);
+    for i in 0..num_elems {
+        let v = ((i % 1024) as f32) * 0.125 - 32.0;
+        expected_vals.push(v);
+        file_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(&src_data_path, &file_bytes).expect("write source sidecar");
+
+    let mlir = format!(
+        r#"
+module @ext_stream {{
+  func.func @main(%x: tensor<1x{num_elems}xf32>) -> tensor<1x{num_elems}xf32> {{
+    %w = stablehlo.constant dense_resource<stream_w> : tensor<1x{num_elems}xf32>
+    %y = stablehlo.add %x, %w : tensor<1x{num_elems}xf32>
+    func.return %y : tensor<1x{num_elems}xf32>
+  }}
+}}
+"#
+    );
+    let mut module = parse_mlir(&mlir).expect("parse mlir");
+    module.tensor_store.insert(TensorEntry {
+        name: "stream_w".to_string(),
+        ty: TensorType::new(
+            vec![Dim::Static(1), Dim::Static(num_elems as i64)],
+            DType::F32,
+        ),
+        backing: TensorBacking::ExternalFile {
+            path: src_data_path.clone(),
+            offset: prefix_len as u64,
+            length: (num_elems * 4) as u64,
+        },
+    });
+
+    // Overwrite `model.onnx` + `model.onnx.data` IN PLACE while reading from `model.onnx.data`!
+    let onnx_path = dir.join("model.onnx");
+    let opts = OnnxExportOptions {
+        external_data_mode: OnnxExternalDataMode::Always,
+        size_threshold_bytes: 1024,
+        external_data_location: None, // defaults to `model.onnx.data` (same path as source!)
+        ..OnnxExportOptions::default()
+    };
+    export_onnx_binary_file_with_options(&module, &onnx_path, &opts)
+        .expect("in-place streaming export must not truncate source sidecar");
+
+    let onnx_len = std::fs::metadata(&onnx_path).expect("stat onnx").len();
+    assert!(
+        onnx_len < 4096,
+        "exported .onnx metadata should stay compact, got {onnx_len} bytes"
+    );
+    let sidecar_len = std::fs::metadata(&src_data_path)
+        .expect("stat overwritten sidecar")
+        .len();
+    assert_eq!(sidecar_len, (num_elems * 4) as u64);
+
+    let reimported = import_onnx_file(&onnx_path).expect("reimport overwritten model");
+    let w_entry = reimported.tensor_store.get("w").expect("w present");
+    assert!(matches!(
+        w_entry.backing,
+        TensorBacking::ExternalFile {
+            offset: 0,
+            length,
+            ..
+        } if length == (num_elems * 4) as u64
+    ));
+    assert_eq!(w_entry.to_f32_vec().expect("decode w"), expected_vals);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_export_onnx_auto_spill_and_2gib_bytes_limit() {
+    let dir = std::env::temp_dir().join(format!(
+        "castforge_onnx_auto_spill_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mlir = r#"
+module @auto_spill {
+  func.func @main(%x: tensor<1x64xf32>) -> tensor<1x64xf32> {
+    %w = stablehlo.constant dense_resource<w> : tensor<1x64xf32>
+    %y = stablehlo.add %x, %w : tensor<1x64xf32>
+    func.return %y : tensor<1x64xf32>
+  }
+}
+"#;
+    let mut module = parse_mlir(mlir).expect("parse mlir");
+    let vals: Vec<f32> = (0..64).map(|i| i as f32).collect();
+    module.tensor_store.insert(TensorEntry::from_f32(
+        "w".to_string(),
+        TensorType::new(vec![Dim::Static(1), Dim::Static(64)], DType::F32),
+        vals.clone(),
+    ));
+
+    // 1. Default Auto mode keeps small model self-contained (no sidecar file created).
+    let small_onnx = dir.join("small.onnx");
+    export_onnx_binary_file(&module, &small_onnx).expect("default auto export");
+    assert!(small_onnx.is_file());
+    assert!(
+        !dir.join("small.onnx.data").exists(),
+        "small model under auto spill limit must remain self-contained"
+    );
+
+    // 2. Auto mode triggers spilling when total initializer bytes (256) exceed configured limit.
+    let spilled_onnx = dir.join("spilled.onnx");
+    let auto_opts = OnnxExportOptions {
+        external_data_mode: OnnxExternalDataMode::Auto,
+        size_threshold_bytes: 128,
+        external_data_location: None,
+        auto_spill_limit_bytes: 200,
+    };
+    export_onnx_binary_file_with_options(&module, &spilled_onnx, &auto_opts)
+        .expect("auto spill export");
+    let default_sidecar = dir.join("spilled.onnx.data");
+    assert!(
+        default_sidecar.is_file(),
+        "auto mode must spill to default `<model_filename>.data` when limit exceeded"
+    );
+    let reimported = import_onnx_file(&spilled_onnx).expect("reimport auto-spilled model");
+    let w_entry = reimported.tensor_store.get("w").expect("w present");
+    assert!(matches!(
+        w_entry.backing,
+        TensorBacking::ExternalFile { length: 256, .. }
+    ));
+    assert_eq!(w_entry.to_f32_vec().expect("decode w"), vals);
+
+    // 3. export_onnx_bytes fails cleanly above 2 GiB without allocating 2 GiB of RAM.
+    let huge_mlir = r#"
+module @over_2gib {
+  func.func @main(%x: tensor<536870913xf32>) -> tensor<536870913xf32> {
+    %w = stablehlo.constant dense_resource<huge_w> : tensor<536870913xf32>
+    %y = stablehlo.add %x, %w : tensor<536870913xf32>
+    func.return %y : tensor<536870913xf32>
+  }
+}
+"#;
+    let mut huge_mod = parse_mlir(huge_mlir).expect("parse huge mlir");
+    huge_mod.tensor_store.insert(TensorEntry {
+        name: "huge_w".to_string(),
+        ty: TensorType::new(vec![Dim::Static(536_870_913)], DType::F32),
+        backing: TensorBacking::SplatF32(1.0),
+    });
+    let err = export_onnx_bytes(&huge_mod)
+        .expect_err("export_onnx_bytes must reject models exceeding 2 GiB");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("2 GiB"),
+        "expected clear 2 GiB protobuf limit error, got: {msg}"
+    );
+
+    // Never mode also fails cleanly above 2 GiB.
+    let never_opts = OnnxExportOptions {
+        external_data_mode: OnnxExternalDataMode::Never,
+        ..OnnxExportOptions::default()
+    };
+    let never_err =
+        export_onnx_binary_file_with_options(&huge_mod, dir.join("never.onnx"), &never_opts)
+            .expect_err("Never mode must reject >2 GiB model");
+    assert!(never_err.to_string().contains("2 GiB"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_cli_export_onnx_external_data_flags_and_path_validation() {
+    let dir = std::env::temp_dir().join(format!(
+        "castforge_cli_onnx_ext_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mlir_path = dir.join("model.mlir");
+    let weights_path = dir.join("weights.safetensors");
+    let mlir = r#"
+module @cli_ext_onnx {
+  func.func @main(%x: tensor<1x64xf32>) -> tensor<1x64xf32> {
+    %big = stablehlo.constant dense_resource<big> : tensor<1x64xf32>
+    %y = stablehlo.add %x, %big : tensor<1x64xf32>
+    func.return %y : tensor<1x64xf32>
+  }
+}
+"#;
+    std::fs::write(&mlir_path, mlir).expect("write mlir");
+    let mut store = TensorStore::new();
+    let big_vals: Vec<f32> = (0..64).map(|i| (i as f32) * 0.5).collect();
+    store.insert(TensorEntry::from_f32(
+        "big".to_string(),
+        TensorType::new(vec![Dim::Static(1), Dim::Static(64)], DType::F32),
+        big_vals.clone(),
+    ));
+    store
+        .save_safetensors_file(&weights_path)
+        .expect("save weights safetensors");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // 1. Bare `--external-data` + `--external-data-threshold` + `--external-data-location`.
+    let out_onnx = dir.join("exported.onnx");
+    let output = Command::new(bin)
+        .args([
+            "export",
+            mlir_path.to_str().expect("utf8 mlir"),
+            "-w",
+            weights_path.to_str().expect("utf8 weights"),
+            "-o",
+            out_onnx.to_str().expect("utf8 out"),
+            "--external-data",
+            "--external-data-threshold",
+            "128",
+            "--external-data-location",
+            "custom_weights.onnx_data",
+        ])
+        .output()
+        .expect("run castforge export");
+    assert!(
+        output.status.success(),
+        "CLI export failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let custom_sidecar = dir.join("custom_weights.onnx_data");
+    assert!(custom_sidecar.is_file(), "custom sidecar file must exist");
+    let reimported = import_onnx_file(&out_onnx).expect("reimport CLI exported onnx");
+    let big_entry = reimported.tensor_store.get("big").expect("big present");
+    assert!(matches!(
+        big_entry.backing,
+        TensorBacking::ExternalFile { length: 256, .. }
+    ));
+    assert_eq!(big_entry.to_f32_vec().expect("decode big"), big_vals);
+
+    // 2. Reject `..` path traversal in `--external-data-location`.
+    let bad_traversal = Command::new(bin)
+        .args([
+            "export",
+            mlir_path.to_str().expect("utf8 mlir"),
+            "-w",
+            weights_path.to_str().expect("utf8 weights"),
+            "-o",
+            dir.join("bad1.onnx").to_str().expect("utf8 out"),
+            "--external-data",
+            "always",
+            "--external-data-threshold",
+            "128",
+            "--external-data-location",
+            "../escape.data",
+        ])
+        .output()
+        .expect("run traversal check");
+    assert!(
+        !bad_traversal.status.success(),
+        "path traversal must be rejected"
+    );
+    let stderr = String::from_utf8_lossy(&bad_traversal.stderr);
+    assert!(
+        stderr.contains("traversal"),
+        "expected traversal error, got: {stderr}"
+    );
+
+    // 3. Reject absolute path in `--external-data-location`.
+    let bad_abs = Command::new(bin)
+        .args([
+            "export",
+            mlir_path.to_str().expect("utf8 mlir"),
+            "-w",
+            weights_path.to_str().expect("utf8 weights"),
+            "-o",
+            dir.join("bad2.onnx").to_str().expect("utf8 out"),
+            "--external-data",
+            "always",
+            "--external-data-location",
+            "/tmp/forbidden.data",
+        ])
+        .output()
+        .expect("run abs path check");
+    assert!(!bad_abs.status.success(), "absolute path must be rejected");
+    let stderr_abs = String::from_utf8_lossy(&bad_abs.stderr);
+    assert!(
+        stderr_abs.contains("relative"),
+        "expected relative path error, got: {stderr_abs}"
+    );
+
+    // 4. Reject sidecar path colliding with target `.onnx` file.
+    let bad_collide = Command::new(bin)
+        .args([
+            "export",
+            mlir_path.to_str().expect("utf8 mlir"),
+            "-w",
+            weights_path.to_str().expect("utf8 weights"),
+            "-o",
+            dir.join("collide.onnx").to_str().expect("utf8 out"),
+            "--external-data",
+            "always",
+            "--external-data-location",
+            "collide.onnx",
+        ])
+        .output()
+        .expect("run collision check");
+    assert!(
+        !bad_collide.status.success(),
+        "collision with target .onnx must be rejected"
+    );
+    let stderr_col = String::from_utf8_lossy(&bad_collide.stderr);
+    assert!(
+        stderr_col.contains("collides"),
+        "expected collision error, got: {stderr_col}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_onnx_external_data_multi_tensor_subdir_symlink_and_cleanup() {
+    let dir = std::env::temp_dir().join(format!("castforge_onnx_ext_edge_{}", std::process::id()));
+    let outside_dir =
+        std::env::temp_dir().join(format!("castforge_onnx_ext_outside_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+    let mlir_two = r#"
+module @two_spilled {
+  func.func @main(%x: tensor<1x32xf32>) -> tensor<1x32xf32> {
+    %a = stablehlo.constant dense_resource<a> : tensor<1x32xf32>
+    %b = stablehlo.constant dense_resource<b> : tensor<1x32xf32>
+    %t = stablehlo.add %x, %a : tensor<1x32xf32>
+    %y = stablehlo.add %t, %b : tensor<1x32xf32>
+    func.return %y : tensor<1x32xf32>
+  }
+}
+"#;
+    let ty32 = TensorType::new(vec![Dim::Static(1), Dim::Static(32)], DType::F32);
+    let vals_a: Vec<f32> = (0..32).map(|i| i as f32).collect();
+    let vals_b: Vec<f32> = (0..32).map(|i| (i as f32) * -2.0).collect();
+
+    // (a) 2+ spilled tensors produce contiguous offsets (0 and 128) and roundtrip cleanly.
+    let mut mod_two = parse_mlir(mlir_two).expect("parse mlir_two");
+    mod_two.tensor_store.insert(TensorEntry::from_f32(
+        "a".to_string(),
+        ty32.clone(),
+        vals_a.clone(),
+    ));
+    mod_two.tensor_store.insert(TensorEntry::from_f32(
+        "b".to_string(),
+        ty32.clone(),
+        vals_b.clone(),
+    ));
+    let multi_onnx = dir.join("multi.onnx");
+    let opts_multi = OnnxExportOptions {
+        external_data_mode: OnnxExternalDataMode::Always,
+        size_threshold_bytes: 64,
+        external_data_location: Some("sub/weights.data".to_string()),
+        ..Default::default()
+    };
+    export_onnx_binary_file_with_options(&mod_two, &multi_onnx, &opts_multi)
+        .expect("export multi spilled onnx");
+    let sidecar_path = dir.join("sub").join("weights.data");
+    assert!(sidecar_path.is_file(), "sub/weights.data must be created");
+    assert_eq!(std::fs::metadata(&sidecar_path).expect("meta").len(), 256);
+    let re = import_onnx_file(&multi_onnx).expect("reimport multi onnx");
+    let ea = re.tensor_store.get("a").expect("a present");
+    let eb = re.tensor_store.get("b").expect("b present");
+    assert!(matches!(
+        ea.backing,
+        TensorBacking::ExternalFile {
+            offset: 0,
+            length: 128,
+            ..
+        }
+    ));
+    assert!(matches!(
+        eb.backing,
+        TensorBacking::ExternalFile {
+            offset: 128,
+            length: 128,
+            ..
+        }
+    ));
+    assert_eq!(ea.to_f32_vec().expect("decode a"), vals_a);
+    assert_eq!(eb.to_f32_vec().expect("decode b"), vals_b);
+
+    // (b) No-spill export with subdir location leaves no orphan directory; trailing '/' rejected.
+    let nospill_onnx = dir.join("nospill.onnx");
+    let opts_nospill = OnnxExportOptions {
+        external_data_mode: OnnxExternalDataMode::Always,
+        size_threshold_bytes: 1024,
+        external_data_location: Some("orphan/weights.data".to_string()),
+        ..Default::default()
+    };
+    export_onnx_binary_file_with_options(&mod_two, &nospill_onnx, &opts_nospill)
+        .expect("export nospill onnx");
+    assert!(
+        !dir.join("orphan").exists(),
+        "no-spill export must not leave orphan directory"
+    );
+    let opts_slash = OnnxExportOptions {
+        external_data_mode: OnnxExternalDataMode::Always,
+        external_data_location: Some("sub/".to_string()),
+        ..Default::default()
+    };
+    assert!(
+        export_onnx_binary_file_with_options(&mod_two, &nospill_onnx, &opts_slash).is_err(),
+        "trailing slash location must be rejected"
+    );
+
+    // (c) Symlink-escape rejection.
+    #[cfg(unix)]
+    {
+        let link_path = dir.join("escape_link");
+        std::os::unix::fs::symlink(&outside_dir, &link_path).expect("create escape symlink");
+        let opts_sym = OnnxExportOptions {
+            external_data_mode: OnnxExternalDataMode::Always,
+            size_threshold_bytes: 64,
+            external_data_location: Some("escape_link/w.data".to_string()),
+            ..Default::default()
+        };
+        let err = export_onnx_binary_file_with_options(&mod_two, dir.join("sym.onnx"), &opts_sym)
+            .expect_err("symlink escape must fail");
+        assert!(
+            err.to_string().contains("outside output directory"),
+            "unexpected symlink error: {err}"
+        );
+    }
+
+    // (d) Error after first tensor spills cleans up `.castforge_tmp.*` temp files.
+    let mut mod_bad = parse_mlir(mlir_two).expect("parse mlir_two");
+    mod_bad
+        .tensor_store
+        .insert(TensorEntry::from_f32("a".to_string(), ty32.clone(), vals_a));
+    mod_bad.tensor_store.insert(TensorEntry {
+        name: "b".to_string(),
+        ty: ty32,
+        backing: TensorBacking::QuantizedI8 {
+            data: vec![1i8; 8], // mismatched len (8 != 32)
+            scale: 1.0,
+            zero_point: 0,
+        },
+    });
+    let err_dir = dir.join("err_out");
+    std::fs::create_dir_all(&err_dir).expect("create err_out");
+    let opts_err = OnnxExportOptions {
+        external_data_mode: OnnxExternalDataMode::Always,
+        size_threshold_bytes: 64,
+        external_data_location: Some("bad.data".to_string()),
+        ..Default::default()
+    };
+    let err = export_onnx_binary_file_with_options(&mod_bad, err_dir.join("bad.onnx"), &opts_err)
+        .expect_err("mismatched QuantizedI8 len must fail");
+    assert!(
+        err.to_string().contains("does not match"),
+        "unexpected mismatch error: {err}"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&err_dir)
+        .expect("read err_dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".castforge_tmp."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files leaked after error: {leftovers:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside_dir);
 }

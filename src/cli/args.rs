@@ -1,7 +1,10 @@
 //! Clap command-line argument definitions (`Cli` and `Commands`) for `castforge`.
 
 use crate::codegen::validate_workgroup_size;
-use crate::ir::{DEFAULT_MAX_INLINE_RESOURCE_BYTES, ResourceEmitPolicy};
+use crate::ir::{
+    DEFAULT_MAX_INLINE_RESOURCE_BYTES, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, OnnxExternalDataMode,
+    ResourceEmitPolicy,
+};
 use clap::{ArgAction, ArgGroup, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -38,6 +41,28 @@ impl From<EmitResourcesArg> for ResourceEmitPolicy {
             EmitResourcesArg::Auto => Self::Auto,
             EmitResourcesArg::Always => Self::Always,
             EmitResourcesArg::Never => Self::Never,
+        }
+    }
+}
+
+/// CLI policy for writing ONNX initializer tensors into an external-data sidecar file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OnnxExternalDataArg {
+    /// Automatically spill tensors above `--external-data-threshold` when serialized protobuf
+    /// would exceed 1.8 GiB.
+    Auto,
+    /// Always spill tensors above `--external-data-threshold` to a sibling external-data file.
+    Always,
+    /// Never write an external-data sidecar file; keep all tensors inline.
+    Never,
+}
+
+impl From<OnnxExternalDataArg> for OnnxExternalDataMode {
+    fn from(arg: OnnxExternalDataArg) -> Self {
+        match arg {
+            OnnxExternalDataArg::Auto => Self::Auto,
+            OnnxExternalDataArg::Always => Self::Always,
+            OnnxExternalDataArg::Never => Self::Never,
         }
     }
 }
@@ -857,6 +882,29 @@ pub enum Commands {
         /// Optional input `.safetensors` file to load into TensorStore before passes/export
         #[arg(short = 'w', long = "weights")]
         weights: Option<PathBuf>,
+
+        /// ONNX external-data sidecar mode: auto, always, or never
+        /// (bare `--external-data` selects `always`)
+        #[arg(
+            long = "external-data",
+            value_enum,
+            default_value_t = OnnxExternalDataArg::Auto,
+            num_args = 0..=1,
+            default_missing_value = "always"
+        )]
+        external_data: OnnxExternalDataArg,
+
+        /// Minimum tensor byte size eligible to spill into the ONNX external-data sidecar
+        #[arg(
+            long = "external-data-threshold",
+            default_value_t = DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD
+        )]
+        external_data_threshold: u64,
+
+        /// Relative path inside the output directory for the ONNX external-data sidecar file
+        /// (defaults to `<output_filename>.data`)
+        #[arg(long = "external-data-location")]
+        external_data_location: Option<String>,
     },
 
     /// Execute a concatenated sequence of modular A-to-B translators (Frontend -> IR -> Backend)

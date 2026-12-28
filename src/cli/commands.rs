@@ -24,12 +24,13 @@ use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
 };
 use crate::ir::{
-    DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim, Module, OpId, Payload, PrintOptions,
+    DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim, Module, OnnxExportOptions, OpId, Payload, PrintOptions,
     ResourceEmitPolicy, ResourcePrintReport, TensorType, collect_module_tensors,
-    detect_export_format, detect_import_format, export_gguf_file, export_onnx_binary_file,
-    export_onnx_file, format_shape_verify_errors, import_gguf_file,
-    import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, load_npy_f32_file,
-    load_safetensors_f32_file, print_mlir, print_mlir_with_report, verify_module_stablehlo_shapes,
+    detect_export_format, detect_import_format, export_gguf_file,
+    export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
+    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
+    load_npy_f32_file, load_safetensors_f32_file, print_mlir, print_mlir_with_report,
+    verify_module_stablehlo_shapes,
 };
 use crate::passes::{
     ComposeFunctionsPass, CrashReproducerInstrumentation, CrashReproducerMode, ExternalCmdStatus,
@@ -1149,6 +1150,9 @@ pub fn run() -> Result<()> {
             format,
             passes,
             weights,
+            external_data,
+            external_data_threshold,
+            external_data_location,
         } => {
             let src = read_input_text(input.as_ref())?;
             let mut module = parse_mlir_with_diagnostics(&src, input.as_ref())?;
@@ -1168,7 +1172,15 @@ pub fn run() -> Result<()> {
                     let store = collect_module_tensors(&module);
                     store.save_safetensors_file(&output)?;
                 }
-                "onnx" | "onnx-bytes" => export_onnx_binary_file(&module, &output)?,
+                "onnx" | "onnx-bytes" => {
+                    let opts = OnnxExportOptions {
+                        external_data_mode: external_data.into(),
+                        size_threshold_bytes: external_data_threshold,
+                        external_data_location,
+                        ..OnnxExportOptions::default()
+                    };
+                    export_onnx_binary_file_with_options(&module, &output, &opts)?;
+                }
                 "onnx-json" | "onnx.json" | "json" => export_onnx_file(&module, &output)?,
                 other => anyhow::bail!(
                     "Unknown export format `{other}` \
