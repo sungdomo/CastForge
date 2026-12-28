@@ -17,13 +17,13 @@ use crate::codegen::{
     AutotuneSearchSpace, CodegenTarget, GemmLoopOrder, HardwareRoofline, JitAutotuneOptions,
     JitBenchmarkOptions, JitBenchmarkResult, ModuleCostReport, NativeCompileOptions,
     NativeEmitFormat, OpProfiler, OptimizeLoopIrPass, TargetConfig, TuningDatabase,
-    analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
-    autotune_module_jit_with_options, autotune_module_with_search_space, build_memory_plan,
-    compare_output_tensors_with_tol, compile_native_artifact_detailed, compute_workload_hash,
-    emit_c_header, evaluate_function, evaluate_function_profiled, evaluate_module,
-    format_op_profile_table, generate_code_with_config, generate_synthetic_inputs,
-    jit_execute_and_benchmark_with_options, tensor_len, trace_spans_from_records,
-    validate_thread_count, validate_workgroup_size, write_chrome_trace,
+    VerificationSkipReason, analyze_module_cost_with_roofline, apply_schedule_to_module,
+    autotune_module, autotune_module_jit_with_options, autotune_module_with_search_space,
+    build_memory_plan, compare_output_tensors_with_tol, compile_native_artifact_detailed,
+    compute_workload_hash, emit_c_header, evaluate_function, evaluate_function_profiled,
+    evaluate_module, format_op_profile_table, generate_code_with_config, generate_synthetic_inputs,
+    jit_execute_and_benchmark_with_options, plan_native_compile, tensor_len,
+    trace_spans_from_records, validate_thread_count, validate_workgroup_size, write_chrome_trace,
 };
 use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
@@ -415,7 +415,21 @@ pub fn run() -> Result<()> {
                 },
         } => {
             if let Some(n) = threads {
-                validate_thread_count(n)?;
+                let valid = validate_thread_count(n)?;
+                if artifact.is_some() {
+                    anyhow::bail!(
+                        "`--threads {valid}` is not supported with `castforge run --artifact`: \
+                         OpenMP thread counts are baked into precompiled artifacts at compile \
+                         time. Recompile with `castforge codegen -t lib --threads {valid}` or \
+                         use `castforge bench --threads {valid}` in JIT mode."
+                    );
+                }
+                anyhow::bail!(
+                    "`--threads {valid}` is not supported with `castforge run`: the reference \
+                     interpreter is single-threaded and OpenMP thread counts are baked at \
+                     compile time. Use `castforge codegen --threads {valid}` or \
+                     `castforge bench --threads {valid}` in JIT mode."
+                );
             }
             let run_target = match target.as_deref() {
                 None => None,
@@ -753,6 +767,7 @@ pub fn run() -> Result<()> {
             cc,
             ar,
             emit_format,
+            no_sidecar,
             strict_rewrites,
         } => {
             let target_lower = target.trim().to_ascii_lowercase();
@@ -779,6 +794,7 @@ pub fn run() -> Result<()> {
                     ("--cc", cc.is_some()),
                     ("--ar", ar.is_some()),
                     ("--emit-format", emit_format.is_some()),
+                    ("--no-sidecar", no_sidecar),
                 ];
                 let bad_flags: Vec<&str> = native_flags
                     .into_iter()
@@ -943,33 +959,42 @@ pub fn run() -> Result<()> {
                         emit_format: parsed_format,
                         cache_dir: None,
                     };
-                    let compiled = compile_native_artifact_detailed(&module, &cfg, &native_opts)?;
-                    write_binary_output(output.as_ref(), &compiled.bytes)?;
-                    if parsed_format == NativeEmitFormat::Shared
+                    let compile_plan =
+                        plan_native_compile(&cfg, &native_opts, std::env::consts::ARCH)?;
+                    let pending_sidecar = if parsed_format == NativeEmitFormat::Shared
+                        && !no_sidecar
                         && let Some(out_path) = output.as_ref()
                     {
                         let sidecar_path = crate::codegen::sidecar_path_for_lib(out_path);
-                        match crate::ffi::build_artifact_metadata(
+                        let meta = crate::ffi::build_artifact_metadata(
                             &module,
                             None,
-                            native_opts.target_triple.as_deref(),
-                        ) {
-                            Ok(mut meta) => {
-                                meta.lib_sha256 = crate::codegen::sha256_hex(&compiled.bytes);
-                                meta.openmp_enabled = compiled.openmp_enabled;
-                                meta.intra_op_num_threads = if compiled.openmp_enabled {
-                                    cfg.intra_op_num_threads
-                                } else {
-                                    Some(1)
-                                };
-                                let meta_json =
-                                    format!("{}\n", serde_json::to_string_pretty(&meta)?);
-                                fs::write(&sidecar_path, meta_json)?;
-                            }
-                            Err(_) => {
-                                let _ = fs::remove_file(&sidecar_path);
-                            }
-                        }
+                            compile_plan.target_triple.as_deref(),
+                        )
+                        .map_err(|err| {
+                            anyhow::anyhow!(
+                                "Failed to emit artifact metadata sidecar `{}`: {err}. \
+                                 Pass `--no-sidecar` to emit the shared library without a \
+                                 runtime metadata sidecar.",
+                                sidecar_path.display()
+                            )
+                        })?;
+                        Some((sidecar_path, meta))
+                    } else {
+                        None
+                    };
+                    let compiled = compile_native_artifact_detailed(&module, &cfg, &native_opts)?;
+                    write_binary_output(output.as_ref(), &compiled.bytes)?;
+                    if let Some((sidecar_path, mut meta)) = pending_sidecar {
+                        meta.lib_sha256 = crate::codegen::sha256_hex(&compiled.bytes);
+                        meta.openmp_enabled = compiled.openmp_enabled;
+                        meta.intra_op_num_threads = if compiled.openmp_enabled {
+                            cfg.intra_op_num_threads
+                        } else {
+                            Some(1)
+                        };
+                        let meta_json = format!("{}\n", serde_json::to_string_pretty(&meta)?);
+                        fs::write(&sidecar_path, meta_json)?;
                     }
                 }
                 _ => {
@@ -1079,8 +1104,21 @@ pub fn run() -> Result<()> {
                          --trace-out, or --cache-dir"
                     );
                 }
+                if let Some(t) = target.as_deref() {
+                    anyhow::bail!(
+                        "`-t/--target {t}` is not supported with `castforge bench --artifact`: \
+                         precompiled artifacts already contain compiled native code. \
+                         Omit `-t/--target`, or remove `--artifact` to benchmark in JIT mode."
+                    );
+                }
                 if let Some(n) = threads {
-                    validate_thread_count(n)?;
+                    let valid = validate_thread_count(n)?;
+                    anyhow::bail!(
+                        "`--threads {valid}` is not supported with `castforge bench --artifact`: \
+                         OpenMP thread counts are baked into precompiled artifacts at compile \
+                         time. Recompile with `castforge codegen -t lib --threads {valid}` or \
+                         use `castforge bench --threads {valid}` in JIT mode."
+                    );
                 }
                 let bench = benchmark_precompiled_artifact(
                     artifact_path,
@@ -1113,7 +1151,8 @@ pub fn run() -> Result<()> {
             let fn_id = resolve_target_func(&module, func.as_deref())?;
             let resolved_inputs =
                 resolve_eval_inputs(&module, Some(fn_id), raw_inputs.as_deref(), &input_files)?;
-            let tgt = match parse_codegen_target_strict(&target)? {
+            let target_name = target.as_deref().unwrap_or("rust");
+            let tgt = match parse_codegen_target_strict(target_name)? {
                 CodegenTarget::Rust => CodegenTarget::Rust,
                 CodegenTarget::C => CodegenTarget::C,
                 CodegenTarget::Wgsl => CodegenTarget::Wgsl,
@@ -2478,7 +2517,10 @@ fn format_bench_csv(bench: &JitBenchmarkResult) -> String {
     let target_str = bench.target.as_str();
     let func_str = csv_escape_field(&bench.function_name);
     let verified_str = if bench.verification_skipped {
-        "skipped"
+        match bench.verification_skip_reason {
+            Some(VerificationSkipReason::PrecompiledArtifact) => "unavailable",
+            _ => "skipped",
+        }
     } else if bench.numerics_verified {
         "true"
     } else {
@@ -2644,7 +2686,17 @@ fn format_bench_human(bench: &JitBenchmarkResult, warmup: usize) -> String {
         );
     }
     if bench.verification_skipped {
-        let _ = writeln!(out, "Numerics Verified: SKIPPED (--skip-verify)");
+        match bench.verification_skip_reason {
+            Some(VerificationSkipReason::PrecompiledArtifact) => {
+                let _ = writeln!(
+                    out,
+                    "Numerics Verified: UNAVAILABLE (precompiled artifact; no MLIR reference)"
+                );
+            }
+            _ => {
+                let _ = writeln!(out, "Numerics Verified: SKIPPED (--skip-verify)");
+            }
+        }
     } else {
         let _ = writeln!(
             out,

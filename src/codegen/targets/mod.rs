@@ -15,6 +15,8 @@ pub use c::{
     compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir, emit_c_header,
     emit_c_module, emit_c_module_with_config,
 };
+#[cfg(feature = "cli")]
+pub(crate) use c_composites::plan_native_compile;
 pub(crate) use c_composites::{
     emit_c_from_loop_ir_with_threshold, format_openmp_explicit_error,
     format_openmp_fallback_warning,

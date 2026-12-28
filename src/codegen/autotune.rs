@@ -1107,6 +1107,16 @@ pub struct JitRepetitionAggregates {
     /// Standard deviation of per-repetition throughput (inferences/sec).
     pub stddev_throughput_ips: f64,
 }
+/// Reason numerical verification did not run for a [`JitBenchmarkResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationSkipReason {
+    /// User explicitly requested `--skip-verify`.
+    SkipVerifyFlag,
+    /// Precompiled AOT artifact benchmark has no MLIR reference module to verify against.
+    PrecompiledArtifact,
+}
+
 /// Result of compiling and benchmarking a generated kernel on the native host CPU.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JitBenchmarkResult {
@@ -1142,8 +1152,11 @@ pub struct JitBenchmarkResult {
     pub repetition_aggregates: JitRepetitionAggregates,
     /// Output tensor elements produced by the compiled native binary.
     pub outputs: Vec<f32>,
-    /// Whether reference interpreter verification was skipped (`--skip-verify`).
+    /// Whether reference interpreter verification was skipped or unavailable.
     pub verification_skipped: bool,
+    /// Specific reason verification did not run when `verification_skipped` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_skip_reason: Option<VerificationSkipReason>,
     /// Whether the native binary outputs matched the reference IR interpreter within tolerance.
     pub numerics_verified: bool,
     /// Maximum absolute difference between native binary output and reference interpreter.
@@ -2109,6 +2122,9 @@ fn execute_compiled_jit_benchmark_with_context(
         repetition_aggregates,
         outputs,
         verification_skipped: compiled.skip_verify,
+        verification_skip_reason: compiled
+            .skip_verify
+            .then_some(VerificationSkipReason::SkipVerifyFlag),
         numerics_verified,
         max_abs_diff,
         max_rel_diff,
@@ -2257,11 +2273,16 @@ fn benchmark_wgsl_jit_result_with_context(
             options.atol,
             options.rtol,
         )?;
+        result.verification_skipped = false;
+        result.verification_skip_reason = None;
         result.numerics_verified = report.passed;
         result.max_abs_diff = report.max_abs_diff;
         result.max_rel_diff = report.max_rel_diff;
         result.worst_mismatch = report.worst_mismatch;
         result.failure_detail = (!report.passed).then(|| report.format_failure());
+    } else {
+        result.verification_skipped = true;
+        result.verification_skip_reason = Some(VerificationSkipReason::SkipVerifyFlag);
     }
     Ok(result)
 }
@@ -2314,6 +2335,7 @@ pub fn build_benchmark_result_from_samples(
         repetition_aggregates,
         outputs,
         verification_skipped: true,
+        verification_skip_reason: Some(VerificationSkipReason::PrecompiledArtifact),
         numerics_verified: false,
         max_abs_diff: 0.0,
         max_rel_diff: 0.0,
@@ -3297,6 +3319,7 @@ mod tests {
             repetition_aggregates,
             outputs: vec![0.0; 16],
             verification_skipped: false,
+            verification_skip_reason: None,
             numerics_verified,
             max_abs_diff,
             max_rel_diff: 0.0,

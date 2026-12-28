@@ -1162,7 +1162,7 @@ mod tests {
             ..
         } = cli_bench.command
         {
-            assert_eq!(target, "c");
+            assert_eq!(target.as_deref(), Some("c"));
             assert_eq!(tuning_records, Some(PathBuf::from("records.jsonl")));
         } else {
             panic!("expected Commands::Bench");

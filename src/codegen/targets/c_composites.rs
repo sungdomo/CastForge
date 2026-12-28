@@ -665,6 +665,7 @@ pub(crate) struct NativeCompilePlan {
     pub link_libs: Vec<String>,
     pub ar: Option<String>,
     pub emit_format: NativeEmitFormat,
+    pub target_triple: Option<String>,
 }
 
 fn normalize_arch_name(arch: &str) -> &str {
@@ -853,6 +854,51 @@ fn cc_matches_target_triple(cc: &str, triple: &str) -> bool {
     false
 }
 
+fn is_known_cpu_arch_prefix(arch: &str) -> bool {
+    matches!(
+        arch,
+        "x86_64"
+            | "amd64"
+            | "x86"
+            | "i386"
+            | "i686"
+            | "aarch64"
+            | "arm64"
+            | "arm"
+            | "armv7"
+            | "riscv64"
+            | "riscv32"
+            | "wasm32"
+            | "wasm64"
+            | "powerpc64"
+            | "powerpc64le"
+            | "s390x"
+            | "mips"
+            | "mips64"
+            | "loongarch64"
+    )
+}
+
+fn target_triple_from_cc(cc: &str, host_arch: &str) -> Option<String> {
+    let file_name = Path::new(cc).file_name()?.to_str()?;
+    let lower = file_name.to_ascii_lowercase();
+    let trimmed = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let prefix_len = trimmed
+        .rfind("-gcc")
+        .or_else(|| trimmed.rfind("-clang"))
+        .or_else(|| trimmed.rfind("-cc"))?;
+    let prefix = &file_name[..prefix_len];
+    if !prefix.contains('-') {
+        return None;
+    }
+    let raw_arch = prefix.split('-').next()?.to_ascii_lowercase();
+    if !is_known_cpu_arch_prefix(&raw_arch) {
+        return None;
+    }
+    let cc_arch = normalize_arch_name(&raw_arch);
+    (cc_arch != host_arch).then(|| prefix.to_string())
+}
+
 fn push_unique(flags: &mut Vec<String>, flag: String) {
     if !flags.contains(&flag) {
         flags.push(flag);
@@ -986,19 +1032,23 @@ pub(crate) fn plan_native_compile(
 
     let mut cc_args = vec!["-O3".to_string()];
 
-    if is_clang_driver(&cc) {
-        let clang_triple = explicit_triple.or_else(|| {
-            if requested_arch.is_some_and(|a| a != host) {
-                profile
-                    .and_then(|p| p.default_target_triple.as_deref())
-                    .or_else(|| requested_arch.and_then(default_triple_for_arch))
-            } else {
-                None
-            }
-        });
-        if let Some(triple) = clang_triple {
-            push_unique(&mut cc_args, format!("--target={triple}"));
-        }
+    let inferred_cross_triple = if requested_arch.is_some_and(|a| a != host) {
+        profile
+            .and_then(|p| p.default_target_triple.as_deref())
+            .or_else(|| requested_arch.and_then(default_triple_for_arch))
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let target_triple = explicit_triple
+        .map(str::to_string)
+        .or_else(|| target_triple_from_cc(&cc, host))
+        .or(inferred_cross_triple);
+
+    if is_clang_driver(&cc)
+        && let Some(triple) = target_triple.as_deref()
+    {
+        push_unique(&mut cc_args, format!("--target={triple}"));
     }
 
     let has_explicit_target = explicit_arch.is_some()
@@ -1103,6 +1153,7 @@ pub(crate) fn plan_native_compile(
         link_libs,
         ar,
         emit_format: options.emit_format,
+        target_triple,
     })
 }
 
@@ -2092,6 +2143,93 @@ mod tests {
                 .contains(&"-march=armv8-a+simd".to_string()),
             "scalar override must omit profile NEON flag: {:?}",
             plan_arm_scalar.cc_args
+        );
+    }
+
+    #[test]
+    fn test_plan_native_compile_resolves_target_triple() {
+        let host_plan = plan_native_compile(
+            &TargetConfig::default(),
+            &NativeCompileOptions::default(),
+            "x86_64",
+        )
+        .expect("host default plan");
+        assert_eq!(host_plan.target_triple, None);
+
+        let clang_aarch64 = plan_native_compile(
+            &TargetConfig::for_arch("aarch64-neon"),
+            &NativeCompileOptions {
+                arch: Some("aarch64-neon".to_string()),
+                cc: Some("clang".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("clang aarch64 plan");
+        assert_eq!(
+            clang_aarch64.target_triple.as_deref(),
+            Some("aarch64-unknown-linux-gnu")
+        );
+        assert!(
+            clang_aarch64
+                .cc_args
+                .contains(&"--target=aarch64-unknown-linux-gnu".to_string())
+        );
+
+        let gcc_prefixed = plan_native_compile(
+            &TargetConfig::default(),
+            &NativeCompileOptions {
+                cc: Some("/usr/bin/aarch64-linux-gnu-gcc".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("prefixed cross gcc plan");
+        assert_eq!(
+            gcc_prefixed.target_triple.as_deref(),
+            Some("aarch64-linux-gnu")
+        );
+
+        let explicit = plan_native_compile(
+            &TargetConfig::for_arch("aarch64-neon"),
+            &NativeCompileOptions {
+                arch: Some("aarch64-neon".to_string()),
+                target_triple: Some("aarch64-apple-darwin".to_string()),
+                cc: Some("clang".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("explicit triple plan");
+        assert_eq!(
+            explicit.target_triple.as_deref(),
+            Some("aarch64-apple-darwin")
+        );
+
+        let wrapper = plan_native_compile(
+            &TargetConfig::default(),
+            &NativeCompileOptions {
+                cc: Some("/tmp/my-wrapper-clang".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("hyphenated wrapper plan");
+        assert_eq!(wrapper.target_triple, None);
+
+        let musl_cross = plan_native_compile(
+            &TargetConfig::for_arch("aarch64-neon"),
+            &NativeCompileOptions {
+                arch: Some("aarch64-neon".to_string()),
+                cc: Some("aarch64-alpine-linux-musl-gcc".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("musl cross gcc plan");
+        assert_eq!(
+            musl_cross.target_triple.as_deref(),
+            Some("aarch64-alpine-linux-musl")
         );
     }
 }

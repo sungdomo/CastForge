@@ -472,7 +472,8 @@ pub enum Commands {
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
 
-        /// Maximum intra-op worker threads (must be >= 1; interpreter execution is single-threaded)
+        /// Unsupported on `run` (rejected up front); use `codegen -t lib --threads <N>` or
+        /// `bench --threads <N>` for multi-threaded execution
         #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
         threads: Option<usize>,
 
@@ -644,6 +645,10 @@ pub enum Commands {
         #[arg(long = "emit-format")]
         emit_format: Option<String>,
 
+        /// Skip emitting `<output>.castforge.json` runtime metadata sidecar for `-t lib`
+        #[arg(long = "no-sidecar")]
+        no_sidecar: bool,
+
         /// Fail before execution if any configured pass has tier `hint` or `simulation`
         #[arg(long = "strict-rewrites")]
         strict_rewrites: bool,
@@ -654,9 +659,9 @@ pub enum Commands {
         /// Input MLIR file path (reads from stdin if omitted or "-")
         input: Option<PathBuf>,
 
-        /// Native JIT target to benchmark: rust or c
-        #[arg(short = 't', long = "target", default_value = "rust")]
-        target: String,
+        /// Native JIT target to benchmark: rust, c, or wgsl (defaults to rust in JIT mode)
+        #[arg(short = 't', long = "target")]
+        target: Option<String>,
 
         /// Optional pass pipeline to run before codegen & benchmarking
         #[arg(short = 'p', long = "passes")]
