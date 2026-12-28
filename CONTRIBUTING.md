@@ -18,12 +18,13 @@ git config core.hooksPath .githooks
 You can also run the shared check script manually at any time:
 
 ```sh
-./scripts/check.sh --fast      # fmt, 100-col limit, zero .unwrap(), mod.rs, SHA pin, sh -n
-./scripts/check.sh --full      # all --fast + tests, Clippy, Rustdoc, fuzz, HTML/JS trace,
+./scripts/check.sh --fast      # root + fuzz fmt, 100-col limit, zero .unwrap(), mod.rs,
+                               # SHA pin, sh -n, and optional ruff
+./scripts/check.sh --full      # all --fast + tests, Clippy, Rustdoc, fuzz Clippy, HTML/JS trace,
                                # C99/FFI/Python SDK, and optional node, deny, pkg-config,
-                               # ruff/mypy, shellcheck/actionlint, naga
+                               # mypy, shellcheck/actionlint, naga
 ./scripts/check.sh --wgsl-only # emit and validate all four WGSL shaders (requires naga)
-./scripts/check.sh --full --strict  # fail if optional tools are missing
+./scripts/check.sh --full --strict  # fail if optional tools are missing (also works with --fast)
 # Run individual CI lanes locally:
 ./scripts/check.sh --rust-workspace --strict
 ./scripts/check.sh --no-default-features
@@ -81,8 +82,9 @@ Every pull request is validated against strict repository checks:
    adapter or Mesa Lavapipe on systems without a hardware GPU).
 10. **Fuzz Target Formatting & Clippy Checks**: `fuzz/Cargo.toml` (a standalone excluded workspace
     mirroring root `[workspace.lints]`) must pass
-    `cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check` and
-    `cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings`.
+    `cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check` (run in `--fast` and `--full`) and
+    `cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings` (run in
+    `--full` and `--fuzz-only`).
 11. **Showcase HTML Trace Freshness & Embedded JS Syntax**: Regenerating
     `examples/weight_surgery_trace.html` from `examples/weight_surgery.mlir` must match the tracked
     file with zero `diff -u` output, and its single embedded `<script>` block must pass
@@ -107,7 +109,9 @@ Every pull request is validated against strict repository checks:
     `python3 -m pip install ruff==0.17.6 mypy==2.4.1`, then run `ruff check bindings/python/`,
     `ruff format --check bindings/python/`, and
     `mypy --config-file bindings/python/pyproject.toml --strict bindings/python/` (enforced in the
-    CI `python-lint` job; runs in `--full` when installed, warns if missing unless `--strict`).
+    CI `python-lint` job; `ruff` runs in `--fast` and `--full` while `mypy` runs in `--full` when
+    installed, warning if missing unless `--strict` is set, and skipped in both modes via
+    `--skip-python`).
 16. **WGSL Shader Validation (`naga`)**: Install with
     `cargo install --locked --version =31.0.1 naga-cli`; all four emitted WGSL shaders must
     validate cleanly with `naga` (enforced in the CI `wgsl-validate` job via

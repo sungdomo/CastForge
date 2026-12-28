@@ -9,6 +9,7 @@ Usage: scripts/check.sh [--fast | --full | --rust-workspace | --no-default-featu
                         [--skip-python-tests] [--skip-workflow-shell] [--strict]
 
 Modes:
+<<<<<<< HEAD
   --fast                 Run formatting, 100-column line limit, zero-.unwrap(),
                          mod.rs hygiene, GitHub Actions SHA-pinning, and POSIX
                          shell syntax (sh -n) checks.
@@ -25,11 +26,26 @@ Modes:
                          (shared/static + pkg-config), and Python SDK checks.
   --wgsl-only            Emit and validate all four WGSL shaders with naga (fails
                          if naga is missing).
+=======
+  --fast         Run root and fuzz/ formatting, 100-column line limit,
+                 zero-.unwrap(), mod.rs hygiene, GitHub Actions SHA-pinning,
+                 POSIX shell syntax (sh -n), and optional Python ruff
+                 lint/format checks.
+  --full         Run all --fast checks plus workspace tests, Clippy, Rustdoc,
+                 fuzz target compile checks, showcase HTML trace freshness,
+                 embedded trace JS syntax check, C99 header lint, C FFI
+                 (shared/static + pkg-config)/Python SDK tests, and optional
+                 node, cargo-deny, pkg-config, mypy, shellcheck, actionlint,
+                 and naga WGSL validation (default).
+  --wgsl-only    Emit and validate all four WGSL shaders with naga (fails if
+                 naga is missing).
+>>>>>>> 156fe2c (Run fuzz formatting and ruff checks in fast mode)
 
 Options:
   --skip-deny            Skip the cargo-deny check (e.g., in CI).
   --skip-wgsl            Skip the naga WGSL shader validation check.
-  --skip-python          Skip Python ruff/mypy checks in --full mode.
+  --skip-python          Skip Python ruff (in --fast/--full) and mypy (in
+                         --full) checks.
   --skip-python-tests    Skip bindings/python/tests unittest discovery (e.g., when
                          verify_python_wheel.sh runs them immediately afterward).
   --skip-workflow-shell  Skip shellcheck and actionlint checks in --full mode.
@@ -164,6 +180,9 @@ run_fast_checks() {
   echo "==> Checking formatting (cargo fmt)"
   cargo fmt --all -- --check
 
+  echo "==> Checking fuzz target formatting"
+  cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+
   echo "==> Checking 100-column line length limit"
   awk_col_limit=$(cat <<'EOF'
     BEGIN { bad = 0 }
@@ -249,6 +268,22 @@ EOF
   for script in scripts/*.sh .githooks/*; do
     sh -n "$script"
   done
+
+  if [ "$skip_python" -eq 0 ]; then
+    if command -v ruff >/dev/null 2>&1; then
+      echo "==> Running ruff check"
+      ruff check bindings/python/
+      echo "==> Checking Python formatting (ruff)"
+      ruff format --check bindings/python/
+    elif [ "$strict" -eq 1 ]; then
+      echo "ERROR: ruff is not installed; Python lint and format checks are required." >&2
+      echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
+      exit 1
+    else
+      echo "WARNING: ruff is not installed; skipping Python lint and format checks." >&2
+      echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
+    fi
+  fi
 }
 
 run_no_default_features() {
@@ -338,8 +373,10 @@ EOF
 }
 
 run_fuzz_checks() {
-  echo "==> Checking fuzz target formatting"
-  cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+  if [ "$mode" != "full" ]; then
+    echo "==> Checking fuzz target formatting"
+    cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+  fi
 
   echo "==> Running Clippy on fuzz targets"
   cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
@@ -462,20 +499,6 @@ if [ "$skip_deny" -eq 0 ]; then
 fi
 
 if [ "$skip_python" -eq 0 ]; then
-  if command -v ruff >/dev/null 2>&1; then
-    echo "==> Running ruff check"
-    ruff check bindings/python/
-    echo "==> Checking Python formatting (ruff)"
-    ruff format --check bindings/python/
-  elif [ "$strict" -eq 1 ]; then
-    echo "ERROR: ruff is not installed; Python lint and format checks are required." >&2
-    echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
-    exit 1
-  else
-    echo "WARNING: ruff is not installed; skipping Python lint and format checks." >&2
-    echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
-  fi
-
   if command -v mypy >/dev/null 2>&1; then
     echo "==> Running mypy typecheck"
     mypy --config-file bindings/python/pyproject.toml --strict bindings/python/
