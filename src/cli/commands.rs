@@ -30,14 +30,14 @@ use crate::ir::viz::{
 };
 use crate::ir::{
     BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim,
-    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OnnxExportOptions, OpId, Payload,
-    PrintOptions, ResourceEmitPolicy, ResourcePrintReport, TensorType, collect_module_tensors,
-    detect_export_format, detect_import_format, export_gguf_file, export_gguf_file_with_target,
-    export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
-    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
-    is_mlir_bytecode, load_npy_f32_file, load_safetensors_f32_file, parse_mlir_bytecode,
-    print_mlir, print_mlir_with_report, verify_module_stablehlo_shapes, write_mlir_bytecode,
-    write_mlir_bytecode_with_report,
+    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions,
+    OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, TensorType,
+    collect_module_tensors, detect_export_format, detect_import_format, export_gguf_file,
+    export_gguf_file_with_target, export_onnx_binary_file_with_options, export_onnx_file,
+    format_shape_verify_errors, import_gguf_file, import_hf_model_dir_with_options,
+    import_onnx_file, import_safetensors_file, is_mlir_bytecode, load_npy_f32_file,
+    load_safetensors_f32_file, parse_mlir_bytecode, print_mlir, print_mlir_with_report,
+    verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
 use crate::passes::{
     ComposeFunctionsPass, CrashReproducerInstrumentation, CrashReproducerMode, ExternalCmdStatus,
@@ -113,7 +113,14 @@ pub fn run() -> Result<()> {
                 },
         } => {
             let show_stats = stats && !quiet;
-            validate_emit_bytecode_flags(emit_bytecode, generic, split_input_file.is_some())?;
+            let inferred_mlirbc = !emit_bytecode && output_path_is_mlirbc(output.as_ref());
+            let emit_bytecode = emit_bytecode || inferred_mlirbc;
+            validate_emit_bytecode_flags(
+                emit_bytecode,
+                inferred_mlirbc,
+                generic,
+                split_input_file.is_some(),
+            )?;
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
             if raw_inputs.is_some() && !input_files.is_empty() {
                 anyhow::bail!(
@@ -601,7 +608,14 @@ pub fn run() -> Result<()> {
                     output_split_marker,
                 },
         } => {
-            validate_emit_bytecode_flags(emit_bytecode, generic, split_input_file.is_some())?;
+            let inferred_mlirbc = !emit_bytecode && output_path_is_mlirbc(output.as_ref());
+            let emit_bytecode = emit_bytecode || inferred_mlirbc;
+            validate_emit_bytecode_flags(
+                emit_bytecode,
+                inferred_mlirbc,
+                generic,
+                split_input_file.is_some(),
+            )?;
             let raw_bytes = read_input_bytes(input.as_ref())?;
             let print_opts = PrintOptions {
                 generic_form: generic,
@@ -632,7 +646,7 @@ pub fn run() -> Result<()> {
                         verify_all_stablehlo_shapes(&module)?;
                     }
                     let (formatted, report) = print_mlir_with_report(&module, print_opts);
-                    warn_omitted_resources("parse", &report, false, false);
+                    warn_omitted_resources("parse", &report, false, false, false);
                     formatted_chunks.push(formatted);
                 }
                 let out_marker = output_split_marker.as_deref().unwrap_or("// -----");
@@ -1505,11 +1519,52 @@ pub fn run() -> Result<()> {
             format,
             passes,
             weights,
+            save_weights,
+            bytecode_version,
+            resources:
+                ResourceEmitArgs {
+                    emit_resources,
+                    max_inline_resource_bytes,
+                },
             external_data,
             external_data_threshold,
             external_data_location,
             gguf_quant,
         } => {
+            let fmt = match format {
+                Some(f) => f,
+                None => detect_export_format(&output)?.to_string(),
+            };
+            let normalized_fmt = fmt.trim().to_ascii_lowercase();
+            if !matches!(
+                normalized_fmt.as_str(),
+                "mlirbc"
+                    | "gguf"
+                    | "safetensors"
+                    | "st"
+                    | "onnx"
+                    | "onnx-bytes"
+                    | "onnx-json"
+                    | "onnx.json"
+                    | "json"
+            ) {
+                anyhow::bail!(
+                    "Unknown export format `{normalized_fmt}` \
+                     (expected: mlirbc, onnx, onnx-json, gguf, or safetensors)"
+                );
+            }
+            if gguf_quant.is_some() && normalized_fmt != "gguf" {
+                anyhow::bail!(
+                    "`--gguf-quant` is only supported when exporting to `gguf` format \
+                     (resolved format: `{normalized_fmt}`)"
+                );
+            }
+            if bytecode_version.is_some() && normalized_fmt != "mlirbc" {
+                anyhow::bail!(
+                    "`--bytecode-version` is only supported when exporting to `mlirbc` format \
+                     (resolved format: `{normalized_fmt}`)"
+                );
+            }
             let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
@@ -1517,20 +1572,26 @@ pub fn run() -> Result<()> {
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
-            let fmt = match format {
-                Some(f) => f,
-                None => detect_export_format(&output)?.to_string(),
-            };
-            let normalized_fmt = fmt.trim().to_ascii_lowercase();
-            if gguf_quant.is_some() && normalized_fmt != "gguf" {
-                anyhow::bail!(
-                    "`--gguf-quant` is only supported when exporting to `gguf` format \
-                     (resolved format: `{normalized_fmt}`)"
-                );
+            let saved_weights = save_weights.is_some();
+            if let Some(sw_path) = save_weights {
+                module
+                    .tensor_store
+                    .save_safetensors_file(&sw_path)
+                    .with_context(|| format!("Failed to save weights {}", sw_path.display()))?;
             }
             match normalized_fmt.as_str() {
                 "mlirbc" => {
-                    let bytes = write_mlir_bytecode(&module)?;
+                    let bc_opts = BytecodeWriteOptions {
+                        version: bytecode_version.unwrap_or(DEFAULT_BYTECODE_VERSION),
+                        emit_resources: effective_resource_policy(
+                            emit_resources.into(),
+                            saved_weights,
+                        ),
+                        max_inline_resource_bytes,
+                        ..BytecodeWriteOptions::default()
+                    };
+                    let (bytes, report) = write_mlir_bytecode_with_report(&module, bc_opts)?;
+                    warn_omitted_resources("export", &report, saved_weights, true, true);
                     atomic_write_bytes(&output, &bytes)?;
                 }
                 "gguf" => match gguf_quant {
@@ -2394,10 +2455,12 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     }
 
     let (atol_val, rtol_val) = resolve_tolerances(Some(tolerance), atol, rtol)?;
+    let inferred_mlirbc = !emit_bytecode && output_path_is_mlirbc(output_path.as_ref());
+    let emit_bytecode = emit_bytecode || inferred_mlirbc;
     if bytecode_version.is_some() && !emit_bytecode {
-        anyhow::bail!("--bytecode-version requires --emit-bytecode");
+        anyhow::bail!("--bytecode-version requires --emit-bytecode or an `.mlirbc` output path");
     }
-    validate_emit_bytecode_flags(emit_bytecode, generic, false)?;
+    validate_emit_bytecode_flags(emit_bytecode, inferred_mlirbc, generic, false)?;
     if raw_inputs.is_some() && !input_files.is_empty() {
         anyhow::bail!("Conflicting flags: specify either --inputs or --input-file, not both");
     }
@@ -3730,11 +3793,11 @@ fn execute_opt_module(
             ..BytecodeWriteOptions::default()
         };
         let (bytes, report) = write_mlir_bytecode_with_report(module, bc_opts)?;
-        warn_omitted_resources("opt", &report, cfg.save_weights.is_some(), true);
+        warn_omitted_resources("opt", &report, cfg.save_weights.is_some(), true, true);
         Ok(OptOutput::Bytes(bytes))
     } else {
         let (formatted, report) = print_mlir_with_report(module, cfg.print_opts);
-        warn_omitted_resources("opt", &report, cfg.save_weights.is_some(), true);
+        warn_omitted_resources("opt", &report, cfg.save_weights.is_some(), true, false);
         Ok(OptOutput::Text(formatted))
     }
 }
@@ -3750,14 +3813,15 @@ fn effective_resource_policy(
     }
 }
 
-fn warn_omitted_resources(
+fn format_omitted_resources_warning(
     cmd_label: &str,
     report: &ResourcePrintReport,
     saved_weights: bool,
     supports_save_weights: bool,
-) {
+    is_bytecode: bool,
+) -> Option<String> {
     if saved_weights || report.omitted.is_empty() {
-        return;
+        return None;
     }
     let count = report.omitted.len();
     let total_bytes = report.omitted_bytes();
@@ -3772,18 +3836,82 @@ fn warn_omitted_resources(
     } else {
         String::new()
     };
-    let remediation = if supports_save_weights {
-        "Pass `--save-weights <path>` to export weights to `.safetensors`, or \
-         `--emit-resources=always` / `--max-inline-resource-bytes <bytes>` to inline them."
+    let output_format = if is_bytecode {
+        "MLIR bytecode"
     } else {
-        "Pass `--emit-resources=always` or increase `--max-inline-resource-bytes <bytes>` \
-         to inline eligible weights."
+        "printed MLIR"
     };
-    eprintln!(
+    let has_inlineable = report.omitted.iter().any(|entry| {
+        matches!(
+            entry.reason,
+            OmittedResourceReason::ExceedsByteCap | OmittedResourceReason::PolicyNever
+        )
+    });
+    let has_external_or_quantized = report.omitted.iter().any(|entry| {
+        matches!(
+            entry.reason,
+            OmittedResourceReason::ExternalFile | OmittedResourceReason::QuantizedBlocks
+        )
+    });
+    let remediation = match (
+        has_inlineable,
+        has_external_or_quantized,
+        supports_save_weights,
+    ) {
+        (true, false, true) => {
+            "Pass `--save-weights <path>` to export weights to `.safetensors`, or \
+             `--emit-resources=always` / `--max-inline-resource-bytes <bytes>` to inline them."
+        }
+        (true, false, false) => {
+            "Pass `--emit-resources=always` or increase `--max-inline-resource-bytes <bytes>` \
+             to inline eligible weights."
+        }
+        (false, true, true) => {
+            "External-file and quantized-block weights stay out-of-line; keep the source weight \
+             file alongside the output or pass `--save-weights <path>` to export a companion \
+             `.safetensors` file."
+        }
+        (false, true, false) => {
+            "External-file and quantized-block weights stay out-of-line; keep the source weight \
+             file alongside the output."
+        }
+        (true, true, true) => {
+            "Pass `--save-weights <path>` to export weights to `.safetensors` (or keep the \
+             source weight file for external/quantized tensors), or pass `--emit-resources=always` \
+             / `--max-inline-resource-bytes <bytes>` to inline eligible in-memory weights."
+        }
+        (true, true, false) => {
+            "Keep the source weight file for external/quantized tensors, and pass \
+             `--emit-resources=always` or increase `--max-inline-resource-bytes <bytes>` to \
+             inline eligible in-memory weights."
+        }
+        (false, false, _) => {
+            "Symbolic weight tensors have no concrete payload to serialize inline."
+        }
+    };
+    Some(format!(
         "[castforge:{cmd_label}] warning: omitted {count} referenced weight resource(s) \
-         ({total_bytes} bytes) from printed MLIR [{}{suffix}]. {remediation}",
+         ({total_bytes} bytes) from {output_format} [{}{suffix}]. {remediation}",
         preview.join(", ")
-    );
+    ))
+}
+
+fn warn_omitted_resources(
+    cmd_label: &str,
+    report: &ResourcePrintReport,
+    saved_weights: bool,
+    supports_save_weights: bool,
+    is_bytecode: bool,
+) {
+    if let Some(msg) = format_omitted_resources_warning(
+        cmd_label,
+        report,
+        saved_weights,
+        supports_save_weights,
+        is_bytecode,
+    ) {
+        eprintln!("{msg}");
+    }
 }
 
 struct RunExecConfig<'a> {
@@ -4002,15 +4130,32 @@ fn verify_all_stablehlo_shapes(module: &Module) -> Result<()> {
     Ok(())
 }
 
+fn output_path_is_mlirbc(output: Option<&PathBuf>) -> bool {
+    output.is_some_and(|p| {
+        p.to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".mlirbc")
+    })
+}
+
 fn validate_emit_bytecode_flags(
     emit_bytecode: bool,
+    inferred_from_output: bool,
     generic: bool,
     split_input_file: bool,
 ) -> Result<()> {
     if emit_bytecode && generic {
+        if inferred_from_output {
+            anyhow::bail!("`.mlirbc` binary bytecode output cannot be combined with --generic");
+        }
         anyhow::bail!("--emit-bytecode cannot be combined with --generic");
     }
     if emit_bytecode && split_input_file {
+        if inferred_from_output {
+            anyhow::bail!(
+                "`.mlirbc` binary bytecode output is not supported with --split-input-file"
+            );
+        }
         anyhow::bail!("--emit-bytecode is not supported with --split-input-file");
     }
     Ok(())
@@ -4027,6 +4172,7 @@ fn emit_module_output(
     saved_weights: bool,
     suggest_save_weights: bool,
 ) -> Result<()> {
+    let emit_bytecode = emit_bytecode || output_path_is_mlirbc(output);
     if emit_bytecode {
         let bc_opts = BytecodeWriteOptions {
             version: bytecode_version.unwrap_or(DEFAULT_BYTECODE_VERSION),
@@ -4035,11 +4181,17 @@ fn emit_module_output(
             ..BytecodeWriteOptions::default()
         };
         let (bytes, report) = write_mlir_bytecode_with_report(module, bc_opts)?;
-        warn_omitted_resources(cmd_name, &report, saved_weights, suggest_save_weights);
+        warn_omitted_resources(cmd_name, &report, saved_weights, suggest_save_weights, true);
         write_bytecode_output(output, &bytes)
     } else {
         let (formatted, report) = print_mlir_with_report(module, print_opts);
-        warn_omitted_resources(cmd_name, &report, saved_weights, suggest_save_weights);
+        warn_omitted_resources(
+            cmd_name,
+            &report,
+            saved_weights,
+            suggest_save_weights,
+            false,
+        );
         write_text_output(output, &formatted)
     }
 }
@@ -4609,5 +4761,135 @@ mod tests {
                 "unexpected CLI error: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn test_format_omitted_resources_warning_reason_and_format_aware() {
+        use super::format_omitted_resources_warning;
+        use crate::ir::{OmittedResource, OmittedResourceReason, ResourcePrintReport};
+
+        let make_report = |reasons: &[OmittedResourceReason]| ResourcePrintReport {
+            emitted_count: 0,
+            emitted_bytes: 0,
+            omitted: reasons
+                .iter()
+                .enumerate()
+                .map(|(i, &reason)| OmittedResource {
+                    key: format!("w{i}"),
+                    byte_len: 1024,
+                    reason,
+                })
+                .collect(),
+        };
+
+        // Saved weights or empty report suppresses warnings.
+        let ext_report = make_report(&[OmittedResourceReason::ExternalFile]);
+        assert!(
+            format_omitted_resources_warning("export", &ext_report, true, true, true).is_none()
+        );
+        let empty = make_report(&[]);
+        assert!(format_omitted_resources_warning("export", &empty, false, true, true).is_none());
+
+        // ExternalFile in MLIR bytecode: names MLIR bytecode and external-file,
+        // without suggesting --emit-resources=always.
+        let ext_msg = format_omitted_resources_warning("export", &ext_report, false, true, true)
+            .expect("external warning");
+        assert!(ext_msg.contains("from MLIR bytecode"), "{ext_msg}");
+        assert!(ext_msg.contains("external-file"), "{ext_msg}");
+        assert!(ext_msg.contains("--save-weights"), "{ext_msg}");
+        assert!(ext_msg.contains("keep the source weight file"), "{ext_msg}");
+        assert!(!ext_msg.contains("--emit-resources=always"), "{ext_msg}");
+        assert!(
+            !ext_msg.contains("--max-inline-resource-bytes"),
+            "{ext_msg}"
+        );
+
+        // QuantizedBlocks without save_weights support: omits inline and save-weights flags.
+        let q_report = make_report(&[OmittedResourceReason::QuantizedBlocks]);
+        let q_msg = format_omitted_resources_warning("parse", &q_report, false, false, false)
+            .expect("quantized warning");
+        assert!(q_msg.contains("from printed MLIR"), "{q_msg}");
+        assert!(q_msg.contains("quantized-blocks"), "{q_msg}");
+        assert!(q_msg.contains("keep the source weight file"), "{q_msg}");
+        assert!(!q_msg.contains("--emit-resources=always"), "{q_msg}");
+        assert!(!q_msg.contains("--save-weights"), "{q_msg}");
+
+        // Symbolic only: no --emit-resources=always.
+        let sym_report = make_report(&[OmittedResourceReason::Symbolic]);
+        let sym_msg = format_omitted_resources_warning("opt", &sym_report, false, true, true)
+            .expect("symbolic warning");
+        assert!(sym_msg.contains("from MLIR bytecode"), "{sym_msg}");
+        assert!(sym_msg.contains("symbolic"), "{sym_msg}");
+        assert!(!sym_msg.contains("--emit-resources=always"), "{sym_msg}");
+
+        // ExceedsByteCap: suggests --emit-resources=always and --max-inline-resource-bytes.
+        let cap_report = make_report(&[OmittedResourceReason::ExceedsByteCap]);
+        let cap_msg = format_omitted_resources_warning("export", &cap_report, false, true, true)
+            .expect("cap warning");
+        assert!(cap_msg.contains("from MLIR bytecode"), "{cap_msg}");
+        assert!(cap_msg.contains("over-byte-cap"), "{cap_msg}");
+        assert!(cap_msg.contains("--emit-resources=always"), "{cap_msg}");
+        assert!(cap_msg.contains("--max-inline-resource-bytes"), "{cap_msg}");
+        assert!(cap_msg.contains("--save-weights"), "{cap_msg}");
+
+        // Mixed ExternalFile + PolicyNever: advises both out-of-line handling and inline flags.
+        let mixed_report = make_report(&[
+            OmittedResourceReason::ExternalFile,
+            OmittedResourceReason::PolicyNever,
+        ]);
+        let mixed_msg =
+            format_omitted_resources_warning("import", &mixed_report, false, true, false)
+                .expect("mixed warning");
+        assert!(mixed_msg.contains("from printed MLIR"), "{mixed_msg}");
+        assert!(mixed_msg.contains("--save-weights"), "{mixed_msg}");
+        assert!(mixed_msg.contains("--emit-resources=always"), "{mixed_msg}");
+        assert!(mixed_msg.contains("external/quantized"), "{mixed_msg}");
+    }
+
+    #[test]
+    fn test_export_cli_mlirbc_flags_and_extension_inference_helper() {
+        use super::output_path_is_mlirbc;
+        use crate::cli::Commands;
+        use crate::cli::args::{EmitResourcesArg, ResourceEmitArgs};
+        use clap::Parser;
+
+        let parsed = Cli::try_parse_from([
+            "castforge",
+            "export",
+            "model.mlir",
+            "-o",
+            "out.mlirbc",
+            "--emit-resources=always",
+            "--max-inline-resource-bytes",
+            "65536",
+            "--bytecode-version",
+            "4",
+            "--save-weights",
+            "weights.safetensors",
+        ])
+        .expect("export mlirbc flags parse");
+        match parsed.command {
+            Commands::Export {
+                save_weights,
+                bytecode_version,
+                resources:
+                    ResourceEmitArgs {
+                        emit_resources,
+                        max_inline_resource_bytes,
+                    },
+                ..
+            } => {
+                assert_eq!(save_weights, Some(PathBuf::from("weights.safetensors")));
+                assert_eq!(bytecode_version, Some(4));
+                assert_eq!(emit_resources, EmitResourcesArg::Always);
+                assert_eq!(max_inline_resource_bytes, 65536);
+            }
+            _ => panic!("expected Export"),
+        }
+
+        assert!(output_path_is_mlirbc(Some(&PathBuf::from("out.mlirbc"))));
+        assert!(output_path_is_mlirbc(Some(&PathBuf::from("OUT.MLIRBC"))));
+        assert!(!output_path_is_mlirbc(Some(&PathBuf::from("out.mlir"))));
+        assert!(!output_path_is_mlirbc(None));
     }
 }

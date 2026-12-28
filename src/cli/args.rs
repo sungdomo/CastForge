@@ -995,6 +995,17 @@ pub enum Commands {
         #[arg(short = 'w', long = "weights")]
         weights: Option<PathBuf>,
 
+        /// Optional output `.safetensors` file to save TensorStore weights
+        #[arg(long = "save-weights")]
+        save_weights: Option<PathBuf>,
+
+        /// Target MLIR bytecode format version (0..=6, default: 6; applies to `mlirbc` export)
+        #[arg(long = "bytecode-version", value_parser = parse_bytecode_version_arg)]
+        bytecode_version: Option<u64>,
+
+        #[command(flatten)]
+        resources: ResourceEmitArgs,
+
         /// ONNX external-data sidecar mode: auto, always, or never
         /// (bare `--external-data` selects `always`)
         #[arg(
