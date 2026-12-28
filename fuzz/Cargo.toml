@@ -37,10 +37,13 @@ unsafe_op_in_unsafe_fn = "warn"
 unused_qualifications = "warn"
 
 [lints.clippy]
+as_ptr_cast_mut = "warn"
 borrow_as_ptr = "warn"
 dbg_macro = "warn"
 if_then_some_else_none = "warn"
 manual_let_else = "warn"
+ptr_as_ptr = "warn"
+ptr_cast_constness = "warn"
 redundant_clone = "warn"
 todo = "warn"
 unimplemented = "warn"
