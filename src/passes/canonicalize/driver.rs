@@ -6,7 +6,8 @@ use crate::passes::{
     CsePass, DeadCodeEliminationPass, FoldViewsPass, Pass, PassResult, SimplifyAlgebraicPass,
 };
 use anyhow::Result;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// Composite Canonicalize & Topological Scheduling Pass (`canonicalize`).
 ///
@@ -289,16 +290,44 @@ fn schedule_min_memory(module: &Module, orig_ops: &[OpId]) -> Vec<OpId> {
         }
     }
 
-    let mut in_degree: HashMap<OpId, usize> = HashMap::new();
-    let mut users: HashMap<OpId, Vec<OpId>> = HashMap::new();
-    let mut remaining_uses: HashMap<ValueId, usize> = HashMap::new();
+    let n = non_term_ops.len();
+    let orig_pos: HashMap<OpId, usize> = non_term_ops
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, i))
+        .collect();
 
-    for &op_id in &non_term_ops {
-        in_degree.insert(op_id, 0);
-        if module.ops.contains_key(op_id) {
-            let mut preds: HashSet<OpId> = HashSet::new();
-            for v in collect_op_operands(module, op_id) {
+    let mut in_degree: Vec<usize> = vec![0; n];
+    let mut users: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut op_operands: Vec<Vec<ValueId>> = vec![Vec::new(); n];
+    let mut const_rank: Vec<i32> = vec![1; n];
+    let mut alloc_bytes: Vec<i64> = vec![0; n];
+    let mut remaining_uses: HashMap<ValueId, usize> = HashMap::new();
+    let mut value_consumers: HashMap<ValueId, Vec<usize>> = HashMap::new();
+    let mut val_bytes_map: HashMap<ValueId, i64> = HashMap::new();
+    let mut preds: HashSet<OpId> = HashSet::new();
+
+    for (idx, &op_id) in non_term_ops.iter().enumerate() {
+        if let Some(op) = module.ops.get(op_id) {
+            let is_const = op.is_op("stablehlo", "constant");
+            const_rank[idx] = i32::from(!is_const);
+            alloc_bytes[idx] = if is_const {
+                0
+            } else {
+                op.results.iter().map(|&r| val_bytes(module, r)).sum()
+            };
+
+            let operands = collect_op_operands(module, op_id);
+            preds.clear();
+            for &v in &operands {
                 *remaining_uses.entry(v).or_insert(0) += 1;
+                val_bytes_map
+                    .entry(v)
+                    .or_insert_with(|| val_bytes(module, v));
+                let consumers = value_consumers.entry(v).or_default();
+                if consumers.last() != Some(&idx) {
+                    consumers.push(idx);
+                }
                 if let ValueDef::OpResult { op: prod_op, .. } = module.values[v].def
                     && block_op_set.contains(&prod_op)
                     && prod_op != op_id
@@ -306,11 +335,12 @@ fn schedule_min_memory(module: &Module, orig_ops: &[OpId]) -> Vec<OpId> {
                     preds.insert(prod_op);
                 }
             }
-            if let Some(deg) = in_degree.get_mut(&op_id) {
-                *deg = preds.len();
-            }
-            for p in preds {
-                users.entry(p).or_default().push(op_id);
+            op_operands[idx] = operands;
+            in_degree[idx] = preds.len();
+            for &p in &preds {
+                if let Some(&p_idx) = orig_pos.get(&p) {
+                    users[p_idx].push(idx);
+                }
             }
         }
     }
@@ -320,64 +350,81 @@ fn schedule_min_memory(module: &Module, orig_ops: &[OpId]) -> Vec<OpId> {
         }
     }
 
-    let orig_pos: HashMap<OpId, usize> = non_term_ops
-        .iter()
-        .enumerate()
-        .map(|(i, &id)| (id, i))
-        .collect();
-    let mut ready: Vec<OpId> = non_term_ops
-        .iter()
-        .copied()
-        .filter(|id| in_degree.get(id).copied().unwrap_or(0) == 0)
-        .collect();
+    let mut current_net_delta: Vec<i64> = vec![0; n];
+    let mut is_ready: Vec<bool> = vec![false; n];
+    let mut ready_heap: BinaryHeap<Reverse<(i32, i64, usize)>> = BinaryHeap::new();
+
+    for idx in 0..n {
+        if in_degree[idx] == 0 {
+            let freed_bytes: i64 = op_operands[idx]
+                .iter()
+                .filter(|v| remaining_uses.get(v).copied().unwrap_or(0) == 1)
+                .map(|v| val_bytes_map.get(v).copied().unwrap_or(4))
+                .sum();
+            let net_delta = alloc_bytes[idx] - freed_bytes;
+            current_net_delta[idx] = net_delta;
+            is_ready[idx] = true;
+            ready_heap.push(Reverse((const_rank[idx], net_delta, idx)));
+        }
+    }
+
     let mut scheduled: Vec<OpId> = Vec::with_capacity(orig_ops.len());
+    let mut is_scheduled: Vec<bool> = vec![false; n];
+    let mut newly_last_use: Vec<ValueId> = Vec::new();
 
-    while !ready.is_empty() {
-        ready.sort_by_key(|&op_id| {
-            let op = &module.ops[op_id];
-            let is_const = op.is_op("stablehlo", "constant");
-            let alloc_bytes: i64 = if is_const {
-                0
-            } else {
-                op.results.iter().map(|&r| val_bytes(module, r)).sum()
-            };
-            let mut freed_bytes: i64 = 0;
-            for v in collect_op_operands(module, op_id) {
-                if remaining_uses.get(&v).copied().unwrap_or(0) == 1 {
-                    freed_bytes += val_bytes(module, v);
-                }
-            }
-            let net_delta = alloc_bytes - freed_bytes;
-            let const_rank = i32::from(!is_const);
-            (
-                const_rank,
-                net_delta,
-                orig_pos.get(&op_id).copied().unwrap_or(0),
-            )
-        });
+    while let Some(Reverse((_, net_delta, idx))) = ready_heap.pop() {
+        if !is_ready[idx] || current_net_delta[idx] != net_delta {
+            continue;
+        }
+        is_ready[idx] = false;
+        is_scheduled[idx] = true;
+        scheduled.push(non_term_ops[idx]);
 
-        let chosen = ready.remove(0);
-        scheduled.push(chosen);
-
-        for v in collect_op_operands(module, chosen) {
+        newly_last_use.clear();
+        for &v in &op_operands[idx] {
             if let Some(cnt) = remaining_uses.get_mut(&v) {
                 *cnt = cnt.saturating_sub(1);
+                if *cnt == 1 {
+                    newly_last_use.push(v);
+                }
             }
         }
-        if let Some(succs) = users.get(&chosen) {
-            for &succ in succs {
-                if let Some(deg) = in_degree.get_mut(&succ) {
-                    *deg = deg.saturating_sub(1);
-                    if *deg == 0 {
-                        ready.push(succ);
+        for &v in &newly_last_use {
+            if remaining_uses.get(&v).copied().unwrap_or(0) == 1
+                && let Some(consumers) = value_consumers.get(&v)
+            {
+                let vb = val_bytes_map.get(&v).copied().unwrap_or(4);
+                for &consumer_idx in consumers {
+                    if is_ready[consumer_idx] {
+                        current_net_delta[consumer_idx] -= vb;
+                        ready_heap.push(Reverse((
+                            const_rank[consumer_idx],
+                            current_net_delta[consumer_idx],
+                            consumer_idx,
+                        )));
                     }
                 }
             }
         }
+
+        for &succ_idx in &users[idx] {
+            in_degree[succ_idx] = in_degree[succ_idx].saturating_sub(1);
+            if in_degree[succ_idx] == 0 {
+                let freed_bytes: i64 = op_operands[succ_idx]
+                    .iter()
+                    .filter(|v| remaining_uses.get(v).copied().unwrap_or(0) == 1)
+                    .map(|v| val_bytes_map.get(v).copied().unwrap_or(4))
+                    .sum();
+                let succ_net_delta = alloc_bytes[succ_idx] - freed_bytes;
+                current_net_delta[succ_idx] = succ_net_delta;
+                is_ready[succ_idx] = true;
+                ready_heap.push(Reverse((const_rank[succ_idx], succ_net_delta, succ_idx)));
+            }
+        }
     }
 
-    for &op_id in &non_term_ops {
-        if !scheduled.contains(&op_id) {
+    for (idx, &op_id) in non_term_ops.iter().enumerate() {
+        if !is_scheduled[idx] {
             scheduled.push(op_id);
         }
     }
