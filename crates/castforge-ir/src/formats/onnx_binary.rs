@@ -3,7 +3,8 @@
 
 use super::onnx_proto::{
     OnnxDim, OnnxGraphProto, OnnxNodeProto, OnnxTensorProto, OnnxValueInfoProto,
-    decode_model_proto, decode_tensor_entry_with_base_dir, onnx_dtype_to_ir, validate_static_dims,
+    decode_model_proto, decode_tensor_entry_with_base_dir, onnx_dtype_to_ir, unpack_4bit_nibbles,
+    validate_static_dims,
 };
 use super::sanitize_name;
 use crate::{DType, Dim, Module, TensorBacking, TensorEntry, TensorStore, TensorType, parse_mlir};
@@ -39,6 +40,15 @@ pub(crate) fn import_onnx_proto_bytes_with_base_dir(
     lower_onnx_graph(&graph, canonical_base)
 }
 
+struct ScopeFrame {
+    types: HashMap<String, TensorType>,
+    hint_types: HashMap<String, TensorType>,
+    ssa_names: HashMap<String, String>,
+    local_bindings: HashSet<String>,
+    const_ints: HashMap<String, Vec<i64>>,
+    const_floats: HashMap<String, Vec<f64>>,
+}
+
 struct LowerCtx {
     mlir: String,
     store: TensorStore,
@@ -46,9 +56,11 @@ struct LowerCtx {
     types: HashMap<String, TensorType>,
     hint_types: HashMap<String, TensorType>,
     ssa_names: HashMap<String, String>,
+    local_bindings: HashSet<String>,
     used_ssa: HashSet<String>,
     const_ints: HashMap<String, Vec<i64>>,
     const_floats: HashMap<String, Vec<f64>>,
+    parent_scopes: Vec<ScopeFrame>,
     tmp_counter: usize,
 }
 
@@ -61,11 +73,44 @@ impl LowerCtx {
             types: HashMap::new(),
             hint_types: HashMap::new(),
             ssa_names: HashMap::new(),
+            local_bindings: HashSet::new(),
             used_ssa: HashSet::new(),
             const_ints: HashMap::new(),
             const_floats: HashMap::new(),
+            parent_scopes: Vec::new(),
             tmp_counter: 0,
         }
+    }
+
+    fn push_scope(&mut self) {
+        let frame = ScopeFrame {
+            types: self.types.clone(),
+            hint_types: std::mem::take(&mut self.hint_types),
+            ssa_names: self.ssa_names.clone(),
+            local_bindings: std::mem::take(&mut self.local_bindings),
+            const_ints: self.const_ints.clone(),
+            const_floats: self.const_floats.clone(),
+        };
+        self.parent_scopes.push(frame);
+    }
+
+    fn pop_scope(&mut self) {
+        if let Some(frame) = self.parent_scopes.pop() {
+            self.types = frame.types;
+            self.hint_types = frame.hint_types;
+            self.ssa_names = frame.ssa_names;
+            self.local_bindings = frame.local_bindings;
+            self.const_ints = frame.const_ints;
+            self.const_floats = frame.const_floats;
+        }
+    }
+
+    fn take_buffer(&mut self) -> String {
+        std::mem::take(&mut self.mlir)
+    }
+
+    fn restore_buffer(&mut self, prev: String) -> String {
+        std::mem::replace(&mut self.mlir, prev)
     }
 
     fn fresh_tmp(&mut self, prefix: &str) -> String {
@@ -79,7 +124,9 @@ impl LowerCtx {
     }
 
     fn bind_ssa(&mut self, orig: &str) -> String {
-        if let Some(existing) = self.ssa_names.get(orig) {
+        if self.local_bindings.contains(orig)
+            && let Some(existing) = self.ssa_names.get(orig)
+        {
             return existing.clone();
         }
         let mut base = sanitize_name(orig);
@@ -98,7 +145,13 @@ impl LowerCtx {
             suffix += 1;
         }
         self.ssa_names.insert(orig.to_string(), cand.clone());
+        self.local_bindings.insert(orig.to_string());
         cand
+    }
+
+    fn bind_existing_ssa(&mut self, orig: &str, ssa: String) {
+        self.ssa_names.insert(orig.to_string(), ssa);
+        self.local_bindings.insert(orig.to_string());
     }
 
     fn ssa_of(&self, orig: &str) -> Result<String> {
@@ -407,6 +460,13 @@ fn attr_tensor<'a>(node: &'a OnnxNodeProto, name: &str) -> Option<&'a OnnxTensor
         .and_then(|a| a.t.as_ref())
 }
 
+fn attr_graph<'a>(node: &'a OnnxNodeProto, name: &str) -> Option<&'a OnnxGraphProto> {
+    node.attribute
+        .iter()
+        .find(|a| a.name == name)
+        .and_then(|a| a.g.as_deref())
+}
+
 fn lower_onnx_graph(graph: &OnnxGraphProto, base_dir: Option<PathBuf>) -> Result<Module> {
     let mut ctx = LowerCtx::new(base_dir);
     let mod_name = {
@@ -531,6 +591,17 @@ fn lower_node(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
         "Erf" => lower_erf(ctx, node, idx),
         "Range" => lower_range(ctx, node, idx),
         "MatMul" | "Gemm" => lower_matmul_or_gemm(ctx, node, idx),
+        "QLinearMatMul" => lower_qlinear_matmul(ctx, node, idx),
+        "MatMulInteger" => lower_matmul_integer(ctx, node, idx),
+        "MatMulNBits" => lower_matmul_nbits(ctx, node, idx),
+        "QLinearConv" => lower_qlinear_conv(ctx, node, idx),
+        "ConvInteger" => lower_conv_integer(ctx, node, idx),
+        "If" => lower_if(ctx, node, idx),
+        "Loop" => lower_loop(ctx, node, idx),
+        "Scan" => lower_scan(ctx, node, idx),
+        "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" => {
+            lower_compare(ctx, node, idx)
+        }
         "Add" | "Sub" | "Mul" | "Div" | "Max" | "Min" | "Pow" => lower_binary(ctx, node, idx),
         "Relu" => lower_relu(ctx, node, idx),
         "Tanh" | "Exp" | "Log" | "Sqrt" | "Rsqrt" | "Sigmoid" | "Sin" | "Cos" | "Abs" | "Neg" => {
@@ -1167,6 +1238,147 @@ fn lower_batch_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Res
     Ok(())
 }
 
+fn quant_clamp_bounds(out_dtype: &DType, onnx_code: Option<i64>, idx: usize) -> Result<(f64, f64)> {
+    match out_dtype {
+        DType::I4 => Ok((-8.0, 7.0)),
+        DType::U8 => {
+            if onnx_code == Some(21) {
+                Ok((0.0, 15.0))
+            } else {
+                Ok((0.0, 255.0))
+            }
+        }
+        DType::I8 => Ok((-128.0, 127.0)),
+        DType::U16 => Ok((0.0, 65535.0)),
+        DType::I16 => Ok((-32768.0, 32767.0)),
+        other => bail!("ONNX QuantizeLinear node {idx} unsupported output dtype {other}"),
+    }
+}
+
+fn validate_blocked_quant_shape(
+    param_shape: &[Dim],
+    x_shape: &[Dim],
+    axis: usize,
+    block_size: i64,
+    param_name: &str,
+    op_name: &str,
+    idx: usize,
+) -> Result<(i64, i64)> {
+    if param_shape.len() != x_shape.len() {
+        bail!(
+            "ONNX {op_name} node {idx} blocked `{param_name}` rank {} does not match input rank {}",
+            param_shape.len(),
+            x_shape.len()
+        );
+    }
+    let axis_dim = match x_shape.get(axis) {
+        Some(Dim::Static(d)) if *d > 0 => *d,
+        other => bail!(
+            "ONNX {op_name} node {idx} blocked quantization requires positive static axis {axis} \
+             dimension, got {other:?}"
+        ),
+    };
+    let n_blocks = (axis_dim as u64).div_ceil(block_size as u64) as i64;
+    for (i, (pd, xd)) in param_shape.iter().zip(x_shape.iter()).enumerate() {
+        if i == axis {
+            if *pd != Dim::Static(n_blocks) {
+                bail!(
+                    "ONNX {op_name} node {idx} blocked `{param_name}` axis {axis} dim {pd:?} \
+                     does not match expected blocks {n_blocks} (axis_dim={axis_dim}, \
+                     block_size={block_size})"
+                );
+            }
+        } else if pd != xd {
+            bail!(
+                "ONNX {op_name} node {idx} blocked `{param_name}` dim {i} ({pd:?}) does not match \
+                 input dim ({xd:?})"
+            );
+        }
+    }
+    Ok((axis_dim, n_blocks))
+}
+
+fn emit_broadcast_blocked(
+    ctx: &mut LowerCtx,
+    src_ssa: &str,
+    src_ty: &TensorType,
+    blocked_shape: &[Dim],
+    axis: usize,
+) -> Result<String> {
+    let rank = src_ty.shape.len();
+    let dims: Vec<String> = (0..rank)
+        .map(|i| if i <= axis { i } else { i + 1 }.to_string())
+        .collect();
+    let target_ty = TensorType::new(blocked_shape.to_vec(), src_ty.dtype.clone());
+    let tmp = ctx.fresh_tmp("bc_blk");
+    writeln!(
+        ctx.mlir,
+        "    %{tmp} = stablehlo.broadcast_in_dim %{src_ssa}, dims = [{}] \
+         : ({src_ty}) -> {target_ty}",
+        dims.join(", ")
+    )?;
+    Ok(tmp)
+}
+
+fn emit_pad_for_blocks(
+    ctx: &mut LowerCtx,
+    x_ssa: &str,
+    x_ty: &TensorType,
+    axis: usize,
+    pad_len: i64,
+) -> Result<(String, TensorType)> {
+    if pad_len == 0 {
+        return Ok((x_ssa.to_string(), x_ty.clone()));
+    }
+    let rank = x_ty.shape.len();
+    let low = vec![0i64; rank];
+    let mut high = vec![0i64; rank];
+    high[axis] = pad_len;
+    let inter = vec![0i64; rank];
+    let zero = ctx.emit_scalar_const(0.0, &x_ty.dtype, &[])?;
+    let scalar_ty = TensorType::new(Vec::new(), x_ty.dtype.clone());
+    let mut padded_shape = x_ty.shape.clone();
+    if let Dim::Static(d) = padded_shape[axis] {
+        padded_shape[axis] = Dim::Static(d + pad_len);
+    }
+    let padded_ty = TensorType::new(padded_shape, x_ty.dtype.clone());
+    let padded = ctx.fresh_tmp("blk_pad");
+    writeln!(
+        ctx.mlir,
+        "    %{padded} = stablehlo.pad %{x_ssa}, %{zero} \
+         {{edge_padding_low = [{}], edge_padding_high = [{}], interior_padding = [{}]}} \
+         : ({x_ty}, {scalar_ty}) -> {padded_ty}",
+        fmt_i64_list(&low),
+        fmt_i64_list(&high),
+        fmt_i64_list(&inter),
+    )?;
+    Ok((padded, padded_ty))
+}
+
+fn emit_unpad_from_blocks(
+    ctx: &mut LowerCtx,
+    src_ssa: &str,
+    src_ty: &TensorType,
+    out_ssa: &str,
+    out_ty: &TensorType,
+) -> Result<()> {
+    let rank = out_ty.shape.len();
+    let starts = vec![0i64; rank];
+    let limits = static_dims_of(&out_ty.shape)
+        .ok_or_else(|| anyhow!("Blocked quantization unpad requires static output shape"))?;
+    let strides = vec![1i64; rank];
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.slice %{src_ssa} \
+         {{start_indices = [{}], limit_indices = [{}], strides = [{}]}} \
+         : ({src_ty}) -> {out_ty}",
+        fmt_i64_list(&starts),
+        fmt_i64_list(&limits),
+        fmt_i64_list(&strides),
+    )?;
+    Ok(())
+}
+
 fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
@@ -1182,8 +1394,9 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
             x_ty.dtype
         );
     }
-    if attr_i64(node, "block_size").unwrap_or(0) != 0 {
-        bail!("ONNX QuantizeLinear node {idx} does not support blocked quantization");
+    let block_size = attr_i64(node, "block_size").unwrap_or(0);
+    if block_size < 0 {
+        bail!("ONNX QuantizeLinear node {idx} has negative block_size={block_size}");
     }
     let scale_ssa = ctx.ssa_of(scale_name)?;
     let scale_ty = ctx.type_of(scale_name)?;
@@ -1195,29 +1408,113 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
         );
     }
     let axis = norm_axis(attr_i64(node, "axis").unwrap_or(1), x_ty.shape.len());
-    validate_quant_param_shape(&scale_ty.shape, &x_ty.shape, axis, "y_scale", idx)?;
-    let scale_bc = ctx.emit_broadcast_channel(&scale_ssa, &scale_ty, &x_ty.shape, axis)?;
-
-    let out_dtype = if let Some(hint) = ctx.hint_types.get(out_orig) {
+    let output_dtype_attr = attr_i64(node, "output_dtype");
+    let out_dtype = if let Some(code) = output_dtype_attr {
+        onnx_dtype_to_ir(code as i32)?
+    } else if let Some(hint) = ctx.hint_types.get(out_orig) {
         hint.dtype.clone()
     } else if let Some(zp_name) = zp_opt {
         ctx.type_of(zp_name)?.dtype
     } else {
         DType::U8
     };
-    let (q_min, q_max) = match out_dtype {
-        DType::U8 => (0.0, 255.0),
-        DType::I8 => (-128.0, 127.0),
-        DType::U16 => (0.0, 65535.0),
-        DType::I16 => (-32768.0, 32767.0),
-        other => bail!("ONNX QuantizeLinear node {idx} unsupported output dtype {other}"),
-    };
+    let (q_min, q_max) = quant_clamp_bounds(&out_dtype, output_dtype_attr, idx)?;
     let out_ty = TensorType::new(x_ty.shape.clone(), out_dtype.clone());
 
+    if block_size == 0 {
+        validate_quant_param_shape(&scale_ty.shape, &x_ty.shape, axis, "y_scale", idx)?;
+        let scale_bc = ctx.emit_broadcast_channel(&scale_ssa, &scale_ty, &x_ty.shape, axis)?;
+        let scaled = ctx.fresh_tmp("ql_div");
+        writeln!(
+            ctx.mlir,
+            "    %{scaled} = stablehlo.divide %{x_ssa}, %{scale_bc} : {x_ty}"
+        )?;
+        let shifted = if let Some(zp_name) = zp_opt {
+            let zp_ssa = ctx.ssa_of(zp_name)?;
+            let zp_ty = ctx.type_of(zp_name)?;
+            if zp_ty.dtype != out_dtype {
+                bail!(
+                    "ONNX QuantizeLinear node {idx} zero-point dtype {} does not match output {}",
+                    zp_ty.dtype,
+                    out_dtype
+                );
+            }
+            validate_quant_param_shape(&zp_ty.shape, &x_ty.shape, axis, "y_zero_point", idx)?;
+            let zp_f = ctx.fresh_tmp("ql_zpf");
+            let zp_f_ty = TensorType::new(zp_ty.shape.clone(), x_ty.dtype.clone());
+            writeln!(
+                ctx.mlir,
+                "    %{zp_f} = stablehlo.convert %{zp_ssa} : ({zp_ty}) -> {zp_f_ty}"
+            )?;
+            let zp_bc = ctx.emit_broadcast_channel(&zp_f, &zp_f_ty, &x_ty.shape, axis)?;
+            let added = ctx.fresh_tmp("ql_add");
+            writeln!(
+                ctx.mlir,
+                "    %{added} = stablehlo.add %{scaled}, %{zp_bc} : {x_ty}"
+            )?;
+            added
+        } else {
+            scaled
+        };
+        let lo_c = ctx.emit_scalar_const(q_min, &x_ty.dtype, &x_ty.shape)?;
+        let hi_c = ctx.emit_scalar_const(q_max, &x_ty.dtype, &x_ty.shape)?;
+        let clamped = ctx.fresh_tmp("ql_clamp");
+        writeln!(
+            ctx.mlir,
+            "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{shifted}, %{hi_c}) \
+             : ({x_ty}, {x_ty}, {x_ty}) -> {x_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.convert %{clamped} : ({x_ty}) -> {out_ty}"
+        )?;
+        ctx.types.insert(out_orig.to_string(), out_ty);
+        return Ok(());
+    }
+
+    // Blocked opset-21 QuantizeLinear (block_size > 0)
+    let (axis_dim, n_blocks) = validate_blocked_quant_shape(
+        &scale_ty.shape,
+        &x_ty.shape,
+        axis,
+        block_size,
+        "y_scale",
+        "QuantizeLinear",
+        idx,
+    )?;
+    let pad_len = n_blocks
+        .checked_mul(block_size)
+        .and_then(|p| p.checked_sub(axis_dim))
+        .ok_or_else(|| {
+            anyhow!(
+                "ONNX QuantizeLinear node {idx} blocked shape overflow \
+                 (n_blocks={n_blocks}, block_size={block_size}, axis_dim={axis_dim})"
+            )
+        })?;
+    let (x_pad_ssa, x_pad_ty) = emit_pad_for_blocks(ctx, &x_ssa, &x_ty, axis, pad_len)?;
+
+    let mut blocked_shape = Vec::with_capacity(x_ty.shape.len() + 1);
+    for (i, d) in x_ty.shape.iter().enumerate() {
+        if i == axis {
+            blocked_shape.push(Dim::Static(n_blocks));
+            blocked_shape.push(Dim::Static(block_size));
+        } else {
+            blocked_shape.push(d.clone());
+        }
+    }
+    let blocked_f_ty = TensorType::new(blocked_shape.clone(), x_ty.dtype.clone());
+    let blocked_q_ty = TensorType::new(blocked_shape.clone(), out_dtype.clone());
+
+    let x_blk = ctx.fresh_tmp("ql_blk");
+    writeln!(
+        ctx.mlir,
+        "    %{x_blk} = stablehlo.reshape %{x_pad_ssa} : ({x_pad_ty}) -> {blocked_f_ty}"
+    )?;
+    let scale_bc = emit_broadcast_blocked(ctx, &scale_ssa, &scale_ty, &blocked_shape, axis)?;
     let scaled = ctx.fresh_tmp("ql_div");
     writeln!(
         ctx.mlir,
-        "    %{scaled} = stablehlo.divide %{x_ssa}, %{scale_bc} : {x_ty}"
+        "    %{scaled} = stablehlo.divide %{x_blk}, %{scale_bc} : {blocked_f_ty}"
     )?;
     let shifted = if let Some(zp_name) = zp_opt {
         let zp_ssa = ctx.ssa_of(zp_name)?;
@@ -1229,35 +1526,58 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
                 out_dtype
             );
         }
-        validate_quant_param_shape(&zp_ty.shape, &x_ty.shape, axis, "y_zero_point", idx)?;
+        let _ = validate_blocked_quant_shape(
+            &zp_ty.shape,
+            &x_ty.shape,
+            axis,
+            block_size,
+            "y_zero_point",
+            "QuantizeLinear",
+            idx,
+        )?;
         let zp_f = ctx.fresh_tmp("ql_zpf");
         let zp_f_ty = TensorType::new(zp_ty.shape.clone(), x_ty.dtype.clone());
         writeln!(
             ctx.mlir,
             "    %{zp_f} = stablehlo.convert %{zp_ssa} : ({zp_ty}) -> {zp_f_ty}"
         )?;
-        let zp_bc = ctx.emit_broadcast_channel(&zp_f, &zp_f_ty, &x_ty.shape, axis)?;
+        let zp_bc = emit_broadcast_blocked(ctx, &zp_f, &zp_f_ty, &blocked_shape, axis)?;
         let added = ctx.fresh_tmp("ql_add");
         writeln!(
             ctx.mlir,
-            "    %{added} = stablehlo.add %{scaled}, %{zp_bc} : {x_ty}"
+            "    %{added} = stablehlo.add %{scaled}, %{zp_bc} : {blocked_f_ty}"
         )?;
         added
     } else {
         scaled
     };
-    let lo_c = ctx.emit_scalar_const(q_min, &x_ty.dtype, &x_ty.shape)?;
-    let hi_c = ctx.emit_scalar_const(q_max, &x_ty.dtype, &x_ty.shape)?;
+    let lo_c = ctx.emit_scalar_const(q_min, &x_ty.dtype, &blocked_shape)?;
+    let hi_c = ctx.emit_scalar_const(q_max, &x_ty.dtype, &blocked_shape)?;
     let clamped = ctx.fresh_tmp("ql_clamp");
     writeln!(
         ctx.mlir,
         "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{shifted}, %{hi_c}) \
-         : ({x_ty}, {x_ty}, {x_ty}) -> {x_ty}"
+         : ({blocked_f_ty}, {blocked_f_ty}, {blocked_f_ty}) -> {blocked_f_ty}"
     )?;
+    let q_blk = ctx.fresh_tmp("ql_qblk");
     writeln!(
         ctx.mlir,
-        "    %{out_ssa} = stablehlo.convert %{clamped} : ({x_ty}) -> {out_ty}"
+        "    %{q_blk} = stablehlo.convert %{clamped} : ({blocked_f_ty}) -> {blocked_q_ty}"
     )?;
+    if pad_len == 0 {
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.reshape %{q_blk} : ({blocked_q_ty}) -> {out_ty}"
+        )?;
+    } else {
+        let padded_q_ty = TensorType::new(x_pad_ty.shape, out_dtype);
+        let q_pad = ctx.fresh_tmp("ql_qpad");
+        writeln!(
+            ctx.mlir,
+            "    %{q_pad} = stablehlo.reshape %{q_blk} : ({blocked_q_ty}) -> {padded_q_ty}"
+        )?;
+        emit_unpad_from_blocks(ctx, &q_pad, &padded_q_ty, &out_ssa, &out_ty)?;
+    }
     ctx.types.insert(out_orig.to_string(), out_ty);
     Ok(())
 }
@@ -1273,39 +1593,136 @@ fn lower_dequantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize)
     let x_ty = ctx.type_of(x_name)?;
     let scale_ssa = ctx.ssa_of(scale_name)?;
     let scale_ty = ctx.type_of(scale_name)?;
+    let block_size = attr_i64(node, "block_size").unwrap_or(0);
+    if block_size < 0 {
+        bail!("ONNX DequantizeLinear node {idx} has negative block_size={block_size}");
+    }
     let out_dtype = scale_ty.dtype.clone();
     let out_ty = TensorType::new(x_ty.shape.clone(), out_dtype.clone());
     let axis = norm_axis(attr_i64(node, "axis").unwrap_or(1), x_ty.shape.len());
-    let scale_bc = ctx.emit_broadcast_channel(&scale_ssa, &scale_ty, &x_ty.shape, axis)?;
 
+    if block_size == 0 {
+        let scale_bc = ctx.emit_broadcast_channel(&scale_ssa, &scale_ty, &x_ty.shape, axis)?;
+        let xf = ctx.fresh_tmp("dql_f");
+        writeln!(
+            ctx.mlir,
+            "    %{xf} = stablehlo.convert %{x_ssa} : ({x_ty}) -> {out_ty}"
+        )?;
+        let shifted = if let Some(zp_name) = zp_opt {
+            let zp_ssa = ctx.ssa_of(zp_name)?;
+            let zp_ty = ctx.type_of(zp_name)?;
+            let zp_f = ctx.fresh_tmp("dql_zpf");
+            let zp_f_ty = TensorType::new(zp_ty.shape.clone(), out_dtype);
+            writeln!(
+                ctx.mlir,
+                "    %{zp_f} = stablehlo.convert %{zp_ssa} : ({zp_ty}) -> {zp_f_ty}"
+            )?;
+            let zp_bc = ctx.emit_broadcast_channel(&zp_f, &zp_f_ty, &x_ty.shape, axis)?;
+            let sub = ctx.fresh_tmp("dql_sub");
+            writeln!(
+                ctx.mlir,
+                "    %{sub} = stablehlo.subtract %{xf}, %{zp_bc} : {out_ty}"
+            )?;
+            sub
+        } else {
+            xf
+        };
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.multiply %{shifted}, %{scale_bc} : {out_ty}"
+        )?;
+        ctx.types.insert(out_orig.to_string(), out_ty);
+        return Ok(());
+    }
+
+    // Blocked opset-21 DequantizeLinear (block_size > 0)
+    let (axis_dim, n_blocks) = validate_blocked_quant_shape(
+        &scale_ty.shape,
+        &x_ty.shape,
+        axis,
+        block_size,
+        "x_scale",
+        "DequantizeLinear",
+        idx,
+    )?;
+    let pad_len = n_blocks
+        .checked_mul(block_size)
+        .and_then(|p| p.checked_sub(axis_dim))
+        .ok_or_else(|| {
+            anyhow!(
+                "ONNX DequantizeLinear node {idx} blocked shape overflow \
+                 (n_blocks={n_blocks}, block_size={block_size}, axis_dim={axis_dim})"
+            )
+        })?;
     let xf = ctx.fresh_tmp("dql_f");
     writeln!(
         ctx.mlir,
         "    %{xf} = stablehlo.convert %{x_ssa} : ({x_ty}) -> {out_ty}"
     )?;
+    let (xf_pad, xf_pad_ty) = emit_pad_for_blocks(ctx, &xf, &out_ty, axis, pad_len)?;
+
+    let mut blocked_shape = Vec::with_capacity(x_ty.shape.len() + 1);
+    for (i, d) in x_ty.shape.iter().enumerate() {
+        if i == axis {
+            blocked_shape.push(Dim::Static(n_blocks));
+            blocked_shape.push(Dim::Static(block_size));
+        } else {
+            blocked_shape.push(d.clone());
+        }
+    }
+    let blocked_f_ty = TensorType::new(blocked_shape.clone(), out_dtype.clone());
+    let xf_blk = ctx.fresh_tmp("dql_blk");
+    writeln!(
+        ctx.mlir,
+        "    %{xf_blk} = stablehlo.reshape %{xf_pad} : ({xf_pad_ty}) -> {blocked_f_ty}"
+    )?;
+    let scale_bc = emit_broadcast_blocked(ctx, &scale_ssa, &scale_ty, &blocked_shape, axis)?;
     let shifted = if let Some(zp_name) = zp_opt {
         let zp_ssa = ctx.ssa_of(zp_name)?;
         let zp_ty = ctx.type_of(zp_name)?;
+        let _ = validate_blocked_quant_shape(
+            &zp_ty.shape,
+            &x_ty.shape,
+            axis,
+            block_size,
+            "x_zero_point",
+            "DequantizeLinear",
+            idx,
+        )?;
         let zp_f = ctx.fresh_tmp("dql_zpf");
         let zp_f_ty = TensorType::new(zp_ty.shape.clone(), out_dtype);
         writeln!(
             ctx.mlir,
             "    %{zp_f} = stablehlo.convert %{zp_ssa} : ({zp_ty}) -> {zp_f_ty}"
         )?;
-        let zp_bc = ctx.emit_broadcast_channel(&zp_f, &zp_f_ty, &x_ty.shape, axis)?;
+        let zp_bc = emit_broadcast_blocked(ctx, &zp_f, &zp_f_ty, &blocked_shape, axis)?;
         let sub = ctx.fresh_tmp("dql_sub");
         writeln!(
             ctx.mlir,
-            "    %{sub} = stablehlo.subtract %{xf}, %{zp_bc} : {out_ty}"
+            "    %{sub} = stablehlo.subtract %{xf_blk}, %{zp_bc} : {blocked_f_ty}"
         )?;
         sub
     } else {
-        xf
+        xf_blk
     };
+    let prod_blk = ctx.fresh_tmp("dql_mul");
     writeln!(
         ctx.mlir,
-        "    %{out_ssa} = stablehlo.multiply %{shifted}, %{scale_bc} : {out_ty}"
+        "    %{prod_blk} = stablehlo.multiply %{shifted}, %{scale_bc} : {blocked_f_ty}"
     )?;
+    if pad_len == 0 {
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.reshape %{prod_blk} : ({blocked_f_ty}) -> {out_ty}"
+        )?;
+    } else {
+        let prod_pad = ctx.fresh_tmp("dql_unblk");
+        writeln!(
+            ctx.mlir,
+            "    %{prod_pad} = stablehlo.reshape %{prod_blk} : ({blocked_f_ty}) -> {xf_pad_ty}"
+        )?;
+        emit_unpad_from_blocks(ctx, &prod_pad, &xf_pad_ty, &out_ssa, &out_ty)?;
+    }
     ctx.types.insert(out_orig.to_string(), out_ty);
     Ok(())
 }
@@ -2641,6 +3058,1975 @@ fn lower_scatter(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result
          : ({data_ty}, {idx_ty}, {upd_ty}) -> {data_ty}"
     )?;
     ctx.types.insert(out_orig.to_string(), data_ty);
+    Ok(())
+}
+
+fn fmt_type_list(tys: &[TensorType]) -> String {
+    if tys.len() == 1 {
+        tys[0].to_string()
+    } else {
+        format!(
+            "({})",
+            tys.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+fn emit_reshape_to_scalar(
+    ctx: &mut LowerCtx,
+    ssa: &str,
+    ty: &TensorType,
+    prefix: &str,
+) -> Result<(String, TensorType)> {
+    if ty.shape.is_empty() {
+        return Ok((ssa.to_string(), ty.clone()));
+    }
+    let scalar_ty = TensorType::new(Vec::new(), ty.dtype.clone());
+    let tmp = ctx.fresh_tmp(prefix);
+    writeln!(
+        ctx.mlir,
+        "    %{tmp} = stablehlo.reshape %{ssa} : ({ty}) -> {scalar_ty}"
+    )?;
+    Ok((tmp, scalar_ty))
+}
+
+fn load_subgraph_hints_and_inits(ctx: &mut LowerCtx, graph: &OnnxGraphProto) -> Result<()> {
+    for vi in &graph.value_info {
+        if let Some(ty) = value_info_to_type(vi, "subgraph value_info")? {
+            ctx.hint_types.insert(vi.name.clone(), ty);
+        }
+    }
+    for vi in &graph.output {
+        if let Some(ty) = value_info_to_type(vi, "subgraph output")? {
+            ctx.hint_types.insert(vi.name.clone(), ty);
+        }
+    }
+    for init in &graph.initializer {
+        let ssa = ctx.bind_ssa(&init.name);
+        let (entry, ints) =
+            decode_tensor_entry_with_base_dir(init, ssa.clone(), ctx.base_dir.as_deref())?;
+        let ty = entry.ty.clone();
+        ctx.record_scalar_float(&init.name, &entry);
+        if let Some(iv) = ints {
+            ctx.const_ints.insert(init.name.clone(), iv);
+        }
+        ctx.store
+            .try_insert(entry)
+            .context("ONNX subgraph initializer exceeds TensorStore memory budget")?;
+        ctx.types.insert(init.name.clone(), ty.clone());
+        writeln!(
+            ctx.mlir,
+            "    %{ssa} = stablehlo.constant dense_resource<{ssa}> : {ty}"
+        )?;
+    }
+    Ok(())
+}
+
+fn lower_compare(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let lhs_name = input_at(node, 0, "A")?;
+    let rhs_name = input_at(node, 1, "B")?;
+    let lhs_ssa = ctx.ssa_of(lhs_name)?;
+    let rhs_ssa = ctx.ssa_of(rhs_name)?;
+    let lhs_ty = ctx.type_of(lhs_name)?;
+    let rhs_ty = ctx.type_of(rhs_name)?;
+    let out_shape = broadcast_shapes(&lhs_ty.shape, &rhs_ty.shape);
+    validate_ir_shape(&out_shape, &format!("{} node {idx}", node.op_type))?;
+    let bc_ty = TensorType::new(out_shape.clone(), lhs_ty.dtype.clone());
+    let out_ty = TensorType::new(out_shape.clone(), DType::I1);
+    let lhs_bc = ctx.emit_broadcast(&lhs_ssa, &lhs_ty, &out_shape)?;
+    let rhs_bc = ctx.emit_broadcast(&rhs_ssa, &rhs_ty, &out_shape)?;
+    let dir = match node.op_type.as_str() {
+        "Equal" => "EQ",
+        "Less" => "LT",
+        "LessOrEqual" => "LE",
+        "Greater" => "GT",
+        "GreaterOrEqual" => "GE",
+        other => bail!("ONNX compare node {idx} unsupported op `{other}`"),
+    };
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.compare %{lhs_bc}, %{rhs_bc}, {dir} \
+         : ({bc_ty}, {bc_ty}) -> {out_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), out_ty);
+    Ok(())
+}
+
+fn lower_if_branch(
+    ctx: &mut LowerCtx,
+    branch: &OnnxGraphProto,
+    label: &str,
+    idx: usize,
+) -> Result<(String, Vec<TensorType>)> {
+    let saved = ctx.take_buffer();
+    ctx.push_scope();
+    let res = (|| -> Result<Vec<TensorType>> {
+        load_subgraph_hints_and_inits(ctx, branch)?;
+        for (sub_idx, sub_node) in branch.node.iter().enumerate() {
+            lower_node(ctx, sub_node, sub_idx)?;
+        }
+        let mut ret_ssas = Vec::with_capacity(branch.output.len());
+        let mut ret_tys = Vec::with_capacity(branch.output.len());
+        for out in &branch.output {
+            let ssa = ctx.ssa_of(&out.name)?;
+            let ty = ctx
+                .types
+                .get(&out.name)
+                .or_else(|| ctx.hint_types.get(&out.name))
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "ONNX If node {idx} {label} output `{}` has unknown type",
+                        out.name
+                    )
+                })?;
+            ret_ssas.push(format!("%{ssa}"));
+            ret_tys.push(ty);
+        }
+        let tys_str = ret_tys
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            ctx.mlir,
+            "    stablehlo.return {} : {tys_str}",
+            ret_ssas.join(", ")
+        )?;
+        Ok(ret_tys)
+    })();
+    ctx.pop_scope();
+    let body_mlir = ctx.restore_buffer(saved);
+    Ok((body_mlir, res?))
+}
+
+fn lower_if(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let cond_name = input_at(node, 0, "cond")?;
+    let cond_ssa = ctx.ssa_of(cond_name)?;
+    let cond_ty = ctx.type_of(cond_name)?;
+    let then_branch = attr_graph(node, "then_branch")
+        .ok_or_else(|| anyhow!("ONNX If node {idx} missing `then_branch` graph attribute"))?;
+    let else_branch = attr_graph(node, "else_branch")
+        .ok_or_else(|| anyhow!("ONNX If node {idx} missing `else_branch` graph attribute"))?;
+    if node.output.is_empty() {
+        bail!("ONNX If node {idx} must have at least one output");
+    }
+    if then_branch.output.len() != node.output.len()
+        || else_branch.output.len() != node.output.len()
+    {
+        bail!(
+            "ONNX If node {idx} output count ({}) does not match branch outputs \
+             (then={}, else={})",
+            node.output.len(),
+            then_branch.output.len(),
+            else_branch.output.len()
+        );
+    }
+
+    let (cond_sc, cond_sc_ty) = emit_reshape_to_scalar(ctx, &cond_ssa, &cond_ty, "if_cond")?;
+    let idx_ssa = ctx.fresh_tmp("if_idx");
+    let idx_ty = TensorType::new(Vec::new(), DType::I32);
+    writeln!(
+        ctx.mlir,
+        "    %{idx_ssa} = stablehlo.convert %{cond_sc} : ({cond_sc_ty}) -> {idx_ty}"
+    )?;
+
+    // Region 0 = else_branch (index 0 / false), Region 1 = then_branch (index 1 / true).
+    let (else_mlir, else_tys) = lower_if_branch(ctx, else_branch, "else_branch", idx)?;
+    let (then_mlir, then_tys) = lower_if_branch(ctx, then_branch, "then_branch", idx)?;
+    if else_tys != then_tys {
+        bail!(
+            "ONNX If node {idx} branch output types mismatch: \
+             else={else_tys:?} vs then={then_tys:?}"
+        );
+    }
+
+    let mut out_ssas = Vec::with_capacity(node.output.len());
+    for (out_orig, ty) in node.output.iter().zip(then_tys.iter()) {
+        let ssa = if out_orig.is_empty() {
+            ctx.fresh_tmp("if_unused")
+        } else {
+            ctx.bind_ssa(out_orig)
+        };
+        if !out_orig.is_empty() {
+            ctx.types.insert(out_orig.clone(), ty.clone());
+        }
+        out_ssas.push(format!("%{ssa}"));
+    }
+
+    let ret_sig = fmt_type_list(&then_tys);
+    writeln!(
+        ctx.mlir,
+        "    {} = \"stablehlo.case\"(%{idx_ssa}) ({{",
+        out_ssas.join(", ")
+    )?;
+    ctx.mlir.push_str(&else_mlir);
+    writeln!(ctx.mlir, "    }}, {{")?;
+    ctx.mlir.push_str(&then_mlir);
+    writeln!(ctx.mlir, "    }}) : ({idx_ty}) -> {ret_sig}")?;
+    Ok(())
+}
+
+fn emit_dynamic_slice_axis(
+    ctx: &mut LowerCtx,
+    src_ssa: &str,
+    src_ty: &TensorType,
+    axis: usize,
+    idx_i32_ssa: &str,
+) -> Result<(String, TensorType)> {
+    let rank = src_ty.shape.len();
+    let dims = static_dims_of(&src_ty.shape)
+        .ok_or_else(|| anyhow!("ONNX Scan dynamic_slice requires static scan input shape"))?;
+    let i32_ty = TensorType::new(Vec::new(), DType::I32);
+    let zero_i32 = ctx.emit_scalar_const(0.0, &DType::I32, &[])?;
+    let mut start_args = Vec::with_capacity(rank);
+    let mut start_tys = Vec::with_capacity(rank);
+    let mut slice_sizes = Vec::with_capacity(rank);
+    let mut sliced_shape = Vec::with_capacity(rank);
+    let mut elem_shape = Vec::with_capacity(rank.saturating_sub(1));
+    for (ax, &d) in dims.iter().enumerate() {
+        if ax == axis {
+            start_args.push(format!("%{idx_i32_ssa}"));
+            slice_sizes.push(1i64);
+            sliced_shape.push(Dim::Static(1));
+        } else {
+            start_args.push(format!("%{zero_i32}"));
+            slice_sizes.push(d);
+            sliced_shape.push(Dim::Static(d));
+            elem_shape.push(Dim::Static(d));
+        }
+        start_tys.push(i32_ty.to_string());
+    }
+    let sliced_ty = TensorType::new(sliced_shape, src_ty.dtype.clone());
+    let elem_ty = TensorType::new(elem_shape, src_ty.dtype.clone());
+    let sliced = ctx.fresh_tmp("scan_ds");
+    writeln!(
+        ctx.mlir,
+        "    %{sliced} = \"stablehlo.dynamic_slice\"(%{src_ssa}, {}) \
+         {{slice_sizes = [{}]}} : ({src_ty}, {}) -> {sliced_ty}",
+        start_args.join(", "),
+        fmt_i64_list(&slice_sizes),
+        start_tys.join(", ")
+    )?;
+    let reshaped = ctx.fresh_tmp("scan_elem");
+    writeln!(
+        ctx.mlir,
+        "    %{reshaped} = stablehlo.reshape %{sliced} : ({sliced_ty}) -> {elem_ty}"
+    )?;
+    Ok((reshaped, elem_ty))
+}
+
+fn emit_dynamic_update_slice_axis(
+    ctx: &mut LowerCtx,
+    buf_ssa: &str,
+    buf_ty: &TensorType,
+    val_ssa: &str,
+    val_ty: &TensorType,
+    axis: usize,
+    idx_i32_ssa: &str,
+) -> Result<String> {
+    let rank = buf_ty.shape.len();
+    let i32_ty = TensorType::new(Vec::new(), DType::I32);
+    let zero_i32 = ctx.emit_scalar_const(0.0, &DType::I32, &[])?;
+    let mut upd_shape = val_ty.shape.clone();
+    upd_shape.insert(axis.min(upd_shape.len()), Dim::Static(1));
+    let upd_ty = TensorType::new(upd_shape, val_ty.dtype.clone());
+    let upd_ssa = ctx.fresh_tmp("scan_upd");
+    writeln!(
+        ctx.mlir,
+        "    %{upd_ssa} = stablehlo.reshape %{val_ssa} : ({val_ty}) -> {upd_ty}"
+    )?;
+    let mut start_args = Vec::with_capacity(rank);
+    let mut start_tys = Vec::with_capacity(rank);
+    for ax in 0..rank {
+        if ax == axis {
+            start_args.push(format!("%{idx_i32_ssa}"));
+        } else {
+            start_args.push(format!("%{zero_i32}"));
+        }
+        start_tys.push(i32_ty.to_string());
+    }
+    let next_buf = ctx.fresh_tmp("scan_buf_next");
+    writeln!(
+        ctx.mlir,
+        "    %{next_buf} = \"stablehlo.dynamic_update_slice\"(%{buf_ssa}, %{upd_ssa}, {}) \
+         : ({buf_ty}, {upd_ty}, {}) -> {buf_ty}",
+        start_args.join(", "),
+        start_tys.join(", ")
+    )?;
+    Ok(next_buf)
+}
+
+fn lower_loop(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let body = attr_graph(node, "body")
+        .ok_or_else(|| anyhow!("ONNX Loop node {idx} missing `body` graph attribute"))?;
+    let m_opt = optional_input(node, 0);
+    let cond_opt = optional_input(node, 1);
+    let v_inputs: Vec<&str> = node.input.iter().skip(2).map(String::as_str).collect();
+    let n_state = v_inputs.len();
+
+    if body.input.len() < 2 + n_state {
+        bail!(
+            "ONNX Loop node {idx} body has {} inputs, expected at least {}",
+            body.input.len(),
+            2 + n_state
+        );
+    }
+    if body.output.len() < 1 + n_state {
+        bail!(
+            "ONNX Loop node {idx} body has {} outputs, expected at least {}",
+            body.output.len(),
+            1 + n_state
+        );
+    }
+    let n_scan = body.output.len() - (1 + n_state);
+    if node.output.len() < n_state + n_scan {
+        bail!(
+            "ONNX Loop node {idx} has {} outputs, expected {}",
+            node.output.len(),
+            n_state + n_scan
+        );
+    }
+
+    let i64_ty = TensorType::new(Vec::new(), DType::I64);
+    let i1_ty = TensorType::new(Vec::new(), DType::I1);
+    let iter_init = ctx.emit_scalar_const(0.0, &DType::I64, &[])?;
+
+    let m_scalar_opt = if let Some(m_name) = m_opt {
+        let m_ssa = ctx.ssa_of(m_name)?;
+        let m_ty = ctx.type_of(m_name)?;
+        let (m_sc, m_sc_ty) = emit_reshape_to_scalar(ctx, &m_ssa, &m_ty, "loop_m")?;
+        if m_sc_ty.dtype == DType::I64 {
+            Some(m_sc)
+        } else {
+            let conv = ctx.fresh_tmp("loop_m_i64");
+            writeln!(
+                ctx.mlir,
+                "    %{conv} = stablehlo.convert %{m_sc} : ({m_sc_ty}) -> {i64_ty}"
+            )?;
+            Some(conv)
+        }
+    } else {
+        None
+    };
+
+    let cond_init = if let Some(c_name) = cond_opt {
+        let c_ssa = ctx.ssa_of(c_name)?;
+        let c_ty = ctx.type_of(c_name)?;
+        let (c_sc, c_sc_ty) = emit_reshape_to_scalar(ctx, &c_ssa, &c_ty, "loop_c")?;
+        if c_sc_ty.dtype == DType::I1 {
+            c_sc
+        } else {
+            let conv = ctx.fresh_tmp("loop_c_i1");
+            writeln!(
+                ctx.mlir,
+                "    %{conv} = stablehlo.convert %{c_sc} : ({c_sc_ty}) -> {i1_ty}"
+            )?;
+            conv
+        }
+    } else {
+        ctx.emit_scalar_const(1.0, &DType::I1, &[])?
+    };
+
+    let mut state_inits = vec![iter_init, cond_init];
+    let mut state_tys = vec![i64_ty.clone(), i1_ty.clone()];
+    for &v_name in &v_inputs {
+        state_inits.push(ctx.ssa_of(v_name)?);
+        state_tys.push(ctx.type_of(v_name)?);
+    }
+
+    // Allocate body block arg names for iter, cond, and v_state; scan buffers are added after
+    // lowering the body nodes so we know exact scan element types.
+    let b_iter = ctx.fresh_tmp("loop_b_iter");
+    let b_cond = ctx.fresh_tmp("loop_b_cond");
+    let mut b_v_args = Vec::with_capacity(n_state);
+    for _ in 0..n_state {
+        b_v_args.push(ctx.fresh_tmp("loop_b_v"));
+    }
+
+    type LoopBodyOut = (String, Vec<String>, Vec<(String, TensorType)>);
+    let saved_mlir = ctx.take_buffer();
+    ctx.push_scope();
+    let body_res = (|| -> Result<LoopBodyOut> {
+        load_subgraph_hints_and_inits(ctx, body)?;
+
+        let iter_inp = &body.input[0];
+        if !iter_inp.name.is_empty() {
+            let iter_hint = value_info_to_type(iter_inp, "Loop iter_num")?;
+            if let Some(ht) = iter_hint
+                && !ht.shape.is_empty()
+            {
+                let r = ctx.fresh_tmp("loop_iter_sh");
+                writeln!(
+                    ctx.mlir,
+                    "    %{r} = stablehlo.reshape %{b_iter} : ({i64_ty}) -> {ht}"
+                )?;
+                ctx.bind_existing_ssa(&iter_inp.name, r);
+                ctx.types.insert(iter_inp.name.clone(), ht);
+            } else {
+                ctx.bind_existing_ssa(&iter_inp.name, b_iter.clone());
+                ctx.types.insert(iter_inp.name.clone(), i64_ty.clone());
+            }
+        }
+        let cond_inp = &body.input[1];
+        if !cond_inp.name.is_empty() {
+            let cond_hint = value_info_to_type(cond_inp, "Loop cond")?;
+            if let Some(ht) = cond_hint
+                && !ht.shape.is_empty()
+            {
+                let r = ctx.fresh_tmp("loop_cond_sh");
+                writeln!(
+                    ctx.mlir,
+                    "    %{r} = stablehlo.reshape %{b_cond} : ({i1_ty}) -> {ht}"
+                )?;
+                ctx.bind_existing_ssa(&cond_inp.name, r);
+                ctx.types.insert(cond_inp.name.clone(), ht);
+            } else {
+                ctx.bind_existing_ssa(&cond_inp.name, b_cond.clone());
+                ctx.types.insert(cond_inp.name.clone(), i1_ty.clone());
+            }
+        }
+        for i in 0..n_state {
+            let vi = &body.input[2 + i];
+            ctx.bind_existing_ssa(&vi.name, b_v_args[i].clone());
+            ctx.types.insert(vi.name.clone(), state_tys[2 + i].clone());
+        }
+
+        for (sub_idx, sub_node) in body.node.iter().enumerate() {
+            lower_node(ctx, sub_node, sub_idx)?;
+        }
+
+        let cond_out_name = &body.output[0].name;
+        let cond_out_ssa = ctx.ssa_of(cond_out_name)?;
+        let cond_out_ty = ctx.type_of(cond_out_name)?;
+        let (cond_out_sc, cond_out_sc_ty) =
+            emit_reshape_to_scalar(ctx, &cond_out_ssa, &cond_out_ty, "loop_cout")?;
+        let next_cond = if cond_out_sc_ty.dtype == DType::I1 {
+            cond_out_sc
+        } else {
+            let c = ctx.fresh_tmp("loop_cout_i1");
+            writeln!(
+                ctx.mlir,
+                "    %{c} = stablehlo.convert %{cond_out_sc} : ({cond_out_sc_ty}) -> {i1_ty}"
+            )?;
+            c
+        };
+
+        let mut next_vs = Vec::with_capacity(n_state);
+        for i in 0..n_state {
+            let vo = &body.output[1 + i];
+            let vo_ty = ctx.type_of(&vo.name)?;
+            let expected_ty = &state_tys[2 + i];
+            if vo_ty != *expected_ty {
+                bail!(
+                    "ONNX Loop node {idx} body state output {i} type {vo_ty} \
+                     does not match initial state type {expected_ty}"
+                );
+            }
+            next_vs.push(ctx.ssa_of(&vo.name)?);
+        }
+
+        let mut scan_vals = Vec::with_capacity(n_scan);
+        for k in 0..n_scan {
+            let so = &body.output[1 + n_state + k];
+            let ssa = ctx.ssa_of(&so.name)?;
+            let ty = ctx.type_of(&so.name)?;
+            scan_vals.push((ssa, ty));
+        }
+
+        Ok((next_cond, next_vs, scan_vals))
+    })();
+    ctx.pop_scope();
+    let mut body_ops_mlir = ctx.restore_buffer(saved_mlir);
+    let (next_cond, next_vs, scan_vals) = body_res?;
+
+    // Resolve scan output buffer shapes and append dynamic_update_slice to body_ops_mlir.
+    let mut b_scan_args = Vec::with_capacity(n_scan);
+    let mut scan_buf_tys = Vec::with_capacity(n_scan);
+    if n_scan > 0 {
+        let trip_count = m_opt
+            .and_then(|m| ctx.const_ints.get(m))
+            .and_then(|v| v.first().copied())
+            .or_else(|| {
+                node.output
+                    .get(n_state)
+                    .and_then(|o| ctx.hint_types.get(o))
+                    .and_then(|t| t.shape.first())
+                    .and_then(|d| match d {
+                        Dim::Static(n) => Some(*n),
+                        _ => None,
+                    })
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "ONNX Loop node {idx} scan outputs require a statically known trip count `M` \
+                     or static output shape hint"
+                )
+            })?;
+        if trip_count <= 0 {
+            bail!(
+                "ONNX Loop node {idx} scan outputs require positive static trip count, \
+                 got {trip_count}"
+            );
+        }
+        for (_, elem_ty) in &scan_vals {
+            let mut buf_shape = Vec::with_capacity(elem_ty.shape.len() + 1);
+            buf_shape.push(Dim::Static(trip_count));
+            buf_shape.extend_from_slice(&elem_ty.shape);
+            let buf_ty = TensorType::new(buf_shape.clone(), elem_ty.dtype.clone());
+            let buf_init = ctx.emit_scalar_const(0.0, &elem_ty.dtype, &buf_shape)?;
+            state_inits.push(buf_init);
+            state_tys.push(buf_ty.clone());
+            scan_buf_tys.push(buf_ty);
+            b_scan_args.push(ctx.fresh_tmp("loop_b_scan"));
+        }
+    }
+
+    // Finish body region: increment iter, update scan buffers, return next state.
+    let saved_after = ctx.take_buffer();
+    ctx.mlir = body_ops_mlir;
+    let one_i64 = ctx.emit_scalar_const(1.0, &DType::I64, &[])?;
+    let next_iter = ctx.fresh_tmp("loop_next_iter");
+    writeln!(
+        ctx.mlir,
+        "    %{next_iter} = stablehlo.add %{b_iter}, %{one_i64} : {i64_ty}"
+    )?;
+    let mut next_scans = Vec::with_capacity(n_scan);
+    if n_scan > 0 {
+        let i32_ty = TensorType::new(Vec::new(), DType::I32);
+        let iter_i32 = ctx.fresh_tmp("loop_iter_i32");
+        writeln!(
+            ctx.mlir,
+            "    %{iter_i32} = stablehlo.convert %{b_iter} : ({i64_ty}) -> {i32_ty}"
+        )?;
+        for k in 0..n_scan {
+            let (ref val_ssa, ref val_ty) = scan_vals[k];
+            let next_buf = emit_dynamic_update_slice_axis(
+                ctx,
+                &b_scan_args[k],
+                &scan_buf_tys[k],
+                val_ssa,
+                val_ty,
+                0,
+                &iter_i32,
+            )?;
+            next_scans.push(next_buf);
+        }
+    }
+    let mut body_rets = vec![format!("%{next_iter}"), format!("%{next_cond}")];
+    body_rets.extend(next_vs.iter().map(|s| format!("%{s}")));
+    body_rets.extend(next_scans.iter().map(|s| format!("%{s}")));
+    let state_tys_csv = state_tys
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(
+        ctx.mlir,
+        "    stablehlo.return {} : {state_tys_csv}",
+        body_rets.join(", ")
+    )?;
+    body_ops_mlir = ctx.restore_buffer(saved_after);
+
+    // Build condition region.
+    let mut c_args = Vec::with_capacity(state_tys.len());
+    for (i, ty) in state_tys.iter().enumerate() {
+        let arg = ctx.fresh_tmp(&format!("loop_c_{i}"));
+        c_args.push((arg, ty.clone()));
+    }
+    let saved_cond = ctx.take_buffer();
+    let c_iter = c_args[0].0.clone();
+    let c_cond = c_args[1].0.clone();
+    if let Some(m_sc) = &m_scalar_opt {
+        let lt = ctx.fresh_tmp("loop_lt");
+        writeln!(
+            ctx.mlir,
+            "    %{lt} = stablehlo.compare %{c_iter}, %{m_sc}, LT : ({i64_ty}, {i64_ty}) -> {i1_ty}"
+        )?;
+        let keep = ctx.fresh_tmp("loop_keep");
+        writeln!(
+            ctx.mlir,
+            "    %{keep} = stablehlo.multiply %{lt}, %{c_cond} : {i1_ty}"
+        )?;
+        writeln!(ctx.mlir, "    stablehlo.return %{keep} : {i1_ty}")?;
+    } else {
+        writeln!(ctx.mlir, "    stablehlo.return %{c_cond} : {i1_ty}")?;
+    }
+    let cond_ops_mlir = ctx.restore_buffer(saved_cond);
+
+    // Emit stablehlo.while
+    let mut while_res_ssas = vec![ctx.fresh_tmp("loop_w_iter"), ctx.fresh_tmp("loop_w_cond")];
+    for (i, out_orig) in node.output.iter().take(n_state + n_scan).enumerate() {
+        let ssa = if out_orig.is_empty() {
+            ctx.fresh_tmp(&format!("loop_unused_{i}"))
+        } else {
+            ctx.bind_ssa(out_orig)
+        };
+        if !out_orig.is_empty() {
+            ctx.types.insert(out_orig.clone(), state_tys[2 + i].clone());
+        }
+        while_res_ssas.push(ssa);
+    }
+
+    let c_arg_hdr = c_args
+        .iter()
+        .map(|(a, t)| format!("%{a}: {t}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut b_all_args = vec![b_iter, b_cond];
+    b_all_args.extend(b_v_args);
+    b_all_args.extend(b_scan_args);
+    let b_arg_hdr = b_all_args
+        .iter()
+        .zip(state_tys.iter())
+        .map(|(a, t)| format!("%{a}: {t}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let lhs_str = while_res_ssas
+        .iter()
+        .map(|s| format!("%{s}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let init_str = state_inits
+        .iter()
+        .map(|s| format!("%{s}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let state_sig = fmt_type_list(&state_tys);
+    writeln!(
+        ctx.mlir,
+        "    {lhs_str} = \"stablehlo.while\"({init_str}) ({{"
+    )?;
+    writeln!(ctx.mlir, "    ^bb0({c_arg_hdr}):")?;
+    ctx.mlir.push_str(&cond_ops_mlir);
+    writeln!(ctx.mlir, "    }}, {{")?;
+    writeln!(ctx.mlir, "    ^bb0({b_arg_hdr}):")?;
+    ctx.mlir.push_str(&body_ops_mlir);
+    writeln!(ctx.mlir, "    }}) : ({state_tys_csv}) -> {state_sig}")?;
+    Ok(())
+}
+
+fn lower_scan(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let body = attr_graph(node, "body")
+        .ok_or_else(|| anyhow!("ONNX Scan node {idx} missing `body` graph attribute"))?;
+    let num_scan_inputs = attr_i64(node, "num_scan_inputs")
+        .ok_or_else(|| anyhow!("ONNX Scan node {idx} missing `num_scan_inputs` attribute"))?;
+    if num_scan_inputs <= 0 {
+        bail!("ONNX Scan node {idx} requires positive num_scan_inputs, got {num_scan_inputs}");
+    }
+    let m_scan = num_scan_inputs as usize;
+    if node.input.len() < m_scan {
+        bail!(
+            "ONNX Scan node {idx} has {} inputs, fewer than num_scan_inputs={m_scan}",
+            node.input.len()
+        );
+    }
+    let n_state = node.input.len() - m_scan;
+    if node.output.len() < n_state {
+        bail!(
+            "ONNX Scan node {idx} has {} outputs, fewer than state count {n_state}",
+            node.output.len()
+        );
+    }
+    let n_scan_out = node.output.len() - n_state;
+    if body.input.len() < n_state + m_scan || body.output.len() < n_state + n_scan_out {
+        bail!("ONNX Scan node {idx} body input/output count mismatch");
+    }
+
+    let in_axes_raw = attr_ints(node, "scan_input_axes")
+        .map(<[i64]>::to_vec)
+        .unwrap_or_else(|| vec![0; m_scan]);
+    let in_dirs = attr_ints(node, "scan_input_directions")
+        .map(<[i64]>::to_vec)
+        .unwrap_or_else(|| vec![0; m_scan]);
+    let out_axes_raw = attr_ints(node, "scan_output_axes")
+        .map(<[i64]>::to_vec)
+        .unwrap_or_else(|| vec![0; n_scan_out]);
+    let out_dirs = attr_ints(node, "scan_output_directions")
+        .map(<[i64]>::to_vec)
+        .unwrap_or_else(|| vec![0; n_scan_out]);
+
+    let mut scan_in_info = Vec::with_capacity(m_scan);
+    let mut seq_len: Option<i64> = None;
+    for j in 0..m_scan {
+        let name = &node.input[n_state + j];
+        let ssa = ctx.ssa_of(name)?;
+        let ty = ctx.type_of(name)?;
+        let ax = checked_axis(
+            in_axes_raw.get(j).copied().unwrap_or(0),
+            ty.shape.len(),
+            "Scan",
+            idx,
+        )?;
+        let len = match ty.shape[ax] {
+            Dim::Static(d) if d > 0 => d,
+            Dim::Static(d) => {
+                bail!(
+                    "ONNX Scan node {idx} requires positive sequence length on axis {ax}, got {d}"
+                )
+            }
+            _ => bail!("ONNX Scan node {idx} requires static sequence length on axis {ax}"),
+        };
+        if let Some(prev) = seq_len
+            && prev != len
+        {
+            bail!("ONNX Scan node {idx} scan inputs disagree on sequence length ({prev} vs {len})");
+        }
+        seq_len = Some(len);
+        let dir = in_dirs.get(j).copied().unwrap_or(0);
+        scan_in_info.push((ssa, ty, ax, dir));
+    }
+    let trip_count = seq_len.unwrap_or(0);
+
+    let i64_ty = TensorType::new(Vec::new(), DType::I64);
+    let i32_ty = TensorType::new(Vec::new(), DType::I32);
+    let i1_ty = TensorType::new(Vec::new(), DType::I1);
+    let iter_init = ctx.emit_scalar_const(0.0, &DType::I64, &[])?;
+
+    let mut state_inits = vec![iter_init];
+    let mut state_tys = vec![i64_ty.clone()];
+    for name in node.input.iter().take(n_state) {
+        state_inits.push(ctx.ssa_of(name)?);
+        state_tys.push(ctx.type_of(name)?);
+    }
+
+    let b_iter = ctx.fresh_tmp("scan_b_iter");
+    let mut b_state_args = Vec::with_capacity(n_state);
+    for _ in 0..n_state {
+        b_state_args.push(ctx.fresh_tmp("scan_b_st"));
+    }
+
+    type ScanBodyOut = (
+        String,
+        Option<String>,
+        Vec<String>,
+        Vec<(String, TensorType)>,
+    );
+    let saved_mlir = ctx.take_buffer();
+    ctx.push_scope();
+    let body_res = (|| -> Result<ScanBodyOut> {
+        load_subgraph_hints_and_inits(ctx, body)?;
+
+        let fwd_idx = ctx.fresh_tmp("scan_idx_fwd");
+        writeln!(
+            ctx.mlir,
+            "    %{fwd_idx} = stablehlo.convert %{b_iter} : ({i64_ty}) -> {i32_ty}"
+        )?;
+        let need_rev = in_dirs.iter().any(|&d| d != 0) || out_dirs.iter().any(|&d| d != 0);
+        let rev_idx = if need_rev {
+            let last_c = ctx.emit_scalar_const((trip_count - 1).max(0) as f64, &DType::I64, &[])?;
+            let rev_i64 = ctx.fresh_tmp("scan_rev_i64");
+            writeln!(
+                ctx.mlir,
+                "    %{rev_i64} = stablehlo.subtract %{last_c}, %{b_iter} : {i64_ty}"
+            )?;
+            let r = ctx.fresh_tmp("scan_idx_rev");
+            writeln!(
+                ctx.mlir,
+                "    %{r} = stablehlo.convert %{rev_i64} : ({i64_ty}) -> {i32_ty}"
+            )?;
+            Some(r)
+        } else {
+            None
+        };
+
+        for i in 0..n_state {
+            let vi = &body.input[i];
+            ctx.bind_existing_ssa(&vi.name, b_state_args[i].clone());
+            ctx.types.insert(vi.name.clone(), state_tys[1 + i].clone());
+        }
+        for (j, (in_ssa, in_ty, ax, dir)) in scan_in_info.iter().enumerate() {
+            let slice_idx = if *dir != 0 {
+                rev_idx.as_deref().unwrap_or(&fwd_idx)
+            } else {
+                &fwd_idx
+            };
+            let (elem_ssa, elem_ty) = emit_dynamic_slice_axis(ctx, in_ssa, in_ty, *ax, slice_idx)?;
+            let vi = &body.input[n_state + j];
+            ctx.bind_existing_ssa(&vi.name, elem_ssa);
+            ctx.types.insert(vi.name.clone(), elem_ty);
+        }
+
+        for (sub_idx, sub_node) in body.node.iter().enumerate() {
+            lower_node(ctx, sub_node, sub_idx)?;
+        }
+
+        let mut next_states = Vec::with_capacity(n_state);
+        for (i, out) in body.output.iter().take(n_state).enumerate() {
+            let out_ty = ctx.type_of(&out.name)?;
+            let expected_ty = &state_tys[1 + i];
+            if out_ty != *expected_ty {
+                bail!(
+                    "ONNX Scan node {idx} body state output {i} type {out_ty} \
+                     does not match initial state type {expected_ty}"
+                );
+            }
+            next_states.push(ctx.ssa_of(&out.name)?);
+        }
+        let mut scan_vals = Vec::with_capacity(n_scan_out);
+        for k in 0..n_scan_out {
+            let so = &body.output[n_state + k];
+            let ssa = ctx.ssa_of(&so.name)?;
+            let ty = ctx.type_of(&so.name)?;
+            scan_vals.push((ssa, ty));
+        }
+        Ok((fwd_idx, rev_idx, next_states, scan_vals))
+    })();
+    ctx.pop_scope();
+    let mut body_ops_mlir = ctx.restore_buffer(saved_mlir);
+    let (fwd_idx, rev_idx, next_states, scan_vals) = body_res?;
+
+    let mut b_buf_args = Vec::with_capacity(n_scan_out);
+    let mut scan_buf_tys = Vec::with_capacity(n_scan_out);
+    let mut scan_out_axes = Vec::with_capacity(n_scan_out);
+    for (k, (_, elem_ty)) in scan_vals.iter().enumerate() {
+        let out_rank = elem_ty.shape.len() + 1;
+        let out_ax = checked_axis(
+            out_axes_raw.get(k).copied().unwrap_or(0),
+            out_rank,
+            "Scan",
+            idx,
+        )?;
+        let mut buf_shape = elem_ty.shape.clone();
+        buf_shape.insert(out_ax, Dim::Static(trip_count));
+        let buf_ty = TensorType::new(buf_shape.clone(), elem_ty.dtype.clone());
+        let buf_init = ctx.emit_scalar_const(0.0, &elem_ty.dtype, &buf_shape)?;
+        state_inits.push(buf_init);
+        state_tys.push(buf_ty.clone());
+        scan_buf_tys.push(buf_ty);
+        scan_out_axes.push(out_ax);
+        b_buf_args.push(ctx.fresh_tmp("scan_b_buf"));
+    }
+
+    let saved_after = ctx.take_buffer();
+    ctx.mlir = body_ops_mlir;
+    let one_i64 = ctx.emit_scalar_const(1.0, &DType::I64, &[])?;
+    let next_iter = ctx.fresh_tmp("scan_next_iter");
+    writeln!(
+        ctx.mlir,
+        "    %{next_iter} = stablehlo.add %{b_iter}, %{one_i64} : {i64_ty}"
+    )?;
+    let mut next_bufs = Vec::with_capacity(n_scan_out);
+    for k in 0..n_scan_out {
+        let (ref val_ssa, ref val_ty) = scan_vals[k];
+        let dir = out_dirs.get(k).copied().unwrap_or(0);
+        let upd_idx = if dir != 0 {
+            rev_idx.as_deref().unwrap_or(&fwd_idx)
+        } else {
+            &fwd_idx
+        };
+        let next_buf = emit_dynamic_update_slice_axis(
+            ctx,
+            &b_buf_args[k],
+            &scan_buf_tys[k],
+            val_ssa,
+            val_ty,
+            scan_out_axes[k],
+            upd_idx,
+        )?;
+        next_bufs.push(next_buf);
+    }
+    let mut body_rets = vec![format!("%{next_iter}")];
+    body_rets.extend(next_states.iter().map(|s| format!("%{s}")));
+    body_rets.extend(next_bufs.iter().map(|s| format!("%{s}")));
+    let state_tys_csv = state_tys
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(
+        ctx.mlir,
+        "    stablehlo.return {} : {state_tys_csv}",
+        body_rets.join(", ")
+    )?;
+    body_ops_mlir = ctx.restore_buffer(saved_after);
+
+    // Condition region: iter < trip_count
+    let mut c_args = Vec::with_capacity(state_tys.len());
+    for (i, ty) in state_tys.iter().enumerate() {
+        c_args.push((ctx.fresh_tmp(&format!("scan_c_{i}")), ty.clone()));
+    }
+    let saved_cond = ctx.take_buffer();
+    let limit_c = ctx.emit_scalar_const(trip_count as f64, &DType::I64, &[])?;
+    let c_iter = c_args[0].0.clone();
+    let keep = ctx.fresh_tmp("scan_keep");
+    writeln!(
+        ctx.mlir,
+        "    %{keep} = stablehlo.compare %{c_iter}, %{limit_c}, LT : \
+         ({i64_ty}, {i64_ty}) -> {i1_ty}"
+    )?;
+    writeln!(ctx.mlir, "    stablehlo.return %{keep} : {i1_ty}")?;
+    let cond_ops_mlir = ctx.restore_buffer(saved_cond);
+
+    let mut while_res_ssas = vec![ctx.fresh_tmp("scan_w_iter")];
+    for (i, out_orig) in node.output.iter().enumerate() {
+        let ssa = if out_orig.is_empty() {
+            ctx.fresh_tmp(&format!("scan_unused_{i}"))
+        } else {
+            ctx.bind_ssa(out_orig)
+        };
+        if !out_orig.is_empty() {
+            ctx.types.insert(out_orig.clone(), state_tys[1 + i].clone());
+        }
+        while_res_ssas.push(ssa);
+    }
+
+    let c_arg_hdr = c_args
+        .iter()
+        .map(|(a, t)| format!("%{a}: {t}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut b_all_args = vec![b_iter];
+    b_all_args.extend(b_state_args);
+    b_all_args.extend(b_buf_args);
+    let b_arg_hdr = b_all_args
+        .iter()
+        .zip(state_tys.iter())
+        .map(|(a, t)| format!("%{a}: {t}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let lhs_str = while_res_ssas
+        .iter()
+        .map(|s| format!("%{s}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let init_str = state_inits
+        .iter()
+        .map(|s| format!("%{s}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let state_sig = fmt_type_list(&state_tys);
+    writeln!(
+        ctx.mlir,
+        "    {lhs_str} = \"stablehlo.while\"({init_str}) ({{"
+    )?;
+    writeln!(ctx.mlir, "    ^bb0({c_arg_hdr}):")?;
+    ctx.mlir.push_str(&cond_ops_mlir);
+    writeln!(ctx.mlir, "    }}, {{")?;
+    writeln!(ctx.mlir, "    ^bb0({b_arg_hdr}):")?;
+    ctx.mlir.push_str(&body_ops_mlir);
+    writeln!(ctx.mlir, "    }}) : ({state_tys_csv}) -> {state_sig}")?;
+    Ok(())
+}
+
+fn emit_broadcast_quant_param(
+    ctx: &mut LowerCtx,
+    src_ssa: &str,
+    src_ty: &TensorType,
+    target_shape: &[Dim],
+    axis_1d: usize,
+) -> Result<String> {
+    if src_ty.shape == target_shape {
+        return Ok(src_ssa.to_string());
+    }
+    if src_ty.shape.len() == 1 && src_ty.shape[0] != Dim::Static(1) {
+        return ctx.emit_broadcast_channel(src_ssa, src_ty, target_shape, axis_1d);
+    }
+    ctx.emit_broadcast(src_ssa, src_ty, target_shape)
+}
+
+fn matmul_dims_and_shape(
+    a_ty: &TensorType,
+    b_ty: &TensorType,
+    op_name: &str,
+    idx: usize,
+) -> Result<(i64, i64, String, Vec<Dim>)> {
+    let a_rank = a_ty.shape.len();
+    let b_rank = b_ty.shape.len();
+    if a_rank >= 3 && b_rank >= 3 && a_rank == b_rank {
+        if a_ty.shape[..a_rank - 2] != b_ty.shape[..b_rank - 2] {
+            bail!(
+                "ONNX {op_name} node {idx} does not support broadcasted batch dimensions \
+                 ({:?} vs {:?})",
+                &a_ty.shape[..a_rank - 2],
+                &b_ty.shape[..b_rank - 2]
+            );
+        }
+        let batch_dims: Vec<String> = (0..a_rank - 2).map(|d| d.to_string()).collect();
+        let b_str = batch_dims.join(", ");
+        let mut sh = a_ty.shape[..a_rank - 2].to_vec();
+        sh.push(a_ty.shape[a_rank - 2].clone());
+        sh.push(b_ty.shape[b_rank - 1].clone());
+        Ok((
+            (a_rank - 1) as i64,
+            (b_rank - 2) as i64,
+            format!("batching_dims = [{b_str}] x [{b_str}], "),
+            sh,
+        ))
+    } else if a_rank >= 2 && b_rank == 2 {
+        let mut sh = a_ty.shape[..a_rank - 1].to_vec();
+        sh.push(b_ty.shape[1].clone());
+        Ok(((a_rank - 1) as i64, 0, String::new(), sh))
+    } else {
+        bail!("ONNX {op_name} node {idx} unsupported input ranks {a_rank} and {b_rank}")
+    }
+}
+
+fn lower_matmul_integer(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let a_name = input_at(node, 0, "A")?;
+    let b_name = input_at(node, 1, "B")?;
+    let a_ssa = ctx.ssa_of(a_name)?;
+    let b_ssa = ctx.ssa_of(b_name)?;
+    let a_ty = ctx.type_of(a_name)?;
+    let b_ty = ctx.type_of(b_name)?;
+
+    let a_i32_ty = TensorType::new(a_ty.shape.clone(), DType::I32);
+    let b_i32_ty = TensorType::new(b_ty.shape.clone(), DType::I32);
+    let a_conv = ctx.fresh_tmp("mmi_a");
+    let b_conv = ctx.fresh_tmp("mmi_b");
+    writeln!(
+        ctx.mlir,
+        "    %{a_conv} = stablehlo.convert %{a_ssa} : ({a_ty}) -> {a_i32_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{b_conv} = stablehlo.convert %{b_ssa} : ({b_ty}) -> {b_i32_ty}"
+    )?;
+
+    let a_shifted = if let Some(azp) = optional_input(node, 2) {
+        let zp_ssa = ctx.ssa_of(azp)?;
+        let zp_ty = ctx.type_of(azp)?;
+        let zp_i32_ty = TensorType::new(zp_ty.shape.clone(), DType::I32);
+        let zp_c = ctx.fresh_tmp("mmi_azp");
+        writeln!(
+            ctx.mlir,
+            "    %{zp_c} = stablehlo.convert %{zp_ssa} : ({zp_ty}) -> {zp_i32_ty}"
+        )?;
+        let ax = a_ty.shape.len().saturating_sub(2);
+        let zp_bc = emit_broadcast_quant_param(ctx, &zp_c, &zp_i32_ty, &a_ty.shape, ax)?;
+        let sub = ctx.fresh_tmp("mmi_asub");
+        writeln!(
+            ctx.mlir,
+            "    %{sub} = stablehlo.subtract %{a_conv}, %{zp_bc} : {a_i32_ty}"
+        )?;
+        sub
+    } else {
+        a_conv
+    };
+
+    let b_shifted = if let Some(bzp) = optional_input(node, 3) {
+        let zp_ssa = ctx.ssa_of(bzp)?;
+        let zp_ty = ctx.type_of(bzp)?;
+        let zp_i32_ty = TensorType::new(zp_ty.shape.clone(), DType::I32);
+        let zp_c = ctx.fresh_tmp("mmi_bzp");
+        writeln!(
+            ctx.mlir,
+            "    %{zp_c} = stablehlo.convert %{zp_ssa} : ({zp_ty}) -> {zp_i32_ty}"
+        )?;
+        let ax = b_ty.shape.len().saturating_sub(1);
+        let zp_bc = emit_broadcast_quant_param(ctx, &zp_c, &zp_i32_ty, &b_ty.shape, ax)?;
+        let sub = ctx.fresh_tmp("mmi_bsub");
+        writeln!(
+            ctx.mlir,
+            "    %{sub} = stablehlo.subtract %{b_conv}, %{zp_bc} : {b_i32_ty}"
+        )?;
+        sub
+    } else {
+        b_conv
+    };
+
+    let (lhs_c, rhs_c, batch_clause, out_shape) =
+        matmul_dims_and_shape(&a_ty, &b_ty, "MatMulInteger", idx)?;
+    let out_ty = TensorType::new(out_shape, DType::I32);
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.dot_general %{a_shifted}, %{b_shifted}, \
+         {batch_clause}contracting_dims = [{lhs_c}] x [{rhs_c}] \
+         : ({a_i32_ty}, {b_i32_ty}) -> {out_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), out_ty);
+    Ok(())
+}
+
+fn lower_qlinear_matmul(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let a_name = input_at(node, 0, "a")?;
+    let a_sc_name = input_at(node, 1, "a_scale")?;
+    let a_zp_name = input_at(node, 2, "a_zero_point")?;
+    let b_name = input_at(node, 3, "b")?;
+    let b_sc_name = input_at(node, 4, "b_scale")?;
+    let b_zp_name = input_at(node, 5, "b_zero_point")?;
+    let y_sc_name = input_at(node, 6, "y_scale")?;
+    let y_zp_name = input_at(node, 7, "y_zero_point")?;
+
+    let a_ssa = ctx.ssa_of(a_name)?;
+    let a_ty = ctx.type_of(a_name)?;
+    let a_sc_ssa = ctx.ssa_of(a_sc_name)?;
+    let a_sc_ty = ctx.type_of(a_sc_name)?;
+    let a_zp_ssa = ctx.ssa_of(a_zp_name)?;
+    let a_zp_ty = ctx.type_of(a_zp_name)?;
+    let b_ssa = ctx.ssa_of(b_name)?;
+    let b_ty = ctx.type_of(b_name)?;
+    let b_sc_ssa = ctx.ssa_of(b_sc_name)?;
+    let b_sc_ty = ctx.type_of(b_sc_name)?;
+    let b_zp_ssa = ctx.ssa_of(b_zp_name)?;
+    let b_zp_ty = ctx.type_of(b_zp_name)?;
+    let y_sc_ssa = ctx.ssa_of(y_sc_name)?;
+    let y_sc_ty = ctx.type_of(y_sc_name)?;
+    let y_zp_ssa = ctx.ssa_of(y_zp_name)?;
+    let y_zp_ty = ctx.type_of(y_zp_name)?;
+
+    let f_dtype = a_sc_ty.dtype.clone();
+    let a_f_ty = TensorType::new(a_ty.shape.clone(), f_dtype.clone());
+    let b_f_ty = TensorType::new(b_ty.shape.clone(), f_dtype.clone());
+    let a_ax = a_ty.shape.len().saturating_sub(2);
+    let b_ax = b_ty.shape.len().saturating_sub(1);
+
+    // Dequantize A
+    let a_f = ctx.fresh_tmp("qlmm_af");
+    writeln!(
+        ctx.mlir,
+        "    %{a_f} = stablehlo.convert %{a_ssa} : ({a_ty}) -> {a_f_ty}"
+    )?;
+    let azp_f = ctx.fresh_tmp("qlmm_azpf");
+    let azp_f_ty = TensorType::new(a_zp_ty.shape.clone(), f_dtype.clone());
+    writeln!(
+        ctx.mlir,
+        "    %{azp_f} = stablehlo.convert %{a_zp_ssa} : ({a_zp_ty}) -> {azp_f_ty}"
+    )?;
+    let azp_bc = emit_broadcast_quant_param(ctx, &azp_f, &azp_f_ty, &a_ty.shape, a_ax)?;
+    let asc_bc = emit_broadcast_quant_param(ctx, &a_sc_ssa, &a_sc_ty, &a_ty.shape, a_ax)?;
+    let a_sub = ctx.fresh_tmp("qlmm_asub");
+    let a_dq = ctx.fresh_tmp("qlmm_adq");
+    writeln!(
+        ctx.mlir,
+        "    %{a_sub} = stablehlo.subtract %{a_f}, %{azp_bc} : {a_f_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{a_dq} = stablehlo.multiply %{a_sub}, %{asc_bc} : {a_f_ty}"
+    )?;
+
+    // Dequantize B
+    let b_f = ctx.fresh_tmp("qlmm_bf");
+    writeln!(
+        ctx.mlir,
+        "    %{b_f} = stablehlo.convert %{b_ssa} : ({b_ty}) -> {b_f_ty}"
+    )?;
+    let bzp_f = ctx.fresh_tmp("qlmm_bzpf");
+    let bzp_f_ty = TensorType::new(b_zp_ty.shape.clone(), f_dtype.clone());
+    writeln!(
+        ctx.mlir,
+        "    %{bzp_f} = stablehlo.convert %{b_zp_ssa} : ({b_zp_ty}) -> {bzp_f_ty}"
+    )?;
+    let bzp_bc = emit_broadcast_quant_param(ctx, &bzp_f, &bzp_f_ty, &b_ty.shape, b_ax)?;
+    let bsc_bc = emit_broadcast_quant_param(ctx, &b_sc_ssa, &b_sc_ty, &b_ty.shape, b_ax)?;
+    let b_sub = ctx.fresh_tmp("qlmm_bsub");
+    let b_dq = ctx.fresh_tmp("qlmm_bdq");
+    writeln!(
+        ctx.mlir,
+        "    %{b_sub} = stablehlo.subtract %{b_f}, %{bzp_bc} : {b_f_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{b_dq} = stablehlo.multiply %{b_sub}, %{bsc_bc} : {b_f_ty}"
+    )?;
+
+    let (lhs_c, rhs_c, batch_clause, out_shape) =
+        matmul_dims_and_shape(&a_ty, &b_ty, "QLinearMatMul", idx)?;
+    let out_f_ty = TensorType::new(out_shape.clone(), f_dtype.clone());
+    let mm_f = ctx.fresh_tmp("qlmm_dot");
+    writeln!(
+        ctx.mlir,
+        "    %{mm_f} = stablehlo.dot_general %{a_dq}, %{b_dq}, \
+         {batch_clause}contracting_dims = [{lhs_c}] x [{rhs_c}] \
+         : ({a_f_ty}, {b_f_ty}) -> {out_f_ty}"
+    )?;
+
+    // Requantize Y
+    let y_dtype = y_zp_ty.dtype.clone();
+    let (q_min, q_max) = quant_clamp_bounds(&y_dtype, None, idx)?;
+    let out_ty = TensorType::new(out_shape.clone(), y_dtype);
+    let ysc_bc = ctx.emit_broadcast(&y_sc_ssa, &y_sc_ty, &out_shape)?;
+    let yzp_f = ctx.fresh_tmp("qlmm_yzpf");
+    let yzp_f_ty = TensorType::new(y_zp_ty.shape.clone(), f_dtype.clone());
+    writeln!(
+        ctx.mlir,
+        "    %{yzp_f} = stablehlo.convert %{y_zp_ssa} : ({y_zp_ty}) -> {yzp_f_ty}"
+    )?;
+    let yzp_bc = ctx.emit_broadcast(&yzp_f, &yzp_f_ty, &out_shape)?;
+    let div = ctx.fresh_tmp("qlmm_div");
+    let add = ctx.fresh_tmp("qlmm_add");
+    writeln!(
+        ctx.mlir,
+        "    %{div} = stablehlo.divide %{mm_f}, %{ysc_bc} : {out_f_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{add} = stablehlo.add %{div}, %{yzp_bc} : {out_f_ty}"
+    )?;
+    let lo_c = ctx.emit_scalar_const(q_min, &f_dtype, &out_shape)?;
+    let hi_c = ctx.emit_scalar_const(q_max, &f_dtype, &out_shape)?;
+    let clamped = ctx.fresh_tmp("qlmm_clamp");
+    writeln!(
+        ctx.mlir,
+        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{add}, %{hi_c}) \
+         : ({out_f_ty}, {out_f_ty}, {out_f_ty}) -> {out_f_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.convert %{clamped} : ({out_f_ty}) -> {out_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), out_ty);
+    Ok(())
+}
+
+fn read_store_raw_u8(store: &TensorStore, key: &str) -> Result<Option<Vec<u8>>> {
+    let Some(entry) = store.get(key) else {
+        return Ok(None);
+    };
+    match &entry.backing {
+        TensorBacking::InMemory(bytes) => Ok(Some(bytes.clone())),
+        TensorBacking::ExternalFile {
+            path,
+            offset,
+            length,
+        } => Ok(Some(TensorStore::read_external_slice(
+            path, *offset, *length,
+        )?)),
+        _ => Ok(None),
+    }
+}
+
+fn lower_matmul_nbits(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let a_name = input_at(node, 0, "A")?;
+    let b_name = input_at(node, 1, "B")?;
+    let sc_name = input_at(node, 2, "scales")?;
+    let zp_opt = optional_input(node, 3);
+    if optional_input(node, 4).is_some() {
+        bail!("ONNX MatMulNBits node {idx}: `g_idx` (act-order) input is not supported");
+    }
+    let bias_opt = optional_input(node, 5);
+
+    let a_ssa = ctx.ssa_of(a_name)?;
+    let a_ty = ctx.type_of(a_name)?;
+    let b_ssa = ctx.ssa_of(b_name)?;
+    let b_ty = ctx.type_of(b_name)?;
+    let sc_ssa = ctx.ssa_of(sc_name)?;
+    let sc_ty = ctx.type_of(sc_name)?;
+
+    let k_dim = attr_i64(node, "K")
+        .ok_or_else(|| anyhow!("ONNX MatMulNBits node {idx} missing `K` attribute"))?;
+    let n_dim = attr_i64(node, "N")
+        .ok_or_else(|| anyhow!("ONNX MatMulNBits node {idx} missing `N` attribute"))?;
+    let bits = attr_i64(node, "bits").unwrap_or(4);
+    let block_size = attr_i64(node, "block_size")
+        .ok_or_else(|| anyhow!("ONNX MatMulNBits node {idx} missing `block_size` attribute"))?;
+    if k_dim <= 0 || n_dim <= 0 || block_size <= 0 {
+        bail!(
+            "ONNX MatMulNBits node {idx} requires positive K={k_dim}, N={n_dim}, \
+             block_size={block_size}"
+        );
+    }
+    if bits != 4 && bits != 8 {
+        bail!("ONNX MatMulNBits node {idx} unsupported bits={bits} (expected 4 or 8)");
+    }
+
+    let n_blocks = (k_dim as u64).div_ceil(block_size as u64) as i64;
+    let padded_k = n_blocks.checked_mul(block_size).ok_or_else(|| {
+        anyhow!("ONNX MatMulNBits node {idx} padded_k overflow ({n_blocks} * {block_size})")
+    })?;
+    let f_dtype = a_ty.dtype.clone();
+    let blk_shape = vec![
+        Dim::Static(n_dim),
+        Dim::Static(n_blocks),
+        Dim::Static(block_size),
+    ];
+    let blk_f_ty = TensorType::new(blk_shape.clone(), f_dtype.clone());
+
+    // Unpack packed 4-bit B from TensorStore if stored as [N, n_blocks, blob_size] uint8.
+    let blob_size = block_size
+        .checked_mul(bits)
+        .map(|v| (v as u64).div_ceil(8) as i64)
+        .ok_or_else(|| anyhow!("ONNX MatMulNBits node {idx} blob_size overflow"))?;
+    let n_u = usize::try_from(n_dim)
+        .map_err(|_| anyhow!("ONNX MatMulNBits node {idx} N overflows usize"))?;
+    let nb_u = usize::try_from(n_blocks)
+        .map_err(|_| anyhow!("ONNX MatMulNBits node {idx} n_blocks overflows usize"))?;
+    let bs_u = usize::try_from(block_size)
+        .map_err(|_| anyhow!("ONNX MatMulNBits node {idx} block_size overflows usize"))?;
+    let total_unpacked_b = n_u
+        .checked_mul(nb_u)
+        .and_then(|v| v.checked_mul(bs_u))
+        .ok_or_else(|| anyhow!("ONNX MatMulNBits node {idx} unpacked weight size overflow"))?;
+    let is_packed_4bit = bits == 4
+        && b_ty.shape
+            == vec![
+                Dim::Static(n_dim),
+                Dim::Static(n_blocks),
+                Dim::Static(blob_size),
+            ];
+    let b_blk_f = if is_packed_4bit {
+        let raw_bytes = read_store_raw_u8(&ctx.store, &b_ssa)?.ok_or_else(|| {
+            anyhow!(
+                "ONNX MatMulNBits node {idx} packed 4-bit weight `{b_name}` must be a static \
+                 initializer in TensorStore"
+            )
+        })?;
+        let blob_u = blob_size as usize;
+        let mut unpacked = Vec::with_capacity(total_unpacked_b);
+        for blk_idx in 0..(n_u * nb_u) {
+            let start = blk_idx * blob_u;
+            let end = start + blob_u;
+            let slice = raw_bytes.get(start..end).ok_or_else(|| {
+                anyhow!("ONNX MatMulNBits node {idx} weight `{b_name}` raw data truncated")
+            })?;
+            unpacked.extend_from_slice(&unpack_4bit_nibbles(slice, bs_u, false));
+        }
+        let u8_ty = TensorType::new(blk_shape.clone(), DType::U8);
+        let b_unp = ctx.fresh_tmp("mmnb_b_u8");
+        ctx.store
+            .try_insert(TensorEntry {
+                name: b_unp.clone(),
+                ty: u8_ty.clone(),
+                backing: TensorBacking::InMemory(unpacked),
+            })
+            .context("ONNX MatMulNBits unpacked weight exceeds TensorStore memory budget")?;
+        writeln!(
+            ctx.mlir,
+            "    %{b_unp} = stablehlo.constant dense_resource<{b_unp}> : {u8_ty}"
+        )?;
+        let bf = ctx.fresh_tmp("mmnb_bf");
+        writeln!(
+            ctx.mlir,
+            "    %{bf} = stablehlo.convert %{b_unp} : ({u8_ty}) -> {blk_f_ty}"
+        )?;
+        bf
+    } else {
+        if let Some(b_elems) = b_ty.num_elements()
+            && usize::try_from(b_elems).ok() != Some(total_unpacked_b)
+        {
+            bail!(
+                "ONNX MatMulNBits node {idx} weight `{b_name}` shape {b_ty} ({b_elems} elements) \
+                 does not match expected {total_unpacked_b} ({n_dim}x{n_blocks}x{block_size})"
+            );
+        }
+        let bf_raw_ty = TensorType::new(b_ty.shape.clone(), f_dtype.clone());
+        let bf_raw = ctx.fresh_tmp("mmnb_bf_raw");
+        writeln!(
+            ctx.mlir,
+            "    %{bf_raw} = stablehlo.convert %{b_ssa} : ({b_ty}) -> {bf_raw_ty}"
+        )?;
+        let bf = ctx.fresh_tmp("mmnb_bf");
+        writeln!(
+            ctx.mlir,
+            "    %{bf} = stablehlo.reshape %{bf_raw} : ({bf_raw_ty}) -> {blk_f_ty}"
+        )?;
+        bf
+    };
+
+    // Subtract zero_points (default 2^(bits - 1) if omitted).
+    let b_shifted = if let Some(zp_name) = zp_opt {
+        let zp_ssa = ctx.ssa_of(zp_name)?;
+        let zp_ty = ctx.type_of(zp_name)?;
+        let expected_zp_elems = (n_dim * n_blocks) as usize;
+        let zp_2d_ty = TensorType::new(
+            vec![Dim::Static(n_dim), Dim::Static(n_blocks)],
+            f_dtype.clone(),
+        );
+        let zp_2d_f = if bits == 4
+            && zp_ty.dtype == DType::U8
+            && static_dims_of(&zp_ty.shape)
+                .map(|ds| ds.iter().product::<i64>() as usize)
+                .is_some_and(|n| n < expected_zp_elems)
+        {
+            let raw_zp = read_store_raw_u8(&ctx.store, &zp_ssa)?.ok_or_else(|| {
+                anyhow!(
+                    "ONNX MatMulNBits node {idx} packed 4-bit zero_points `{zp_name}` must be \
+                     an initializer in TensorStore"
+                )
+            })?;
+            let n_u = n_dim as usize;
+            let nb_u = n_blocks as usize;
+            let row_bytes = nb_u.div_ceil(2);
+            let packed_row_total = n_u
+                .checked_mul(row_bytes)
+                .ok_or_else(|| anyhow!("ONNX MatMulNBits node {idx} zero_points size overflow"))?;
+            let packed_flat_total = expected_zp_elems.div_ceil(2);
+            let mut unp_zp = Vec::with_capacity(expected_zp_elems);
+            if raw_zp.len() == packed_row_total {
+                for r in 0..n_u {
+                    let sl = &raw_zp[r * row_bytes..(r + 1) * row_bytes];
+                    unp_zp.extend_from_slice(&unpack_4bit_nibbles(sl, nb_u, false));
+                }
+            } else if raw_zp.len() == packed_flat_total {
+                unp_zp.extend_from_slice(&unpack_4bit_nibbles(&raw_zp, expected_zp_elems, false));
+            } else {
+                bail!(
+                    "ONNX MatMulNBits node {idx} packed 4-bit zero_points `{zp_name}` byte length \
+                     {} does not match expected {packed_row_total} (row-packed) or \
+                     {packed_flat_total} (flat-packed)",
+                    raw_zp.len()
+                );
+            }
+            let zp_u8_ty =
+                TensorType::new(vec![Dim::Static(n_dim), Dim::Static(n_blocks)], DType::U8);
+            let zp_u8 = ctx.fresh_tmp("mmnb_zp_u8");
+            ctx.store
+                .try_insert(TensorEntry {
+                    name: zp_u8.clone(),
+                    ty: zp_u8_ty.clone(),
+                    backing: TensorBacking::InMemory(unp_zp),
+                })
+                .context("ONNX MatMulNBits zero_points exceeds TensorStore memory budget")?;
+            writeln!(
+                ctx.mlir,
+                "    %{zp_u8} = stablehlo.constant dense_resource<{zp_u8}> : {zp_u8_ty}"
+            )?;
+            let zf = ctx.fresh_tmp("mmnb_zpf");
+            writeln!(
+                ctx.mlir,
+                "    %{zf} = stablehlo.convert %{zp_u8} : ({zp_u8_ty}) -> {zp_2d_ty}"
+            )?;
+            zf
+        } else {
+            let zf_raw_ty = TensorType::new(zp_ty.shape.clone(), f_dtype.clone());
+            let zf_raw = ctx.fresh_tmp("mmnb_zpf_raw");
+            writeln!(
+                ctx.mlir,
+                "    %{zf_raw} = stablehlo.convert %{zp_ssa} : ({zp_ty}) -> {zf_raw_ty}"
+            )?;
+            let zf = ctx.fresh_tmp("mmnb_zpf");
+            writeln!(
+                ctx.mlir,
+                "    %{zf} = stablehlo.reshape %{zf_raw} : ({zf_raw_ty}) -> {zp_2d_ty}"
+            )?;
+            zf
+        };
+        let zp_bc = ctx.fresh_tmp("mmnb_zp_bc");
+        writeln!(
+            ctx.mlir,
+            "    %{zp_bc} = stablehlo.broadcast_in_dim %{zp_2d_f}, dims = [0, 1] \
+             : ({zp_2d_ty}) -> {blk_f_ty}"
+        )?;
+        let sub = ctx.fresh_tmp("mmnb_sub");
+        writeln!(
+            ctx.mlir,
+            "    %{sub} = stablehlo.subtract %{b_blk_f}, %{zp_bc} : {blk_f_ty}"
+        )?;
+        sub
+    } else {
+        let def_zp = f64::from(1u32 << (bits - 1));
+        let zp_c = ctx.emit_scalar_const(def_zp, &f_dtype, &blk_shape)?;
+        let sub = ctx.fresh_tmp("mmnb_sub");
+        writeln!(
+            ctx.mlir,
+            "    %{sub} = stablehlo.subtract %{b_blk_f}, %{zp_c} : {blk_f_ty}"
+        )?;
+        sub
+    };
+
+    // Scale per-block
+    let sc_2d_ty = TensorType::new(
+        vec![Dim::Static(n_dim), Dim::Static(n_blocks)],
+        f_dtype.clone(),
+    );
+    let sc_2d = if sc_ty.shape == sc_2d_ty.shape && sc_ty.dtype == f_dtype {
+        sc_ssa
+    } else {
+        let sc_c = if sc_ty.dtype == f_dtype {
+            sc_ssa
+        } else {
+            let c = ctx.fresh_tmp("mmnb_sc_f");
+            let c_ty = TensorType::new(sc_ty.shape.clone(), f_dtype.clone());
+            writeln!(
+                ctx.mlir,
+                "    %{c} = stablehlo.convert %{sc_ssa} : ({sc_ty}) -> {c_ty}"
+            )?;
+            c
+        };
+        let sc_r = ctx.fresh_tmp("mmnb_sc_2d");
+        let sc_c_ty = TensorType::new(sc_ty.shape.clone(), f_dtype.clone());
+        writeln!(
+            ctx.mlir,
+            "    %{sc_r} = stablehlo.reshape %{sc_c} : ({sc_c_ty}) -> {sc_2d_ty}"
+        )?;
+        sc_r
+    };
+    let sc_bc = ctx.fresh_tmp("mmnb_sc_bc");
+    writeln!(
+        ctx.mlir,
+        "    %{sc_bc} = stablehlo.broadcast_in_dim %{sc_2d}, dims = [0, 1] \
+         : ({sc_2d_ty}) -> {blk_f_ty}"
+    )?;
+    let b_dq_blk = ctx.fresh_tmp("mmnb_dq_blk");
+    writeln!(
+        ctx.mlir,
+        "    %{b_dq_blk} = stablehlo.multiply %{b_shifted}, %{sc_bc} : {blk_f_ty}"
+    )?;
+
+    // Reshape [N, n_blocks, block_size] -> [N, padded_k] and slice to [N, K] if needed.
+    let b_pad_ty = TensorType::new(
+        vec![Dim::Static(n_dim), Dim::Static(padded_k)],
+        f_dtype.clone(),
+    );
+    let b_pad = ctx.fresh_tmp("mmnb_b_pad");
+    writeln!(
+        ctx.mlir,
+        "    %{b_pad} = stablehlo.reshape %{b_dq_blk} : ({blk_f_ty}) -> {b_pad_ty}"
+    )?;
+    let b_nk_ty = TensorType::new(
+        vec![Dim::Static(n_dim), Dim::Static(k_dim)],
+        f_dtype.clone(),
+    );
+    let b_nk = if padded_k == k_dim {
+        b_pad
+    } else {
+        let sl = ctx.fresh_tmp("mmnb_b_nk");
+        writeln!(
+            ctx.mlir,
+            "    %{sl} = stablehlo.slice %{b_pad} \
+             {{start_indices = [0, 0], limit_indices = [{n_dim}, {k_dim}], strides = [1, 1]}} \
+             : ({b_pad_ty}) -> {b_nk_ty}"
+        )?;
+        sl
+    };
+
+    // DotGeneral: A[..., K] x B[N, K] -> [..., N]
+    let a_rank = a_ty.shape.len();
+    if a_rank < 2 {
+        bail!("ONNX MatMulNBits node {idx} requires A rank >= 2, got {a_rank}");
+    }
+    let mut out_shape = a_ty.shape[..a_rank - 1].to_vec();
+    out_shape.push(Dim::Static(n_dim));
+    let out_ty = TensorType::new(out_shape.clone(), f_dtype);
+    let dot_target = if bias_opt.is_some() {
+        ctx.fresh_tmp("mmnb_dot")
+    } else {
+        out_ssa.clone()
+    };
+    let lhs_c = a_rank - 1;
+    writeln!(
+        ctx.mlir,
+        "    %{dot_target} = stablehlo.dot_general %{a_ssa}, %{b_nk}, \
+         contracting_dims = [{lhs_c}] x [1] : ({a_ty}, {b_nk_ty}) -> {out_ty}"
+    )?;
+
+    if let Some(bias_name) = bias_opt {
+        let bias_ssa = ctx.ssa_of(bias_name)?;
+        let bias_ty = ctx.type_of(bias_name)?;
+        let bias_bc = ctx.emit_broadcast(&bias_ssa, &bias_ty, &out_shape)?;
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.add %{dot_target}, %{bias_bc} : {out_ty}"
+        )?;
+    }
+    ctx.types.insert(out_orig.to_string(), out_ty);
+    Ok(())
+}
+
+fn parse_conv_attrs_and_out_shape(
+    node: &OnnxNodeProto,
+    x_ty: &TensorType,
+    w_ty: &TensorType,
+    hint: Option<&TensorType>,
+    idx: usize,
+) -> Result<(Vec<i64>, Vec<i64>, Vec<Dim>)> {
+    let op_name = &node.op_type;
+    let group = attr_i64(node, "group").unwrap_or(1);
+    if group != 1 {
+        bail!("ONNX {op_name} node {idx} does not support group={group} (only group=1)");
+    }
+    if let Some(auto_pad) = attr_str(node, "auto_pad")
+        && auto_pad != "NOTSET"
+    {
+        bail!("ONNX {op_name} node {idx} does not support auto_pad=`{auto_pad}`");
+    }
+    let spatial_rank = x_ty.shape.len().saturating_sub(2);
+    let strides: Vec<i64> = attr_ints(node, "strides")
+        .map(<[i64]>::to_vec)
+        .unwrap_or_else(|| vec![1; spatial_rank.max(1)]);
+    let pads: Vec<i64> = attr_ints(node, "pads")
+        .map(<[i64]>::to_vec)
+        .unwrap_or_else(|| vec![0; spatial_rank.max(1) * 2]);
+    let dilations: Vec<i64> = attr_ints(node, "dilations")
+        .map(<[i64]>::to_vec)
+        .unwrap_or_else(|| vec![1; spatial_rank.max(1)]);
+    if dilations.iter().any(|&d| d != 1) {
+        bail!("ONNX {op_name} node {idx} does not support non-unit dilations ({dilations:?})");
+    }
+    if strides.iter().any(|&s| s <= 0) {
+        bail!("ONNX {op_name} node {idx} has non-positive stride in {strides:?}");
+    }
+    if spatial_rank > 0 && strides.len() != spatial_rank {
+        bail!(
+            "ONNX {op_name} node {idx} expected {spatial_rank} strides, got {}",
+            strides.len()
+        );
+    }
+    if pads.iter().any(|&p| p < 0)
+        || !pads.len().is_multiple_of(2)
+        || (spatial_rank > 0 && pads.len() != 2 * spatial_rank)
+    {
+        bail!("ONNX {op_name} node {idx} has invalid pads {pads:?}");
+    }
+
+    let out_shape = if let Some(h) = hint {
+        h.shape.clone()
+    } else if x_ty.shape.len() >= 3 && w_ty.shape.len() == x_ty.shape.len() {
+        let mut sh = vec![x_ty.shape[0].clone(), w_ty.shape[0].clone()];
+        for s in 0..spatial_rank {
+            let dim = match (&x_ty.shape[2 + s], &w_ty.shape[2 + s]) {
+                (Dim::Static(in_d), Dim::Static(k_d)) => {
+                    let pad_lo = pads.get(s).copied().unwrap_or(0);
+                    let pad_hi = pads.get(s + spatial_rank).copied().unwrap_or(pad_lo);
+                    let stride = strides.get(s).copied().unwrap_or(1);
+                    let padded = in_d + pad_lo + pad_hi;
+                    if padded < *k_d {
+                        bail!("ONNX {op_name} node {idx} kernel {k_d} > padded input {padded}");
+                    }
+                    Dim::Static((padded - *k_d) / stride + 1)
+                }
+                _ => Dim::Dynamic,
+            };
+            sh.push(dim);
+        }
+        sh
+    } else {
+        x_ty.shape.clone()
+    };
+
+    let pad_rank = pads.len() / 2;
+    let mut hlo_pads = Vec::with_capacity(pads.len());
+    for s in 0..pad_rank {
+        hlo_pads.push(pads[s]);
+        hlo_pads.push(pads[s + pad_rank]);
+    }
+    Ok((strides, hlo_pads, out_shape))
+}
+
+fn emit_nchw_convolution(
+    ctx: &mut LowerCtx,
+    x: (&str, &TensorType),
+    w: (&str, &TensorType),
+    out: (&str, &TensorType),
+    strides: &[i64],
+    hlo_pads: &[i64],
+) -> Result<()> {
+    let (x_ssa, x_ty) = x;
+    let (w_ssa, w_ty) = w;
+    let (out_ssa, out_ty) = out;
+    if x_ty.shape.len() == 4 && w_ty.shape.len() == 4 && out_ty.shape.len() == 4 {
+        // Transpose NCHW->NHWC and OIHW->HWIO so eval_conv_2d evaluates accurately.
+        let x_nhwc_ty = TensorType::new(
+            vec![
+                x_ty.shape[0].clone(),
+                x_ty.shape[2].clone(),
+                x_ty.shape[3].clone(),
+                x_ty.shape[1].clone(),
+            ],
+            x_ty.dtype.clone(),
+        );
+        let w_hwio_ty = TensorType::new(
+            vec![
+                w_ty.shape[2].clone(),
+                w_ty.shape[3].clone(),
+                w_ty.shape[1].clone(),
+                w_ty.shape[0].clone(),
+            ],
+            w_ty.dtype.clone(),
+        );
+        let out_nhwc_ty = TensorType::new(
+            vec![
+                out_ty.shape[0].clone(),
+                out_ty.shape[2].clone(),
+                out_ty.shape[3].clone(),
+                out_ty.shape[1].clone(),
+            ],
+            out_ty.dtype.clone(),
+        );
+        let x_nhwc = ctx.fresh_tmp("qconv_x_nhwc");
+        let w_hwio = ctx.fresh_tmp("qconv_w_hwio");
+        let c_nhwc = ctx.fresh_tmp("qconv_nhwc");
+        writeln!(
+            ctx.mlir,
+            "    %{x_nhwc} = stablehlo.transpose %{x_ssa}, dims = [0, 2, 3, 1] \
+             : ({x_ty}) -> {x_nhwc_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{w_hwio} = stablehlo.transpose %{w_ssa}, dims = [2, 3, 1, 0] \
+             : ({w_ty}) -> {w_hwio_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{c_nhwc} = stablehlo.convolution %{x_nhwc}, %{w_hwio} \
+             {{window_strides = [{}], padding = [{}]}} \
+             : ({x_nhwc_ty}, {w_hwio_ty}) -> {out_nhwc_ty}",
+            fmt_i64_list(strides),
+            fmt_i64_list(hlo_pads)
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.transpose %{c_nhwc}, dims = [0, 3, 1, 2] \
+             : ({out_nhwc_ty}) -> {out_ty}"
+        )?;
+    } else {
+        bail!(
+            "ONNX quantized convolution only supports 4D (NCHW/OIHW) tensors, got \
+             input={x_ty}, weight={w_ty}, output={out_ty}"
+        );
+    }
+    Ok(())
+}
+
+fn lower_conv_integer(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let x_name = input_at(node, 0, "x")?;
+    let w_name = input_at(node, 1, "w")?;
+    let x_ssa = ctx.ssa_of(x_name)?;
+    let w_ssa = ctx.ssa_of(w_name)?;
+    let x_ty = ctx.type_of(x_name)?;
+    let w_ty = ctx.type_of(w_name)?;
+
+    let x_i32_ty = TensorType::new(x_ty.shape.clone(), DType::I32);
+    let w_i32_ty = TensorType::new(w_ty.shape.clone(), DType::I32);
+    let x_c = ctx.fresh_tmp("ci_x");
+    let w_c = ctx.fresh_tmp("ci_w");
+    writeln!(
+        ctx.mlir,
+        "    %{x_c} = stablehlo.convert %{x_ssa} : ({x_ty}) -> {x_i32_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{w_c} = stablehlo.convert %{w_ssa} : ({w_ty}) -> {w_i32_ty}"
+    )?;
+
+    let x_shifted = if let Some(xzp) = optional_input(node, 2) {
+        let zp_ssa = ctx.ssa_of(xzp)?;
+        let zp_ty = ctx.type_of(xzp)?;
+        let zp_i32_ty = TensorType::new(zp_ty.shape.clone(), DType::I32);
+        let zp_c = ctx.fresh_tmp("ci_xzp");
+        writeln!(
+            ctx.mlir,
+            "    %{zp_c} = stablehlo.convert %{zp_ssa} : ({zp_ty}) -> {zp_i32_ty}"
+        )?;
+        let zp_bc = ctx.emit_broadcast(&zp_c, &zp_i32_ty, &x_ty.shape)?;
+        let sub = ctx.fresh_tmp("ci_xsub");
+        writeln!(
+            ctx.mlir,
+            "    %{sub} = stablehlo.subtract %{x_c}, %{zp_bc} : {x_i32_ty}"
+        )?;
+        sub
+    } else {
+        x_c
+    };
+
+    let w_shifted = if let Some(wzp) = optional_input(node, 3) {
+        let zp_ssa = ctx.ssa_of(wzp)?;
+        let zp_ty = ctx.type_of(wzp)?;
+        let zp_i32_ty = TensorType::new(zp_ty.shape.clone(), DType::I32);
+        let zp_c = ctx.fresh_tmp("ci_wzp");
+        writeln!(
+            ctx.mlir,
+            "    %{zp_c} = stablehlo.convert %{zp_ssa} : ({zp_ty}) -> {zp_i32_ty}"
+        )?;
+        let zp_bc = emit_broadcast_quant_param(ctx, &zp_c, &zp_i32_ty, &w_ty.shape, 0)?;
+        let sub = ctx.fresh_tmp("ci_wsub");
+        writeln!(
+            ctx.mlir,
+            "    %{sub} = stablehlo.subtract %{w_c}, %{zp_bc} : {w_i32_ty}"
+        )?;
+        sub
+    } else {
+        w_c
+    };
+
+    let hint = ctx.hint_types.get(out_orig).cloned();
+    let (strides, hlo_pads, out_shape) =
+        parse_conv_attrs_and_out_shape(node, &x_ty, &w_ty, hint.as_ref(), idx)?;
+    let out_ty = TensorType::new(out_shape, DType::I32);
+    emit_nchw_convolution(
+        ctx,
+        (&x_shifted, &x_i32_ty),
+        (&w_shifted, &w_i32_ty),
+        (&out_ssa, &out_ty),
+        &strides,
+        &hlo_pads,
+    )?;
+    ctx.types.insert(out_orig.to_string(), out_ty);
+    Ok(())
+}
+
+fn lower_qlinear_conv(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let x_name = input_at(node, 0, "x")?;
+    let x_sc_name = input_at(node, 1, "x_scale")?;
+    let x_zp_name = input_at(node, 2, "x_zero_point")?;
+    let w_name = input_at(node, 3, "w")?;
+    let w_sc_name = input_at(node, 4, "w_scale")?;
+    let w_zp_name = input_at(node, 5, "w_zero_point")?;
+    let y_sc_name = input_at(node, 6, "y_scale")?;
+    let y_zp_name = input_at(node, 7, "y_zero_point")?;
+    let bias_opt = optional_input(node, 8);
+
+    let x_ssa = ctx.ssa_of(x_name)?;
+    let x_ty = ctx.type_of(x_name)?;
+    let x_sc_ssa = ctx.ssa_of(x_sc_name)?;
+    let x_sc_ty = ctx.type_of(x_sc_name)?;
+    let x_zp_ssa = ctx.ssa_of(x_zp_name)?;
+    let x_zp_ty = ctx.type_of(x_zp_name)?;
+    let w_ssa = ctx.ssa_of(w_name)?;
+    let w_ty = ctx.type_of(w_name)?;
+    let w_sc_ssa = ctx.ssa_of(w_sc_name)?;
+    let w_sc_ty = ctx.type_of(w_sc_name)?;
+    let w_zp_ssa = ctx.ssa_of(w_zp_name)?;
+    let w_zp_ty = ctx.type_of(w_zp_name)?;
+    let y_sc_ssa = ctx.ssa_of(y_sc_name)?;
+    let y_sc_ty = ctx.type_of(y_sc_name)?;
+    let y_zp_ssa = ctx.ssa_of(y_zp_name)?;
+    let y_zp_ty = ctx.type_of(y_zp_name)?;
+
+    let f_dtype = x_sc_ty.dtype.clone();
+    let x_f_ty = TensorType::new(x_ty.shape.clone(), f_dtype.clone());
+    let w_f_ty = TensorType::new(w_ty.shape.clone(), f_dtype.clone());
+
+    // Dequantize X
+    let x_f = ctx.fresh_tmp("qlc_xf");
+    writeln!(
+        ctx.mlir,
+        "    %{x_f} = stablehlo.convert %{x_ssa} : ({x_ty}) -> {x_f_ty}"
+    )?;
+    let xzp_f = ctx.fresh_tmp("qlc_xzpf");
+    let xzp_f_ty = TensorType::new(x_zp_ty.shape.clone(), f_dtype.clone());
+    writeln!(
+        ctx.mlir,
+        "    %{xzp_f} = stablehlo.convert %{x_zp_ssa} : ({x_zp_ty}) -> {xzp_f_ty}"
+    )?;
+    let xzp_bc = ctx.emit_broadcast(&xzp_f, &xzp_f_ty, &x_ty.shape)?;
+    let xsc_bc = ctx.emit_broadcast(&x_sc_ssa, &x_sc_ty, &x_ty.shape)?;
+    let x_sub = ctx.fresh_tmp("qlc_xsub");
+    let x_dq = ctx.fresh_tmp("qlc_xdq");
+    writeln!(
+        ctx.mlir,
+        "    %{x_sub} = stablehlo.subtract %{x_f}, %{xzp_bc} : {x_f_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{x_dq} = stablehlo.multiply %{x_sub}, %{xsc_bc} : {x_f_ty}"
+    )?;
+
+    // Dequantize W (per-tensor or per-output-channel axis 0)
+    let w_f = ctx.fresh_tmp("qlc_wf");
+    writeln!(
+        ctx.mlir,
+        "    %{w_f} = stablehlo.convert %{w_ssa} : ({w_ty}) -> {w_f_ty}"
+    )?;
+    let wzp_f = ctx.fresh_tmp("qlc_wzpf");
+    let wzp_f_ty = TensorType::new(w_zp_ty.shape.clone(), f_dtype.clone());
+    writeln!(
+        ctx.mlir,
+        "    %{wzp_f} = stablehlo.convert %{w_zp_ssa} : ({w_zp_ty}) -> {wzp_f_ty}"
+    )?;
+    let wzp_bc = emit_broadcast_quant_param(ctx, &wzp_f, &wzp_f_ty, &w_ty.shape, 0)?;
+    let wsc_bc = emit_broadcast_quant_param(ctx, &w_sc_ssa, &w_sc_ty, &w_ty.shape, 0)?;
+    let w_sub = ctx.fresh_tmp("qlc_wsub");
+    let w_dq = ctx.fresh_tmp("qlc_wdq");
+    writeln!(
+        ctx.mlir,
+        "    %{w_sub} = stablehlo.subtract %{w_f}, %{wzp_bc} : {w_f_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{w_dq} = stablehlo.multiply %{w_sub}, %{wsc_bc} : {w_f_ty}"
+    )?;
+
+    let hint = ctx.hint_types.get(out_orig).cloned();
+    let (strides, hlo_pads, out_shape) =
+        parse_conv_attrs_and_out_shape(node, &x_ty, &w_ty, hint.as_ref(), idx)?;
+    let out_f_ty = TensorType::new(out_shape.clone(), f_dtype.clone());
+    let conv_f = ctx.fresh_tmp("qlc_conv");
+    emit_nchw_convolution(
+        ctx,
+        (&x_dq, &x_f_ty),
+        (&w_dq, &w_f_ty),
+        (&conv_f, &out_f_ty),
+        &strides,
+        &hlo_pads,
+    )?;
+
+    // Optional int32 bias B scaled by x_scale * w_scale along channel axis 1
+    let biased_f = if let Some(b_name) = bias_opt {
+        let b_ssa = ctx.ssa_of(b_name)?;
+        let b_ty = ctx.type_of(b_name)?;
+        let b_f_ty = TensorType::new(b_ty.shape.clone(), f_dtype.clone());
+        let b_f = ctx.fresh_tmp("qlc_bf");
+        writeln!(
+            ctx.mlir,
+            "    %{b_f} = stablehlo.convert %{b_ssa} : ({b_ty}) -> {b_f_ty}"
+        )?;
+        let b_bc = ctx.emit_broadcast_channel(&b_f, &b_f_ty, &out_shape, 1)?;
+        let xsc_out = ctx.emit_broadcast(&x_sc_ssa, &x_sc_ty, &out_shape)?;
+        let wsc_out = emit_broadcast_quant_param(ctx, &w_sc_ssa, &w_sc_ty, &out_shape, 1)?;
+        let xw_sc = ctx.fresh_tmp("qlc_xwsc");
+        let b_scaled = ctx.fresh_tmp("qlc_bsc");
+        let b_added = ctx.fresh_tmp("qlc_badd");
+        writeln!(
+            ctx.mlir,
+            "    %{xw_sc} = stablehlo.multiply %{xsc_out}, %{wsc_out} : {out_f_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{b_scaled} = stablehlo.multiply %{b_bc}, %{xw_sc} : {out_f_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{b_added} = stablehlo.add %{conv_f}, %{b_scaled} : {out_f_ty}"
+        )?;
+        b_added
+    } else {
+        conv_f
+    };
+
+    // Requantize Y
+    let y_dtype = y_zp_ty.dtype.clone();
+    let (q_min, q_max) = quant_clamp_bounds(&y_dtype, None, idx)?;
+    let out_ty = TensorType::new(out_shape.clone(), y_dtype);
+    let ysc_bc = ctx.emit_broadcast(&y_sc_ssa, &y_sc_ty, &out_shape)?;
+    let yzp_f = ctx.fresh_tmp("qlc_yzpf");
+    let yzp_f_ty = TensorType::new(y_zp_ty.shape.clone(), f_dtype.clone());
+    writeln!(
+        ctx.mlir,
+        "    %{yzp_f} = stablehlo.convert %{y_zp_ssa} : ({y_zp_ty}) -> {yzp_f_ty}"
+    )?;
+    let yzp_bc = ctx.emit_broadcast(&yzp_f, &yzp_f_ty, &out_shape)?;
+    let div = ctx.fresh_tmp("qlc_div");
+    let add = ctx.fresh_tmp("qlc_add");
+    writeln!(
+        ctx.mlir,
+        "    %{div} = stablehlo.divide %{biased_f}, %{ysc_bc} : {out_f_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{add} = stablehlo.add %{div}, %{yzp_bc} : {out_f_ty}"
+    )?;
+    let lo_c = ctx.emit_scalar_const(q_min, &f_dtype, &out_shape)?;
+    let hi_c = ctx.emit_scalar_const(q_max, &f_dtype, &out_shape)?;
+    let clamped = ctx.fresh_tmp("qlc_clamp");
+    writeln!(
+        ctx.mlir,
+        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{add}, %{hi_c}) \
+         : ({out_f_ty}, {out_f_ty}, {out_f_ty}) -> {out_f_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.convert %{clamped} : ({out_f_ty}) -> {out_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), out_ty);
     Ok(())
 }
 

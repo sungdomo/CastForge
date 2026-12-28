@@ -917,17 +917,27 @@ fn eval_stablehlo_op(
                     Ok(raw.clamp(0, (dim_len - sz).max(0)) as usize)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            if in_dims.len() == 2 && starts.len() >= 2 && slice_sizes.len() >= 2 {
-                let (s0, s1) = (starts[0], starts[1]);
-                let (sz0, sz1) = (slice_sizes[0] as usize, slice_sizes[1] as usize);
-                let in_cols = in_dims[1];
+            if in_dims.len() >= 2
+                && starts.len() >= in_dims.len()
+                && slice_sizes.len() >= in_dims.len()
+            {
+                let rank = in_dims.len();
+                let in_strides = compute_strides(&in_dims);
+                let out_dims: Vec<usize> = slice_sizes[..rank]
+                    .iter()
+                    .map(|&s| (s.max(0)) as usize)
+                    .collect();
+                let out_strides = compute_strides(&out_dims);
                 let mut out_v = Vec::with_capacity(res_len);
-                for r in s0..(s0 + sz0) {
-                    for c in s1..(s1 + sz1) {
-                        out_v.push(*x.get(r * in_cols + c).unwrap_or(&0.0));
+                for flat in 0..res_len {
+                    let mut src_idx = 0usize;
+                    for ax in 0..rank {
+                        let d_len = out_dims[ax].max(1);
+                        let coord = (flat / out_strides[ax]) % d_len;
+                        src_idx += (starts[ax] + coord) * in_strides[ax];
                     }
+                    out_v.push(*x.get(src_idx).unwrap_or(&0.0));
                 }
-                out_v.resize(res_len, 0.0);
                 out_v
             } else {
                 let s0 = starts.first().copied().unwrap_or(0);
@@ -965,17 +975,22 @@ fn eval_stablehlo_op(
                     Ok(raw.clamp(0, (dim_len - sz).max(0)) as usize)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            if in_dims.len() == 2 && upd_dims.len() == 2 && starts.len() >= 2 {
-                let (s0, s1) = (starts[0], starts[1]);
-                let (u_r, u_c) = (upd_dims[0], upd_dims[1]);
-                let in_cols = in_dims[1];
-                for r in 0..u_r {
-                    for c in 0..u_c {
-                        let dst_idx = (s0 + r) * in_cols + (s1 + c);
-                        if let (Some(d), Some(&u)) = (out_v.get_mut(dst_idx), upd.get(r * u_c + c))
-                        {
-                            *d = u;
-                        }
+            if in_dims.len() >= 2
+                && upd_dims.len() == in_dims.len()
+                && starts.len() >= in_dims.len()
+            {
+                let rank = in_dims.len();
+                let in_strides = compute_strides(&in_dims);
+                let upd_strides = compute_strides(&upd_dims);
+                for (flat, &u) in upd.iter().enumerate() {
+                    let mut dst_idx = 0usize;
+                    for ax in 0..rank {
+                        let d_len = upd_dims[ax].max(1);
+                        let coord = (flat / upd_strides[ax]) % d_len;
+                        dst_idx += (starts[ax] + coord) * in_strides[ax];
+                    }
+                    if let Some(d) = out_v.get_mut(dst_idx) {
+                        *d = u;
                     }
                 }
             } else {
@@ -1005,6 +1020,7 @@ fn eval_stablehlo_op(
                             0.0
                         }
                     }
+                    Some(DType::I4) => (v.trunc().clamp(-8.0, 7.0)) as i8 as f32,
                     Some(DType::I8) => {
                         (v.trunc().clamp(i8::MIN as f32, i8::MAX as f32)) as i8 as f32
                     }

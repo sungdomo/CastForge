@@ -302,9 +302,11 @@ pub(crate) struct OnnxAttributeProto {
     pub(crate) i: Option<i64>,
     pub(crate) s: Option<Vec<u8>>,
     pub(crate) t: Option<OnnxTensorProto>,
+    pub(crate) g: Option<Box<OnnxGraphProto>>,
     pub(crate) floats: Vec<f32>,
     pub(crate) ints: Vec<i64>,
     pub(crate) strings: Vec<Vec<u8>>,
+    pub(crate) graphs: Vec<OnnxGraphProto>,
 }
 
 /// Decoded ONNX `NodeProto`.
@@ -544,6 +546,11 @@ fn decode_attribute_proto(bytes: &[u8], depth: usize) -> Result<OnnxAttributePro
                 let sub = r.read_bytes()?;
                 attr.t = Some(decode_tensor_proto(sub, depth + 1)?);
             }
+            6 => {
+                expect_wire(wire, WireType::LengthDelimited, "AttributeProto.g")?;
+                let sub = r.read_bytes()?;
+                attr.g = Some(Box::new(decode_graph_proto(sub, depth + 1)?));
+            }
             7 => match wire {
                 WireType::Fixed32 => {
                     push_capped(&mut attr.floats, r.read_f32()?, "AttributeProto.floats")?;
@@ -578,6 +585,15 @@ fn decode_attribute_proto(bytes: &[u8], depth: usize) -> Result<OnnxAttributePro
                     &mut attr.strings,
                     r.read_bytes()?.to_vec(),
                     "AttributeProto.strings",
+                )?;
+            }
+            10 => {
+                expect_wire(wire, WireType::LengthDelimited, "AttributeProto.graphs")?;
+                let sub = r.read_bytes()?;
+                push_capped(
+                    &mut attr.graphs,
+                    decode_graph_proto(sub, depth + 1)?,
+                    "AttributeProto.graphs",
                 )?;
             }
             20 => {
@@ -877,6 +893,8 @@ pub(crate) fn onnx_dtype_to_ir(code: i32) -> Result<DType> {
         16 => Ok(DType::BF16),
         17 => Ok(DType::F8E4M3FN),
         19 => Ok(DType::F8E5M2),
+        21 => Ok(DType::U8),
+        22 => Ok(DType::I4),
         other => bail!("Unsupported ONNX TensorProto.DataType code {other}"),
     }
 }
@@ -949,10 +967,15 @@ pub(crate) fn decode_tensor_entry_with_base_dir(
     let dtype =
         onnx_dtype_to_ir(tensor.data_type).map_err(|e| anyhow!("ONNX tensor `{label}`: {e}"))?;
     let num_elems = validate_static_dims(&tensor.dims, &format!("tensor `{label}`"))?;
+    let is_4bit = matches!(tensor.data_type, 21 | 22);
     let elem_bytes = dtype_byte_width(&dtype);
-    let expected_bytes = num_elems
-        .checked_mul(elem_bytes)
-        .ok_or_else(|| anyhow!("ONNX tensor `{label}` byte length overflow"))?;
+    let expected_bytes = if is_4bit {
+        num_elems.div_ceil(2)
+    } else {
+        num_elems
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| anyhow!("ONNX tensor `{label}` byte length overflow"))?
+    };
     let shape: Vec<Dim> = tensor.dims.iter().copied().map(Dim::Static).collect();
     let ty = TensorType::new(shape, dtype.clone());
 
@@ -968,7 +991,13 @@ pub(crate) fn decode_tensor_entry_with_base_dir(
                         dtype
                     );
                 }
-                decode_from_raw_bytes(&tensor.raw_data, &dtype, num_elems)
+                if is_4bit {
+                    let unpacked =
+                        unpack_4bit_nibbles(&tensor.raw_data, num_elems, tensor.data_type == 22);
+                    (TensorBacking::InMemory(unpacked), None)
+                } else {
+                    decode_from_raw_bytes(&tensor.raw_data, &dtype, num_elems)
+                }
             } else {
                 decode_from_typed_fields(tensor, &dtype, num_elems, label)?
             }
@@ -1126,6 +1155,17 @@ fn decode_external_tensor(
         None
     };
 
+    if matches!(tensor.data_type, 21 | 22) {
+        let raw = TensorStore::read_external_slice(&path, offset, length).with_context(|| {
+            format!(
+                "Failed to read external 4-bit ONNX tensor `{label}` from {}",
+                path.display()
+            )
+        })?;
+        let unpacked = unpack_4bit_nibbles(&raw, num_elems, tensor.data_type == 22);
+        return Ok((TensorBacking::InMemory(unpacked), None));
+    }
+
     Ok((
         TensorBacking::ExternalFile {
             path,
@@ -1134,6 +1174,34 @@ fn decode_external_tensor(
         },
         const_ints,
     ))
+}
+
+/// Unpacks ONNX opset-21 nibble-packed 4-bit raw bytes (low nibble first) into 1 byte per
+/// element. Signed `INT4` values (`-8..=7`) are sign-extended to `i8` bytes; unsigned `UINT4`
+/// values (`0..=15`) are zero-extended.
+pub(crate) fn unpack_4bit_nibbles(raw: &[u8], num_elems: usize, signed: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(num_elems);
+    for &byte in raw {
+        if out.len() >= num_elems {
+            break;
+        }
+        let lo = byte & 0x0f;
+        out.push(if signed {
+            (((lo << 4) as i8) >> 4) as u8
+        } else {
+            lo
+        });
+        if out.len() >= num_elems {
+            break;
+        }
+        let hi = (byte >> 4) & 0x0f;
+        out.push(if signed {
+            (((hi << 4) as i8) >> 4) as u8
+        } else {
+            hi
+        });
+    }
+    out
 }
 
 fn decode_from_raw_bytes(
@@ -1279,6 +1347,33 @@ fn decode_from_typed_fields(
                 raw.extend_from_slice(&(v as u16).to_le_bytes());
             }
             Ok((TensorBacking::InMemory(raw), None))
+        }
+        DType::I4 => {
+            let signed = tensor.data_type == 22;
+            let packed_len = num_elems.div_ceil(2);
+            if tensor.int32_data.len() == num_elems {
+                let mut raw = Vec::with_capacity(num_elems);
+                for &v in &tensor.int32_data {
+                    let nib = (v & 0x0f) as u8;
+                    let b = if signed {
+                        (((nib << 4) as i8) >> 4) as u8
+                    } else {
+                        nib
+                    };
+                    raw.push(b);
+                }
+                Ok((TensorBacking::InMemory(raw), None))
+            } else if tensor.int32_data.len() == packed_len {
+                let packed: Vec<u8> = tensor.int32_data.iter().map(|&v| v as u8).collect();
+                let raw = unpack_4bit_nibbles(&packed, num_elems, signed);
+                Ok((TensorBacking::InMemory(raw), None))
+            } else {
+                bail!(
+                    "ONNX tensor `{label}` int32_data length ({}) != expected {num_elems} \
+                     (or packed {packed_len})",
+                    tensor.int32_data.len()
+                );
+            }
         }
         DType::I8 | DType::U8 | DType::I1 | DType::F8E4M3FN | DType::F8E5M2 => {
             if tensor.int32_data.len() != num_elems {
@@ -1536,10 +1631,16 @@ fn encode_attribute_proto(attr: &OnnxAttributeProto) -> Vec<u8> {
     if let Some(t) = &attr.t {
         w.write_bytes(5, &encode_tensor_proto(t));
     }
+    if let Some(g) = &attr.g {
+        w.write_bytes(6, &encode_graph_proto(g));
+    }
     w.write_packed_f32(7, &attr.floats);
     w.write_packed_i64(8, &attr.ints);
     for s in &attr.strings {
         w.write_bytes(9, s);
+    }
+    for g in &attr.graphs {
+        w.write_bytes(10, &encode_graph_proto(g));
     }
     if attr.attr_type != 0 {
         w.write_i32(20, attr.attr_type);
@@ -2180,6 +2281,131 @@ mod tests {
                 ("offset".to_string(), "4096".to_string()),
                 ("length".to_string(), "2048".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn test_decode_attribute_subgraphs_and_max_proto_depth() {
+        let leaf = OnnxGraphProto {
+            name: "leaf_sub".to_string(),
+            output: vec![OnnxValueInfoProto {
+                name: "y".to_string(),
+                elem_type: 1,
+                dims: Some(vec![OnnxDim::Value(2)]),
+            }],
+            ..Default::default()
+        };
+        let model = OnnxModelProto {
+            ir_version: 9,
+            graph: Some(OnnxGraphProto {
+                name: "parent".to_string(),
+                node: vec![OnnxNodeProto {
+                    op_type: "If".to_string(),
+                    input: vec!["cond".to_string()],
+                    output: vec!["out".to_string()],
+                    attribute: vec![
+                        OnnxAttributeProto {
+                            name: "then_branch".to_string(),
+                            attr_type: 5, // GRAPH
+                            g: Some(Box::new(leaf.clone())),
+                            ..Default::default()
+                        },
+                        OnnxAttributeProto {
+                            name: "branches".to_string(),
+                            attr_type: 10, // GRAPHS
+                            graphs: vec![leaf.clone(), leaf],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let bytes = encode_model_proto(&model);
+        let decoded = decode_model_proto(&bytes).expect("decode subgraph attributes");
+        let root = decoded.graph.expect("root graph");
+        let attrs = &root.node[0].attribute;
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[0].g.as_ref().expect("g present").name, "leaf_sub");
+        assert_eq!(attrs[1].graphs.len(), 2);
+        assert_eq!(attrs[1].graphs[1].name, "leaf_sub");
+
+        // Nest subgraphs beyond MAX_PROTO_DEPTH (each nesting adds 3 levels:
+        // Graph -> Node -> Attribute -> Graph, so 24 nested graphs > 64).
+        let mut cur = OnnxGraphProto {
+            name: "deep_leaf".to_string(),
+            ..Default::default()
+        };
+        for level in 0..24 {
+            cur = OnnxGraphProto {
+                name: format!("lvl_{level}"),
+                node: vec![OnnxNodeProto {
+                    op_type: "If".to_string(),
+                    attribute: vec![OnnxAttributeProto {
+                        name: "then_branch".to_string(),
+                        attr_type: 5,
+                        g: Some(Box::new(cur)),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+        }
+        let deep_model = OnnxModelProto {
+            ir_version: 9,
+            graph: Some(cur),
+            ..Default::default()
+        };
+        let deep_bytes = encode_model_proto(&deep_model);
+        let err = decode_model_proto(&deep_bytes)
+            .expect_err("subgraphs deeper than MAX_PROTO_DEPTH must fail");
+        assert!(
+            err.to_string().contains("nesting depth"),
+            "unexpected depth error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_decode_opset21_uint4_and_int4_nibble_unpacking() {
+        assert_eq!(onnx_dtype_to_ir(21).expect("UINT4"), DType::U8);
+        assert_eq!(onnx_dtype_to_ir(22).expect("INT4"), DType::I4);
+
+        // UINT4 (code 21), odd element count 5: [1, 15, 0, 9, 7]
+        // Packed low-nibble-first: 0xF1, 0x90, 0x07 (high nibble of last byte is padding)
+        let u4_tensor = OnnxTensorProto {
+            name: "u4_w".to_string(),
+            dims: vec![5],
+            data_type: 21,
+            raw_data: vec![0xF1, 0x90, 0x07],
+            ..Default::default()
+        };
+        let (u4_entry, _) =
+            decode_tensor_entry(&u4_tensor, "u4_w".to_string()).expect("decode UINT4");
+        assert_eq!(u4_entry.ty.dtype, DType::U8);
+        assert_eq!(
+            u4_entry.to_f32_vec().expect("u4 to f32"),
+            vec![1.0, 15.0, 0.0, 9.0, 7.0]
+        );
+
+        // INT4 (code 22), even element count 4: [-8 (0x8), 7 (0x7), -1 (0xF), 0 (0x0)]
+        // Packed low-nibble-first: 0x78, 0x0F
+        let i4_tensor = OnnxTensorProto {
+            name: "i4_w".to_string(),
+            dims: vec![2, 2],
+            data_type: 22,
+            raw_data: vec![0x78, 0x0F],
+            ..Default::default()
+        };
+        let (i4_entry, _) =
+            decode_tensor_entry(&i4_tensor, "i4_w".to_string()).expect("decode INT4");
+        assert_eq!(i4_entry.ty.dtype, DType::I4);
+        assert_eq!(
+            i4_entry.to_f32_vec().expect("i4 to f32"),
+            vec![-8.0, 7.0, -1.0, 0.0]
         );
     }
 }
