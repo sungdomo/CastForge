@@ -779,6 +779,34 @@ pub enum Commands {
         #[arg(long = "allow-analytical-fallback", requires = "bench_jit")]
         allow_analytical_fallback: bool,
 
+        /// Number of parallel worker threads for compiling uncached --bench-jit candidates (>= 1)
+        #[arg(short = 'j', long = "jobs")]
+        jobs: Option<usize>,
+
+        /// Comma-separated L1 cache tile sizes to search (e.g. 16,64 or 0,8,16,32)
+        #[arg(long = "tile-sizes")]
+        tile_sizes: Option<String>,
+
+        /// Comma-separated L2 cache tile sizes to search (e.g. 0,64,128)
+        #[arg(long = "l2-tile-sizes")]
+        l2_tile_sizes: Option<String>,
+
+        /// Comma-separated inner-loop unroll factors to search (each >= 1, e.g. 1,2,4)
+        #[arg(long = "unrolls")]
+        unrolls: Option<String>,
+
+        /// Comma-separated Split-K factors to search (each >= 1, e.g. 1,2,4)
+        #[arg(long = "split-k-values")]
+        split_k_values: Option<String>,
+
+        /// Override target SIMD ISA (scalar, avx2, avx512, neon, sve, rvv, wasm)
+        #[arg(long = "simd-isa")]
+        simd_isa: Option<String>,
+
+        /// Maximum number of top-ranked schedule candidates retained in the report (>= 1)
+        #[arg(long = "max-candidates")]
+        max_candidates: Option<usize>,
+
         /// Optional hardware architecture Roofline preset (e.g. x86_64-avx512, nvidia-hopper)
         #[arg(long = "arch")]
         arch: Option<String>,

@@ -5,8 +5,9 @@
 //! Split-K reduction factors, SIMD vectorization, OpenMP parallelism, and software prefetching)
 //! and scores each candidate against a [`HardwareRoofline`] and the module's tensor shapes.
 
+use crate::codegen::config::ArchProfileSpec;
 use crate::codegen::cost_model::{
-    GemmLoopOrder, HardwareRoofline, TargetConfig, analyze_module_cost_with_roofline,
+    GemmLoopOrder, HardwareRoofline, SimdIsa, TargetConfig, analyze_module_cost_with_roofline,
 };
 use crate::codegen::{
     CodegenTarget, NumericMismatchDetail, compare_output_tensors_with_tol,
@@ -22,6 +23,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Verification and measurement provenance for an [`AutotuneCandidate`].
@@ -134,6 +137,9 @@ impl AutotuneCandidate {
         if cfg.loop_skew {
             flags.push("--loop-skew".to_string());
         }
+        if cfg.simd_isa != SimdIsa::Scalar {
+            flags.push(format!("--simd-isa {}", cfg.simd_isa.as_str()));
+        }
         flags.join(" ")
     }
 }
@@ -203,9 +209,154 @@ impl AutotuneReport {
     }
 }
 
+/// Configurable loop-schedule search space for [`autotune_module_with_search_space`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutotuneSearchSpace {
+    /// GEMM loop permutation orders to evaluate.
+    pub loop_orders: Vec<GemmLoopOrder>,
+    /// L1 cache tile sizes (`0` disables L1 cache tiling).
+    pub l1_tiles: Vec<usize>,
+    /// L2 cache tile sizes (`0` disables hierarchical L2->L1 cache tiling).
+    pub l2_tiles: Vec<usize>,
+    /// Register micro-kernel `(mr, nr)` pairs (`(0, 0)` disables register tiling).
+    pub reg_tiles: Vec<(usize, usize)>,
+    /// Inner-loop K-unroll factors (`1` disables unrolling).
+    pub unroll_factors: Vec<usize>,
+    /// Split-K reduction partitioning factors (`1` disables Split-K).
+    pub split_k_values: Vec<usize>,
+    /// Hardware SIMD ISA propagated to evaluated candidate schedules.
+    pub simd_isa: SimdIsa,
+    /// Target SIMD vector width in `f32` lanes propagated to evaluated candidate schedules.
+    pub simd_width: usize,
+    /// Maximum number of top-ranked candidates retained in [`AutotuneReport::candidates`].
+    pub max_candidates: usize,
+}
+
+impl Default for AutotuneSearchSpace {
+    fn default() -> Self {
+        Self {
+            loop_orders: vec![GemmLoopOrder::Mnk, GemmLoopOrder::Mkn, GemmLoopOrder::Nkm],
+            l1_tiles: vec![0, 8, 16, 32],
+            l2_tiles: vec![0, 64],
+            reg_tiles: vec![(0, 0), (2, 2), (2, 4), (4, 4)],
+            unroll_factors: vec![1, 2, 4],
+            split_k_values: vec![1, 2, 4],
+            simd_isa: SimdIsa::Scalar,
+            simd_width: 8,
+            max_candidates: 15,
+        }
+    }
+}
+
+fn is_valid_schedule_combo(
+    order: GemmLoopOrder,
+    l1: usize,
+    l2: usize,
+    mr: usize,
+    uf: usize,
+    sk: usize,
+) -> bool {
+    if l2 > 0 && l1 == 0 {
+        return false;
+    }
+    // Register tiling is mutually exclusive with cache tiling and non-MNK orders.
+    if mr > 0 && (l1 > 0 || l2 > 0 || order != GemmLoopOrder::Mnk) {
+        return false;
+    }
+    // Cache tiling uses its own tiled MNK schedule.
+    if l1 > 0 && order != GemmLoopOrder::Mnk {
+        return false;
+    }
+    // K-unrolling only applies to non-tiled, non-register-tiled MNK.
+    if uf > 1 && (mr > 0 || l1 > 0 || order != GemmLoopOrder::Mnk) {
+        return false;
+    }
+    // Split-K is mutually exclusive with register/cache tiling & unrolling.
+    if sk > 1 && (mr > 0 || l1 > 0 || l2 > 0 || uf > 1 || order != GemmLoopOrder::Mnk) {
+        return false;
+    }
+    true
+}
+
+impl AutotuneSearchSpace {
+    /// Builds a default search space with `simd_isa` and `simd_width` populated from an
+    /// architecture profile entry in `config/targets.toml`.
+    pub fn from_arch_profile(profile: &ArchProfileSpec) -> Self {
+        Self {
+            simd_isa: SimdIsa::parse(&profile.simd_isa),
+            simd_width: profile.simd_lanes.max(1),
+            ..Self::default()
+        }
+    }
+
+    /// Validates that all search-space lists are non-empty and all bounds are valid.
+    pub fn validate(&self) -> Result<()> {
+        if self.loop_orders.is_empty() {
+            bail!("Invalid autotune search space: loop_orders must not be empty");
+        }
+        if self.l1_tiles.is_empty() {
+            bail!("Invalid autotune search space: l1_tiles must not be empty");
+        }
+        if self.l2_tiles.is_empty() {
+            bail!("Invalid autotune search space: l2_tiles must not be empty");
+        }
+        if self.reg_tiles.is_empty() {
+            bail!("Invalid autotune search space: reg_tiles must not be empty");
+        }
+        if self.unroll_factors.is_empty() {
+            bail!("Invalid autotune search space: unroll_factors must not be empty");
+        }
+        if let Some(&bad) = self.unroll_factors.iter().find(|&&uf| uf == 0) {
+            bail!("Invalid autotune unroll factor `{bad}`: must be >= 1");
+        }
+        if self.split_k_values.is_empty() {
+            bail!("Invalid autotune search space: split_k_values must not be empty");
+        }
+        if let Some(&bad) = self.split_k_values.iter().find(|&&sk| sk == 0) {
+            bail!("Invalid autotune split-K value `{bad}`: must be >= 1");
+        }
+        if self.simd_width == 0 {
+            bail!("Invalid autotune simd_width `0`: must be >= 1");
+        }
+        if self.max_candidates == 0 {
+            bail!("Invalid autotune max_candidates `0`: must be >= 1");
+        }
+        let has_valid = self.loop_orders.iter().any(|&order| {
+            self.l1_tiles.iter().any(|&l1| {
+                self.l2_tiles.iter().any(|&l2| {
+                    self.reg_tiles.iter().any(|&(mr, _)| {
+                        self.unroll_factors.iter().any(|&uf| {
+                            self.split_k_values
+                                .iter()
+                                .any(|&sk| is_valid_schedule_combo(order, l1, l2, mr, uf, sk))
+                        })
+                    })
+                })
+            })
+        });
+        if !has_valid {
+            bail!(
+                "Invalid autotune search space: no valid schedule combination satisfies \
+                 mutual-exclusion constraints"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Searches the polyhedral/HPC loop schedule space for `module` under `roofline` and returns
 /// the ranked [`AutotuneReport`].
 pub fn autotune_module(module: &Module, roofline: &HardwareRoofline) -> AutotuneReport {
+    autotune_module_with_search_space(module, roofline, &AutotuneSearchSpace::default())
+}
+
+/// Searches a custom [`AutotuneSearchSpace`] for `module` under `roofline` and returns
+/// the ranked [`AutotuneReport`].
+pub fn autotune_module_with_search_space(
+    module: &Module,
+    roofline: &HardwareRoofline,
+    search_space: &AutotuneSearchSpace,
+) -> AutotuneReport {
     let base_cost = analyze_module_cost_with_roofline(module, roofline);
     let (max_m, max_n, max_k) = dominant_gemm_dims(module);
 
@@ -221,42 +372,15 @@ pub fn autotune_module(module: &Module, roofline: &HardwareRoofline) -> Autotune
     let baseline_ns = baseline_cand.estimated_latency_ns.max(1e-6);
 
     let mut candidates = Vec::new();
-    let orders = [GemmLoopOrder::Mnk, GemmLoopOrder::Mkn, GemmLoopOrder::Nkm];
-    let l1_tiles = [0usize, 8, 16, 32];
-    let l2_tiles = [0usize, 64];
-    let reg_tiles = [(0usize, 0usize), (2, 2), (2, 4), (4, 4)];
-    let unrolls = [1usize, 2, 4];
-    let split_ks = [1usize, 2, 4];
+    let simd_width = search_space.simd_width.max(1);
 
-    for &order in &orders {
-        for &l1 in &l1_tiles {
-            for &l2 in &l2_tiles {
-                if l2 > 0 && l1 == 0 {
-                    continue;
-                }
-                for &(mr, nr) in &reg_tiles {
-                    // Register tiling is mutually exclusive with cache tiling and non-MNK orders
-                    if mr > 0 && (l1 > 0 || l2 > 0 || order != GemmLoopOrder::Mnk) {
-                        continue;
-                    }
-                    // Cache tiling uses its own tiled MNK schedule
-                    if l1 > 0 && order != GemmLoopOrder::Mnk {
-                        continue;
-                    }
-                    for &uf in &unrolls {
-                        // K-unrolling only applies to non-tiled, non-register-tiled MNK
-                        if uf > 1 && (mr > 0 || l1 > 0 || order != GemmLoopOrder::Mnk) {
-                            continue;
-                        }
-                        for &sk in &split_ks {
-                            // Split-K is mutually exclusive with register/cache tiling & unrolling
-                            if sk > 1
-                                && (mr > 0
-                                    || l1 > 0
-                                    || l2 > 0
-                                    || uf > 1
-                                    || order != GemmLoopOrder::Mnk)
-                            {
+    for &order in &search_space.loop_orders {
+        for &l1 in &search_space.l1_tiles {
+            for &l2 in &search_space.l2_tiles {
+                for &(mr, nr) in &search_space.reg_tiles {
+                    for &uf in &search_space.unroll_factors {
+                        for &sk in &search_space.split_k_values {
+                            if !is_valid_schedule_combo(order, l1, l2, mr, uf, sk) {
                                 continue;
                             }
                             for &vec_en in &[false, true] {
@@ -266,7 +390,7 @@ pub fn autotune_module(module: &Module, roofline: &HardwareRoofline) -> Autotune
                                         tile_m: l1,
                                         tile_n: l1,
                                         tile_k: l1,
-                                        simd_width: 8,
+                                        simd_width,
                                         wgsl_workgroup_size: 64,
                                         loop_order: order,
                                         unroll_factor: uf,
@@ -281,7 +405,7 @@ pub fn autotune_module(module: &Module, roofline: &HardwareRoofline) -> Autotune
                                         split_k: sk,
                                         loop_skew: false,
                                         double_buffer: l1 >= 16,
-                                        simd_isa: crate::codegen::SimdIsa::Scalar,
+                                        simd_isa: search_space.simd_isa,
                                         profile_ops: false,
                                     };
                                     let cand = score_candidate(
@@ -310,7 +434,7 @@ pub fn autotune_module(module: &Module, roofline: &HardwareRoofline) -> Autotune
 
     let total_evaluated = candidates.len();
     let best = candidates.first().cloned().unwrap_or(baseline_cand);
-    candidates.truncate(15);
+    candidates.truncate(search_space.max_candidates);
 
     AutotuneReport {
         roofline: *roofline,
@@ -557,6 +681,16 @@ pub fn apply_schedule_to_module(module: &mut Module, config: &TargetConfig) {
         if config.vectorize {
             op.attributes
                 .insert("simd_vectorize".to_string(), Attribute::Bool(true));
+            op.attributes.insert(
+                "simd_width".to_string(),
+                Attribute::Int(config.simd_width as i64),
+            );
+        }
+        if config.simd_isa != SimdIsa::Scalar {
+            op.attributes.insert(
+                "simd_isa".to_string(),
+                Attribute::String(config.simd_isa.as_str().to_string()),
+            );
             op.attributes.insert(
                 "simd_width".to_string(),
                 Attribute::Int(config.simd_width as i64),
@@ -1302,16 +1436,54 @@ pub fn jit_execute_and_benchmark(
     )
 }
 
-/// Compiles the generated Rust or C99 code for `module` into a native binary and benchmarks it
-/// according to [`JitBenchmarkOptions`], collecting per-iteration nanosecond timings, percentiles,
-/// standard deviation, throughput, and optional numerical verification against the reference IR
-/// interpreter.
-pub fn jit_execute_and_benchmark_with_options(
+/// RAII guard that removes a temporary JIT build directory on drop.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Compiled native JIT benchmark binary ready for serial execution and numerical verification.
+///
+/// Owns its temporary directory via an RAII guard so files are cleaned up automatically on drop.
+pub struct CompiledJitBinary {
+    _tmp_guard: TempDirGuard,
+    target: CodegenTarget,
+    config: TargetConfig,
+    fn_op_id: OpId,
+    fn_name: String,
+    ret_len: usize,
+    eval_inputs: Vec<Vec<f32>>,
+    bin_path: PathBuf,
+    inputs_path: PathBuf,
+    samples_path: PathBuf,
+    outputs_path: PathBuf,
+    reps: usize,
+    exec_timeout: Duration,
+    skip_verify: bool,
+    atol: f32,
+    rtol: f32,
+}
+
+impl CompiledJitBinary {
+    /// Returns the path to the temporary directory holding this compiled artifact.
+    pub fn temp_dir(&self) -> &Path {
+        &self._tmp_guard.0
+    }
+}
+
+/// Compiles the generated Rust or C99 code for `module` into a native benchmark binary without
+/// executing it, returning a [`CompiledJitBinary`] suitable for serial hardware timing.
+///
+/// Safe to invoke concurrently across worker threads for independent candidate schedules.
+pub fn compile_jit_benchmark(
     module: &Module,
     target: CodegenTarget,
     config: &TargetConfig,
     options: &JitBenchmarkOptions,
-) -> Result<JitBenchmarkResult> {
+) -> Result<CompiledJitBinary> {
     if options.iterations == 0 {
         bail!("Invalid iterations `0`: must be >= 1");
     }
@@ -1438,14 +1610,13 @@ pub fn jit_execute_and_benchmark_with_options(
         bail!("Invalid min_time: nanosecond conversion overflowed");
     }
 
+    let expected_secs = options.min_time_secs.unwrap_or(0.0) * (reps as f64);
+    let timeout_secs = (expected_secs * 2.0 + 30.0).max(30.0);
+    let exec_timeout = Duration::try_from_secs_f64(timeout_secs)
+        .map_err(|e| anyhow!("Invalid benchmark execution timeout `{timeout_secs}`: {e}"))?;
+
     let tmp_dir = create_secure_temp_dir("castforge_jit")?;
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _tmp_guard = TempDirGuard(tmp_dir.clone());
+    let tmp_guard = TempDirGuard(tmp_dir.clone());
     let bin_path = tmp_dir.join("kernel_bench");
     let inputs_path = tmp_dir.join("inputs.bin");
     let samples_path = tmp_dir.join("samples.bin");
@@ -1536,32 +1707,58 @@ pub fn jit_execute_and_benchmark_with_options(
         }
     }
 
-    let expected_secs = options.min_time_secs.unwrap_or(0.0) * (reps as f64);
-    let timeout_secs = (expected_secs * 2.0 + 30.0).max(30.0);
-    let exec_timeout = Duration::try_from_secs_f64(timeout_secs)
-        .map_err(|e| anyhow!("Invalid benchmark execution timeout `{timeout_secs}`: {e}"))?;
-    let mut run_cmd = Command::new(&bin_path);
+    Ok(CompiledJitBinary {
+        _tmp_guard: tmp_guard,
+        target,
+        config: *config,
+        fn_op_id,
+        fn_name,
+        ret_len,
+        eval_inputs,
+        bin_path,
+        inputs_path,
+        samples_path,
+        outputs_path,
+        reps,
+        exec_timeout,
+        skip_verify: options.skip_verify,
+        atol: options.atol,
+        rtol: options.rtol,
+    })
+}
+
+/// Executes a pre-compiled [`CompiledJitBinary`], collects latency statistics, and optionally
+/// verifies numerical equivalence against [`evaluate_function`].
+///
+/// Consumes `compiled` so its temporary directory is cleaned up immediately on completion.
+pub fn execute_compiled_jit_benchmark(
+    module: &Module,
+    compiled: CompiledJitBinary,
+) -> Result<JitBenchmarkResult> {
+    let mut run_cmd = Command::new(&compiled.bin_path);
     run_cmd
-        .arg(&inputs_path)
-        .arg(&samples_path)
-        .arg(&outputs_path);
-    if let Some(threads) = config.intra_op_num_threads {
+        .arg(&compiled.inputs_path)
+        .arg(&compiled.samples_path)
+        .arg(&compiled.outputs_path);
+    if let Some(threads) = compiled.config.intra_op_num_threads {
         run_cmd.env("OMP_NUM_THREADS", threads.to_string());
     }
-    let run_out = run_command_with_timeout(&mut run_cmd, exec_timeout, "compiled JIT binary")?;
+    let run_out =
+        run_command_with_timeout(&mut run_cmd, compiled.exec_timeout, "compiled JIT binary")?;
     if !run_out.status.success() {
         let stderr = String::from_utf8_lossy(&run_out.stderr);
         bail!("Compiled JIT binary exited with non-zero status: {stderr}");
     }
 
-    let rep_samples = read_samples_binary(&samples_path, reps)?;
-    let outputs = read_outputs_binary(&outputs_path, ret_len)?;
-    let op_profiles = config
+    let rep_samples = read_samples_binary(&compiled.samples_path, compiled.reps)?;
+    let outputs = read_outputs_binary(&compiled.outputs_path, compiled.ret_len)?;
+    let op_profiles = compiled
+        .config
         .profile_ops
         .then(|| parse_jit_op_profiles(module, &run_out.stdout));
 
     let mut all_samples = Vec::new();
-    let mut repetition_results = Vec::with_capacity(reps);
+    let mut repetition_results = Vec::with_capacity(compiled.reps);
     for (rep_idx, samples) in rep_samples.iter().enumerate() {
         let stats = compute_latency_stats(samples);
         repetition_results.push(JitRepetitionResult {
@@ -1583,15 +1780,16 @@ pub fn jit_execute_and_benchmark_with_options(
     let repetition_aggregates = compute_repetition_aggregates(&repetition_results);
 
     let (numerics_verified, max_abs_diff, max_rel_diff, worst_mismatch, failure_detail) =
-        if options.skip_verify {
+        if compiled.skip_verify {
             (false, 0.0_f32, 0.0_f32, None, None)
         } else {
-            let ref_outputs_all = evaluate_function(module, fn_op_id, &eval_inputs)?;
+            let ref_outputs_all =
+                evaluate_function(module, compiled.fn_op_id, &compiled.eval_inputs)?;
             let report = compare_output_tensors_with_tol(
                 &ref_outputs_all,
                 std::slice::from_ref(&outputs),
-                options.atol,
-                options.rtol,
+                compiled.atol,
+                compiled.rtol,
             )?;
             let detail = (!report.passed).then(|| report.format_failure());
             (
@@ -1604,9 +1802,9 @@ pub fn jit_execute_and_benchmark_with_options(
         };
 
     Ok(JitBenchmarkResult {
-        target,
-        config: *config,
-        function_name: fn_name,
+        target: compiled.target,
+        config: compiled.config,
+        function_name: compiled.fn_name,
         avg_latency_ns: overall.mean_ns,
         min_latency_ns: overall.min_ns,
         max_latency_ns: overall.max_ns,
@@ -1620,16 +1818,30 @@ pub fn jit_execute_and_benchmark_with_options(
         repetition_results,
         repetition_aggregates,
         outputs,
-        verification_skipped: options.skip_verify,
+        verification_skipped: compiled.skip_verify,
         numerics_verified,
         max_abs_diff,
         max_rel_diff,
-        atol: options.atol,
-        rtol: options.rtol,
+        atol: compiled.atol,
+        rtol: compiled.rtol,
         worst_mismatch,
         failure_detail,
         op_profiles,
     })
+}
+
+/// Compiles the generated Rust or C99 code for `module` into a native binary and benchmarks it
+/// according to [`JitBenchmarkOptions`], collecting per-iteration nanosecond timings, percentiles,
+/// standard deviation, throughput, and optional numerical verification against the reference IR
+/// interpreter.
+pub fn jit_execute_and_benchmark_with_options(
+    module: &Module,
+    target: CodegenTarget,
+    config: &TargetConfig,
+    options: &JitBenchmarkOptions,
+) -> Result<JitBenchmarkResult> {
+    let compiled = compile_jit_benchmark(module, target, config, options)?;
+    execute_compiled_jit_benchmark(module, compiled)
 }
 
 fn parse_jit_op_profiles(module: &Module, stdout: &[u8]) -> Vec<crate::codegen::OpProfileRecord> {
@@ -2068,6 +2280,10 @@ pub struct JitAutotuneOptions<'a> {
     pub tuning_db_path: Option<&'a Path>,
     /// Reuse cached `JitCompileFailed` tuning database entries instead of retrying them.
     pub cache_compile_failures: bool,
+    /// Number of parallel worker threads used to compile uncached JIT candidates (`>= 1`).
+    pub jobs: usize,
+    /// Optional custom schedule search space (defaults to [`AutotuneSearchSpace::default`]).
+    pub search_space: Option<&'a AutotuneSearchSpace>,
 }
 
 impl Default for JitAutotuneOptions<'_> {
@@ -2078,6 +2294,8 @@ impl Default for JitAutotuneOptions<'_> {
             target: CodegenTarget::Rust,
             tuning_db_path: None,
             cache_compile_failures: false,
+            jobs: 1,
+            search_space: None,
         }
     }
 }
@@ -2099,7 +2317,7 @@ pub fn autotune_module_jit_with_fallback(
         allow_analytical_fallback,
         target,
         tuning_db_path,
-        cache_compile_failures: false,
+        ..JitAutotuneOptions::default()
     };
     autotune_module_jit_with_options(module, roofline, &options)
 }
@@ -2114,9 +2332,18 @@ pub fn autotune_module_jit_with_options(
     if !matches!(options.target, CodegenTarget::Rust | CodegenTarget::C) {
         bail!("Native CPU JIT execution supports Rust and C99 targets");
     }
-    autotune_module_jit_with_runner(module, roofline, options, |cfg| {
-        jit_execute_and_benchmark(module, options.target, cfg, 3, 15)
-    })
+    let bench_opts = JitBenchmarkOptions {
+        warmup: 3,
+        iterations: 15,
+        ..JitBenchmarkOptions::default()
+    };
+    autotune_module_jit_with_phases(
+        module,
+        roofline,
+        options,
+        |cfg| compile_jit_benchmark(module, options.target, cfg, &bench_opts),
+        |_cfg, compiled| execute_compiled_jit_benchmark(module, compiled),
+    )
 }
 
 struct JitCacheContext<'a> {
@@ -2127,27 +2354,27 @@ struct JitCacheContext<'a> {
     cache_compile_failures: bool,
 }
 
-fn measure_or_load_cached<F>(
+fn find_usable_cached(
+    db: &TuningDatabase,
+    ctx: &JitCacheContext<'_>,
+    config: &TargetConfig,
+) -> Option<(AutotuneCandidateStatus, Option<f64>)> {
+    let cached = db.find_cached(ctx.workload_hash, ctx.target, ctx.roofline, config)?;
+    let skip_compile_failure = !ctx.cache_compile_failures
+        && matches!(
+            cached.status,
+            AutotuneCandidateStatus::JitCompileFailed { .. }
+        );
+    (!skip_compile_failure).then(|| (cached.status.clone(), cached.min_latency_ns))
+}
+
+fn record_measurement(
     db: &mut TuningDatabase,
     ctx: &JitCacheContext<'_>,
     config: &TargetConfig,
-    runner: &mut F,
-) -> Result<(AutotuneCandidateStatus, Option<f64>)>
-where
-    F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
-{
-    if let Some(cached) = db.find_cached(ctx.workload_hash, ctx.target, ctx.roofline, config) {
-        let skip_compile_failure = !ctx.cache_compile_failures
-            && matches!(
-                cached.status,
-                AutotuneCandidateStatus::JitCompileFailed { .. }
-            );
-        if !skip_compile_failure {
-            return Ok((cached.status.clone(), cached.min_latency_ns));
-        }
-    }
-
-    let (status, min_latency_ns, avg_latency_ns) = match runner(config) {
+    outcome: Result<JitBenchmarkResult>,
+) -> Result<(AutotuneCandidateStatus, Option<f64>)> {
+    let (status, min_latency_ns, avg_latency_ns) = match outcome {
         Ok(bench) if bench.numerics_verified => (
             AutotuneCandidateStatus::JitVerified,
             Some(bench.min_latency_ns.max(0.1)),
@@ -2187,6 +2414,41 @@ where
     Ok((status, min_latency_ns))
 }
 
+fn measure_or_load_cached_phases<A, B, E>(
+    db: &mut TuningDatabase,
+    ctx: &JitCacheContext<'_>,
+    config: &TargetConfig,
+    builder: &B,
+    executor: &mut E,
+) -> Result<(AutotuneCandidateStatus, Option<f64>)>
+where
+    B: Fn(&TargetConfig) -> Result<A>,
+    E: FnMut(&TargetConfig, A) -> Result<JitBenchmarkResult>,
+{
+    if let Some(cached) = find_usable_cached(db, ctx, config) {
+        return Ok(cached);
+    }
+    let outcome = match builder(config) {
+        Ok(artifact) => executor(config, artifact),
+        Err(err) => Err(err),
+    };
+    record_measurement(db, ctx, config, outcome)
+}
+
+#[cfg(test)]
+fn measure_or_load_cached<F>(
+    db: &mut TuningDatabase,
+    ctx: &JitCacheContext<'_>,
+    config: &TargetConfig,
+    runner: &mut F,
+) -> Result<(AutotuneCandidateStatus, Option<f64>)>
+where
+    F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
+{
+    measure_or_load_cached_phases(db, ctx, config, &|_| Ok(()), &mut |cfg, ()| runner(cfg))
+}
+
+#[cfg(test)]
 fn autotune_module_jit_with_runner<F>(
     module: &Module,
     roofline: &HardwareRoofline,
@@ -2196,6 +2458,28 @@ fn autotune_module_jit_with_runner<F>(
 where
     F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
 {
+    autotune_module_jit_with_phases(module, roofline, options, |_| Ok(()), |cfg, ()| runner(cfg))
+}
+
+fn autotune_module_jit_with_phases<A, B, E>(
+    module: &Module,
+    roofline: &HardwareRoofline,
+    options: &JitAutotuneOptions<'_>,
+    builder: B,
+    mut executor: E,
+) -> Result<AutotuneReport>
+where
+    A: Send,
+    B: Fn(&TargetConfig) -> Result<A> + Sync,
+    E: FnMut(&TargetConfig, A) -> Result<JitBenchmarkResult>,
+{
+    if options.jobs == 0 {
+        bail!("Invalid jobs `0`: worker count must be >= 1");
+    }
+    let default_space = AutotuneSearchSpace::default();
+    let search_space = options.search_space.unwrap_or(&default_space);
+    search_space.validate()?;
+
     let workload_hash = compute_workload_hash(module);
     let mut db = match options.tuning_db_path {
         Some(path) => TuningDatabase::load_or_create_empty(path)?,
@@ -2209,13 +2493,13 @@ where
         cache_compile_failures: options.cache_compile_failures,
     };
 
-    let mut report = autotune_module(module, roofline);
+    let mut report = autotune_module_with_search_space(module, roofline, search_space);
     let base_cost = analyze_module_cost_with_roofline(module, roofline);
     let flops = base_cost.total_flops.max(1) as f64;
 
     let baseline_cfg = TargetConfig::default();
     let (base_status, base_min_ns) =
-        measure_or_load_cached(&mut db, &cache_ctx, &baseline_cfg, &mut runner)?;
+        measure_or_load_cached_phases(&mut db, &cache_ctx, &baseline_cfg, &builder, &mut executor)?;
     let base_ns = match (base_status, base_min_ns) {
         (AutotuneCandidateStatus::JitVerified, Some(min_ns)) => {
             let measured = min_ns.max(0.1);
@@ -2245,10 +2529,92 @@ where
         .top_k_empirically
         .max(1)
         .min(report.candidates.len());
+
+    // Phase 1: Check persistent TuningDatabase before dispatching any compile workers.
+    // Deduplicate identical uncached TargetConfigs so duplicate API inputs compile/record once.
+    let mut cached_results: Vec<Option<(AutotuneCandidateStatus, Option<f64>)>> =
+        vec![None; k_count];
+    let mut dup_of: Vec<Option<usize>> = vec![None; k_count];
+    let mut uncached_jobs: Vec<(usize, TargetConfig)> = Vec::new();
+    for (idx, cand) in report.candidates.iter().take(k_count).enumerate() {
+        if let Some(hit) = find_usable_cached(&db, &cache_ctx, &cand.config) {
+            cached_results[idx] = Some(hit);
+        } else if let Some(&(prev_idx, _)) = uncached_jobs.iter().find(|(_, c)| *c == cand.config) {
+            dup_of[idx] = Some(prev_idx);
+        } else {
+            uncached_jobs.push((idx, cand.config));
+        }
+    }
+
+    // Phase 2: Compile all uncached candidates across a bounded `std::thread::scope` worker pool.
+    let mut built_artifacts: Vec<Option<Result<A>>> = (0..k_count).map(|_| None).collect();
+    let worker_count = options.jobs.min(uncached_jobs.len());
+    if worker_count <= 1 {
+        for &(cand_idx, cfg) in &uncached_jobs {
+            built_artifacts[cand_idx] = Some(builder(&cfg));
+        }
+    } else {
+        let next_job = AtomicUsize::new(0);
+        let (tx, rx) = mpsc::channel::<(usize, Result<A>)>();
+        std::thread::scope(|scope| {
+            let jobs_ref = &uncached_jobs;
+            let next_ref = &next_job;
+            let builder_ref = &builder;
+            for _ in 0..worker_count {
+                let worker_tx = tx.clone();
+                scope.spawn(move || {
+                    loop {
+                        let job_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if job_idx >= jobs_ref.len() {
+                            break;
+                        }
+                        let (cand_idx, cfg) = jobs_ref[job_idx];
+                        let built = builder_ref(&cfg);
+                        if worker_tx.send((cand_idx, built)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            for (cand_idx, built) in rx {
+                built_artifacts[cand_idx] = Some(built);
+            }
+        });
+    }
+
+    // Phase 3: Execute and verify each compiled binary strictly serially in deterministic order.
+    let mut measured_results: Vec<Option<(AutotuneCandidateStatus, Option<f64>)>> =
+        vec![None; k_count];
     let mut verified_count = 0usize;
-    for cand in report.candidates.iter_mut().take(k_count) {
-        let (status, min_ns) =
-            measure_or_load_cached(&mut db, &cache_ctx, &cand.config, &mut runner)?;
+    for idx in 0..k_count {
+        let (status, min_ns) = if let Some(hit) = cached_results[idx].take() {
+            hit
+        } else if let Some(prev_idx) = dup_of[idx] {
+            measured_results[prev_idx].clone().unwrap_or_else(|| {
+                (
+                    AutotuneCandidateStatus::JitCompileFailed {
+                        reason: format!("Missing deduplicated result for candidate #{prev_idx}"),
+                    },
+                    None,
+                )
+            })
+        } else {
+            let cfg = report.candidates[idx].config;
+            let built = built_artifacts[idx].take().unwrap_or_else(|| {
+                Err(anyhow!(
+                    "Missing compiled JIT artifact for candidate #{idx}"
+                ))
+            });
+            let outcome = match built {
+                Ok(artifact) => executor(&cfg, artifact),
+                Err(err) => Err(err),
+            };
+            let measured = record_measurement(&mut db, &cache_ctx, &cfg, outcome)?;
+            measured_results[idx] = Some(measured.clone());
+            measured
+        };
+        let cand = &mut report.candidates[idx];
         match (status, min_ns) {
             (AutotuneCandidateStatus::JitVerified, Some(min_latency)) => {
                 let measured_ns = min_latency.max(0.1);
@@ -2384,6 +2750,7 @@ mod tests {
                 target: CodegenTarget::Rust,
                 tuning_db_path: None,
                 cache_compile_failures: false,
+                ..JitAutotuneOptions::default()
             },
             |cfg| {
                 let idx = call_idx;
@@ -2458,6 +2825,7 @@ mod tests {
                 target: CodegenTarget::Rust,
                 tuning_db_path: None,
                 cache_compile_failures: false,
+                ..JitAutotuneOptions::default()
             },
             |cfg| {
                 let idx = call_idx;
@@ -2488,6 +2856,7 @@ mod tests {
                 target: CodegenTarget::Rust,
                 tuning_db_path: None,
                 cache_compile_failures: false,
+                ..JitAutotuneOptions::default()
             },
             |cfg| {
                 let idx = fb_idx;
@@ -2934,6 +3303,7 @@ module @two_funcs {
                 target: CodegenTarget::C,
                 tuning_db_path: Some(&db_path),
                 cache_compile_failures: false,
+                ..JitAutotuneOptions::default()
             },
             |cfg| {
                 let idx = run1_calls;
@@ -2965,6 +3335,7 @@ module @two_funcs {
                 target: CodegenTarget::C,
                 tuning_db_path: Some(&db_path),
                 cache_compile_failures: false,
+                ..JitAutotuneOptions::default()
             },
             |_cfg| {
                 run2_calls += 1;
@@ -2991,6 +3362,7 @@ module @two_funcs {
                 target: CodegenTarget::C,
                 tuning_db_path: Some(&db_path),
                 cache_compile_failures: false,
+                ..JitAutotuneOptions::default()
             },
             |cfg| {
                 run3_calls += 1;
@@ -3467,6 +3839,386 @@ module @two_funcs {
             assert!(res.p50_latency_ns <= res.p99_latency_ns);
             assert!(res.p99_latency_ns <= res.max_latency_ns);
             assert!(res.throughput_ips > 0.0);
+        }
+    }
+
+    #[test]
+    fn test_autotune_parallel_compile_and_serial_execution_determinism() {
+        use std::sync::Barrier;
+
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let roofline = HardwareRoofline::default();
+
+        // Reject jobs = 0 cleanly.
+        let err_zero = autotune_module_jit_with_phases(
+            &module,
+            &roofline,
+            &JitAutotuneOptions {
+                jobs: 0,
+                ..JitAutotuneOptions::default()
+            },
+            |_| Ok(()),
+            |cfg, ()| Ok(fake_bench(cfg, 10.0, true, 0.0)),
+        )
+        .expect_err("jobs=0 must fail");
+        assert!(err_zero.to_string().contains("Invalid jobs `0`"));
+
+        let latency_for = |cfg: &TargetConfig| -> f64 {
+            let base = 50.0
+                + (cfg.tile_m as f64)
+                + (cfg.reg_tile_m as f64) * 3.0
+                + (cfg.reg_tile_n as f64) * 2.0
+                + (cfg.unroll_factor as f64) * 1.5;
+            if cfg.vectorize { base * 0.5 } else { base }
+        };
+
+        let serial_report = autotune_module_jit_with_phases(
+            &module,
+            &roofline,
+            &JitAutotuneOptions {
+                top_k_empirically: 4,
+                jobs: 1,
+                ..JitAutotuneOptions::default()
+            },
+            |cfg| Ok(*cfg),
+            |cfg, built_cfg| {
+                assert_eq!(*cfg, built_cfg);
+                Ok(fake_bench(cfg, latency_for(cfg), true, 1e-6))
+            },
+        )
+        .expect("serial run succeeds");
+
+        let active_builders = AtomicUsize::new(0);
+        let max_concurrent_builders = AtomicUsize::new(0);
+        let active_executors = AtomicUsize::new(0);
+        let baseline_done = AtomicUsize::new(0);
+        let barrier = Barrier::new(2);
+        let barrier_entries = AtomicUsize::new(0);
+
+        let parallel_report = autotune_module_jit_with_phases(
+            &module,
+            &roofline,
+            &JitAutotuneOptions {
+                top_k_empirically: 4,
+                jobs: 4,
+                ..JitAutotuneOptions::default()
+            },
+            |cfg| {
+                let in_flight = active_builders.fetch_add(1, Ordering::SeqCst) + 1;
+                max_concurrent_builders.fetch_max(in_flight, Ordering::SeqCst);
+                // Force at least two candidate worker threads to overlap in the compile phase.
+                if baseline_done.load(Ordering::SeqCst) > 0
+                    && barrier_entries.fetch_add(1, Ordering::SeqCst) < 2
+                {
+                    barrier.wait();
+                }
+                active_builders.fetch_sub(1, Ordering::SeqCst);
+                Ok(*cfg)
+            },
+            |cfg, built_cfg| {
+                assert_eq!(
+                    active_builders.load(Ordering::SeqCst),
+                    0,
+                    "no compile workers may run during serial execution"
+                );
+                assert_eq!(
+                    active_executors.fetch_add(1, Ordering::SeqCst),
+                    0,
+                    "benchmark execution must remain strictly serial"
+                );
+                assert_eq!(*cfg, built_cfg);
+                baseline_done.fetch_add(1, Ordering::SeqCst);
+                let res = fake_bench(cfg, latency_for(cfg), true, 1e-6);
+                active_executors.fetch_sub(1, Ordering::SeqCst);
+                Ok(res)
+            },
+        )
+        .expect("parallel run succeeds");
+
+        assert!(
+            max_concurrent_builders.load(Ordering::SeqCst) >= 2,
+            "expected concurrent candidate compilation across worker pool"
+        );
+        assert_eq!(serial_report.best.config, parallel_report.best.config);
+        assert_eq!(
+            serial_report.candidates.len(),
+            parallel_report.candidates.len()
+        );
+        for (a, b) in serial_report
+            .candidates
+            .iter()
+            .zip(parallel_report.candidates.iter())
+        {
+            assert_eq!(a.config, b.config);
+            assert_eq!(a.status, b.status);
+            assert_eq!(a.estimated_latency_ns, b.estimated_latency_ns);
+        }
+    }
+
+    #[test]
+    fn test_autotune_parallel_compile_failure_and_temp_dir_cleanup() {
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let cfg = TargetConfig::default();
+        let opts = JitBenchmarkOptions {
+            warmup: 1,
+            iterations: 2,
+            ..JitBenchmarkOptions::default()
+        };
+
+        // 1. Split compile/execute removes temporary directory on completion.
+        let compiled = compile_jit_benchmark(&module, CodegenTarget::C, &cfg, &opts)
+            .expect("compile C JIT binary");
+        let tmp_dir = compiled.temp_dir().to_path_buf();
+        assert!(tmp_dir.exists(), "temp dir should exist while compiled");
+        let res =
+            execute_compiled_jit_benchmark(&module, compiled).expect("execute compiled binary");
+        assert!(res.numerics_verified);
+        assert!(
+            !tmp_dir.exists(),
+            "TempDirGuard must clean up temp dir after execution"
+        );
+
+        // 2. Parallel compile failure still cleans up artifacts and ranks verified candidates.
+        let roofline = HardwareRoofline::default();
+        let build_idx = AtomicUsize::new(0);
+        let report = autotune_module_jit_with_phases(
+            &module,
+            &roofline,
+            &JitAutotuneOptions {
+                top_k_empirically: 3,
+                jobs: 3,
+                ..JitAutotuneOptions::default()
+            },
+            |cand_cfg| {
+                let n = build_idx.fetch_add(1, Ordering::SeqCst);
+                let dir = create_secure_temp_dir("castforge_par_fail")?;
+                let guard = TempDirGuard(dir.clone());
+                if n == 2 {
+                    bail!("simulated parallel compiler timeout");
+                }
+                Ok((*cand_cfg, guard, dir))
+            },
+            |cand_cfg, (built_cfg, guard, dir)| {
+                assert_eq!(*cand_cfg, built_cfg);
+                assert!(dir.exists());
+                drop(guard);
+                assert!(!dir.exists());
+                Ok(fake_bench(cand_cfg, 12.0, true, 1e-6))
+            },
+        )
+        .expect("at least one candidate verified");
+
+        assert_eq!(report.best.status, AutotuneCandidateStatus::JitVerified);
+        assert!(report.candidates.iter().any(|c| matches!(
+            &c.status,
+            AutotuneCandidateStatus::JitCompileFailed { reason }
+                if reason.contains("simulated parallel compiler timeout")
+        )));
+    }
+
+    #[test]
+    fn test_autotune_search_space_bounds_and_arch_simd_propagation() {
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let roofline = HardwareRoofline::default();
+
+        // 1. Custom L1 tile sizes and expanded max_candidates cap.
+        let custom_tiles = AutotuneSearchSpace {
+            l1_tiles: vec![16, 64],
+            max_candidates: 25,
+            ..AutotuneSearchSpace::default()
+        };
+        let tile_report = autotune_module_with_search_space(&module, &roofline, &custom_tiles);
+        assert!(!tile_report.candidates.is_empty());
+        assert!(tile_report.candidates.len() <= 25);
+        for cand in &tile_report.candidates {
+            assert!(
+                cand.config.tile_m == 16 || cand.config.tile_m == 64,
+                "unexpected tile_m={}",
+                cand.config.tile_m
+            );
+        }
+
+        // 2. Default grid with max_candidates = 25 retains more than the default 15 cap.
+        let wide_space = AutotuneSearchSpace {
+            max_candidates: 25,
+            ..AutotuneSearchSpace::default()
+        };
+        let wide_report = autotune_module_with_search_space(&module, &roofline, &wide_space);
+        assert_eq!(wide_report.candidates.len(), 25);
+
+        // 3. Architecture profile propagates simd_isa and simd_width into candidates & MLIR attrs.
+        let avx2_profile = crate::codegen::config::target_catalog()
+            .find_arch_profile("x86_64-avx2")
+            .expect("x86_64-avx2 profile");
+        let avx2_space = AutotuneSearchSpace::from_arch_profile(avx2_profile);
+        assert_eq!(avx2_space.simd_isa, SimdIsa::Avx2);
+        assert_eq!(avx2_space.simd_width, 8);
+        let avx2_report = autotune_module_with_search_space(&module, &roofline, &avx2_space);
+        assert_eq!(avx2_report.best.config.simd_isa, SimdIsa::Avx2);
+        assert_eq!(avx2_report.best.config.simd_width, 8);
+        assert!(avx2_report.best.cli_flags().contains("--simd-isa avx2"));
+
+        let mut stamped = module.clone();
+        apply_schedule_to_module(&mut stamped, &avx2_report.best.config);
+        let dot_op = stamped
+            .live_ops()
+            .into_iter()
+            .map(|id| &stamped.ops[id])
+            .find(|op| op.name.name == "dot_general")
+            .expect("dot_general op");
+        assert_eq!(
+            dot_op.attributes.get("simd_isa").and_then(|a| a.as_str()),
+            Some("avx2")
+        );
+        assert_eq!(
+            dot_op.attributes.get("simd_width"),
+            Some(&crate::ir::Attribute::Int(8))
+        );
+        assert_eq!(
+            compute_workload_hash(&module),
+            compute_workload_hash(&stamped)
+        );
+
+        // 4. Scalar config omits simd_isa attribute.
+        let mut scalar_stamped = module;
+        apply_schedule_to_module(&mut scalar_stamped, &TargetConfig::default());
+        let scalar_dot = scalar_stamped
+            .live_ops()
+            .into_iter()
+            .map(|id| &scalar_stamped.ops[id])
+            .find(|op| op.name.name == "dot_general")
+            .expect("dot_general op");
+        assert!(!scalar_dot.attributes.contains_key("simd_isa"));
+
+        // 5. Search space validation rejects invalid bounds.
+        assert!(
+            AutotuneSearchSpace {
+                l1_tiles: vec![],
+                ..AutotuneSearchSpace::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AutotuneSearchSpace {
+                unroll_factors: vec![0],
+                ..AutotuneSearchSpace::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AutotuneSearchSpace {
+                split_k_values: vec![0],
+                ..AutotuneSearchSpace::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AutotuneSearchSpace {
+                max_candidates: 0,
+                ..AutotuneSearchSpace::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_autotune_parallel_tuning_db_skips_cached_and_separates_simd_isa() {
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let roofline = HardwareRoofline::default();
+        let db_path = temp_tuning_db_path("castforge_tdb_simd_par");
+
+        // Run 1: Scalar search space with jobs = 2 builds baseline + 2 candidates.
+        let scalar_builds = AtomicUsize::new(0);
+        let scalar_space = AutotuneSearchSpace::default();
+        let _r1 = autotune_module_jit_with_phases(
+            &module,
+            &roofline,
+            &JitAutotuneOptions {
+                top_k_empirically: 2,
+                target: CodegenTarget::C,
+                tuning_db_path: Some(&db_path),
+                jobs: 2,
+                search_space: Some(&scalar_space),
+                ..JitAutotuneOptions::default()
+            },
+            |cfg| {
+                scalar_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(*cfg)
+            },
+            |cfg, _| Ok(fake_bench(cfg, 25.0, true, 1e-6)),
+        )
+        .expect("scalar run succeeds");
+        assert_eq!(scalar_builds.load(Ordering::SeqCst), 3);
+
+        // Run 2: Same Scalar search space skips all parallel compilations.
+        let cached_builds = AtomicUsize::new(0);
+        let _r2 = autotune_module_jit_with_phases(
+            &module,
+            &roofline,
+            &JitAutotuneOptions {
+                top_k_empirically: 2,
+                target: CodegenTarget::C,
+                tuning_db_path: Some(&db_path),
+                jobs: 2,
+                search_space: Some(&scalar_space),
+                ..JitAutotuneOptions::default()
+            },
+            |_cfg| {
+                cached_builds.fetch_add(1, Ordering::SeqCst);
+                bail!("cached candidates must not invoke compile workers")
+            },
+            |_cfg, _: ()| bail!("cached candidates must not invoke executor"),
+        )
+        .expect("cached scalar run succeeds");
+        assert_eq!(cached_builds.load(Ordering::SeqCst), 0);
+
+        // Run 3: AVX2 search space misses candidate cache (baseline is shared, 2 AVX2 built).
+        let avx2_builds = AtomicUsize::new(0);
+        let avx2_space = AutotuneSearchSpace {
+            simd_isa: SimdIsa::Avx2,
+            simd_width: 8,
+            ..AutotuneSearchSpace::default()
+        };
+        let r3 = autotune_module_jit_with_phases(
+            &module,
+            &roofline,
+            &JitAutotuneOptions {
+                top_k_empirically: 2,
+                target: CodegenTarget::C,
+                tuning_db_path: Some(&db_path),
+                jobs: 2,
+                search_space: Some(&avx2_space),
+                ..JitAutotuneOptions::default()
+            },
+            |cfg| {
+                avx2_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(*cfg)
+            },
+            |cfg, _| Ok(fake_bench(cfg, 18.0, true, 1e-6)),
+        )
+        .expect("avx2 run succeeds");
+        assert_eq!(avx2_builds.load(Ordering::SeqCst), 2);
+        assert_eq!(r3.best.config.simd_isa, SimdIsa::Avx2);
+
+        let db = TuningDatabase::load_from_path(&db_path).expect("load db");
+        assert_eq!(db.records().len(), 5);
+        assert!(
+            db.records()
+                .iter()
+                .any(|r| r.config.simd_isa == SimdIsa::Scalar)
+        );
+        assert!(
+            db.records()
+                .iter()
+                .any(|r| r.config.simd_isa == SimdIsa::Avx2)
+        );
+
+        if let Some(parent) = db_path.parent() {
+            let _ = fs::remove_dir_all(parent);
         }
     }
 }

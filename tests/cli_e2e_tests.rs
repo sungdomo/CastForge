@@ -5083,3 +5083,267 @@ module @thr_conflict {
         "expected conflicting flags diagnostic, got: {stderr}"
     );
 }
+
+#[test]
+fn test_cli_autotune_parallel_jit_arch_simd_and_search_space_flags() {
+    let mlir_path = unique_tmp_path("autotune_par_simd", "mlir");
+    let stamped_path = unique_tmp_path("autotune_par_simd_out", "mlir");
+    let db_path = unique_tmp_path("autotune_par_simd_db", "jsonl");
+    let mlir_src = concat!(
+        "module @par_simd_gemm {\n",
+        "  func.func @forward(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>) -> tensor<4x4xf32> {\n",
+        "    %c = stablehlo.dot_general %a, %b : ",
+        "(tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>\n",
+        "    func.return %c : tensor<4x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    fs::write(&mlir_path, mlir_src).expect("write mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir path utf8");
+    let stamped_s = stamped_path.to_str().expect("stamped path utf8");
+    let db_s = db_path.to_str().expect("db path utf8");
+
+    // 1. --arch x86_64-avx2 stamps simd_isa and simd_width onto compute ops in -o out.mlir.
+    let arch_out = run_cli(
+        &[
+            "autotune",
+            mlir_s,
+            "--arch",
+            "x86_64-avx2",
+            "-o",
+            stamped_s,
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        arch_out.status.success(),
+        "autotune --arch x86_64-avx2 failed: {}",
+        String::from_utf8_lossy(&arch_out.stderr)
+    );
+    let arch_json: serde_json::Value =
+        serde_json::from_slice(&arch_out.stdout).expect("parse arch json");
+    assert_eq!(arch_json["best"]["config"]["simd_isa"], "Avx2");
+    assert_eq!(arch_json["best"]["config"]["simd_width"], 8);
+    let stamped_mlir = fs::read_to_string(&stamped_path).expect("read stamped mlir");
+    assert!(
+        stamped_mlir.contains("simd_isa = \"avx2\""),
+        "expected simd_isa = \"avx2\" in stamped MLIR:\n{stamped_mlir}"
+    );
+    assert!(
+        stamped_mlir.contains("simd_width = 8"),
+        "expected simd_width = 8 in stamped MLIR:\n{stamped_mlir}"
+    );
+
+    // 2. --tile-sizes 16,64 --max-candidates 25 evaluates only L1 tiles 16 and 64.
+    let tile_out = run_cli(
+        &[
+            "autotune",
+            mlir_s,
+            "--tile-sizes",
+            "16,64",
+            "--max-candidates",
+            "25",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        tile_out.status.success(),
+        "autotune --tile-sizes failed: {}",
+        String::from_utf8_lossy(&tile_out.stderr)
+    );
+    let tile_json: serde_json::Value =
+        serde_json::from_slice(&tile_out.stdout).expect("parse tile json");
+    let tile_cands = tile_json["candidates"]
+        .as_array()
+        .expect("candidates array");
+    assert!(!tile_cands.is_empty());
+    assert!(tile_cands.len() <= 25);
+    for cand in tile_cands {
+        let tm = cand["config"]["tile_m"].as_u64().expect("tile_m u64");
+        assert!(tm == 16 || tm == 64, "unexpected tile_m={tm}");
+    }
+
+    // 3. --max-candidates 25 without narrowing retains 25 candidates (> default 15 cap).
+    let cap_out = run_cli(
+        &["autotune", mlir_s, "--max-candidates", "25", "--json"],
+        None,
+    );
+    assert!(
+        cap_out.status.success(),
+        "autotune --max-candidates 25 failed: {}",
+        String::from_utf8_lossy(&cap_out.stderr)
+    );
+    let cap_json: serde_json::Value =
+        serde_json::from_slice(&cap_out.stdout).expect("parse cap json");
+    assert_eq!(
+        cap_json["candidates"].as_array().expect("candidates").len(),
+        25
+    );
+
+    // 4. --bench-jit --jobs 2 compiles in parallel, caches in --tuning-db, and isolates simd_isa.
+    let par_run = run_cli(
+        &[
+            "autotune",
+            mlir_s,
+            "--bench-jit",
+            "--target",
+            "c",
+            "--jobs",
+            "2",
+            "--top-k",
+            "2",
+            "--tuning-db",
+            db_s,
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        par_run.status.success(),
+        "parallel jit autotune failed: {}",
+        String::from_utf8_lossy(&par_run.stderr)
+    );
+    let db_lines_1 = fs::read_to_string(&db_path)
+        .expect("read db after run1")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(db_lines_1, 3);
+
+    // Re-running with --jobs 2 hits cache and appends zero records.
+    let cached_run = run_cli(
+        &[
+            "autotune",
+            mlir_s,
+            "--bench-jit",
+            "--target",
+            "c",
+            "--jobs",
+            "2",
+            "--top-k",
+            "2",
+            "--tuning-db",
+            db_s,
+            "--json",
+        ],
+        None,
+    );
+    assert!(cached_run.status.success());
+    let db_lines_2 = fs::read_to_string(&db_path)
+        .expect("read db after run2")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(db_lines_2, db_lines_1);
+
+    // 5. Invalid flags (--jobs 0, unknown --simd-isa, empty lists, 0 bounds) exit non-zero.
+    let bad_cases: &[(&[&str], &str)] = &[
+        (
+            &["autotune", mlir_s, "--bench-jit", "--jobs", "0"],
+            "--jobs",
+        ),
+        (&["autotune", mlir_s, "--jobs", "0"], "--jobs"),
+        (&["autotune", mlir_s, "--simd-isa", "bogus_isa"], "SIMD ISA"),
+        (&["autotune", mlir_s, "--tile-sizes", ""], "--tile-sizes"),
+        (
+            &["autotune", mlir_s, "--tile-sizes", "16,,64"],
+            "--tile-sizes",
+        ),
+        (&["autotune", mlir_s, "--unrolls", "0"], "--unrolls"),
+        (
+            &["autotune", mlir_s, "--split-k-values", "0"],
+            "--split-k-values",
+        ),
+        (
+            &["autotune", mlir_s, "--max-candidates", "0"],
+            "--max-candidates",
+        ),
+        (
+            &[
+                "autotune",
+                mlir_s,
+                "--tile-sizes",
+                "0",
+                "--l2-tile-sizes",
+                "64",
+            ],
+            "no valid schedule combination",
+        ),
+        (
+            &["autotune", mlir_s, "--tile-sizes", "16", "--unrolls", "2"],
+            "no valid schedule combination",
+        ),
+    ];
+    for (args, expected_needle) in bad_cases {
+        let out = run_cli(args, None);
+        assert!(!out.status.success(), "expected failure for args {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_needle),
+            "expected stderr for {args:?} to contain `{expected_needle}`, got:\n{stderr}"
+        );
+    }
+
+    // 6. Positive CLI tests for --l2-tile-sizes, --unrolls, --split-k-values, and --simd-isa.
+    let pos_l2 = run_cli(
+        &[
+            "autotune",
+            mlir_s,
+            "--tile-sizes",
+            "16",
+            "--l2-tile-sizes",
+            "64",
+            "--unrolls",
+            "1",
+            "--split-k-values",
+            "1",
+            "--arch",
+            "x86_64-avx512",
+            "--simd-isa",
+            "avx2",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        pos_l2.status.success(),
+        "l2/arch/simd-isa autotune failed: {}",
+        String::from_utf8_lossy(&pos_l2.stderr)
+    );
+    let pos_l2_json = String::from_utf8_lossy(&pos_l2.stdout);
+    assert!(pos_l2_json.contains("\"l2_tile_size\": 64"));
+    assert!(pos_l2_json.contains("\"simd_isa\": \"Avx2\""));
+
+    let pos_unroll_sk = run_cli(
+        &[
+            "autotune",
+            mlir_s,
+            "--tile-sizes",
+            "0",
+            "--l2-tile-sizes",
+            "0",
+            "--unrolls",
+            "1,2",
+            "--split-k-values",
+            "1,2",
+            "--max-candidates",
+            "64",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        pos_unroll_sk.status.success(),
+        "unrolls/split-k autotune failed: {}",
+        String::from_utf8_lossy(&pos_unroll_sk.stderr)
+    );
+    let pos_usk_json = String::from_utf8_lossy(&pos_unroll_sk.stdout);
+    assert!(pos_usk_json.contains("\"unroll_factor\": 2"));
+    assert!(pos_usk_json.contains("\"split_k\": 2"));
+
+    let _ = fs::remove_file(&mlir_path);
+    let _ = fs::remove_file(&stamped_path);
+    let _ = fs::remove_file(&db_path);
+}
