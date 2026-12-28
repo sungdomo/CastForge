@@ -578,75 +578,98 @@ fn pack_k4_scales(scales: &[f32; 8], mins: &[f32; 8], max_scale: f32, max_min: f
     packed
 }
 
+struct K45SuperBlock {
+    d_bits: u16,
+    dmin_bits: u16,
+    packed_scales: [u8; 12],
+    l_quants: [u8; QK_K],
+}
+
+fn quantize_k45_superblock(
+    chunk: &[f32],
+    nmax: i32,
+    rmin: f32,
+    rdelta: f32,
+    nstep: i32,
+) -> K45SuperBlock {
+    let mut block = [0.0f32; QK_K];
+    let copy_len = chunk.len().min(QK_K);
+    block[..copy_len].copy_from_slice(&chunk[..copy_len]);
+
+    let mut l_quants = [0u8; QK_K];
+    let mut scales = [0.0f32; 8];
+    let mut mins = [0.0f32; 8];
+    let mut max_scale = 0.0f32;
+    let mut max_min = 0.0f32;
+    for j in 0..8 {
+        let mut sub = [0.0f32; 32];
+        sub.copy_from_slice(&block[j * 32..(j + 1) * 32]);
+        let sum_x2: f32 = sub.iter().map(|&v| v * v).sum();
+        let av_x = (sum_x2 / 32.0).sqrt();
+        let mut weights = [0.0f32; 32];
+        for l in 0..32 {
+            weights[l] = av_x + sub[l].abs();
+        }
+        let (sc, mn) = make_qkx2_quants(
+            nmax,
+            &sub,
+            &weights,
+            &mut l_quants[j * 32..(j + 1) * 32],
+            rmin,
+            rdelta,
+            nstep,
+        );
+        scales[j] = sc;
+        mins[j] = mn;
+        if sc > max_scale {
+            max_scale = sc;
+        }
+        if mn > max_min {
+            max_min = mn;
+        }
+    }
+
+    let packed_scales = pack_k4_scales(&scales, &mins, max_scale, max_min);
+    let d_bits = f32_to_f16_bits(max_scale / 63.0);
+    let dmin_bits = f32_to_f16_bits(max_min / 63.0);
+    let d_f32 = f16_bits_to_f32(d_bits);
+    let dmin_f32 = f16_bits_to_f32(dmin_bits);
+
+    for j in 0..8 {
+        let (sc, m) = get_scale_min_k4(j, &packed_scales);
+        let d = d_f32 * (sc as f32);
+        if d == 0.0 {
+            continue;
+        }
+        let dm = dmin_f32 * (m as f32);
+        for ii in 0..32 {
+            let l = nearest_int((block[32 * j + ii] + dm) / d).clamp(0, nmax);
+            l_quants[32 * j + ii] = l as u8;
+        }
+    }
+
+    K45SuperBlock {
+        d_bits,
+        dmin_bits,
+        packed_scales,
+        l_quants,
+    }
+}
+
 /// Encodes `f32` values into `Q4_K` super-blocks (144 bytes per 256 elements).
 pub(crate) fn encode_q4_k(vals: &[f32]) -> Vec<u8> {
     let blocks = vals.len().max(1).div_ceil(QK_K);
     let mut out = Vec::with_capacity(blocks * 144);
     for blk_idx in 0..blocks {
-        let mut block = [0.0f32; QK_K];
-        for (i, slot) in block.iter_mut().enumerate() {
-            if let Some(&v) = vals.get(blk_idx * QK_K + i) {
-                *slot = v;
-            }
-        }
-        let mut l_quants = [0u8; QK_K];
-        let mut scales = [0.0f32; 8];
-        let mut mins = [0.0f32; 8];
-        let mut max_scale = 0.0f32;
-        let mut max_min = 0.0f32;
-        for j in 0..8 {
-            let mut sub = [0.0f32; 32];
-            sub.copy_from_slice(&block[j * 32..(j + 1) * 32]);
-            let sum_x2: f32 = sub.iter().map(|&v| v * v).sum();
-            let av_x = (sum_x2 / 32.0).sqrt();
-            let mut weights = [0.0f32; 32];
-            for l in 0..32 {
-                weights[l] = av_x + sub[l].abs();
-            }
-            let (sc, mn) = make_qkx2_quants(
-                15,
-                &sub,
-                &weights,
-                &mut l_quants[j * 32..(j + 1) * 32],
-                -1.0,
-                0.1,
-                20,
-            );
-            scales[j] = sc;
-            mins[j] = mn;
-            if sc > max_scale {
-                max_scale = sc;
-            }
-            if mn > max_min {
-                max_min = mn;
-            }
-        }
+        let chunk = vals.get(blk_idx * QK_K..).unwrap_or_default();
+        let sb = quantize_k45_superblock(chunk, 15, -1.0, 0.1, 20);
 
-        let packed_scales = pack_k4_scales(&scales, &mins, max_scale, max_min);
-        let d_bits = f32_to_f16_bits(max_scale / 63.0);
-        let dmin_bits = f32_to_f16_bits(max_min / 63.0);
-        let d_f32 = f16_bits_to_f32(d_bits);
-        let dmin_f32 = f16_bits_to_f32(dmin_bits);
-
-        for j in 0..8 {
-            let (sc, m) = get_scale_min_k4(j, &packed_scales);
-            let d = d_f32 * (sc as f32);
-            if d == 0.0 {
-                continue;
-            }
-            let dm = dmin_f32 * (m as f32);
-            for ii in 0..32 {
-                let l = nearest_int((block[32 * j + ii] + dm) / d).clamp(0, 15);
-                l_quants[32 * j + ii] = l as u8;
-            }
-        }
-
-        out.extend_from_slice(&d_bits.to_le_bytes());
-        out.extend_from_slice(&dmin_bits.to_le_bytes());
-        out.extend_from_slice(&packed_scales);
+        out.extend_from_slice(&sb.d_bits.to_le_bytes());
+        out.extend_from_slice(&sb.dmin_bits.to_le_bytes());
+        out.extend_from_slice(&sb.packed_scales);
         for j in (0..QK_K).step_by(64) {
             for l in 0..32 {
-                out.push(l_quants[j + l] | (l_quants[j + l + 32] << 4));
+                out.push(sb.l_quants[j + l] | (sb.l_quants[j + l + 32] << 4));
             }
         }
     }
@@ -658,63 +681,8 @@ pub(crate) fn encode_q5_k(vals: &[f32]) -> Vec<u8> {
     let blocks = vals.len().max(1).div_ceil(QK_K);
     let mut out = Vec::with_capacity(blocks * 176);
     for blk_idx in 0..blocks {
-        let mut block = [0.0f32; QK_K];
-        for (i, slot) in block.iter_mut().enumerate() {
-            if let Some(&v) = vals.get(blk_idx * QK_K + i) {
-                *slot = v;
-            }
-        }
-        let mut l_quants = [0u8; QK_K];
-        let mut scales = [0.0f32; 8];
-        let mut mins = [0.0f32; 8];
-        let mut max_scale = 0.0f32;
-        let mut max_min = 0.0f32;
-        for j in 0..8 {
-            let mut sub = [0.0f32; 32];
-            sub.copy_from_slice(&block[j * 32..(j + 1) * 32]);
-            let sum_x2: f32 = sub.iter().map(|&v| v * v).sum();
-            let av_x = (sum_x2 / 32.0).sqrt();
-            let mut weights = [0.0f32; 32];
-            for l in 0..32 {
-                weights[l] = av_x + sub[l].abs();
-            }
-            let (sc, mn) = make_qkx2_quants(
-                31,
-                &sub,
-                &weights,
-                &mut l_quants[j * 32..(j + 1) * 32],
-                -0.5,
-                0.1,
-                15,
-            );
-            scales[j] = sc;
-            mins[j] = mn;
-            if sc > max_scale {
-                max_scale = sc;
-            }
-            if mn > max_min {
-                max_min = mn;
-            }
-        }
-
-        let packed_scales = pack_k4_scales(&scales, &mins, max_scale, max_min);
-        let d_bits = f32_to_f16_bits(max_scale / 63.0);
-        let dmin_bits = f32_to_f16_bits(max_min / 63.0);
-        let d_f32 = f16_bits_to_f32(d_bits);
-        let dmin_f32 = f16_bits_to_f32(dmin_bits);
-
-        for j in 0..8 {
-            let (sc, m) = get_scale_min_k4(j, &packed_scales);
-            let d = d_f32 * (sc as f32);
-            if d == 0.0 {
-                continue;
-            }
-            let dm = dmin_f32 * (m as f32);
-            for ii in 0..32 {
-                let l = nearest_int((block[32 * j + ii] + dm) / d).clamp(0, 31);
-                l_quants[32 * j + ii] = l as u8;
-            }
-        }
+        let chunk = vals.get(blk_idx * QK_K..).unwrap_or_default();
+        let sb = quantize_k45_superblock(chunk, 31, -0.5, 0.1, 15);
 
         let mut qh = [0u8; 32];
         let mut qs = [0u8; 128];
@@ -722,12 +690,12 @@ pub(crate) fn encode_q5_k(vals: &[f32]) -> Vec<u8> {
         let mut m2 = 2u8;
         for (chunk_idx, n) in (0..QK_K).step_by(64).enumerate() {
             for j in 0..32 {
-                let mut l1 = l_quants[n + j];
+                let mut l1 = sb.l_quants[n + j];
                 if l1 > 15 {
                     l1 -= 16;
                     qh[j] |= m1;
                 }
-                let mut l2 = l_quants[n + j + 32];
+                let mut l2 = sb.l_quants[n + j + 32];
                 if l2 > 15 {
                     l2 -= 16;
                     qh[j] |= m2;
@@ -738,9 +706,9 @@ pub(crate) fn encode_q5_k(vals: &[f32]) -> Vec<u8> {
             m2 = m2.wrapping_shl(2);
         }
 
-        out.extend_from_slice(&d_bits.to_le_bytes());
-        out.extend_from_slice(&dmin_bits.to_le_bytes());
-        out.extend_from_slice(&packed_scales);
+        out.extend_from_slice(&sb.d_bits.to_le_bytes());
+        out.extend_from_slice(&sb.dmin_bits.to_le_bytes());
+        out.extend_from_slice(&sb.packed_scales);
         out.extend_from_slice(&qh);
         out.extend_from_slice(&qs);
     }
@@ -6922,5 +6890,136 @@ mod tests {
             let rt_vals = entry.to_f32_vec().expect("decode reimported k-quant");
             assert_close(&rt_vals, &vals, max_tol, &format!("{ty:?} gguf export"));
         }
+    }
+
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    #[test]
+    fn kquant_q4_k_q5_k_byte_level_regression() {
+        let normal: Vec<f32> = (0..512)
+            .map(|i| ((i as f32) - 256.0) * 0.02 + ((i as f32) * 0.13).sin() * 0.75)
+            .collect();
+        let partial_multi: Vec<f32> = (0..300)
+            .map(|i| ((i as f32) - 150.0) * 0.03 + ((i as f32) * 0.17).sin() * 0.5)
+            .collect();
+        let partial_single: Vec<f32> = (0..13).map(|i| ((i as f32) - 6.0) * 0.4).collect();
+        let zeros = vec![0.0f32; 256];
+        let const_pos = vec![3.25f32; 256];
+        let const_neg = vec![-2.5f32; 256];
+        let mut mixed_d_zero = vec![-1.5f32; 256];
+        for (i, slot) in mixed_d_zero[128..].iter_mut().enumerate() {
+            *slot = ((i as f32) - 64.0) * 0.05;
+        }
+
+        let cases: &[(&str, &[f32], usize, u64, u64)] = &[
+            (
+                "normal",
+                &normal,
+                2,
+                0xeee9_67d3_c823_8867,
+                0x4584_0390_b064_fa5a,
+            ),
+            (
+                "partial_multi",
+                &partial_multi,
+                2,
+                0x45ae_4b5c_e631_40ce,
+                0xccc2_4459_57d8_5068,
+            ),
+            (
+                "partial_single",
+                &partial_single,
+                1,
+                0x99f9_9a77_38cf_587b,
+                0xaa89_92cb_508a_a9ad,
+            ),
+            (
+                "empty",
+                &[],
+                1,
+                0xec32_669a_74fc_ae65,
+                0xad7f_8afd_9dfb_20e5,
+            ),
+            (
+                "all_zero",
+                &zeros,
+                1,
+                0xec32_669a_74fc_ae65,
+                0xad7f_8afd_9dfb_20e5,
+            ),
+            (
+                "const_pos",
+                &const_pos,
+                1,
+                0xb41e_a98b_63fc_9443,
+                0x4a86_0b2b_d31d_ffe6,
+            ),
+            (
+                "const_neg",
+                &const_neg,
+                1,
+                0x6188_4bb8_2aaa_e272,
+                0xbec0_0c65_f644_9b72,
+            ),
+            (
+                "mixed_d_zero",
+                &mixed_d_zero,
+                1,
+                0x4a3a_f6f6_3ab9_e4fa,
+                0xc232_81c3_748a_f104,
+            ),
+        ];
+
+        for &(name, input, expected_blocks, expected_q4_hash, expected_q5_hash) in cases {
+            let q4 = super::encode_q4_k(input);
+            let q5 = super::encode_q5_k(input);
+            assert_eq!(q4.len(), expected_blocks * 144, "Q4_K len for {name}");
+            assert_eq!(q5.len(), expected_blocks * 176, "Q5_K len for {name}");
+            assert_eq!(
+                fnv1a_64(&q4),
+                expected_q4_hash,
+                "Q4_K bit-exact digest mismatch for {name}"
+            );
+            assert_eq!(
+                fnv1a_64(&q5),
+                expected_q5_hash,
+                "Q5_K bit-exact digest mismatch for {name}"
+            );
+        }
+
+        // Empty and all-zero inputs produce identical zero-filled single super-blocks.
+        assert_eq!(super::encode_q4_k(&[]), vec![0u8; 144]);
+        assert_eq!(super::encode_q4_k(&zeros), vec![0u8; 144]);
+        assert_eq!(super::encode_q5_k(&[]), vec![0u8; 176]);
+        assert_eq!(super::encode_q5_k(&zeros), vec![0u8; 176]);
+
+        // Partial blocks are bit-exact with explicitly zero-padded full super-blocks.
+        let mut padded_partial = vec![0.0f32; 256];
+        padded_partial[..partial_single.len()].copy_from_slice(&partial_single);
+        assert_eq!(
+            super::encode_q4_k(&partial_single),
+            super::encode_q4_k(&padded_partial)
+        );
+        assert_eq!(
+            super::encode_q5_k(&partial_single),
+            super::encode_q5_k(&padded_partial)
+        );
+
+        // Constant negative input exercises d == 0.0 and decodes back accurately.
+        let dec_const_neg_q4 =
+            decode_ggml_blocks(&super::encode_q4_k(&const_neg), 256, GgmlType::Q4_K)
+                .expect("decode Q4_K const_neg");
+        let dec_const_neg_q5 =
+            decode_ggml_blocks(&super::encode_q5_k(&const_neg), 256, GgmlType::Q5_K)
+                .expect("decode Q5_K const_neg");
+        assert_close(&dec_const_neg_q4, &const_neg, 1e-2, "Q4_K const_neg");
+        assert_close(&dec_const_neg_q5, &const_neg, 1e-2, "Q5_K const_neg");
     }
 }
