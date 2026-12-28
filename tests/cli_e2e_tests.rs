@@ -4737,3 +4737,316 @@ fn test_cli_dialect_resources_roundtrip_opt_parse_reduce_warnings_and_save_weigh
         "expected direct-pass omission warning, got:\n{dp_stderr}"
     );
 }
+
+#[test]
+fn test_cli_opt_ir_dumps_reproducers_and_dump_pass_pipeline() {
+    let valid_mlir = r#"
+module @debug_flags {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %dead = stablehlo.add %x, %x : tensor<4xf32>
+    %y = stablehlo.negate %x : tensor<4xf32>
+    return %y : tensor<4xf32>
+  }
+}
+"#;
+    let bad_verify_mlir = r#"
+module @bad_verify_repro {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %y = func.call @missing_callee(%x) : (tensor<4xf32>) -> tensor<4xf32>
+    return %y : tensor<4xf32>
+  }
+}
+"#;
+
+    // 1. --print-ir-after-failure is silent on passing pipeline, prints once on failure.
+    let quiet_pass = run_cli(
+        &["opt", "-", "-p", "dce,cse", "--print-ir-after-failure"],
+        Some(valid_mlir),
+    );
+    assert!(
+        quiet_pass.status.success(),
+        "quiet passing opt failed: {}",
+        String::from_utf8_lossy(&quiet_pass.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&quiet_pass.stderr).contains("IR Dump"),
+        "passing run must not emit IR dump"
+    );
+
+    let quiet_fail = run_cli(
+        &["opt", "-", "-p", "dce", "--print-ir-after-failure"],
+        Some(bad_verify_mlir),
+    );
+    assert!(!quiet_fail.status.success());
+    let quiet_fail_err = String::from_utf8_lossy(&quiet_fail.stderr);
+    assert_eq!(
+        quiet_fail_err
+            .matches("// -----// IR Dump After dce Failed //----- //")
+            .count(),
+        1,
+        "expected exactly one failure IR dump, got:\n{quiet_fail_err}"
+    );
+    assert!(quiet_fail_err.contains("module @bad_verify_repro"));
+
+    // 2. --print-ir-tree-dir writes numbered per-pass .mlir files without duplicating to stderr.
+    let tree_dir = unique_tmp_path("ir_tree_dumps", "dir");
+    let tree_dir_s = tree_dir.to_str().expect("tree_dir utf8");
+    let tree_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "fold-views,cse,dce",
+            "--print-ir-tree-dir",
+            tree_dir_s,
+            "--print-ir-after-all",
+        ],
+        Some(valid_mlir),
+    );
+    assert!(
+        tree_out.status.success(),
+        "tree dir opt failed: {}",
+        String::from_utf8_lossy(&tree_out.stderr)
+    );
+    let tree_stderr = String::from_utf8_lossy(&tree_out.stderr);
+    assert!(
+        !tree_stderr.contains("IR Dump"),
+        "tree dir mode must not duplicate IR dumps to stderr:\n{tree_stderr}"
+    );
+    let mut tree_files: Vec<String> = fs::read_dir(&tree_dir)
+        .expect("read tree_dir")
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    tree_files.sort();
+    assert_eq!(
+        tree_files,
+        vec![
+            "000_after_fold-views.mlir",
+            "001_after_cse.mlir",
+            "002_after_dce.mlir",
+        ]
+    );
+    for fname in &tree_files {
+        let content = fs::read_to_string(tree_dir.join(fname)).expect("read tree file");
+        castforge::ir::parse_mlir(&content).expect("tree dump file must be parseable MLIR");
+    }
+    let _ = fs::remove_dir_all(&tree_dir);
+
+    // 2b. --print-ir-tree-dir without explicit before/after flags defaults to after-all,
+    //     or after-failure when --print-ir-after-failure is also set.
+    let default_dir = unique_tmp_path("ir_tree_default", "dir");
+    let default_dir_s = default_dir.to_str().expect("default_dir utf8");
+    let default_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "dce,cse",
+            "--print-ir-tree-dir",
+            default_dir_s,
+        ],
+        Some(valid_mlir),
+    );
+    assert!(default_out.status.success());
+    let mut default_files: Vec<String> = fs::read_dir(&default_dir)
+        .expect("read default_dir")
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    default_files.sort();
+    assert_eq!(
+        default_files,
+        vec!["000_after_dce.mlir", "001_after_cse.mlir"]
+    );
+    let _ = fs::remove_dir_all(&default_dir);
+
+    let fail_only_dir = unique_tmp_path("ir_tree_fail_only", "dir");
+    let fail_only_dir_s = fail_only_dir.to_str().expect("fail_only_dir utf8");
+    let fail_only_pass = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "dce,cse",
+            "--print-ir-tree-dir",
+            fail_only_dir_s,
+            "--print-ir-after-failure",
+        ],
+        Some(valid_mlir),
+    );
+    assert!(fail_only_pass.status.success());
+    assert_eq!(
+        fs::read_dir(&fail_only_dir)
+            .expect("read fail_only_dir")
+            .count(),
+        0,
+        "tree dir with --print-ir-after-failure only must write 0 files on pass"
+    );
+    let _ = fs::remove_dir_all(&fail_only_dir);
+
+    // 3. --crash-reproducer writes a parseable .mlir reproducer on pass & verifier failures.
+    let verify_repro = unique_tmp_path("verify_repro", "mlir");
+    let verify_repro_s = verify_repro.to_str().expect("verify_repro utf8");
+    let verify_tel = unique_tmp_path("verify_repro_tel", "json");
+    let verify_tel_s = verify_tel.to_str().expect("verify_tel utf8");
+    let verify_fail = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "dce",
+            "--crash-reproducer",
+            verify_repro_s,
+            "--telemetry-json",
+            verify_tel_s,
+        ],
+        Some(bad_verify_mlir),
+    );
+    assert!(!verify_fail.status.success());
+    let verify_fail_stderr = String::from_utf8_lossy(&verify_fail.stderr);
+    assert!(
+        verify_fail_stderr.contains(&format!(
+            "[castforge:reproducer] Saved crash reproducer to {verify_repro_s}"
+        )),
+        "expected reproducer notice on stderr, got:\n{verify_fail_stderr}"
+    );
+    assert!(
+        verify_tel.exists(),
+        "telemetry json must still be flushed on error"
+    );
+    let verify_repro_text = fs::read_to_string(&verify_repro).expect("read verify_repro");
+    assert!(verify_repro_text.contains("// Mode: global"));
+    assert!(verify_repro_text.contains("// Failing pass: dce"));
+    assert!(verify_repro_text.contains("// Pass pipeline: dce"));
+    castforge::ir::parse_mlir(&verify_repro_text).expect("verify reproducer must be parseable");
+    let _ = fs::remove_file(&verify_repro);
+    let _ = fs::remove_file(&verify_tel);
+
+    // 4. Global vs --local-reproducer on a multi-pass failure where pass 1 modifies IR and
+    //    pass 2 fails (compose-functions with missing target function).
+    let global_repro = unique_tmp_path("global_repro", "mlir");
+    let global_repro_s = global_repro.to_str().expect("global_repro utf8");
+    let global_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "dce,compose-functions(first=missing_fn)",
+            "--crash-reproducer",
+            global_repro_s,
+        ],
+        Some(valid_mlir),
+    );
+    assert!(!global_out.status.success());
+    let global_text = fs::read_to_string(&global_repro).expect("read global_repro");
+    assert!(global_text.contains("// Mode: global"));
+    assert!(global_text.contains("// Failing pass: compose-functions"));
+    assert!(global_text.contains("// Pass pipeline: dce,compose-functions(first=missing_fn)"));
+    assert!(
+        global_text.contains("stablehlo.add"),
+        "global reproducer must capture initial pre-pipeline IR"
+    );
+    castforge::ir::parse_mlir(&global_text).expect("global reproducer must be parseable");
+    let _ = fs::remove_file(&global_repro);
+
+    let local_repro = unique_tmp_path("local_repro", "mlir");
+    let local_repro_s = local_repro.to_str().expect("local_repro utf8");
+    let local_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "dce,compose-functions(first=missing_fn)",
+            "--crash-reproducer",
+            local_repro_s,
+            "--local-reproducer",
+        ],
+        Some(valid_mlir),
+    );
+    assert!(!local_out.status.success());
+    let local_text = fs::read_to_string(&local_repro).expect("read local_repro");
+    assert!(local_text.contains("// Mode: local"));
+    assert!(local_text.contains("// Failing pass: compose-functions"));
+    assert!(local_text.contains("// Pass pipeline: compose-functions(first=missing_fn)"));
+    assert!(
+        !local_text.contains("stablehlo.add"),
+        "local reproducer must capture post-dce pre-pass IR"
+    );
+    castforge::ir::parse_mlir(&local_text).expect("local reproducer must be parseable");
+
+    // Replaying the local reproducer with its single-pass pipeline reproduces the same failure.
+    let replay_out = run_cli(
+        &[
+            "opt",
+            local_repro_s,
+            "-p",
+            "compose-functions(first=missing_fn)",
+        ],
+        None,
+    );
+    assert!(!replay_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&replay_out.stderr).contains("missing_fn"),
+        "replaying local reproducer must reproduce the failure"
+    );
+    let _ = fs::remove_file(&local_repro);
+
+    // 5. --local-reproducer without --crash-reproducer is rejected at CLI parse time.
+    let bad_local = run_cli(
+        &["opt", "-", "-p", "dce", "--local-reproducer"],
+        Some(valid_mlir),
+    );
+    assert!(!bad_local.status.success());
+    let bad_local_err = String::from_utf8_lossy(&bad_local.stderr);
+    assert!(
+        bad_local_err.contains("--crash-reproducer"),
+        "expected clap requires error mentioning --crash-reproducer, got:\n{bad_local_err}"
+    );
+
+    // 6. --crash-reproducer is rejected with multi-chunk --split-input-file.
+    let split_input = format!("{valid_mlir}\n// -----\n{valid_mlir}");
+    let split_repro = unique_tmp_path("split_repro", "mlir");
+    let split_repro_s = split_repro.to_str().expect("split_repro utf8");
+    let split_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "dce",
+            "--split-input-file",
+            "--crash-reproducer",
+            split_repro_s,
+        ],
+        Some(&split_input),
+    );
+    assert!(!split_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&split_out.stderr)
+            .contains("--crash-reproducer is not supported with --split-input-file")
+    );
+
+    // 7. --dump-pass-pipeline prints canonical options and expanded composite child passes.
+    let dump_out = run_cli(
+        &[
+            "opt",
+            "-",
+            "-p",
+            "O1 | quantize(bits=8)",
+            "--dump-pass-pipeline",
+        ],
+        Some(valid_mlir),
+    );
+    assert!(
+        dump_out.status.success(),
+        "--dump-pass-pipeline failed: {}",
+        String::from_utf8_lossy(&dump_out.stderr)
+    );
+    let dump_stderr = String::from_utf8_lossy(&dump_out.stderr);
+    assert!(dump_stderr.contains("// Pass pipeline: O1,quantize(bits=8)"));
+    assert!(dump_stderr.contains("//   1. O1"));
+    assert!(dump_stderr.contains("-> inline-calls"));
+    assert!(dump_stderr.contains("-> canonicalize"));
+    assert!(dump_stderr.contains("//   2. quantize(bits=8)"));
+    assert!(!String::from_utf8_lossy(&dump_out.stdout).contains("// Pass pipeline:"));
+}

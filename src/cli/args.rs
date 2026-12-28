@@ -169,6 +169,26 @@ pub enum Commands {
         #[arg(long = "print-ir-after-change")]
         print_ir_after_change: bool,
 
+        /// Print IR to stderr (or `--print-ir-tree-dir`) when a pass or verifier fails
+        #[arg(long = "print-ir-after-failure")]
+        print_ir_after_failure: bool,
+
+        /// Write ordered per-pass `.mlir` IR dumps into DIR instead of streaming to stderr
+        #[arg(long = "print-ir-tree-dir", value_name = "DIR")]
+        print_ir_tree_dir: Option<PathBuf>,
+
+        /// Write a standalone `.mlir` crash reproducer when a pass or post-pass verifier fails
+        #[arg(long = "crash-reproducer", value_name = "PATH")]
+        crash_reproducer: Option<PathBuf>,
+
+        /// Snapshot IR before each pass so `--crash-reproducer` emits the failing pass only
+        #[arg(long = "local-reproducer", requires = "crash_reproducer")]
+        local_reproducer: bool,
+
+        /// Print the canonical expanded pass pipeline to stderr before execution
+        #[arg(long = "dump-pass-pipeline")]
+        dump_pass_pipeline: bool,
+
         /// Print a per-pass execution timing table to stderr
         #[arg(long = "pass-timing")]
         pass_timing: bool,
