@@ -4,6 +4,7 @@
 
 pub mod detect;
 pub mod gguf;
+pub(crate) mod gguf_quants;
 pub mod hf_config;
 pub mod onnx;
 pub(crate) mod onnx_binary;

@@ -3924,6 +3924,22 @@ mod tests {
             },
         });
         store.insert(TensorEntry {
+            name: "w_iq4_xs_trunc".to_string(),
+            ty: q256_ty.clone(),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: crate::GgmlType::IQ4_XS,
+                storage: GgmlBlockStorage::InMemory(vec![0u8; 135]),
+            },
+        });
+        store.insert(TensorEntry {
+            name: "w_tq1_0_trunc".to_string(),
+            ty: q256_ty.clone(),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: crate::GgmlType::TQ1_0,
+                storage: GgmlBlockStorage::InMemory(vec![0u8; 53]),
+            },
+        });
+        store.insert(TensorEntry {
             name: "w_missing_f32".to_string(),
             ty: f32_ty.clone(),
             backing: TensorBacking::ExternalFile {
@@ -3975,23 +3991,32 @@ mod tests {
             1.0,
         ));
 
-        // 1. IQ4_XS and TQ1_0 return GgmlDecode with type name and pass-through guidance.
-        for (key, expected_ty) in [("w_iq4_xs", "IQ4_XS"), ("w_tq1_0", "TQ1_0")] {
+        // 1a. Valid IQ4_XS and TQ1_0 blocks resolve cleanly to f32.
+        for key in ["w_iq4_xs", "w_tq1_0"] {
+            let attr = Attribute::TensorRef {
+                key: key.to_string(),
+                ty: q256_ty.clone(),
+            };
+            let vals = store
+                .try_resolve_f32_attr(&attr, 256)
+                .expect("valid IQ/TQ must resolve")
+                .expect("valid IQ/TQ must return Some");
+            assert_eq!(vals.len(), 256);
+        }
+
+        // 1b. Truncated IQ4_XS and TQ1_0 payloads still return GgmlDecode with key and type.
+        for (key, expected_ty) in [("w_iq4_xs_trunc", "IQ4_XS"), ("w_tq1_0_trunc", "TQ1_0")] {
             let attr = Attribute::TensorRef {
                 key: key.to_string(),
                 ty: q256_ty.clone(),
             };
             let err = store
                 .try_resolve_f32_attr(&attr, 256)
-                .expect_err("IQ/TQ must return Err");
+                .expect_err("truncated IQ/TQ must return Err");
             assert!(matches!(err, TensorResolveError::GgmlDecode { .. }));
             let msg = err.to_string();
             assert!(msg.contains(key), "missing key in: {msg}");
             assert!(msg.contains(expected_ty), "missing GGML type in: {msg}");
-            assert!(
-                msg.contains("GGUF pass-through"),
-                "missing pass-through guidance in: {msg}"
-            );
             assert!(store.resolve_f32_attr(&attr, 256).is_none());
         }
 
@@ -4100,5 +4125,82 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tensor_store_resolves_iq_and_tq_and_exports_safetensors() {
+        let specs: [(&str, crate::GgmlType, usize, usize); 5] = [
+            ("w_iq4_xs", crate::GgmlType::IQ4_XS, 256, 136),
+            ("w_iq4_nl", crate::GgmlType::IQ4_NL, 32, 18),
+            ("w_iq3_s", crate::GgmlType::IQ3_S, 256, 110),
+            ("w_tq1_0", crate::GgmlType::TQ1_0, 256, 54),
+            ("w_tq2_0", crate::GgmlType::TQ2_0, 256, 66),
+        ];
+
+        let mut store = TensorStore::new();
+        let mut expected_map = std::collections::HashMap::new();
+        for (idx, &(name, ggml_type, num_elems, byte_len)) in specs.iter().enumerate() {
+            let mut raw = vec![0u8; byte_len];
+            for (i, slot) in raw.iter_mut().enumerate() {
+                *slot = ((i * 13 + idx * 29 + 7) & 0xff) as u8;
+            }
+            let d_le = 0x3800u16.to_le_bytes(); // 0.5f32
+            match ggml_type {
+                crate::GgmlType::TQ1_0 => {
+                    for b in &mut raw[0..48] {
+                        *b %= 243;
+                    }
+                    for b in &mut raw[48..52] {
+                        *b %= 81;
+                    }
+                    raw[52..54].copy_from_slice(&d_le);
+                }
+                crate::GgmlType::TQ2_0 => {
+                    raw[64..66].copy_from_slice(&d_le);
+                }
+                _ => {
+                    raw[0..2].copy_from_slice(&d_le);
+                }
+            }
+            let decoded = crate::formats::gguf::decode_ggml_blocks(&raw, num_elems, ggml_type)
+                .expect("decode reference");
+            expected_map.insert(name, decoded);
+
+            let ty = TensorType::new(vec![Dim::Static(num_elems as i64)], DType::F32);
+            store.insert(TensorEntry {
+                name: name.to_string(),
+                ty,
+                backing: TensorBacking::QuantizedBlocks {
+                    ggml_type,
+                    storage: GgmlBlockStorage::InMemory(raw),
+                },
+            });
+        }
+
+        // Resolve each tensor directly via TensorStore.
+        for &(name, _, num_elems, _) in &specs {
+            let ty = TensorType::new(vec![Dim::Static(num_elems as i64)], DType::F32);
+            let attr = Attribute::TensorRef {
+                key: name.to_string(),
+                ty,
+            };
+            let resolved = store
+                .try_resolve_f32_attr(&attr, num_elems)
+                .expect("resolve IQ/TQ attr")
+                .expect("IQ/TQ attr present");
+            assert_eq!(resolved, expected_map[name]);
+        }
+
+        // Export all 5 IQ/TQ tensors to SafeTensors and reload as F32.
+        let st_bytes = store
+            .to_safetensors_bytes()
+            .expect("export IQ/TQ store to SafeTensors");
+        let reloaded =
+            TensorStore::from_safetensors_bytes(&st_bytes).expect("reload exported SafeTensors");
+        for &(name, _, _, _) in &specs {
+            let entry = reloaded.get(name).expect("reloaded tensor present");
+            let vals = entry.to_f32_vec().expect("reloaded f32 values");
+            assert_eq!(vals, expected_map[name]);
+        }
     }
 }

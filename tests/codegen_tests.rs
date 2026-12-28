@@ -2730,13 +2730,13 @@ module @err_f32 {
     let f32_ty = TensorType::new(vec![Dim::Static(256)], DType::F32);
     let f32_inputs = vec![vec![1.0f32; 256]];
 
-    // 1. IQ4_XS and TQ1_0 surface decode_ggml_blocks diagnostics across all four backends.
+    // 1. Valid IQ4_XS/TQ1_0 succeed; truncated payloads surface decode_ggml_blocks diagnostics.
     for (ggml_type, ty_name, bytes) in [
         (GgmlType::IQ4_XS, "IQ4_XS", 136usize),
         (GgmlType::TQ1_0, "TQ1_0", 54usize),
     ] {
-        let mut m = parse_mlir(f32_mlir).expect("parse f32_mlir");
-        m.tensor_store.insert(TensorEntry {
+        let mut m_ok = parse_mlir(f32_mlir).expect("parse f32_mlir");
+        m_ok.tensor_store.insert(TensorEntry {
             name: "w".to_string(),
             ty: f32_ty.clone(),
             backing: TensorBacking::QuantizedBlocks {
@@ -2744,26 +2744,36 @@ module @err_f32 {
                 storage: GgmlBlockStorage::InMemory(vec![0u8; bytes]),
             },
         });
+        evaluate_module(&m_ok, &f32_inputs).expect("eval must succeed on valid IQ/TQ");
+        emit_c_module(&m_ok).expect("C codegen must succeed on valid IQ/TQ");
+        emit_rust_module(&m_ok).expect("Rust codegen must succeed on valid IQ/TQ");
+        emit_wgsl_module(&m_ok).expect("WGSL codegen must succeed on valid IQ/TQ");
+
+        let mut m = parse_mlir(f32_mlir).expect("parse f32_mlir");
+        m.tensor_store.insert(TensorEntry {
+            name: "w".to_string(),
+            ty: f32_ty.clone(),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type,
+                storage: GgmlBlockStorage::InMemory(vec![0u8; bytes - 1]),
+            },
+        });
         let errs = [
             evaluate_module(&m, &f32_inputs)
-                .expect_err("eval must fail on IQ/TQ")
+                .expect_err("eval must fail on truncated IQ/TQ")
                 .to_string(),
             emit_c_module(&m)
-                .expect_err("C codegen must fail on IQ/TQ")
+                .expect_err("C codegen must fail on truncated IQ/TQ")
                 .to_string(),
             emit_rust_module(&m)
-                .expect_err("Rust codegen must fail on IQ/TQ")
+                .expect_err("Rust codegen must fail on truncated IQ/TQ")
                 .to_string(),
             emit_wgsl_module(&m)
-                .expect_err("WGSL codegen must fail on IQ/TQ")
+                .expect_err("WGSL codegen must fail on truncated IQ/TQ")
                 .to_string(),
         ];
         for msg in errs {
             assert!(msg.contains(ty_name), "missing {ty_name} in: {msg}");
-            assert!(
-                msg.contains("GGUF pass-through"),
-                "missing pass-through guidance in: {msg}"
-            );
             assert!(
                 !msg.contains("Unresolved external weight resource"),
                 "misleading error surfaced: {msg}"
