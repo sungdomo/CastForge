@@ -2530,14 +2530,17 @@ impl Module {
 
     fn verify_indices(&self) -> Result<(), VerifyError> {
         // Verify incremental parent-block, use-def, and region-ownership indices match the arenas.
+        let mut expected_parent: SecondaryMap<OpId, BlockId> =
+            SecondaryMap::with_capacity(self.ops.len());
         for (block_id, block) in &self.blocks {
             for &op_id in &block.ops {
-                if let Some(op) = self.ops.get(op_id)
-                    && self.op_parent_block.get(op_id) != Some(&block_id)
-                {
-                    return Err(VerifyError::ParentBlockIndexMismatch {
-                        op_name: op.name.full_name(),
-                    });
+                if let Some(op) = self.ops.get(op_id) {
+                    if self.op_parent_block.get(op_id) != Some(&block_id) {
+                        return Err(VerifyError::ParentBlockIndexMismatch {
+                            op_name: op.name.full_name(),
+                        });
+                    }
+                    expected_parent.insert(op_id, block_id);
                 }
             }
         }
@@ -2547,11 +2550,7 @@ impl Module {
                     op_name: "<deleted>".to_string(),
                 });
             };
-            let present = self
-                .blocks
-                .get(block_id)
-                .is_some_and(|blk| blk.ops.contains(&op_id));
-            if !present {
+            if expected_parent.get(op_id) != Some(&block_id) {
                 return Err(VerifyError::ParentBlockIndexMismatch {
                     op_name: op.name.full_name(),
                 });
@@ -2678,11 +2677,11 @@ impl Module {
                 Some((name, arg_count))
             })
             .collect();
-        let outer_scope = std::collections::HashSet::new();
+        let mut scope = StrictScope::with_capacity(self.values.len());
         let mut errors = Vec::new();
         self.verify_region_strict(
             self.root_region,
-            &outer_scope,
+            &mut scope,
             &defined_funcs,
             None,
             &mut errors,
@@ -2696,7 +2695,7 @@ impl Module {
     fn verify_region_strict(
         &self,
         region_id: RegionId,
-        outer_scope: &std::collections::HashSet<ValueId>,
+        scope: &mut StrictScope,
         defined_funcs: &std::collections::HashMap<&str, usize>,
         current_func: Option<&str>,
         errors: &mut Vec<VerifyError>,
@@ -2705,25 +2704,17 @@ impl Module {
             errors.push(VerifyError::DanglingBlock);
             return;
         };
-        let mut entry_scope = outer_scope.clone();
-        let mut prior_sibling_defs = std::collections::HashSet::new();
+        let region_mark = scope.mark();
+        let num_blocks = region.blocks.len();
+        let mut prior_sibling_defs: Option<std::collections::HashSet<ValueId>> = None;
         for (blk_idx, &block_id) in region.blocks.iter().enumerate() {
             let Some(block) = self.blocks.get(block_id) else {
                 errors.push(VerifyError::DanglingBlock);
                 continue;
             };
-            let mut blk_scope = if blk_idx == 0 {
-                outer_scope.clone()
-            } else {
-                entry_scope.clone()
-            };
+            let block_mark = scope.mark();
             for &arg_id in &block.arguments {
-                blk_scope.insert(arg_id);
-                if blk_idx == 0 {
-                    entry_scope.insert(arg_id);
-                } else {
-                    prior_sibling_defs.insert(arg_id);
-                }
+                scope.define(arg_id);
             }
             let num_ops = block.ops.len();
             for (op_idx, &op_id) in block.ops.iter().enumerate() {
@@ -2739,8 +2730,11 @@ impl Module {
                     continue;
                 }
                 for &operand in &op.operands {
-                    if !blk_scope.contains(&operand) {
-                        if prior_sibling_defs.contains(&operand) {
+                    if !scope.contains(operand) {
+                        if prior_sibling_defs
+                            .as_ref()
+                            .is_some_and(|defs| defs.contains(&operand))
+                        {
                             errors.push(VerifyError::NonDominatingUse {
                                 op_name: op.name.full_name(),
                                 ctx: Box::new(self.op_verify_context(op_id, current_func)),
@@ -2825,37 +2819,53 @@ impl Module {
                     errors.push(err);
                 }
                 for &res_id in &op.results {
-                    blk_scope.insert(res_id);
-                    if blk_idx == 0 {
-                        entry_scope.insert(res_id);
+                    scope.define(res_id);
+                }
+                if !op.regions.is_empty() {
+                    let child_func = if op.is_op("func", "func") {
+                        op.attributes
+                            .get("sym_name")
+                            .and_then(|a| a.as_str())
+                            .or(current_func)
                     } else {
-                        prior_sibling_defs.insert(res_id);
+                        current_func
+                    };
+                    if op.is_isolated_from_above() {
+                        let saved_epoch = scope.enter_isolated();
+                        for &child_reg in &op.regions {
+                            self.verify_region_strict(
+                                child_reg,
+                                scope,
+                                defined_funcs,
+                                child_func,
+                                errors,
+                            );
+                        }
+                        scope.exit_isolated(saved_epoch);
+                    } else {
+                        for &child_reg in &op.regions {
+                            self.verify_region_strict(
+                                child_reg,
+                                scope,
+                                defined_funcs,
+                                child_func,
+                                errors,
+                            );
+                        }
                     }
                 }
-                let child_outer = if op.is_isolated_from_above() {
-                    std::collections::HashSet::new()
+            }
+            if blk_idx > 0 {
+                if blk_idx + 1 < num_blocks {
+                    let defs =
+                        prior_sibling_defs.get_or_insert_with(std::collections::HashSet::new);
+                    scope.rollback_into(block_mark, defs);
                 } else {
-                    blk_scope.clone()
-                };
-                let child_func = if op.is_op("func", "func") {
-                    op.attributes
-                        .get("sym_name")
-                        .and_then(|a| a.as_str())
-                        .or(current_func)
-                } else {
-                    current_func
-                };
-                for &child_reg in &op.regions {
-                    self.verify_region_strict(
-                        child_reg,
-                        &child_outer,
-                        defined_funcs,
-                        child_func,
-                        errors,
-                    );
+                    scope.rollback(block_mark);
                 }
             }
         }
+        scope.rollback(region_mark);
     }
 
     /// Performs layout-agnostic shape and attribute verification for core StableHLO ops and
@@ -4079,6 +4089,87 @@ impl Module {
     }
 }
 
+/// Reusable O(1)-rollback lexical SSA scope tracker for [`Module::verify_strict`].
+struct StrictScope {
+    defined_epoch: SecondaryMap<ValueId, u32>,
+    trail: Vec<(ValueId, Option<u32>)>,
+    epoch: u32,
+    next_epoch: u32,
+}
+
+impl StrictScope {
+    fn with_capacity(num_values: usize) -> Self {
+        Self {
+            defined_epoch: SecondaryMap::with_capacity(num_values),
+            trail: Vec::with_capacity(num_values),
+            epoch: 0,
+            next_epoch: 0,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, val: ValueId) -> bool {
+        self.defined_epoch.get(val) == Some(&self.epoch)
+    }
+
+    #[inline]
+    fn define(&mut self, val: ValueId) {
+        let prev = self.defined_epoch.insert(val, self.epoch);
+        self.trail.push((val, prev));
+    }
+
+    #[inline]
+    fn mark(&self) -> usize {
+        self.trail.len()
+    }
+
+    #[inline]
+    fn rollback(&mut self, mark: usize) {
+        while self.trail.len() > mark {
+            if let Some((val, prev)) = self.trail.pop() {
+                match prev {
+                    Some(prev_epoch) => {
+                        self.defined_epoch.insert(val, prev_epoch);
+                    }
+                    None => {
+                        self.defined_epoch.remove(val);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn rollback_into(&mut self, mark: usize, unwound: &mut std::collections::HashSet<ValueId>) {
+        while self.trail.len() > mark {
+            if let Some((val, prev)) = self.trail.pop() {
+                unwound.insert(val);
+                match prev {
+                    Some(prev_epoch) => {
+                        self.defined_epoch.insert(val, prev_epoch);
+                    }
+                    None => {
+                        self.defined_epoch.remove(val);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn enter_isolated(&mut self) -> u32 {
+        let saved = self.epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1);
+        self.epoch = self.next_epoch;
+        saved
+    }
+
+    #[inline]
+    fn exit_isolated(&mut self, saved_epoch: u32) {
+        self.epoch = saved_epoch;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4739,5 +4830,344 @@ mod tests {
                 "{label}: expected ShapeOrAttributeMismatch, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_verify_indices_parent_block_drift_deleted_and_stale() {
+        let src = concat!(
+            "module @parent_drift {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %y = stablehlo.tanh %x : tensor<4xf32>\n",
+            "    func.return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let base = parse_mlir(src).expect("parse parent_drift");
+        let fn_id = base.functions()[0];
+        let fn_reg = base.ops[fn_id].regions[0];
+        let blk_id = base.regions[fn_reg].blocks[0];
+        let tanh_op = base.blocks[blk_id].ops[0];
+        let root_blk = base.body_block();
+
+        // 1. Deleted op lingering in op_parent_block reports "<deleted>".
+        let mut deleted_drift = base.clone();
+        let dead_op = deleted_drift.insert_operation_before(
+            blk_id,
+            tanh_op,
+            OpName::new("stablehlo", "abs"),
+            smallvec::smallvec![deleted_drift.blocks[blk_id].arguments[0]],
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        deleted_drift.remove_op(blk_id, dead_op);
+        assert!(!deleted_drift.ops.contains_key(dead_op));
+        deleted_drift.op_parent_block.insert(dead_op, blk_id);
+        assert!(matches!(
+            deleted_drift.verify(),
+            Err(VerifyError::ParentBlockIndexMismatch { ref op_name }) if op_name == "<deleted>"
+        ));
+
+        // 2. Stale (non-existent) block entry in op_parent_block reports the op's name.
+        let mut stale_blk_drift = base.clone();
+        let temp_blk = stale_blk_drift.create_block(None);
+        stale_blk_drift.blocks.remove(temp_blk);
+        stale_blk_drift.blocks[blk_id]
+            .ops
+            .retain(|&id| id != tanh_op);
+        stale_blk_drift.op_parent_block.insert(tanh_op, temp_blk);
+        assert!(matches!(
+            stale_blk_drift.verify(),
+            Err(VerifyError::ParentBlockIndexMismatch { ref op_name })
+                if op_name == "stablehlo.tanh"
+        ));
+
+        // 3. Mismatched valid block entry (op unlinked from blk_id, pointing at root_blk).
+        let mut wrong_blk_drift = base.clone();
+        wrong_blk_drift.blocks[blk_id]
+            .ops
+            .retain(|&id| id != tanh_op);
+        wrong_blk_drift.op_parent_block.insert(tanh_op, root_blk);
+        assert!(matches!(
+            wrong_blk_drift.verify(),
+            Err(VerifyError::ParentBlockIndexMismatch { ref op_name })
+                if op_name == "stablehlo.tanh"
+        ));
+
+        // 4. Op in block.ops whose op_parent_block points elsewhere.
+        let mut forward_drift = base;
+        forward_drift.op_parent_block.insert(tanh_op, root_blk);
+        assert!(matches!(
+            forward_drift.verify(),
+            Err(VerifyError::ParentBlockIndexMismatch { ref op_name })
+                if op_name == "stablehlo.tanh"
+        ));
+    }
+
+    #[test]
+    fn test_verify_strict_use_before_def_and_non_dominating_use() {
+        // 1. UseBeforeDef within a single block.
+        let flat_src = concat!(
+            "module @ubd {\n",
+            "  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+            "    %a = stablehlo.tanh %x : tensor<2xf32>\n",
+            "    %b = stablehlo.negate %a : tensor<2xf32>\n",
+            "    func.return %b : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut ubd = parse_mlir(flat_src).expect("parse ubd");
+        let fn_id = ubd.functions()[0];
+        let blk = ubd.regions[ubd.ops[fn_id].regions[0]].blocks[0];
+        ubd.blocks[blk].ops.swap(0, 1);
+        assert!(matches!(
+            ubd.verify_strict(),
+            Err(VerifyError::UseBeforeDef { ref op_name, .. }) if op_name == "stablehlo.negate"
+        ));
+
+        // 2. Multi-block region: entry block dominates later blocks, non-entry sibling defs
+        //    report NonDominatingUse, while forward uses inside the same sibling block report
+        //    UseBeforeDef.
+        let cfg_src = concat!(
+            "module @cfg_dom {\n",
+            "  func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+            "    %entry = stablehlo.tanh %x : tensor<2xf32>\n",
+            "    \"cf.br\"(%entry) : (tensor<2xf32>) -> ()\n",
+            "  ^bb1(%a: tensor<2xf32>):\n",
+            "    %s1 = stablehlo.negate %a : tensor<2xf32>\n",
+            "    \"cf.br\"(%s1) : (tensor<2xf32>) -> ()\n",
+            "  ^bb2(%b: tensor<2xf32>):\n",
+            "    %s2 = stablehlo.abs %b : tensor<2xf32>\n",
+            "    %sum = stablehlo.add %entry, %s2 : tensor<2xf32>\n",
+            "    func.return %sum : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let cfg_ok = parse_mlir(cfg_src).expect("parse cfg_dom");
+        assert!(cfg_ok.verify_strict().is_ok());
+
+        let fn_id = cfg_ok.functions()[0];
+        let fn_reg = cfg_ok.ops[fn_id].regions[0];
+        let bb1 = cfg_ok.regions[fn_reg].blocks[1];
+        let bb2 = cfg_ok.regions[fn_reg].blocks[2];
+        let bb1_arg = cfg_ok.blocks[bb1].arguments[0];
+        let s1_val = cfg_ok.ops[cfg_ok.blocks[bb1].ops[0]].results[0];
+        let sum_op = cfg_ok.blocks[bb2].ops[1];
+
+        // Using %s1 (op result from ^bb1) in ^bb2 -> NonDominatingUse.
+        let mut non_dom_res = cfg_ok.clone();
+        non_dom_res.set_operand(sum_op, 0, s1_val);
+        assert!(matches!(
+            non_dom_res.verify_strict(),
+            Err(VerifyError::NonDominatingUse { ref op_name, .. }) if op_name == "stablehlo.add"
+        ));
+
+        // Using %a (block arg from ^bb1) in ^bb2 -> NonDominatingUse.
+        let mut non_dom_arg = cfg_ok.clone();
+        non_dom_arg.set_operand(sum_op, 0, bb1_arg);
+        assert!(matches!(
+            non_dom_arg.verify_strict(),
+            Err(VerifyError::NonDominatingUse { ref op_name, .. }) if op_name == "stablehlo.add"
+        ));
+
+        // Swapping ops inside ^bb2 triggers UseBeforeDef (not NonDominatingUse).
+        let mut sib_ubd = cfg_ok;
+        sib_ubd.blocks[bb2].ops.swap(0, 1);
+        assert!(matches!(
+            sib_ubd.verify_strict(),
+            Err(VerifyError::UseBeforeDef { ref op_name, .. }) if op_name == "stablehlo.add"
+        ));
+    }
+
+    #[test]
+    fn test_verify_strict_isolated_and_non_isolated_nested_regions() {
+        let mut m = Module::new(Some("nested_scopes".to_string()));
+        let f32_4 = Type::Tensor(TensorType::new(vec![Dim::Static(4)], DType::F32));
+
+        let fn_blk = m.create_block(None);
+        let arg_x = m.add_block_argument(fn_blk, Some("x".into()), f32_4.clone());
+        let fn_reg = m.create_region(vec![fn_blk]);
+
+        let outer_op = m.add_operation(
+            fn_blk,
+            OpName::new("stablehlo", "tanh"),
+            smallvec::smallvec![arg_x],
+            vec![(Some("outer".into()), f32_4.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let outer_val = m.ops[outer_op].results[0];
+
+        // 1. Isolated-from-above op (`stablehlo.reduce`): inner region uses its own block args,
+        //    and outer values remain visible after it exits.
+        let red_blk = m.create_block(None);
+        let red_lhs = m.add_block_argument(red_blk, Some("lhs".into()), f32_4.clone());
+        let red_rhs = m.add_block_argument(red_blk, Some("rhs".into()), f32_4.clone());
+        let red_reg = m.create_region(vec![red_blk]);
+        let red_add = m.add_operation(
+            red_blk,
+            OpName::new("stablehlo", "add"),
+            smallvec::smallvec![red_lhs, red_rhs],
+            vec![(Some("acc".into()), f32_4.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let red_acc = m.ops[red_add].results[0];
+        m.add_operation(
+            red_blk,
+            OpName::new("stablehlo", "return"),
+            smallvec::smallvec![red_acc],
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let reduce_op = m.add_operation(
+            fn_blk,
+            OpName::new("stablehlo", "reduce"),
+            smallvec::smallvec![outer_val],
+            vec![(Some("reduced".into()), f32_4.clone())],
+            IndexMap::new(),
+            vec![red_reg],
+            true,
+            Location::Unknown,
+        );
+        let reduced_val = m.ops[reduce_op].results[0];
+
+        // 2. Non-isolated op (`scf.if`) with two sibling regions (`then` and `else`):
+        //    both regions can read `outer_val` and `reduced_val`.
+        let then_blk = m.create_block(None);
+        let then_reg = m.create_region(vec![then_blk]);
+        let then_op = m.add_operation(
+            then_blk,
+            OpName::new("stablehlo", "negate"),
+            smallvec::smallvec![outer_val],
+            vec![(Some("then_v".into()), f32_4.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let then_val = m.ops[then_op].results[0];
+        m.add_operation(
+            then_blk,
+            OpName::new("scf", "yield"),
+            smallvec::smallvec![then_val],
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+
+        let else_blk = m.create_block(None);
+        let else_reg = m.create_region(vec![else_blk]);
+        let else_op = m.add_operation(
+            else_blk,
+            OpName::new("stablehlo", "abs"),
+            smallvec::smallvec![reduced_val],
+            vec![(Some("else_v".into()), f32_4.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let else_val = m.ops[else_op].results[0];
+        m.add_operation(
+            else_blk,
+            OpName::new("scf", "yield"),
+            smallvec::smallvec![else_val],
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+
+        let if_op = m.add_operation(
+            fn_blk,
+            OpName::new("scf", "if"),
+            smallvec::smallvec![arg_x],
+            vec![(Some("if_res".into()), f32_4.clone())],
+            IndexMap::new(),
+            vec![then_reg, else_reg],
+            true,
+            Location::Unknown,
+        );
+        let if_res = m.ops[if_op].results[0];
+
+        // Post-region op uses both `outer_val` (still visible) and `if_res`.
+        let after_op = m.add_operation(
+            fn_blk,
+            OpName::new("stablehlo", "add"),
+            smallvec::smallvec![outer_val, if_res],
+            vec![(Some("final".into()), f32_4)],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let final_val = m.ops[after_op].results[0];
+        m.add_operation(
+            fn_blk,
+            OpName::new("func", "return"),
+            smallvec::smallvec![final_val],
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+
+        let mut fn_attrs = IndexMap::new();
+        fn_attrs.insert(
+            "sym_name".to_string(),
+            Attribute::String("main".to_string()),
+        );
+        let root_blk = m.body_block();
+        m.add_operation(
+            root_blk,
+            OpName::new("func", "func"),
+            SmallVec::new(),
+            Vec::new(),
+            fn_attrs,
+            vec![fn_reg],
+            true,
+            Location::Unknown,
+        );
+
+        // Baseline valid module with isolated + non-isolated regions passes.
+        assert!(m.verify_strict().is_ok());
+
+        // Isolated boundary rejects capturing outer_val inside stablehlo.reduce.
+        let mut bad_isolated = m.clone();
+        bad_isolated.set_operand(red_add, 0, outer_val);
+        assert!(matches!(
+            bad_isolated.verify_strict(),
+            Err(VerifyError::UseBeforeDef { ref op_name, .. }) if op_name == "stablehlo.add"
+        ));
+
+        // Non-isolated child region (`then`) does not leak defs into sibling region (`else`).
+        let mut leak_to_sibling_reg = m.clone();
+        leak_to_sibling_reg.set_operand(else_op, 0, then_val);
+        assert!(matches!(
+            leak_to_sibling_reg.verify_strict(),
+            Err(VerifyError::UseBeforeDef { ref op_name, .. }) if op_name == "stablehlo.abs"
+        ));
+
+        // Non-isolated child region (`then`) does not leak defs into subsequent parent block ops.
+        let mut leak_to_parent = m;
+        leak_to_parent.set_operand(after_op, 0, then_val);
+        assert!(matches!(
+            leak_to_parent.verify_strict(),
+            Err(VerifyError::UseBeforeDef { ref op_name, .. }) if op_name == "stablehlo.add"
+        ));
     }
 }
