@@ -2,8 +2,8 @@
 
 use crate::codegen::{validate_thread_count, validate_workgroup_size};
 use crate::ir::{
-    DEFAULT_MAX_INLINE_RESOURCE_BYTES, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, MAX_BYTECODE_VERSION,
-    MIN_BYTECODE_VERSION, OnnxExternalDataMode, ResourceEmitPolicy,
+    DEFAULT_MAX_INLINE_RESOURCE_BYTES, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, GgmlType,
+    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, OnnxExternalDataMode, ResourceEmitPolicy,
 };
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -89,6 +89,7 @@ impl From<OnnxExternalDataArg> for OnnxExternalDataMode {
         }
     }
 }
+
 /// Shared CLI options for emitting binary MLIR bytecode (`.mlirbc`).
 #[derive(Debug, Clone, Args)]
 pub struct BytecodeEmitArgs {
@@ -166,6 +167,55 @@ pub struct MlirPrintArgs {
 
     #[command(flatten)]
     pub resources: ResourceEmitArgs,
+}
+
+/// Target GGML quantization/encoding for float tensors exported to GGUF v3.
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GgufQuantArg {
+    /// 32-bit IEEE floating point (`F32`).
+    #[value(name = "f32")]
+    F32,
+    /// 16-bit IEEE floating point (`F16`).
+    #[value(name = "f16")]
+    F16,
+    /// 16-bit brain floating point (`BF16`).
+    #[value(name = "bf16")]
+    BF16,
+    /// 4-bit symmetric legacy quantization (`Q4_0`).
+    #[value(name = "q4_0")]
+    Q4_0,
+    /// 8-bit symmetric legacy quantization (`Q8_0`).
+    #[value(name = "q8_0")]
+    Q8_0,
+    /// 4-bit K-quantization (`Q4_K`).
+    #[value(name = "q4_k")]
+    Q4_K,
+    /// 5-bit K-quantization (`Q5_K`).
+    #[value(name = "q5_k")]
+    Q5_K,
+    /// 6-bit K-quantization (`Q6_K`).
+    #[value(name = "q6_k")]
+    Q6_K,
+    /// 8-bit K-quantization (`Q8_K`).
+    #[value(name = "q8_k")]
+    Q8_K,
+}
+
+impl From<GgufQuantArg> for GgmlType {
+    fn from(arg: GgufQuantArg) -> Self {
+        match arg {
+            GgufQuantArg::F32 => Self::F32,
+            GgufQuantArg::F16 => Self::F16,
+            GgufQuantArg::BF16 => Self::BF16,
+            GgufQuantArg::Q4_0 => Self::Q4_0,
+            GgufQuantArg::Q8_0 => Self::Q8_0,
+            GgufQuantArg::Q4_K => Self::Q4_K,
+            GgufQuantArg::Q5_K => Self::Q5_K,
+            GgufQuantArg::Q6_K => Self::Q6_K,
+            GgufQuantArg::Q8_K => Self::Q8_K,
+        }
+    }
 }
 
 /// Top-level `castforge` command-line parser.
@@ -962,6 +1012,10 @@ pub enum Commands {
         /// (defaults to `<output_filename>.data`)
         #[arg(long = "external-data-location")]
         external_data_location: Option<String>,
+
+        /// Target GGML quantization/encoding for float tensors when exporting to GGUF
+        #[arg(long = "gguf-quant", value_enum)]
+        gguf_quant: Option<GgufQuantArg>,
     },
 
     /// Execute a concatenated sequence of modular A-to-B translators (Frontend -> IR -> Backend)

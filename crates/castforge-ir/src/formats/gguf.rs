@@ -1197,7 +1197,7 @@ fn export_gguf_bytes_impl(module: &Module, f32_target: Option<GgmlType>) -> Resu
 
     for (name, tensor) in store.iter() {
         write_gguf_string(&mut out, name);
-        let static_dims: Vec<u64> = tensor
+        let mut static_dims: Vec<u64> = tensor
             .ty
             .shape
             .iter()
@@ -1206,7 +1206,10 @@ fn export_gguf_bytes_impl(module: &Module, f32_target: Option<GgmlType>) -> Resu
                 _ => 1,
             })
             .collect();
-        let n_dims = static_dims.len().max(1) as u32;
+        if static_dims.is_empty() {
+            static_dims.push(1);
+        }
+        let n_dims = static_dims.len() as u32;
         out.extend_from_slice(&n_dims.to_le_bytes());
         // GGUF stores dimensions inner-most first
         for &d in static_dims.iter().rev() {
@@ -1345,6 +1348,19 @@ fn dtype_to_ggml_float(dtype: &DType) -> GgmlType {
 /// Exports a CastForge [`Module`] to a binary GGUF v3 file on disk.
 pub fn export_gguf_file(module: &Module, path: impl AsRef<Path>) -> Result<()> {
     let bytes = export_gguf_bytes(module)?;
+    fs::write(path.as_ref(), bytes)
+        .with_context(|| format!("Failed to write GGUF file {}", path.as_ref().display()))
+}
+
+/// Exports a CastForge [`Module`] to a binary GGUF v3 file on disk, passing through
+/// unmodified block-quantized tensors verbatim and encoding modified/float tensors to
+/// `f32_target` (e.g., `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`, `Q8_0`, `Q8_K`, `F16`, `BF16`, or `F32`).
+pub fn export_gguf_file_with_target(
+    module: &Module,
+    path: impl AsRef<Path>,
+    f32_target: GgmlType,
+) -> Result<()> {
+    let bytes = export_gguf_bytes_with_target(module, f32_target)?;
     fs::write(path.as_ref(), bytes)
         .with_context(|| format!("Failed to write GGUF file {}", path.as_ref().display()))
 }
@@ -2484,5 +2500,89 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn export_and_import_0d_scalar_followed_by_multidim_tensor_round_trips() {
+        let mut module = Module::new(Some("scalar_roundtrip".to_string()));
+        let scalar_ty = TensorType::new(Vec::new(), DType::F32);
+        let weight_ty = TensorType::new(vec![Dim::Static(2), Dim::Static(3)], DType::F32);
+        let scalar_vals = vec![3.25f32];
+        let weight_vals = vec![1.0f32, -2.5, 3.0, 4.5, -5.0, 6.25];
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "scale",
+            scalar_ty,
+            scalar_vals.clone(),
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "weight",
+            weight_ty,
+            weight_vals.clone(),
+        ));
+
+        let bytes = export_gguf_bytes(&module).expect("export 0-D scalar + 2-D tensor");
+
+        // Verify the binary header encodes the 0-D scalar as n_dims = 1 with shape [1u64].
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let header = parse_gguf_header(
+            &mut cursor,
+            bytes.len() as u64,
+            Some(MAX_GGUF_TOTAL_ELEMENTS),
+        )
+        .expect("parse exported GGUF header");
+        assert_eq!(header.tensors.len(), 2);
+        assert_eq!(header.tensors[0].name, "scale");
+        assert_eq!(header.tensors[0].shape, vec![1]);
+        assert_eq!(header.tensors[0].ggml_type, GgmlType::F32);
+        assert_eq!(header.tensors[1].name, "weight");
+        assert_eq!(header.tensors[1].shape, vec![2, 3]);
+        assert_eq!(header.tensors[1].ggml_type, GgmlType::F32);
+
+        // Verify full round-trip through import_gguf_bytes decodes both tensors with exact values.
+        let imported = import_gguf_bytes(&bytes).expect("import exported GGUF bytes");
+        let imported_scale = imported
+            .tensor_store
+            .get("scale")
+            .expect("scale tensor present");
+        assert_eq!(
+            imported_scale.as_f32_slice().expect("scale f32 slice"),
+            scalar_vals.as_slice()
+        );
+        let imported_weight = imported
+            .tensor_store
+            .get("weight")
+            .expect("weight tensor present");
+        assert_eq!(
+            imported_weight.as_f32_slice().expect("weight f32 slice"),
+            weight_vals.as_slice()
+        );
+    }
+
+    #[test]
+    fn export_gguf_file_with_target_writes_quantized_gguf_file() {
+        let mut module = Module::new(Some("quant_file_export".to_string()));
+        let ty = TensorType::new(vec![Dim::Static(1), Dim::Static(QK_K as i64)], DType::F32);
+        let vals: Vec<f32> = (0..QK_K).map(|i| (i as f32 - 128.0) * 0.05).collect();
+        module
+            .tensor_store
+            .insert(TensorEntry::from_f32("w", ty, vals));
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "castforge_export_gguf_with_target_{}.gguf",
+            std::process::id()
+        ));
+        export_gguf_file_with_target(&module, &tmp_path, GgmlType::Q4_K)
+            .expect("export Q4_K gguf file");
+        let imported = import_gguf_file(&tmp_path).expect("import Q4_K gguf file");
+        let _ = fs::remove_file(&tmp_path);
+
+        let entry = imported.tensor_store.get("w").expect("w tensor present");
+        assert!(matches!(
+            entry.backing,
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                ..
+            }
+        ));
     }
 }
