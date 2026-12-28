@@ -1154,11 +1154,21 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     display: grid;
     grid-template-columns:
       clamp(180px, 18vw, 250px)
-      minmax(420px, 1fr)
-      clamp(280px, 27vw, 420px);
+      minmax(0, 1fr);
     min-height: 0;
   }}
   .workspace.single-frame {{
+    grid-template-columns: minmax(0, 1fr);
+  }}
+  .workspace-main {{
+    display: grid;
+    grid-template-columns:
+      minmax(420px, 1fr)
+      clamp(280px, 27vw, 420px);
+    min-height: 0;
+    min-width: 0;
+  }}
+  .workspace.single-frame .workspace-main {{
     grid-template-columns:
       minmax(420px, 1fr)
       clamp(280px, 30vw, 440px);
@@ -1829,6 +1839,13 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
       min-height: 0;
       overflow: visible;
     }}
+    .workspace-main {{
+      display: flex;
+      flex-direction: column;
+      flex: 1 0 auto;
+      min-height: 0;
+      overflow: visible;
+    }}
     .sidebar {{
       flex-shrink: 0;
       border-right: none;
@@ -2004,111 +2021,113 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     </div>
     <div id="sidebarList"></div>
   </nav>
-  <div class="compact-tabs" id="compactTabs" role="tablist" aria-label="Debugger panes">
-    <button
-      id="tabGraph"
-      type="button"
-      class="compact-tab"
-      role="tab"
-      aria-selected="true"
-      aria-controls="canvasPane"
-      data-pane="graph"
-      tabindex="0"
-    >Graph</button>
-    <button
-      id="tabMlir"
-      type="button"
-      class="compact-tab"
-      role="tab"
-      aria-selected="false"
-      aria-controls="mlirPanel"
-      data-pane="mlir"
-      tabindex="-1"
-    >MLIR</button>
-    <button
-      id="tabInspector"
-      type="button"
-      class="compact-tab"
-      role="tab"
-      aria-selected="false"
-      aria-controls="inspectorPanel"
-      data-pane="inspector"
-      tabindex="-1"
-    >Inspector<span id="inspectorTabBadge" class="tab-badge" hidden></span></button>
-  </div>
-  <main class="canvas-pane" id="canvasPane" aria-label="Computation graph">
-    <h2 class="sr-only">Computation Graph</h2>
-    <div class="graph-toolbar" id="graphToolbar">
-      <div class="graph-search-row">
-        <input
-          id="graphSearchInput"
-          class="graph-search-input"
-          type="search"
-          placeholder="Filter ops, SSA values, or types..."
-          aria-label="Filter graph nodes"
-        />
-        <span
-          id="graphMatchCount"
-          class="graph-match-count"
-          role="status"
-          aria-live="polite"
-          aria-atomic="true"
-        >0 matching nodes</span>
-      </div>
-      <div id="legendHost"></div>
+  <main class="workspace-main" id="workspaceMain">
+    <div class="compact-tabs" id="compactTabs" role="tablist" aria-label="Debugger panes">
+      <button
+        id="tabGraph"
+        type="button"
+        class="compact-tab"
+        role="tab"
+        aria-selected="true"
+        aria-controls="canvasPane"
+        data-pane="graph"
+        tabindex="0"
+      >Graph</button>
+      <button
+        id="tabMlir"
+        type="button"
+        class="compact-tab"
+        role="tab"
+        aria-selected="false"
+        aria-controls="mlirPanel"
+        data-pane="mlir"
+        tabindex="-1"
+      >MLIR</button>
+      <button
+        id="tabInspector"
+        type="button"
+        class="compact-tab"
+        role="tab"
+        aria-selected="false"
+        aria-controls="inspectorPanel"
+        data-pane="inspector"
+        tabindex="-1"
+      >Inspector<span id="inspectorTabBadge" class="tab-badge" hidden></span></button>
     </div>
-    <div id="canvasContent"></div>
-  </main>
-  <aside class="code-pane" id="codePane" aria-label="IR and operation inspector">
-    <div class="mlir-section" id="mlirPanel">
-      <div class="pane-header">
-        <h2 id="mlirHeaderTitle" class="pane-header-title">MLIR IR Snapshot</h2>
-        <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
-          Show Diff
-        </button>
-      </div>
-      <div id="diffSummaryBar" class="diff-summary-bar" hidden>
-        <span class="diff-counts">
-          <span id="diffCountDel" class="diff-count-del">-0 removed</span>
-          /
-          <span id="diffCountAdd" class="diff-count-add">+0 added</span>
-        </span>
-        <span class="diff-nav">
+    <section class="canvas-pane" id="canvasPane" aria-label="Computation graph">
+      <h2 class="sr-only">Computation Graph</h2>
+      <div class="graph-toolbar" id="graphToolbar">
+        <div class="graph-search-row">
+          <input
+            id="graphSearchInput"
+            class="graph-search-input"
+            type="search"
+            placeholder="Filter ops, SSA values, or types..."
+            aria-label="Filter graph nodes"
+          />
           <span
-            id="diffNavPos"
-            class="diff-nav-pos"
+            id="graphMatchCount"
+            class="graph-match-count"
             role="status"
             aria-live="polite"
             aria-atomic="true"
-          ></span>
-          <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
-          <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
-        </span>
+          >0 matching nodes</span>
+        </div>
+        <div id="legendHost"></div>
       </div>
-      <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
-    </div>
-    <div class="inspector-section" id="inspectorPanel">
-      <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
-      <div id="arenaPanel" class="arena-panel"></div>
-      <div class="pane-header">
-        <h2 class="pane-header-title">Selected Operation Inspector</h2>
-        <button
-          id="clearSelectionBtn"
-          type="button"
-          class="mini-btn inspector-clear-btn"
-          title="Clear selection (Esc)"
-          aria-keyshortcuts="Escape"
-          hidden
-        >
-          <span>Clear</span>
-          <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
-        </button>
+      <div id="canvasContent"></div>
+    </section>
+    <section class="code-pane" id="codePane" aria-label="IR and operation inspector">
+      <div class="mlir-section" id="mlirPanel">
+        <div class="pane-header">
+          <h2 id="mlirHeaderTitle" class="pane-header-title">MLIR IR Snapshot</h2>
+          <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
+            Show Diff
+          </button>
+        </div>
+        <div id="diffSummaryBar" class="diff-summary-bar" hidden>
+          <span class="diff-counts">
+            <span id="diffCountDel" class="diff-count-del">-0 removed</span>
+            /
+            <span id="diffCountAdd" class="diff-count-add">+0 added</span>
+          </span>
+          <span class="diff-nav">
+            <span
+              id="diffNavPos"
+              class="diff-nav-pos"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            ></span>
+            <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
+            <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
+          </span>
+        </div>
+        <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
       </div>
-      <div class="inspector" id="inspector" aria-live="polite">
-        Click any node in the graph to inspect its tensor types and attributes.
+      <div class="inspector-section" id="inspectorPanel">
+        <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
+        <div id="arenaPanel" class="arena-panel"></div>
+        <div class="pane-header">
+          <h2 class="pane-header-title">Selected Operation Inspector</h2>
+          <button
+            id="clearSelectionBtn"
+            type="button"
+            class="mini-btn inspector-clear-btn"
+            title="Clear selection (Esc)"
+            aria-keyshortcuts="Escape"
+            hidden
+          >
+            <span>Clear</span>
+            <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
+          </button>
+        </div>
+        <div class="inspector" id="inspector" aria-live="polite">
+          Click any node in the graph to inspect its tensor types and attributes.
+        </div>
       </div>
-    </div>
-  </aside>
+    </section>
+  </main>
 </div>
 <script>
 const TIMELINE_DATA = {payload_json};
@@ -2163,6 +2182,30 @@ function updateInspectorTabBadge(label) {{
     badge.hidden = true;
     tab.classList.remove('has-selection');
   }}
+}}
+
+const compactViewportQuery = window.matchMedia
+  ? window.matchMedia('(max-width: 1024px)')
+  : null;
+
+function syncCompactTabpanelSemantics() {{
+  const isCompact = Boolean(compactViewportQuery && compactViewportQuery.matches);
+  const panels = [
+    ['canvasPane', 'tabGraph'],
+    ['mlirPanel', 'tabMlir'],
+    ['inspectorPanel', 'tabInspector']
+  ];
+  panels.forEach(([panelId, tabId]) => {{
+    const panel = document.getElementById(panelId);
+    if (!panel) return;
+    if (isCompact) {{
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', tabId);
+    }} else {{
+      panel.removeAttribute('role');
+      panel.removeAttribute('aria-labelledby');
+    }}
+  }});
 }}
 
 function setActiveCompactPane(pane, shouldFocus) {{
@@ -3418,6 +3461,14 @@ window.addEventListener('keydown', e => {{
   if (e.key === 'ArrowRight') stepVisible(1);
 }});
 
+if (compactViewportQuery) {{
+  if (typeof compactViewportQuery.addEventListener === 'function') {{
+    compactViewportQuery.addEventListener('change', syncCompactTabpanelSemantics);
+  }} else if (typeof compactViewportQuery.addListener === 'function') {{
+    compactViewportQuery.addListener(syncCompactTabpanelSemantics);
+  }}
+}}
+syncCompactTabpanelSemantics();
 setCompactTimelineOpen(false);
 setActiveCompactPane('graph', false);
 selectStep(FRAMES.length - 1);
@@ -4027,6 +4078,17 @@ mod tests {
                 && compact_block.contains("overflow: visible;"),
             "compact layout must unlock vertical body scroll and allow workspace expansion"
         );
+        let compact_workspace_main_rule = compact_block
+            .split(".workspace-main {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("compact .workspace-main rule must exist");
+        assert!(
+            compact_workspace_main_rule.contains("flex: 1 0 auto;")
+                && compact_workspace_main_rule.contains("overflow: visible;")
+                && !compact_workspace_main_rule.contains("overflow: hidden;"),
+            "compact .workspace-main must preserve vertical scroll expansion"
+        );
         let compact_canvas_rule = compact_block
             .split(".canvas-pane {")
             .nth(1)
@@ -4058,6 +4120,9 @@ mod tests {
 
         // Accessible compact tablist and collapsible timeline controls.
         for needle in [
+            r#"<main class="workspace-main""#,
+            r#"<section class="canvas-pane""#,
+            r#"<section class="code-pane""#,
             r#"id="compactTabs""#,
             r#"role="tablist""#,
             r#"role="tab""#,
@@ -4070,6 +4135,9 @@ mod tests {
             r#"id="timelineToggleBtn""#,
             r#"aria-controls="sidebarList""#,
             r#"data-active-pane="graph""#,
+            "syncCompactTabpanelSemantics",
+            "matchMedia('(max-width: 1024px)')",
+            "role', 'tabpanel'",
             "setActiveCompactPane",
             "updateInspectorTabBadge",
             "setCompactTimelineOpen",
