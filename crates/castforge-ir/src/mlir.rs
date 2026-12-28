@@ -2877,67 +2877,23 @@ impl Module {
         let checked_prod =
             |dims: &[usize]| dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d));
 
-        let is_im2col = op.is_op("castforge", "im2col")
-            || (op.is_op("stablehlo", "composite")
-                && op.attributes.get("name").and_then(|a| a.as_str()) == Some("castforge.im2col"));
-        if is_im2col {
-            let op_name = "castforge.im2col";
-            let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
-                (Some(s), Some(r)) => (s, r),
-                _ => {
-                    return Err(shape_err(
-                        op_name,
-                        "requires >= 1 operand and 1 result".into(),
-                    ));
-                }
-            };
-            let (Some(src_ty), Some(res_ty)) = (
-                self.values[src_id].ty.as_tensor(),
-                self.values[res_id].ty.as_tensor(),
-            ) else {
-                return Ok(());
-            };
-            let (Some(in_dims), Some(res_elems)) = (
-                static_dims(src_ty),
-                res_ty.num_elements().and_then(|n| usize::try_from(n).ok()),
-            ) else {
-                return Ok(());
-            };
-            let get_int = |key: &str, default: usize, min: i64| -> Result<usize, VerifyError> {
-                match op.attributes.get(key) {
-                    None => Ok(default),
-                    Some(Attribute::Int(v)) if *v >= min => usize::try_from(*v)
-                        .map_err(|_| shape_err(op_name, format!("{key}={v} out of range"))),
-                    Some(other) => Err(shape_err(
-                        op_name,
-                        format!("invalid {key} attribute `{other}` (must be >= {min})"),
-                    )),
-                }
-            };
-            let n = in_dims.first().copied().unwrap_or(1);
-            let c = in_dims.get(3).copied().unwrap_or(1);
-            let kh = get_int("kh", 1, 1)?;
-            let kw = get_int("kw", 1, 1)?;
-            let _ = get_int("stride_h", 1, 1)?;
-            let _ = get_int("stride_w", 1, 1)?;
-            let _ = get_int("pad_h", 0, 0)?;
-            let _ = get_int("pad_w", 0, 0)?;
-            let oh = get_int("oh", 1, 1)?;
-            let ow = get_int("ow", 1, 1)?;
-            let out_extent = n
-                .checked_mul(oh)
-                .and_then(|v| v.checked_mul(ow))
-                .and_then(|v| v.checked_mul(kh))
-                .and_then(|v| v.checked_mul(kw))
-                .and_then(|v| v.checked_mul(c))
-                .ok_or_else(|| shape_err(op_name, "output extent overflow".into()))?;
-            if out_extent != res_elems {
-                return Err(shape_err(
-                    op_name,
-                    format!("computed output extent {out_extent} != result length {res_elems}"),
-                ));
-            }
-            return Ok(());
+        let comp_name = if op.name.dialect == "castforge" {
+            Some(op.name.name.as_str())
+        } else if op.is_op("stablehlo", "composite") {
+            op.attributes
+                .get("name")
+                .and_then(|a| a.as_str())
+                .and_then(|s| s.strip_prefix("castforge."))
+        } else {
+            None
+        };
+        if let Some(short) = comp_name {
+            return self.verify_castforge_composite_shapes_and_attrs(
+                op_id,
+                op,
+                short,
+                current_func,
+            );
         }
 
         if op.name.dialect != "stablehlo" {
@@ -2945,6 +2901,42 @@ impl Module {
         }
 
         match op.name.name.as_str() {
+            "reshape" | "convert" | "exponential" | "tanh" | "rsqrt" | "sqrt" | "log" | "sine"
+            | "cosine" | "abs" | "negate" | "logistic" => {
+                let op_name = op.name.full_name();
+                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
+                    (Some(s), Some(r)) if op.operands.len() == 1 => (s, r),
+                    _ => {
+                        return Err(shape_err(
+                            &op_name,
+                            "requires 1 operand and 1 result".into(),
+                        ));
+                    }
+                };
+                if let (Some(in_ty), Some(out_ty)) = (
+                    self.values[src_id].ty.as_tensor(),
+                    self.values[res_id].ty.as_tensor(),
+                ) {
+                    if let Some(in_dims) = static_dims(in_ty) {
+                        let _ = checked_prod(&in_dims).ok_or_else(|| {
+                            shape_err(&op_name, "operand element count overflow".into())
+                        })?;
+                    }
+                    if let Some(out_dims) = static_dims(out_ty) {
+                        let _ = checked_prod(&out_dims).ok_or_else(|| {
+                            shape_err(&op_name, "result element count overflow".into())
+                        })?;
+                    }
+                    if let (Some(ie), Some(oe)) = (in_ty.num_elements(), out_ty.num_elements())
+                        && ie != oe
+                    {
+                        return Err(shape_err(
+                            &op_name,
+                            format!("operand elements {ie} != result elements {oe}"),
+                        ));
+                    }
+                }
+            }
             "concatenate" => {
                 let op_name = "stablehlo.concatenate";
                 if op.operands.is_empty() {
@@ -3393,6 +3385,679 @@ impl Module {
         Ok(())
     }
 
+    fn verify_castforge_composite_shapes_and_attrs(
+        &self,
+        op_id: OpId,
+        op: &Operation,
+        short: &str,
+        current_func: Option<&str>,
+    ) -> Result<(), VerifyError> {
+        let op_name_owned = format!("castforge.{short}");
+        let op_name = op_name_owned.as_str();
+        let shape_err = |detail: String| VerifyError::ShapeOrAttributeMismatch {
+            op_name: op_name.to_string(),
+            detail,
+            ctx: Box::new(self.op_verify_context(op_id, current_func)),
+        };
+        let static_dims = |vid: ValueId| -> Result<Option<Vec<usize>>, VerifyError> {
+            let Some(ty) = self.values[vid].ty.as_tensor() else {
+                return Ok(None);
+            };
+            let Some(dims) = ty
+                .shape
+                .iter()
+                .map(|d| match d {
+                    Dim::Static(n) if *n >= 0 => usize::try_from(*n).ok(),
+                    _ => None,
+                })
+                .collect::<Option<Vec<usize>>>()
+            else {
+                return Ok(None);
+            };
+            let _ = dims
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| shape_err("tensor element count overflow".into()))?;
+            Ok(Some(dims))
+        };
+        let static_elems = |vid: ValueId| -> Result<Option<usize>, VerifyError> {
+            let Some(dims) = static_dims(vid)? else {
+                return Ok(None);
+            };
+            let prod = dims
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| shape_err("tensor element count overflow".into()))?;
+            Ok(Some(prod))
+        };
+        let require_result = || -> Result<ValueId, VerifyError> {
+            op.results
+                .first()
+                .copied()
+                .ok_or_else(|| shape_err("requires 1 result".into()))
+        };
+        let checked_mul = |a: usize, b: usize, label: &str| -> Result<usize, VerifyError> {
+            a.checked_mul(b)
+                .ok_or_else(|| shape_err(format!("{label} overflow")))
+        };
+
+        match short {
+            "im2col" => {
+                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
+                    (Some(s), Some(r)) => (s, r),
+                    _ => return Err(shape_err("requires >= 1 operand and 1 result".into())),
+                };
+                let (Some(in_dims), Some(res_elems)) =
+                    (static_dims(src_id)?, static_elems(res_id)?)
+                else {
+                    return Ok(());
+                };
+                let get_int = |key: &str, default: usize, min: i64| -> Result<usize, VerifyError> {
+                    match op.attributes.get(key) {
+                        None => Ok(default),
+                        Some(Attribute::Int(v)) if *v >= min => usize::try_from(*v)
+                            .map_err(|_| shape_err(format!("{key}={v} out of range"))),
+                        Some(other) => Err(shape_err(format!(
+                            "invalid {key} attribute `{other}` (must be >= {min})"
+                        ))),
+                    }
+                };
+                let n = in_dims.first().copied().unwrap_or(1);
+                let c = in_dims.get(3).copied().unwrap_or(1);
+                let kh = get_int("kh", 1, 1)?;
+                let kw = get_int("kw", 1, 1)?;
+                let _ = get_int("stride_h", 1, 1)?;
+                let _ = get_int("stride_w", 1, 1)?;
+                let _ = get_int("pad_h", 0, 0)?;
+                let _ = get_int("pad_w", 0, 0)?;
+                let oh = get_int("oh", 1, 1)?;
+                let ow = get_int("ow", 1, 1)?;
+                let out_extent = n
+                    .checked_mul(oh)
+                    .and_then(|v| v.checked_mul(ow))
+                    .and_then(|v| v.checked_mul(kh))
+                    .and_then(|v| v.checked_mul(kw))
+                    .and_then(|v| v.checked_mul(c))
+                    .ok_or_else(|| shape_err("output extent overflow".into()))?;
+                if out_extent != res_elems {
+                    return Err(shape_err(format!(
+                        "computed output extent {out_extent} != result length {res_elems}"
+                    )));
+                }
+            }
+            "fused_matmul_epilogue" => {
+                if op.operands.len() < 3 {
+                    return Err(shape_err(format!(
+                        "requires at least 3 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                let packed = op
+                    .attributes
+                    .get("packed_rhs")
+                    .is_some_and(|a| matches!(a, Attribute::Bool(true)));
+                let (Some(ld), Some(rd), Some(out_elems)) = (
+                    static_dims(op.operands[0])?,
+                    static_dims(op.operands[1])?,
+                    static_elems(res_id)?,
+                ) else {
+                    return Ok(());
+                };
+                if ld.len() != 2 || rd.len() != 2 {
+                    return Err(shape_err(format!(
+                        "requires 2D lhs and rhs tensors, got ranks {} and {}",
+                        ld.len(),
+                        rd.len()
+                    )));
+                }
+                let (m, k) = (ld[0], ld[1]);
+                let (rhs_k, n) = if packed {
+                    (rd[1], rd[0])
+                } else {
+                    (rd[0], rd[1])
+                };
+                if m == 0 || k == 0 || n == 0 {
+                    return Err(shape_err(format!(
+                        "matrix dimensions must be > 0, got m={m}, k={k}, n={n}"
+                    )));
+                }
+                if k != rhs_k {
+                    return Err(shape_err(format!(
+                        "contracting dim mismatch: lhs k={k} vs rhs k={rhs_k}"
+                    )));
+                }
+                let out_ext = checked_mul(m, n, "output extent")?;
+                if out_elems != out_ext {
+                    return Err(shape_err(format!(
+                        "expected output length {out_ext} ({m}x{n}), got {out_elems}"
+                    )));
+                }
+                for (idx, &extra_id) in op.operands[2..].iter().enumerate() {
+                    if let Some(elems) = static_elems(extra_id)?
+                        && elems != 1
+                        && elems != n
+                        && elems != out_ext
+                    {
+                        return Err(shape_err(format!(
+                            "epilogue operand {} length {elems} must be 1, {n}, or {out_ext}",
+                            idx + 2
+                        )));
+                    }
+                }
+            }
+            "fused_moe" => {
+                if op.operands.len() < 5 {
+                    return Err(shape_err(format!(
+                        "requires at least 5 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                let (Some(xd), Some(w0d), Some(w1d), Some(out_elems)) = (
+                    static_dims(op.operands[0])?,
+                    static_dims(op.operands[1])?,
+                    static_dims(op.operands[2])?,
+                    static_elems(res_id)?,
+                ) else {
+                    return Ok(());
+                };
+                if xd.len() != 2 || w0d.len() != 2 || w1d.len() != 2 {
+                    return Err(shape_err("requires 2D tensors for x, w0, and w1".into()));
+                }
+                let (m, k) = (xd[0], xd[1]);
+                let n = w0d[1];
+                if m == 0 || k == 0 || n == 0 {
+                    return Err(shape_err(format!(
+                        "matrix dimensions must be > 0, got m={m}, k={k}, n={n}"
+                    )));
+                }
+                if w0d[0] != k || w1d[0] != k || w1d[1] != n {
+                    return Err(shape_err(format!(
+                        "expert weight shape mismatch: expected [{k}, {n}], \
+                         got w0={w0d:?}, w1={w1d:?}"
+                    )));
+                }
+                let out_ext = checked_mul(m, n, "output extent")?;
+                if out_elems != out_ext {
+                    return Err(shape_err(format!(
+                        "expected output length {out_ext} ({m}x{n}), got {out_elems}"
+                    )));
+                }
+                for (lbl, &gid) in [("g0", &op.operands[3]), ("g1", &op.operands[4])] {
+                    if let Some(ge) = static_elems(gid)?
+                        && ge != out_ext
+                    {
+                        return Err(shape_err(format!(
+                            "gate {lbl} length {ge} != expected {out_ext}"
+                        )));
+                    }
+                }
+            }
+            "fused_attention" => {
+                if op.operands.len() < 3 {
+                    return Err(shape_err(format!(
+                        "requires at least 3 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                let k_transposed = op
+                    .attributes
+                    .get("k_transposed")
+                    .is_some_and(|a| matches!(a, Attribute::Bool(true)));
+                let (Some(qd), Some(kd), Some(vd), Some(out_elems)) = (
+                    static_dims(op.operands[0])?,
+                    static_dims(op.operands[1])?,
+                    static_dims(op.operands[2])?,
+                    static_elems(res_id)?,
+                ) else {
+                    return Ok(());
+                };
+                if qd.len() != 2 || kd.len() != 2 || vd.len() != 2 {
+                    return Err(shape_err(format!(
+                        "requires 2D q, k, v tensors, got ranks {}, {}, {}",
+                        qd.len(),
+                        kd.len(),
+                        vd.len()
+                    )));
+                }
+                let (seq_q, d_k) = (qd[0], qd[1]);
+                let (seq_kv, d_v) = (vd[0], vd[1]);
+                if seq_q == 0 || d_k == 0 || seq_kv == 0 || d_v == 0 {
+                    return Err(shape_err(format!(
+                        "attention dims must be > 0, got q={qd:?}, v={vd:?}"
+                    )));
+                }
+                let _ = checked_mul(seq_kv, d_k, "k extent")?;
+                let _ = checked_mul(kd[0], kd[1], "k tensor length")?;
+                let expected_k = if k_transposed {
+                    [seq_kv, d_k]
+                } else {
+                    [d_k, seq_kv]
+                };
+                if kd != expected_k {
+                    return Err(shape_err(format!(
+                        "k shape {kd:?} incompatible with expected {expected_k:?} \
+                         (k_transposed={k_transposed}, seq_kv={seq_kv}, d_k={d_k})"
+                    )));
+                }
+                let _ = checked_mul(seq_q, seq_kv, "score extent")?;
+                let out_ext = checked_mul(seq_q, d_v, "output extent")?;
+                if out_elems != out_ext {
+                    return Err(shape_err(format!(
+                        "expected output length {out_ext} ({seq_q}x{d_v}), got {out_elems}"
+                    )));
+                }
+                if let Some(&mask_id) = op.operands.get(3)
+                    && let Some(mask_elems) = static_elems(mask_id)?
+                    && mask_elems == 0
+                {
+                    return Err(shape_err("mask tensor must be non-empty".into()));
+                }
+            }
+            "fused_qmatmul" => {
+                if op.operands.len() < 2 {
+                    return Err(shape_err(format!(
+                        "requires at least 2 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                let packed = op
+                    .attributes
+                    .get("packed_rhs")
+                    .is_some_and(|a| matches!(a, Attribute::Bool(true)));
+                let (Some(ld), Some(rd), Some(out_elems)) = (
+                    static_dims(op.operands[0])?,
+                    static_dims(op.operands[1])?,
+                    static_elems(res_id)?,
+                ) else {
+                    return Ok(());
+                };
+                if ld.len() != 2 || rd.len() != 2 {
+                    return Err(shape_err(format!(
+                        "requires 2D lhs and rhs tensors, got ranks {} and {}",
+                        ld.len(),
+                        rd.len()
+                    )));
+                }
+                let (m, k) = (ld[0], ld[1]);
+                let (rhs_k, n) = if packed {
+                    (rd[1], rd[0])
+                } else {
+                    (rd[0], rd[1])
+                };
+                if m == 0 || k == 0 || n == 0 {
+                    return Err(shape_err(format!(
+                        "matrix dimensions must be > 0, got m={m}, k={k}, n={n}"
+                    )));
+                }
+                if k != rhs_k {
+                    return Err(shape_err(format!(
+                        "contracting dim mismatch: lhs k={k} vs rhs k={rhs_k}"
+                    )));
+                }
+                let out_ext = checked_mul(m, n, "output extent")?;
+                if out_elems != out_ext {
+                    return Err(shape_err(format!(
+                        "expected output length {out_ext} ({m}x{n}), got {out_elems}"
+                    )));
+                }
+                if let Some(&bias_id) = op.operands.get(2)
+                    && let Some(be) = static_elems(bias_id)?
+                    && be != 1
+                    && be != n
+                    && be != out_ext
+                {
+                    return Err(shape_err(format!(
+                        "bias length {be} must be 1, {n}, or {out_ext}"
+                    )));
+                }
+                if let Some(&z_id) = op.operands.get(3)
+                    && let Some(ze) = static_elems(z_id)?
+                    && ze == 0
+                {
+                    return Err(shape_err("epilogue operand 3 must be non-empty".into()));
+                }
+            }
+            "fused_gated_mlp" => {
+                if op.operands.len() != 2 && op.operands.len() < 4 {
+                    return Err(shape_err(format!(
+                        "requires 2 or >= 4 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                if op.operands.len() == 2 {
+                    let packed = op
+                        .attributes
+                        .get("packed_rhs")
+                        .is_some_and(|a| matches!(a, Attribute::Bool(true)));
+                    let (Some(xd), Some(wd), Some(out_elems)) = (
+                        static_dims(op.operands[0])?,
+                        static_dims(op.operands[1])?,
+                        static_elems(res_id)?,
+                    ) else {
+                        return Ok(());
+                    };
+                    if xd.len() != 2 || wd.len() != 2 {
+                        return Err(shape_err("requires 2D input and weight tensors".into()));
+                    }
+                    let (m, k) = (xd[0], xd[1]);
+                    let (wk, wide_n) = if packed {
+                        (wd[1], wd[0])
+                    } else {
+                        (wd[0], wd[1])
+                    };
+                    if m == 0 || k == 0 || wide_n < 2 || !wide_n.is_multiple_of(2) {
+                        return Err(shape_err(format!(
+                            "invalid gated MLP dims m={m}, k={k}, wide_n={wide_n} \
+                             (wide_n must be even and >= 2)"
+                        )));
+                    }
+                    if k != wk {
+                        return Err(shape_err(format!(
+                            "contracting dim mismatch: lhs k={k} vs weight k={wk}"
+                        )));
+                    }
+                    let n = wide_n / 2;
+                    let out_ext = checked_mul(m, n, "output extent")?;
+                    if out_elems != out_ext {
+                        return Err(shape_err(format!(
+                            "expected output length {out_ext} ({m}x{n}), got {out_elems}"
+                        )));
+                    }
+                } else {
+                    let (Some(xd), Some(wgd), Some(wud), Some(wdd), Some(out_elems)) = (
+                        static_dims(op.operands[0])?,
+                        static_dims(op.operands[1])?,
+                        static_dims(op.operands[2])?,
+                        static_dims(op.operands[3])?,
+                        static_elems(res_id)?,
+                    ) else {
+                        return Ok(());
+                    };
+                    if xd.len() != 2 || wgd.len() != 2 || wud.len() != 2 || wdd.len() != 2 {
+                        return Err(shape_err(
+                            "requires 2D tensors for x, w_gate, w_up, w_down".into(),
+                        ));
+                    }
+                    let (m, k) = (xd[0], xd[1]);
+                    let (h, d) = (wgd[1], wdd[1]);
+                    if m == 0 || k == 0 || h == 0 || d == 0 {
+                        return Err(shape_err("gated MLP dims must be > 0".into()));
+                    }
+                    if wgd[0] != k || wud[0] != k || wud[1] != h || wdd[0] != h {
+                        return Err(shape_err(format!(
+                            "incompatible gated MLP weight shapes: x={xd:?}, \
+                             w_gate={wgd:?}, w_up={wud:?}, w_down={wdd:?}"
+                        )));
+                    }
+                    let out_ext = checked_mul(m, d, "output extent")?;
+                    if out_elems != out_ext {
+                        return Err(shape_err(format!(
+                            "expected output length {out_ext} ({m}x{d}), got {out_elems}"
+                        )));
+                    }
+                }
+            }
+            "fused_softmax" | "fused_log_softmax" | "fused_gelu" => {
+                if op.operands.len() != 1 {
+                    return Err(shape_err(format!(
+                        "requires 1 operand, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                if let (Some(ie), Some(oe)) = (static_elems(op.operands[0])?, static_elems(res_id)?)
+                {
+                    if ie == 0 || oe == 0 {
+                        return Err(shape_err("tensor must be non-empty".into()));
+                    }
+                    if ie != oe {
+                        return Err(shape_err(format!(
+                            "operand elements {ie} != result elements {oe}"
+                        )));
+                    }
+                }
+            }
+            "fused_rmsnorm" => {
+                if op.operands.is_empty() || op.operands.len() > 2 {
+                    return Err(shape_err(format!(
+                        "requires 1 or 2 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                if let (Some(xd), Some(oe)) = (static_dims(op.operands[0])?, static_elems(res_id)?)
+                {
+                    let xe = xd
+                        .iter()
+                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                        .ok_or_else(|| shape_err("input element count overflow".into()))?;
+                    if xe == 0 || oe == 0 {
+                        return Err(shape_err("tensor must be non-empty".into()));
+                    }
+                    if xe != oe {
+                        return Err(shape_err(format!(
+                            "input elements {xe} != result elements {oe}"
+                        )));
+                    }
+                    let cols = xd.last().copied().unwrap_or(oe);
+                    if let Some(&w_id) = op.operands.get(1)
+                        && let Some(we) = static_elems(w_id)?
+                        && we != cols
+                        && we != oe
+                    {
+                        return Err(shape_err(format!(
+                            "weight length {we} must match cols {cols} or result {oe}"
+                        )));
+                    }
+                }
+            }
+            "fused_residual_rmsnorm" => {
+                if op.operands.len() < 2 || op.operands.len() > 3 {
+                    return Err(shape_err(format!(
+                        "requires 2 or 3 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                if let (Some(xd), Some(re), Some(oe)) = (
+                    static_dims(op.operands[0])?,
+                    static_elems(op.operands[1])?,
+                    static_elems(res_id)?,
+                ) {
+                    let xe = xd
+                        .iter()
+                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                        .ok_or_else(|| shape_err("input element count overflow".into()))?;
+                    if xe == 0 || oe == 0 {
+                        return Err(shape_err("tensor must be non-empty".into()));
+                    }
+                    if xe != oe || re != oe {
+                        return Err(shape_err(format!(
+                            "operand lengths ({xe}, {re}) must match result {oe}"
+                        )));
+                    }
+                    let cols = xd.last().copied().unwrap_or(oe);
+                    if let Some(&w_id) = op.operands.get(2)
+                        && let Some(we) = static_elems(w_id)?
+                        && we != cols
+                        && we != oe
+                    {
+                        return Err(shape_err(format!(
+                            "weight length {we} must match cols {cols} or result {oe}"
+                        )));
+                    }
+                }
+            }
+            "fused_layernorm" => {
+                if op.operands.is_empty() || op.operands.len() > 3 {
+                    return Err(shape_err(format!(
+                        "requires 1 to 3 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                if let (Some(xd), Some(oe)) = (static_dims(op.operands[0])?, static_elems(res_id)?)
+                {
+                    let xe = xd
+                        .iter()
+                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                        .ok_or_else(|| shape_err("input element count overflow".into()))?;
+                    if xe == 0 || oe == 0 {
+                        return Err(shape_err("tensor must be non-empty".into()));
+                    }
+                    if xe != oe {
+                        return Err(shape_err(format!(
+                            "input elements {xe} != result elements {oe}"
+                        )));
+                    }
+                    let cols = xd.last().copied().unwrap_or(oe);
+                    for (idx, &param_id) in op.operands[1..].iter().enumerate() {
+                        if let Some(pe) = static_elems(param_id)?
+                            && pe != cols
+                            && pe != oe
+                        {
+                            return Err(shape_err(format!(
+                                "norm parameter {} length {pe} must match cols {cols} \
+                                 or result {oe}",
+                                idx + 1
+                            )));
+                        }
+                    }
+                }
+            }
+            "fused_swiglu" | "fused_geglu" => {
+                if op.operands.len() != 2 {
+                    return Err(shape_err(format!(
+                        "requires 2 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                if let (Some(ge), Some(ue), Some(oe)) = (
+                    static_elems(op.operands[0])?,
+                    static_elems(op.operands[1])?,
+                    static_elems(res_id)?,
+                ) {
+                    if oe == 0 {
+                        return Err(shape_err("tensor must be non-empty".into()));
+                    }
+                    if ge != oe || ue != oe {
+                        return Err(shape_err(format!(
+                            "operand lengths ({ge}, {ue}) must match result {oe}"
+                        )));
+                    }
+                }
+            }
+            "fused_rope" => {
+                if op.operands.len() != 3 {
+                    return Err(shape_err(format!(
+                        "requires 3 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                if let (Some(xd), Some(ce), Some(se), Some(oe)) = (
+                    static_dims(op.operands[0])?,
+                    static_elems(op.operands[1])?,
+                    static_elems(op.operands[2])?,
+                    static_elems(res_id)?,
+                ) {
+                    let xe = xd
+                        .iter()
+                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                        .ok_or_else(|| shape_err("input element count overflow".into()))?;
+                    if oe == 0 || xe != oe || ce != oe || se != oe {
+                        return Err(shape_err(format!(
+                            "operand lengths ({xe}, {ce}, {se}) must be > 0 and match result {oe}"
+                        )));
+                    }
+                    let cols = xd.last().copied().unwrap_or(oe);
+                    if cols < 2 || !cols.is_multiple_of(2) || !oe.is_multiple_of(cols) {
+                        return Err(shape_err(format!(
+                            "trailing dim {cols} must be even, >= 2, and divide {oe}"
+                        )));
+                    }
+                }
+            }
+            "fused_add_max" | "fma" | "fused_fma" => {
+                if op.operands.len() != 3 {
+                    return Err(shape_err(format!(
+                        "requires 3 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                if let Some(oe) = static_elems(res_id)? {
+                    if oe == 0 {
+                        return Err(shape_err("tensor must be non-empty".into()));
+                    }
+                    for (idx, &oid) in op.operands.iter().enumerate() {
+                        if let Some(ie) = static_elems(oid)?
+                            && ie != oe
+                        {
+                            return Err(shape_err(format!(
+                                "operand {idx} elements {ie} != result elements {oe}"
+                            )));
+                        }
+                    }
+                }
+            }
+            "fused_add_relu" => {
+                if op.operands.len() < 2 || op.operands.len() > 3 {
+                    return Err(shape_err(format!(
+                        "requires 2 or 3 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                if let Some(oe) = static_elems(res_id)? {
+                    if oe == 0 {
+                        return Err(shape_err("tensor must be non-empty".into()));
+                    }
+                    for (idx, &oid) in op.operands.iter().enumerate() {
+                        if let Some(ie) = static_elems(oid)?
+                            && ie != oe
+                        {
+                            return Err(shape_err(format!(
+                                "operand {idx} elements {ie} != result elements {oe}"
+                            )));
+                        }
+                    }
+                }
+            }
+            "fused_map_reduce" => {
+                if op.operands.len() < 2 {
+                    return Err(shape_err(format!(
+                        "requires at least 2 operands, got {}",
+                        op.operands.len()
+                    )));
+                }
+                let res_id = require_result()?;
+                if let (Some(xe), Some(inite), Some(oe)) = (
+                    static_elems(op.operands[0])?,
+                    static_elems(op.operands[1])?,
+                    static_elems(res_id)?,
+                ) {
+                    if oe == 0 || inite == 0 {
+                        return Err(shape_err("tensors must be non-empty".into()));
+                    }
+                    if xe < oe || !xe.is_multiple_of(oe) {
+                        return Err(shape_err(format!(
+                            "input elements {xe} must be a positive multiple of result {oe}"
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Strips source location metadata (`Location::Unknown`) from all operations in the
     /// module, returning the number of operations modified.
     pub fn strip_debug_info(&mut self) -> usize {
@@ -3831,5 +4496,241 @@ mod tests {
         assert!(!m.regions.contains_key(cloned_reg));
         assert_eq!(m.audit_orphans(), (0, 0));
         assert!(m.verify_strict().is_ok());
+    }
+
+    #[test]
+    fn test_verify_strict_unary_reshape_convert_and_fused_composites() {
+        let unary_ops = [
+            "reshape",
+            "convert",
+            "exponential",
+            "tanh",
+            "rsqrt",
+            "sqrt",
+            "log",
+            "sine",
+            "cosine",
+            "abs",
+            "negate",
+            "logistic",
+        ];
+        for op in unary_ops {
+            let bad = format!(
+                "module @bad_{op} {{\n\
+                 \x20\x20func.func @main(%x: tensor<1xf32>) -> tensor<16xf32> {{\n\
+                 \x20\x20\x20\x20%0 = \"stablehlo.{op}\"(%x) : (tensor<1xf32>) -> tensor<16xf32>\n\
+                 \x20\x20\x20\x20func.return %0 : tensor<16xf32>\n\
+                 \x20\x20}}\n\
+                 }}\n"
+            );
+            let m = parse_mlir(&bad).expect("parse bad unary");
+            let err = m.verify_strict().expect_err("must reject mismatched unary");
+            assert!(
+                matches!(err, VerifyError::ShapeOrAttributeMismatch { .. }),
+                "{op} expected ShapeOrAttributeMismatch, got {err:?}"
+            );
+        }
+
+        let bad_composites: &[(&str, &str)] = &[
+            (
+                "fused_matmul_epilogue_oob_write",
+                r#"module @bad_mm {
+  func.func @main(%a: tensor<64x1xf32>, %b: tensor<1x64xf32>, %bias: tensor<4096xf32>)
+      -> tensor<1xf32> {
+    %0 = stablehlo.composite %a, %b, %bias
+      {name = "castforge.fused_matmul_epilogue", epilogue = "bias"}
+      : (tensor<64x1xf32>, tensor<1x64xf32>, tensor<4096xf32>) -> tensor<1xf32>
+    func.return %0 : tensor<1xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_moe_bad_out",
+                r#"module @bad_moe {
+  func.func @main(%x: tensor<2x4xf32>, %w0: tensor<4x3xf32>, %w1: tensor<4x3xf32>,
+      %g0: tensor<2x3xf32>, %g1: tensor<2x3xf32>) -> tensor<1xf32> {
+    %0 = stablehlo.composite %x, %w0, %w1, %g0, %g1 {name = "castforge.fused_moe"}
+      : (tensor<2x4xf32>, tensor<4x3xf32>, tensor<4x3xf32>,
+         tensor<2x3xf32>, tensor<2x3xf32>) -> tensor<1xf32>
+    func.return %0 : tensor<1xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_attention_bad_k",
+                r#"module @bad_attn {
+  func.func @main(%q: tensor<2x4xf32>, %k: tensor<1x1xf32>, %v: tensor<2x4xf32>)
+      -> tensor<2x4xf32> {
+    %0 = stablehlo.composite %q, %k, %v
+      {name = "castforge.fused_attention", k_transposed = true}
+      : (tensor<2x4xf32>, tensor<1x1xf32>, tensor<2x4xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_qmatmul_bad_bias",
+                r#"module @bad_qmm {
+  func.func @main(%a: tensor<2x4xf32>, %w: tensor<4x3xi8>, %b: tensor<5xf32>)
+      -> tensor<2x3xf32> {
+    %0 = stablehlo.composite %a, %w, %b {name = "castforge.fused_qmatmul"}
+      : (tensor<2x4xf32>, tensor<4x3xi8>, tensor<5xf32>) -> tensor<2x3xf32>
+    func.return %0 : tensor<2x3xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_gated_mlp_odd_wide_n",
+                r#"module @bad_mlp {
+  func.func @main(%x: tensor<2x4xf32>, %w: tensor<4x3xf32>) -> tensor<2x1xf32> {
+    %0 = stablehlo.composite %x, %w {name = "castforge.fused_gated_mlp"}
+      : (tensor<2x4xf32>, tensor<4x3xf32>) -> tensor<2x1xf32>
+    func.return %0 : tensor<2x1xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_softmax_mismatch",
+                r#"module @bad_sm {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x8xf32> {
+    %0 = stablehlo.composite %x {name = "castforge.fused_softmax"}
+      : (tensor<2x4xf32>) -> tensor<2x8xf32>
+    func.return %0 : tensor<2x8xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_log_softmax_mismatch",
+                r#"module @bad_lsm {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x2xf32> {
+    %0 = stablehlo.composite %x {name = "castforge.fused_log_softmax"}
+      : (tensor<2x4xf32>) -> tensor<2x2xf32>
+    func.return %0 : tensor<2x2xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_rmsnorm_bad_weight",
+                r#"module @bad_rms {
+  func.func @main(%x: tensor<2x4xf32>, %w: tensor<2xf32>) -> tensor<2x4xf32> {
+    %0 = stablehlo.composite %x, %w {name = "castforge.fused_rmsnorm"}
+      : (tensor<2x4xf32>, tensor<2xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_residual_rmsnorm_bad_res",
+                r#"module @bad_rrms {
+  func.func @main(%x: tensor<2x4xf32>, %r: tensor<2x2xf32>) -> tensor<2x4xf32> {
+    %0 = stablehlo.composite %x, %r {name = "castforge.fused_residual_rmsnorm"}
+      : (tensor<2x4xf32>, tensor<2x2xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_layernorm_bad_gamma",
+                r#"module @bad_ln {
+  func.func @main(%x: tensor<2x4xf32>, %g: tensor<3xf32>) -> tensor<2x4xf32> {
+    %0 = stablehlo.composite %x, %g {name = "castforge.fused_layernorm"}
+      : (tensor<2x4xf32>, tensor<3xf32>) -> tensor<2x4xf32>
+    func.return %0 : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_swiglu_mismatch",
+                r#"module @bad_swi {
+  func.func @main(%g: tensor<4xf32>, %u: tensor<2xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.composite %g, %u {name = "castforge.fused_swiglu"}
+      : (tensor<4xf32>, tensor<2xf32>) -> tensor<4xf32>
+    func.return %0 : tensor<4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_rope_odd_cols",
+                r#"module @bad_rope {
+  func.func @main(%x: tensor<2x3xf32>, %c: tensor<2x3xf32>, %s: tensor<2x3xf32>)
+      -> tensor<2x3xf32> {
+    %0 = stablehlo.composite %x, %c, %s {name = "castforge.fused_rope"}
+      : (tensor<2x3xf32>, tensor<2x3xf32>, tensor<2x3xf32>) -> tensor<2x3xf32>
+    func.return %0 : tensor<2x3xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_gelu_mismatch",
+                r#"module @bad_gelu {
+  func.func @main(%x: tensor<4xf32>) -> tensor<8xf32> {
+    %0 = stablehlo.composite %x {name = "castforge.fused_gelu"}
+      : (tensor<4xf32>) -> tensor<8xf32>
+    func.return %0 : tensor<8xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_geglu_mismatch",
+                r#"module @bad_geglu {
+  func.func @main(%g: tensor<4xf32>, %u: tensor<4xf32>) -> tensor<8xf32> {
+    %0 = stablehlo.composite %g, %u {name = "castforge.fused_geglu"}
+      : (tensor<4xf32>, tensor<4xf32>) -> tensor<8xf32>
+    func.return %0 : tensor<8xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_add_relu_mismatch",
+                r#"module @bad_add_relu {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<2xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.composite %a, %b {name = "castforge.fused_add_relu"}
+      : (tensor<4xf32>, tensor<2xf32>) -> tensor<4xf32>
+    func.return %0 : tensor<4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_fma_mismatch",
+                r#"module @bad_fma {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<4xf32>, %c: tensor<2xf32>)
+      -> tensor<4xf32> {
+    %0 = stablehlo.composite %a, %b, %c {name = "castforge.fused_fma"}
+      : (tensor<4xf32>, tensor<4xf32>, tensor<2xf32>) -> tensor<4xf32>
+    func.return %0 : tensor<4xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_matmul_epilogue_arity",
+                r#"module @bad_mm_arity {
+  func.func @main(%a: tensor<2x2xf32>, %b: tensor<2x2xf32>) -> tensor<2x2xf32> {
+    %0 = stablehlo.composite %a, %b {name = "castforge.fused_matmul_epilogue"}
+      : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+    func.return %0 : tensor<2x2xf32>
+  }
+}"#,
+            ),
+            (
+                "fused_matmul_epilogue_zero_dim",
+                r#"module @bad_mm_zero {
+  func.func @main(%a: tensor<0x2xf32>, %b: tensor<2x2xf32>, %bias: tensor<2xf32>)
+      -> tensor<0x2xf32> {
+    %0 = stablehlo.composite %a, %b, %bias {name = "castforge.fused_matmul_epilogue"}
+      : (tensor<0x2xf32>, tensor<2x2xf32>, tensor<2xf32>) -> tensor<0x2xf32>
+    func.return %0 : tensor<0x2xf32>
+  }
+}"#,
+            ),
+        ];
+
+        for (label, src) in bad_composites {
+            let m = parse_mlir(src).expect(label);
+            let err = m.verify_strict().expect_err(label);
+            assert!(
+                matches!(err, VerifyError::ShapeOrAttributeMismatch { .. }),
+                "{label}: expected ShapeOrAttributeMismatch, got {err:?}"
+            );
+        }
     }
 }

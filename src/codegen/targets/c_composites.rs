@@ -1,7 +1,7 @@
 //! Composite operation emitters, C/C++ header generator, shared-library compiler, and Loop-IR
 //! C99 backend.
 
-use super::c::c_idx;
+use super::c::{c_idx, checked_mul_i32, checked_tensor_len, ensure_positive_i32_extent};
 use crate::codegen::config::target_catalog;
 use crate::codegen::targets::loop_emit::{
     LoopDialect, emit_c_family_loop_stmt, emit_half_conversion_helpers,
@@ -13,7 +13,7 @@ use crate::codegen::{
     STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig, create_secure_temp_dir, format_c_f32,
     fused_attention_params, fused_gated_mlp_params, generate_code_with_config, lower_to_loop_ir,
     norm_params, parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args,
-    run_command_with_timeout, sanitize_ident, tensor_len, value_ident,
+    run_command_with_timeout, sanitize_ident, value_ident,
 };
 use crate::ir::{LoopModule, Module, Payload, Translator, ValueId};
 use anyhow::{Context, Result, bail};
@@ -32,15 +32,14 @@ pub(super) fn emit_c_fused_attention(
     k_id: ValueId,
     v_id: ValueId,
     res_name: &str,
+    res_len: usize,
     names: &mut HashMap<ValueId, String>,
     counter: &mut usize,
     heap_temps: &[String],
     heap_arena: bool,
     out: &mut String,
 ) -> Result<()> {
-    let q = value_ident(module, q_id, names, counter);
-    let k = value_ident(module, k_id, names, counter);
-    let v = value_ident(module, v_id, names, counter);
+    let op_name = "castforge.fused_attention";
     let FusedAttentionParams {
         seq_q,
         d_k,
@@ -49,11 +48,37 @@ pub(super) fn emit_c_fused_attention(
         scale,
         k_idx,
     } = fused_attention_params(module, op, q_id, v_id, None);
-    let mask_info = op.operands.get(3).map(|&mask_id| {
+    ensure_positive_i32_extent(op_name, "result extent", res_len)?;
+    let q_ext = checked_mul_i32(op_name, "q extent (seq_q * d_k)", seq_q, d_k)?;
+    let k_ext = checked_mul_i32(op_name, "k extent (seq_kv * d_k)", seq_kv, d_k)?;
+    let v_ext = checked_mul_i32(op_name, "v extent (seq_kv * d_v)", seq_kv, d_v)?;
+    let out_ext = checked_mul_i32(op_name, "output extent (seq_q * d_v)", seq_q, d_v)?;
+    let score_ext = checked_mul_i32(op_name, "score extent (seq_q * seq_kv)", seq_q, seq_kv)?;
+    let q_len = checked_tensor_len(module, q_id, op_name, "q length")?;
+    let k_len = checked_tensor_len(module, k_id, op_name, "k length")?;
+    let v_len = checked_tensor_len(module, v_id, op_name, "v length")?;
+    if q_len < q_ext {
+        bail!("{op_name}: q length {q_len} < required {q_ext}");
+    }
+    if k_len < k_ext {
+        bail!("{op_name}: k length {k_len} < required {k_ext}");
+    }
+    if v_len < v_ext {
+        bail!("{op_name}: v length {v_len} < required {v_ext}");
+    }
+    if out_ext > res_len {
+        bail!("{op_name}: loop extent {out_ext} ({seq_q}x{d_v}) > result length {res_len}");
+    }
+    let mask_info = if let Some(&mask_id) = op.operands.get(3) {
+        let m_len = checked_tensor_len(module, mask_id, op_name, "mask length")?;
         let m_ident = value_ident(module, mask_id, names, counter);
-        let m_len = tensor_len(module, mask_id).max(1);
-        (m_ident, m_len)
-    });
+        Some((m_ident, m_len))
+    } else {
+        None
+    };
+    let q = value_ident(module, q_id, names, counter);
+    let k = value_ident(module, k_id, names, counter);
+    let v = value_ident(module, v_id, names, counter);
     let sc_s = format_c_f32(scale);
     writeln!(
         out,
@@ -104,7 +129,7 @@ pub(super) fn emit_c_fused_attention(
         "{ind}        for (int kd = 0; kd < {d_k}; ++kd) acc += {q}[r * {d_k} + kd] * {k}[{k_idx}];"
     )?;
     if let Some((m_ident, m_len)) = mask_info {
-        let m_idx = if m_len >= seq_q * seq_kv {
+        let m_idx = if m_len >= score_ext {
             format!("r * {seq_kv} + c")
         } else {
             format!("(r * {seq_kv} + c) % {m_len}")
@@ -150,6 +175,11 @@ pub(super) fn emit_c_fused_loop_chain(
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
+    let op_name = "castforge.fused_loop_chain";
+    ensure_positive_i32_extent(op_name, "result extent", res_len)?;
+    for &v in inputs {
+        let _ = checked_tensor_len(module, v, op_name, "operand length")?;
+    }
     let ext_exprs: Vec<String> = inputs
         .iter()
         .map(|&v| {
@@ -190,10 +220,12 @@ pub(super) fn emit_c_qmatmul(
     op: &crate::ir::Operation,
     inputs: &[ValueId],
     res_name: &str,
+    res_len: usize,
     names: &mut HashMap<ValueId, String>,
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
+    let op_name = "castforge.fused_qmatmul";
     let QMatmulParams {
         m,
         k,
@@ -203,19 +235,51 @@ pub(super) fn emit_c_qmatmul(
         b_idx,
         epilogue,
     } = qmatmul_params(module, op, inputs[0], inputs[1], false);
-    let a = value_ident(module, inputs[0], names, counter);
-    let w_q = value_ident(module, inputs[1], names, counter);
-    let sc_s = format_c_f32(scale);
-    let z_info = inputs.get(3).map(|&z_id| {
+    ensure_positive_i32_extent(op_name, "result extent", res_len)?;
+    let a_ext = checked_mul_i32(op_name, "lhs extent (m * k)", m, k)?;
+    let w_ext = checked_mul_i32(op_name, "rhs extent (k * n)", k, n)?;
+    let out_ext = checked_mul_i32(op_name, "output extent (m * n)", m, n)?;
+    let a_len = checked_tensor_len(module, inputs[0], op_name, "lhs length")?;
+    let w_len = checked_tensor_len(module, inputs[1], op_name, "rhs length")?;
+    if a_len < a_ext {
+        bail!("{op_name}: lhs length {a_len} < required {a_ext}");
+    }
+    if w_len < w_ext {
+        bail!("{op_name}: rhs length {w_len} < required {w_ext}");
+    }
+    if out_ext > res_len {
+        bail!("{op_name}: loop extent {out_ext} ({m}x{n}) > result length {res_len}");
+    }
+    let z_info = if let Some(&z_id) = inputs.get(3) {
+        let z_len = checked_tensor_len(module, z_id, op_name, "epilogue operand length")?;
         let z_name = value_ident(module, z_id, names, counter);
-        let z_len = tensor_len(module, z_id).max(1);
         let z_idx = if z_len <= n {
             format!("n % {z_len}")
         } else {
             format!("(m * {n} + n) % {z_len}")
         };
-        format!("{z_name}[{z_idx}]")
-    });
+        Some(format!("{z_name}[{z_idx}]"))
+    } else {
+        None
+    };
+    let bias_info = if let Some(&bias_id) = inputs.get(2) {
+        let bias_len = checked_tensor_len(module, bias_id, op_name, "bias length")?;
+        if bias_len > n && bias_len < out_ext {
+            bail!("{op_name}: bias length {bias_len} < required {out_ext}");
+        }
+        let bias = value_ident(module, bias_id, names, counter);
+        let bias_idx = if bias_len <= n {
+            format!("n % {bias_len}")
+        } else {
+            format!("m * {n} + n")
+        };
+        Some((bias, bias_idx))
+    } else {
+        None
+    };
+    let a = value_ident(module, inputs[0], names, counter);
+    let w_q = value_ident(module, inputs[1], names, counter);
+    let sc_s = format_c_f32(scale);
     writeln!(
         out,
         "    /* [qmatmul:on-the-fly dequant(scale={scale:.6}, zp={zp})] */"
@@ -230,14 +294,7 @@ pub(super) fn emit_c_qmatmul(
     )?;
     writeln!(out, "                acc += {a}[m * {k} + k] * w_val;")?;
     writeln!(out, "            }}")?;
-    if let Some(&bias_id) = inputs.get(2) {
-        let bias = value_ident(module, bias_id, names, counter);
-        let bias_len = tensor_len(module, bias_id).max(1);
-        let bias_idx = if bias_len <= n {
-            format!("n % {bias_len}")
-        } else {
-            format!("m * {n} + n")
-        };
+    if let Some((bias, bias_idx)) = bias_info {
         writeln!(out, "            float qval = acc + {bias}[{bias_idx}];")?;
         let out_expr = match epilogue {
             "bias_relu" | "relu" => {
@@ -278,9 +335,38 @@ pub(super) fn emit_c_residual_rmsnorm(
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
+    let op_name = "castforge.fused_residual_rmsnorm";
+    ensure_positive_i32_extent(op_name, "result extent", res_len)?;
+    let (rows, cols, eps) = norm_params(module, op, inputs[0], res_len);
+    let ext = checked_mul_i32(op_name, "rows * cols", rows, cols)?;
+    if ext > res_len {
+        bail!("{op_name}: loop extent {ext} ({rows}x{cols}) > result length {res_len}");
+    }
+    let x_len = checked_tensor_len(module, inputs[0], op_name, "input length")?;
+    let res_in_len = checked_tensor_len(module, inputs[1], op_name, "residual length")?;
+    if x_len < ext || res_in_len < ext {
+        bail!("{op_name}: operand lengths ({x_len}, {res_in_len}) < required {ext}");
+    }
+    let w_info = if let Some(&w_id) = inputs.get(2) {
+        let w_len = checked_tensor_len(module, w_id, op_name, "weight length")?;
+        let w_idx = if w_len <= cols {
+            if w_len < cols {
+                bail!("{op_name}: weight length {w_len} < cols {cols}");
+            }
+            "c".to_string()
+        } else {
+            if w_len < ext {
+                bail!("{op_name}: weight length {w_len} < required {ext}");
+            }
+            format!("r * {cols} + c")
+        };
+        let w = value_ident(module, w_id, names, counter);
+        Some((w, w_idx))
+    } else {
+        None
+    };
     let x = value_ident(module, inputs[0], names, counter);
     let res_in = value_ident(module, inputs[1], names, counter);
-    let (rows, cols, eps) = norm_params(module, op, inputs[0], res_len);
     writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;
     writeln!(out, "        float sq = 0.0f;")?;
     writeln!(out, "        for (int c = 0; c < {cols}; ++c) {{")?;
@@ -295,13 +381,7 @@ pub(super) fn emit_c_residual_rmsnorm(
         out,
         "        float inv = 1.0f / sqrtf(sq / {cols}.0f + {eps_s});"
     )?;
-    if let Some(&w_id) = inputs.get(2) {
-        let w = value_ident(module, w_id, names, counter);
-        let w_idx = if tensor_len(module, w_id) <= cols {
-            "c".to_string()
-        } else {
-            format!("r * {cols} + c")
-        };
+    if let Some((w, w_idx)) = w_info {
         writeln!(
             out,
             "        for (int c = 0; c < {cols}; ++c) \
@@ -330,8 +410,51 @@ pub(super) fn emit_c_layernorm(
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
-    let x = value_ident(module, inputs[0], names, counter);
+    let op_name = "castforge.fused_layernorm";
+    ensure_positive_i32_extent(op_name, "result extent", res_len)?;
     let (rows, cols, eps) = norm_params(module, op, inputs[0], res_len);
+    let ext = checked_mul_i32(op_name, "rows * cols", rows, cols)?;
+    if ext > res_len {
+        bail!("{op_name}: loop extent {ext} ({rows}x{cols}) > result length {res_len}");
+    }
+    let x_len = checked_tensor_len(module, inputs[0], op_name, "input length")?;
+    if x_len < ext {
+        bail!("{op_name}: input length {x_len} < required {ext}");
+    }
+    let x = value_ident(module, inputs[0], names, counter);
+    let mut expr = format!("({x}[r * {cols} + c] - mean) * inv");
+    if let Some(&g_id) = inputs.get(1) {
+        let g_len = checked_tensor_len(module, g_id, op_name, "gamma length")?;
+        let g_idx = if g_len <= cols {
+            if g_len < cols {
+                bail!("{op_name}: gamma length {g_len} < cols {cols}");
+            }
+            "c".to_string()
+        } else {
+            if g_len < ext {
+                bail!("{op_name}: gamma length {g_len} < required {ext}");
+            }
+            format!("r * {cols} + c")
+        };
+        let g = value_ident(module, g_id, names, counter);
+        expr = format!("{expr} * {g}[{g_idx}]");
+    }
+    if let Some(&b_id) = inputs.get(2) {
+        let b_len = checked_tensor_len(module, b_id, op_name, "beta length")?;
+        let b_idx = if b_len <= cols {
+            if b_len < cols {
+                bail!("{op_name}: beta length {b_len} < cols {cols}");
+            }
+            "c".to_string()
+        } else {
+            if b_len < ext {
+                bail!("{op_name}: beta length {b_len} < required {ext}");
+            }
+            format!("r * {cols} + c")
+        };
+        let b = value_ident(module, b_id, names, counter);
+        expr = format!("{expr} + {b}[{b_idx}]");
+    }
     writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;
     writeln!(out, "        float sum = 0.0f;")?;
     writeln!(
@@ -350,25 +473,6 @@ pub(super) fn emit_c_layernorm(
         out,
         "        float inv = 1.0f / sqrtf(var_s / {cols}.0f + {eps_s});"
     )?;
-    let mut expr = format!("({x}[r * {cols} + c] - mean) * inv");
-    if let Some(&g_id) = inputs.get(1) {
-        let g = value_ident(module, g_id, names, counter);
-        let g_idx = if tensor_len(module, g_id) <= cols {
-            "c".to_string()
-        } else {
-            format!("r * {cols} + c")
-        };
-        expr = format!("{expr} * {g}[{g_idx}]");
-    }
-    if let Some(&b_id) = inputs.get(2) {
-        let b = value_ident(module, b_id, names, counter);
-        let b_idx = if tensor_len(module, b_id) <= cols {
-            "c".to_string()
-        } else {
-            format!("r * {cols} + c")
-        };
-        expr = format!("{expr} + {b}[{b_idx}]");
-    }
     writeln!(
         out,
         "        for (int c = 0; c < {cols}; ++c) {res_name}[r * {cols} + c] = {expr};"
@@ -384,10 +488,12 @@ pub(super) fn emit_c_gated_mlp(
     x_id: ValueId,
     w_id: ValueId,
     res_name: &str,
+    res_len: usize,
     names: &mut HashMap<ValueId, String>,
     counter: &mut usize,
     out: &mut String,
 ) -> Result<()> {
+    let op_name = "castforge.fused_gated_mlp";
     let FusedGatedMlpParams {
         m,
         k,
@@ -396,6 +502,22 @@ pub(super) fn emit_c_gated_mlp(
         w_gate_idx: wg_idx,
         w_up_idx: wu_idx,
     } = fused_gated_mlp_params(module, op, x_id, w_id, false);
+    ensure_positive_i32_extent(op_name, "result extent", res_len)?;
+    let wide_n = checked_mul_i32(op_name, "weight output cols (2 * n)", n, 2)?;
+    let x_ext = checked_mul_i32(op_name, "lhs extent (m * k)", m, k)?;
+    let w_ext = checked_mul_i32(op_name, "weight extent (k * 2n)", k, wide_n)?;
+    let out_ext = checked_mul_i32(op_name, "output extent (m * n)", m, n)?;
+    let x_len = checked_tensor_len(module, x_id, op_name, "input length")?;
+    let w_len = checked_tensor_len(module, w_id, op_name, "weight length")?;
+    if x_len < x_ext {
+        bail!("{op_name}: input length {x_len} < required {x_ext}");
+    }
+    if w_len < w_ext {
+        bail!("{op_name}: weight length {w_len} < required {w_ext}");
+    }
+    if out_ext > res_len {
+        bail!("{op_name}: loop extent {out_ext} ({m}x{n}) > result length {res_len}");
+    }
     let a = value_ident(module, x_id, names, counter);
     let w = value_ident(module, w_id, names, counter);
     writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
