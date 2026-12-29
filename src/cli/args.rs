@@ -46,7 +46,12 @@ fn parse_threads_arg(raw: &str) -> Result<usize, String> {
     validate_thread_count(parsed).map_err(|e| e.to_string())
 }
 
+/// Default maximum HTTP request body size (`16 MiB`) for `castforge serve --max-body-bytes`.
+const DEFAULT_SERVE_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 #[cfg(feature = "serving")]
+const _: () = assert!(DEFAULT_SERVE_MAX_BODY_BYTES == castforge_serving::DEFAULT_MAX_BODY_BYTES);
+
 fn parse_positive_usize_arg(raw: &str) -> Result<usize, String> {
     let parsed: usize = raw
         .parse()
@@ -1375,7 +1380,6 @@ pub enum Commands {
     },
 
     /// Serve a precompiled `.so` model artifact over HTTP using KServe Open Inference Protocol v2
-    #[cfg(feature = "serving")]
     Serve {
         /// Path to the precompiled `.so` shared library artifact
         #[arg(short = 'm', long = "model")]
@@ -1401,7 +1405,7 @@ pub enum Commands {
         /// Maximum accepted HTTP request body size in bytes (must be >= 1)
         #[arg(
             long = "max-body-bytes",
-            default_value_t = castforge_serving::DEFAULT_MAX_BODY_BYTES,
+            default_value_t = DEFAULT_SERVE_MAX_BODY_BYTES,
             value_parser = parse_positive_usize_arg
         )]
         max_body_bytes: usize,
@@ -1552,7 +1556,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "serving")]
     #[test]
     fn test_serve_subcommand_defaults_and_validation() {
         let parsed = Cli::try_parse_from(["castforge", "serve", "--model", "model.so"])
@@ -1571,6 +1574,8 @@ mod tests {
                 assert_eq!(host, "127.0.0.1");
                 assert_eq!(port, 8080);
                 assert_eq!(workers, None);
+                assert_eq!(max_body_bytes, DEFAULT_SERVE_MAX_BODY_BYTES);
+                #[cfg(feature = "serving")]
                 assert_eq!(max_body_bytes, castforge_serving::DEFAULT_MAX_BODY_BYTES);
             }
             _ => panic!("expected Commands::Serve"),
