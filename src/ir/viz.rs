@@ -4,8 +4,11 @@
 use crate::codegen::{MemoryPlan, build_memory_plan};
 use crate::ir::{Attribute, BlockId, Module, OpId, ValueDef, ValueId, print_mlir};
 use serde::Serialize;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VizFormat {
@@ -53,6 +56,14 @@ pub struct GraphEdgeJson {
     pub tensor_type: String,
 }
 
+/// Immutable snapshot payload shared across unchanged timeline frames.
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineSnapshot {
+    pub mlir_text: String,
+    pub graph: GraphJson,
+    pub memory_plan: MemoryPlan,
+}
+
 /// Frame passed to the interactive HTML Pass Timeline Debugger.
 #[derive(Debug, Clone, Serialize)]
 pub struct TimelineFrame {
@@ -67,6 +78,21 @@ pub struct TimelineFrame {
     pub mlir_text: String,
     pub graph: GraphJson,
     pub memory_plan: MemoryPlan,
+}
+
+/// Frame backed by a shared [`Arc<TimelineSnapshot>`] for O(1) snapshot reuse across
+/// unchanged pass steps in the interactive HTML Pass Timeline Debugger.
+#[derive(Debug, Clone, Serialize)]
+pub struct SharedTimelineFrame {
+    pub step_index: usize,
+    pub pass_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    pub changed: bool,
+    pub ops_removed: usize,
+    pub ops_modified: usize,
+    pub ops_created: usize,
+    pub snapshot: Arc<TimelineSnapshot>,
 }
 
 /// Render a single `Module` into Mermaid, Graphviz DOT, JSON, or standalone HTML.
@@ -141,6 +167,51 @@ fn classify_op_category(op_name: &str) -> &'static str {
     }
 }
 
+const MAX_GRAPH_DENSE_LITERAL_CHARS: usize = 96;
+
+fn format_graph_attribute(attr: &Attribute) -> String {
+    match attr {
+        Attribute::DenseElements { ty, raw_literal } => {
+            if let Some((cutoff, _)) = raw_literal
+                .char_indices()
+                .nth(MAX_GRAPH_DENSE_LITERAL_CHARS)
+                && raw_literal.len() > cutoff.saturating_add(32)
+            {
+                let prefix = raw_literal[..cutoff].trim_end();
+                format!(
+                    "dense<{prefix}... ({} bytes total)> : {ty}",
+                    raw_literal.len()
+                )
+            } else {
+                format!("dense<{raw_literal}> : {ty}")
+            }
+        }
+        Attribute::Dictionary(map) => {
+            let mut out = String::from("{");
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{k} = {}", format_graph_attribute(v));
+            }
+            out.push('}');
+            out
+        }
+        Attribute::Array(items) => {
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format_graph_attribute(item));
+            }
+            out.push(']');
+            out
+        }
+        other => other.to_string(),
+    }
+}
+
 pub fn build_graph_json(module: &Module) -> GraphJson {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
@@ -212,7 +283,7 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
             let display_label = format_op_display_label(module, op_id);
             let mut attrs = HashMap::new();
             for (k, v) in &op.attributes {
-                attrs.insert(k.clone(), v.to_string());
+                attrs.insert(k.clone(), format_graph_attribute(v));
             }
             nodes.push(GraphNodeJson {
                 id: nid.clone(),
@@ -861,6 +932,173 @@ pub fn diff_mlir_strings(before_txt: &str, after_txt: &str) -> String {
     out
 }
 
+const TIMELINE_DIFF_CONTEXT: usize = 3;
+
+/// Computes a bounded-context unified hunk diff between two MLIR text strings, emitting
+/// standard `@@ -old_start,old_count +new_start,new_count @@` hunk headers with at most
+/// `context` unchanged lines around each change plus the summary line.
+pub fn diff_mlir_hunks(before_txt: &str, after_txt: &str, context: usize) -> String {
+    let a: Vec<&str> = before_txt.lines().collect();
+    let b: Vec<&str> = after_txt.lines().collect();
+
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    let max_suffix = (a.len() - prefix).min(b.len() - prefix);
+    while suffix < max_suffix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
+
+    let mut out = String::new();
+    let _ = writeln!(out, "--- a/module.mlir");
+    let _ = writeln!(out, "+++ b/module.mlir");
+
+    if a_mid.is_empty() && b_mid.is_empty() {
+        let _ = writeln!(out, "// Summary: -0 removed / +0 added lines");
+        return out;
+    }
+
+    let lead_ctx = prefix.min(context);
+    let trail_ctx = suffix.min(context);
+    let mut window_ops: Vec<DiffOp<'_>> =
+        Vec::with_capacity(lead_ctx + trail_ctx + a_mid.len() + b_mid.len());
+
+    for &line in &a[prefix - lead_ctx..prefix] {
+        window_ops.push(DiffOp::Equal(line));
+    }
+
+    if a_mid.is_empty() {
+        for &line in b_mid {
+            window_ops.push(DiffOp::Insert(line));
+        }
+    } else if b_mid.is_empty() {
+        for &line in a_mid {
+            window_ops.push(DiffOp::Delete(line));
+        }
+    } else if let Some(ops) = bounded_myers_diff(a_mid, b_mid, MAX_DIFF_EDIT_DISTANCE) {
+        window_ops.extend(ops);
+    } else {
+        for &line in a_mid {
+            window_ops.push(DiffOp::Delete(line));
+        }
+        for &line in b_mid {
+            window_ops.push(DiffOp::Insert(line));
+        }
+    }
+
+    let suffix_start = a.len() - suffix;
+    for &line in &a[suffix_start..suffix_start + trail_ctx] {
+        window_ops.push(DiffOp::Equal(line));
+    }
+
+    let mut coords: Vec<(usize, usize)> = Vec::with_capacity(window_ops.len());
+    let mut old_line = prefix - lead_ctx + 1;
+    let mut new_line = prefix - lead_ctx + 1;
+    let mut removed = 0usize;
+    let mut added = 0usize;
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+
+    for (idx, op) in window_ops.iter().enumerate() {
+        coords.push((old_line, new_line));
+        match op {
+            DiffOp::Equal(_) => {
+                old_line += 1;
+                new_line += 1;
+            }
+            DiffOp::Delete(_) => {
+                old_line += 1;
+                removed += 1;
+                let lo = idx.saturating_sub(context);
+                let hi = (idx + context + 1).min(window_ops.len());
+                if let Some(last) = hunks.last_mut()
+                    && lo <= last.1
+                {
+                    last.1 = last.1.max(hi);
+                } else {
+                    hunks.push((lo, hi));
+                }
+            }
+            DiffOp::Insert(_) => {
+                new_line += 1;
+                added += 1;
+                let lo = idx.saturating_sub(context);
+                let hi = (idx + context + 1).min(window_ops.len());
+                if let Some(last) = hunks.last_mut()
+                    && lo <= last.1
+                {
+                    last.1 = last.1.max(hi);
+                } else {
+                    hunks.push((lo, hi));
+                }
+            }
+        }
+    }
+
+    for (lo, hi) in hunks {
+        let mut old_count = 0usize;
+        let mut new_count = 0usize;
+        for op in &window_ops[lo..hi] {
+            match op {
+                DiffOp::Equal(_) => {
+                    old_count += 1;
+                    new_count += 1;
+                }
+                DiffOp::Delete(_) => old_count += 1,
+                DiffOp::Insert(_) => new_count += 1,
+            }
+        }
+        let (hunk_old, hunk_new) = coords[lo];
+        let old_hdr = if old_count == 0 {
+            hunk_old.saturating_sub(1)
+        } else {
+            hunk_old
+        };
+        let new_hdr = if new_count == 0 {
+            hunk_new.saturating_sub(1)
+        } else {
+            hunk_new
+        };
+        fn find_enclosing_fn<'a>(lines: &[&'a str], one_based_start: usize) -> Option<&'a str> {
+            let end = one_based_start.min(lines.len());
+            lines[..end].iter().rev().find_map(|line| {
+                let trimmed = line.trim();
+                trimmed.contains("func.func @").then_some(trimmed)
+            })
+        }
+        let fn_ctx = find_enclosing_fn(&b, hunk_new).or_else(|| find_enclosing_fn(&a, hunk_old));
+        if let Some(ctx) = fn_ctx {
+            let _ = writeln!(
+                out,
+                "@@ -{old_hdr},{old_count} +{new_hdr},{new_count} @@ {ctx}"
+            );
+        } else {
+            let _ = writeln!(out, "@@ -{old_hdr},{old_count} +{new_hdr},{new_count} @@");
+        }
+        for op in &window_ops[lo..hi] {
+            match op {
+                DiffOp::Equal(line) => {
+                    let _ = writeln!(out, "  {line}");
+                }
+                DiffOp::Delete(line) => {
+                    let _ = writeln!(out, "- {line}");
+                }
+                DiffOp::Insert(line) => {
+                    let _ = writeln!(out, "+ {line}");
+                }
+            }
+        }
+    }
+
+    let _ = writeln!(out, "// Summary: -{removed} removed / +{added} added lines");
+    out
+}
+
 /// Pipeable IR Snapshot Translator (`Ir(Module) -> Ir(Module)`).
 ///
 /// Captures the current MLIR text into the root `builtin.module` attribute
@@ -968,10 +1206,66 @@ fn escape_json_for_html_script(json: &str) -> String {
     escaped
 }
 
+struct TimelineFrameView<'a> {
+    step_index: usize,
+    pass_name: &'a str,
+    preset: Option<&'a str>,
+    changed: bool,
+    ops_removed: usize,
+    ops_modified: usize,
+    ops_created: usize,
+    mlir_text: &'a str,
+    graph: &'a GraphJson,
+    memory_plan: &'a MemoryPlan,
+    snapshot_ptr: Option<usize>,
+}
+
 /// Renders a self-contained, zero-dependency interactive HTML Pass Debugger
 /// allowing users to scrub through each pass step, inspect the DAG, and diff MLIR code.
 pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
-    #[derive(PartialEq, Eq, Serialize)]
+    let views: Vec<TimelineFrameView<'_>> = frames
+        .iter()
+        .map(|f| TimelineFrameView {
+            step_index: f.step_index,
+            pass_name: &f.pass_name,
+            preset: f.preset.as_deref(),
+            changed: f.changed,
+            ops_removed: f.ops_removed,
+            ops_modified: f.ops_modified,
+            ops_created: f.ops_created,
+            mlir_text: &f.mlir_text,
+            graph: &f.graph,
+            memory_plan: &f.memory_plan,
+            snapshot_ptr: None,
+        })
+        .collect();
+    render_timeline_html_views(&views)
+}
+
+/// Renders the interactive HTML Pass Debugger from frames sharing [`Arc<TimelineSnapshot>`]
+/// payloads, fast-pathing identical snapshot pointers in O(1) without deep copies or hashing.
+pub fn render_shared_timeline_html(frames: &[SharedTimelineFrame]) -> String {
+    let views: Vec<TimelineFrameView<'_>> = frames
+        .iter()
+        .map(|f| TimelineFrameView {
+            step_index: f.step_index,
+            pass_name: &f.pass_name,
+            preset: f.preset.as_deref(),
+            changed: f.changed,
+            ops_removed: f.ops_removed,
+            ops_modified: f.ops_modified,
+            ops_created: f.ops_created,
+            mlir_text: &f.snapshot.mlir_text,
+            graph: &f.snapshot.graph,
+            memory_plan: &f.snapshot.memory_plan,
+            snapshot_ptr: Some(Arc::as_ptr(&f.snapshot) as usize),
+        })
+        .collect();
+    render_timeline_html_views(&views)
+}
+
+fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
+    #[derive(PartialEq, Eq, Hash, Serialize)]
     struct HtmlMemoryPlanSummary {
         total_constant_bytes: usize,
         total_activation_bytes: usize,
@@ -1008,41 +1302,104 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
         frames: Vec<HtmlTimelineFrame<'a>>,
     }
 
+    fn hash_snapshot_key(
+        mlir_text: &str,
+        graph: &GraphJson,
+        memory_plan: &HtmlMemoryPlanSummary,
+    ) -> u64 {
+        let mut h = DefaultHasher::new();
+        mlir_text.hash(&mut h);
+        memory_plan.hash(&mut h);
+        graph.module_name.hash(&mut h);
+        graph.nodes.len().hash(&mut h);
+        for node in &graph.nodes {
+            node.id.hash(&mut h);
+            node.label.hash(&mut h);
+            node.op_name.hash(&mut h);
+            node.category.hash(&mut h);
+            node.result_type.hash(&mut h);
+            node.result_names.hash(&mut h);
+            node.result_types.hash(&mut h);
+            node.target_name.hash(&mut h);
+            node.function_name.hash(&mut h);
+            node.attributes.len().hash(&mut h);
+            let mut attr_acc = 0u64;
+            for (k, v) in &node.attributes {
+                let mut eh = DefaultHasher::new();
+                k.hash(&mut eh);
+                v.hash(&mut eh);
+                attr_acc = attr_acc.wrapping_add(eh.finish());
+            }
+            attr_acc.hash(&mut h);
+        }
+        graph.edges.len().hash(&mut h);
+        for edge in &graph.edges {
+            edge.from.hash(&mut h);
+            edge.to.hash(&mut h);
+            edge.ssa_name.hash(&mut h);
+            edge.tensor_type.hash(&mut h);
+        }
+        h.finish()
+    }
+
     let mut snapshots: Vec<HtmlSnapshot<'_>> = Vec::new();
+    let mut ptr_to_snapshot: HashMap<usize, usize> = HashMap::new();
+    let mut hash_buckets: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut html_frames: Vec<HtmlTimelineFrame<'_>> = Vec::with_capacity(frames.len());
 
     for (idx, frame) in frames.iter().enumerate() {
-        let memory_plan = HtmlMemoryPlanSummary {
-            total_constant_bytes: frame.memory_plan.total_constant_bytes,
-            total_activation_bytes: frame.memory_plan.total_activation_bytes,
-            naive_activation_bytes: frame.memory_plan.naive_activation_bytes,
-            reusable_slot_count: frame.memory_plan.reusable_slot_count,
-            arena_workspace_bytes: frame.memory_plan.arena_workspace_bytes,
-            inplace_reuse_count: frame.memory_plan.inplace_reuse_count,
-        };
-        let snapshot_index = if let Some(existing) = snapshots.iter().rposition(|snap| {
-            snap.mlir_text == frame.mlir_text
-                && snap.graph == &frame.graph
-                && snap.memory_plan == memory_plan
-        }) {
+        let snapshot_index = if let Some(ptr) = frame.snapshot_ptr
+            && let Some(&existing) = ptr_to_snapshot.get(&ptr)
+        {
             existing
         } else {
-            let new_idx = snapshots.len();
-            snapshots.push(HtmlSnapshot {
-                mlir_text: &frame.mlir_text,
-                graph: &frame.graph,
-                memory_plan,
+            let memory_plan = HtmlMemoryPlanSummary {
+                total_constant_bytes: frame.memory_plan.total_constant_bytes,
+                total_activation_bytes: frame.memory_plan.total_activation_bytes,
+                naive_activation_bytes: frame.memory_plan.naive_activation_bytes,
+                reusable_slot_count: frame.memory_plan.reusable_slot_count,
+                arena_workspace_bytes: frame.memory_plan.arena_workspace_bytes,
+                inplace_reuse_count: frame.memory_plan.inplace_reuse_count,
+            };
+            let key_hash = hash_snapshot_key(frame.mlir_text, frame.graph, &memory_plan);
+            let existing = hash_buckets.get(&key_hash).and_then(|candidates| {
+                candidates.iter().copied().find(|&cand_idx| {
+                    let snap = &snapshots[cand_idx];
+                    snap.mlir_text == frame.mlir_text
+                        && snap.graph == frame.graph
+                        && snap.memory_plan == memory_plan
+                })
             });
-            new_idx
+            let resolved = if let Some(found) = existing {
+                found
+            } else {
+                let new_idx = snapshots.len();
+                snapshots.push(HtmlSnapshot {
+                    mlir_text: frame.mlir_text,
+                    graph: frame.graph,
+                    memory_plan,
+                });
+                hash_buckets.entry(key_hash).or_default().push(new_idx);
+                new_idx
+            };
+            if let Some(ptr) = frame.snapshot_ptr {
+                ptr_to_snapshot.insert(ptr, resolved);
+            }
+            resolved
         };
 
-        let mlir_diff = (idx > 0 && frame.changed)
-            .then(|| diff_mlir_strings(&frames[idx - 1].mlir_text, &frame.mlir_text));
+        let mlir_diff = (idx > 0 && frame.changed).then(|| {
+            diff_mlir_hunks(
+                frames[idx - 1].mlir_text,
+                frame.mlir_text,
+                TIMELINE_DIFF_CONTEXT,
+            )
+        });
 
         html_frames.push(HtmlTimelineFrame {
             step_index: frame.step_index,
-            pass_name: &frame.pass_name,
-            preset: frame.preset.as_deref(),
+            pass_name: frame.pass_name,
+            preset: frame.preset,
             changed: frame.changed,
             ops_removed: frame.ops_removed,
             ops_modified: frame.ops_modified,
@@ -1690,6 +2047,15 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     background: rgba(248, 113, 113, 0.08);
   }}
   .diff-meta {{ color: var(--accent); display: block; padding: 0 4px; }}
+  .diff-hunk {{
+    color: var(--accent);
+    display: block;
+    margin-top: 6px;
+    padding: 2px 6px;
+    background: rgba(56, 189, 248, 0.1);
+    border-left: 2px solid var(--accent);
+    font-weight: 600;
+  }}
   .diff-ctx {{
     color: var(--text);
     display: block;
@@ -2715,6 +3081,10 @@ function parseUnifiedDiff(diffText) {{
       headers.push(line);
     }} else if (line.startsWith('// Summary:')) {{
       continue;
+    }} else if (line.startsWith('@@ ')) {{
+      const headerFn = extractFunctionName(line);
+      if (headerFn) currentFn = headerFn;
+      body.push({{ type: 'hunk', text: line }});
     }} else {{
       const raw = line.length >= 2 ? line.slice(2) : line;
       const declaredFn = extractFunctionName(raw);
@@ -2737,7 +3107,13 @@ function createDiffLineSpan(entry, nodes, edges) {{
   const span = document.createElement('span');
   if (entry.type === 'add') span.className = 'diff-add';
   else if (entry.type === 'del') span.className = 'diff-del';
+  else if (entry.type === 'hunk') span.className = 'diff-hunk';
   else span.className = 'diff-ctx';
+  if (entry.type === 'hunk') {{
+    span.dataset.diffType = 'hunk';
+    span.textContent = entry.text;
+    return span;
+  }}
   const raw = entry.text.slice(2);
   annotateMlirLine(span, raw, entry.fn || '', entry.type, nodes, edges);
   span.textContent = entry.text;
@@ -2992,7 +3368,10 @@ function renderMlirPane(f, autoScrollDiff) {{
 
     const visible = new Array(parsed.body.length).fill(false);
     for (let i = 0; i < parsed.body.length; i++) {{
-      if (parsed.body[i].type !== 'ctx') {{
+      const t = parsed.body[i].type;
+      if (t === 'hunk') {{
+        visible[i] = true;
+      }} else if (t === 'add' || t === 'del') {{
         const lo = Math.max(0, i - DIFF_CONTEXT);
         const hi = Math.min(parsed.body.length - 1, i + DIFF_CONTEXT);
         for (let k = lo; k <= hi; k++) visible[k] = true;
@@ -3013,7 +3392,7 @@ function renderMlirPane(f, autoScrollDiff) {{
       if (visible[i]) {{
         const entry = parsed.body[i];
         const sp = createDiffLineSpan(entry, nodes, edges);
-        if (entry.type !== 'ctx') {{
+        if (entry.type === 'add' || entry.type === 'del') {{
           if (!inChangeBlock) {{
             diffChangeEls.push(sp);
             inChangeBlock = true;
@@ -4960,6 +5339,55 @@ mod tests {
     }
 
     #[test]
+    fn build_graph_json_truncates_large_dense_elements_and_preserves_type() {
+        let large_vals = (0..256)
+            .map(|i| format!("{i}.0"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mlir = format!(
+            concat!(
+                "module @dense_trunc {{\n",
+                "  func.func @main() -> (tensor<2xf32>, tensor<256xf32>) {{\n",
+                "    %s = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>\n",
+                "    %big = stablehlo.constant dense<[{vals}]> : tensor<256xf32>\n",
+                "    func.return %s, %big : tensor<2xf32>, tensor<256xf32>\n",
+                "  }}\n",
+                "}}\n",
+            ),
+            vals = large_vals
+        );
+        let module = crate::ir::parse_mlir(&mlir).expect("parse dense module");
+        let graph = build_graph_json(&module);
+
+        let small_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.result_names.iter().any(|r| r == "%s"))
+            .expect("small constant node");
+        assert_eq!(
+            small_node.attributes.get("value").map(String::as_str),
+            Some("dense<[1.0, 2.0]> : tensor<2xf32>")
+        );
+
+        let big_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.result_names.iter().any(|r| r == "%big"))
+            .expect("large constant node");
+        let big_val = big_node
+            .attributes
+            .get("value")
+            .expect("large constant value attribute");
+        assert!(big_val.starts_with("dense<[0.0, 1.0, "));
+        assert!(big_val.contains("bytes total)> : tensor<256xf32>"));
+        assert!(
+            big_val.len() < 200,
+            "truncated DenseElements attribute should stay compact, got {} bytes",
+            big_val.len()
+        );
+    }
+
+    #[test]
     fn timeline_html_groups_args_and_renders_topological_rank_rows() {
         let html = render_timeline_html(&[]);
 
@@ -5000,6 +5428,35 @@ mod tests {
             html[arg_prod_focus_pos..].contains("outline: 2px solid var(--accent);")
                 && html[arg_prod_focus_pos..].contains("box-shadow: 0 0 0 2px #f59e0b")
                 && html[arg_cons_focus_pos..].contains("box-shadow: 0 0 0 2px #10b981")
+        );
+    }
+
+    #[test]
+    fn diff_mlir_hunks_omits_distant_unchanged_lines_and_emits_hunk_headers() {
+        let mut before_lines: Vec<String> = (0..30).map(|i| format!("line_{i}")).collect();
+        let mut after_lines = before_lines.clone();
+        after_lines[5] = "changed_5".to_string();
+        after_lines[24] = "changed_24".to_string();
+        before_lines.push(String::new());
+        after_lines.push(String::new());
+
+        let diff = diff_mlir_hunks(&before_lines.join("\n"), &after_lines.join("\n"), 3);
+        assert!(diff.starts_with("--- a/module.mlir\n+++ b/module.mlir\n"));
+        assert!(diff.contains("@@ -3,7 +3,7 @@\n"));
+        assert!(diff.contains("@@ -22,7 +22,7 @@\n"));
+        assert!(diff.contains("- line_5\n+ changed_5\n"));
+        assert!(diff.contains("- line_24\n+ changed_24\n"));
+        assert!(diff.ends_with("// Summary: -2 removed / +2 added lines\n"));
+        // Distant unchanged lines outside the 3-line context window must not appear.
+        assert!(!diff.contains("line_0\n"));
+        assert!(!diff.contains("line_14\n"));
+        assert!(!diff.contains("line_29\n"));
+
+        // Identical inputs emit zero hunks and a zero summary.
+        let same = diff_mlir_hunks("a\nb\nc\n", "a\nb\nc\n", 3);
+        assert_eq!(
+            same,
+            "--- a/module.mlir\n+++ b/module.mlir\n// Summary: -0 removed / +0 added lines\n"
         );
     }
 
@@ -5048,6 +5505,130 @@ mod tests {
         assert!(
             compact_block.contains(".pane-splitter {\n      display: none;\n    }"),
             "compact layout must hide desktop .pane-splitter"
+        );
+    }
+
+    #[test]
+    fn render_shared_timeline_html_deduplicates_arc_and_hash_and_renders_hunks() {
+        let before_mlir = (0..20)
+            .map(|i| format!("  %v{i} = stablehlo.constant dense<{i}.0> : tensor<f32>"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let after_mlir = before_mlir.replace("dense<10.0>", "dense<99.0>");
+
+        let snap0 = Arc::new(TimelineSnapshot {
+            mlir_text: before_mlir.clone(),
+            graph: GraphJson {
+                module_name: Some("m".to_string()),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            memory_plan: MemoryPlan::default(),
+        });
+        // Distinct Arc with identical content tests the hash-bucket dedup path.
+        let snap0_dup = Arc::new(TimelineSnapshot {
+            mlir_text: before_mlir,
+            graph: GraphJson {
+                module_name: Some("m".to_string()),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            memory_plan: MemoryPlan::default(),
+        });
+        let snap1 = Arc::new(TimelineSnapshot {
+            mlir_text: after_mlir,
+            graph: GraphJson {
+                module_name: Some("m".to_string()),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            memory_plan: MemoryPlan::default(),
+        });
+
+        let frames = vec![
+            SharedTimelineFrame {
+                step_index: 0,
+                pass_name: "Initial IR".to_string(),
+                preset: None,
+                changed: false,
+                ops_removed: 0,
+                ops_modified: 0,
+                ops_created: 0,
+                snapshot: Arc::clone(&snap0),
+            },
+            SharedTimelineFrame {
+                step_index: 1,
+                pass_name: "noop-arc".to_string(),
+                preset: None,
+                changed: false,
+                ops_removed: 0,
+                ops_modified: 0,
+                ops_created: 0,
+                snapshot: Arc::clone(&snap0),
+            },
+            SharedTimelineFrame {
+                step_index: 2,
+                pass_name: "noop-hash".to_string(),
+                preset: None,
+                changed: false,
+                ops_removed: 0,
+                ops_modified: 0,
+                ops_created: 0,
+                snapshot: snap0_dup,
+            },
+            SharedTimelineFrame {
+                step_index: 3,
+                pass_name: "rewrite".to_string(),
+                preset: None,
+                changed: true,
+                ops_removed: 1,
+                ops_modified: 0,
+                ops_created: 1,
+                snapshot: snap1,
+            },
+        ];
+
+        let html = render_shared_timeline_html(&frames);
+        let marker = "const TIMELINE_DATA = ";
+        let start = html.find(marker).expect("TIMELINE_DATA marker") + marker.len();
+        let tail = &html[start..];
+        let end = tail.find(";\n").expect("TIMELINE_DATA terminator");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&tail[..end]).expect("valid TIMELINE_DATA JSON");
+
+        let snaps = parsed["snapshots"].as_array().expect("snapshots array");
+        assert_eq!(snaps.len(), 2, "expected 2 unique snapshots after dedup");
+        let out_frames = parsed["frames"].as_array().expect("frames array");
+        assert_eq!(out_frames[0]["snapshot_index"], 0);
+        assert_eq!(out_frames[1]["snapshot_index"], 0);
+        assert_eq!(out_frames[2]["snapshot_index"], 0);
+        assert_eq!(out_frames[3]["snapshot_index"], 1);
+
+        let diff_str = out_frames[3]["mlir_diff"]
+            .as_str()
+            .expect("changed frame must include mlir_diff");
+        assert!(diff_str.contains("@@ -8,7 +8,7 @@\n"));
+        assert!(!diff_str.contains("%v0 ="));
+        assert!(!diff_str.contains("%v19 ="));
+        assert!(html.contains(".diff-hunk {"));
+        assert!(html.contains("line.startsWith('@@ ')"));
+
+        // Verify enclosing func.func @name is emitted in hunk header for two-way sync.
+        let fn_before = (0..12)
+            .map(|i| {
+                if i == 0 {
+                    "  func.func @target_fn(%x: tensor<f32>) -> tensor<f32> {".to_string()
+                } else {
+                    format!("    %v{i} = stablehlo.constant dense<{i}.0> : tensor<f32>")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fn_after = fn_before.replace("dense<9.0>", "dense<42.0>");
+        let fn_diff = diff_mlir_hunks(&fn_before, &fn_after, 3);
+        assert!(
+            fn_diff.contains("@@ -7,6 +7,6 @@ func.func @target_fn("),
+            "expected enclosing func.func header in hunk: {fn_diff}"
         );
     }
 }
