@@ -172,6 +172,56 @@ fn test_cache_key_changes_on_ir_config_symbol_and_weights() {
 }
 
 #[test]
+fn test_module_artifact_digest_matches_compute_artifact_cache_key() {
+    let mut module = parse_mlir(ADD_MLIR).expect("parse add");
+    let ty = TensorType::new(vec![Dim::Static(4)], DType::F32);
+    module
+        .tensor_store
+        .insert(TensorEntry::from_f32("w", ty, vec![1.5, -2.0, 3.25, 0.5]));
+
+    let digest = castforge::codegen::ModuleArtifactDigest::new("jit-bench", &module);
+    let configs = [
+        TargetConfig::default(),
+        TargetConfig {
+            tile_m: 16,
+            tile_n: 32,
+            tile_k: 8,
+            ..TargetConfig::default()
+        },
+    ];
+    let extras_list: [&[(&str, &str)]; 2] = [
+        &[],
+        &[
+            ("target", "c"),
+            ("compiler_flags", "-std=c99,-O3,-march=native"),
+            ("warmup", "3"),
+            ("iters", "15"),
+        ],
+    ];
+
+    for cfg in &configs {
+        for extras in &extras_list {
+            let split_key = digest.finalize_key(cfg, extras);
+            let direct_key = compute_artifact_cache_key("jit-bench", &module, cfg, extras);
+            assert_eq!(
+                split_key, direct_key,
+                "ModuleArtifactDigest::finalize_key must be bit-for-bit identical"
+            );
+            #[cfg(unix)]
+            for omp in [false, true] {
+                let split_omp = digest.finalize_key_with_openmp(cfg, omp, extras);
+                let direct_omp =
+                    compute_artifact_cache_key_with_openmp("jit-bench", &module, cfg, omp, extras);
+                assert_eq!(
+                    split_omp, direct_omp,
+                    "finalize_key_with_openmp must match compute_artifact_cache_key_with_openmp"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn test_disk_cache_concurrent_atomic_reads_and_writes() {
     let dir = fresh_temp_dir("concurrent_cache");
     let _cleanup = DirCleanup(dir.clone());
