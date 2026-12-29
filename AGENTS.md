@@ -22,7 +22,8 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 
 ```sh
 # Fast pre-commit gates: root + fuzz/ fmt, 100-column line limit, zero .unwrap() in workspace
-# src/, mod.rs hygiene, GitHub Actions SHA pinning, POSIX shell syntax (sh -n), and optional ruff
+# src/, mod.rs hygiene, GitHub Actions SHA pinning, POSIX shell syntax (sh -n), workspace and
+# Python version consistency (scripts/verify-release-version.sh), and optional ruff
 ./scripts/check.sh --fast
 
 # Full pre-push / CI gates: all --fast checks plus --no-default-features tests and Clippy
@@ -40,7 +41,7 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 ./scripts/check.sh --wgsl-only
 
 # Run individual CI lanes locally (matching the parallel jobs in .github/workflows/ci.yml):
-# - static-checks job:
+# - static-checks job (includes scripts/verify-release-version.sh):
 ./scripts/check.sh --fast
 # - rust-workspace job (Clippy, Rustdoc, --all-features tests, showcase trace HTML/JS):
 ./scripts/check.sh --rust-workspace --strict
@@ -169,10 +170,11 @@ cargo llvm-cov report --workspace --summary-only --fail-under-lines 75
 
 ### Release Preflight & Dry-Run Checks
 
-CI (`.github/workflows/ci.yml`) automatically verifies workspace and Python version alignment
-(`./scripts/verify-release-version.sh "v<version>"`) and `manylinux` wheel repair
-(`./scripts/verify_python_wheel.sh --auditwheel` with pinned `auditwheel==6.8.2` and
-`patchelf==0.19.3.0`) on every `main` run.
+`./scripts/check.sh --fast` (also run by `.githooks/pre-commit`, `--full`, and CI's `static-checks`
+job) automatically verifies workspace and Python version alignment
+(`./scripts/verify-release-version.sh "v<version>"`), and CI (`.github/workflows/ci.yml`) also
+verifies `manylinux` wheel repair (`./scripts/verify_python_wheel.sh --auditwheel` with pinned
+`auditwheel==6.8.2` and `patchelf==0.19.3.0`) on every `main` run.
 
 Before pushing a release tag (`vX.Y.Z`), you can also run the preflight checks locally or trigger
 a read-only dry-run of `.github/workflows/release.yml`:

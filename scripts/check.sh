@@ -11,8 +11,9 @@ Usage: scripts/check.sh [--fast | --full | --rust-workspace | --no-default-featu
 Modes:
   --fast                 Run root and fuzz/ formatting, 100-column line limit,
                          zero-.unwrap(), mod.rs hygiene, GitHub Actions
-                         SHA-pinning, POSIX shell syntax (sh -n), and optional
-                         Python ruff lint/format checks.
+                         SHA-pinning, POSIX shell syntax (sh -n), workspace and
+                         Python version consistency, and optional Python ruff
+                         lint/format checks.
   --full                 Run all --fast checks plus --no-default-features,
                          --rust-workspace, --fuzz-only (Clippy), --capi-python,
                          and optional cargo-deny, mypy, shellcheck, actionlint,
@@ -118,6 +119,23 @@ ensure_tmp_dir() {
     tmp_base="${TMPDIR:-/tmp}"
     tmp_dir=$(mktemp -d "${tmp_base%/}/castforge-check.XXXXXX")
   fi
+}
+
+read_workspace_version() {
+  ws_version=$(awk '
+    /^\[workspace\.package\]/ { in_ws_pkg = 1; next }
+    /^\[/ { in_ws_pkg = 0 }
+    in_ws_pkg && /^version[[:space:]]*=/ {
+      gsub(/^version[[:space:]]*=[[:space:]]*"|".*$/, "")
+      print
+      exit
+    }
+  ' Cargo.toml)
+  if [ -z "$ws_version" ]; then
+    echo "ERROR: Could not determine workspace version from Cargo.toml." >&2
+    exit 1
+  fi
+  printf '%s\n' "$ws_version"
 }
 
 run_wgsl_validation() {
@@ -256,6 +274,10 @@ EOF
     sh -n "$script"
   done
 
+  echo "==> Verifying workspace and Python version consistency"
+  ws_version=$(read_workspace_version)
+  ./scripts/verify-release-version.sh "v${ws_version}"
+
   if [ "$skip_python" -eq 0 ]; then
     if command -v ruff >/dev/null 2>&1; then
       echo "==> Running ruff check"
@@ -383,19 +405,7 @@ run_capi_python() {
   cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c \
     "$abs_lib_dir/libcastforge.a" -lpthread -ldl -lm -o "$tmp_dir/c_embed_static"
   "$tmp_dir/c_embed_static"
-  crate_version=$(awk '
-    /^\[workspace\.package\]/ { in_ws_pkg = 1; next }
-    /^\[/ { in_ws_pkg = 0 }
-    in_ws_pkg && /^version[[:space:]]*=/ {
-      gsub(/^version[[:space:]]*=[[:space:]]*"|".*$/, "")
-      print
-      exit
-    }
-  ' Cargo.toml)
-  if [ -z "$crate_version" ]; then
-    echo "ERROR: Could not determine workspace version from Cargo.toml." >&2
-    exit 1
-  fi
+  crate_version=$(read_workspace_version)
   sed -e "s|@PREFIX@|$repo_root|g" \
     -e "s|@LIBDIR@|$abs_lib_dir|g" \
     -e "s|@INCLUDEDIR@|$repo_root/include|g" \
