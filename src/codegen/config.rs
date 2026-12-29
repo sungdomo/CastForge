@@ -6,7 +6,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 /// Hardware device class for a declarative [`ArchProfileSpec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,11 +103,11 @@ impl TargetCatalog {
 
 /// Returns the compile-time embedded [`TargetCatalog`] parsed from `config/targets.toml`.
 pub fn target_catalog() -> &'static TargetCatalog {
-    static CATALOG: OnceLock<TargetCatalog> = OnceLock::new();
-    CATALOG.get_or_init(|| {
+    static CATALOG: LazyLock<TargetCatalog> = LazyLock::new(|| {
         toml::from_str(include_str!("../../config/targets.toml"))
             .expect("config/targets.toml must be valid TOML matching TargetCatalog")
-    })
+    });
+    &CATALOG
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

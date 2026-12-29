@@ -496,7 +496,7 @@ mod imp {
     use crate::ir::Module;
     use anyhow::{Context, Result, anyhow, bail};
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+    use std::sync::{Arc, LazyLock, Mutex, mpsc};
     use std::time::Instant;
 
     struct SharedWgpuContext {
@@ -509,9 +509,14 @@ mod imp {
         supports_timestamp_query: bool,
     }
 
-    static SHARED_INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
-    static CONTEXT_CACHE: OnceLock<Mutex<HashMap<String, Arc<SharedWgpuContext>>>> =
-        OnceLock::new();
+    static SHARED_INSTANCE: LazyLock<wgpu::Instance> = LazyLock::new(|| {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        })
+    });
+    static CONTEXT_CACHE: LazyLock<Mutex<HashMap<String, Arc<SharedWgpuContext>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
     // Serialize adapter enumeration, device creation, pipeline compilation, and execution on CPU
     // software adapters (Mesa Lavapipe / LLVM JIT) to avoid concurrent-device/thread crashes.
     // Lock DAG (acyclic):
@@ -557,19 +562,6 @@ mod imp {
         fn drop(&mut self) {
             self.buffer.unmap();
         }
-    }
-
-    fn shared_wgpu_instance() -> &'static wgpu::Instance {
-        SHARED_INSTANCE.get_or_init(|| {
-            wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                ..wgpu::InstanceDescriptor::new_without_display_handle()
-            })
-        })
-    }
-
-    fn context_cache() -> &'static Mutex<HashMap<String, Arc<SharedWgpuContext>>> {
-        CONTEXT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
     fn backend_to_str(backend: wgpu::Backend) -> &'static str {
@@ -657,8 +649,7 @@ mod imp {
     /// Enumerates all live Vulkan `wgpu` adapters on the host.
     pub fn list_wgpu_devices() -> Result<Vec<WgpuDeviceInfo>> {
         let _cpu_guard = CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = shared_wgpu_instance();
-        Ok(enumerate_adapters_with_info(instance)
+        Ok(enumerate_adapters_with_info(&SHARED_INSTANCE)
             .into_iter()
             .map(|(_, info, _)| info)
             .collect())
@@ -668,11 +659,10 @@ mod imp {
         // Hold CONTEXT_CACHE across lookup and device creation (CONTEXT_CACHE -> CPU_ADAPTER_LOCK)
         // so concurrent cold compiles cannot double-initialize the same adapter. Errors are never
         // cached so transient failures remain retryable.
-        let mut cache_guard = context_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache_guard = CONTEXT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let _cpu_guard = CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let instance = shared_wgpu_instance();
-        let mut enumerated = enumerate_adapters_with_info(instance);
+        let mut enumerated = enumerate_adapters_with_info(&SHARED_INSTANCE);
         let infos: Vec<WgpuDeviceInfo> = enumerated.iter().map(|(_, i, _)| i.clone()).collect();
         let selected_idx = select_adapter_index(&infos, options)?;
         let (adapter, mut device_info, cache_key) = enumerated.swap_remove(selected_idx);
@@ -1585,8 +1575,7 @@ mod imp {
     pub fn probe_adapter_info() -> super::WgpuAdapterProbe {
         let probed = std::panic::catch_unwind(|| {
             let _cpu_guard = CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let instance = shared_wgpu_instance();
-            request_best_adapter(instance).map(|adapter| {
+            request_best_adapter(&SHARED_INSTANCE).map(|adapter| {
                 let info = adapter.get_info();
                 let is_software = info.device_type == wgpu::DeviceType::Cpu;
                 super::WgpuAdapterProbe::Available {
