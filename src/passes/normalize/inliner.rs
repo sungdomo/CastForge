@@ -62,7 +62,7 @@ impl Pass for DedupFunctionsPass {
         }
 
         let mut modified_calls = 0usize;
-        for (_, op) in module.ops.iter_mut() {
+        for (_, op) in &mut module.ops {
             if !op.is_op("func", "call") {
                 continue;
             }

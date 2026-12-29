@@ -105,8 +105,7 @@ impl fmt::Display for DType {
                 zero_point,
             } => write!(
                 f,
-                "!quant.uniform<{}:{},{}:{}>",
-                storage_type, expressed_type, scale, zero_point
+                "!quant.uniform<{storage_type}:{expressed_type},{scale}:{zero_point}>"
             ),
         }
     }

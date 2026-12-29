@@ -384,7 +384,7 @@ fn build_memory_plan_from_liveness(
         let name = val
             .ssa_name
             .clone()
-            .unwrap_or_else(|| format!("v_{:?}", val_id));
+            .unwrap_or_else(|| format!("v_{val_id:?}"));
 
         if iv.is_constant {
             let const_bytes = constant_storage_bytes(module, val.def, storage_bytes);
@@ -746,7 +746,7 @@ mod tests {
             let name = val
                 .ssa_name
                 .clone()
-                .unwrap_or_else(|| format!("v_{:?}", val_id));
+                .unwrap_or_else(|| format!("v_{val_id:?}"));
 
             if iv.is_constant {
                 plan.total_constant_bytes += storage_bytes;

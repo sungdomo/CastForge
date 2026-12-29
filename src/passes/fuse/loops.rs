@@ -416,7 +416,7 @@ impl Pass for FuseMegakernelPass {
                 modified += 1;
             }
         }
-        for (_, op) in module.ops.iter_mut() {
+        for (_, op) in &mut module.ops {
             if op.name.dialect == "stablehlo" && op.name.name != "constant" {
                 op.attributes
                     .insert("castforge.megakernel".to_string(), Attribute::Bool(true));

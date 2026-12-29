@@ -1285,7 +1285,7 @@ pub unsafe extern "C" fn castforge_free_tensors(tensors: *mut CastForgeTensor, n
     }
     let slice_ptr = std::ptr::slice_from_raw_parts_mut(tensors, num_tensors);
     let boxed = unsafe { Box::from_raw(slice_ptr) };
-    for tensor in boxed.iter() {
+    for tensor in &boxed {
         if !tensor.data.is_null() && tensor.byte_len > 0 {
             let data_ptr = std::ptr::slice_from_raw_parts_mut(tensor.data, tensor.byte_len);
             unsafe {

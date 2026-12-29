@@ -137,7 +137,7 @@ fn emit_inspection_report(
         if !report.op_histogram.is_empty() {
             let _ = writeln!(out, "\nOperation Histogram:");
             for (op, count) in &report.op_histogram {
-                let _ = writeln!(out, "  {:<36} {:>6}", op, count);
+                let _ = writeln!(out, "  {op:<36} {count:>6}");
             }
         }
         if !report.tensor_store_entries.is_empty() {
