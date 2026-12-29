@@ -145,6 +145,85 @@ fn is_fused_attention_op(op: &crate::ir::Operation) -> bool {
                     .is_some_and(|n| n == "castforge.fused_attention")))
 }
 
+#[derive(Clone, Copy)]
+struct CSimdMknSpec {
+    guard: &'static str,
+    helper: &'static str,
+    lanes: usize,
+}
+
+fn select_c_simd_mkn(simd_isa: SimdIsa, packed: bool, n_cap: usize) -> Option<CSimdMknSpec> {
+    if packed {
+        return None;
+    }
+    match simd_isa {
+        SimdIsa::Avx2 if n_cap >= 8 => Some(CSimdMknSpec {
+            guard: "defined(__AVX2__) && defined(__FMA__)",
+            helper: "castforge_avx2_fmadd_sv8",
+            lanes: 8,
+        }),
+        SimdIsa::Neon if n_cap >= 4 => Some(CSimdMknSpec {
+            guard: "defined(__ARM_NEON)",
+            helper: "castforge_neon_fmadd_sv4",
+            lanes: 4,
+        }),
+        SimdIsa::Avx512 if n_cap >= 16 => Some(CSimdMknSpec {
+            guard: "defined(__AVX512F__)",
+            helper: "castforge_avx512_fmadd_sv16",
+            lanes: 16,
+        }),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_c_simd_mkn_inner(
+    out: &mut String,
+    spec: CSimdMknSpec,
+    (res_name, b): (&str, &str),
+    n: usize,
+    indent: &str,
+    (col_start, vec_end, col_end): (&str, &str, &str),
+    aligned_tile_n: Option<usize>,
+    emit_tail: bool,
+) -> Result<()> {
+    let CSimdMknSpec {
+        guard,
+        helper,
+        lanes,
+    } = spec;
+    writeln!(out, "#if {guard}")?;
+    if let Some(tn) = aligned_tile_n {
+        writeln!(
+            out,
+            "{indent}for (int j = 0; j < {tn}; j += {lanes}) \
+             {helper}(&{res_name}[m * {n} + {col_start} + j], a_s, \
+             &{b}[k * {n} + {col_start} + j]);"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{indent}for (int n = {col_start}; n < {vec_end}; n += {lanes}) \
+             {helper}(&{res_name}[m * {n} + n], a_s, &{b}[k * {n} + n]);"
+        )?;
+        if emit_tail {
+            writeln!(
+                out,
+                "{indent}for (int n = {vec_end}; n < {col_end}; ++n) \
+                 {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
+            )?;
+        }
+    }
+    writeln!(out, "#else")?;
+    writeln!(
+        out,
+        "{indent}for (int n = {col_start}; n < {col_end}; ++n) \
+         {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
+    )?;
+    writeln!(out, "#endif")?;
+    Ok(())
+}
+
 /// Portable C99 Code Generator parameterized by `TargetConfig`.
 pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Result<String> {
     module.verify_strict()?;
@@ -1406,29 +1485,7 @@ fn emit_c_hlo_op(
                         }
                     } else if config.is_tiled() {
                         let (tm, tn, tk) = (config.tile_m, config.tile_n, config.tile_k);
-                        let tile_n_cap = tn.min(n);
-                        let simd_info = if !packed {
-                            match config.simd_isa {
-                                SimdIsa::Avx2 if tile_n_cap >= 8 => Some((
-                                    "defined(__AVX2__) && defined(__FMA__)",
-                                    "castforge_avx2_fmadd_sv8",
-                                    8usize,
-                                )),
-                                SimdIsa::Neon if tile_n_cap >= 4 => Some((
-                                    "defined(__ARM_NEON)",
-                                    "castforge_neon_fmadd_sv4",
-                                    4usize,
-                                )),
-                                SimdIsa::Avx512 if tile_n_cap >= 16 => Some((
-                                    "defined(__AVX512F__)",
-                                    "castforge_avx512_fmadd_sv16",
-                                    16usize,
-                                )),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
+                        let simd_spec = select_c_simd_mkn(config.simd_isa, packed, tn.min(n));
                         if config.double_buffer {
                             writeln!(
                                 out,
@@ -1455,13 +1512,14 @@ fn emit_c_hlo_op(
                                 "            int n_end = (n0 + {tn} < {n}) ? (n0 + {tn}) : {n};"
                             )?;
                         }
-                        if let Some((guard, _, lanes)) = simd_info
-                            && !(n_tile_aligned && tn.is_multiple_of(lanes))
+                        if let Some(spec) = simd_spec
+                            && !(n_tile_aligned && tn.is_multiple_of(spec.lanes))
                         {
-                            writeln!(out, "#if {guard}")?;
+                            writeln!(out, "#if {}", spec.guard)?;
                             writeln!(
                                 out,
-                                "            int n_vec = n0 + ((n_end - n0) / {lanes}) * {lanes};"
+                                "            int n_vec = n0 + ((n_end - n0) / {}) * {};",
+                                spec.lanes, spec.lanes
                             )?;
                             writeln!(out, "#endif")?;
                         }
@@ -1496,36 +1554,19 @@ fn emit_c_hlo_op(
                             out,
                             "                        const float a_s = {a}[m * {k} + k];"
                         )?;
-                        if let Some((guard, helper, lanes)) = simd_info {
-                            writeln!(out, "#if {guard}")?;
-                            if n_tile_aligned && tn.is_multiple_of(lanes) {
-                                writeln!(
-                                    out,
-                                    "                        for (int j = 0; j < {tn}; \
-                                     j += {lanes}) \
-                                     {helper}(&{res_name}[m * {n} + n0 + j], a_s, \
-                                     &{b}[k * {n} + n0 + j]);"
-                                )?;
-                            } else {
-                                writeln!(
-                                    out,
-                                    "                        for (int n = n0; n < n_vec; \
-                                     n += {lanes}) \
-                                     {helper}(&{res_name}[m * {n} + n], a_s, &{b}[k * {n} + n]);"
-                                )?;
-                                writeln!(
-                                    out,
-                                    "                        for (int n = n_vec; n < n_end; ++n) \
-                                     {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
-                                )?;
-                            }
-                            writeln!(out, "#else")?;
-                            writeln!(
+                        if let Some(spec) = simd_spec {
+                            let aligned_tile_n =
+                                (n_tile_aligned && tn.is_multiple_of(spec.lanes)).then_some(tn);
+                            emit_c_simd_mkn_inner(
                                 out,
-                                "                        for (int n = n0; n < n_end; ++n) \
-                                 {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
+                                spec,
+                                (res_name, &b),
+                                n,
+                                "                        ",
+                                ("n0", "n_vec", "n_end"),
+                                aligned_tile_n,
+                                true,
                             )?;
-                            writeln!(out, "#endif")?;
                         } else {
                             writeln!(
                                 out,
@@ -1611,27 +1652,10 @@ fn emit_c_hlo_op(
                         writeln!(out, "        }}")?;
                         writeln!(out, "    }}")?;
                     } else {
-                        if !packed
-                            && let Some((guard, helper, lanes)) = match config.simd_isa {
-                                SimdIsa::Avx2 if n >= 8 => Some((
-                                    "defined(__AVX2__) && defined(__FMA__)",
-                                    "castforge_avx2_fmadd_sv8",
-                                    8usize,
-                                )),
-                                SimdIsa::Neon if n >= 4 => Some((
-                                    "defined(__ARM_NEON)",
-                                    "castforge_neon_fmadd_sv4",
-                                    4usize,
-                                )),
-                                SimdIsa::Avx512 if n >= 16 => Some((
-                                    "defined(__AVX512F__)",
-                                    "castforge_avx512_fmadd_sv16",
-                                    16usize,
-                                )),
-                                _ => None,
-                            }
-                        {
-                            let n_vec = (n / lanes) * lanes;
+                        if let Some(spec) = select_c_simd_mkn(config.simd_isa, packed, n) {
+                            let n_vec = (n / spec.lanes) * spec.lanes;
+                            let n_vec_s = n_vec.to_string();
+                            let n_s = n.to_string();
                             write_omp_parallel_for(out, config, false)?;
                             writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                             writeln!(
@@ -1641,26 +1665,16 @@ fn emit_c_hlo_op(
                             )?;
                             writeln!(out, "        for (int k = 0; k < {k}; ++k) {{")?;
                             writeln!(out, "            const float a_s = {a}[m * {k} + k];")?;
-                            writeln!(out, "#if {guard}")?;
-                            writeln!(
+                            emit_c_simd_mkn_inner(
                                 out,
-                                "            for (int n = 0; n < {n_vec}; n += {lanes}) \
-                             {helper}(&{res_name}[m * {n} + n], a_s, &{b}[k * {n} + n]);"
+                                spec,
+                                (res_name, &b),
+                                n,
+                                "            ",
+                                ("0", &n_vec_s, &n_s),
+                                None,
+                                n_vec < n,
                             )?;
-                            if n_vec < n {
-                                writeln!(
-                                    out,
-                                    "            for (int n = {n_vec}; n < {n}; ++n) \
-                                 {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
-                                )?;
-                            }
-                            writeln!(out, "#else")?;
-                            writeln!(
-                                out,
-                                "            for (int n = 0; n < {n}; ++n) \
-                             {res_name}[m * {n} + n] += a_s * {b}[k * {n} + n];"
-                            )?;
-                            writeln!(out, "#endif")?;
                             writeln!(out, "        }}")?;
                             writeln!(out, "    }}")?;
                         } else {
