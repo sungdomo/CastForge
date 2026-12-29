@@ -9,15 +9,20 @@ pub mod doctor;
 pub mod inspect;
 mod io;
 
-pub use args::{BytecodeEmitArgs, Cli, Commands, MlirPrintArgs, ResourceEmitArgs, SplitInputArgs};
+pub use args::{
+    BytecodeEmitArgs, Cli, Commands, MlirPrintArgs, ResourceEmitArgs, SplitInputArgs,
+    VerifyDiagnosticsArg,
+};
 pub use chain::{
     LoadWeightsTranslator, build_translator_chain, build_translator_chain_with_input,
     build_translator_chain_with_weights,
 };
 pub use commands::run;
 pub(crate) use diagnostics::{
-    load_mlir_module, parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset,
-    split_input_chunks,
+    InputChunk, ObservedDiagnostic, diagnostic_from_parse_error, diagnostics_from_anyhow_error,
+    diagnostics_from_shape_errors, diagnostics_from_verify_error, load_mlir_module,
+    parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset, source_label,
+    split_input_chunks, verify_chunk_diagnostics,
 };
 pub use doctor::{
     CompiledFeatures, DoctorCheck, DoctorOptions, DoctorReport, DoctorStatus, DoctorSummary,

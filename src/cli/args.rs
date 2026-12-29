@@ -125,6 +125,16 @@ pub struct ResourceEmitArgs {
     pub max_inline_resource_bytes: usize,
 }
 
+/// Mode for `--verify-diagnostics` inline expectation verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum VerifyDiagnosticsArg {
+    /// Fail on any unexpected diagnostic or unproduced expectation (default).
+    All,
+    /// Only fail on unproduced expectations; ignore unexpected diagnostics.
+    #[value(name = "only-expected")]
+    OnlyExpected,
+}
+
 /// Shared CLI options for splitting multi-module MLIR inputs and outputs.
 #[derive(Debug, Clone, Args)]
 pub struct SplitInputArgs {
@@ -393,6 +403,17 @@ pub enum Commands {
         )]
         input_files: Vec<PathBuf>,
 
+        /// Verify emitted diagnostics against inline `expected-*` comments
+        /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
+        #[arg(
+            long = "verify-diagnostics",
+            value_enum,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "all"
+        )]
+        verify_diagnostics: Option<VerifyDiagnosticsArg>,
+
         #[command(flatten)]
         split_input: SplitInputArgs,
     },
@@ -496,6 +517,17 @@ pub enum Commands {
         /// Verify StableHLO shape & type inference rules in addition to SSA dominance
         #[arg(long = "verify-shapes")]
         verify_shapes: bool,
+
+        /// Verify emitted diagnostics against inline `expected-*` comments
+        /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
+        #[arg(
+            long = "verify-diagnostics",
+            value_enum,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "all"
+        )]
+        verify_diagnostics: Option<VerifyDiagnosticsArg>,
 
         #[command(flatten)]
         split_input: SplitInputArgs,

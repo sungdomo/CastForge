@@ -10,8 +10,10 @@ use crate::cli::chain::{
 use crate::cli::doctor::{DoctorOptions, run_doctor};
 use crate::cli::inspect::{run_inspect, run_list_targets};
 use crate::cli::{
-    load_any_module, load_mlir_module, parse_mlir_bytes_with_diagnostics,
-    parse_mlir_with_diagnostics_at_offset, read_input_bytes, split_input_chunks,
+    InputChunk, ObservedDiagnostic, diagnostic_from_parse_error, diagnostics_from_anyhow_error,
+    diagnostics_from_shape_errors, diagnostics_from_verify_error, load_any_module,
+    load_mlir_module, parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset,
+    read_input_bytes, source_label, split_input_chunks, verify_chunk_diagnostics,
 };
 use crate::codegen::config::target_catalog;
 use crate::codegen::{
@@ -39,8 +41,8 @@ use crate::ir::{
     export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
     import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
     is_mlir_bytecode, load_npy_f32_file, load_safetensors_f32_file, parse_mlir_bytecode,
-    print_mlir, print_mlir_with_report, verify_module_stablehlo_shapes,
-    write_mlir_bytecode_with_report,
+    parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
+    verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
 use crate::passes::{
     ComposeFunctionsPass, CrashReplayContext, CrashReproducerArtifact,
@@ -110,6 +112,7 @@ pub fn run() -> Result<()> {
             rtol,
             inputs: raw_inputs,
             input_files,
+            verify_diagnostics,
             split_input:
                 SplitInputArgs {
                     split_input_file,
@@ -125,6 +128,23 @@ pub fn run() -> Result<()> {
                 generic,
                 split_input_file.is_some(),
             )?;
+            if verify_diagnostics.is_some() {
+                if emit_bytecode {
+                    anyhow::bail!("--emit-bytecode is not supported with --verify-diagnostics");
+                }
+                if output.is_some() {
+                    anyhow::bail!("-o/--output is not supported with --verify-diagnostics");
+                }
+                if save_weights.is_some() {
+                    anyhow::bail!("--save-weights is not supported with --verify-diagnostics");
+                }
+                if verify_numerics {
+                    anyhow::bail!("--verify-numerics is not supported with --verify-diagnostics");
+                }
+                if bisect {
+                    anyhow::bail!("--bisect is not supported with --verify-diagnostics");
+                }
+            }
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
             if raw_inputs.is_some() && !input_files.is_empty() {
                 anyhow::bail!(
@@ -133,20 +153,27 @@ pub fn run() -> Result<()> {
             }
             let registry = PassRegistry::with_builtin_passes();
             let raw_bytes = read_input_bytes(input.as_ref())?;
-            let split_src: Option<String> = if split_input_file.is_some() {
-                if is_mlir_bytecode(&raw_bytes) {
-                    anyhow::bail!(
-                        "--split-input-file is not supported for binary MLIR bytecode (.mlirbc) \
-                         inputs"
-                    );
-                }
-                let text = String::from_utf8(raw_bytes.clone()).map_err(|err| {
-                    anyhow::anyhow!("Failed to read input as UTF-8 MLIR text: {err}")
-                })?;
-                Some(text)
-            } else {
-                None
-            };
+            if verify_diagnostics.is_some() && is_mlir_bytecode(&raw_bytes) {
+                anyhow::bail!(
+                    "--verify-diagnostics is not supported for binary MLIR bytecode (.mlirbc) \
+                     inputs"
+                );
+            }
+            let split_src: Option<String> =
+                if split_input_file.is_some() || verify_diagnostics.is_some() {
+                    if split_input_file.is_some() && is_mlir_bytecode(&raw_bytes) {
+                        anyhow::bail!(
+                            "--split-input-file is not supported for binary MLIR bytecode \
+                             (.mlirbc) inputs"
+                        );
+                    }
+                    let text = String::from_utf8(raw_bytes.clone()).map_err(|err| {
+                        anyhow::anyhow!("Failed to read input as UTF-8 MLIR text: {err}")
+                    })?;
+                    Some(text)
+                } else {
+                    None
+                };
             let split_chunks = match (split_input_file.as_deref(), split_src.as_deref()) {
                 (Some(marker), Some(src)) => {
                     let chunks = split_input_chunks(src, marker)?;
@@ -303,23 +330,26 @@ pub fn run() -> Result<()> {
                     Vec::new()
                 },
             };
-            let crash_repro_slot = crash_reproducer.as_ref().map(|_| {
-                let slot = Arc::new(Mutex::new(None));
-                let mode = if local_reproducer {
-                    CrashReproducerMode::Local
-                } else {
-                    CrashReproducerMode::Global
-                };
-                pm.add_instrumentation(
-                    CrashReproducerInstrumentation::new(
-                        mode,
-                        pm.step_configs().to_vec(),
-                        Arc::clone(&slot),
-                    )
-                    .with_replay_context(crash_replay_context.clone()),
-                );
-                slot
-            });
+            let crash_repro_slot = crash_reproducer
+                .as_ref()
+                .filter(|_| verify_diagnostics.is_none())
+                .map(|_| {
+                    let slot = Arc::new(Mutex::new(None));
+                    let mode = if local_reproducer {
+                        CrashReproducerMode::Local
+                    } else {
+                        CrashReproducerMode::Global
+                    };
+                    pm.add_instrumentation(
+                        CrashReproducerInstrumentation::new(
+                            mode,
+                            pm.step_configs().to_vec(),
+                            Arc::clone(&slot),
+                        )
+                        .with_replay_context(crash_replay_context.clone()),
+                    );
+                    slot
+                });
 
             let telemetry_records = (pass_timing || telemetry_json.is_some()).then(|| {
                 let records = Arc::new(Mutex::new(Vec::new()));
@@ -346,7 +376,35 @@ pub fn run() -> Result<()> {
                 crash_replay_context: &crash_replay_context,
             };
 
-            let exec_result: Result<OptOutput> = (|| -> Result<OptOutput> {
+            let exec_result: Result<Option<OptOutput>> = (|| -> Result<Option<OptOutput>> {
+                if let Some(diag_mode) = verify_diagnostics {
+                    let label = source_label(input.as_ref());
+                    let chunks: Vec<InputChunk<'_>> = match split_chunks {
+                        Some(chunks) => chunks,
+                        None => vec![InputChunk {
+                            text: split_src.as_deref().unwrap_or(""),
+                            line_offset: 0,
+                        }],
+                    };
+                    let mut all_failures = Vec::new();
+                    for chunk in chunks {
+                        let observed = collect_opt_chunk_diagnostics(
+                            chunk,
+                            &label,
+                            &mut pm,
+                            weights.as_ref(),
+                            verify_shapes,
+                            show_stats,
+                        );
+                        all_failures.extend(verify_chunk_diagnostics(
+                            chunk, &label, diag_mode, &observed,
+                        ));
+                    }
+                    if !all_failures.is_empty() {
+                        anyhow::bail!("{}", all_failures.join("\n"));
+                    }
+                    return Ok(None);
+                }
                 if let Some(chunks) = split_chunks {
                     let mut formatted_chunks = Vec::with_capacity(chunks.len());
                     for chunk in chunks {
@@ -365,12 +423,12 @@ pub fn run() -> Result<()> {
                         }
                     }
                     let out_marker = output_split_marker.as_deref().unwrap_or("// -----");
-                    Ok(OptOutput::Text(
+                    Ok(Some(OptOutput::Text(
                         formatted_chunks.join(&format!("{out_marker}\n")),
-                    ))
+                    )))
                 } else {
                     let mut module = parse_mlir_bytes_with_diagnostics(&raw_bytes, input.as_ref())?;
-                    execute_opt_module(&registry, &mut pm, &mut module, &opt_cfg)
+                    execute_opt_module(&registry, &mut pm, &mut module, &opt_cfg).map(Some)
                 }
             })();
 
@@ -443,8 +501,9 @@ pub fn run() -> Result<()> {
             };
 
             match output_payload {
-                OptOutput::Text(text) => write_text_output(output.as_ref(), &text)?,
-                OptOutput::Bytes(bytes) => write_bytecode_output(output.as_ref(), &bytes)?,
+                Some(OptOutput::Text(text)) => write_text_output(output.as_ref(), &text)?,
+                Some(OptOutput::Bytes(bytes)) => write_bytecode_output(output.as_ref(), &bytes)?,
+                None => {}
             }
         }
 
@@ -654,6 +713,7 @@ pub fn run() -> Result<()> {
                         },
                 },
             verify_shapes,
+            verify_diagnostics,
             split_input:
                 SplitInputArgs {
                     split_input_file,
@@ -668,7 +728,45 @@ pub fn run() -> Result<()> {
                 generic,
                 split_input_file.is_some(),
             )?;
+            if verify_diagnostics.is_some() {
+                if emit_bytecode {
+                    anyhow::bail!("--emit-bytecode is not supported with --verify-diagnostics");
+                }
+                if output.is_some() {
+                    anyhow::bail!("-o/--output is not supported with --verify-diagnostics");
+                }
+            }
             let raw_bytes = read_input_bytes(input.as_ref())?;
+            if let Some(diag_mode) = verify_diagnostics {
+                if is_mlir_bytecode(&raw_bytes) {
+                    anyhow::bail!(
+                        "--verify-diagnostics is not supported for binary MLIR bytecode (.mlirbc) \
+                         inputs"
+                    );
+                }
+                let src = String::from_utf8(raw_bytes).map_err(|err| {
+                    anyhow::anyhow!("Failed to read input as UTF-8 MLIR text: {err}")
+                })?;
+                let label = source_label(input.as_ref());
+                let chunks = match split_input_file.as_deref() {
+                    Some(marker) => split_input_chunks(&src, marker)?,
+                    None => vec![InputChunk {
+                        text: &src,
+                        line_offset: 0,
+                    }],
+                };
+                let mut all_failures = Vec::new();
+                for chunk in chunks {
+                    let observed = collect_parse_chunk_diagnostics(chunk, &label, verify_shapes);
+                    all_failures.extend(verify_chunk_diagnostics(
+                        chunk, &label, diag_mode, &observed,
+                    ));
+                }
+                if !all_failures.is_empty() {
+                    anyhow::bail!("{}", all_failures.join("\n"));
+                }
+                return Ok(());
+            }
             let print_opts = PrintOptions {
                 generic_form: generic,
                 print_locations: locations,
@@ -4508,6 +4606,64 @@ fn output_path_is_mlirbc(output: Option<&PathBuf>) -> bool {
             .to_ascii_lowercase()
             .ends_with(".mlirbc")
     })
+}
+
+fn collect_parse_chunk_diagnostics(
+    chunk: InputChunk<'_>,
+    file_label: &str,
+    verify_shapes: bool,
+) -> Vec<ObservedDiagnostic> {
+    let mut observed = Vec::new();
+    match parse_mlir_with_source_locations(chunk.text, file_label, chunk.line_offset) {
+        Err(parse_err) => observed.push(diagnostic_from_parse_error(&parse_err)),
+        Ok(module) => match module.verify() {
+            Err(verify_err) => observed.extend(diagnostics_from_verify_error(&verify_err)),
+            Ok(()) => {
+                if verify_shapes {
+                    let shape_errs = verify_module_stablehlo_shapes(&module);
+                    observed.extend(diagnostics_from_shape_errors(&shape_errs));
+                }
+            }
+        },
+    }
+    observed
+}
+
+fn collect_opt_chunk_diagnostics(
+    chunk: InputChunk<'_>,
+    file_label: &str,
+    pm: &mut PassManager,
+    weights: Option<&PathBuf>,
+    verify_shapes: bool,
+    show_stats: bool,
+) -> Vec<ObservedDiagnostic> {
+    let mut observed = Vec::new();
+    let mut module =
+        match parse_mlir_with_source_locations(chunk.text, file_label, chunk.line_offset) {
+            Ok(module) => module,
+            Err(parse_err) => {
+                observed.push(diagnostic_from_parse_error(&parse_err));
+                return observed;
+            }
+        };
+    if let Err(err) = load_optional_weights(&mut module, weights, show_stats) {
+        observed.extend(diagnostics_from_anyhow_error(&err));
+        return observed;
+    }
+    if let Err(err) = pm.run(&mut module) {
+        observed.extend(diagnostics_from_anyhow_error(&err));
+        return observed;
+    }
+    if verify_shapes {
+        match module.verify() {
+            Err(verify_err) => observed.extend(diagnostics_from_verify_error(&verify_err)),
+            Ok(()) => {
+                let shape_errs = verify_module_stablehlo_shapes(&module);
+                observed.extend(diagnostics_from_shape_errors(&shape_errs));
+            }
+        }
+    }
+    observed
 }
 
 fn validate_emit_bytecode_flags(
