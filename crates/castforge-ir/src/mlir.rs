@@ -52,6 +52,23 @@ impl DType {
         }
     }
 
+    /// Returns the element storage byte width used by dense tensor encodings.
+    pub(crate) const fn storage_byte_width(&self) -> usize {
+        match self {
+            DType::I1
+            | DType::I4
+            | DType::U4
+            | DType::I8
+            | DType::U8
+            | DType::F8E4M3FN
+            | DType::F8E5M2
+            | DType::QuantUniform { .. } => 1,
+            DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
+            DType::I32 | DType::U32 | DType::F32 => 4,
+            DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
+        }
+    }
+
     pub fn is_float(&self) -> bool {
         matches!(
             self,
@@ -172,20 +189,7 @@ impl TensorType {
     /// Returns the checked byte footprint of this static tensor, or `None` if dynamic/overflowing.
     pub fn checked_byte_len(&self) -> Option<usize> {
         let elems = usize::try_from(self.num_elements()?).ok()?;
-        let elem_bytes = match &self.dtype {
-            DType::I1
-            | DType::I4
-            | DType::U4
-            | DType::I8
-            | DType::U8
-            | DType::F8E4M3FN
-            | DType::F8E5M2 => 1,
-            DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
-            DType::I32 | DType::U32 | DType::F32 => 4,
-            DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
-            DType::QuantUniform { .. } => 1,
-        };
-        elems.checked_mul(elem_bytes)
+        elems.checked_mul(self.dtype.storage_byte_width())
     }
 }
 
@@ -6352,5 +6356,61 @@ module @rewriter_test {
             vec![op_a, mid_pre, mid1, mid_post, op_ret]
         );
         m.verify().expect("nested rewrite module must verify");
+    }
+
+    #[test]
+    fn test_dtype_storage_byte_width_all_variants() {
+        let cases: &[(DType, usize)] = &[
+            (DType::I1, 1),
+            (DType::I4, 1),
+            (DType::U4, 1),
+            (DType::I8, 1),
+            (DType::U8, 1),
+            (DType::F8E4M3FN, 1),
+            (DType::F8E5M2, 1),
+            (
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I8),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.5".to_string(),
+                    zero_point: 0,
+                },
+                1,
+            ),
+            (
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I16),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.5".to_string(),
+                    zero_point: 0,
+                },
+                1,
+            ),
+            (DType::I16, 2),
+            (DType::U16, 2),
+            (DType::F16, 2),
+            (DType::BF16, 2),
+            (DType::I32, 4),
+            (DType::U32, 4),
+            (DType::F32, 4),
+            (DType::I64, 8),
+            (DType::U64, 8),
+            (DType::F64, 8),
+            (DType::Index, 8),
+        ];
+
+        for (dtype, expected) in cases {
+            assert_eq!(
+                dtype.storage_byte_width(),
+                *expected,
+                "unexpected storage_byte_width for {dtype}"
+            );
+        }
+
+        // Verify const evaluation works for non-heap variants.
+        const F32_BYTES: usize = DType::F32.storage_byte_width();
+        const F8_BYTES: usize = DType::F8E4M3FN.storage_byte_width();
+        assert_eq!(F32_BYTES, 4);
+        assert_eq!(F8_BYTES, 1);
     }
 }

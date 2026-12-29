@@ -313,10 +313,12 @@ impl<'a> OnnxRawData<'a> {
         match self {
             Self::Owned(bytes) => bytes.len(),
             Self::BorrowedBytes(bytes) => bytes.len(),
-            Self::BorrowedF32 { vals, dtype } => vals.len().saturating_mul(dtype_byte_width(dtype)),
+            Self::BorrowedF32 { vals, dtype } => {
+                vals.len().saturating_mul(dtype.storage_byte_width())
+            }
             Self::SplatF32 {
                 num_elems, dtype, ..
-            } => num_elems.saturating_mul(dtype_byte_width(dtype)),
+            } => num_elems.saturating_mul(dtype.storage_byte_width()),
         }
     }
 
@@ -1073,22 +1075,6 @@ pub(crate) fn onnx_dtype_to_ir(code: i32) -> Result<DType> {
     }
 }
 
-pub(crate) fn dtype_byte_width(dtype: &DType) -> usize {
-    match dtype {
-        DType::I1
-        | DType::I4
-        | DType::U4
-        | DType::I8
-        | DType::U8
-        | DType::F8E4M3FN
-        | DType::F8E5M2 => 1,
-        DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
-        DType::I32 | DType::U32 | DType::F32 => 4,
-        DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
-        DType::QuantUniform { .. } => 1,
-    }
-}
-
 /// Validates static ONNX dimensions against `TensorType::MAX_TENSOR_RANK` and
 /// `TensorType::max_tensor_elements()`, returning the exact element count (returning `1` for 0-D
 /// scalar tensors and `0` if any dim is `0`).
@@ -1156,7 +1142,7 @@ pub(crate) fn decode_tensor_entry_with_base_dir(
         onnx_dtype_to_ir(tensor.data_type).map_err(|e| anyhow!("ONNX tensor `{label}`: {e}"))?;
     let num_elems = validate_static_dims(&tensor.dims, &format!("tensor `{label}`"))?;
     let is_4bit = matches!(tensor.data_type, 21 | 22);
-    let elem_bytes = dtype_byte_width(&dtype);
+    let elem_bytes = dtype.storage_byte_width();
     let expected_bytes = if is_4bit {
         num_elems.div_ceil(2)
     } else {
@@ -3229,7 +3215,7 @@ mod tests {
 
         let mut initializers: Vec<OnnxTensorProto<'_>> = Vec::new();
         for (idx, dtype) in all_dtypes.iter().enumerate() {
-            let width = dtype_byte_width(dtype);
+            let width = dtype.storage_byte_width();
             let raw: Vec<u8> = (0..(width * 2)).map(|b| ((idx + b) & 0xff) as u8).collect();
             initializers.push(OnnxTensorProto {
                 name: format!("owned_{dtype}"),

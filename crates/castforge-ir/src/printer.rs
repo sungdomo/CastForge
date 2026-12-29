@@ -873,16 +873,11 @@ fn serialized_resource_byte_len(entry: &TensorEntry) -> Option<usize> {
             if count > MAX_INLINE_DENSE_ELEMENTS {
                 return None;
             }
+            // Keep 4-byte accounting for FP8 splats to match the 4-byte `val.to_le_bytes()`
+            // fallback in `write_entry_hex_payload` (`TensorBacking::SplatF32`).
             let elem_bytes = match entry.ty.dtype {
-                DType::I1
-                | DType::I4
-                | DType::U4
-                | DType::I8
-                | DType::U8
-                | DType::QuantUniform { .. } => 1,
-                DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 2,
-                DType::F64 | DType::I64 | DType::U64 | DType::Index => 8,
-                _ => 4,
+                DType::F8E4M3FN | DType::F8E5M2 => 4,
+                _ => entry.ty.dtype.storage_byte_width(),
             };
             count.checked_mul(elem_bytes)
         }
@@ -1467,6 +1462,29 @@ mod tests {
                 entry.backing,
                 TensorBacking::InMemory(expected),
                 "round-trip byte mismatch for `{name}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_serialized_resource_byte_len_fp8_splat_matches_hex_output() {
+        for dtype in [DType::F8E4M3FN, DType::F8E5M2] {
+            let entry = TensorEntry {
+                name: format!("w_splat_{dtype}"),
+                ty: TensorType::static_shape(&[3], dtype.clone()),
+                backing: TensorBacking::SplatF32(1.5),
+            };
+            assert_eq!(
+                serialized_resource_byte_len(&entry),
+                Some(12),
+                "FP8 SplatF32 resource length should match 4-byte hex fallback for {dtype}"
+            );
+            let mut hex = String::new();
+            write_entry_hex_payload(&mut hex, &entry);
+            assert_eq!(
+                hex.len(),
+                12 * 2,
+                "emitted hex length should match serialized_resource_byte_len for {dtype}"
             );
         }
     }

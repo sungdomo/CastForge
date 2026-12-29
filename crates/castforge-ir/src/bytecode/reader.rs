@@ -3036,19 +3036,7 @@ fn decode_dense_elements_blob(
     if num_elems == 0 {
         return Ok("[]".to_string());
     }
-    let elem_bytes = match ty.dtype {
-        DType::I1
-        | DType::I4
-        | DType::U4
-        | DType::I8
-        | DType::U8
-        | DType::F8E4M3FN
-        | DType::F8E5M2 => 1,
-        DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
-        DType::I32 | DType::U32 | DType::F32 => 4,
-        DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
-        DType::QuantUniform { .. } => 1,
-    };
+    let elem_bytes = ty.dtype.storage_byte_width();
 
     // Splat detection: MLIR encodes splats as a single element in `blob`.
     if blob.len() == elem_bytes {
