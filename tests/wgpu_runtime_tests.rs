@@ -255,7 +255,7 @@ fn test_wgsl_execution_without_feature_returns_actionable_error() {
 mod gpu_tests {
     use super::*;
     use castforge::codegen::{
-        AutotuneCandidateStatus, JitBenchmarkOptions, WgpuExecutor,
+        AutotuneCandidateStatus, JitBenchmarkOptions, WgpuExecutor, benchmark_wgsl_module,
         compare_output_tensors_with_tol, evaluate_function, generate_synthetic_inputs,
         jit_execute_and_benchmark_with_options,
     };
@@ -801,5 +801,137 @@ module @wgpu_fast_hex_const {
         }
 
         unsafe { castforge_session_destroy(sess) };
+    }
+
+    #[test]
+    fn test_wgpu_repeated_execute_and_benchmark_exact_outputs() {
+        let add_mod = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse add MLIR");
+        let add_exec = WgpuExecutor::compile(&add_mod, &TargetConfig::default(), Some("forward"))
+            .expect("compile add");
+
+        let f32_cases = [
+            (
+                vec![1.0, 2.0, 3.0, 4.0, -1.5, 0.25, 10.0, 0.0],
+                vec![0.5, -2.0, 1.0, 2.0, 1.5, 0.75, -3.0, 42.0],
+            ),
+            (
+                vec![-8.0, 7.5, -6.25, 5.0, -4.0, 3.125, -2.0, 1.0],
+                vec![8.0, -7.5, 6.25, -5.0, 4.0, -3.125, 2.0, -1.0],
+            ),
+            (
+                vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+                vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0],
+            ),
+        ];
+
+        for (a, b) in &f32_cases {
+            let got = add_exec
+                .execute(&[a.clone(), b.clone()])
+                .expect("repeated execute f32");
+            let expected =
+                evaluate_function(&add_mod, add_mod.functions()[0], &[a.clone(), b.clone()])
+                    .expect("CPU eval");
+            let rep =
+                compare_output_tensors_with_tol(&expected, &[got], 1e-5, 1e-5).expect("cmp f32");
+            assert!(rep.passed, "{}", rep.format_failure());
+        }
+
+        // Verify error paths leave the executor and reusable staging buffer healthy.
+        let wrong_count = add_exec
+            .execute(&[vec![1.0; 8]])
+            .expect_err("wrong input count should fail");
+        assert!(wrong_count.to_string().contains("expects 2 input"));
+        let wrong_len = add_exec
+            .execute(&[vec![1.0; 4], vec![2.0; 8]])
+            .expect_err("wrong element count should fail");
+        assert!(wrong_len.to_string().contains("element count mismatch"));
+
+        let post_err_out = add_exec
+            .execute(&[f32_cases[0].0.clone(), f32_cases[0].1.clone()])
+            .expect("execute after error should succeed");
+        let post_err_expected = evaluate_function(
+            &add_mod,
+            add_mod.functions()[0],
+            &[f32_cases[0].0.clone(), f32_cases[0].1.clone()],
+        )
+        .expect("CPU eval");
+        let post_err_rep =
+            compare_output_tensors_with_tol(&post_err_expected, &[post_err_out], 1e-5, 1e-5)
+                .expect("cmp post-error");
+        assert!(post_err_rep.passed, "{}", post_err_rep.format_failure());
+
+        // Repeated I32 executions reuse scratch and staging buffers.
+        let i32_mod = parse_mlir(I32_ADD_MLIR).expect("parse i32 MLIR");
+        let i32_exec = WgpuExecutor::compile(&i32_mod, &TargetConfig::default(), Some("forward"))
+            .expect("compile i32");
+        let i32_cases = [
+            (
+                vec![1.0, -5.0, 10.0, 100.0],
+                vec![2.0, 8.0, -3.0, 23.0],
+                vec![3.0, 3.0, 7.0, 123.0],
+            ),
+            (
+                vec![-10.0, 0.0, 42.0, -7.0],
+                vec![10.0, 99.0, -2.0, -3.0],
+                vec![0.0, 99.0, 40.0, -10.0],
+            ),
+        ];
+        for (a, b, expected) in &i32_cases {
+            let got = i32_exec
+                .execute(&[a.clone(), b.clone()])
+                .expect("repeated execute i32");
+            assert_eq!(&got, expected);
+        }
+
+        // Direct benchmark_wgsl_module check on multi-stage arena kernel.
+        let arena_mod = parse_mlir(MULTI_STAGE_ARENA_MLIR).expect("parse arena MLIR");
+        let synth = generate_synthetic_inputs(&arena_mod, Some(arena_mod.functions()[0]))
+            .expect("synthetic inputs");
+        let arena_expected =
+            evaluate_function(&arena_mod, arena_mod.functions()[0], &synth).expect("CPU eval");
+
+        let (rep_samples, bench_out) = benchmark_wgsl_module(
+            &arena_mod,
+            &TargetConfig::default(),
+            Some("forward"),
+            &synth,
+            2,
+            4,
+            2,
+            0.0,
+        )
+        .expect("benchmark_wgsl_module should succeed");
+        assert_eq!(rep_samples.len(), 2);
+        for samples in &rep_samples {
+            assert_eq!(samples.len(), 4);
+            assert!(samples.iter().all(|&ns| ns > 0.0));
+        }
+        let bench_rep = compare_output_tensors_with_tol(&arena_expected, &[bench_out], 1e-4, 1e-4)
+            .expect("cmp benchmark output");
+        assert!(bench_rep.passed, "{}", bench_rep.format_failure());
+
+        // Also verify warmup = 0 still returns exact output.
+        let (zero_warmup_samples, zero_warmup_out) = benchmark_wgsl_module(
+            &add_mod,
+            &TargetConfig::default(),
+            Some("forward"),
+            &[f32_cases[2].0.clone(), f32_cases[2].1.clone()],
+            0,
+            2,
+            1,
+            0.0,
+        )
+        .expect("benchmark_wgsl_module with warmup=0 should succeed");
+        assert_eq!(zero_warmup_samples.len(), 1);
+        assert_eq!(zero_warmup_samples[0].len(), 2);
+        let add_expected = evaluate_function(
+            &add_mod,
+            add_mod.functions()[0],
+            &[f32_cases[2].0.clone(), f32_cases[2].1.clone()],
+        )
+        .expect("CPU eval");
+        let zw_rep = compare_output_tensors_with_tol(&add_expected, &[zero_warmup_out], 1e-5, 1e-5)
+            .expect("cmp zero-warmup output");
+        assert!(zw_rep.passed, "{}", zw_rep.format_failure());
     }
 }
