@@ -2,13 +2,14 @@
 //! (`CastForgeTensor`, `CastForgeDType`).
 
 use super::{
-    WeightLoadMode, init_out_ptr, prepare_mlir_module, read_optional_c_str, read_required_c_str,
-    resolve_target_config, resolve_target_func, run_ffi_checked, write_c_string,
+    WeightLoadMode, init_out_ptr, prepare_mlir_module, prepare_module_from_bytes,
+    prepare_module_from_file, read_optional_c_str, read_required_c_str, resolve_target_config,
+    resolve_target_func, run_ffi_checked, write_c_string,
 };
 use crate::codegen::{
-    ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, compile_shared_lib_cached,
-    create_secure_temp_dir, current_host_triple, evaluate_function, sanitize_ident,
-    sidecar_path_for_lib,
+    ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, TargetConfig,
+    compile_shared_lib_cached, create_secure_temp_dir, current_host_triple, evaluate_function,
+    sanitize_ident, sidecar_path_for_lib,
 };
 use crate::ir::{DType, Dim, Module, OpId, Type};
 use serde::Serialize;
@@ -809,6 +810,101 @@ pub unsafe extern "C" fn castforge_session_create(
     )
 }
 
+/// Creates a reusable inference session directly from a model file or directory (`mlir`,
+/// `mlirbc`, `onnx`, `onnx-json`, `gguf`, `safetensors`, or `hf_config`), optionally loading
+/// extra `.safetensors` weights (`weights_path`), optionally applying `pipeline_spec`, and
+/// optionally compiling a native shared library when `config_json` requests
+/// `"execution_mode": "compiled"`.
+///
+/// # Safety
+///
+/// - `input_path` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `format`, `func_name`, `pipeline_spec`, `weights_path`, and `config_json` may be null or
+///   valid UTF-8 C strings.
+/// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn castforge_session_create_from_file(
+    input_path: *const c_char,
+    format: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_session);
+        init_out_ptr(out_error);
+    }
+    run_ffi_checked(
+        "castforge_session_create_from_file",
+        &[out_session.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe {
+            session_create_from_file_inner(
+                input_path,
+                format,
+                func_name,
+                pipeline_spec,
+                weights_path,
+                config_json,
+                out_session,
+            )
+        },
+    )
+}
+
+/// Creates a reusable inference session directly from an in-memory serialized model byte buffer,
+/// auto-detecting the format when `format` is null or empty (`ML\xefR` bytecode, `GGUF`,
+/// SafeTensors, UTF-8 MLIR text, ONNX-JSON / HF config JSON, or binary ONNX protobuf).
+///
+/// # Safety
+///
+/// - `data` must be a valid non-null pointer to at least `data_len` readable bytes
+///   (`data_len > 0`).
+/// - `format`, `func_name`, `pipeline_spec`, `weights_path`, and `config_json` may be null or
+///   valid UTF-8 C strings.
+/// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn castforge_session_create_from_bytes(
+    data: *const u8,
+    data_len: usize,
+    format: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_session);
+        init_out_ptr(out_error);
+    }
+    run_ffi_checked(
+        "castforge_session_create_from_bytes",
+        &[out_session.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe {
+            session_create_from_bytes_inner(
+                data,
+                data_len,
+                format,
+                func_name,
+                pipeline_spec,
+                weights_path,
+                config_json,
+                out_session,
+            )
+        },
+    )
+}
+
 /// Creates a compiled inference session directly from a precompiled native shared library
 /// (`lib_path`) and its companion JSON metadata sidecar (`metadata_path`, or
 /// `<lib_path>.castforge.json` when null or empty), without parsing MLIR or invoking a compiler.
@@ -948,35 +1044,14 @@ pub unsafe extern "C" fn castforge_free_tensors(tensors: *mut CastForgeTensor, n
     drop(boxed);
 }
 
-unsafe fn session_create_inner(
-    input_mlir: *const c_char,
-    func_name: *const c_char,
-    pipeline_spec: *const c_char,
-    weights_path: *const c_char,
-    config_json: *const c_char,
+unsafe fn build_session_from_module(
+    module: Module,
+    fn_opt: Option<&str>,
+    execution_mode: ExecutionMode,
+    target_cfg: TargetConfig,
+    cache_dir: Option<PathBuf>,
     out_session: *mut *mut CastForgeSession,
 ) -> Result<(), String> {
-    if input_mlir.is_null() || out_session.is_null() {
-        return Err("Null pointer passed to castforge_session_create".to_string());
-    }
-    let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
-    let fn_opt = unsafe { read_optional_c_str(func_name, "func_name") }?
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
-        .unwrap_or("")
-        .trim();
-    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let cfg_str = unsafe { read_optional_c_str(config_json, "config_json") }?
-        .unwrap_or("")
-        .trim();
-
-    let (execution_mode, target_cfg, cache_dir) = parse_session_config(cfg_str)?;
-
-    let module = prepare_mlir_module(src, weights, spec, WeightLoadMode::EagerSingleFile)?;
-
     let (fn_id, function_name) = resolve_target_func(&module, fn_opt)?;
     let (inputs, outputs) = extract_function_specs(&module, fn_id)?;
 
@@ -1060,6 +1135,156 @@ unsafe fn session_create_inner(
         *out_session = Box::into_raw(session);
     }
     Ok(())
+}
+
+unsafe fn session_create_inner(
+    input_mlir: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+) -> Result<(), String> {
+    if input_mlir.is_null() || out_session.is_null() {
+        return Err("Null pointer passed to castforge_session_create".to_string());
+    }
+    let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
+    let fn_opt = unsafe { read_optional_c_str(func_name, "func_name") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
+        .unwrap_or("")
+        .trim();
+    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cfg_str = unsafe { read_optional_c_str(config_json, "config_json") }?
+        .unwrap_or("")
+        .trim();
+
+    let (execution_mode, target_cfg, cache_dir) = parse_session_config(cfg_str)?;
+    let module = prepare_mlir_module(src, weights, spec, WeightLoadMode::EagerSingleFile)?;
+    unsafe {
+        build_session_from_module(
+            module,
+            fn_opt,
+            execution_mode,
+            target_cfg,
+            cache_dir,
+            out_session,
+        )
+    }
+}
+
+unsafe fn session_create_from_file_inner(
+    input_path: *const c_char,
+    format: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+) -> Result<(), String> {
+    if input_path.is_null() || out_session.is_null() {
+        return Err("Null pointer passed to castforge_session_create_from_file".to_string());
+    }
+    let path_str = unsafe { read_required_c_str(input_path, "input_path") }?.trim();
+    if path_str.is_empty() {
+        return Err("input_path must not be empty".to_string());
+    }
+    let fmt_opt = unsafe { read_optional_c_str(format, "format") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let fn_opt = unsafe { read_optional_c_str(func_name, "func_name") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
+        .unwrap_or("")
+        .trim();
+    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cfg_str = unsafe { read_optional_c_str(config_json, "config_json") }?
+        .unwrap_or("")
+        .trim();
+
+    let (execution_mode, target_cfg, cache_dir) = parse_session_config(cfg_str)?;
+    let module = prepare_module_from_file(
+        Path::new(path_str),
+        fmt_opt,
+        weights,
+        spec,
+        WeightLoadMode::EagerSingleFile,
+    )?;
+    unsafe {
+        build_session_from_module(
+            module,
+            fn_opt,
+            execution_mode,
+            target_cfg,
+            cache_dir,
+            out_session,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn session_create_from_bytes_inner(
+    data: *const u8,
+    data_len: usize,
+    format: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+) -> Result<(), String> {
+    if data.is_null() || out_session.is_null() {
+        return Err("Null pointer passed to castforge_session_create_from_bytes".to_string());
+    }
+    if data_len == 0 {
+        return Err("Empty byte buffer passed to castforge_session_create_from_bytes".to_string());
+    }
+    if data_len > isize::MAX as usize {
+        return Err(
+            "Invalid byte buffer length passed to castforge_session_create_from_bytes".to_string(),
+        );
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, data_len) };
+    let fmt_opt = unsafe { read_optional_c_str(format, "format") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let fn_opt = unsafe { read_optional_c_str(func_name, "func_name") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
+        .unwrap_or("")
+        .trim();
+    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cfg_str = unsafe { read_optional_c_str(config_json, "config_json") }?
+        .unwrap_or("")
+        .trim();
+
+    let (execution_mode, target_cfg, cache_dir) = parse_session_config(cfg_str)?;
+    let module = prepare_module_from_bytes(
+        bytes,
+        fmt_opt,
+        weights,
+        spec,
+        WeightLoadMode::EagerSingleFile,
+    )?;
+    unsafe {
+        build_session_from_module(
+            module,
+            fn_opt,
+            execution_mode,
+            target_cfg,
+            cache_dir,
+            out_session,
+        )
+    }
 }
 
 unsafe fn session_create_from_lib_inner(
@@ -1294,13 +1519,9 @@ unsafe fn session_run_inner(
 
 fn parse_session_config(
     cfg_str: &str,
-) -> Result<(ExecutionMode, crate::codegen::TargetConfig, Option<PathBuf>), String> {
+) -> Result<(ExecutionMode, TargetConfig, Option<PathBuf>), String> {
     if cfg_str.is_empty() {
-        return Ok((
-            ExecutionMode::Interpreter,
-            crate::codegen::TargetConfig::default(),
-            None,
-        ));
+        return Ok((ExecutionMode::Interpreter, TargetConfig::default(), None));
     }
     let mut val: serde_json::Value =
         serde_json::from_str(cfg_str).map_err(|e| format!("Invalid config_json: {e}"))?;
@@ -1342,7 +1563,7 @@ fn parse_session_config(
     };
 
     let target_cfg = if obj.is_empty() {
-        crate::codegen::TargetConfig::default()
+        TargetConfig::default()
     } else {
         let rem = serde_json::to_string(&val).map_err(|e| e.to_string())?;
         resolve_target_config(&rem)?
@@ -3434,5 +3655,341 @@ mod tests {
                 "missing fallback recommendation: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn test_session_create_from_file_formats_and_inference() {
+        let dir = create_secure_temp_dir("cf_sess_file").expect("temp dir");
+        let add_src = concat!(
+            "module @add_mod {\n",
+            "  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+            "    func.return %c : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let add_mod = crate::ir::parse_mlir(add_src).expect("parse add");
+
+        let mlir_path = dir.join("add.mlir");
+        std::fs::write(&mlir_path, add_src).expect("write mlir");
+
+        let mlirbc_path = dir.join("add.mlirbc");
+        let mlirbc_bytes = crate::ir::write_mlir_bytecode(&add_mod).expect("write mlirbc");
+        std::fs::write(&mlirbc_path, &mlirbc_bytes).expect("write mlirbc file");
+
+        let onnx_path = dir.join("add.onnx");
+        crate::ir::export_onnx_binary_file(&add_mod, &onnx_path).expect("export onnx");
+
+        let onnx_json_path = dir.join("add.onnx.json");
+        crate::ir::export_onnx_file(&add_mod, &onnx_json_path).expect("export onnx.json");
+
+        for path in [&mlir_path, &mlirbc_path, &onnx_path, &onnx_json_path] {
+            let p_c = CString::new(path.to_string_lossy().as_ref()).expect("path cstr");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create_from_file(
+                    p_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(
+                rc,
+                0,
+                "from_file failed for {}: {}",
+                path.display(),
+                take_c_string(err)
+            );
+            assert!(!sess.is_null());
+
+            let mut a = [1.0_f32, 2.0, 3.0, 4.0];
+            let mut b = [10.0_f32, 20.0, 30.0, 40.0];
+            let mut shape = [4_i64];
+            let inputs = [
+                CastForgeTensor {
+                    data: a.as_mut_ptr().cast::<u8>(),
+                    byte_len: 16,
+                    shape: shape.as_mut_ptr(),
+                    rank: 1,
+                    dtype: CastForgeDType::F32 as i32,
+                },
+                CastForgeTensor {
+                    data: b.as_mut_ptr().cast::<u8>(),
+                    byte_len: 16,
+                    shape: shape.as_mut_ptr(),
+                    rank: 1,
+                    dtype: CastForgeDType::F32 as i32,
+                },
+            ];
+            let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let rc_run = unsafe {
+                castforge_session_run(
+                    sess,
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    &raw mut out_ptr,
+                    &raw mut out_len,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc_run, 0, "run failed: {}", take_c_string(err));
+            assert_eq!(out_len, 1);
+            let out_t = unsafe { &*out_ptr };
+            assert_eq!(read_f32_tensor(out_t), vec![11.0, 22.0, 33.0, 44.0]);
+            unsafe {
+                castforge_free_tensors(out_ptr, out_len);
+                castforge_session_destroy(sess);
+            }
+        }
+
+        // GGUF file session creation
+        let w_src = concat!(
+            "module @w_mod {\n",
+            "  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %w = stablehlo.constant dense<2.0> : tensor<4xf32>\n",
+            "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+            "    func.return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let w_mod = crate::ir::parse_mlir(w_src).expect("parse w_mod");
+        let gguf_path = dir.join("model.gguf");
+        crate::ir::export_gguf_file(&w_mod, &gguf_path).expect("export gguf");
+        let gguf_c = CString::new(gguf_path.to_string_lossy().as_ref()).expect("gguf cstr");
+        let mut gguf_sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut gguf_err: *mut c_char = std::ptr::null_mut();
+        let rc_gguf = unsafe {
+            castforge_session_create_from_file(
+                gguf_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut gguf_sess,
+                &raw mut gguf_err,
+            )
+        };
+        assert_eq!(
+            rc_gguf,
+            0,
+            "gguf from_file failed: {}",
+            take_c_string(gguf_err)
+        );
+        assert!(!gguf_sess.is_null());
+        unsafe { castforge_session_destroy(gguf_sess) };
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_session_create_from_bytes_autodetect_and_errors() {
+        let add_src = concat!(
+            "module @add_mod {\n",
+            "  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+            "    func.return %c : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let add_mod = crate::ir::parse_mlir(add_src).expect("parse add");
+        let mlirbc_bytes = crate::ir::write_mlir_bytecode(&add_mod).expect("write mlirbc");
+        let onnx_bytes = crate::ir::export_onnx_bytes(&add_mod).expect("export onnx bytes");
+
+        let w_src = concat!(
+            "module @w_mod {\n",
+            "  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %w = stablehlo.constant dense<2.0> : tensor<4xf32>\n",
+            "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+            "    func.return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let w_mod = crate::ir::parse_mlir(w_src).expect("parse w_mod");
+        let gguf_bytes = crate::ir::export_gguf_bytes(&w_mod).expect("export gguf bytes");
+
+        // Auto-detect MLIR text, MLIRBC, and ONNX binary bytes + run inference
+        for (label, buf, fmt) in [
+            ("mlir_auto", add_src.as_bytes(), None),
+            ("mlirbc_auto", mlirbc_bytes.as_slice(), None),
+            ("onnx_auto", onnx_bytes.as_slice(), None),
+            ("onnx_explicit", onnx_bytes.as_slice(), Some("onnx")),
+        ] {
+            let fmt_c = fmt.map(|f| CString::new(f).expect("fmt"));
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create_from_bytes(
+                    buf.as_ptr(),
+                    buf.len(),
+                    fmt_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc, 0, "from_bytes `{label}` failed: {}", take_c_string(err));
+            assert!(!sess.is_null());
+
+            let mut a = [2.0_f32, 4.0, 6.0, 8.0];
+            let mut b = [1.0_f32, 1.0, 1.0, 1.0];
+            let mut shape = [4_i64];
+            let inputs = [
+                CastForgeTensor {
+                    data: a.as_mut_ptr().cast::<u8>(),
+                    byte_len: 16,
+                    shape: shape.as_mut_ptr(),
+                    rank: 1,
+                    dtype: CastForgeDType::F32 as i32,
+                },
+                CastForgeTensor {
+                    data: b.as_mut_ptr().cast::<u8>(),
+                    byte_len: 16,
+                    shape: shape.as_mut_ptr(),
+                    rank: 1,
+                    dtype: CastForgeDType::F32 as i32,
+                },
+            ];
+            let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let rc_run = unsafe {
+                castforge_session_run(
+                    sess,
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    &raw mut out_ptr,
+                    &raw mut out_len,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc_run, 0, "run `{label}` failed: {}", take_c_string(err));
+            assert_eq!(out_len, 1);
+            let out_t = unsafe { &*out_ptr };
+            assert_eq!(read_f32_tensor(out_t), vec![3.0, 5.0, 7.0, 9.0]);
+            unsafe {
+                castforge_free_tensors(out_ptr, out_len);
+                castforge_session_destroy(sess);
+            }
+        }
+
+        // Auto-detect GGUF bytes
+        let mut gguf_sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut gguf_err: *mut c_char = std::ptr::null_mut();
+        let rc_gguf = unsafe {
+            castforge_session_create_from_bytes(
+                gguf_bytes.as_ptr(),
+                gguf_bytes.len(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut gguf_sess,
+                &raw mut gguf_err,
+            )
+        };
+        assert_eq!(
+            rc_gguf,
+            0,
+            "gguf from_bytes failed: {}",
+            take_c_string(gguf_err)
+        );
+        unsafe { castforge_session_destroy(gguf_sess) };
+
+        // Error handling: null pointers, zero-length buffer, unrecognized bytes, missing file
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc_null_file = unsafe {
+            castforge_session_create_from_file(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_null_file, 1);
+        assert!(sess.is_null());
+        assert!(take_c_string(err).contains("Null pointer"));
+
+        let missing_c = CString::new("/nonexistent/castforge_missing.onnx").expect("missing");
+        let rc_missing = unsafe {
+            castforge_session_create_from_file(
+                missing_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_missing, 1);
+        assert!(sess.is_null());
+        assert!(!take_c_string(err).is_empty());
+
+        let rc_null_bytes = unsafe {
+            castforge_session_create_from_bytes(
+                std::ptr::null(),
+                4,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_null_bytes, 1);
+        assert!(take_c_string(err).contains("Null pointer"));
+
+        let dummy = [1_u8, 2, 3, 4];
+        let rc_zero = unsafe {
+            castforge_session_create_from_bytes(
+                dummy.as_ptr(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_zero, 1);
+        assert!(take_c_string(err).contains("Empty byte buffer"));
+
+        let garbage = b"\x00\xff\xfe\xfdnot a valid model";
+        let rc_garbage = unsafe {
+            castforge_session_create_from_bytes(
+                garbage.as_ptr(),
+                garbage.len(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_garbage, 1);
+        assert!(take_c_string(err).contains("Unable to auto-detect model format"));
     }
 }

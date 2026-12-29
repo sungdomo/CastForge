@@ -89,10 +89,11 @@ int32_t castforge_compile_mlir_with_config(
 );
 
 /**
- * Imports a model file or directory (`gguf`, `onnx` [binary `.onnx` protobuf or `.onnx.json`],
- * `safetensors`, or `hf_config`). Pass NULL for `format` to auto-detect from `input_path`
- * (returns `CASTFORGE_ERR` for unknown extensions). Optionally runs `pipeline_spec`, optionally
- * saves weights to `save_weights_path`, and writes the resulting MLIR text to `*out_mlir`.
+ * Imports a model file or directory (`mlir`, `mlir-text`, `mlirbc`, `gguf`, `onnx` [binary
+ * `.onnx` protobuf or `.onnx.json`], `safetensors`, or `hf_config`). Pass NULL for `format` to
+ * auto-detect from `input_path` (returns `CASTFORGE_ERR` for unknown extensions). Optionally runs
+ * `pipeline_spec`, optionally saves weights to `save_weights_path`, and writes the resulting MLIR
+ * text to `*out_mlir`.
  */
 int32_t castforge_import_model(
     const char *input_path,
@@ -211,6 +212,46 @@ int32_t castforge_session_create(
 );
 
 /**
+ * Creates a reusable inference session directly from a model file or directory (`mlir`, `mlirbc`,
+ * `onnx` [binary `.onnx` protobuf or `.onnx.json`], `gguf`, `safetensors`, or `hf_config`),
+ * without serializing to MLIR text or writing temporary weight files. Pass NULL or empty string
+ * for `format` to auto-detect from `input_path`. Optional `func_name`, `pipeline_spec`,
+ * `weights_path`, and `config_json` behave identically to `castforge_session_create`.
+ * Non-null output pointers are initialized to NULL on entry and must not alias one another.
+ */
+int32_t castforge_session_create_from_file(
+    const char *input_path,
+    const char *format,
+    const char *func_name,
+    const char *pipeline_spec,
+    const char *weights_path,
+    const char *config_json,
+    CastForgeSession **out_session,
+    char **out_error
+);
+
+/**
+ * Creates a reusable inference session directly from an in-memory serialized model byte buffer
+ * (`data`, `data_len`). Pass NULL or empty string for `format` to auto-detect (`ML\xefR` bytecode,
+ * `GGUF`, SafeTensors, UTF-8 MLIR text, ONNX-JSON / HF config JSON, or binary ONNX protobuf);
+ * returns `CASTFORGE_ERR` when format detection is ambiguous or unrecognized. Optional
+ * `func_name`, `pipeline_spec`, `weights_path`, and `config_json` behave identically to
+ * `castforge_session_create`.
+ * Non-null output pointers are initialized to NULL on entry and must not alias one another.
+ */
+int32_t castforge_session_create_from_bytes(
+    const uint8_t *data,
+    size_t data_len,
+    const char *format,
+    const char *func_name,
+    const char *pipeline_spec,
+    const char *weights_path,
+    const char *config_json,
+    CastForgeSession **out_session,
+    char **out_error
+);
+
+/**
  * Creates a compiled inference session directly from a precompiled native shared library
  * (`lib_path`) and its companion JSON metadata sidecar (`metadata_path`, or
  * `<lib_path>.castforge.json` when NULL or empty), without parsing MLIR or invoking a compiler.
@@ -224,8 +265,9 @@ int32_t castforge_session_create_from_lib(
 );
 
 /**
- * Destroys a session created by `castforge_session_create` or `castforge_session_create_from_lib`,
- * releasing all cached IR, weights, and any loaded native shared library / temporary files.
+ * Destroys a session created by `castforge_session_create`, `castforge_session_create_from_file`,
+ * `castforge_session_create_from_bytes`, or `castforge_session_create_from_lib`, releasing all
+ * cached IR, weights, and any loaded native shared library / temporary files.
  * Safe to call with NULL.
  */
 void castforge_session_destroy(CastForgeSession *session);
