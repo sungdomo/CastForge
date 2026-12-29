@@ -1373,12 +1373,18 @@ pub fn run() -> Result<()> {
             };
             let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &bench_opts)?;
             let mut written_trace: Option<&PathBuf> = None;
-            if let (Some(trace_path), Some(records)) =
-                (trace_out.as_ref(), bench.op_profiles.as_deref())
-            {
-                let spans = trace_spans_from_records(records, tgt.as_str());
-                write_chrome_trace(trace_path, &spans, tgt.as_str())?;
-                written_trace = Some(trace_path);
+            if let Some(trace_path) = trace_out.as_ref() {
+                if let Some(records) = bench.op_profiles.as_deref() {
+                    let spans = trace_spans_from_records(records, tgt.as_str());
+                    write_chrome_trace(trace_path, &spans, tgt.as_str())?;
+                    written_trace = Some(trace_path);
+                } else {
+                    anyhow::bail!(
+                        "--trace-out was requested, but target `{}` produced no operator profile \
+                         records",
+                        tgt.as_str()
+                    );
+                }
             }
             let text = if json {
                 format!("{}\n", serde_json::to_string_pretty(&bench)?)
@@ -1396,7 +1402,7 @@ pub fn run() -> Result<()> {
                         Some(bench.avg_latency_ns),
                     ));
                 }
-                if let Some(trace_path) = trace_out.as_ref() {
+                if let Some(trace_path) = written_trace {
                     s.push_str(&format!(
                         "Chrome Trace written to: {}\n",
                         trace_path.display()
@@ -4458,17 +4464,41 @@ fn execute_run_module(
             .attributes
             .get("sym_name")
             .and_then(|a| a.as_str());
-        let wgsl_out = crate::codegen::execute_wgsl_module(
-            module,
-            &TargetConfig::default(),
-            fn_name,
-            &inputs,
-        )?;
+        let (wgsl_out, op_records) = if cfg.enable_profile {
+            let (out, records) = crate::codegen::execute_wgsl_module_profiled(
+                module,
+                &TargetConfig::default(),
+                fn_name,
+                &inputs,
+            )?;
+            (out, Some(records))
+        } else {
+            let out = crate::codegen::execute_wgsl_module(
+                module,
+                &TargetConfig::default(),
+                fn_name,
+                &inputs,
+            )?;
+            (out, None)
+        };
+        let mut trace_written = false;
+        if let Some(trace_path) = cfg.trace_out {
+            if let Some(records) = op_records.as_deref() {
+                let spans = trace_spans_from_records(records, "wgsl");
+                write_chrome_trace(trace_path, &spans, "wgsl")?;
+                trace_written = true;
+            } else {
+                anyhow::bail!(
+                    "--trace-out was requested, but target `wgsl` produced no operator profile \
+                     records"
+                );
+            }
+        }
         let wgsl_outputs = vec![wgsl_out];
         let rep =
             compare_output_tensors_with_tol(&baseline, &wgsl_outputs, cfg.atol_val, cfg.rtol_val)?;
         let chunk_out = if cfg.json {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "target": "wgsl",
                 "passed": rep.passed,
                 "max_abs_diff": rep.max_abs_diff,
@@ -4478,9 +4508,12 @@ fn execute_run_module(
                 "rtol": rep.rtol,
                 "outputs": wgsl_outputs,
             });
+            if let (Some(records), Some(obj)) = (op_records.as_ref(), payload.as_object_mut()) {
+                obj.insert("op_profiles".to_string(), serde_json::to_value(records)?);
+            }
             RunChunkOutput::Json(payload)
         } else {
-            let s = format!(
+            let mut s = format!(
                 "Target: wgsl\n\
                  Numerical verification: {} (max_abs_diff = {:.6e}, \
                  max_rel_diff = {:.6e}, atol = {:.2e}, rtol = {:.2e})\n\
@@ -4491,6 +4524,16 @@ fn execute_run_module(
                 rep.atol,
                 rep.rtol
             );
+            if let Some(records) = op_records.as_deref() {
+                s.push('\n');
+                s.push_str(&format_op_profile_table(records, None));
+            }
+            if trace_written && let Some(trace_path) = cfg.trace_out {
+                s.push_str(&format!(
+                    "Chrome Trace written to: {}\n",
+                    trace_path.display()
+                ));
+            }
             RunChunkOutput::Text(s)
         };
         let failure = if rep.passed {

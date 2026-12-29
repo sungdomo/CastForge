@@ -2239,7 +2239,7 @@ fn benchmark_wgsl_jit_result_with_context(
         bail!("Invalid min_time: nanosecond conversion overflowed");
     }
 
-    let (rep_samples, outputs) = crate::codegen::wgpu_runtime::benchmark_wgsl_module(
+    let (rep_samples, outputs, op_profiles) = crate::codegen::wgpu_runtime::benchmark_wgsl_module(
         module,
         config,
         Some(&fn_name),
@@ -2248,6 +2248,7 @@ fn benchmark_wgsl_jit_result_with_context(
         options.iterations,
         options.repetitions,
         min_time_ns,
+        config.profile_ops,
     )?;
 
     let mut result = build_benchmark_result_from_samples(
@@ -2258,6 +2259,8 @@ fn benchmark_wgsl_jit_result_with_context(
         options.rtol,
     );
     result.target = CodegenTarget::Wgsl;
+    result.config = *config;
+    result.op_profiles = op_profiles;
     if !options.skip_verify {
         let ref_outputs_owned;
         let ref_outputs_all: &[Vec<f32>] = match eval_ctx {

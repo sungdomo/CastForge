@@ -113,7 +113,8 @@ pub use targets::{
     emit_wgsl_with_metadata_from_loop_ir,
 };
 pub use wgpu_runtime::{
-    WgpuAdapterProbe, WgpuDispatchLimits, WgpuExecutor, benchmark_wgsl_module,
-    emit_only_gpu_target_error, execute_wgsl_module, probe_adapter_info,
-    validate_dispatch_plan_limits,
+    WGPU_MAX_STAGES_PER_QUERY_SET, WGPU_QUERY_RESOLVE_ALIGNMENT, WgpuAdapterProbe,
+    WgpuDispatchLimits, WgpuExecutor, WgslBenchmarkOutput, align_up_u64, benchmark_wgsl_module,
+    emit_only_gpu_target_error, execute_wgsl_module, execute_wgsl_module_profiled,
+    plan_timestamp_query_chunks, probe_adapter_info, validate_dispatch_plan_limits,
 };
