@@ -1105,3 +1105,68 @@ fn test_bytecode_producer_nul_dynamic_kdynamic_and_dos_guards() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn test_security_ranked_tensor_rank_limit_returns_invalid_ir() {
+    for &rank in &[TensorType::MAX_TENSOR_RANK as u64 + 1, 50_001u64] {
+        let mut dialect_sec = Vec::new();
+        encode_varint(1, &mut dialect_sec);
+        encode_varint(0 << 1, &mut dialect_sec);
+        encode_varint(0, &mut dialect_sec);
+        encode_varint(1, &mut dialect_sec);
+        encode_varint(1 << 1, &mut dialect_sec);
+
+        let mut crafted = build_header(6, "high_rank");
+        emit_section(
+            &mut crafted,
+            SectionId::String,
+            &build_string_section(&["builtin", "module"]),
+            None,
+        );
+        emit_section(&mut crafted, SectionId::Dialect, &dialect_sec, None);
+
+        let mut loc = Vec::new();
+        encode_varint(builtin_attr::UNKNOWN_LOC, &mut loc);
+        let mut f32_t = Vec::new();
+        encode_varint(builtin_type::F32, &mut f32_t);
+        // Emit only RANKED_TENSOR code + excessive rank varint (no dim bytes);
+        // reader must reject with InvalidIr before reading dims or allocating shape.
+        let mut high_rank_t = Vec::new();
+        encode_varint(builtin_type::RANKED_TENSOR, &mut high_rank_t);
+        encode_varint(rank, &mut high_rank_t);
+
+        let mut at_data = Vec::new();
+        at_data.extend_from_slice(&loc);
+        at_data.extend_from_slice(&f32_t);
+        at_data.extend_from_slice(&high_rank_t);
+
+        let mut off = Vec::new();
+        encode_varint(1, &mut off);
+        encode_varint(2, &mut off);
+        encode_varint(0, &mut off);
+        encode_varint(1, &mut off);
+        encode_varint(((loc.len() as u64) << 1) | 1, &mut off);
+        encode_varint(0, &mut off);
+        encode_varint(2, &mut off);
+        encode_varint(((f32_t.len() as u64) << 1) | 1, &mut off);
+        encode_varint(((high_rank_t.len() as u64) << 1) | 1, &mut off);
+        emit_section(&mut crafted, SectionId::AttrType, &at_data, None);
+        emit_section(&mut crafted, SectionId::AttrTypeOffset, &off, None);
+
+        let mut ir = Vec::new();
+        encode_varint(0, &mut ir);
+        ir.push(op_mask::HAS_RESULTS);
+        encode_varint(0, &mut ir);
+        encode_varint(1, &mut ir);
+        encode_varint(1, &mut ir);
+        emit_section(&mut crafted, SectionId::Ir, &ir, None);
+
+        let err = parse_mlir_bytecode(&crafted)
+            .expect_err("must reject RANKED_TENSOR exceeding MAX_TENSOR_RANK");
+        assert!(
+            matches!(err, BytecodeError::InvalidIr { ref message, .. }
+                if message.contains("MAX_TENSOR_RANK")),
+            "expected BytecodeError::InvalidIr mentioning MAX_TENSOR_RANK, got: {err:?}"
+        );
+    }
+}

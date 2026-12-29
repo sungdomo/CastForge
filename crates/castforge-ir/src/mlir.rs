@@ -140,6 +140,9 @@ impl TensorType {
         self.shape.len()
     }
 
+    /// Maximum allowed tensor rank (number of dimensions) enforced across IR parsers.
+    pub const MAX_TENSOR_RANK: usize = 64;
+
     /// Maximum allowed number of elements in a single static tensor by default (`10^9` elements).
     pub const MAX_TENSOR_ELEMENTS: i64 = 1_000_000_000;
 

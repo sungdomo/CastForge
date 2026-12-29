@@ -109,6 +109,13 @@ fn is_json_payload(bytes: &[u8]) -> bool {
 }
 
 fn validate_onnx_shape(shape: &[i64], context: &str) -> Result<()> {
+    if shape.len() > TensorType::MAX_TENSOR_RANK {
+        bail!(
+            "ONNX {context} rank ({}) exceeds MAX_TENSOR_RANK ({})",
+            shape.len(),
+            TensorType::MAX_TENSOR_RANK
+        );
+    }
     let mut prod: i64 = 1;
     for &d in shape {
         if d < 0 {
@@ -3345,5 +3352,37 @@ module @gather_multi {
         let err = export_onnx_bytes(&parse_mlir(multi_axis).expect("parse"))
             .expect_err("multi-axis start_index_map must fail");
         assert!(err.to_string().contains("start_index_map"));
+    }
+
+    #[test]
+    fn test_onnx_json_enforces_max_tensor_rank() {
+        let mut high_rank_shape = vec![1i64; 50_000];
+        high_rank_shape.push(2);
+        let payload = serde_json::json!({
+            "name": "high_rank_poc",
+            "inputs": [{"name": "x", "shape": [2]}],
+            "initializers": [{"name": "w", "shape": high_rank_shape, "values": [1.0, 2.0]}],
+            "nodes": [],
+            "outputs": [{"name": "x", "shape": [2]}],
+        });
+        let err = import_onnx_json(&payload.to_string())
+            .expect_err("rank-50001 initializer must be rejected");
+        assert!(
+            err.to_string().contains("MAX_TENSOR_RANK"),
+            "unexpected error: {err}"
+        );
+
+        let mut max_rank_shape = vec![1i64; TensorType::MAX_TENSOR_RANK - 1];
+        max_rank_shape.push(2);
+        let ok_payload = serde_json::json!({
+            "name": "max_rank_ok",
+            "inputs": [{"name": "x", "shape": [2]}],
+            "initializers": [{"name": "w", "shape": max_rank_shape, "values": [1.0, 2.0]}],
+            "nodes": [],
+            "outputs": [{"name": "x", "shape": [2]}],
+        });
+        let module = import_onnx_json(&ok_payload.to_string())
+            .expect("tensor at MAX_TENSOR_RANK must be accepted");
+        assert_eq!(module.name.as_deref(), Some("max_rank_ok"));
     }
 }

@@ -909,9 +909,17 @@ pub(crate) fn dtype_byte_width(dtype: &DType) -> usize {
     }
 }
 
-/// Validates static ONNX dimensions against `TensorType::max_tensor_elements()` and returns the
-/// exact element count (returning `1` for 0-D scalar tensors and `0` if any dim is `0`).
+/// Validates static ONNX dimensions against `TensorType::MAX_TENSOR_RANK` and
+/// `TensorType::max_tensor_elements()`, returning the exact element count (returning `1` for 0-D
+/// scalar tensors and `0` if any dim is `0`).
 pub(crate) fn validate_static_dims(dims: &[i64], context: &str) -> Result<usize> {
+    if dims.len() > TensorType::MAX_TENSOR_RANK {
+        bail!(
+            "ONNX {context} rank ({}) exceeds MAX_TENSOR_RANK ({})",
+            dims.len(),
+            TensorType::MAX_TENSOR_RANK
+        );
+    }
     let max_elems = TensorType::max_tensor_elements();
     let mut prod: i64 = 1;
     let mut has_zero = false;
@@ -2406,6 +2414,24 @@ mod tests {
         assert_eq!(
             i4_entry.to_f32_vec().expect("i4 to f32"),
             vec![-8.0, 7.0, -1.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn test_validate_static_dims_enforces_max_tensor_rank() {
+        let mut at_limit = vec![1i64; TensorType::MAX_TENSOR_RANK - 1];
+        at_limit.push(2);
+        assert_eq!(
+            validate_static_dims(&at_limit, "weight").expect("rank at limit must succeed"),
+            2
+        );
+
+        let over_limit = vec![1i64; TensorType::MAX_TENSOR_RANK + 1];
+        let err = validate_static_dims(&over_limit, "weight")
+            .expect_err("rank exceeding MAX_TENSOR_RANK must fail");
+        assert!(
+            err.to_string().contains("MAX_TENSOR_RANK"),
+            "unexpected error: {err}"
         );
     }
 }

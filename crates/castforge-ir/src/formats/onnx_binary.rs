@@ -324,6 +324,14 @@ fn value_info_to_type(vi: &OnnxValueInfoProto, ctx_label: &str) -> Result<Option
     let Some(raw_dims) = &vi.dims else {
         return Ok(None);
     };
+    if raw_dims.len() > TensorType::MAX_TENSOR_RANK {
+        bail!(
+            "ONNX {ctx_label} `{}` rank ({}) exceeds MAX_TENSOR_RANK ({})",
+            vi.name,
+            raw_dims.len(),
+            TensorType::MAX_TENSOR_RANK
+        );
+    }
     let mut dims = Vec::with_capacity(raw_dims.len());
     let mut static_vals = Vec::new();
     for d in raw_dims {
@@ -347,6 +355,13 @@ fn value_info_to_type(vi: &OnnxValueInfoProto, ctx_label: &str) -> Result<Option
 }
 
 fn validate_ir_shape(shape: &[Dim], context: &str) -> Result<()> {
+    if shape.len() > TensorType::MAX_TENSOR_RANK {
+        bail!(
+            "ONNX {context} rank ({}) exceeds MAX_TENSOR_RANK ({})",
+            shape.len(),
+            TensorType::MAX_TENSOR_RANK
+        );
+    }
     let static_dims: Vec<i64> = shape
         .iter()
         .filter_map(|d| match d {
