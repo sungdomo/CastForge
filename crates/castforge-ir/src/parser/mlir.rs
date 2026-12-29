@@ -191,6 +191,7 @@ pub struct MlirParser {
     loc_aliases: HashMap<String, Location>,
     attr_aliases: HashMap<String, AttrAliasEntry>,
     max_tensor_store_bytes: usize,
+    eager_inline_dense: bool,
 }
 
 impl Default for MlirParser {
@@ -212,7 +213,20 @@ impl MlirParser {
             loc_aliases: HashMap::new(),
             attr_aliases: HashMap::new(),
             max_tensor_store_bytes,
+            eager_inline_dense: false,
         }
+    }
+
+    /// Configures whether inline `dense<...>` constants are eagerly materialized into
+    /// [`Module::tensor_store`] during parsing (defaults to `false`).
+    pub fn with_eager_inline_dense(mut self, eager_inline_dense: bool) -> Self {
+        self.eager_inline_dense = eager_inline_dense;
+        self
+    }
+
+    /// Returns whether eager materialization of inline `dense<...>` constants is enabled.
+    pub fn eager_inline_dense(&self) -> bool {
+        self.eager_inline_dense
     }
 
     /// Parses a full MLIR textual module into a CastForge [`Module`], defaulting unannotated
@@ -256,6 +270,8 @@ impl MlirParser {
             resource_ref_types: HashMap::new(),
             parsed_attr_nodes: 0,
             parsed_attr_bytes: 0,
+            eager_inline_dense: self.eager_inline_dense,
+            deferred_dense_bytes: 0,
         };
 
         let mut module = Module::new(None);
@@ -354,6 +370,8 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
         resource_ref_types: HashMap::new(),
         parsed_attr_nodes: 0,
         parsed_attr_bytes: 0,
+        eager_inline_dense: false,
+        deferred_dense_bytes: 0,
     };
     let ty = cursor.parse_type_inner(0)?;
     if !cursor.at_eof() {
@@ -388,6 +406,8 @@ pub(crate) fn parse_attribute_value(val_str: &str) -> Attribute {
         resource_ref_types: HashMap::new(),
         parsed_attr_nodes: 0,
         parsed_attr_bytes: 0,
+        eager_inline_dense: false,
+        deferred_dense_bytes: 0,
     };
     cursor
         .parse_attribute_value_inner(0)
@@ -406,6 +426,8 @@ struct ParserCursor<'a, 's> {
     resource_ref_types: HashMap<String, TensorType>,
     parsed_attr_nodes: usize,
     parsed_attr_bytes: usize,
+    eager_inline_dense: bool,
+    deferred_dense_bytes: usize,
 }
 
 impl<'a, 's> ParserCursor<'a, 's> {
@@ -1487,21 +1509,14 @@ impl<'a, 's> ParserCursor<'a, 's> {
 
         let val_attr = match parsed_lit {
             ConstLit::Dense(inner) => {
-                let base_key = lhs_names
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| format!("const_{}", module.tensor_store.len()));
-                let res_key = if module.tensor_store.get(&base_key).is_some() {
-                    format!("{}_{}", base_key, module.tensor_store.len())
-                } else {
-                    base_key
-                };
-                let num_elems = tensor_ty.num_elements().unwrap_or(1) as usize;
+                let num_elems_opt = tensor_ty
+                    .num_elements()
+                    .and_then(|n| usize::try_from(n).ok());
+                let num_elems = num_elems_opt.unwrap_or(1);
                 if num_elems <= MAX_INLINE_DENSE_ELEMENTS {
-                    let remaining_bytes = module.tensor_store.remaining_bytes();
-                    let max_budget_elems = remaining_bytes / size_of::<f32>();
-                    match parse_dense_f32_within_budget(inner, max_budget_elems) {
-                        Ok(Some(ParsedDenseF32::Splat(val))) => {
+                    if let Some(val) = parse_splat_f32_literal(inner) {
+                        if self.eager_inline_dense {
+                            let res_key = alloc_const_store_key(&lhs_names, &module.tensor_store);
                             module
                                 .tensor_store
                                 .try_insert(TensorEntry::from_splat_f32(
@@ -1511,29 +1526,103 @@ impl<'a, 's> ParserCursor<'a, 's> {
                                 ))
                                 .map_err(|e| self.budget_err(lit_sp, e.to_string()))?;
                         }
-                        Ok(Some(ParsedDenseF32::Dense(f32_vals))) => {
-                            module
-                                .tensor_store
-                                .try_insert(TensorEntry::from_f32(
-                                    res_key,
-                                    tensor_ty.clone(),
-                                    f32_vals,
-                                ))
-                                .map_err(|e| self.budget_err(lit_sp, e.to_string()))?;
-                        }
-                        Ok(None) => {}
-                        Err(attempted_elems) => {
-                            let requested_bytes = attempted_elems.saturating_mul(size_of::<f32>());
-                            return Err(self.budget_err(
-                                lit_sp,
-                                format!(
-                                    "TensorStore memory budget exceeded while parsing `{res_key}`: \
-                                     requested at least {requested_bytes} bytes with {} bytes \
-                                     used (limit: {} bytes)",
-                                    module.tensor_store.materialized_bytes(),
-                                    module.tensor_store.max_bytes()
-                                ),
-                            ));
+                    } else {
+                        let is_static = tensor_ty.shape.iter().all(|d| matches!(d, Dim::Static(_)));
+                        let used_bytes = module
+                            .tensor_store
+                            .materialized_bytes()
+                            .saturating_add(self.deferred_dense_bytes);
+                        let max_bytes = module.tensor_store.max_bytes();
+                        let requested_bytes = if is_static {
+                            match tensor_ty.checked_byte_len() {
+                                Some(bytes) => {
+                                    let fits = used_bytes
+                                        .checked_add(bytes)
+                                        .is_some_and(|total| total <= max_bytes);
+                                    if !fits {
+                                        let res_key =
+                                            alloc_const_store_key(&lhs_names, &module.tensor_store);
+                                        return Err(self.budget_err(
+                                            lit_sp,
+                                            format!(
+                                                "TensorStore memory budget exceeded while parsing \
+                                                 `{res_key}`: requested {bytes} bytes with \
+                                                 {used_bytes} bytes used (limit: {max_bytes} bytes)"
+                                            ),
+                                        ));
+                                    }
+                                    Some(bytes)
+                                }
+                                None => {
+                                    let res_key =
+                                        alloc_const_store_key(&lhs_names, &module.tensor_store);
+                                    return Err(self.budget_err(
+                                        lit_sp,
+                                        format!(
+                                            "TensorStore memory budget exceeded while parsing \
+                                             `{res_key}`: tensor byte size overflows usize \
+                                             (limit: {max_bytes} bytes)"
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
+                        if self.eager_inline_dense {
+                            let res_key = alloc_const_store_key(&lhs_names, &module.tensor_store);
+                            let remaining_bytes = max_bytes.saturating_sub(used_bytes);
+                            let max_budget_elems = remaining_bytes / size_of::<f32>();
+                            match parse_dense_f32_within_budget(
+                                inner,
+                                &tensor_ty.dtype,
+                                num_elems,
+                                max_budget_elems,
+                            ) {
+                                Ok(Some(ParsedDenseF32::Splat(val))) => {
+                                    module
+                                        .tensor_store
+                                        .try_insert(TensorEntry::from_splat_f32(
+                                            res_key,
+                                            tensor_ty.clone(),
+                                            val,
+                                        ))
+                                        .map_err(|e| self.budget_err(lit_sp, e.to_string()))?;
+                                }
+                                Ok(Some(ParsedDenseF32::Dense(f32_vals))) => {
+                                    module
+                                        .tensor_store
+                                        .try_insert(TensorEntry::from_f32(
+                                            res_key,
+                                            tensor_ty.clone(),
+                                            f32_vals,
+                                        ))
+                                        .map_err(|e| self.budget_err(lit_sp, e.to_string()))?;
+                                }
+                                Ok(None) => {
+                                    if let Some(bytes) = requested_bytes {
+                                        self.deferred_dense_bytes =
+                                            self.deferred_dense_bytes.saturating_add(bytes);
+                                    }
+                                }
+                                Err(attempted_elems) => {
+                                    let actual_bytes =
+                                        attempted_elems.saturating_mul(size_of::<f32>());
+                                    return Err(self.budget_err(
+                                        lit_sp,
+                                        format!(
+                                            "TensorStore memory budget exceeded while parsing \
+                                             `{res_key}`: requested at least {actual_bytes} bytes \
+                                             with {used_bytes} bytes used \
+                                             (limit: {max_bytes} bytes)"
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else if let Some(bytes) = requested_bytes {
+                            self.deferred_dense_bytes =
+                                self.deferred_dense_bytes.saturating_add(bytes);
                         }
                     }
                 }
@@ -3318,10 +3407,27 @@ pub(crate) fn try_parse_dtype(s: &str) -> Option<DType> {
     }
 }
 
+fn alloc_const_store_key(lhs_names: &[String], tensor_store: &TensorStore) -> String {
+    let base_key = lhs_names
+        .first()
+        .cloned()
+        .unwrap_or_else(|| format!("const_{}", tensor_store.len()));
+    if tensor_store.get(&base_key).is_some() {
+        format!("{}_{}", base_key, tensor_store.len())
+    } else {
+        base_key
+    }
+}
+
 fn parse_dense_f32_within_budget(
     raw_literal: &str,
+    dtype: &DType,
+    num_elems: usize,
     max_budget_elems: usize,
 ) -> Result<Option<ParsedDenseF32>, usize> {
+    if !matches!(dtype, DType::F32) {
+        return Ok(None);
+    }
     if let Some(val) = parse_splat_f32_literal(raw_literal) {
         return Ok(Some(ParsedDenseF32::Splat(val)));
     }
@@ -3331,7 +3437,7 @@ fn parse_dense_f32_within_budget(
     }
     let cap = max_budget_elems
         .min(MAX_INLINE_DENSE_ELEMENTS)
-        .min(trimmed.len() / 2 + 1);
+        .min(num_elems);
     let mut vals = Vec::with_capacity(cap);
     for tok in trimmed.split(',') {
         let tok = crate::tensor_store::trim_dense_element(tok);
@@ -3568,7 +3674,16 @@ mod tests {
         }
         splat_mlir.push_str("    func.return %c0 : tensor<16777216xf32>\n  }\n}\n");
 
-        let module = parse_mlir(&splat_mlir).expect("parse 12 large splats lazily");
+        // Default deferred parser keeps inline splats out of tensor_store (0 heap bytes).
+        let deferred_splats = parse_mlir(&splat_mlir).expect("parse 12 large splats deferred");
+        assert!(deferred_splats.tensor_store.is_empty());
+        assert_eq!(deferred_splats.tensor_store.materialized_bytes(), 0);
+
+        // Eager mode stores all 12 repeated 64 MiB splats lazily with 0 heap bytes.
+        let module = MlirParser::new()
+            .with_eager_inline_dense(true)
+            .parse_module(&splat_mlir)
+            .expect("parse 12 large splats lazily");
         assert_eq!(module.tensor_store.len(), 12);
         assert_eq!(module.tensor_store.materialized_bytes(), 0);
         for i in 0..12 {
@@ -3595,7 +3710,16 @@ mod tests {
         let parsed_ok = parser_ok
             .parse_module(dense_ok)
             .expect("32 bytes fits in 32-byte budget");
-        assert_eq!(parsed_ok.tensor_store.materialized_bytes(), 32);
+        assert_eq!(parsed_ok.tensor_store.materialized_bytes(), 0);
+        assert!(parsed_ok.tensor_store.is_empty());
+
+        let mut parser_eager_ok =
+            MlirParser::with_max_tensor_store_bytes(32).with_eager_inline_dense(true);
+        assert!(parser_eager_ok.eager_inline_dense());
+        let parsed_eager_ok = parser_eager_ok
+            .parse_module(dense_ok)
+            .expect("32 bytes fits in 32-byte budget under eager mode");
+        assert_eq!(parsed_eager_ok.tensor_store.materialized_bytes(), 32);
 
         let dense_over = concat!(
             "module @dense_cap {\n",
@@ -3612,6 +3736,74 @@ mod tests {
             .parse_module(dense_over)
             .expect_err("48 bytes must exceed 32-byte budget");
         assert!(matches!(err, ParseError::MemoryBudgetExceeded { .. }));
+
+        let mut parser_eager_over =
+            MlirParser::with_max_tensor_store_bytes(32).with_eager_inline_dense(true);
+        let eager_err = parser_eager_over
+            .parse_module(dense_over)
+            .expect_err("48 bytes must exceed 32-byte budget under eager mode");
+        assert!(matches!(eager_err, ParseError::MemoryBudgetExceeded { .. }));
+    }
+
+    #[test]
+    fn test_default_parser_defers_inline_dense_and_preserves_roundtrip() {
+        let src = concat!(
+            "module @deferred_dense {\n",
+            "  func.func @main() -> tensor<2x2xf32> {\n",
+            "    %w = stablehlo.constant dense<[[1.0, 2.0], [3.0, 4.0]]> : tensor<2x2xf32>\n",
+            "    %idx = stablehlo.constant dense<[1, 2, 3, 4]> : tensor<4xi32>\n",
+            "    func.return %w : tensor<2x2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = parse_mlir(src).expect("parse deferred inline dense constants");
+        assert!(
+            module.tensor_store.is_empty(),
+            "default parser must not insert unreferenced dense vectors into tensor_store"
+        );
+        assert_eq!(module.tensor_store.materialized_bytes(), 0);
+
+        let fn_id = module.functions()[0];
+        let blk = module.regions[module.ops[fn_id].regions[0]].blocks[0];
+        let w_op = &module.ops[module.blocks[blk].ops[0]];
+        assert!(matches!(
+            w_op.attributes.get("value"),
+            Some(Attribute::DenseElements { raw_literal, .. })
+                if raw_literal.as_ref() == "[[1.0, 2.0], [3.0, 4.0]]"
+        ));
+
+        let printed = print_mlir(&module);
+        let reparsed = parse_mlir(&printed).expect("reparse printed module");
+        assert_eq!(printed, print_mlir(&reparsed));
+
+        // Eager mode materializes only F32 dense constants and skips non-F32 dtypes.
+        let mut eager_parser = MlirParser::new().with_eager_inline_dense(true);
+        let eager_mod = eager_parser
+            .parse_module(src)
+            .expect("parse inline dense constants eagerly");
+        assert_eq!(
+            eager_mod
+                .tensor_store
+                .get("w")
+                .and_then(|e| e.as_f32_slice()),
+            Some(&[1.0, 2.0, 3.0, 4.0][..])
+        );
+        assert!(eager_mod.tensor_store.get("idx").is_none());
+
+        // Non-F32 dense constants still enforce max_tensor_store_bytes in both modes.
+        let i32_over = concat!(
+            "module @i32_cap {\n",
+            "  func.func @main() -> tensor<4xi32> {\n",
+            "    %a = stablehlo.constant dense<[1, 2, 3, 4]> : tensor<4xi32>\n",
+            "    func.return %a : tensor<4xi32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut tight = MlirParser::with_max_tensor_store_bytes(8);
+        assert!(matches!(
+            tight.parse_module(i32_over),
+            Err(ParseError::MemoryBudgetExceeded { .. })
+        ));
     }
 
     #[test]

@@ -1105,6 +1105,9 @@ module @o3_keep_inline_64 {{
         budget_opt.tensor_store.materialized_bytes(),
         initial_bytes + 16
     );
+    budget_opt
+        .tensor_store
+        .set_max_bytes(large_before.tensor_store.max_bytes());
     let budget_rep = verify_module_numerics(&large_before, &budget_opt, 1e-5)
         .expect("verify budget-limited numerics");
     assert!(
