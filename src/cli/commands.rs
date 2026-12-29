@@ -64,8 +64,10 @@ use std::time::Duration;
 
 /// Parses CLI arguments and executes the requested `castforge` subcommand.
 pub fn run() -> Result<()> {
-    let cli = Cli::parse();
+    run_cli(Cli::parse())
+}
 
+fn run_cli(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Opt(args) => {
             let OptArgs {
@@ -2326,7 +2328,6 @@ pub fn run() -> Result<()> {
             run_direct_pass(&registry, &args)?;
         }
 
-        #[cfg(feature = "serving")]
         Commands::Serve {
             model,
             metadata,
@@ -2335,14 +2336,26 @@ pub fn run() -> Result<()> {
             workers,
             max_body_bytes,
         } => {
-            crate::cli::serve::run_serve(&crate::cli::serve::ServeOptions {
-                model: &model,
-                metadata: metadata.as_deref(),
-                host: &host,
-                port,
-                workers,
-                max_body_bytes,
-            })?;
+            #[cfg(feature = "serving")]
+            {
+                crate::cli::serve::run_serve(&crate::cli::serve::ServeOptions {
+                    model: &model,
+                    metadata: metadata.as_deref(),
+                    host: &host,
+                    port,
+                    workers,
+                    max_body_bytes,
+                })?;
+            }
+            #[cfg(not(feature = "serving"))]
+            {
+                let _ = (model, metadata, host, port, workers, max_body_bytes);
+                anyhow::bail!(
+                    "HTTP model serving (`castforge serve`) requires the `serving` Cargo feature; \
+                     rebuild CastForge with `--features serving` \
+                     (e.g. `cargo build --features serving`)"
+                );
+            }
         }
     }
 
@@ -5596,7 +5609,9 @@ mod tests {
                 "expected `{expected_marker}` in {shell_name} script"
             );
             assert!(
-                script.contains("opt") && script.contains("generate-shell-completion"),
+                script.contains("opt")
+                    && script.contains("serve")
+                    && script.contains("generate-shell-completion"),
                 "expected built-in subcommands in {shell_name} script"
             );
         }
@@ -5608,6 +5623,28 @@ mod tests {
         assert!(
             msg.contains("bash") && msg.contains("zsh") && msg.contains("fish"),
             "expected valid shell list in error, got: {msg}"
+        );
+    }
+
+    #[cfg(not(feature = "serving"))]
+    #[test]
+    fn test_serve_command_reports_missing_serving_feature_hint() {
+        let cli = Cli::try_parse_from(["castforge", "serve", "--model", "model.so"])
+            .expect("serve subcommand must parse even without serving feature");
+        let err =
+            super::run_cli(cli).expect_err("serve must fail when built without serving feature");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--features serving"),
+            "expected `--features serving` rebuild hint, got: {msg}"
+        );
+        assert!(
+            msg.contains("`serving`"),
+            "expected `serving` feature name in error, got: {msg}"
+        );
+        assert!(
+            !msg.contains("Unknown subcommand or pass"),
+            "serve must not fall through to DirectPass, got: {msg}"
         );
     }
 }

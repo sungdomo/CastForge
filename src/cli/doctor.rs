@@ -177,6 +177,7 @@ fn collect_doctor_report_with_cache(
         ),
         probe_openmp_runtime(),
         probe_wgpu_adapter(),
+        probe_serving_feature(),
         probe_cache_dir(cache_dir.as_deref()),
     ];
 
@@ -419,6 +420,30 @@ fn probe_wgpu_adapter() -> DoctorCheck {
                     .to_string(),
             ),
         },
+    }
+}
+
+fn probe_serving_feature() -> DoctorCheck {
+    #[cfg(feature = "serving")]
+    {
+        DoctorCheck {
+            name: "serving".to_string(),
+            status: DoctorStatus::Ok,
+            detail: "compiled with `serving` feature (KServe v2 HTTP server enabled)".to_string(),
+            hint: None,
+        }
+    }
+    #[cfg(not(feature = "serving"))]
+    {
+        DoctorCheck {
+            name: "serving".to_string(),
+            status: DoctorStatus::Warn,
+            detail: "compiled without `serving` feature".to_string(),
+            hint: Some(
+                "Rebuild with `--features serving` to enable `castforge serve` HTTP inference"
+                    .to_string(),
+            ),
+        }
     }
 }
 
@@ -719,5 +744,46 @@ mod tests {
         // Restore write bit before cleanup.
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_probe_serving_feature_status_and_report_integration() {
+        let check = probe_serving_feature();
+        assert_eq!(check.name, "serving");
+
+        #[cfg(feature = "serving")]
+        {
+            assert_eq!(check.status, DoctorStatus::Ok);
+            assert!(check.hint.is_none());
+        }
+        #[cfg(not(feature = "serving"))]
+        {
+            assert_eq!(check.status, DoctorStatus::Warn);
+            let hint = check.hint.as_deref().expect("serving warn hint");
+            assert!(
+                hint.contains("--features serving"),
+                "expected `--features serving` hint, got: {hint}"
+            );
+        }
+
+        let report = collect_doctor_report_with_cache(&DoctorOptions::default(), None);
+        let entry = report
+            .checks
+            .iter()
+            .find(|c| c.name == "serving")
+            .expect("serving check must be present in doctor report");
+        assert_eq!(entry, &check);
+
+        let text = format_doctor_text(&report);
+        assert!(text.contains("serving"), "doctor text missing serving row");
+        let json_str = format_doctor_json(&report).expect("serialize doctor JSON");
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("parse doctor JSON");
+        let json_entry = parsed["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|c| c["name"] == "serving")
+            .expect("serving check in doctor JSON");
+        assert_eq!(json_entry["status"], check.status.as_str());
     }
 }

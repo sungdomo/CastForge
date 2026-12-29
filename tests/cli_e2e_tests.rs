@@ -6080,7 +6080,15 @@ fn test_cli_doctor_text_json_output_and_strict_exit_codes() {
     );
     assert!(stdout.contains("Host Triple:"), "{stdout}");
     assert!(stdout.contains("Features:"), "{stdout}");
-    for check_name in ["rustc", "cc", "ar", "openmp", "vulkan", "cache-dir"] {
+    for check_name in [
+        "rustc",
+        "cc",
+        "ar",
+        "openmp",
+        "vulkan",
+        "serving",
+        "cache-dir",
+    ] {
         assert!(
             stdout.contains(check_name),
             "missing {check_name} in:\n{stdout}"
@@ -6117,6 +6125,23 @@ fn test_cli_doctor_text_json_output_and_strict_exit_codes() {
     assert!(parsed["summary"]["warn"].is_u64());
     assert!(parsed["summary"]["missing"].is_u64());
     let checks = parsed["checks"].as_array().expect("checks array");
+    let serving_check = checks
+        .iter()
+        .find(|c| c["name"] == "serving")
+        .expect("serving check");
+    if cfg!(feature = "serving") {
+        assert_eq!(serving_check["status"], "ok");
+        assert!(serving_check["hint"].is_null());
+    } else {
+        assert_eq!(serving_check["status"], "warn");
+        let hint = serving_check["hint"]
+            .as_str()
+            .expect("serving disabled hint");
+        assert!(
+            hint.contains("--features serving"),
+            "expected `--features serving` hint, got: {hint}"
+        );
+    }
     let cache_check = checks
         .iter()
         .find(|c| c["name"] == "cache-dir")
@@ -6256,7 +6281,10 @@ fn test_cli_generate_shell_completion_all_shells_and_alias() {
             "expected `{expected_marker}` in {shell} completion output"
         );
         assert!(
-            script.contains("opt") && script.contains("codegen") && script.contains("list-passes"),
+            script.contains("opt")
+                && script.contains("codegen")
+                && script.contains("list-passes")
+                && script.contains("serve"),
             "expected built-in subcommands in {shell} completion output"
         );
 
@@ -6313,6 +6341,56 @@ fn test_cli_generate_shell_completion_broken_pipe_clean_exit() {
         !stderr.contains("panicked"),
         "broken pipe must not panic, stderr:\n{stderr}"
     );
+}
+
+#[test]
+fn test_cli_serve_registered_in_help_and_reports_rebuild_hint_when_disabled() {
+    let help = run_cli(&["--help"], None);
+    assert!(help.status.success(), "castforge --help failed");
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_stdout.contains("serve"),
+        "castforge --help must list `serve` subcommand:\n{help_stdout}"
+    );
+
+    let serve_help = run_cli(&["serve", "--help"], None);
+    assert!(
+        serve_help.status.success(),
+        "castforge serve --help failed: {}",
+        String::from_utf8_lossy(&serve_help.stderr)
+    );
+    let serve_help_stdout = String::from_utf8_lossy(&serve_help.stdout);
+    for flag in [
+        "--model",
+        "--metadata",
+        "--host",
+        "--port",
+        "--workers",
+        "--max-body-bytes",
+    ] {
+        assert!(
+            serve_help_stdout.contains(flag),
+            "castforge serve --help missing `{flag}`:\n{serve_help_stdout}"
+        );
+    }
+
+    #[cfg(not(feature = "serving"))]
+    {
+        let out = run_cli(&["serve", "--model", "model.so"], None);
+        assert!(
+            !out.status.success(),
+            "castforge serve must exit non-zero without `serving` feature"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--features serving"),
+            "expected `--features serving` rebuild hint in stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("Unknown subcommand or pass"),
+            "serve must not fall through to DirectPass:\n{stderr}"
+        );
+    }
 }
 
 #[test]
