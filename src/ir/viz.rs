@@ -1129,6 +1129,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   input:focus-visible,
   .step-item:focus-visible,
   .node-card:focus-visible,
+  .arg-chip:focus-visible,
   #mlirCode:focus-visible {{
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -1297,11 +1298,11 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     overflow: auto;
     background: radial-gradient(#1e293b 1px, transparent 1px);
     background-size: 20px 20px;
-    padding: 18px 24px 28px;
+    padding: 16px 20px 28px;
     min-width: 0;
   }}
   .graph-toolbar {{
-    width: min(560px, 100%);
+    width: min(980px, 100%);
     margin: 0 auto 14px;
     display: flex;
     flex-direction: column;
@@ -1396,7 +1397,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     display: inline-block;
   }}
   .fn-section {{
-    width: min(560px, 100%);
+    width: min(1080px, 100%);
     border: 1px solid var(--border);
     border-radius: 10px;
     background: rgba(15, 23, 42, 0.72);
@@ -1425,8 +1426,97 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   .fn-body {{
     display: flex;
     flex-direction: column;
-    align-items: center;
+    align-items: stretch;
+    gap: 12px;
     padding: 14px 16px;
+  }}
+  .inputs-strip {{
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(9, 16, 29, 0.85);
+  }}
+  .inputs-strip-header {{
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }}
+  .inputs-chip-list {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }}
+  .arg-chip {{
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 100%;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(56, 189, 248, 0.6);
+    background: rgba(12, 42, 64, 0.82);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.3;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+    transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+  }}
+  .arg-chip:hover {{
+    border-color: #7dd3fc;
+    background: rgba(14, 65, 98, 0.9);
+  }}
+  .arg-chip.selected {{
+    border-color: #7dd3fc;
+    box-shadow: 0 0 0 2px var(--accent), 0 4px 12px rgba(56, 189, 248, 0.28);
+  }}
+  .arg-chip.is-producer {{
+    outline: 2px dashed #f59e0b;
+    outline-offset: 2px;
+  }}
+  .arg-chip.is-consumer {{
+    outline: 2px dashed #10b981;
+    outline-offset: 2px;
+  }}
+  .arg-chip.is-producer:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #f59e0b, 0 4px 12px rgba(0,0,0,0.25);
+  }}
+  .arg-chip.is-consumer:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);
+  }}
+  .arg-chip-ssa {{
+    font-weight: 700;
+    color: #7dd3fc;
+  }}
+  .arg-chip-ty {{
+    font-size: 11px;
+    color: #cbd5e1;
+  }}
+  .rank-rows {{
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 100%;
+  }}
+  .rank-row {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: stretch;
+    gap: 10px;
+    width: 100%;
   }}
   .empty-state {{
     margin: 24px auto;
@@ -1683,13 +1773,17 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   }}
   .node-card {{
     position: relative;
-    display: block;
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 190px;
+    max-width: 340px;
+    min-width: 0;
+    width: 100%;
     color: inherit;
     font: inherit;
-    width: min(330px, 100%);
     border-radius: 8px;
     padding: 0;
-    margin: 6px 0;
+    margin: 0;
     border: 1.5px solid var(--border);
     background: #1e293b;
     cursor: pointer;
@@ -1779,8 +1873,15 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     word-break: break-all;
   }}
   .node-body {{
-    display: block;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    flex: 1;
+    gap: 6px;
     padding: 8px 12px 10px;
+  }}
+  .node-main {{
+    display: block;
   }}
   .node-op-row {{
     display: flex;
@@ -1789,7 +1890,13 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     gap: 6px;
     flex-wrap: wrap;
   }}
-  .node-op {{ display: inline-block; font-family: monospace; font-weight: 700; font-size: 13px; }}
+  .node-op {{
+    display: inline-block;
+    font-family: monospace;
+    font-weight: 700;
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+  }}
   .node-target {{
     display: inline-block;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -1810,14 +1917,30 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     margin-top: 4px;
     word-break: break-all;
   }}
-  .edge-arrow {{
-    color: #94a3b8;
-    font-size: 11px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    margin: 2px 0;
-    text-align: center;
-    word-break: break-word;
+  .node-inputs {{
+    display: flex;
+    justify-content: center;
+    padding-top: 6px;
+    border-top: 1px solid rgba(148, 163, 184, 0.2);
+  }}
+  .node-input-pill {{
+    display: inline-block;
     max-width: 100%;
+    padding: 2px 8px;
+    border-radius: 5px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(15, 23, 42, 0.78);
+    color: #cbd5e1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }}
+  @media (max-width: 640px) {{
+    .rank-row .node-card {{
+      flex: 1 1 100%;
+      max-width: 100%;
+    }}
   }}
   @media (max-width: 1024px) {{
     body {{
@@ -2691,7 +2814,7 @@ function highlightMlirForNode(node, edges, shouldScroll) {{
 }}
 
 function clearNodeHighlights() {{
-  document.querySelectorAll('.node-card').forEach(el => {{
+  document.querySelectorAll('.node-card, .arg-chip').forEach(el => {{
     el.classList.remove('selected', 'is-producer', 'is-consumer');
     el.setAttribute('aria-pressed', 'false');
     el.querySelectorAll('.rel-tag').forEach(tag => tag.remove());
@@ -2700,7 +2823,7 @@ function clearNodeHighlights() {{
 
 function findRenderedCardById(nodeId) {{
   if (!nodeId) return null;
-  const cards = document.querySelectorAll('.node-card');
+  const cards = document.querySelectorAll('.node-card, .arg-chip');
   for (const el of cards) {{
     if (el.dataset.nodeId === nodeId) return el;
   }}
@@ -2804,7 +2927,7 @@ function selectNode(node, cardEl, shouldScroll) {{
 
   const producerIds = new Set(edges.filter(e => e.to === node.id).map(e => e.from));
   const consumerIds = new Set(edges.filter(e => e.from === node.id).map(e => e.to));
-  document.querySelectorAll('.node-card').forEach(el => {{
+  document.querySelectorAll('.node-card, .arg-chip').forEach(el => {{
     const nid = el.dataset.nodeId;
     if (!nid || nid === node.id) return;
     const tagHost = el.querySelector('.node-head') || el;
@@ -2932,6 +3055,86 @@ function formatEdgeSource(edge, nodeById) {{
   const src = nodeById.get(edge.from);
   const origin = src ? (src.label || src.op_name) : edge.from;
   return `${{origin}} : ${{edge.tensor_type}}`;
+}}
+
+function formatEdgeInputLabel(edge, nodeById) {{
+  if (edge.ssa_name) {{
+    return edge.ssa_name.startsWith('%') ? edge.ssa_name : '%' + edge.ssa_name;
+  }}
+  const src = nodeById.get(edge.from);
+  return src ? (src.label || src.op_name) : edge.from;
+}}
+
+function formatCompactType(ty) {{
+  const raw = String(ty || '()').trim();
+  if (raw.startsWith('tensor<') && raw.endsWith('>')) {{
+    return raw.slice(7, -1);
+  }}
+  return raw;
+}}
+
+function computeTopologicalRanks(opNodes, edges) {{
+  if (opNodes.length === 0) return [];
+  const opIndex = new Map();
+  const preds = new Map();
+  const succs = new Map();
+  const inDeg = new Map();
+  const rank = new Map();
+  opNodes.forEach((n, i) => {{
+    opIndex.set(n.id, i);
+    preds.set(n.id, new Set());
+    succs.set(n.id, new Set());
+    inDeg.set(n.id, 0);
+    rank.set(n.id, 0);
+  }});
+  edges.forEach(e => {{
+    if (!opIndex.has(e.from) || !opIndex.has(e.to) || e.from === e.to) return;
+    const s = succs.get(e.from);
+    if (!s.has(e.to)) {{
+      s.add(e.to);
+      preds.get(e.to).add(e.from);
+      inDeg.set(e.to, inDeg.get(e.to) + 1);
+    }}
+  }});
+  const queue = [];
+  opNodes.forEach(n => {{
+    if (inDeg.get(n.id) === 0) queue.push(n.id);
+  }});
+  const visited = new Set();
+  let head = 0;
+  let maxVisitedRank = -1;
+  while (head < queue.length) {{
+    const id = queue[head++];
+    visited.add(id);
+    const r = rank.get(id);
+    if (r > maxVisitedRank) maxVisitedRank = r;
+    succs.get(id).forEach(nextId => {{
+      if (r + 1 > rank.get(nextId)) rank.set(nextId, r + 1);
+      const deg = inDeg.get(nextId) - 1;
+      inDeg.set(nextId, deg);
+      if (deg === 0) queue.push(nextId);
+    }});
+  }}
+  if (visited.size < opNodes.length) {{
+    const fallbackRank = maxVisitedRank + 1;
+    opNodes.forEach(n => {{
+      if (visited.has(n.id)) return;
+      let predMax = -1;
+      preds.get(n.id).forEach(p => {{
+        if (visited.has(p) && rank.get(p) > predMax) predMax = rank.get(p);
+      }});
+      rank.set(n.id, predMax >= 0 ? predMax + 1 : fallbackRank);
+    }});
+  }}
+  const buckets = new Map();
+  opNodes.forEach(n => {{
+    const r = rank.get(n.id) || 0;
+    if (!buckets.has(r)) buckets.set(r, []);
+    buckets.get(r).push(n);
+  }});
+  return Array.from(buckets.keys())
+    .sort((a, b) => a - b)
+    .map(r => buckets.get(r));
 }}
 
 function getVisibleFrameIndices() {{
@@ -3199,56 +3402,126 @@ function renderGraph(debounceCount = false) {{
     const body = document.createElement('div');
     body.className = 'fn-body';
 
-    grp.nodes.forEach(n => {{
-      const incoming = edges.filter(e => e.to === n.id);
-      if (incoming.length > 0) {{
-        const edgeLabel = incoming
-          .map(e => formatEdgeSource(e, nodeById))
-          .join(' | ');
-        const arrow = document.createElement('div');
-        arrow.className = 'edge-arrow';
-        arrow.textContent = '↓ ' + edgeLabel;
-        body.appendChild(arrow);
-      }}
-      const card = document.createElement('button');
-      card.type = 'button';
-      card.className = `node-card cat-${{esc(n.category)}}`;
-      card.dataset.nodeId = n.id;
-      card.setAttribute('aria-pressed', 'false');
-      const resNames = Array.isArray(n.result_names) ? n.result_names : [];
-      const ssaHtml = resNames.length > 0
-        ? `<span class="node-ssa">${{esc(resNames.join(', '))}}</span>`
-        : '';
-      const targetHtml = n.target_name
-        ? `<span class="node-target">${{esc(n.target_name)}}</span>`
-        : '';
-      const resTypes = Array.isArray(n.result_types) ? n.result_types : [];
-      const tyText = resTypes.length > 1
-        ? `(${{resTypes.join(', ')}})`
-        : (resTypes[0] || n.result_type || '()');
-      card.innerHTML = `
-        <span class="node-head">
-          <span class="node-cat">${{esc(formatCategoryLabel(n.category))}}</span>
-          ${{ssaHtml}}
-        </span>
-        <span class="node-body">
-          <span class="node-op-row">
-            <span class="node-op">${{esc(n.op_name)}}</span>
-            ${{targetHtml}}
-          </span>
-          <span class="node-ty">${{esc(tyText)}}</span>
-        </span>
-      `;
-      card.onclick = () => {{
-        if (selectedNodeId === n.id) {{
-          clearSelection();
-        }} else {{
-          selectNode(n, card, true);
-        }}
-      }};
-      cardById.set(n.id, card);
-      body.appendChild(card);
-    }});
+    const argNodes = grp.nodes.filter(n => n.category === 'arg');
+    const opNodes = grp.nodes.filter(n => n.category !== 'arg');
+
+    if (argNodes.length > 0) {{
+      const strip = document.createElement('div');
+      strip.className = 'inputs-strip';
+      const stripHdr = document.createElement('div');
+      stripHdr.className = 'inputs-strip-header';
+      stripHdr.textContent = `Inputs (${{argNodes.length}})`;
+      strip.appendChild(stripHdr);
+
+      const chipList = document.createElement('div');
+      chipList.className = 'inputs-chip-list';
+      argNodes.forEach(n => {{
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'arg-chip cat-arg';
+        chip.dataset.nodeId = n.id;
+        chip.setAttribute('aria-pressed', 'false');
+        const resNames = Array.isArray(n.result_names) ? n.result_names : [];
+        const ssaText = resNames[0] || n.label || n.id;
+        const fullTy = n.result_type || '()';
+        chip.title = `${{ssaText}} : ${{fullTy}}`;
+        chip.innerHTML = `
+          <span class="arg-chip-ssa">${{esc(ssaText)}}</span>
+          <span class="arg-chip-ty">${{esc(formatCompactType(fullTy))}}</span>
+        `;
+        chip.onclick = () => {{
+          if (selectedNodeId === n.id) {{
+            clearSelection();
+          }} else {{
+            selectNode(n, chip, true);
+          }}
+        }};
+        cardById.set(n.id, chip);
+        chipList.appendChild(chip);
+      }});
+      strip.appendChild(chipList);
+      body.appendChild(strip);
+    }}
+
+    if (opNodes.length > 0) {{
+      const rankRows = document.createElement('div');
+      rankRows.className = 'rank-rows';
+      const rows = computeTopologicalRanks(opNodes, edges);
+      rows.forEach((rowNodes, rankIdx) => {{
+        const rowEl = document.createElement('div');
+        rowEl.className = 'rank-row';
+        rowEl.dataset.rank = String(rankIdx);
+
+        rowNodes.forEach(n => {{
+          const incoming = edges.filter(e => e.to === n.id);
+          let inputsHtml = '';
+          if (incoming.length > 0) {{
+            const seen = new Set();
+            const inputLabels = [];
+            incoming.forEach(e => {{
+              const lbl = formatEdgeInputLabel(e, nodeById);
+              if (!seen.has(lbl)) {{
+                seen.add(lbl);
+                inputLabels.push(lbl);
+              }}
+            }});
+            const fullTitle = incoming
+              .map(e => formatEdgeSource(e, nodeById))
+              .join(' | ');
+            inputsHtml = `
+              <span class="node-inputs">
+                <span class="node-input-pill" title="${{esc(fullTitle)}}">`
+                  + `&#8592; ${{esc(inputLabels.join(', '))}}</span>
+              </span>
+            `;
+          }}
+          const card = document.createElement('button');
+          card.type = 'button';
+          card.className = `node-card cat-${{esc(n.category)}}`;
+          card.dataset.nodeId = n.id;
+          card.setAttribute('aria-pressed', 'false');
+          const resNames = Array.isArray(n.result_names) ? n.result_names : [];
+          const ssaHtml = resNames.length > 0
+            ? `<span class="node-ssa">${{esc(resNames.join(', '))}}</span>`
+            : '';
+          const targetHtml = n.target_name
+            ? `<span class="node-target">${{esc(n.target_name)}}</span>`
+            : '';
+          const resTypes = Array.isArray(n.result_types) ? n.result_types : [];
+          const tyText = resTypes.length > 1
+            ? `(${{resTypes.join(', ')}})`
+            : (resTypes[0] || n.result_type || '()');
+          card.innerHTML = `
+            <span class="node-head">
+              <span class="node-cat">${{esc(formatCategoryLabel(n.category))}}</span>
+              ${{ssaHtml}}
+            </span>
+            <span class="node-body">
+              <span class="node-main">
+                <span class="node-op-row">
+                  <span class="node-op">${{esc(n.op_name)}}</span>
+                  ${{targetHtml}}
+                </span>
+                <span class="node-ty">${{esc(tyText)}}</span>
+              </span>
+              ${{inputsHtml}}
+            </span>
+          `;
+          card.onclick = () => {{
+            if (selectedNodeId === n.id) {{
+              clearSelection();
+            }} else {{
+              selectNode(n, card, true);
+            }}
+          }};
+          cardById.set(n.id, card);
+          rowEl.appendChild(card);
+        }});
+
+        rankRows.appendChild(rowEl);
+      }});
+      body.appendChild(rankRows);
+    }}
 
     section.appendChild(body);
     canvas.appendChild(section);
@@ -4209,6 +4482,50 @@ mod tests {
             consumer_focus_block
                 .contains("box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);"),
             "consumer :focus-visible rule must preserve the emerald consumer highlight"
+        );
+    }
+
+    #[test]
+    fn timeline_html_groups_args_and_renders_topological_rank_rows() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            "width: min(980px, 100%);",
+            "width: min(1080px, 100%);",
+            ".inputs-strip {",
+            ".arg-chip {",
+            ".rank-row {",
+            ".node-input-pill {",
+            "@media (max-width: 640px)",
+            "function computeTopologicalRanks(opNodes, edges)",
+            "function formatCompactType(ty)",
+            "function formatEdgeInputLabel(edge, nodeById)",
+            "Inputs (${argNodes.length})",
+            "document.querySelectorAll('.node-card, .arg-chip')",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing arg-strip/rank-row invariant `{needle}`"
+            );
+        }
+        assert!(
+            !html.contains(".edge-arrow"),
+            "linear .edge-arrow divs should be replaced by per-card input pills"
+        );
+        let arg_consumer_pos = html
+            .find(".arg-chip.is-consumer {")
+            .expect(".arg-chip.is-consumer rule must exist");
+        let arg_prod_focus_pos = html
+            .find(".arg-chip.is-producer:focus-visible {")
+            .expect(".arg-chip.is-producer:focus-visible rule must exist");
+        let arg_cons_focus_pos = html
+            .find(".arg-chip.is-consumer:focus-visible {")
+            .expect(".arg-chip.is-consumer:focus-visible rule must exist");
+        assert!(arg_prod_focus_pos > arg_consumer_pos && arg_cons_focus_pos > arg_consumer_pos);
+        assert!(
+            html[arg_prod_focus_pos..].contains("outline: 2px solid var(--accent);")
+                && html[arg_prod_focus_pos..].contains("box-shadow: 0 0 0 2px #f59e0b")
+                && html[arg_cons_focus_pos..].contains("box-shadow: 0 0 0 2px #10b981")
         );
     }
 }
