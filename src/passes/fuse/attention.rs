@@ -5,7 +5,7 @@ use super::kv_serving::{
 };
 use super::layernorm_softmax::try_fuse_softmax_at_op;
 use crate::ir::{Attribute, BlockId, Module, OpName, ValueDef, ValueId};
-use crate::passes::{DeadCodeEliminationPass, FoldConstantsPass, Pass, PassResult};
+use crate::passes::{FoldConstantsPass, Pass, PassResult};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -443,18 +443,15 @@ impl Pass for FuseAttentionPass {
             );
         }
 
-        let mut removed = 0usize;
-        if created > 0 || (do_kv_share && modified > 0) {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-        steps.push(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0 || modified > 0 || removed > 0,
-            ops_removed: removed,
-            ops_modified: modified,
-            ops_created: created,
-        });
+        steps.push(super::finalize_fusion_pass(
+            module,
+            self.name(),
+            created,
+            modified,
+            0,
+            created > 0 || (do_kv_share && modified > 0),
+            created > 0 || modified > 0,
+        )?);
 
         Ok(PassResult::aggregate(self.name(), &steps))
     }
@@ -635,7 +632,6 @@ impl Pass for FuseRopePass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut created = 0usize;
-        let mut removed = 0usize;
         let blocks: Vec<BlockId> = module.blocks.keys().collect();
 
         for block_id in blocks {
@@ -672,18 +668,7 @@ impl Pass for FuseRopePass {
             }
         }
 
-        if created > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0,
-            ops_removed: removed,
-            ops_modified: 0,
-            ops_created: created,
-        })
+        super::finalize_fusion_pass(module, self.name(), created, 0, 0, created > 0, created > 0)
     }
 }
 

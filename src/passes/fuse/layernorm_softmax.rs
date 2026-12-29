@@ -2,7 +2,7 @@
 
 use super::norm::*;
 use crate::ir::{Attribute, BlockId, Module, OpName, ValueDef, ValueId};
-use crate::passes::{DeadCodeEliminationPass, FoldConstantsPass, Pass, PassResult};
+use crate::passes::{FoldConstantsPass, Pass, PassResult};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -28,19 +28,8 @@ impl Pass for FuseLayerNormPass {
                 ..NormFusionOptions::default()
             },
         );
-        let mut removed = 0usize;
-        if created > 0 || modified > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0 || modified > 0,
-            ops_removed: removed,
-            ops_modified: modified,
-            ops_created: created,
-        })
+        let changed = created > 0 || modified > 0;
+        super::finalize_fusion_pass(module, self.name(), created, modified, 0, changed, changed)
     }
 }
 
@@ -248,19 +237,8 @@ impl Pass for FuseSoftmaxPass {
                 ..NormFusionOptions::default()
             },
         );
-        let mut removed = 0usize;
-        if created > 0 || modified > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0 || modified > 0,
-            ops_removed: removed,
-            ops_modified: modified,
-            ops_created: created,
-        })
+        let changed = created > 0 || modified > 0;
+        super::finalize_fusion_pass(module, self.name(), created, modified, 0, changed, changed)
     }
 }
 

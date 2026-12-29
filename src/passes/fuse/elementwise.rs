@@ -5,7 +5,7 @@ use super::activations::*;
 use super::decompose::*;
 use super::loops::*;
 use crate::ir::{Attribute, BlockId, Module, OpId, OpName, ValueDef, ValueId};
-use crate::passes::{DeadCodeEliminationPass, Pass, PassResult, SimplifyAlgebraicPass};
+use crate::passes::{Pass, PassResult, SimplifyAlgebraicPass};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -133,25 +133,22 @@ impl Pass for FuseMapReducePass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, _, mut removed) = fuse_elementwise_and_activations_single_traversal(
+        let (created, _, removed) = fuse_elementwise_and_activations_single_traversal(
             module,
             ElementwiseFusionOptions {
                 do_map_reduce: true,
                 ..Default::default()
             },
         );
-        if created > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0,
-            ops_removed: removed,
-            ops_modified: 0,
-            ops_created: created,
-        })
+        super::finalize_fusion_pass(
+            module,
+            self.name(),
+            created,
+            0,
+            removed,
+            created > 0,
+            created > 0,
+        )
     }
 }
 

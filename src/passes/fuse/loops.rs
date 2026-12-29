@@ -2,7 +2,7 @@
 //! persistent megakernel fusion (`FuseMegakernelPass`).
 
 use crate::ir::{Attribute, BlockId, Module, OpId, OpName, Type, ValueId};
-use crate::passes::{DeadCodeEliminationPass, Pass, PassResult, insert_op_before};
+use crate::passes::{Pass, PassResult, insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -23,25 +23,13 @@ impl Pass for FuseLoopsPass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut created = 0usize;
-        let mut removed = 0usize;
         let blocks: Vec<BlockId> = module.blocks.keys().collect();
 
         for block_id in blocks {
             created += fuse_block_elementwise_chains(module, block_id);
         }
 
-        if created > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0,
-            ops_removed: removed,
-            ops_modified: 0,
-            ops_created: created,
-        })
+        super::finalize_fusion_pass(module, self.name(), created, 0, 0, created > 0, created > 0)
     }
 }
 

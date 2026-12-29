@@ -7,7 +7,7 @@ use crate::ir::{
     Attribute, BlockId, ConstantWriteOptions, DType, Dim, INLINE_WEIGHT_PROMOTION_THRESHOLD,
     Location, Module, OpId, OpName, TensorType, Type, ValueDef, ValueId,
 };
-use crate::passes::{DeadCodeEliminationPass, Pass, PassResult};
+use crate::passes::{Pass, PassResult};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -49,7 +49,7 @@ impl Pass for FuseGemmPass {
         let k = self.kind.to_ascii_lowercase();
         match k.as_str() {
             "horizontal" => {
-                let (created, modified, mut removed) = fuse_gemm_single_traversal(
+                let (created, modified, removed) = fuse_gemm_single_traversal(
                     module,
                     GemmFusionOptions {
                         do_horiz: true,
@@ -57,22 +57,21 @@ impl Pass for FuseGemmPass {
                         ..GemmFusionOptions::default()
                     },
                 );
-                if created > 0 || modified > 0 {
-                    let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-                    removed += dce_res.ops_removed;
-                }
-                Ok(PassResult {
-                    pass_name: self.name().to_string(),
-                    changed: created > 0 || modified > 0,
-                    ops_removed: removed,
-                    ops_modified: modified,
-                    ops_created: created,
-                })
+                let changed = created > 0 || modified > 0;
+                super::finalize_fusion_pass(
+                    module,
+                    self.name(),
+                    created,
+                    modified,
+                    removed,
+                    changed,
+                    changed,
+                )
             }
             "dequant" => Ok(FuseDequantMatmulPass.run(module)?.with_name(self.name())),
             "epilogue" => Ok(FuseMatmulEpiloguePass.run(module)?.with_name(self.name())),
             _ => {
-                let (created, modified, mut removed) = fuse_gemm_single_traversal(
+                let (created, modified, removed) = fuse_gemm_single_traversal(
                     module,
                     GemmFusionOptions {
                         do_horiz: true,
@@ -81,17 +80,16 @@ impl Pass for FuseGemmPass {
                         pack_horiz: self.pack_horizontal_weights,
                     },
                 );
-                if created > 0 || modified > 0 || removed > 0 {
-                    let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-                    removed += dce_res.ops_removed;
-                }
-                Ok(PassResult {
-                    pass_name: self.name().to_string(),
-                    changed: created > 0 || modified > 0 || removed > 0,
-                    ops_removed: removed,
-                    ops_modified: modified,
-                    ops_created: created,
-                })
+                let changed = created > 0 || modified > 0 || removed > 0;
+                super::finalize_fusion_pass(
+                    module,
+                    self.name(),
+                    created,
+                    modified,
+                    removed,
+                    changed,
+                    changed,
+                )
             }
         }
     }
@@ -119,24 +117,23 @@ impl Pass for FuseHorizontalDotPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, modified, mut removed) = fuse_gemm_single_traversal(
+        let (created, modified, removed) = fuse_gemm_single_traversal(
             module,
             GemmFusionOptions {
                 do_horiz: true,
                 ..GemmFusionOptions::default()
             },
         );
-        if created > 0 || modified > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0 || modified > 0,
-            ops_removed: removed,
-            ops_modified: modified,
-            ops_created: created,
-        })
+        let changed = created > 0 || modified > 0;
+        super::finalize_fusion_pass(
+            module,
+            self.name(),
+            created,
+            modified,
+            removed,
+            changed,
+            changed,
+        )
     }
 }
 
@@ -153,24 +150,22 @@ impl Pass for FuseDequantMatmulPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, _, mut removed) = fuse_gemm_single_traversal(
+        let (created, _, removed) = fuse_gemm_single_traversal(
             module,
             GemmFusionOptions {
                 do_deq: true,
                 ..GemmFusionOptions::default()
             },
         );
-        if created > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0 || removed > 0,
-            ops_removed: removed,
-            ops_modified: 0,
-            ops_created: created,
-        })
+        super::finalize_fusion_pass(
+            module,
+            self.name(),
+            created,
+            0,
+            removed,
+            created > 0,
+            created > 0 || removed > 0,
+        )
     }
 }
 
@@ -187,24 +182,15 @@ impl Pass for FuseMatmulEpiloguePass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, _, mut removed) = fuse_gemm_single_traversal(
+        let (created, _, removed) = fuse_gemm_single_traversal(
             module,
             GemmFusionOptions {
                 do_epi: true,
                 ..GemmFusionOptions::default()
             },
         );
-        if created > 0 || removed > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0 || removed > 0,
-            ops_removed: removed,
-            ops_modified: 0,
-            ops_created: created,
-        })
+        let changed = created > 0 || removed > 0;
+        super::finalize_fusion_pass(module, self.name(), created, 0, removed, changed, changed)
     }
 }
 
