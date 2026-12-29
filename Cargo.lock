@@ -237,6 +237,8 @@ dependencies = [
  "castforge-ir",
  "hkdf",
  "indexmap",
+ "serde",
+ "serde_json",
  "sha2",
  "subtle",
  "thiserror",

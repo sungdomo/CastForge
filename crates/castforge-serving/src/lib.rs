@@ -1,13 +1,24 @@
-//! Optional pure-Rust KV-cache codecs, eviction policies, and cryptographic framing utilities
-//! for CastForge.
+//! Optional pure-Rust KV-cache codecs, eviction policies, cryptographic framing utilities,
+//! and a minimal KServe Open Inference Protocol v2 HTTP/1.1 server for CastForge.
 
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod http_server;
 pub mod kv_codecs;
+pub mod protocol;
 pub mod security;
 
 pub use castforge_ir::EngineKvFormat;
 pub use error::{ServingError, ServingResult};
+pub use http_server::{
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_HEADER_BYTES, DEFAULT_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
+    HttpServer, HttpServerConfig, InferenceBackend,
+};
 pub use kv_codecs::*;
+pub use protocol::{
+    CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse, InferenceRequest,
+    InferenceResponse, KSERVE_DATATYPE_FP32, LegacyHealthResponse, ModelMetadataResponse,
+    RequestInput, RequestOutput, ResponseOutput, TensorMetadata, validate_and_extract_f32_inputs,
+};
 pub use security::*;

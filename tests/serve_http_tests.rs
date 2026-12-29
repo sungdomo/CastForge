@@ -1,0 +1,393 @@
+//! End-to-end integration tests for `castforge serve` and the KServe v2 HTTP/1.1 server
+//! (`--features serving`).
+
+#![cfg(all(feature = "cli", feature = "serving"))]
+
+use castforge::codegen::sidecar_path_for_lib;
+use castforge::ffi::CastForgeSession;
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+
+const ADD_MLIR: &str = r#"
+module {
+  func.func @add_vec(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_temp_dir(prefix: &str) -> PathBuf {
+    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "castforge_serve_test_{prefix}_{}_{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+struct DirCleanup(PathBuf);
+impl Drop for DirCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn compile_add_artifact(dir: &Path) -> PathBuf {
+    let mlir_path = dir.join("add.mlir");
+    let so_path = dir.join("libadd_vec.so");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let out = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&so_path)
+        .arg(&mlir_path)
+        .output()
+        .expect("run castforge codegen -t lib");
+    assert!(
+        out.status.success(),
+        "codegen -t lib failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(so_path.is_file(), "expected compiled .so at {so_path:?}");
+    assert!(
+        sidecar_path_for_lib(&so_path).is_file(),
+        "expected sidecar .castforge.json"
+    );
+    so_path
+}
+
+fn parse_bound_addr(line: &str) -> SocketAddr {
+    let marker = "http://";
+    let start = line
+        .find(marker)
+        .unwrap_or_else(|| panic!("expected `{marker}` in startup line: {line}"));
+    let rest = &line[start + marker.len()..];
+    let addr_str = rest
+        .split_whitespace()
+        .next()
+        .expect("host:port token after http://");
+    addr_str
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid SocketAddr `{addr_str}`: {e}"))
+}
+
+fn send_http(addr: SocketAddr, raw_request: &[u8]) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).expect("connect to castforge serve");
+    stream.write_all(raw_request).expect("write HTTP request");
+    stream.flush().expect("flush HTTP request");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).expect("read HTTP response");
+    let sep = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header separator");
+    let head = std::str::from_utf8(&buf[..sep]).expect("UTF-8 HTTP response headers");
+    let status: u16 = head
+        .lines()
+        .next()
+        .expect("HTTP status line")
+        .split_whitespace()
+        .nth(1)
+        .expect("HTTP status code")
+        .parse()
+        .expect("parse HTTP status code");
+    let body: Value = serde_json::from_slice(&buf[sep + 4..]).expect("JSON HTTP response body");
+    (status, body)
+}
+
+fn post_infer(addr: SocketAddr, model: &str, payload: &str) -> (u16, Value) {
+    let req = format!(
+        "POST /v2/models/{model}/infer HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    send_http(addr, req.as_bytes())
+}
+
+#[test]
+fn test_castforge_serve_e2e_concurrent_errors_and_sigterm() {
+    let dir = fresh_temp_dir("e2e");
+    let _cleanup = DirCleanup(dir.clone());
+    let so_path = compile_add_artifact(&dir);
+
+    let direct_session = Arc::new(
+        CastForgeSession::from_precompiled_lib(&so_path, None).expect("load direct session"),
+    );
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            so_path.to_str().expect("utf8 path"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "4",
+            "--max-body-bytes",
+            "1024",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve");
+
+    let stdout = child.stdout.take().expect("capture child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read server startup line");
+    let addr = parse_bound_addr(&startup_line);
+
+    let mut guard = ChildGuard(Some(child));
+
+    // 1. Health endpoints
+    let (st, body) = send_http(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st, 200);
+    assert_eq!(body["status"], "ok");
+
+    let (st, body) = send_http(
+        addr,
+        b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(body["live"], true);
+
+    let (st, body) = send_http(
+        addr,
+        b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(body["ready"], true);
+
+    let (st, body) = send_http(
+        addr,
+        b"GET /v2/models/add_vec/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(body["ready"], true);
+
+    // 2. Model metadata endpoint
+    let (st, meta) = send_http(
+        addr,
+        b"GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(meta["name"], direct_session.function_name());
+    assert_eq!(meta["platform"], "castforge");
+    let input_specs = direct_session.input_specs_summary();
+    assert_eq!(
+        meta["inputs"].as_array().map(Vec::len),
+        Some(input_specs.len())
+    );
+    assert_eq!(meta["inputs"][0]["name"], input_specs[0].0);
+    assert_eq!(meta["inputs"][0]["datatype"], "FP32");
+    assert_eq!(meta["inputs"][0]["shape"], json!([4]));
+    assert_eq!(meta["outputs"][0]["datatype"], "FP32");
+    assert_eq!(meta["outputs"][0]["shape"], json!([4]));
+
+    // 3. Concurrent inference matches direct CastForgeSession::run_f32
+    let mut handles = Vec::new();
+    for tid in 0..8usize {
+        let sess = Arc::clone(&direct_session);
+        let in0_name = input_specs[0].0.clone();
+        let in1_name = input_specs[1].0.clone();
+        handles.push(thread::spawn(move || {
+            for iter in 0..4usize {
+                let base = (tid * 10 + iter) as f32;
+                let a = vec![base + 1.0, base + 2.0, base + 3.0, base + 4.0];
+                let b = vec![0.5, 1.5, 2.5, 3.5];
+                let expected = sess
+                    .run_f32(&[a.clone(), b.clone()])
+                    .expect("direct run_f32");
+
+                let payload = serde_json::to_string(&json!({
+                    "id": format!("req-{tid}-{iter}"),
+                    "inputs": [
+                        {"name": in0_name, "shape": [4], "datatype": "FP32", "data": a},
+                        {"name": in1_name, "shape": [4], "datatype": "FP32", "data": b}
+                    ]
+                }))
+                .expect("serialize infer request");
+
+                let (status, resp) = post_infer(addr, "add_vec", &payload);
+                assert_eq!(status, 200, "unexpected error response: {resp}");
+                assert_eq!(resp["model_name"], "add_vec");
+                assert_eq!(resp["id"], format!("req-{tid}-{iter}"));
+                let got: Vec<f32> = resp["outputs"][0]["data"]
+                    .as_array()
+                    .expect("output data array")
+                    .iter()
+                    .map(|v| v.as_f64().expect("float") as f32)
+                    .collect();
+                assert_eq!(got, expected);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("concurrent worker thread");
+    }
+
+    // 4. Error handling: invalid JSON (400), wrong shape/len (400), unknown model (404),
+    //    oversized payload (413)
+    let (st, err) = post_infer(addr, "add_vec", "{not-valid-json");
+    assert_eq!(st, 400);
+    assert!(err["error"].as_str().is_some());
+
+    let bad_shape = serde_json::to_string(&json!({
+        "inputs": [
+            {
+                "name": input_specs[0].0,
+                "shape": [2],
+                "datatype": "FP32",
+                "data": [1.0, 2.0]
+            },
+            {
+                "name": input_specs[1].0,
+                "shape": [4],
+                "datatype": "FP32",
+                "data": [1.0, 2.0, 3.0, 4.0]
+            }
+        ]
+    }))
+    .expect("serialize bad shape");
+    let (st, err) = post_infer(addr, "add_vec", &bad_shape);
+    assert_eq!(st, 400);
+    assert!(err["error"].as_str().is_some());
+
+    let (st, err) = post_infer(addr, "does_not_exist", &bad_shape);
+    assert_eq!(st, 404);
+    assert!(err["error"].as_str().is_some());
+
+    let oversized = " ".repeat(2048);
+    let (st, err) = post_infer(addr, "add_vec", &oversized);
+    assert_eq!(st, 413);
+    assert!(err["error"].as_str().is_some());
+
+    // Server remains healthy after error responses
+    let (st, body) = send_http(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st, 200);
+    assert_eq!(body["status"], "ok");
+
+    // 5. Clean SIGTERM shutdown (Unix)
+    #[cfg(unix)]
+    {
+        let mut child = guard.0.take().expect("child process");
+        let pid = child.id().to_string();
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("send SIGTERM");
+        assert!(kill_status.success(), "kill -TERM failed");
+        let exit_status = child.wait().expect("wait for graceful exit");
+        assert!(
+            exit_status.success(),
+            "expected clean exit code 0 after SIGTERM, got {exit_status:?}"
+        );
+    }
+}
+
+#[test]
+fn test_castforge_serve_rejects_tampered_so_and_supports_explicit_metadata() {
+    let dir = fresh_temp_dir("integrity_and_meta");
+    let _cleanup = DirCleanup(dir.clone());
+    let so_path = compile_add_artifact(&dir);
+    let orig_sidecar = sidecar_path_for_lib(&so_path);
+
+    // Move sidecar to custom path and verify `--metadata` works (we just check startup & SIGTERM)
+    let custom_meta = dir.join("custom_meta.json");
+    fs::rename(&orig_sidecar, &custom_meta).expect("move sidecar");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            so_path.to_str().expect("utf8 so"),
+            "--metadata",
+            custom_meta.to_str().expect("utf8 meta"),
+            "--port",
+            "0",
+            "--workers",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve with custom metadata");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read startup line");
+    let addr = parse_bound_addr(&line);
+    let (st, _) = send_http(
+        addr,
+        b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("kill").args(["-TERM", &pid]).status();
+        let status = child.wait().expect("wait");
+        assert!(status.success());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // Tamper with `.so` bytes and verify startup fails with SHA-256 integrity mismatch
+    let mut bytes = fs::read(&so_path).expect("read so");
+    bytes.push(0xAA);
+    fs::write(&so_path, &bytes).expect("write tampered so");
+
+    let out = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            so_path.to_str().expect("utf8 so"),
+            "--metadata",
+            custom_meta.to_str().expect("utf8 meta"),
+            "--port",
+            "0",
+        ])
+        .output()
+        .expect("run serve on tampered so");
+    assert!(
+        !out.status.success(),
+        "tampered .so must be rejected before starting server"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("integrity mismatch"),
+        "expected integrity mismatch diagnostic, got: {stderr}"
+    );
+}

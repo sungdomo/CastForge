@@ -563,6 +563,43 @@ impl CastForgeSession {
             .collect()
     }
 
+    /// Returns `(name, shape, num_elements)` for each session output tensor.
+    pub fn output_specs_summary(&self) -> Vec<(String, Vec<i64>, usize)> {
+        self.outputs
+            .iter()
+            .map(|s| (s.name.clone(), s.shape.clone(), s.num_elements))
+            .collect()
+    }
+
+    /// Validates that all session inputs and outputs are `f32` and the session has exactly one
+    /// output tensor (required by `castforge serve`).
+    pub fn validate_f32_single_output(&self) -> Result<(), String> {
+        if self.outputs.len() != 1 {
+            return Err(format!(
+                "castforge serve currently supports single-output models, got {} outputs",
+                self.outputs.len()
+            ));
+        }
+        for spec in &self.inputs {
+            if spec.dtype_code != CastForgeDType::F32 as i32 {
+                return Err(format!(
+                    "castforge serve currently supports only f32 inputs; input `{}` has dtype `{}`",
+                    spec.name, spec.dtype
+                ));
+            }
+        }
+        for spec in &self.outputs {
+            if spec.dtype_code != CastForgeDType::F32 as i32 {
+                return Err(format!(
+                    "castforge serve currently supports only f32 outputs; output `{}` has \
+                     dtype `{}`",
+                    spec.name, spec.dtype
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Executes a compiled session directly on `f32` input slices, returning the `f32` output
     /// vector without requiring FFI pointer marshaling.
     pub fn run_f32(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>, String> {

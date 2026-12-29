@@ -46,6 +46,17 @@ fn parse_threads_arg(raw: &str) -> Result<usize, String> {
     validate_thread_count(parsed).map_err(|e| e.to_string())
 }
 
+#[cfg(feature = "serving")]
+fn parse_positive_usize_arg(raw: &str) -> Result<usize, String> {
+    let parsed: usize = raw
+        .parse()
+        .map_err(|_| format!("Invalid integer `{raw}`: expected an integer >= 1"))?;
+    if parsed == 0 {
+        return Err("value must be >= 1".to_string());
+    }
+    Ok(parsed)
+}
+
 /// CLI policy for emitting trailing MLIR 17+ `dialect_resources` blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EmitResourcesArg {
@@ -1288,6 +1299,39 @@ pub enum Commands {
         shell: clap_complete::Shell,
     },
 
+    /// Serve a precompiled `.so` model artifact over HTTP using KServe Open Inference Protocol v2
+    #[cfg(feature = "serving")]
+    Serve {
+        /// Path to the precompiled `.so` shared library artifact
+        #[arg(short = 'm', long = "model")]
+        model: PathBuf,
+
+        /// Optional path to the `.castforge.json` metadata sidecar (defaults to
+        /// `<model>.castforge.json`)
+        #[arg(long = "metadata")]
+        metadata: Option<PathBuf>,
+
+        /// Host address to bind the HTTP listener on
+        #[arg(long = "host", default_value = "127.0.0.1")]
+        host: String,
+
+        /// TCP port to bind the HTTP listener on (`0` selects an ephemeral OS port)
+        #[arg(long = "port", default_value_t = 8080)]
+        port: u16,
+
+        /// Number of HTTP worker threads (defaults to host available parallelism; must be >= 1)
+        #[arg(long = "workers", value_parser = parse_positive_usize_arg)]
+        workers: Option<usize>,
+
+        /// Maximum accepted HTTP request body size in bytes (must be >= 1)
+        #[arg(
+            long = "max-body-bytes",
+            default_value_t = castforge_serving::DEFAULT_MAX_BODY_BYTES,
+            value_parser = parse_positive_usize_arg
+        )]
+        max_body_bytes: usize,
+    },
+
     /// Dynamically invoke a single pass or preset directly by subcommand name
     /// (e.g., `castforge canonicalize model.mlir -o out.mlir`)
     #[command(external_subcommand)]
@@ -1432,5 +1476,82 @@ mod tests {
             }
             _ => panic!("expected Commands::Reduce"),
         }
+    }
+
+    #[cfg(feature = "serving")]
+    #[test]
+    fn test_serve_subcommand_defaults_and_validation() {
+        let parsed = Cli::try_parse_from(["castforge", "serve", "--model", "model.so"])
+            .expect("serve with required --model should parse");
+        match parsed.command {
+            Commands::Serve {
+                model,
+                metadata,
+                host,
+                port,
+                workers,
+                max_body_bytes,
+            } => {
+                assert_eq!(model, PathBuf::from("model.so"));
+                assert_eq!(metadata, None);
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(port, 8080);
+                assert_eq!(workers, None);
+                assert_eq!(max_body_bytes, castforge_serving::DEFAULT_MAX_BODY_BYTES);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let custom = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--metadata",
+            "m.json",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9090",
+            "--workers",
+            "4",
+            "--max-body-bytes",
+            "2048",
+        ])
+        .expect("serve with explicit options should parse");
+        match custom.command {
+            Commands::Serve {
+                model,
+                metadata,
+                host,
+                port,
+                workers,
+                max_body_bytes,
+            } => {
+                assert_eq!(model, PathBuf::from("m.so"));
+                assert_eq!(metadata, Some(PathBuf::from("m.json")));
+                assert_eq!(host, "0.0.0.0");
+                assert_eq!(port, 9090);
+                assert_eq!(workers, Some(4));
+                assert_eq!(max_body_bytes, 2048);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["castforge", "serve", "--model", "m.so", "--workers", "0"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--max-body-bytes",
+                "0"
+            ])
+            .is_err()
+        );
     }
 }
