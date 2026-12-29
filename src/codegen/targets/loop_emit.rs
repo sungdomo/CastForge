@@ -1441,8 +1441,51 @@ pub(crate) fn write_const_elem_lit(
     }
 }
 
+fn write_dense_elem_range(
+    out: &mut String,
+    range: std::ops::Range<usize>,
+    mut write_elem: impl FnMut(&mut String, usize) -> Result<()>,
+) -> Result<()> {
+    let start = range.start;
+    for i in range {
+        if i > start {
+            out.push_str(", ");
+        }
+        write_elem(out, i)?;
+    }
+    Ok(())
+}
+
+fn emit_dense_rust_f32_bits_array(
+    out: &mut String,
+    pad: &str,
+    dst: &str,
+    vals: &[f32],
+) -> Result<()> {
+    let len = vals.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let rust_bits_name = if dst == "_CF_BITS" {
+        "_CF_CONST_BITS"
+    } else {
+        "_CF_BITS"
+    };
+    writeln!(out, "{pad}{{")?;
+    write!(out, "{pad}    static {rust_bits_name}: [u32; {len}] = [")?;
+    write_rust_f32_bits_array(out, vals);
+    writeln!(out, "];")?;
+    writeln!(
+        out,
+        "{pad}    for _ci in 0..{len} {{ {dst}[_ci] = \
+         f32::from_bits({rust_bits_name}[_ci]); }}"
+    )?;
+    writeln!(out, "{pad}}}")?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn emit_dense_const_array<F>(
+fn emit_dense_const_array(
     out: &mut String,
     pad: &str,
     dst: &str,
@@ -1451,11 +1494,8 @@ fn emit_dense_const_array<F>(
     dialect: LoopDialect,
     thread_var: &str,
     arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-    mut write_elem: F,
-) -> Result<()>
-where
-    F: FnMut(&mut String, usize) -> Result<()>,
-{
+    mut write_range: impl FnMut(&mut String, std::ops::Range<usize>) -> Result<()>,
+) -> Result<()> {
     if len == 0 {
         return Ok(());
     }
@@ -1481,12 +1521,7 @@ where
                 out,
                 "{pad}    var {tmp_name}: array<{ty}, {chunk_len}> = array<{ty}, {chunk_len}>("
             )?;
-            for i in 0..chunk_len {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_elem(out, offset + i)?;
-            }
+            write_range(out, offset..offset + chunk_len)?;
             writeln!(out, ");")?;
             let total_offset = base_offset + offset;
             if total_offset == 0 {
@@ -1521,12 +1556,7 @@ where
         LoopDialect::Rust => {
             writeln!(out, "{pad}{{")?;
             write!(out, "{pad}    static {rust_tmp_name}: [{ty}; {len}] = [")?;
-            for i in 0..len {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_elem(out, i)?;
-            }
+            write_range(out, 0..len)?;
             writeln!(out, "];")?;
             writeln!(
                 out,
@@ -1537,12 +1567,7 @@ where
         LoopDialect::C99 => {
             writeln!(out, "{pad}{{")?;
             write!(out, "{pad}    static const {ty} {tmp_name}[{len}] = {{ ")?;
-            for i in 0..len {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_elem(out, i)?;
-            }
+            write_range(out, 0..len)?;
             writeln!(out, " }};")?;
             writeln!(
                 out,
@@ -1558,12 +1583,7 @@ where
                 let end = offset + chunk_len;
                 writeln!(out, "{pad}{{")?;
                 write!(out, "{pad}    const {ty} {tmp_name}[{chunk_len}] = {{ ")?;
-                for i in 0..chunk_len {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    write_elem(out, offset + i)?;
-                }
+                write_range(out, offset..end)?;
                 writeln!(out, " }};")?;
                 if offset == 0 {
                     writeln!(
@@ -1593,163 +1613,7 @@ where
                 let chunk_len = (len - offset).min(GPU_C_CHUNK_ELEMS);
                 writeln!(out, "{pad}{{")?;
                 write!(out, "{pad}    const {ty} {tmp_name}[{chunk_len}] = {{ ")?;
-                for i in 0..chunk_len {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    write_elem(out, offset + i)?;
-                }
-                writeln!(out, " }};")?;
-                if offset == 0 {
-                    writeln!(
-                        out,
-                        "{pad}    for (int _ci = {thread_var}; _ci < {chunk_len}; \
-                         _ci += {stride}) {{ {dst}[_ci] = {tmp_name}[_ci]; }}"
-                    )?;
-                } else {
-                    writeln!(
-                        out,
-                        "{pad}    for (int _ci = {thread_var}; _ci < {chunk_len}; \
-                         _ci += {stride}) {{ {dst}[{offset} + _ci] = {tmp_name}[_ci]; }}"
-                    )?;
-                }
-                writeln!(out, "{pad}}}")?;
-                offset += chunk_len;
-            }
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_dense_f32_const_array_fast(
-    out: &mut String,
-    pad: &str,
-    dst: &str,
-    vals: &[f32],
-    dialect: LoopDialect,
-    thread_var: &str,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-) -> Result<()> {
-    let len = vals.len();
-    if len == 0 {
-        return Ok(());
-    }
-    if matches!(dialect, LoopDialect::Wgsl) {
-        const WGSL_CHUNK_ELEMS: usize = 1024;
-        let (dst_buf, base_offset) = match arena_offsets
-            .and_then(|(arena_name, m)| m.get(dst).map(|&off| (arena_name, off)))
-        {
-            Some((arena_name, off)) => (arena_name, off),
-            None => (dst, 0),
-        };
-        let tmp_name = if dst_buf == "_cf_data" {
-            "_cf_const_data"
-        } else {
-            "_cf_data"
-        };
-        let mut offset = 0usize;
-        while offset < len {
-            let chunk_len = (len - offset).min(WGSL_CHUNK_ELEMS);
-            writeln!(out, "{pad}{{")?;
-            write!(
-                out,
-                "{pad}    var {tmp_name}: array<f32, {chunk_len}> = array<f32, {chunk_len}>("
-            )?;
-            write_wgsl_f32_hex_array(out, &vals[offset..offset + chunk_len]);
-            writeln!(out, ");")?;
-            let total_offset = base_offset + offset;
-            if total_offset == 0 {
-                writeln!(
-                    out,
-                    "{pad}    for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
-                     _ci = _ci + 1u) {{ {dst_buf}[_ci] = {tmp_name}[_ci]; }}"
-                )?;
-            } else {
-                writeln!(
-                    out,
-                    "{pad}    for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
-                     _ci = _ci + 1u) {{ {dst_buf}[{total_offset}u + _ci] = {tmp_name}[_ci]; }}"
-                )?;
-            }
-            writeln!(out, "{pad}}}")?;
-            offset += chunk_len;
-        }
-        return Ok(());
-    }
-    let tmp_name = if dst == "_cf_data" {
-        "_cf_const_data"
-    } else {
-        "_cf_data"
-    };
-    let rust_bits_name = if dst == "_CF_BITS" {
-        "_CF_CONST_BITS"
-    } else {
-        "_CF_BITS"
-    };
-    match dialect {
-        LoopDialect::Rust => {
-            writeln!(out, "{pad}{{")?;
-            write!(out, "{pad}    static {rust_bits_name}: [u32; {len}] = [")?;
-            write_rust_f32_bits_array(out, vals);
-            writeln!(out, "];")?;
-            writeln!(
-                out,
-                "{pad}    for _ci in 0..{len} {{ {dst}[_ci] = \
-                 f32::from_bits({rust_bits_name}[_ci]); }}"
-            )?;
-            writeln!(out, "{pad}}}")?;
-        }
-        LoopDialect::C99 => {
-            writeln!(out, "{pad}{{")?;
-            write!(out, "{pad}    static const float {tmp_name}[{len}] = {{ ")?;
-            write_c_f32_hex_array(out, vals);
-            writeln!(out, " }};")?;
-            writeln!(
-                out,
-                "{pad}    memcpy({dst}, {tmp_name}, sizeof({tmp_name}));"
-            )?;
-            writeln!(out, "{pad}}}")?;
-        }
-        LoopDialect::Msl => {
-            const GPU_C_CHUNK_ELEMS: usize = 1024;
-            let mut offset = 0usize;
-            while offset < len {
-                let chunk_len = (len - offset).min(GPU_C_CHUNK_ELEMS);
-                let end = offset + chunk_len;
-                writeln!(out, "{pad}{{")?;
-                write!(out, "{pad}    const float {tmp_name}[{chunk_len}] = {{ ")?;
-                write_c_f32_hex_array(out, &vals[offset..end]);
-                writeln!(out, " }};")?;
-                if offset == 0 {
-                    writeln!(
-                        out,
-                        "{pad}    if ({thread_var} < {chunk_len}u) \
-                         {{ {dst}[{thread_var}] = {tmp_name}[{thread_var}]; }}"
-                    )?;
-                } else {
-                    writeln!(
-                        out,
-                        "{pad}    if ({thread_var} >= {offset}u && {thread_var} < {end}u) \
-                         {{ {dst}[{thread_var}] = {tmp_name}[{thread_var} - {offset}u]; }}"
-                    )?;
-                }
-                writeln!(out, "{pad}}}")?;
-                offset += chunk_len;
-            }
-        }
-        _ => {
-            const GPU_C_CHUNK_ELEMS: usize = 1024;
-            let stride = match dialect {
-                LoopDialect::OpenCl => "(int)get_global_size(0)",
-                _ => "blockDim.x * gridDim.x",
-            };
-            let mut offset = 0usize;
-            while offset < len {
-                let chunk_len = (len - offset).min(GPU_C_CHUNK_ELEMS);
-                writeln!(out, "{pad}{{")?;
-                write!(out, "{pad}    const float {tmp_name}[{chunk_len}] = {{ ")?;
-                write_c_f32_hex_array(out, &vals[offset..offset + chunk_len]);
+                write_range(out, offset..offset + chunk_len)?;
                 writeln!(out, " }};")?;
                 if offset == 0 {
                     writeln!(
@@ -1818,7 +1682,28 @@ fn emit_const_fill_elems(
         ConstFillValues::Dense(vals)
             if dst_dt == LoopDType::F32 && vals.len() >= dense_const_fast_threshold =>
         {
-            emit_dense_f32_const_array_fast(out, pad, dst, vals, dialect, thread_var, arena_offsets)
+            if dialect == LoopDialect::Rust {
+                emit_dense_rust_f32_bits_array(out, pad, dst, vals)
+            } else {
+                emit_dense_const_array(
+                    out,
+                    pad,
+                    dst,
+                    vals.len(),
+                    dst_dt,
+                    dialect,
+                    thread_var,
+                    arena_offsets,
+                    |buf, range| {
+                        if dialect == LoopDialect::Wgsl {
+                            write_wgsl_f32_hex_array(buf, &vals[range]);
+                        } else {
+                            write_c_f32_hex_array(buf, &vals[range]);
+                        }
+                        Ok(())
+                    },
+                )
+            }
         }
         ConstFillValues::Dense(vals) => emit_dense_const_array(
             out,
@@ -1829,7 +1714,11 @@ fn emit_const_fill_elems(
             dialect,
             thread_var,
             arena_offsets,
-            |buf, i| write_const_elem_lit(buf, Some(vals[i]), None, None, dst_dt, dialect),
+            |buf, range| {
+                write_dense_elem_range(buf, range, |b, i| {
+                    write_const_elem_lit(b, Some(vals[i]), None, None, dst_dt, dialect)
+                })
+            },
         ),
         ConstFillValues::DenseF64(vals) => emit_dense_const_array(
             out,
@@ -1840,7 +1729,11 @@ fn emit_const_fill_elems(
             dialect,
             thread_var,
             arena_offsets,
-            |buf, i| write_const_elem_lit(buf, None, Some(vals[i]), None, dst_dt, dialect),
+            |buf, range| {
+                write_dense_elem_range(buf, range, |b, i| {
+                    write_const_elem_lit(b, None, Some(vals[i]), None, dst_dt, dialect)
+                })
+            },
         ),
         ConstFillValues::DenseInt(vals) => emit_dense_const_array(
             out,
@@ -1851,7 +1744,11 @@ fn emit_const_fill_elems(
             dialect,
             thread_var,
             arena_offsets,
-            |buf, i| write_const_elem_lit(buf, None, None, Some(vals[i]), dst_dt, dialect),
+            |buf, range| {
+                write_dense_elem_range(buf, range, |b, i| {
+                    write_const_elem_lit(b, None, None, Some(vals[i]), dst_dt, dialect)
+                })
+            },
         ),
     }
 }
