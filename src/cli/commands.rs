@@ -4545,7 +4545,7 @@ fn execute_run_module(
                 );
             }
         }
-        let wgsl_outputs = vec![wgsl_res.outputs];
+        let wgsl_outputs = wgsl_res.all_outputs;
         let device = wgsl_res.device;
         let rep =
             compare_output_tensors_with_tol(&baseline, &wgsl_outputs, cfg.atol_val, cfg.rtol_val)?;

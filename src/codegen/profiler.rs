@@ -13,6 +13,12 @@ use std::time::Instant;
 /// Sub-microsecond threshold (in nanoseconds) below which monotonic timer overhead is significant.
 const SUB_MICROSECOND_NS: f64 = 1_000.0;
 
+/// Timing source provenance indicating GPU hardware/driver timestamp queries (`TIMESTAMP_QUERY`).
+pub const TIMING_SOURCE_GPU_TIMESTAMP: &str = "gpu_timestamp";
+
+/// Timing source provenance indicating serialized per-stage host synchronization fallback.
+pub const TIMING_SOURCE_HOST_SYNC_FALLBACK: &str = "host_sync_fallback";
+
 /// Static IR metadata extracted for a profiled operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpProfileMeta {
@@ -55,6 +61,9 @@ pub struct OpProfileRecord {
     pub total_ns: f64,
     /// Percentage share of total profiled operator time (`0.0..=100.0`).
     pub pct_total: f64,
+    /// Optional timing source provenance (e.g., `"gpu_timestamp"` or `"host_sync_fallback"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_source: Option<String>,
 }
 
 /// Single Chrome Trace Event Format complete (`"X"`) span in microseconds.
@@ -76,6 +85,9 @@ pub struct TraceSpan {
     pub dtype: String,
     /// Execution call count associated with this operator.
     pub calls: u64,
+    /// Optional timing source provenance (e.g., `"gpu_timestamp"` or `"host_sync_fallback"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_source: Option<String>,
 }
 
 /// Returns `true` if `op` is a non-metadata compute operation eligible for per-op timing.
@@ -285,6 +297,7 @@ impl OpProfiler {
             shape: acc.meta.shape.clone(),
             dtype: acc.meta.dtype.clone(),
             calls: 1,
+            timing_source: None,
         };
         self.spans.push((op_id, span));
     }
@@ -314,6 +327,7 @@ impl OpProfiler {
                     avg_ns,
                     total_ns: a.total_ns,
                     pct_total: 0.0,
+                    timing_source: None,
                 }
             })
             .collect();
@@ -361,6 +375,7 @@ pub fn trace_spans_from_records(records: &[OpProfileRecord], target: &str) -> Ve
             shape: rec.shape.clone(),
             dtype: rec.dtype.clone(),
             calls: rec.calls,
+            timing_source: rec.timing_source.clone(),
         });
         cursor_us += dur_us;
     }
@@ -432,6 +447,30 @@ pub fn format_op_profile_table(
         );
     }
 
+    let has_host_sync_fallback = sorted
+        .iter()
+        .any(|r| r.timing_source.as_deref() == Some(TIMING_SOURCE_HOST_SYNC_FALLBACK));
+    let has_gpu_timestamp = sorted
+        .iter()
+        .any(|r| r.timing_source.as_deref() == Some(TIMING_SOURCE_GPU_TIMESTAMP));
+    if has_host_sync_fallback {
+        let _ = writeln!(
+            out,
+            "Timing source: {TIMING_SOURCE_HOST_SYNC_FALLBACK} \
+             (serialized per-stage host synchronization)"
+        );
+        let _ = writeln!(
+            out,
+            "Note: GPU timestamp queries were unavailable; stage timings used \
+             {TIMING_SOURCE_HOST_SYNC_FALLBACK} and include host submission/poll overhead."
+        );
+    } else if has_gpu_timestamp {
+        let _ = writeln!(
+            out,
+            "Timing source: {TIMING_SOURCE_GPU_TIMESTAMP} (WebGPU TIMESTAMP_QUERY)"
+        );
+    }
+
     let has_sub_us = sorted.iter().any(|r| r.avg_ns < SUB_MICROSECOND_NS);
     if has_sub_us {
         let _ = writeln!(
@@ -453,6 +492,15 @@ pub fn serialize_chrome_trace_json(spans: &[TraceSpan], target: &str) -> Result<
             } else {
                 s.cat.clone()
             };
+            let mut args = serde_json::json!({
+                "result": s.result_name,
+                "shape": s.shape,
+                "dtype": s.dtype,
+                "calls": s.calls,
+            });
+            if let (Some(src), Some(obj)) = (s.timing_source.as_deref(), args.as_object_mut()) {
+                obj.insert("timing_source".to_string(), serde_json::json!(src));
+            }
             serde_json::json!({
                 "name": s.name,
                 "cat": cat,
@@ -461,12 +509,7 @@ pub fn serialize_chrome_trace_json(spans: &[TraceSpan], target: &str) -> Result<
                 "dur": s.dur_us,
                 "pid": 1,
                 "tid": 1,
-                "args": {
-                    "result": s.result_name,
-                    "shape": s.shape,
-                    "dtype": s.dtype,
-                    "calls": s.calls,
-                }
+                "args": args,
             })
         })
         .collect();
@@ -502,6 +545,7 @@ mod tests {
                 avg_ns: 150.0,
                 total_ns: 1_500.0,
                 pct_total: 0.0,
+                timing_source: None,
             },
             OpProfileRecord {
                 op_index: 1,
@@ -515,6 +559,7 @@ mod tests {
                 avg_ns: 850.0,
                 total_ns: 8_500.0,
                 pct_total: 0.0,
+                timing_source: None,
             },
         ]
     }
@@ -556,6 +601,46 @@ mod tests {
         assert_eq!(events[0]["args"]["shape"], "4x4");
         assert_eq!(events[0]["args"]["dtype"], "f32");
         assert_eq!(events[0]["args"]["calls"], 10);
+        assert!(events[0]["args"].get("timing_source").is_none());
         assert_eq!(events[1]["name"], "stablehlo.dot_general");
+    }
+
+    #[test]
+    fn test_timing_source_table_and_chrome_trace_provenance() {
+        let mut gpu_recs = sample_records();
+        for rec in &mut gpu_recs {
+            rec.timing_source = Some(TIMING_SOURCE_GPU_TIMESTAMP.to_string());
+        }
+        let gpu_table = format_op_profile_table(&gpu_recs, None);
+        assert!(gpu_table.contains("Timing source: gpu_timestamp"));
+        assert!(!gpu_table.contains("host_sync_fallback"));
+
+        let gpu_spans = trace_spans_from_records(&gpu_recs, "wgsl");
+        let gpu_json: serde_json::Value = serde_json::from_str(
+            &serialize_chrome_trace_json(&gpu_spans, "wgsl").expect("serialize gpu trace"),
+        )
+        .expect("parse gpu trace");
+        assert_eq!(
+            gpu_json["traceEvents"][0]["args"]["timing_source"],
+            TIMING_SOURCE_GPU_TIMESTAMP
+        );
+
+        let mut fb_recs = sample_records();
+        for rec in &mut fb_recs {
+            rec.timing_source = Some(TIMING_SOURCE_HOST_SYNC_FALLBACK.to_string());
+        }
+        let fb_table = format_op_profile_table(&fb_recs, None);
+        assert!(fb_table.contains("Timing source: host_sync_fallback"));
+        assert!(fb_table.contains("GPU timestamp queries were unavailable"));
+
+        let fb_spans = trace_spans_from_records(&fb_recs, "wgsl");
+        let fb_json: serde_json::Value = serde_json::from_str(
+            &serialize_chrome_trace_json(&fb_spans, "wgsl").expect("serialize fallback trace"),
+        )
+        .expect("parse fallback trace");
+        assert_eq!(
+            fb_json["traceEvents"][0]["args"]["timing_source"],
+            TIMING_SOURCE_HOST_SYNC_FALLBACK
+        );
     }
 }

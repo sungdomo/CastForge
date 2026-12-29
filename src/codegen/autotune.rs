@@ -1155,6 +1155,10 @@ pub struct JitBenchmarkResult {
     pub repetition_aggregates: JitRepetitionAggregates,
     /// Output tensor elements produced by the compiled native binary.
     pub outputs: Vec<f32>,
+    /// All output tensors produced by the benchmarked function (populated for multi-output
+    /// targets such as WGSL; omitted when empty for backward compatibility).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all_outputs: Vec<Vec<f32>>,
     /// Whether reference interpreter verification was skipped or unavailable.
     pub verification_skipped: bool,
     /// Specific reason verification did not run when `verification_skipped` is `true`.
@@ -2131,6 +2135,7 @@ fn execute_compiled_jit_benchmark_with_context(
         repetition_results,
         repetition_aggregates,
         outputs,
+        all_outputs: Vec::new(),
         verification_skipped: compiled.skip_verify,
         verification_skip_reason: compiled
             .skip_verify
@@ -2251,7 +2256,7 @@ fn benchmark_wgsl_jit_result_with_context(
         bail!("Invalid min_time: nanosecond conversion overflowed");
     }
 
-    let (rep_samples, outputs, op_profiles, device_info) =
+    let (rep_samples, all_outputs, op_profiles, device_info) =
         crate::codegen::wgpu_runtime::benchmark_wgsl_module_with_device(
             module,
             config,
@@ -2265,13 +2270,15 @@ fn benchmark_wgsl_jit_result_with_context(
             &options.wgpu_device,
         )?;
 
+    let primary_output = all_outputs.first().cloned().unwrap_or_default();
     let mut result = build_benchmark_result_from_samples(
         fn_name,
         &rep_samples,
-        outputs,
+        primary_output,
         options.atol,
         options.rtol,
     );
+    result.all_outputs = all_outputs;
     result.target = CodegenTarget::Wgsl;
     result.config = *config;
     result.op_profiles = op_profiles;
@@ -2288,7 +2295,7 @@ fn benchmark_wgsl_jit_result_with_context(
         };
         let report = compare_output_tensors_with_tol(
             ref_outputs_all,
-            std::slice::from_ref(&result.outputs),
+            &result.all_outputs,
             options.atol,
             options.rtol,
         )?;
@@ -2353,6 +2360,7 @@ pub fn build_benchmark_result_from_samples(
         repetition_results,
         repetition_aggregates,
         outputs,
+        all_outputs: Vec::new(),
         verification_skipped: true,
         verification_skip_reason: Some(VerificationSkipReason::PrecompiledArtifact),
         numerics_verified: false,
@@ -2399,6 +2407,7 @@ fn parse_jit_op_profiles(module: &Module, stdout: &[u8]) -> Vec<crate::codegen::
                     avg_ns: avg_ns.max(0.0),
                     total_ns: total_ns.max(0.0),
                     pct_total: 0.0,
+                    timing_source: None,
                 });
             }
         }
@@ -3360,6 +3369,7 @@ mod tests {
             repetition_results: vec![rep],
             repetition_aggregates,
             outputs: vec![0.0; 16],
+            all_outputs: Vec::new(),
             verification_skipped: false,
             verification_skip_reason: None,
             numerics_verified,
