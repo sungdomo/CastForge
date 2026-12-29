@@ -5,7 +5,7 @@ use crate::ir::{
     DEFAULT_MAX_INLINE_RESOURCE_BYTES, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, MAX_BYTECODE_VERSION,
     MIN_BYTECODE_VERSION, OnnxExternalDataMode, ResourceEmitPolicy,
 };
-use clap::{ArgAction, ArgGroup, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 fn parse_bytecode_version_arg(raw: &str) -> Result<u64, String> {
@@ -89,6 +89,85 @@ impl From<OnnxExternalDataArg> for OnnxExternalDataMode {
         }
     }
 }
+/// Shared CLI options for emitting binary MLIR bytecode (`.mlirbc`).
+#[derive(Debug, Clone, Args)]
+pub struct BytecodeEmitArgs {
+    /// Emit binary MLIR bytecode (`.mlirbc`) instead of textual MLIR
+    #[arg(long = "emit-bytecode")]
+    pub emit_bytecode: bool,
+
+    /// Target MLIR bytecode format version (0..=6, default: 6; requires --emit-bytecode)
+    #[arg(
+        long = "bytecode-version",
+        requires = "emit_bytecode",
+        value_parser = parse_bytecode_version_arg
+    )]
+    pub bytecode_version: Option<u64>,
+}
+
+/// Shared CLI options for emitting trailing MLIR 17+ `dialect_resources` blocks.
+#[derive(Debug, Clone, Args)]
+pub struct ResourceEmitArgs {
+    /// Policy for emitting `dialect_resources` in emitted MLIR: auto, always, or never
+    #[arg(
+        long = "emit-resources",
+        value_enum,
+        default_value_t = EmitResourcesArg::Auto
+    )]
+    pub emit_resources: EmitResourcesArg,
+
+    /// Maximum cumulative raw bytes emitted inline in `dialect_resources` under `auto` mode
+    #[arg(
+        long = "max-inline-resource-bytes",
+        default_value_t = DEFAULT_MAX_INLINE_RESOURCE_BYTES
+    )]
+    pub max_inline_resource_bytes: usize,
+}
+
+/// Shared CLI options for splitting multi-module MLIR inputs and outputs.
+#[derive(Debug, Clone, Args)]
+pub struct SplitInputArgs {
+    /// Split the input buffer into independent MLIR chunks on lines matching MARKER
+    /// (defaults to `// -----`; use `--split-input-file=<MARKER>` for a custom delimiter)
+    #[arg(
+        long = "split-input-file",
+        value_name = "MARKER",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "// -----",
+        value_parser = parse_non_empty_split_marker
+    )]
+    pub split_input_file: Option<String>,
+
+    /// Delimiter line emitted between split outputs when `--split-input-file` is enabled
+    /// (default: `// -----`)
+    #[arg(
+        long = "output-split-marker",
+        value_name = "MARKER",
+        requires = "split_input_file",
+        value_parser = parse_non_empty_split_marker
+    )]
+    pub output_split_marker: Option<String>,
+}
+
+/// Shared CLI options for formatting and emitting MLIR output.
+#[derive(Debug, Clone, Args)]
+pub struct MlirPrintArgs {
+    /// Emit canonical MLIR Generic Form ("dialect.op"(...) : ...)
+    #[arg(long)]
+    pub generic: bool,
+
+    #[command(flatten)]
+    pub bytecode: BytecodeEmitArgs,
+
+    /// Emit source location annotations (`loc(...)`) in printed MLIR
+    #[arg(long = "locations")]
+    pub locations: bool,
+
+    #[command(flatten)]
+    pub resources: ResourceEmitArgs,
+}
+
 /// Top-level `castforge` command-line parser.
 #[derive(Parser)]
 #[command(
@@ -134,40 +213,8 @@ pub enum Commands {
         #[arg(long = "save-weights")]
         save_weights: Option<PathBuf>,
 
-        /// Emit canonical MLIR Generic Form ("dialect.op"(...) : ...)
-        #[arg(long)]
-        generic: bool,
-
-        /// Emit binary MLIR bytecode (`.mlirbc`) instead of textual MLIR
-        #[arg(long = "emit-bytecode")]
-        emit_bytecode: bool,
-
-        /// Target MLIR bytecode format version (0..=6, default: 6; requires --emit-bytecode)
-        #[arg(
-            long = "bytecode-version",
-            requires = "emit_bytecode",
-            value_parser = parse_bytecode_version_arg
-        )]
-        bytecode_version: Option<u64>,
-
-        /// Emit source location annotations (`loc(...)`) in printed MLIR
-        #[arg(long = "locations")]
-        locations: bool,
-
-        /// Policy for emitting `dialect_resources` in printed MLIR: auto, always, or never
-        #[arg(
-            long = "emit-resources",
-            value_enum,
-            default_value_t = EmitResourcesArg::Auto
-        )]
-        emit_resources: EmitResourcesArg,
-
-        /// Maximum cumulative raw bytes emitted inline in `dialect_resources` under `auto` mode
-        #[arg(
-            long = "max-inline-resource-bytes",
-            default_value_t = DEFAULT_MAX_INLINE_RESOURCE_BYTES
-        )]
-        max_inline_resource_bytes: usize,
+        #[command(flatten)]
+        mlir_print: MlirPrintArgs,
 
         /// Verify StableHLO shape & type inference rules after passes
         #[arg(long = "verify-shapes")]
@@ -296,27 +343,8 @@ pub enum Commands {
         )]
         input_files: Vec<PathBuf>,
 
-        /// Split the input buffer into independent MLIR chunks on lines matching MARKER
-        /// (defaults to `// -----`; use `--split-input-file=<MARKER>` for a custom delimiter)
-        #[arg(
-            long = "split-input-file",
-            value_name = "MARKER",
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "// -----",
-            value_parser = parse_non_empty_split_marker
-        )]
-        split_input_file: Option<String>,
-
-        /// Delimiter line emitted between split outputs when `--split-input-file` is enabled
-        /// (default: `// -----`)
-        #[arg(
-            long = "output-split-marker",
-            value_name = "MARKER",
-            requires = "split_input_file",
-            value_parser = parse_non_empty_split_marker
-        )]
-        output_split_marker: Option<String>,
+        #[command(flatten)]
+        split_input: SplitInputArgs,
     },
 
     /// Execute an MLIR module directly in the reference interpreter and verify/print outputs
@@ -398,27 +426,8 @@ pub enum Commands {
         #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
         threads: Option<usize>,
 
-        /// Split the input buffer into independent MLIR chunks on lines matching MARKER
-        /// (defaults to `// -----`; use `--split-input-file=<MARKER>` for a custom delimiter)
-        #[arg(
-            long = "split-input-file",
-            value_name = "MARKER",
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "// -----",
-            value_parser = parse_non_empty_split_marker
-        )]
-        split_input_file: Option<String>,
-
-        /// Delimiter line emitted between split outputs when `--split-input-file` is enabled
-        /// (default: `// -----`)
-        #[arg(
-            long = "output-split-marker",
-            value_name = "MARKER",
-            requires = "split_input_file",
-            value_parser = parse_non_empty_split_marker
-        )]
-        output_split_marker: Option<String>,
+        #[command(flatten)]
+        split_input: SplitInputArgs,
     },
 
     /// Parse and round-trip an MLIR file (pretty or --generic form)
@@ -430,66 +439,15 @@ pub enum Commands {
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
 
-        /// Emit canonical MLIR Generic Form
-        #[arg(long)]
-        generic: bool,
-
-        /// Emit binary MLIR bytecode (`.mlirbc`) instead of textual MLIR
-        #[arg(long = "emit-bytecode")]
-        emit_bytecode: bool,
-
-        /// Target MLIR bytecode format version (0..=6, default: 6; requires --emit-bytecode)
-        #[arg(
-            long = "bytecode-version",
-            requires = "emit_bytecode",
-            value_parser = parse_bytecode_version_arg
-        )]
-        bytecode_version: Option<u64>,
-
-        /// Emit source location annotations (`loc(...)`) in printed MLIR
-        #[arg(long = "locations")]
-        locations: bool,
-
-        /// Policy for emitting `dialect_resources` in printed MLIR: auto, always, or never
-        #[arg(
-            long = "emit-resources",
-            value_enum,
-            default_value_t = EmitResourcesArg::Auto
-        )]
-        emit_resources: EmitResourcesArg,
-
-        /// Maximum cumulative raw bytes emitted inline in `dialect_resources` under `auto` mode
-        #[arg(
-            long = "max-inline-resource-bytes",
-            default_value_t = DEFAULT_MAX_INLINE_RESOURCE_BYTES
-        )]
-        max_inline_resource_bytes: usize,
+        #[command(flatten)]
+        mlir_print: MlirPrintArgs,
 
         /// Verify StableHLO shape & type inference rules in addition to SSA dominance
         #[arg(long = "verify-shapes")]
         verify_shapes: bool,
 
-        /// Split the input buffer into independent MLIR chunks on lines matching MARKER
-        /// (defaults to `// -----`; use `--split-input-file=<MARKER>` for a custom delimiter)
-        #[arg(
-            long = "split-input-file",
-            value_name = "MARKER",
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "// -----",
-            value_parser = parse_non_empty_split_marker
-        )]
-        split_input_file: Option<String>,
-
-        /// Delimiter line emitted between split outputs when `--split-input-file` is enabled
-        /// (default: `// -----`)
-        #[arg(
-            long = "output-split-marker",
-            value_name = "MARKER",
-            requires = "split_input_file",
-            value_parser = parse_non_empty_split_marker
-        )]
-        output_split_marker: Option<String>,
+        #[command(flatten)]
+        split_input: SplitInputArgs,
     },
 
     /// Export the IR computation graph or interactive Pass Timeline Debugger
@@ -954,32 +912,11 @@ pub enum Commands {
         #[arg(long = "synthetic-weights")]
         synthetic_weights: bool,
 
-        /// Emit binary MLIR bytecode (`.mlirbc`) instead of textual MLIR
-        #[arg(long = "emit-bytecode")]
-        emit_bytecode: bool,
+        #[command(flatten)]
+        bytecode: BytecodeEmitArgs,
 
-        /// Target MLIR bytecode format version (0..=6, default: 6; requires --emit-bytecode)
-        #[arg(
-            long = "bytecode-version",
-            requires = "emit_bytecode",
-            value_parser = parse_bytecode_version_arg
-        )]
-        bytecode_version: Option<u64>,
-
-        /// Policy for emitting `dialect_resources` in printed MLIR: auto, always, or never
-        #[arg(
-            long = "emit-resources",
-            value_enum,
-            default_value_t = EmitResourcesArg::Auto
-        )]
-        emit_resources: EmitResourcesArg,
-
-        /// Maximum cumulative raw bytes emitted inline in `dialect_resources` under `auto` mode
-        #[arg(
-            long = "max-inline-resource-bytes",
-            default_value_t = DEFAULT_MAX_INLINE_RESOURCE_BYTES
-        )]
-        max_inline_resource_bytes: usize,
+        #[command(flatten)]
+        resources: ResourceEmitArgs,
     },
 
     /// Export a CastForge MLIR module to an external format (MLIRBC, ONNX, GGUF v3, SafeTensors)
@@ -1069,17 +1006,8 @@ pub enum Commands {
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
 
-        /// Emit binary MLIR bytecode (`.mlirbc`) instead of textual MLIR
-        #[arg(long = "emit-bytecode")]
-        emit_bytecode: bool,
-
-        /// Target MLIR bytecode format version (0..=6, default: 6; requires --emit-bytecode)
-        #[arg(
-            long = "bytecode-version",
-            requires = "emit_bytecode",
-            value_parser = parse_bytecode_version_arg
-        )]
-        bytecode_version: Option<u64>,
+        #[command(flatten)]
+        bytecode: BytecodeEmitArgs,
     },
 
     /// List all registered transformation and optimization passes (from `config/passes.toml`)
@@ -1159,37 +1087,156 @@ pub enum Commands {
         #[arg(long = "verify-shapes")]
         verify_shapes: bool,
 
-        /// Policy for emitting `dialect_resources` in candidate and reduced MLIR: auto, always,
-        /// or never
-        #[arg(
-            long = "emit-resources",
-            value_enum,
-            default_value_t = EmitResourcesArg::Auto
-        )]
-        emit_resources: EmitResourcesArg,
+        #[command(flatten)]
+        resources: ResourceEmitArgs,
 
-        /// Maximum cumulative raw bytes emitted inline in `dialect_resources` under `auto` mode
-        #[arg(
-            long = "max-inline-resource-bytes",
-            default_value_t = DEFAULT_MAX_INLINE_RESOURCE_BYTES
-        )]
-        max_inline_resource_bytes: usize,
-
-        /// Emit binary MLIR bytecode (`.mlirbc`) instead of textual MLIR
-        #[arg(long = "emit-bytecode")]
-        emit_bytecode: bool,
-
-        /// Target MLIR bytecode format version (0..=6, default: 6; requires --emit-bytecode)
-        #[arg(
-            long = "bytecode-version",
-            requires = "emit_bytecode",
-            value_parser = parse_bytecode_version_arg
-        )]
-        bytecode_version: Option<u64>,
+        #[command(flatten)]
+        bytecode: BytecodeEmitArgs,
     },
 
     /// Dynamically invoke a single pass or preset directly by subcommand name
     /// (e.g., `castforge canonicalize model.mlir -o out.mlir`)
     #[command(external_subcommand)]
     DirectPass(Vec<String>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn test_cli_command_debug_assert_passes() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn test_flattened_bytecode_version_requires_emit_bytecode() {
+        let cases: &[&[&str]] = &[
+            &["castforge", "opt", "--bytecode-version", "4"],
+            &["castforge", "parse", "--bytecode-version", "4"],
+            &[
+                "castforge",
+                "import",
+                "model.gguf",
+                "--bytecode-version",
+                "4",
+            ],
+            &["castforge", "link", "a.mlir", "--bytecode-version", "4"],
+            &[
+                "castforge",
+                "reduce",
+                "--test",
+                "true",
+                "--bytecode-version",
+                "4",
+            ],
+        ];
+        for argv in cases {
+            let err = Cli::try_parse_from(*argv)
+                .err()
+                .expect("--bytecode-version without --emit-bytecode must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("--emit-bytecode"),
+                "expected missing --emit-bytecode error for {argv:?}, got: {msg}"
+            );
+        }
+
+        let parsed = Cli::try_parse_from([
+            "castforge",
+            "link",
+            "a.mlir",
+            "--emit-bytecode",
+            "--bytecode-version",
+            "4",
+        ])
+        .expect("link with --emit-bytecode --bytecode-version 4 should parse");
+        match parsed.command {
+            Commands::Link { bytecode, .. } => {
+                assert!(bytecode.emit_bytecode);
+                assert_eq!(bytecode.bytecode_version, Some(4));
+            }
+            _ => panic!("expected Commands::Link"),
+        }
+    }
+
+    #[test]
+    fn test_flattened_output_split_marker_requires_split_input_file() {
+        for subcmd in ["opt", "run", "parse"] {
+            let err = Cli::try_parse_from(["castforge", subcmd, "--output-split-marker", "###"])
+                .err()
+                .expect("--output-split-marker without --split-input-file must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("--split-input-file"),
+                "expected missing --split-input-file error for {subcmd}, got: {msg}"
+            );
+        }
+
+        let parsed = Cli::try_parse_from([
+            "castforge",
+            "parse",
+            "--split-input-file",
+            "--output-split-marker=---",
+        ])
+        .expect("parse with split-input flags should parse");
+        match parsed.command {
+            Commands::Parse { split_input, .. } => {
+                assert_eq!(split_input.split_input_file.as_deref(), Some("// -----"));
+                assert_eq!(split_input.output_split_marker.as_deref(), Some("---"));
+            }
+            _ => panic!("expected Commands::Parse"),
+        }
+    }
+
+    #[test]
+    fn test_flattened_mlir_print_and_resource_args_defaults_and_overrides() {
+        let opt_cli = Cli::try_parse_from([
+            "castforge",
+            "opt",
+            "--generic",
+            "--locations",
+            "--emit-bytecode",
+            "--bytecode-version",
+            "5",
+            "--emit-resources=always",
+            "--max-inline-resource-bytes",
+            "1024",
+        ])
+        .expect("opt with flattened MlirPrintArgs flags should parse");
+        match opt_cli.command {
+            Commands::Opt { mlir_print, .. } => {
+                assert!(mlir_print.generic);
+                assert!(mlir_print.locations);
+                assert!(mlir_print.bytecode.emit_bytecode);
+                assert_eq!(mlir_print.bytecode.bytecode_version, Some(5));
+                assert_eq!(
+                    mlir_print.resources.emit_resources,
+                    EmitResourcesArg::Always
+                );
+                assert_eq!(mlir_print.resources.max_inline_resource_bytes, 1024);
+            }
+            _ => panic!("expected Commands::Opt"),
+        }
+
+        let reduce_cli = Cli::try_parse_from(["castforge", "reduce", "--test", "true"])
+            .expect("reduce with default resource and bytecode args should parse");
+        match reduce_cli.command {
+            Commands::Reduce {
+                resources,
+                bytecode,
+                ..
+            } => {
+                assert_eq!(resources.emit_resources, EmitResourcesArg::Auto);
+                assert_eq!(
+                    resources.max_inline_resource_bytes,
+                    DEFAULT_MAX_INLINE_RESOURCE_BYTES
+                );
+                assert!(!bytecode.emit_bytecode);
+                assert_eq!(bytecode.bytecode_version, None);
+            }
+            _ => panic!("expected Commands::Reduce"),
+        }
+    }
 }
