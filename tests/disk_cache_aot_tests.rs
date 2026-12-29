@@ -723,9 +723,8 @@ fn test_sha256_vectors_traversal_symlink_tamper_and_ext_weight_key() {
     };
     let sidecar = sidecar_path_for_lib(&fake_so);
     fs::write(&sidecar, serde_json::to_string(&meta).expect("json")).expect("write sidecar");
-    let err = match CastForgeSession::from_precompiled_lib(&fake_so, None) {
-        Ok(_) => panic!("tampered .so must be rejected"),
-        Err(e) => e,
+    let Err(err) = CastForgeSession::from_precompiled_lib(&fake_so, None) else {
+        panic!("tampered .so must be rejected");
     };
     assert!(
         err.contains("integrity mismatch"),

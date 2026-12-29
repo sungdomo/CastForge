@@ -186,5 +186,6 @@ On headless Linux without a hardware GPU, ensure the Vulkan prerequisite above i
   `.github/dependabot.yml`.
 - **Workspace Lints**: `redundant_imports`, `unsafe_op_in_unsafe_fn`, `unused_qualifications`,
   `clippy::borrow_as_ptr`, `clippy::dbg_macro`, `clippy::if_then_some_else_none`,
-  `clippy::redundant_clone`, `clippy::todo`, and `clippy::unimplemented` are enabled at workspace
-  level and treated as errors under Clippy (`-D warnings`).
+  `clippy::manual_let_else`, `clippy::redundant_clone`, `clippy::todo`, and
+  `clippy::unimplemented` are enabled at workspace level and treated as errors under Clippy
+  (`-D warnings`).

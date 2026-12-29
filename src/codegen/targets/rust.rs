@@ -571,9 +571,8 @@ fn emit_rust_func(
             continue;
         }
 
-        let res_val = match op.results.first() {
-            Some(&v) => v,
-            None => continue,
+        let Some(&res_val) = op.results.first() else {
+            continue;
         };
         let res_name = value_ident(module, res_val, &mut names, &mut counter);
         let res_len = tensor_len(module, res_val);

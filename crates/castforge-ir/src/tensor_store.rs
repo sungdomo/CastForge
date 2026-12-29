@@ -3870,9 +3870,10 @@ mod tests {
                 false,
             )
             .expect("promote 2");
-        let (k1, k2) = match (&promoted_1, &promoted_2) {
-            (Attribute::TensorRef { key: a, .. }, Attribute::TensorRef { key: b, .. }) => (a, b),
-            _ => panic!("expected TensorRef attributes"),
+        let (Attribute::TensorRef { key: k1, .. }, Attribute::TensorRef { key: k2, .. }) =
+            (&promoted_1, &promoted_2)
+        else {
+            panic!("expected TensorRef attributes");
         };
         assert_ne!(k1, k2);
         // TensorRef with matching length borrows directly without copying.

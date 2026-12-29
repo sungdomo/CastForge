@@ -962,21 +962,18 @@ pub fn run() -> Result<()> {
                     }
                 }
                 _ => {
-                    let tgt = match parse_codegen_target_strict(&target) {
-                        Ok(t) => t,
-                        Err(_) => {
-                            let all_targets = [
-                                "rust", "c", "wgsl", "cuda", "msl", "hip", "opencl", "header",
-                                "loop-ir", "lib",
-                            ];
-                            let suggestions =
-                                crate::suggest::closest_matches(&target_lower, all_targets, 3);
-                            let hint = crate::suggest::format_did_you_mean(&suggestions);
-                            anyhow::bail!(
-                                "Unknown codegen target `{target}` (expected: rust, c, wgsl, \
-                                 cuda, msl, hip, opencl, header, loop-ir, or lib).{hint}"
-                            );
-                        }
+                    let Ok(tgt) = parse_codegen_target_strict(&target) else {
+                        let all_targets = [
+                            "rust", "c", "wgsl", "cuda", "msl", "hip", "opencl", "header",
+                            "loop-ir", "lib",
+                        ];
+                        let suggestions =
+                            crate::suggest::closest_matches(&target_lower, all_targets, 3);
+                        let hint = crate::suggest::format_did_you_mean(&suggestions);
+                        anyhow::bail!(
+                            "Unknown codegen target `{target}` (expected: rust, c, wgsl, \
+                             cuda, msl, hip, opencl, header, loop-ir, or lib).{hint}"
+                        );
                     };
                     eprintln!(
                         "[castforge:codegen] Target: {:?} | Constant Weights: {} B | \
