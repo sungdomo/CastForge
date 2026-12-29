@@ -67,9 +67,10 @@ pub use disk_cache::{
     current_host_triple, resolve_cache_dir, sha256_hex, sidecar_path_for_lib,
 };
 pub use eval::{
-    BisectReport, BisectStep, NonFiniteKind, NumericMismatchDetail, NumericVerificationReport,
-    bisect_module_snapshots, compare_output_tensors, compare_output_tensors_with_tol,
-    evaluate_function, evaluate_function_profiled, evaluate_module, evaluate_module_profiled,
+    BisectReport, BisectStep, NonFiniteKind, NumericDiffReport, NumericMismatchDetail,
+    NumericVerificationReport, bisect_module_snapshots, compare_output_tensors,
+    compare_output_tensors_with_metrics, compare_output_tensors_with_tol, evaluate_function,
+    evaluate_function_profiled, evaluate_module, evaluate_module_profiled,
     generate_synthetic_inputs, verify_module_numerics,
 };
 pub use inspect::{

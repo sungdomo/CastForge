@@ -898,21 +898,66 @@ pub enum Commands {
         report_out: Option<PathBuf>,
     },
 
-    /// Compute a unified MLIR diff between two files or before vs. after a pass pipeline
+    /// Compute a unified MLIR diff or numeric comparison between two models or before vs. after a
+    /// pass pipeline
     Diff {
-        /// First (baseline) MLIR file path (reads from stdin if omitted or "-")
+        /// First (baseline) model or MLIR file path (reads from stdin if omitted or "-")
         input: Option<PathBuf>,
 
-        /// Optional second MLIR file path to compare against `input`
+        /// Optional second model or MLIR file path to compare against `input`
         second: Option<PathBuf>,
 
         /// Optional pass pipeline to run on `input` when `second` is omitted
         #[arg(short = 'p', long = "passes", conflicts_with = "second")]
         passes: Option<String>,
 
-        /// Optional input `.safetensors` file to load into TensorStore before passes
+        /// Optional input `.safetensors` file to load into TensorStore for `input` (and `second`
+        /// unless `--weights-second` is provided)
         #[arg(short = 'w', long = "weights")]
         weights: Option<PathBuf>,
+
+        /// Optional input `.safetensors` file to load into TensorStore for `second`
+        #[arg(long = "weights-second", requires = "second")]
+        weights_second: Option<PathBuf>,
+
+        /// Evaluate both modules on shared inputs and compare outputs numerically
+        #[arg(long = "numeric")]
+        numeric: bool,
+
+        /// Optional target function name to evaluate in `--numeric` mode (defaults to first
+        /// `func.func`)
+        #[arg(long = "func", requires = "numeric")]
+        func: Option<String>,
+
+        /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
+        /// overriding synthetic inputs
+        #[arg(long = "inputs", requires = "numeric", conflicts_with = "input_files")]
+        inputs: Option<String>,
+
+        /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
+        /// inputs
+        #[arg(long = "input-file", requires = "numeric", conflicts_with = "inputs")]
+        input_files: Vec<PathBuf>,
+
+        /// Absolute tolerance for `--numeric` comparison (defaults to 1e-4)
+        #[arg(long = "atol", allow_hyphen_values = true, requires = "numeric")]
+        atol: Option<f32>,
+
+        /// Relative tolerance for `--numeric` comparison (defaults to 0.0)
+        #[arg(long = "rtol", allow_hyphen_values = true, requires = "numeric")]
+        rtol: Option<f32>,
+
+        /// Minimum cosine similarity threshold for `--numeric` comparison (in [-1.0, 1.0])
+        #[arg(long = "min-cosine", allow_hyphen_values = true, requires = "numeric")]
+        min_cosine: Option<f64>,
+
+        /// Maximum RMSE threshold for `--numeric` comparison (>= 0.0)
+        #[arg(long = "max-rmse", allow_hyphen_values = true, requires = "numeric")]
+        max_rmse: Option<f64>,
+
+        /// Emit numeric diff metrics as JSON (requires `--numeric`)
+        #[arg(long = "json", requires = "numeric")]
+        json: bool,
 
         /// Optional output file path (defaults to stdout)
         #[arg(short = 'o', long = "output")]

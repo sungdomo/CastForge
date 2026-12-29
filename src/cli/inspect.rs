@@ -166,7 +166,7 @@ fn emit_inspection_report(
     Ok(())
 }
 
-fn load_any_module(input: Option<&PathBuf>) -> Result<Module> {
+pub(crate) fn load_any_module(input: Option<&PathBuf>) -> Result<Module> {
     if let Some(path) = input
         && path.as_os_str() != "-"
     {

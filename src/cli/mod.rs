@@ -23,6 +23,7 @@ pub use doctor::{
     CompiledFeatures, DoctorCheck, DoctorOptions, DoctorReport, DoctorStatus, DoctorSummary,
     collect_doctor_report, format_doctor_json, format_doctor_text, run_doctor,
 };
+pub(crate) use inspect::load_any_module;
 pub use inspect::{
     ArchProfileInfo, ArchProfileSpec, FunctionSummary, ModuleInspectionReport, TargetBackendInfo,
     TargetCatalog, TranslatorStageInfo, WeightTensorSummary, inspect_module, run_inspect,
