@@ -305,6 +305,31 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
     } else {
         writeln!(out, "#include <stdint.h>\n#include <math.h>")?;
     }
+    let has_round_nearest_even = module
+        .live_ops()
+        .into_iter()
+        .any(|op_id| module.ops[op_id].is_op("stablehlo", "round_nearest_even"));
+    if has_round_nearest_even {
+        writeln!(
+            out,
+            "static inline float cf_round_ties_even_f32(float x) {{"
+        )?;
+        writeln!(
+            out,
+            "    if (!(x == x) || fabsf(x) >= 8388608.0f) return x;"
+        )?;
+        writeln!(out, "    float a = fabsf(x);")?;
+        writeln!(out, "    if (a < 0.5f) return copysignf(0.0f, x);")?;
+        writeln!(out, "    float f = floorf(a);")?;
+        writeln!(out, "    float d = a - f;")?;
+        writeln!(
+            out,
+            "    float r = (d > 0.5f) ? (f + 1.0f) : (d < 0.5f) ? f \
+             : ((floorf(f * 0.5f) == f * 0.5f) ? f : (f + 1.0f));"
+        )?;
+        writeln!(out, "    return copysignf(r, x);")?;
+        writeln!(out, "}}")?;
+    }
     let has_profiling = module.live_ops().into_iter().any(|op_id| {
         let op = &module.ops[op_id];
         op.attributes.contains_key("castforge.profiled")
@@ -950,7 +975,7 @@ fn emit_c_hlo_op(
         | StableHloOp::Abs { operand, .. }
         | StableHloOp::Negate { operand, .. }
         | StableHloOp::Logistic { operand, .. }
-        | StableHloOp::Convert { operand, .. }
+        | StableHloOp::RoundNearestEven { operand, .. }
         | StableHloOp::Reshape { operand, .. } => {
             let op_name = op.name.full_name();
             let src_len = tensor_len(module, operand);
@@ -970,6 +995,35 @@ fn emit_c_hlo_op(
                 "abs" => format!("fabsf({x}[i])"),
                 "negate" => format!("-{x}[i]"),
                 "logistic" => format!("1.0f / (1.0f + expf(-{x}[i]))"),
+                "round_nearest_even" => format!("cf_round_ties_even_f32({x}[i])"),
+                _ => format!("{x}[i]"),
+            };
+            writeln!(
+                out,
+                "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {expr};"
+            )?;
+        }
+        StableHloOp::Convert { operand, result } => {
+            let op_name = op.name.full_name();
+            let src_len = tensor_len(module, operand);
+            if res_len > src_len {
+                bail!("{op_name}: result length {res_len} exceeds operand length {src_len}");
+            }
+            ensure_i32_extent(&op_name, "result extent", res_len)?;
+            let x = value_ident(module, operand, names, counter);
+            let dst_dtype = module.values[result].ty.as_tensor().map(|t| &t.dtype);
+            let expr = match dst_dtype {
+                Some(DType::I1) => format!("({x}[i] != 0.0f ? 1.0f : 0.0f)"),
+                Some(DType::I4) => format!("fminf(fmaxf(truncf({x}[i]), -8.0f), 7.0f)"),
+                Some(DType::U4) => format!("fminf(fmaxf(truncf({x}[i]), 0.0f), 15.0f)"),
+                Some(DType::I8) => format!("fminf(fmaxf(truncf({x}[i]), -128.0f), 127.0f)"),
+                Some(DType::U8) => format!("fminf(fmaxf(truncf({x}[i]), 0.0f), 255.0f)"),
+                Some(DType::I16) => format!("fminf(fmaxf(truncf({x}[i]), -32768.0f), 32767.0f)"),
+                Some(DType::U16) => format!("fminf(fmaxf(truncf({x}[i]), 0.0f), 65535.0f)"),
+                Some(DType::I32) => {
+                    format!("fminf(fmaxf(truncf({x}[i]), -2147483648.0f), 2147483520.0f)")
+                }
+                Some(DType::U32) => format!("fminf(fmaxf(truncf({x}[i]), 0.0f), 4294967040.0f)"),
                 _ => format!("{x}[i]"),
             };
             writeln!(

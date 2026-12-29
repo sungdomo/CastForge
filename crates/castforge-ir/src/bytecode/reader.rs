@@ -949,6 +949,7 @@ impl<'a> MlirBytecodeReader<'a> {
                             (0 | 1, 16) => DType::I16,
                             (0 | 1, 32) => DType::I32,
                             (0 | 1, 64) => DType::I64,
+                            (2, 4) => DType::U4,
                             (2, 8) => DType::U8,
                             (2, 16) => DType::U16,
                             (2, 32) => DType::U32,
@@ -2623,7 +2624,13 @@ fn decode_dense_elements_blob(
         return Ok("[]".to_string());
     }
     let elem_bytes = match ty.dtype {
-        DType::I1 | DType::I4 | DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 1,
+        DType::I1
+        | DType::I4
+        | DType::U4
+        | DType::I8
+        | DType::U8
+        | DType::F8E4M3FN
+        | DType::F8E5M2 => 1,
         DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
         DType::I32 | DType::U32 | DType::F32 => 4,
         DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
@@ -2715,7 +2722,7 @@ fn format_scalar_element(dtype: &DType, bytes: &[u8]) -> String {
         DType::I4 | DType::I8 | DType::QuantUniform { .. } => {
             format!("{}", bytes.first().copied().unwrap_or(0) as i8)
         }
-        DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => {
+        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => {
             format!("{}", bytes.first().copied().unwrap_or(0))
         }
         DType::I16 => {

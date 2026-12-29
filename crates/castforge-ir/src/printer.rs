@@ -852,7 +852,12 @@ fn serialized_resource_byte_len(entry: &TensorEntry) -> Option<usize> {
                 return None;
             }
             let elem_bytes = match entry.ty.dtype {
-                DType::I1 | DType::I4 | DType::I8 | DType::U8 | DType::QuantUniform { .. } => 1,
+                DType::I1
+                | DType::I4
+                | DType::U4
+                | DType::I8
+                | DType::U8
+                | DType::QuantUniform { .. } => 1,
                 DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 2,
                 DType::F64 | DType::I64 | DType::U64 | DType::Index => 8,
                 _ => 4,
@@ -1003,7 +1008,7 @@ fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) -> fmt::Result
                 DType::I8 | DType::QuantUniform { .. } => {
                     push_hex_repeated(out, &[(*val as i8) as u8], count);
                 }
-                DType::U8 | DType::I1 | DType::I4 => {
+                DType::U8 | DType::U4 | DType::I1 | DType::I4 => {
                     push_hex_repeated(out, &[*val as u8], count);
                 }
                 DType::I16 => push_hex_repeated(out, &(*val as i16).to_le_bytes(), count),

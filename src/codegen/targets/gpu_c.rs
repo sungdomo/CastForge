@@ -677,6 +677,7 @@ fn emit_gpu_c_from_loop_ir(
         writeln!(out)?;
     }
     emit_half_conversion_helpers(&mut out, spec.dialect, need_f16, need_bf16)?;
+    super::loop_emit::emit_round_ties_even_helpers(&mut out, spec.dialect, loop_mod)?;
 
     for kernel in &loop_mod.kernels {
         let gpu_plan = split_gpu_stages_with_options(kernel, spec.host_launcher.is_some());

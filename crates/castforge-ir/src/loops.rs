@@ -45,7 +45,7 @@ impl LoopDType {
             DType::I16 => Self::I16,
             DType::I32 => Self::I32,
             DType::I64 | DType::Index => Self::I64,
-            DType::U8 => Self::U8,
+            DType::U8 | DType::U4 => Self::U8,
             DType::U16 => Self::U16,
             DType::U32 => Self::U32,
             DType::U64 => Self::U64,
@@ -327,6 +327,8 @@ pub enum UnaryLoopOp {
     Logistic,
     Floor,
     Ceil,
+    Trunc,
+    RoundNearestEven,
     Sign,
 }
 
@@ -346,6 +348,8 @@ impl UnaryLoopOp {
             Self::Logistic => "sigmoid",
             Self::Floor => "floor",
             Self::Ceil => "ceil",
+            Self::Trunc => "trunc",
+            Self::RoundNearestEven => "round_nearest_even",
             Self::Sign => "sign",
         }
     }

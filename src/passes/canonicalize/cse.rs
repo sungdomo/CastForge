@@ -354,6 +354,7 @@ fn gvn_hash_dtype(hash: u64, dtype: &DType) -> u64 {
         DType::I16 => mix_u64(hash, 4),
         DType::I32 => mix_u64(hash, 5),
         DType::I64 => mix_u64(hash, 6),
+        DType::U4 => mix_u64(hash, 19),
         DType::U8 => mix_u64(hash, 7),
         DType::U16 => mix_u64(hash, 8),
         DType::U32 => mix_u64(hash, 9),

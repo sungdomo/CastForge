@@ -19,6 +19,7 @@ pub enum DType {
     I16,
     I32,
     I64,
+    U4,
     U8,
     U16,
     U32,
@@ -42,7 +43,7 @@ impl DType {
     pub fn bit_width(&self) -> usize {
         match self {
             DType::I1 => 1,
-            DType::I4 => 4,
+            DType::I4 | DType::U4 => 4,
             DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 8,
             DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 16,
             DType::I32 | DType::U32 | DType::F32 => 32,
@@ -68,6 +69,7 @@ impl fmt::Display for DType {
             DType::I16 => write!(f, "i16"),
             DType::I32 => write!(f, "i32"),
             DType::I64 => write!(f, "i64"),
+            DType::U4 => write!(f, "ui4"),
             DType::U8 => write!(f, "ui8"),
             DType::U16 => write!(f, "ui16"),
             DType::U32 => write!(f, "ui32"),
@@ -171,7 +173,13 @@ impl TensorType {
     pub fn checked_byte_len(&self) -> Option<usize> {
         let elems = usize::try_from(self.num_elements()?).ok()?;
         let elem_bytes = match &self.dtype {
-            DType::I1 | DType::I4 | DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 1,
+            DType::I1
+            | DType::I4
+            | DType::U4
+            | DType::I8
+            | DType::U8
+            | DType::F8E4M3FN
+            | DType::F8E5M2 => 1,
             DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
             DType::I32 | DType::U32 | DType::F32 => 4,
             DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
@@ -2817,10 +2825,9 @@ impl Module {
                 if op.name.dialect == "stablehlo" {
                     let expected_arity = match op.name.name.as_str() {
                         "exponential" | "tanh" | "rsqrt" | "sqrt" | "log" | "sine" | "cosine"
-                        | "abs" | "negate" | "logistic" | "transpose" | "reshape"
-                        | "broadcast_in_dim" | "convert" | "slice" | "uniform_dequantize" => {
-                            Some(1)
-                        }
+                        | "abs" | "negate" | "logistic" | "round_nearest_even" | "transpose"
+                        | "reshape" | "broadcast_in_dim" | "convert" | "slice"
+                        | "uniform_dequantize" => Some(1),
                         "add" | "subtract" | "multiply" | "divide" | "maximum" | "minimum"
                         | "power" | "dot_general" | "convolution" | "compare" | "gather" => Some(2),
                         "scatter" => Some(3),
@@ -2965,7 +2972,7 @@ impl Module {
 
         match op.name.name.as_str() {
             "reshape" | "convert" | "exponential" | "tanh" | "rsqrt" | "sqrt" | "log" | "sine"
-            | "cosine" | "abs" | "negate" | "logistic" => {
+            | "cosine" | "abs" | "negate" | "logistic" | "round_nearest_even" => {
                 let op_name = op.name.full_name();
                 let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
                     (Some(s), Some(r)) if op.operands.len() == 1 => (s, r),

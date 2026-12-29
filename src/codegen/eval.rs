@@ -699,6 +699,7 @@ fn eval_stablehlo_op(
                     "sqrt" => x.sqrt(),
                     "rsqrt" => 1.0 / x.sqrt(),
                     "logistic" => 1.0 / (1.0 + (-*x).exp()),
+                    "round_nearest_even" => x.round_ties_even(),
                     _ => *x,
                 };
             }
@@ -765,6 +766,10 @@ fn eval_stablehlo_op(
         StableHloOp::Logistic { operand, .. } => get_v(operand)?
             .into_iter()
             .map(|x| 1.0 / (1.0 + (-x).exp()))
+            .collect(),
+        StableHloOp::RoundNearestEven { operand, .. } => get_v(operand)?
+            .into_iter()
+            .map(f32::round_ties_even)
             .collect(),
         StableHloOp::Power { lhs, rhs, .. } => eval_bin(lhs, rhs, f32::powf)?,
         StableHloOp::Clamp {
@@ -1021,6 +1026,7 @@ fn eval_stablehlo_op(
                         }
                     }
                     Some(DType::I4) => (v.trunc().clamp(-8.0, 7.0)) as i8 as f32,
+                    Some(DType::U4) => (v.trunc().clamp(0.0, 15.0)) as u8 as f32,
                     Some(DType::I8) => {
                         (v.trunc().clamp(i8::MIN as f32, i8::MAX as f32)) as i8 as f32
                     }
@@ -1029,8 +1035,8 @@ fn eval_stablehlo_op(
                         (v.trunc().clamp(i16::MIN as f32, i16::MAX as f32)) as i16 as f32
                     }
                     Some(DType::U16) => (v.trunc().clamp(0.0, u16::MAX as f32)) as u16 as f32,
-                    Some(DType::I32) => v.trunc().clamp(i32::MIN as f32, i32::MAX as f32),
-                    Some(DType::U32) => v.trunc().clamp(0.0, u32::MAX as f32),
+                    Some(DType::I32) => v.trunc().clamp(i32::MIN as f32, 2147483520.0_f32),
+                    Some(DType::U32) => v.trunc().clamp(0.0, 4294967040.0_f32),
                     _ => v,
                 })
                 .collect()

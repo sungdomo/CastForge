@@ -893,7 +893,7 @@ pub(crate) fn onnx_dtype_to_ir(code: i32) -> Result<DType> {
         16 => Ok(DType::BF16),
         17 => Ok(DType::F8E4M3FN),
         19 => Ok(DType::F8E5M2),
-        21 => Ok(DType::U8),
+        21 => Ok(DType::U4),
         22 => Ok(DType::I4),
         other => bail!("Unsupported ONNX TensorProto.DataType code {other}"),
     }
@@ -901,7 +901,13 @@ pub(crate) fn onnx_dtype_to_ir(code: i32) -> Result<DType> {
 
 pub(crate) fn dtype_byte_width(dtype: &DType) -> usize {
     match dtype {
-        DType::I1 | DType::I4 | DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 1,
+        DType::I1
+        | DType::I4
+        | DType::U4
+        | DType::I8
+        | DType::U8
+        | DType::F8E4M3FN
+        | DType::F8E5M2 => 1,
         DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
         DType::I32 | DType::U32 | DType::F32 => 4,
         DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
@@ -1212,6 +1218,19 @@ pub(crate) fn unpack_4bit_nibbles(raw: &[u8], num_elems: usize, signed: bool) ->
     out
 }
 
+/// Packs 1-byte-per-element 4-bit values (two's-complement `i8` bytes for `INT4` or `0..=15`
+/// `u8` bytes for `UINT4`) into ONNX opset-21 low-nibble-first packed bytes of length
+/// `unpacked.len().div_ceil(2)`.
+pub(crate) fn pack_4bit_nibbles(unpacked: &[u8]) -> Vec<u8> {
+    let mut packed = Vec::with_capacity(unpacked.len().div_ceil(2));
+    for chunk in unpacked.chunks(2) {
+        let lo = chunk[0] & 0x0f;
+        let hi = chunk.get(1).copied().unwrap_or(0) & 0x0f;
+        packed.push(lo | (hi << 4));
+    }
+    packed
+}
+
 fn decode_from_raw_bytes(
     raw: &[u8],
     dtype: &DType,
@@ -1356,7 +1375,7 @@ fn decode_from_typed_fields(
             }
             Ok((TensorBacking::InMemory(raw), None))
         }
-        DType::I4 => {
+        DType::I4 | DType::U4 => {
             let signed = tensor.data_type == 22;
             let packed_len = num_elems.div_ceil(2);
             if tensor.int32_data.len() == num_elems {
@@ -1423,6 +1442,8 @@ pub(crate) fn ir_dtype_to_onnx(dtype: &DType) -> Result<i32> {
         DType::BF16 => Ok(16),
         DType::F8E4M3FN => Ok(17),
         DType::F8E5M2 => Ok(19),
+        DType::U4 => Ok(21),
+        DType::I4 => Ok(22),
         other => bail!("Unsupported dtype `{other}` for binary ONNX protobuf export"),
     }
 }
@@ -2133,11 +2154,14 @@ mod tests {
             DType::BF16,
             DType::F8E4M3FN,
             DType::F8E5M2,
+            DType::U4,
+            DType::I4,
         ] {
             let code = ir_dtype_to_onnx(&dt).expect("supported dtype");
             assert_eq!(onnx_dtype_to_ir(code).expect("round-trip dtype"), dt);
         }
-        assert!(ir_dtype_to_onnx(&DType::I4).is_err());
+        assert_eq!(ir_dtype_to_onnx(&DType::U4).expect("UINT4"), 21);
+        assert_eq!(ir_dtype_to_onnx(&DType::I4).expect("INT4"), 22);
         assert!(ir_dtype_to_onnx(&DType::Index).is_err());
 
         let model = OnnxModelProto {
@@ -2379,7 +2403,7 @@ mod tests {
 
     #[test]
     fn test_decode_opset21_uint4_and_int4_nibble_unpacking() {
-        assert_eq!(onnx_dtype_to_ir(21).expect("UINT4"), DType::U8);
+        assert_eq!(onnx_dtype_to_ir(21).expect("UINT4"), DType::U4);
         assert_eq!(onnx_dtype_to_ir(22).expect("INT4"), DType::I4);
 
         // UINT4 (code 21), odd element count 5: [1, 15, 0, 9, 7]
@@ -2393,7 +2417,7 @@ mod tests {
         };
         let (u4_entry, _) =
             decode_tensor_entry(&u4_tensor, "u4_w".to_string()).expect("decode UINT4");
-        assert_eq!(u4_entry.ty.dtype, DType::U8);
+        assert_eq!(u4_entry.ty.dtype, DType::U4);
         assert_eq!(
             u4_entry.to_f32_vec().expect("u4 to f32"),
             vec![1.0, 15.0, 0.0, 9.0, 7.0]
@@ -2433,5 +2457,188 @@ mod tests {
             err.to_string().contains("MAX_TENSOR_RANK"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_binary_onnx_int4_and_uint4_roundtrip_odd_and_even() {
+        use crate::formats::{
+            OnnxExportOptions, OnnxExternalDataMode, export_onnx_binary_file_with_options,
+            export_onnx_bytes, import_onnx_bytes, import_onnx_file,
+        };
+
+        // Direct nibble pack/unpack round-trips for odd (5) and even (4) counts.
+        let u4_odd_unpacked = vec![1u8, 15, 0, 9, 7];
+        let u4_odd_packed = pack_4bit_nibbles(&u4_odd_unpacked);
+        assert_eq!(u4_odd_packed, vec![0xF1, 0x90, 0x07]);
+        assert_eq!(
+            unpack_4bit_nibbles(&u4_odd_packed, u4_odd_unpacked.len(), false),
+            u4_odd_unpacked
+        );
+
+        let u4_even_unpacked = vec![0u8, 8, 15, 3];
+        let u4_even_packed = pack_4bit_nibbles(&u4_even_unpacked);
+        assert_eq!(u4_even_packed, vec![0x80, 0x3F]);
+        assert_eq!(
+            unpack_4bit_nibbles(&u4_even_packed, u4_even_unpacked.len(), false),
+            u4_even_unpacked
+        );
+
+        let i4_even_unpacked: Vec<u8> = [-8i8, 7, -1, 0].into_iter().map(|v| v as u8).collect();
+        let i4_even_packed = pack_4bit_nibbles(&i4_even_unpacked);
+        assert_eq!(i4_even_packed, vec![0x78, 0x0F]);
+        assert_eq!(
+            unpack_4bit_nibbles(&i4_even_packed, i4_even_unpacked.len(), true),
+            i4_even_unpacked
+        );
+
+        let i4_odd_unpacked: Vec<u8> = [-8i8, 7, -1, 0, -5].into_iter().map(|v| v as u8).collect();
+        let i4_odd_packed = pack_4bit_nibbles(&i4_odd_unpacked);
+        assert_eq!(i4_odd_packed, vec![0x78, 0x0F, 0x0B]);
+        assert_eq!(
+            unpack_4bit_nibbles(&i4_odd_packed, i4_odd_unpacked.len(), true),
+            i4_odd_unpacked
+        );
+
+        // Build binary ONNX models containing INT4 & UINT4 initializers (odd and even counts),
+        // import -> export -> re-import, and verify identical tensors & packed raw_data lengths.
+        type FourBitCase<'a> = (&'a str, i32, DType, &'a [i64], &'a [u8], &'a [f32]);
+        let cases: &[FourBitCase<'_>] = &[
+            (
+                "u4_odd",
+                21,
+                DType::U4,
+                &[5],
+                &[0xF1, 0x90, 0x07],
+                &[1.0, 15.0, 0.0, 9.0, 7.0],
+            ),
+            (
+                "u4_even",
+                21,
+                DType::U4,
+                &[2, 2],
+                &[0x80, 0x3F],
+                &[0.0, 8.0, 15.0, 3.0],
+            ),
+            (
+                "i4_even",
+                22,
+                DType::I4,
+                &[2, 2],
+                &[0x78, 0x0F],
+                &[-8.0, 7.0, -1.0, 0.0],
+            ),
+            (
+                "i4_odd",
+                22,
+                DType::I4,
+                &[5],
+                &[0x78, 0x0F, 0x0B],
+                &[-8.0, 7.0, -1.0, 0.0, -5.0],
+            ),
+        ];
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("castforge_4bit_rt_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp_dir");
+
+        for &(name, onnx_code, ref expected_dt, dims, packed_bytes, expected_vals) in cases {
+            let model = OnnxModelProto {
+                ir_version: 10,
+                opset_import: vec![OnnxOpsetIdProto {
+                    domain: String::new(),
+                    version: 21,
+                }],
+                graph: Some(OnnxGraphProto {
+                    name: format!("g_{name}"),
+                    input: vec![],
+                    output: vec![OnnxValueInfoProto {
+                        name: "y".to_string(),
+                        elem_type: 1,
+                        dims: Some(dims.iter().copied().map(OnnxDim::Value).collect()),
+                    }],
+                    initializer: vec![OnnxTensorProto {
+                        name: "w".to_string(),
+                        dims: dims.to_vec(),
+                        data_type: onnx_code,
+                        raw_data: packed_bytes.to_vec(),
+                        ..Default::default()
+                    }],
+                    node: vec![OnnxNodeProto {
+                        input: vec!["w".to_string()],
+                        output: vec!["y".to_string()],
+                        name: "cast0".to_string(),
+                        op_type: "Cast".to_string(),
+                        domain: String::new(),
+                        attribute: vec![OnnxAttributeProto {
+                            name: "to".to_string(),
+                            attr_type: 2,
+                            i: Some(1),
+                            ..Default::default()
+                        }],
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            let orig_bytes = encode_model_proto(&model);
+            let imported = import_onnx_bytes(&orig_bytes).expect("import orig 4-bit model");
+            imported.verify_strict().expect("verify imported");
+
+            // 1. Inline raw_data export & re-import round-trip.
+            let exported_bytes = export_onnx_bytes(&imported).expect("export inline 4-bit model");
+            let decoded_proto = decode_model_proto(&exported_bytes).expect("decode exported proto");
+            let graph = decoded_proto.graph.expect("exported graph");
+            assert_eq!(graph.initializer.len(), 1);
+            assert_eq!(graph.initializer[0].data_type, onnx_code);
+            assert_eq!(graph.initializer[0].raw_data, packed_bytes);
+
+            let reimported = import_onnx_bytes(&exported_bytes).expect("reimport inline 4-bit");
+            reimported.verify_strict().expect("verify reimported");
+            let (_, entry) = reimported
+                .tensor_store
+                .iter()
+                .next()
+                .expect("reimported initializer");
+            assert_eq!(&entry.ty.dtype, expected_dt);
+            assert_eq!(
+                entry.to_f32_vec().expect("reimported f32"),
+                expected_vals,
+                "inline round-trip mismatch for {name}"
+            );
+
+            // 2. External sidecar export (threshold = 1 byte) & re-import round-trip.
+            let onnx_path = tmp_dir.join(format!("{name}.onnx"));
+            let data_name = format!("{name}.onnx.data");
+            let opts = OnnxExportOptions {
+                external_data_mode: OnnxExternalDataMode::Always,
+                size_threshold_bytes: 1,
+                external_data_location: Some(data_name.clone()),
+                ..Default::default()
+            };
+            export_onnx_binary_file_with_options(&imported, &onnx_path, &opts)
+                .expect("export external 4-bit model");
+            let sidecar_bytes =
+                std::fs::read(tmp_dir.join(&data_name)).expect("read 4-bit sidecar");
+            assert_eq!(
+                sidecar_bytes, packed_bytes,
+                "sidecar packed bytes mismatch for {name}"
+            );
+            let reloaded = import_onnx_file(&onnx_path).expect("reimport external 4-bit");
+            reloaded.verify_strict().expect("verify reloaded external");
+            let (_, ext_entry) = reloaded
+                .tensor_store
+                .iter()
+                .next()
+                .expect("reloaded initializer");
+            assert_eq!(&ext_entry.ty.dtype, expected_dt);
+            assert_eq!(
+                ext_entry.to_f32_vec().expect("reloaded f32"),
+                expected_vals,
+                "external sidecar round-trip mismatch for {name}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

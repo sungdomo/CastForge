@@ -619,9 +619,8 @@ fn lower_node(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
         }
         "Add" | "Sub" | "Mul" | "Div" | "Max" | "Min" | "Pow" => lower_binary(ctx, node, idx),
         "Relu" => lower_relu(ctx, node, idx),
-        "Tanh" | "Exp" | "Log" | "Sqrt" | "Rsqrt" | "Sigmoid" | "Sin" | "Cos" | "Abs" | "Neg" => {
-            lower_unary(ctx, node, idx)
-        }
+        "Tanh" | "Exp" | "Log" | "Sqrt" | "Rsqrt" | "Sigmoid" | "Sin" | "Cos" | "Abs" | "Neg"
+        | "Round" => lower_unary(ctx, node, idx),
         "Reciprocal" => lower_reciprocal(ctx, node, idx),
         "Clip" => lower_clip(ctx, node, idx),
         "Gather" => lower_gather(ctx, node, idx),
@@ -1253,16 +1252,11 @@ fn lower_batch_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Res
     Ok(())
 }
 
-fn quant_clamp_bounds(out_dtype: &DType, onnx_code: Option<i64>, idx: usize) -> Result<(f64, f64)> {
+fn quant_clamp_bounds(out_dtype: &DType, idx: usize) -> Result<(f64, f64)> {
     match out_dtype {
         DType::I4 => Ok((-8.0, 7.0)),
-        DType::U8 => {
-            if onnx_code == Some(21) {
-                Ok((0.0, 15.0))
-            } else {
-                Ok((0.0, 255.0))
-            }
-        }
+        DType::U4 => Ok((0.0, 15.0)),
+        DType::U8 => Ok((0.0, 255.0)),
         DType::I8 => Ok((-128.0, 127.0)),
         DType::U16 => Ok((0.0, 65535.0)),
         DType::I16 => Ok((-32768.0, 32767.0)),
@@ -1433,7 +1427,7 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
     } else {
         DType::U8
     };
-    let (q_min, q_max) = quant_clamp_bounds(&out_dtype, output_dtype_attr, idx)?;
+    let (q_min, q_max) = quant_clamp_bounds(&out_dtype, idx)?;
     let out_ty = TensorType::new(x_ty.shape.clone(), out_dtype.clone());
 
     if block_size == 0 {
@@ -1471,12 +1465,17 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
         } else {
             scaled
         };
+        let rounded = ctx.fresh_tmp("ql_round");
+        writeln!(
+            ctx.mlir,
+            "    %{rounded} = stablehlo.round_nearest_even %{shifted} : {x_ty}"
+        )?;
         let lo_c = ctx.emit_scalar_const(q_min, &x_ty.dtype, &x_ty.shape)?;
         let hi_c = ctx.emit_scalar_const(q_max, &x_ty.dtype, &x_ty.shape)?;
         let clamped = ctx.fresh_tmp("ql_clamp");
         writeln!(
             ctx.mlir,
-            "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{shifted}, %{hi_c}) \
+            "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{rounded}, %{hi_c}) \
              : ({x_ty}, {x_ty}, {x_ty}) -> {x_ty}"
         )?;
         writeln!(
@@ -1566,12 +1565,17 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
     } else {
         scaled
     };
+    let rounded = ctx.fresh_tmp("ql_round");
+    writeln!(
+        ctx.mlir,
+        "    %{rounded} = stablehlo.round_nearest_even %{shifted} : {blocked_f_ty}"
+    )?;
     let lo_c = ctx.emit_scalar_const(q_min, &x_ty.dtype, &blocked_shape)?;
     let hi_c = ctx.emit_scalar_const(q_max, &x_ty.dtype, &blocked_shape)?;
     let clamped = ctx.fresh_tmp("ql_clamp");
     writeln!(
         ctx.mlir,
-        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{shifted}, %{hi_c}) \
+        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{rounded}, %{hi_c}) \
          : ({blocked_f_ty}, {blocked_f_ty}, {blocked_f_ty}) -> {blocked_f_ty}"
     )?;
     let q_blk = ctx.fresh_tmp("ql_qblk");
@@ -2077,6 +2081,7 @@ fn lower_unary(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<(
         "Cos" => "cosine",
         "Abs" => "abs",
         "Neg" => "negate",
+        "Round" => "round_nearest_even",
         _ => "logistic",
     };
     writeln!(
@@ -4256,7 +4261,7 @@ fn lower_qlinear_matmul(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
 
     // Requantize Y
     let y_dtype = y_zp_ty.dtype.clone();
-    let (q_min, q_max) = quant_clamp_bounds(&y_dtype, None, idx)?;
+    let (q_min, q_max) = quant_clamp_bounds(&y_dtype, idx)?;
     let out_ty = TensorType::new(out_shape.clone(), y_dtype);
     let ysc_bc = ctx.emit_broadcast(&y_sc_ssa, &y_sc_ty, &out_shape)?;
     let yzp_f = ctx.fresh_tmp("qlmm_yzpf");
@@ -4276,12 +4281,17 @@ fn lower_qlinear_matmul(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
         ctx.mlir,
         "    %{add} = stablehlo.add %{div}, %{yzp_bc} : {out_f_ty}"
     )?;
+    let rounded = ctx.fresh_tmp("qlmm_round");
+    writeln!(
+        ctx.mlir,
+        "    %{rounded} = stablehlo.round_nearest_even %{add} : {out_f_ty}"
+    )?;
     let lo_c = ctx.emit_scalar_const(q_min, &f_dtype, &out_shape)?;
     let hi_c = ctx.emit_scalar_const(q_max, &f_dtype, &out_shape)?;
     let clamped = ctx.fresh_tmp("qlmm_clamp");
     writeln!(
         ctx.mlir,
-        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{add}, %{hi_c}) \
+        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{rounded}, %{hi_c}) \
          : ({out_f_ty}, {out_f_ty}, {out_f_ty}) -> {out_f_ty}"
     )?;
     writeln!(
@@ -5005,7 +5015,7 @@ fn lower_qlinear_conv(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> R
 
     // Requantize Y
     let y_dtype = y_zp_ty.dtype.clone();
-    let (q_min, q_max) = quant_clamp_bounds(&y_dtype, None, idx)?;
+    let (q_min, q_max) = quant_clamp_bounds(&y_dtype, idx)?;
     let out_ty = TensorType::new(out_shape.clone(), y_dtype);
     let ysc_bc = ctx.emit_broadcast(&y_sc_ssa, &y_sc_ty, &out_shape)?;
     let yzp_f = ctx.fresh_tmp("qlc_yzpf");
@@ -5025,12 +5035,17 @@ fn lower_qlinear_conv(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> R
         ctx.mlir,
         "    %{add} = stablehlo.add %{div}, %{yzp_bc} : {out_f_ty}"
     )?;
+    let rounded = ctx.fresh_tmp("qlc_round");
+    writeln!(
+        ctx.mlir,
+        "    %{rounded} = stablehlo.round_nearest_even %{add} : {out_f_ty}"
+    )?;
     let lo_c = ctx.emit_scalar_const(q_min, &f_dtype, &out_shape)?;
     let hi_c = ctx.emit_scalar_const(q_max, &f_dtype, &out_shape)?;
     let clamped = ctx.fresh_tmp("qlc_clamp");
     writeln!(
         ctx.mlir,
-        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{add}, %{hi_c}) \
+        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{rounded}, %{hi_c}) \
          : ({out_f_ty}, {out_f_ty}, {out_f_ty}) -> {out_f_ty}"
     )?;
     writeln!(

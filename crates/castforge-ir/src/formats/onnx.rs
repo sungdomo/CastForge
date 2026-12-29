@@ -3,7 +3,7 @@
 use super::onnx_proto::{
     OnnxAttributeProto, OnnxDim, OnnxGraphProto, OnnxModelProto, OnnxNodeProto, OnnxOpsetIdProto,
     OnnxTensorProto, OnnxValueInfoProto, dtype_byte_width, encode_model_proto, ir_dtype_to_onnx,
-    validate_static_dims,
+    pack_4bit_nibbles, validate_static_dims,
 };
 use super::{fmt_shape, sanitize_name};
 use crate::{
@@ -276,7 +276,7 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
                 )?;
             }
             "Tanh" | "Exp" | "Log" | "Sqrt" | "Rsqrt" | "Sigmoid" | "Sin" | "Cos" | "Abs"
-            | "Neg" => {
+            | "Neg" | "Round" => {
                 let hlo = match node.op_type.as_str() {
                     "Tanh" => "tanh",
                     "Exp" => "exponential",
@@ -287,6 +287,7 @@ pub fn import_onnx_json(json_str: &str) -> Result<Module> {
                     "Cos" => "cosine",
                     "Abs" => "abs",
                     "Neg" => "negate",
+                    "Round" => "round_nearest_even",
                     _ => "logistic",
                 };
                 writeln!(mlir, "    %{out_name} = stablehlo.{hlo} %{in0} : {out_ty}")?;
@@ -1123,7 +1124,11 @@ fn estimate_onnx_initializer_bytes(module: &Module) -> u64 {
         if !static_ok {
             continue;
         }
-        let bytes = elems.saturating_mul(dtype_byte_width(&ty.dtype) as u64);
+        let bytes = if matches!(ty.dtype, DType::I4 | DType::U4) {
+            elems.div_ceil(2)
+        } else {
+            elems.saturating_mul(dtype_byte_width(&ty.dtype) as u64)
+        };
         total = total.saturating_add(bytes);
     }
     total
@@ -1468,7 +1473,7 @@ fn encode_dense_literal_bytes(
             }
             Ok(raw)
         }
-        DType::I8 => {
+        DType::I8 | DType::I4 => {
             let tokens = parse_dense_literal_tokens(raw_literal, num_elems, name)?;
             let mut raw = Vec::with_capacity(num_elems);
             for tok in tokens {
@@ -1512,7 +1517,7 @@ fn encode_dense_literal_bytes(
             }
             Ok(raw)
         }
-        DType::U8 => {
+        DType::U8 | DType::U4 => {
             let tokens = parse_dense_literal_tokens(raw_literal, num_elems, name)?;
             let mut raw = Vec::with_capacity(num_elems);
             for tok in tokens {
@@ -1556,18 +1561,26 @@ fn encode_constant_initializer(
         }
     }
     let num_elems = validate_static_dims(&dims, &format!("initializer `{name}`"))?;
+    let is_4bit = matches!(ty.dtype, DType::I4 | DType::U4);
     let expected_bytes = num_elems
         .checked_mul(dtype_byte_width(&ty.dtype))
         .ok_or_else(|| anyhow!("ONNX initializer `{name}` byte length overflow"))?;
     let expected_bytes_u64 = u64::try_from(expected_bytes)
         .map_err(|_| anyhow!("ONNX initializer `{name}` byte length overflows u64"))?;
+    let expected_onnx_bytes = if is_4bit {
+        num_elems.div_ceil(2)
+    } else {
+        expected_bytes
+    };
+    let expected_onnx_bytes_u64 = u64::try_from(expected_onnx_bytes)
+        .map_err(|_| anyhow!("ONNX initializer `{name}` packed byte length overflows u64"))?;
 
     let attr = value_attr.ok_or_else(|| {
         anyhow!("ONNX initializer `{name}` (`stablehlo.constant`) is missing `value` attribute")
     })?;
 
     if let Some(sc) = sidecar
-        && sc.should_spill(expected_bytes_u64)
+        && sc.should_spill(expected_onnx_bytes_u64)
     {
         let start_offset = sc.offset;
         let location = sc.location.clone();
@@ -1589,7 +1602,12 @@ fn encode_constant_initializer(
                                 bytes.len()
                             );
                         }
-                        writer.write_all(bytes)?;
+                        if is_4bit {
+                            let packed = pack_4bit_nibbles(bytes);
+                            writer.write_all(&packed)?;
+                        } else {
+                            writer.write_all(bytes)?;
+                        }
                     }
                     TensorBacking::F32Data(vals) => {
                         if vals.len() != num_elems {
@@ -1615,10 +1633,23 @@ fn encode_constant_initializer(
                                  expected {expected_bytes} bytes for {ty}"
                             );
                         }
-                        TensorStore::stream_external_slice(path, *offset, *length, writer)
-                            .with_context(|| {
-                                format!("Failed to stream external tensor `{key}` for binary ONNX")
-                            })?;
+                        if is_4bit {
+                            let slice = TensorStore::read_external_slice(path, *offset, *length)
+                                .with_context(|| {
+                                    format!(
+                                        "Failed to read external tensor `{key}` for binary ONNX"
+                                    )
+                                })?;
+                            let packed = pack_4bit_nibbles(&slice);
+                            writer.write_all(&packed)?;
+                        } else {
+                            TensorStore::stream_external_slice(path, *offset, *length, writer)
+                                .with_context(|| {
+                                    format!(
+                                        "Failed to stream external tensor `{key}` for binary ONNX"
+                                    )
+                                })?;
+                        }
                     }
                     TensorBacking::QuantizedI8 {
                         data,
@@ -1675,7 +1706,12 @@ fn encode_constant_initializer(
             }
             Attribute::DenseElements { raw_literal, .. } => {
                 let raw = encode_dense_literal_bytes(raw_literal, &ty.dtype, num_elems, &name)?;
-                writer.write_all(&raw)?;
+                if is_4bit {
+                    let packed = pack_4bit_nibbles(&raw);
+                    writer.write_all(&packed)?;
+                } else {
+                    writer.write_all(&raw)?;
+                }
             }
             other => {
                 bail!(
@@ -1685,7 +1721,7 @@ fn encode_constant_initializer(
             }
         }
         sc.offset = start_offset
-            .checked_add(expected_bytes_u64)
+            .checked_add(expected_onnx_bytes_u64)
             .ok_or_else(|| anyhow!("ONNX external-data sidecar offset overflow"))?;
 
         return Ok(OnnxTensorProto {
@@ -1696,7 +1732,7 @@ fn encode_constant_initializer(
             external_data: vec![
                 ("location".to_string(), location),
                 ("offset".to_string(), start_offset.to_string()),
-                ("length".to_string(), expected_bytes_u64.to_string()),
+                ("length".to_string(), expected_onnx_bytes_u64.to_string()),
             ],
             ..Default::default()
         });
@@ -1719,7 +1755,11 @@ fn encode_constant_initializer(
                             bytes.len()
                         );
                     }
-                    bytes.clone()
+                    if is_4bit {
+                        pack_4bit_nibbles(bytes)
+                    } else {
+                        bytes.clone()
+                    }
                 }
                 TensorBacking::F32Data(vals) => {
                     if vals.len() != num_elems {
@@ -1751,7 +1791,11 @@ fn encode_constant_initializer(
                             slice.len()
                         );
                     }
-                    slice
+                    if is_4bit {
+                        pack_4bit_nibbles(&slice)
+                    } else {
+                        slice
+                    }
                 }
                 TensorBacking::QuantizedI8 {
                     data,
@@ -1805,7 +1849,12 @@ fn encode_constant_initializer(
             }
         }
         Attribute::DenseElements { raw_literal, .. } => {
-            encode_dense_literal_bytes(raw_literal, &ty.dtype, num_elems, &name)?
+            let raw = encode_dense_literal_bytes(raw_literal, &ty.dtype, num_elems, &name)?;
+            if is_4bit {
+                pack_4bit_nibbles(&raw)
+            } else {
+                raw
+            }
         }
         other => {
             bail!("Unsupported constant attribute `{other:?}` for binary ONNX initializer `{name}`")
@@ -2450,6 +2499,7 @@ fn build_onnx_proto_model(
                 "abs" => op_type = "Abs".to_string(),
                 "negate" => op_type = "Neg".to_string(),
                 "logistic" => op_type = "Sigmoid".to_string(),
+                "round_nearest_even" => op_type = "Round".to_string(),
                 "convert" => {
                     let to_code = i64::from(ir_dtype_to_onnx(&out_ty.dtype)?);
                     attrs.push(onnx_attr_i64("to", to_code));
@@ -2868,6 +2918,7 @@ fn map_stablehlo_to_onnx_op(hlo_name: &str) -> String {
         "abs" => "Abs".to_string(),
         "negate" => "Neg".to_string(),
         "logistic" => "Sigmoid".to_string(),
+        "round_nearest_even" => "Round".to_string(),
         "clamp" => "Clip".to_string(),
         "pad" => "Pad".to_string(),
         "gather" => "Gather".to_string(),
