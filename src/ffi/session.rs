@@ -219,6 +219,18 @@ struct SessionMetadata {
     intra_op_num_threads: Option<usize>,
     inputs: Vec<SessionTensorSpec>,
     outputs: Vec<SessionTensorSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adapter_name: Option<String>,
+}
+
+#[derive(Debug)]
+struct ParsedSessionConfig {
+    mode: ExecutionMode,
+    target_cfg: TargetConfig,
+    cache_dir: Option<PathBuf>,
+    wgpu_device: crate::codegen::WgpuDeviceOptions,
 }
 
 #[cfg(unix)]
@@ -1051,6 +1063,42 @@ pub unsafe extern "C" fn castforge_session_run(
     )
 }
 
+/// Enumerates live host `wgpu` compute adapters and writes a JSON object (`{"devices": [...]}`)
+/// containing canonical URIs, backend names, device types, and compute limits into
+/// `*out_devices_json`.
+///
+/// # Safety
+///
+/// - `out_devices_json` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+pub unsafe extern "C" fn castforge_list_devices(
+    out_devices_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_devices_json);
+        init_out_ptr(out_error);
+    }
+    run_ffi_checked(
+        "castforge_list_devices",
+        &[out_devices_json.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe { list_devices_inner(out_devices_json) },
+    )
+}
+
+unsafe fn list_devices_inner(out_devices_json: *mut *mut c_char) -> Result<(), String> {
+    if out_devices_json.is_null() {
+        return Err("Null pointer passed to castforge_list_devices".to_string());
+    }
+    let devices = crate::codegen::list_wgpu_devices().map_err(|e| e.to_string())?;
+    let payload = serde_json::json!({ "devices": devices });
+    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    unsafe { write_c_string(out_devices_json, &json) };
+    Ok(())
+}
+
 /// Frees an owned [`CastForgeTensor`] array and its inner `data` and `shape` buffers returned by
 /// [`castforge_session_run`]. Safe to call with null or `num_tensors == 0`.
 ///
@@ -1087,6 +1135,7 @@ unsafe fn build_session_from_module(
     execution_mode: ExecutionMode,
     target_cfg: TargetConfig,
     cache_dir: Option<PathBuf>,
+    wgpu_device: &crate::codegen::WgpuDeviceOptions,
     out_session: *mut *mut CastForgeSession,
 ) -> Result<(), String> {
     let (fn_id, function_name) = resolve_target_func(&module, fn_opt)?;
@@ -1149,9 +1198,13 @@ unsafe fn build_session_from_module(
 
     let wgpu_executor = if execution_mode == ExecutionMode::Wgpu {
         validate_wgpu_specs(&inputs, &outputs)?;
-        let exec =
-            crate::codegen::WgpuExecutor::compile(&module, &target_cfg, Some(&function_name))
-                .map_err(|e| e.to_string())?;
+        let exec = crate::codegen::WgpuExecutor::compile_with_device(
+            &module,
+            &target_cfg,
+            Some(&function_name),
+            wgpu_device,
+        )
+        .map_err(|e| e.to_string())?;
         Some(exec)
     } else {
         None
@@ -1199,7 +1252,12 @@ unsafe fn session_create_inner(
         .unwrap_or("")
         .trim();
 
-    let (execution_mode, target_cfg, cache_dir) = parse_session_config(cfg_str)?;
+    let ParsedSessionConfig {
+        mode: execution_mode,
+        target_cfg,
+        cache_dir,
+        wgpu_device,
+    } = parse_session_config(cfg_str)?;
     let module = prepare_mlir_module(src, weights, spec, WeightLoadMode::EagerSingleFile)?;
     unsafe {
         build_session_from_module(
@@ -1208,6 +1266,7 @@ unsafe fn session_create_inner(
             execution_mode,
             target_cfg,
             cache_dir,
+            &wgpu_device,
             out_session,
         )
     }
@@ -1245,7 +1304,12 @@ unsafe fn session_create_from_file_inner(
         .unwrap_or("")
         .trim();
 
-    let (execution_mode, target_cfg, cache_dir) = parse_session_config(cfg_str)?;
+    let ParsedSessionConfig {
+        mode: execution_mode,
+        target_cfg,
+        cache_dir,
+        wgpu_device,
+    } = parse_session_config(cfg_str)?;
     let module = prepare_module_from_file(
         Path::new(path_str),
         fmt_opt,
@@ -1260,6 +1324,7 @@ unsafe fn session_create_from_file_inner(
             execution_mode,
             target_cfg,
             cache_dir,
+            &wgpu_device,
             out_session,
         )
     }
@@ -1304,7 +1369,12 @@ unsafe fn session_create_from_bytes_inner(
         .unwrap_or("")
         .trim();
 
-    let (execution_mode, target_cfg, cache_dir) = parse_session_config(cfg_str)?;
+    let ParsedSessionConfig {
+        mode: execution_mode,
+        target_cfg,
+        cache_dir,
+        wgpu_device,
+    } = parse_session_config(cfg_str)?;
     let module = prepare_module_from_bytes(
         bytes,
         fmt_opt,
@@ -1319,6 +1389,7 @@ unsafe fn session_create_from_bytes_inner(
             execution_mode,
             target_cfg,
             cache_dir,
+            &wgpu_device,
             out_session,
         )
     }
@@ -1362,6 +1433,14 @@ unsafe fn session_metadata_inner(
         intra_op_num_threads: sess.intra_op_num_threads,
         inputs: sess.inputs.clone(),
         outputs: sess.outputs.clone(),
+        device_uri: sess
+            .wgpu_executor
+            .as_ref()
+            .map(|e| e.device_uri().to_string()),
+        adapter_name: sess
+            .wgpu_executor
+            .as_ref()
+            .map(|e| e.adapter_name().to_string()),
     };
     let json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
     unsafe { write_c_string(out_metadata_json, &json) };
@@ -1554,11 +1633,14 @@ unsafe fn session_run_inner(
     Ok(())
 }
 
-fn parse_session_config(
-    cfg_str: &str,
-) -> Result<(ExecutionMode, TargetConfig, Option<PathBuf>), String> {
+fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
     if cfg_str.is_empty() {
-        return Ok((ExecutionMode::Interpreter, TargetConfig::default(), None));
+        return Ok(ParsedSessionConfig {
+            mode: ExecutionMode::Interpreter,
+            target_cfg: TargetConfig::default(),
+            cache_dir: None,
+            wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
+        });
     }
     let mut val: serde_json::Value =
         serde_json::from_str(cfg_str).map_err(|e| format!("Invalid config_json: {e}"))?;
@@ -1599,13 +1681,46 @@ fn parse_session_config(
         }
     };
 
+    let device = match obj.remove("device") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return Err("Invalid `device` in config_json: expected string".to_string());
+        }
+    };
+
+    let allow_cpu_fallback = match obj.remove("allow_cpu_fallback") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(_) => {
+            return Err(
+                "Invalid `allow_cpu_fallback` in config_json: expected boolean".to_string(),
+            );
+        }
+    };
+
     let target_cfg = if obj.is_empty() {
         TargetConfig::default()
     } else {
         let rem = serde_json::to_string(&val).map_err(|e| e.to_string())?;
         resolve_target_config(&rem)?
     };
-    Ok((mode, target_cfg, cache_dir))
+    Ok(ParsedSessionConfig {
+        mode,
+        target_cfg,
+        cache_dir,
+        wgpu_device: crate::codegen::WgpuDeviceOptions {
+            device,
+            allow_cpu_fallback,
+        },
+    })
 }
 
 fn extract_function_specs(
@@ -3201,18 +3316,18 @@ mod tests {
 
     #[test]
     fn test_session_intra_op_num_threads_config_and_compiled_execution() {
-        let (mode, cfg2, _) =
+        let parsed2 =
             parse_session_config(r#"{"execution_mode": "compiled", "intra_op_num_threads": 2}"#)
                 .expect("valid session config");
-        assert_eq!(mode, ExecutionMode::Compiled);
-        assert!(cfg2.parallel);
-        assert_eq!(cfg2.intra_op_num_threads, Some(2));
+        assert_eq!(parsed2.mode, ExecutionMode::Compiled);
+        assert!(parsed2.target_cfg.parallel);
+        assert_eq!(parsed2.target_cfg.intra_op_num_threads, Some(2));
 
-        let (_, cfg1, _) =
+        let parsed1 =
             parse_session_config(r#"{"execution_mode": "compiled", "intra_op_num_threads": 1}"#)
                 .expect("single-thread session config");
-        assert!(!cfg1.parallel);
-        assert_eq!(cfg1.intra_op_num_threads, Some(1));
+        assert!(!parsed1.target_cfg.parallel);
+        assert_eq!(parsed1.target_cfg.intra_op_num_threads, Some(1));
 
         let err0 = parse_session_config(r#"{"intra_op_num_threads": 0}"#)
             .expect_err("zero threads must fail");
@@ -4028,5 +4143,43 @@ mod tests {
         };
         assert_eq!(rc_garbage, 1);
         assert!(take_c_string(err).contains("Unable to auto-detect model format"));
+    }
+
+    #[test]
+    fn test_parse_session_config_wgpu_device_and_cpu_fallback() {
+        let def = parse_session_config("").expect("empty config");
+        assert_eq!(def.mode, ExecutionMode::Interpreter);
+        assert_eq!(def.wgpu_device.device, None);
+        assert!(def.wgpu_device.allow_cpu_fallback);
+
+        let parsed = parse_session_config(
+            r#"{"execution_mode": "wgpu", "device": "vulkan://1", "allow_cpu_fallback": false}"#,
+        )
+        .expect("wgpu device config");
+        assert_eq!(parsed.mode, ExecutionMode::Wgpu);
+        assert_eq!(parsed.wgpu_device.device.as_deref(), Some("vulkan://1"));
+        assert!(!parsed.wgpu_device.allow_cpu_fallback);
+
+        let trimmed = parse_session_config(
+            r#"{"execution_mode": "wgpu", "device": "  ", "allow_cpu_fallback": null}"#,
+        )
+        .expect("blank device config");
+        assert_eq!(trimmed.wgpu_device.device, None);
+        assert!(trimmed.wgpu_device.allow_cpu_fallback);
+
+        let bad_device = parse_session_config(r#"{"execution_mode": "wgpu", "device": 42}"#)
+            .expect_err("non-string device must fail");
+        assert!(
+            bad_device.contains("Invalid `device` in config_json"),
+            "{bad_device}"
+        );
+
+        let bad_fallback =
+            parse_session_config(r#"{"execution_mode": "wgpu", "allow_cpu_fallback": "no"}"#)
+                .expect_err("non-bool allow_cpu_fallback must fail");
+        assert!(
+            bad_fallback.contains("Invalid `allow_cpu_fallback` in config_json"),
+            "{bad_fallback}"
+        );
     }
 }

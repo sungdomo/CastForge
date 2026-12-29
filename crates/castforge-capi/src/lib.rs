@@ -473,3 +473,19 @@ pub unsafe extern "C" fn castforge_free_tensors(tensors: *mut CastForgeTensor, n
         castforge::ffi::castforge_free_tensors(tensors, num_tensors);
     }
 }
+
+/// Enumerates live host `wgpu` compute adapters and writes JSON (`{"devices": [...]}`) to
+/// `*out_devices_json`.
+///
+/// # Safety
+///
+/// - `out_devices_json` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_list_devices(
+    out_devices_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe { castforge::ffi::castforge_list_devices(out_devices_json, out_error) }
+}

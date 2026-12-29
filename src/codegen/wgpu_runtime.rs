@@ -6,10 +6,23 @@
 
 use crate::codegen::{OpProfileRecord, WgslKernelDispatchPlan};
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+/// Environment variable consulted when no explicit `--device` CLI flag is provided.
+pub const WGPU_DEVICE_ENV: &str = "CASTFORGE_DEVICE";
 
 /// Return payload for [`benchmark_wgsl_module`]:
 /// `(per_repetition_latency_ns, last_output_tensor, optional_stage_op_profiles)`.
 pub type WgslBenchmarkOutput = (Vec<Vec<f64>>, Vec<f32>, Option<Vec<OpProfileRecord>>);
+
+/// Return payload for [`benchmark_wgsl_module_with_device`]:
+/// `(per_repetition_latency_ns, last_output_tensor, optional_stage_op_profiles, device_info)`.
+pub type WgslBenchmarkWithDeviceOutput = (
+    Vec<Vec<f64>>,
+    Vec<f32>,
+    Option<Vec<OpProfileRecord>>,
+    WgpuDeviceInfo,
+);
 
 /// WebGPU alignment (in bytes) required for `resolve_query_set` destination offsets.
 pub const WGPU_QUERY_RESOLVE_ALIGNMENT: u64 = 256;
@@ -90,7 +103,7 @@ pub enum WgpuAdapterProbe {
 }
 
 /// Adapter compute limits validated against a [`WgslKernelDispatchPlan`] before allocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WgpuDispatchLimits {
     /// Maximum number of storage buffers allowed in a single compute shader stage.
     pub max_storage_buffers_per_shader_stage: u32,
@@ -104,6 +117,287 @@ pub struct WgpuDispatchLimits {
     pub max_compute_invocations_per_workgroup: u32,
     /// Maximum workgroups dispatched along a single dimension.
     pub max_compute_workgroups_per_dimension: u32,
+}
+
+/// Device selection and CPU-fallback policy for `wgpu` execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgpuDeviceOptions {
+    /// Optional device selector (`auto`, `vulkan://0`, `cpu://0`, backend name, or adapter-name
+    /// substring). `None` behaves identically to `auto`.
+    pub device: Option<String>,
+    /// Whether `auto` mode (and explicit CPU selectors) may execute on software CPU adapters
+    /// such as Mesa Lavapipe. Defaults to `true` for backwards compatibility.
+    pub allow_cpu_fallback: bool,
+}
+
+impl Default for WgpuDeviceOptions {
+    fn default() -> Self {
+        Self {
+            device: None,
+            allow_cpu_fallback: true,
+        }
+    }
+}
+
+impl WgpuDeviceOptions {
+    /// Builds [`WgpuDeviceOptions`] from an optional explicit device string, falling back to the
+    /// [`WGPU_DEVICE_ENV`] (`CASTFORGE_DEVICE`) environment variable when `device` is `None`.
+    pub fn from_arg_or_env(device: Option<&str>, allow_cpu_fallback: bool) -> Self {
+        let resolved = device
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var(WGPU_DEVICE_ENV)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            });
+        Self {
+            device: resolved,
+            allow_cpu_fallback,
+        }
+    }
+}
+
+/// Parsed device selector for matching an enumerated `wgpu` adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WgpuDeviceSelector {
+    /// Automatically pick the best available hardware GPU, optionally falling back to a CPU
+    /// software adapter when `allow_cpu_fallback` is enabled.
+    Auto,
+    /// Canonical IREE-style device URI (`vulkan://0`, `cpu://0`).
+    CanonicalUri {
+        /// Lowercase URI scheme (`vulkan`, `cpu`).
+        backend: String,
+        /// Zero-based adapter index within that scheme.
+        index: usize,
+    },
+    /// Backend-only selector (`vulkan`, `cpu`).
+    Backend(String),
+    /// Case-insensitive adapter-name substring selector (e.g., `nvidia`, `llvmpipe`).
+    NameSubstring(String),
+}
+
+/// Structured metadata for an enumerated `wgpu` adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WgpuDeviceInfo {
+    /// Canonical device URI (e.g., `vulkan://0`, `cpu://0`).
+    pub uri: String,
+    /// Human-readable adapter name reported by the driver.
+    pub name: String,
+    /// Lowercase backend identifier (`vulkan`, `noop`, `other`).
+    pub backend: String,
+    /// Adapter device type (`discrete_gpu`, `integrated_gpu`, `virtual_gpu`, `cpu`, `other`).
+    pub device_type: String,
+    /// Whether this adapter is a software CPU renderer (e.g., Mesa Lavapipe).
+    pub is_cpu: bool,
+    /// PCI or platform vendor ID.
+    pub vendor_id: u32,
+    /// PCI or platform device ID.
+    pub device_id: u32,
+    /// Driver name reported by `wgpu`.
+    pub driver: String,
+    /// Additional driver version/build details reported by `wgpu`.
+    pub driver_info: String,
+    /// Compute dispatch limits supported by this adapter.
+    pub limits: WgpuDispatchLimits,
+}
+
+/// Output tensor and resolved adapter metadata returned by [`execute_wgsl_module_with_device`].
+#[derive(Debug, Clone)]
+pub struct WgpuExecutionResult {
+    /// Computed output tensor elements.
+    pub outputs: Vec<f32>,
+    /// Resolved `wgpu` adapter that executed the WGSL kernel.
+    pub device: WgpuDeviceInfo,
+}
+
+fn is_known_scheme(scheme: &str) -> bool {
+    matches!(scheme, "vulkan" | "cpu")
+}
+
+/// Parses a device selector string (`auto`, `vulkan://0`, `cpu://0`, backend-only name, or
+/// adapter-name substring) into a [`WgpuDeviceSelector`].
+pub fn parse_device_selector(raw: &str) -> Result<WgpuDeviceSelector> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(WgpuDeviceSelector::Auto);
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let backend = scheme.trim().to_ascii_lowercase();
+        if !is_known_scheme(&backend) {
+            bail!(
+                "Unknown device URI scheme `{scheme}` in `{trimmed}` \
+                 (expected `vulkan://N`, `cpu://N`, or `auto`)"
+            );
+        }
+        let idx_str = rest.trim();
+        let index = idx_str.parse::<usize>().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid device index `{rest}` in device URI `{trimmed}` \
+                 (expected non-negative integer)"
+            )
+        })?;
+        return Ok(WgpuDeviceSelector::CanonicalUri { backend, index });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if is_known_scheme(&lower) {
+        return Ok(WgpuDeviceSelector::Backend(lower));
+    }
+    Ok(WgpuDeviceSelector::NameSubstring(trimmed.to_string()))
+}
+
+/// Formats enumerated adapters into a concise diagnostic list for error messages.
+pub fn format_available_adapters(adapters: &[WgpuDeviceInfo]) -> String {
+    if adapters.is_empty() {
+        return "none detected".to_string();
+    }
+    adapters
+        .iter()
+        .map(|a| format!("{} ({}, {}, {})", a.uri, a.name, a.backend, a.device_type))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn device_type_rank(device_type: &str, is_cpu: bool) -> u8 {
+    if is_cpu || device_type == "cpu" {
+        return 4;
+    }
+    match device_type {
+        "discrete_gpu" => 0,
+        "integrated_gpu" => 1,
+        "virtual_gpu" => 2,
+        _ => 3,
+    }
+}
+
+/// Selects the best matching adapter index from `adapters` according to `options`, returning an
+/// actionable error listing all detected adapters if no eligible adapter matches.
+pub fn select_adapter_index(
+    adapters: &[WgpuDeviceInfo],
+    options: &WgpuDeviceOptions,
+) -> Result<usize> {
+    let raw = options.device.as_deref().unwrap_or("auto");
+    let selector = parse_device_selector(raw)?;
+
+    if adapters.is_empty() {
+        bail!(
+            "No compatible GPU or software adapter found for wgpu WGSL execution \
+             (available adapters: none detected). On headless Linux hosts, install a software \
+             Vulkan driver such as Mesa Lavapipe (`mesa-vulkan-drivers`)."
+        );
+    }
+
+    match selector {
+        WgpuDeviceSelector::Auto => {
+            let best = adapters
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| options.allow_cpu_fallback || !a.is_cpu)
+                .min_by_key(|(idx, a)| (device_type_rank(&a.device_type, a.is_cpu), *idx))
+                .map(|(idx, _)| idx);
+            match best {
+                Some(idx) => Ok(idx),
+                None => bail!(
+                    "No hardware GPU adapter available for `auto` with CPU fallback disabled \
+                     (--no-cpu-fallback). Available adapters: {}",
+                    format_available_adapters(adapters)
+                ),
+            }
+        }
+        WgpuDeviceSelector::CanonicalUri { backend, index } => {
+            let target_uri = format!("{backend}://{index}");
+            if let Some((idx, adapter)) = adapters
+                .iter()
+                .enumerate()
+                .find(|(_, a)| a.uri == target_uri)
+            {
+                if adapter.is_cpu && !options.allow_cpu_fallback {
+                    bail!(
+                        "Device `{target_uri}` ({}) is a software CPU adapter and CPU fallback \
+                         is disabled (--no-cpu-fallback). Available adapters: {}",
+                        adapter.name,
+                        format_available_adapters(adapters)
+                    );
+                }
+                return Ok(idx);
+            }
+            bail!(
+                "No wgpu adapter matched device URI `{target_uri}`. Available adapters: {}",
+                format_available_adapters(adapters)
+            );
+        }
+        WgpuDeviceSelector::Backend(backend) => {
+            if backend == "cpu" {
+                if !options.allow_cpu_fallback {
+                    bail!(
+                        "Device selector `cpu` targets a software CPU adapter, but CPU fallback \
+                         is disabled (--no-cpu-fallback). Available adapters: {}",
+                        format_available_adapters(adapters)
+                    );
+                }
+                if let Some((idx, _)) = adapters.iter().enumerate().find(|(_, a)| a.is_cpu) {
+                    return Ok(idx);
+                }
+                bail!(
+                    "No software CPU adapter matched device selector `cpu`. \
+                     Available adapters: {}",
+                    format_available_adapters(adapters)
+                );
+            }
+            let best = adapters
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.backend == backend && !a.is_cpu)
+                .min_by_key(|(idx, a)| (device_type_rank(&a.device_type, a.is_cpu), *idx))
+                .map(|(idx, _)| idx);
+            match best {
+                Some(idx) => Ok(idx),
+                None => bail!(
+                    "No hardware wgpu adapter matched backend `{backend}` (software CPU adapters \
+                     are not selected implicitly). Available adapters: {}",
+                    format_available_adapters(adapters)
+                ),
+            }
+        }
+        WgpuDeviceSelector::NameSubstring(needle) => {
+            let needle_lower = needle.to_ascii_lowercase();
+            let matching: Vec<(usize, &WgpuDeviceInfo)> = adapters
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.name.to_ascii_lowercase().contains(&needle_lower))
+                .collect();
+            if matching.is_empty() {
+                bail!(
+                    "No wgpu adapter name matched `{needle}`. Available adapters: {}",
+                    format_available_adapters(adapters)
+                );
+            }
+            let best = matching
+                .into_iter()
+                .filter(|(_, a)| options.allow_cpu_fallback || !a.is_cpu)
+                .min_by_key(|(idx, a)| (device_type_rank(&a.device_type, a.is_cpu), *idx))
+                .map(|(idx, _)| idx);
+            match best {
+                Some(idx) => Ok(idx),
+                None => bail!(
+                    "Device selector `{needle}` matched only software CPU adapter(s), but CPU \
+                     fallback is disabled (--no-cpu-fallback). Available adapters: {}",
+                    format_available_adapters(adapters)
+                ),
+            }
+        }
+    }
+}
+
+/// Selects the best matching [`WgpuDeviceInfo`] from `adapters` according to `options`.
+pub fn select_adapter_from_list<'a>(
+    adapters: &'a [WgpuDeviceInfo],
+    options: &WgpuDeviceOptions,
+) -> Result<&'a WgpuDeviceInfo> {
+    let idx = select_adapter_index(adapters, options)?;
+    Ok(&adapters[idx])
 }
 
 /// Validates a [`WgslKernelDispatchPlan`] against adapter [`WgpuDispatchLimits`], failing fast
@@ -191,8 +485,9 @@ pub fn validate_dispatch_plan_limits(
 #[cfg(feature = "gpu-wgpu")]
 mod imp {
     use super::{
-        WGPU_MAX_STAGES_PER_QUERY_SET, WgpuDispatchLimits, WgslBenchmarkOutput,
-        plan_timestamp_query_chunks, validate_dispatch_plan_limits,
+        WGPU_MAX_STAGES_PER_QUERY_SET, WgpuDeviceInfo, WgpuDeviceOptions, WgpuDispatchLimits,
+        WgpuExecutionResult, WgslBenchmarkOutput, WgslBenchmarkWithDeviceOutput,
+        plan_timestamp_query_chunks, select_adapter_index, validate_dispatch_plan_limits,
     };
     use crate::codegen::{
         OpProfileRecord, TargetConfig, WgslBindingKind, WgslKernelDispatchPlan, WgslStorageType,
@@ -200,24 +495,31 @@ mod imp {
     };
     use crate::ir::Module;
     use anyhow::{Context, Result, anyhow, bail};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
     use std::time::Instant;
 
     struct SharedWgpuContext {
-        _instance: wgpu::Instance,
         device: wgpu::Device,
         queue: wgpu::Queue,
+        device_info: WgpuDeviceInfo,
         adapter_name: String,
         dispatch_limits: WgpuDispatchLimits,
         is_cpu_adapter: bool,
         supports_timestamp_query: bool,
     }
 
-    static SHARED_CONTEXT: Mutex<Option<Arc<SharedWgpuContext>>> = Mutex::new(None);
-    // Serialize pipeline compilation and execution on CPU software adapters (Mesa Lavapipe /
-    // LLVM JIT) to avoid concurrent-device/thread crashes observed in coverage/CI runs.
+    static SHARED_INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
+    static CONTEXT_CACHE: OnceLock<Mutex<HashMap<String, Arc<SharedWgpuContext>>>> =
+        OnceLock::new();
+    // Serialize adapter enumeration, device creation, pipeline compilation, and execution on CPU
+    // software adapters (Mesa Lavapipe / LLVM JIT) to avoid concurrent-device/thread crashes.
+    // Lock DAG (acyclic):
+    //   - `WgpuMutableState` -> `CPU_ADAPTER_LOCK`
+    //   - `CONTEXT_CACHE`    -> `CPU_ADAPTER_LOCK`
     static CPU_ADAPTER_LOCK: Mutex<()> = Mutex::new(());
 
+    #[cfg(test)]
     fn get_or_try_init_context<T, F>(cell: &Mutex<Option<Arc<T>>>, init: F) -> Result<Arc<T>>
     where
         F: FnOnce() -> Result<T>,
@@ -229,60 +531,6 @@ mod imp {
         let initialized = Arc::new(init()?);
         *guard = Some(Arc::clone(&initialized));
         Ok(initialized)
-    }
-
-    fn init_shared_wgpu_context() -> Result<SharedWgpuContext> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-
-        let adapter = request_best_adapter(&instance)?;
-        let adapter_info = adapter.get_info();
-        let adapter_name = format!("{} ({:?})", adapter_info.name, adapter_info.backend);
-        let is_cpu_adapter = adapter_info.device_type == wgpu::DeviceType::Cpu;
-        let adapter_limits = adapter.limits();
-        let supports_timestamp_query = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
-        let required_features = if supports_timestamp_query {
-            wgpu::Features::TIMESTAMP_QUERY
-        } else {
-            wgpu::Features::empty()
-        };
-
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("castforge_wgpu_device"),
-            required_features,
-            required_limits: adapter_limits,
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            ..wgpu::DeviceDescriptor::default()
-        }))
-        .map_err(|e| anyhow!("Failed to create wgpu device on `{adapter_name}`: {e}"))?;
-
-        let limits = device.limits();
-        let dispatch_limits = WgpuDispatchLimits {
-            max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage,
-            max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
-            max_buffer_size: limits.max_buffer_size,
-            max_compute_workgroup_size_x: limits.max_compute_workgroup_size_x,
-            max_compute_invocations_per_workgroup: limits.max_compute_invocations_per_workgroup,
-            max_compute_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
-        };
-
-        Ok(SharedWgpuContext {
-            _instance: instance,
-            device,
-            queue,
-            adapter_name,
-            dispatch_limits,
-            is_cpu_adapter,
-            supports_timestamp_query,
-        })
-    }
-
-    fn shared_wgpu_context() -> Result<Arc<SharedWgpuContext>> {
-        get_or_try_init_context(&SHARED_CONTEXT, init_shared_wgpu_context)
     }
 
     const EMPTY_STORAGE_BYTES: [u8; 4] = [0u8; 4];
@@ -311,8 +559,173 @@ mod imp {
         }
     }
 
+    fn shared_wgpu_instance() -> &'static wgpu::Instance {
+        SHARED_INSTANCE.get_or_init(|| {
+            wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            })
+        })
+    }
+
+    fn context_cache() -> &'static Mutex<HashMap<String, Arc<SharedWgpuContext>>> {
+        CONTEXT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn backend_to_str(backend: wgpu::Backend) -> &'static str {
+        match backend {
+            wgpu::Backend::Vulkan => "vulkan",
+            wgpu::Backend::Noop => "noop",
+            _ => "other",
+        }
+    }
+
+    fn device_type_to_str(dt: wgpu::DeviceType) -> &'static str {
+        match dt {
+            wgpu::DeviceType::DiscreteGpu => "discrete_gpu",
+            wgpu::DeviceType::IntegratedGpu => "integrated_gpu",
+            wgpu::DeviceType::VirtualGpu => "virtual_gpu",
+            wgpu::DeviceType::Cpu => "cpu",
+            wgpu::DeviceType::Other => "other",
+        }
+    }
+
+    fn limits_from_wgpu(limits: &wgpu::Limits) -> WgpuDispatchLimits {
+        WgpuDispatchLimits {
+            max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage,
+            max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+            max_buffer_size: limits.max_buffer_size,
+            max_compute_workgroup_size_x: limits.max_compute_workgroup_size_x,
+            max_compute_invocations_per_workgroup: limits.max_compute_invocations_per_workgroup,
+            max_compute_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
+        }
+    }
+
+    fn adapter_signature_key(info: &WgpuDeviceInfo) -> String {
+        format!(
+            "{}|{:04x}|{:04x}|{}|{}|{}|{}",
+            info.backend,
+            info.vendor_id,
+            info.device_id,
+            info.device_type,
+            info.name,
+            info.driver,
+            info.driver_info
+        )
+    }
+
+    fn enumerate_adapters_with_info(
+        instance: &wgpu::Instance,
+    ) -> Vec<(wgpu::Adapter, WgpuDeviceInfo, String)> {
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+        let mut scheme_counts: HashMap<&'static str, usize> = HashMap::new();
+        let mut sig_counts: HashMap<String, usize> = HashMap::new();
+        let mut out = Vec::with_capacity(adapters.len());
+
+        for adapter in adapters {
+            let info = adapter.get_info();
+            let backend_str = backend_to_str(info.backend);
+            let is_cpu = info.device_type == wgpu::DeviceType::Cpu;
+            let scheme = if is_cpu { "cpu" } else { backend_str };
+            let next_idx = scheme_counts.entry(scheme).or_insert(0);
+            let uri = format!("{scheme}://{}", *next_idx);
+            *next_idx += 1;
+
+            let adapter_limits = adapter.limits();
+            let device_info = WgpuDeviceInfo {
+                uri,
+                name: info.name,
+                backend: backend_str.to_string(),
+                device_type: device_type_to_str(info.device_type).to_string(),
+                is_cpu,
+                vendor_id: info.vendor,
+                device_id: info.device,
+                driver: info.driver,
+                driver_info: info.driver_info,
+                limits: limits_from_wgpu(&adapter_limits),
+            };
+            let sig = adapter_signature_key(&device_info);
+            let ordinal = sig_counts.entry(sig.clone()).or_insert(0);
+            let cache_key = format!("{sig}|{}", *ordinal);
+            *ordinal += 1;
+            out.push((adapter, device_info, cache_key));
+        }
+
+        out
+    }
+
+    /// Enumerates all live Vulkan `wgpu` adapters on the host.
+    pub fn list_wgpu_devices() -> Result<Vec<WgpuDeviceInfo>> {
+        let _cpu_guard = CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let instance = shared_wgpu_instance();
+        Ok(enumerate_adapters_with_info(instance)
+            .into_iter()
+            .map(|(_, info, _)| info)
+            .collect())
+    }
+
+    fn resolve_shared_wgpu_context(options: &WgpuDeviceOptions) -> Result<Arc<SharedWgpuContext>> {
+        // Hold CONTEXT_CACHE across lookup and device creation (CONTEXT_CACHE -> CPU_ADAPTER_LOCK)
+        // so concurrent cold compiles cannot double-initialize the same adapter. Errors are never
+        // cached so transient failures remain retryable.
+        let mut cache_guard = context_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let _cpu_guard = CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let instance = shared_wgpu_instance();
+        let mut enumerated = enumerate_adapters_with_info(instance);
+        let infos: Vec<WgpuDeviceInfo> = enumerated.iter().map(|(_, i, _)| i.clone()).collect();
+        let selected_idx = select_adapter_index(&infos, options)?;
+        let (adapter, mut device_info, cache_key) = enumerated.swap_remove(selected_idx);
+
+        if let Some(existing) = cache_guard.get(&cache_key) {
+            return Ok(Arc::clone(existing));
+        }
+
+        let adapter_name = format!("{} ({})", device_info.name, device_info.backend);
+        let is_cpu_adapter = device_info.is_cpu;
+        let adapter_limits = adapter.limits();
+        let supports_timestamp_query = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let required_features = if supports_timestamp_query {
+            wgpu::Features::TIMESTAMP_QUERY
+        } else {
+            wgpu::Features::empty()
+        };
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("castforge_wgpu_device"),
+            required_features,
+            required_limits: adapter_limits,
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .map_err(|e| {
+            anyhow!(
+                "Failed to create wgpu device on `{}` ({adapter_name}): {e}",
+                device_info.uri
+            )
+        })?;
+
+        let dispatch_limits = limits_from_wgpu(&device.limits());
+        device_info.limits = dispatch_limits;
+
+        let new_ctx = Arc::new(SharedWgpuContext {
+            device,
+            queue,
+            device_info,
+            adapter_name,
+            dispatch_limits,
+            is_cpu_adapter,
+            supports_timestamp_query,
+        });
+        cache_guard.insert(cache_key, Arc::clone(&new_ctx));
+        Ok(new_ctx)
+    }
+
     /// Compiled, reusable `wgpu` compute pipeline and storage buffers for a WGSL kernel.
     pub struct WgpuExecutor {
+        device_info: WgpuDeviceInfo,
         adapter_name: String,
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -330,11 +743,23 @@ mod imp {
     }
 
     impl WgpuExecutor {
-        /// Lowers `module` to WGSL, validates adapter limits, and compiles compute pipelines once.
+        /// Lowers `module` to WGSL, validates adapter limits, and compiles compute pipelines once
+        /// using the default (`auto`) device selection policy.
         pub fn compile(
             module: &Module,
             config: &TargetConfig,
             func_name: Option<&str>,
+        ) -> Result<Self> {
+            Self::compile_with_device(module, config, func_name, &WgpuDeviceOptions::default())
+        }
+
+        /// Lowers `module` to WGSL, resolves the requested `wgpu` adapter, validates adapter
+        /// limits, and compiles compute pipelines once.
+        pub fn compile_with_device(
+            module: &Module,
+            config: &TargetConfig,
+            func_name: Option<&str>,
+            device_options: &WgpuDeviceOptions,
         ) -> Result<Self> {
             let compiled = emit_wgsl_module_with_metadata(module, config)?;
             if compiled.kernels.is_empty() {
@@ -348,7 +773,7 @@ mod imp {
                 );
             }
 
-            let ctx = shared_wgpu_context()?;
+            let ctx = resolve_shared_wgpu_context(device_options)?;
             validate_dispatch_plan_limits(&plan, &ctx.dispatch_limits)?;
 
             let _guard = ctx
@@ -356,6 +781,7 @@ mod imp {
                 .then(|| CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
             let device = ctx.device.clone();
             let queue = ctx.queue.clone();
+            let device_info = ctx.device_info.clone();
             let adapter_name = ctx.adapter_name.clone();
             let is_cpu_adapter = ctx.is_cpu_adapter;
             let supports_timestamp_query = ctx.supports_timestamp_query;
@@ -494,6 +920,7 @@ mod imp {
             });
 
             Ok(Self {
+                device_info,
                 adapter_name,
                 device,
                 queue,
@@ -528,6 +955,16 @@ mod imp {
         /// Returns `true` when the active `wgpu` device supports GPU timestamp queries.
         pub fn supports_timestamp_query(&self) -> bool {
             self.supports_timestamp_query
+        }
+
+        /// Returns the canonical URI of the active `wgpu` adapter (e.g., `vulkan://0`, `cpu://0`).
+        pub fn device_uri(&self) -> &str {
+            &self.device_info.uri
+        }
+
+        /// Returns structured metadata for the active `wgpu` adapter.
+        pub fn device_info(&self) -> &WgpuDeviceInfo {
+            &self.device_info
         }
 
         /// Uploads `inputs`, dispatches all ordered WGSL compute stages, synchronizes completion,
@@ -1068,11 +1505,9 @@ mod imp {
     /// callers such as `castforge doctor` cannot crash on headless hosts without Vulkan ICDs.
     pub fn probe_adapter_info() -> super::WgpuAdapterProbe {
         let probed = std::panic::catch_unwind(|| {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                ..wgpu::InstanceDescriptor::new_without_display_handle()
-            });
-            request_best_adapter(&instance).map(|adapter| {
+            let _cpu_guard = CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let instance = shared_wgpu_instance();
+            request_best_adapter(instance).map(|adapter| {
                 let info = adapter.get_info();
                 let is_software = info.device_type == wgpu::DeviceType::Cpu;
                 super::WgpuAdapterProbe::Available {
@@ -1118,7 +1553,6 @@ mod imp {
             ),
         }
     }
-
     fn create_validated_shader(device: &wgpu::Device, source: &str) -> Result<wgpu::ShaderModule> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1220,31 +1654,83 @@ mod imp {
         Ok(out)
     }
 
-    /// Compiles and executes `module` once on a `wgpu` adapter and returns the output tensor.
+    /// Compiles and executes `module` once on the default `wgpu` adapter and returns the output
+    /// tensor.
     pub fn execute_wgsl_module(
         module: &Module,
         config: &TargetConfig,
         func_name: Option<&str>,
         inputs: &[Vec<f32>],
     ) -> Result<Vec<f32>> {
-        let executor = WgpuExecutor::compile(module, config, func_name)?;
-        executor.execute(inputs)
+        let res = execute_wgsl_module_with_device(
+            module,
+            config,
+            func_name,
+            inputs,
+            &WgpuDeviceOptions::default(),
+        )?;
+        Ok(res.outputs)
     }
 
-    /// Compiles and executes `module` once on a `wgpu` adapter with per-stage timing enabled,
-    /// returning `(output_tensor, op_profile_records)`.
+    /// Compiles and executes `module` once on the default `wgpu` adapter with per-stage timing
+    /// enabled, returning `(output_tensor, op_profile_records)`.
     pub fn execute_wgsl_module_profiled(
         module: &Module,
         config: &TargetConfig,
         func_name: Option<&str>,
         inputs: &[Vec<f32>],
     ) -> Result<(Vec<f32>, Vec<OpProfileRecord>)> {
-        let executor = WgpuExecutor::compile(module, config, func_name)?;
-        executor.execute_profiled(inputs)
+        let (res, records) = execute_wgsl_module_profiled_with_device(
+            module,
+            config,
+            func_name,
+            inputs,
+            &WgpuDeviceOptions::default(),
+        )?;
+        Ok((res.outputs, records))
     }
 
-    /// Compiles `module` once on a `wgpu` adapter, runs warmup and timed repetitions, and returns
-    /// `(per_repetition_latency_ns, last_output_tensor, optional_stage_op_profiles)`.
+    /// Compiles and executes `module` once on the `wgpu` adapter selected by `device_options`
+    /// with per-stage timing enabled, returning `(execution_result, op_profile_records)`.
+    pub fn execute_wgsl_module_profiled_with_device(
+        module: &Module,
+        config: &TargetConfig,
+        func_name: Option<&str>,
+        inputs: &[Vec<f32>],
+        device_options: &WgpuDeviceOptions,
+    ) -> Result<(WgpuExecutionResult, Vec<OpProfileRecord>)> {
+        let executor =
+            WgpuExecutor::compile_with_device(module, config, func_name, device_options)?;
+        let (outputs, records) = executor.execute_profiled(inputs)?;
+        Ok((
+            WgpuExecutionResult {
+                outputs,
+                device: executor.device_info().clone(),
+            },
+            records,
+        ))
+    }
+
+    /// Compiles and executes `module` once on the `wgpu` adapter selected by `device_options`,
+    /// returning both the output tensor and the resolved adapter metadata.
+    pub fn execute_wgsl_module_with_device(
+        module: &Module,
+        config: &TargetConfig,
+        func_name: Option<&str>,
+        inputs: &[Vec<f32>],
+        device_options: &WgpuDeviceOptions,
+    ) -> Result<WgpuExecutionResult> {
+        let executor =
+            WgpuExecutor::compile_with_device(module, config, func_name, device_options)?;
+        let outputs = executor.execute(inputs)?;
+        Ok(WgpuExecutionResult {
+            outputs,
+            device: executor.device_info().clone(),
+        })
+    }
+
+    /// Compiles `module` once on the default `wgpu` adapter, runs warmup and timed repetitions,
+    /// and returns `(per_repetition_latency_ns, last_output_tensor, optional_stage_op_profiles)`.
     #[allow(clippy::too_many_arguments)]
     pub fn benchmark_wgsl_module(
         module: &Module,
@@ -1257,7 +1743,40 @@ mod imp {
         min_time_ns: f64,
         profile_ops: bool,
     ) -> Result<WgslBenchmarkOutput> {
-        let executor = WgpuExecutor::compile(module, config, func_name)?;
+        let (rep_samples, last_output, op_profiles, _) = benchmark_wgsl_module_with_device(
+            module,
+            config,
+            func_name,
+            inputs,
+            warmup,
+            iterations,
+            repetitions,
+            min_time_ns,
+            profile_ops,
+            &WgpuDeviceOptions::default(),
+        )?;
+        Ok((rep_samples, last_output, op_profiles))
+    }
+
+    /// Compiles `module` once on the `wgpu` adapter selected by `device_options`, runs warmup and
+    /// timed repetitions, and returns `(per_repetition_latency_ns, last_output_tensor,
+    /// optional_stage_op_profiles, device)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn benchmark_wgsl_module_with_device(
+        module: &Module,
+        config: &TargetConfig,
+        func_name: Option<&str>,
+        inputs: &[Vec<f32>],
+        warmup: usize,
+        iterations: usize,
+        repetitions: usize,
+        min_time_ns: f64,
+        profile_ops: bool,
+        device_options: &WgpuDeviceOptions,
+    ) -> Result<WgslBenchmarkWithDeviceOutput> {
+        let executor =
+            WgpuExecutor::compile_with_device(module, config, func_name, device_options)?;
+        let device_info = executor.device_info().clone();
         let reps = repetitions.max(1);
         let min_iters = iterations.max(1);
 
@@ -1315,7 +1834,7 @@ mod imp {
                 &stage_total_ns,
             )
         });
-        Ok((rep_samples, last_output, op_profiles))
+        Ok((rep_samples, last_output, op_profiles, device_info))
     }
 
     #[cfg(test)]
@@ -1408,7 +1927,10 @@ mod imp {
 
 #[cfg(not(feature = "gpu-wgpu"))]
 mod imp {
-    use super::WgslBenchmarkOutput;
+    use super::{
+        WgpuDeviceInfo, WgpuDeviceOptions, WgpuExecutionResult, WgslBenchmarkOutput,
+        WgslBenchmarkWithDeviceOutput,
+    };
     use crate::codegen::{OpProfileRecord, TargetConfig, WgslKernelDispatchPlan};
     use crate::ir::Module;
     use anyhow::{Result, bail};
@@ -1419,6 +1941,11 @@ mod imp {
              rebuild CastForge with `--features gpu-wgpu` \
              (or `cargo build -p castforge-capi --features gpu-wgpu` for the C/Python library)"
         )
+    }
+
+    /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+    pub fn list_wgpu_devices() -> Result<Vec<WgpuDeviceInfo>> {
+        Err(missing_feature_error())
     }
 
     /// Stub `wgpu` compute executor when built without the `gpu-wgpu` feature.
@@ -1436,6 +1963,16 @@ mod imp {
             Err(missing_feature_error())
         }
 
+        /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+        pub fn compile_with_device(
+            _module: &Module,
+            _config: &TargetConfig,
+            _func_name: Option<&str>,
+            _device_options: &WgpuDeviceOptions,
+        ) -> Result<Self> {
+            Err(missing_feature_error())
+        }
+
         /// Unreachable stub; compiling without `gpu-wgpu` always fails in [`Self::compile`].
         pub fn plan(&self) -> &WgslKernelDispatchPlan {
             unreachable!("WgpuExecutor cannot be constructed without the `gpu-wgpu` feature")
@@ -1449,6 +1986,16 @@ mod imp {
         /// Always returns `false` when built without the `gpu-wgpu` feature.
         pub fn supports_timestamp_query(&self) -> bool {
             false
+        }
+
+        /// Unreachable stub; compiling without `gpu-wgpu` always fails in [`Self::compile`].
+        pub fn device_uri(&self) -> &str {
+            "unavailable"
+        }
+
+        /// Unreachable stub; compiling without `gpu-wgpu` always fails in [`Self::compile`].
+        pub fn device_info(&self) -> &WgpuDeviceInfo {
+            unreachable!("WgpuExecutor cannot be constructed without the `gpu-wgpu` feature")
         }
 
         /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
@@ -1499,6 +2046,28 @@ mod imp {
     }
 
     /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+    pub fn execute_wgsl_module_profiled_with_device(
+        _module: &Module,
+        _config: &TargetConfig,
+        _func_name: Option<&str>,
+        _inputs: &[Vec<f32>],
+        _device_options: &WgpuDeviceOptions,
+    ) -> Result<(WgpuExecutionResult, Vec<OpProfileRecord>)> {
+        bail!("{}", missing_feature_error())
+    }
+
+    /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+    pub fn execute_wgsl_module_with_device(
+        _module: &Module,
+        _config: &TargetConfig,
+        _func_name: Option<&str>,
+        _inputs: &[Vec<f32>],
+        _device_options: &WgpuDeviceOptions,
+    ) -> Result<WgpuExecutionResult> {
+        bail!("{}", missing_feature_error())
+    }
+
+    /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
     #[allow(clippy::too_many_arguments)]
     pub fn benchmark_wgsl_module(
         _module: &Module,
@@ -1513,9 +2082,274 @@ mod imp {
     ) -> Result<WgslBenchmarkOutput> {
         bail!("{}", missing_feature_error())
     }
+
+    /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+    #[allow(clippy::too_many_arguments)]
+    pub fn benchmark_wgsl_module_with_device(
+        _module: &Module,
+        _config: &TargetConfig,
+        _func_name: Option<&str>,
+        _inputs: &[Vec<f32>],
+        _warmup: usize,
+        _iterations: usize,
+        _repetitions: usize,
+        _min_time_ns: f64,
+        _profile_ops: bool,
+        _device_options: &WgpuDeviceOptions,
+    ) -> Result<WgslBenchmarkWithDeviceOutput> {
+        bail!("{}", missing_feature_error())
+    }
 }
 
 pub use imp::{
-    WgpuExecutor, benchmark_wgsl_module, execute_wgsl_module, execute_wgsl_module_profiled,
-    probe_adapter_info,
+    WgpuExecutor, benchmark_wgsl_module, benchmark_wgsl_module_with_device, execute_wgsl_module,
+    execute_wgsl_module_profiled, execute_wgsl_module_profiled_with_device,
+    execute_wgsl_module_with_device, list_wgpu_devices, probe_adapter_info,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_limits() -> WgpuDispatchLimits {
+        WgpuDispatchLimits {
+            max_storage_buffers_per_shader_stage: 8,
+            max_storage_buffer_binding_size: 1 << 27,
+            max_buffer_size: 1 << 28,
+            max_compute_workgroup_size_x: 256,
+            max_compute_invocations_per_workgroup: 256,
+            max_compute_workgroups_per_dimension: 65535,
+        }
+    }
+
+    fn make_device(
+        uri: &str,
+        name: &str,
+        backend: &str,
+        device_type: &str,
+        is_cpu: bool,
+    ) -> WgpuDeviceInfo {
+        WgpuDeviceInfo {
+            uri: uri.to_string(),
+            name: name.to_string(),
+            backend: backend.to_string(),
+            device_type: device_type.to_string(),
+            is_cpu,
+            vendor_id: 0x10de,
+            device_id: 0x2684,
+            driver: "test-driver".to_string(),
+            driver_info: "1.0".to_string(),
+            limits: sample_limits(),
+        }
+    }
+
+    #[test]
+    fn test_parse_device_selector_variants() {
+        assert_eq!(
+            parse_device_selector("auto").expect("auto"),
+            WgpuDeviceSelector::Auto
+        );
+        assert_eq!(
+            parse_device_selector("  AUTO ").expect("AUTO"),
+            WgpuDeviceSelector::Auto
+        );
+        assert_eq!(
+            parse_device_selector("").expect("empty"),
+            WgpuDeviceSelector::Auto
+        );
+        assert_eq!(
+            parse_device_selector("vulkan://0").expect("vulkan://0"),
+            WgpuDeviceSelector::CanonicalUri {
+                backend: "vulkan".to_string(),
+                index: 0,
+            }
+        );
+        assert_eq!(
+            parse_device_selector("cpu://0").expect("cpu://0"),
+            WgpuDeviceSelector::CanonicalUri {
+                backend: "cpu".to_string(),
+                index: 0,
+            }
+        );
+        assert_eq!(
+            parse_device_selector("VULKAN://1").expect("VULKAN://1"),
+            WgpuDeviceSelector::CanonicalUri {
+                backend: "vulkan".to_string(),
+                index: 1,
+            }
+        );
+        assert_eq!(
+            parse_device_selector("vulkan").expect("vulkan"),
+            WgpuDeviceSelector::Backend("vulkan".to_string())
+        );
+        assert_eq!(
+            parse_device_selector("NVIDIA RTX 4090").expect("substring"),
+            WgpuDeviceSelector::NameSubstring("NVIDIA RTX 4090".to_string())
+        );
+
+        for unsupported in ["cuda://0", "metal://0", "dx12://0", "gl://0", "webgpu://0"] {
+            let err =
+                parse_device_selector(unsupported).expect_err("unsupported scheme should fail");
+            assert!(
+                err.to_string().contains("Unknown device URI scheme"),
+                "{unsupported}: {err}"
+            );
+        }
+
+        let bad_idx = parse_device_selector("vulkan://abc").expect_err("bad index should fail");
+        assert!(bad_idx.to_string().contains("Invalid device index"));
+    }
+
+    #[test]
+    fn test_select_adapter_multi_gpu_and_preference() {
+        let adapters = vec![
+            make_device(
+                "cpu://0",
+                "llvmpipe (LLVM 19.1, 256 bits)",
+                "vulkan",
+                "cpu",
+                true,
+            ),
+            make_device(
+                "vulkan://0",
+                "Intel UHD Graphics",
+                "vulkan",
+                "integrated_gpu",
+                false,
+            ),
+            make_device(
+                "vulkan://1",
+                "NVIDIA GeForce RTX 4090",
+                "vulkan",
+                "discrete_gpu",
+                false,
+            ),
+        ];
+
+        // Auto prefers discrete GPU over integrated and CPU.
+        let picked = select_adapter_from_list(&adapters, &WgpuDeviceOptions::default())
+            .expect("auto should pick discrete");
+        assert_eq!(picked.uri, "vulkan://1");
+
+        // Explicit canonical URI picks exact adapter.
+        let picked = select_adapter_from_list(
+            &adapters,
+            &WgpuDeviceOptions {
+                device: Some("vulkan://0".to_string()),
+                allow_cpu_fallback: false,
+            },
+        )
+        .expect("vulkan://0");
+        assert_eq!(picked.name, "Intel UHD Graphics");
+
+        // Backend-only selector picks best hardware adapter on that backend.
+        let picked = select_adapter_from_list(
+            &adapters,
+            &WgpuDeviceOptions {
+                device: Some("vulkan".to_string()),
+                allow_cpu_fallback: false,
+            },
+        )
+        .expect("vulkan");
+        assert_eq!(picked.uri, "vulkan://1");
+
+        // Substring selector is case-insensitive.
+        let picked = select_adapter_from_list(
+            &adapters,
+            &WgpuDeviceOptions {
+                device: Some("rtx 4090".to_string()),
+                allow_cpu_fallback: false,
+            },
+        )
+        .expect("substring");
+        assert_eq!(picked.uri, "vulkan://1");
+
+        // Unsupported non-Vulkan selectors fail fast.
+        for bad in ["metal://0", "dx12://0"] {
+            let err = select_adapter_from_list(
+                &adapters,
+                &WgpuDeviceOptions {
+                    device: Some(bad.to_string()),
+                    allow_cpu_fallback: true,
+                },
+            )
+            .expect_err("non-Vulkan selector should fail");
+            assert!(err.to_string().contains("Unknown device URI scheme"));
+        }
+    }
+
+    #[test]
+    fn test_select_adapter_cpu_only_fallback_and_rejection() {
+        let cpu_only = vec![make_device(
+            "cpu://0",
+            "llvmpipe (LLVM 19.1, 256 bits)",
+            "vulkan",
+            "cpu",
+            true,
+        )];
+
+        // Auto with default allow_cpu_fallback=true selects cpu://0.
+        let picked = select_adapter_from_list(&cpu_only, &WgpuDeviceOptions::default())
+            .expect("auto with fallback");
+        assert_eq!(picked.uri, "cpu://0");
+        assert!(picked.is_cpu);
+
+        // Auto with allow_cpu_fallback=false fails and lists available adapters.
+        let err = select_adapter_from_list(
+            &cpu_only,
+            &WgpuDeviceOptions {
+                device: Some("auto".to_string()),
+                allow_cpu_fallback: false,
+            },
+        )
+        .expect_err("no-cpu-fallback should reject cpu-only host");
+        let msg = err.to_string();
+        assert!(msg.contains("cpu://0"), "got: {msg}");
+        assert!(msg.contains("llvmpipe"), "got: {msg}");
+
+        // Explicit vulkan://0 on CPU-only host fails (no silent CPU fallback).
+        let err = select_adapter_from_list(
+            &cpu_only,
+            &WgpuDeviceOptions {
+                device: Some("vulkan://0".to_string()),
+                allow_cpu_fallback: true,
+            },
+        )
+        .expect_err("vulkan://0 should not silently fall back to cpu://0");
+        let msg = err.to_string();
+        assert!(msg.contains("vulkan://0"), "got: {msg}");
+        assert!(msg.contains("cpu://0"), "got: {msg}");
+
+        // Explicit backend `vulkan` on CPU-only host fails (no silent CPU fallback).
+        let err = select_adapter_from_list(
+            &cpu_only,
+            &WgpuDeviceOptions {
+                device: Some("vulkan".to_string()),
+                allow_cpu_fallback: true,
+            },
+        )
+        .expect_err("vulkan backend should not silently fall back to cpu");
+        assert!(err.to_string().contains("cpu://0"));
+
+        // Explicit cpu://0 succeeds when allow_cpu_fallback=true, fails when false.
+        let picked = select_adapter_from_list(
+            &cpu_only,
+            &WgpuDeviceOptions {
+                device: Some("cpu://0".to_string()),
+                allow_cpu_fallback: true,
+            },
+        )
+        .expect("explicit cpu://0");
+        assert_eq!(picked.uri, "cpu://0");
+
+        let err = select_adapter_from_list(
+            &cpu_only,
+            &WgpuDeviceOptions {
+                device: Some("cpu://0".to_string()),
+                allow_cpu_fallback: false,
+            },
+        )
+        .expect_err("cpu://0 with no-cpu-fallback should fail");
+        assert!(err.to_string().contains("cpu://0"));
+    }
+}

@@ -456,6 +456,16 @@ pub enum Commands {
         #[arg(short = 't', long = "target")]
         target: Option<String>,
 
+        /// Target `wgpu` device selector (`auto`, `vulkan://0`, `cpu://0`, `vulkan`, `cpu`, or
+        /// adapter-name substring; falls back to `CASTFORGE_DEVICE`)
+        #[arg(long = "device", value_name = "URI")]
+        device: Option<String>,
+
+        /// Reject software CPU adapters (e.g., Mesa Lavapipe) instead of falling back in `auto`
+        /// mode
+        #[arg(long = "no-cpu-fallback")]
+        no_cpu_fallback: bool,
+
         /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
         /// overriding synthetic inputs
         #[arg(long = "inputs")]
@@ -814,6 +824,15 @@ pub enum Commands {
         /// without MLIR parsing or a host compiler
         #[arg(long = "artifact")]
         artifact: Option<PathBuf>,
+
+        /// Target `wgpu` device selector for `-t wgsl` (`auto`, `vulkan://0`, `cpu://0`, `vulkan`,
+        /// `cpu`, or adapter-name substring; falls back to `CASTFORGE_DEVICE`)
+        #[arg(long = "device", value_name = "URI")]
+        device: Option<String>,
+
+        /// Reject software CPU adapters (e.g., Mesa Lavapipe) when benchmarking `-t wgsl`
+        #[arg(long = "no-cpu-fallback")]
+        no_cpu_fallback: bool,
     },
 
     /// Analyze FLOPs, memory bandwidth traffic, arithmetic intensity, and Roofline bottlenecks
@@ -879,9 +898,18 @@ pub enum Commands {
         #[arg(long = "bench-jit")]
         bench_jit: bool,
 
-        /// Native JIT target for --bench-jit: rust or c (default: rust)
+        /// Native JIT target for --bench-jit: rust, c, or wgsl (default: rust)
         #[arg(short = 't', long = "target", requires = "bench_jit")]
         target: Option<String>,
+
+        /// Target `wgpu` device selector for `--bench-jit -t wgsl` (`auto`, `vulkan://0`,
+        /// `cpu://0`, `vulkan`, `cpu`, or adapter-name substring; falls back to `CASTFORGE_DEVICE`)
+        #[arg(long = "device", value_name = "URI", requires = "bench_jit")]
+        device: Option<String>,
+
+        /// Reject software CPU adapters (e.g., Mesa Lavapipe) during `--bench-jit -t wgsl`
+        #[arg(long = "no-cpu-fallback", requires = "bench_jit")]
+        no_cpu_fallback: bool,
 
         /// Optional JSONL tuning database path for caching and resuming --bench-jit measurements
         #[arg(long = "tuning-db", requires = "bench_jit")]
@@ -1217,6 +1245,21 @@ pub enum Commands {
         filter: Option<String>,
 
         /// Emit targets, arch profiles, and translators as formatted JSON
+        #[arg(long = "json")]
+        json: bool,
+
+        /// Optional output file path (defaults to stdout)
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+    },
+
+    /// List available `wgpu` GPU and software compute adapters with canonical device URIs
+    #[command(visible_alias = "devices")]
+    ListDevices {
+        /// Optional substring filter to match device URI, adapter name, backend, or device type
+        filter: Option<String>,
+
+        /// Emit discovered adapters and compute limits as formatted JSON
         #[arg(long = "json")]
         json: bool,
 

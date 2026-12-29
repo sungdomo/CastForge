@@ -313,6 +313,64 @@ pub fn run_list_targets(filter: Option<&str>, json: bool, output: Option<&PathBu
     Ok(())
 }
 
+/// Lists live host `wgpu` GPU and software adapters with canonical URIs and compute limits.
+pub fn run_list_devices(filter: Option<&str>, json: bool, output: Option<&PathBuf>) -> Result<()> {
+    let all_devices = crate::codegen::list_wgpu_devices()?;
+    let q = filter.unwrap_or("").trim().to_ascii_lowercase();
+    let devices: Vec<crate::codegen::WgpuDeviceInfo> = all_devices
+        .into_iter()
+        .filter(|d| {
+            q.is_empty()
+                || d.uri.to_ascii_lowercase().contains(&q)
+                || d.name.to_ascii_lowercase().contains(&q)
+                || d.backend.to_ascii_lowercase().contains(&q)
+                || d.device_type.to_ascii_lowercase().contains(&q)
+                || d.driver.to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+
+    let text = if json {
+        let payload = serde_json::json!({
+            "devices": devices,
+        });
+        format!("{}\n", serde_json::to_string_pretty(&payload)?)
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "=== Available wgpu Compute Devices (--device) ===");
+        if devices.is_empty() {
+            let _ = writeln!(out, "No matching wgpu devices found.");
+        } else {
+            let _ = writeln!(
+                out,
+                "{:<12} {:<8} {:<15} {:<34} {:<10} {:>6}",
+                "URI", "BACKEND", "TYPE", "NAME", "DRIVER", "MAX_WG"
+            );
+            let _ = writeln!(out, "{}", "-".repeat(92));
+            for d in &devices {
+                let _ = writeln!(
+                    out,
+                    "{:<12} {:<8} {:<15} {:<34} {:<10} {:>6}",
+                    d.uri,
+                    d.backend,
+                    d.device_type,
+                    d.name,
+                    d.driver,
+                    d.limits.max_compute_workgroup_size_x,
+                );
+            }
+        }
+        out
+    };
+
+    if let Some(out_path) = output {
+        fs::write(out_path, text)
+            .with_context(|| format!("Failed to write {}", out_path.display()))?;
+    } else {
+        print!("{text}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
