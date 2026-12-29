@@ -2,17 +2,21 @@
 //! and JIT benchmark binaries) plus AOT shared-library JSON sidecar metadata.
 
 use crate::codegen::TargetConfig;
-use crate::ir::hash::{FNV_OFFSET_BASIS, compute_module_structural_hash, fnv1a_bytes, fnv1a_u64};
-use crate::ir::{Module, PrintOptions, ResourceEmitPolicy, print_mlir_with_options};
+use crate::ir::{Attribute, DType, Dim, Module, RegionId, TensorType, Type, ValueId};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
+const CACHE_KEY_VERSION: &str = "v2";
+const HASH_CHUNK_BYTES: usize = 4096;
+const FULL_EXTERNAL_HASH_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_EXTERNAL_HASH_SLICE_BYTES: u64 = 64 * 1024 * 1024;
+const EXTERNAL_SAMPLE_BYTES: usize = 4096;
 
 /// Computes the lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -291,15 +295,13 @@ impl Sha256 {
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.state, &block);
-            data = &data[64..];
+        let (blocks, rem) = data.as_chunks::<64>();
+        for block in blocks {
+            Self::compress(&mut self.state, block);
         }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
 
@@ -349,6 +351,7 @@ impl ModuleArtifactDigest {
     /// Computes the reusable module-level SHA-256 digest prefix for `namespace` and `module`.
     pub fn new(namespace: &str, module: &Module) -> Self {
         let mut hasher = Sha256::new();
+        hasher.update_len_prefixed(b"key_version", CACHE_KEY_VERSION.as_bytes());
         hasher.update_len_prefixed(b"ns", namespace.as_bytes());
         hasher.update_len_prefixed(b"compiler_version", env!("CARGO_PKG_VERSION").as_bytes());
         hasher.update_len_prefixed(
@@ -358,36 +361,20 @@ impl ModuleArtifactDigest {
         let host_triple = current_host_triple();
         hasher.update_len_prefixed(b"host_triple", host_triple.as_bytes());
 
-        let ir_hash = compute_module_structural_hash(module);
-        hasher.update_len_prefixed(b"ir_hash", &ir_hash.to_le_bytes());
-        let canonical_ir = print_mlir_with_options(
-            module,
-            PrintOptions {
-                emit_resources: ResourceEmitPolicy::Never,
-                ..PrintOptions::default()
-            },
-        );
-        hasher.update_len_prefixed(b"canonical_ir", canonical_ir.as_bytes());
+        match &module.name {
+            Some(name) => hasher.update_len_prefixed(b"module_name", name.as_bytes()),
+            None => hasher.update_len_prefixed(b"module_unnamed", b""),
+        }
+        hash_module_canonical(&mut hasher, module);
 
-        let mut sym_hash = fnv1a_bytes(
-            FNV_OFFSET_BASIS,
-            module.name.as_deref().unwrap_or("").as_bytes(),
-        );
-        hasher.update_len_prefixed(
-            b"module_name",
-            module.name.as_deref().unwrap_or("").as_bytes(),
-        );
         for fn_id in module.functions() {
             let sym = module.ops[fn_id]
                 .attributes
                 .get("sym_name")
                 .and_then(|a| a.as_str())
                 .unwrap_or("unnamed");
-            sym_hash = fnv1a_u64(sym_hash, sym.len() as u64);
-            sym_hash = fnv1a_bytes(sym_hash, sym.as_bytes());
             hasher.update_len_prefixed(b"fn_sym", sym.as_bytes());
         }
-        hasher.update_len_prefixed(b"sym_hash", &sym_hash.to_le_bytes());
 
         // Hash out-of-line weights in deterministic name order so weight updates invalidate cache.
         let mut tensor_entries: Vec<(&String, &crate::ir::TensorEntry)> =
@@ -397,11 +384,11 @@ impl ModuleArtifactDigest {
             b"tensor_count",
             &(tensor_entries.len() as u64).to_le_bytes(),
         );
+        let mut ext_cache: ExternalFileCache<'_> = HashMap::new();
         for (name, entry) in tensor_entries {
             hasher.update_len_prefixed(b"t_name", name.as_bytes());
-            let ty_str = format!("{}", entry.ty);
-            hasher.update_len_prefixed(b"t_ty", ty_str.as_bytes());
-            hash_tensor_backing(&mut hasher, &entry.backing);
+            hash_tensor_type(&mut hasher, &entry.ty);
+            hash_tensor_backing(&mut hasher, &entry.backing, &mut ext_cache);
         }
 
         Self { hasher }
@@ -460,10 +447,15 @@ pub fn compute_artifact_cache_key(
 /// incorporating the effective `openmp_enabled` linkage state.
 ///
 /// The key incorporates:
+/// - Cache-key schema version (`"v2"`)
 /// - `namespace` (e.g. `"native-c"` or `"jit-bench"`)
-/// - Structural IR hash (`compute_module_structural_hash`)
+/// - Direct canonical IR stream (blocks, argument types, op dialects/names, canonical SSA operand
+///   indices, result types, sorted attributes including `sym_name` and resource references, and
+///   nested regions)
 /// - Module name and all `func.func` `sym_name`s
-/// - Out-of-line `TensorStore` weights (sorted by name, including dtype, shape, and raw bytes)
+/// - Out-of-line `TensorStore` weights (sorted by name, including dtype, shape, chunked in-memory
+///   data, full streamed external slices up to 64 MiB, and metadata plus head/mid/tail samples
+///   above 64 MiB)
 /// - Canonical `TargetConfig`
 /// - Effective OpenMP linkage state (`openmp_enabled`)
 /// - Host target triple (`current_host_triple`)
@@ -484,7 +476,268 @@ pub fn compute_artifact_cache_key_with_openmp(
     )
 }
 
-fn hash_tensor_backing(hasher: &mut Sha256, backing: &crate::ir::TensorBacking) {
+type ExternalFileCache<'a> = HashMap<&'a Path, (Option<fs::Metadata>, Option<fs::File>)>;
+
+fn hash_module_canonical(hasher: &mut Sha256, module: &Module) {
+    let mut val_map: HashMap<ValueId, u64> = HashMap::with_capacity(module.values.len());
+    hash_region_canonical(hasher, module, module.root_region, &mut val_map);
+}
+
+fn hash_region_canonical(
+    hasher: &mut Sha256,
+    module: &Module,
+    region_id: RegionId,
+    val_map: &mut HashMap<ValueId, u64>,
+) {
+    let Some(region) = module.regions.get(region_id) else {
+        hasher.update_len_prefixed(b"reg_missing", b"");
+        return;
+    };
+    hasher.update_len_prefixed(b"reg_blocks", &(region.blocks.len() as u64).to_le_bytes());
+    for &block_id in &region.blocks {
+        let Some(block) = module.blocks.get(block_id) else {
+            hasher.update_len_prefixed(b"blk_missing", b"");
+            continue;
+        };
+        match &block.label {
+            Some(lbl) => hasher.update_len_prefixed(b"blk_label", lbl.as_bytes()),
+            None => hasher.update_len_prefixed(b"blk_no_label", b""),
+        }
+        hasher.update_len_prefixed(b"blk_args", &(block.arguments.len() as u64).to_le_bytes());
+        for &arg_val in &block.arguments {
+            let next_idx = val_map.len() as u64;
+            val_map.insert(arg_val, next_idx);
+            if let Some(v) = module.values.get(arg_val) {
+                hash_type(hasher, &v.ty);
+            } else {
+                hasher.update_len_prefixed(b"val_missing", b"");
+            }
+        }
+        hasher.update_len_prefixed(b"blk_ops", &(block.ops.len() as u64).to_le_bytes());
+        for &op_id in &block.ops {
+            let Some(op) = module.ops.get(op_id) else {
+                hasher.update_len_prefixed(b"op_missing", b"");
+                continue;
+            };
+            hasher.update_len_prefixed(b"op_dialect", op.name.dialect.as_bytes());
+            hasher.update_len_prefixed(b"op_name", op.name.name.as_bytes());
+            hasher.update_len_prefixed(b"op_operands", &(op.operands.len() as u64).to_le_bytes());
+            for &operand in &op.operands {
+                let canonical_idx = val_map.get(&operand).copied().unwrap_or(u64::MAX);
+                hasher.update(&canonical_idx.to_le_bytes());
+            }
+            hasher.update_len_prefixed(b"op_results", &(op.results.len() as u64).to_le_bytes());
+            for &res in &op.results {
+                let next_idx = val_map.len() as u64;
+                val_map.insert(res, next_idx);
+                if let Some(v) = module.values.get(res) {
+                    hash_type(hasher, &v.ty);
+                } else {
+                    hasher.update_len_prefixed(b"val_missing", b"");
+                }
+            }
+            hasher.update_len_prefixed(b"op_attrs", &(op.attributes.len() as u64).to_le_bytes());
+            if op.attributes.len() == 1 {
+                if let Some((k, attr)) = op.attributes.iter().next() {
+                    hasher.update_len_prefixed(b"attr_k", k.as_bytes());
+                    hash_attribute(hasher, attr);
+                }
+            } else if !op.attributes.is_empty() {
+                let mut attr_keys: Vec<&str> = op.attributes.keys().map(String::as_str).collect();
+                attr_keys.sort_unstable();
+                for k in attr_keys {
+                    hasher.update_len_prefixed(b"attr_k", k.as_bytes());
+                    if let Some(attr) = op.attributes.get(k) {
+                        hash_attribute(hasher, attr);
+                    }
+                }
+            }
+            hasher.update_len_prefixed(b"op_regions", &(op.regions.len() as u64).to_le_bytes());
+            for &child_reg in &op.regions {
+                hash_region_canonical(hasher, module, child_reg, val_map);
+            }
+        }
+    }
+}
+
+fn hash_dtype(hasher: &mut Sha256, dtype: &DType) {
+    match dtype {
+        DType::I1 => hasher.update_len_prefixed(b"dt", b"i1"),
+        DType::I4 => hasher.update_len_prefixed(b"dt", b"i4"),
+        DType::U4 => hasher.update_len_prefixed(b"dt", b"u4"),
+        DType::I8 => hasher.update_len_prefixed(b"dt", b"i8"),
+        DType::I16 => hasher.update_len_prefixed(b"dt", b"i16"),
+        DType::I32 => hasher.update_len_prefixed(b"dt", b"i32"),
+        DType::I64 => hasher.update_len_prefixed(b"dt", b"i64"),
+        DType::U8 => hasher.update_len_prefixed(b"dt", b"u8"),
+        DType::U16 => hasher.update_len_prefixed(b"dt", b"u16"),
+        DType::U32 => hasher.update_len_prefixed(b"dt", b"u32"),
+        DType::U64 => hasher.update_len_prefixed(b"dt", b"u64"),
+        DType::F8E4M3FN => hasher.update_len_prefixed(b"dt", b"f8e4m3fn"),
+        DType::F8E5M2 => hasher.update_len_prefixed(b"dt", b"f8e5m2"),
+        DType::F16 => hasher.update_len_prefixed(b"dt", b"f16"),
+        DType::BF16 => hasher.update_len_prefixed(b"dt", b"bf16"),
+        DType::F32 => hasher.update_len_prefixed(b"dt", b"f32"),
+        DType::F64 => hasher.update_len_prefixed(b"dt", b"f64"),
+        DType::Index => hasher.update_len_prefixed(b"dt", b"index"),
+        DType::QuantUniform {
+            storage_type,
+            expressed_type,
+            scale,
+            zero_point,
+        } => {
+            hasher.update_len_prefixed(b"dt", b"quant_uniform");
+            hash_dtype(hasher, storage_type);
+            hash_dtype(hasher, expressed_type);
+            hasher.update_len_prefixed(b"qu_scale", scale.as_bytes());
+            hasher.update_len_prefixed(b"qu_zp", &zero_point.to_le_bytes());
+        }
+    }
+}
+
+fn hash_dim(hasher: &mut Sha256, dim: &Dim) {
+    match dim {
+        Dim::Static(d) => hasher.update_len_prefixed(b"dim_s", &d.to_le_bytes()),
+        Dim::Dynamic => hasher.update_len_prefixed(b"dim_d", b""),
+        Dim::Symbolic(s) => hasher.update_len_prefixed(b"dim_sym", s.as_bytes()),
+    }
+}
+
+fn hash_tensor_type(hasher: &mut Sha256, tt: &TensorType) {
+    hasher.update_len_prefixed(b"tt_rank", &(tt.shape.len() as u64).to_le_bytes());
+    for dim in &tt.shape {
+        hash_dim(hasher, dim);
+    }
+    hash_dtype(hasher, &tt.dtype);
+    match &tt.encoding {
+        Some(enc) => hasher.update_len_prefixed(b"tt_enc", enc.as_bytes()),
+        None => hasher.update_len_prefixed(b"tt_no_enc", b""),
+    }
+}
+
+fn hash_type(hasher: &mut Sha256, ty: &Type) {
+    match ty {
+        Type::Tensor(tt) => {
+            hasher.update_len_prefixed(b"ty", b"tensor");
+            hash_tensor_type(hasher, tt);
+        }
+        Type::Scalar(dt) => {
+            hasher.update_len_prefixed(b"ty", b"scalar");
+            hash_dtype(hasher, dt);
+        }
+        Type::Tuple(items) => {
+            hasher.update_len_prefixed(b"ty_tuple", &(items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_type(hasher, item);
+            }
+        }
+        Type::Function { inputs, results } => {
+            hasher.update_len_prefixed(b"ty_fn_in", &(inputs.len() as u64).to_le_bytes());
+            for inp in inputs {
+                hash_type(hasher, inp);
+            }
+            hasher.update_len_prefixed(b"ty_fn_out", &(results.len() as u64).to_le_bytes());
+            for res in results {
+                hash_type(hasher, res);
+            }
+        }
+        Type::Opaque(raw) => {
+            hasher.update_len_prefixed(b"ty_opaque", raw.as_bytes());
+        }
+    }
+}
+
+fn hash_attribute(hasher: &mut Sha256, attr: &Attribute) {
+    match attr {
+        Attribute::Bool(b) => {
+            hasher.update_len_prefixed(b"a_bool", &[u8::from(*b)]);
+        }
+        Attribute::Int(i) => {
+            hasher.update_len_prefixed(b"a_int", &i.to_le_bytes());
+        }
+        Attribute::Float(f) => {
+            hasher.update_len_prefixed(b"a_float", &f.to_bits().to_le_bytes());
+        }
+        Attribute::String(s) => {
+            hasher.update_len_prefixed(b"a_str", s.as_bytes());
+        }
+        Attribute::SymbolRef(s) => {
+            hasher.update_len_prefixed(b"a_sym", s.as_bytes());
+        }
+        Attribute::Type(ty) => {
+            hasher.update_len_prefixed(b"a_ty", b"");
+            hash_type(hasher, ty);
+        }
+        Attribute::Array(items) => {
+            hasher.update_len_prefixed(b"a_arr", &(items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_attribute(hasher, item);
+            }
+        }
+        Attribute::DenseIntArray(vals) => {
+            hasher.update_len_prefixed(b"a_i64_arr", &(vals.len() as u64).to_le_bytes());
+            const I64_PER_CHUNK: usize = HASH_CHUNK_BYTES / 8;
+            let mut buf = [0u8; HASH_CHUNK_BYTES];
+            for chunk in vals.chunks(I64_PER_CHUNK) {
+                let byte_len = chunk.len() * 8;
+                let (slots, _) = buf[..byte_len].as_chunks_mut::<8>();
+                for (dst, &v) in slots.iter_mut().zip(chunk.iter()) {
+                    *dst = v.to_le_bytes();
+                }
+                hasher.update(&buf[..byte_len]);
+            }
+        }
+        Attribute::DenseF64Array(vals) => {
+            hasher.update_len_prefixed(b"a_f64_arr", &(vals.len() as u64).to_le_bytes());
+            const F64_PER_CHUNK: usize = HASH_CHUNK_BYTES / 8;
+            let mut buf = [0u8; HASH_CHUNK_BYTES];
+            for chunk in vals.chunks(F64_PER_CHUNK) {
+                let byte_len = chunk.len() * 8;
+                let (slots, _) = buf[..byte_len].as_chunks_mut::<8>();
+                for (dst, &v) in slots.iter_mut().zip(chunk.iter()) {
+                    *dst = v.to_bits().to_le_bytes();
+                }
+                hasher.update(&buf[..byte_len]);
+            }
+        }
+        Attribute::DenseElements { ty, raw_literal } => {
+            hasher.update_len_prefixed(b"a_dense", b"");
+            hash_tensor_type(hasher, ty);
+            hasher.update_len_prefixed(b"a_dense_lit", raw_literal.as_bytes());
+        }
+        Attribute::TensorRef { key, ty } => {
+            hasher.update_len_prefixed(b"a_tref_key", key.as_bytes());
+            hash_tensor_type(hasher, ty);
+        }
+        Attribute::Dictionary(map) => {
+            hasher.update_len_prefixed(b"a_dict", &(map.len() as u64).to_le_bytes());
+            if map.len() == 1 {
+                if let Some((k, v)) = map.iter().next() {
+                    hasher.update_len_prefixed(b"a_dict_k", k.as_bytes());
+                    hash_attribute(hasher, v);
+                }
+            } else if !map.is_empty() {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                for k in keys {
+                    hasher.update_len_prefixed(b"a_dict_k", k.as_bytes());
+                    if let Some(v) = map.get(k) {
+                        hash_attribute(hasher, v);
+                    }
+                }
+            }
+        }
+        Attribute::Opaque(raw) => {
+            hasher.update_len_prefixed(b"a_opaque", raw.as_bytes());
+        }
+    }
+}
+
+fn hash_tensor_backing<'a>(
+    hasher: &mut Sha256,
+    backing: &'a crate::ir::TensorBacking,
+    ext_cache: &mut ExternalFileCache<'a>,
+) {
     use crate::ir::{GgmlBlockStorage, TensorBacking};
     match backing {
         TensorBacking::InMemory(bytes) => {
@@ -492,8 +745,15 @@ fn hash_tensor_backing(hasher: &mut Sha256, backing: &crate::ir::TensorBacking) 
         }
         TensorBacking::F32Data(vals) => {
             hasher.update_len_prefixed(b"backing_f32_len", &(vals.len() as u64).to_le_bytes());
-            for v in vals {
-                hasher.update(&v.to_bits().to_le_bytes());
+            const F32_PER_CHUNK: usize = HASH_CHUNK_BYTES / 4;
+            let mut buf = [0u8; HASH_CHUNK_BYTES];
+            for chunk in vals.chunks(F32_PER_CHUNK) {
+                let byte_len = chunk.len() * 4;
+                let (slots, _) = buf[..byte_len].as_chunks_mut::<4>();
+                for (dst, &v) in slots.iter_mut().zip(chunk.iter()) {
+                    *dst = v.to_bits().to_le_bytes();
+                }
+                hasher.update(&buf[..byte_len]);
             }
         }
         TensorBacking::SplatF32(v) => {
@@ -507,8 +767,12 @@ fn hash_tensor_backing(hasher: &mut Sha256, backing: &crate::ir::TensorBacking) 
             hasher.update_len_prefixed(b"backing_qi8_scale", &scale.to_bits().to_le_bytes());
             hasher.update_len_prefixed(b"backing_qi8_zp", &zero_point.to_le_bytes());
             hasher.update_len_prefixed(b"backing_qi8_len", &(data.len() as u64).to_le_bytes());
-            for &x in data {
-                hasher.update(&[x as u8]);
+            let mut buf = [0u8; HASH_CHUNK_BYTES];
+            for chunk in data.chunks(HASH_CHUNK_BYTES) {
+                for (dst, &x) in buf.iter_mut().zip(chunk.iter()) {
+                    *dst = x as u8;
+                }
+                hasher.update(&buf[..chunk.len()]);
             }
         }
         TensorBacking::QuantizedBlocks { ggml_type, storage } => {
@@ -523,7 +787,14 @@ fn hash_tensor_backing(hasher: &mut Sha256, backing: &crate::ir::TensorBacking) 
                     offset,
                     length,
                 } => {
-                    hash_external_file_ref(hasher, b"backing_qblk", path, *offset, *length);
+                    hash_external_file_ref(
+                        hasher,
+                        b"backing_qblk",
+                        path.as_path(),
+                        *offset,
+                        *length,
+                        ext_cache,
+                    );
                 }
             }
         }
@@ -532,7 +803,14 @@ fn hash_tensor_backing(hasher: &mut Sha256, backing: &crate::ir::TensorBacking) 
             offset,
             length,
         } => {
-            hash_external_file_ref(hasher, b"backing_ext", path, *offset, *length);
+            hash_external_file_ref(
+                hasher,
+                b"backing_ext",
+                path.as_path(),
+                *offset,
+                *length,
+                ext_cache,
+            );
         }
         TensorBacking::Symbolic => {
             hasher.update_len_prefixed(b"backing_sym", b"1");
@@ -540,27 +818,126 @@ fn hash_tensor_backing(hasher: &mut Sha256, backing: &crate::ir::TensorBacking) 
     }
 }
 
-fn hash_external_file_ref(hasher: &mut Sha256, tag: &[u8], path: &Path, offset: u64, length: u64) {
+fn read_file_sample(f: &mut fs::File, offset: u64, buf: &mut [u8]) -> Option<usize> {
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut total = 0usize;
+    while total < buf.len() {
+        match f.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(total)
+}
+
+fn hash_external_file_ref<'a>(
+    hasher: &mut Sha256,
+    tag: &[u8],
+    path: &'a Path,
+    offset: u64,
+    length: u64,
+    ext_cache: &mut ExternalFileCache<'a>,
+) {
     hasher.update_len_prefixed(tag, path.to_string_lossy().as_bytes());
     hasher.update_len_prefixed(b"ext_off", &offset.to_le_bytes());
     hasher.update_len_prefixed(b"ext_len", &length.to_le_bytes());
-    if let Ok(meta) = fs::metadata(path) {
+
+    let (meta_opt, file_opt) = ext_cache
+        .entry(path)
+        .or_insert_with(|| (fs::metadata(path).ok(), fs::File::open(path).ok()));
+
+    if let Some(meta) = meta_opt.as_ref() {
         hasher.update_len_prefixed(b"ext_file_len", &meta.len().to_le_bytes());
         if let Ok(modified) = meta.modified()
             && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
         {
             hasher.update_len_prefixed(b"ext_mtime_s", &dur.as_secs().to_le_bytes());
             hasher.update_len_prefixed(b"ext_mtime_ns", &dur.subsec_nanos().to_le_bytes());
+        } else {
+            hasher.update_len_prefixed(b"ext_no_mtime", b"");
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            hasher.update_len_prefixed(b"ext_dev", &meta.dev().to_le_bytes());
+            hasher.update_len_prefixed(b"ext_ino", &meta.ino().to_le_bytes());
+            hasher.update_len_prefixed(b"ext_ctime_s", &meta.ctime().to_le_bytes());
+            hasher.update_len_prefixed(b"ext_ctime_ns", &meta.ctime_nsec().to_le_bytes());
+        }
+    } else {
+        hasher.update_len_prefixed(b"ext_no_meta", b"");
     }
-    if length <= MAX_EXTERNAL_HASH_SLICE_BYTES
-        && let Ok(mut f) = fs::File::open(path)
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        if f.seek(SeekFrom::Start(offset)).is_ok() {
-            let mut buf = Vec::with_capacity(length.min(1024 * 1024) as usize);
-            if f.take(length).read_to_end(&mut buf).is_ok() {
-                hasher.update_len_prefixed(b"ext_data", &buf);
+
+    if length == 0 {
+        return;
+    }
+
+    let Some(f) = file_opt.as_mut() else {
+        hasher.update_len_prefixed(b"ext_io_err", b"open");
+        return;
+    };
+
+    if length <= MAX_EXTERNAL_HASH_SLICE_BYTES {
+        if f.seek(SeekFrom::Start(offset)).is_err() {
+            hasher.update_len_prefixed(b"ext_io_err", b"seek");
+            return;
+        }
+        let mut buf = [0u8; FULL_EXTERNAL_HASH_CHUNK_BYTES];
+        let mut remaining = length;
+        hasher.update_len_prefixed(b"ext_full_data", &length.to_le_bytes());
+        while remaining > 0 {
+            let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+            match f.read(&mut buf[..want]) {
+                Ok(0) => {
+                    hasher.update_len_prefixed(b"ext_io_err", b"eof");
+                    break;
+                }
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    remaining = remaining.saturating_sub(n as u64);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    hasher.update_len_prefixed(b"ext_io_err", b"read");
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    // For multi-gigabyte slices exceeding MAX_EXTERNAL_HASH_SLICE_BYTES, hash bounded
+    // head, middle, and tail samples alongside file metadata and inode/ctime fingerprints.
+    let mut buf = [0u8; EXTERNAL_SAMPLE_BYTES];
+    let head_len =
+        usize::try_from(length.min(EXTERNAL_SAMPLE_BYTES as u64)).unwrap_or(EXTERNAL_SAMPLE_BYTES);
+    match read_file_sample(f, offset, &mut buf[..head_len]) {
+        Some(n) => hasher.update_len_prefixed(b"ext_head", &buf[..n]),
+        None => hasher.update_len_prefixed(b"ext_io_err", b"head"),
+    }
+
+    let remaining = length.saturating_sub(head_len as u64);
+    let tail_len = usize::try_from(remaining.min(EXTERNAL_SAMPLE_BYTES as u64))
+        .unwrap_or(EXTERNAL_SAMPLE_BYTES);
+    if tail_len > 0 {
+        let mid_rem = remaining.saturating_sub(tail_len as u64);
+        if mid_rem > 0 {
+            let mid_len = usize::try_from(mid_rem.min(EXTERNAL_SAMPLE_BYTES as u64))
+                .unwrap_or(EXTERNAL_SAMPLE_BYTES);
+            let mid_off = offset
+                .saturating_add(length / 2)
+                .saturating_sub((mid_len / 2) as u64);
+            match read_file_sample(f, mid_off, &mut buf[..mid_len]) {
+                Some(n) => hasher.update_len_prefixed(b"ext_mid", &buf[..n]),
+                None => hasher.update_len_prefixed(b"ext_io_err", b"mid"),
+            }
+        }
+        if let Some(tail_off) = offset.checked_add(length - tail_len as u64) {
+            match read_file_sample(f, tail_off, &mut buf[..tail_len]) {
+                Some(n) => hasher.update_len_prefixed(b"ext_tail", &buf[..n]),
+                None => hasher.update_len_prefixed(b"ext_io_err", b"tail"),
             }
         }
     }

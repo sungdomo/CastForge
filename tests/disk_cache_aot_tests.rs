@@ -1659,3 +1659,322 @@ fn test_cli_run_and_bench_artifact_reject_unsupported_flags_and_report_unavailab
         "expected unavailable in CSV output, got:\n{csv_stdout}"
     );
 }
+
+#[test]
+fn test_cache_key_invalidates_on_attr_dtype_resource_and_structure() {
+    let base_mlir = r#"
+module @semantic_key {
+  func.func @forward(%x: tensor<4x4xf32>, %y: tensor<4x4xf32>) -> tensor<4x4xf32> {
+    %w = stablehlo.constant dense_resource<w0> : tensor<4x4xf32>
+    %a = stablehlo.add %x, %w : tensor<4x4xf32>
+    %b = stablehlo.dot_general %a, %y, contracting_dims = [1] x [0]
+      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    func.return %b : tensor<4x4xf32>
+  }
+}
+"#;
+    let diff_attr_mlir = r#"
+module @semantic_key {
+  func.func @forward(%x: tensor<4x4xf32>, %y: tensor<4x4xf32>) -> tensor<4x4xf32> {
+    %w = stablehlo.constant dense_resource<w0> : tensor<4x4xf32>
+    %a = stablehlo.add %x, %w : tensor<4x4xf32>
+    %b = stablehlo.dot_general %a, %y, contracting_dims = [0] x [1]
+      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    func.return %b : tensor<4x4xf32>
+  }
+}
+"#;
+    let diff_dtype_mlir = r#"
+module @semantic_key {
+  func.func @forward(%x: tensor<4x4xf16>, %y: tensor<4x4xf16>) -> tensor<4x4xf16> {
+    %w = stablehlo.constant dense_resource<w0> : tensor<4x4xf16>
+    %a = stablehlo.add %x, %w : tensor<4x4xf16>
+    %b = stablehlo.dot_general %a, %y, contracting_dims = [1] x [0]
+      : (tensor<4x4xf16>, tensor<4x4xf16>) -> tensor<4x4xf16>
+    func.return %b : tensor<4x4xf16>
+  }
+}
+"#;
+    let diff_resource_mlir = base_mlir.replace("dense_resource<w0>", "dense_resource<w1>");
+    let diff_sym_mlir = base_mlir.replace("@forward", "@forward_v2");
+    let diff_operand_mlir = base_mlir.replace("stablehlo.add %x, %w", "stablehlo.add %y, %w");
+
+    let cfg = TargetConfig::default();
+    let k_base =
+        compute_artifact_cache_key("native-c", &parse_mlir(base_mlir).expect("base"), &cfg, &[]);
+    let k_attr = compute_artifact_cache_key(
+        "native-c",
+        &parse_mlir(diff_attr_mlir).expect("attr"),
+        &cfg,
+        &[],
+    );
+    let k_dtype = compute_artifact_cache_key(
+        "native-c",
+        &parse_mlir(diff_dtype_mlir).expect("dtype"),
+        &cfg,
+        &[],
+    );
+    let k_res = compute_artifact_cache_key(
+        "native-c",
+        &parse_mlir(&diff_resource_mlir).expect("res"),
+        &cfg,
+        &[],
+    );
+    let k_sym = compute_artifact_cache_key(
+        "native-c",
+        &parse_mlir(&diff_sym_mlir).expect("sym"),
+        &cfg,
+        &[],
+    );
+    let k_op = compute_artifact_cache_key(
+        "native-c",
+        &parse_mlir(&diff_operand_mlir).expect("op"),
+        &cfg,
+        &[],
+    );
+
+    assert_ne!(k_base, k_attr, "op attribute mutation must invalidate key");
+    assert_ne!(k_base, k_dtype, "tensor dtype mutation must invalidate key");
+    assert_ne!(
+        k_base, k_res,
+        "dense_resource key mutation must invalidate key"
+    );
+    assert_ne!(
+        k_base, k_sym,
+        "function symbol mutation must invalidate key"
+    );
+    assert_ne!(
+        k_base, k_op,
+        "SSA operand wiring mutation must invalidate key"
+    );
+}
+
+#[test]
+fn test_cache_key_chunked_f32_and_qi8_single_element_sensitivity() {
+    use castforge::ir::TensorBacking;
+
+    let cfg = TargetConfig::default();
+
+    // F32Data spanning multiple 4 KiB chunks (2500 elements = 10,000 bytes).
+    let n_f32 = 2500usize;
+    let base_f32: Vec<f32> = (0..n_f32).map(|i| i as f32 * 0.25).collect();
+    let ty_f32 = TensorType::new(vec![Dim::Static(n_f32 as i64)], DType::F32);
+
+    let key_for_f32 = |vals: Vec<f32>| {
+        let mut m = parse_mlir(ADD_MLIR).expect("parse add");
+        m.tensor_store
+            .insert(TensorEntry::from_f32("w", ty_f32.clone(), vals));
+        compute_artifact_cache_key("native-c", &m, &cfg, &[])
+    };
+
+    let k_f32_base = key_for_f32(base_f32.clone());
+    assert_eq!(
+        k_f32_base,
+        key_for_f32(base_f32.clone()),
+        "F32Data chunked hashing must be deterministic"
+    );
+    for pos in [0usize, n_f32 / 2, n_f32 - 1] {
+        let mut mutated = base_f32.clone();
+        mutated[pos] += 1.0;
+        assert_ne!(
+            k_f32_base,
+            key_for_f32(mutated),
+            "F32Data mutation at position {pos} must invalidate cache key"
+        );
+    }
+
+    // QuantizedI8 spanning multiple 4 KiB chunks (10,000 elements = 10,000 bytes).
+    let n_i8 = 10_000usize;
+    let base_i8: Vec<i8> = (0..n_i8).map(|i| ((i % 251) as i16 - 125) as i8).collect();
+    let ty_i8 = TensorType::new(vec![Dim::Static(n_i8 as i64)], DType::I8);
+
+    let key_for_i8 = |data: Vec<i8>| {
+        let mut m = parse_mlir(ADD_MLIR).expect("parse add");
+        m.tensor_store.insert(TensorEntry {
+            name: "wq".to_string(),
+            ty: ty_i8.clone(),
+            backing: TensorBacking::QuantizedI8 {
+                data,
+                scale: 0.05,
+                zero_point: -3,
+            },
+        });
+        compute_artifact_cache_key("native-c", &m, &cfg, &[])
+    };
+
+    let k_i8_base = key_for_i8(base_i8.clone());
+    assert_eq!(
+        k_i8_base,
+        key_for_i8(base_i8.clone()),
+        "QuantizedI8 chunked hashing must be deterministic"
+    );
+    for pos in [0usize, n_i8 / 2, n_i8 - 1] {
+        let mut mutated = base_i8.clone();
+        mutated[pos] = mutated[pos].wrapping_add(1);
+        assert_ne!(
+            k_i8_base,
+            key_for_i8(mutated),
+            "QuantizedI8 mutation at position {pos} must invalidate cache key"
+        );
+    }
+}
+
+#[test]
+fn test_cache_key_external_file_metadata_and_head_tail_sampling() {
+    use castforge::ir::TensorBacking;
+
+    let dir = fresh_temp_dir("ext_sampling");
+    let _cleanup = DirCleanup(dir.clone());
+    let ext_path = dir.join("weights.bin");
+
+    // 32 KiB file so head (4 KiB) and tail (4 KiB) are disjoint.
+    let mut payload = vec![0x5Au8; 32 * 1024];
+    fs::write(&ext_path, &payload).expect("write initial external weights");
+
+    let cfg = TargetConfig::default();
+    let make_mod = |offset: u64, length: u64| {
+        let mut m = parse_mlir(ADD_MLIR).expect("parse add");
+        m.tensor_store.insert(TensorEntry {
+            name: "w_ext".to_string(),
+            ty: TensorType::new(vec![Dim::Static((length / 4) as i64)], DType::F32),
+            backing: TensorBacking::ExternalFile {
+                path: ext_path.clone(),
+                offset,
+                length,
+            },
+        });
+        m
+    };
+
+    let mod_base = make_mod(1024, 16 * 1024);
+    let k_base = compute_artifact_cache_key("native-c", &mod_base, &cfg, &[]);
+    assert_eq!(
+        k_base,
+        compute_artifact_cache_key("native-c", &mod_base, &cfg, &[]),
+        "external file key must be deterministic"
+    );
+
+    // Offset change invalidates key.
+    let k_diff_off = compute_artifact_cache_key("native-c", &make_mod(2048, 16 * 1024), &cfg, &[]);
+    assert_ne!(k_base, k_diff_off, "offset change must invalidate key");
+
+    // Length change invalidates key.
+    let k_diff_len = compute_artifact_cache_key("native-c", &make_mod(1024, 12 * 1024), &cfg, &[]);
+    assert_ne!(k_base, k_diff_len, "length change must invalidate key");
+
+    // Head byte mutation invalidates key.
+    payload[1024 + 17] ^= 0xFF;
+    fs::write(&ext_path, &payload).expect("write mutated head");
+    let k_head_mut = compute_artifact_cache_key("native-c", &mod_base, &cfg, &[]);
+    assert_ne!(
+        k_base, k_head_mut,
+        "head-sample byte mutation must invalidate key"
+    );
+
+    // Tail byte mutation invalidates key.
+    payload[1024 + 16 * 1024 - 19] ^= 0xFF;
+    fs::write(&ext_path, &payload).expect("write mutated tail");
+    let k_tail_mut = compute_artifact_cache_key("native-c", &mod_base, &cfg, &[]);
+    assert_ne!(
+        k_head_mut, k_tail_mut,
+        "tail-sample byte mutation must invalidate key"
+    );
+
+    // File size change invalidates key even if slice bytes are unchanged.
+    payload.extend_from_slice(&[0x11; 64]);
+    fs::write(&ext_path, &payload).expect("write extended file");
+    let k_size_mut = compute_artifact_cache_key("native-c", &mod_base, &cfg, &[]);
+    assert_ne!(
+        k_tail_mut, k_size_mut,
+        "external file size change must invalidate key"
+    );
+    // Middle-of-file mutation with identical file size and preserved mtime must still invalidate.
+    let saved_mtime = fs::metadata(&ext_path)
+        .expect("stat external weights")
+        .modified()
+        .expect("read mtime");
+    payload[1024 + 8 * 1024] ^= 0xFF;
+    fs::write(&ext_path, &payload).expect("write mutated middle");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&ext_path)
+        .expect("open to restore mtime")
+        .set_modified(saved_mtime)
+        .expect("restore mtime");
+    let k_mid_mut = compute_artifact_cache_key("native-c", &mod_base, &cfg, &[]);
+    assert_ne!(
+        k_size_mut, k_mid_mut,
+        "middle-of-file mutation with preserved mtime must invalidate cache key"
+    );
+}
+
+#[test]
+#[ignore = "microbenchmark for before/after cache key latency"]
+fn bench_compute_artifact_cache_key_llama_8l_external_weights() {
+    use castforge::ir::{TensorBacking, import_hf_config_json_with_options};
+    use std::io::Write;
+    use std::time::Instant;
+
+    let dir = fresh_temp_dir("bench_llama8l_cache_key");
+    let _cleanup = DirCleanup(dir.clone());
+    let ext_path = dir.join("llama_8l_weights.bin");
+
+    let llama_cfg = r#"{
+  "architectures": ["LlamaForCausalLM"],
+  "model_type": "llama",
+  "hidden_size": 64,
+  "intermediate_size": 128,
+  "num_hidden_layers": 8,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "vocab_size": 128,
+  "rms_norm_eps": 1e-5
+}"#;
+    let template_mod =
+        import_hf_config_json_with_options(llama_cfg, None, true).expect("import 8L LLaMA");
+
+    // Materialize a single external weight file backing all 56 tensors with 256 KiB slices
+    // (14 MiB total) and re-import using `dense_resource<...>` references.
+    let mut file = fs::File::create(&ext_path).expect("create external weight file");
+    let mut ext_store = castforge::ir::TensorStore::default();
+    let mut offset = 0u64;
+    let chunk = vec![0x3Cu8; 256 * 1024];
+    let mut tensor_count = 0usize;
+    for (name, entry) in template_mod.tensor_store.iter() {
+        let len = chunk.len() as u64;
+        file.write_all(&chunk).expect("write ext weight");
+        ext_store.insert(TensorEntry {
+            name: name.clone(),
+            ty: entry.ty.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: ext_path.clone(),
+                offset,
+                length: len,
+            },
+        });
+        offset += len;
+        tensor_count += 1;
+    }
+    drop(file);
+
+    let module = import_hf_config_json_with_options(llama_cfg, Some(ext_store), false)
+        .expect("import 8L LLaMA with external weights");
+
+    let cfg = TargetConfig::default();
+    let warmup_key = compute_artifact_cache_key("native-c", &module, &cfg, &[]);
+    assert_eq!(warmup_key.len(), 64);
+
+    let iters = 100usize;
+    let start = Instant::now();
+    for _ in 0..iters {
+        let k = compute_artifact_cache_key("native-c", &module, &cfg, &[]);
+        std::hint::black_box(k);
+    }
+    let per_iter_us = start.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+    println!(
+        "compute_artifact_cache_key (8L LLaMA, {} external tensors, {} MiB total): {:.2} us/iter",
+        tensor_count,
+        offset / (1024 * 1024),
+        per_iter_us
+    );
+}
