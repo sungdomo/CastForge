@@ -1064,11 +1064,42 @@ pub fn diff_mlir_hunks(before_txt: &str, after_txt: &str, context: usize) -> Str
         } else {
             hunk_new
         };
+        fn has_symbol_prefix(tok: &str) -> bool {
+            tok.strip_prefix('@').is_some_and(|rest| {
+                rest.starts_with(|c: char| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '-')
+                })
+            })
+        }
+        fn is_func_decl_line(trimmed: &str) -> bool {
+            if trimmed.starts_with("//") {
+                return false;
+            }
+            let mut tokens = trimmed.split_whitespace().peekable();
+            while let Some(tok) = tokens.next() {
+                if tok != "func.func" {
+                    continue;
+                }
+                let Some(&next) = tokens.peek() else {
+                    return false;
+                };
+                if has_symbol_prefix(next) {
+                    return true;
+                }
+                if matches!(next, "private" | "public" | "nested") {
+                    let _ = tokens.next();
+                    if tokens.peek().is_some_and(|sym| has_symbol_prefix(sym)) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
         fn find_enclosing_fn<'a>(lines: &[&'a str], one_based_start: usize) -> Option<&'a str> {
             let end = one_based_start.min(lines.len());
             lines[..end].iter().rev().find_map(|line| {
                 let trimmed = line.trim();
-                trimmed.contains("func.func @").then_some(trimmed)
+                is_func_decl_line(trimmed).then_some(trimmed)
             })
         }
         let fn_ctx = find_enclosing_fn(&b, hunk_new).or_else(|| find_enclosing_fn(&a, hunk_old));
@@ -3444,14 +3475,16 @@ function renderMlirPane(f, autoScrollDiff) {{
 
 function lineMatchesNode(raw, node, ssa) {{
   if (node.category === 'arg') {{
+    if (!fnDeclRe.test(raw) && !/^\s*\^/.test(raw)) return false;
     const tok = node.label || '';
-    return tok && (raw.includes(tok + ':') || raw.includes(tok + ' '));
+    return Boolean(tok && (raw.includes(tok + ':') || raw.includes(tok + ' :')));
   }}
   if (ssa) {{
     const defTok = '%' + ssa;
     return raw.includes(defTok + ' =') || raw.includes(defTok + ',');
   }}
   if (node.op_name && raw.includes(node.op_name)) return true;
+  if (node.op_name === 'func.return' && /^\s*return\b/.test(raw)) return true;
   return false;
 }}
 
@@ -5482,6 +5515,9 @@ mod tests {
             "diffBtn.textContent = 'Show Diff';",
             "splitter.addEventListener('lostpointercapture', stopDrag);",
             "n.op_name === 'func.return' && /^\\s*return\\b/.test(raw)",
+            "if (!fnDeclRe.test(raw) && !/^\\s*\\^/.test(raw)) return false;",
+            "return Boolean(tok && (raw.includes(tok + ':') || raw.includes(tok + ' :')));",
+            "if (node.op_name === 'func.return' && /^\\s*return\\b/.test(raw)) return true;",
             "function extractFunctionName(rawLine)",
             "function resolveNodeForMlirLine(rawLine, fnName, nodes, edges)",
             "function annotateMlirLine(span, rawLine, fnName, diffType, nodes, edges)",
@@ -5629,6 +5665,94 @@ mod tests {
         assert!(
             fn_diff.contains("@@ -7,6 +7,6 @@ func.func @target_fn("),
             "expected enclosing func.func header in hunk: {fn_diff}"
+        );
+    }
+
+    #[test]
+    fn diff_mlir_hunks_preserves_visibility_qualified_func_headers() {
+        for (decl, expected_prefix) in [
+            (
+                "  func.func private @priv_fn(%x: tensor<f32>) -> tensor<f32> {",
+                "@@ -7,6 +7,6 @@ func.func private @priv_fn(",
+            ),
+            (
+                "  func.func public @pub_fn(%x: tensor<f32>) -> tensor<f32> {",
+                "@@ -7,6 +7,6 @@ func.func public @pub_fn(",
+            ),
+            (
+                "  func.func nested @nest_fn(%x: tensor<f32>) -> tensor<f32> {",
+                "@@ -7,6 +7,6 @@ func.func nested @nest_fn(",
+            ),
+            (
+                "  func.func   private   @spaced_fn(%x: tensor<f32>) -> tensor<f32> {",
+                "@@ -7,6 +7,6 @@ func.func   private   @spaced_fn(",
+            ),
+        ] {
+            let before = (0..12)
+                .map(|i| {
+                    if i == 0 {
+                        decl.to_string()
+                    } else {
+                        format!("    %v{i} = stablehlo.constant dense<{i}.0> : tensor<f32>")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let after = before.replace("dense<9.0>", "dense<42.0>");
+            let diff = diff_mlir_hunks(&before, &after, 3);
+            assert!(
+                diff.contains(expected_prefix),
+                "expected visibility-qualified header `{expected_prefix}` in diff:\n{diff}"
+            );
+        }
+
+        // Unrecognized visibility keywords or comments must not be emitted as function headers.
+        let non_decl_before = (0..12)
+            .map(|i| {
+                if i == 0 {
+                    "  // func.func private @commented(%x: tensor<f32>) {".to_string()
+                } else if i == 1 {
+                    "  func.func internal @invalid_vis(%x: tensor<f32>) {".to_string()
+                } else {
+                    format!("    %v{i} = stablehlo.constant dense<{i}.0> : tensor<f32>")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let non_decl_after = non_decl_before.replace("dense<9.0>", "dense<42.0>");
+        let non_decl_diff = diff_mlir_hunks(&non_decl_before, &non_decl_after, 3);
+        assert!(
+            non_decl_diff.contains("@@ -7,6 +7,6 @@\n"),
+            "unexpected function context in diff:\n{non_decl_diff}"
+        );
+    }
+
+    #[test]
+    fn timeline_html_line_matches_node_restricts_args_and_matches_custom_return() {
+        let html = render_timeline_html(&[]);
+        let fn_start = html
+            .find("function lineMatchesNode(raw, node, ssa)")
+            .expect("lineMatchesNode must be present");
+        let fn_end = html[fn_start..]
+            .find("function highlightMlirForNode(")
+            .expect("highlightMlirForNode must follow lineMatchesNode");
+        let body = &html[fn_start..fn_start + fn_end];
+
+        assert!(
+            body.contains("if (!fnDeclRe.test(raw) && !/^\\s*\\^/.test(raw)) return false;"),
+            "lineMatchesNode must gate arg matching to function/block headers"
+        );
+        assert!(
+            body.contains("raw.includes(tok + ':') || raw.includes(tok + ' :')"),
+            "lineMatchesNode must match arg tokens with ':' or ' :'"
+        );
+        assert!(
+            !body.contains("raw.includes(tok + ' ')"),
+            "lineMatchesNode must not loosely match arg tokens with trailing space"
+        );
+        assert!(
+            body.contains("node.op_name === 'func.return' && /^\\s*return\\b/.test(raw)"),
+            "lineMatchesNode must match custom-printed return lines for func.return"
         );
     }
 }
