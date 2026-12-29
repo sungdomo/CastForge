@@ -6314,3 +6314,316 @@ fn test_cli_generate_shell_completion_broken_pipe_clean_exit() {
         "broken pipe must not panic, stderr:\n{stderr}"
     );
 }
+
+#[test]
+fn test_cli_diff_numeric_mode_and_multi_format_loading() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let mlir_a = r#"
+module @diff_a {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.constant dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>
+    %y = stablehlo.add %x, %c : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+    let mlir_b_close = r#"
+module @diff_b {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.constant dense<[1.0, 2.5, 3.0, 4.0]> : tensor<4xf32>
+    %y = stablehlo.add %x, %c : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+    let mlir_redundant = r#"
+module @diff_pass {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %z = stablehlo.constant dense<0.0> : tensor<4xf32>
+    %y = stablehlo.add %x, %z : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+
+    let path_a = unique_tmp_path("diff_num_a", "mlir");
+    let path_b = unique_tmp_path("diff_num_b", "mlir");
+    let path_pass = unique_tmp_path("diff_num_pass", "mlir");
+    fs::write(&path_a, mlir_a).expect("write mlir_a");
+    fs::write(&path_b, mlir_b_close).expect("write mlir_b");
+    fs::write(&path_pass, mlir_redundant).expect("write mlir_pass");
+    let a_s = path_a.to_str().expect("a path utf8");
+    let b_s = path_b.to_str().expect("b path utf8");
+    let pass_s = path_pass.to_str().expect("pass path utf8");
+
+    // 1. Default text diff without --numeric preserves unified MLIR diff output.
+    let text_diff = run_cli(&["diff", a_s, b_s], None);
+    assert!(
+        text_diff.status.success(),
+        "default diff failed: {}",
+        String::from_utf8_lossy(&text_diff.stderr)
+    );
+    let text_diff_out = String::from_utf8_lossy(&text_diff.stdout);
+    assert!(
+        text_diff_out.contains("2.0") && text_diff_out.contains("2.5"),
+        "expected textual diff lines, got:\n{text_diff_out}"
+    );
+    assert!(
+        !text_diff_out.contains("Numeric diff:"),
+        "default diff should not emit numeric summary:\n{text_diff_out}"
+    );
+
+    // 2. --numeric pass case with explicit --inputs, --func, and JSON output.
+    let pass_json = run_cli(
+        &[
+            "diff",
+            a_s,
+            b_s,
+            "--numeric",
+            "--func",
+            "forward",
+            "--inputs",
+            "0.0,0.0,0.0,0.0",
+            "--atol",
+            "0.6",
+            "--rtol",
+            "0.0",
+            "--min-cosine",
+            "0.99",
+            "--max-rmse",
+            "0.3",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        pass_json.status.success(),
+        "numeric diff --json should pass: {}",
+        String::from_utf8_lossy(&pass_json.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&pass_json.stdout).expect("parse numeric diff json");
+    assert_eq!(parsed["passed"], serde_json::json!(true));
+    assert_eq!(parsed["tolerance_passed"], serde_json::json!(true));
+    assert_eq!(parsed["rmse_passed"], serde_json::json!(true));
+    assert_eq!(parsed["cosine_passed"], serde_json::json!(true));
+    assert_eq!(parsed["num_outputs_checked"], serde_json::json!(4));
+    let rmse = parsed["rmse"].as_f64().expect("rmse f64");
+    assert!((rmse - 0.25).abs() < 1e-6, "expected rmse=0.25, got {rmse}");
+    let cos = parsed["cosine_similarity"]
+        .as_f64()
+        .expect("cosine_similarity f64");
+    assert!(cos > 0.99 && cos <= 1.0, "unexpected cosine: {cos}");
+
+    // 3. --numeric fail cases: tight atol, tight max_rmse, and tight min_cosine.
+    let fail_tol = run_cli(
+        &[
+            "diff",
+            a_s,
+            b_s,
+            "--numeric",
+            "--inputs",
+            "0.0,0.0,0.0,0.0",
+            "--atol",
+            "0.1",
+        ],
+        None,
+    );
+    assert!(!fail_tol.status.success(), "tight atol must fail");
+    let fail_tol_out = String::from_utf8_lossy(&fail_tol.stdout);
+    assert!(
+        fail_tol_out.contains("Numeric diff: FAILED"),
+        "expected FAILED text summary:\n{fail_tol_out}"
+    );
+
+    let fail_rmse = run_cli(
+        &[
+            "diff",
+            a_s,
+            b_s,
+            "--numeric",
+            "--inputs",
+            "0.0,0.0,0.0,0.0",
+            "--atol",
+            "1.0",
+            "--max-rmse",
+            "0.1",
+            "--json",
+        ],
+        None,
+    );
+    assert!(!fail_rmse.status.success(), "tight max-rmse must fail");
+    let fail_rmse_json: serde_json::Value =
+        serde_json::from_slice(&fail_rmse.stdout).expect("parse fail rmse json");
+    assert_eq!(fail_rmse_json["passed"], serde_json::json!(false));
+    assert_eq!(fail_rmse_json["tolerance_passed"], serde_json::json!(true));
+    assert_eq!(fail_rmse_json["rmse_passed"], serde_json::json!(false));
+    assert!(
+        String::from_utf8_lossy(&fail_rmse.stderr).contains("RMSE"),
+        "expected RMSE failure on stderr"
+    );
+
+    let fail_cos = run_cli(
+        &[
+            "diff",
+            a_s,
+            b_s,
+            "--numeric",
+            "--inputs",
+            "0.0,0.0,0.0,0.0",
+            "--atol",
+            "1.0",
+            "--min-cosine",
+            "0.999999",
+        ],
+        None,
+    );
+    assert!(!fail_cos.status.success(), "tight min-cosine must fail");
+    assert!(
+        String::from_utf8_lossy(&fail_cos.stderr).contains("cosine_similarity"),
+        "expected cosine_similarity failure on stderr"
+    );
+
+    // 4. --numeric with -p/--passes compares before vs. after pass pipeline.
+    let pass_diff = run_cli(
+        &[
+            "diff",
+            pass_s,
+            "-p",
+            "canonicalize",
+            "--numeric",
+            "--min-cosine",
+            "1.0",
+            "--max-rmse",
+            "0.0",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        pass_diff.status.success(),
+        "diff -p canonicalize --numeric failed: {}",
+        String::from_utf8_lossy(&pass_diff.stderr)
+    );
+    let pass_diff_json: serde_json::Value =
+        serde_json::from_slice(&pass_diff.stdout).expect("parse pass diff json");
+    assert_eq!(pass_diff_json["passed"], serde_json::json!(true));
+    assert_eq!(pass_diff_json["rmse"], serde_json::json!(0.0));
+    assert_eq!(pass_diff_json["cosine_similarity"], serde_json::json!(1.0));
+
+    // 5. --weights and --weights-second load distinct external tensors for each module.
+    let mlir_ext = r#"
+module @diff_ext {
+  func.func @forward(%x: tensor<2xf32>) -> tensor<2xf32> {
+    %w = stablehlo.constant dense_resource<bias> : tensor<2xf32>
+    %y = stablehlo.add %x, %w : tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#;
+    let ext_path = unique_tmp_path("diff_ext", "mlir");
+    fs::write(&ext_path, mlir_ext).expect("write ext mlir");
+    let ext_s = ext_path.to_str().expect("ext path utf8");
+
+    let mut store_a = TensorStore::new();
+    store_a.insert(TensorEntry::from_f32(
+        "bias",
+        TensorType::new(vec![Dim::Static(2)], DType::F32),
+        vec![1.0, 2.0],
+    ));
+    let w_a = unique_tmp_path("diff_w_a", "safetensors");
+    store_a.save_safetensors_file(&w_a).expect("save weights a");
+
+    let mut store_b = TensorStore::new();
+    store_b.insert(TensorEntry::from_f32(
+        "bias",
+        TensorType::new(vec![Dim::Static(2)], DType::F32),
+        vec![1.0, 3.0],
+    ));
+    let w_b = unique_tmp_path("diff_w_b", "safetensors");
+    store_b.save_safetensors_file(&w_b).expect("save weights b");
+
+    let w_diff = run_cli(
+        &[
+            "diff",
+            ext_s,
+            ext_s,
+            "-w",
+            w_a.to_str().expect("w_a utf8"),
+            "--weights-second",
+            w_b.to_str().expect("w_b utf8"),
+            "--numeric",
+            "--inputs",
+            "0.0,0.0",
+            "--atol",
+            "0.1",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        !w_diff.status.success(),
+        "distinct --weights-second must trigger mismatch"
+    );
+    let w_json: serde_json::Value =
+        serde_json::from_slice(&w_diff.stdout).expect("parse weights diff json");
+    assert_eq!(w_json["passed"], serde_json::json!(false));
+    let w_max_abs = w_json["max_abs_diff"].as_f64().expect("max_abs_diff f64");
+    assert!(
+        (w_max_abs - 1.0).abs() < 1e-6,
+        "expected max_abs_diff=1.0, got {w_max_abs}"
+    );
+
+    // 6. Multi-format loading: export MLIR to .onnx and diff .mlir against .onnx.
+    let onnx_path = unique_tmp_path("diff_multi", "onnx");
+    let onnx_s = onnx_path.to_str().expect("onnx path utf8");
+    let exp = run_cli(&["export", a_s, "-o", onnx_s], None);
+    assert!(
+        exp.status.success(),
+        "export to onnx failed: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+
+    let multi_num = run_cli(
+        &[
+            "diff",
+            a_s,
+            onnx_s,
+            "--numeric",
+            "--inputs",
+            "1.0,2.0,3.0,4.0",
+            "--min-cosine",
+            "0.9999",
+            "--max-rmse",
+            "1e-5",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        multi_num.status.success(),
+        "multi-format numeric diff (.mlir vs .onnx) failed: {}",
+        String::from_utf8_lossy(&multi_num.stderr)
+    );
+    let multi_json: serde_json::Value =
+        serde_json::from_slice(&multi_num.stdout).expect("parse multi-format json");
+    assert_eq!(multi_json["passed"], serde_json::json!(true));
+    assert_eq!(multi_json["rmse"], serde_json::json!(0.0));
+    assert_eq!(multi_json["cosine_similarity"], serde_json::json!(1.0));
+
+    let multi_text = run_cli(&["diff", a_s, onnx_s], None);
+    assert!(
+        multi_text.status.success(),
+        "multi-format text diff (.mlir vs .onnx) failed: {}",
+        String::from_utf8_lossy(&multi_text.stderr)
+    );
+
+    let _ = fs::remove_file(&path_a);
+    let _ = fs::remove_file(&path_b);
+    let _ = fs::remove_file(&path_pass);
+    let _ = fs::remove_file(&ext_path);
+    let _ = fs::remove_file(&w_a);
+    let _ = fs::remove_file(&w_b);
+    let _ = fs::remove_file(&onnx_path);
+}

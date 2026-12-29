@@ -283,6 +283,195 @@ pub fn compare_output_tensors_with_tol(
     })
 }
 
+/// Extended numerical comparison report including RMSE, cosine similarity, and threshold checks.
+#[derive(Debug, Clone)]
+pub struct NumericDiffReport {
+    /// Core element-wise tolerance comparison report (`atol`, `rtol`, `max_abs_diff`,
+    /// `max_rel_diff`, `worst_mismatch`).
+    pub verification: NumericVerificationReport,
+    /// Root mean squared error across all compared output elements (`f64::INFINITY` on non-finite
+    /// values).
+    pub rmse: f64,
+    /// Cosine similarity across flattened output elements (`1.0` for identical zero vectors, `0.0`
+    /// for mismatched zero vectors, `f64::NAN` on non-finite values).
+    pub cosine_similarity: f64,
+    /// Optional minimum cosine similarity threshold (`cosine_similarity >= min_cosine`).
+    pub min_cosine: Option<f64>,
+    /// Optional maximum RMSE threshold (`rmse <= max_rmse`).
+    pub max_rmse: Option<f64>,
+    /// Whether `cosine_similarity` satisfied `min_cosine` (and all compared values were finite).
+    pub cosine_passed: bool,
+    /// Whether `rmse` satisfied `max_rmse` (and all compared values were finite).
+    pub rmse_passed: bool,
+    /// Overall pass status (`verification.passed && cosine_passed && rmse_passed`).
+    pub passed: bool,
+}
+
+impl NumericDiffReport {
+    /// Formats an actionable failure diagnostic describing which tolerance or metric checks
+    /// failed.
+    pub fn format_failure(&self) -> String {
+        let mut reasons = Vec::new();
+        if !self.verification.passed {
+            reasons.push(self.verification.format_failure());
+        }
+        if !self.rmse_passed {
+            if let Some(limit) = self.max_rmse {
+                reasons.push(format!(
+                    "RMSE {:.6e} exceeds max_rmse {:.2e}",
+                    self.rmse, limit
+                ));
+            } else {
+                reasons.push(format!("Non-finite RMSE ({:.6e})", self.rmse));
+            }
+        }
+        if !self.cosine_passed {
+            if let Some(limit) = self.min_cosine {
+                reasons.push(format!(
+                    "cosine_similarity {:.6} is below min_cosine {:.6}",
+                    self.cosine_similarity, limit
+                ));
+            } else {
+                reasons.push(format!(
+                    "Non-finite cosine_similarity ({:.6})",
+                    self.cosine_similarity
+                ));
+            }
+        }
+        if reasons.is_empty() {
+            "Numeric diff failed".to_string()
+        } else {
+            reasons.join("; ")
+        }
+    }
+}
+
+/// Compares two sets of evaluated output tensors using `atol`/`rtol` tolerances together with
+/// aggregate RMSE and cosine similarity metrics and optional `min_cosine` / `max_rmse` thresholds.
+///
+/// Zero-norm output vectors are defined to have cosine similarity `1.0` when both sides are zero
+/// and `0.0` when only one side is zero. Any non-finite value (`NaN` or `Inf`) fails both
+/// tolerance and metric checks.
+pub fn compare_output_tensors_with_metrics(
+    out_before: &[Vec<f32>],
+    out_after: &[Vec<f32>],
+    atol: f32,
+    rtol: f32,
+    min_cosine: Option<f64>,
+    max_rmse: Option<f64>,
+) -> Result<NumericDiffReport> {
+    if let Some(mc) = min_cosine
+        && (!mc.is_finite() || !(-1.0..=1.0).contains(&mc))
+    {
+        bail!(
+            "Invalid minimum cosine similarity `min_cosine`: {mc} \
+             (must be finite and in [-1.0, 1.0])"
+        );
+    }
+    if let Some(mr) = max_rmse
+        && (!mr.is_finite() || mr < 0.0)
+    {
+        bail!("Invalid maximum RMSE `max_rmse`: {mr} (must be finite and >= 0)");
+    }
+
+    let mut verification = compare_output_tensors_with_tol(out_before, out_after, atol, rtol)?;
+
+    let mut sum_sq_err = 0.0_f64;
+    let mut dot = 0.0_f64;
+    let mut norm_b_sq = 0.0_f64;
+    let mut norm_a_sq = 0.0_f64;
+    let mut total_elems = 0usize;
+    let mut first_non_finite: Option<(usize, usize, f32, f32, NonFiniteKind)> = None;
+
+    for (out_idx, (before, after)) in out_before.iter().zip(out_after.iter()).enumerate() {
+        for (elem_idx, (&b, &a)) in before.iter().zip(after.iter()).enumerate() {
+            total_elems += 1;
+            if !b.is_finite() || !a.is_finite() {
+                if first_non_finite.is_none() {
+                    let kind = if b.is_nan() || a.is_nan() {
+                        NonFiniteKind::Nan
+                    } else {
+                        NonFiniteKind::Inf
+                    };
+                    first_non_finite = Some((out_idx, elem_idx, b, a, kind));
+                }
+                continue;
+            }
+            let b64 = b as f64;
+            let a64 = a as f64;
+            let diff = a64 - b64;
+            sum_sq_err += diff * diff;
+            dot += b64 * a64;
+            norm_b_sq += b64 * b64;
+            norm_a_sq += a64 * a64;
+        }
+    }
+
+    if let Some((out_idx, elem_idx, expected, actual, kind)) = first_non_finite {
+        verification.passed = false;
+        verification.max_abs_diff = f32::INFINITY;
+        verification.max_rel_diff = f32::INFINITY;
+        if verification
+            .worst_mismatch
+            .is_none_or(|m| m.non_finite_kind.is_none())
+        {
+            verification.worst_mismatch = Some(NumericMismatchDetail {
+                output_index: out_idx,
+                element_index: elem_idx,
+                expected,
+                actual,
+                abs_diff: f32::INFINITY,
+                non_finite_kind: Some(kind),
+            });
+        }
+        return Ok(NumericDiffReport {
+            verification,
+            rmse: f64::INFINITY,
+            cosine_similarity: f64::NAN,
+            min_cosine,
+            max_rmse,
+            cosine_passed: false,
+            rmse_passed: false,
+            passed: false,
+        });
+    }
+
+    let (rmse, cosine_similarity) = if total_elems == 0 {
+        (0.0_f64, 1.0_f64)
+    } else {
+        let rmse_val = (sum_sq_err / (total_elems as f64)).sqrt();
+        let cos_val = if sum_sq_err == 0.0 {
+            1.0_f64
+        } else {
+            let norm_b = norm_b_sq.sqrt();
+            let norm_a = norm_a_sq.sqrt();
+            if norm_b == 0.0 && norm_a == 0.0 {
+                1.0_f64
+            } else if norm_b == 0.0 || norm_a == 0.0 {
+                0.0_f64
+            } else {
+                (dot / (norm_b * norm_a)).clamp(-1.0, 1.0)
+            }
+        };
+        (rmse_val, cos_val)
+    };
+
+    let rmse_passed = max_rmse.is_none_or(|limit| rmse <= limit);
+    let cosine_passed = min_cosine.is_none_or(|limit| cosine_similarity >= limit);
+    let passed = verification.passed && rmse_passed && cosine_passed;
+
+    Ok(NumericDiffReport {
+        verification,
+        rmse,
+        cosine_similarity,
+        min_cosine,
+        max_rmse,
+        cosine_passed,
+        rmse_passed,
+        passed,
+    })
+}
+
 /// Numerical verification result for a single step in [`bisect_module_snapshots`].
 #[derive(Debug, Clone)]
 pub struct BisectStep {
@@ -2528,5 +2717,119 @@ module @bad_const {
         let msg = err_bad.to_string();
         assert!(msg.contains("Unsupported `value` attribute"), "{msg}");
         assert!(msg.contains("unsupported_encoding"), "{msg}");
+    }
+
+    #[test]
+    fn test_compare_output_tensors_with_metrics_rmse_and_cosine() {
+        let before = vec![vec![1.0_f32, 0.0, 0.0, 0.0]];
+        let after = vec![vec![1.0_f32, 1.0, 0.0, 0.0]];
+        let rep =
+            compare_output_tensors_with_metrics(&before, &after, 2.0, 0.0, Some(0.7), Some(0.6))
+                .expect("metrics comparison");
+        assert!(rep.passed);
+        assert!(rep.verification.passed);
+        assert!(rep.rmse_passed);
+        assert!(rep.cosine_passed);
+        assert!((rep.rmse - 0.5).abs() < 1e-12, "rmse={}", rep.rmse);
+        let expected_cos = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            (rep.cosine_similarity - expected_cos).abs() < 1e-12,
+            "cos={}",
+            rep.cosine_similarity
+        );
+    }
+
+    #[test]
+    fn test_compare_output_tensors_with_metrics_zero_norm_vectors() {
+        let zeros = vec![vec![0.0_f32, 0.0, 0.0]];
+        let nonzero = vec![vec![0.0_f32, 2.0, 0.0]];
+
+        let same =
+            compare_output_tensors_with_metrics(&zeros, &zeros, 1e-5, 0.0, Some(1.0), Some(0.0))
+                .expect("identical zero vectors");
+        assert!(same.passed);
+        assert_eq!(same.rmse, 0.0);
+        assert_eq!(same.cosine_similarity, 1.0);
+
+        let mismatch =
+            compare_output_tensors_with_metrics(&zeros, &nonzero, 10.0, 0.0, Some(0.5), None)
+                .expect("zero vs nonzero");
+        assert!(!mismatch.passed);
+        assert!(mismatch.verification.passed);
+        assert!(!mismatch.cosine_passed);
+        assert_eq!(mismatch.cosine_similarity, 0.0);
+        assert!(mismatch.format_failure().contains("cosine_similarity"));
+    }
+
+    #[test]
+    fn test_compare_output_tensors_with_metrics_non_finite_rejected() {
+        let nan_rep = compare_output_tensors_with_metrics(
+            &[vec![1.0, 2.0]],
+            &[vec![1.0, f32::NAN]],
+            1.0,
+            0.0,
+            None,
+            None,
+        )
+        .expect("nan comparison");
+        assert!(!nan_rep.passed);
+        assert!(!nan_rep.verification.passed);
+        assert!(!nan_rep.rmse_passed);
+        assert!(!nan_rep.cosine_passed);
+        assert!(nan_rep.rmse.is_infinite());
+        assert!(nan_rep.cosine_similarity.is_nan());
+
+        // Identical infinities must still fail both tolerance and metric checks.
+        let inf_rep = compare_output_tensors_with_metrics(
+            &[vec![f32::INFINITY, 1.0]],
+            &[vec![f32::INFINITY, 1.0]],
+            1.0,
+            0.0,
+            None,
+            None,
+        )
+        .expect("inf comparison");
+        assert!(!inf_rep.passed);
+        assert!(!inf_rep.verification.passed);
+        assert!(!inf_rep.rmse_passed);
+        assert!(!inf_rep.cosine_passed);
+        assert!(inf_rep.format_failure().contains("Inf"));
+    }
+
+    #[test]
+    fn test_compare_output_tensors_with_metrics_thresholds_and_errors() {
+        let a = vec![vec![1.0_f32, 2.0, 3.0]];
+        let b = vec![vec![1.0_f32, 2.5, 3.0]];
+        let fail_rmse = compare_output_tensors_with_metrics(&a, &b, 1.0, 0.0, None, Some(0.1))
+            .expect("rmse threshold fail");
+        assert!(!fail_rmse.passed);
+        assert!(fail_rmse.verification.passed);
+        assert!(!fail_rmse.rmse_passed);
+        assert!(fail_rmse.cosine_passed);
+        assert!(fail_rmse.format_failure().contains("RMSE"));
+
+        let err_cos = compare_output_tensors_with_metrics(&a, &a, 1e-4, 0.0, Some(1.5), None)
+            .expect_err("invalid min_cosine");
+        assert!(err_cos.to_string().contains("min_cosine"), "{err_cos}");
+
+        let err_rmse = compare_output_tensors_with_metrics(&a, &a, 1e-4, 0.0, None, Some(-0.1))
+            .expect_err("invalid max_rmse");
+        assert!(err_rmse.to_string().contains("max_rmse"), "{err_rmse}");
+
+        let err_count =
+            compare_output_tensors_with_metrics(&a, &[vec![1.0], vec![2.0]], 1e-4, 0.0, None, None)
+                .expect_err("output count mismatch");
+        assert!(
+            err_count.to_string().contains("Output count mismatch"),
+            "{err_count}"
+        );
+
+        let err_shape =
+            compare_output_tensors_with_metrics(&a, &[vec![1.0, 2.0]], 1e-4, 0.0, None, None)
+                .expect_err("output shape mismatch");
+        assert!(
+            err_shape.to_string().contains("shape mismatch"),
+            "{err_shape}"
+        );
     }
 }

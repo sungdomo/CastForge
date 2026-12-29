@@ -10,19 +10,20 @@ use crate::cli::chain::{
 use crate::cli::doctor::{DoctorOptions, run_doctor};
 use crate::cli::inspect::{run_inspect, run_list_targets};
 use crate::cli::{
-    load_mlir_module, parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset,
-    read_input_bytes, split_input_chunks,
+    load_any_module, load_mlir_module, parse_mlir_bytes_with_diagnostics,
+    parse_mlir_with_diagnostics_at_offset, read_input_bytes, split_input_chunks,
 };
 use crate::codegen::config::target_catalog;
 use crate::codegen::{
     AutotuneSearchSpace, CodegenTarget, GemmLoopOrder, HardwareRoofline, JitAutotuneOptions,
     JitBenchmarkOptions, JitBenchmarkResult, ModuleCostReport, NativeCompileOptions,
-    NativeEmitFormat, OpProfiler, OptimizeLoopIrPass, TargetConfig, TuningDatabase,
-    VerificationSkipReason, analyze_module_cost_with_roofline, apply_schedule_to_module,
-    autotune_module, autotune_module_jit_with_options, autotune_module_with_search_space,
-    build_memory_plan, compare_output_tensors_with_tol, compile_native_artifact_detailed,
-    compute_workload_hash, emit_c_header, evaluate_function, evaluate_function_profiled,
-    evaluate_module, format_op_profile_table, generate_code_with_config, generate_synthetic_inputs,
+    NativeEmitFormat, NumericDiffReport, OpProfiler, OptimizeLoopIrPass, TargetConfig,
+    TuningDatabase, VerificationSkipReason, analyze_module_cost_with_roofline,
+    apply_schedule_to_module, autotune_module, autotune_module_jit_with_options,
+    autotune_module_with_search_space, build_memory_plan, compare_output_tensors_with_metrics,
+    compare_output_tensors_with_tol, compile_native_artifact_detailed, compute_workload_hash,
+    emit_c_header, evaluate_function, evaluate_function_profiled, evaluate_module,
+    format_op_profile_table, generate_code_with_config, generate_synthetic_inputs,
     jit_execute_and_benchmark_with_options, plan_native_compile, tensor_len,
     trace_spans_from_records, validate_thread_count, validate_workgroup_size, write_chrome_trace,
 };
@@ -1458,13 +1459,24 @@ pub fn run() -> Result<()> {
             second,
             passes,
             weights,
+            weights_second,
+            numeric,
+            func,
+            inputs: raw_inputs,
+            input_files,
+            atol,
+            rtol,
+            min_cosine,
+            max_rmse,
+            json,
             output,
         } => {
-            let mut mod_a = load_mlir_module(input.as_ref())?;
+            let mut mod_a = load_any_module(input.as_ref())?;
             load_optional_weights(&mut mod_a, weights.as_ref(), false)?;
             let mod_b = if let Some(sec_path) = second {
-                let mut parsed_b = load_mlir_module(Some(&sec_path))?;
-                load_optional_weights(&mut parsed_b, weights.as_ref(), false)?;
+                let mut parsed_b = load_any_module(Some(&sec_path))?;
+                let second_weights = weights_second.as_ref().or(weights.as_ref());
+                load_optional_weights(&mut parsed_b, second_weights, false)?;
                 parsed_b
             } else {
                 let mut cloned = mod_a.clone();
@@ -1474,8 +1486,27 @@ pub fn run() -> Result<()> {
                 pm.run(&mut cloned)?;
                 cloned
             };
-            let diff_txt = diff_modules(&mod_a, &mod_b);
-            write_text_output(output.as_ref(), &diff_txt)?;
+
+            if !numeric {
+                let diff_txt = diff_modules(&mod_a, &mod_b);
+                write_text_output(output.as_ref(), &diff_txt)?;
+            } else {
+                let (atol_val, rtol_val) = resolve_tolerances(None, atol, rtol)?;
+                let fn_a = resolve_target_func(&mod_a, func.as_deref())?;
+                let fn_b = resolve_target_func(&mod_b, func.as_deref())?;
+                let eval_inputs =
+                    resolve_eval_inputs(&mod_a, Some(fn_a), raw_inputs.as_deref(), &input_files)?;
+                let out_a = evaluate_function(&mod_a, fn_a, &eval_inputs)?;
+                let out_b = evaluate_function(&mod_b, fn_b, &eval_inputs)?;
+                let rep = compare_output_tensors_with_metrics(
+                    &out_a, &out_b, atol_val, rtol_val, min_cosine, max_rmse,
+                )?;
+                let text = format_numeric_diff_output(&rep, json)?;
+                write_text_output(output.as_ref(), &text)?;
+                if !rep.passed {
+                    anyhow::bail!("{}", rep.format_failure());
+                }
+            }
         }
 
         Commands::Inspect {
@@ -2917,6 +2948,75 @@ fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<OpId>
         shown.join(", ")
     };
     anyhow::bail!("Function `@{clean}` not found in module.{hint} Available functions: {avail_str}")
+}
+
+fn json_float(v: f64) -> serde_json::Value {
+    if v.is_nan() {
+        serde_json::Value::String("NaN".to_string())
+    } else if v == f64::INFINITY {
+        serde_json::Value::String("Infinity".to_string())
+    } else if v == f64::NEG_INFINITY {
+        serde_json::Value::String("-Infinity".to_string())
+    } else {
+        serde_json::json!(v)
+    }
+}
+
+fn format_numeric_diff_output(rep: &NumericDiffReport, json: bool) -> Result<String> {
+    if json {
+        let worst_mismatch = rep.verification.worst_mismatch.map(|m| {
+            serde_json::json!({
+                "output_index": m.output_index,
+                "element_index": m.element_index,
+                "expected": json_float(f64::from(m.expected)),
+                "actual": json_float(f64::from(m.actual)),
+                "abs_diff": json_float(f64::from(m.abs_diff)),
+                "non_finite_kind": m.non_finite_kind,
+            })
+        });
+        let payload = serde_json::json!({
+            "passed": rep.passed,
+            "tolerance_passed": rep.verification.passed,
+            "rmse_passed": rep.rmse_passed,
+            "cosine_passed": rep.cosine_passed,
+            "max_abs_diff": json_float(f64::from(rep.verification.max_abs_diff)),
+            "max_rel_diff": json_float(f64::from(rep.verification.max_rel_diff)),
+            "rmse": json_float(rep.rmse),
+            "cosine_similarity": json_float(rep.cosine_similarity),
+            "atol": rep.verification.atol,
+            "rtol": rep.verification.rtol,
+            "min_cosine": rep.min_cosine,
+            "max_rmse": rep.max_rmse,
+            "num_outputs_checked": rep.verification.num_outputs_checked,
+            "worst_mismatch": worst_mismatch,
+        });
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&payload)?));
+    }
+
+    let status = if rep.passed { "PASSED" } else { "FAILED" };
+    let rmse_thresh = rep
+        .max_rmse
+        .map(|limit| format!(" (max_rmse = {limit:.2e})"))
+        .unwrap_or_default();
+    let cos_thresh = rep
+        .min_cosine
+        .map(|limit| format!(" (min_cosine = {limit:.6})"))
+        .unwrap_or_default();
+    Ok(format!(
+        "Numeric diff: {status}\n\
+         \x20 max_abs_diff:      {:.6e} (atol = {:.2e})\n\
+         \x20 max_rel_diff:      {:.6e} (rtol = {:.2e})\n\
+         \x20 rmse:              {:.6e}{rmse_thresh}\n\
+         \x20 cosine_similarity: {:.6}{cos_thresh}\n\
+         \x20 elements_checked:  {}\n",
+        rep.verification.max_abs_diff,
+        rep.verification.atol,
+        rep.verification.max_rel_diff,
+        rep.verification.rtol,
+        rep.rmse,
+        rep.cosine_similarity,
+        rep.verification.num_outputs_checked,
+    ))
 }
 
 fn resolve_tolerances(
