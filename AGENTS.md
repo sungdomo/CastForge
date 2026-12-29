@@ -211,6 +211,6 @@ On headless Linux without a hardware GPU, ensure the Vulkan prerequisite above i
 - **Workspace & Fuzz Lints**: `redundant_imports`, `unsafe_op_in_unsafe_fn`,
   `unused_qualifications`, `clippy::borrow_as_ptr`, `clippy::dbg_macro`,
   `clippy::if_then_some_else_none`, `clippy::manual_let_else`, `clippy::redundant_clone`,
-  `clippy::todo`, and `clippy::unimplemented` are enabled in root `Cargo.toml` and
-  `fuzz/Cargo.toml`, and treated as errors under Clippy (`-D warnings`) for
+  `clippy::todo`, `clippy::unimplemented`, and `clippy::unnecessary_wraps` are enabled in root
+  `Cargo.toml` and `fuzz/Cargo.toml`, and treated as errors under Clippy (`-D warnings`) for
   `--no-default-features`, `--all-features`, and `fuzz/`.

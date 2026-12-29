@@ -102,10 +102,10 @@ impl crate::Translator for SafetensorsExportTranslator {
 /// [`TensorStore`] and `dense_resource<...>` constants.
 pub fn import_safetensors_bytes(bytes: &[u8]) -> Result<Module> {
     let store = TensorStore::from_safetensors_bytes(bytes)?;
-    module_from_tensor_store(store)
+    Ok(module_from_tensor_store(store))
 }
 
-fn module_from_tensor_store(store: TensorStore) -> Result<Module> {
+fn module_from_tensor_store(store: TensorStore) -> Module {
     use crate::{Attribute, Location, OpName, Type};
     use indexmap::IndexMap;
     use smallvec::SmallVec;
@@ -182,7 +182,7 @@ fn module_from_tensor_store(store: TensorStore) -> Result<Module> {
         Location::Unknown,
     );
     module.tensor_store = store;
-    Ok(module)
+    module
 }
 
 /// Imports a `.safetensors` file or sharded `.safetensors.index.json` manifest lazily via
@@ -190,7 +190,7 @@ fn module_from_tensor_store(store: TensorStore) -> Result<Module> {
 pub fn import_safetensors_file(path: impl AsRef<std::path::Path>) -> Result<Module> {
     let mut store = TensorStore::new();
     store.load_safetensors_path(path)?;
-    module_from_tensor_store(store)
+    Ok(module_from_tensor_store(store))
 }
 
 /// A-to-B Weight Import Translator (`Bytes(SafeTensors) -> Ir(Module)`).

@@ -44,5 +44,6 @@ manual_let_else = "warn"
 redundant_clone = "warn"
 todo = "warn"
 unimplemented = "warn"
+unnecessary_wraps = "warn"
 
 [workspace]

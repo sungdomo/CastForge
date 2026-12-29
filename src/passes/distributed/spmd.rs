@@ -166,7 +166,7 @@ fn shard_tp_ring_and_coalesce_single_traversal(
     do_coalesce: bool,
     num_devices: usize,
     ring_size: usize,
-) -> Result<PassResult> {
+) -> PassResult {
     let devices = num_devices.max(2) as i64;
     let ring = ring_size.max(2) as i64;
     let mut created = 0usize;
@@ -393,13 +393,13 @@ fn shard_tp_ring_and_coalesce_single_traversal(
         }
     }
 
-    Ok(PassResult {
+    PassResult {
         pass_name: "shard-distributed".to_string(),
         changed: created > 0 || modified > 0 || removed > 0,
         ops_removed: removed,
         ops_modified: modified,
         ops_created: created,
-    })
+    }
 }
 
 /// Megatron-Style 1D SPMD Tensor Parallelism Pass (`shard-spmd`).
@@ -430,7 +430,7 @@ impl Pass for ShardSpmdPass {
             false,
             self.num_devices,
             0,
-        )?;
+        );
         res.pass_name = self.name().to_string();
         Ok(res)
     }
@@ -509,7 +509,7 @@ impl Pass for ShardRingAttentionPass {
             false,
             2,
             self.ring_size,
-        )?;
+        );
         res.pass_name = self.name().to_string();
         Ok(res)
     }
@@ -603,8 +603,7 @@ impl Pass for CoalesceAllReducePass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let mut res =
-            shard_tp_ring_and_coalesce_single_traversal(module, false, false, true, 2, 0)?;
+        let mut res = shard_tp_ring_and_coalesce_single_traversal(module, false, false, true, 2, 0);
         res.pass_name = self.name().to_string();
         Ok(res)
     }
@@ -766,11 +765,11 @@ impl Pass for ShardFsdpPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        Ok(run_fsdp_sharding(module, self.num_devices)?.with_name(self.name()))
+        Ok(run_fsdp_sharding(module, self.num_devices).with_name(self.name()))
     }
 }
 
-fn run_fsdp_sharding(module: &mut Module, num_devices: usize) -> Result<PassResult> {
+fn run_fsdp_sharding(module: &mut Module, num_devices: usize) -> PassResult {
     let devices = num_devices.max(2) as i64;
     let mut modified = 0usize;
     let blocks: Vec<BlockId> = module.blocks.keys().collect();
@@ -814,13 +813,13 @@ fn run_fsdp_sharding(module: &mut Module, num_devices: usize) -> Result<PassResu
             }
         }
     }
-    Ok(PassResult {
+    PassResult {
         pass_name: "shard-distributed".to_string(),
         changed: modified > 0,
         ops_removed: 0,
         ops_modified: modified,
         ops_created: 0,
-    })
+    }
 }
 
 /// Mixture-of-Experts Expert Parallelism Pass (`shard-experts`).
@@ -844,11 +843,11 @@ impl Pass for ShardExpertsPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        Ok(run_expert_parallelism(module, self.num_devices)?.with_name(self.name()))
+        Ok(run_expert_parallelism(module, self.num_devices).with_name(self.name()))
     }
 }
 
-fn run_expert_parallelism(module: &mut Module, num_devices: usize) -> Result<PassResult> {
+fn run_expert_parallelism(module: &mut Module, num_devices: usize) -> PassResult {
     let devices = num_devices.max(2) as i64;
     let mut modified = 0usize;
     let blocks: Vec<BlockId> = module.blocks.keys().collect();
@@ -892,11 +891,11 @@ fn run_expert_parallelism(module: &mut Module, num_devices: usize) -> Result<Pas
             }
         }
     }
-    Ok(PassResult {
+    PassResult {
         pass_name: "shard-distributed".to_string(),
         changed: modified > 0,
         ops_removed: 0,
         ops_modified: modified,
         ops_created: 0,
-    })
+    }
 }

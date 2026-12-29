@@ -210,11 +210,11 @@ impl Pass for PruneActivationsPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        Ok(run_activation_sparsity(module, self.sparsity)?.with_name(self.name()))
+        Ok(run_activation_sparsity(module, self.sparsity).with_name(self.name()))
     }
 }
 
-fn run_activation_sparsity(module: &mut Module, sparsity: f32) -> Result<PassResult> {
+fn run_activation_sparsity(module: &mut Module, sparsity: f32) -> PassResult {
     let ratio = sparsity.clamp(0.05, 0.95);
     let mut modified = 0usize;
     let blocks: Vec<BlockId> = module.blocks.keys().collect();
@@ -258,13 +258,13 @@ fn run_activation_sparsity(module: &mut Module, sparsity: f32) -> Result<PassRes
             modified += 1;
         }
     }
-    Ok(PassResult {
+    PassResult {
         pass_name: "prune-weights".to_string(),
         changed: modified > 0,
         ops_removed: 0,
         ops_modified: modified,
         ops_created: 0,
-    })
+    }
 }
 
 /// Structured Channel Pruning Pass (`prune-structured`).

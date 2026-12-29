@@ -541,15 +541,11 @@ impl Pass for QuantizeFp4Pass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        Ok(run_fp4_quantize(module, &self.scheme, self.block_size)?.with_name(self.name()))
+        Ok(run_fp4_quantize(module, &self.scheme, self.block_size).with_name(self.name()))
     }
 }
 
-pub(super) fn run_fp4_quantize(
-    module: &mut Module,
-    scheme: &str,
-    block_size: usize,
-) -> Result<PassResult> {
+pub(super) fn run_fp4_quantize(module: &mut Module, scheme: &str, block_size: usize) -> PassResult {
     let blk = if scheme == "nvfp4" && block_size == 32 {
         16
     } else {
@@ -641,13 +637,13 @@ pub(super) fn run_fp4_quantize(
         }
     }
 
-    Ok(PassResult {
+    PassResult {
         pass_name: "quantize".to_string(),
         changed: modified > 0,
         ops_removed: 0,
         ops_modified: modified,
         ops_created: 0,
-    })
+    }
 }
 
 /// Automatic Mixed Precision Lowering Pass (`lower-mixed-precision`).
@@ -833,11 +829,11 @@ impl Pass for InsertQatStePass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        Ok(run_qat_ste(module, self.bits)?.with_name(self.name()))
+        Ok(run_qat_ste(module, self.bits).with_name(self.name()))
     }
 }
 
-pub(super) fn run_qat_ste(module: &mut Module, bits: u8) -> Result<PassResult> {
+pub(super) fn run_qat_ste(module: &mut Module, bits: u8) -> PassResult {
     let (eff_bits, qmin, qmax) = symmetric_int_quant_bounds(bits);
     let mut modified = 0usize;
     let blocks: Vec<BlockId> = module.blocks.keys().collect();
@@ -923,11 +919,11 @@ pub(super) fn run_qat_ste(module: &mut Module, bits: u8) -> Result<PassResult> {
         }
     }
 
-    Ok(PassResult {
+    PassResult {
         pass_name: "quantize".to_string(),
         changed: modified > 0,
         ops_removed: 0,
         ops_modified: modified,
         ops_created: 0,
-    })
+    }
 }
