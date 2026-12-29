@@ -2,9 +2,9 @@
 //! thread pool, request body caps, header read timeouts, and graceful shutdown.
 
 use crate::protocol::{
-    ErrorResponse, HealthLiveResponse, HealthReadyResponse, InferenceRequest, InferenceResponse,
-    KSERVE_DATATYPE_FP32, LegacyHealthResponse, ModelMetadataResponse, ResponseOutput,
-    validate_and_extract_f32_inputs,
+    CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse, InferenceRequest,
+    InferenceResponse, KSERVE_DATATYPE_FP32, LegacyHealthResponse, ModelMetadataResponse,
+    ResponseOutput, ServerMetadataResponse, validate_and_extract_f32_inputs,
 };
 use crate::{ServingError, ServingResult};
 use serde::Serialize;
@@ -264,6 +264,7 @@ struct ParsedRequest {
 struct HttpResponse {
     status: u16,
     reason: &'static str,
+    allow: Option<&'static str>,
     body: Vec<u8>,
 }
 
@@ -274,6 +275,7 @@ impl HttpResponse {
         Self {
             status,
             reason,
+            allow: None,
             body,
         }
     }
@@ -281,11 +283,18 @@ impl HttpResponse {
     fn error(status: u16, reason: &'static str, message: impl Into<String>) -> Self {
         Self::json(status, reason, &ErrorResponse::new(message))
     }
+
+    fn method_not_allowed(allow: &'static str, message: impl Into<String>) -> Self {
+        let mut resp = Self::error(405, "Method Not Allowed", message);
+        resp.allow = Some(allow);
+        resp
+    }
 }
 
 enum ReadRequestError {
     BadRequest(String),
     HeadersTooLarge(String),
+    LengthRequired(String),
     PayloadTooLarge(String),
     Timeout,
     Closed,
@@ -315,6 +324,9 @@ fn handle_connection(
         Err(ReadRequestError::HeadersTooLarge(msg)) => {
             HttpResponse::error(431, "Request Header Fields Too Large", msg)
         }
+        Err(ReadRequestError::LengthRequired(msg)) => {
+            HttpResponse::error(411, "Length Required", msg)
+        }
         Err(ReadRequestError::PayloadTooLarge(msg)) => {
             HttpResponse::error(413, "Payload Too Large", msg)
         }
@@ -323,6 +335,82 @@ fn handle_connection(
 
     let _ = write_response(&mut stream, &response);
     let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+enum ModelRoute<'a> {
+    Metadata {
+        model: &'a str,
+        version: Option<&'a str>,
+    },
+    Ready {
+        model: &'a str,
+        version: Option<&'a str>,
+    },
+    Infer {
+        model: &'a str,
+        version: Option<&'a str>,
+    },
+}
+
+fn parse_model_route(rest: &str) -> Option<ModelRoute<'_>> {
+    let segments: Vec<&str> = rest.split('/').collect();
+    match segments.as_slice() {
+        [model] if !model.is_empty() => Some(ModelRoute::Metadata {
+            model,
+            version: None,
+        }),
+        [model, "ready"] if !model.is_empty() => Some(ModelRoute::Ready {
+            model,
+            version: None,
+        }),
+        [model, "infer"] if !model.is_empty() => Some(ModelRoute::Infer {
+            model,
+            version: None,
+        }),
+        [model, "versions", ver] if !model.is_empty() && !ver.is_empty() => {
+            Some(ModelRoute::Metadata {
+                model,
+                version: Some(ver),
+            })
+        }
+        [model, "versions", ver, "ready"] if !model.is_empty() && !ver.is_empty() => {
+            Some(ModelRoute::Ready {
+                model,
+                version: Some(ver),
+            })
+        }
+        [model, "versions", ver, "infer"] if !model.is_empty() && !ver.is_empty() => {
+            Some(ModelRoute::Infer {
+                model,
+                version: Some(ver),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn validate_model_and_version(
+    metadata: &ModelMetadataResponse,
+    model_name: &str,
+    version: Option<&str>,
+) -> Result<(), HttpResponse> {
+    if model_name != metadata.name {
+        return Err(HttpResponse::error(
+            404,
+            "Not Found",
+            format!("model `{model_name}` not found"),
+        ));
+    }
+    if let Some(ver) = version
+        && !metadata.versions.iter().any(|v| v == ver)
+    {
+        return Err(HttpResponse::error(
+            404,
+            "Not Found",
+            format!("version `{ver}` not found for model `{model_name}`"),
+        ));
+    }
+    Ok(())
 }
 
 fn dispatch_request(
@@ -336,7 +424,7 @@ fn dispatch_request(
 
     if path == "/health" {
         if method != "GET" {
-            return HttpResponse::error(405, "Method Not Allowed", "expected GET for /health");
+            return HttpResponse::method_not_allowed("GET", "expected GET for /health");
         }
         return if ready.load(Ordering::Acquire) {
             HttpResponse::json(
@@ -357,24 +445,31 @@ fn dispatch_request(
         };
     }
 
+    if path == "/v2" {
+        if method != "GET" {
+            return HttpResponse::method_not_allowed("GET", "expected GET for /v2");
+        }
+        return HttpResponse::json(
+            200,
+            "OK",
+            &ServerMetadataResponse {
+                name: CASTFORGE_PLATFORM.to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                extensions: Vec::new(),
+            },
+        );
+    }
+
     if path == "/v2/health/live" {
         if method != "GET" {
-            return HttpResponse::error(
-                405,
-                "Method Not Allowed",
-                "expected GET for /v2/health/live",
-            );
+            return HttpResponse::method_not_allowed("GET", "expected GET for /v2/health/live");
         }
         return HttpResponse::json(200, "OK", &HealthLiveResponse { live: true });
     }
 
     if path == "/v2/health/ready" {
         if method != "GET" {
-            return HttpResponse::error(
-                405,
-                "Method Not Allowed",
-                "expected GET for /v2/health/ready",
-            );
+            return HttpResponse::method_not_allowed("GET", "expected GET for /v2/health/ready");
         }
         let is_ready = ready.load(Ordering::Acquire);
         return if is_ready {
@@ -388,70 +483,65 @@ fn dispatch_request(
         };
     }
 
-    if let Some(rest) = path.strip_prefix("/v2/models/") {
-        if let Some(model_name) = rest.strip_suffix("/infer") {
-            if method != "POST" {
-                return HttpResponse::error(
-                    405,
-                    "Method Not Allowed",
-                    "expected POST for /v2/models/<model_name>/infer",
-                );
+    if let Some(rest) = path.strip_prefix("/v2/models/")
+        && let Some(route) = parse_model_route(rest)
+    {
+        return match route {
+            ModelRoute::Infer { model, version } => {
+                if method != "POST" {
+                    return HttpResponse::method_not_allowed(
+                        "POST",
+                        "expected POST for /v2/models/<model_name>/infer",
+                    );
+                }
+                if let Err(resp) = validate_model_and_version(metadata, model, version) {
+                    return resp;
+                }
+                handle_infer(&req.body, backend, version)
             }
-            if model_name != metadata.name {
-                return HttpResponse::error(
-                    404,
-                    "Not Found",
-                    format!("model `{model_name}` not found"),
-                );
+            ModelRoute::Ready { model, version } => {
+                if method != "GET" {
+                    return HttpResponse::method_not_allowed(
+                        "GET",
+                        "expected GET for /v2/models/<model_name>/ready",
+                    );
+                }
+                if let Err(resp) = validate_model_and_version(metadata, model, version) {
+                    return resp;
+                }
+                if ready.load(Ordering::Acquire) {
+                    HttpResponse::json(200, "OK", &HealthReadyResponse { ready: true })
+                } else {
+                    HttpResponse::json(
+                        503,
+                        "Service Unavailable",
+                        &HealthReadyResponse { ready: false },
+                    )
+                }
             }
-            return handle_infer(&req.body, backend);
-        }
-
-        if let Some(model_name) = rest.strip_suffix("/ready") {
-            if method != "GET" {
-                return HttpResponse::error(
-                    405,
-                    "Method Not Allowed",
-                    "expected GET for /v2/models/<model_name>/ready",
-                );
+            ModelRoute::Metadata { model, version } => {
+                if method != "GET" {
+                    return HttpResponse::method_not_allowed(
+                        "GET",
+                        "expected GET for /v2/models/<model_name>",
+                    );
+                }
+                if let Err(resp) = validate_model_and_version(metadata, model, version) {
+                    return resp;
+                }
+                HttpResponse::json(200, "OK", metadata)
             }
-            if model_name != metadata.name {
-                return HttpResponse::error(
-                    404,
-                    "Not Found",
-                    format!("model `{model_name}` not found"),
-                );
-            }
-            return if ready.load(Ordering::Acquire) {
-                HttpResponse::json(200, "OK", &HealthReadyResponse { ready: true })
-            } else {
-                HttpResponse::json(
-                    503,
-                    "Service Unavailable",
-                    &HealthReadyResponse { ready: false },
-                )
-            };
-        }
-
-        if !rest.is_empty() && !rest.contains('/') {
-            if method != "GET" {
-                return HttpResponse::error(
-                    405,
-                    "Method Not Allowed",
-                    "expected GET for /v2/models/<model_name>",
-                );
-            }
-            if rest != metadata.name {
-                return HttpResponse::error(404, "Not Found", format!("model `{rest}` not found"));
-            }
-            return HttpResponse::json(200, "OK", metadata);
-        }
+        };
     }
 
     HttpResponse::error(404, "Not Found", format!("route `{path}` not found"))
 }
 
-fn handle_infer(body: &[u8], backend: &dyn InferenceBackend) -> HttpResponse {
+fn handle_infer(
+    body: &[u8],
+    backend: &dyn InferenceBackend,
+    requested_version: Option<&str>,
+) -> HttpResponse {
     let request: InferenceRequest = match serde_json::from_slice(body) {
         Ok(req) => req,
         Err(e) => {
@@ -534,7 +624,9 @@ fn handle_infer(body: &[u8], backend: &dyn InferenceBackend) -> HttpResponse {
 
     let response = InferenceResponse {
         model_name: metadata.name.clone(),
-        model_version: metadata.versions.first().cloned(),
+        model_version: requested_version
+            .map(str::to_owned)
+            .or_else(|| metadata.versions.first().cloned()),
         id: request.id,
         parameters: None,
         outputs,
@@ -688,6 +780,12 @@ fn read_http_request(
         return Err(ReadRequestError::PayloadTooLarge(format!(
             "request body of {len} bytes exceeds limit of {max_body_bytes} bytes"
         )));
+    }
+
+    if method == "POST" && !is_chunked && content_length.is_none() {
+        return Err(ReadRequestError::LengthRequired(
+            "POST requests require a Content-Length or Transfer-Encoding header".to_string(),
+        ));
     }
 
     if expect_continue {
@@ -883,9 +981,13 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 }
 
 fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
+    let allow_header = resp
+        .allow
+        .map(|methods| format!("Allow: {methods}\r\n"))
+        .unwrap_or_default();
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-         Connection: close\r\n\r\n",
+         {allow_header}Connection: close\r\n\r\n",
         resp.status,
         resp.reason,
         resp.body.len()
@@ -898,7 +1000,7 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{CASTFORGE_PLATFORM, TensorMetadata};
+    use crate::protocol::TensorMetadata;
     use serde_json::{Value, json};
 
     struct AddBackend {
@@ -948,7 +1050,7 @@ mod tests {
         }
     }
 
-    fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> (u16, Value) {
+    fn send_raw_http_with_headers(addr: SocketAddr, raw: &[u8]) -> (u16, String, Value) {
         let mut stream = TcpStream::connect(addr).expect("connect to test server");
         stream.write_all(raw).expect("write request");
         stream.flush().expect("flush request");
@@ -966,7 +1068,19 @@ mod tests {
             .parse()
             .expect("numeric status");
         let body: Value = serde_json::from_slice(&resp[pos + 4..]).expect("json response body");
+        (status, head.to_string(), body)
+    }
+
+    fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> (u16, Value) {
+        let (status, _head, body) = send_raw_http_with_headers(addr, raw);
         (status, body)
+    }
+
+    fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
     }
 
     #[test]
@@ -1177,6 +1291,189 @@ mod tests {
             amp_head.starts_with("HTTP/1.1 413 "),
             "expected 413 for chunked amplification, got: {amp_head}"
         );
+
+        shutdown.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("join server thread")
+            .expect("clean server exit");
+    }
+
+    #[test]
+    fn test_kserve_v2_server_metadata_versioned_routes_allow_and_411() {
+        let mut backend = AddBackend::new();
+        backend.metadata.versions = vec!["1".to_string(), "2".to_string()];
+
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(backend)).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // GET /v2 server metadata
+        let (st, head, body) =
+            send_raw_http_with_headers(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(st, 200);
+        assert!(header_value(&head, "Allow").is_none());
+        assert_eq!(
+            body,
+            json!({
+                "name": "castforge",
+                "version": env!("CARGO_PKG_VERSION"),
+                "extensions": []
+            })
+        );
+
+        // Versioned model metadata
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/versions/1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body["name"], "add_vec");
+        assert_eq!(body["versions"], json!(["1", "2"]));
+
+        // Versioned model readiness
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/versions/1/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body["ready"], true);
+
+        // Versioned inference echoes requested version ("2")
+        let payload = serde_json::to_string(&json!({
+            "id": "ver-2",
+            "inputs": [
+                {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {"name": "b", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]}
+            ]
+        }))
+        .expect("serialize");
+        let req_v2 = format!(
+            "POST /v2/models/add_vec/versions/2/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (st, body) = send_raw_http(addr, req_v2.as_bytes());
+        assert_eq!(st, 200);
+        assert_eq!(body["model_name"], "add_vec");
+        assert_eq!(body["model_version"], "2");
+        assert_eq!(body["id"], "ver-2");
+        assert_eq!(body["outputs"][0]["data"], json!([11.0, 22.0, 33.0, 44.0]));
+
+        // Unversioned inference preserves default first version ("1")
+        let req_unversioned = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (st, body) = send_raw_http(addr, req_unversioned.as_bytes());
+        assert_eq!(st, 200);
+        assert_eq!(body["model_version"], "1");
+
+        // Unknown version -> 404 naming the missing version
+        for path in [
+            "/v2/models/add_vec/versions/999",
+            "/v2/models/add_vec/versions/999/ready",
+        ] {
+            let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let (st, body) = send_raw_http(addr, req.as_bytes());
+            assert_eq!(st, 404, "expected 404 for {path}");
+            let msg = body["error"].as_str().expect("error string");
+            assert!(
+                msg.contains("999") && msg.contains("version"),
+                "expected version-specific 404 for {path}, got: {msg}"
+            );
+        }
+        let req_bad_ver_infer = format!(
+            "POST /v2/models/add_vec/versions/999/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (st, body) = send_raw_http(addr, req_bad_ver_infer.as_bytes());
+        assert_eq!(st, 404);
+        let msg = body["error"].as_str().expect("error string");
+        assert!(msg.contains("999") && msg.contains("version"));
+
+        // Unknown model on versioned route -> 404 naming the missing model
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/unknown/versions/1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 404);
+        let msg = body["error"].as_str().expect("error string");
+        assert!(msg.contains("unknown") && msg.contains("model"));
+
+        // Malformed model routes -> 404
+        for bad_path in [
+            "/v2/models/",
+            "/v2/models/add_vec/versions/",
+            "/v2/models/add_vec/versions/1/extra",
+        ] {
+            let req = format!("GET {bad_path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let (st, _) = send_raw_http(addr, req.as_bytes());
+            assert_eq!(st, 404, "expected 404 for malformed path {bad_path}");
+        }
+
+        // 405 Method Not Allowed with Allow: GET on GET-only routes
+        for get_path in [
+            "/health",
+            "/v2",
+            "/v2/health/live",
+            "/v2/health/ready",
+            "/v2/models/add_vec",
+            "/v2/models/add_vec/ready",
+            "/v2/models/add_vec/versions/1",
+            "/v2/models/add_vec/versions/1/ready",
+        ] {
+            let req =
+                format!("POST {get_path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+            let (st, head, body) = send_raw_http_with_headers(addr, req.as_bytes());
+            assert_eq!(st, 405, "expected 405 for POST {get_path}");
+            assert_eq!(
+                header_value(&head, "Allow"),
+                Some("GET"),
+                "expected Allow: GET on {get_path}, got headers:\n{head}"
+            );
+            assert!(body["error"].as_str().is_some());
+        }
+
+        // 405 Method Not Allowed with Allow: POST on POST-only routes
+        for post_path in [
+            "/v2/models/add_vec/infer",
+            "/v2/models/add_vec/versions/1/infer",
+        ] {
+            let req = format!("GET {post_path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let (st, head, body) = send_raw_http_with_headers(addr, req.as_bytes());
+            assert_eq!(st, 405, "expected 405 for GET {post_path}");
+            assert_eq!(
+                header_value(&head, "Allow"),
+                Some("POST"),
+                "expected Allow: POST on {post_path}, got headers:\n{head}"
+            );
+            assert!(body["error"].as_str().is_some());
+        }
+
+        // Frameless POST (no Content-Length or Transfer-Encoding) -> 411 Length Required
+        for post_path in [
+            "/v2/models/add_vec/infer",
+            "/v2/models/add_vec/versions/1/infer",
+        ] {
+            let req = format!("POST {post_path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let (st, body) = send_raw_http(addr, req.as_bytes());
+            assert_eq!(st, 411, "expected 411 for frameless POST {post_path}");
+            assert!(
+                body["error"].as_str().is_some(),
+                "expected JSON error field for 411 on {post_path}"
+            );
+        }
 
         shutdown.store(true, Ordering::Release);
         handle

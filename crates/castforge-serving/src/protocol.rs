@@ -11,6 +11,17 @@ pub const KSERVE_DATATYPE_FP32: &str = "FP32";
 /// Platform identifier advertised in KServe v2 model metadata responses.
 pub const CASTFORGE_PLATFORM: &str = "castforge";
 
+/// KServe v2 server metadata response (`GET /v2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerMetadataResponse {
+    /// Inference server name (e.g. `"castforge"`).
+    pub name: String,
+    /// Inference server version string.
+    pub version: String,
+    /// Supported KServe v2 protocol extensions.
+    pub extensions: Vec<String>,
+}
+
 /// KServe v2 liveness probe payload (`GET /v2/health/live`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthLiveResponse {
@@ -469,5 +480,26 @@ mod tests {
         .expect("parse");
         let err = validate_and_extract_f32_inputs(&bad_out, &meta).expect_err("unknown output");
         assert!(err.to_string().contains("unknown output tensor"));
+    }
+
+    #[test]
+    fn test_server_metadata_response_serialization() {
+        let meta = ServerMetadataResponse {
+            name: CASTFORGE_PLATFORM.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            extensions: Vec::new(),
+        };
+        let encoded = serde_json::to_value(&meta).expect("serialize server metadata");
+        assert_eq!(
+            encoded,
+            json!({
+                "name": "castforge",
+                "version": env!("CARGO_PKG_VERSION"),
+                "extensions": []
+            })
+        );
+        let decoded: ServerMetadataResponse =
+            serde_json::from_value(encoded).expect("deserialize server metadata");
+        assert_eq!(decoded, meta);
     }
 }
