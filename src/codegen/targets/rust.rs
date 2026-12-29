@@ -198,7 +198,7 @@ fn emit_rust_simd_mkn_inner(
         writeln!(out, "{indent}        let c_row = ap.add({c_idx});")?;
         writeln!(
             out,
-            "{indent}        let b_row = ap.add({b_idx}) as *const f32;"
+            "{indent}        let b_row = ap.add({b_idx}).cast_const();"
         )?;
     } else {
         match simd.c_off {
@@ -2402,4 +2402,46 @@ fn emit_rust_hlo_op(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::codegen::{CodegenTarget, SimdIsa, TargetConfig, generate_code_with_config};
+    use crate::ir::parse_mlir;
+
+    #[test]
+    fn test_simd_matmul_arena_emits_cast_const() {
+        let mlir = r#"
+module @simd_matmul_arena {
+  func.func @forward(
+    %a: tensor<13x17xf32>,
+    %b: tensor<17x19xf32>,
+    %bias: tensor<13x19xf32>
+  ) -> tensor<13x19xf32> {
+    %a1 = stablehlo.add %a, %a : tensor<13x17xf32>
+    %b1 = stablehlo.add %b, %b : tensor<17x19xf32>
+    %mm = stablehlo.dot_general %a1, %b1, contracting_dims = [1] x [0]
+      : (tensor<13x17xf32>, tensor<17x19xf32>) -> tensor<13x19xf32>
+    %out = stablehlo.add %mm, %bias : tensor<13x19xf32>
+    func.return %out : tensor<13x19xf32>
+  }
+}
+"#;
+        let module = parse_mlir(mlir).expect("parse simd_matmul_arena");
+        for cfg in [
+            TargetConfig::cpu_tiled(8).with_simd_isa(SimdIsa::Avx2),
+            TargetConfig::default().with_simd_isa(SimdIsa::Avx2),
+        ] {
+            let rust_code = generate_code_with_config(&module, CodegenTarget::Rust, &cfg)
+                .expect("rust codegen");
+            assert!(
+                rust_code.contains(".cast_const()"),
+                "expected .cast_const() in emitted Rust SIMD matmul code:\n{rust_code}"
+            );
+            assert!(
+                !rust_code.contains("as *const f32"),
+                "unexpected legacy `as *const f32` cast in emitted Rust code:\n{rust_code}"
+            );
+        }
+    }
 }

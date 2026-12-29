@@ -78,19 +78,21 @@ fn take_c_err(ptr: *mut std::ffi::c_char) -> String {
 }
 
 fn run_session_f32_pair(session: *const CastForgeSession, a: &[f32], b: &[f32]) -> Vec<f32> {
+    let mut bytes_a: Vec<u8> = a.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let mut bytes_b: Vec<u8> = b.iter().flat_map(|v| v.to_ne_bytes()).collect();
     let mut shape_a = [a.len() as i64];
     let mut shape_b = [b.len() as i64];
     let inputs = [
         CastForgeTensor {
-            data: a.as_ptr() as *mut u8,
-            byte_len: size_of_val(a),
+            data: bytes_a.as_mut_ptr(),
+            byte_len: bytes_a.len(),
             shape: shape_a.as_mut_ptr(),
             rank: 1,
             dtype: CastForgeDType::F32 as i32,
         },
         CastForgeTensor {
-            data: b.as_ptr() as *mut u8,
-            byte_len: size_of_val(b),
+            data: bytes_b.as_mut_ptr(),
+            byte_len: bytes_b.len(),
             shape: shape_b.as_mut_ptr(),
             rank: 1,
             dtype: CastForgeDType::F32 as i32,

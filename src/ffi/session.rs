@@ -1283,7 +1283,7 @@ unsafe fn session_run_inner(
     let out_arr_ptr = if out_count == 0 {
         std::ptr::null_mut()
     } else {
-        Box::into_raw(owned_outputs.into_boxed_slice()) as *mut CastForgeTensor
+        Box::into_raw(owned_outputs.into_boxed_slice()).cast::<CastForgeTensor>()
     };
     unsafe {
         *out_outputs = out_arr_ptr;
@@ -1675,13 +1675,13 @@ fn build_owned_tensor(data: Vec<u8>, shape: &[i64], dtype: CastForgeDType) -> Ca
     let data_ptr = if byte_len == 0 {
         std::ptr::null_mut()
     } else {
-        Box::into_raw(data.into_boxed_slice()) as *mut u8
+        Box::into_raw(data.into_boxed_slice()).cast::<u8>()
     };
     let rank = shape.len();
     let shape_ptr = if rank == 0 {
         std::ptr::null_mut()
     } else {
-        Box::into_raw(shape.to_vec().into_boxed_slice()) as *mut i64
+        Box::into_raw(shape.to_vec().into_boxed_slice()).cast::<i64>()
     };
     CastForgeTensor {
         data: data_ptr,
