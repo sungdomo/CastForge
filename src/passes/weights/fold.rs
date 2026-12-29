@@ -737,12 +737,9 @@ fn try_pack_weight_at_op(
             if w_vals.len() != expected_len {
                 return 0;
             }
-            let mut packed_vals = vec![0.0_f32; expected_len];
-            for row_k in 0..k {
-                for col_n in 0..n {
-                    packed_vals[col_n * k + row_k] = w_vals[row_k * n + col_n];
-                }
-            }
+            let mut packed_vals = Vec::with_capacity(expected_len);
+            packed_vals.resize(expected_len, 0.0_f32);
+            crate::passes::fuse::gemm::transpose_f32_blocked_into(&w_vals, k, n, &mut packed_vals);
             let old_attr = w_attr.clone();
             (packed_vals, old_attr)
         };

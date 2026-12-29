@@ -16,12 +16,14 @@ use smallvec::SmallVec;
 /// Unified Single-Traversal GEMM Fusion Pass (`fuse-gemm`).
 pub struct FuseGemmPass {
     pub kind: String,
+    pub pack_horizontal_weights: bool,
 }
 
 impl Default for FuseGemmPass {
     fn default() -> Self {
         Self {
             kind: "all".to_string(),
+            pack_horizontal_weights: false,
         }
     }
 }
@@ -46,7 +48,27 @@ impl Pass for FuseGemmPass {
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let k = self.kind.to_ascii_lowercase();
         match k.as_str() {
-            "horizontal" => Ok(FuseHorizontalDotPass.run(module)?.with_name(self.name())),
+            "horizontal" => {
+                let (created, modified, mut removed) = fuse_gemm_single_traversal(
+                    module,
+                    GemmFusionOptions {
+                        do_horiz: true,
+                        pack_horiz: self.pack_horizontal_weights,
+                        ..GemmFusionOptions::default()
+                    },
+                );
+                if created > 0 || modified > 0 {
+                    let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
+                    removed += dce_res.ops_removed;
+                }
+                Ok(PassResult {
+                    pass_name: self.name().to_string(),
+                    changed: created > 0 || modified > 0,
+                    ops_removed: removed,
+                    ops_modified: modified,
+                    ops_created: created,
+                })
+            }
             "dequant" => Ok(FuseDequantMatmulPass.run(module)?.with_name(self.name())),
             "epilogue" => Ok(FuseMatmulEpiloguePass.run(module)?.with_name(self.name())),
             _ => {
@@ -56,6 +78,7 @@ impl Pass for FuseGemmPass {
                         do_horiz: true,
                         do_deq: true,
                         do_epi: true,
+                        pack_horiz: self.pack_horizontal_weights,
                     },
                 );
                 if created > 0 || modified > 0 || removed > 0 {
@@ -190,6 +213,7 @@ pub(crate) struct GemmFusionOptions {
     pub do_horiz: bool,
     pub do_deq: bool,
     pub do_epi: bool,
+    pub pack_horiz: bool,
 }
 
 /// Executes horizontal dot collection, quantized dequant+GEMM fusion, and top-down GEMM epilogue
@@ -251,6 +275,7 @@ pub(crate) fn fuse_gemm_single_traversal(
         // Apply horizontal concat first so parallel projections sharing an LHS are fused
         // before epilogue fusion can consume one of the individual dot_general ops.
         if opts.do_horiz {
+            let mut pending_moves: Vec<(OpId, [OpId; 2])> = Vec::new();
             for ((lhs_val, m, k), cands) in groups {
                 let live_cands: Vec<DotCandidate> = cands
                     .into_iter()
@@ -264,11 +289,20 @@ pub(crate) fn fuse_gemm_single_traversal(
                 if live_cands.len() < 2 {
                     continue;
                 }
-                let (hc, hm) =
-                    emit_horizontal_dot_group(module, block_id, lhs_val, m, k, &live_cands);
+                let (hc, hm) = emit_horizontal_dot_group(
+                    module,
+                    block_id,
+                    lhs_val,
+                    m,
+                    k,
+                    &live_cands,
+                    opts.pack_horiz,
+                    &mut pending_moves,
+                );
                 created += hc;
                 modified += hm;
             }
+            apply_batched_moves_before(module, block_id, &pending_moves);
         }
 
         // Apply top-down GEMM epilogue fusion on the collected candidate ops.
@@ -369,6 +403,80 @@ pub(crate) fn try_collect_horizontal_candidate(
     ))
 }
 
+const TRANSPOSE_BLOCK_SIZE: usize = 32;
+
+/// Transposes a row-major `[rows, cols]` matrix in `src` into a row-major `[cols, rows]` matrix
+/// in `dst` using cache-blocked tiling.
+pub(crate) fn transpose_f32_blocked_into(src: &[f32], rows: usize, cols: usize, dst: &mut [f32]) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    let Some(expected) = rows.checked_mul(cols) else {
+        return;
+    };
+    if src.len() < expected || dst.len() < expected {
+        return;
+    }
+    if rows == 1 || cols == 1 {
+        dst[..expected].copy_from_slice(&src[..expected]);
+        return;
+    }
+    for r0 in (0..rows).step_by(TRANSPOSE_BLOCK_SIZE) {
+        let r_end = (r0 + TRANSPOSE_BLOCK_SIZE).min(rows);
+        for c0 in (0..cols).step_by(TRANSPOSE_BLOCK_SIZE) {
+            let c_end = (c0 + TRANSPOSE_BLOCK_SIZE).min(cols);
+            for c in c0..c_end {
+                let dst_row = &mut dst[c * rows + r0..c * rows + r_end];
+                for (dr, r) in (r0..r_end).enumerate() {
+                    dst_row[dr] = src[r * cols + c];
+                }
+            }
+        }
+    }
+}
+
+/// Applies batched `(anchor_op, [w_op, dot_op])` placements in a single O(N) pass over `block_id`.
+pub(crate) fn apply_batched_moves_before(
+    module: &mut Module,
+    block_id: BlockId,
+    moves: &[(OpId, [OpId; 2])],
+) {
+    if moves.is_empty() {
+        return;
+    }
+    let Some(blk) = module.blocks.get(block_id) else {
+        return;
+    };
+    let mut moved_set = std::collections::HashSet::with_capacity(moves.len() * 2);
+    let mut before_map: std::collections::HashMap<OpId, SmallVec<[OpId; 2]>> =
+        std::collections::HashMap::with_capacity(moves.len());
+    for &(anchor, pair) in moves {
+        let entry = before_map.entry(anchor).or_default();
+        for op_id in pair {
+            if op_id != anchor && moved_set.insert(op_id) {
+                entry.push(op_id);
+            }
+        }
+    }
+    let mut new_ops = Vec::with_capacity(blk.ops.len());
+    for &op_id in &blk.ops {
+        if moved_set.contains(&op_id) {
+            continue;
+        }
+        if let Some(prefix) = before_map.remove(&op_id) {
+            new_ops.extend(prefix);
+        }
+        new_ops.push(op_id);
+    }
+    for &(anchor, _) in moves {
+        if let Some(prefix) = before_map.remove(&anchor) {
+            new_ops.extend(prefix);
+        }
+    }
+    module.set_block_ops(block_id, new_ops);
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_horizontal_dot_group(
     module: &mut Module,
     block_id: BlockId,
@@ -376,6 +484,8 @@ pub(crate) fn emit_horizontal_dot_group(
     m: usize,
     k: usize,
     cands: &[DotCandidate],
+    pack_weights: bool,
+    pending_moves: &mut Vec<(OpId, [OpId; 2])>,
 ) -> (usize, usize) {
     let est_total_n = cands
         .iter()
@@ -433,26 +543,45 @@ pub(crate) fn emit_horizontal_dot_group(
         {
             return (0, 0);
         }
-        let mut fused_w = vec![0.0f32; fused_elems];
-        for row in 0..k {
+        let fused_w = if pack_weights {
+            let mut buf = Vec::with_capacity(fused_elems);
+            buf.resize(fused_elems, 0.0_f32);
             let mut col_off = 0usize;
             for (idx, w_vals) in &resolved {
                 let n_cols = cands[*idx].n_cols;
-                let src_start = row * n_cols;
-                let dst_start = row * total_n + col_off;
-                fused_w[dst_start..dst_start + n_cols]
-                    .copy_from_slice(&w_vals[src_start..src_start + n_cols]);
+                let dst_start = col_off * k;
+                let dst_end = dst_start + n_cols * k;
+                transpose_f32_blocked_into(w_vals, k, n_cols, &mut buf[dst_start..dst_end]);
                 col_off += n_cols;
             }
-        }
+            buf
+        } else {
+            let mut buf = Vec::with_capacity(fused_elems);
+            for row in 0..k {
+                for (idx, w_vals) in &resolved {
+                    let n_cols = cands[*idx].n_cols;
+                    let src_start = row * n_cols;
+                    buf.extend_from_slice(&w_vals[src_start..src_start + n_cols]);
+                }
+            }
+            buf
+        };
         let indices: Vec<usize> = resolved.into_iter().map(|(i, _)| i).collect();
         (indices, fused_w, total_n, any_ref)
     };
 
-    let w_fused_ty = TensorType {
-        shape: vec![Dim::Static(k as i64), Dim::Static(total_n as i64)],
-        dtype: DType::F32,
-        encoding: None,
+    let w_fused_ty = if pack_weights {
+        TensorType {
+            shape: vec![Dim::Static(total_n as i64), Dim::Static(k as i64)],
+            dtype: DType::F32,
+            encoding: None,
+        }
+    } else {
+        TensorType {
+            shape: vec![Dim::Static(k as i64), Dim::Static(total_n as i64)],
+            dtype: DType::F32,
+            encoding: None,
+        }
     };
     let dot_fused_ty = TensorType {
         shape: vec![Dim::Static(m as i64), Dim::Static(total_n as i64)],
@@ -485,6 +614,17 @@ pub(crate) fn emit_horizontal_dot_group(
         "castforge.horizontal_fused_count".to_string(),
         Attribute::Int(resolved_indices.len() as i64),
     );
+    if pack_weights {
+        dot_attrs.insert(
+            "lhs_contracting_dimensions".to_string(),
+            Attribute::DenseIntArray(vec![1]),
+        );
+        dot_attrs.insert(
+            "rhs_contracting_dimensions".to_string(),
+            Attribute::DenseIntArray(vec![1]),
+        );
+        dot_attrs.insert("packed_rhs".to_string(), Attribute::Bool(true));
+    }
 
     let w_fused_op = module.add_operation(
         block_id,
@@ -510,7 +650,7 @@ pub(crate) fn emit_horizontal_dot_group(
     );
     let dot_fused_val = module.ops[dot_fused_op].results[0];
 
-    module.move_ops_before(block_id, &[w_fused_op, dot_fused_op], first_dot_id);
+    pending_moves.push((first_dot_id, [w_fused_op, dot_fused_op]));
 
     let mut col_off = 0i64;
     let mut modified = 0usize;

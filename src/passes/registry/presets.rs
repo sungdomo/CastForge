@@ -61,6 +61,91 @@ impl Pass for OptO1Pass {
 /// `fuse-gemm`, `fuse-elementwise`), and post-fusion cleanup.
 pub struct OptO2Pass;
 
+impl OptO2Pass {
+    pub(crate) fn run_with_options(
+        &mut self,
+        module: &mut Module,
+        pack_horizontal_weights: bool,
+    ) -> Result<PassResult> {
+        let steps = [
+            OptO1Pass.run(module)?,
+            MergeWeightsPass {
+                method: "lora".to_string(),
+                alpha: 1.0,
+                ..Default::default()
+            }
+            .run(module)?,
+            FoldWeightsPass {
+                mode: "batchnorm".to_string(),
+                ..Default::default()
+            }
+            .run(module)?,
+            FuseNormPass::default().run(module)?,
+            FuseAttentionPass {
+                kind: "rope".to_string(),
+                ..Default::default()
+            }
+            .run(module)?,
+            FuseActivationsPass {
+                kind: "gated_mlp".to_string(),
+                pack_horizontal_weights,
+                ..Default::default()
+            }
+            .run(module)?,
+            FuseAttentionPass {
+                kind: "sdpa".to_string(),
+                ..Default::default()
+            }
+            .run(module)?,
+            FuseGemmPass {
+                pack_horizontal_weights,
+                ..Default::default()
+            }
+            .run(module)?,
+            FuseAddMaxPass.run(module)?,
+            CanonicalizePass::default().run(module)?,
+        ];
+        Ok(PassResult::aggregate(self.name(), &steps))
+    }
+
+    pub(crate) fn expand_for_trace_with_options(
+        pack_horizontal_weights: bool,
+    ) -> Vec<Box<dyn Pass>> {
+        vec![
+            Box::new(OptO1Pass),
+            Box::new(MergeWeightsPass {
+                method: "lora".to_string(),
+                alpha: 1.0,
+                ..Default::default()
+            }),
+            Box::new(FoldWeightsPass {
+                mode: "batchnorm".to_string(),
+                ..Default::default()
+            }),
+            Box::new(FuseNormPass::default()),
+            Box::new(FuseAttentionPass {
+                kind: "rope".to_string(),
+                ..Default::default()
+            }),
+            Box::new(FuseActivationsPass {
+                kind: "gated_mlp".to_string(),
+                pack_horizontal_weights,
+                ..Default::default()
+            }),
+            Box::new(FuseAttentionPass {
+                kind: "sdpa".to_string(),
+                ..Default::default()
+            }),
+            Box::new(FuseGemmPass {
+                pack_horizontal_weights,
+                ..Default::default()
+            }),
+            Box::new(FuseAddMaxPass),
+            Box::new(CanonicalizePass::default()),
+        ]
+    }
+}
+
 impl Pass for OptO2Pass {
     fn name(&self) -> &'static str {
         "O2"
@@ -88,71 +173,11 @@ impl Pass for OptO2Pass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let steps = [
-            OptO1Pass.run(module)?,
-            MergeWeightsPass {
-                method: "lora".to_string(),
-                alpha: 1.0,
-                ..Default::default()
-            }
-            .run(module)?,
-            FoldWeightsPass {
-                mode: "batchnorm".to_string(),
-                ..Default::default()
-            }
-            .run(module)?,
-            FuseNormPass::default().run(module)?,
-            FuseAttentionPass {
-                kind: "rope".to_string(),
-                ..Default::default()
-            }
-            .run(module)?,
-            FuseActivationsPass {
-                kind: "gated_mlp".to_string(),
-                ..Default::default()
-            }
-            .run(module)?,
-            FuseAttentionPass {
-                kind: "sdpa".to_string(),
-                ..Default::default()
-            }
-            .run(module)?,
-            FuseGemmPass::default().run(module)?,
-            FuseAddMaxPass.run(module)?,
-            CanonicalizePass::default().run(module)?,
-        ];
-        Ok(PassResult::aggregate(self.name(), &steps))
+        self.run_with_options(module, false)
     }
 
     fn expand_for_trace(&self) -> Option<Vec<Box<dyn Pass>>> {
-        Some(vec![
-            Box::new(OptO1Pass),
-            Box::new(MergeWeightsPass {
-                method: "lora".to_string(),
-                alpha: 1.0,
-                ..Default::default()
-            }),
-            Box::new(FoldWeightsPass {
-                mode: "batchnorm".to_string(),
-                ..Default::default()
-            }),
-            Box::new(FuseNormPass::default()),
-            Box::new(FuseAttentionPass {
-                kind: "rope".to_string(),
-                ..Default::default()
-            }),
-            Box::new(FuseActivationsPass {
-                kind: "gated_mlp".to_string(),
-                ..Default::default()
-            }),
-            Box::new(FuseAttentionPass {
-                kind: "sdpa".to_string(),
-                ..Default::default()
-            }),
-            Box::new(FuseGemmPass::default()),
-            Box::new(FuseAddMaxPass),
-            Box::new(CanonicalizePass::default()),
-        ])
+        Some(Self::expand_for_trace_with_options(false))
     }
 }
 
@@ -208,7 +233,7 @@ impl Pass for OptO3Pass {
         };
         let steps = vec![
             spec_pass.run(module)?,
-            OptO2Pass.run(module)?,
+            OptO2Pass.run_with_options(module, true)?,
             FuseActivationsPass {
                 kind: "moe".to_string(),
                 ..Default::default()
@@ -242,15 +267,15 @@ impl Pass for OptO3Pass {
     }
 
     fn expand_for_trace(&self) -> Option<Vec<Box<dyn Pass>>> {
-        Some(vec![
-            Box::new(SpecializeShapesPass {
-                default_dim: self.default_dim,
-                bindings: self.bindings.clone(),
-                batch: None,
-                buckets: None,
-                token_prune_ratio: None,
-            }),
-            Box::new(OptO2Pass),
+        let mut children: Vec<Box<dyn Pass>> = vec![Box::new(SpecializeShapesPass {
+            default_dim: self.default_dim,
+            bindings: self.bindings.clone(),
+            batch: None,
+            buckets: None,
+            token_prune_ratio: None,
+        })];
+        children.extend(OptO2Pass::expand_for_trace_with_options(true));
+        children.extend::<[Box<dyn Pass>; 6]>([
             Box::new(FuseActivationsPass {
                 kind: "moe".to_string(),
                 ..Default::default()
@@ -274,7 +299,8 @@ impl Pass for OptO3Pass {
                 ..Default::default()
             }),
             Box::new(TopologicalSortPass::default()),
-        ])
+        ]);
+        Some(children)
     }
 }
 
