@@ -19,7 +19,7 @@ You can also run the shared check script manually at any time:
 
 ```sh
 ./scripts/check.sh --fast      # root + fuzz fmt, 100-col limit, zero .unwrap(), mod.rs,
-                               # SHA pin, sh -n, and optional ruff
+                               # SHA pin, sh -n, version consistency, and optional ruff
 ./scripts/check.sh --full      # all --fast + tests, Clippy, Rustdoc, fuzz Clippy, HTML/JS trace,
                                # C99/FFI/Python SDK, and optional node, deny, pkg-config,
                                # mypy, shellcheck/actionlint, naga
@@ -124,6 +124,11 @@ Every pull request is validated against strict repository checks:
     runs in `--full` when installed, warns if missing unless `--strict` is set, and skipped via
     `--skip-workflow-shell`). Install on Debian/Ubuntu with `sudo apt-get install -y shellcheck`
     and `go install github.com/rhysd/actionlint/cmd/actionlint@latest`.
+18. **Workspace & Python Version Consistency**: `./scripts/verify-release-version.sh "v<version>"`
+    must pass so root `Cargo.toml` (`[workspace.package].version`), all workspace member crates,
+    internal workspace dependency pins, and `bindings/python/pyproject.toml` (`[project].version`)
+    stay aligned (requires Python 3.11+ stdlib `tomllib`; runs unconditionally in `--fast`,
+    `--full`, Git hooks, and CI's `static-checks` job, even when `--skip-python` is passed).
 
 CI also runs a separate `coverage` job (not part of `scripts/check.sh`). Because it runs with
 `--all-features` (enabling `gpu-wgpu`), it also requires a Vulkan adapter or Mesa Lavapipe on
