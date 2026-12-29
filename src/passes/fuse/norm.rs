@@ -1,8 +1,8 @@
 //! Unified Normalization Fusion (`fuse-norm`): Residual+RMSNorm, RMSNorm, and LayerNorm.
 
 use super::layernorm_softmax::*;
-use crate::ir::{Attribute, BlockId, Module, OpName, ValueDef, ValueId};
-use crate::passes::{DeadCodeEliminationPass, FoldConstantsPass, Pass, PassResult};
+use crate::ir::{Attribute, BlockId, Module, OpName, Operation, ValueDef, ValueId};
+use crate::passes::{FoldConstantsPass, Pass, PassResult};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -69,18 +69,16 @@ impl Pass for FuseNormPass {
                         ..NormFusionOptions::default()
                     },
                 );
-                let mut removed = 0usize;
-                if created > 0 || modified > 0 {
-                    let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-                    removed += dce_res.ops_removed;
-                }
-                Ok(PassResult {
-                    pass_name: self.name().to_string(),
-                    changed: created > 0 || modified > 0,
-                    ops_removed: removed,
-                    ops_modified: modified,
-                    ops_created: created,
-                })
+                let changed = created > 0 || modified > 0;
+                super::finalize_fusion_pass(
+                    module,
+                    self.name(),
+                    created,
+                    modified,
+                    0,
+                    changed,
+                    changed,
+                )
             }
         }
     }
@@ -154,24 +152,9 @@ pub(super) fn fuse_norm_single_traversal(
                             .and_then(|a| a.as_str())
                             .is_some_and(|n| n.contains("log_softmax") || n.contains("matmul"))
                         && let Some(op_mut) = module.ops.get_mut(op_id)
+                        && stamp_linear_cross_entropy_attrs(op_mut, opts.ce_chunk_size)
                     {
-                        let chunk_val = opts.ce_chunk_size.max(64);
-                        let mut ch = false;
-                        ch |= op_mut.attributes.insert(
-                            "castforge.fused_linear_cross_entropy".to_string(),
-                            Attribute::Bool(true),
-                        ) != Some(Attribute::Bool(true));
-                        ch |= op_mut.attributes.insert(
-                            "castforge.ce_chunk_size".to_string(),
-                            Attribute::Int(chunk_val),
-                        ) != Some(Attribute::Int(chunk_val));
-                        ch |= op_mut.attributes.insert(
-                            "castforge.materialize_logits".to_string(),
-                            Attribute::Bool(false),
-                        ) != Some(Attribute::Bool(false));
-                        if ch {
-                            modified += 1;
-                        }
+                        modified += 1;
                     }
                 }
                 "multiply" => {
@@ -317,24 +300,9 @@ pub(super) fn fuse_norm_single_traversal(
                 "dot_general" => {
                     if opts.do_ce
                         && let Some(op_mut) = module.ops.get_mut(op_id)
+                        && stamp_linear_cross_entropy_attrs(op_mut, opts.ce_chunk_size)
                     {
-                        let chunk_val = opts.ce_chunk_size.max(64);
-                        let mut ch = false;
-                        ch |= op_mut.attributes.insert(
-                            "castforge.fused_linear_cross_entropy".to_string(),
-                            Attribute::Bool(true),
-                        ) != Some(Attribute::Bool(true));
-                        ch |= op_mut.attributes.insert(
-                            "castforge.ce_chunk_size".to_string(),
-                            Attribute::Int(chunk_val),
-                        ) != Some(Attribute::Int(chunk_val));
-                        ch |= op_mut.attributes.insert(
-                            "castforge.materialize_logits".to_string(),
-                            Attribute::Bool(false),
-                        ) != Some(Attribute::Bool(false));
-                        if ch {
-                            modified += 1;
-                        }
+                        modified += 1;
                     }
                 }
                 _ => {}
@@ -343,6 +311,24 @@ pub(super) fn fuse_norm_single_traversal(
     }
 
     (created, modified)
+}
+
+fn stamp_linear_cross_entropy_attrs(op_mut: &mut Operation, ce_chunk_size: i64) -> bool {
+    let chunk_val = ce_chunk_size.max(64);
+    let mut changed = false;
+    changed |= op_mut.attributes.insert(
+        "castforge.fused_linear_cross_entropy".to_string(),
+        Attribute::Bool(true),
+    ) != Some(Attribute::Bool(true));
+    changed |= op_mut.attributes.insert(
+        "castforge.ce_chunk_size".to_string(),
+        Attribute::Int(chunk_val),
+    ) != Some(Attribute::Int(chunk_val));
+    changed |= op_mut.attributes.insert(
+        "castforge.materialize_logits".to_string(),
+        Attribute::Bool(false),
+    ) != Some(Attribute::Bool(false));
+    changed
 }
 
 fn try_upgrade_unscaled_rmsnorm(
@@ -519,18 +505,8 @@ impl Pass for FuseResidualNormPass {
                 ..NormFusionOptions::default()
             },
         );
-        let mut removed = 0usize;
-        if created > 0 || modified > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0 || modified > 0,
-            ops_removed: removed,
-            ops_modified: modified,
-            ops_created: created,
-        })
+        let changed = created > 0 || modified > 0;
+        super::finalize_fusion_pass(module, self.name(), created, modified, 0, changed, changed)
     }
 }
 
@@ -554,18 +530,8 @@ impl Pass for FuseRmsNormPass {
                 ..NormFusionOptions::default()
             },
         );
-        let mut removed = 0usize;
-        if created > 0 || modified > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0 || modified > 0,
-            ops_removed: removed,
-            ops_modified: modified,
-            ops_created: created,
-        })
+        let changed = created > 0 || modified > 0;
+        super::finalize_fusion_pass(module, self.name(), created, modified, 0, changed, changed)
     }
 }
 

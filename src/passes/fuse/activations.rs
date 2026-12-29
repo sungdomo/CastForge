@@ -6,7 +6,7 @@ use super::gemm::{
     try_collect_horizontal_candidate,
 };
 use crate::ir::{Attribute, BlockId, Module, OpId, OpName, ValueDef, ValueId};
-use crate::passes::{DeadCodeEliminationPass, FoldConstantsPass, Pass, PassResult};
+use crate::passes::{FoldConstantsPass, Pass, PassResult};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -258,25 +258,22 @@ impl Pass for FuseSwiGluPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, _, mut removed) = fuse_elementwise_and_activations_single_traversal(
+        let (created, _, removed) = fuse_elementwise_and_activations_single_traversal(
             module,
             ElementwiseFusionOptions {
                 do_swiglu: true,
                 ..Default::default()
             },
         );
-        if created > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0,
-            ops_removed: removed,
-            ops_modified: 0,
-            ops_created: created,
-        })
+        super::finalize_fusion_pass(
+            module,
+            self.name(),
+            created,
+            0,
+            removed,
+            created > 0,
+            created > 0,
+        )
     }
 }
 
@@ -398,24 +395,22 @@ impl Pass for FuseGeluPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, _, mut removed) = fuse_elementwise_and_activations_single_traversal(
+        let (created, _, removed) = fuse_elementwise_and_activations_single_traversal(
             module,
             ElementwiseFusionOptions {
                 do_gelu: true,
                 ..Default::default()
             },
         );
-        if created > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0,
-            ops_removed: removed,
-            ops_modified: 0,
-            ops_created: created,
-        })
+        super::finalize_fusion_pass(
+            module,
+            self.name(),
+            created,
+            0,
+            removed,
+            created > 0,
+            created > 0,
+        )
     }
 }
 
@@ -630,7 +625,7 @@ impl Pass for FuseGatedMlpPass {
 }
 
 fn run_gated_mlp(module: &mut Module, pack_horiz: bool) -> Result<PassResult> {
-    let (created, modified, mut removed) = fuse_elementwise_and_activations_single_traversal(
+    let (created, modified, removed) = fuse_elementwise_and_activations_single_traversal(
         module,
         ElementwiseFusionOptions {
             do_mlp: true,
@@ -640,18 +635,16 @@ fn run_gated_mlp(module: &mut Module, pack_horiz: bool) -> Result<PassResult> {
             ..Default::default()
         },
     );
-    if created > 0 || modified > 0 {
-        let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-        removed += dce_res.ops_removed;
-    }
-
-    Ok(PassResult {
-        pass_name: "fuse-gated-mlp".to_string(),
-        changed: created > 0 || modified > 0,
-        ops_removed: removed,
-        ops_modified: modified,
-        ops_created: created,
-    })
+    let changed = created > 0 || modified > 0;
+    super::finalize_fusion_pass(
+        module,
+        "fuse-gated-mlp",
+        created,
+        modified,
+        removed,
+        changed,
+        changed,
+    )
 }
 
 fn try_fuse_gated_mlp_at_op(module: &mut Module, op_id: OpId) -> bool {
@@ -766,7 +759,7 @@ impl Pass for FuseMoePass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, modified, mut removed) = fuse_elementwise_and_activations_single_traversal(
+        let (created, modified, removed) = fuse_elementwise_and_activations_single_traversal(
             module,
             ElementwiseFusionOptions {
                 do_moe: true,
@@ -776,18 +769,15 @@ impl Pass for FuseMoePass {
                 ..Default::default()
             },
         );
-        if created > 0 {
-            let dce = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce.ops_removed;
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0,
-            ops_removed: removed,
-            ops_modified: modified,
-            ops_created: created,
-        })
+        super::finalize_fusion_pass(
+            module,
+            self.name(),
+            created,
+            modified,
+            removed,
+            created > 0,
+            created > 0,
+        )
     }
 }
 

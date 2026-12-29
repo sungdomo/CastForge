@@ -9,10 +9,13 @@ pub mod elem_flatten;
 pub mod elementwise;
 pub mod epilogue;
 pub mod gemm;
+mod helpers;
 pub mod kv_serving;
 pub mod layernorm_softmax;
 pub mod loops;
 pub mod norm;
+
+use helpers::finalize_fusion_pass;
 
 pub use activations::{
     FuseActivationsPass, FuseGatedMlpPass, FuseGeluPass, FuseMoePass, FuseSwiGluPass,
