@@ -72,8 +72,6 @@ struct DialectEntry {
 struct OpNameEntry {
     dialect: String,
     name: String,
-    #[allow(dead_code)]
-    is_registered: bool,
 }
 
 struct DialectResourceEntry<'a> {
@@ -585,17 +583,16 @@ impl<'a> MlirBytecodeReader<'a> {
                 })?;
             for _ in 0..num_ops {
                 let op_off = cur.abs_offset();
-                let (name_idx, is_registered) = if self.version >= 6 {
-                    let raw = cur.read_varint("op name and registered flag")?;
-                    (raw >> 1, (raw & 1) != 0)
+                let name_idx = if self.version >= 6 {
+                    // Low bit encodes whether the op is registered; discard it.
+                    cur.read_varint("op name and registered flag")? >> 1
                 } else {
-                    (cur.read_varint("op name")?, false)
+                    cur.read_varint("op name")?
                 };
                 let op_name = self.get_string(name_idx, op_off)?.to_string();
                 self.op_names.push(OpNameEntry {
                     dialect: dialect_name.clone(),
                     name: op_name,
-                    is_registered,
                 });
             }
         }
@@ -1991,7 +1988,7 @@ impl<'a> MlirBytecodeReader<'a> {
             }
         }
         if (mask & op_mask::HAS_USE_LIST_ORDERS) != 0 {
-            self.skip_use_list_orders(cur)?;
+            skip_use_list_orders(cur)?;
         }
         if (mask & op_mask::HAS_INLINE_REGIONS) != 0 {
             let reg_off = cur.abs_offset();
@@ -2270,7 +2267,7 @@ impl<'a> MlirBytecodeReader<'a> {
         }
 
         if (mask & op_mask::HAS_USE_LIST_ORDERS) != 0 {
-            self.skip_use_list_orders(cur)?;
+            skip_use_list_orders(cur)?;
         }
 
         let op_id = module.add_operation(
@@ -2348,7 +2345,6 @@ impl<'a> MlirBytecodeReader<'a> {
             .map(|e| OpNameEntry {
                 dialect: e.dialect.clone(),
                 name: e.name.clone(),
-                is_registered: e.is_registered,
             })
             .ok_or(BytecodeError::IndexOutOfBounds {
                 offset,
@@ -2399,18 +2395,18 @@ impl<'a> MlirBytecodeReader<'a> {
         }
         Ok(())
     }
+}
 
-    fn skip_use_list_orders(&self, cur: &mut Cursor<'a>) -> Result<(), BytecodeError> {
-        let count = cur.read_varint("use-list order count")?;
-        for _ in 0..count {
-            let num_uses_and_flag = cur.read_varint("use-list order entry")?;
-            let num_uses = num_uses_and_flag >> 1;
-            for _ in 0..num_uses {
-                let _ = cur.read_varint("use-list order index")?;
-            }
+fn skip_use_list_orders(cur: &mut Cursor<'_>) -> Result<(), BytecodeError> {
+    let count = cur.read_varint("use-list order count")?;
+    for _ in 0..count {
+        let num_uses_and_flag = cur.read_varint("use-list order entry")?;
+        let num_uses = num_uses_and_flag >> 1;
+        for _ in 0..num_uses {
+            let _ = cur.read_varint("use-list order index")?;
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn read_signed_varint_vec(
