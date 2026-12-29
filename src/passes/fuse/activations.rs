@@ -1,7 +1,10 @@
 //! Activation, Gated-MLP, and Mixture-of-Experts (MoE) fusion (`FuseActivationsPass`,
 //! `FuseSwiGluPass`, `FuseGeluPass`, `FuseGatedMlpPass`, `FuseMoePass`).
 
-use super::gemm::{DotCandidate, emit_horizontal_dot_group, try_collect_horizontal_candidate};
+use super::gemm::{
+    DotCandidate, apply_batched_moves_before, emit_horizontal_dot_group,
+    try_collect_horizontal_candidate,
+};
 use crate::ir::{Attribute, BlockId, Module, OpId, OpName, ValueDef, ValueId};
 use crate::passes::{DeadCodeEliminationPass, FoldConstantsPass, Pass, PassResult};
 use crate::stablehlo::StableHloOp;
@@ -17,6 +20,7 @@ pub struct FuseActivationsPass {
     pub shared_expert: bool,
     pub top_k: usize,
     pub capacity_factor: f32,
+    pub pack_horizontal_weights: bool,
 }
 
 impl Default for FuseActivationsPass {
@@ -26,6 +30,7 @@ impl Default for FuseActivationsPass {
             shared_expert: false,
             top_k: 2,
             capacity_factor: 1.25,
+            pack_horizontal_weights: false,
         }
     }
 }
@@ -48,7 +53,7 @@ impl Pass for FuseActivationsPass {
         let res = match k.as_str() {
             "swiglu" => FuseSwiGluPass.run(module)?,
             "gelu" | "geglu" => FuseGeluPass.run(module)?,
-            "gated_mlp" | "mlp" => FuseGatedMlpPass.run(module)?,
+            "gated_mlp" | "mlp" => run_gated_mlp(module, self.pack_horizontal_weights)?,
             "moe" => FuseMoePass {
                 shared_expert: self.shared_expert,
                 top_k: self.top_k,
@@ -57,7 +62,7 @@ impl Pass for FuseActivationsPass {
             .run(module)?,
             _ => {
                 let steps = [
-                    FuseGatedMlpPass.run(module)?,
+                    run_gated_mlp(module, self.pack_horizontal_weights)?,
                     FuseMoePass {
                         shared_expert: self.shared_expert,
                         top_k: self.top_k,
@@ -83,6 +88,7 @@ pub(crate) struct ElementwiseFusionOptions {
     pub shared_expert: bool,
     pub top_k: usize,
     pub capacity_factor: f32,
+    pub pack_horiz: bool,
 }
 
 impl Default for ElementwiseFusionOptions {
@@ -97,6 +103,7 @@ impl Default for ElementwiseFusionOptions {
             shared_expert: false,
             top_k: 2,
             capacity_factor: 1.25,
+            pack_horiz: false,
         }
     }
 }
@@ -115,6 +122,7 @@ pub(crate) fn fuse_elementwise_and_activations_single_traversal(
     for block_id in blocks {
         let ops = module.block_ops(block_id);
         let mut horiz_groups: IndexMap<HorizGroupKey, Vec<DotCandidate>> = IndexMap::new();
+        let mut pending_moves: Vec<(OpId, [OpId; 2])> = Vec::new();
 
         for op_id in ops {
             if !module.ops.contains_key(op_id) {
@@ -139,6 +147,8 @@ pub(crate) fn fuse_elementwise_and_activations_single_traversal(
                     module,
                     block_id,
                     &mut horiz_groups,
+                    opts.pack_horiz,
+                    &mut pending_moves,
                     &mut created,
                     &mut modified,
                 );
@@ -176,19 +186,25 @@ pub(crate) fn fuse_elementwise_and_activations_single_traversal(
                 module,
                 block_id,
                 &mut horiz_groups,
+                opts.pack_horiz,
+                &mut pending_moves,
                 &mut created,
                 &mut modified,
             );
+            apply_batched_moves_before(module, block_id, &pending_moves);
         }
     }
 
     (created, modified, removed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_horizontal_groups(
     module: &mut Module,
     block_id: BlockId,
     horiz_groups: &mut IndexMap<HorizGroupKey, Vec<DotCandidate>>,
+    pack_weights: bool,
+    pending_moves: &mut Vec<(OpId, [OpId; 2])>,
     created: &mut usize,
     modified: &mut usize,
 ) {
@@ -203,7 +219,16 @@ fn flush_horizontal_groups(
             })
             .collect();
         if live_cands.len() >= 2 {
-            let (c, mo) = emit_horizontal_dot_group(module, block_id, lhs_val, m, k, &live_cands);
+            let (c, mo) = emit_horizontal_dot_group(
+                module,
+                block_id,
+                lhs_val,
+                m,
+                k,
+                &live_cands,
+                pack_weights,
+                pending_moves,
+            );
             *created += c;
             *modified += mo;
         }
@@ -600,28 +625,33 @@ impl Pass for FuseGatedMlpPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let (created, modified, mut removed) = fuse_elementwise_and_activations_single_traversal(
-            module,
-            ElementwiseFusionOptions {
-                do_mlp: true,
-                do_swiglu: true,
-                do_gelu: true,
-                ..Default::default()
-            },
-        );
-        if created > 0 || modified > 0 {
-            let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
-            removed += dce_res.ops_removed;
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: created > 0 || modified > 0,
-            ops_removed: removed,
-            ops_modified: modified,
-            ops_created: created,
-        })
+        run_gated_mlp(module, false)
     }
+}
+
+fn run_gated_mlp(module: &mut Module, pack_horiz: bool) -> Result<PassResult> {
+    let (created, modified, mut removed) = fuse_elementwise_and_activations_single_traversal(
+        module,
+        ElementwiseFusionOptions {
+            do_mlp: true,
+            do_swiglu: true,
+            do_gelu: true,
+            pack_horiz,
+            ..Default::default()
+        },
+    );
+    if created > 0 || modified > 0 {
+        let dce_res = DeadCodeEliminationPass::ssa_only().run(module)?;
+        removed += dce_res.ops_removed;
+    }
+
+    Ok(PassResult {
+        pass_name: "fuse-gated-mlp".to_string(),
+        changed: created > 0 || modified > 0,
+        ops_removed: removed,
+        ops_modified: modified,
+        ops_created: created,
+    })
 }
 
 fn try_fuse_gated_mlp_at_op(module: &mut Module, op_id: OpId) -> bool {
