@@ -986,6 +986,282 @@ module @cli_test {
             .output()?;
         assert!(!out.status.success());
 
+        // 5. Inferred -o out.mlirbc with --generic on opt and parse
+        for subcmd in ["opt", "parse"] {
+            let out = Command::new(castforge_bin())
+                .args([subcmd, "--generic", "-o"])
+                .arg(&out_path)
+                .arg(&text_path)
+                .output()?;
+            assert!(
+                !out.status.success(),
+                "{subcmd} --generic -o out.mlirbc must fail"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("--generic") && stderr.contains(".mlirbc"),
+                "expected .mlirbc/--generic conflict diagnostic for {subcmd}, got: {stderr}"
+            );
+        }
+
+        // 6. Inferred -o out.mlirbc with --split-input-file on opt and parse
+        for subcmd in ["opt", "parse"] {
+            let out = Command::new(castforge_bin())
+                .args([subcmd, "--split-input-file", "-o"])
+                .arg(&out_path)
+                .arg(&text_path)
+                .output()?;
+            assert!(
+                !out.status.success(),
+                "{subcmd} --split-input-file -o out.mlirbc must fail"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("--split-input-file") && stderr.contains(".mlirbc"),
+                "expected .mlirbc/--split-input-file conflict for {subcmd}, got: {stderr}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cli_mlirbc_extension_inference_on_import_and_opt() -> TestResult {
+        let dir = temp_dir("infer_ext");
+        let text_path = dir.join("model.mlir");
+        let onnx_path = dir.join("model.onnx");
+        let opt_bc_path = dir.join("opt_inferred.mlirbc");
+        let opt_upper_path = dir.join("OPT_UPPER.MLIRBC");
+        let import_bc_path = dir.join("import_inferred.mlirbc");
+        let reimport_txt_path = dir.join("reimported.mlir");
+        std::fs::write(&text_path, SAMPLE_MLIR)?;
+
+        // Export a valid ONNX file to feed `castforge import`.
+        let out = Command::new(castforge_bin())
+            .args(["export", "-o"])
+            .arg(&onnx_path)
+            .arg(&text_path)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "export onnx failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // 1. `opt model.mlir -o opt_inferred.mlirbc` (no --emit-bytecode) writes binary MLIRBC.
+        let out = Command::new(castforge_bin())
+            .args(["opt", "-o"])
+            .arg(&opt_bc_path)
+            .arg(&text_path)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "opt -o .mlirbc failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let opt_bytes = std::fs::read(&opt_bc_path)?;
+        assert!(
+            is_mlir_bytecode(&opt_bytes),
+            "opt -o .mlirbc must write binary bytecode with ML\\xefR magic"
+        );
+
+        // Case-insensitive `.MLIRBC` suffix also emits binary bytecode.
+        let out = Command::new(castforge_bin())
+            .args(["opt", "-o"])
+            .arg(&opt_upper_path)
+            .arg(&text_path)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "opt -o .MLIRBC failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(is_mlir_bytecode(&std::fs::read(&opt_upper_path)?));
+
+        // 2. `import model.onnx -o import_inferred.mlirbc` (no --emit-bytecode) writes binary.
+        let out = Command::new(castforge_bin())
+            .args(["import", "-o"])
+            .arg(&import_bc_path)
+            .arg(&onnx_path)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "import -o .mlirbc failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let imp_bytes = std::fs::read(&import_bc_path)?;
+        assert!(
+            is_mlir_bytecode(&imp_bytes),
+            "import -o .mlirbc must write binary bytecode with ML\\xefR magic"
+        );
+
+        // 3. Re-importing both inferred `.mlirbc` files succeeds cleanly.
+        for bc in [&opt_bc_path, &import_bc_path] {
+            let out = Command::new(castforge_bin())
+                .args(["import", "-o"])
+                .arg(&reimport_txt_path)
+                .arg(bc)
+                .output()?;
+            assert!(
+                out.status.success(),
+                "re-import of {} failed: {}",
+                bc.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(std::fs::read_to_string(&reimport_txt_path)?.contains("stablehlo.add"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cli_export_mlirbc_resource_flags_and_reason_aware_warnings() -> TestResult {
+        use castforge::ir::{DType, TensorEntry, TensorStore, TensorType};
+
+        let dir = temp_dir("export_res");
+        let model_path = dir.join("model.mlir");
+        let weights_path = dir.join("weights.safetensors");
+        let saved_weights_path = dir.join("saved.safetensors");
+        let out_ext_bc = dir.join("out_ext.mlirbc");
+        let out_saved_bc = dir.join("out_saved.mlirbc");
+
+        let ext_model = r#"module @ext_weights {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %w = stablehlo.constant dense_resource<w0> : tensor<4xf32>
+    %y = stablehlo.add %x, %w : tensor<4xf32>
+    return %y : tensor<4xf32>
+  }
+}
+"#;
+        std::fs::write(&model_path, ext_model)?;
+        let mut store = TensorStore::new();
+        store.insert(TensorEntry::from_f32(
+            "w0",
+            TensorType::static_shape(&[4], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+        store.save_safetensors_file(&weights_path)?;
+
+        // 1. Export with external SafeTensors weights warns naming `MLIR bytecode` and
+        //    `external-file`, and does NOT suggest `--emit-resources=always`.
+        let out = Command::new(castforge_bin())
+            .args(["export", "-w"])
+            .arg(&weights_path)
+            .arg("-o")
+            .arg(&out_ext_bc)
+            .arg(&model_path)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "export with -w failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(is_mlir_bytecode(&std::fs::read(&out_ext_bc)?));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("MLIR bytecode") && stderr.contains("external-file"),
+            "expected MLIR bytecode + external-file warning, got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("--save-weights"),
+            "expected --save-weights guidance, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("--emit-resources=always"),
+            "must not suggest --emit-resources=always for external-file omissions:\n{stderr}"
+        );
+
+        // 2. Export with --save-weights writes companion safetensors and suppresses warning.
+        let out = Command::new(castforge_bin())
+            .args(["export", "-w"])
+            .arg(&weights_path)
+            .arg("--save-weights")
+            .arg(&saved_weights_path)
+            .arg("-o")
+            .arg(&out_saved_bc)
+            .arg(&model_path)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "export --save-weights failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(saved_weights_path.exists());
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("omitted"),
+            "warning must be suppressed when --save-weights is passed"
+        );
+
+        // 3. In-memory weights larger than 16 MiB: default Auto warns with over-byte-cap and
+        //    --emit-resources=always; passing --emit-resources=always embeds them with no warning.
+        let big_elems: usize = (16 * 1024 * 1024 / 4) + 16; // 16 MiB + 64 bytes
+        let big_model_src = format!(
+            "module @big_weights {{\n  func.func @main(%x: tensor<{big_elems}xf32>) -> \
+             tensor<{big_elems}xf32> {{\n    %w = stablehlo.constant dense_resource<big_w> : \
+             tensor<{big_elems}xf32>\n    %y = stablehlo.add %x, %w : \
+             tensor<{big_elems}xf32>\n    return %y : tensor<{big_elems}xf32>\n  }}\n}}\n"
+        );
+        let mut big_mod = parse_mlir(&big_model_src)?;
+        big_mod.tensor_store.insert(TensorEntry::from_f32(
+            "big_w",
+            TensorType::static_shape(&[big_elems as i64], DType::F32),
+            vec![0.0; big_elems],
+        ));
+        let big_in_bc = dir.join("big_in.mlirbc");
+        let big_auto_bc = dir.join("big_auto.mlirbc");
+        let big_always_bc = dir.join("big_always.mlirbc");
+        let seed_bytes = write_mlir_bytecode_with_options(
+            &big_mod,
+            BytecodeWriteOptions {
+                emit_resources: ResourceEmitPolicy::Always,
+                ..BytecodeWriteOptions::default()
+            },
+        )?;
+        std::fs::write(&big_in_bc, &seed_bytes)?;
+
+        let auto_out = Command::new(castforge_bin())
+            .args(["export", "-o"])
+            .arg(&big_auto_bc)
+            .arg(&big_in_bc)
+            .output()?;
+        assert!(
+            auto_out.status.success(),
+            "export big auto failed: {}",
+            String::from_utf8_lossy(&auto_out.stderr)
+        );
+        let auto_stderr = String::from_utf8_lossy(&auto_out.stderr);
+        assert!(
+            auto_stderr.contains("MLIR bytecode")
+                && auto_stderr.contains("over-byte-cap")
+                && auto_stderr.contains("--emit-resources=always")
+                && auto_stderr.contains("--max-inline-resource-bytes"),
+            "expected over-byte-cap MLIR bytecode warning with inline flags, got:\n{auto_stderr}"
+        );
+
+        let always_out = Command::new(castforge_bin())
+            .args(["export", "--emit-resources=always", "-o"])
+            .arg(&big_always_bc)
+            .arg(&big_in_bc)
+            .output()?;
+        assert!(
+            always_out.status.success(),
+            "export big always failed: {}",
+            String::from_utf8_lossy(&always_out.stderr)
+        );
+        let always_stderr = String::from_utf8_lossy(&always_out.stderr);
+        assert!(
+            !always_stderr.contains("omitted"),
+            "export --emit-resources=always must not emit omission warning:\n{always_stderr}"
+        );
+        let reloaded = parse_mlir_bytecode(&std::fs::read(&big_always_bc)?)?;
+        let entry = reloaded
+            .tensor_store
+            .get("big_w")
+            .expect("big_w must be embedded in exported .mlirbc");
+        assert_eq!(entry.storage_bytes(), big_elems * 4);
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
