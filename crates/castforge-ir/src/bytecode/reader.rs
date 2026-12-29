@@ -8,6 +8,7 @@ use super::encoding::{
     stablehlo_type,
 };
 use crate::parser::{MAX_REGION_NESTING_DEPTH, parse_attribute_value, parse_type};
+use crate::tensor_store::format_nd_slice;
 use crate::{
     Attribute, BlockId, DEFAULT_MAX_TENSOR_STORE_BYTES, DType, Dim, Location,
     MAX_INLINE_DENSE_ELEMENTS, Module, OpName, Payload, RegionId, TensorBacking, TensorEntry,
@@ -1007,6 +1008,16 @@ impl<'a> MlirBytecodeReader<'a> {
                                     message: "tensor rank out of range".to_string(),
                                 }
                             })?;
+                        if rank > TensorType::MAX_TENSOR_RANK {
+                            return Err(BytecodeError::InvalidIr {
+                                offset: base_off,
+                                version: self.version,
+                                message: format!(
+                                    "tensor rank {rank} exceeds MAX_TENSOR_RANK ({})",
+                                    TensorType::MAX_TENSOR_RANK
+                                ),
+                            });
+                        }
                         let mut shape = Vec::with_capacity(rank.min(MAX_PREALLOC_CAPACITY));
                         for _ in 0..rank {
                             let d = cur.read_signed_varint("tensor dim")?;
@@ -1080,6 +1091,16 @@ impl<'a> MlirBytecodeReader<'a> {
                                 message: "shaped type rank out of range".to_string(),
                             },
                         )?;
+                        if rank > TensorType::MAX_TENSOR_RANK {
+                            return Err(BytecodeError::InvalidIr {
+                                offset: base_off,
+                                version: self.version,
+                                message: format!(
+                                    "shaped type rank {rank} exceeds MAX_TENSOR_RANK ({})",
+                                    TensorType::MAX_TENSOR_RANK
+                                ),
+                            });
+                        }
                         let mut dims = Vec::with_capacity(rank.min(MAX_PREALLOC_CAPACITY));
                         for _ in 0..rank {
                             let d = cur.read_signed_varint("shaped dim")?;
@@ -1896,6 +1917,17 @@ impl<'a> MlirBytecodeReader<'a> {
         ty: &TensorType,
         offset: usize,
     ) -> Result<(), BytecodeError> {
+        if ty.rank() > TensorType::MAX_TENSOR_RANK {
+            return Err(BytecodeError::InvalidIr {
+                offset,
+                version: self.version,
+                message: format!(
+                    "tensor rank {} exceeds MAX_TENSOR_RANK ({})",
+                    ty.rank(),
+                    TensorType::MAX_TENSOR_RANK
+                ),
+            });
+        }
         let limit = TensorType::max_tensor_elements();
         if let Some(elems) = ty.num_elements() {
             if elems > limit {
@@ -2777,19 +2809,44 @@ fn format_nd_strings(items: &[String], shape: &[Dim]) -> String {
     let Some(dims) = static_dims else {
         return format!("[{}]", items.join(", "));
     };
-    fn rec(items: &[String], dims: &[usize]) -> String {
-        if dims.len() == 1 {
-            return format!("[{}]", items.join(", "));
-        }
-        let stride: usize = dims[1..].iter().product();
-        if stride == 0 {
-            return "[]".to_string();
-        }
-        let mut parts = Vec::with_capacity(dims[0]);
-        for chunk in items.chunks(stride) {
-            parts.push(rec(chunk, &dims[1..]));
-        }
-        format!("[{}]", parts.join(", "))
+    format_nd_slice(items, &dims, |s, out| out.push_str(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_nd_strings_iterative_equivalence_and_high_rank() {
+        let s = |v: &str| v.to_string();
+        assert_eq!(format_nd_strings(&[s("42")], &[]), "42");
+        assert_eq!(
+            format_nd_strings(&[s("1"), s("2")], &[Dim::Dynamic]),
+            "[1, 2]"
+        );
+        assert_eq!(
+            format_nd_strings(&[], &[Dim::Static(2), Dim::Static(0)]),
+            "[]"
+        );
+        assert_eq!(
+            format_nd_strings(
+                &[s("a"), s("b"), s("c"), s("d")],
+                &[Dim::Static(2), Dim::Static(2)]
+            ),
+            "[[a, b], [c, d]]"
+        );
+        assert_eq!(
+            format_nd_strings(
+                &[s("true"), s("false")],
+                &[Dim::Static(2), Dim::Static(1), Dim::Static(1)]
+            ),
+            "[[[true]], [[false]]]"
+        );
+
+        let mut high_shape = vec![Dim::Static(1); 50_000];
+        high_shape.push(Dim::Static(2));
+        let formatted = format_nd_strings(&[s("1"), s("2")], &high_shape);
+        assert_eq!(formatted.len(), 50_001 * 2 + 4);
+        assert!(formatted.contains("1, 2"));
     }
-    rec(items, &dims)
 }

@@ -6,6 +6,7 @@ use crate::{Attribute, DType, Dim, TensorType};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
@@ -554,23 +555,92 @@ pub fn parse_dense_f32_literal(raw_literal: &str, expected_len: usize) -> Option
     }
 }
 
-fn format_nd_slice<T, F>(values: &[T], dims: &[usize], fmt_elem: &F) -> String
+/// Iteratively formats a flat slice of tensor values as nested MLIR dense literal brackets
+/// matching `dims` in a single linear pass using O(1) call stack depth.
+pub(crate) fn format_nd_slice<T, F>(values: &[T], dims: &[usize], mut write_elem: F) -> String
 where
-    F: Fn(&T) -> String,
+    F: FnMut(&T, &mut String),
 {
-    if dims.len() <= 1 {
-        let elems: Vec<String> = values.iter().map(fmt_elem).collect();
-        return format!("[{}]", elems.join(", "));
+    let rank = dims.len();
+    if rank <= 1 {
+        let mut out = String::from("[");
+        for (i, val) in values.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write_elem(val, &mut out);
+        }
+        out.push(']');
+        return out;
     }
-    let outer = dims[0];
-    let inner_stride: usize = dims[1..].iter().product();
-    let mut parts = Vec::with_capacity(outer);
-    for i in 0..outer {
-        let start = i * inner_stride;
-        let end = start + inner_stride;
-        parts.push(format_nd_slice(&values[start..end], &dims[1..], fmt_elem));
+
+    let mut block_sizes = vec![0usize; rank];
+    let mut prod: usize = 1;
+    let mut overflow = false;
+    for (k, &d) in dims.iter().enumerate().rev() {
+        match prod.checked_mul(d) {
+            Some(next) => {
+                prod = next;
+                block_sizes[k] = prod;
+            }
+            None => {
+                overflow = true;
+                break;
+            }
+        }
     }
-    format!("[{}]", parts.join(", "))
+
+    if !overflow && prod == 0 {
+        return "[]".to_string();
+    }
+
+    if overflow || values.len() != prod {
+        let mut out = String::from("[");
+        for (i, val) in values.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write_elem(val, &mut out);
+        }
+        out.push(']');
+        return out;
+    }
+
+    let mut out = String::with_capacity(
+        values
+            .len()
+            .saturating_mul(6)
+            .saturating_add(rank.saturating_mul(2)),
+    );
+    for _ in 0..rank {
+        out.push('[');
+    }
+
+    let total = values.len();
+    for (i, val) in values.iter().enumerate() {
+        write_elem(val, &mut out);
+        let next = i + 1;
+        if next < total {
+            let mut closed = 0usize;
+            for &bs in block_sizes[1..].iter().rev() {
+                if next.is_multiple_of(bs) {
+                    out.push(']');
+                    closed += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push_str(", ");
+            for _ in 0..closed {
+                out.push('[');
+            }
+        } else {
+            for _ in 0..rank {
+                out.push(']');
+            }
+        }
+    }
+    out
 }
 
 /// Format a slice of `f32` or `i8` values as an MLIR `dense<...>` literal matching `shape`.
@@ -586,15 +656,20 @@ pub fn format_dense_f32_literal(values: &[f32], shape: &[Dim]) -> String {
     let static_dims: Vec<usize> = shape
         .iter()
         .filter_map(|d| match d {
-            Dim::Static(n) if *n > 0 => Some(*n as usize),
+            Dim::Static(n) if *n > 0 => usize::try_from(*n).ok(),
             _ => None,
         })
         .collect();
     if static_dims.len() >= 2
         && static_dims.len() == shape.len()
-        && static_dims.iter().product::<usize>() == values.len()
+        && static_dims
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            == Some(values.len())
     {
-        format_nd_slice(values, &static_dims, &|v| format!("{v:?}"))
+        format_nd_slice(values, &static_dims, |v, out| {
+            let _ = write!(out, "{v:?}");
+        })
     } else {
         let elems: Vec<String> = values.iter().map(|v| format!("{v:?}")).collect();
         format!("[{}]", elems.join(", "))
@@ -612,15 +687,20 @@ pub fn format_dense_i8_literal(values: &[i8], shape: &[Dim]) -> String {
     let static_dims: Vec<usize> = shape
         .iter()
         .filter_map(|d| match d {
-            Dim::Static(n) if *n > 0 => Some(*n as usize),
+            Dim::Static(n) if *n > 0 => usize::try_from(*n).ok(),
             _ => None,
         })
         .collect();
     if static_dims.len() >= 2
         && static_dims.len() == shape.len()
-        && static_dims.iter().product::<usize>() == values.len()
+        && static_dims
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            == Some(values.len())
     {
-        format_nd_slice(values, &static_dims, &|v| v.to_string())
+        format_nd_slice(values, &static_dims, |v, out| {
+            let _ = write!(out, "{v}");
+        })
     } else {
         let elems: Vec<String> = values.iter().map(|v| v.to_string()).collect();
         format!("[{}]", elems.join(", "))
@@ -2420,6 +2500,16 @@ fn validate_safetensors_shape_and_bytes(
     byte_len: usize,
 ) -> std::io::Result<Vec<Dim>> {
     use std::io;
+    if raw_shape.len() > TensorType::MAX_TENSOR_RANK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Tensor `{name}` rank ({}) exceeds MAX_TENSOR_RANK ({})",
+                raw_shape.len(),
+                TensorType::MAX_TENSOR_RANK
+            ),
+        ));
+    }
     let mut shape = Vec::with_capacity(raw_shape.len());
     let mut elem_prod = 1i64;
     let mut actual_elems: usize = 1;
@@ -2728,6 +2818,16 @@ pub fn load_npy_f32_bytes(bytes: &[u8]) -> Result<(Vec<usize>, Vec<f32>), std::i
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Fortran-order .npy arrays are not supported",
+        ));
+    }
+    if header.shape.len() > TensorType::MAX_TENSOR_RANK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                ".npy tensor rank ({}) exceeds MAX_TENSOR_RANK ({})",
+                header.shape.len(),
+                TensorType::MAX_TENSOR_RANK
+            ),
         ));
     }
     let mut elem_prod_i64 = 1i64;
@@ -5130,5 +5230,71 @@ mod tests {
                 .expect("absent"),
             None
         );
+    }
+
+    #[test]
+    fn test_iterative_format_nd_slice_equivalence_and_high_rank() {
+        // 0-D / empty / splat / 1-D / 2-D / 3-D / unit-dim cases
+        assert_eq!(format_dense_f32_literal(&[], &[]), "0.0");
+        assert_eq!(format_dense_f32_literal(&[1.5], &[]), "[1.5]");
+        assert_eq!(
+            format_dense_f32_literal(&[2.0, 2.0, 2.0], &[Dim::Static(3)]),
+            "2.0"
+        );
+        assert_eq!(
+            format_dense_f32_literal(&[1.0, 2.0, 3.0], &[Dim::Static(3)]),
+            "[1.0, 2.0, 3.0]"
+        );
+        assert_eq!(
+            format_dense_f32_literal(&[1.0, 2.0, 3.0, 4.0], &[Dim::Static(2), Dim::Static(2)]),
+            "[[1.0, 2.0], [3.0, 4.0]]"
+        );
+        assert_eq!(
+            format_dense_f32_literal(
+                &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                &[
+                    Dim::Static(1),
+                    Dim::Static(2),
+                    Dim::Static(1),
+                    Dim::Static(3)
+                ]
+            ),
+            "[[[[1.0, 2.0, 3.0]], [[4.0, 5.0, 6.0]]]]"
+        );
+        assert_eq!(
+            format_dense_i8_literal(&[1, 2], &[Dim::Static(2), Dim::Static(1)]),
+            "[[1], [2]]"
+        );
+        assert_eq!(format_dense_i8_literal(&[5, 5], &[Dim::Static(2)]), "5");
+
+        // Zero-sized dimensions and overflow must not panic.
+        assert_eq!(
+            format_nd_slice::<i32, _>(&[], &[2, 0, 3], |v, o| {
+                let _ = write!(o, "{v}");
+            }),
+            "[]"
+        );
+        assert_eq!(
+            format_nd_slice::<i32, _>(&[], &[0, 3], |v, o| {
+                let _ = write!(o, "{v}");
+            }),
+            "[]"
+        );
+        assert_eq!(
+            format_nd_slice(&[1, 2], &[usize::MAX, 2], |v, o| {
+                let _ = write!(o, "{v}");
+            }),
+            "[1, 2]"
+        );
+
+        // High-rank tensor (rank 50_001) must format iteratively without stack overflow.
+        let mut high_dims = vec![1usize; 50_000];
+        high_dims.push(2);
+        let formatted = format_nd_slice(&[1i32, 2], &high_dims, |v, o| {
+            let _ = write!(o, "{v}");
+        });
+        assert!(formatted.starts_with(&"[".repeat(50_001)));
+        assert!(formatted.ends_with(&"]".repeat(50_001)));
+        assert!(formatted.contains("1, 2"));
     }
 }

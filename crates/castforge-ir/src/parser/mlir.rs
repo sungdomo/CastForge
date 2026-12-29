@@ -2914,6 +2914,17 @@ fn parse_type_dims(
         if dim_tok.is_empty() {
             continue;
         }
+        if shape.len() >= TensorType::MAX_TENSOR_RANK {
+            return Err(ParseError::Syntax {
+                line: span.line,
+                col: span.col,
+                span,
+                message: format!(
+                    "Tensor rank exceeds MAX_TENSOR_RANK ({}) in `tensor<{full_type}>`",
+                    TensorType::MAX_TENSOR_RANK
+                ),
+            });
+        }
         if dim_tok == "?" {
             shape.push(Dim::Dynamic);
         } else if let Ok(n) = dim_tok.parse::<i64>() {
@@ -3980,5 +3991,43 @@ mod tests {
             ParseError::Syntax { message, .. }
                 if message.contains("Odd-length hex blob")
         ));
+    }
+
+    #[test]
+    fn test_parse_mlir_enforces_max_tensor_rank() {
+        let at_limit_dims = vec!["1"; TensorType::MAX_TENSOR_RANK].join("x");
+        let ok_src = format!(
+            "module @ok {{\n  func.func @main(%x: tensor<{at_limit_dims}xf32>) -> \
+             tensor<{at_limit_dims}xf32> {{\n    func.return %x : tensor<{at_limit_dims}xf32>\n  \
+             }}\n}}\n"
+        );
+        parse_mlir(&ok_src).expect("tensor at MAX_TENSOR_RANK must parse");
+
+        let over_limit_dims = vec!["1"; TensorType::MAX_TENSOR_RANK + 1].join("x");
+        let bad_src = format!(
+            "module @bad {{\n  func.func @main(%x: tensor<{over_limit_dims}xf32>) -> \
+             tensor<{over_limit_dims}xf32> {{\n    func.return %x : \
+             tensor<{over_limit_dims}xf32>\n  }}\n}}\n"
+        );
+        let err = parse_mlir(&bad_src).expect_err("rank exceeding MAX_TENSOR_RANK must fail");
+        assert!(
+            matches!(err, ParseError::Syntax { ref message, .. }
+                if message.contains("MAX_TENSOR_RANK")),
+            "unexpected error: {err:?}"
+        );
+
+        let over_limit_dyn = vec!["?"; TensorType::MAX_TENSOR_RANK + 1].join("x");
+        let bad_dyn_src = format!(
+            "module @bad_dyn {{\n  func.func @main(%x: tensor<{over_limit_dyn}xf32>) -> \
+             tensor<{over_limit_dyn}xf32> {{\n    func.return %x : \
+             tensor<{over_limit_dyn}xf32>\n  }}\n}}\n"
+        );
+        let dyn_err =
+            parse_mlir(&bad_dyn_src).expect_err("dynamic rank exceeding MAX_TENSOR_RANK must fail");
+        assert!(
+            matches!(dyn_err, ParseError::Syntax { ref message, .. }
+                if message.contains("MAX_TENSOR_RANK")),
+            "unexpected error: {dyn_err:?}"
+        );
     }
 }
