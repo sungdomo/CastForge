@@ -209,6 +209,17 @@ pub enum StableHloOp {
         reducer_op: Option<String>,
         results: Vec<ValueId>,
     },
+    ReduceWindow {
+        inputs: Vec<ValueId>,
+        init_values: Vec<ValueId>,
+        window_dimensions: Vec<i64>,
+        window_strides: Vec<i64>,
+        base_dilations: Vec<i64>,
+        window_dilations: Vec<i64>,
+        padding: Vec<i64>,
+        reducer_op: Option<String>,
+        results: Vec<ValueId>,
+    },
     Composite {
         name: String,
         decomposition: String,
@@ -569,6 +580,58 @@ impl StableHloOp {
                     inputs,
                     init_values,
                     dimensions,
+                    reducer_op,
+                    results: op.results.to_vec(),
+                })
+            }
+            "reduce_window" => {
+                let half = op.operands.len() / 2;
+                let inputs = op.operands[..half].to_vec();
+                let init_values = op.operands[half..].to_vec();
+                let window_dimensions = op
+                    .attributes
+                    .get("window_dimensions")
+                    .and_then(|a| a.as_int_slice())
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default();
+                let rank = window_dimensions.len();
+                let window_strides = op
+                    .attributes
+                    .get("window_strides")
+                    .and_then(|a| a.as_int_slice())
+                    .map(|s| s.to_vec())
+                    .unwrap_or_else(|| vec![1; rank]);
+                let base_dilations = op
+                    .attributes
+                    .get("base_dilations")
+                    .and_then(|a| a.as_int_slice())
+                    .map(|s| s.to_vec())
+                    .unwrap_or_else(|| vec![1; rank]);
+                let window_dilations = op
+                    .attributes
+                    .get("window_dilations")
+                    .and_then(|a| a.as_int_slice())
+                    .map(|s| s.to_vec())
+                    .unwrap_or_else(|| vec![1; rank]);
+                let padding = op
+                    .attributes
+                    .get("padding")
+                    .and_then(|a| a.as_int_slice())
+                    .map(|s| s.to_vec())
+                    .unwrap_or_else(|| vec![0; rank * 2]);
+                let reducer_op = op
+                    .attributes
+                    .get("reducer")
+                    .and_then(|a| a.as_str())
+                    .map(|s| s.to_string());
+                Some(StableHloOp::ReduceWindow {
+                    inputs,
+                    init_values,
+                    window_dimensions,
+                    window_strides,
+                    base_dilations,
+                    window_dilations,
+                    padding,
                     reducer_op,
                     results: op.results.to_vec(),
                 })
@@ -945,6 +1008,136 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Box<S
                             in_ty.rank(),
                             dimensions
                         )));
+                    }
+                }
+            }
+        }
+        StableHloOp::ReduceWindow {
+            inputs,
+            init_values,
+            window_dimensions,
+            window_strides,
+            base_dilations,
+            window_dilations,
+            padding,
+            results,
+            ..
+        } => {
+            if inputs.is_empty() || inputs.len() != init_values.len() {
+                return Err(make_err(
+                    "stablehlo.reduce_window requires equal non-zero input and init_value counts"
+                        .to_string(),
+                ));
+            }
+            if results.len() != inputs.len() {
+                return Err(make_err(format!(
+                    "stablehlo.reduce_window result count {} != input count {}",
+                    results.len(),
+                    inputs.len()
+                )));
+            }
+            if let Some(&inp) = inputs.first()
+                && let Some(in_ty) = module.values[inp].ty.as_tensor()
+            {
+                let rank = in_ty.rank();
+                if window_dimensions.len() != rank {
+                    return Err(make_err(format!(
+                        "stablehlo.reduce_window window_dimensions len {} != input rank {rank}",
+                        window_dimensions.len()
+                    )));
+                }
+                if window_strides.len() != rank {
+                    return Err(make_err(format!(
+                        "stablehlo.reduce_window window_strides len {} != input rank {rank}",
+                        window_strides.len()
+                    )));
+                }
+                if base_dilations.len() != rank {
+                    return Err(make_err(format!(
+                        "stablehlo.reduce_window base_dilations len {} != input rank {rank}",
+                        base_dilations.len()
+                    )));
+                }
+                if window_dilations.len() != rank {
+                    return Err(make_err(format!(
+                        "stablehlo.reduce_window window_dilations len {} != input rank {rank}",
+                        window_dilations.len()
+                    )));
+                }
+                if padding.len() != rank * 2 {
+                    return Err(make_err(format!(
+                        "stablehlo.reduce_window padding len {} != 2 * input rank {}",
+                        padding.len(),
+                        rank * 2
+                    )));
+                }
+                for d in 0..rank {
+                    if window_dimensions[d] < 1 {
+                        return Err(make_err(format!(
+                            "stablehlo.reduce_window window_dimensions[{d}]={} must be >= 1",
+                            window_dimensions[d]
+                        )));
+                    }
+                    if window_strides[d] < 1 {
+                        return Err(make_err(format!(
+                            "stablehlo.reduce_window window_strides[{d}]={} must be >= 1",
+                            window_strides[d]
+                        )));
+                    }
+                    if base_dilations[d] < 1 {
+                        return Err(make_err(format!(
+                            "stablehlo.reduce_window base_dilations[{d}]={} must be >= 1",
+                            base_dilations[d]
+                        )));
+                    }
+                    if window_dilations[d] < 1 {
+                        return Err(make_err(format!(
+                            "stablehlo.reduce_window window_dilations[{d}]={} must be >= 1",
+                            window_dilations[d]
+                        )));
+                    }
+                    if padding[2 * d] < 0 || padding[2 * d + 1] < 0 {
+                        return Err(make_err(format!(
+                            "stablehlo.reduce_window padding[{d}]=[{}, {}] must be >= 0",
+                            padding[2 * d],
+                            padding[2 * d + 1]
+                        )));
+                    }
+                }
+                if let Some(&res) = results.first()
+                    && let Some(out_ty) = module.values[res].ty.as_tensor()
+                {
+                    if out_ty.rank() != rank {
+                        return Err(make_err(format!(
+                            "stablehlo.reduce_window output rank {} != input rank {rank}",
+                            out_ty.rank()
+                        )));
+                    }
+                    for d in 0..rank {
+                        if let (Dim::Static(in_d), Dim::Static(out_d)) =
+                            (&in_ty.shape[d], &out_ty.shape[d])
+                        {
+                            let dilated_in = if *in_d == 0 {
+                                0
+                            } else {
+                                (in_d - 1) * base_dilations[d] + 1
+                            };
+                            let eff_win = (window_dimensions[d] - 1) * window_dilations[d] + 1;
+                            let padded = dilated_in + padding[2 * d] + padding[2 * d + 1];
+                            if padded < eff_win {
+                                return Err(make_err(format!(
+                                    "stablehlo.reduce_window axis {d}: window {eff_win} exceeds \
+                                     padded input {padded}"
+                                )));
+                            }
+                            let expected = (padded - eff_win) / window_strides[d] + 1;
+                            if *out_d != expected {
+                                return Err(make_err(format!(
+                                    "stablehlo.reduce_window axis {d}: output dim {out_d} != \
+                                     expected {expected}"
+                                )));
+                            }
+                        }
                     }
                 }
             }

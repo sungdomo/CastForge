@@ -1100,6 +1100,12 @@ impl<'a, 's> ParserCursor<'a, 's> {
             return self.parse_reduce_short_op(module, block, lhs_names, depth);
         }
         if op_name.dialect == "stablehlo"
+            && op_name.name == "reduce_window"
+            && self.matches(&TokenKind::LParen)
+        {
+            return self.parse_reduce_window_short_op(module, block, lhs_names, depth);
+        }
+        if op_name.dialect == "stablehlo"
             && op_name.name == "convolution"
             && self.matches(&TokenKind::LParen)
         {
@@ -1451,6 +1457,114 @@ impl<'a, 's> ParserCursor<'a, 's> {
         let op_id = module.add_operation(
             block,
             OpName::new("stablehlo", "reduce"),
+            operands,
+            named_results,
+            attrs,
+            regions,
+            true,
+            loc,
+        );
+        self.bind_results(module, op_id, lhs_names);
+        Ok(())
+    }
+
+    fn parse_reduce_window_short_op(
+        &mut self,
+        module: &mut Module,
+        block: BlockId,
+        lhs_names: Vec<String>,
+        depth: usize,
+    ) -> Result<(), ParseError> {
+        let open_sp = self.expect(&TokenKind::LParen, "`(` in `stablehlo.reduce_window`")?;
+        let in_sp = self.span();
+        let in_name = match self.cur().kind {
+            TokenKind::PercentId(s) => {
+                self.bump();
+                s
+            }
+            _ => {
+                return Err(
+                    self.syntax_err(in_sp, "Expected `%input` in `stablehlo.reduce_window`")
+                );
+            }
+        };
+        let in_val = self.lookup_ssa(in_name, in_sp)?;
+        self.expect(
+            &TokenKind::BareId("init"),
+            "`init` in `stablehlo.reduce_window`",
+        )?;
+        self.expect(
+            &TokenKind::Colon,
+            "`:` after `init` in `stablehlo.reduce_window`",
+        )?;
+        let init_sp = self.span();
+        let init_name = match self.cur().kind {
+            TokenKind::PercentId(s) => {
+                self.bump();
+                s
+            }
+            _ => {
+                return Err(
+                    self.syntax_err(init_sp, "Expected `%init` in `stablehlo.reduce_window`")
+                );
+            }
+        };
+        let init_val = self.lookup_ssa(init_name, init_sp)?;
+        if !self.eat(&TokenKind::RParen) {
+            return Err(self.syntax_err(open_sp, "Unclosed `(` in `stablehlo.reduce_window`"));
+        }
+
+        let mut attrs = IndexMap::new();
+        if self.eat(&TokenKind::BareId("applies")) {
+            let red_sp = self.span();
+            let reducer = match self.cur().kind {
+                TokenKind::BareId(s) => {
+                    self.bump();
+                    s.to_string()
+                }
+                _ => {
+                    return Err(self.syntax_err(red_sp, "Expected reducer op after `applies`"));
+                }
+            };
+            attrs.insert("reducer".to_string(), Attribute::String(reducer));
+        }
+
+        if self.matches(&TokenKind::LBrace) {
+            for (k, v) in self.parse_attr_dict_inner(0)? {
+                attrs.insert(k, v);
+            }
+        }
+        self.expect(
+            &TokenKind::Colon,
+            "`:` type signature in `stablehlo.reduce_window`",
+        )?;
+        let parsed_ty = self.parse_type_inner(0)?;
+        let mut loc = self.try_parse_trailing_loc()?.unwrap_or(Location::Unknown);
+
+        let mut regions = Vec::new();
+        while self.matches(&TokenKind::LBrace) {
+            regions.push(self.parse_region(module, None, false, depth + 1)?);
+        }
+        if let Some(post_loc) = self.try_parse_trailing_loc()? {
+            loc = post_loc;
+        }
+
+        let result_types = match parsed_ty {
+            Type::Function { results, .. } => results,
+            other => vec![other],
+        };
+        let named_results: Vec<(Option<String>, Type)> = result_types
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (lhs_names.get(i).cloned(), t))
+            .collect();
+
+        let mut operands = SmallVec::new();
+        operands.push(in_val);
+        operands.push(init_val);
+        let op_id = module.add_operation(
+            block,
+            OpName::new("stablehlo", "reduce_window"),
             operands,
             named_results,
             attrs,

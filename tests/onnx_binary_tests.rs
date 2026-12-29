@@ -6,7 +6,6 @@ use castforge::ir::{
     TranslatorChain, export_onnx_binary_file, export_onnx_binary_file_with_options,
     export_onnx_bytes, import_onnx_bytes, import_onnx_file, parse_mlir, print_mlir,
 };
-#[cfg(feature = "cli")]
 use std::process::Command;
 
 // ---------------------------------------------------------------------------
@@ -686,7 +685,7 @@ fn test_binary_onnx_hardening_softmax_gemm_and_rejections() {
     let err = import_onnx_bytes(&slice_bytes).expect_err("negative slice step must fail");
     assert!(err.to_string().contains("non-positive step"));
 
-    // 4. Conv group > 1 rejected explicitly
+    // 4. Conv group > 1 succeeds when channels match, and rejects mismatched group/channels
     let cw = enc_tensor_f32("cw", &[4, 2, 3, 3], &[0.1; 72]);
     let conv_node = enc_node(
         "Conv",
@@ -699,11 +698,28 @@ fn test_binary_onnx_hardening_softmax_gemm_and_rejections() {
         "conv_grouped",
         &[enc_value_info("x", 1, &[1, 4, 5, 5])],
         &[enc_value_info("y", 1, &[1, 4, 3, 3])],
-        &[cw],
+        std::slice::from_ref(&cw),
         &[conv_node],
     );
-    let err = import_onnx_bytes(&conv_bytes).expect_err("grouped conv must fail");
-    assert!(err.to_string().contains("group=2"));
+    let conv_mod = import_onnx_bytes(&conv_bytes).expect("grouped conv must succeed");
+    assert!(conv_mod.verify_strict().is_ok());
+
+    let bad_conv_node = enc_node(
+        "Conv",
+        "c_bad",
+        &["x", "cw"],
+        &["y"],
+        &[enc_attr_i64("group", 3)],
+    );
+    let bad_conv_bytes = enc_model(
+        "conv_bad_group",
+        &[enc_value_info("x", 1, &[1, 4, 5, 5])],
+        &[enc_value_info("y", 1, &[1, 4, 3, 3])],
+        &[cw],
+        &[bad_conv_node],
+    );
+    let err = import_onnx_bytes(&bad_conv_bytes).expect_err("mismatched group must fail");
+    assert!(err.to_string().contains("group"));
 
     // 5. Expand rank shrink rejected explicitly (dynamic shape falls back to output hint [4])
     let exp_node = enc_node("Expand", "e0", &["x", "sh"], &["y"], &[]);
@@ -3093,4 +3109,652 @@ fn test_binary_onnx_uint4_range_and_safety_rejections() {
             .contains("does not match initial state type"),
         "unexpected state mismatch error: {err_st}"
     );
+}
+
+fn assert_c_and_rust_codegen(module: &castforge_ir::Module, label: &str) {
+    let c_code = castforge::codegen::emit_c_module(module)
+        .unwrap_or_else(|e| panic!("{label}: C99 codegen failed: {e}"));
+    assert!(
+        c_code.contains("void "),
+        "{label}: expected C99 function definition"
+    );
+    let rust_code = castforge::codegen::emit_rust_module(module)
+        .unwrap_or_else(|e| panic!("{label}: Rust codegen failed: {e}"));
+    assert!(
+        rust_code.contains("pub fn "),
+        "{label}: expected Rust function definition"
+    );
+}
+
+fn assert_c_and_rust_compile(module: &castforge_ir::Module, label: &str) {
+    let c_code = castforge::codegen::emit_c_module(module)
+        .unwrap_or_else(|e| panic!("{label}: C99 codegen failed: {e}"));
+    let rust_code = castforge::codegen::emit_rust_module(module)
+        .unwrap_or_else(|e| panic!("{label}: Rust codegen failed: {e}"));
+    let tmp = std::env::temp_dir().join(format!(
+        "castforge_vision_{}_{}",
+        label.replace([' ', '-', '/'], "_"),
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let c_path = tmp.join("kernel.c");
+    let o_path = tmp.join("kernel.o");
+    std::fs::write(&c_path, &c_code).expect("write generated C99");
+    let c_status = Command::new("cc")
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-main", "-c"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&o_path)
+        .output();
+    if let Ok(out) = c_status {
+        assert!(
+            out.status.success(),
+            "{label}: generated C99 failed to compile:\n{}\n--- C99 ---\n{c_code}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let rs_path = tmp.join("kernel.rs");
+    let rlib_path = tmp.join("libkernel.rlib");
+    std::fs::write(&rs_path, &rust_code).expect("write generated Rust");
+    let rs_status = Command::new("rustc")
+        .args(["--crate-type", "lib", "--edition", "2021"])
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&rlib_path)
+        .output();
+    if let Ok(out) = rs_status {
+        assert!(
+            out.status.success(),
+            "{label}: generated Rust failed to compile:\n{}\n--- Rust ---\n{rust_code}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_binary_onnx_conv_grouped_dilated_and_autopad() {
+    // 1. Grouped + dilated Conv with SAME_UPPER, SAME_LOWER, and VALID auto_pad
+    let w_gd = enc_tensor_f32("w", &[2, 1, 2, 2], &[1.0; 8]);
+    for auto_pad in ["SAME_UPPER", "SAME_LOWER", "VALID"] {
+        let conv = enc_node(
+            "Conv",
+            "c0",
+            &["x", "w"],
+            &["y"],
+            &[
+                enc_attr_i64("group", 2),
+                enc_attr_ints("dilations", &[2, 2]),
+                enc_attr_str("auto_pad", auto_pad),
+            ],
+        );
+        let out_hw = if auto_pad == "VALID" { 2 } else { 4 };
+        let bytes = enc_model(
+            "conv_gd_ap",
+            &[enc_value_info("x", 1, &[1, 2, 4, 4])],
+            &[enc_value_info("y", 1, &[1, 2, out_hw, out_hw])],
+            std::slice::from_ref(&w_gd),
+            &[conv],
+        );
+        let module = import_onnx_bytes(&bytes).expect("import grouped dilated conv");
+        assert!(module.verify_strict().is_ok());
+        let x: Vec<f32> = (1..=32).map(|v| v as f32).collect();
+        let out = castforge::codegen::evaluate_module(&module, &[x]).expect("eval conv");
+        assert_eq!(out[0].len(), (2 * out_hw * out_hw) as usize);
+        assert!(out[0].iter().all(|v| v.is_finite()));
+        assert_c_and_rust_codegen(&module, auto_pad);
+    }
+
+    // 2. Dynamic spatial dim with SAME_UPPER fails with a clear error
+    let dyn_conv = enc_node(
+        "Conv",
+        "c_dyn",
+        &["x", "w"],
+        &["y"],
+        &[enc_attr_str("auto_pad", "SAME_UPPER")],
+    );
+    let dyn_bytes = enc_model(
+        "conv_dyn_same",
+        &[enc_value_info("x", 1, &[1, 2, -1, 4])],
+        &[enc_value_info("y", 1, &[1, 2, -1, 4])],
+        &[enc_tensor_f32("w", &[2, 2, 3, 3], &[1.0; 36])],
+        &[dyn_conv],
+    );
+    let err = import_onnx_bytes(&dyn_bytes).expect_err("dynamic SAME_UPPER must fail");
+    assert!(err.to_string().contains("static spatial dimensions"));
+
+    // 3. ConvInteger with group=2, dilations=[2,2], auto_pad=VALID
+    let ci_w = enc_tensor_i8("w", &[2, 1, 2, 2], &[1; 8]);
+    let ci_node = enc_node(
+        "ConvInteger",
+        "ci0",
+        &["x", "w"],
+        &["y"],
+        &[
+            enc_attr_i64("group", 2),
+            enc_attr_ints("dilations", &[2, 2]),
+            enc_attr_str("auto_pad", "VALID"),
+        ],
+    );
+    let ci_bytes = enc_model(
+        "conv_int_gd",
+        &[enc_value_info("x", 3, &[1, 2, 4, 4])],
+        &[enc_value_info("y", 6, &[1, 2, 2, 2])],
+        &[ci_w],
+        &[ci_node],
+    );
+    let ci_mod = import_onnx_bytes(&ci_bytes).expect("import grouped dilated ConvInteger");
+    assert!(ci_mod.verify_strict().is_ok());
+    let ci_out =
+        castforge::codegen::evaluate_module(&ci_mod, &[vec![2.0; 32]]).expect("eval ConvInteger");
+    // Each 2x2 dilated filter sums 4 elements of value 2 -> 8.0
+    assert_eq!(ci_out[0], vec![8.0; 8]);
+    assert_c_and_rust_codegen(&ci_mod, "ConvInteger");
+
+    // 4. QLinearConv with group=2, dilations=[2,2], auto_pad=SAME_UPPER
+    let qlc_node = enc_node(
+        "QLinearConv",
+        "qlc0",
+        &["x", "x_sc", "x_zp", "w", "w_sc", "w_zp", "y_sc", "y_zp"],
+        &["y"],
+        &[
+            enc_attr_i64("group", 2),
+            enc_attr_ints("dilations", &[2, 2]),
+            enc_attr_str("auto_pad", "SAME_UPPER"),
+        ],
+    );
+    let qlc_bytes = enc_model(
+        "qlinear_conv_gd",
+        &[enc_value_info("x", 2, &[1, 2, 4, 4])],
+        &[enc_value_info("y", 2, &[1, 2, 4, 4])],
+        &[
+            enc_tensor_f32("x_sc", &[], &[1.0]),
+            enc_tensor_u8("x_zp", &[], &[0]),
+            enc_tensor_u8("w", &[2, 1, 2, 2], &[1; 8]),
+            enc_tensor_f32("w_sc", &[], &[1.0]),
+            enc_tensor_u8("w_zp", &[], &[0]),
+            enc_tensor_f32("y_sc", &[], &[1.0]),
+            enc_tensor_u8("y_zp", &[], &[0]),
+        ],
+        &[qlc_node],
+    );
+    let qlc_mod = import_onnx_bytes(&qlc_bytes).expect("import grouped dilated QLinearConv");
+    assert!(qlc_mod.verify_strict().is_ok());
+    let qlc_out =
+        castforge::codegen::evaluate_module(&qlc_mod, &[vec![1.0; 32]]).expect("eval QLinearConv");
+    assert_eq!(qlc_out[0].len(), 32);
+    assert!(qlc_out[0].iter().all(|v| v.is_finite()));
+    assert_c_and_rust_codegen(&qlc_mod, "QLinearConv");
+}
+
+#[test]
+fn test_export_reimport_grouped_dilated_conv_and_reduce_window_eval_parity() {
+    // 1. NHWC grouped + dilated stablehlo.convolution -> binary ONNX -> re-import -> eval parity
+    let mlir = r#"
+module @nhwc_gd_conv {
+  func.func @main(%x: tensor<1x4x4x2xf32>, %w: tensor<2x2x1x2xf32>) -> tensor<1x2x2x2xf32> {
+    %y = stablehlo.convolution %x, %w
+      {window_strides = [1, 1], padding = [0, 0, 0, 0], rhs_dilation = [2, 2],
+       feature_group_count = 2 : i64}
+      : (tensor<1x4x4x2xf32>, tensor<2x2x1x2xf32>) -> tensor<1x2x2x2xf32>
+    func.return %y : tensor<1x2x2x2xf32>
+  }
+}
+"#;
+    let orig_mod = parse_mlir(mlir).expect("parse nhwc gd conv");
+    assert!(orig_mod.verify_strict().is_ok());
+    let x_in: Vec<f32> = (1..=32).map(|v| v as f32 * 0.25).collect();
+    let w_in: Vec<f32> = vec![1.0, -0.5, 0.5, 1.0, 0.25, 0.75, -1.0, 0.5];
+    let orig_out = castforge::codegen::evaluate_module(&orig_mod, &[x_in.clone(), w_in.clone()])
+        .expect("eval orig conv");
+
+    let onnx_bytes = export_onnx_bytes(&orig_mod).expect("export nhwc gd conv");
+    let rt_mod = import_onnx_bytes(&onnx_bytes).expect("re-import nhwc gd conv");
+    assert!(rt_mod.verify_strict().is_ok());
+    let rt_out = castforge::codegen::evaluate_module(&rt_mod, &[x_in, w_in]).expect("eval rt conv");
+    assert_eq!(orig_out[0].len(), rt_out[0].len());
+    for (a, b) in orig_out[0].iter().zip(rt_out[0].iter()) {
+        assert!((a - b).abs() < 1e-4, "conv roundtrip mismatch: {a} vs {b}");
+    }
+
+    // 2. stablehlo.reduce_window (MaxPool + sum) -> binary ONNX -> re-import -> eval parity
+    let rw_mlir = r#"
+module @rw_rt {
+  func.func @main(%x: tensor<1x2x4x4xf32>) -> (tensor<1x2x2x2xf32>, tensor<1x2x2x2xf32>) {
+    %minf = stablehlo.constant dense<-3.402823e38> : tensor<f32>
+    %zero = stablehlo.constant dense<0.0> : tensor<f32>
+    %mx = stablehlo.reduce_window(%x init: %minf) applies stablehlo.maximum
+      {window_dimensions = [1, 1, 2, 2], window_strides = [1, 1, 2, 2],
+       padding = [0, 0, 0, 0, 0, 0, 0, 0]}
+      : (tensor<1x2x4x4xf32>, tensor<f32>) -> tensor<1x2x2x2xf32>
+    %sm = stablehlo.reduce_window(%x init: %zero) applies stablehlo.add
+      {window_dimensions = [1, 1, 2, 2], window_strides = [1, 1, 2, 2],
+       padding = [0, 0, 0, 0, 0, 0, 0, 0]}
+      : (tensor<1x2x4x4xf32>, tensor<f32>) -> tensor<1x2x2x2xf32>
+    func.return %mx, %sm : tensor<1x2x2x2xf32>, tensor<1x2x2x2xf32>
+  }
+}
+"#;
+    let rw_mod = parse_mlir(rw_mlir).expect("parse reduce_window");
+    assert!(rw_mod.verify_strict().is_ok());
+    let printed = print_mlir(&rw_mod);
+    assert!(printed.contains("stablehlo.reduce_window"));
+    assert!(
+        parse_mlir(&printed)
+            .expect("reparse printed rw")
+            .verify_strict()
+            .is_ok()
+    );
+
+    let rw_in: Vec<f32> = (1..=32).map(|v| v as f32).collect();
+    let rw_orig = castforge::codegen::evaluate_module(&rw_mod, std::slice::from_ref(&rw_in))
+        .expect("eval rw");
+    let rw_bytes = export_onnx_bytes(&rw_mod).expect("export rw to onnx");
+    let rw_rt_mod = import_onnx_bytes(&rw_bytes).expect("re-import rw from onnx");
+    assert!(rw_rt_mod.verify_strict().is_ok());
+    let rw_rt = castforge::codegen::evaluate_module(&rw_rt_mod, &[rw_in]).expect("eval rt rw");
+    for idx in 0..2 {
+        assert_eq!(rw_orig[idx].len(), rw_rt[idx].len());
+        for (a, b) in rw_orig[idx].iter().zip(rw_rt[idx].iter()) {
+            assert!((a - b).abs() < 1e-4, "rw[{idx}] mismatch: {a} vs {b}");
+        }
+    }
+    assert_c_and_rust_codegen(&rw_mod, "reduce_window");
+
+    // 3. Strict verifier rejects invalid reduce_window output shape
+    let bad_rw = r#"
+module @rw_bad {
+  func.func @main(%x: tensor<1x1x4x4xf32>) -> tensor<1x1x3x3xf32> {
+    %z = stablehlo.constant dense<0.0> : tensor<f32>
+    %y = stablehlo.reduce_window %x, %z
+      {window_dimensions = [1, 1, 2, 2], window_strides = [1, 1, 2, 2],
+       padding = [0, 0, 0, 0, 0, 0, 0, 0], reducer = "stablehlo.add"}
+      : (tensor<1x1x4x4xf32>, tensor<f32>) -> tensor<1x1x3x3xf32>
+    func.return %y : tensor<1x1x3x3xf32>
+  }
+}
+"#;
+    let bad_mod = parse_mlir(bad_rw).expect("parse bad rw");
+    assert!(bad_mod.verify_strict().is_err());
+}
+
+#[test]
+fn test_binary_onnx_maxpool_avgpool_global_avgpool_eval_and_codegen() {
+    // 1. MaxPool 2x2 stride 2 with ceil_mode=1 on 1x1x3x3 -> 1x1x2x2
+    let mp_node = enc_node(
+        "MaxPool",
+        "mp0",
+        &["x"],
+        &["y"],
+        &[
+            enc_attr_ints("kernel_shape", &[2, 2]),
+            enc_attr_ints("strides", &[2, 2]),
+            enc_attr_i64("ceil_mode", 1),
+        ],
+    );
+    let mp_bytes = enc_model(
+        "maxpool_ceil",
+        &[enc_value_info("x", 1, &[1, 1, 3, 3])],
+        &[enc_value_info("y", 1, &[1, 1, 2, 2])],
+        &[],
+        &[mp_node],
+    );
+    let mp_mod = import_onnx_bytes(&mp_bytes).expect("import MaxPool");
+    assert!(mp_mod.verify_strict().is_ok());
+    assert!(print_mlir(&mp_mod).contains("stablehlo.reduce_window"));
+    let x3x3 = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+    let mp_out = castforge::codegen::evaluate_module(&mp_mod, &[x3x3]).expect("eval MaxPool");
+    assert_eq!(mp_out[0], vec![5.0, 6.0, 8.0, 9.0]);
+    assert_c_and_rust_codegen(&mp_mod, "MaxPool");
+
+    // 2. AveragePool with pads=[1,1,1,1] testing count_include_pad=0 vs 1
+    for (cip, expected_corner) in [(0i64, 1.0_f32), (1i64, 0.25_f32)] {
+        let ap_node = enc_node(
+            "AveragePool",
+            "ap0",
+            &["x"],
+            &["y"],
+            &[
+                enc_attr_ints("kernel_shape", &[2, 2]),
+                enc_attr_ints("strides", &[2, 2]),
+                enc_attr_ints("pads", &[1, 1, 1, 1]),
+                enc_attr_i64("count_include_pad", cip),
+            ],
+        );
+        let ap_bytes = enc_model(
+            "avgpool_pad",
+            &[enc_value_info("x", 1, &[1, 1, 2, 2])],
+            &[enc_value_info("y", 1, &[1, 1, 2, 2])],
+            &[],
+            &[ap_node],
+        );
+        let ap_mod = import_onnx_bytes(&ap_bytes).expect("import AveragePool");
+        assert!(ap_mod.verify_strict().is_ok());
+        let ap_out = castforge::codegen::evaluate_module(&ap_mod, &[vec![1.0, 2.0, 3.0, 4.0]])
+            .expect("eval AveragePool");
+        assert!(
+            (ap_out[0][0] - expected_corner).abs() < 1e-5,
+            "cip={cip}: expected {expected_corner}, got {}",
+            ap_out[0][0]
+        );
+        assert_c_and_rust_codegen(&ap_mod, "AveragePool");
+    }
+
+    // 3. GlobalAveragePool on 1x2x2x2 -> 1x2x1x1
+    let gap_node = enc_node("GlobalAveragePool", "gap0", &["x"], &["y"], &[]);
+    let gap_bytes = enc_model(
+        "gap",
+        &[enc_value_info("x", 1, &[1, 2, 2, 2])],
+        &[enc_value_info("y", 1, &[1, 2, 1, 1])],
+        &[],
+        &[gap_node],
+    );
+    let gap_mod = import_onnx_bytes(&gap_bytes).expect("import GlobalAveragePool");
+    assert!(gap_mod.verify_strict().is_ok());
+    let gap_out = castforge::codegen::evaluate_module(
+        &gap_mod,
+        &[vec![1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]],
+    )
+    .expect("eval GlobalAveragePool");
+    assert!((gap_out[0][0] - 2.5).abs() < 1e-5);
+    assert!((gap_out[0][1] - 25.0).abs() < 1e-5);
+    assert_c_and_rust_codegen(&gap_mod, "GlobalAveragePool");
+
+    // 4. Reject MaxPool secondary Indices output
+    let mp_idx = enc_node(
+        "MaxPool",
+        "mp_idx",
+        &["x"],
+        &["y", "indices"],
+        &[enc_attr_ints("kernel_shape", &[2, 2])],
+    );
+    let mp_idx_bytes = enc_model(
+        "mp_indices",
+        &[enc_value_info("x", 1, &[1, 1, 4, 4])],
+        &[
+            enc_value_info("y", 1, &[1, 1, 3, 3]),
+            enc_value_info("indices", 7, &[1, 1, 3, 3]),
+        ],
+        &[],
+        &[mp_idx],
+    );
+    let err_idx = import_onnx_bytes(&mp_idx_bytes).expect_err("MaxPool Indices must fail");
+    assert!(err_idx.to_string().contains("Indices"));
+
+    // 5. Reject 3D volumetric pooling
+    let mp_3d = enc_node(
+        "MaxPool",
+        "mp_3d",
+        &["x"],
+        &["y"],
+        &[enc_attr_ints("kernel_shape", &[2, 2, 2])],
+    );
+    let mp_3d_bytes = enc_model(
+        "mp_3d",
+        &[enc_value_info("x", 1, &[1, 1, 4, 4, 4])],
+        &[enc_value_info("y", 1, &[1, 1, 3, 3, 3])],
+        &[],
+        &[mp_3d],
+    );
+    let err_3d = import_onnx_bytes(&mp_3d_bytes).expect_err("3D MaxPool must fail");
+    assert!(err_3d.to_string().contains("volumetric"));
+}
+
+#[test]
+fn test_binary_onnx_conv_transpose_eval_and_codegen() {
+    // ConvTranspose: X [1, 2, 2, 2], W [2, 1, 2, 2] (group=2 -> C_out=2), strides=[2,2],
+    // output_padding=[1,1], bias=[0.5, -0.5] -> Y [1, 2, 5, 5]
+    // Channel 0: X0 = [[1, 2], [3, 4]], W0 = [[1, 0], [0, 1]]
+    // Channel 1: X1 = [[1, 1], [1, 1]], W1 = [[2, 2], [2, 2]]
+    let w = enc_tensor_f32(
+        "w",
+        &[2, 1, 2, 2],
+        &[1.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+    );
+    let b = enc_tensor_f32("b", &[2], &[0.5, -0.5]);
+    let ct_node = enc_node(
+        "ConvTranspose",
+        "ct0",
+        &["x", "w", "b"],
+        &["y"],
+        &[
+            enc_attr_i64("group", 2),
+            enc_attr_ints("strides", &[2, 2]),
+            enc_attr_ints("output_padding", &[1, 1]),
+        ],
+    );
+    let ct_bytes = enc_model(
+        "conv_transpose_test",
+        &[enc_value_info("x", 1, &[1, 2, 2, 2])],
+        &[enc_value_info("y", 1, &[1, 2, 5, 5])],
+        &[w, b],
+        &[ct_node],
+    );
+    let ct_mod = import_onnx_bytes(&ct_bytes).expect("import ConvTranspose");
+    assert!(ct_mod.verify_strict().is_ok());
+    let x = vec![1.0, 2.0, 3.0, 4.0, 1.0, 1.0, 1.0, 1.0];
+    let out = castforge::codegen::evaluate_module(&ct_mod, &[x]).expect("eval ConvTranspose");
+    assert_eq!(out[0].len(), 50);
+    // Channel 0 (5x5): (0,0)=1.5, (1,1)=1.5, (0,2)=2.5, (3,3)=4.5, (4,4)=0.5
+    assert!((out[0][0] - 1.5).abs() < 1e-5, "got {}", out[0][0]);
+    assert!((out[0][6] - 1.5).abs() < 1e-5, "got {}", out[0][6]);
+    assert!((out[0][2] - 2.5).abs() < 1e-5, "got {}", out[0][2]);
+    assert!((out[0][18] - 4.5).abs() < 1e-5, "got {}", out[0][18]);
+    assert!((out[0][24] - 0.5).abs() < 1e-5, "got {}", out[0][24]);
+    // Channel 1 (5x5): top-left 4x4 are all 2.0 - 0.5 = 1.5; last row/col (output_padding) = -0.5
+    assert!((out[0][25] - 1.5).abs() < 1e-5, "got {}", out[0][25]);
+    assert!((out[0][29] - (-0.5)).abs() < 1e-5, "got {}", out[0][29]);
+    assert_c_and_rust_compile(&ct_mod, "ConvTranspose");
+}
+
+#[test]
+fn test_binary_onnx_resize_nearest_and_bilinear_eval_and_codegen() {
+    // 1. Nearest-neighbor 2x upsampling via scales (asymmetric)
+    let scales = enc_tensor_f32("scales", &[4], &[1.0, 1.0, 2.0, 2.0]);
+    let r_near = enc_node(
+        "Resize",
+        "r0",
+        &["x", "", "scales"],
+        &["y"],
+        &[
+            enc_attr_str("mode", "nearest"),
+            enc_attr_str("coordinate_transformation_mode", "asymmetric"),
+            enc_attr_str("nearest_mode", "floor"),
+        ],
+    );
+    let near_bytes = enc_model(
+        "resize_nearest",
+        &[enc_value_info("x", 1, &[1, 1, 2, 2])],
+        &[enc_value_info("y", 1, &[1, 1, 4, 4])],
+        &[scales],
+        &[r_near],
+    );
+    let near_mod = import_onnx_bytes(&near_bytes).expect("import Resize nearest");
+    assert!(near_mod.verify_strict().is_ok());
+    let near_out = castforge::codegen::evaluate_module(&near_mod, &[vec![1.0, 2.0, 3.0, 4.0]])
+        .expect("eval Resize nearest");
+    assert_eq!(
+        near_out[0],
+        vec![
+            1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 3.0, 3.0, 4.0, 4.0
+        ]
+    );
+    assert_c_and_rust_codegen(&near_mod, "Resize nearest");
+
+    // 2. Bilinear upsampling via sizes (align_corners) on 1x1x2x2 -> 1x1x3x3
+    let sizes = enc_tensor_i64("sizes", &[4], &[1, 1, 3, 3]);
+    let r_lin = enc_node(
+        "Resize",
+        "r1",
+        &["x", "", "", "sizes"],
+        &["y"],
+        &[
+            enc_attr_str("mode", "linear"),
+            enc_attr_str("coordinate_transformation_mode", "align_corners"),
+        ],
+    );
+    let lin_bytes = enc_model(
+        "resize_bilinear",
+        &[enc_value_info("x", 1, &[1, 1, 2, 2])],
+        &[enc_value_info("y", 1, &[1, 1, 3, 3])],
+        &[sizes],
+        &[r_lin],
+    );
+    let lin_mod = import_onnx_bytes(&lin_bytes).expect("import Resize bilinear");
+    assert!(lin_mod.verify_strict().is_ok());
+    let lin_out = castforge::codegen::evaluate_module(&lin_mod, &[vec![0.0, 2.0, 4.0, 6.0]])
+        .expect("eval Resize bilinear");
+    let expected = vec![0.0, 1.0, 2.0, 2.0, 3.0, 4.0, 4.0, 5.0, 6.0];
+    for (a, b) in lin_out[0].iter().zip(expected.iter()) {
+        assert!((a - b).abs() < 1e-5, "bilinear mismatch: {a} vs {b}");
+    }
+    assert_c_and_rust_compile(&lin_mod, "Resize bilinear");
+
+    // 3. Reject cubic mode explicitly
+    let cubic_node = enc_node(
+        "Resize",
+        "r_cubic",
+        &["x", "", "scales"],
+        &["y"],
+        &[enc_attr_str("mode", "cubic")],
+    );
+    let cubic_bytes = enc_model(
+        "resize_cubic",
+        &[enc_value_info("x", 1, &[1, 1, 2, 2])],
+        &[enc_value_info("y", 1, &[1, 1, 4, 4])],
+        &[enc_tensor_f32("scales", &[4], &[1.0, 1.0, 2.0, 2.0])],
+        &[cubic_node],
+    );
+    let err_cubic = import_onnx_bytes(&cubic_bytes).expect_err("cubic Resize must fail");
+    assert!(err_cubic.to_string().contains("cubic"));
+
+    // 4. Reject dynamic spatial dimensions explicitly
+    let dyn_node = enc_node(
+        "Resize",
+        "r_dyn",
+        &["x", "", "scales"],
+        &["y"],
+        &[enc_attr_str("mode", "nearest")],
+    );
+    let dyn_bytes = enc_model(
+        "resize_dyn",
+        &[enc_value_info("x", 1, &[1, 1, -1, 2])],
+        &[enc_value_info("y", 1, &[1, 1, -1, 4])],
+        &[enc_tensor_f32("scales", &[4], &[1.0, 1.0, 2.0, 2.0])],
+        &[dyn_node],
+    );
+    let err_dyn = import_onnx_bytes(&dyn_bytes).expect_err("dynamic Resize must fail");
+    assert!(err_dyn.to_string().contains("static input dimensions"));
+}
+
+#[test]
+fn test_binary_onnx_mini_resnet_and_mini_mobilenet_end_to_end() {
+    // 1. Synthetic mini-ResNet:
+    //    Conv(SAME_UPPER) -> BatchNormalization -> Relu -> MaxPool(2x2, s=2)
+    //    -> residual Conv(SAME_UPPER) + Add -> Relu -> GlobalAveragePool
+    let resnet_bytes = enc_model(
+        "mini_resnet",
+        &[enc_value_info("x", 1, &[1, 2, 8, 8])],
+        &[enc_value_info("y", 1, &[1, 4, 1, 1])],
+        &[
+            enc_tensor_f32("w1", &[4, 2, 3, 3], &[0.1; 72]),
+            enc_tensor_f32("b1", &[4], &[0.0; 4]),
+            enc_tensor_f32("bn_s", &[4], &[1.0; 4]),
+            enc_tensor_f32("bn_b", &[4], &[0.0; 4]),
+            enc_tensor_f32("bn_m", &[4], &[0.0; 4]),
+            enc_tensor_f32("bn_v", &[4], &[1.0; 4]),
+            enc_tensor_f32("w2", &[4, 4, 3, 3], &[0.05; 144]),
+        ],
+        &[
+            enc_node(
+                "Conv",
+                "stem_conv",
+                &["x", "w1", "b1"],
+                &["c1"],
+                &[enc_attr_str("auto_pad", "SAME_UPPER")],
+            ),
+            enc_node(
+                "BatchNormalization",
+                "stem_bn",
+                &["c1", "bn_s", "bn_b", "bn_m", "bn_v"],
+                &["bn1"],
+                &[],
+            ),
+            enc_node("Relu", "stem_relu", &["bn1"], &["r1"], &[]),
+            enc_node(
+                "MaxPool",
+                "stem_pool",
+                &["r1"],
+                &["p1"],
+                &[
+                    enc_attr_ints("kernel_shape", &[2, 2]),
+                    enc_attr_ints("strides", &[2, 2]),
+                ],
+            ),
+            enc_node(
+                "Conv",
+                "res_conv",
+                &["p1", "w2"],
+                &["c2"],
+                &[enc_attr_str("auto_pad", "SAME_UPPER")],
+            ),
+            enc_node("Add", "res_add", &["p1", "c2"], &["a1"], &[]),
+            enc_node("Relu", "res_relu", &["a1"], &["r2"], &[]),
+            enc_node("GlobalAveragePool", "gap", &["r2"], &["y"], &[]),
+        ],
+    );
+    let resnet_mod = import_onnx_bytes(&resnet_bytes).expect("import mini-ResNet");
+    assert!(resnet_mod.verify_strict().is_ok());
+    let resnet_in: Vec<f32> = (0..128).map(|i| (i % 7) as f32 * 0.1).collect();
+    let resnet_out =
+        castforge::codegen::evaluate_module(&resnet_mod, &[resnet_in]).expect("eval mini-ResNet");
+    assert_eq!(resnet_out[0].len(), 4);
+    assert!(resnet_out[0].iter().all(|v| v.is_finite() && *v >= 0.0));
+    assert_c_and_rust_compile(&resnet_mod, "mini-ResNet");
+
+    // 2. Synthetic mini-MobileNet:
+    //    Depthwise Conv(group=4, SAME_UPPER) -> Relu -> Pointwise 1x1 Conv -> Relu -> AveragePool
+    let mobilenet_bytes = enc_model(
+        "mini_mobilenet",
+        &[enc_value_info("x", 1, &[1, 4, 6, 6])],
+        &[enc_value_info("y", 1, &[1, 6, 3, 3])],
+        &[
+            enc_tensor_f32("dw_w", &[4, 1, 3, 3], &[0.1; 36]),
+            enc_tensor_f32("pw_w", &[6, 4, 1, 1], &[0.2; 24]),
+            enc_tensor_f32("pw_b", &[6], &[0.05; 6]),
+        ],
+        &[
+            enc_node(
+                "Conv",
+                "dw_conv",
+                &["x", "dw_w"],
+                &["dw"],
+                &[
+                    enc_attr_i64("group", 4),
+                    enc_attr_str("auto_pad", "SAME_UPPER"),
+                ],
+            ),
+            enc_node("Relu", "dw_relu", &["dw"], &["dw_r"], &[]),
+            enc_node("Conv", "pw_conv", &["dw_r", "pw_w", "pw_b"], &["pw"], &[]),
+            enc_node("Relu", "pw_relu", &["pw"], &["pw_r"], &[]),
+            enc_node(
+                "AveragePool",
+                "avg_pool",
+                &["pw_r"],
+                &["y"],
+                &[
+                    enc_attr_ints("kernel_shape", &[2, 2]),
+                    enc_attr_ints("strides", &[2, 2]),
+                ],
+            ),
+        ],
+    );
+    let mobilenet_mod = import_onnx_bytes(&mobilenet_bytes).expect("import mini-MobileNet");
+    assert!(mobilenet_mod.verify_strict().is_ok());
+    let mob_in: Vec<f32> = (0..144).map(|i| (i % 5) as f32 * 0.2).collect();
+    let mob_out = castforge::codegen::evaluate_module(&mobilenet_mod, &[mob_in])
+        .expect("eval mini-MobileNet");
+    assert_eq!(mob_out[0].len(), 54);
+    assert!(mob_out[0].iter().all(|v| v.is_finite() && *v >= 0.0));
+    assert_c_and_rust_compile(&mobilenet_mod, "mini-MobileNet");
 }

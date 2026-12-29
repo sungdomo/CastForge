@@ -1245,6 +1245,164 @@ fn emit_c_hlo_op(
             writeln!(out, "        {res_name}[o] = acc;")?;
             writeln!(out, "    }}")?;
         }
+        StableHloOp::ReduceWindow {
+            inputs,
+            init_values,
+            window_dimensions,
+            window_strides,
+            base_dilations,
+            window_dilations,
+            padding,
+            reducer_op,
+            results,
+        } => {
+            if inputs.is_empty() || init_values.is_empty() || results.is_empty() {
+                bail!("stablehlo.reduce_window: missing input, init_value, or result");
+            }
+            let inp = value_ident(module, inputs[0], names, counter);
+            let init = value_ident(module, init_values[0], names, counter);
+            let in_dims = module.values[inputs[0]]
+                .ty
+                .as_tensor()
+                .map(tensor_shape_dims)
+                .unwrap_or_default();
+            let out_dims = module.values[results[0]]
+                .ty
+                .as_tensor()
+                .map(tensor_shape_dims)
+                .unwrap_or_default();
+            let rank = in_dims.len();
+            if rank == 0 || out_dims.len() != rank {
+                bail!(
+                    "stablehlo.reduce_window: invalid input/output ranks ({rank}, {})",
+                    out_dims.len()
+                );
+            }
+            ensure_i32_extent(
+                "stablehlo.reduce_window",
+                "input extent",
+                tensor_len(module, inputs[0]),
+            )?;
+            ensure_i32_extent("stablehlo.reduce_window", "output extent", res_len)?;
+            let red_op = reducer_op.as_deref().unwrap_or("add");
+            let step_for = |val_expr: &str| -> String {
+                if red_op.contains("maximum") || red_op.contains("max") {
+                    format!("acc = fmaxf(acc, {val_expr});")
+                } else if red_op.contains("minimum") || red_op.contains("min") {
+                    format!("acc = fminf(acc, {val_expr});")
+                } else if red_op.contains("multiply") || red_op.contains("mul") {
+                    format!("acc *= {val_expr};")
+                } else {
+                    format!("acc += {val_expr};")
+                }
+            };
+            let win_dims: Vec<usize> = (0..rank)
+                .map(|d| window_dimensions.get(d).copied().unwrap_or(1).max(1) as usize)
+                .collect();
+            let strides: Vec<usize> = (0..rank)
+                .map(|d| window_strides.get(d).copied().unwrap_or(1).max(1) as usize)
+                .collect();
+            let base_dils: Vec<usize> = (0..rank)
+                .map(|d| base_dilations.get(d).copied().unwrap_or(1).max(1) as usize)
+                .collect();
+            let win_dils: Vec<usize> = (0..rank)
+                .map(|d| window_dilations.get(d).copied().unwrap_or(1).max(1) as usize)
+                .collect();
+            let pad_low: Vec<isize> = (0..rank)
+                .map(|d| padding.get(2 * d).copied().unwrap_or(0) as isize)
+                .collect();
+
+            let is_nchw_pool2d = rank == 4
+                && win_dims[0] == 1
+                && win_dims[1] == 1
+                && strides[0] == 1
+                && strides[1] == 1
+                && pad_low[0] == 0
+                && pad_low[1] == 0
+                && base_dils.iter().all(|&b| b == 1);
+            if is_nchw_pool2d {
+                let (n, c, ih, iw) = (in_dims[0], in_dims[1], in_dims[2], in_dims[3]);
+                let (oh, ow) = (out_dims[2], out_dims[3]);
+                let (kh, kw) = (win_dims[2], win_dims[3]);
+                let (sh, sw) = (strides[2], strides[3]);
+                let (dh, dw) = (win_dils[2], win_dils[3]);
+                let (ph, pw) = (pad_low[2], pad_low[3]);
+                let nc = n * c;
+                let step_in = step_for(&format!("{inp}[(nc * {ih} + iy) * {iw} + ix]"));
+                let step_pad = step_for(&format!("{init}[0]"));
+                writeln!(out, "    for (int nc = 0; nc < {nc}; ++nc) {{")?;
+                writeln!(out, "        for (int oy = 0; oy < {oh}; ++oy) {{")?;
+                writeln!(out, "            for (int ox = 0; ox < {ow}; ++ox) {{")?;
+                writeln!(out, "                float acc = {init}[0];")?;
+                writeln!(out, "                for (int ky = 0; ky < {kh}; ++ky) {{")?;
+                writeln!(
+                    out,
+                    "                    int iy = oy * {sh} + ky * {dh} - ({ph});"
+                )?;
+                writeln!(
+                    out,
+                    "                    for (int kx = 0; kx < {kw}; ++kx) {{"
+                )?;
+                writeln!(
+                    out,
+                    "                        int ix = ox * {sw} + kx * {dw} - ({pw});"
+                )?;
+                writeln!(
+                    out,
+                    "                        if (iy >= 0 && iy < {ih} && ix >= 0 && ix < {iw}) \
+                     {{ {step_in} }} else {{ {step_pad} }}"
+                )?;
+                writeln!(out, "                    }}")?;
+                writeln!(out, "                }}")?;
+                writeln!(
+                    out,
+                    "                {res_name}[(nc * {oh} + oy) * {ow} + ox] = acc;"
+                )?;
+                writeln!(out, "            }}")?;
+                writeln!(out, "        }}")?;
+                writeln!(out, "    }}")?;
+            } else {
+                let in_strides = compute_strides(&in_dims);
+                let out_strides = compute_strides(&out_dims);
+                let win_strides_flat = compute_strides(&win_dims);
+                let win_total: usize = win_dims.iter().product::<usize>().max(1);
+                let step_in = step_for(&format!("{inp}[in_idx]"));
+                let step_pad = step_for(&format!("{init}[0]"));
+                writeln!(out, "    for (int o = 0; o < {res_len}; ++o) {{")?;
+                writeln!(out, "        float acc = {init}[0];")?;
+                writeln!(out, "        for (int wk = 0; wk < {win_total}; ++wk) {{")?;
+                writeln!(out, "            int in_idx = 0;")?;
+                writeln!(out, "            int in_bounds = 1;")?;
+                for d in 0..rank {
+                    let od = out_dims[d].max(1);
+                    let wd = win_dims[d];
+                    let os = out_strides[d];
+                    let ws = win_strides_flat[d];
+                    let st = strides[d];
+                    let wdil = win_dils[d];
+                    let pl = pad_low[d];
+                    let bd = base_dils[d];
+                    let id = in_dims[d];
+                    let ins = in_strides[d];
+                    writeln!(
+                        out,
+                        "            if (in_bounds) {{ int oc = (o / {os}) % {od}; \
+                         int wc = (wk / {ws}) % {wd}; \
+                         int pos = oc * {st} + wc * {wdil} - ({pl}); \
+                         if (pos < 0 || pos % {bd} != 0) {{ in_bounds = 0; }} else {{ \
+                         int ic = pos / {bd}; if (ic >= {id}) {{ in_bounds = 0; }} \
+                         else {{ in_idx += ic * {ins}; }} }} }}"
+                    )?;
+                }
+                writeln!(
+                    out,
+                    "            if (in_bounds) {{ {step_in} }} else {{ {step_pad} }}"
+                )?;
+                writeln!(out, "        }}")?;
+                writeln!(out, "        {res_name}[o] = acc;")?;
+                writeln!(out, "    }}")?;
+            }
+        }
         StableHloOp::DotGeneral {
             lhs,
             rhs,
