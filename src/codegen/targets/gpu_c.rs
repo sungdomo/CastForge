@@ -215,6 +215,8 @@ pub(crate) fn split_gpu_stages(kernel: &LoopKernel) -> GpuKernelPlan<'_> {
 
 fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> GpuKernelPlan<'_> {
     let param_names: HashSet<&str> = kernel.params.iter().map(|(n, _)| n.as_str()).collect();
+    let output_names: HashSet<&str> = kernel.outputs.iter().map(|(n, _)| n.as_str()).collect();
+    let max_output_len = kernel.outputs.iter().map(|(_, l)| *l).max().unwrap_or(1);
     let mut workspace_bufs: Vec<(String, usize)> = Vec::new();
     let mut workspace_names: Vec<&str> = Vec::new();
     let mut seen_ws: HashSet<&str> = HashSet::new();
@@ -229,7 +231,7 @@ fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> Gpu
     for stmt in &kernel.body {
         match stmt {
             LoopStmt::Alloc { name, len } => {
-                if name != &kernel.output.0
+                if !output_names.contains(name.as_str())
                     && !param_names.contains(name.as_str())
                     && seen_ws.insert(name.as_str())
                 {
@@ -242,7 +244,7 @@ fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> Gpu
             }
             LoopStmt::ConstFill { dst, values } => {
                 if hoist_consts
-                    && dst != &kernel.output.0
+                    && !output_names.contains(dst.as_str())
                     && !param_names.contains(dst.as_str())
                     && hoisted_const_names.insert(dst.as_str())
                 {
@@ -267,7 +269,7 @@ fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> Gpu
                     stages.push(GpuStage {
                         comments: Vec::new(),
                         stmts: std::mem::take(&mut pending_assigns),
-                        extent: pending_extent.max(kernel.output.1).max(1),
+                        extent: pending_extent.max(max_output_len).max(1),
                         referenced_bufs: Vec::new(),
                         referenced_arena_indices: Vec::new(),
                         referenced_const_indices: Vec::new(),
@@ -297,7 +299,7 @@ fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> Gpu
         stages.push(GpuStage {
             comments: pending_comments,
             stmts: pending_assigns,
-            extent: pending_extent.max(kernel.output.1).max(1),
+            extent: pending_extent.max(max_output_len).max(1),
             referenced_bufs: Vec::new(),
             referenced_arena_indices: Vec::new(),
             referenced_const_indices: Vec::new(),
@@ -367,9 +369,13 @@ fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> Gpu
             });
         }
     }
-    canonical_order
-        .entry(kernel.output.0.as_str())
-        .or_insert(rank);
+    for (out_name, _) in &kernel.outputs {
+        canonical_order.entry(out_name.as_str()).or_insert_with(|| {
+            let r = rank;
+            rank += 1;
+            r
+        });
+    }
 
     let arena_index: HashMap<&str, usize> = arena_bufs
         .iter()
@@ -700,13 +706,14 @@ fn emit_gpu_c_from_loop_ir(
             )
         };
 
+        let out_names: Vec<&str> = kernel.outputs.iter().map(|(n, _)| n.as_str()).collect();
         let emit_stmt = |out: &mut String, stmt: &LoopStmt| -> Result<()> {
             let grid_stride =
                 spec.use_grid_stride_for_top_level_for && matches!(stmt, LoopStmt::For { .. });
             emit_c_family_loop_stmt_with_threshold(
                 out,
                 stmt,
-                &kernel.output.0,
+                &out_names,
                 spec.dialect,
                 spec.tid_var,
                 1,
@@ -807,8 +814,11 @@ fn emit_gpu_c_from_loop_ir(
                 sig_params.push(fmt_param(true, ty, n, buf_idx));
                 buf_idx += 1;
             }
-            let out_ty = target_type_name(kernel.buffer_dtype(&kernel.output.0), spec.dialect);
-            sig_params.push(fmt_param(false, out_ty, &kernel.output.0, buf_idx));
+            for (out_name, _) in &kernel.outputs {
+                let out_ty = target_type_name(kernel.buffer_dtype(out_name), spec.dialect);
+                sig_params.push(fmt_param(false, out_ty, out_name, buf_idx));
+                buf_idx += 1;
+            }
             if let Some(extra) = spec.extra_sig_param {
                 sig_params.push(extra.to_string());
             }
@@ -1061,7 +1071,6 @@ fn emit_host_launcher(
         )?;
     }
 
-    let out_ty = target_type_name(kernel.buffer_dtype(&kernel.output.0), spec.dialect);
     let mut host_params: Vec<String> = kernel
         .params
         .iter()
@@ -1070,7 +1079,10 @@ fn emit_host_launcher(
             format!("const {ty}* {n}")
         })
         .collect();
-    host_params.push(format!("{out_ty}* {}", kernel.output.0));
+    for (out_name, _) in &kernel.outputs {
+        let out_ty = target_type_name(kernel.buffer_dtype(out_name), spec.dialect);
+        host_params.push(format!("{out_ty}* {out_name}"));
+    }
 
     let mut dev_allocs: Vec<(String, String, String)> = Vec::new();
     if gpu_plan.arena_len > 0 {
@@ -1192,7 +1204,13 @@ fn emit_host_launcher(
             emit_launch(out, pad, &fn_name, &grid, &stage_args)?;
         }
     } else {
-        let total = kernel.output.1.max(1);
+        let total = kernel
+            .outputs
+            .iter()
+            .map(|(_, l)| *l)
+            .max()
+            .unwrap_or(1)
+            .max(1);
         writeln!(
             out,
             "{pad}const unsigned int blocks = ({total}u + threads - 1u) / threads;"
@@ -1202,7 +1220,7 @@ fn emit_host_launcher(
             .params
             .iter()
             .map(|(n, _)| n.as_str())
-            .chain(std::iter::once(kernel.output.0.as_str()))
+            .chain(kernel.outputs.iter().map(|(n, _)| n.as_str()))
             .collect();
         emit_launch(out, pad, &fn_name, "blocks", &single_args.join(", "))?;
     }

@@ -583,8 +583,10 @@ pub fn emit_c_header(module: &Module) -> Result<String> {
                 format!("const {ty} {n}[{len}]")
             })
             .collect();
-        let out_ty = target_type_name(kernel.buffer_dtype(&kernel.output.0), LoopDialect::C99);
-        args.push(format!("{out_ty} {}[{}]", kernel.output.0, kernel.output.1));
+        for (out_name, out_len) in &kernel.outputs {
+            let out_ty = target_type_name(kernel.buffer_dtype(out_name), LoopDialect::C99);
+            args.push(format!("{out_ty} {out_name}[{out_len}]"));
+        }
         writeln!(out, "void {}({});", kernel.name, args.join(", "))?;
     }
 
@@ -1202,6 +1204,9 @@ pub(crate) fn format_openmp_fallback_warning(
     )
 }
 
+/// Compiled session entry ABI version included in native disk-cache keys.
+pub(crate) const COMPILED_SESSION_ABI_VERSION: &str = "2";
+
 fn native_artifact_cache_key(
     module: &Module,
     config: &TargetConfig,
@@ -1217,6 +1222,7 @@ fn native_artifact_cache_key(
         config,
         openmp_enabled,
         &[
+            ("session_abi_version", COMPILED_SESSION_ABI_VERSION),
             ("emit_format", plan.emit_format.as_str()),
             ("cc", &plan.cc),
             ("cc_args", &cc_args),
@@ -1482,8 +1488,11 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
                 format!("const {ty} {n}[{len}]")
             })
             .collect();
-        let out_ty = target_type_name(kernel.buffer_dtype(&kernel.output.0), LoopDialect::C99);
-        sig.push(format!("{out_ty} {}[{}]", kernel.output.0, kernel.output.1));
+        for (out_name, out_len) in &kernel.outputs {
+            let out_ty = target_type_name(kernel.buffer_dtype(out_name), LoopDialect::C99);
+            sig.push(format!("{out_ty} {out_name}[{out_len}]"));
+        }
+        let out_names: Vec<&str> = kernel.outputs.iter().map(|(n, _)| n.as_str()).collect();
         let prefix = if kernel.is_private { "static " } else { "" };
         writeln!(out, "{prefix}void {}({}) {{", kernel.name, sig.join(", "))?;
         let mut heap_allocs = Vec::new();
@@ -1504,7 +1513,7 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
         for stmt in &kernel.body {
             if use_arena
                 && let crate::codegen::LoopStmt::Alloc { name, .. } = stmt
-                && name != &kernel.output.0
+                && !kernel.is_output_buffer(name)
                 && let Some(&off) = kernel.arena_offsets.get(name)
             {
                 writeln!(out, "    float* {name} = cf_arena + {off};")?;
@@ -1513,7 +1522,7 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
             emit_c_family_loop_stmt_with_threshold(
                 &mut out,
                 stmt,
-                &kernel.output.0,
+                &out_names,
                 LoopDialect::C99,
                 "0",
                 1,
@@ -1528,6 +1537,27 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
             writeln!(out, "    free({name});")?;
         }
         writeln!(out, "}}\n")?;
+        if !kernel.is_private {
+            let mut call_args = Vec::with_capacity(kernel.params.len() + kernel.outputs.len());
+            for (idx, (n, _)) in kernel.params.iter().enumerate() {
+                let ty = target_type_name(kernel.buffer_dtype(n), LoopDialect::C99);
+                call_args.push(format!("(const {ty}*)inputs[{idx}]"));
+            }
+            for (idx, (n, _)) in kernel.outputs.iter().enumerate() {
+                let ty = target_type_name(kernel.buffer_dtype(n), LoopDialect::C99);
+                call_args.push(format!("({ty}*)outputs[{idx}]"));
+            }
+            writeln!(
+                out,
+                "void {}__cf_session_entry(\
+                 const void* const* inputs, void* const* outputs) {{",
+                kernel.name
+            )?;
+            writeln!(out, "    (void)inputs;")?;
+            writeln!(out, "    (void)outputs;")?;
+            writeln!(out, "    {}({});", kernel.name, call_args.join(", "))?;
+            writeln!(out, "}}\n")?;
+        }
     }
     Ok(out)
 }

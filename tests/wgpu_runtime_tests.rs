@@ -43,6 +43,17 @@ module @i32_add {
 }
 "#;
 
+const MULTI_OUTPUT_MLIR: &str = r#"
+module @multi_output {
+  func.func @forward(%a: tensor<4xf32>, %b: tensor<4xf32>, %c: tensor<8xf32>)
+      -> (tensor<4xf32>, tensor<8xf32>) {
+    %sum = stablehlo.add %a, %b : tensor<4xf32>
+    %sq = stablehlo.multiply %c, %c : tensor<8xf32>
+    func.return %sum, %sq : tensor<4xf32>, tensor<8xf32>
+  }
+}
+"#;
+
 #[test]
 fn test_wgsl_metadata_single_stage_and_i32() {
     let module = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse single-stage MLIR");
@@ -57,8 +68,9 @@ fn test_wgsl_metadata_single_stage_and_i32() {
     assert_eq!(plan.workgroup_size, 32);
     assert_eq!(plan.arena_elems, 0);
     assert!(plan.non_arena_workspaces.is_empty());
-    assert_eq!(plan.output_elems, 8);
-    assert_eq!(plan.output_storage_type, WgslStorageType::F32);
+    assert_eq!(plan.outputs.len(), 1);
+    assert_eq!(plan.outputs[0].elem_count, 8);
+    assert_eq!(plan.outputs[0].storage_type, WgslStorageType::F32);
     assert_eq!(plan.bindings.len(), 3);
     assert_eq!(plan.bindings[0].binding, 0);
     assert_eq!(
@@ -72,7 +84,10 @@ fn test_wgsl_metadata_single_stage_and_i32() {
         WgslBindingKind::Input { param_index: 1 }
     );
     assert_eq!(plan.bindings[2].binding, 2);
-    assert_eq!(plan.bindings[2].kind, WgslBindingKind::Output);
+    assert_eq!(
+        plan.bindings[2].kind,
+        WgslBindingKind::Output { output_index: 0 }
+    );
     assert!(!plan.bindings[2].read_only);
     assert_eq!(plan.stages.len(), 1);
     assert_eq!(plan.stages[0].entry_point, "forward_wgsl");
@@ -83,7 +98,8 @@ fn test_wgsl_metadata_single_stage_and_i32() {
     let i32_compiled =
         emit_wgsl_module_with_metadata(&i32_mod, &TargetConfig::default()).expect("emit i32 WGSL");
     let i32_plan = &i32_compiled.kernels[0];
-    assert_eq!(i32_plan.output_storage_type, WgslStorageType::I32);
+    assert_eq!(i32_plan.outputs.len(), 1);
+    assert_eq!(i32_plan.outputs[0].storage_type, WgslStorageType::I32);
     assert!(
         i32_plan
             .bindings
@@ -164,6 +180,53 @@ fn test_wgsl_dispatch_plan_limit_validation() {
     let err = validate_dispatch_plan_limits(plan, &low_wg)
         .expect_err("should fail on workgroup size limit");
     assert!(err.to_string().contains("max_compute_workgroup_size_x"));
+}
+
+#[test]
+fn test_wgsl_metadata_multi_output_and_storage_binding_limit() {
+    let module = parse_mlir(MULTI_OUTPUT_MLIR).expect("parse multi-output MLIR");
+    let compiled = emit_wgsl_module_with_metadata(&module, &TargetConfig::default())
+        .expect("emit multi-output WGSL");
+    assert_eq!(compiled.kernels.len(), 1);
+    let plan = &compiled.kernels[0];
+    assert_eq!(plan.outputs.len(), 2);
+    assert_eq!(plan.outputs[0].elem_count, 4);
+    assert_eq!(plan.outputs[0].storage_type, WgslStorageType::F32);
+    assert_eq!(plan.outputs[1].elem_count, 8);
+    assert_eq!(plan.outputs[1].storage_type, WgslStorageType::F32);
+
+    let out_bindings: Vec<_> = plan
+        .bindings
+        .iter()
+        .filter(|b| matches!(b.kind, WgslBindingKind::Output { .. }))
+        .collect();
+    assert_eq!(out_bindings.len(), 2);
+    assert_eq!(
+        out_bindings[0].kind,
+        WgslBindingKind::Output { output_index: 0 }
+    );
+    assert!(!out_bindings[0].read_only);
+    assert_eq!(
+        out_bindings[1].kind,
+        WgslBindingKind::Output { output_index: 1 }
+    );
+    assert!(!out_bindings[1].read_only);
+
+    let too_few_bindings = WgpuDispatchLimits {
+        max_storage_buffers_per_shader_stage: (plan.bindings.len() as u32).saturating_sub(1),
+        max_storage_buffer_binding_size: 1 << 20,
+        max_buffer_size: 1 << 20,
+        max_compute_workgroup_size_x: 256,
+        max_compute_invocations_per_workgroup: 256,
+        max_compute_workgroups_per_dimension: 65535,
+    };
+    let err = validate_dispatch_plan_limits(plan, &too_few_bindings)
+        .expect_err("should reject multi-output shader exceeding storage binding limit");
+    assert!(
+        err.to_string()
+            .contains("max_storage_buffers_per_shader_stage"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -1591,5 +1654,113 @@ module @wgpu_fast_hex_const {
         assert!(stderr.contains(first_uri), "stderr: {stderr}");
 
         let _ = std::fs::remove_file(&model_path);
+    }
+
+    #[test]
+    fn test_wgpu_multi_output_executor_and_session_matches_interpreter() {
+        let module = parse_mlir(MULTI_OUTPUT_MLIR).expect("parse multi-output MLIR");
+        let fn_id = module.functions()[0];
+        let a = vec![1.0_f32, -2.5, 3.0, 4.25];
+        let b = vec![0.5_f32, 2.5, -1.0, 5.75];
+        let c = vec![1.0_f32, -2.0, 3.0, -4.0, 0.5, 1.5, -2.5, 6.0];
+        let expected =
+            evaluate_function(&module, fn_id, &[a.clone(), b.clone(), c.clone()]).expect("eval");
+        assert_eq!(expected.len(), 2);
+
+        let exec = WgpuExecutor::compile(&module, &TargetConfig::default(), Some("forward"))
+            .expect("compile multi-output wgpu");
+        let actual_all = exec
+            .execute_all(&[a.clone(), b.clone(), c.clone()])
+            .expect("execute_all multi-output wgpu");
+        assert_eq!(actual_all.len(), 2);
+        let rep = compare_output_tensors_with_tol(&expected, &actual_all, 1e-4, 1e-4)
+            .expect("compare executor outputs");
+        assert!(rep.passed, "{}", rep.format_failure());
+
+        let mlir_c = CString::new(MULTI_OUTPUT_MLIR).expect("CString");
+        let cfg_c = CString::new(r#"{"execution_mode":"wgpu"}"#).expect("CString");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg_c.as_ptr(),
+                &raw mut sess,
+                &raw mut err_ptr,
+            )
+        };
+        assert_eq!(rc, 0, "multi-output wgpu session create failed");
+        assert!(!sess.is_null());
+
+        let mut a_bytes: Vec<u8> = a.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut c_bytes: Vec<u8> = c.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut shape4 = [4_i64];
+        let mut shape8 = [8_i64];
+        let tensors = [
+            CastForgeTensor {
+                data: a_bytes.as_mut_ptr(),
+                byte_len: a_bytes.len(),
+                shape: shape4.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+            CastForgeTensor {
+                data: b_bytes.as_mut_ptr(),
+                byte_len: b_bytes.len(),
+                shape: shape4.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+            CastForgeTensor {
+                data: c_bytes.as_mut_ptr(),
+                byte_len: c_bytes.len(),
+                shape: shape8.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+        ];
+
+        let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut out_num: usize = 0;
+        let run_rc = unsafe {
+            castforge_session_run(
+                sess,
+                tensors.as_ptr(),
+                tensors.len(),
+                &raw mut out_ptr,
+                &raw mut out_num,
+                &raw mut err_ptr,
+            )
+        };
+        assert_eq!(run_rc, 0, "multi-output wgpu session run failed");
+        assert_eq!(out_num, 2);
+
+        let mut session_outs: Vec<Vec<f32>> = Vec::with_capacity(out_num);
+        for i in 0..out_num {
+            let t = unsafe { &*out_ptr.add(i) };
+            let out_bytes = unsafe { std::slice::from_raw_parts(t.data, t.byte_len) };
+            let vals: Vec<f32> = out_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&chunk| f32::from_le_bytes(chunk))
+                .collect();
+            session_outs.push(vals);
+        }
+        assert_eq!(session_outs[0].len(), 4);
+        assert_eq!(session_outs[1].len(), 8);
+
+        let sess_rep = compare_output_tensors_with_tol(&expected, &session_outs, 1e-4, 1e-4)
+            .expect("compare session outputs");
+        assert!(sess_rep.passed, "{}", sess_rep.format_failure());
+
+        unsafe {
+            castforge_free_tensors(out_ptr, out_num);
+            castforge_session_destroy(sess);
+        }
     }
 }

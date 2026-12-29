@@ -1132,7 +1132,7 @@ pub struct ArtifactMetadata {
 }
 
 impl ArtifactMetadata {
-    /// Validates ABI version, host triple, and compiled-session `f32` static tensor constraints
+    /// Validates ABI version, host triple, and compiled-session static tensor constraints
     /// before calling `dlopen`.
     pub fn validate_for_runtime(&self) -> std::result::Result<(), String> {
         let expected_abi = crate::ffi::CASTFORGE_ABI_VERSION;
@@ -1163,19 +1163,9 @@ impl ArtifactMetadata {
         if self.lib_sha256.len() != 64 || !self.lib_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Artifact metadata `lib_sha256` must be a 64-char hex SHA-256".to_string());
         }
-        if self.inputs.len() > 8 {
-            return Err(format!(
-                "Precompiled artifact supports at most 8 inputs, got {}",
-                self.inputs.len()
-            ));
+        if self.outputs.is_empty() {
+            return Err("Precompiled artifact requires at least 1 output, got 0".to_string());
         }
-        if self.outputs.len() != 1 {
-            return Err(format!(
-                "Precompiled artifact requires exactly 1 output, got {}",
-                self.outputs.len()
-            ));
-        }
-        let f32_code = crate::ffi::CastForgeDType::F32 as i32;
         for (kind, specs) in [("input", &self.inputs), ("output", &self.outputs)] {
             for (idx, spec) in specs.iter().enumerate() {
                 if spec.shape.iter().any(|&d| d < 0) {
@@ -1185,11 +1175,12 @@ impl ArtifactMetadata {
                         spec.name, spec.shape
                     ));
                 }
-                if spec.dtype_code != f32_code || spec.dtype != "f32" {
+                let dtype = crate::ffi::CastForgeDType::from_raw(spec.dtype_code)?;
+                if !dtype.is_supported_in_session() || spec.dtype != dtype.as_str() {
                     return Err(format!(
-                        "Precompiled artifact requires `f32` (code {f32_code}) tensors; \
-                         {kind} {idx} (`{}`) has dtype `{}` (code {})",
-                        spec.name, spec.dtype, spec.dtype_code
+                        "Precompiled artifact has unsupported or mismatched dtype `{}` (code {}) \
+                         for {kind} {idx} (`{}`)",
+                        spec.dtype, spec.dtype_code, spec.name
                     ));
                 }
                 let mut expected_elems: usize = 1;
@@ -1214,12 +1205,15 @@ impl ArtifactMetadata {
                         spec.name, spec.num_elements, spec.shape
                     ));
                 }
-                let expected_bytes = expected_elems.checked_mul(4).ok_or_else(|| {
-                    format!(
-                        "Artifact {kind} {idx} (`{}`) byte length overflow",
-                        spec.name
-                    )
-                })?;
+                let expected_bytes =
+                    expected_elems
+                        .checked_mul(dtype.byte_size())
+                        .ok_or_else(|| {
+                            format!(
+                                "Artifact {kind} {idx} (`{}`) byte length overflow",
+                                spec.name
+                            )
+                        })?;
                 if spec.byte_len != expected_bytes {
                     return Err(format!(
                         "Artifact {kind} {idx} (`{}`) byte_len mismatch: metadata says {}, \

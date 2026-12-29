@@ -951,8 +951,8 @@ pub struct LoopKernel {
     pub name: String,
     /// Input buffer parameters `(name, num_elements)`.
     pub params: Vec<(String, usize)>,
-    /// Output buffer parameter `(name, num_elements)`.
-    pub output: (String, usize),
+    /// Ordered output buffer parameters `(name, num_elements)`.
+    pub outputs: Vec<(String, usize)>,
     /// Whether the function was marked private visibility.
     pub is_private: bool,
     /// Per-buffer scalar element dtype (missing entries default to [`LoopDType::F32`]).
@@ -969,6 +969,11 @@ pub struct LoopKernel {
 }
 
 impl LoopKernel {
+    /// Returns `true` if `name` is one of this kernel's output buffers.
+    pub fn is_output_buffer(&self, name: &str) -> bool {
+        self.outputs.iter().any(|(n, _)| n == name)
+    }
+
     /// Returns the element [`LoopDType`] for `name`, defaulting to [`LoopDType::F32`].
     pub fn buffer_dtype(&self, name: &str) -> LoopDType {
         self.buffer_dtypes
@@ -1027,12 +1032,30 @@ impl fmt::Display for LoopModule {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let out_dt = kernel.buffer_dtype(&kernel.output.0).ir_name();
-            writeln!(
-                f,
-                "kernel @{}({}) -> {}: &mut {out_dt}[{}] {{",
-                kernel.name, params_str, kernel.output.0, kernel.output.1
-            )?;
+            if kernel.outputs.len() == 1 {
+                let (out_name, out_len) = &kernel.outputs[0];
+                let out_dt = kernel.buffer_dtype(out_name).ir_name();
+                writeln!(
+                    f,
+                    "kernel @{}({}) -> {out_name}: &mut {out_dt}[{out_len}] {{",
+                    kernel.name, params_str
+                )?;
+            } else {
+                let outs_str = kernel
+                    .outputs
+                    .iter()
+                    .map(|(n, len)| {
+                        let dt = kernel.buffer_dtype(n).ir_name();
+                        format!("{n}: &mut {dt}[{len}]")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(
+                    f,
+                    "kernel @{}({}) -> ({outs_str}) {{",
+                    kernel.name, params_str
+                )?;
+            }
             for stmt in &kernel.body {
                 fmt_stmt(f, kernel, stmt, 1)?;
             }
