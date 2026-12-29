@@ -6,11 +6,12 @@ use super::encoding::{
     MLIR_BYTECODE_MAGIC, ResourceKind, SectionId, builtin_attr, builtin_type, emit_section,
     encode_signed_varint, encode_varint, op_mask,
 };
+use crate::tensor_store::trim_dense_element;
 use crate::{
     Attribute, BlockId, DType, Dim, Location, MAX_INLINE_DENSE_ELEMENTS, Module, OmittedResource,
     OmittedResourceReason, OpId, Payload, RegionId, ResourceEmitPolicy, ResourcePrintReport,
     TensorBacking, TensorEntry, TensorType, Translator, Type, ValueId, f32_to_bf16_bits,
-    f32_to_f16_bits, parse_dense_f32_literal,
+    f32_to_f8e4m3fn_bits, f32_to_f8e5m2_bits, f32_to_f16_bits, parse_dense_f32_literal,
 };
 use anyhow::Result;
 use indexmap::{IndexMap, IndexSet};
@@ -1166,87 +1167,168 @@ fn encode_dense_elements_blob(ty: &TensorType, raw_literal: &str) -> Option<Vec<
         }
         return Some(bytes);
     }
-    // Boolean scalar splat
-    if matches!(ty.dtype, DType::I1) {
-        if trimmed == "true" {
-            return Some(vec![1u8]);
-        }
-        if trimmed == "false" {
-            return Some(vec![0u8]);
-        }
-    }
-    // Scalar splat (numeric)
-    if !trimmed.starts_with('[') {
-        if let Ok(v) = trimmed.parse::<i64>() {
-            let mut out = Vec::with_capacity(ty.dtype.storage_byte_width());
-            push_i64_as_dtype_bytes(&ty.dtype, v, &mut out);
-            return Some(out);
-        }
-        if let Ok(v) = trimmed.parse::<f64>() {
-            let mut out = Vec::with_capacity(ty.dtype.storage_byte_width());
-            push_f64_as_dtype_bytes(&ty.dtype, v, &mut out);
-            return Some(out);
-        }
-        return None;
-    }
     let elem_bytes = ty.dtype.storage_byte_width();
-    // Bracketed array
-    if ty.dtype.is_float() {
-        let expected_len = usize::try_from(ty.num_elements()?).ok()?;
-        let vals = parse_dense_f32_literal(trimmed, expected_len)?;
-        let cap = vals.len().checked_mul(elem_bytes)?;
-        let mut out = Vec::with_capacity(cap);
-        for v in vals {
-            push_f64_as_dtype_bytes(&ty.dtype, f64::from(v), &mut out);
-        }
-        return Some(out);
-    }
-    let max_tokens = trimmed.len() / 2 + 1;
-    let cap = ty
-        .num_elements()
-        .and_then(|n| usize::try_from(n).ok())
-        .map(|n| n.min(max_tokens))
-        .and_then(|n| n.checked_mul(elem_bytes))
-        .unwrap_or(0);
-    let mut out = Vec::with_capacity(cap);
-    for tok in trimmed.split(',') {
-        let t = tok.trim().trim_matches(|c| c == '[' || c == ']').trim();
-        if t.is_empty() {
-            continue;
-        }
-        if matches!(ty.dtype, DType::I1) {
-            let b = match t {
-                "true" | "1" => 1u8,
-                "false" | "0" => 0u8,
-                _ => return None,
-            };
-            out.push(b);
-        } else {
-            let v = t.parse::<i64>().ok()?;
-            push_i64_as_dtype_bytes(&ty.dtype, v, &mut out);
-        }
-    }
-    if matches!(ty.dtype, DType::I1) {
-        let mut packed = vec![0u8; out.len().div_ceil(8)];
-        for (i, &bit) in out.iter().enumerate() {
-            if bit != 0 {
-                packed[i / 8] |= 1 << (i % 8);
+    // Scalar splat (dispatched by exact DType)
+    if !trimmed.starts_with('[') {
+        return match &ty.dtype {
+            DType::I1 => match trimmed {
+                "true" | "1" => Some(vec![1u8]),
+                "false" | "0" => Some(vec![0u8]),
+                _ => None,
+            },
+            DType::U64 => {
+                let v = trimmed.parse::<u64>().ok()?;
+                let mut out = Vec::with_capacity(elem_bytes);
+                push_u64_as_dtype_bytes(&ty.dtype, v, &mut out);
+                Some(out)
             }
-        }
-        return Some(packed);
+            dtype if dtype.is_float() => {
+                let v = trimmed.parse::<f64>().ok()?;
+                let mut out = Vec::with_capacity(elem_bytes);
+                push_f64_as_dtype_bytes(&ty.dtype, v, &mut out);
+                Some(out)
+            }
+            _ => {
+                let v = trimmed.parse::<i64>().ok()?;
+                let mut out = Vec::with_capacity(elem_bytes);
+                push_i64_as_dtype_bytes(&ty.dtype, v, &mut out);
+                Some(out)
+            }
+        };
     }
-    Some(out)
+    // Bracketed array (dispatched by exact DType)
+    match &ty.dtype {
+        DType::F64 => {
+            let expected_len = usize::try_from(ty.num_elements()?).ok()?;
+            if expected_len > MAX_INLINE_DENSE_ELEMENTS {
+                return None;
+            }
+            let max_tokens = trimmed.len() / 2 + 1;
+            let cap = expected_len.min(max_tokens).checked_mul(elem_bytes)?;
+            let mut out = Vec::with_capacity(cap);
+            let mut count = 0usize;
+            for tok in trimmed.split(',') {
+                let t = trim_dense_element(tok);
+                if t.is_empty() {
+                    continue;
+                }
+                if count >= MAX_INLINE_DENSE_ELEMENTS {
+                    return None;
+                }
+                let v = t.parse::<f64>().ok()?;
+                push_f64_as_dtype_bytes(&ty.dtype, v, &mut out);
+                count += 1;
+            }
+            if count != expected_len && !(count == 1 && expected_len > 0) {
+                return None;
+            }
+            Some(out)
+        }
+        dtype if dtype.is_float() => {
+            let expected_len = usize::try_from(ty.num_elements()?).ok()?;
+            let vals = parse_dense_f32_literal(trimmed, expected_len)?;
+            let cap = vals.len().checked_mul(elem_bytes)?;
+            let mut out = Vec::with_capacity(cap);
+            for v in vals {
+                push_f64_as_dtype_bytes(&ty.dtype, f64::from(v), &mut out);
+            }
+            Some(out)
+        }
+        DType::U64 => {
+            let expected_len = usize::try_from(ty.num_elements()?).ok()?;
+            if expected_len > MAX_INLINE_DENSE_ELEMENTS {
+                return None;
+            }
+            let max_tokens = trimmed.len() / 2 + 1;
+            let cap = expected_len.min(max_tokens).checked_mul(elem_bytes)?;
+            let mut out = Vec::with_capacity(cap);
+            let mut count = 0usize;
+            for tok in trimmed.split(',') {
+                let t = trim_dense_element(tok);
+                if t.is_empty() {
+                    continue;
+                }
+                if count >= MAX_INLINE_DENSE_ELEMENTS {
+                    return None;
+                }
+                let v = t.parse::<u64>().ok()?;
+                push_u64_as_dtype_bytes(&ty.dtype, v, &mut out);
+                count += 1;
+            }
+            if count != expected_len && !(count == 1 && expected_len > 0) {
+                return None;
+            }
+            Some(out)
+        }
+        DType::I1 => {
+            let max_tokens = trimmed.len() / 2 + 1;
+            let cap = ty
+                .num_elements()
+                .and_then(|n| usize::try_from(n).ok())
+                .map(|n| n.min(max_tokens))
+                .unwrap_or(0);
+            let mut bits = Vec::with_capacity(cap);
+            for tok in trimmed.split(',') {
+                let t = trim_dense_element(tok);
+                if t.is_empty() {
+                    continue;
+                }
+                if bits.len() >= MAX_INLINE_DENSE_ELEMENTS {
+                    return None;
+                }
+                let b = match t {
+                    "true" | "1" => 1u8,
+                    "false" | "0" => 0u8,
+                    _ => return None,
+                };
+                bits.push(b);
+            }
+            let mut packed = vec![0u8; bits.len().div_ceil(8)];
+            for (i, &bit) in bits.iter().enumerate() {
+                if bit != 0 {
+                    packed[i / 8] |= 1 << (i % 8);
+                }
+            }
+            Some(packed)
+        }
+        _ => {
+            let max_tokens = trimmed.len() / 2 + 1;
+            let cap = ty
+                .num_elements()
+                .and_then(|n| usize::try_from(n).ok())
+                .map(|n| n.min(max_tokens))
+                .and_then(|n| n.checked_mul(elem_bytes))
+                .unwrap_or(0);
+            let mut out = Vec::with_capacity(cap);
+            let mut count = 0usize;
+            for tok in trimmed.split(',') {
+                let t = trim_dense_element(tok);
+                if t.is_empty() {
+                    continue;
+                }
+                if count >= MAX_INLINE_DENSE_ELEMENTS {
+                    return None;
+                }
+                let v = t.parse::<i64>().ok()?;
+                push_i64_as_dtype_bytes(&ty.dtype, v, &mut out);
+                count += 1;
+            }
+            Some(out)
+        }
+    }
 }
 
 fn push_f64_as_dtype_bytes(dtype: &DType, val: f64, out: &mut Vec<u8>) {
     match dtype {
+        DType::F8E4M3FN => out.push(f32_to_f8e4m3fn_bits(val as f32)),
+        DType::F8E5M2 => out.push(f32_to_f8e5m2_bits(val as f32)),
         DType::F16 => out.extend_from_slice(&f32_to_f16_bits(val as f32).to_le_bytes()),
         DType::BF16 => out.extend_from_slice(&f32_to_bf16_bits(val as f32).to_le_bytes()),
         DType::F32 => out.extend_from_slice(&(val as f32).to_le_bytes()),
         DType::F64 => out.extend_from_slice(&val.to_le_bytes()),
         DType::I1 => out.push(u8::from(val != 0.0)),
         DType::I4 | DType::I8 | DType::QuantUniform { .. } => out.push((val as i8) as u8),
-        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => out.push(val as u8),
+        DType::U4 | DType::U8 => out.push(val as u8),
         DType::I16 => out.extend_from_slice(&(val as i16).to_le_bytes()),
         DType::U16 => out.extend_from_slice(&(val as u16).to_le_bytes()),
         DType::I32 => out.extend_from_slice(&(val as i32).to_le_bytes()),
@@ -1260,17 +1342,26 @@ fn push_i64_as_dtype_bytes(dtype: &DType, val: i64, out: &mut Vec<u8>) {
     match dtype {
         DType::I1 => out.push(u8::from(val != 0)),
         DType::I4 | DType::I8 | DType::QuantUniform { .. } => out.push((val as i8) as u8),
-        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => out.push(val as u8),
+        DType::U4 | DType::U8 => out.push(val as u8),
         DType::I16 => out.extend_from_slice(&(val as i16).to_le_bytes()),
         DType::U16 => out.extend_from_slice(&(val as u16).to_le_bytes()),
         DType::I32 => out.extend_from_slice(&(val as i32).to_le_bytes()),
         DType::U32 => out.extend_from_slice(&(val as u32).to_le_bytes()),
         DType::I64 | DType::Index => out.extend_from_slice(&val.to_le_bytes()),
         DType::U64 => out.extend_from_slice(&(val as u64).to_le_bytes()),
+        DType::F8E4M3FN => out.push(f32_to_f8e4m3fn_bits(val as f32)),
+        DType::F8E5M2 => out.push(f32_to_f8e5m2_bits(val as f32)),
         DType::F16 => out.extend_from_slice(&f32_to_f16_bits(val as f32).to_le_bytes()),
         DType::BF16 => out.extend_from_slice(&f32_to_bf16_bits(val as f32).to_le_bytes()),
         DType::F32 => out.extend_from_slice(&(val as f32).to_le_bytes()),
         DType::F64 => out.extend_from_slice(&(val as f64).to_le_bytes()),
+    }
+}
+
+fn push_u64_as_dtype_bytes(dtype: &DType, val: u64, out: &mut Vec<u8>) {
+    match dtype {
+        DType::U64 => out.extend_from_slice(&val.to_le_bytes()),
+        _ => push_i64_as_dtype_bytes(dtype, val as i64, out),
     }
 }
 
@@ -1857,5 +1948,230 @@ mod tests {
             let decoded = parse_mlir_bytecode(&bc).expect("decode nested non-isolated regions");
             assert!(decoded.verify().is_ok());
         }
+    }
+
+    #[test]
+    fn test_dense_f64_full_precision_and_range_roundtrip() {
+        let vals = [
+            1.0000000000000002_f64,
+            -1.2345678901234567_f64,
+            1e200_f64,
+            -1e-200_f64,
+        ];
+        let ty = TensorType::static_shape(&[2, 2], DType::F64);
+        let raw = "[[1.0000000000000002, -1.2345678901234567], [1e200, -1e-200]]";
+        let blob = encode_dense_elements_blob(&ty, raw).expect("encode f64 dense blob");
+        assert_eq!(blob.len(), 32);
+        for (chunk, &expected) in blob.as_chunks::<8>().0.iter().zip(vals.iter()) {
+            assert_eq!(f64::from_le_bytes(*chunk).to_bits(), expected.to_bits());
+        }
+
+        let mlir = format!(
+            "module @f64_test {{\n\
+             \x20 func.func @main() -> tensor<2x2xf64> {{\n\
+             \x20   %c = stablehlo.constant dense<{raw}> : tensor<2x2xf64>\n\
+             \x20   return %c : tensor<2x2xf64>\n\
+             \x20 }}\n\
+             }}\n"
+        );
+        let parsed = parse_mlir(&mlir).expect("parse f64 mlir");
+        let bc = write_mlir_bytecode(&parsed).expect("write f64 bytecode");
+        let decoded = parse_mlir_bytecode(&bc).expect("read f64 bytecode");
+        let printed = print_mlir(&decoded);
+        let reparsed = parse_mlir(&printed).expect("reparse printed f64 mlir");
+        let const_lit = reparsed
+            .ops
+            .values()
+            .find_map(|op| match op.attributes.get("value") {
+                Some(Attribute::DenseElements { raw_literal, .. }) => Some(raw_literal.as_ref()),
+                _ => None,
+            })
+            .expect("expected DenseElements attribute");
+        let decoded_vals: Vec<f64> = const_lit
+            .split(',')
+            .map(trim_dense_element)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<f64>().expect("valid f64 literal"))
+            .collect();
+        assert_eq!(decoded_vals.len(), vals.len());
+        for (actual, expected) in decoded_vals.iter().zip(vals.iter()) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn test_dense_ui64_large_values_binary_roundtrip() {
+        let splat_val = u64::MAX;
+        let splat_ty = TensorType::static_shape(&[2], DType::U64);
+        let splat_blob = encode_dense_elements_blob(&splat_ty, &splat_val.to_string())
+            .expect("encode ui64 splat");
+        assert_eq!(splat_blob, splat_val.to_le_bytes());
+
+        let arr_vals = [i64::MAX as u64 + 1, u64::MAX - 1, u64::MAX, 0u64];
+        let arr_ty = TensorType::static_shape(&[2, 2], DType::U64);
+        let arr_raw = format!(
+            "[[{}, {}], [{}, {}]]",
+            arr_vals[0], arr_vals[1], arr_vals[2], arr_vals[3]
+        );
+        let arr_blob =
+            encode_dense_elements_blob(&arr_ty, &arr_raw).expect("encode ui64 bracketed array");
+        assert_eq!(arr_blob.len(), 32);
+        for (chunk, &expected) in arr_blob.as_chunks::<8>().0.iter().zip(arr_vals.iter()) {
+            assert_eq!(u64::from_le_bytes(*chunk), expected);
+        }
+
+        let mlir = format!(
+            "module @ui64_test {{\n\
+             \x20 func.func @main() -> (tensor<2xui64>, tensor<2x2xui64>) {{\n\
+             \x20   %s = stablehlo.constant dense<{splat_val}> : tensor<2xui64>\n\
+             \x20   %a = stablehlo.constant dense<{arr_raw}> : tensor<2x2xui64>\n\
+             \x20   return %s, %a : tensor<2xui64>, tensor<2x2xui64>\n\
+             \x20 }}\n\
+             }}\n"
+        );
+        let parsed = parse_mlir(&mlir).expect("parse ui64 mlir");
+        let bc = write_mlir_bytecode(&parsed).expect("write ui64 bytecode");
+        // Verify binary encoding (no ASCII "dense<" fallback emitted in the bytecode stream).
+        assert!(
+            !bc.windows(6).any(|w| w == b"dense<"),
+            "ui64 dense constants must encode as binary DENSE_INT_OR_FP_ELEMENTS"
+        );
+        let decoded = parse_mlir_bytecode(&bc).expect("read ui64 bytecode");
+        let mut literals = Vec::new();
+        for op in decoded.ops.values() {
+            if let Some(Attribute::DenseElements { raw_literal, .. }) = op.attributes.get("value") {
+                literals.push(raw_literal.to_string());
+            }
+        }
+        assert!(literals.contains(&splat_val.to_string()));
+        assert!(literals.contains(&arr_raw));
+    }
+
+    #[test]
+    fn test_dense_fp8_splat_and_array_roundtrip() {
+        let e4m3_vals = [
+            -1.5_f32,
+            -0.0_f32,
+            0.0_f32,
+            2.0_f32.powi(-9),
+            0.25_f32,
+            448.0_f32,
+        ];
+        let e4m3_ty = TensorType::static_shape(&[2, 3], DType::F8E4M3FN);
+        let e4m3_raw = "[[-1.5, -0.0, 0.0], [0.001953125, 0.25, 448.0]]";
+        let e4m3_blob =
+            encode_dense_elements_blob(&e4m3_ty, e4m3_raw).expect("encode f8E4M3FN array");
+        let expected_e4m3: Vec<u8> = e4m3_vals.iter().map(|&v| f32_to_f8e4m3fn_bits(v)).collect();
+        assert_eq!(e4m3_blob, expected_e4m3);
+
+        let e4m3_splat_blob =
+            encode_dense_elements_blob(&e4m3_ty, "-1.5").expect("encode f8E4M3FN splat");
+        assert_eq!(e4m3_splat_blob, vec![0xbc]);
+
+        let e5m2_vals = [
+            -1.5_f32,
+            -0.0_f32,
+            0.0_f32,
+            2.0_f32.powi(-16),
+            0.25_f32,
+            57344.0_f32,
+        ];
+        let e5m2_ty = TensorType::static_shape(&[2, 3], DType::F8E5M2);
+        let e5m2_raw = "[[-1.5, -0.0, 0.0], [0.0000152587890625, 0.25, 57344.0]]";
+        let e5m2_blob =
+            encode_dense_elements_blob(&e5m2_ty, e5m2_raw).expect("encode f8E5M2 array");
+        let expected_e5m2: Vec<u8> = e5m2_vals.iter().map(|&v| f32_to_f8e5m2_bits(v)).collect();
+        assert_eq!(e5m2_blob, expected_e5m2);
+
+        let e5m2_splat_blob =
+            encode_dense_elements_blob(&e5m2_ty, "-1.5").expect("encode f8E5M2 splat");
+        assert_eq!(e5m2_splat_blob, vec![0xbe]);
+
+        let mlir = format!(
+            "module @fp8_test {{\n\
+             \x20 func.func @main() -> (\
+               tensor<2x3xf8E4M3FN>, tensor<2x3xf8E4M3FN>, \
+               tensor<2x3xf8E5M2>, tensor<2x3xf8E5M2>) {{\n\
+             \x20   %a = stablehlo.constant dense<-1.5> : tensor<2x3xf8E4M3FN>\n\
+             \x20   %b = stablehlo.constant dense<{e4m3_raw}> : tensor<2x3xf8E4M3FN>\n\
+             \x20   %c = stablehlo.constant dense<-1.5> : tensor<2x3xf8E5M2>\n\
+             \x20   %d = stablehlo.constant dense<{e5m2_raw}> : tensor<2x3xf8E5M2>\n\
+             \x20   return %a, %b, %c, %d : \
+               tensor<2x3xf8E4M3FN>, tensor<2x3xf8E4M3FN>, \
+               tensor<2x3xf8E5M2>, tensor<2x3xf8E5M2>\n\
+             \x20 }}\n\
+             }}\n"
+        );
+        let parsed = parse_mlir(&mlir).expect("parse fp8 mlir");
+        let bc = write_mlir_bytecode(&parsed).expect("write fp8 bytecode");
+        let decoded = parse_mlir_bytecode(&bc).expect("read fp8 bytecode");
+        let printed = print_mlir(&decoded);
+        let _reparsed = parse_mlir(&printed).expect("reparse printed fp8 mlir");
+
+        let mut e4m3_lits = Vec::new();
+        let mut e5m2_lits = Vec::new();
+        for op in decoded.ops.values() {
+            if let Some(Attribute::DenseElements { ty, raw_literal }) = op.attributes.get("value") {
+                match ty.dtype {
+                    DType::F8E4M3FN => e4m3_lits.push(raw_literal.to_string()),
+                    DType::F8E5M2 => e5m2_lits.push(raw_literal.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        assert!(e4m3_lits.contains(&"-1.5".to_string()));
+        assert!(e5m2_lits.contains(&"-1.5".to_string()));
+        let e4m3_arr_lit = e4m3_lits
+            .iter()
+            .find(|s| s.starts_with('['))
+            .expect("decoded f8E4M3FN array");
+        let decoded_e4m3: Vec<u8> = e4m3_arr_lit
+            .split(',')
+            .map(trim_dense_element)
+            .filter(|s| !s.is_empty())
+            .map(|s| f32_to_f8e4m3fn_bits(s.parse::<f32>().expect("valid fp8 float")))
+            .collect();
+        assert_eq!(decoded_e4m3, expected_e4m3);
+
+        let e5m2_arr_lit = e5m2_lits
+            .iter()
+            .find(|s| s.starts_with('['))
+            .expect("decoded f8E5M2 array");
+        let decoded_e5m2: Vec<u8> = e5m2_arr_lit
+            .split(',')
+            .map(trim_dense_element)
+            .filter(|s| !s.is_empty())
+            .map(|s| f32_to_f8e5m2_bits(s.parse::<f32>().expect("valid fp8 float")))
+            .collect();
+        assert_eq!(decoded_e5m2, expected_e5m2);
+    }
+
+    #[test]
+    fn test_dense_f64_and_u64_enforce_max_inline_elements() {
+        let over = (MAX_INLINE_DENSE_ELEMENTS + 1) as i64;
+        let f64_ty = TensorType::static_shape(&[over], DType::F64);
+        assert!(encode_dense_elements_blob(&f64_ty, "[1.0, 2.0]").is_none());
+
+        let u64_ty = TensorType::static_shape(&[over], DType::U64);
+        assert!(encode_dense_elements_blob(&u64_ty, "[1, 2]").is_none());
+    }
+
+    #[test]
+    fn test_dense_f64_and_u64_reject_mismatched_element_counts() {
+        let f64_ty = TensorType::static_shape(&[3], DType::F64);
+        assert!(encode_dense_elements_blob(&f64_ty, "[1.0, 2.0]").is_none());
+        assert!(encode_dense_elements_blob(&f64_ty, "[1.0, 2.0, 3.0, 4.0]").is_none());
+        assert!(encode_dense_elements_blob(&f64_ty, "[1.0]").is_some());
+        assert!(encode_dense_elements_blob(&f64_ty, "[1.0, 2.0, 3.0]").is_some());
+
+        let u64_ty = TensorType::static_shape(&[3], DType::U64);
+        assert!(encode_dense_elements_blob(&u64_ty, "[1, 2]").is_none());
+        assert!(encode_dense_elements_blob(&u64_ty, "[1, 2, 3, 4]").is_none());
+        assert!(encode_dense_elements_blob(&u64_ty, "[7]").is_some());
+        assert!(encode_dense_elements_blob(&u64_ty, "[1, 2, 3]").is_some());
+
+        let empty_f64 = TensorType::static_shape(&[0], DType::F64);
+        assert!(encode_dense_elements_blob(&empty_f64, "[]").is_some());
+        assert!(encode_dense_elements_blob(&empty_f64, "[1.0]").is_none());
     }
 }
