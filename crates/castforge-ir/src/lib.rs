@@ -59,9 +59,9 @@ pub use loops::{
     LoopModule, LoopStmt, UnaryLoopOp,
 };
 pub use mlir::{
-    Attribute, Block, BlockId, BlockPositionIndex, DType, Dim, Location, Module, OpId, OpName,
-    Operation, Region, RegionId, TensorType, Type, Value, ValueDef, ValueId, VerifyContext,
-    VerifyError,
+    Attribute, Block, BlockId, BlockPositionIndex, BlockRewriter, DType, Dim, Location, Module,
+    OpId, OpName, Operation, Region, RegionId, TensorType, Type, Value, ValueDef, ValueId,
+    VerifyContext, VerifyError,
 };
 pub use parser::{
     MlirParseTranslator, MlirParser, ParseError, Span, parse_mlir,

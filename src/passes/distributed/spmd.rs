@@ -8,7 +8,9 @@
 //! - `mode=streams|async` (`ScheduleStreamsPass` — multi-stream compute/copy overlap)
 
 use super::autodiff::*;
-use crate::ir::{Attribute, BlockId, Location, Module, OpId, OpName, Operation, ValueDef, ValueId};
+use crate::ir::{
+    Attribute, BlockId, BlockRewriter, Location, Module, OpId, OpName, Operation, ValueDef, ValueId,
+};
 use crate::passes::{Pass, PassResult, insert_op_before};
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -176,6 +178,7 @@ fn shard_tp_ring_and_coalesce_single_traversal(
 
     for block_id in blocks {
         let ops = module.block_ops(block_id);
+        let mut rewriter = BlockRewriter::new(module, block_id);
         let mut gemm_idx = 0usize;
 
         for (pos_idx, &op_id) in ops.iter().enumerate() {
@@ -206,7 +209,7 @@ fn shard_tp_ring_and_coalesce_single_traversal(
 
                     if is_row_parallel {
                         let ar_id =
-                            insert_all_reduce_after(module, block_id, op_id, out_val, devices);
+                            insert_all_reduce_after(module, &mut rewriter, op_id, out_val, devices);
                         created += 1;
                         if do_coalesce {
                             module.ops[ar_id]
@@ -303,7 +306,7 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                         }
                         if is_idempotent && let Some(res) = first_res {
                             module.replace_all_uses(res, src);
-                            module.remove_op(block_id, op_id);
+                            rewriter.erase_op(module, op_id);
                             removed += 1;
                         }
                         continue;
@@ -367,8 +370,8 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                     ar_attrs.insert("coalesced_collectives".to_string(), Attribute::Int(2));
                     let out_ty = module.values[add_res].ty.clone();
 
-                    let ar_id = module.insert_operation_after(
-                        block_id,
+                    let ar_id = rewriter.create_and_insert_after(
+                        module,
                         op_id,
                         l_name,
                         SmallVec::from_slice(&[add_res]),
@@ -380,17 +383,14 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                     );
                     let ar_res = module.ops[ar_id].results[0];
 
-                    let blk_ops: Vec<OpId> = module.blocks[block_id].ops.clone();
-                    for other_id in blk_ops {
-                        if other_id == op_id || other_id == ar_id {
-                            continue;
-                        }
-                        module.replace_operand_in_op(other_id, add_res, ar_res);
-                    }
+                    module.replace_all_uses_if(add_res, ar_res, |other_id| {
+                        other_id != op_id && other_id != ar_id && rewriter.contains_op(other_id)
+                    });
                     modified += 1;
                 }
             }
         }
+        rewriter.apply(module);
     }
 
     PassResult {
@@ -438,7 +438,7 @@ impl Pass for ShardSpmdPass {
 
 fn insert_all_reduce_after(
     module: &mut Module,
-    block_id: BlockId,
+    rewriter: &mut BlockRewriter,
     after_op: OpId,
     src_val: ValueId,
     devices: i64,
@@ -459,8 +459,8 @@ fn insert_all_reduce_after(
     );
     attrs.insert("num_devices".to_string(), Attribute::Int(devices));
 
-    let ar_op_id = module.insert_operation_after(
-        block_id,
+    let ar_op_id = rewriter.create_and_insert_after(
+        module,
         after_op,
         OpName::new("stablehlo", "composite"),
         SmallVec::from_slice(&[src_val]),
@@ -472,12 +472,9 @@ fn insert_all_reduce_after(
     );
     let ar_val = module.ops[ar_op_id].results[0];
 
-    let all_ops: Vec<OpId> = module.blocks[block_id].ops.clone();
-    for op_id in all_ops {
-        if op_id != after_op && op_id != ar_op_id {
-            module.replace_operand_in_op(op_id, src_val, ar_val);
-        }
-    }
+    module.replace_all_uses_if(src_val, ar_val, |op_id| {
+        op_id != after_op && op_id != ar_op_id && rewriter.contains_op(op_id)
+    });
     ar_op_id
 }
 
