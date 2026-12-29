@@ -4702,3 +4702,340 @@ fn test_pr237_review_hardening_and_edge_cases() {
     );
     assert_c_and_rust_compile(&rw_bpad, "reduce_window batch high pad");
 }
+
+#[test]
+fn test_export_interior_pad_and_conv_transpose_roundtrip_eval_parity() {
+    // 1. Direct stablehlo.pad with interior_padding + positive and negative edge padding.
+    // Input [2, 3]: [[1, 2, 3], [4, 5, 6]], fill = -1.0
+    // interior = [1, 1] -> [3, 5]:
+    //   [1, -1, 2, -1, 3]
+    //   [-1, -1, -1, -1, -1]
+    //   [4, -1, 5, -1, 6]
+    // edge_low = [1, -1], edge_high = [0, 1] -> [4, 5]:
+    //   row 0 (pad): [-1, -1, -1, -1, -1]
+    //   row 1:       [-1,  2, -1,  3, -1]
+    //   row 2:       [-1, -1, -1, -1, -1]
+    //   row 3:       [-1,  5, -1,  6, -1]
+    let pad_mlir = concat!(
+        "module @pad_rt {\n",
+        "  func.func @main(%x: tensor<2x3xf32>) -> tensor<4x5xf32> {\n",
+        "    %pv = stablehlo.constant dense<-1.0> : tensor<f32>\n",
+        "    %y = stablehlo.pad %x, %pv {edge_padding_low = [1, -1], ",
+        "edge_padding_high = [0, 1], interior_padding = [1, 1]} : ",
+        "(tensor<2x3xf32>, tensor<f32>) -> tensor<4x5xf32>\n",
+        "    return %y : tensor<4x5xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let pad_mod = parse_mlir(pad_mlir).expect("parse pad_rt");
+    assert!(pad_mod.verify_strict().is_ok());
+    let x_pad = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let expected_pad = castforge::codegen::evaluate_module(&pad_mod, std::slice::from_ref(&x_pad))
+        .expect("eval original pad_rt");
+    let pad_onnx = export_onnx_bytes(&pad_mod).expect("export pad_rt to onnx");
+    let pad_reimp = import_onnx_bytes(&pad_onnx).expect("reimport pad_rt");
+    assert!(pad_reimp.verify_strict().is_ok());
+    let got_pad =
+        castforge::codegen::evaluate_module(&pad_reimp, &[x_pad]).expect("eval reimported pad_rt");
+    assert_approx_eq(&got_pad[0], &expected_pad[0], 1e-5, "interior+edge pad rt");
+
+    // 2. Strided grouped 2D ConvTranspose with output_padding round-trip.
+    let w = enc_tensor_f32(
+        "w",
+        &[2, 1, 2, 2],
+        &[1.0, 0.5, -0.5, 2.0, 2.0, 1.0, 0.25, -1.0],
+    );
+    let b = enc_tensor_f32("b", &[2], &[0.5, -0.5]);
+    let ct_node = enc_node(
+        "ConvTranspose",
+        "ct_rt",
+        &["x", "w", "b"],
+        &["y"],
+        &[
+            enc_attr_i64("group", 2),
+            enc_attr_ints("strides", &[2, 2]),
+            enc_attr_ints("output_padding", &[1, 1]),
+        ],
+    );
+    let ct_bytes = enc_model(
+        "conv_transpose_rt",
+        &[enc_value_info("x", 1, &[1, 2, 2, 2])],
+        &[enc_value_info("y", 1, &[1, 2, 5, 5])],
+        &[w, b],
+        &[ct_node],
+    );
+    let ct_mod = import_onnx_bytes(&ct_bytes).expect("import grouped ConvTranspose");
+    assert!(ct_mod.verify_strict().is_ok());
+    let x_ct = vec![1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.0, -0.5];
+    let expected_ct = castforge::codegen::evaluate_module(&ct_mod, std::slice::from_ref(&x_ct))
+        .expect("eval imported ConvTranspose");
+    let exported_ct = export_onnx_bytes(&ct_mod).expect("export ConvTranspose to onnx");
+    let reimp_ct = import_onnx_bytes(&exported_ct).expect("reimport ConvTranspose");
+    assert!(reimp_ct.verify_strict().is_ok());
+    let got_ct = castforge::codegen::evaluate_module(&reimp_ct, &[x_ct])
+        .expect("eval round-tripped ConvTranspose");
+    assert_eq!(got_ct[0].len(), 50);
+    assert_approx_eq(
+        &got_ct[0],
+        &expected_ct[0],
+        1e-5,
+        "grouped ConvTranspose rt",
+    );
+
+    // 3. Strided 2D ConvTranspose with asymmetric strides [2, 3] and asymmetric pads [1, 0, 0, 1].
+    let w_asym = enc_tensor_f32(
+        "w",
+        &[1, 2, 3, 2],
+        &[
+            1.0, 2.0, -1.0, 0.5, 0.25, -0.75, 0.5, -1.5, 2.0, 1.0, -0.25, 0.75,
+        ],
+    );
+    let ct_asym = enc_node(
+        "ConvTranspose",
+        "ct_asym",
+        &["x", "w"],
+        &["y"],
+        &[
+            enc_attr_ints("strides", &[2, 3]),
+            enc_attr_ints("pads", &[1, 0, 0, 1]),
+        ],
+    );
+    // H_out = (2-1)*2 + 3 - 1 - 0 = 4; W_out = (3-1)*3 + 2 - 0 - 1 = 7
+    let ct_asym_bytes = enc_model(
+        "conv_transpose_asym_rt",
+        &[enc_value_info("x", 1, &[1, 1, 2, 3])],
+        &[enc_value_info("y", 1, &[1, 2, 4, 7])],
+        &[w_asym],
+        &[ct_asym],
+    );
+    let ct_asym_mod = import_onnx_bytes(&ct_asym_bytes).expect("import asym ConvTranspose");
+    assert!(ct_asym_mod.verify_strict().is_ok());
+    let x_asym = vec![1.0, -2.0, 0.5, 3.0, -1.0, 2.0];
+    let expected_asym =
+        castforge::codegen::evaluate_module(&ct_asym_mod, std::slice::from_ref(&x_asym))
+            .expect("eval imported asym ConvTranspose");
+    let exported_asym = export_onnx_bytes(&ct_asym_mod).expect("export asym ConvTranspose");
+    let reimp_asym = import_onnx_bytes(&exported_asym).expect("reimport asym ConvTranspose");
+    assert!(reimp_asym.verify_strict().is_ok());
+    let got_asym = castforge::codegen::evaluate_module(&reimp_asym, &[x_asym])
+        .expect("eval round-tripped asym ConvTranspose");
+    assert_eq!(got_asym[0].len(), 2 * 4 * 7);
+    assert_approx_eq(
+        &got_asym[0],
+        &expected_asym[0],
+        1e-5,
+        "asym ConvTranspose rt",
+    );
+}
+
+#[test]
+fn test_binary_onnx_pad_opset18_axes_legacy_value_and_hardening() {
+    // 1. Opset-18 Pad with `axes` including negative axis (-1 -> axis 2) and constant_value.
+    // Input [1, 2, 2], axes = [-1, 0], pads = [1, 0, 2, 1]
+    // -> axis 2 gets (low=1, high=2), axis 0 gets (low=0, high=1), axis 1 gets (0, 0)
+    // -> output shape [2, 2, 5].
+    let pads = enc_tensor_i64("pads", &[4], &[1, 0, 2, 1]);
+    let cval = enc_tensor_f32("cval", &[], &[9.0]);
+    let axes = enc_tensor_i64("axes", &[2], &[-1, 0]);
+    let pad_node = enc_node("Pad", "p_axes", &["x", "pads", "cval", "axes"], &["y"], &[]);
+    let model_bytes = enc_model(
+        "pad_opset18_axes",
+        &[enc_value_info("x", 1, &[1, 2, 2])],
+        &[enc_value_info("y", 1, &[2, 2, 5])],
+        &[pads, cval, axes],
+        &[pad_node],
+    );
+    let m = import_onnx_bytes(&model_bytes).expect("import opset-18 Pad with axes");
+    assert!(m.verify_strict().is_ok());
+    let mlir = print_mlir(&m);
+    assert!(
+        mlir.contains("edge_padding_low = array<i64: 0, 0, 1>"),
+        "expected scattered low pads in MLIR:\n{mlir}"
+    );
+    assert!(
+        mlir.contains("edge_padding_high = array<i64: 1, 0, 2>"),
+        "expected scattered high pads in MLIR:\n{mlir}"
+    );
+    let out = castforge::codegen::evaluate_module(&m, &[vec![1.0, 2.0, 3.0, 4.0]])
+        .expect("eval opset-18 Pad");
+    assert_eq!(
+        out[0],
+        vec![
+            9.0, 1.0, 2.0, 9.0, 9.0, // batch 0, row 0
+            9.0, 3.0, 4.0, 9.0, 9.0, // batch 0, row 1
+            9.0, 9.0, 9.0, 9.0, 9.0, // batch 1, row 0
+            9.0, 9.0, 9.0, 9.0, 9.0, // batch 1, row 1
+        ]
+    );
+
+    // 2. Legacy opset-10 Pad using `pads` and `value` attributes (no input 1 or input 2).
+    let legacy_node = enc_node(
+        "Pad",
+        "p_legacy",
+        &["x"],
+        &["y"],
+        &[
+            enc_attr_ints("pads", &[1, 0, 0, 1]),
+            enc_attr_f32("value", -2.5),
+        ],
+    );
+    let legacy_bytes = enc_model(
+        "pad_opset10_value",
+        &[enc_value_info("x", 1, &[2, 2])],
+        &[enc_value_info("y", 1, &[3, 3])],
+        &[],
+        &[legacy_node],
+    );
+    let m_legacy = import_onnx_bytes(&legacy_bytes).expect("import legacy opset-10 Pad");
+    assert!(m_legacy.verify_strict().is_ok());
+    let out_legacy = castforge::codegen::evaluate_module(&m_legacy, &[vec![1.0, 2.0, 3.0, 4.0]])
+        .expect("eval legacy Pad");
+    assert_approx_eq(
+        &out_legacy[0],
+        &[-2.5, -2.5, -2.5, 1.0, 2.0, -2.5, 3.0, 4.0, -2.5],
+        1e-5,
+        "legacy opset-10 Pad value",
+    );
+
+    // 3. Reject dynamic `pads` input (error must include node index 0).
+    let dyn_pads_node = enc_node("Pad", "p_dyn", &["x", "dyn_pads"], &["y"], &[]);
+    let dyn_pads_bytes = enc_model(
+        "pad_dyn_pads",
+        &[
+            enc_value_info("x", 1, &[2, 2]),
+            enc_value_info("dyn_pads", 7, &[4]),
+        ],
+        &[enc_value_info("y", 1, &[2, 2])],
+        &[],
+        &[dyn_pads_node],
+    );
+    let err_dyn_pads = import_onnx_bytes(&dyn_pads_bytes).expect_err("must reject dynamic pads");
+    let msg = err_dyn_pads.to_string();
+    assert!(
+        msg.contains("node 0") && msg.contains("pads"),
+        "expected node index and pads in error, got: {msg}"
+    );
+
+    // 4. Reject missing `pads` (no input 1 and no `pads` attribute).
+    let missing_pads_node = enc_node("Pad", "p_miss", &["x"], &["y"], &[]);
+    let missing_pads_bytes = enc_model(
+        "pad_missing_pads",
+        &[enc_value_info("x", 1, &[2, 2])],
+        &[enc_value_info("y", 1, &[2, 2])],
+        &[],
+        &[missing_pads_node],
+    );
+    let err_missing = import_onnx_bytes(&missing_pads_bytes).expect_err("must reject missing pads");
+    assert!(
+        err_missing.to_string().contains("node 0"),
+        "unexpected error: {err_missing}"
+    );
+
+    // 5. Reject dynamic `axes` input (error must include node index 0).
+    let const_pads = enc_tensor_i64("pads", &[2], &[1, 1]);
+    let dyn_axes_node = enc_node(
+        "Pad",
+        "p_dyn_ax",
+        &["x", "pads", "", "dyn_axes"],
+        &["y"],
+        &[],
+    );
+    let dyn_axes_bytes = enc_model(
+        "pad_dyn_axes",
+        &[
+            enc_value_info("x", 1, &[2, 2]),
+            enc_value_info("dyn_axes", 7, &[1]),
+        ],
+        &[enc_value_info("y", 1, &[4, 2])],
+        &[const_pads],
+        &[dyn_axes_node],
+    );
+    let err_dyn_axes = import_onnx_bytes(&dyn_axes_bytes).expect_err("must reject dynamic axes");
+    let msg_ax = err_dyn_axes.to_string();
+    assert!(
+        msg_ax.contains("node 0") && msg_ax.contains("axes"),
+        "expected node index and axes in error, got: {msg_ax}"
+    );
+
+    // 6. Reject duplicate `axes` (e.g. [1, -1] on rank 2 both refer to axis 1).
+    let dup_pads = enc_tensor_i64("pads", &[4], &[1, 1, 1, 1]);
+    let dup_axes = enc_tensor_i64("axes", &[2], &[1, -1]);
+    let dup_node = enc_node("Pad", "p_dup_ax", &["x", "pads", "", "axes"], &["y"], &[]);
+    let dup_bytes = enc_model(
+        "pad_dup_axes",
+        &[enc_value_info("x", 1, &[2, 2])],
+        &[enc_value_info("y", 1, &[2, 4])],
+        &[dup_pads, dup_axes],
+        &[dup_node],
+    );
+    let err_dup = import_onnx_bytes(&dup_bytes).expect_err("must reject duplicate axes");
+    assert!(
+        err_dup.to_string().contains("duplicate"),
+        "unexpected error: {err_dup}"
+    );
+}
+
+#[test]
+fn test_binary_onnx_tile_hardening_rejects_missing_dynamic_and_wrong_rank_repeats() {
+    // 1. Valid constant Tile still succeeds.
+    let reps_ok = enc_tensor_i64("reps", &[2], &[2, 3]);
+    let tile_ok = enc_node("Tile", "t_ok", &["x", "reps"], &["y"], &[]);
+    let bytes_ok = enc_model(
+        "tile_ok",
+        &[enc_value_info("x", 1, &[1, 2])],
+        &[enc_value_info("y", 1, &[2, 6])],
+        &[reps_ok],
+        &[tile_ok],
+    );
+    let m_ok = import_onnx_bytes(&bytes_ok).expect("import valid Tile");
+    assert!(m_ok.verify_strict().is_ok());
+
+    // 2. Reject missing `repeats` input.
+    let tile_miss = enc_node("Tile", "t_miss", &["x"], &["y"], &[]);
+    let bytes_miss = enc_model(
+        "tile_miss",
+        &[enc_value_info("x", 1, &[2, 2])],
+        &[enc_value_info("y", 1, &[2, 2])],
+        &[],
+        &[tile_miss],
+    );
+    let err_miss = import_onnx_bytes(&bytes_miss).expect_err("must reject missing repeats");
+    assert!(
+        err_miss.to_string().contains("node 0") && err_miss.to_string().contains("repeats"),
+        "unexpected error: {err_miss}"
+    );
+
+    // 3. Reject dynamic `repeats` input.
+    let tile_dyn = enc_node("Tile", "t_dyn", &["x", "dyn_reps"], &["y"], &[]);
+    let bytes_dyn = enc_model(
+        "tile_dyn",
+        &[
+            enc_value_info("x", 1, &[2, 2]),
+            enc_value_info("dyn_reps", 7, &[2]),
+        ],
+        &[enc_value_info("y", 1, &[4, 4])],
+        &[],
+        &[tile_dyn],
+    );
+    let err_dyn = import_onnx_bytes(&bytes_dyn).expect_err("must reject dynamic repeats");
+    assert!(
+        err_dyn.to_string().contains("node 0") && err_dyn.to_string().contains("repeats"),
+        "unexpected error: {err_dyn}"
+    );
+
+    // 4. Reject wrong-rank `repeats` (length 3 for rank-2 input).
+    let reps_bad = enc_tensor_i64("reps", &[3], &[1, 2, 1]);
+    let tile_bad = enc_node("Tile", "t_bad", &["x", "reps"], &["y"], &[]);
+    let bytes_bad = enc_model(
+        "tile_bad_rank",
+        &[enc_value_info("x", 1, &[2, 2])],
+        &[enc_value_info("y", 1, &[2, 4])],
+        &[reps_bad],
+        &[tile_bad],
+    );
+    let err_bad = import_onnx_bytes(&bytes_bad).expect_err("must reject wrong-rank repeats");
+    assert!(
+        err_bad.to_string().contains("node 0") && err_bad.to_string().contains("rank"),
+        "unexpected error: {err_bad}"
+    );
+}
