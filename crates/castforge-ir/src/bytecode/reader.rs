@@ -8,12 +8,11 @@ use super::encoding::{
     decode_varint, op_mask, stablehlo_attr, stablehlo_type,
 };
 use crate::parser::{MAX_REGION_NESTING_DEPTH, parse_attribute_value, parse_type};
-use crate::tensor_store::format_nd_slice;
+use crate::tensor_store::{write_mlir_f32, write_mlir_f64, write_nd_indexed, write_nd_slice};
 use crate::{
     Attribute, BlockId, DEFAULT_MAX_TENSOR_STORE_BYTES, DType, Dim, Location,
     MAX_INLINE_DENSE_ELEMENTS, Module, OpName, Payload, RegionId, TensorBacking, TensorEntry,
     TensorStore, TensorType, Translator, Type, ValueId, bf16_bits_to_f32, f16_bits_to_f32,
-    format_dense_f32_literal,
 };
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -3053,7 +3052,9 @@ fn decode_dense_elements_blob(
 
     // Splat detection: MLIR encodes splats as a single element in `blob`.
     if blob.len() == elem_bytes {
-        return Ok(format_scalar_element(&ty.dtype, blob));
+        let mut out = String::with_capacity(24);
+        write_scalar_element(&mut out, &ty.dtype, blob);
+        return Ok(out);
     }
 
     // For i1 bit-packed dense elements:
@@ -3063,7 +3064,17 @@ fn decode_dense_elements_blob(
             if num_elems > MAX_INLINE_DENSE_ELEMENTS {
                 return Ok(format_hex_literal(blob));
             }
-            return Ok(format_bitpacked_i1_literal(blob, num_elems, &ty.shape));
+            let cap = num_elems
+                .saturating_mul(7)
+                .saturating_add(ty.shape.len().saturating_mul(2))
+                .saturating_add(16);
+            let mut out = String::with_capacity(cap);
+            write_nd_indexed(&mut out, num_elems, &ty.shape, 0, &mut |out, i| {
+                let byte = blob.get(i / 8).copied().unwrap_or(0);
+                let bit = (byte >> (i % 8)) & 1;
+                out.push_str(if bit != 0 { "true" } else { "false" });
+            });
+            return Ok(out);
         }
     }
 
@@ -3086,138 +3097,243 @@ fn decode_dense_elements_blob(
         return Ok(format_hex_literal(blob));
     }
 
+    let per_elem_bytes: usize = match ty.dtype {
+        DType::I1 => 7,
+        DType::I4 | DType::U4 | DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 6,
+        DType::QuantUniform { .. } => 6,
+        DType::I16 | DType::U16 => 8,
+        DType::I32 | DType::U32 => 13,
+        DType::F16 | DType::BF16 | DType::F32 => 16,
+        DType::I64 | DType::U64 | DType::Index => 22,
+        DType::F64 => 24,
+    };
+    let cap = num_elems
+        .saturating_mul(per_elem_bytes)
+        .saturating_add(ty.shape.len().saturating_mul(2))
+        .saturating_add(16);
+
     match ty.dtype {
         DType::F32 => {
-            let vals: Vec<f32> = blob
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            Ok(format_dense_f32_literal(&vals, &ty.shape))
+            let chunks = blob.as_chunks::<4>().0;
+            let mut zbuf = zmij::Buffer::new();
+            if let Some(&first_bytes) = chunks.first() {
+                let first = f32::from_le_bytes(first_bytes);
+                if chunks.len() > 1
+                    && chunks
+                        .iter()
+                        .all(|c| (f32::from_le_bytes(*c) - first).abs() < 1e-7)
+                {
+                    let mut out = String::with_capacity(16);
+                    write_mlir_f32(&mut out, &mut zbuf, first);
+                    return Ok(out);
+                }
+            }
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                write_mlir_f32(out, &mut zbuf, f32::from_le_bytes(*c));
+            });
+            Ok(out)
         }
         DType::F16 => {
-            let vals: Vec<f32> = blob
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16_bits_to_f32(u16::from_le_bytes(*c)))
-                .collect();
-            Ok(format_dense_f32_literal(&vals, &ty.shape))
+            let chunks = blob.as_chunks::<2>().0;
+            let mut zbuf = zmij::Buffer::new();
+            if let Some(&first_bytes) = chunks.first() {
+                let first = f16_bits_to_f32(u16::from_le_bytes(first_bytes));
+                if chunks.len() > 1
+                    && chunks
+                        .iter()
+                        .all(|c| (f16_bits_to_f32(u16::from_le_bytes(*c)) - first).abs() < 1e-7)
+                {
+                    let mut out = String::with_capacity(16);
+                    write_mlir_f32(&mut out, &mut zbuf, first);
+                    return Ok(out);
+                }
+            }
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                write_mlir_f32(out, &mut zbuf, f16_bits_to_f32(u16::from_le_bytes(*c)));
+            });
+            Ok(out)
         }
         DType::BF16 => {
-            let vals: Vec<f32> = blob
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| bf16_bits_to_f32(u16::from_le_bytes(*c)))
-                .collect();
-            Ok(format_dense_f32_literal(&vals, &ty.shape))
-        }
-        _ => {
-            let mut items = Vec::with_capacity(num_elems);
-            for chunk in blob.chunks(elem_bytes) {
-                items.push(format_scalar_element(&ty.dtype, chunk));
+            let chunks = blob.as_chunks::<2>().0;
+            let mut zbuf = zmij::Buffer::new();
+            if let Some(&first_bytes) = chunks.first() {
+                let first = bf16_bits_to_f32(u16::from_le_bytes(first_bytes));
+                if chunks.len() > 1
+                    && chunks
+                        .iter()
+                        .all(|c| (bf16_bits_to_f32(u16::from_le_bytes(*c)) - first).abs() < 1e-7)
+                {
+                    let mut out = String::with_capacity(16);
+                    write_mlir_f32(&mut out, &mut zbuf, first);
+                    return Ok(out);
+                }
             }
-            Ok(format_nd_strings(&items, &ty.shape))
-        }
-    }
-}
-
-fn format_scalar_element(dtype: &DType, bytes: &[u8]) -> String {
-    match dtype {
-        DType::I1 => {
-            if bytes.first().copied().unwrap_or(0) != 0 {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        DType::I4 | DType::I8 | DType::QuantUniform { .. } => {
-            format!("{}", bytes.first().copied().unwrap_or(0) as i8)
-        }
-        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => {
-            format!("{}", bytes.first().copied().unwrap_or(0))
-        }
-        DType::I16 => {
-            let mut arr = [0u8; 2];
-            arr.copy_from_slice(&bytes[..2]);
-            format!("{}", i16::from_le_bytes(arr))
-        }
-        DType::U16 => {
-            let mut arr = [0u8; 2];
-            arr.copy_from_slice(&bytes[..2]);
-            format!("{}", u16::from_le_bytes(arr))
-        }
-        DType::F16 => {
-            let mut arr = [0u8; 2];
-            arr.copy_from_slice(&bytes[..2]);
-            format_f64_clean(f64::from(f16_bits_to_f32(u16::from_le_bytes(arr))))
-        }
-        DType::BF16 => {
-            let mut arr = [0u8; 2];
-            arr.copy_from_slice(&bytes[..2]);
-            format_f64_clean(f64::from(bf16_bits_to_f32(u16::from_le_bytes(arr))))
-        }
-        DType::I32 => {
-            let mut arr = [0u8; 4];
-            arr.copy_from_slice(&bytes[..4]);
-            format!("{}", i32::from_le_bytes(arr))
-        }
-        DType::U32 => {
-            let mut arr = [0u8; 4];
-            arr.copy_from_slice(&bytes[..4]);
-            format!("{}", u32::from_le_bytes(arr))
-        }
-        DType::F32 => {
-            let mut arr = [0u8; 4];
-            arr.copy_from_slice(&bytes[..4]);
-            format_f64_clean(f64::from(f32::from_le_bytes(arr)))
-        }
-        DType::I64 | DType::Index => {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(&bytes[..8]);
-            format!("{}", i64::from_le_bytes(arr))
-        }
-        DType::U64 => {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(&bytes[..8]);
-            format!("{}", u64::from_le_bytes(arr))
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                write_mlir_f32(out, &mut zbuf, bf16_bits_to_f32(u16::from_le_bytes(*c)));
+            });
+            Ok(out)
         }
         DType::F64 => {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(&bytes[..8]);
-            format_f64_clean(f64::from_le_bytes(arr))
+            let chunks = blob.as_chunks::<8>().0;
+            let mut zbuf = zmij::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                write_mlir_f64(out, &mut zbuf, f64::from_le_bytes(*c));
+            });
+            Ok(out)
+        }
+        DType::I1 => {
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, blob, &ty.shape, &mut |out, &b| {
+                out.push_str(if b != 0 { "true" } else { "false" });
+            });
+            Ok(out)
+        }
+        DType::I4 | DType::I8 | DType::QuantUniform { .. } => {
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, blob, &ty.shape, &mut |out, &b| {
+                out.push_str(ibuf.format(b as i8));
+            });
+            Ok(out)
+        }
+        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => {
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, blob, &ty.shape, &mut |out, &b| {
+                out.push_str(ibuf.format(b));
+            });
+            Ok(out)
+        }
+        DType::I16 => {
+            let chunks = blob.as_chunks::<2>().0;
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                out.push_str(ibuf.format(i16::from_le_bytes(*c)));
+            });
+            Ok(out)
+        }
+        DType::U16 => {
+            let chunks = blob.as_chunks::<2>().0;
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                out.push_str(ibuf.format(u16::from_le_bytes(*c)));
+            });
+            Ok(out)
+        }
+        DType::I32 => {
+            let chunks = blob.as_chunks::<4>().0;
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                out.push_str(ibuf.format(i32::from_le_bytes(*c)));
+            });
+            Ok(out)
+        }
+        DType::U32 => {
+            let chunks = blob.as_chunks::<4>().0;
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                out.push_str(ibuf.format(u32::from_le_bytes(*c)));
+            });
+            Ok(out)
+        }
+        DType::I64 | DType::Index => {
+            let chunks = blob.as_chunks::<8>().0;
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                out.push_str(ibuf.format(i64::from_le_bytes(*c)));
+            });
+            Ok(out)
+        }
+        DType::U64 => {
+            let chunks = blob.as_chunks::<8>().0;
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                out.push_str(ibuf.format(u64::from_le_bytes(*c)));
+            });
+            Ok(out)
         }
     }
 }
 
-fn format_f64_clean(v: f64) -> String {
-    let s = format!("{v:?}");
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        s
-    } else {
-        format!("{s}.0")
+fn write_scalar_element(out: &mut String, dtype: &DType, bytes: &[u8]) {
+    let mut ibuf = itoa::Buffer::new();
+    let mut zbuf = zmij::Buffer::new();
+    match dtype {
+        DType::I1 => {
+            out.push_str(if bytes.first().copied().unwrap_or(0) != 0 {
+                "true"
+            } else {
+                "false"
+            });
+        }
+        DType::I4 | DType::I8 | DType::QuantUniform { .. } => {
+            out.push_str(ibuf.format(bytes.first().copied().unwrap_or(0) as i8));
+        }
+        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => {
+            out.push_str(ibuf.format(bytes.first().copied().unwrap_or(0)));
+        }
+        DType::I16 => {
+            if let Some(&arr) = bytes.first_chunk::<2>() {
+                out.push_str(ibuf.format(i16::from_le_bytes(arr)));
+            }
+        }
+        DType::U16 => {
+            if let Some(&arr) = bytes.first_chunk::<2>() {
+                out.push_str(ibuf.format(u16::from_le_bytes(arr)));
+            }
+        }
+        DType::F16 => {
+            if let Some(&arr) = bytes.first_chunk::<2>() {
+                write_mlir_f32(out, &mut zbuf, f16_bits_to_f32(u16::from_le_bytes(arr)));
+            }
+        }
+        DType::BF16 => {
+            if let Some(&arr) = bytes.first_chunk::<2>() {
+                write_mlir_f32(out, &mut zbuf, bf16_bits_to_f32(u16::from_le_bytes(arr)));
+            }
+        }
+        DType::I32 => {
+            if let Some(&arr) = bytes.first_chunk::<4>() {
+                out.push_str(ibuf.format(i32::from_le_bytes(arr)));
+            }
+        }
+        DType::U32 => {
+            if let Some(&arr) = bytes.first_chunk::<4>() {
+                out.push_str(ibuf.format(u32::from_le_bytes(arr)));
+            }
+        }
+        DType::F32 => {
+            if let Some(&arr) = bytes.first_chunk::<4>() {
+                write_mlir_f32(out, &mut zbuf, f32::from_le_bytes(arr));
+            }
+        }
+        DType::I64 | DType::Index => {
+            if let Some(&arr) = bytes.first_chunk::<8>() {
+                out.push_str(ibuf.format(i64::from_le_bytes(arr)));
+            }
+        }
+        DType::U64 => {
+            if let Some(&arr) = bytes.first_chunk::<8>() {
+                out.push_str(ibuf.format(u64::from_le_bytes(arr)));
+            }
+        }
+        DType::F64 => {
+            if let Some(&arr) = bytes.first_chunk::<8>() {
+                write_mlir_f64(out, &mut zbuf, f64::from_le_bytes(arr));
+            }
+        }
     }
 }
-
-fn format_nd_strings(items: &[String], shape: &[Dim]) -> String {
-    if shape.is_empty() {
-        return items.first().cloned().unwrap_or_default();
-    }
-    let static_dims: Option<Vec<usize>> = shape
-        .iter()
-        .map(|d| match d {
-            Dim::Static(n) if *n >= 0 => usize::try_from(*n).ok(),
-            _ => None,
-        })
-        .collect();
-    let Some(dims) = static_dims else {
-        return format!("[{}]", items.join(", "));
-    };
-    format_nd_slice(items, &dims, |s, out| out.push_str(s))
-}
-
 fn format_hex_literal(blob: &[u8]) -> String {
     let mut hex = String::with_capacity(blob.len().saturating_mul(2).saturating_add(4));
     hex.push_str("\"0x");
@@ -3230,108 +3346,9 @@ fn format_hex_literal(blob: &[u8]) -> String {
     hex
 }
 
-fn format_bitpacked_i1_literal(blob: &[u8], num_elems: usize, shape: &[Dim]) -> String {
-    let bit_str = |idx: usize| -> &'static str {
-        let bit = (blob[idx / 8] >> (idx % 8)) & 1;
-        if bit != 0 { "true" } else { "false" }
-    };
-    if shape.is_empty() {
-        return if num_elems == 0 {
-            String::new()
-        } else {
-            bit_str(0).to_string()
-        };
-    }
-    let static_dims: Option<Vec<usize>> = shape
-        .iter()
-        .map(|d| match d {
-            Dim::Static(n) if *n >= 0 => usize::try_from(*n).ok(),
-            _ => None,
-        })
-        .collect();
-    let mut out = String::with_capacity(num_elems.saturating_mul(7).saturating_add(2));
-    let Some(dims) = static_dims else {
-        out.push('[');
-        for i in 0..num_elems {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(bit_str(i));
-        }
-        out.push(']');
-        return out;
-    };
-
-    fn write_nd(out: &mut String, blob: &[u8], base: usize, dims: &[usize]) {
-        if dims.len() == 1 {
-            out.push('[');
-            for i in 0..dims[0] {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                let idx = base + i;
-                let bit = (blob[idx / 8] >> (idx % 8)) & 1;
-                out.push_str(if bit != 0 { "true" } else { "false" });
-            }
-            out.push(']');
-            return;
-        }
-        let stride: usize = dims[1..].iter().product();
-        if stride == 0 {
-            out.push_str("[]");
-            return;
-        }
-        out.push('[');
-        for i in 0..dims[0] {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            write_nd(out, blob, base + i * stride, &dims[1..]);
-        }
-        out.push(']');
-    }
-
-    write_nd(&mut out, blob, 0, &dims);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_format_nd_strings_iterative_equivalence_and_high_rank() {
-        let s = |v: &str| v.to_string();
-        assert_eq!(format_nd_strings(&[s("42")], &[]), "42");
-        assert_eq!(
-            format_nd_strings(&[s("1"), s("2")], &[Dim::Dynamic]),
-            "[1, 2]"
-        );
-        assert_eq!(
-            format_nd_strings(&[], &[Dim::Static(2), Dim::Static(0)]),
-            "[]"
-        );
-        assert_eq!(
-            format_nd_strings(
-                &[s("a"), s("b"), s("c"), s("d")],
-                &[Dim::Static(2), Dim::Static(2)]
-            ),
-            "[[a, b], [c, d]]"
-        );
-        assert_eq!(
-            format_nd_strings(
-                &[s("true"), s("false")],
-                &[Dim::Static(2), Dim::Static(1), Dim::Static(1)]
-            ),
-            "[[[true]], [[false]]]"
-        );
-
-        let mut high_shape = vec![Dim::Static(1); 50_000];
-        high_shape.push(Dim::Static(2));
-        let formatted = format_nd_strings(&[s("1"), s("2")], &high_shape);
-        assert_eq!(formatted.len(), 50_001 * 2 + 4);
-        assert!(formatted.contains("1, 2"));
-    }
 
     #[test]
     fn test_decode_bitpacked_i1_over_cap_returns_hex_literal() {
