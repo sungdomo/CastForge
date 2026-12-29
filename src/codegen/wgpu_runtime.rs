@@ -544,7 +544,7 @@ mod imp {
     }
 
     struct WgpuMutableState {
-        staging_buffer: wgpu::Buffer,
+        staging_buffers: Vec<wgpu::Buffer>,
         upload_scratch: Vec<u8>,
         timestamp_resources: Option<TimestampResources>,
     }
@@ -737,8 +737,7 @@ mod imp {
         bind_group: wgpu::BindGroup,
         input_buffers: Vec<(usize, WgslStorageType, usize, wgpu::Buffer)>,
         workspace_buffers: Vec<wgpu::Buffer>,
-        output_buffer: wgpu::Buffer,
-        output_byte_size: u64,
+        output_buffers: Vec<(usize, WgslStorageType, usize, u64, wgpu::Buffer)>,
         state: Mutex<WgpuMutableState>,
     }
 
@@ -851,7 +850,7 @@ mod imp {
 
             let mut input_buffers = Vec::new();
             let mut workspace_buffers = Vec::new();
-            let mut output_buffer_opt: Option<(wgpu::Buffer, u64)> = None;
+            let mut output_buffers = Vec::new();
             let mut binding_refs: Vec<(u32, wgpu::Buffer)> =
                 Vec::with_capacity(plan.bindings.len());
 
@@ -863,7 +862,7 @@ mod imp {
                     WgslBindingKind::Arena | WgslBindingKind::Workspace => {
                         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
                     }
-                    WgslBindingKind::Output => {
+                    WgslBindingKind::Output { .. } => {
                         wgpu::BufferUsages::STORAGE
                             | wgpu::BufferUsages::COPY_SRC
                             | wgpu::BufferUsages::COPY_DST
@@ -899,25 +898,37 @@ mod imp {
                     WgslBindingKind::Arena | WgslBindingKind::Workspace => {
                         workspace_buffers.push(buf);
                     }
-                    WgslBindingKind::Output => {
-                        output_buffer_opt = Some((buf, desc.byte_size));
+                    WgslBindingKind::Output { output_index } => {
+                        output_buffers.push((
+                            output_index,
+                            desc.storage_type,
+                            desc.elem_count,
+                            desc.byte_size,
+                            buf,
+                        ));
                     }
                 }
             }
 
-            let (output_buffer, output_byte_size) = output_buffer_opt.ok_or_else(|| {
-                anyhow!(
+            if output_buffers.is_empty() {
+                bail!(
                     "WGSL kernel `{}` dispatch plan has no output buffer binding",
                     plan.kernel_name
-                )
-            })?;
+                );
+            }
+            output_buffers.sort_by_key(|(idx, _, _, _, _)| *idx);
 
-            let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("castforge_wgsl_readback"),
-                size: output_byte_size,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let staging_buffers: Vec<wgpu::Buffer> = output_buffers
+                .iter()
+                .map(|(out_idx, _, _, byte_size, _)| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(&format!("castforge_wgsl_readback_{out_idx}")),
+                        size: *byte_size,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                })
+                .collect();
 
             Ok(Self {
                 device_info,
@@ -932,10 +943,9 @@ mod imp {
                 bind_group,
                 input_buffers,
                 workspace_buffers,
-                output_buffer,
-                output_byte_size,
+                output_buffers,
                 state: Mutex::new(WgpuMutableState {
-                    staging_buffer,
+                    staging_buffers,
                     upload_scratch: Vec::new(),
                     timestamp_resources: None,
                 }),
@@ -967,9 +977,9 @@ mod imp {
             &self.device_info
         }
 
-        /// Uploads `inputs`, dispatches all ordered WGSL compute stages, synchronizes completion,
-        /// and reads back the output tensor.
-        pub fn execute(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>> {
+        /// Uploads `inputs`, dispatches all ordered WGSL compute stages in one submission,
+        /// synchronizes completion, and reads back all output tensors in order.
+        pub fn execute_all(&self, inputs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
             let mut state = self.lock_state();
             let _cpu_guard = self.lock_cpu_adapter();
             self.upload_inputs_locked(inputs, &mut state.upload_scratch)?;
@@ -980,16 +990,26 @@ mod imp {
                     label: Some("castforge_wgsl_encoder"),
                 });
             self.encode_compute_stages(&mut encoder)?;
-            encoder.copy_buffer_to_buffer(
-                &self.output_buffer,
-                0,
-                &state.staging_buffer,
-                0,
-                self.output_byte_size,
-            );
+            for ((_, _, _, byte_size, out_buf), staging) in
+                self.output_buffers.iter().zip(state.staging_buffers.iter())
+            {
+                encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, *byte_size);
+            }
             self.queue.submit(std::iter::once(encoder.finish()));
 
-            self.map_and_decode_staging(&state.staging_buffer)
+            self.map_and_decode_staging_all(&state.staging_buffers)
+        }
+
+        /// Uploads `inputs`, dispatches all ordered WGSL compute stages, synchronizes completion,
+        /// and reads back the first output tensor.
+        pub fn execute(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>> {
+            let mut outputs = self.execute_all(inputs)?;
+            outputs.drain(..1).next().ok_or_else(|| {
+                anyhow!(
+                    "WGSL kernel `{}` produced no output tensors",
+                    self.plan.kernel_name
+                )
+            })
         }
 
         fn lock_cpu_adapter(&self) -> Option<std::sync::MutexGuard<'static, ()>> {
@@ -1047,7 +1067,9 @@ mod imp {
             for ws_buf in &self.workspace_buffers {
                 encoder.clear_buffer(ws_buf, 0, None);
             }
-            encoder.clear_buffer(&self.output_buffer, 0, None);
+            for (_, _, _, _, out_buf) in &self.output_buffers {
+                encoder.clear_buffer(out_buf, 0, None);
+            }
 
             for (stage, pipeline) in self.plan.stages.iter().zip(self.pipelines.iter()) {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1084,21 +1106,23 @@ mod imp {
         fn readback_output(&self) -> Result<Vec<f32>> {
             let state = self.lock_state();
             let _cpu_guard = self.lock_cpu_adapter();
+            let (_, storage_type, elem_count, byte_size, out_buf) = self
+                .output_buffers
+                .first()
+                .ok_or_else(|| anyhow!("WGSL kernel has no output buffer"))?;
+            let staging = state
+                .staging_buffers
+                .first()
+                .ok_or_else(|| anyhow!("WGSL executor has no staging buffer"))?;
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("castforge_wgsl_readback_encoder"),
                 });
-            encoder.copy_buffer_to_buffer(
-                &self.output_buffer,
-                0,
-                &state.staging_buffer,
-                0,
-                self.output_byte_size,
-            );
+            encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, *byte_size);
             self.queue.submit(std::iter::once(encoder.finish()));
 
-            self.map_and_decode_staging(&state.staging_buffer)
+            self.map_and_decode_staging(staging, *elem_count, *storage_type)
         }
 
         /// Executes all WGSL compute stages with per-stage timing, using GPU timestamp queries
@@ -1136,21 +1160,23 @@ mod imp {
 
             let stage_ns = self.dispatch_profiled_locked(&mut state, use_gpu_timestamps)?;
 
+            let (_, storage_type, elem_count, byte_size, out_buf) = self
+                .output_buffers
+                .first()
+                .ok_or_else(|| anyhow!("WGSL kernel has no output buffer"))?;
+            let staging = state
+                .staging_buffers
+                .first()
+                .ok_or_else(|| anyhow!("WGSL executor has no staging buffer"))?;
             let mut copy_encoder =
                 self.device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("castforge_wgsl_readback_encoder"),
                     });
-            copy_encoder.copy_buffer_to_buffer(
-                &self.output_buffer,
-                0,
-                &state.staging_buffer,
-                0,
-                self.output_byte_size,
-            );
+            copy_encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, *byte_size);
             self.queue.submit(std::iter::once(copy_encoder.finish()));
 
-            let output = self.map_and_decode_staging(&state.staging_buffer)?;
+            let output = self.map_and_decode_staging(staging, *elem_count, *storage_type)?;
             Ok((output, stage_ns))
         }
 
@@ -1243,7 +1269,9 @@ mod imp {
             for ws_buf in &self.workspace_buffers {
                 encoder.clear_buffer(ws_buf, 0, None);
             }
-            encoder.clear_buffer(&self.output_buffer, 0, None);
+            for (_, _, _, _, out_buf) in &self.output_buffers {
+                encoder.clear_buffer(out_buf, 0, None);
+            }
 
             let mut stage_cursor = 0usize;
             for (&(chunk_stages, dest_offset), &(query_count, ref query_set)) in
@@ -1349,7 +1377,12 @@ mod imp {
             Ok(stage_ns)
         }
 
-        fn map_and_decode_staging(&self, staging: &wgpu::Buffer) -> Result<Vec<f32>> {
+        fn map_and_decode_staging(
+            &self,
+            staging: &wgpu::Buffer,
+            elem_count: usize,
+            storage_type: WgslStorageType,
+        ) -> Result<Vec<f32>> {
             let _unmap_guard = StagingUnmapGuard { buffer: staging };
             let slice = staging.slice(..);
             let (tx, rx) = mpsc::channel();
@@ -1366,11 +1399,52 @@ mod imp {
             let mapped = slice
                 .get_mapped_range()
                 .map_err(|e| anyhow!("wgpu staging buffer get_mapped_range failed: {e}"))?;
-            decode_storage_bytes_to_f32(
-                &mapped,
-                self.plan.output_elems,
-                self.plan.output_storage_type,
-            )
+            decode_storage_bytes_to_f32(&mapped, elem_count, storage_type)
+        }
+
+        fn map_and_decode_staging_all(
+            &self,
+            staging_buffers: &[wgpu::Buffer],
+        ) -> Result<Vec<Vec<f32>>> {
+            let _unmap_guards: Vec<StagingUnmapGuard<'_>> = staging_buffers
+                .iter()
+                .map(|buffer| StagingUnmapGuard { buffer })
+                .collect();
+            let mut channels = Vec::with_capacity(staging_buffers.len());
+            for staging in staging_buffers {
+                let (tx, rx) = mpsc::channel();
+                staging
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |res| {
+                        let _ = tx.send(res);
+                    });
+                channels.push(rx);
+            }
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| anyhow!("wgpu device poll failed: {e}"))?;
+
+            let mut outputs = Vec::with_capacity(staging_buffers.len());
+            for (((_, storage_type, elem_count, _, _), staging), rx) in self
+                .output_buffers
+                .iter()
+                .zip(staging_buffers.iter())
+                .zip(channels)
+            {
+                rx.recv()
+                    .context("wgpu readback channel closed unexpectedly")?
+                    .map_err(|e| anyhow!("wgpu staging buffer map_async failed: {e}"))?;
+                let mapped = staging
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|e| anyhow!("wgpu staging buffer get_mapped_range failed: {e}"))?;
+                outputs.push(decode_storage_bytes_to_f32(
+                    &mapped,
+                    *elem_count,
+                    *storage_type,
+                )?);
+            }
+            Ok(outputs)
         }
 
         fn execute_with_host_stage_timings_locked(&self) -> Result<Vec<f64>> {
@@ -1382,7 +1456,9 @@ mod imp {
             for ws_buf in &self.workspace_buffers {
                 clear_encoder.clear_buffer(ws_buf, 0, None);
             }
-            clear_encoder.clear_buffer(&self.output_buffer, 0, None);
+            for (_, _, _, _, out_buf) in &self.output_buffers {
+                clear_encoder.clear_buffer(out_buf, 0, None);
+            }
             self.queue.submit(std::iter::once(clear_encoder.finish()));
             self.device
                 .poll(wgpu::PollType::wait_indefinitely())
@@ -1439,7 +1515,10 @@ mod imp {
         stage_min_ns: &[f64],
         stage_total_ns: &[f64],
     ) -> Vec<OpProfileRecord> {
-        let dtype = storage_type_label(plan.output_storage_type);
+        let dtype = plan
+            .outputs
+            .first()
+            .map_or("f32", |o| storage_type_label(o.storage_type));
         let mut records: Vec<OpProfileRecord> = plan
             .stages
             .iter()
@@ -1654,8 +1733,20 @@ mod imp {
         Ok(out)
     }
 
-    /// Compiles and executes `module` once on the default `wgpu` adapter and returns the output
-    /// tensor.
+    /// Compiles and executes `module` once on the default `wgpu` adapter and returns all output
+    /// tensors.
+    pub fn execute_wgsl_module_all(
+        module: &Module,
+        config: &TargetConfig,
+        func_name: Option<&str>,
+        inputs: &[Vec<f32>],
+    ) -> Result<Vec<Vec<f32>>> {
+        let executor = WgpuExecutor::compile(module, config, func_name)?;
+        executor.execute_all(inputs)
+    }
+
+    /// Compiles and executes `module` once on the default `wgpu` adapter and returns the first
+    /// output tensor.
     pub fn execute_wgsl_module(
         module: &Module,
         config: &TargetConfig,
@@ -1999,6 +2090,11 @@ mod imp {
         }
 
         /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+        pub fn execute_all(&self, _inputs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+            Err(missing_feature_error())
+        }
+
+        /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
         pub fn execute(&self, _inputs: &[Vec<f32>]) -> Result<Vec<f32>> {
             Err(missing_feature_error())
         }
@@ -2023,6 +2119,16 @@ mod imp {
     /// Reports that CastForge was compiled without the optional `gpu-wgpu` Cargo feature.
     pub fn probe_adapter_info() -> super::WgpuAdapterProbe {
         super::WgpuAdapterProbe::FeatureDisabled
+    }
+
+    /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+    pub fn execute_wgsl_module_all(
+        _module: &Module,
+        _config: &TargetConfig,
+        _func_name: Option<&str>,
+        _inputs: &[Vec<f32>],
+    ) -> Result<Vec<Vec<f32>>> {
+        bail!("{}", missing_feature_error())
     }
 
     /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
@@ -2103,8 +2209,9 @@ mod imp {
 
 pub use imp::{
     WgpuExecutor, benchmark_wgsl_module, benchmark_wgsl_module_with_device, execute_wgsl_module,
-    execute_wgsl_module_profiled, execute_wgsl_module_profiled_with_device,
-    execute_wgsl_module_with_device, list_wgpu_devices, probe_adapter_info,
+    execute_wgsl_module_all, execute_wgsl_module_profiled,
+    execute_wgsl_module_profiled_with_device, execute_wgsl_module_with_device, list_wgpu_devices,
+    probe_adapter_info,
 };
 
 #[cfg(test)]

@@ -1334,6 +1334,13 @@ module @i32_add {
   }
 }
 "#;
+    let fp8_mlir = r#"
+module @fp8_id {
+  func.func @id_fp8(%a: tensor<4xf8E4M3FN>) -> tensor<4xf8E4M3FN> {
+    func.return %a : tensor<4xf8E4M3FN>
+  }
+}
+"#;
     let dyn_mlir = r#"
 module @dyn_add {
   func.func @add_dyn(%a: tensor<?xf32>, %b: tensor<?xf32>) -> tensor<?xf32> {
@@ -1343,8 +1350,10 @@ module @dyn_add {
 }
 "#;
     let i32_path = dir.join("i32.mlir");
+    let fp8_path = dir.join("fp8.mlir");
     let dyn_path = dir.join("dyn.mlir");
     fs::write(&i32_path, i32_mlir).expect("write i32 mlir");
+    fs::write(&fp8_path, fp8_mlir).expect("write fp8 mlir");
     fs::write(&dyn_path, dyn_mlir).expect("write dyn mlir");
 
     let so_path = dir.join("existing.so");
@@ -1352,21 +1361,23 @@ module @dyn_add {
     let sentinel = "{\"sentinel\":true}\n";
     fs::write(&sidecar_path, sentinel).expect("write sentinel sidecar");
 
-    // 1. Non-f32 module fails non-zero, prints validate_compiled_specs reason, and keeps sidecar.
-    let i32_out = Command::new(bin)
+    // 1. Unsupported dtype module fails non-zero, prints validate_compiled_specs reason,
+    //    and preserves the existing sidecar.
+    let fp8_out = Command::new(bin)
         .args(["codegen", "-t", "lib", "-o"])
         .arg(&so_path)
-        .arg(&i32_path)
+        .arg(&fp8_path)
         .output()
-        .expect("run codegen -t lib on i32");
+        .expect("run codegen -t lib on fp8");
     assert!(
-        !i32_out.status.success(),
-        "codegen -t lib on non-f32 module must fail without --no-sidecar"
+        !fp8_out.status.success(),
+        "codegen -t lib on unsupported fp8 module must fail without --no-sidecar"
     );
-    let i32_err = String::from_utf8_lossy(&i32_out.stderr);
+    let fp8_err = String::from_utf8_lossy(&fp8_out.stderr);
     assert!(
-        i32_err.contains("`f32` tensors only") && i32_err.contains("--no-sidecar"),
-        "expected validate_compiled_specs f32 reason and --no-sidecar hint, got: {i32_err}"
+        fp8_err.contains("Unsupported dtype `f8E4M3FN`") && fp8_err.contains("--no-sidecar"),
+        "expected validate_compiled_specs unsupported dtype reason and --no-sidecar hint, \
+         got: {fp8_err}"
     );
     assert_eq!(
         fs::read_to_string(&sidecar_path).expect("sentinel sidecar must remain intact"),

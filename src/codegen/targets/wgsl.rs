@@ -60,8 +60,24 @@ pub enum WgslBindingKind {
     Arena,
     /// Dedicated read-write non-arena workspace buffer.
     Workspace,
-    /// Read-write function output tensor buffer.
-    Output,
+    /// Read-write function output tensor buffer at `output_index`.
+    Output {
+        /// Zero-based function output index.
+        output_index: usize,
+    },
+}
+
+/// Structured descriptor for one output tensor in a [`WgslKernelDispatchPlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgslOutputDesc {
+    /// Buffer identifier emitted in the WGSL shader.
+    pub name: String,
+    /// Output tensor logical element count.
+    pub elem_count: usize,
+    /// Output tensor WGSL storage element type.
+    pub storage_type: WgslStorageType,
+    /// Allocation size in bytes (at least 4 bytes for WebGPU validity).
+    pub byte_size: u64,
 }
 
 /// Structured descriptor for a single `@group(g) @binding(b)` WGSL storage buffer.
@@ -111,10 +127,8 @@ pub struct WgslKernelDispatchPlan {
     pub arena_elems: usize,
     /// Dedicated non-arena workspaces as `(name, elem_count, storage_type)`.
     pub non_arena_workspaces: Vec<(String, usize, WgslStorageType)>,
-    /// Output tensor element count.
-    pub output_elems: usize,
-    /// Output tensor WGSL storage element type.
-    pub output_storage_type: WgslStorageType,
+    /// Ordered output tensor descriptors for this kernel.
+    pub outputs: Vec<WgslOutputDesc>,
     /// Ordered compute stages to dispatch sequentially.
     pub stages: Vec<WgslStageDispatch>,
 }
@@ -450,31 +464,53 @@ fn emit_wgsl_func(
             "@group(0) @binding({b_idx}) var<storage, read> {name}: array<f32>;"
         )?;
     }
-    let out_binding = block.arguments.len();
-    let out_elems = block
+    let ret_vals: Vec<ValueId> = block
         .ops
         .iter()
         .copied()
         .find(|&op_id| module.ops[op_id].is_op("func", "return"))
-        .and_then(|op_id| module.ops[op_id].operands.first().copied())
-        .map(|vid| tensor_len(module, vid))
-        .unwrap_or(1);
-    let out_binding_u32 = u32::try_from(out_binding)
-        .map_err(|_| anyhow::anyhow!("WGSL output binding index {out_binding} overflows u32"))?;
-    bindings.push(WgslBindingDesc {
-        group: 0,
-        binding: out_binding_u32,
-        name: "output_0".to_string(),
-        kind: WgslBindingKind::Output,
-        storage_type: WgslStorageType::F32,
-        elem_count: out_elems,
-        byte_size: storage_buffer_byte_size(out_elems, WgslStorageType::F32)?,
-        read_only: false,
-    });
-    writeln!(
-        out,
-        "@group(0) @binding({out_binding}) var<storage, read_write> output_0: array<f32>;\n"
-    )?;
+        .map(|op_id| module.ops[op_id].operands.to_vec())
+        .unwrap_or_default();
+    let out_specs: Vec<usize> = if ret_vals.is_empty() {
+        vec![1]
+    } else {
+        ret_vals
+            .iter()
+            .map(|&vid| tensor_len(module, vid))
+            .collect()
+    };
+    let mut outputs = Vec::with_capacity(out_specs.len());
+    for (out_idx, &out_elems) in out_specs.iter().enumerate() {
+        let out_binding = block.arguments.len() + out_idx;
+        let out_binding_u32 = u32::try_from(out_binding).map_err(|_| {
+            anyhow::anyhow!("WGSL output binding index {out_binding} overflows u32")
+        })?;
+        let out_name = format!("output_{out_idx}");
+        let byte_size = storage_buffer_byte_size(out_elems, WgslStorageType::F32)?;
+        bindings.push(WgslBindingDesc {
+            group: 0,
+            binding: out_binding_u32,
+            name: out_name.clone(),
+            kind: WgslBindingKind::Output {
+                output_index: out_idx,
+            },
+            storage_type: WgslStorageType::F32,
+            elem_count: out_elems,
+            byte_size,
+            read_only: false,
+        });
+        outputs.push(WgslOutputDesc {
+            name: out_name.clone(),
+            elem_count: out_elems,
+            storage_type: WgslStorageType::F32,
+            byte_size,
+        });
+        writeln!(
+            out,
+            "@group(0) @binding({out_binding}) var<storage, read_write> {out_name}: array<f32>;"
+        )?;
+    }
+    writeln!(out)?;
 
     // Emit module-scope constant arrays
     for &op_id in &block.ops {
@@ -511,7 +547,17 @@ fn emit_wgsl_func(
         "fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{"
     )?;
     writeln!(out, "    let idx = gid.x;")?;
-    writeln!(out, "    if (idx >= arrayLength(&output_0)) {{ return; }}")?;
+    if outputs.len() == 1 {
+        writeln!(out, "    if (idx >= arrayLength(&output_0)) {{ return; }}")?;
+    } else {
+        let max_len = outputs
+            .iter()
+            .map(|o| o.elem_count)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        writeln!(out, "    if (idx >= {max_len}u) {{ return; }}")?;
+    }
 
     for &op_id in &block.ops {
         let op = &module.ops[op_id];
@@ -519,9 +565,17 @@ fn emit_wgsl_func(
             continue;
         }
         if op.is_op("func", "return") {
-            if let Some(&ret_val) = op.operands.first() {
+            for (out_idx, &ret_val) in op.operands.iter().enumerate() {
                 let r_name = value_ident(module, ret_val, &mut names, &mut counter);
-                writeln!(out, "    output_0[idx] = {r_name}[idx];")?;
+                if outputs.len() == 1 {
+                    writeln!(out, "    output_0[idx] = {r_name}[idx];")?;
+                } else {
+                    writeln!(
+                        out,
+                        "    if (idx < arrayLength(&output_{out_idx})) {{ \
+                         output_{out_idx}[idx] = {r_name}[idx]; }}"
+                    )?;
+                }
             }
             continue;
         }
@@ -547,7 +601,12 @@ fn emit_wgsl_func(
     }
 
     writeln!(out, "}}")?;
-    let extent = out_elems.max(1);
+    let extent = outputs
+        .iter()
+        .map(|o| o.elem_count)
+        .max()
+        .unwrap_or(1)
+        .max(1);
     Ok(WgslKernelDispatchPlan {
         kernel_name,
         group: 0,
@@ -555,8 +614,7 @@ fn emit_wgsl_func(
         bindings,
         arena_elems: 0,
         non_arena_workspaces: Vec::new(),
-        output_elems: out_elems,
-        output_storage_type: WgslStorageType::F32,
+        outputs,
         stages: vec![WgslStageDispatch {
             entry_point: "main".to_string(),
             extent,
@@ -1927,27 +1985,42 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
             )?;
             binding_idx += 1;
         }
-        let (out_name, out_len) = &kernel.output;
-        let out_dt = kernel.buffer_dtype(out_name);
-        let output_storage_type = WgslStorageType::from_loop_dtype(out_dt);
-        let out_ty = target_type_name(out_dt, LoopDialect::Wgsl);
-        let out_binding = u32::try_from(binding_idx)
-            .map_err(|_| anyhow::anyhow!("WGSL binding index {binding_idx} overflows u32"))?;
-        bindings.push(WgslBindingDesc {
-            group,
-            binding: out_binding,
-            name: out_name.clone(),
-            kind: WgslBindingKind::Output,
-            storage_type: output_storage_type,
-            elem_count: *out_len,
-            byte_size: storage_buffer_byte_size(*out_len, output_storage_type)?,
-            read_only: false,
-        });
-        writeln!(
-            out,
-            "@group({group_idx}) @binding({binding_idx}) \
-             var<storage, read_write> {out_name}: array<{out_ty}>;\n"
-        )?;
+        let mut outputs = Vec::with_capacity(kernel.outputs.len());
+        for (out_idx, (out_name, out_len)) in kernel.outputs.iter().enumerate() {
+            let out_dt = kernel.buffer_dtype(out_name);
+            let output_storage_type = WgslStorageType::from_loop_dtype(out_dt);
+            let out_ty = target_type_name(out_dt, LoopDialect::Wgsl);
+            let out_binding = u32::try_from(binding_idx)
+                .map_err(|_| anyhow::anyhow!("WGSL binding index {binding_idx} overflows u32"))?;
+            let byte_size = storage_buffer_byte_size(*out_len, output_storage_type)?;
+            bindings.push(WgslBindingDesc {
+                group,
+                binding: out_binding,
+                name: out_name.clone(),
+                kind: WgslBindingKind::Output {
+                    output_index: out_idx,
+                },
+                storage_type: output_storage_type,
+                elem_count: *out_len,
+                byte_size,
+                read_only: false,
+            });
+            outputs.push(WgslOutputDesc {
+                name: out_name.clone(),
+                elem_count: *out_len,
+                storage_type: output_storage_type,
+                byte_size,
+            });
+            writeln!(
+                out,
+                "@group({group_idx}) @binding({binding_idx}) \
+                 var<storage, read_write> {out_name}: array<{out_ty}>;"
+            )?;
+            binding_idx += 1;
+        }
+        writeln!(out)?;
+        let out_names: Vec<&str> = kernel.outputs.iter().map(|(n, _)| n.as_str()).collect();
+        let max_out_len = kernel.outputs.iter().map(|(_, l)| *l).max().unwrap_or(1);
 
         let mut stages = Vec::new();
         if multi_stage {
@@ -1988,7 +2061,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
                 for stmt in &stage.stmts {
                     emit_wgsl_loop_stmt_with_threshold(
                         stmt,
-                        out_name,
+                        &out_names,
                         1,
                         true,
                         &kernel.buffer_dtypes,
@@ -2005,7 +2078,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
                 .stages
                 .first()
                 .map(|s| s.extent)
-                .unwrap_or(*out_len)
+                .unwrap_or(max_out_len)
                 .max(1);
             stages.push(WgslStageDispatch {
                 entry_point: entry_name.clone(),
@@ -2020,7 +2093,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
             for stmt in &kernel.body {
                 emit_wgsl_loop_stmt_with_threshold(
                     stmt,
-                    out_name,
+                    &out_names,
                     1,
                     true,
                     &kernel.buffer_dtypes,
@@ -2039,8 +2112,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
             bindings,
             arena_elems: gpu_plan.arena_len,
             non_arena_workspaces,
-            output_elems: *out_len,
-            output_storage_type,
+            outputs,
             stages,
         });
     }

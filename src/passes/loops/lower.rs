@@ -110,12 +110,12 @@ fn lower_to_loop_ir_inner(
             mem_plan.reusable_slot_count,
             mem_plan.saved_activation_bytes()
         )));
-        let mut output = ("out".to_string(), 1usize);
+        let mut outputs: Vec<(String, usize)> = Vec::new();
 
         for &op_id in &block.ops {
             let op = &module.ops[op_id];
             if op.is_op("func", "return") || op.is_op("stablehlo", "return") {
-                if let Some(&ret_val) = op.operands.first() {
+                for &ret_val in &op.operands {
                     let r_name = value_ident(module, ret_val, &mut names, &mut counter);
                     let r_len = tensor_len(module, ret_val);
                     let r_dt = module.values[ret_val]
@@ -123,10 +123,15 @@ fn lower_to_loop_ir_inner(
                         .as_tensor()
                         .map(|t| LoopDType::from_ir_dtype(&t.dtype))
                         .unwrap_or(LoopDType::F32);
-                    if params.iter().any(|(p, _)| p == &r_name) {
+                    let aliases_param_or_output = params.iter().any(|(p, _)| p == &r_name)
+                        || outputs.iter().any(|(o, _)| o == &r_name);
+                    if aliases_param_or_output {
                         let mut out_buf = "out".to_string();
                         let mut suffix = 0usize;
-                        while params.iter().any(|(p, _)| p == &out_buf) {
+                        while params.iter().any(|(p, _)| p == &out_buf)
+                            || outputs.iter().any(|(o, _)| o == &out_buf)
+                            || names.values().any(|n| n == &out_buf)
+                        {
                             suffix += 1;
                             out_buf = format!("out_{suffix}");
                         }
@@ -143,12 +148,12 @@ fn lower_to_loop_ir_inner(
                                 expr: LoopExpr::load(r_name, IndexExpr::var("idx")),
                             }],
                         ));
-                        output = (out_buf, r_len);
+                        outputs.push((out_buf, r_len));
                     } else {
                         if r_dt != LoopDType::F32 {
                             buffer_dtypes.insert(r_name.clone(), r_dt);
                         }
-                        output = (r_name, r_len);
+                        outputs.push((r_name, r_len));
                     }
                 }
                 continue;
@@ -179,7 +184,7 @@ fn lower_to_loop_ir_inner(
                     body.push(LoopStmt::Comment(format!(
                         "Arena bind {dst} -> slot #{slot} (byte_offset={off}, f32_offset={f32_off})"
                     )));
-                    if dst_dtype == LoopDType::F32 && dst != output.0 {
+                    if dst_dtype == LoopDType::F32 {
                         arena_offsets.insert(dst.clone(), f32_off);
                         max_arena_end = max_arena_end.max(f32_off + len.max(1));
                     }
@@ -229,7 +234,12 @@ fn lower_to_loop_ir_inner(
             }
         }
 
-        arena_offsets.shift_remove(&output.0);
+        if outputs.is_empty() {
+            outputs.push(("out".to_string(), 1usize));
+        }
+        for (out_name, _) in &outputs {
+            arena_offsets.shift_remove(out_name);
+        }
         for stmt in &body {
             if let LoopStmt::Call { args, dst, .. } = stmt {
                 arena_offsets.shift_remove(dst);
@@ -246,7 +256,7 @@ fn lower_to_loop_ir_inner(
         kernels.push(LoopKernel {
             name: fn_name,
             params,
-            output,
+            outputs,
             is_private,
             buffer_dtypes,
             arena_len,

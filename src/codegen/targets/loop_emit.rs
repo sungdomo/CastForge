@@ -1989,7 +1989,7 @@ pub fn emit_c_family_loop_stmt(
     emit_c_family_loop_stmt_with_threshold(
         out,
         stmt,
-        ret_name,
+        &[ret_name],
         dialect,
         thread_var,
         indent,
@@ -2005,7 +2005,7 @@ pub fn emit_c_family_loop_stmt(
 pub(crate) fn emit_c_family_loop_stmt_with_threshold(
     out: &mut String,
     stmt: &LoopStmt,
-    ret_name: &str,
+    ret_names: &[&str],
     dialect: LoopDialect,
     thread_var: &str,
     indent: usize,
@@ -2022,7 +2022,7 @@ pub(crate) fn emit_c_family_loop_stmt_with_threshold(
             let safe = sanitize_comment(c);
             writeln!(out, "{pad}// {safe}")?;
         }
-        LoopStmt::Alloc { name, len } if name != ret_name => {
+        LoopStmt::Alloc { name, len } if !ret_names.contains(&name.as_str()) => {
             let alloc_len = (*len).max(1);
             let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
             let ty = target_type_name(dt, dialect);
@@ -2095,7 +2095,7 @@ pub(crate) fn emit_c_family_loop_stmt_with_threshold(
                     emit_c_family_loop_stmt_with_threshold(
                         out,
                         inner,
-                        ret_name,
+                        ret_names,
                         dialect,
                         thread_var,
                         indent + 1,
@@ -2127,7 +2127,7 @@ pub(crate) fn emit_c_family_loop_stmt_with_threshold(
                     emit_c_family_loop_stmt_with_threshold(
                         out,
                         inner,
-                        ret_name,
+                        ret_names,
                         dialect,
                         thread_var,
                         indent + 1,
@@ -2148,7 +2148,7 @@ pub(crate) fn emit_c_family_loop_stmt_with_threshold(
                     emit_c_family_loop_stmt_with_threshold(
                         out,
                         inner,
-                        ret_name,
+                        ret_names,
                         dialect,
                         thread_var,
                         indent + 1,
@@ -2173,7 +2173,7 @@ pub(crate) fn emit_c_family_loop_stmt_with_threshold(
                 emit_c_family_loop_stmt_with_threshold(
                     out,
                     inner,
-                    ret_name,
+                    ret_names,
                     dialect,
                     thread_var,
                     indent + 1,
@@ -2190,7 +2190,7 @@ pub(crate) fn emit_c_family_loop_stmt_with_threshold(
                     emit_c_family_loop_stmt_with_threshold(
                         out,
                         inner,
-                        ret_name,
+                        ret_names,
                         dialect,
                         thread_var,
                         indent + 1,
@@ -2231,7 +2231,7 @@ pub fn emit_rust_loop_stmt(
 ) -> Result<()> {
     emit_rust_loop_stmt_with_threshold(
         stmt,
-        ret_name,
+        &[ret_name],
         indent,
         buf_dtypes,
         DEFAULT_DENSE_CONST_FAST_THRESHOLD,
@@ -2241,7 +2241,7 @@ pub fn emit_rust_loop_stmt(
 
 pub(crate) fn emit_rust_loop_stmt_with_threshold(
     stmt: &LoopStmt,
-    ret_name: &str,
+    ret_names: &[&str],
     indent: usize,
     buf_dtypes: &IndexMap<String, LoopDType>,
     dense_const_fast_threshold: usize,
@@ -2253,7 +2253,7 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
             let safe = sanitize_comment(c);
             writeln!(out, "{pad}// {safe}")?;
         }
-        LoopStmt::Alloc { name, len } if name != ret_name => {
+        LoopStmt::Alloc { name, len } if !ret_names.contains(&name.as_str()) => {
             let alloc_len = (*len).max(1);
             let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
             let zero = target_zero_lit(dt, LoopDialect::Rust);
@@ -2321,7 +2321,7 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
             for inner in body {
                 emit_rust_loop_stmt_with_threshold(
                     inner,
-                    ret_name,
+                    ret_names,
                     indent + 1,
                     buf_dtypes,
                     dense_const_fast_threshold,
@@ -2341,7 +2341,7 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
             for inner in then_body {
                 emit_rust_loop_stmt_with_threshold(
                     inner,
-                    ret_name,
+                    ret_names,
                     indent + 1,
                     buf_dtypes,
                     dense_const_fast_threshold,
@@ -2353,7 +2353,7 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
                 for inner in else_body {
                     emit_rust_loop_stmt_with_threshold(
                         inner,
-                        ret_name,
+                        ret_names,
                         indent + 1,
                         buf_dtypes,
                         dense_const_fast_threshold,
@@ -2392,7 +2392,7 @@ pub fn emit_wgsl_loop_stmt(
 ) -> Result<()> {
     emit_wgsl_loop_stmt_with_threshold(
         stmt,
-        ret_name,
+        &[ret_name],
         indent,
         map_outer_to_gid,
         buf_dtypes,
@@ -2405,7 +2405,7 @@ pub fn emit_wgsl_loop_stmt(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_wgsl_loop_stmt_with_threshold(
     stmt: &LoopStmt,
-    ret_name: &str,
+    ret_names: &[&str],
     indent: usize,
     map_outer_to_gid: bool,
     buf_dtypes: &IndexMap<String, LoopDType>,
@@ -2420,7 +2420,7 @@ pub(crate) fn emit_wgsl_loop_stmt_with_threshold(
             writeln!(out, "{pad}// {safe}")?;
         }
         LoopStmt::Alloc { name, len }
-            if name != ret_name
+            if !ret_names.contains(&name.as_str())
                 && !arena_offsets.is_some_and(|(_, m)| m.contains_key(name.as_str())) =>
         {
             let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
@@ -2480,7 +2480,7 @@ pub(crate) fn emit_wgsl_loop_stmt_with_threshold(
                 for inner in body {
                     emit_wgsl_loop_stmt_with_threshold(
                         inner,
-                        ret_name,
+                        ret_names,
                         indent + 1,
                         false,
                         buf_dtypes,
@@ -2499,7 +2499,7 @@ pub(crate) fn emit_wgsl_loop_stmt_with_threshold(
                 for inner in body {
                     emit_wgsl_loop_stmt_with_threshold(
                         inner,
-                        ret_name,
+                        ret_names,
                         indent + 1,
                         false,
                         buf_dtypes,
@@ -2521,7 +2521,7 @@ pub(crate) fn emit_wgsl_loop_stmt_with_threshold(
             for inner in then_body {
                 emit_wgsl_loop_stmt_with_threshold(
                     inner,
-                    ret_name,
+                    ret_names,
                     indent + 1,
                     false,
                     buf_dtypes,
@@ -2535,7 +2535,7 @@ pub(crate) fn emit_wgsl_loop_stmt_with_threshold(
                 for inner in else_body {
                     emit_wgsl_loop_stmt_with_threshold(
                         inner,
-                        ret_name,
+                        ret_names,
                         indent + 1,
                         false,
                         buf_dtypes,

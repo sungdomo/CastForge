@@ -468,10 +468,17 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
             if let Some(&reg_id) = fn_op.regions.first()
                 && let Some(&blk_id) = module.regions[reg_id].blocks.first()
             {
+                let num_outputs = c_func_output_count(module, fn_op, &module.blocks[blk_id]);
                 let mut proto_params: Vec<String> = (0..module.blocks[blk_id].arguments.len())
                     .map(|i| format!("const float* restrict arg_{i}"))
                     .collect();
-                proto_params.push("float* restrict out_buf".to_string());
+                if num_outputs == 1 {
+                    proto_params.push("float* restrict out_buf".to_string());
+                } else {
+                    for out_idx in 0..num_outputs {
+                        proto_params.push(format!("float* restrict out_buf_{out_idx}"));
+                    }
+                }
                 writeln!(out, "void {fn_name}({});", proto_params.join(", "))?;
             }
         }
@@ -558,6 +565,25 @@ fn emit_c_profiler_prelude(out: &mut String, num_slots: usize) -> Result<()> {
     Ok(())
 }
 
+fn c_func_output_count(
+    module: &Module,
+    fn_op: &crate::ir::Operation,
+    block: &crate::ir::Block,
+) -> usize {
+    if let Some(Attribute::Type(crate::ir::Type::Function { results, .. })) =
+        fn_op.attributes.get("function_type")
+    {
+        return results.len();
+    }
+    block
+        .ops
+        .iter()
+        .copied()
+        .find(|&op_id| module.ops[op_id].is_op("func", "return"))
+        .map(|op_id| module.ops[op_id].operands.len())
+        .unwrap_or(1)
+}
+
 fn emit_c_func(
     module: &Module,
     fn_op_id: OpId,
@@ -577,9 +603,15 @@ fn emit_c_func(
             .and_then(|a| a.as_str())
             .unwrap_or("forward"),
     );
+    let is_private = fn_op
+        .attributes
+        .get("sym_visibility")
+        .and_then(|a| a.as_str())
+        .is_some_and(|v| v == "private");
     let region_id = fn_op.regions[0];
     let block_id = module.regions[region_id].blocks[0];
     let block = &module.blocks[block_id];
+    let num_outputs = c_func_output_count(module, fn_op, block);
 
     let mut names: HashMap<ValueId, String> = HashMap::new();
     let mut counter = 0usize;
@@ -589,7 +621,13 @@ fn emit_c_func(
         let name = value_ident(module, arg_id, &mut names, &mut counter);
         params.push(format!("const float* restrict {name}"));
     }
-    params.push("float* restrict out_buf".to_string());
+    if num_outputs == 1 {
+        params.push("float* restrict out_buf".to_string());
+    } else {
+        for out_idx in 0..num_outputs {
+            params.push(format!("float* restrict out_buf_{out_idx}"));
+        }
+    }
 
     writeln!(out, "void {fn_name}({}) {{", params.join(", "))?;
 
@@ -614,38 +652,57 @@ fn emit_c_func(
     if config.profile_ops {
         writeln!(out, "    struct timespec __castforge_t0, __castforge_t1;")?;
     }
-    let expected_ret_len: Option<usize> = match fn_op.attributes.get("function_type") {
+    let expected_ret_lens: Vec<Option<usize>> = match fn_op.attributes.get("function_type") {
         Some(Attribute::Type(crate::ir::Type::Function { results, .. })) => results
-            .first()
-            .and_then(|t| t.as_tensor())
-            .and_then(|t| t.num_elements())
-            .and_then(|n| usize::try_from(n).ok())
-            .map(|n| n.max(1)),
-        _ => None,
+            .iter()
+            .map(|t| {
+                t.as_tensor()
+                    .and_then(|t| t.num_elements())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map(|n| n.max(1))
+            })
+            .collect(),
+        _ => Vec::new(),
     };
 
     for &op_id in &block.ops {
         let op = &module.ops[op_id];
         if op.is_op("func", "return") {
-            if let Some(&ret_val) = op.operands.first() {
+            if !expected_ret_lens.is_empty() && op.operands.len() != expected_ret_lens.len() {
+                if op.operands.is_empty()
+                    && let Some(Some(exp_len)) = expected_ret_lens.first()
+                {
+                    bail!(
+                        "func.return in `{fn_name}` has no operand, expected {exp_len}-element \
+                         result"
+                    );
+                }
+                bail!(
+                    "func.return in `{fn_name}` returns {} operand(s), expected {}",
+                    op.operands.len(),
+                    expected_ret_lens.len()
+                );
+            }
+            for (out_idx, &ret_val) in op.operands.iter().enumerate() {
                 let r_name = value_ident(module, ret_val, &mut names, &mut counter);
                 let r_len = tensor_len(module, ret_val);
-                if let Some(exp_len) = expected_ret_len
-                    && r_len != exp_len
+                if let Some(Some(exp_len)) = expected_ret_lens.get(out_idx)
+                    && r_len != *exp_len
                 {
                     bail!(
                         "func.return in `{fn_name}` returns {r_len} elements, expected {exp_len}"
                     );
                 }
                 ensure_i32_extent("func.return", "return length", r_len)?;
+                let out_param = if num_outputs == 1 {
+                    "out_buf".to_string()
+                } else {
+                    format!("out_buf_{out_idx}")
+                };
                 writeln!(
                     out,
-                    "    for (int i = 0; i < {r_len}; ++i) out_buf[i] = {r_name}[i];"
+                    "    for (int i = 0; i < {r_len}; ++i) {out_param}[i] = {r_name}[i];"
                 )?;
-            } else if let Some(exp_len) = expected_ret_len {
-                bail!(
-                    "func.return in `{fn_name}` has no operand, expected {exp_len}-element result"
-                );
             }
             continue;
         }
@@ -889,6 +946,24 @@ fn emit_c_func(
         writeln!(out, "    free(arena);")?;
     }
     writeln!(out, "}}")?;
+    if !is_private {
+        let mut call_args = Vec::with_capacity(block.arguments.len() + num_outputs);
+        for i in 0..block.arguments.len() {
+            call_args.push(format!("(const float*)inputs[{i}]"));
+        }
+        for i in 0..num_outputs {
+            call_args.push(format!("(float*)outputs[{i}]"));
+        }
+        writeln!(
+            out,
+            "\nvoid {fn_name}__cf_session_entry(\
+             const void* const* inputs, void* const* outputs) {{"
+        )?;
+        writeln!(out, "    (void)inputs;")?;
+        writeln!(out, "    (void)outputs;")?;
+        writeln!(out, "    {fn_name}({});", call_args.join(", "))?;
+        writeln!(out, "}}")?;
+    }
     Ok(())
 }
 
