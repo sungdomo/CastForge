@@ -10,6 +10,7 @@ use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
 use crate::stablehlo::StableHloOp;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 const MAX_EVAL_CALL_DEPTH: usize = 64;
@@ -867,8 +868,8 @@ fn eval_stablehlo_op(
         .get("castforge.prologue_op")
         .and_then(|a| a.as_str());
     let first_opnd = op.operands.first().copied();
-    let get_v = |vid: ValueId| -> Result<Vec<f32>> {
-        let mut v = env.get(&vid).cloned().ok_or_else(|| {
+    let get_v = |vid: ValueId| -> Result<Cow<'_, [f32]>> {
+        let slice = env.get(&vid).map(Vec::as_slice).ok_or_else(|| {
             anyhow!(
                 "Missing SSA value `{}` while evaluating `{}`",
                 format_value_name(module, vid),
@@ -878,26 +879,28 @@ fn eval_stablehlo_op(
         if Some(vid) == first_opnd
             && let Some(p_op) = prologue_op
         {
-            for x in &mut v {
-                *x = match p_op {
-                    "negate" => -*x,
+            let transformed: Vec<f32> = slice
+                .iter()
+                .map(|&x| match p_op {
+                    "negate" => -x,
                     "abs" => x.abs(),
                     "tanh" => x.tanh(),
                     "exponential" => x.exp(),
                     "log" => x.ln(),
                     "sqrt" => x.sqrt(),
                     "rsqrt" => 1.0 / x.sqrt(),
-                    "logistic" => 1.0 / (1.0 + (-*x).exp()),
+                    "logistic" => 1.0 / (1.0 + (-x).exp()),
                     "round_nearest_even" => x.round_ties_even(),
-                    _ => *x,
-                };
-            }
+                    _ => x,
+                })
+                .collect();
+            return Ok(Cow::Owned(transformed));
         }
-        Ok(v)
+        Ok(Cow::Borrowed(slice))
     };
 
     if op.is_op("stablehlo", "log") && !op.operands.is_empty() {
-        let out: Vec<f32> = get_v(op.operands[0])?.into_iter().map(|x| x.ln()).collect();
+        let out: Vec<f32> = get_v(op.operands[0])?.iter().map(|&x| x.ln()).collect();
         env.insert(res_val, out);
         return Ok(());
     }
@@ -934,30 +937,24 @@ fn eval_stablehlo_op(
         StableHloOp::Divide { lhs, rhs, .. } => eval_bin(lhs, rhs, |a, b| a / b)?,
         StableHloOp::Maximum { lhs, rhs, .. } => eval_bin(lhs, rhs, f32::max)?,
         StableHloOp::Minimum { lhs, rhs, .. } => eval_bin(lhs, rhs, f32::min)?,
-        StableHloOp::Exp { operand, .. } => get_v(operand)?.into_iter().map(|x| x.exp()).collect(),
-        StableHloOp::Tanh { operand, .. } => {
-            get_v(operand)?.into_iter().map(|x| x.tanh()).collect()
+        StableHloOp::Exp { operand, .. } => get_v(operand)?.iter().map(|&x| x.exp()).collect(),
+        StableHloOp::Tanh { operand, .. } => get_v(operand)?.iter().map(|&x| x.tanh()).collect(),
+        StableHloOp::Rsqrt { operand, .. } => {
+            get_v(operand)?.iter().map(|&x| 1.0 / x.sqrt()).collect()
         }
-        StableHloOp::Rsqrt { operand, .. } => get_v(operand)?
-            .into_iter()
-            .map(|x| 1.0 / x.sqrt())
-            .collect(),
-        StableHloOp::Sqrt { operand, .. } => {
-            get_v(operand)?.into_iter().map(|x| x.sqrt()).collect()
-        }
-        StableHloOp::Log { operand, .. } => get_v(operand)?.into_iter().map(|x| x.ln()).collect(),
-        StableHloOp::Sine { operand, .. } => get_v(operand)?.into_iter().map(|x| x.sin()).collect(),
-        StableHloOp::Cosine { operand, .. } => {
-            get_v(operand)?.into_iter().map(|x| x.cos()).collect()
-        }
-        StableHloOp::Abs { operand, .. } => get_v(operand)?.into_iter().map(|x| x.abs()).collect(),
-        StableHloOp::Negate { operand, .. } => get_v(operand)?.into_iter().map(|x| -x).collect(),
+        StableHloOp::Sqrt { operand, .. } => get_v(operand)?.iter().map(|&x| x.sqrt()).collect(),
+        StableHloOp::Log { operand, .. } => get_v(operand)?.iter().map(|&x| x.ln()).collect(),
+        StableHloOp::Sine { operand, .. } => get_v(operand)?.iter().map(|&x| x.sin()).collect(),
+        StableHloOp::Cosine { operand, .. } => get_v(operand)?.iter().map(|&x| x.cos()).collect(),
+        StableHloOp::Abs { operand, .. } => get_v(operand)?.iter().map(|&x| x.abs()).collect(),
+        StableHloOp::Negate { operand, .. } => get_v(operand)?.iter().map(|&x| -x).collect(),
         StableHloOp::Logistic { operand, .. } => get_v(operand)?
-            .into_iter()
-            .map(|x| 1.0 / (1.0 + (-x).exp()))
+            .iter()
+            .map(|&x| 1.0 / (1.0 + (-x).exp()))
             .collect(),
         StableHloOp::RoundNearestEven { operand, .. } => get_v(operand)?
-            .into_iter()
+            .iter()
+            .copied()
             .map(f32::round_ties_even)
             .collect(),
         StableHloOp::Power { lhs, rhs, .. } => eval_bin(lhs, rhs, f32::powf)?,
@@ -1039,7 +1036,7 @@ fn eval_stablehlo_op(
             let num_rows = (*tbl_dims.first().unwrap_or(&1)).max(1);
             let row_width = (table.len() / num_rows).max(1);
             let mut out_v = Vec::with_capacity(res_len);
-            for &raw_idx in &indices {
+            for &raw_idx in indices.iter() {
                 let row = (raw_idx.round() as isize).clamp(0, (num_rows as isize) - 1) as usize;
                 let start = row * row_width;
                 for c in 0..row_width {
@@ -1057,7 +1054,7 @@ fn eval_stablehlo_op(
             updates,
             ..
         } => {
-            let mut out_v = get_v(operand)?;
+            let mut out_v = get_v(operand)?.into_owned();
             out_v.resize(res_len, 0.0);
             let indices = get_v(scatter_indices)?;
             let upd = get_v(updates)?;
@@ -1146,7 +1143,7 @@ fn eval_stablehlo_op(
             start_indices,
             ..
         } => {
-            let mut out_v = get_v(operand)?;
+            let mut out_v = get_v(operand)?.into_owned();
             out_v.resize(res_len, 0.0);
             let upd = get_v(update)?;
             let in_dims = module.values[operand]
@@ -1197,12 +1194,12 @@ fn eval_stablehlo_op(
             }
             out_v
         }
-        StableHloOp::Reshape { operand, .. } => get_v(operand)?,
+        StableHloOp::Reshape { operand, .. } => get_v(operand)?.into_owned(),
         StableHloOp::Convert { operand, result } => {
             let vals = get_v(operand)?;
             let dst_dt = module.values[result].ty.as_tensor().map(|t| &t.dtype);
-            vals.into_iter()
-                .map(|v| match dst_dt {
+            vals.iter()
+                .map(|&v| match dst_dt {
                     Some(DType::F16) => crate::ir::f16_bits_to_f32(crate::ir::f32_to_f16_bits(v)),
                     Some(DType::BF16) => {
                         crate::ir::bf16_bits_to_f32(crate::ir::f32_to_bf16_bits(v))
@@ -1269,7 +1266,7 @@ fn eval_stablehlo_op(
                 }
                 t
             } else {
-                x
+                x.into_owned()
             }
         }
         StableHloOp::BroadcastInDim {
@@ -1302,23 +1299,23 @@ fn eval_stablehlo_op(
                 for d in (0..in_rank.saturating_sub(1)).rev() {
                     in_strides[d] = in_strides[d + 1] * in_dims[d + 1].max(1);
                 }
-                (0..res_len)
-                    .map(|out_idx| {
-                        let mut rem = out_idx;
-                        let mut out_coords = vec![0usize; out_rank];
-                        for d in 0..out_rank {
-                            out_coords[d] = rem / out_strides[d];
-                            rem %= out_strides[d];
-                        }
-                        let mut in_idx = 0usize;
-                        for (in_axis, &out_axis) in broadcast_dimensions.iter().enumerate() {
-                            let c = out_coords.get(out_axis as usize).copied().unwrap_or(0);
-                            let in_c = if in_dims[in_axis] <= 1 { 0 } else { c };
-                            in_idx += in_c * in_strides[in_axis];
-                        }
-                        *x.get(in_idx).unwrap_or(&0.0)
-                    })
-                    .collect()
+                let mut out_coords = vec![0usize; out_rank];
+                let mut out = Vec::with_capacity(res_len);
+                for out_idx in 0..res_len {
+                    let mut rem = out_idx;
+                    for d in 0..out_rank {
+                        out_coords[d] = rem / out_strides[d];
+                        rem %= out_strides[d];
+                    }
+                    let mut in_idx = 0usize;
+                    for (in_axis, &out_axis) in broadcast_dimensions.iter().enumerate() {
+                        let c = out_coords.get(out_axis as usize).copied().unwrap_or(0);
+                        let in_c = if in_dims[in_axis] <= 1 { 0 } else { c };
+                        in_idx += in_c * in_strides[in_axis];
+                    }
+                    out.push(*x.get(in_idx).unwrap_or(&0.0));
+                }
+                out
             } else {
                 let in_len = x.len().max(1);
                 (0..res_len)
@@ -1576,11 +1573,10 @@ fn eval_stablehlo_op(
                 } else {
                     (epilogue, false)
                 };
-                let z = inputs
-                    .get(3)
-                    .map(|&v| get_v(v))
-                    .transpose()?
-                    .unwrap_or_else(|| vec![0.0; res_len]);
+                let z: Cow<'_, [f32]> = match inputs.get(3) {
+                    Some(&v) => get_v(v)?,
+                    None => Cow::Borrowed(&[0.0_f32][..]),
+                };
                 let res_vec = if has_residual {
                     inputs.last().map(|&v| get_v(v)).transpose()?
                 } else {
@@ -1740,11 +1736,10 @@ fn eval_stablehlo_op(
                         .get("epilogue")
                         .and_then(|a| a.as_str())
                         .unwrap_or("bias");
-                    let z = inputs
-                        .get(3)
-                        .map(|&v| get_v(v))
-                        .transpose()?
-                        .unwrap_or_else(|| vec![0.0; res_len]);
+                    let z: Cow<'_, [f32]> = match inputs.get(3) {
+                        Some(&v) => get_v(v)?,
+                        None => Cow::Borrowed(&[0.0_f32][..]),
+                    };
                     let b_len = bias.len().max(1);
                     let z_len = z.len().max(1);
                     (0..res_len)
@@ -1821,7 +1816,7 @@ fn eval_stablehlo_op(
                 out
             } else if name == "castforge.fused_gelu" && !inputs.is_empty() {
                 let x = get_v(inputs[0])?;
-                x.into_iter().map(eval_gelu_scalar).collect()
+                x.iter().copied().map(eval_gelu_scalar).collect()
             } else if name == "castforge.fused_geglu" && inputs.len() >= 2 {
                 let (g, u) = (get_v(inputs[0])?, get_v(inputs[1])?);
                 (0..res_len)
@@ -1947,8 +1942,8 @@ fn eval_stablehlo_op(
                 };
                 let qmax = if bits == 4 { 7.0_f32 } else { 127.0_f32 };
                 get_v(inputs[0])?
-                    .into_iter()
-                    .map(|x| (x / sc).round().clamp(-qmax, qmax) * sc)
+                    .iter()
+                    .map(|&x| (x / sc).round().clamp(-qmax, qmax) * sc)
                     .collect()
             } else if name == "castforge.nan_guard" && !inputs.is_empty() {
                 let clamp_max = match op.attributes.get("clamp_max") {
@@ -1956,8 +1951,8 @@ fn eval_stablehlo_op(
                     _ => 65504.0_f32,
                 };
                 get_v(inputs[0])?
-                    .into_iter()
-                    .map(|x| {
+                    .iter()
+                    .map(|&x| {
                         if x.is_nan() {
                             0.0_f32
                         } else {
@@ -1974,7 +1969,7 @@ fn eval_stablehlo_op(
                     | "castforge.all_reduce"
             ) && !inputs.is_empty()
             {
-                get_v(inputs[0])?
+                get_v(inputs[0])?.into_owned()
             } else {
                 bail!("Unsupported composite `{name}` in reference evaluator")
             }
@@ -1999,20 +1994,17 @@ fn eval_stablehlo_op(
         }
         StableHloOp::Other { op_name } => match op_name.as_str() {
             "negate" if !op.operands.is_empty() => {
-                get_v(op.operands[0])?.into_iter().map(|x| -x).collect()
+                get_v(op.operands[0])?.iter().map(|&x| -x).collect()
             }
-            "abs" if !op.operands.is_empty() => get_v(op.operands[0])?
-                .into_iter()
-                .map(|x| x.abs())
-                .collect(),
-            "cosine" if !op.operands.is_empty() => get_v(op.operands[0])?
-                .into_iter()
-                .map(|x| x.cos())
-                .collect(),
-            "sine" if !op.operands.is_empty() => get_v(op.operands[0])?
-                .into_iter()
-                .map(|x| x.sin())
-                .collect(),
+            "abs" if !op.operands.is_empty() => {
+                get_v(op.operands[0])?.iter().map(|&x| x.abs()).collect()
+            }
+            "cosine" if !op.operands.is_empty() => {
+                get_v(op.operands[0])?.iter().map(|&x| x.cos()).collect()
+            }
+            "sine" if !op.operands.is_empty() => {
+                get_v(op.operands[0])?.iter().map(|&x| x.sin()).collect()
+            }
             "clamp" if op.operands.len() >= 3 => {
                 let mn = get_v(op.operands[0])?;
                 let x = get_v(op.operands[1])?;
@@ -2026,7 +2018,7 @@ fn eval_stablehlo_op(
                     .collect()
             }
             "reverse" if !op.operands.is_empty() => {
-                let mut v = get_v(op.operands[0])?;
+                let v = get_v(op.operands[0])?;
                 let in_dims = module.values[op.operands[0]]
                     .ty
                     .as_tensor()
@@ -2053,14 +2045,15 @@ fn eval_stablehlo_op(
                         })
                         .collect()
                 } else {
-                    v.reverse();
-                    v
+                    let mut out = v.into_owned();
+                    out.reverse();
+                    out
                 }
             }
             "all_reduce" | "all_gather" | "reduce_scatter" | "collective_permute"
                 if !op.operands.is_empty() =>
             {
-                let mut out = get_v(op.operands[0])?;
+                let mut out = get_v(op.operands[0])?.into_owned();
                 out.resize(res_len, 0.0);
                 out
             }
@@ -2073,12 +2066,12 @@ fn eval_stablehlo_op(
     Ok(())
 }
 
-fn eval_matmul_2d(
+fn eval_matmul_2d<'a>(
     module: &Module,
     lhs: ValueId,
     rhs: ValueId,
     packed_rhs: bool,
-    get_v: &dyn Fn(ValueId) -> Result<Vec<f32>>,
+    get_v: &dyn Fn(ValueId) -> Result<Cow<'a, [f32]>>,
 ) -> Result<Vec<f32>> {
     let a = get_v(lhs)?;
     let b = get_v(rhs)?;
@@ -2100,31 +2093,46 @@ fn eval_matmul_2d(
         *rhs_dims.get(1).unwrap_or(&1)
     };
     let mut out = vec![0.0_f32; m * n];
-    for row in 0..m {
-        for col in 0..n {
-            let mut acc = 0.0_f32;
-            for kk in 0..k {
-                let b_val = if packed_rhs {
-                    b[col * k + kk]
-                } else {
-                    b[kk * n + col]
-                };
-                acc += a[row * k + kk] * b_val;
+    if m == 0 || n == 0 || k == 0 {
+        return Ok(out);
+    }
+    if packed_rhs {
+        for row in 0..m {
+            let a_row = &a[row * k..(row + 1) * k];
+            let out_row = &mut out[row * n..(row + 1) * n];
+            for col in 0..n {
+                let b_row = &b[col * k..(col + 1) * k];
+                let mut acc = 0.0_f32;
+                for kk in 0..k {
+                    acc += a_row[kk] * b_row[kk];
+                }
+                out_row[col] = acc;
             }
-            out[row * n + col] = acc;
+        }
+    } else {
+        for row in 0..m {
+            let a_row = &a[row * k..(row + 1) * k];
+            let out_row = &mut out[row * n..(row + 1) * n];
+            for kk in 0..k {
+                let a_val = a_row[kk];
+                let b_row = &b[kk * n..(kk + 1) * n];
+                for col in 0..n {
+                    out_row[col] += a_val * b_row[col];
+                }
+            }
         }
     }
     Ok(out)
 }
 
-fn eval_dot_general(
+fn eval_dot_general<'a>(
     module: &Module,
     lhs: ValueId,
     rhs: ValueId,
     res_val: ValueId,
     dims: &crate::stablehlo::DotDimensionNumbers,
     packed_rhs_2d: bool,
-    get_v: &dyn Fn(ValueId) -> Result<Vec<f32>>,
+    get_v: &dyn Fn(ValueId) -> Result<Cow<'a, [f32]>>,
 ) -> Result<Vec<f32>> {
     if dims.lhs_batching_dimensions.is_empty() && dims.rhs_batching_dimensions.is_empty() {
         let lhs_rank = module.values[lhs]
@@ -2170,9 +2178,28 @@ fn eval_dot_general(
         let a_base = batch * a_batch_stride;
         let b_base = batch * b_batch_stride;
         let c_base = batch * c_batch_stride;
-        for row in 0..m {
-            for col in 0..n {
-                let mut acc = 0.0_f32;
+        if rhs_contract_last {
+            for row in 0..m {
+                for col in 0..n {
+                    let mut acc = 0.0_f32;
+                    for kk in 0..k {
+                        let a_idx = if lhs_contract_first {
+                            a_base + kk * m + row
+                        } else {
+                            a_base + row * k + kk
+                        };
+                        let a_val = *a.get(a_idx).unwrap_or(&0.0);
+                        let b_val = *b.get(b_base + col * k + kk).unwrap_or(&0.0);
+                        acc += a_val * b_val;
+                    }
+                    if let Some(dst) = out.get_mut(c_base + row * n + col) {
+                        *dst = acc;
+                    }
+                }
+            }
+        } else {
+            for row in 0..m {
+                let c_row_base = c_base + row * n;
                 for kk in 0..k {
                     let a_idx = if lhs_contract_first {
                         a_base + kk * m + row
@@ -2180,16 +2207,21 @@ fn eval_dot_general(
                         a_base + row * k + kk
                     };
                     let a_val = *a.get(a_idx).unwrap_or(&0.0);
-                    let b_idx = if rhs_contract_last {
-                        b_base + col * k + kk
+                    let b_row_base = b_base + kk * n;
+                    if c_row_base + n <= out.len() && b_row_base + n <= b.len() {
+                        let out_row = &mut out[c_row_base..c_row_base + n];
+                        let b_row = &b[b_row_base..b_row_base + n];
+                        for col in 0..n {
+                            out_row[col] += a_val * b_row[col];
+                        }
                     } else {
-                        b_base + kk * n + col
-                    };
-                    let b_val = *b.get(b_idx).unwrap_or(&0.0);
-                    acc += a_val * b_val;
-                }
-                if let Some(dst) = out.get_mut(c_base + row * n + col) {
-                    *dst = acc;
+                        for col in 0..n {
+                            let b_val = *b.get(b_row_base + col).unwrap_or(&0.0);
+                            if let Some(dst) = out.get_mut(c_row_base + col) {
+                                *dst += a_val * b_val;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2198,7 +2230,7 @@ fn eval_dot_general(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_fused_attention_2d(
+fn eval_fused_attention_2d<'a>(
     module: &Module,
     q_id: ValueId,
     k_id: ValueId,
@@ -2206,7 +2238,7 @@ fn eval_fused_attention_2d(
     mask_opt: Option<ValueId>,
     scale: f32,
     k_transposed: bool,
-    get_v: &dyn Fn(ValueId) -> Result<Vec<f32>>,
+    get_v: &dyn Fn(ValueId) -> Result<Cow<'a, [f32]>>,
 ) -> Result<Vec<f32>> {
     let q_dims = module.values[q_id]
         .ty
@@ -2226,6 +2258,7 @@ fn eval_fused_attention_2d(
     let mask_v = mask_opt.map(get_v).transpose()?;
     let v = get_v(v_id)?;
     let mut out = vec![0.0_f32; seq_q * d_v];
+    let mut probs = vec![0.0_f32; seq_kv];
 
     for r in 0..seq_q {
         let row_scores = &qk[r * seq_kv..(r + 1) * seq_kv];
@@ -2240,7 +2273,6 @@ fn eval_fused_attention_2d(
                 s * scale + m_add
             })
             .fold(f32::NEG_INFINITY, f32::max);
-        let mut probs = vec![0.0_f32; seq_kv];
         let mut sum = 0.0_f32;
         for (c, &s) in row_scores.iter().enumerate() {
             let m_add = mask_v
@@ -2261,36 +2293,35 @@ fn eval_fused_attention_2d(
     Ok(out)
 }
 
-fn eval_fused_loop_chain(
+fn eval_fused_loop_chain<'a>(
     res_len: usize,
     inputs: &[ValueId],
     steps_str: &str,
-    get_v: &dyn Fn(ValueId) -> Result<Vec<f32>>,
+    get_v: &dyn Fn(ValueId) -> Result<Cow<'a, [f32]>>,
 ) -> Result<Vec<f32>> {
-    let ext: Vec<Vec<f32>> = inputs
+    let ext: Vec<Cow<'a, [f32]>> = inputs
         .iter()
         .map(|&v| get_v(v))
         .collect::<Result<Vec<_>>>()?;
     let steps = parse_fused_loop_chain_steps(steps_str, false);
     let mut out = vec![0.0_f32; res_len];
+    let mut regs: Vec<f32> = Vec::with_capacity(steps.len());
 
     for (i, out_elem) in out.iter_mut().enumerate() {
-        let mut regs: Vec<f32> = Vec::with_capacity(steps.len());
+        regs.clear();
         for step in &steps {
-            let args: Vec<f32> = step
-                .args
-                .iter()
-                .map(|&arg| match arg {
-                    FusedLoopArg::Step(k) => regs.get(k).copied().unwrap_or(0.0),
-                    FusedLoopArg::Input(k) => ext
+            let resolve_arg = |arg_idx: usize| -> f32 {
+                match step.args.get(arg_idx).copied() {
+                    Some(FusedLoopArg::Step(k)) => regs.get(k).copied().unwrap_or(0.0),
+                    Some(FusedLoopArg::Input(k)) => ext
                         .get(k)
                         .and_then(|v| v.get(i % v.len().max(1)).copied())
                         .unwrap_or(0.0),
-                    FusedLoopArg::Invalid => 0.0,
-                })
-                .collect();
-            let a0 = args.first().copied().unwrap_or(0.0);
-            let a1 = args.get(1).copied().unwrap_or(0.0);
+                    Some(FusedLoopArg::Invalid) | None => 0.0,
+                }
+            };
+            let a0 = resolve_arg(0);
+            let a1 = resolve_arg(1);
             let val = match step.op_name {
                 "add" => a0 + a1,
                 "subtract" => a0 - a1,
@@ -2346,14 +2377,14 @@ fn eval_im2col_raw(
     out
 }
 
-fn eval_conv_2d(
+fn eval_conv_2d<'a>(
     module: &Module,
     op: &Operation,
     lhs: ValueId,
     rhs: ValueId,
     res_val: ValueId,
     res_len: usize,
-    get_v: &dyn Fn(ValueId) -> Result<Vec<f32>>,
+    get_v: &dyn Fn(ValueId) -> Result<Cow<'a, [f32]>>,
 ) -> Result<Vec<f32>> {
     let lhs_dims = module.values[lhs]
         .ty
@@ -2831,5 +2862,153 @@ module @bad_const {
             err_shape.to_string().contains("shape mismatch"),
             "{err_shape}"
         );
+    }
+
+    #[test]
+    fn test_prologue_op_transforms_only_first_operand() {
+        let mlir = r#"
+module @prologue_test {
+  func.func @forward(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %out = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %out : tensor<4xf32>
+  }
+}
+"#;
+        let mut module = crate::ir::parse_mlir(mlir).expect("parse prologue module");
+        let fn_id = module.functions()[0];
+        let reg_id = module.ops[fn_id].regions[0];
+        let blk_id = module.regions[reg_id].blocks[0];
+        let add_op_id = module.blocks[blk_id].ops[0];
+        module.ops[add_op_id].attributes.insert(
+            "castforge.prologue_op".to_string(),
+            Attribute::String("negate".to_string()),
+        );
+
+        let a = vec![1.0, -2.0, 3.5, 4.0];
+        let b = vec![10.0, 20.0, 30.0, 40.0];
+        let outs = evaluate_module(&module, &[a, b]).expect("eval prologue");
+        assert_eq!(outs, vec![vec![9.0, 22.0, 26.5, 36.0]]);
+    }
+
+    #[test]
+    fn test_broadcast_in_dim_multi_rank() {
+        let mlir = r#"
+module @bcast_test {
+  func.func @forward(%x: tensor<1x3xf32>) -> tensor<2x3x2xf32> {
+    %out = stablehlo.broadcast_in_dim %x, dims = [0, 1]
+      : (tensor<1x3xf32>) -> tensor<2x3x2xf32>
+    func.return %out : tensor<2x3x2xf32>
+  }
+}
+"#;
+        let module = crate::ir::parse_mlir(mlir).expect("parse broadcast module");
+        let outs = evaluate_module(&module, &[vec![1.0, 2.0, 3.0]]).expect("eval broadcast");
+        assert_eq!(
+            outs,
+            vec![vec![
+                1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0,
+            ]]
+        );
+    }
+
+    #[test]
+    fn test_dot_general_packed_non_packed_and_batched_bit_exact() {
+        let mlir_non_packed = r#"
+module @mm_np {
+  func.func @forward(%a: tensor<2x3xf32>, %b: tensor<3x4xf32>) -> tensor<2x4xf32> {
+    %out = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<2x3xf32>, tensor<3x4xf32>) -> tensor<2x4xf32>
+    func.return %out : tensor<2x4xf32>
+  }
+}
+"#;
+        let mlir_packed = r#"
+module @mm_pk {
+  func.func @forward(%a: tensor<2x3xf32>, %b: tensor<4x3xf32>) -> tensor<2x4xf32> {
+    %out = stablehlo.dot_general %a, %b, contracting_dims = [1] x [1]
+      : (tensor<2x3xf32>, tensor<4x3xf32>) -> tensor<2x4xf32>
+    func.return %out : tensor<2x4xf32>
+  }
+}
+"#;
+        let a = vec![0.1, -0.2, 0.3, 0.4, 0.5, -0.6];
+        let b = vec![
+            1.1, 1.2, 1.3, 1.4, -0.5, 0.6, -0.7, 0.8, 0.9, -1.0, 1.1, -1.2,
+        ];
+        // Transpose b (3x4 -> 4x3) for packed RHS
+        let mut b_t = vec![0.0_f32; 12];
+        for r in 0..3 {
+            for c in 0..4 {
+                b_t[c * 3 + r] = b[r * 4 + c];
+            }
+        }
+        let mod_np = crate::ir::parse_mlir(mlir_non_packed).expect("parse np");
+        let mod_pk = crate::ir::parse_mlir(mlir_packed).expect("parse pk");
+        let out_np = evaluate_module(&mod_np, &[a.clone(), b]).expect("eval np");
+        let out_pk = evaluate_module(&mod_pk, &[a, b_t]).expect("eval pk");
+        // Bit-exact match between ikj non-packed and ijk packed loops
+        assert_eq!(
+            out_np[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out_pk[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        let mlir_batched = r#"
+module @bmm {
+  func.func @forward(%a: tensor<2x2x3xf32>, %b: tensor<2x3x2xf32>) -> tensor<2x2x2xf32> {
+    %out = stablehlo.dot_general %a, %b,
+      batching_dims = [0] x [0], contracting_dims = [2] x [1]
+      : (tensor<2x2x3xf32>, tensor<2x3x2xf32>) -> tensor<2x2x2xf32>
+    func.return %out : tensor<2x2x2xf32>
+  }
+}
+"#;
+        let mod_bmm = crate::ir::parse_mlir(mlir_batched).expect("parse bmm");
+        let ba: Vec<f32> = (1..=12).map(|v| v as f32).collect();
+        let bb: Vec<f32> = (1..=12).map(|v| (v as f32) * 0.5).collect();
+        let out_bmm = evaluate_module(&mod_bmm, &[ba, bb]).expect("eval bmm");
+        assert_eq!(
+            out_bmm[0],
+            vec![11.0, 14.0, 24.5, 32.0, 110.0, 122.0, 150.5, 167.0]
+        );
+    }
+
+    #[test]
+    fn test_fused_attention_and_loop_chain_hoisted_buffers() {
+        let attn_mlir = r#"
+module @attn_test {
+  func.func @forward(
+    %q: tensor<2x2xf32>, %k: tensor<2x2xf32>, %v: tensor<2x2xf32>
+  ) -> tensor<2x2xf32> {
+    %out = "castforge.fused_attention"(%q, %k, %v) {scale = 0.5 : f64}
+      : (tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+    func.return %out : tensor<2x2xf32>
+  }
+}
+"#;
+        let attn_mod = crate::ir::parse_mlir(attn_mlir).expect("parse attn");
+        let q = vec![1.0, 0.0, 0.0, 1.0];
+        let k = vec![1.0, 0.0, 0.0, 1.0];
+        let v = vec![2.0, 4.0, 6.0, 8.0];
+        let attn_out = evaluate_module(&attn_mod, &[q, k, v]).expect("eval attn");
+        assert_eq!(attn_out[0].len(), 4);
+        // Row 0 favors v[0] = [2, 4]; Row 1 favors v[1] = [6, 8]
+        assert!(attn_out[0][0] < 4.0 && attn_out[0][2] > 4.0);
+
+        let chain_mlir = r#"
+module @chain_test {
+  func.func @forward(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %out = "castforge.fused_loop_chain"(%a, %b) {steps = "add(0,1);multiply(s0,0)"}
+      : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+    func.return %out : tensor<4xf32>
+  }
+}
+"#;
+        let chain_mod = crate::ir::parse_mlir(chain_mlir).expect("parse chain");
+        let chain_out = evaluate_module(
+            &chain_mod,
+            &[vec![1.0, 2.0, 3.0, 4.0], vec![10.0, 20.0, 30.0, 40.0]],
+        )
+        .expect("eval chain");
+        assert_eq!(chain_out[0], vec![11.0, 44.0, 99.0, 176.0]);
     }
 }
