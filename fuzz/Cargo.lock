@@ -29,6 +29,7 @@ dependencies = [
  "anyhow",
  "indexmap",
  "itoa",
+ "memchr",
  "serde",
  "serde_json",
  "slotmap",

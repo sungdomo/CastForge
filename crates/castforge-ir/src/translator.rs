@@ -219,7 +219,12 @@ mod tests {
             "}\n"
         );
         let parsed = parse_mlir(mlir_src).expect("valid mlir");
-        assert_eq!(parsed.tensor_store.len(), 2);
+        assert_eq!(parsed.tensor_store.len(), 0);
+        let eager = MlirParser::new()
+            .with_eager_inline_dense(true)
+            .parse_module(mlir_src)
+            .expect("valid mlir eager");
+        assert_eq!(eager.tensor_store.len(), 2);
         let fns = parsed.functions();
         assert_eq!(
             parsed.ops[fns[0]].location,
@@ -363,7 +368,7 @@ mod tests {
         let s_op = shape_mod.blocks[s_blk].ops[0];
         assert!(verify_stablehlo_shapes(&shape_mod, s_op).is_err());
 
-        // 15. SafeTensors import/export translator round-trip
+        // 15. SafeTensors import/export translator round-trip (default deferred parser)
         let st_bytes = SafetensorsExportTranslator
             .translate(Payload::from_ir(parsed))
             .expect("export st")
@@ -372,6 +377,54 @@ mod tests {
         let st_mod = import_safetensors_bytes(&st_bytes).expect("import st");
         assert_eq!(st_mod.tensor_store.len(), 2);
         assert!(st_mod.verify().is_ok());
+
+        // Also verify eager mode exports without duplicating constants.
+        let eager_st_bytes = SafetensorsExportTranslator
+            .translate(Payload::from_ir(eager))
+            .expect("export eager st")
+            .into_bytes()
+            .expect("eager bytes");
+        let eager_st_mod = import_safetensors_bytes(&eager_st_bytes).expect("import eager st");
+        assert_eq!(eager_st_mod.tensor_store.len(), 2);
+        assert!(eager_st_mod.verify().is_ok());
+
+        // Mixed splat + non-splat + dense_resource + duplicate SSA name across functions.
+        let mixed_mlir = concat!(
+            "module @mixed_st {\n",
+            "  func.func @f1(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+            "    %eps = stablehlo.constant dense<1.0e-5> : tensor<2x2xf32>\n",
+            "    %w = stablehlo.constant dense<[[1.0, 2.0], [3.0, 4.0]]> : tensor<2x2xf32>\n",
+            "    %r = stablehlo.constant dense_resource<ext_w> : tensor<2x2xf32>\n",
+            "    %a = stablehlo.add %x, %eps : tensor<2x2xf32>\n",
+            "    %b = stablehlo.add %a, %w : tensor<2x2xf32>\n",
+            "    %c = stablehlo.add %b, %r : tensor<2x2xf32>\n",
+            "    return %c : tensor<2x2xf32>\n",
+            "  }\n",
+            "  func.func @f2(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+            "    %w = stablehlo.constant dense<[[5.0, 6.0], [7.0, 8.0]]> : tensor<2x2xf32>\n",
+            "    %y = stablehlo.add %x, %w : tensor<2x2xf32>\n",
+            "    return %y : tensor<2x2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut mixed_mod = parse_mlir(mixed_mlir).expect("parse mixed_st");
+        assert!(mixed_mod.tensor_store.is_empty());
+        mixed_mod.tensor_store.insert(TensorEntry::from_f32(
+            "ext_w",
+            TensorType::static_shape(&[2, 2], DType::F32),
+            vec![9.0, 10.0, 11.0, 12.0],
+        ));
+        let mixed_bytes = SafetensorsExportTranslator
+            .translate(Payload::from_ir(mixed_mod))
+            .expect("export mixed st")
+            .into_bytes()
+            .expect("mixed bytes");
+        let mixed_st = import_safetensors_bytes(&mixed_bytes).expect("import mixed st");
+        assert_eq!(mixed_st.tensor_store.len(), 4);
+        assert!(mixed_st.tensor_store.get("ext_w").is_some());
+        assert!(mixed_st.tensor_store.get("eps").is_some());
+        assert!(mixed_st.tensor_store.get("w").is_some());
+        assert!(mixed_st.tensor_store.get("w_1").is_some());
 
         // 16. Terminators, multi-region `{ ... } { ... }`, `^bb0(%arg: ty):`, and typed attributes
         let multi_region_mlir = concat!(

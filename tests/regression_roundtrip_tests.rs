@@ -598,5 +598,10 @@ fn test_llama_8l_dense_mlir_byte_identical_roundtrip() {
     assert_eq!(reprinted, mlir_text);
     let reparsed_again = parse_mlir(&reprinted).expect("reparse 8L LLaMA MLIR");
     assert_eq!(reparsed_again.tensor_store, reparsed.tensor_store);
-    assert!(reparsed.tensor_store.len() >= base_mod.tensor_store.len());
+    assert_eq!(reparsed.tensor_store.materialized_bytes(), 0);
+    let eager_reparsed = castforge::ir::MlirParser::new()
+        .with_eager_inline_dense(true)
+        .parse_module(&mlir_text)
+        .expect("eager parse 8L LLaMA MLIR");
+    assert!(eager_reparsed.tensor_store.len() >= base_mod.tensor_store.len());
 }
