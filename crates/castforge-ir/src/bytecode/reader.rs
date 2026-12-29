@@ -12,7 +12,8 @@ use crate::tensor_store::{write_mlir_f32, write_mlir_f64, write_nd_indexed, writ
 use crate::{
     Attribute, BlockId, DEFAULT_MAX_TENSOR_STORE_BYTES, DType, Dim, Location,
     MAX_INLINE_DENSE_ELEMENTS, Module, OpName, Payload, RegionId, TensorBacking, TensorEntry,
-    TensorStore, TensorType, Translator, Type, ValueId, bf16_bits_to_f32, f16_bits_to_f32,
+    TensorStore, TensorType, Translator, Type, ValueId, bf16_bits_to_f32, f8e4m3fn_bits_to_f32,
+    f8e5m2_bits_to_f32, f16_bits_to_f32,
 };
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -1772,9 +1773,13 @@ impl<'a> MlirBytecodeReader<'a> {
                         let bits = cur.read_signed_varint("bf16 attr bits")? as u16;
                         f64::from(bf16_bits_to_f32(bits))
                     }
-                    Type::Scalar(DType::F8E4M3FN | DType::F8E5M2) => {
-                        let bits = cur.read_u8("fp8 attr bits")?;
-                        f64::from(bits)
+                    Type::Scalar(DType::F8E4M3FN) => {
+                        let bits = cur.read_u8("f8E4M3FN attr bits")?;
+                        f64::from(f8e4m3fn_bits_to_f32(bits))
+                    }
+                    Type::Scalar(DType::F8E5M2) => {
+                        let bits = cur.read_u8("f8E5M2 attr bits")?;
+                        f64::from(f8e5m2_bits_to_f32(bits))
                     }
                     _ => {
                         let bits = cur.read_signed_varint("float attr bits")? as u64;
@@ -3087,11 +3092,11 @@ fn decode_dense_elements_blob(
 
     let per_elem_bytes: usize = match ty.dtype {
         DType::I1 => 7,
-        DType::I4 | DType::U4 | DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 6,
+        DType::I4 | DType::U4 | DType::I8 | DType::U8 => 6,
         DType::QuantUniform { .. } => 6,
         DType::I16 | DType::U16 => 8,
         DType::I32 | DType::U32 => 13,
-        DType::F16 | DType::BF16 | DType::F32 => 16,
+        DType::F8E4M3FN | DType::F8E5M2 | DType::F16 | DType::BF16 | DType::F32 => 16,
         DType::I64 | DType::U64 | DType::Index => 22,
         DType::F64 => 24,
     };
@@ -3188,7 +3193,23 @@ fn decode_dense_elements_blob(
             });
             Ok(out)
         }
-        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => {
+        DType::F8E4M3FN => {
+            let mut zbuf = zmij::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, blob, &ty.shape, &mut |out, &b| {
+                write_mlir_f32(out, &mut zbuf, f8e4m3fn_bits_to_f32(b));
+            });
+            Ok(out)
+        }
+        DType::F8E5M2 => {
+            let mut zbuf = zmij::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, blob, &ty.shape, &mut |out, &b| {
+                write_mlir_f32(out, &mut zbuf, f8e5m2_bits_to_f32(b));
+            });
+            Ok(out)
+        }
+        DType::U4 | DType::U8 => {
             let mut ibuf = itoa::Buffer::new();
             let mut out = String::with_capacity(cap);
             write_nd_slice(&mut out, blob, &ty.shape, &mut |out, &b| {
@@ -3267,8 +3288,18 @@ fn write_scalar_element(out: &mut String, dtype: &DType, bytes: &[u8]) {
         DType::I4 | DType::I8 | DType::QuantUniform { .. } => {
             out.push_str(ibuf.format(bytes.first().copied().unwrap_or(0) as i8));
         }
-        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => {
+        DType::U4 | DType::U8 => {
             out.push_str(ibuf.format(bytes.first().copied().unwrap_or(0)));
+        }
+        DType::F8E4M3FN => {
+            if let Some(&b) = bytes.first() {
+                write_mlir_f32(out, &mut zbuf, f8e4m3fn_bits_to_f32(b));
+            }
+        }
+        DType::F8E5M2 => {
+            if let Some(&b) = bytes.first() {
+                write_mlir_f32(out, &mut zbuf, f8e5m2_bits_to_f32(b));
+            }
         }
         DType::I16 => {
             if let Some(&arr) = bytes.first_chunk::<2>() {
@@ -3949,5 +3980,63 @@ mod expansion_budget_tests {
             "expected raw_literal charged once (expanded_bytes={}, raw_len={raw_len})",
             reader.expanded_bytes
         );
+    }
+
+    #[test]
+    fn test_scalar_fp8_float_attr_decoding() {
+        use crate::bytecode::encoding::encode_varint;
+
+        // Types: 0 = f8E4M3FN, 1 = f8E5M2
+        let mut t_e4m3 = Vec::new();
+        encode_varint(builtin_type::F8E4M3FN, &mut t_e4m3);
+        let mut t_e5m2 = Vec::new();
+        encode_varint(builtin_type::F8E5M2, &mut t_e5m2);
+        let types = vec![t_e4m3, t_e5m2];
+
+        // Attr 0: UnknownLoc
+        let mut loc = Vec::new();
+        encode_varint(builtin_attr::UNKNOWN_LOC, &mut loc);
+
+        // Attr 1: Float(f8E4M3FN, 0xBC == -1.5)
+        let mut a_e4m3 = Vec::new();
+        encode_varint(builtin_attr::FLOAT, &mut a_e4m3);
+        encode_varint(0, &mut a_e4m3);
+        a_e4m3.push(0xbc);
+
+        // Attr 2: Float(f8E5M2, 0xBE == -1.5)
+        let mut a_e5m2 = Vec::new();
+        encode_varint(builtin_attr::FLOAT, &mut a_e5m2);
+        encode_varint(1, &mut a_e5m2);
+        a_e5m2.push(0xbe);
+
+        // Attr 3: Dictionary { "e4m3": attr 1, "e5m2": attr 2 }
+        let mut dict = Vec::new();
+        encode_varint(builtin_attr::DICTIONARY, &mut dict);
+        encode_varint(2, &mut dict);
+        encode_varint(2, &mut dict); // "e4m3"
+        encode_varint(1, &mut dict);
+        encode_varint(3, &mut dict); // "e5m2"
+        encode_varint(2, &mut dict);
+
+        let attrs = vec![loc, a_e4m3, a_e5m2, dict];
+        let bytes = build_dag_mlirbc(&["builtin", "module", "e4m3", "e5m2"], &attrs, &types, 3);
+        let mut reader = MlirBytecodeReader::new(&bytes, DEFAULT_MAX_TENSOR_STORE_BYTES);
+        let _module = reader.parse().expect("parse scalar fp8 float attrs");
+        let resolved_e4m3 = reader.resolved_attrs.get(1).and_then(|o| o.as_ref());
+        let resolved_e5m2 = reader.resolved_attrs.get(2).and_then(|o| o.as_ref());
+        assert!(matches!(
+            resolved_e4m3,
+            Some(CachedAttr {
+                value: ResolvedAttr::Attr(Attribute::Float(v)),
+                ..
+            }) if *v == -1.5
+        ));
+        assert!(matches!(
+            resolved_e5m2,
+            Some(CachedAttr {
+                value: ResolvedAttr::Attr(Attribute::Float(v)),
+                ..
+            }) if *v == -1.5
+        ));
     }
 }

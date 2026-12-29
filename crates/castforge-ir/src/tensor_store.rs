@@ -380,6 +380,142 @@ pub fn f32_to_bf16_bits(val: f32) -> u16 {
     (bits.wrapping_add(rounding_bias) >> 16) as u16
 }
 
+/// Converts an OCP `f8E4M3FN` 8-bit pattern to `f32`.
+///
+/// `f8E4M3FN` has 1 sign bit, 4 exponent bits (bias 7), and 3 mantissa bits,
+/// with no infinity encoding (`0x7F` and `0xFF` represent NaN; max finite is `±448.0`).
+pub fn f8e4m3fn_bits_to_f32(bits: u8) -> f32 {
+    let sign = ((bits >> 7) & 1) as u32;
+    let exp = ((bits >> 3) & 0x0f) as u32;
+    let mant = (bits & 0x07) as u32;
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            let mut m = mant;
+            let mut e = 127 - 6;
+            while (m & 0x08) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x07;
+            (sign << 31) | (e << 23) | (m << 20)
+        }
+    } else if exp == 0x0f && mant == 0x07 {
+        (sign << 31) | 0x7fc0_0000
+    } else {
+        (sign << 31) | ((exp + 127 - 7) << 23) | (mant << 20)
+    };
+    f32::from_bits(f32_bits)
+}
+
+/// Converts an `f32` value to an OCP `f8E4M3FN` 8-bit pattern using round-to-nearest-even.
+///
+/// NaN maps to `0x7F`/`0xFF` (preserving sign). Because `f8E4M3FN` has no infinity
+/// representation, values exceeding `±448.0` (including infinities) saturate to `0x7E`/`0xFE`.
+pub fn f32_to_f8e4m3fn_bits(val: f32) -> u8 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 255 {
+        return sign | if mant != 0 { 0x7f } else { 0x7e };
+    }
+    let new_exp = exp - 127 + 7;
+    if new_exp > 15 {
+        return sign | 0x7e;
+    }
+    if new_exp <= 0 {
+        if new_exp < -3 {
+            return sign;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (21 - new_exp) as u32;
+        let round_bit = 1u32 << (shift - 1);
+        let mut sub = full_mant >> shift;
+        let rem = full_mant & ((1u32 << shift) - 1);
+        if rem > round_bit || (rem == round_bit && (sub & 1) != 0) {
+            sub += 1;
+        }
+        return sign | (sub as u8);
+    }
+    let round_bit = 0x0008_0000u32;
+    let rem = mant & 0x000f_ffff;
+    let mut rounded = ((new_exp as u32) << 3) | (mant >> 20);
+    if rem > round_bit || (rem == round_bit && (rounded & 1) != 0) {
+        rounded += 1;
+    }
+    if rounded >= 0x7f {
+        return sign | 0x7e;
+    }
+    sign | (rounded as u8)
+}
+
+/// Converts an OCP/IEEE `f8E5M2` 8-bit pattern to `f32`.
+///
+/// `f8E5M2` has 1 sign bit, 5 exponent bits (bias 15), and 2 mantissa bits,
+/// following IEEE 754 infinity (`0x7C`/`0xFC`) and NaN (`0x7D..=0x7F`, `0xFD..=0xFF`) rules.
+pub fn f8e5m2_bits_to_f32(bits: u8) -> f32 {
+    let sign = ((bits >> 7) & 1) as u32;
+    let exp = ((bits >> 2) & 0x1f) as u32;
+    let mant = (bits & 0x03) as u32;
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            let mut m = mant;
+            let mut e = 127 - 14;
+            while (m & 0x04) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03;
+            (sign << 31) | (e << 23) | (m << 21)
+        }
+    } else if exp == 0x1f {
+        (sign << 31) | 0x7f80_0000 | (mant << 21)
+    } else {
+        (sign << 31) | ((exp + 127 - 15) << 23) | (mant << 21)
+    };
+    f32::from_bits(f32_bits)
+}
+
+/// Converts an `f32` value to an OCP/IEEE `f8E5M2` 8-bit pattern using round-to-nearest-even.
+pub fn f32_to_f8e5m2_bits(val: f32) -> u8 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 255 {
+        return sign | 0x7c | if mant != 0 { 0x02 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c;
+    }
+    if new_exp <= 0 {
+        if new_exp < -2 {
+            return sign;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (22 - new_exp) as u32;
+        let round_bit = 1u32 << (shift - 1);
+        let mut sub = full_mant >> shift;
+        let rem = full_mant & ((1u32 << shift) - 1);
+        if rem > round_bit || (rem == round_bit && (sub & 1) != 0) {
+            sub += 1;
+        }
+        return sign | (sub as u8);
+    }
+    let round_bit = 0x0010_0000u32;
+    let rem = mant & 0x001f_ffff;
+    let mut rounded = ((new_exp as u32) << 2) | (mant >> 21);
+    if rem > round_bit || (rem == round_bit && (rounded & 1) != 0) {
+        rounded += 1;
+    }
+    sign | (rounded as u8)
+}
+
 /// Maximum number of elements allowed when materializing an inline dense literal.
 pub const MAX_INLINE_DENSE_ELEMENTS: usize = 16_777_216;
 
@@ -5549,5 +5685,97 @@ mod tests {
                 assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch for {b:?} vs {a:?}");
             }
         }
+    }
+
+    #[test]
+    fn test_f8e4m3fn_exhaustive_all_256_patterns() {
+        for bits in 0u8..=255u8 {
+            let f = f8e4m3fn_bits_to_f32(bits);
+            if bits == 0x7f || bits == 0xff {
+                assert!(f.is_nan(), "expected NaN for f8E4M3FN 0x{bits:02x}");
+                let enc = f32_to_f8e4m3fn_bits(f);
+                assert_eq!(enc, bits, "NaN sign/encoding mismatch for 0x{bits:02x}");
+            } else {
+                assert!(f.is_finite(), "expected finite for f8E4M3FN 0x{bits:02x}");
+                let enc = f32_to_f8e4m3fn_bits(f);
+                assert_eq!(
+                    enc, bits,
+                    "roundtrip mismatch for f8E4M3FN 0x{bits:02x} (f32={f})"
+                );
+            }
+        }
+
+        // Known OCP f8E4M3FN bit patterns
+        assert_eq!(f8e4m3fn_bits_to_f32(0x00).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(f8e4m3fn_bits_to_f32(0x80).to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(f8e4m3fn_bits_to_f32(0x01), 2.0_f32.powi(-9));
+        assert_eq!(f8e4m3fn_bits_to_f32(0x07), 7.0 * 2.0_f32.powi(-9));
+        assert_eq!(f8e4m3fn_bits_to_f32(0x08), 2.0_f32.powi(-6));
+        assert_eq!(f8e4m3fn_bits_to_f32(0x38), 1.0);
+        assert_eq!(f8e4m3fn_bits_to_f32(0x3c), 1.5);
+        assert_eq!(f8e4m3fn_bits_to_f32(0xbc), -1.5);
+        assert_eq!(f8e4m3fn_bits_to_f32(0x7e), 448.0);
+        assert_eq!(f8e4m3fn_bits_to_f32(0xfe), -448.0);
+
+        // Round-to-nearest-even ties (normal & subnormal)
+        assert_eq!(f32_to_f8e4m3fn_bits(1.0625), 0x38); // tie -> even (1.0)
+        assert_eq!(f32_to_f8e4m3fn_bits(1.1875), 0x3a); // tie -> even (1.25)
+        assert_eq!(f32_to_f8e4m3fn_bits(2.0_f32.powi(-10)), 0x00); // tie -> even (0.0)
+        assert_eq!(f32_to_f8e4m3fn_bits(7.5 * 2.0_f32.powi(-9)), 0x08); // subnormal -> normal
+
+        // Saturation for overflow and infinities; NaN -> 0x7F/0xFF
+        assert_eq!(f32_to_f8e4m3fn_bits(464.0), 0x7e);
+        assert_eq!(f32_to_f8e4m3fn_bits(500.0), 0x7e);
+        assert_eq!(f32_to_f8e4m3fn_bits(-1000.0), 0xfe);
+        assert_eq!(f32_to_f8e4m3fn_bits(f32::INFINITY), 0x7e);
+        assert_eq!(f32_to_f8e4m3fn_bits(f32::NEG_INFINITY), 0xfe);
+        assert_eq!(f32_to_f8e4m3fn_bits(f32::NAN) & 0x7f, 0x7f);
+    }
+
+    #[test]
+    fn test_f8e5m2_exhaustive_all_256_patterns() {
+        for bits in 0u8..=255u8 {
+            let f = f8e5m2_bits_to_f32(bits);
+            let exp = (bits >> 2) & 0x1f;
+            let mant = bits & 0x03;
+            if exp == 0x1f && mant == 0 {
+                assert!(f.is_infinite(), "expected Inf for f8E5M2 0x{bits:02x}");
+                assert_eq!(f.is_sign_negative(), (bits & 0x80) != 0);
+                assert_eq!(f32_to_f8e5m2_bits(f), bits);
+            } else if exp == 0x1f {
+                assert!(f.is_nan(), "expected NaN for f8E5M2 0x{bits:02x}");
+                let enc = f32_to_f8e5m2_bits(f);
+                assert_eq!(enc & 0x7c, 0x7c);
+                assert_ne!(enc & 0x03, 0);
+            } else {
+                assert!(f.is_finite(), "expected finite for f8E5M2 0x{bits:02x}");
+                let enc = f32_to_f8e5m2_bits(f);
+                assert_eq!(
+                    enc, bits,
+                    "roundtrip mismatch for f8E5M2 0x{bits:02x} (f32={f})"
+                );
+            }
+        }
+
+        // Known OCP/IEEE f8E5M2 bit patterns
+        assert_eq!(f8e5m2_bits_to_f32(0x00).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(f8e5m2_bits_to_f32(0x80).to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(f8e5m2_bits_to_f32(0x01), 2.0_f32.powi(-16));
+        assert_eq!(f8e5m2_bits_to_f32(0x03), 3.0 * 2.0_f32.powi(-16));
+        assert_eq!(f8e5m2_bits_to_f32(0x04), 2.0_f32.powi(-14));
+        assert_eq!(f8e5m2_bits_to_f32(0x3c), 1.0);
+        assert_eq!(f8e5m2_bits_to_f32(0x3e), 1.5);
+        assert_eq!(f8e5m2_bits_to_f32(0xbe), -1.5);
+        assert_eq!(f8e5m2_bits_to_f32(0x7b), 57344.0);
+        assert_eq!(f8e5m2_bits_to_f32(0xfb), -57344.0);
+
+        // Round-to-nearest-even ties and overflow to IEEE infinity
+        assert_eq!(f32_to_f8e5m2_bits(1.125), 0x3c); // tie -> even (1.0)
+        assert_eq!(f32_to_f8e5m2_bits(1.375), 0x3e); // tie -> even (1.5)
+        assert_eq!(f32_to_f8e5m2_bits(2.0_f32.powi(-17)), 0x00); // tie -> even (0.0)
+        assert_eq!(f32_to_f8e5m2_bits(3.5 * 2.0_f32.powi(-16)), 0x04); // subnormal -> normal
+        assert_eq!(f32_to_f8e5m2_bits(61440.0), 0x7c); // tie -> +inf
+        assert_eq!(f32_to_f8e5m2_bits(100_000.0), 0x7c);
+        assert_eq!(f32_to_f8e5m2_bits(-100_000.0), 0xfc);
     }
 }
