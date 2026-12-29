@@ -792,7 +792,6 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedSplitFilename<'a> {
     prefix: &'a str,
-    shard_index_1based: u32,
     total_shards: u32,
     ext: &'a str,
 }
@@ -831,7 +830,6 @@ fn parse_split_gguf_filename(file_name: &str) -> Option<ParsedSplitFilename<'_>>
     }
     Some(ParsedSplitFilename {
         prefix: &stem[..suffix_start],
-        shard_index_1based,
         total_shards,
         ext,
     })
