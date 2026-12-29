@@ -29,6 +29,15 @@ You can also run the shared check script manually at any time:
 CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 ```
 
+**Vulkan Prerequisite (`gpu-wgpu`)**: `./scripts/check.sh --full` and other `--all-features`
+commands enable the `gpu-wgpu` feature and require a Vulkan adapter. Any Vulkan driver works; on
+headless Linux systems without a hardware GPU, Mesa Lavapipe satisfies the requirement
+(Debian/Ubuntu):
+
+```sh
+sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+```
+
 ### Required Quality Gates
 
 Every pull request is validated against strict repository checks:
@@ -63,7 +72,8 @@ Every pull request is validated against strict repository checks:
 8. **Zero Rustdoc Warnings**:
    `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --locked --no-deps` must pass.
 9. **Workspace Test Suite**: `cargo test --workspace --all-features --locked` must pass across all
-   unit, integration, negative, and scaling suites.
+   unit, integration, negative, and scaling suites (enables `gpu-wgpu`, which requires a Vulkan
+   adapter or Mesa Lavapipe on systems without a hardware GPU).
 10. **Fuzz Target Formatting & Compile Checks**: `fuzz/Cargo.toml` (a standalone excluded workspace
     without `[workspace.lints]` inheritance) must pass
     `cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check` and
@@ -104,7 +114,9 @@ Every pull request is validated against strict repository checks:
     `--skip-workflow-shell`). Install on Debian/Ubuntu with `sudo apt-get install -y shellcheck`
     and `go install github.com/rhysd/actionlint/cmd/actionlint@latest`.
 
-CI also runs a separate `coverage` job (not part of `scripts/check.sh`). To run it locally when
+CI also runs a separate `coverage` job (not part of `scripts/check.sh`). Because it runs with
+`--all-features` (enabling `gpu-wgpu`), it also requires a Vulkan adapter or Mesa Lavapipe on
+systems without a hardware GPU (see the Vulkan prerequisite above). To run it locally when
 `cargo-llvm-cov` and `llvm-tools-preview` are installed:
 
 ```sh

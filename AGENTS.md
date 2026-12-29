@@ -5,7 +5,7 @@
 Defined in `Cargo.toml` (Rust edition 2024):
 
 - `.` (`castforge`): Core compiler library, pass registry/manager, codegen backends, C FFI, and
-  optional `cli` binary (default feature) plus opt-in `serving` feature.
+  optional `cli` binary (default feature) plus opt-in `serving` and `gpu-wgpu` features.
 - `crates/castforge-ir` (`castforge-ir`): SlotMap SSA IR, parser, `TensorStore`, and format I/O
   (`#![forbid(unsafe_code)]`).
 - `crates/castforge-serving` (`castforge-serving`): Opt-in KV-cache codecs and AES-GCM/HKDF
@@ -60,6 +60,15 @@ git config core.hooksPath .githooks
 
 - `.githooks/pre-commit` runs `./scripts/check.sh --fast`.
 - `.githooks/pre-push` runs `./scripts/check.sh --full`.
+
+**Vulkan Prerequisite (`gpu-wgpu`)**: `--all-features` checks (including
+`./scripts/check.sh --full`) enable the `gpu-wgpu` feature and require a Vulkan adapter. Any
+Vulkan driver works; on headless Linux without a hardware GPU, Mesa Lavapipe satisfies the
+requirement (Debian/Ubuntu):
+
+```sh
+sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+```
 
 ### Optional Tools & Separate CI Jobs (`node`, `cargo-deny`, `naga`)
 
@@ -121,8 +130,9 @@ actionlint
 ### Workspace Coverage (`cargo-llvm-cov`)
 
 CI enforces a `75%` minimum workspace line coverage threshold across all features in the
-`Workspace Coverage Summary` job and uploads `lcov.info` as an artifact. Install the prerequisites
-once:
+`Workspace Coverage Summary` job and uploads `lcov.info` as an artifact. Because coverage runs
+with `--all-features` (enabling `gpu-wgpu`), ensure a Vulkan adapter or Mesa Lavapipe is
+available (see the Vulkan prerequisite above). Install the Rust coverage prerequisites once:
 
 ```sh
 rustup component add llvm-tools-preview
