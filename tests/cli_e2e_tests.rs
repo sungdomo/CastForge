@@ -6232,3 +6232,85 @@ fn test_cli_doctor_cache_dir_is_strictly_readonly() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_cli_generate_shell_completion_all_shells_and_alias() {
+    let shells = [
+        ("bash", "_castforge()"),
+        ("zsh", "#compdef castforge"),
+        ("fish", "__fish_castforge"),
+        ("elvish", "edit:completion:arg-completer[castforge]"),
+        ("powershell", "Register-ArgumentCompleter"),
+    ];
+
+    for (shell, expected_marker) in shells {
+        let primary = run_cli(&["generate-shell-completion", shell], None);
+        assert!(
+            primary.status.success(),
+            "generate-shell-completion {shell} failed: {}",
+            String::from_utf8_lossy(&primary.stderr)
+        );
+        let script = String::from_utf8_lossy(&primary.stdout);
+        assert!(
+            script.contains(expected_marker),
+            "expected `{expected_marker}` in {shell} completion output"
+        );
+        assert!(
+            script.contains("opt") && script.contains("codegen") && script.contains("list-passes"),
+            "expected built-in subcommands in {shell} completion output"
+        );
+
+        let alias = run_cli(&["completions", shell], None);
+        assert!(
+            alias.status.success(),
+            "completions {shell} alias failed: {}",
+            String::from_utf8_lossy(&alias.stderr)
+        );
+        assert_eq!(
+            primary.stdout, alias.stdout,
+            "completions alias must match generate-shell-completion for {shell}"
+        );
+    }
+
+    let invalid = run_cli(&["generate-shell-completion", "invalid-shell"], None);
+    assert!(
+        !invalid.status.success(),
+        "invalid shell must exit non-zero"
+    );
+    let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        invalid_stderr.contains("bash")
+            && invalid_stderr.contains("zsh")
+            && invalid_stderr.contains("fish"),
+        "expected valid shells in error output, got:\n{invalid_stderr}"
+    );
+
+    let missing = run_cli(&["generate-shell-completion"], None);
+    assert!(
+        !missing.status.success(),
+        "missing shell argument must exit non-zero"
+    );
+}
+
+#[test]
+fn test_cli_generate_shell_completion_broken_pipe_clean_exit() {
+    let mut child = Command::new(bin_path())
+        .args(["generate-shell-completion", "bash"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge generate-shell-completion bash");
+    // Drop stdout immediately to trigger BrokenPipe when the child writes the script.
+    drop(child.stdout.take());
+    let output = child.wait_with_output().expect("wait for castforge");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "broken pipe must exit cleanly, status={}, stderr:\n{stderr}",
+        output.status
+    );
+    assert!(
+        !stderr.contains("panicked"),
+        "broken pipe must not panic, stderr:\n{stderr}"
+    );
+}
