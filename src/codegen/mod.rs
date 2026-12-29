@@ -29,10 +29,11 @@ pub use autotune::{
     AutotuneCandidate, AutotuneCandidateStatus, AutotuneReport, AutotuneScheduleTranslator,
     AutotuneSearchSpace, CompiledJitBinary, JitAutotuneOptions, JitBenchmarkOptions,
     JitBenchmarkResult, JitRepetitionAggregates, JitRepetitionResult, TUNING_RECORD_SCHEMA_VERSION,
-    TuningDatabase, TuningRecord, apply_schedule_to_module, autotune_module, autotune_module_jit,
-    autotune_module_jit_with_fallback, autotune_module_jit_with_options,
-    autotune_module_with_search_space, build_benchmark_result_from_samples, compile_jit_benchmark,
-    compute_workload_hash, execute_compiled_jit_benchmark, jit_execute_and_benchmark,
+    TuningDatabase, TuningRecord, VerificationSkipReason, apply_schedule_to_module,
+    autotune_module, autotune_module_jit, autotune_module_jit_with_fallback,
+    autotune_module_jit_with_options, autotune_module_with_search_space,
+    build_benchmark_result_from_samples, compile_jit_benchmark, compute_workload_hash,
+    execute_compiled_jit_benchmark, jit_execute_and_benchmark,
     jit_execute_and_benchmark_with_options,
 };
 pub use backend::{
@@ -94,6 +95,8 @@ pub use profiler::{
     write_chrome_trace,
 };
 pub(crate) use profiler::{collect_module_profiled_ops, is_profiled_codegen_op};
+#[cfg(feature = "cli")]
+pub(crate) use targets::plan_native_compile;
 pub use targets::{
     CHeaderTranslator, CompiledNativeOutput, NativeCompileOptions, NativeEmitFormat,
     SharedLibTranslator, WgslBindingDesc, WgslBindingKind, WgslCompiledModule,

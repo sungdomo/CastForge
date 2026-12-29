@@ -465,10 +465,20 @@ impl CastForgeSession {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| sidecar_path_for_lib(lib_path));
         let meta_raw = std::fs::read_to_string(&sidecar).map_err(|e| {
-            format!(
-                "Failed to read artifact metadata sidecar `{}`: {e}",
-                sidecar.display()
-            )
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "Failed to read artifact metadata sidecar `{}`: {e}. \
+                     Note: `castforge codegen -t lib` omits or fails sidecar generation for \
+                     non-`f32`, dynamic-shape, multi-output, or >8-input functions (or when \
+                     `--no-sidecar` was passed).",
+                    sidecar.display()
+                )
+            } else {
+                format!(
+                    "Failed to read artifact metadata sidecar `{}`: {e}",
+                    sidecar.display()
+                )
+            }
         })?;
         let meta: ArtifactMetadata = serde_json::from_str(&meta_raw).map_err(|e| {
             format!(

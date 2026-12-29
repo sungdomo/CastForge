@@ -1316,3 +1316,344 @@ fn test_legacy_sidecar_compatibility_and_session_metadata_openmp_fields() {
     assert_eq!(omp_meta_json["intra_op_num_threads"], 2);
     unsafe { castforge_session_destroy(omp_sess) };
 }
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_codegen_lib_sidecar_failure_reports_reason_and_preserves_existing_sidecar() {
+    let dir = fresh_temp_dir("sidecar_err");
+    let _cleanup = DirCleanup(dir.clone());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    let i32_mlir = r#"
+module @i32_add {
+  func.func @add_i32(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> {
+    %c = stablehlo.add %a, %b : tensor<4xi32>
+    func.return %c : tensor<4xi32>
+  }
+}
+"#;
+    let dyn_mlir = r#"
+module @dyn_add {
+  func.func @add_dyn(%a: tensor<?xf32>, %b: tensor<?xf32>) -> tensor<?xf32> {
+    %c = stablehlo.add %a, %b : tensor<?xf32>
+    func.return %c : tensor<?xf32>
+  }
+}
+"#;
+    let i32_path = dir.join("i32.mlir");
+    let dyn_path = dir.join("dyn.mlir");
+    fs::write(&i32_path, i32_mlir).expect("write i32 mlir");
+    fs::write(&dyn_path, dyn_mlir).expect("write dyn mlir");
+
+    let so_path = dir.join("existing.so");
+    let sidecar_path = sidecar_path_for_lib(&so_path);
+    let sentinel = "{\"sentinel\":true}\n";
+    fs::write(&sidecar_path, sentinel).expect("write sentinel sidecar");
+
+    // 1. Non-f32 module fails non-zero, prints validate_compiled_specs reason, and keeps sidecar.
+    let i32_out = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&so_path)
+        .arg(&i32_path)
+        .output()
+        .expect("run codegen -t lib on i32");
+    assert!(
+        !i32_out.status.success(),
+        "codegen -t lib on non-f32 module must fail without --no-sidecar"
+    );
+    let i32_err = String::from_utf8_lossy(&i32_out.stderr);
+    assert!(
+        i32_err.contains("`f32` tensors only") && i32_err.contains("--no-sidecar"),
+        "expected validate_compiled_specs f32 reason and --no-sidecar hint, got: {i32_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&sidecar_path).expect("sentinel sidecar must remain intact"),
+        sentinel
+    );
+
+    // 2. Dynamic-shape module fails non-zero with static-shape reason and preserves sidecar.
+    let dyn_out = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&so_path)
+        .arg(&dyn_path)
+        .output()
+        .expect("run codegen -t lib on dynamic shape");
+    assert!(
+        !dyn_out.status.success(),
+        "codegen -t lib on dynamic shape must fail without --no-sidecar"
+    );
+    let dyn_err = String::from_utf8_lossy(&dyn_out.stderr);
+    assert!(
+        dyn_err.contains("requires static shapes") && dyn_err.contains("--no-sidecar"),
+        "expected static-shape reason and --no-sidecar hint, got: {dyn_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&sidecar_path).expect("sentinel sidecar must remain intact"),
+        sentinel
+    );
+
+    // 3. Explicit --no-sidecar allows emitting the raw .so without creating a sidecar.
+    let no_sidecar_so = dir.join("i32_only.so");
+    let ok_out = Command::new(bin)
+        .args(["codegen", "-t", "lib", "--no-sidecar", "-o"])
+        .arg(&no_sidecar_so)
+        .arg(&i32_path)
+        .output()
+        .expect("run codegen -t lib --no-sidecar");
+    assert!(
+        ok_out.status.success(),
+        "codegen -t lib --no-sidecar failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(no_sidecar_so.is_file());
+    assert!(!sidecar_path_for_lib(&no_sidecar_so).exists());
+
+    // 4. Loading a .so without a sidecar explains the compile-time eligibility constraints.
+    let Err(load_err) = CastForgeSession::from_precompiled_lib(&no_sidecar_so, None) else {
+        panic!("missing sidecar must fail");
+    };
+    assert!(
+        load_err.contains("non-`f32`")
+            && load_err.contains("dynamic-shape")
+            && load_err.contains("multi-output")
+            && load_err.contains(">8-input"),
+        "missing-sidecar error should explain eligibility constraints, got: {load_err}"
+    );
+
+    // 5. --no-sidecar is rejected on non-lib targets.
+    let bad_flag = Command::new(bin)
+        .args(["codegen", "-t", "c", "--no-sidecar"])
+        .arg(&i32_path)
+        .output()
+        .expect("run codegen -t c --no-sidecar");
+    assert!(!bad_flag.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_flag.stderr);
+    assert!(
+        bad_err.contains("--no-sidecar") && bad_err.contains("-t lib"),
+        "expected --no-sidecar target error, got: {bad_err}"
+    );
+}
+
+#[cfg(all(feature = "cli", unix))]
+#[test]
+fn test_codegen_lib_cross_compile_clang_writes_inferred_target_triple_to_sidecar() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = fresh_temp_dir("cross_sidecar");
+    let _cleanup = DirCleanup(dir.clone());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    let mlir_path = dir.join("add.mlir");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let (cross_arch, expected_triple) = if std::env::consts::ARCH == "aarch64" {
+        ("x86_64-avx2", "x86_64-unknown-linux-gnu")
+    } else {
+        ("aarch64-neon", "aarch64-unknown-linux-gnu")
+    };
+
+    // Stub clang wrapper verifies --target=<expected_triple> and writes fake output bytes.
+    let fake_clang = dir.join("clang");
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         found_target=0\n\
+         out_file=\"\"\n\
+         prev_o=0\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$prev_o\" -eq 1 ]; then\n\
+             out_file=\"$arg\"\n\
+             prev_o=0\n\
+             continue\n\
+           fi\n\
+           if [ \"$arg\" = \"-o\" ]; then\n\
+             prev_o=1\n\
+             continue\n\
+           fi\n\
+           if [ \"$arg\" = \"--target={expected_triple}\" ]; then\n\
+             found_target=1\n\
+           fi\n\
+         done\n\
+         if [ \"$found_target\" -ne 1 ]; then\n\
+           echo \"missing --target={expected_triple}\" >&2\n\
+           exit 1\n\
+         fi\n\
+         printf '\\177ELFcross_stub' > \"$out_file\"\n"
+    );
+    fs::write(&fake_clang, script).expect("write stub clang");
+    let mut perms = fs::metadata(&fake_clang).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_clang, perms).expect("chmod stub clang");
+
+    let so_path = dir.join("cross_model.so");
+    let out = Command::new(bin)
+        .args(["codegen", "-t", "lib", "--arch", cross_arch, "--cc"])
+        .arg(&fake_clang)
+        .arg("-o")
+        .arg(&so_path)
+        .arg(&mlir_path)
+        .output()
+        .expect("run cross codegen -t lib");
+    assert!(
+        out.status.success(),
+        "cross codegen -t lib failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let sidecar = sidecar_path_for_lib(&so_path);
+    let meta: ArtifactMetadata =
+        serde_json::from_str(&fs::read_to_string(&sidecar).expect("read sidecar"))
+            .expect("parse sidecar");
+    assert_eq!(meta.host_triple, expected_triple);
+    assert_ne!(meta.host_triple, current_host_triple());
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_cli_run_and_bench_artifact_reject_unsupported_flags_and_report_unavailable_verify() {
+    let dir = fresh_temp_dir("cli_flags_verify");
+    let _cleanup = DirCleanup(dir.clone());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    let mlir_path = dir.join("add.mlir");
+    let so_path = dir.join("add_model.so");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let cg = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&so_path)
+        .arg(&mlir_path)
+        .output()
+        .expect("codegen -t lib");
+    assert!(
+        cg.status.success(),
+        "codegen -t lib failed: {}",
+        String::from_utf8_lossy(&cg.stderr)
+    );
+
+    // 1. `castforge run --threads 4` fails fast with actionable guidance.
+    let run_thr = Command::new(bin)
+        .args(["run", "--threads", "4"])
+        .arg(&mlir_path)
+        .output()
+        .expect("run --threads 4");
+    assert!(!run_thr.status.success());
+    let run_thr_err = String::from_utf8_lossy(&run_thr.stderr);
+    assert!(
+        run_thr_err.contains("--threads 4")
+            && run_thr_err.contains("codegen --threads 4")
+            && run_thr_err.contains("bench --threads 4"),
+        "unexpected run --threads error: {run_thr_err}"
+    );
+
+    // 2. `castforge run --artifact foo.so --threads 4` fails fast.
+    let run_art_thr = Command::new(bin)
+        .args(["run", "--artifact"])
+        .arg(&so_path)
+        .args(["--threads", "4"])
+        .output()
+        .expect("run --artifact --threads 4");
+    assert!(!run_art_thr.status.success());
+    let run_art_thr_err = String::from_utf8_lossy(&run_art_thr.stderr);
+    assert!(
+        run_art_thr_err.contains("--threads 4")
+            && run_art_thr_err.contains("codegen -t lib --threads 4")
+            && run_art_thr_err.contains("bench --threads 4"),
+        "unexpected run --artifact --threads error: {run_art_thr_err}"
+    );
+
+    // 3. `castforge bench --artifact foo.so --threads 4` fails fast.
+    let bench_art_thr = Command::new(bin)
+        .args(["bench", "--artifact"])
+        .arg(&so_path)
+        .args(["--threads", "4"])
+        .output()
+        .expect("bench --artifact --threads 4");
+    assert!(!bench_art_thr.status.success());
+    let bench_art_thr_err = String::from_utf8_lossy(&bench_art_thr.stderr);
+    assert!(
+        bench_art_thr_err.contains("--threads 4")
+            && bench_art_thr_err.contains("codegen -t lib --threads 4")
+            && bench_art_thr_err.contains("bench --threads 4"),
+        "unexpected bench --artifact --threads error: {bench_art_thr_err}"
+    );
+
+    // 4. `castforge bench --artifact foo.so -t c` fails fast.
+    let bench_art_tgt = Command::new(bin)
+        .args(["bench", "--artifact"])
+        .arg(&so_path)
+        .args(["-t", "c"])
+        .output()
+        .expect("bench --artifact -t c");
+    assert!(!bench_art_tgt.status.success());
+    let bench_art_tgt_err = String::from_utf8_lossy(&bench_art_tgt.stderr);
+    assert!(
+        bench_art_tgt_err.contains("-t/--target c")
+            && bench_art_tgt_err.contains("bench --artifact"),
+        "unexpected bench --artifact -t c error: {bench_art_tgt_err}"
+    );
+
+    // 5. `castforge bench --artifact foo.so` human output says UNAVAILABLE, not --skip-verify.
+    let bench_human = Command::new(bin)
+        .args(["bench", "--warmup", "1", "--iters", "2", "--artifact"])
+        .arg(&so_path)
+        .output()
+        .expect("bench --artifact human");
+    assert!(
+        bench_human.status.success(),
+        "bench --artifact human failed: {}",
+        String::from_utf8_lossy(&bench_human.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&bench_human.stdout);
+    assert!(
+        human_stdout.contains("Numerics Verified: UNAVAILABLE"),
+        "expected UNAVAILABLE verification line, got:\n{human_stdout}"
+    );
+    assert!(
+        !human_stdout.contains("SKIPPED (--skip-verify)"),
+        "must not falsely claim --skip-verify was passed:\n{human_stdout}"
+    );
+
+    // 6. JSON and CSV outputs report precompiled_artifact / unavailable.
+    let bench_json = Command::new(bin)
+        .args([
+            "bench",
+            "--json",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--artifact",
+        ])
+        .arg(&so_path)
+        .output()
+        .expect("bench --artifact json");
+    assert!(bench_json.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&bench_json.stdout).expect("parse bench json");
+    assert_eq!(parsed["verification_skipped"], serde_json::json!(true));
+    assert_eq!(
+        parsed["verification_skip_reason"],
+        serde_json::json!("precompiled_artifact")
+    );
+
+    let bench_csv = Command::new(bin)
+        .args([
+            "bench",
+            "--csv",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--artifact",
+        ])
+        .arg(&so_path)
+        .output()
+        .expect("bench --artifact csv");
+    assert!(bench_csv.status.success());
+    let csv_stdout = String::from_utf8_lossy(&bench_csv.stdout);
+    assert!(
+        csv_stdout.contains(",unavailable,"),
+        "expected unavailable in CSV output, got:\n{csv_stdout}"
+    );
+}
