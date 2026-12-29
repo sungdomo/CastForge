@@ -2367,6 +2367,29 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     color: #fde68a;
     font-size: 12px;
   }}
+  .inspector-notice.hidden-selection-notice {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+  }}
+  .inspector-notice-text {{
+    flex: 1 1 160px;
+    min-width: 0;
+    line-height: 1.4;
+  }}
+  .inspector-notice-btn {{
+    flex-shrink: 0;
+    border-color: rgba(245, 158, 11, 0.7);
+    background: rgba(245, 158, 11, 0.18);
+    color: #fef3c7;
+  }}
+  .inspector-notice-btn:hover {{
+    background: rgba(245, 158, 11, 0.28);
+    border-color: #fbbf24;
+  }}
   .node-card {{
     position: relative;
     display: flex;
@@ -3506,9 +3529,10 @@ function renderMlirPane(f, autoScrollDiff) {{
   }}
 
   diffBtn.disabled = false;
-  diffBtn.title = 'Toggle unified MLIR diff against previous pass step';
   if (showDiff) {{
     diffBtn.setAttribute('aria-pressed', 'true');
+    diffBtn.textContent = 'Show Diff';
+    diffBtn.title = 'Return to MLIR IR snapshot';
     titleEl.textContent = 'MLIR Unified Diff';
     const parsed = parseUnifiedDiff(f.mlir_diff);
     summaryBar.hidden = false;
@@ -3596,6 +3620,7 @@ function renderMlirPane(f, autoScrollDiff) {{
   }} else {{
     diffBtn.setAttribute('aria-pressed', 'false');
     diffBtn.textContent = 'Show Diff';
+    diffBtn.title = 'Show unified MLIR diff against previous pass step';
     summaryBar.hidden = true;
     setStatusText(document.getElementById('diffNavPos'), '');
     titleEl.textContent = 'MLIR IR Snapshot';
@@ -3844,8 +3869,25 @@ function selectNode(node, cardEl, shouldScroll) {{
     emptyConsumerText,
     edges
   );
+  const ssa = getPrimarySsa(node, edges);
+  const nodeLabel = ssa ? '%' + ssa : (node.label || node.op_name);
+  const hiddenNoticeHtml = cardEl
+    ? ''
+    : `
+      <div class="inspector-notice hidden-selection-notice">
+        <span class="inspector-notice-text">
+          <code>${{esc(nodeLabel)}}</code> is hidden by the current graph filter.
+        </span>
+        <button
+          id="showHiddenNodeBtn"
+          type="button"
+          class="mini-btn inspector-notice-btn"
+        >Show in graph</button>
+      </div>
+    `;
   const inspector = document.getElementById('inspector');
   inspector.innerHTML = `
+    ${{hiddenNoticeHtml}}
     <div class="inspector-row">
       <b>Op:</b>
       <code>${{esc(node.op_name)}}</code>
@@ -3864,12 +3906,20 @@ function selectNode(node, cardEl, shouldScroll) {{
     </div>
     <div class="inspector-attrs">${{attrs || fallback}}</div>
   `;
+  const showBtn = document.getElementById('showHiddenNodeBtn');
+  if (showBtn) {{
+    showBtn.onclick = () => {{
+      if (compactViewportQuery && compactViewportQuery.matches) {{
+        setActiveCompactPane('graph', false);
+      }}
+      jumpToNodeById(node.id);
+    }};
+  }}
   inspector.querySelectorAll('.jump-pill[data-target-id]').forEach(btn => {{
     btn.onclick = () => jumpToNodeById(btn.dataset.targetId);
   }});
   setClearBtnVisible(true);
   highlightMlirForNode(node, edges, shouldScroll !== false);
-  const ssa = getPrimarySsa(node, edges);
   updateInspectorTabBadge(ssa ? '%' + ssa : (node.op_name || '1'));
 }}
 
@@ -4194,6 +4244,7 @@ function renderGraph(debounceCount = false) {{
     empty.className = 'empty-state';
     empty.textContent = 'No graph operations in this pass step.';
     canvas.appendChild(empty);
+    reconcileSelectionAfterGraphRender(f, nodes, edges, new Map());
     return;
   }}
 
@@ -4222,6 +4273,7 @@ function renderGraph(debounceCount = false) {{
     }};
     empty.appendChild(clr);
     canvas.appendChild(empty);
+    reconcileSelectionAfterGraphRender(f, nodes, edges, new Map());
     return;
   }}
 
@@ -4386,27 +4438,30 @@ function renderGraph(debounceCount = false) {{
     canvas.appendChild(section);
   }});
 
-  if (selectedNodeKey) {{
-    const matched = findMatchingNode(selectedNodeKey, nodes, edges);
-    if (matched) {{
-      const card = cardById.get(matched.id) || null;
-      selectNode(matched, card, !showDiff);
-    }} else {{
-      selectedNodeId = null;
-      clearNodeHighlights();
-      updateInspectorTabBadge('');
-      const label = selectedNodeKey.ssa_name
-        ? '%' + selectedNodeKey.ssa_name
-        : selectedNodeKey.label;
-      document.getElementById('inspector').innerHTML = `
-        <div class="inspector-notice">
-          Selected node <code>${{esc(label)}}</code>
-          (<code>${{esc(selectedNodeKey.op_name)}}</code>) is not present in
-          step #${{f.step_index}} (<code>${{esc(f.pass_name)}}</code>).
-        </div>
-      `;
-      setClearBtnVisible(true);
-    }}
+  reconcileSelectionAfterGraphRender(f, nodes, edges, cardById);
+}}
+
+function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById) {{
+  if (!selectedNodeKey) return;
+  const matched = findMatchingNode(selectedNodeKey, nodes, edges);
+  if (matched) {{
+    const card = cardById.get(matched.id) || null;
+    selectNode(matched, card, !showDiff);
+  }} else {{
+    selectedNodeId = null;
+    clearNodeHighlights();
+    updateInspectorTabBadge('');
+    const label = selectedNodeKey.ssa_name
+      ? '%' + selectedNodeKey.ssa_name
+      : selectedNodeKey.label;
+    document.getElementById('inspector').innerHTML = `
+      <div class="inspector-notice">
+        Selected node <code>${{esc(label)}}</code>
+        (<code>${{esc(selectedNodeKey.op_name)}}</code>) is not present in
+        step #${{f.step_index}} (<code>${{esc(f.pass_name)}}</code>).
+      </div>
+    `;
+    setClearBtnVisible(true);
   }}
 }}
 
@@ -6098,6 +6153,34 @@ mod tests {
         assert!(
             !html.contains("<b>Arena Workspace:</b> ${mp.total_activation_bytes"),
             "Arena Workspace must bind to arena_workspace_bytes rather than total_activation_bytes"
+        );
+    }
+
+    #[test]
+    fn timeline_html_emits_hidden_selection_notice_and_diff_toggle_label_sync() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            ".inspector-notice.hidden-selection-notice {",
+            ".inspector-notice-btn {",
+            "diffBtn.textContent = 'Show Diff';",
+            "diffBtn.title = 'Return to MLIR IR snapshot';",
+            "diffBtn.title = 'Show unified MLIR diff against previous pass step';",
+            "id=\"showHiddenNodeBtn\"",
+            ">Show in graph</button>",
+            "is hidden by the current graph filter.",
+            "function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById)",
+            "reconcileSelectionAfterGraphRender(f, nodes, edges, new Map());",
+            "reconcileSelectionAfterGraphRender(f, nodes, edges, cardById);",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing hidden-selection/diff-toggle invariant `{needle}`"
+            );
+        }
+        assert!(
+            !html.contains("diffBtn.textContent = 'Hide Diff'"),
+            "diff toggle button must keep constant 'Show Diff' label with aria-pressed"
         );
     }
 }
