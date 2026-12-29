@@ -1,7 +1,7 @@
 //! Unified IR Verification, Numerical Sanitizer, Structural Hashing, Bisection & Roofline
 //! Profiling (`verify-ir`).
 
-use crate::ir::{Attribute, Dim, Module, OpName, Operation, ValueId};
+use crate::ir::{Attribute, BlockRewriter, Dim, Module, OpName, Operation, ValueId};
 use crate::ir::{format_shape_verify_errors, verify_module_stablehlo_shapes};
 use crate::passes::{Pass, PassResult};
 use anyhow::{Result, bail};
@@ -562,10 +562,11 @@ impl Pass for SanitizeNumericsPass {
             let Some(&block_id) = module.regions[reg_id].blocks.first() else {
                 continue;
             };
-            let ops = module.blocks[block_id].ops.clone();
+            let ops = module.block_ops(block_id);
+            let mut rewriter = BlockRewriter::new(module, block_id);
             let mut candidate_idx = 0usize;
 
-            for op_id in ops {
+            for (pos, &op_id) in ops.iter().enumerate() {
                 let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
@@ -600,17 +601,18 @@ impl Pass for SanitizeNumericsPass {
                 }
 
                 let orig_res = op.results[0];
-                let already_guarded = module.blocks[block_id].ops.iter().any(|&other_id| {
-                    let o = &module.ops[other_id];
-                    o.is_op("stablehlo", "composite")
-                        && o.attributes.get("name").and_then(|a| a.as_str())
-                            == Some("castforge.nan_guard")
-                        && o.operands.contains(&orig_res)
+                let op_loc = op.location.clone();
+                let already_guarded = module.users_of(orig_res).into_iter().any(|other_id| {
+                    rewriter.contains_initial(other_id)
+                        && module.ops.get(other_id).is_some_and(|o| {
+                            o.is_op("stablehlo", "composite")
+                                && o.attributes.get("name").and_then(|a| a.as_str())
+                                    == Some("castforge.nan_guard")
+                        })
                 });
                 if already_guarded {
                     continue;
                 }
-                let op = op.clone();
                 let res_ty = module.values[orig_res].ty.clone();
                 let base_ssa = module.values[orig_res]
                     .ssa_name
@@ -634,15 +636,8 @@ impl Pass for SanitizeNumericsPass {
                     Attribute::Int(effective_stride as i64),
                 );
 
-                let downstream: Vec<_> = module.blocks[block_id]
-                    .ops
-                    .iter()
-                    .position(|&id| id == op_id)
-                    .map(|pos| module.blocks[block_id].ops[pos + 1..].to_vec())
-                    .unwrap_or_default();
-
-                let guard_op_id = module.insert_operation_after(
-                    block_id,
+                let guard_op_id = rewriter.create_and_insert_after(
+                    module,
                     op_id,
                     OpName::new("stablehlo", "composite"),
                     smallvec![orig_res],
@@ -650,15 +645,18 @@ impl Pass for SanitizeNumericsPass {
                     attrs,
                     Vec::new(),
                     false,
-                    op.location,
+                    op_loc,
                 );
                 let guard_res: ValueId = module.ops[guard_op_id].results[0];
 
-                for other_id in downstream {
-                    module.replace_operand_in_op(other_id, orig_res, guard_res);
-                }
+                module.replace_all_uses_if(orig_res, guard_res, |other_id| {
+                    rewriter
+                        .initial_position(other_id)
+                        .is_some_and(|user_pos| user_pos > pos)
+                });
                 created += 1;
             }
+            rewriter.apply(module);
         }
 
         Ok(PassResult {
@@ -922,9 +920,10 @@ impl Pass for InstrumentProfilingPass {
             let Some(&block_id) = module.regions[reg_id].blocks.first() else {
                 continue;
             };
-            let ops = module.blocks[block_id].ops.clone();
+            let ops = module.block_ops(block_id);
+            let mut rewriter = BlockRewriter::new(module, block_id);
 
-            for op_id in ops {
+            for (pos, &op_id) in ops.iter().enumerate() {
                 let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
@@ -954,12 +953,13 @@ impl Pass for InstrumentProfilingPass {
                     .attributes
                     .insert("castforge.profiled".to_string(), Attribute::Bool(true));
 
-                let already_guarded = module.blocks[block_id].ops.iter().any(|&other_id| {
-                    let o = &module.ops[other_id];
-                    o.is_op("stablehlo", "composite")
-                        && o.attributes.get("name").and_then(|a| a.as_str())
-                            == Some("castforge.profile_region")
-                        && o.operands.contains(&orig_res)
+                let already_guarded = module.users_of(orig_res).into_iter().any(|other_id| {
+                    rewriter.contains_initial(other_id)
+                        && module.ops.get(other_id).is_some_and(|o| {
+                            o.is_op("stablehlo", "composite")
+                                && o.attributes.get("name").and_then(|a| a.as_str())
+                                    == Some("castforge.profile_region")
+                        })
                 });
                 if already_guarded {
                     continue;
@@ -973,15 +973,8 @@ impl Pass for InstrumentProfilingPass {
                 attrs.insert("profile_id".to_string(), Attribute::Int(created as i64));
                 attrs.insert("profile_label".to_string(), Attribute::String(op_label));
 
-                let downstream: Vec<_> = module.blocks[block_id]
-                    .ops
-                    .iter()
-                    .position(|&id| id == op_id)
-                    .map(|pos| module.blocks[block_id].ops[pos + 1..].to_vec())
-                    .unwrap_or_default();
-
-                let prof_op_id = module.insert_operation_after(
-                    block_id,
+                let prof_op_id = rewriter.create_and_insert_after(
+                    module,
                     op_id,
                     OpName::new("stablehlo", "composite"),
                     smallvec![orig_res],
@@ -993,11 +986,14 @@ impl Pass for InstrumentProfilingPass {
                 );
                 let prof_res = module.ops[prof_op_id].results[0];
 
-                for other_id in downstream {
-                    module.replace_operand_in_op(other_id, orig_res, prof_res);
-                }
+                module.replace_all_uses_if(orig_res, prof_res, |other_id| {
+                    rewriter
+                        .initial_position(other_id)
+                        .is_some_and(|user_pos| user_pos > pos)
+                });
                 created += 1;
             }
+            rewriter.apply(module);
         }
 
         Ok(PassResult {

@@ -1,7 +1,9 @@
 //! Elementwise chain flattening (`flatten-elementwise`) and reshape-epilogue commutation
 //! (`fuse-reshape-epilogue`).
 
-use crate::ir::{DType, Dim, Module, OpId, OpName, Operation, TensorType, Type, ValueDef, ValueId};
+use crate::ir::{
+    BlockRewriter, DType, Dim, Module, OpId, OpName, Operation, TensorType, Type, ValueDef, ValueId,
+};
 use crate::passes::canonicalize::transpose_sink::stamp_fused_provenance;
 use crate::passes::{FuseMatmulEpiloguePass, Pass, PassResult};
 use anyhow::Result;
@@ -50,7 +52,8 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
         let Some(&block_id) = module.regions[reg_id].blocks.first() else {
             continue;
         };
-        let orig_ops = module.blocks[block_id].ops.clone();
+        let orig_ops = module.block_ops(block_id);
+        let mut rewriter = BlockRewriter::new(module, block_id);
 
         for &op_id in &orig_ops {
             let Some(op) = module.ops.get(op_id) else {
@@ -98,8 +101,8 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
                 if module.values[opnd].ty == flat_in_ty {
                     new_operands.push(opnd);
                 } else {
-                    let r_op = module.insert_operation_before(
-                        block_id,
+                    let r_op = rewriter.create_and_insert_before(
+                        module,
                         op_id,
                         OpName::new("stablehlo", "reshape"),
                         smallvec::smallvec![opnd],
@@ -120,8 +123,8 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
             module.values[res_val].ty = flat_res_ty;
             module.set_operands(op_id, new_operands);
 
-            let exit_r_op = module.insert_operation_after(
-                block_id,
+            let exit_r_op = rewriter.create_and_insert_after(
+                module,
                 op_id,
                 OpName::new("stablehlo", "reshape"),
                 smallvec::smallvec![res_val],
@@ -133,16 +136,13 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
             );
             let restored_val = module.ops[exit_r_op].results[0];
 
-            let cur_block_ops = module.block_ops(block_id);
-            for other_id in cur_block_ops {
-                if other_id == op_id || other_id == exit_r_op {
-                    continue;
-                }
-                module.replace_operand_in_op(other_id, res_val, restored_val);
-            }
+            module.replace_all_uses_if(res_val, restored_val, |other_id| {
+                other_id != op_id && other_id != exit_r_op && rewriter.contains_op(other_id)
+            });
             flattened_count += 1;
         }
 
+        rewriter.apply(module);
         if flattened_count > 0 {
             fold_adjacent_reshapes(module, block_id);
         }
@@ -151,42 +151,52 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
 }
 
 fn fold_adjacent_reshapes(module: &mut Module, block_id: crate::ir::BlockId) {
-    loop {
-        let mut changed = false;
-        let cur_ops = module.blocks[block_id].ops.clone();
-        for &r_id in &cur_ops {
-            let Some(r_op) = module.ops.get(r_id) else {
-                continue;
-            };
-            if !r_op.is_op("stablehlo", "reshape") || r_op.operands.len() != 1 {
-                continue;
+    let cur_ops = module.block_ops(block_id);
+    let mut rewriter = BlockRewriter::new(module, block_id);
+    for &r_id in &cur_ops {
+        let Some(r_op) = module.ops.get(r_id) else {
+            continue;
+        };
+        if !r_op.is_op("stablehlo", "reshape")
+            || r_op.operands.len() != 1
+            || r_op.results.is_empty()
+        {
+            continue;
+        }
+        let out = r_op.results[0];
+        let mut inp = r_op.operands[0];
+
+        while let ValueDef::OpResult { op: prev_id, .. } = module.values[inp].def {
+            if prev_id == r_id {
+                break;
             }
-            let inp = r_op.operands[0];
-            let out = r_op.results[0];
-            if let ValueDef::OpResult { op: prev_id, .. } = module.values[inp].def
-                && let Some(prev_op) = module.ops.get(prev_id)
-                && prev_op.is_op("stablehlo", "reshape")
-                && prev_op.operands.len() == 1
-            {
-                let root_inp = prev_op.operands[0];
-                module.set_operand(r_id, 0, root_inp);
-                if module.use_count(inp) == 0 {
+            let Some(prev_op) = module.ops.get(prev_id) else {
+                break;
+            };
+            if !prev_op.is_op("stablehlo", "reshape") || prev_op.operands.len() != 1 {
+                break;
+            }
+            let root_inp = prev_op.operands[0];
+            if root_inp == inp {
+                break;
+            }
+            module.set_operand(r_id, 0, root_inp);
+            if module.use_count(inp) == 0 {
+                if module.parent_block(prev_id) == Some(block_id) {
+                    rewriter.erase_op(module, prev_id);
+                } else {
                     module.remove_op(block_id, prev_id);
                 }
-                changed = true;
-                break;
             }
-            if module.values[inp].ty == module.values[out].ty {
-                module.replace_all_uses(out, inp);
-                module.remove_op(block_id, r_id);
-                changed = true;
-                break;
-            }
+            inp = root_inp;
         }
-        if !changed {
-            break;
+
+        if module.values[inp].ty == module.values[out].ty {
+            module.replace_all_uses(out, inp);
+            rewriter.erase_op(module, r_id);
         }
     }
+    rewriter.apply(module);
 }
 
 /// Fuses elementwise epilogue consumers across an intervening `stablehlo.reshape` into a
