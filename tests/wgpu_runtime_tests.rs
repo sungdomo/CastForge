@@ -2,9 +2,11 @@
 //! and end-to-end `wgpu` execution across library APIs, `CastForgeSession` FFI, and CLI.
 
 use castforge::codegen::{
-    CodegenTarget, HardwareRoofline, JitAutotuneOptions, TargetConfig, WgpuDispatchLimits,
-    WgslBindingKind, WgslStorageType, autotune_module_jit_with_options,
-    emit_wgsl_module_with_metadata, jit_execute_and_benchmark, validate_dispatch_plan_limits,
+    CodegenTarget, HardwareRoofline, JitAutotuneOptions, TargetConfig,
+    WGPU_MAX_STAGES_PER_QUERY_SET, WGPU_QUERY_RESOLVE_ALIGNMENT, WgpuDispatchLimits,
+    WgslBindingKind, WgslStorageType, align_up_u64, autotune_module_jit_with_options,
+    emit_wgsl_module_with_metadata, jit_execute_and_benchmark, plan_timestamp_query_chunks,
+    validate_dispatch_plan_limits,
 };
 use castforge::ir::parse_mlir;
 
@@ -199,10 +201,59 @@ fn test_emit_only_gpu_targets_return_clear_diagnostic() {
     }
 }
 
+#[test]
+fn test_timestamp_query_chunk_planning_and_alignment() {
+    assert_eq!(
+        align_up_u64(0, WGPU_QUERY_RESOLVE_ALIGNMENT).expect("align 0"),
+        0
+    );
+    assert_eq!(
+        align_up_u64(16, WGPU_QUERY_RESOLVE_ALIGNMENT).expect("align 16"),
+        256
+    );
+    assert_eq!(
+        align_up_u64(256, WGPU_QUERY_RESOLVE_ALIGNMENT).expect("align 256"),
+        256
+    );
+    assert_eq!(
+        align_up_u64(257, WGPU_QUERY_RESOLVE_ALIGNMENT).expect("align 257"),
+        512
+    );
+    assert!(align_up_u64(16, 0).is_err());
+
+    let (chunks_1, total_1) =
+        plan_timestamp_query_chunks(1, WGPU_MAX_STAGES_PER_QUERY_SET).expect("1 stage");
+    assert_eq!(chunks_1, vec![(1, 0)]);
+    assert_eq!(total_1, 256);
+
+    let (chunks_16, total_16) =
+        plan_timestamp_query_chunks(16, WGPU_MAX_STAGES_PER_QUERY_SET).expect("16 stages");
+    assert_eq!(chunks_16, vec![(16, 0)]);
+    assert_eq!(total_16, 256);
+
+    let (chunks_17, total_17) =
+        plan_timestamp_query_chunks(17, WGPU_MAX_STAGES_PER_QUERY_SET).expect("17 stages");
+    assert_eq!(chunks_17, vec![(17, 0)]);
+    assert_eq!(total_17, 512);
+
+    let (chunks_many, total_many) =
+        plan_timestamp_query_chunks(5000, WGPU_MAX_STAGES_PER_QUERY_SET).expect("5000 stages");
+    assert_eq!(chunks_many.len(), 3);
+    assert_eq!(chunks_many[0], (2048, 0));
+    assert_eq!(chunks_many[1], (2048, 32_768));
+    assert_eq!(chunks_many[2], (904, 65_536));
+    for &(count, offset) in &chunks_many {
+        assert!(count <= WGPU_MAX_STAGES_PER_QUERY_SET);
+        assert_eq!(offset % WGPU_QUERY_RESOLVE_ALIGNMENT, 0);
+    }
+    assert_eq!(total_many % WGPU_QUERY_RESOLVE_ALIGNMENT, 0);
+    assert!(total_many >= 65_536 + (904 * 16));
+}
+
 #[cfg(not(feature = "gpu-wgpu"))]
 #[test]
 fn test_wgsl_execution_without_feature_returns_actionable_error() {
-    use castforge::codegen::execute_wgsl_module;
+    use castforge::codegen::{execute_wgsl_module, execute_wgsl_module_profiled};
     use castforge::ffi::{CastForgeSession, castforge_free_string, castforge_session_create};
     use std::ffi::{CStr, CString};
 
@@ -217,6 +268,18 @@ fn test_wgsl_execution_without_feature_returns_actionable_error() {
     assert!(
         err.to_string().contains("--features gpu-wgpu"),
         "unexpected error: {err}"
+    );
+
+    let prof_err = execute_wgsl_module_profiled(
+        &module,
+        &TargetConfig::default(),
+        Some("forward"),
+        &[vec![1.0; 8], vec![2.0; 8]],
+    )
+    .expect_err("profiled execution should require gpu-wgpu feature");
+    assert!(
+        prof_err.to_string().contains("--features gpu-wgpu"),
+        "unexpected profiled error: {prof_err}"
     );
 
     let mlir_c = CString::new(SINGLE_STAGE_ADD_MLIR).expect("CString");
@@ -890,7 +953,7 @@ module @wgpu_fast_hex_const {
         let arena_expected =
             evaluate_function(&arena_mod, arena_mod.functions()[0], &synth).expect("CPU eval");
 
-        let (rep_samples, bench_out) = benchmark_wgsl_module(
+        let (rep_samples, bench_out, op_profiles) = benchmark_wgsl_module(
             &arena_mod,
             &TargetConfig::default(),
             Some("forward"),
@@ -899,8 +962,10 @@ module @wgpu_fast_hex_const {
             4,
             2,
             0.0,
+            false,
         )
         .expect("benchmark_wgsl_module should succeed");
+        assert!(op_profiles.is_none());
         assert_eq!(rep_samples.len(), 2);
         for samples in &rep_samples {
             assert_eq!(samples.len(), 4);
@@ -911,7 +976,7 @@ module @wgpu_fast_hex_const {
         assert!(bench_rep.passed, "{}", bench_rep.format_failure());
 
         // Also verify warmup = 0 still returns exact output.
-        let (zero_warmup_samples, zero_warmup_out) = benchmark_wgsl_module(
+        let (zero_warmup_samples, zero_warmup_out, zero_warmup_profiles) = benchmark_wgsl_module(
             &add_mod,
             &TargetConfig::default(),
             Some("forward"),
@@ -920,8 +985,10 @@ module @wgpu_fast_hex_const {
             2,
             1,
             0.0,
+            false,
         )
         .expect("benchmark_wgsl_module with warmup=0 should succeed");
+        assert!(zero_warmup_profiles.is_none());
         assert_eq!(zero_warmup_samples.len(), 1);
         assert_eq!(zero_warmup_samples[0].len(), 2);
         let add_expected = evaluate_function(
@@ -933,5 +1000,311 @@ module @wgpu_fast_hex_const {
         let zw_rep = compare_output_tensors_with_tol(&add_expected, &[zero_warmup_out], 1e-5, 1e-5)
             .expect("cmp zero-warmup output");
         assert!(zw_rep.passed, "{}", zw_rep.format_failure());
+    }
+
+    #[test]
+    fn test_wgpu_executor_profiled_and_host_fallback() {
+        for (label, mlir) in [
+            ("single_stage", SINGLE_STAGE_ADD_MLIR),
+            ("multi_stage", MULTI_STAGE_ARENA_MLIR),
+        ] {
+            let module = parse_mlir(mlir).expect("parse MLIR");
+            let fn_id = module.functions()[0];
+            let inputs = generate_synthetic_inputs(&module, Some(fn_id)).expect("synthetic inputs");
+            let expected = evaluate_function(&module, fn_id, &inputs).expect("CPU eval");
+
+            let exec = WgpuExecutor::compile(&module, &TargetConfig::default(), Some("forward"))
+                .expect("compile wgpu executor");
+            let stage_count = exec.plan().stages.len();
+
+            let (out_prof, records) = exec
+                .execute_profiled(&inputs)
+                .expect("execute_profiled should succeed");
+            let rep = compare_output_tensors_with_tol(&expected, &[out_prof], 1e-4, 1e-4)
+                .expect("compare profiled output");
+            assert!(rep.passed, "{label} profiled: {}", rep.format_failure());
+            assert_eq!(records.len(), stage_count, "{label} record count mismatch");
+            for rec in &records {
+                assert_eq!(rec.dialect, "wgsl");
+                assert_eq!(rec.calls, 1);
+                assert!(rec.min_ns.is_finite() && rec.min_ns >= 0.0);
+                assert!(rec.avg_ns.is_finite() && rec.avg_ns >= 0.0);
+                assert!(rec.total_ns.is_finite() && rec.total_ns >= 0.0);
+                assert!(rec.pct_total.is_finite() && rec.pct_total >= 0.0);
+            }
+
+            let (out_fb, fb_records) = exec
+                .execute_profiled_host_fallback(&inputs)
+                .expect("host fallback profiled execution should succeed");
+            let rep_fb = compare_output_tensors_with_tol(&expected, &[out_fb], 1e-4, 1e-4)
+                .expect("compare fallback output");
+            assert!(
+                rep_fb.passed,
+                "{label} fallback: {}",
+                rep_fb.format_failure()
+            );
+            assert_eq!(
+                fb_records.len(),
+                stage_count,
+                "{label} fallback record count mismatch"
+            );
+            for rec in &fb_records {
+                assert_eq!(rec.dialect, "wgsl");
+                assert_eq!(rec.calls, 1);
+                assert!(rec.total_ns.is_finite() && rec.total_ns >= 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_wgpu_bench_profile_ops_populates_and_omits_records() {
+        let module = parse_mlir(MULTI_STAGE_ARENA_MLIR).expect("parse MLIR");
+        let profiled_cfg = TargetConfig::default().with_profile_ops(true);
+        let bench_prof = jit_execute_and_benchmark_with_options(
+            &module,
+            CodegenTarget::Wgsl,
+            &profiled_cfg,
+            &JitBenchmarkOptions {
+                warmup: 1,
+                iterations: 3,
+                repetitions: 2,
+                ..JitBenchmarkOptions::default()
+            },
+        )
+        .expect("profiled WGSL bench should succeed");
+        assert_eq!(bench_prof.target, CodegenTarget::Wgsl);
+        assert!(bench_prof.numerics_verified);
+        let recs = bench_prof
+            .op_profiles
+            .as_deref()
+            .expect("op_profiles should be populated when profile_ops is true");
+        assert!(recs.len() >= 2, "expected multi-stage op_profiles");
+        for rec in recs {
+            assert_eq!(rec.dialect, "wgsl");
+            assert_eq!(rec.calls, 6);
+            assert!(rec.min_ns.is_finite() && rec.min_ns >= 0.0);
+            assert!(rec.avg_ns.is_finite() && rec.avg_ns >= 0.0);
+            assert!(rec.total_ns.is_finite() && rec.total_ns >= 0.0);
+        }
+
+        let default_bench = jit_execute_and_benchmark_with_options(
+            &module,
+            CodegenTarget::Wgsl,
+            &TargetConfig::default(),
+            &JitBenchmarkOptions {
+                warmup: 1,
+                iterations: 2,
+                repetitions: 1,
+                ..JitBenchmarkOptions::default()
+            },
+        )
+        .expect("default WGSL bench should succeed");
+        assert!(default_bench.op_profiles.is_none());
+    }
+
+    #[cfg(feature = "cli")]
+    fn assert_valid_chrome_trace(
+        path: &std::path::Path,
+        min_events: usize,
+    ) -> Vec<serde_json::Value> {
+        let raw = std::fs::read_to_string(path).expect("read Chrome trace JSON");
+        let doc: serde_json::Value = serde_json::from_str(&raw).expect("parse Chrome trace JSON");
+        let events = doc
+            .get("traceEvents")
+            .and_then(|v| v.as_array())
+            .expect("traceEvents array")
+            .clone();
+        assert!(
+            events.len() >= min_events,
+            "expected at least {min_events} trace events, got {}",
+            events.len()
+        );
+        for ev in &events {
+            assert!(ev.get("name").and_then(|v| v.as_str()).is_some());
+            assert!(ev.get("cat").and_then(|v| v.as_str()).is_some());
+            assert_eq!(ev.get("ph").and_then(|v| v.as_str()), Some("X"));
+            assert!(ev.get("ts").and_then(|v| v.as_f64()).is_some());
+            assert!(ev.get("dur").and_then(|v| v.as_f64()).is_some());
+            assert_eq!(ev.get("pid").and_then(|v| v.as_i64()), Some(1));
+            assert_eq!(ev.get("tid").and_then(|v| v.as_i64()), Some(1));
+            let args = ev.get("args").and_then(|v| v.as_object()).expect("args");
+            assert!(args.contains_key("result"));
+            assert!(args.contains_key("shape"));
+            assert!(args.contains_key("dtype"));
+            assert!(args.contains_key("calls"));
+        }
+        events
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_cli_wgsl_run_and_bench_profile_ops_and_chrome_trace() {
+        use std::process::Command;
+
+        let bin = env!("CARGO_BIN_EXE_castforge");
+        let pid = std::process::id();
+
+        for (label, mlir, min_stages) in [
+            ("single", SINGLE_STAGE_ADD_MLIR, 1usize),
+            ("multi", MULTI_STAGE_ARENA_MLIR, 2usize),
+        ] {
+            let model_path =
+                std::env::temp_dir().join(format!("castforge_wgsl_prof_{label}_{pid}.mlir"));
+            std::fs::write(&model_path, mlir).expect("write temp MLIR");
+            let model_s = model_path.to_str().expect("model path");
+
+            // 1. `castforge run -t wgsl --profile-ops --trace-out` (text)
+            let run_trace =
+                std::env::temp_dir().join(format!("castforge_wgsl_run_{label}_{pid}.json"));
+            let _ = std::fs::remove_file(&run_trace);
+            let run_text = Command::new(bin)
+                .args([
+                    "run",
+                    model_s,
+                    "-t",
+                    "wgsl",
+                    "--profile-ops",
+                    "--trace-out",
+                    run_trace.to_str().expect("trace path"),
+                ])
+                .output()
+                .expect("run castforge run -t wgsl --profile-ops");
+            assert!(
+                run_text.status.success(),
+                "run text failed ({label}): {}",
+                String::from_utf8_lossy(&run_text.stderr)
+            );
+            let run_stdout = String::from_utf8_lossy(&run_text.stdout);
+            assert!(run_stdout.contains("=== Per-Operator Runtime Profile ==="));
+            assert!(run_stdout.contains("Chrome Trace written to:"));
+            let run_events = assert_valid_chrome_trace(&run_trace, min_stages);
+            assert_eq!(run_events[0]["args"]["calls"], 1);
+            let _ = std::fs::remove_file(&run_trace);
+
+            // 2. `castforge run -t wgsl --profile-ops --trace-out --json`
+            let run_json_trace =
+                std::env::temp_dir().join(format!("castforge_wgsl_run_json_{label}_{pid}.json"));
+            let _ = std::fs::remove_file(&run_json_trace);
+            let run_json_out = Command::new(bin)
+                .args([
+                    "run",
+                    model_s,
+                    "-t",
+                    "wgsl",
+                    "--profile-ops",
+                    "--trace-out",
+                    run_json_trace.to_str().expect("trace path"),
+                    "--json",
+                ])
+                .output()
+                .expect("run castforge run -t wgsl --profile-ops --json");
+            assert!(
+                run_json_out.status.success(),
+                "run json failed ({label}): {}",
+                String::from_utf8_lossy(&run_json_out.stderr)
+            );
+            let run_json: serde_json::Value =
+                serde_json::from_slice(&run_json_out.stdout).expect("parse run json");
+            assert_eq!(run_json["target"], "wgsl");
+            assert_eq!(run_json["passed"], true);
+            let run_ops = run_json["op_profiles"]
+                .as_array()
+                .expect("op_profiles array in wgsl run json");
+            assert!(run_ops.len() >= min_stages);
+            let _ = assert_valid_chrome_trace(&run_json_trace, min_stages);
+            let _ = std::fs::remove_file(&run_json_trace);
+
+            // 3. `castforge bench -t wgsl --profile-ops --trace-out` (text)
+            let bench_trace =
+                std::env::temp_dir().join(format!("castforge_wgsl_bench_{label}_{pid}.json"));
+            let _ = std::fs::remove_file(&bench_trace);
+            let bench_text = Command::new(bin)
+                .args([
+                    "bench",
+                    model_s,
+                    "-t",
+                    "wgsl",
+                    "--warmup",
+                    "1",
+                    "--iters",
+                    "3",
+                    "--profile-ops",
+                    "--trace-out",
+                    bench_trace.to_str().expect("trace path"),
+                ])
+                .output()
+                .expect("run castforge bench -t wgsl --profile-ops");
+            assert!(
+                bench_text.status.success(),
+                "bench text failed ({label}): {}",
+                String::from_utf8_lossy(&bench_text.stderr)
+            );
+            let bench_stdout = String::from_utf8_lossy(&bench_text.stdout);
+            assert!(bench_stdout.contains("=== Per-Operator Runtime Profile ==="));
+            assert!(bench_stdout.contains("Whole Function (avg):"));
+            assert!(bench_stdout.contains("Chrome Trace written to:"));
+            let bench_events = assert_valid_chrome_trace(&bench_trace, min_stages);
+            assert_eq!(bench_events[0]["args"]["calls"], 3);
+            let _ = std::fs::remove_file(&bench_trace);
+
+            // 4. `castforge bench -t wgsl --trace-out --json` (implicit --profile-ops)
+            let bench_json_trace =
+                std::env::temp_dir().join(format!("castforge_wgsl_bench_json_{label}_{pid}.json"));
+            let _ = std::fs::remove_file(&bench_json_trace);
+            let bench_json_out = Command::new(bin)
+                .args([
+                    "bench",
+                    model_s,
+                    "-t",
+                    "wgsl",
+                    "--warmup",
+                    "1",
+                    "--iters",
+                    "2",
+                    "--trace-out",
+                    bench_json_trace.to_str().expect("trace path"),
+                    "--json",
+                ])
+                .output()
+                .expect("run castforge bench -t wgsl --trace-out --json");
+            assert!(
+                bench_json_out.status.success(),
+                "bench json failed ({label}): {}",
+                String::from_utf8_lossy(&bench_json_out.stderr)
+            );
+            let bench_json: serde_json::Value =
+                serde_json::from_slice(&bench_json_out.stdout).expect("parse bench json");
+            assert_eq!(bench_json["numerics_verified"], true);
+            let bench_ops = bench_json["op_profiles"]
+                .as_array()
+                .expect("op_profiles array in wgsl bench json");
+            assert!(bench_ops.len() >= min_stages);
+            assert_eq!(bench_ops[0]["calls"], 2);
+            let _ = assert_valid_chrome_trace(&bench_json_trace, min_stages);
+            let _ = std::fs::remove_file(&bench_json_trace);
+
+            // 5. Default run & bench without profiling omit op_profiles and Chrome Trace line
+            let def_run = Command::new(bin)
+                .args(["run", model_s, "-t", "wgsl"])
+                .output()
+                .expect("default run wgsl");
+            assert!(def_run.status.success());
+            let def_run_stdout = String::from_utf8_lossy(&def_run.stdout);
+            assert!(!def_run_stdout.contains("=== Per-Operator Runtime Profile ==="));
+            assert!(!def_run_stdout.contains("Chrome Trace written to:"));
+
+            let def_bench = Command::new(bin)
+                .args([
+                    "bench", model_s, "-t", "wgsl", "--warmup", "1", "--iters", "2",
+                ])
+                .output()
+                .expect("default bench wgsl");
+            assert!(def_bench.status.success());
+            let def_bench_stdout = String::from_utf8_lossy(&def_bench.stdout);
+            assert!(!def_bench_stdout.contains("=== Per-Operator Runtime Profile ==="));
+            assert!(!def_bench_stdout.contains("Chrome Trace written to:"));
+
+            let _ = std::fs::remove_file(&model_path);
+        }
     }
 }
