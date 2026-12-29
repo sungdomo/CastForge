@@ -333,6 +333,109 @@ impl Sha256 {
     }
 }
 
+/// Precomputed SHA-256 hasher state covering the namespace, compiler/ABI/host metadata,
+/// canonical IR, function symbols, and out-of-line `TensorStore` weights of an immutable
+/// [`Module`].
+///
+/// Cloning and finalizing this digest with per-candidate [`TargetConfig`] and `extra_fields`
+/// produces a cache key bit-for-bit identical to [`compute_artifact_cache_key`] without
+/// re-hashing the module on every candidate schedule.
+#[derive(Debug, Clone)]
+pub struct ModuleArtifactDigest {
+    hasher: Sha256,
+}
+
+impl ModuleArtifactDigest {
+    /// Computes the reusable module-level SHA-256 digest prefix for `namespace` and `module`.
+    pub fn new(namespace: &str, module: &Module) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update_len_prefixed(b"ns", namespace.as_bytes());
+        hasher.update_len_prefixed(b"compiler_version", env!("CARGO_PKG_VERSION").as_bytes());
+        hasher.update_len_prefixed(
+            b"abi_version",
+            &crate::ffi::CASTFORGE_ABI_VERSION.to_le_bytes(),
+        );
+        let host_triple = current_host_triple();
+        hasher.update_len_prefixed(b"host_triple", host_triple.as_bytes());
+
+        let ir_hash = compute_module_structural_hash(module);
+        hasher.update_len_prefixed(b"ir_hash", &ir_hash.to_le_bytes());
+        let canonical_ir = print_mlir_with_options(
+            module,
+            PrintOptions {
+                emit_resources: ResourceEmitPolicy::Never,
+                ..PrintOptions::default()
+            },
+        );
+        hasher.update_len_prefixed(b"canonical_ir", canonical_ir.as_bytes());
+
+        let mut sym_hash = fnv1a_bytes(
+            FNV_OFFSET_BASIS,
+            module.name.as_deref().unwrap_or("").as_bytes(),
+        );
+        hasher.update_len_prefixed(
+            b"module_name",
+            module.name.as_deref().unwrap_or("").as_bytes(),
+        );
+        for fn_id in module.functions() {
+            let sym = module.ops[fn_id]
+                .attributes
+                .get("sym_name")
+                .and_then(|a| a.as_str())
+                .unwrap_or("unnamed");
+            sym_hash = fnv1a_u64(sym_hash, sym.len() as u64);
+            sym_hash = fnv1a_bytes(sym_hash, sym.as_bytes());
+            hasher.update_len_prefixed(b"fn_sym", sym.as_bytes());
+        }
+        hasher.update_len_prefixed(b"sym_hash", &sym_hash.to_le_bytes());
+
+        // Hash out-of-line weights in deterministic name order so weight updates invalidate cache.
+        let mut tensor_entries: Vec<(&String, &crate::ir::TensorEntry)> =
+            module.tensor_store.iter().collect();
+        tensor_entries.sort_unstable_by_key(|(a, _)| *a);
+        hasher.update_len_prefixed(
+            b"tensor_count",
+            &(tensor_entries.len() as u64).to_le_bytes(),
+        );
+        for (name, entry) in tensor_entries {
+            hasher.update_len_prefixed(b"t_name", name.as_bytes());
+            let ty_str = format!("{}", entry.ty);
+            hasher.update_len_prefixed(b"t_ty", ty_str.as_bytes());
+            hash_tensor_backing(&mut hasher, &entry.backing);
+        }
+
+        Self { hasher }
+    }
+
+    /// Finalizes a 64-character hex SHA-256 cache key by mixing `config` and `extra_fields` into
+    /// a cheap clone of the precomputed module digest, using `config.uses_openmp_parallel()` as
+    /// the effective OpenMP linkage state.
+    pub fn finalize_key(&self, config: &TargetConfig, extra_fields: &[(&str, &str)]) -> String {
+        self.finalize_key_with_openmp(config, config.uses_openmp_parallel(), extra_fields)
+    }
+
+    /// Finalizes a 64-character hex SHA-256 cache key by mixing `config`, the explicit effective
+    /// `openmp_enabled` linkage state, and `extra_fields` into a cheap clone of the precomputed
+    /// module digest.
+    pub fn finalize_key_with_openmp(
+        &self,
+        config: &TargetConfig,
+        openmp_enabled: bool,
+        extra_fields: &[(&str, &str)],
+    ) -> String {
+        let mut hasher = self.hasher.clone();
+        let cfg_json = serde_json::to_string(config).unwrap_or_else(|_| format!("{config:?}"));
+        hasher.update_len_prefixed(b"target_config", cfg_json.as_bytes());
+        hasher.update_len_prefixed(b"openmp_enabled", if openmp_enabled { b"1" } else { b"0" });
+
+        for (k, v) in extra_fields {
+            hasher.update_len_prefixed(k.as_bytes(), v.as_bytes());
+        }
+
+        hasher.finalize_hex()
+    }
+}
+
 /// Computes a deterministic 64-character hex SHA-256 cache key for a compiled native artifact.
 ///
 /// Uses `config.uses_openmp_parallel()` as the effective OpenMP linkage state. To compute keys
@@ -374,71 +477,11 @@ pub fn compute_artifact_cache_key_with_openmp(
     openmp_enabled: bool,
     extra_fields: &[(&str, &str)],
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update_len_prefixed(b"ns", namespace.as_bytes());
-    hasher.update_len_prefixed(b"compiler_version", env!("CARGO_PKG_VERSION").as_bytes());
-    hasher.update_len_prefixed(
-        b"abi_version",
-        &crate::ffi::CASTFORGE_ABI_VERSION.to_le_bytes(),
-    );
-    let host_triple = current_host_triple();
-    hasher.update_len_prefixed(b"host_triple", host_triple.as_bytes());
-
-    let ir_hash = compute_module_structural_hash(module);
-    hasher.update_len_prefixed(b"ir_hash", &ir_hash.to_le_bytes());
-    let canonical_ir = print_mlir_with_options(
-        module,
-        PrintOptions {
-            emit_resources: ResourceEmitPolicy::Never,
-            ..PrintOptions::default()
-        },
-    );
-    hasher.update_len_prefixed(b"canonical_ir", canonical_ir.as_bytes());
-
-    let mut sym_hash = fnv1a_bytes(
-        FNV_OFFSET_BASIS,
-        module.name.as_deref().unwrap_or("").as_bytes(),
-    );
-    hasher.update_len_prefixed(
-        b"module_name",
-        module.name.as_deref().unwrap_or("").as_bytes(),
-    );
-    for fn_id in module.functions() {
-        let sym = module.ops[fn_id]
-            .attributes
-            .get("sym_name")
-            .and_then(|a| a.as_str())
-            .unwrap_or("unnamed");
-        sym_hash = fnv1a_u64(sym_hash, sym.len() as u64);
-        sym_hash = fnv1a_bytes(sym_hash, sym.as_bytes());
-        hasher.update_len_prefixed(b"fn_sym", sym.as_bytes());
-    }
-    hasher.update_len_prefixed(b"sym_hash", &sym_hash.to_le_bytes());
-
-    // Hash out-of-line weights in deterministic name order so weight updates invalidate cache.
-    let mut tensor_entries: Vec<(&String, &crate::ir::TensorEntry)> =
-        module.tensor_store.iter().collect();
-    tensor_entries.sort_unstable_by_key(|(a, _)| *a);
-    hasher.update_len_prefixed(
-        b"tensor_count",
-        &(tensor_entries.len() as u64).to_le_bytes(),
-    );
-    for (name, entry) in tensor_entries {
-        hasher.update_len_prefixed(b"t_name", name.as_bytes());
-        let ty_str = format!("{}", entry.ty);
-        hasher.update_len_prefixed(b"t_ty", ty_str.as_bytes());
-        hash_tensor_backing(&mut hasher, &entry.backing);
-    }
-
-    let cfg_json = serde_json::to_string(config).unwrap_or_else(|_| format!("{config:?}"));
-    hasher.update_len_prefixed(b"target_config", cfg_json.as_bytes());
-    hasher.update_len_prefixed(b"openmp_enabled", if openmp_enabled { b"1" } else { b"0" });
-
-    for (k, v) in extra_fields {
-        hasher.update_len_prefixed(k.as_bytes(), v.as_bytes());
-    }
-
-    hasher.finalize_hex()
+    ModuleArtifactDigest::new(namespace, module).finalize_key_with_openmp(
+        config,
+        openmp_enabled,
+        extra_fields,
+    )
 }
 
 fn hash_tensor_backing(hasher: &mut Sha256, backing: &crate::ir::TensorBacking) {
