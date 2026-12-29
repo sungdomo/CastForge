@@ -2147,7 +2147,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     display: flex;
     align-items: stretch;
     width: 100%;
-    min-height: 1.55em;
+    min-height: 24px;
   }}
   .mlir-line-gutter {{
     position: sticky;
@@ -2173,7 +2173,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .mlir-line-text {{
     flex: 1 0 auto;
     white-space: pre;
-    padding: 0 14px 0 4px;
+    padding: 3px 14px 3px 4px;
   }}
   .diff-add {{
     color: #4ade80;
@@ -2203,7 +2203,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     background: linear-gradient(rgba(56, 189, 248, 0.1), rgba(56, 189, 248, 0.1)), #0b1120;
   }}
   .diff-hunk .mlir-line-text {{
-    padding: 2px 14px 2px 4px;
+    padding: 3px 14px 3px 4px;
   }}
   .diff-ctx {{
     color: var(--text);
@@ -2245,6 +2245,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .mlir-linkable {{
     cursor: pointer;
+    min-height: 24px;
+    min-width: 24px;
     transition: background 0.12s;
   }}
   .mlir-linkable:hover {{
@@ -6117,6 +6119,45 @@ mod tests {
                 "rendered HTML missing split-pane/toolbar/sync invariant `{needle}`"
             );
         }
+
+        // WCAG 2.2 SC 2.5.8 / Technique C42 target-size invariants for MLIR code lines.
+        let combined_selector = concat!(
+            ".code-line,\n  .diff-add,\n  .diff-del,\n",
+            "  .diff-meta,\n  .diff-hunk,\n  .diff-ctx {",
+        );
+        let line_row_rule = html
+            .split(combined_selector)
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("combined MLIR code-line CSS rule must exist");
+        assert!(
+            line_row_rule.contains("min-height: 24px;"),
+            "combined MLIR code-line rule must enforce min-height: 24px"
+        );
+        for selector in ["  .mlir-line-text {", "  .diff-hunk .mlir-line-text {"] {
+            let rule = html
+                .split(selector)
+                .nth(1)
+                .and_then(|rest| rest.split('}').next())
+                .unwrap_or_else(|| panic!("CSS rule `{selector}` must exist"));
+            assert!(
+                rule.contains("padding: 3px 14px 3px 4px;"),
+                "CSS rule `{selector}` must enforce padding: 3px 14px 3px 4px"
+            );
+        }
+        let mlir_linkable_rule = html
+            .split(".mlir-linkable {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect(".mlir-linkable CSS rule must exist");
+        assert!(
+            mlir_linkable_rule.contains("min-height: 24px;"),
+            ".mlir-linkable must enforce min-height: 24px"
+        );
+        assert!(
+            mlir_linkable_rule.contains("min-width: 24px;"),
+            ".mlir-linkable must enforce min-width: 24px"
+        );
 
         let compact_block = html
             .split("@media (max-width: 1024px)")

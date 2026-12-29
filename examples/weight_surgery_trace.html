@@ -696,7 +696,7 @@
     display: flex;
     align-items: stretch;
     width: 100%;
-    min-height: 1.55em;
+    min-height: 24px;
   }
   .mlir-line-gutter {
     position: sticky;
@@ -722,7 +722,7 @@
   .mlir-line-text {
     flex: 1 0 auto;
     white-space: pre;
-    padding: 0 14px 0 4px;
+    padding: 3px 14px 3px 4px;
   }
   .diff-add {
     color: #4ade80;
@@ -752,7 +752,7 @@
     background: linear-gradient(rgba(56, 189, 248, 0.1), rgba(56, 189, 248, 0.1)), #0b1120;
   }
   .diff-hunk .mlir-line-text {
-    padding: 2px 14px 2px 4px;
+    padding: 3px 14px 3px 4px;
   }
   .diff-ctx {
     color: var(--text);
@@ -794,6 +794,8 @@
   }
   .mlir-linkable {
     cursor: pointer;
+    min-height: 24px;
+    min-width: 24px;
     transition: background 0.12s;
   }
   .mlir-linkable:hover {
