@@ -6,7 +6,7 @@
 //! (`tensor_cores=wgmma|wmma|mfma|simdgroup`) into [`ScheduleLoopsPass`].
 
 use super::gemm_conv::*;
-use crate::ir::{Attribute, BlockId, Module};
+use crate::ir::{Attribute, Module, OpId, Operation};
 use crate::passes::{Pass, PassResult};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
@@ -187,6 +187,41 @@ fn set_attr_if_changed(
     }
 }
 
+fn visit_ops_pass<I, F>(pass_name: &str, module: &mut Module, op_ids: I, mut visit: F) -> PassResult
+where
+    I: IntoIterator<Item = OpId>,
+    F: FnMut(&mut Operation) -> bool,
+{
+    let mut modified = 0usize;
+    for op_id in op_ids {
+        let Some(op) = module.ops.get_mut(op_id) else {
+            continue;
+        };
+        if visit(op) {
+            modified += 1;
+        }
+    }
+    PassResult {
+        pass_name: pass_name.to_string(),
+        changed: modified > 0,
+        ops_removed: 0,
+        ops_modified: modified,
+        ops_created: 0,
+    }
+}
+
+fn visit_block_ops_pass<F>(pass_name: &str, module: &mut Module, visit: F) -> PassResult
+where
+    F: FnMut(&mut Operation) -> bool,
+{
+    let op_ids: Vec<OpId> = module
+        .blocks
+        .keys()
+        .flat_map(|block_id| module.block_ops(block_id))
+        .collect();
+    visit_ops_pass(pass_name, module, op_ids, visit)
+}
+
 impl Pass for LowerTensorCoresPass {
     fn name(&self) -> &'static str {
         "lower-tensor-cores"
@@ -197,7 +232,6 @@ impl Pass for LowerTensorCoresPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let mut modified = 0usize;
         let arch_low = self.arch.to_ascii_lowercase();
         let is_blackwell = matches!(arch_low.as_str(), "tcgen05" | "blackwell" | "sm100");
         let instr = match arch_low.as_str() {
@@ -208,10 +242,7 @@ impl Pass for LowerTensorCoresPass {
             _ => "wgmma.mma_async.sync.aligned",
         };
         let live_ops = module.live_ops();
-        for op_id in live_ops {
-            let Some(op) = module.ops.get_mut(op_id) else {
-                continue;
-            };
+        Ok(visit_ops_pass(self.name(), module, live_ops, |op| {
             let is_gemm = op.is_op("stablehlo", "dot_general")
                 || (op.is_op("stablehlo", "composite")
                     && op
@@ -219,59 +250,51 @@ impl Pass for LowerTensorCoresPass {
                         .get("name")
                         .and_then(|a| a.as_str())
                         .is_some_and(|n| n.contains("matmul") || n.contains("attention")));
-            if is_gemm {
-                let mut changed_op = false;
-                changed_op |= set_attr_if_changed(
-                    &mut op.attributes,
-                    "castforge.tensor_core_arch",
-                    Attribute::String(self.arch.clone()),
-                );
-                changed_op |= set_attr_if_changed(
-                    &mut op.attributes,
-                    "castforge.tensor_core_intrinsic",
-                    Attribute::String(instr.to_string()),
-                );
-                changed_op |= set_attr_if_changed(
-                    &mut op.attributes,
-                    "castforge.mma_shape",
-                    Attribute::DenseIntArray(vec![self.mma_m, self.mma_n, self.mma_k]),
-                );
-                if is_blackwell {
-                    changed_op |= set_attr_if_changed(
-                        &mut op.attributes,
-                        "castforge.tmem_allocated",
-                        Attribute::Bool(true),
-                    );
-                    changed_op |= set_attr_if_changed(
-                        &mut op.attributes,
-                        "castforge.tmem_columns",
-                        Attribute::Int(self.tmem_columns.max(64) as i64),
-                    );
-                }
-                if self.warp_specialized || is_blackwell {
-                    changed_op |= set_attr_if_changed(
-                        &mut op.attributes,
-                        "castforge.warp_specialized",
-                        Attribute::Bool(true),
-                    );
-                    changed_op |= set_attr_if_changed(
-                        &mut op.attributes,
-                        "castforge.tma_multicast",
-                        Attribute::Bool(true),
-                    );
-                }
-                if changed_op {
-                    modified += 1;
-                }
+            if !is_gemm {
+                return false;
             }
-        }
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: modified > 0,
-            ops_removed: 0,
-            ops_modified: modified,
-            ops_created: 0,
-        })
+            let mut changed_op = false;
+            changed_op |= set_attr_if_changed(
+                &mut op.attributes,
+                "castforge.tensor_core_arch",
+                Attribute::String(self.arch.clone()),
+            );
+            changed_op |= set_attr_if_changed(
+                &mut op.attributes,
+                "castforge.tensor_core_intrinsic",
+                Attribute::String(instr.to_string()),
+            );
+            changed_op |= set_attr_if_changed(
+                &mut op.attributes,
+                "castforge.mma_shape",
+                Attribute::DenseIntArray(vec![self.mma_m, self.mma_n, self.mma_k]),
+            );
+            if is_blackwell {
+                changed_op |= set_attr_if_changed(
+                    &mut op.attributes,
+                    "castforge.tmem_allocated",
+                    Attribute::Bool(true),
+                );
+                changed_op |= set_attr_if_changed(
+                    &mut op.attributes,
+                    "castforge.tmem_columns",
+                    Attribute::Int(self.tmem_columns.max(64) as i64),
+                );
+            }
+            if self.warp_specialized || is_blackwell {
+                changed_op |= set_attr_if_changed(
+                    &mut op.attributes,
+                    "castforge.warp_specialized",
+                    Attribute::Bool(true),
+                );
+                changed_op |= set_attr_if_changed(
+                    &mut op.attributes,
+                    "castforge.tma_multicast",
+                    Attribute::Bool(true),
+                );
+            }
+            changed_op
+        }))
     }
 }
 
@@ -308,67 +331,36 @@ impl Pass for TileLoopsPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let mut modified = 0usize;
-        let blocks: Vec<BlockId> = module.blocks.keys().collect();
-
-        for block_id in blocks {
-            let ops = module.block_ops(block_id);
-            for op_id in ops {
-                let Some(op) = module.ops.get(op_id) else {
-                    continue;
-                };
-                let is_gemm = matches!(
-                    StableHloOp::from_op(op),
-                    Some(StableHloOp::DotGeneral { .. } | StableHloOp::Convolution { .. })
-                );
-                if !is_gemm {
-                    continue;
-                }
-                let attrs = &mut module.ops[op_id].attributes;
-                let mut changed_op = false;
-                if self.tile_m > 0 && self.tile_n > 0 && self.tile_k > 0 {
-                    changed_op |= set_attr_if_changed(
-                        attrs,
-                        "loop_tile_m",
-                        Attribute::Int(self.tile_m as i64),
-                    );
-                    changed_op |= set_attr_if_changed(
-                        attrs,
-                        "loop_tile_n",
-                        Attribute::Int(self.tile_n as i64),
-                    );
-                    changed_op |= set_attr_if_changed(
-                        attrs,
-                        "loop_tile_k",
-                        Attribute::Int(self.tile_k as i64),
-                    );
-                }
-                if self.l2_tile > 0 {
-                    changed_op |= set_attr_if_changed(
-                        attrs,
-                        "loop_l2_tile",
-                        Attribute::Int(self.l2_tile as i64),
-                    );
-                }
-                if self.reg_m > 1 && self.reg_n > 1 {
-                    changed_op |=
-                        set_attr_if_changed(attrs, "loop_reg_m", Attribute::Int(self.reg_m as i64));
-                    changed_op |=
-                        set_attr_if_changed(attrs, "loop_reg_n", Attribute::Int(self.reg_n as i64));
-                }
-                if changed_op {
-                    modified += 1;
-                }
+        Ok(visit_block_ops_pass(self.name(), module, |op| {
+            let is_gemm = matches!(
+                StableHloOp::from_op(op),
+                Some(StableHloOp::DotGeneral { .. } | StableHloOp::Convolution { .. })
+            );
+            if !is_gemm {
+                return false;
             }
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: modified > 0,
-            ops_removed: 0,
-            ops_modified: modified,
-            ops_created: 0,
-        })
+            let attrs = &mut op.attributes;
+            let mut changed_op = false;
+            if self.tile_m > 0 && self.tile_n > 0 && self.tile_k > 0 {
+                changed_op |=
+                    set_attr_if_changed(attrs, "loop_tile_m", Attribute::Int(self.tile_m as i64));
+                changed_op |=
+                    set_attr_if_changed(attrs, "loop_tile_n", Attribute::Int(self.tile_n as i64));
+                changed_op |=
+                    set_attr_if_changed(attrs, "loop_tile_k", Attribute::Int(self.tile_k as i64));
+            }
+            if self.l2_tile > 0 {
+                changed_op |=
+                    set_attr_if_changed(attrs, "loop_l2_tile", Attribute::Int(self.l2_tile as i64));
+            }
+            if self.reg_m > 1 && self.reg_n > 1 {
+                changed_op |=
+                    set_attr_if_changed(attrs, "loop_reg_m", Attribute::Int(self.reg_m as i64));
+                changed_op |=
+                    set_attr_if_changed(attrs, "loop_reg_n", Attribute::Int(self.reg_n as i64));
+            }
+            changed_op
+        }))
     }
 }
 
@@ -399,52 +391,31 @@ impl Pass for PermuteLoopsPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let mut modified = 0usize;
-        let blocks: Vec<BlockId> = module.blocks.keys().collect();
-
-        for block_id in blocks {
-            let ops = module.block_ops(block_id);
-            for op_id in ops {
-                let Some(op) = module.ops.get(op_id) else {
-                    continue;
-                };
-                if op.is_op("func", "return") || op.is_op("stablehlo", "constant") {
-                    continue;
-                }
-                let is_gemm = matches!(
-                    StableHloOp::from_op(op),
-                    Some(StableHloOp::DotGeneral { .. })
+        Ok(visit_block_ops_pass(self.name(), module, |op| {
+            if op.is_op("func", "return") || op.is_op("stablehlo", "constant") {
+                return false;
+            }
+            let is_gemm = matches!(
+                StableHloOp::from_op(op),
+                Some(StableHloOp::DotGeneral { .. })
+            );
+            let attrs = &mut op.attributes;
+            let mut changed_op = false;
+            if is_gemm {
+                changed_op |= set_attr_if_changed(
+                    attrs,
+                    "loop_order",
+                    Attribute::String(self.order.to_ascii_lowercase()),
                 );
-                let attrs = &mut module.ops[op_id].attributes;
-                let mut changed_op = false;
-                if is_gemm {
-                    changed_op |= set_attr_if_changed(
-                        attrs,
-                        "loop_order",
-                        Attribute::String(self.order.to_ascii_lowercase()),
-                    );
-                    if self.skew {
-                        changed_op |=
-                            set_attr_if_changed(attrs, "loop_skew", Attribute::Bool(true));
-                    }
-                }
-                if self.collapse {
-                    changed_op |=
-                        set_attr_if_changed(attrs, "loop_collapse", Attribute::Bool(true));
-                }
-                if changed_op {
-                    modified += 1;
+                if self.skew {
+                    changed_op |= set_attr_if_changed(attrs, "loop_skew", Attribute::Bool(true));
                 }
             }
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: modified > 0,
-            ops_removed: 0,
-            ops_modified: modified,
-            ops_created: 0,
-        })
+            if self.collapse {
+                changed_op |= set_attr_if_changed(attrs, "loop_collapse", Attribute::Bool(true));
+            }
+            changed_op
+        }))
     }
 }
 
@@ -477,62 +448,37 @@ impl Pass for UnrollLoopsPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let mut modified = 0usize;
-        let blocks: Vec<BlockId> = module.blocks.keys().collect();
-
-        for block_id in blocks {
-            let ops = module.block_ops(block_id);
-            for op_id in ops {
-                let Some(op) = module.ops.get(op_id) else {
-                    continue;
-                };
-                let is_target = matches!(
-                    StableHloOp::from_op(op),
-                    Some(StableHloOp::DotGeneral { .. } | StableHloOp::Reduce { .. })
-                );
-                if !is_target {
-                    continue;
-                }
-                let attrs = &mut module.ops[op_id].attributes;
-                let mut changed_op = false;
-                if self.factor > 1 {
-                    changed_op |= set_attr_if_changed(
-                        attrs,
-                        "loop_unroll",
-                        Attribute::Int(self.factor as i64),
-                    );
-                }
-                if self.prefetch > 0 {
-                    changed_op |= set_attr_if_changed(
-                        attrs,
-                        "loop_prefetch",
-                        Attribute::Int(self.prefetch as i64),
-                    );
-                }
-                if self.split_k > 1 {
-                    changed_op |= set_attr_if_changed(
-                        attrs,
-                        "loop_split_k",
-                        Attribute::Int(self.split_k as i64),
-                    );
-                }
-                if self.double_buffer {
-                    changed_op |=
-                        set_attr_if_changed(attrs, "loop_double_buffer", Attribute::Bool(true));
-                }
-                if changed_op {
-                    modified += 1;
-                }
+        Ok(visit_block_ops_pass(self.name(), module, |op| {
+            let is_target = matches!(
+                StableHloOp::from_op(op),
+                Some(StableHloOp::DotGeneral { .. } | StableHloOp::Reduce { .. })
+            );
+            if !is_target {
+                return false;
             }
-        }
-
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: modified > 0,
-            ops_removed: 0,
-            ops_modified: modified,
-            ops_created: 0,
-        })
+            let attrs = &mut op.attributes;
+            let mut changed_op = false;
+            if self.factor > 1 {
+                changed_op |=
+                    set_attr_if_changed(attrs, "loop_unroll", Attribute::Int(self.factor as i64));
+            }
+            if self.prefetch > 0 {
+                changed_op |= set_attr_if_changed(
+                    attrs,
+                    "loop_prefetch",
+                    Attribute::Int(self.prefetch as i64),
+                );
+            }
+            if self.split_k > 1 {
+                changed_op |=
+                    set_attr_if_changed(attrs, "loop_split_k", Attribute::Int(self.split_k as i64));
+            }
+            if self.double_buffer {
+                changed_op |=
+                    set_attr_if_changed(attrs, "loop_double_buffer", Attribute::Bool(true));
+            }
+            changed_op
+        }))
     }
 }
 
@@ -563,46 +509,115 @@ impl Pass for VectorizeLoopsPass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        let mut modified = 0usize;
-        let blocks: Vec<BlockId> = module.blocks.keys().collect();
-
-        for block_id in blocks {
-            let ops = module.block_ops(block_id);
-            for op_id in ops {
-                let Some(op) = module.ops.get(op_id) else {
-                    continue;
-                };
-                if op.is_op("func", "return") || op.is_op("stablehlo", "constant") {
-                    continue;
-                }
-                let attrs = &mut module.ops[op_id].attributes;
-                let mut changed_op = false;
-                changed_op |= set_attr_if_changed(attrs, "simd_vectorize", Attribute::Bool(true));
-                changed_op |=
-                    set_attr_if_changed(attrs, "simd_width", Attribute::Int(self.width as i64));
-                if !self.isa.is_empty() && self.isa != "scalar" {
-                    changed_op |= set_attr_if_changed(
-                        attrs,
-                        "simd_isa",
-                        Attribute::String(self.isa.to_ascii_lowercase()),
-                    );
-                }
-                if self.parallel {
-                    changed_op |=
-                        set_attr_if_changed(attrs, "loop_parallel", Attribute::Bool(true));
-                }
-                if changed_op {
-                    modified += 1;
-                }
+        Ok(visit_block_ops_pass(self.name(), module, |op| {
+            if op.is_op("func", "return") || op.is_op("stablehlo", "constant") {
+                return false;
             }
-        }
+            let attrs = &mut op.attributes;
+            let mut changed_op = false;
+            changed_op |= set_attr_if_changed(attrs, "simd_vectorize", Attribute::Bool(true));
+            changed_op |=
+                set_attr_if_changed(attrs, "simd_width", Attribute::Int(self.width as i64));
+            if !self.isa.is_empty() && self.isa != "scalar" {
+                changed_op |= set_attr_if_changed(
+                    attrs,
+                    "simd_isa",
+                    Attribute::String(self.isa.to_ascii_lowercase()),
+                );
+            }
+            if self.parallel {
+                changed_op |= set_attr_if_changed(attrs, "loop_parallel", Attribute::Bool(true));
+            }
+            changed_op
+        }))
+    }
+}
 
-        Ok(PassResult {
-            pass_name: self.name().to_string(),
-            changed: modified > 0,
-            ops_removed: 0,
-            ops_modified: modified,
-            ops_created: 0,
-        })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::mlir::{Location, OpName};
+    use crate::ir::parse_mlir;
+    use indexmap::IndexMap;
+    use smallvec::SmallVec;
+
+    const GEMM_MLIR: &str = r#"
+module @schedule_unit_test {
+  func.func @main(%x: tensor<4x4xf32>, %w: tensor<4x4xf32>) -> tensor<4x4xf32> {
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    func.return %y : tensor<4x4xf32>
+  }
+}
+"#;
+
+    #[test]
+    fn test_schedule_passes_idempotent_rerun() {
+        let mut module = parse_mlir(GEMM_MLIR).expect("parse GEMM MLIR");
+
+        let mut passes: Vec<(Box<dyn Pass>, usize)> = vec![
+            (Box::new(TileLoopsPass::default()), 1),
+            (Box::new(PermuteLoopsPass::default()), 1),
+            (Box::new(UnrollLoopsPass::default()), 1),
+            (Box::new(VectorizeLoopsPass::default()), 2),
+            (Box::new(LowerTensorCoresPass::default()), 1),
+        ];
+
+        for (pass, expected_modified) in &mut passes {
+            let first = pass.run(&mut module).expect("first pass run");
+            assert_eq!(first.pass_name, pass.name());
+            assert!(first.changed);
+            assert_eq!(first.ops_modified, *expected_modified);
+            assert_eq!(first.ops_removed, 0);
+            assert_eq!(first.ops_created, 0);
+
+            let second = pass.run(&mut module).expect("second pass run");
+            assert_eq!(second.pass_name, pass.name());
+            assert!(!second.changed);
+            assert_eq!(second.ops_modified, 0);
+            assert_eq!(second.ops_removed, 0);
+            assert_eq!(second.ops_created, 0);
+        }
+    }
+
+    #[test]
+    fn test_lower_tensor_cores_skips_unreachable_blocks() {
+        let mut module = parse_mlir(GEMM_MLIR).expect("parse GEMM MLIR");
+        let live_gemm = module
+            .live_ops()
+            .into_iter()
+            .find(|&op_id| module.ops[op_id].is_op("stablehlo", "dot_general"))
+            .expect("find reachable dot_general");
+
+        let detached_block = module.create_block(Some("unreachable".to_string()));
+        let dead_gemm = module.add_operation(
+            detached_block,
+            OpName::new("stablehlo", "dot_general"),
+            SmallVec::new(),
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+
+        let mut pass = LowerTensorCoresPass::default();
+        let res = pass.run(&mut module).expect("run lower-tensor-cores");
+        assert_eq!(res.pass_name, "lower-tensor-cores");
+        assert!(res.changed);
+        assert_eq!(res.ops_modified, 1);
+        assert_eq!(res.ops_removed, 0);
+        assert_eq!(res.ops_created, 0);
+
+        assert!(
+            module.ops[live_gemm]
+                .attributes
+                .contains_key("castforge.tensor_core_arch")
+        );
+        assert!(
+            !module.ops[dead_gemm]
+                .attributes
+                .contains_key("castforge.tensor_core_arch")
+        );
     }
 }
