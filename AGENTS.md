@@ -13,27 +13,27 @@ Defined in `Cargo.toml` (Rust edition 2024):
 - `crates/castforge-capi` (`castforge-capi`): Standalone C-ABI shared/static library (`cdylib` /
   `staticlib`).
 - Excluded from workspace: `fuzz/` (standalone `libfuzzer-sys` workspace with its own
-  `fuzz/Cargo.lock`, checked on stable Rust via `./scripts/check.sh --full`).
+  `fuzz/Cargo.lock`; formatted in `--fast` and compile-checked on stable Rust via
+  `./scripts/check.sh --full`).
 
 ## Local Verification Commands
 
 Run the shared check script (also invoked by `.githooks/` and `.github/workflows/ci.yml`):
 
 ```sh
-# Fast pre-commit gates: fmt, 100-column line limit, zero .unwrap() in workspace src/,
-# mod.rs hygiene, GitHub Actions SHA pinning, and POSIX shell syntax (sh -n)
+# Fast pre-commit gates: root + fuzz/ fmt, 100-column line limit, zero .unwrap() in workspace
+# src/, mod.rs hygiene, GitHub Actions SHA pinning, POSIX shell syntax (sh -n), and optional ruff
 ./scripts/check.sh --fast
 
 # Full pre-push / CI gates: all --fast checks plus --no-default-features tests and Clippy
 # (-D warnings), workspace --all-features Clippy (-D warnings), Rustdoc (-D warnings), workspace
-# tests, fuzz/Cargo.toml fmt & Clippy (-D warnings), showcase HTML trace freshness, embedded
-# trace JS syntax check, C99 header lint, C FFI build (shared/static + pkg-config), Python SDK
-# tests, and optional node, cargo-deny, pkg-config, ruff/mypy, shellcheck/actionlint, and naga
-# WGSL shader validation
+# tests, fuzz/Cargo.toml Clippy (-D warnings), showcase HTML trace freshness, embedded trace JS
+# syntax check, C99 header lint, C FFI build (shared/static + pkg-config), Python SDK tests, and
+# optional node, cargo-deny, pkg-config, mypy, shellcheck/actionlint, and naga WGSL validation
 ./scripts/check.sh --full
 
 # Fail if optional tools (node, cargo-deny, pkg-config, ruff, mypy, shellcheck, actionlint, naga)
-# are missing
+# are missing (also works with --fast for ruff)
 ./scripts/check.sh --full --strict
 
 # Run only the four WGSL shader emission and naga validation checks (requires naga)
@@ -99,8 +99,10 @@ sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulk
 ### Python Static Analysis (`ruff` & `mypy`)
 
 CI runs Python linting, formatting, and strict typechecking in the `python-lint` job against
-`bindings/python/pyproject.toml`. `./scripts/check.sh --full` runs them automatically when `ruff`
-and `mypy` are installed, warns if either is missing, and skips them with `--skip-python`.
+`bindings/python/pyproject.toml`. `./scripts/check.sh --fast` (and `--full`) runs `ruff check` and
+`ruff format --check` automatically when `ruff` is installed, while `./scripts/check.sh --full`
+also runs `mypy` when installed. Both warn if missing (or fail when `--strict` is set) and are
+skipped in both modes when `--skip-python` is passed.
 
 Install the pinned tools:
 
