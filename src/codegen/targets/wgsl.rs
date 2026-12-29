@@ -268,16 +268,7 @@ fn emit_wgsl_const_decl(
     let kw = if module_scope { "const" } else { "let" };
     let val_attr = op.attributes.get("value");
     if let DType::QuantUniform { .. } = &t_ty.dtype {
-        let resolved = match val_attr {
-            Some(a) => module.tensor_store.try_resolve_i8_attr(a, res_len)?,
-            None => None,
-        };
-        if resolved.is_none()
-            && let Some(Attribute::TensorRef { key, .. }) = val_attr
-        {
-            bail!("Unresolved external weight resource `{key}`");
-        }
-        let q_vals = resolved.unwrap_or_else(|| vec![0; res_len]);
+        let q_vals = super::resolve_const_i8_values(&module.tensor_store, val_attr, res_len)?;
         write!(
             out,
             "{indent}{kw} {res_name}: array<i32, {res_len}> = array<i32, {res_len}>("
@@ -290,29 +281,13 @@ fn emit_wgsl_const_decl(
         }
         writeln!(out, ");")?;
     } else {
-        let resolved = match val_attr {
-            Some(a) => module.tensor_store.try_resolve_f32_attr_cow(a, res_len)?,
-            None => None,
-        };
-        if resolved.is_none()
-            && let Some(Attribute::TensorRef { key, .. }) = val_attr
-        {
-            bail!("Unresolved external weight resource `{key}`");
-        }
-        let vals_owned;
-        let vals: &[f32] = match resolved.as_deref() {
-            Some(slice) => slice,
-            None => {
-                vals_owned = vec![0.0; res_len];
-                &vals_owned
-            }
-        };
+        let vals = super::resolve_const_f32_values(&module.tensor_store, val_attr, res_len)?;
         write!(
             out,
             "{indent}{kw} {res_name}: array<f32, {res_len}> = array<f32, {res_len}>("
         )?;
         if vals.len() >= dense_const_fast_threshold {
-            write_wgsl_f32_hex_array(out, vals);
+            write_wgsl_f32_hex_array(out, &vals);
         } else {
             for (i, &v) in vals.iter().enumerate() {
                 if i > 0 {
