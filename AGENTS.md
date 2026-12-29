@@ -26,11 +26,12 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 # Python version consistency (scripts/verify-release-version.sh), and optional ruff
 ./scripts/check.sh --fast
 
-# Full pre-push / CI gates: all --fast checks plus --no-default-features tests and Clippy
-# (-D warnings), workspace --all-features Clippy (-D warnings), Rustdoc (-D warnings), workspace
-# tests, fuzz/Cargo.toml Clippy (-D warnings), showcase HTML trace freshness, embedded trace JS
-# syntax check, C99 header lint, C FFI build (shared/static + pkg-config), Python SDK tests, and
-# optional node, cargo-deny, pkg-config, mypy, shellcheck/actionlint, and naga WGSL validation
+# Full pre-push / CI gates: all --fast checks plus --no-default-features and --default-features
+# tests and Clippy (-D warnings), workspace --all-features Clippy (-D warnings), Rustdoc
+# (-D warnings), workspace tests, fuzz/Cargo.toml Clippy (-D warnings), showcase HTML trace
+# freshness, embedded trace JS syntax check, C99 header lint, C FFI build (shared/static +
+# pkg-config), Python SDK tests, and optional node, cargo-deny, pkg-config, mypy,
+# shellcheck/actionlint, and naga WGSL validation
 ./scripts/check.sh --full
 
 # Fail if optional tools (node, cargo-deny, pkg-config, ruff, mypy, shellcheck, actionlint, naga)
@@ -47,6 +48,8 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 ./scripts/check.sh --rust-workspace --strict
 # - rust-no-default-features job:
 ./scripts/check.sh --no-default-features
+# - rust-default-features job:
+./scripts/check.sh --default-features
 # - fuzz-check job:
 ./scripts/check.sh --fuzz-only
 # - capi-python job (pass --skip-python-tests when verify_python_wheel.sh runs next):
@@ -60,7 +63,9 @@ CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 CASTFORGE_LIB_PATH=target/debug/libcastforge.so \
   ./scripts/verify_python_wheel.sh --auditwheel --wheel-dir wheelhouse
 
-# Direct local Clippy checks for --no-default-features and fuzz targets (stable Rust)
+# Direct local tests/Clippy for default features, --no-default-features, and fuzz targets
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --no-default-features --locked --all-targets -- -D warnings
 cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
 ```
@@ -217,5 +222,5 @@ On headless Linux without a hardware GPU, ensure the Vulkan prerequisite above i
   `clippy::redundant_clone`, `clippy::todo`, `clippy::unimplemented`,
   `clippy::uninlined_format_args`, `clippy::unnecessary_wraps`, `clippy::unused_self`, and
   `clippy::used_underscore_binding` are enabled in root `Cargo.toml` and `fuzz/Cargo.toml`, and
-  treated as errors under Clippy (`-D warnings`) for `--no-default-features`, `--all-features`,
-  and `fuzz/`.
+  treated as errors under Clippy (`-D warnings`) for `--no-default-features`, default features,
+  `--all-features`, and `fuzz/`.

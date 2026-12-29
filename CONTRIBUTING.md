@@ -28,6 +28,7 @@ You can also run the shared check script manually at any time:
 # Run individual CI lanes locally:
 ./scripts/check.sh --rust-workspace --strict
 ./scripts/check.sh --no-default-features
+./scripts/check.sh --default-features
 ./scripts/check.sh --fuzz-only
 ./scripts/check.sh --capi-python --strict --skip-python-tests
 # Pass --auditwheel (requires auditwheel & patchelf) to match CI manylinux repair
@@ -73,58 +74,61 @@ Every pull request is validated against strict repository checks:
    (local `./` actions are allowed).
 6. **No-Default-Features Tests & Clippy**: `cargo test --locked --no-default-features` and
    `cargo clippy --no-default-features --locked --all-targets -- -D warnings` must pass.
-7. **Zero Clippy Warnings**:
+7. **Default-Features Tests & Clippy**: `cargo test --locked` and
+   `cargo clippy --locked --all-targets -- -D warnings` must pass (enforced in the CI
+   `rust-default-features` job via `./scripts/check.sh --default-features`).
+8. **Zero Clippy Warnings**:
    `cargo clippy --workspace --all-features --locked --all-targets -- -D warnings` must pass.
-8. **Zero Rustdoc Warnings**:
+9. **Zero Rustdoc Warnings**:
    `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --locked --no-deps` must pass.
-9. **Workspace Test Suite**: `cargo test --workspace --all-features --locked` must pass across all
-   unit, integration, negative, and scaling suites (enables `gpu-wgpu`, which requires a Vulkan
-   adapter or Mesa Lavapipe on systems without a hardware GPU).
-10. **Fuzz Target Formatting & Clippy Checks**: `fuzz/Cargo.toml` (a standalone excluded workspace
+10. **Workspace Test Suite**: `cargo test --workspace --all-features --locked` must pass across all
+    unit, integration, negative, and scaling suites (enables `gpu-wgpu`, which requires a Vulkan
+    adapter or Mesa Lavapipe on systems without a hardware GPU).
+11. **Fuzz Target Formatting & Clippy Checks**: `fuzz/Cargo.toml` (a standalone excluded workspace
     mirroring root `[workspace.lints]`) must pass
     `cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check` (run in `--fast` and `--full`) and
     `cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings` (run in
     `--full` and `--fuzz-only`).
-11. **Showcase HTML Trace Freshness & Embedded JS Syntax**: Regenerating
+12. **Showcase HTML Trace Freshness & Embedded JS Syntax**: Regenerating
     `examples/weight_surgery_trace.html` from `examples/weight_surgery.mlir` must match the tracked
     file with zero `diff -u` output, and its single embedded `<script>` block must pass
     `node --check` (warns locally if `node` is missing; enforced via `--strict` in CI).
-12. **C99 Header Lint, C FFI (Shared/Static + `pkg-config`), C99 Example & Python SDK**:
+13. **C99 Header Lint, C FFI (Shared/Static + `pkg-config`), C99 Example & Python SDK**:
     `cc -fsyntax-only -Wall -Wextra -Werror -std=c99` on `include/castforge.h`,
     `cargo build --locked -p castforge-capi`, compiling and running `examples/c_embed.c` linked
     dynamically (`-lcastforge`) and statically (`libcastforge.a -lpthread -ldl -lm`), validating
     and compiling against rendered `castforge.pc` via `pkg-config` (warns locally if missing; fails
     under `--strict` or `CI`), the Python FFI smoke test, and
     `python3 -m unittest discover -s bindings/python/tests -v` must pass.
-13. **Python Wheel Packaging Verification**:
+14. **Python Wheel Packaging Verification**:
     `CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh --auditwheel`
     must build, repair (manylinux via `auditwheel` & `patchelf`), install, and smoke-test the
     Python wheel in a clean virtual environment (enforced in the CI `capi-python` job after
     `./scripts/check.sh --capi-python --strict --skip-python-tests`; omit `--auditwheel` locally
     if `auditwheel`/`patchelf` are not installed).
-14. **Advisories & License Policy (`cargo-deny`)**: `cargo deny check --all-features --locked`
+15. **Advisories & License Policy (`cargo-deny`)**: `cargo deny check --all-features --locked`
     must pass against `deny.toml` (enforced in the CI `deny` job; runs in `--full` when
     `cargo-deny` is installed, warns if missing unless `--strict` is set).
-15. **Python Lint, Format & Typecheck (`ruff` & `mypy`)**: Install with
+16. **Python Lint, Format & Typecheck (`ruff` & `mypy`)**: Install with
     `python3 -m pip install ruff==0.17.6 mypy==2.4.1`, then run `ruff check bindings/python/`,
     `ruff format --check bindings/python/`, and
     `mypy --config-file bindings/python/pyproject.toml --strict bindings/python/` (enforced in the
     CI `python-lint` job; `ruff` runs in `--fast` and `--full` while `mypy` runs in `--full` when
     installed, warning if missing unless `--strict` is set, and skipped in both modes via
     `--skip-python`).
-16. **WGSL Shader Validation (`naga`)**: Install with
+17. **WGSL Shader Validation (`naga`)**: Install with
     `cargo install --locked --version =31.0.1 naga-cli`; all four emitted WGSL shaders must
     validate cleanly with `naga` (enforced in the CI `wgsl-validate` job via
     `./scripts/check.sh --wgsl-only`; runs in `--full` when `naga` is installed, warns if missing
     unless `--strict` is set).
-17. **Workflow & Shell Linting (`sh -n`, `shellcheck`, `actionlint`)**: All tracked POSIX scripts
+18. **Workflow & Shell Linting (`sh -n`, `shellcheck`, `actionlint`)**: All tracked POSIX scripts
     (`scripts/*.sh` and `.githooks/*`) must pass `sh -n` (run unconditionally in `--fast`) and
     `shellcheck -S style scripts/*.sh .githooks/*`, and all `.github/workflows/*.yml` files must
     pass `actionlint` with `shellcheck` on `PATH` (enforced in the CI `workflow-shell-lint` job;
     runs in `--full` when installed, warns if missing unless `--strict` is set, and skipped via
     `--skip-workflow-shell`). Install on Debian/Ubuntu with `sudo apt-get install -y shellcheck`
     and `go install github.com/rhysd/actionlint/cmd/actionlint@latest`.
-18. **Workspace & Python Version Consistency**: `./scripts/verify-release-version.sh "v<version>"`
+19. **Workspace & Python Version Consistency**: `./scripts/verify-release-version.sh "v<version>"`
     must pass so root `Cargo.toml` (`[workspace.package].version`), all workspace member crates,
     internal workspace dependency pins, and `bindings/python/pyproject.toml` (`[project].version`)
     stay aligned (requires Python 3.11+ stdlib `tomllib`; runs unconditionally in `--fast`,
