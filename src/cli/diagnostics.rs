@@ -163,7 +163,6 @@ pub(crate) struct ExpectedDiagnostic {
     pub severity: DiagnosticSeverity,
     pub target_line: Option<usize>,
     pub explicit_offset: bool,
-    pub source_line: usize,
     pub substring: String,
     pub count: usize,
 }
@@ -554,7 +553,6 @@ pub(crate) fn parse_expected_diagnostics(
             severity: raw.severity,
             target_line,
             explicit_offset,
-            source_line: orig_line,
             substring: raw.substring,
             count: raw.count,
         });
