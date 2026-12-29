@@ -692,6 +692,7 @@ pub fn run() -> Result<()> {
                     frames.push(TimelineFrame {
                         step_index: step.step_index,
                         pass_name: step.label,
+                        preset: step.preset_origin,
                         changed,
                         ops_removed: rem,
                         ops_modified: modif,

@@ -5638,3 +5638,62 @@ fn test_cli_export_gguf_quant_targets_and_format_mismatch() {
 
     let _ = fs::remove_file(&mlir_path);
 }
+
+#[test]
+fn test_cli_viz_html_expands_o2_preset_and_pins_baseline_controls() {
+    let out_html = unique_tmp_path("llama_o2_viz", "html");
+    let out_html_s = out_html.to_str().expect("out_html utf8");
+
+    let out = run_cli(
+        &[
+            "viz",
+            "examples/llama_block.mlir",
+            "-f",
+            "html",
+            "-p",
+            "O2",
+            "-o",
+            out_html_s,
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "viz -f html -p O2 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let html = fs::read_to_string(&out_html).expect("read generated O2 HTML");
+    let marker = "const TIMELINE_DATA = ";
+    let start = html.find(marker).expect("TIMELINE_DATA marker") + marker.len();
+    let end = html[start..].find(";\n").expect("TIMELINE_DATA terminator") + start;
+    let payload: serde_json::Value =
+        serde_json::from_str(&html[start..end]).expect("valid TIMELINE_DATA JSON");
+    let frames = payload["frames"].as_array().expect("frames array");
+
+    assert_eq!(frames.len(), 13, "expected Initial IR + 12 O2 child passes");
+    assert_eq!(frames[0]["pass_name"], "Initial IR");
+    assert!(frames[0].get("preset").is_none());
+
+    let names: Vec<&str> = frames[1..]
+        .iter()
+        .map(|f| f["pass_name"].as_str().expect("pass_name str"))
+        .collect();
+    assert!(
+        !names.contains(&"O2"),
+        "O2 must expand into child passes rather than emitting a single O2 frame"
+    );
+    assert!(names.contains(&"inline-calls"));
+    assert!(names.contains(&"canonicalize"));
+    assert!(names.contains(&"fuse-norm"));
+    assert!(names.contains(&"fuse-attention"));
+    assert!(names.contains(&"fuse-gemm"));
+    assert!(
+        frames[1..]
+            .iter()
+            .all(|f| f["preset"].as_str() == Some("O2")),
+        "every expanded O2 child frame must carry preset: \"O2\""
+    );
+
+    let _ = fs::remove_file(&out_html);
+}
