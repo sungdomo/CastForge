@@ -1,7 +1,8 @@
 //! Command execution handlers (`run`) for all `castforge` CLI subcommands.
 
 use crate::cli::args::{
-    BytecodeEmitArgs, Cli, Commands, MlirPrintArgs, ResourceEmitArgs, SplitInputArgs,
+    AutotuneArgs, BenchArgs, BytecodeEmitArgs, Cli, CodegenArgs, Commands, DiffArgs, ExportArgs,
+    MlirPrintArgs, OptArgs, ReduceArgs, ResourceEmitArgs, RunArgs, SplitInputArgs,
 };
 use crate::cli::chain::{
     build_translator_chain_with_input, parse_codegen_target_strict, parse_loop_order_strict,
@@ -66,60 +67,61 @@ pub fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Opt {
-            input,
-            passes,
-            config,
-            output,
-            weights,
-            save_weights,
-            mlir_print:
-                MlirPrintArgs {
-                    generic,
-                    bytecode:
-                        BytecodeEmitArgs {
-                            emit_bytecode,
-                            bytecode_version,
-                        },
-                    locations,
-                    resources:
-                        ResourceEmitArgs {
-                            emit_resources,
-                            max_inline_resource_bytes,
-                        },
-                },
-            verify_shapes,
-            stats,
-            quiet,
-            verify_numerics,
-            bisect,
-            bisect_cmd,
-            tolerance,
-            print_ir_before,
-            print_ir_before_all,
-            print_ir_after,
-            print_ir_after_all,
-            print_ir_after_change,
-            print_ir_after_failure,
-            print_ir_tree_dir,
-            crash_reproducer,
-            local_reproducer,
-            dump_pass_pipeline,
-            pass_timing,
-            telemetry_json,
-            verify_each,
-            strict_rewrites,
-            atol,
-            rtol,
-            inputs: raw_inputs,
-            input_files,
-            verify_diagnostics,
-            split_input:
-                SplitInputArgs {
-                    split_input_file,
-                    output_split_marker,
-                },
-        } => {
+        Commands::Opt(args) => {
+            let OptArgs {
+                input,
+                passes,
+                config,
+                output,
+                weights,
+                save_weights,
+                mlir_print:
+                    MlirPrintArgs {
+                        generic,
+                        bytecode:
+                            BytecodeEmitArgs {
+                                emit_bytecode,
+                                bytecode_version,
+                            },
+                        locations,
+                        resources:
+                            ResourceEmitArgs {
+                                emit_resources,
+                                max_inline_resource_bytes,
+                            },
+                    },
+                verify_shapes,
+                stats,
+                quiet,
+                verify_numerics,
+                bisect,
+                bisect_cmd,
+                tolerance,
+                print_ir_before,
+                print_ir_before_all,
+                print_ir_after,
+                print_ir_after_all,
+                print_ir_after_change,
+                print_ir_after_failure,
+                print_ir_tree_dir,
+                crash_reproducer,
+                local_reproducer,
+                dump_pass_pipeline,
+                pass_timing,
+                telemetry_json,
+                verify_each,
+                strict_rewrites,
+                atol,
+                rtol,
+                inputs: raw_inputs,
+                input_files,
+                verify_diagnostics,
+                split_input:
+                    SplitInputArgs {
+                        split_input_file,
+                        output_split_marker,
+                    },
+            } = *args;
             let show_stats = stats && !quiet;
             let inferred_mlirbc = !emit_bytecode && output_path_is_mlirbc(output.as_ref());
             let emit_bytecode = emit_bytecode || inferred_mlirbc;
@@ -508,33 +510,34 @@ pub fn run() -> Result<()> {
             }
         }
 
-        Commands::Run {
-            input,
-            passes,
-            weights,
-            func,
-            artifact,
-            target,
-            device,
-            no_cpu_fallback,
-            inputs: raw_inputs,
-            input_files,
-            bisect,
-            bisect_cmd,
-            tolerance,
-            atol,
-            rtol,
-            json,
-            profile_ops,
-            trace_out,
-            output,
-            threads,
-            split_input:
-                SplitInputArgs {
-                    split_input_file,
-                    output_split_marker,
-                },
-        } => {
+        Commands::Run(args) => {
+            let RunArgs {
+                input,
+                passes,
+                weights,
+                func,
+                artifact,
+                target,
+                device,
+                no_cpu_fallback,
+                inputs: raw_inputs,
+                input_files,
+                bisect,
+                bisect_cmd,
+                tolerance,
+                atol,
+                rtol,
+                json,
+                profile_ops,
+                trace_out,
+                output,
+                threads,
+                split_input:
+                    SplitInputArgs {
+                        split_input_file,
+                        output_split_marker,
+                    },
+            } = *args;
             if let Some(n) = threads {
                 let valid = validate_thread_count(n)?;
                 if artifact.is_some() {
@@ -915,40 +918,41 @@ pub fn run() -> Result<()> {
             }
         }
 
-        Commands::Codegen {
-            input,
-            target,
-            passes,
-            weights,
-            output,
-            emit_header,
-            autotune,
-            tuning_records,
-            tile_size,
-            workgroup_size,
-            loop_order,
-            unroll,
-            vectorize,
-            reg_tile,
-            collapse_loops,
-            parallel,
-            threads,
-            l2_tile_size,
-            prefetch,
-            split_k,
-            loop_skew,
-            double_buffer,
-            simd_isa,
-            arch,
-            target_triple,
-            target_cpu,
-            target_features,
-            cc,
-            ar,
-            emit_format,
-            no_sidecar,
-            strict_rewrites,
-        } => {
+        Commands::Codegen(args) => {
+            let CodegenArgs {
+                input,
+                target,
+                passes,
+                weights,
+                output,
+                emit_header,
+                autotune,
+                tuning_records,
+                tile_size,
+                workgroup_size,
+                loop_order,
+                unroll,
+                vectorize,
+                reg_tile,
+                collapse_loops,
+                parallel,
+                threads,
+                l2_tile_size,
+                prefetch,
+                split_k,
+                loop_skew,
+                double_buffer,
+                simd_isa,
+                arch,
+                target_triple,
+                target_cpu,
+                target_features,
+                cc,
+                ar,
+                emit_format,
+                no_sidecar,
+                strict_rewrites,
+            } = *args;
             let target_lower = target.trim().to_ascii_lowercase();
             let is_lib_target =
                 matches!(target_lower.as_str(), "lib" | "shared-lib" | "so" | "dylib");
@@ -1206,36 +1210,37 @@ pub fn run() -> Result<()> {
             }
         }
 
-        Commands::Bench {
-            input,
-            target,
-            passes,
-            weights,
-            func,
-            inputs: raw_inputs,
-            input_files,
-            arch,
-            threads,
-            autotune,
-            tuning_records,
-            warmup,
-            iters,
-            min_time,
-            repetitions,
-            skip_verify,
-            tolerance,
-            atol,
-            rtol,
-            json,
-            csv,
-            profile_ops,
-            trace_out,
-            output,
-            cache_dir,
-            artifact,
-            device,
-            no_cpu_fallback,
-        } => {
+        Commands::Bench(args) => {
+            let BenchArgs {
+                input,
+                target,
+                passes,
+                weights,
+                func,
+                inputs: raw_inputs,
+                input_files,
+                arch,
+                threads,
+                autotune,
+                tuning_records,
+                warmup,
+                iters,
+                min_time,
+                repetitions,
+                skip_verify,
+                tolerance,
+                atol,
+                rtol,
+                json,
+                csv,
+                profile_ops,
+                trace_out,
+                output,
+                cache_dir,
+                artifact,
+                device,
+                no_cpu_fallback,
+            } = *args;
             if json && csv {
                 anyhow::bail!("Conflicting flags: specify either --json or --csv, not both");
             }
@@ -1484,32 +1489,33 @@ pub fn run() -> Result<()> {
             }
         }
 
-        Commands::Autotune {
-            input,
-            passes,
-            weights,
-            peak_gflops,
-            peak_bw_gbps,
-            top_k,
-            bench_jit,
-            target,
-            device,
-            no_cpu_fallback,
-            tuning_db,
-            cache_compile_failures,
-            allow_analytical_fallback,
-            jobs,
-            tile_sizes,
-            l2_tile_sizes,
-            unrolls,
-            split_k_values,
-            simd_isa,
-            max_candidates,
-            arch,
-            json,
-            output,
-            report_out,
-        } => {
+        Commands::Autotune(args) => {
+            let AutotuneArgs {
+                input,
+                passes,
+                weights,
+                peak_gflops,
+                peak_bw_gbps,
+                top_k,
+                bench_jit,
+                target,
+                device,
+                no_cpu_fallback,
+                tuning_db,
+                cache_compile_failures,
+                allow_analytical_fallback,
+                jobs,
+                tile_sizes,
+                l2_tile_sizes,
+                unrolls,
+                split_k_values,
+                simd_isa,
+                max_candidates,
+                arch,
+                json,
+                output,
+                report_out,
+            } = *args;
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let worker_jobs = match jobs {
                 Some(0) => anyhow::bail!("Invalid --jobs `0`: worker count must be >= 1"),
@@ -1596,23 +1602,24 @@ pub fn run() -> Result<()> {
             write_text_output(report_out.as_ref(), &report_text)?;
         }
 
-        Commands::Diff {
-            input,
-            second,
-            passes,
-            weights,
-            weights_second,
-            numeric,
-            func,
-            inputs: raw_inputs,
-            input_files,
-            atol,
-            rtol,
-            min_cosine,
-            max_rmse,
-            json,
-            output,
-        } => {
+        Commands::Diff(args) => {
+            let DiffArgs {
+                input,
+                second,
+                passes,
+                weights,
+                weights_second,
+                numeric,
+                func,
+                inputs: raw_inputs,
+                input_files,
+                atol,
+                rtol,
+                min_cosine,
+                max_rmse,
+                json,
+                output,
+            } = *args;
             let mut mod_a = load_any_module(input.as_ref())?;
             load_optional_weights(&mut mod_a, weights.as_ref(), false)?;
             let mod_b = if let Some(sec_path) = second {
@@ -1742,28 +1749,29 @@ pub fn run() -> Result<()> {
             )?;
         }
 
-        Commands::Export {
-            input,
-            output,
-            format,
-            passes,
-            weights,
-            save_weights,
-            bytecode_version,
-            resources:
-                ResourceEmitArgs {
-                    emit_resources,
-                    max_inline_resource_bytes,
-                },
-            external_data,
-            external_data_threshold,
-            external_data_location,
-            gguf_quant,
-            gguf_type,
-            gguf_pure,
-            gguf_leave_output_tensor,
-            gguf_output_tensor_type,
-        } => {
+        Commands::Export(args) => {
+            let ExportArgs {
+                input,
+                output,
+                format,
+                passes,
+                weights,
+                save_weights,
+                bytecode_version,
+                resources:
+                    ResourceEmitArgs {
+                        emit_resources,
+                        max_inline_resource_bytes,
+                    },
+                external_data,
+                external_data_threshold,
+                external_data_location,
+                gguf_quant,
+                gguf_type,
+                gguf_pure,
+                gguf_leave_output_tensor,
+                gguf_output_tensor_type,
+            } = *args;
             let fmt = match format {
                 Some(f) => f,
                 None => detect_export_format(&output)?.to_string(),
@@ -2231,25 +2239,26 @@ pub fn run() -> Result<()> {
             run_list_devices(filter.as_deref(), json, output.as_ref())?;
         }
 
-        Commands::Reduce {
-            input,
-            test,
-            output,
-            weights,
-            timeout,
-            max_steps,
-            verify_shapes,
-            resources:
-                ResourceEmitArgs {
-                    emit_resources,
-                    max_inline_resource_bytes,
-                },
-            bytecode:
-                BytecodeEmitArgs {
-                    emit_bytecode,
-                    bytecode_version,
-                },
-        } => {
+        Commands::Reduce(args) => {
+            let ReduceArgs {
+                input,
+                test,
+                output,
+                weights,
+                timeout,
+                max_steps,
+                verify_shapes,
+                resources:
+                    ResourceEmitArgs {
+                        emit_resources,
+                        max_inline_resource_bytes,
+                    },
+                bytecode:
+                    BytecodeEmitArgs {
+                        emit_bytecode,
+                        bytecode_version,
+                    },
+            } = *args;
             let module = load_mlir_module(input.as_ref())?;
             if let Some(ref weights_path) = weights {
                 if !weights_path.exists() {
@@ -5389,21 +5398,21 @@ mod tests {
         let cg = Cli::try_parse_from(["castforge", "codegen", "-t", "c", "--threads", "4"])
             .expect("codegen --threads 4");
         match cg.command {
-            Commands::Codegen { threads, .. } => assert_eq!(threads, Some(4)),
+            Commands::Codegen(args) => assert_eq!(args.threads, Some(4)),
             _ => panic!("expected Codegen"),
         }
 
         let bench = Cli::try_parse_from(["castforge", "bench", "-t", "c", "--threads", "2"])
             .expect("bench --threads 2");
         match bench.command {
-            Commands::Bench { threads, .. } => assert_eq!(threads, Some(2)),
+            Commands::Bench(args) => assert_eq!(args.threads, Some(2)),
             _ => panic!("expected Bench"),
         }
 
         let run =
             Cli::try_parse_from(["castforge", "run", "--threads", "1"]).expect("run --threads 1");
         match run.command {
-            Commands::Run { threads, .. } => assert_eq!(threads, Some(1)),
+            Commands::Run(args) => assert_eq!(args.threads, Some(1)),
             _ => panic!("expected Run"),
         }
 
@@ -5510,7 +5519,7 @@ mod tests {
     fn test_export_cli_mlirbc_flags_and_extension_inference_helper() {
         use super::output_path_is_mlirbc;
         use crate::cli::Commands;
-        use crate::cli::args::{EmitResourcesArg, ResourceEmitArgs};
+        use crate::cli::args::EmitResourcesArg;
         use clap::Parser;
 
         let parsed = Cli::try_parse_from([
@@ -5529,20 +5538,14 @@ mod tests {
         ])
         .expect("export mlirbc flags parse");
         match parsed.command {
-            Commands::Export {
-                save_weights,
-                bytecode_version,
-                resources:
-                    ResourceEmitArgs {
-                        emit_resources,
-                        max_inline_resource_bytes,
-                    },
-                ..
-            } => {
-                assert_eq!(save_weights, Some(PathBuf::from("weights.safetensors")));
-                assert_eq!(bytecode_version, Some(4));
-                assert_eq!(emit_resources, EmitResourcesArg::Always);
-                assert_eq!(max_inline_resource_bytes, 65536);
+            Commands::Export(args) => {
+                assert_eq!(
+                    args.save_weights,
+                    Some(PathBuf::from("weights.safetensors"))
+                );
+                assert_eq!(args.bytecode_version, Some(4));
+                assert_eq!(args.resources.emit_resources, EmitResourcesArg::Always);
+                assert_eq!(args.resources.max_inline_resource_bytes, 65536);
             }
             _ => panic!("expected Export"),
         }

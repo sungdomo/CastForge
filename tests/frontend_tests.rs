@@ -60,7 +60,11 @@ fn test_frontend_importers_autodiff_and_native_jit() {
     let gguf_bytes = export_gguf_bytes(&onnx_mod).unwrap();
     assert_eq!(&gguf_bytes[0..4], b"GGUF");
     let gguf_mod = import_gguf_bytes(&gguf_bytes).expect("import gguf bytes");
-    assert_eq!(gguf_mod.tensor_store.len(), 2);
+    // Includes `w1`, `b1`, and the inline `zero_relu_1` constant emitted for `Relu`.
+    assert_eq!(gguf_mod.tensor_store.len(), 3);
+    assert!(gguf_mod.tensor_store.get("w1").is_some());
+    assert!(gguf_mod.tensor_store.get("b1").is_some());
+    assert!(gguf_mod.tensor_store.get("zero_relu_1").is_some());
     assert!(print_mlir(&gguf_mod).contains("stablehlo.dot_general"));
 
     // 2. Test Reverse-Mode Automatic Differentiation (autodiff & autodiff(lr=0.1))

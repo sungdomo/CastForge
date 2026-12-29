@@ -661,9 +661,9 @@ mod tests {
             "--bisect",
         ])
         .expect("opt flags parse cleanly");
-        if let Commands::Opt { stats, bisect, .. } = cli.command {
-            assert!(!stats);
-            assert!(bisect);
+        if let Commands::Opt(args) = cli.command {
+            assert!(!args.stats);
+            assert!(args.bisect);
         } else {
             panic!("expected Commands::Opt");
         }
@@ -680,18 +680,11 @@ mod tests {
             "--autotune",
         ])
         .expect("codegen flags parse cleanly");
-        if let Commands::Codegen {
-            arch,
-            tile_size,
-            vectorize,
-            autotune,
-            ..
-        } = cli_cg.command
-        {
-            assert_eq!(arch.as_deref(), Some("x86_64-avx512"));
-            assert_eq!(tile_size, Some(128));
-            assert_eq!(vectorize, Some(false));
-            assert!(autotune);
+        if let Commands::Codegen(args) = cli_cg.command {
+            assert_eq!(args.arch.as_deref(), Some("x86_64-avx512"));
+            assert_eq!(args.tile_size, Some(128));
+            assert_eq!(args.vectorize, Some(false));
+            assert!(args.autotune);
         } else {
             panic!("expected Commands::Codegen");
         }
@@ -764,11 +757,11 @@ mod tests {
             "--json",
         ])
         .expect("bench parses");
-        assert!(matches!(cli_bench.command, Commands::Bench { .. }));
+        assert!(matches!(cli_bench.command, Commands::Bench(_)));
 
         let cli_diff =
             Cli::try_parse_from(["castforge", "diff", "a.mlir", "b.mlir"]).expect("diff parses");
-        assert!(matches!(cli_diff.command, Commands::Diff { .. }));
+        assert!(matches!(cli_diff.command, Commands::Diff(_)));
 
         let cli_inspect = Cli::try_parse_from(["castforge", "inspect", "model.mlir", "--json"])
             .expect("inspect parses");
@@ -980,7 +973,10 @@ mod tests {
             let mut argv = vec!["castforge".to_string(), "codegen".to_string()];
             argv.extend(flags.split_whitespace().map(str::to_string));
             let cli = Cli::try_parse_from(&argv).expect("codegen parses autotune flags");
-            let Commands::Codegen {
+            let Commands::Codegen(args) = cli.command else {
+                panic!("expected Commands::Codegen");
+            };
+            let crate::cli::CodegenArgs {
                 tile_size,
                 loop_order,
                 unroll,
@@ -994,10 +990,7 @@ mod tests {
                 loop_skew,
                 double_buffer,
                 ..
-            } = cli.command
-            else {
-                panic!("expected Commands::Codegen");
-            };
+            } = *args;
             let mut parsed_cfg = TargetConfig::default();
             if let Some(ts) = tile_size {
                 parsed_cfg.tile_m = ts;
@@ -1121,16 +1114,10 @@ mod tests {
             "records.jsonl",
         ])
         .expect("autotune tuning-db flags parse");
-        if let Commands::Autotune {
-            bench_jit,
-            target,
-            tuning_db,
-            ..
-        } = cli_auto.command
-        {
-            assert!(bench_jit);
-            assert_eq!(target.as_deref(), Some("c"));
-            assert_eq!(tuning_db, Some(PathBuf::from("records.jsonl")));
+        if let Commands::Autotune(args) = cli_auto.command {
+            assert!(args.bench_jit);
+            assert_eq!(args.target.as_deref(), Some("c"));
+            assert_eq!(args.tuning_db, Some(PathBuf::from("records.jsonl")));
         } else {
             panic!("expected Commands::Autotune");
         }
@@ -1147,14 +1134,9 @@ mod tests {
             "nkm",
         ])
         .expect("codegen tuning-records flags parse");
-        if let Commands::Codegen {
-            tuning_records,
-            loop_order,
-            ..
-        } = cli_cg.command
-        {
-            assert_eq!(tuning_records, Some(PathBuf::from("records.jsonl")));
-            assert_eq!(loop_order.as_deref(), Some("nkm"));
+        if let Commands::Codegen(args) = cli_cg.command {
+            assert_eq!(args.tuning_records, Some(PathBuf::from("records.jsonl")));
+            assert_eq!(args.loop_order.as_deref(), Some("nkm"));
         } else {
             panic!("expected Commands::Codegen");
         }
@@ -1169,14 +1151,9 @@ mod tests {
             "records.jsonl",
         ])
         .expect("bench tuning-records flags parse");
-        if let Commands::Bench {
-            target,
-            tuning_records,
-            ..
-        } = cli_bench.command
-        {
-            assert_eq!(target.as_deref(), Some("c"));
-            assert_eq!(tuning_records, Some(PathBuf::from("records.jsonl")));
+        if let Commands::Bench(args) = cli_bench.command {
+            assert_eq!(args.target.as_deref(), Some("c"));
+            assert_eq!(args.tuning_records, Some(PathBuf::from("records.jsonl")));
         } else {
             panic!("expected Commands::Bench");
         }
@@ -1191,12 +1168,8 @@ mod tests {
             "--cache-compile-failures",
         ])
         .expect("autotune --cache-compile-failures parses");
-        if let Commands::Autotune {
-            cache_compile_failures,
-            ..
-        } = cli_auto_cache.command
-        {
-            assert!(cache_compile_failures);
+        if let Commands::Autotune(args) = cli_auto_cache.command {
+            assert!(args.cache_compile_failures);
         } else {
             panic!("expected Commands::Autotune");
         }
@@ -1343,26 +1316,15 @@ mod tests {
             "static",
         ])
         .expect("codegen cross-compile flags parse cleanly");
-        if let Commands::Codegen {
-            target,
-            arch,
-            target_triple,
-            target_cpu,
-            target_features,
-            cc,
-            ar,
-            emit_format,
-            ..
-        } = cli.command
-        {
-            assert_eq!(target, "lib");
-            assert_eq!(arch.as_deref(), Some("aarch64-neon"));
-            assert_eq!(target_triple.as_deref(), Some("aarch64-linux-gnu"));
-            assert_eq!(target_cpu.as_deref(), Some("cortex-a76"));
-            assert_eq!(target_features.as_deref(), Some("+neon,-fp16"));
-            assert_eq!(cc.as_deref(), Some("clang"));
-            assert_eq!(ar.as_deref(), Some("llvm-ar"));
-            assert_eq!(emit_format.as_deref(), Some("static"));
+        if let Commands::Codegen(args) = cli.command {
+            assert_eq!(args.target, "lib");
+            assert_eq!(args.arch.as_deref(), Some("aarch64-neon"));
+            assert_eq!(args.target_triple.as_deref(), Some("aarch64-linux-gnu"));
+            assert_eq!(args.target_cpu.as_deref(), Some("cortex-a76"));
+            assert_eq!(args.target_features.as_deref(), Some("+neon,-fp16"));
+            assert_eq!(args.cc.as_deref(), Some("clang"));
+            assert_eq!(args.ar.as_deref(), Some("llvm-ar"));
+            assert_eq!(args.emit_format.as_deref(), Some("static"));
         } else {
             panic!("expected Commands::Codegen");
         }
@@ -1449,14 +1411,13 @@ mod tests {
                     peak_gflops,
                     peak_bw_gbps,
                     ..
-                }
-                | Commands::Autotune {
-                    peak_gflops,
-                    peak_bw_gbps,
-                    ..
                 } => {
                     assert_eq!(peak_gflops, Some(-1.0));
                     assert_eq!(peak_bw_gbps, Some(-2.5));
+                }
+                Commands::Autotune(args) => {
+                    assert_eq!(args.peak_gflops, Some(-1.0));
+                    assert_eq!(args.peak_bw_gbps, Some(-2.5));
                 }
                 _ => panic!("expected Profile or Autotune"),
             }

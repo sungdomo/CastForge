@@ -1875,7 +1875,8 @@ fn compile_jit_benchmark_with_context(
         if fn_name == "main" {
             code = code
                 .replace("pub fn main(", "pub fn castforge_entry(")
-                .replace("void main(", "void castforge_entry(");
+                .replace("void main(", "void castforge_entry(")
+                .replace("    main(", "    castforge_entry(");
         }
         let bin_path = tmp_dir.join("kernel_bench");
         let mut effective_openmp = requested_omp;

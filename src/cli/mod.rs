@@ -12,7 +12,8 @@ mod io;
 pub mod serve;
 
 pub use args::{
-    BytecodeEmitArgs, Cli, Commands, MlirPrintArgs, ResourceEmitArgs, SplitInputArgs,
+    AutotuneArgs, BenchArgs, BytecodeEmitArgs, Cli, CodegenArgs, Commands, DiffArgs, ExportArgs,
+    MlirPrintArgs, OptArgs, ReduceArgs, ResourceEmitArgs, RunArgs, SplitInputArgs,
     VerifyDiagnosticsArg,
 };
 pub use chain::{

@@ -252,6 +252,821 @@ pub struct Cli {
 }
 
 /// Supported `castforge` subcommands.
+/// Command-line arguments for `castforge opt`.
+#[derive(Args, Debug)]
+pub struct OptArgs {
+    /// Input MLIR file path (reads from stdin if omitted or "-")
+    pub input: Option<PathBuf>,
+
+    /// Comma- or pipe-separated pass pipeline (e.g. "fold-views | cse | dce")
+    #[arg(short = 'p', long = "passes", conflicts_with = "config")]
+    pub passes: Option<String>,
+
+    /// Path to TOML pipeline configuration file
+    #[arg(short = 'c', long = "config", conflicts_with = "passes")]
+    pub config: Option<PathBuf>,
+
+    /// Output MLIR file path (defaults to stdout)
+    #[arg(short = 'o', long = "output")]
+    pub output: Option<PathBuf>,
+
+    /// Optional input `.safetensors` file to load into TensorStore before passes
+    #[arg(short = 'w', long = "weights")]
+    pub weights: Option<PathBuf>,
+
+    /// Optional output `.safetensors` file to save TensorStore weights after passes
+    #[arg(long = "save-weights")]
+    pub save_weights: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub mlir_print: MlirPrintArgs,
+
+    /// Verify StableHLO shape & type inference rules after passes
+    #[arg(long = "verify-shapes")]
+    pub verify_shapes: bool,
+
+    /// Print pass execution statistics to stderr (--stats=false or -q to suppress)
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub stats: bool,
+
+    /// Suppress pass statistics logging to stderr
+    #[arg(short = 'q', long = "quiet")]
+    pub quiet: bool,
+
+    /// Verify numerical equivalence before vs. after optimization passes
+    #[arg(long = "verify-numerics")]
+    pub verify_numerics: bool,
+
+    /// Binary-search the pass pipeline to pinpoint pass, verifier, external, or numeric bugs
+    #[arg(long = "bisect")]
+    pub bisect: bool,
+
+    /// Optional external command predicate for `--bisect` (exit 0 = pass, non-zero = fail).
+    /// Candidate MLIR path replaces `{}`, is passed as `$1`/`${1}`, or is appended as a
+    /// trailing argument.
+    #[arg(long = "bisect-cmd", requires = "bisect")]
+    pub bisect_cmd: Option<String>,
+
+    /// Maximum allowed absolute difference when --verify-numerics or --bisect is enabled
+    #[arg(
+        long = "tolerance",
+        allow_hyphen_values = true,
+        requires = "numeric_check"
+    )]
+    pub tolerance: Option<f32>,
+
+    /// Print IR to stderr before the specified pass(es) (comma-separated or repeatable)
+    #[arg(long = "print-ir-before", value_name = "PASS", value_delimiter = ',')]
+    pub print_ir_before: Vec<String>,
+
+    /// Print IR to stderr before every executed pass
+    #[arg(long = "print-ir-before-all")]
+    pub print_ir_before_all: bool,
+
+    /// Print IR to stderr after the specified pass(es) (comma-separated or repeatable)
+    #[arg(long = "print-ir-after", value_name = "PASS", value_delimiter = ',')]
+    pub print_ir_after: Vec<String>,
+
+    /// Print IR to stderr after every executed pass
+    #[arg(long = "print-ir-after-all")]
+    pub print_ir_after_all: bool,
+
+    /// Print IR to stderr only after passes that modify the IR
+    #[arg(long = "print-ir-after-change")]
+    pub print_ir_after_change: bool,
+
+    /// Print IR to stderr (or `--print-ir-tree-dir`) when a pass or verifier fails
+    #[arg(long = "print-ir-after-failure")]
+    pub print_ir_after_failure: bool,
+
+    /// Write ordered per-pass `.mlir` IR dumps into DIR instead of streaming to stderr
+    #[arg(long = "print-ir-tree-dir", value_name = "DIR")]
+    pub print_ir_tree_dir: Option<PathBuf>,
+
+    /// Write a standalone `.mlir` crash reproducer when a pass or post-pass verifier fails
+    #[arg(long = "crash-reproducer", value_name = "PATH")]
+    pub crash_reproducer: Option<PathBuf>,
+
+    /// Snapshot IR before each pass so `--crash-reproducer` emits the failing pass only
+    #[arg(long = "local-reproducer", requires = "crash_reproducer")]
+    pub local_reproducer: bool,
+
+    /// Print the canonical expanded pass pipeline to stderr before execution
+    #[arg(long = "dump-pass-pipeline")]
+    pub dump_pass_pipeline: bool,
+
+    /// Print a per-pass execution timing table to stderr
+    #[arg(long = "pass-timing")]
+    pub pass_timing: bool,
+
+    /// Write structured per-pass PassTelemetry JSON to the specified file path
+    #[arg(long = "telemetry-json", value_name = "PATH")]
+    pub telemetry_json: Option<PathBuf>,
+
+    /// Run strict IR verification after each pass (--verify-each=false to disable)
+    #[arg(
+        long = "verify-each",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub verify_each: Option<bool>,
+
+    /// Fail before execution if any configured pass has tier `hint` or `simulation`
+    #[arg(long = "strict-rewrites")]
+    pub strict_rewrites: bool,
+
+    /// Absolute tolerance when --verify-numerics or --bisect is enabled (defaults to
+    /// --tolerance)
+    #[arg(long = "atol", allow_hyphen_values = true, requires = "numeric_check")]
+    pub atol: Option<f32>,
+
+    /// Relative tolerance when --verify-numerics or --bisect is enabled (defaults to 0.0)
+    #[arg(long = "rtol", allow_hyphen_values = true, requires = "numeric_check")]
+    pub rtol: Option<f32>,
+
+    /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
+    /// overriding synthetic inputs
+    #[arg(
+        long = "inputs",
+        requires = "numeric_check",
+        conflicts_with = "input_files"
+    )]
+    pub inputs: Option<String>,
+
+    /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
+    /// inputs
+    #[arg(
+        long = "input-file",
+        requires = "numeric_check",
+        conflicts_with = "inputs"
+    )]
+    pub input_files: Vec<PathBuf>,
+
+    /// Verify emitted diagnostics against inline `expected-*` comments
+    /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
+    #[arg(
+        long = "verify-diagnostics",
+        value_enum,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "all"
+    )]
+    pub verify_diagnostics: Option<VerifyDiagnosticsArg>,
+
+    #[command(flatten)]
+    pub split_input: SplitInputArgs,
+}
+
+/// Command-line arguments for `castforge run`.
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    /// Input MLIR file path (reads from stdin if omitted or "-")
+    pub input: Option<PathBuf>,
+
+    /// Optional pass pipeline to run and numerically verify against the unoptimized module
+    #[arg(short = 'p', long = "passes")]
+    pub passes: Option<String>,
+
+    /// Optional input `.safetensors` file to load into TensorStore before execution
+    #[arg(short = 'w', long = "weights")]
+    pub weights: Option<PathBuf>,
+
+    /// Optional target function name to evaluate (defaults to first `func.func`)
+    #[arg(long = "func")]
+    pub func: Option<String>,
+
+    /// Precompiled native `.so` artifact (with `.castforge.json` sidecar) to execute without
+    /// MLIR parsing or a host C compiler
+    #[arg(long = "artifact")]
+    pub artifact: Option<PathBuf>,
+
+    /// Optional execution target (`wgsl` for portable wgpu GPU execution; defaults to CPU
+    /// reference interpreter)
+    #[arg(short = 't', long = "target")]
+    pub target: Option<String>,
+
+    /// Target `wgpu` device selector (`auto`, `vulkan://0`, `cpu://0`, `vulkan`, `cpu`, or
+    /// adapter-name substring; falls back to `CASTFORGE_DEVICE`)
+    #[arg(long = "device", value_name = "URI")]
+    pub device: Option<String>,
+
+    /// Reject software CPU adapters (e.g., Mesa Lavapipe) instead of falling back in `auto`
+    /// mode
+    #[arg(long = "no-cpu-fallback")]
+    pub no_cpu_fallback: bool,
+
+    /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
+    /// overriding synthetic inputs
+    #[arg(long = "inputs")]
+    pub inputs: Option<String>,
+
+    /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
+    /// inputs
+    #[arg(long = "input-file")]
+    pub input_files: Vec<PathBuf>,
+
+    /// Binary-search the pass pipeline to pinpoint pass, verifier, external, or numeric bugs
+    #[arg(long = "bisect", requires = "passes")]
+    pub bisect: bool,
+
+    /// Optional external command predicate for `--bisect` (exit 0 = pass, non-zero = fail).
+    /// Candidate MLIR path replaces `{}`, is passed as `$1`/`${1}`, or is appended as a
+    /// trailing argument.
+    #[arg(long = "bisect-cmd", requires = "bisect")]
+    pub bisect_cmd: Option<String>,
+
+    /// Numerical verification tolerance when -p/--passes or --bisect is used
+    #[arg(long = "tolerance", allow_hyphen_values = true, requires = "passes")]
+    pub tolerance: Option<f32>,
+
+    /// Absolute tolerance when -p/--passes or --bisect is used (defaults to --tolerance)
+    #[arg(long = "atol", allow_hyphen_values = true, requires = "passes")]
+    pub atol: Option<f32>,
+
+    /// Relative tolerance when -p/--passes or --bisect is used (defaults to 0.0)
+    #[arg(long = "rtol", allow_hyphen_values = true, requires = "passes")]
+    pub rtol: Option<f32>,
+
+    /// Emit evaluation outputs and verification metrics as JSON
+    #[arg(long = "json")]
+    pub json: bool,
+
+    /// Record per-operator runtime latency table during interpreter execution
+    #[arg(long = "profile-ops")]
+    pub profile_ops: bool,
+
+    /// Write Perfetto / Chrome Trace Event Format JSON (automatically enables --profile-ops)
+    #[arg(long = "trace-out")]
+    pub trace_out: Option<PathBuf>,
+
+    /// Optional output file path (defaults to stdout)
+    #[arg(short = 'o', long = "output")]
+    pub output: Option<PathBuf>,
+
+    /// Unsupported on `run` (rejected up front); use `codegen -t lib --threads <N>` or
+    /// `bench --threads <N>` for multi-threaded execution
+    #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
+    pub threads: Option<usize>,
+
+    #[command(flatten)]
+    pub split_input: SplitInputArgs,
+}
+
+/// Command-line arguments for `castforge codegen`.
+#[derive(Args, Debug)]
+pub struct CodegenArgs {
+    /// Input MLIR file path (reads from stdin if omitted or "-")
+    pub input: Option<PathBuf>,
+
+    /// Codegen target: rust, c, wgsl, cuda, msl, hip, opencl, header, loop-ir, or lib
+    #[arg(short = 't', long = "target", default_value = "rust")]
+    pub target: String,
+
+    /// Optional pass pipeline to run before code generation
+    #[arg(short = 'p', long = "passes")]
+    pub passes: Option<String>,
+
+    /// Optional input `.safetensors` file to load into TensorStore before passes/codegen
+    #[arg(short = 'w', long = "weights")]
+    pub weights: Option<PathBuf>,
+
+    /// Optional output file path
+    #[arg(short = 'o', long = "output")]
+    pub output: Option<PathBuf>,
+
+    /// Optional path to emit a companion C/C++ `.h` FFI header alongside codegen
+    #[arg(long = "emit-header")]
+    pub emit_header: Option<PathBuf>,
+
+    /// Automatically search and apply the Roofline-optimal loop schedule before codegen
+    #[arg(long = "autotune")]
+    pub autotune: bool,
+
+    /// Optional JSONL tuning database path to load the best verified schedule for this module
+    #[arg(long = "tuning-records")]
+    pub tuning_records: Option<PathBuf>,
+
+    /// Optional cache/register tile size for GEMM loops (0 = untiled)
+    #[arg(long = "tile-size")]
+    pub tile_size: Option<usize>,
+
+    /// WebGPU/GPU workgroup thread count per block (1..=1024, default: 64)
+    #[arg(long = "workgroup-size", value_parser = parse_workgroup_size_arg)]
+    pub workgroup_size: Option<u32>,
+
+    /// GEMM loop permutation order: mnk, mkn (Broadcast-A), or nkm
+    #[arg(long = "loop-order")]
+    pub loop_order: Option<String>,
+
+    /// Inner-loop unroll factor (1 = disabled, 2/4/8 = unrolled with tail peeling)
+    #[arg(long = "unroll")]
+    pub unroll: Option<usize>,
+
+    /// Emit explicit SIMD vectorization pragmas/annotations (--vectorize or --vectorize=false)
+    #[arg(long = "vectorize", num_args = 0..=1, default_missing_value = "true")]
+    pub vectorize: Option<bool>,
+
+    /// Register micro-kernel Unroll-and-Jam tile size (0 = disabled, N for NxN, or MxN)
+    #[arg(long = "reg-tile")]
+    pub reg_tile: Option<String>,
+
+    /// Collapse/coalesce nested 2D loops into 1D loops
+    #[arg(long = "collapse-loops", num_args = 0..=1, default_missing_value = "true")]
+    pub collapse_loops: Option<bool>,
+
+    /// Emit multicore parallel outer-loop work-sharing (--parallel or --parallel=false)
+    #[arg(long = "parallel", num_args = 0..=1, default_missing_value = "true")]
+    pub parallel: Option<bool>,
+
+    /// Maximum intra-op OpenMP worker threads (must be >= 1; > 1 enables --parallel unless
+    /// --parallel=false)
+    #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
+    pub threads: Option<usize>,
+
+    /// Outer L2 cache tile size (0 = disabled)
+    #[arg(long = "l2-tile-size")]
+    pub l2_tile_size: Option<usize>,
+
+    /// Software pipelining / prefetch distance in iterations (0 = disabled)
+    #[arg(long = "prefetch")]
+    pub prefetch: Option<usize>,
+
+    /// Split-K reduction partitioning factor (1 = disabled)
+    #[arg(long = "split-k")]
+    pub split_k: Option<usize>,
+
+    /// Enable polyhedral wavefront loop skewing (w = m + n)
+    #[arg(long = "loop-skew", num_args = 0..=1, default_missing_value = "true")]
+    pub loop_skew: Option<bool>,
+
+    /// Enable 2-stage software-pipelined ping-pong tile double-buffering
+    #[arg(long = "double-buffer", num_args = 0..=1, default_missing_value = "true")]
+    pub double_buffer: Option<bool>,
+
+    /// Hardware SIMD ISA: scalar, avx2, avx512, neon, sve, rvv, or wasm
+    #[arg(long = "simd-isa")]
+    pub simd_isa: Option<String>,
+
+    /// Optional hardware architecture profile (e.g. x86_64-avx2, apple-m-series, cuda-sm80)
+    #[arg(long = "arch")]
+    pub arch: Option<String>,
+
+    /// Target triple for `-t lib` cross-compilation (e.g. aarch64-linux-gnu)
+    #[arg(long = "target-triple")]
+    pub target_triple: Option<String>,
+
+    /// Target CPU model for `-t lib` compilation (e.g. skylake, cortex-a76)
+    #[arg(long = "target-cpu")]
+    pub target_cpu: Option<String>,
+
+    /// Comma-separated target features for `-t lib` (e.g. +avx2,+fma,-avx512f)
+    #[arg(long = "target-features")]
+    pub target_features: Option<String>,
+
+    /// C compiler executable override for `-t lib` (default: cc)
+    #[arg(long = "cc")]
+    pub cc: Option<String>,
+
+    /// Archiver executable override for `-t lib --emit-format static` (default: ar)
+    #[arg(long = "ar")]
+    pub ar: Option<String>,
+
+    /// Native binary format for `-t lib`: shared, object, or static (default: shared)
+    #[arg(long = "emit-format")]
+    pub emit_format: Option<String>,
+
+    /// Skip emitting `<output>.castforge.json` runtime metadata sidecar for `-t lib`
+    #[arg(long = "no-sidecar")]
+    pub no_sidecar: bool,
+
+    /// Fail before execution if any configured pass has tier `hint` or `simulation`
+    #[arg(long = "strict-rewrites")]
+    pub strict_rewrites: bool,
+}
+
+/// Command-line arguments for `castforge bench`.
+#[derive(Args, Debug)]
+pub struct BenchArgs {
+    /// Input MLIR file path (reads from stdin if omitted or "-")
+    pub input: Option<PathBuf>,
+
+    /// Native JIT target to benchmark: rust, c, or wgsl (defaults to rust in JIT mode)
+    #[arg(short = 't', long = "target")]
+    pub target: Option<String>,
+
+    /// Optional pass pipeline to run before codegen & benchmarking
+    #[arg(short = 'p', long = "passes")]
+    pub passes: Option<String>,
+
+    /// Optional input `.safetensors` file to load into TensorStore
+    #[arg(short = 'w', long = "weights")]
+    pub weights: Option<PathBuf>,
+
+    /// Optional target function name to benchmark (defaults to first `func.func`)
+    #[arg(long = "func")]
+    pub func: Option<String>,
+
+    /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
+    /// overriding synthetic inputs
+    #[arg(long = "inputs")]
+    pub inputs: Option<String>,
+
+    /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
+    /// inputs
+    #[arg(long = "input-file")]
+    pub input_files: Vec<PathBuf>,
+
+    /// Optional hardware architecture profile (e.g. x86_64-avx2, aarch64-neon)
+    #[arg(long = "arch")]
+    pub arch: Option<String>,
+
+    /// Maximum intra-op OpenMP worker threads for native JIT benchmarking (must be >= 1)
+    #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
+    pub threads: Option<usize>,
+
+    /// Automatically search and apply the Roofline-optimal loop schedule before benchmarking
+    #[arg(long = "autotune")]
+    pub autotune: bool,
+
+    /// Optional JSONL tuning database path to load the best verified schedule before
+    /// benchmarking
+    #[arg(long = "tuning-records")]
+    pub tuning_records: Option<PathBuf>,
+
+    /// Number of warmup iterations before timing
+    #[arg(long = "warmup", default_value_t = 3)]
+    pub warmup: usize,
+
+    /// Minimum (or fixed, when --min-time is omitted) timed benchmark iterations (must be >= 1)
+    #[arg(
+        long = "iters",
+        default_value_t = 20,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
+    pub iters: usize,
+
+    /// Minimum wall-clock duration in seconds for each timed repetition
+    #[arg(long = "min-time", allow_hyphen_values = true)]
+    pub min_time: Option<f64>,
+
+    /// Number of independent benchmark repetitions (must be >= 1)
+    #[arg(
+        long = "repetitions",
+        default_value_t = 1,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
+    pub repetitions: usize,
+
+    /// Skip reference IR interpreter evaluation and numerical verification
+    #[arg(long = "skip-verify")]
+    pub skip_verify: bool,
+
+    /// Numerical verification tolerance (defaults to 1e-3)
+    #[arg(long = "tolerance", default_value_t = 1e-3, allow_hyphen_values = true)]
+    pub tolerance: f32,
+
+    /// Absolute numerical verification tolerance (defaults to --tolerance)
+    #[arg(long = "atol", allow_hyphen_values = true)]
+    pub atol: Option<f32>,
+
+    /// Relative numerical verification tolerance (defaults to 0.0)
+    #[arg(long = "rtol", allow_hyphen_values = true)]
+    pub rtol: Option<f32>,
+
+    /// Emit benchmark report as JSON
+    #[arg(long = "json")]
+    pub json: bool,
+
+    /// Emit benchmark report as CSV
+    #[arg(long = "csv")]
+    pub csv: bool,
+
+    /// Instrument generated code to collect per-operator runtime latency table
+    #[arg(long = "profile-ops")]
+    pub profile_ops: bool,
+
+    /// Write Perfetto / Chrome Trace Event Format JSON (automatically enables --profile-ops)
+    #[arg(long = "trace-out")]
+    pub trace_out: Option<PathBuf>,
+
+    /// Optional output file path (defaults to stdout)
+    #[arg(short = 'o', long = "output")]
+    pub output: Option<PathBuf>,
+
+    /// Persistent disk cache directory for compiled benchmark binaries (overrides
+    /// `CASTFORGE_CACHE_DIR`)
+    #[arg(long = "cache-dir")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Precompiled native `.so` artifact (with `.castforge.json` sidecar) to benchmark
+    /// without MLIR parsing or a host compiler
+    #[arg(long = "artifact")]
+    pub artifact: Option<PathBuf>,
+
+    /// Target `wgpu` device selector for `-t wgsl` (`auto`, `vulkan://0`, `cpu://0`, `vulkan`,
+    /// `cpu`, or adapter-name substring; falls back to `CASTFORGE_DEVICE`)
+    #[arg(long = "device", value_name = "URI")]
+    pub device: Option<String>,
+
+    /// Reject software CPU adapters (e.g., Mesa Lavapipe) when benchmarking `-t wgsl`
+    #[arg(long = "no-cpu-fallback")]
+    pub no_cpu_fallback: bool,
+}
+
+/// Command-line arguments for `castforge autotune`.
+#[derive(Args, Debug)]
+pub struct AutotuneArgs {
+    /// Input MLIR file path (reads from stdin if omitted or "-")
+    pub input: Option<PathBuf>,
+
+    /// Optional pass pipeline to run before schedule auto-tuning
+    #[arg(short = 'p', long = "passes")]
+    pub passes: Option<String>,
+
+    /// Optional input `.safetensors` file to load into TensorStore before passes
+    #[arg(short = 'w', long = "weights")]
+    pub weights: Option<PathBuf>,
+
+    /// Peak hardware compute throughput in GFLOP/s (default: 1000.0 or --arch preset)
+    #[arg(long = "peak-gflops", allow_hyphen_values = true)]
+    pub peak_gflops: Option<f64>,
+
+    /// Peak hardware memory bandwidth in GB/s (default: 100.0 or --arch preset)
+    #[arg(long = "peak-bw-gbps", allow_hyphen_values = true)]
+    pub peak_bw_gbps: Option<f64>,
+
+    /// Number of top-ranked schedule candidates to display
+    #[arg(long = "top-k", default_value_t = 5)]
+    pub top_k: usize,
+
+    /// Compile and empirically benchmark top schedules via native JIT
+    #[arg(long = "bench-jit")]
+    pub bench_jit: bool,
+
+    /// Native JIT target for --bench-jit: rust, c, or wgsl (default: rust)
+    #[arg(short = 't', long = "target", requires = "bench_jit")]
+    pub target: Option<String>,
+
+    /// Target `wgpu` device selector for `--bench-jit -t wgsl` (`auto`, `vulkan://0`,
+    /// `cpu://0`, `vulkan`, `cpu`, or adapter-name substring; falls back to `CASTFORGE_DEVICE`)
+    #[arg(long = "device", value_name = "URI", requires = "bench_jit")]
+    pub device: Option<String>,
+
+    /// Reject software CPU adapters (e.g., Mesa Lavapipe) during `--bench-jit -t wgsl`
+    #[arg(long = "no-cpu-fallback", requires = "bench_jit")]
+    pub no_cpu_fallback: bool,
+
+    /// Optional JSONL tuning database path for caching and resuming --bench-jit measurements
+    #[arg(long = "tuning-db", requires = "bench_jit")]
+    pub tuning_db: Option<PathBuf>,
+
+    /// Reuse cached JitCompileFailed tuning database entries instead of retrying them
+    #[arg(long = "cache-compile-failures")]
+    pub cache_compile_failures: bool,
+
+    /// Fall back to the analytical Roofline winner if all --bench-jit candidates fail
+    #[arg(long = "allow-analytical-fallback", requires = "bench_jit")]
+    pub allow_analytical_fallback: bool,
+
+    /// Number of parallel worker threads for compiling uncached --bench-jit candidates (>= 1)
+    #[arg(short = 'j', long = "jobs")]
+    pub jobs: Option<usize>,
+
+    /// Comma-separated L1 cache tile sizes to search (e.g. 16,64 or 0,8,16,32)
+    #[arg(long = "tile-sizes")]
+    pub tile_sizes: Option<String>,
+
+    /// Comma-separated L2 cache tile sizes to search (e.g. 0,64,128)
+    #[arg(long = "l2-tile-sizes")]
+    pub l2_tile_sizes: Option<String>,
+
+    /// Comma-separated inner-loop unroll factors to search (each >= 1, e.g. 1,2,4)
+    #[arg(long = "unrolls")]
+    pub unrolls: Option<String>,
+
+    /// Comma-separated Split-K factors to search (each >= 1, e.g. 1,2,4)
+    #[arg(long = "split-k-values")]
+    pub split_k_values: Option<String>,
+
+    /// Override target SIMD ISA (scalar, avx2, avx512, neon, sve, rvv, wasm)
+    #[arg(long = "simd-isa")]
+    pub simd_isa: Option<String>,
+
+    /// Maximum number of top-ranked schedule candidates retained in the report (>= 1)
+    #[arg(long = "max-candidates")]
+    pub max_candidates: Option<usize>,
+
+    /// Optional hardware architecture Roofline preset (e.g. x86_64-avx512, nvidia-hopper)
+    #[arg(long = "arch")]
+    pub arch: Option<String>,
+
+    /// Emit auto-tuning report as JSON instead of an ASCII table
+    #[arg(long = "json")]
+    pub json: bool,
+
+    /// Optional output file path for the schedule-stamped MLIR module (always MLIR, even
+    /// with --json; use --report-out to write the ASCII or JSON report to a file)
+    #[arg(short = 'o', long = "output")]
+    pub output: Option<PathBuf>,
+
+    /// Optional output file path for the ASCII table or JSON report (defaults to stdout)
+    #[arg(long = "report-out")]
+    pub report_out: Option<PathBuf>,
+}
+
+/// Command-line arguments for `castforge export`.
+#[derive(Args, Debug)]
+pub struct ExportArgs {
+    /// Input MLIR file path (reads from stdin if omitted or "-")
+    pub input: Option<PathBuf>,
+
+    /// Output model file path (.mlirbc, .onnx, .onnx.json, .gguf, or .safetensors)
+    #[arg(short = 'o', long = "output")]
+    pub output: PathBuf,
+
+    /// Export format: mlirbc, onnx, onnx-json, gguf, or safetensors (auto-detected from -o)
+    #[arg(short = 'f', long = "format")]
+    pub format: Option<String>,
+
+    /// Optional pass pipeline to run before exporting
+    #[arg(short = 'p', long = "passes")]
+    pub passes: Option<String>,
+
+    /// Optional input `.safetensors` file to load into TensorStore before passes/export
+    #[arg(short = 'w', long = "weights")]
+    pub weights: Option<PathBuf>,
+
+    /// Optional output `.safetensors` file to save TensorStore weights
+    #[arg(long = "save-weights")]
+    pub save_weights: Option<PathBuf>,
+
+    /// Target MLIR bytecode format version (0..=6, default: 6; applies to `mlirbc` export)
+    #[arg(long = "bytecode-version", value_parser = parse_bytecode_version_arg)]
+    pub bytecode_version: Option<u64>,
+
+    #[command(flatten)]
+    pub resources: ResourceEmitArgs,
+
+    /// ONNX external-data sidecar mode: auto, always, or never
+    /// (bare `--external-data` selects `always`)
+    #[arg(
+        long = "external-data",
+        value_enum,
+        default_value_t = OnnxExternalDataArg::Auto,
+        num_args = 0..=1,
+        default_missing_value = "always"
+    )]
+    pub external_data: OnnxExternalDataArg,
+
+    /// Minimum tensor byte size eligible to spill into the ONNX external-data sidecar
+    #[arg(
+        long = "external-data-threshold",
+        default_value_t = DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD
+    )]
+    pub external_data_threshold: u64,
+
+    /// Relative path inside the output directory for the ONNX external-data sidecar file
+    /// (defaults to `<output_filename>.data`)
+    #[arg(long = "external-data-location")]
+    pub external_data_location: Option<String>,
+
+    /// Target GGML quantization/encoding for float tensors when exporting to GGUF
+    #[arg(long = "gguf-quant", value_enum)]
+    pub gguf_quant: Option<GgufQuantArg>,
+
+    /// Target GGML type for GGUF export (f32, f16, bf16, q4_0, q8_0, q4_k, q5_k, q6_k, q8_k)
+    #[arg(long = "gguf-type")]
+    pub gguf_type: Option<String>,
+
+    /// Force uniform GGUF quantization without 1D or unaligned-row fallback rules
+    #[arg(long = "gguf-pure")]
+    pub gguf_pure: bool,
+
+    /// Keep the output/head tensor (`output.weight` / `lm_head.weight`) unquantized in GGUF
+    #[arg(long = "gguf-leave-output-tensor")]
+    pub gguf_leave_output_tensor: bool,
+
+    /// Explicit GGML type override for the output/head tensor when exporting to GGUF
+    #[arg(long = "gguf-output-tensor-type")]
+    pub gguf_output_tensor_type: Option<String>,
+}
+
+/// Command-line arguments for `castforge diff`.
+#[derive(Args, Debug)]
+pub struct DiffArgs {
+    /// First (baseline) model or MLIR file path (reads from stdin if omitted or "-")
+    pub input: Option<PathBuf>,
+
+    /// Optional second model or MLIR file path to compare against `input`
+    pub second: Option<PathBuf>,
+
+    /// Optional pass pipeline to run on `input` when `second` is omitted
+    #[arg(short = 'p', long = "passes", conflicts_with = "second")]
+    pub passes: Option<String>,
+
+    /// Optional input `.safetensors` file to load into TensorStore for `input` (and `second`
+    /// unless `--weights-second` is provided)
+    #[arg(short = 'w', long = "weights")]
+    pub weights: Option<PathBuf>,
+
+    /// Optional input `.safetensors` file to load into TensorStore for `second`
+    #[arg(long = "weights-second", requires = "second")]
+    pub weights_second: Option<PathBuf>,
+
+    /// Evaluate both modules on shared inputs and compare outputs numerically
+    #[arg(long = "numeric")]
+    pub numeric: bool,
+
+    /// Optional target function name to evaluate in `--numeric` mode (defaults to first
+    /// `func.func`)
+    #[arg(long = "func", requires = "numeric")]
+    pub func: Option<String>,
+
+    /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
+    /// overriding synthetic inputs
+    #[arg(long = "inputs", requires = "numeric", conflicts_with = "input_files")]
+    pub inputs: Option<String>,
+
+    /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
+    /// inputs
+    #[arg(long = "input-file", requires = "numeric", conflicts_with = "inputs")]
+    pub input_files: Vec<PathBuf>,
+
+    /// Absolute tolerance for `--numeric` comparison (defaults to 1e-4)
+    #[arg(long = "atol", allow_hyphen_values = true, requires = "numeric")]
+    pub atol: Option<f32>,
+
+    /// Relative tolerance for `--numeric` comparison (defaults to 0.0)
+    #[arg(long = "rtol", allow_hyphen_values = true, requires = "numeric")]
+    pub rtol: Option<f32>,
+
+    /// Minimum cosine similarity threshold for `--numeric` comparison (in [-1.0, 1.0])
+    #[arg(long = "min-cosine", allow_hyphen_values = true, requires = "numeric")]
+    pub min_cosine: Option<f64>,
+
+    /// Maximum RMSE threshold for `--numeric` comparison (>= 0.0)
+    #[arg(long = "max-rmse", allow_hyphen_values = true, requires = "numeric")]
+    pub max_rmse: Option<f64>,
+
+    /// Emit numeric diff metrics as JSON (requires `--numeric`)
+    #[arg(long = "json", requires = "numeric")]
+    pub json: bool,
+
+    /// Optional output file path (defaults to stdout)
+    #[arg(short = 'o', long = "output")]
+    pub output: Option<PathBuf>,
+}
+
+/// Command-line arguments for `castforge reduce`.
+#[derive(Args, Debug)]
+pub struct ReduceArgs {
+    /// Input MLIR file path (reads from stdin if omitted or "-")
+    pub input: Option<PathBuf>,
+
+    /// External interestingness command (exit 0 = reproduces failure, non-zero = does not).
+    /// Candidate MLIR path replaces `{}`, is passed as `$1`/`${1}`, or is appended as a
+    /// trailing argument; `-w/--weights` is exposed via `CASTFORGE_WEIGHTS` and `{weights}`.
+    #[arg(long = "test")]
+    pub test: String,
+
+    /// Output MLIR file path (defaults to stdout)
+    #[arg(short = 'o', long = "output")]
+    pub output: Option<PathBuf>,
+
+    /// Optional `.safetensors` weights path validated on disk and forwarded to `--test` via
+    /// `CASTFORGE_WEIGHTS` and `{weights}` (not loaded into memory during reduction)
+    #[arg(short = 'w', long = "weights")]
+    pub weights: Option<PathBuf>,
+
+    /// Per-invocation timeout in seconds for `--test` (must be >= 1)
+    #[arg(
+        long = "timeout",
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub timeout: u64,
+
+    /// Maximum number of candidate evaluations during reduction
+    #[arg(long = "max-steps", default_value_t = 500)]
+    pub max_steps: usize,
+
+    /// Verify StableHLO shape & type inference rules on every candidate
+    #[arg(long = "verify-shapes")]
+    pub verify_shapes: bool,
+
+    #[command(flatten)]
+    pub resources: ResourceEmitArgs,
+
+    #[command(flatten)]
+    pub bytecode: BytecodeEmitArgs,
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     /// Run a configurable pipeline of IR transformation passes (via -p or --config)
@@ -260,268 +1075,10 @@ pub enum Commands {
             .args(["verify_numerics", "bisect"])
             .multiple(true)
     ))]
-    Opt {
-        /// Input MLIR file path (reads from stdin if omitted or "-")
-        input: Option<PathBuf>,
-
-        /// Comma- or pipe-separated pass pipeline (e.g. "fold-views | cse | dce")
-        #[arg(short = 'p', long = "passes", conflicts_with = "config")]
-        passes: Option<String>,
-
-        /// Path to TOML pipeline configuration file
-        #[arg(short = 'c', long = "config", conflicts_with = "passes")]
-        config: Option<PathBuf>,
-
-        /// Output MLIR file path (defaults to stdout)
-        #[arg(short = 'o', long = "output")]
-        output: Option<PathBuf>,
-
-        /// Optional input `.safetensors` file to load into TensorStore before passes
-        #[arg(short = 'w', long = "weights")]
-        weights: Option<PathBuf>,
-
-        /// Optional output `.safetensors` file to save TensorStore weights after passes
-        #[arg(long = "save-weights")]
-        save_weights: Option<PathBuf>,
-
-        #[command(flatten)]
-        mlir_print: MlirPrintArgs,
-
-        /// Verify StableHLO shape & type inference rules after passes
-        #[arg(long = "verify-shapes")]
-        verify_shapes: bool,
-
-        /// Print pass execution statistics to stderr (--stats=false or -q to suppress)
-        #[arg(
-            long,
-            default_value_t = true,
-            num_args = 0..=1,
-            default_missing_value = "true",
-            action = ArgAction::Set
-        )]
-        stats: bool,
-
-        /// Suppress pass statistics logging to stderr
-        #[arg(short = 'q', long = "quiet")]
-        quiet: bool,
-
-        /// Verify numerical equivalence before vs. after optimization passes
-        #[arg(long = "verify-numerics")]
-        verify_numerics: bool,
-
-        /// Binary-search the pass pipeline to pinpoint pass, verifier, external, or numeric bugs
-        #[arg(long = "bisect")]
-        bisect: bool,
-
-        /// Optional external command predicate for `--bisect` (exit 0 = pass, non-zero = fail).
-        /// Candidate MLIR path replaces `{}`, is passed as `$1`/`${1}`, or is appended as a
-        /// trailing argument.
-        #[arg(long = "bisect-cmd", requires = "bisect")]
-        bisect_cmd: Option<String>,
-
-        /// Maximum allowed absolute difference when --verify-numerics or --bisect is enabled
-        #[arg(
-            long = "tolerance",
-            allow_hyphen_values = true,
-            requires = "numeric_check"
-        )]
-        tolerance: Option<f32>,
-
-        /// Print IR to stderr before the specified pass(es) (comma-separated or repeatable)
-        #[arg(long = "print-ir-before", value_name = "PASS", value_delimiter = ',')]
-        print_ir_before: Vec<String>,
-
-        /// Print IR to stderr before every executed pass
-        #[arg(long = "print-ir-before-all")]
-        print_ir_before_all: bool,
-
-        /// Print IR to stderr after the specified pass(es) (comma-separated or repeatable)
-        #[arg(long = "print-ir-after", value_name = "PASS", value_delimiter = ',')]
-        print_ir_after: Vec<String>,
-
-        /// Print IR to stderr after every executed pass
-        #[arg(long = "print-ir-after-all")]
-        print_ir_after_all: bool,
-
-        /// Print IR to stderr only after passes that modify the IR
-        #[arg(long = "print-ir-after-change")]
-        print_ir_after_change: bool,
-
-        /// Print IR to stderr (or `--print-ir-tree-dir`) when a pass or verifier fails
-        #[arg(long = "print-ir-after-failure")]
-        print_ir_after_failure: bool,
-
-        /// Write ordered per-pass `.mlir` IR dumps into DIR instead of streaming to stderr
-        #[arg(long = "print-ir-tree-dir", value_name = "DIR")]
-        print_ir_tree_dir: Option<PathBuf>,
-
-        /// Write a standalone `.mlir` crash reproducer when a pass or post-pass verifier fails
-        #[arg(long = "crash-reproducer", value_name = "PATH")]
-        crash_reproducer: Option<PathBuf>,
-
-        /// Snapshot IR before each pass so `--crash-reproducer` emits the failing pass only
-        #[arg(long = "local-reproducer", requires = "crash_reproducer")]
-        local_reproducer: bool,
-
-        /// Print the canonical expanded pass pipeline to stderr before execution
-        #[arg(long = "dump-pass-pipeline")]
-        dump_pass_pipeline: bool,
-
-        /// Print a per-pass execution timing table to stderr
-        #[arg(long = "pass-timing")]
-        pass_timing: bool,
-
-        /// Write structured per-pass PassTelemetry JSON to the specified file path
-        #[arg(long = "telemetry-json", value_name = "PATH")]
-        telemetry_json: Option<PathBuf>,
-
-        /// Run strict IR verification after each pass (--verify-each=false to disable)
-        #[arg(
-            long = "verify-each",
-            num_args = 0..=1,
-            default_missing_value = "true"
-        )]
-        verify_each: Option<bool>,
-
-        /// Fail before execution if any configured pass has tier `hint` or `simulation`
-        #[arg(long = "strict-rewrites")]
-        strict_rewrites: bool,
-
-        /// Absolute tolerance when --verify-numerics or --bisect is enabled (defaults to
-        /// --tolerance)
-        #[arg(long = "atol", allow_hyphen_values = true, requires = "numeric_check")]
-        atol: Option<f32>,
-
-        /// Relative tolerance when --verify-numerics or --bisect is enabled (defaults to 0.0)
-        #[arg(long = "rtol", allow_hyphen_values = true, requires = "numeric_check")]
-        rtol: Option<f32>,
-
-        /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
-        /// overriding synthetic inputs
-        #[arg(
-            long = "inputs",
-            requires = "numeric_check",
-            conflicts_with = "input_files"
-        )]
-        inputs: Option<String>,
-
-        /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
-        /// inputs
-        #[arg(
-            long = "input-file",
-            requires = "numeric_check",
-            conflicts_with = "inputs"
-        )]
-        input_files: Vec<PathBuf>,
-
-        /// Verify emitted diagnostics against inline `expected-*` comments
-        /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
-        #[arg(
-            long = "verify-diagnostics",
-            value_enum,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "all"
-        )]
-        verify_diagnostics: Option<VerifyDiagnosticsArg>,
-
-        #[command(flatten)]
-        split_input: SplitInputArgs,
-    },
+    Opt(Box<OptArgs>),
 
     /// Execute an MLIR module directly in the reference interpreter and verify/print outputs
-    Run {
-        /// Input MLIR file path (reads from stdin if omitted or "-")
-        input: Option<PathBuf>,
-
-        /// Optional pass pipeline to run and numerically verify against the unoptimized module
-        #[arg(short = 'p', long = "passes")]
-        passes: Option<String>,
-
-        /// Optional input `.safetensors` file to load into TensorStore before execution
-        #[arg(short = 'w', long = "weights")]
-        weights: Option<PathBuf>,
-
-        /// Optional target function name to evaluate (defaults to first `func.func`)
-        #[arg(long = "func")]
-        func: Option<String>,
-
-        /// Precompiled native `.so` artifact (with `.castforge.json` sidecar) to execute without
-        /// MLIR parsing or a host C compiler
-        #[arg(long = "artifact")]
-        artifact: Option<PathBuf>,
-
-        /// Optional execution target (`wgsl` for portable wgpu GPU execution; defaults to CPU
-        /// reference interpreter)
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// Target `wgpu` device selector (`auto`, `vulkan://0`, `cpu://0`, `vulkan`, `cpu`, or
-        /// adapter-name substring; falls back to `CASTFORGE_DEVICE`)
-        #[arg(long = "device", value_name = "URI")]
-        device: Option<String>,
-
-        /// Reject software CPU adapters (e.g., Mesa Lavapipe) instead of falling back in `auto`
-        /// mode
-        #[arg(long = "no-cpu-fallback")]
-        no_cpu_fallback: bool,
-
-        /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
-        /// overriding synthetic inputs
-        #[arg(long = "inputs")]
-        inputs: Option<String>,
-
-        /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
-        /// inputs
-        #[arg(long = "input-file")]
-        input_files: Vec<PathBuf>,
-
-        /// Binary-search the pass pipeline to pinpoint pass, verifier, external, or numeric bugs
-        #[arg(long = "bisect", requires = "passes")]
-        bisect: bool,
-
-        /// Optional external command predicate for `--bisect` (exit 0 = pass, non-zero = fail).
-        /// Candidate MLIR path replaces `{}`, is passed as `$1`/`${1}`, or is appended as a
-        /// trailing argument.
-        #[arg(long = "bisect-cmd", requires = "bisect")]
-        bisect_cmd: Option<String>,
-
-        /// Numerical verification tolerance when -p/--passes or --bisect is used
-        #[arg(long = "tolerance", allow_hyphen_values = true, requires = "passes")]
-        tolerance: Option<f32>,
-
-        /// Absolute tolerance when -p/--passes or --bisect is used (defaults to --tolerance)
-        #[arg(long = "atol", allow_hyphen_values = true, requires = "passes")]
-        atol: Option<f32>,
-
-        /// Relative tolerance when -p/--passes or --bisect is used (defaults to 0.0)
-        #[arg(long = "rtol", allow_hyphen_values = true, requires = "passes")]
-        rtol: Option<f32>,
-
-        /// Emit evaluation outputs and verification metrics as JSON
-        #[arg(long = "json")]
-        json: bool,
-
-        /// Record per-operator runtime latency table during interpreter execution
-        #[arg(long = "profile-ops")]
-        profile_ops: bool,
-
-        /// Write Perfetto / Chrome Trace Event Format JSON (automatically enables --profile-ops)
-        #[arg(long = "trace-out")]
-        trace_out: Option<PathBuf>,
-
-        /// Optional output file path (defaults to stdout)
-        #[arg(short = 'o', long = "output")]
-        output: Option<PathBuf>,
-
-        /// Unsupported on `run` (rejected up front); use `codegen -t lib --threads <N>` or
-        /// `bench --threads <N>` for multi-threaded execution
-        #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
-        threads: Option<usize>,
-
-        #[command(flatten)]
-        split_input: SplitInputArgs,
-    },
+    Run(Box<RunArgs>),
 
     /// Parse and round-trip an MLIR file (pretty or --generic form)
     Parse {
@@ -577,263 +1134,10 @@ pub enum Commands {
     },
 
     /// Generate executable source code (rust, c, wgsl, cuda, msl, hip, opencl, header, loop-ir)
-    Codegen {
-        /// Input MLIR file path (reads from stdin if omitted or "-")
-        input: Option<PathBuf>,
-
-        /// Codegen target: rust, c, wgsl, cuda, msl, hip, opencl, header, loop-ir, or lib
-        #[arg(short = 't', long = "target", default_value = "rust")]
-        target: String,
-
-        /// Optional pass pipeline to run before code generation
-        #[arg(short = 'p', long = "passes")]
-        passes: Option<String>,
-
-        /// Optional input `.safetensors` file to load into TensorStore before passes/codegen
-        #[arg(short = 'w', long = "weights")]
-        weights: Option<PathBuf>,
-
-        /// Optional output file path
-        #[arg(short = 'o', long = "output")]
-        output: Option<PathBuf>,
-
-        /// Optional path to emit a companion C/C++ `.h` FFI header alongside codegen
-        #[arg(long = "emit-header")]
-        emit_header: Option<PathBuf>,
-
-        /// Automatically search and apply the Roofline-optimal loop schedule before codegen
-        #[arg(long = "autotune")]
-        autotune: bool,
-
-        /// Optional JSONL tuning database path to load the best verified schedule for this module
-        #[arg(long = "tuning-records")]
-        tuning_records: Option<PathBuf>,
-
-        /// Optional cache/register tile size for GEMM loops (0 = untiled)
-        #[arg(long = "tile-size")]
-        tile_size: Option<usize>,
-
-        /// WebGPU/GPU workgroup thread count per block (1..=1024, default: 64)
-        #[arg(long = "workgroup-size", value_parser = parse_workgroup_size_arg)]
-        workgroup_size: Option<u32>,
-
-        /// GEMM loop permutation order: mnk, mkn (Broadcast-A), or nkm
-        #[arg(long = "loop-order")]
-        loop_order: Option<String>,
-
-        /// Inner-loop unroll factor (1 = disabled, 2/4/8 = unrolled with tail peeling)
-        #[arg(long = "unroll")]
-        unroll: Option<usize>,
-
-        /// Emit explicit SIMD vectorization pragmas/annotations (--vectorize or --vectorize=false)
-        #[arg(long = "vectorize", num_args = 0..=1, default_missing_value = "true")]
-        vectorize: Option<bool>,
-
-        /// Register micro-kernel Unroll-and-Jam tile size (0 = disabled, N for NxN, or MxN)
-        #[arg(long = "reg-tile")]
-        reg_tile: Option<String>,
-
-        /// Collapse/coalesce nested 2D loops into 1D loops
-        #[arg(long = "collapse-loops", num_args = 0..=1, default_missing_value = "true")]
-        collapse_loops: Option<bool>,
-
-        /// Emit multicore parallel outer-loop work-sharing (--parallel or --parallel=false)
-        #[arg(long = "parallel", num_args = 0..=1, default_missing_value = "true")]
-        parallel: Option<bool>,
-
-        /// Maximum intra-op OpenMP worker threads (must be >= 1; > 1 enables --parallel unless
-        /// --parallel=false)
-        #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
-        threads: Option<usize>,
-
-        /// Outer L2 cache tile size (0 = disabled)
-        #[arg(long = "l2-tile-size")]
-        l2_tile_size: Option<usize>,
-
-        /// Software pipelining / prefetch distance in iterations (0 = disabled)
-        #[arg(long = "prefetch")]
-        prefetch: Option<usize>,
-
-        /// Split-K reduction partitioning factor (1 = disabled)
-        #[arg(long = "split-k")]
-        split_k: Option<usize>,
-
-        /// Enable polyhedral wavefront loop skewing (w = m + n)
-        #[arg(long = "loop-skew", num_args = 0..=1, default_missing_value = "true")]
-        loop_skew: Option<bool>,
-
-        /// Enable 2-stage software-pipelined ping-pong tile double-buffering
-        #[arg(long = "double-buffer", num_args = 0..=1, default_missing_value = "true")]
-        double_buffer: Option<bool>,
-
-        /// Hardware SIMD ISA: scalar, avx2, avx512, neon, sve, rvv, or wasm
-        #[arg(long = "simd-isa")]
-        simd_isa: Option<String>,
-
-        /// Optional hardware architecture profile (e.g. x86_64-avx2, apple-m-series, cuda-sm80)
-        #[arg(long = "arch")]
-        arch: Option<String>,
-
-        /// Target triple for `-t lib` cross-compilation (e.g. aarch64-linux-gnu)
-        #[arg(long = "target-triple")]
-        target_triple: Option<String>,
-
-        /// Target CPU model for `-t lib` compilation (e.g. skylake, cortex-a76)
-        #[arg(long = "target-cpu")]
-        target_cpu: Option<String>,
-
-        /// Comma-separated target features for `-t lib` (e.g. +avx2,+fma,-avx512f)
-        #[arg(long = "target-features")]
-        target_features: Option<String>,
-
-        /// C compiler executable override for `-t lib` (default: cc)
-        #[arg(long = "cc")]
-        cc: Option<String>,
-
-        /// Archiver executable override for `-t lib --emit-format static` (default: ar)
-        #[arg(long = "ar")]
-        ar: Option<String>,
-
-        /// Native binary format for `-t lib`: shared, object, or static (default: shared)
-        #[arg(long = "emit-format")]
-        emit_format: Option<String>,
-
-        /// Skip emitting `<output>.castforge.json` runtime metadata sidecar for `-t lib`
-        #[arg(long = "no-sidecar")]
-        no_sidecar: bool,
-
-        /// Fail before execution if any configured pass has tier `hint` or `simulation`
-        #[arg(long = "strict-rewrites")]
-        strict_rewrites: bool,
-    },
+    Codegen(Box<CodegenArgs>),
 
     /// Compile and benchmark generated Rust/C99 code natively on the host CPU with numeric check
-    Bench {
-        /// Input MLIR file path (reads from stdin if omitted or "-")
-        input: Option<PathBuf>,
-
-        /// Native JIT target to benchmark: rust, c, or wgsl (defaults to rust in JIT mode)
-        #[arg(short = 't', long = "target")]
-        target: Option<String>,
-
-        /// Optional pass pipeline to run before codegen & benchmarking
-        #[arg(short = 'p', long = "passes")]
-        passes: Option<String>,
-
-        /// Optional input `.safetensors` file to load into TensorStore
-        #[arg(short = 'w', long = "weights")]
-        weights: Option<PathBuf>,
-
-        /// Optional target function name to benchmark (defaults to first `func.func`)
-        #[arg(long = "func")]
-        func: Option<String>,
-
-        /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
-        /// overriding synthetic inputs
-        #[arg(long = "inputs")]
-        inputs: Option<String>,
-
-        /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
-        /// inputs
-        #[arg(long = "input-file")]
-        input_files: Vec<PathBuf>,
-
-        /// Optional hardware architecture profile (e.g. x86_64-avx2, aarch64-neon)
-        #[arg(long = "arch")]
-        arch: Option<String>,
-
-        /// Maximum intra-op OpenMP worker threads for native JIT benchmarking (must be >= 1)
-        #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
-        threads: Option<usize>,
-
-        /// Automatically search and apply the Roofline-optimal loop schedule before benchmarking
-        #[arg(long = "autotune")]
-        autotune: bool,
-
-        /// Optional JSONL tuning database path to load the best verified schedule before
-        /// benchmarking
-        #[arg(long = "tuning-records")]
-        tuning_records: Option<PathBuf>,
-
-        /// Number of warmup iterations before timing
-        #[arg(long = "warmup", default_value_t = 3)]
-        warmup: usize,
-
-        /// Minimum (or fixed, when --min-time is omitted) timed benchmark iterations (must be >= 1)
-        #[arg(
-            long = "iters",
-            default_value_t = 20,
-            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
-        )]
-        iters: usize,
-
-        /// Minimum wall-clock duration in seconds for each timed repetition
-        #[arg(long = "min-time", allow_hyphen_values = true)]
-        min_time: Option<f64>,
-
-        /// Number of independent benchmark repetitions (must be >= 1)
-        #[arg(
-            long = "repetitions",
-            default_value_t = 1,
-            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
-        )]
-        repetitions: usize,
-
-        /// Skip reference IR interpreter evaluation and numerical verification
-        #[arg(long = "skip-verify")]
-        skip_verify: bool,
-
-        /// Numerical verification tolerance (defaults to 1e-3)
-        #[arg(long = "tolerance", default_value_t = 1e-3, allow_hyphen_values = true)]
-        tolerance: f32,
-
-        /// Absolute numerical verification tolerance (defaults to --tolerance)
-        #[arg(long = "atol", allow_hyphen_values = true)]
-        atol: Option<f32>,
-
-        /// Relative numerical verification tolerance (defaults to 0.0)
-        #[arg(long = "rtol", allow_hyphen_values = true)]
-        rtol: Option<f32>,
-
-        /// Emit benchmark report as JSON
-        #[arg(long = "json")]
-        json: bool,
-
-        /// Emit benchmark report as CSV
-        #[arg(long = "csv")]
-        csv: bool,
-
-        /// Instrument generated code to collect per-operator runtime latency table
-        #[arg(long = "profile-ops")]
-        profile_ops: bool,
-
-        /// Write Perfetto / Chrome Trace Event Format JSON (automatically enables --profile-ops)
-        #[arg(long = "trace-out")]
-        trace_out: Option<PathBuf>,
-
-        /// Optional output file path (defaults to stdout)
-        #[arg(short = 'o', long = "output")]
-        output: Option<PathBuf>,
-
-        /// Persistent disk cache directory for compiled benchmark binaries (overrides
-        /// `CASTFORGE_CACHE_DIR`)
-        #[arg(long = "cache-dir")]
-        cache_dir: Option<PathBuf>,
-
-        /// Precompiled native `.so` artifact (with `.castforge.json` sidecar) to benchmark
-        /// without MLIR parsing or a host compiler
-        #[arg(long = "artifact")]
-        artifact: Option<PathBuf>,
-
-        /// Target `wgpu` device selector for `-t wgsl` (`auto`, `vulkan://0`, `cpu://0`, `vulkan`,
-        /// `cpu`, or adapter-name substring; falls back to `CASTFORGE_DEVICE`)
-        #[arg(long = "device", value_name = "URI")]
-        device: Option<String>,
-
-        /// Reject software CPU adapters (e.g., Mesa Lavapipe) when benchmarking `-t wgsl`
-        #[arg(long = "no-cpu-fallback")]
-        no_cpu_fallback: bool,
-    },
+    Bench(Box<BenchArgs>),
 
     /// Analyze FLOPs, memory bandwidth traffic, arithmetic intensity, and Roofline bottlenecks
     Profile {
@@ -870,170 +1174,11 @@ pub enum Commands {
     },
 
     /// Auto-tune polyhedral/HPC loop schedules using the Roofline & cache model
-    Autotune {
-        /// Input MLIR file path (reads from stdin if omitted or "-")
-        input: Option<PathBuf>,
-
-        /// Optional pass pipeline to run before schedule auto-tuning
-        #[arg(short = 'p', long = "passes")]
-        passes: Option<String>,
-
-        /// Optional input `.safetensors` file to load into TensorStore before passes
-        #[arg(short = 'w', long = "weights")]
-        weights: Option<PathBuf>,
-
-        /// Peak hardware compute throughput in GFLOP/s (default: 1000.0 or --arch preset)
-        #[arg(long = "peak-gflops", allow_hyphen_values = true)]
-        peak_gflops: Option<f64>,
-
-        /// Peak hardware memory bandwidth in GB/s (default: 100.0 or --arch preset)
-        #[arg(long = "peak-bw-gbps", allow_hyphen_values = true)]
-        peak_bw_gbps: Option<f64>,
-
-        /// Number of top-ranked schedule candidates to display
-        #[arg(long = "top-k", default_value_t = 5)]
-        top_k: usize,
-
-        /// Compile and empirically benchmark top schedules via native JIT
-        #[arg(long = "bench-jit")]
-        bench_jit: bool,
-
-        /// Native JIT target for --bench-jit: rust, c, or wgsl (default: rust)
-        #[arg(short = 't', long = "target", requires = "bench_jit")]
-        target: Option<String>,
-
-        /// Target `wgpu` device selector for `--bench-jit -t wgsl` (`auto`, `vulkan://0`,
-        /// `cpu://0`, `vulkan`, `cpu`, or adapter-name substring; falls back to `CASTFORGE_DEVICE`)
-        #[arg(long = "device", value_name = "URI", requires = "bench_jit")]
-        device: Option<String>,
-
-        /// Reject software CPU adapters (e.g., Mesa Lavapipe) during `--bench-jit -t wgsl`
-        #[arg(long = "no-cpu-fallback", requires = "bench_jit")]
-        no_cpu_fallback: bool,
-
-        /// Optional JSONL tuning database path for caching and resuming --bench-jit measurements
-        #[arg(long = "tuning-db", requires = "bench_jit")]
-        tuning_db: Option<PathBuf>,
-
-        /// Reuse cached JitCompileFailed tuning database entries instead of retrying them
-        #[arg(long = "cache-compile-failures")]
-        cache_compile_failures: bool,
-
-        /// Fall back to the analytical Roofline winner if all --bench-jit candidates fail
-        #[arg(long = "allow-analytical-fallback", requires = "bench_jit")]
-        allow_analytical_fallback: bool,
-
-        /// Number of parallel worker threads for compiling uncached --bench-jit candidates (>= 1)
-        #[arg(short = 'j', long = "jobs")]
-        jobs: Option<usize>,
-
-        /// Comma-separated L1 cache tile sizes to search (e.g. 16,64 or 0,8,16,32)
-        #[arg(long = "tile-sizes")]
-        tile_sizes: Option<String>,
-
-        /// Comma-separated L2 cache tile sizes to search (e.g. 0,64,128)
-        #[arg(long = "l2-tile-sizes")]
-        l2_tile_sizes: Option<String>,
-
-        /// Comma-separated inner-loop unroll factors to search (each >= 1, e.g. 1,2,4)
-        #[arg(long = "unrolls")]
-        unrolls: Option<String>,
-
-        /// Comma-separated Split-K factors to search (each >= 1, e.g. 1,2,4)
-        #[arg(long = "split-k-values")]
-        split_k_values: Option<String>,
-
-        /// Override target SIMD ISA (scalar, avx2, avx512, neon, sve, rvv, wasm)
-        #[arg(long = "simd-isa")]
-        simd_isa: Option<String>,
-
-        /// Maximum number of top-ranked schedule candidates retained in the report (>= 1)
-        #[arg(long = "max-candidates")]
-        max_candidates: Option<usize>,
-
-        /// Optional hardware architecture Roofline preset (e.g. x86_64-avx512, nvidia-hopper)
-        #[arg(long = "arch")]
-        arch: Option<String>,
-
-        /// Emit auto-tuning report as JSON instead of an ASCII table
-        #[arg(long = "json")]
-        json: bool,
-
-        /// Optional output file path for the schedule-stamped MLIR module (always MLIR, even
-        /// with --json; use --report-out to write the ASCII or JSON report to a file)
-        #[arg(short = 'o', long = "output")]
-        output: Option<PathBuf>,
-
-        /// Optional output file path for the ASCII table or JSON report (defaults to stdout)
-        #[arg(long = "report-out")]
-        report_out: Option<PathBuf>,
-    },
+    Autotune(Box<AutotuneArgs>),
 
     /// Compute a unified MLIR diff or numeric comparison between two models or before vs. after a
     /// pass pipeline
-    Diff {
-        /// First (baseline) model or MLIR file path (reads from stdin if omitted or "-")
-        input: Option<PathBuf>,
-
-        /// Optional second model or MLIR file path to compare against `input`
-        second: Option<PathBuf>,
-
-        /// Optional pass pipeline to run on `input` when `second` is omitted
-        #[arg(short = 'p', long = "passes", conflicts_with = "second")]
-        passes: Option<String>,
-
-        /// Optional input `.safetensors` file to load into TensorStore for `input` (and `second`
-        /// unless `--weights-second` is provided)
-        #[arg(short = 'w', long = "weights")]
-        weights: Option<PathBuf>,
-
-        /// Optional input `.safetensors` file to load into TensorStore for `second`
-        #[arg(long = "weights-second", requires = "second")]
-        weights_second: Option<PathBuf>,
-
-        /// Evaluate both modules on shared inputs and compare outputs numerically
-        #[arg(long = "numeric")]
-        numeric: bool,
-
-        /// Optional target function name to evaluate in `--numeric` mode (defaults to first
-        /// `func.func`)
-        #[arg(long = "func", requires = "numeric")]
-        func: Option<String>,
-
-        /// Optional explicit input tensors (`"v1,v2;v3,v4"` or `"@a.npy;@b.safetensors"`),
-        /// overriding synthetic inputs
-        #[arg(long = "inputs", requires = "numeric", conflicts_with = "input_files")]
-        inputs: Option<String>,
-
-        /// Repeatable input tensor file path (`.npy` or `.safetensors`), overriding synthetic
-        /// inputs
-        #[arg(long = "input-file", requires = "numeric", conflicts_with = "inputs")]
-        input_files: Vec<PathBuf>,
-
-        /// Absolute tolerance for `--numeric` comparison (defaults to 1e-4)
-        #[arg(long = "atol", allow_hyphen_values = true, requires = "numeric")]
-        atol: Option<f32>,
-
-        /// Relative tolerance for `--numeric` comparison (defaults to 0.0)
-        #[arg(long = "rtol", allow_hyphen_values = true, requires = "numeric")]
-        rtol: Option<f32>,
-
-        /// Minimum cosine similarity threshold for `--numeric` comparison (in [-1.0, 1.0])
-        #[arg(long = "min-cosine", allow_hyphen_values = true, requires = "numeric")]
-        min_cosine: Option<f64>,
-
-        /// Maximum RMSE threshold for `--numeric` comparison (>= 0.0)
-        #[arg(long = "max-rmse", allow_hyphen_values = true, requires = "numeric")]
-        max_rmse: Option<f64>,
-
-        /// Emit numeric diff metrics as JSON (requires `--numeric`)
-        #[arg(long = "json", requires = "numeric")]
-        json: bool,
-
-        /// Optional output file path (defaults to stdout)
-        #[arg(short = 'o', long = "output")]
-        output: Option<PathBuf>,
-    },
+    Diff(Box<DiffArgs>),
 
     /// Inspect a model, MLIR module, or `.safetensors` weight file (functions, ops, weights, arena)
     #[command(visible_alias = "info")]
@@ -1091,80 +1236,7 @@ pub enum Commands {
     },
 
     /// Export a CastForge MLIR module to an external format (MLIRBC, ONNX, GGUF v3, SafeTensors)
-    Export {
-        /// Input MLIR file path (reads from stdin if omitted or "-")
-        input: Option<PathBuf>,
-
-        /// Output model file path (.mlirbc, .onnx, .onnx.json, .gguf, or .safetensors)
-        #[arg(short = 'o', long = "output")]
-        output: PathBuf,
-
-        /// Export format: mlirbc, onnx, onnx-json, gguf, or safetensors (auto-detected from -o)
-        #[arg(short = 'f', long = "format")]
-        format: Option<String>,
-
-        /// Optional pass pipeline to run before exporting
-        #[arg(short = 'p', long = "passes")]
-        passes: Option<String>,
-
-        /// Optional input `.safetensors` file to load into TensorStore before passes/export
-        #[arg(short = 'w', long = "weights")]
-        weights: Option<PathBuf>,
-
-        /// Optional output `.safetensors` file to save TensorStore weights
-        #[arg(long = "save-weights")]
-        save_weights: Option<PathBuf>,
-
-        /// Target MLIR bytecode format version (0..=6, default: 6; applies to `mlirbc` export)
-        #[arg(long = "bytecode-version", value_parser = parse_bytecode_version_arg)]
-        bytecode_version: Option<u64>,
-
-        #[command(flatten)]
-        resources: ResourceEmitArgs,
-
-        /// ONNX external-data sidecar mode: auto, always, or never
-        /// (bare `--external-data` selects `always`)
-        #[arg(
-            long = "external-data",
-            value_enum,
-            default_value_t = OnnxExternalDataArg::Auto,
-            num_args = 0..=1,
-            default_missing_value = "always"
-        )]
-        external_data: OnnxExternalDataArg,
-
-        /// Minimum tensor byte size eligible to spill into the ONNX external-data sidecar
-        #[arg(
-            long = "external-data-threshold",
-            default_value_t = DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD
-        )]
-        external_data_threshold: u64,
-
-        /// Relative path inside the output directory for the ONNX external-data sidecar file
-        /// (defaults to `<output_filename>.data`)
-        #[arg(long = "external-data-location")]
-        external_data_location: Option<String>,
-
-        /// Target GGML quantization/encoding for float tensors when exporting to GGUF
-        #[arg(long = "gguf-quant", value_enum)]
-        gguf_quant: Option<GgufQuantArg>,
-
-        /// Target GGML type for GGUF export (f32, f16, bf16, q4_0, q8_0, q4_k, q5_k, q6_k, q8_k)
-        #[arg(long = "gguf-type")]
-        gguf_type: Option<String>,
-
-        /// Force uniform GGUF quantization without 1D or unaligned-row fallback rules
-        #[arg(long = "gguf-pure")]
-        gguf_pure: bool,
-
-        /// Keep the output/head tensor (`output.weight` / `lm_head.weight`) unquantized in GGUF
-        #[arg(long = "gguf-leave-output-tensor")]
-        gguf_leave_output_tensor: bool,
-
-        /// Explicit GGML type override for the output/head tensor when exporting to GGUF
-        #[arg(long = "gguf-output-tensor-type")]
-        gguf_output_tensor_type: Option<String>,
-    },
+    Export(Box<ExportArgs>),
 
     /// Execute a concatenated sequence of modular A-to-B translators (Frontend -> IR -> Backend)
     #[command(visible_alias = "pipe")]
@@ -1269,47 +1341,7 @@ pub enum Commands {
     },
 
     /// Delta-reduce an MLIR module to a minimal valid reproducer using `ddmin`
-    Reduce {
-        /// Input MLIR file path (reads from stdin if omitted or "-")
-        input: Option<PathBuf>,
-
-        /// External interestingness command (exit 0 = reproduces failure, non-zero = does not).
-        /// Candidate MLIR path replaces `{}`, is passed as `$1`/`${1}`, or is appended as a
-        /// trailing argument; `-w/--weights` is exposed via `CASTFORGE_WEIGHTS` and `{weights}`.
-        #[arg(long = "test")]
-        test: String,
-
-        /// Output MLIR file path (defaults to stdout)
-        #[arg(short = 'o', long = "output")]
-        output: Option<PathBuf>,
-
-        /// Optional `.safetensors` weights path validated on disk and forwarded to `--test` via
-        /// `CASTFORGE_WEIGHTS` and `{weights}` (not loaded into memory during reduction)
-        #[arg(short = 'w', long = "weights")]
-        weights: Option<PathBuf>,
-
-        /// Per-invocation timeout in seconds for `--test` (must be >= 1)
-        #[arg(
-            long = "timeout",
-            default_value_t = 30,
-            value_parser = clap::value_parser!(u64).range(1..)
-        )]
-        timeout: u64,
-
-        /// Maximum number of candidate evaluations during reduction
-        #[arg(long = "max-steps", default_value_t = 500)]
-        max_steps: usize,
-
-        /// Verify StableHLO shape & type inference rules on every candidate
-        #[arg(long = "verify-shapes")]
-        verify_shapes: bool,
-
-        #[command(flatten)]
-        resources: ResourceEmitArgs,
-
-        #[command(flatten)]
-        bytecode: BytecodeEmitArgs,
-    },
+    Reduce(Box<ReduceArgs>),
 
     /// Probe host compilers, archivers, OpenMP, Vulkan adapters, features, and cache paths
     Doctor {
@@ -1487,7 +1519,8 @@ mod tests {
         ])
         .expect("opt with flattened MlirPrintArgs flags should parse");
         match opt_cli.command {
-            Commands::Opt { mlir_print, .. } => {
+            Commands::Opt(args) => {
+                let mlir_print = &args.mlir_print;
                 assert!(mlir_print.generic);
                 assert!(mlir_print.locations);
                 assert!(mlir_print.bytecode.emit_bytecode);
@@ -1504,11 +1537,9 @@ mod tests {
         let reduce_cli = Cli::try_parse_from(["castforge", "reduce", "--test", "true"])
             .expect("reduce with default resource and bytecode args should parse");
         match reduce_cli.command {
-            Commands::Reduce {
-                resources,
-                bytecode,
-                ..
-            } => {
+            Commands::Reduce(args) => {
+                let resources = &args.resources;
+                let bytecode = &args.bytecode;
                 assert_eq!(resources.emit_resources, EmitResourcesArg::Auto);
                 assert_eq!(
                     resources.max_inline_resource_bytes,

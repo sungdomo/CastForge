@@ -3104,7 +3104,8 @@ fn run_c99_1in_1out(
 ) -> Vec<f32> {
     let c_src = castforge::codegen::emit_c_module(module)
         .expect("emit C99")
-        .replace("void main(", "void cf_entry(");
+        .replace("void main(", "void cf_entry(")
+        .replace("    main(", "    cf_entry(");
     let dir = std::env::temp_dir().join(format!("castforge_rne_c_{}_{}", std::process::id(), tag));
     std::fs::create_dir_all(&dir).expect("mkdir c test dir");
     let c_file = dir.join("test.c");
