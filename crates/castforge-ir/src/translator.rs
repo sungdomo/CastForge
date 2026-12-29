@@ -343,7 +343,7 @@ mod tests {
              return %b : tensor<2xf32>\n  }\n}\n",
         )
         .expect("parses");
-        for (_, v) in col_mod.values.iter_mut() {
+        for (_, v) in &mut col_mod.values {
             if v.ssa_name.as_deref() == Some("b") {
                 v.ssa_name = Some("a".to_string());
             }

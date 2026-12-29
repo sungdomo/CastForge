@@ -210,8 +210,8 @@ On headless Linux without a hardware GPU, ensure the Vulkan prerequisite above i
   `.github/dependabot.yml`.
 - **Workspace & Fuzz Lints**: `redundant_imports`, `unsafe_op_in_unsafe_fn`,
   `unused_qualifications`, `clippy::as_ptr_cast_mut`, `clippy::borrow_as_ptr`, `clippy::dbg_macro`,
-  `clippy::if_then_some_else_none`, `clippy::manual_let_else`, `clippy::ptr_as_ptr`,
-  `clippy::ptr_cast_constness`, `clippy::redundant_clone`, `clippy::todo`,
-  `clippy::unimplemented`, and `clippy::unnecessary_wraps` are enabled in root `Cargo.toml` and
-  `fuzz/Cargo.toml`, and treated as errors under Clippy (`-D warnings`) for
-  `--no-default-features`, `--all-features`, and `fuzz/`.
+  `clippy::explicit_iter_loop`, `clippy::if_then_some_else_none`, `clippy::manual_let_else`,
+  `clippy::ptr_as_ptr`, `clippy::ptr_cast_constness`, `clippy::redundant_clone`, `clippy::todo`,
+  `clippy::unimplemented`, `clippy::uninlined_format_args`, and `clippy::unnecessary_wraps` are
+  enabled in root `Cargo.toml` and `fuzz/Cargo.toml`, and treated as errors under Clippy
+  (`-D warnings`) for `--no-default-features`, `--all-features`, and `fuzz/`.

@@ -1686,8 +1686,7 @@ fn test_html_debugger_graph_grouping_ui_and_xss_invariants() {
         assert_eq!(
             node_fn.get(edge.from.as_str()),
             node_fn.get(edge.to.as_str()),
-            "edge {:?} crossed function boundary",
-            edge
+            "edge {edge:?} crossed function boundary"
         );
     }
 

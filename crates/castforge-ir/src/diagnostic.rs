@@ -113,9 +113,8 @@ pub fn render_span_snippet_with_line_offset(
 
     out.push_str(&format!(
         "\n{pad} {blue}|{reset}\n\
-         {blue}{display_line_no:>width$} |{reset} {display_line}\n\
+         {blue}{display_line_no:>gutter_width$} |{reset} {display_line}\n\
          {pad} {blue}|{reset} {caret_pad}{red}{carets}{reset}",
-        width = gutter_width,
     ));
     out
 }

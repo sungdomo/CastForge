@@ -698,7 +698,7 @@ impl Pass for StripAttributesPass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
-        for (_, op) in module.ops.iter_mut() {
+        for (_, op) in &mut module.ops {
             let before = op.attributes.len();
             op.attributes.retain(|k, _| !is_transient_attribute(k));
             if op.attributes.len() < before {

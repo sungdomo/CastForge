@@ -873,7 +873,7 @@ impl Pass for PrintOpStatsPass {
             roof.bottleneck
         );
         for (op_name, count) in &counts {
-            eprintln!("  - {:<28} : {}", op_name, count);
+            eprintln!("  - {op_name:<28} : {count}");
         }
 
         Ok(PassResult {

@@ -2123,7 +2123,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     let cat = registry.catalog_entry(name);
                     let family = cat.map(|c| c.family.as_str()).unwrap_or("custom");
                     let tier = cat.map(|c| c.tier.as_str()).unwrap_or("rewrite");
-                    let _ = writeln!(out, "{:<26} {:<15} {:<11} {}", name, family, tier, desc);
+                    let _ = writeln!(out, "{name:<26} {family:<15} {tier:<11} {desc}");
                     if tree {
                         let children: Vec<String> =
                             cat.map(|c| c.child_passes.clone()).unwrap_or_else(|| {

@@ -788,7 +788,7 @@ pub fn quantize_symmetric_f32(
         .collect();
 
     let storage_type = if eff_bits == 4 { DType::I4 } else { DType::I8 };
-    let scale_str = format!("{:.6}", scale)
+    let scale_str = format!("{scale:.6}")
         .trim_end_matches('0')
         .trim_end_matches('.')
         .to_string();
