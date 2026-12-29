@@ -60,19 +60,26 @@ jobs:
       - name: Package Linux archive
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
         run: |
+          rm -rf dist
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/castforge dist/
-          for lib in libcastforge.so libcastforge.a; do
-            if [ -f "target/${{ matrix.target }}/release/$lib" ]; then
-              cp "target/${{ matrix.target }}/release/$lib" dist/
-            fi
-          done
+          cp "target/${TARGET}/release/castforge" dist/
+          cp "target/${TARGET}/release/libcastforge.so" dist/
+          cp "target/${TARGET}/release/libcastforge.a" dist/
           cp include/castforge.h dist/
+          cp crates/castforge-capi/castforge.pc.in dist/
           cp -R bindings/python dist/python
           cp README.md LICENSE-MIT LICENSE-APACHE dist/
-          ARCHIVE="castforge-${RELEASE_TAG}-${{ matrix.target }}.tar.gz"
+          ARCHIVE="castforge-${RELEASE_TAG}-${TARGET}.tar.gz"
           tar -czf "$ARCHIVE" -C dist .
+          ARCHIVE_CONTENTS="$(tar -tzf "$ARCHIVE" | sed 's|^\./||')"
+          for entry in castforge libcastforge.so libcastforge.a castforge.h castforge.pc.in; do
+            if ! grep -Fxq "$entry" <<< "$ARCHIVE_CONTENTS"; then
+              echo "Expected archive entry missing: ${entry}" >&2
+              exit 1
+            fi
+          done
       - name: Install auditwheel and patchelf
         run: python3 -m pip install auditwheel==6.8.2 patchelf==0.19.3.0
       - name: Build and verify Python wheel
