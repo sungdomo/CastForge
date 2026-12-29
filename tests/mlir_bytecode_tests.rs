@@ -1446,3 +1446,69 @@ fn test_security_ranked_tensor_rank_limit_returns_invalid_ir() {
         );
     }
 }
+
+#[test]
+fn dense_literals_roundtrip_all_ranks_and_dtypes() -> Result<(), Box<dyn std::error::Error>> {
+    let mlir = r#"
+module @dense_roundtrip {
+  func.func @main() -> tensor<2x2xf32> {
+    %c0d_f32 = stablehlo.constant dense<3.5> : tensor<f32>
+    %c0d_i32 = stablehlo.constant dense<-42> : tensor<i32>
+    %c1d_f32 = stablehlo.constant dense<[0.0, -0.0, 1.0, 1.5, 0.00001, 1e-7]> : tensor<6xf32>
+    %c2d_f32 = stablehlo.constant dense<[[1.0, 2.0], [3.0, 4.0]]> : tensor<2x2xf32>
+    %c3d_f32 = stablehlo.constant dense<[[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]]>
+      : tensor<2x2x2xf32>
+    %csplat_f32 = stablehlo.constant dense<2.0> : tensor<2x3xf32>
+    %c2d_f64 = stablehlo.constant dense<[[1.0, -2.5], [0.0, 100.0]]> : tensor<2x2xf64>
+    %c2d_f16 = stablehlo.constant dense<[[1.0, -2.0], [0.5, 4.0]]> : tensor<2x2xf16>
+    %c2d_bf16 = stablehlo.constant dense<[[1.0, -2.0], [0.5, 4.0]]> : tensor<2x2xbf16>
+    %c2d_i1_splat = stablehlo.constant dense<true> : tensor<2x2xi1>
+    %i1 = stablehlo.constant dense<[[true, false, true], [false, true, false], [true, true, false]]>
+      : tensor<3x3xi1>
+    %c2d_i8 = stablehlo.constant dense<[[-128, -1], [0, 127]]> : tensor<2x2xi8>
+    %c2d_u8 = stablehlo.constant dense<[[0, 1], [128, 255]]> : tensor<2x2xui8>
+    %c2d_i16 = stablehlo.constant dense<[[-32768, 0], [42, 32767]]> : tensor<2x2xi16>
+    %c2d_u16 = stablehlo.constant dense<[[0, 1], [1000, 65535]]> : tensor<2x2xui16>
+    %c2d_i32 = stablehlo.constant dense<[[-100000, 0], [1, 100000]]> : tensor<2x2xi32>
+    %c2d_u32 = stablehlo.constant dense<[[0, 1], [42, 4294967295]]> : tensor<2x2xui32>
+    %c2d_i64 = stablehlo.constant dense<[[-9999999999, 0], [1, 9999999999]]> : tensor<2x2xi64>
+    %c2d_u64 = stablehlo.constant dense<[[0, 1], [42, 9999999999]]> : tensor<2x2xui64>
+    func.return %c2d_f32 : tensor<2x2xf32>
+  }
+}
+"#;
+    let parsed = parse_mlir(mlir)?;
+    let bc = write_mlir_bytecode(&parsed)?;
+    let decoded = parse_mlir_bytecode(&bc)?;
+
+    // Collect DenseElements raw_literals from both modules and verify exact parity
+    let collect_dense = |m: &Module| -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for op_id in m.live_ops() {
+            if let Some(op) = m.ops.get(op_id)
+                && let Some(Attribute::DenseElements { raw_literal, ty }) =
+                    op.attributes.get("value")
+            {
+                out.push((ty.to_string(), raw_literal.to_string()));
+            }
+        }
+        out
+    };
+
+    let expected = collect_dense(&parsed);
+    let actual = collect_dense(&decoded);
+    assert_eq!(actual.len(), expected.len());
+    for ((exp_ty, exp_lit), (act_ty, act_lit)) in expected.iter().zip(actual.iter()) {
+        assert_eq!(act_ty, exp_ty);
+        assert_eq!(
+            act_lit, exp_lit,
+            "mismatch for {exp_ty}: decoded `{act_lit}` vs text `{exp_lit}`"
+        );
+    }
+
+    // Re-printing and re-parsing the decoded module must succeed cleanly
+    let reprinted = print_mlir(&decoded);
+    let reparsed = parse_mlir(&reprinted)?;
+    assert_eq!(collect_dense(&reparsed), actual);
+    Ok(())
+}

@@ -6,6 +6,7 @@ use crate::{Attribute, DType, Dim, TensorType};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+#[cfg(test)]
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -557,6 +558,7 @@ pub fn parse_dense_f32_literal(raw_literal: &str, expected_len: usize) -> Option
 
 /// Iteratively formats a flat slice of tensor values as nested MLIR dense literal brackets
 /// matching `dims` in a single linear pass using O(1) call stack depth.
+#[cfg(test)]
 pub(crate) fn format_nd_slice<T, F>(values: &[T], dims: &[usize], mut write_elem: F) -> String
 where
     F: FnMut(&T, &mut String),
@@ -643,68 +645,261 @@ where
     out
 }
 
-/// Format a slice of `f32` or `i8` values as an MLIR `dense<...>` literal matching `shape`.
-pub fn format_dense_f32_literal(values: &[f32], shape: &[Dim]) -> String {
-    if values.is_empty() {
-        return "0.0".to_string();
-    }
-    // Check if all elements are identical (splat)
-    let first = values[0];
-    if values.len() > 1 && values.iter().all(|&v| (v - first).abs() < 1e-7) {
-        return format!("{first:?}");
-    }
-    let static_dims: Vec<usize> = shape
-        .iter()
-        .filter_map(|d| match d {
-            Dim::Static(n) if *n > 0 => usize::try_from(*n).ok(),
-            _ => None,
-        })
-        .collect();
-    if static_dims.len() >= 2
-        && static_dims.len() == shape.len()
-        && static_dims
+#[inline]
+pub(crate) fn write_mlir_f32(out: &mut String, buf: &mut zmij::Buffer, v: f32) {
+    if v.is_finite() {
+        let s = buf.format_finite(v);
+        out.push_str(s);
+        if !s
+            .as_bytes()
             .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            == Some(values.len())
-    {
-        format_nd_slice(values, &static_dims, |v, out| {
-            let _ = write!(out, "{v:?}");
-        })
+            .any(|&b| matches!(b, b'.' | b'e' | b'E'))
+        {
+            out.push_str(".0");
+        }
+    } else if v.is_nan() {
+        out.push_str("NaN");
+    } else if v.is_sign_negative() {
+        out.push_str("-inf");
     } else {
-        let elems: Vec<String> = values.iter().map(|v| format!("{v:?}")).collect();
-        format!("[{}]", elems.join(", "))
+        out.push_str("inf");
     }
 }
 
-pub fn format_dense_i8_literal(values: &[i8], shape: &[Dim]) -> String {
-    if values.is_empty() {
-        return "0".to_string();
-    }
-    let first = values[0];
-    if values.len() > 1 && values.iter().all(|&v| v == first) {
-        return format!("{first}");
-    }
-    let static_dims: Vec<usize> = shape
-        .iter()
-        .filter_map(|d| match d {
-            Dim::Static(n) if *n > 0 => usize::try_from(*n).ok(),
-            _ => None,
-        })
-        .collect();
-    if static_dims.len() >= 2
-        && static_dims.len() == shape.len()
-        && static_dims
+#[inline]
+pub(crate) fn write_mlir_f64(out: &mut String, buf: &mut zmij::Buffer, v: f64) {
+    if v.is_finite() {
+        let s = buf.format_finite(v);
+        out.push_str(s);
+        if !s
+            .as_bytes()
             .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            == Some(values.len())
-    {
-        format_nd_slice(values, &static_dims, |v, out| {
-            let _ = write!(out, "{v}");
-        })
+            .any(|&b| matches!(b, b'.' | b'e' | b'E'))
+        {
+            out.push_str(".0");
+        }
+    } else if v.is_nan() {
+        out.push_str("NaN");
+    } else if v.is_sign_negative() {
+        out.push_str("-inf");
     } else {
-        let elems: Vec<String> = values.iter().map(|v| v.to_string()).collect();
-        format!("[{}]", elems.join(", "))
+        out.push_str("inf");
     }
+}
+
+enum NdLayout {
+    Scalar,
+    Flat1D,
+    Empty,
+    Static(Vec<usize>),
+}
+
+fn compute_nd_layout(shape: &[Dim], total_len: usize) -> NdLayout {
+    let rank = shape.len();
+    if rank == 0 {
+        return NdLayout::Scalar;
+    }
+    if rank == 1 {
+        return NdLayout::Flat1D;
+    }
+    let mut static_dims = Vec::with_capacity(rank);
+    for d in shape {
+        let Dim::Static(n) = *d else {
+            return NdLayout::Flat1D;
+        };
+        let Ok(dim) = usize::try_from(n) else {
+            return NdLayout::Flat1D;
+        };
+        static_dims.push(dim);
+    }
+    let mut block_sizes = vec![0usize; rank];
+    let mut prod: usize = 1;
+    for (k, &d) in static_dims.iter().enumerate().rev() {
+        let Some(next) = prod.checked_mul(d) else {
+            return NdLayout::Flat1D;
+        };
+        prod = next;
+        block_sizes[k] = prod;
+    }
+    if prod == 0 {
+        return NdLayout::Empty;
+    }
+    if prod != total_len {
+        return NdLayout::Flat1D;
+    }
+    NdLayout::Static(block_sizes)
+}
+
+#[inline]
+fn write_1d_slice<T, F>(out: &mut String, values: &[T], write_elem: &mut F)
+where
+    F: FnMut(&mut String, &T),
+{
+    out.push('[');
+    for (idx, val) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        write_elem(out, val);
+    }
+    out.push(']');
+}
+
+/// Streams nested MLIR dense literal brackets matching `dims` in a single linear pass using
+/// O(1) call stack depth.
+pub(crate) fn write_nd_slice<T, F>(out: &mut String, values: &[T], dims: &[Dim], write_elem: &mut F)
+where
+    F: FnMut(&mut String, &T),
+{
+    match compute_nd_layout(dims, values.len()) {
+        NdLayout::Scalar => {
+            if let Some(first) = values.first() {
+                write_elem(out, first);
+            }
+        }
+        NdLayout::Flat1D => write_1d_slice(out, values, write_elem),
+        NdLayout::Empty => out.push_str("[]"),
+        NdLayout::Static(block_sizes) => {
+            let rank = block_sizes.len();
+            for _ in 0..rank {
+                out.push('[');
+            }
+            let total = values.len();
+            for (i, val) in values.iter().enumerate() {
+                write_elem(out, val);
+                let next = i + 1;
+                if next < total {
+                    let mut closed = 0usize;
+                    for &bs in block_sizes[1..].iter().rev() {
+                        if next.is_multiple_of(bs) {
+                            out.push(']');
+                            closed += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push_str(", ");
+                    for _ in 0..closed {
+                        out.push('[');
+                    }
+                } else {
+                    for _ in 0..rank {
+                        out.push(']');
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Streams nested MLIR dense literal brackets by element index in a single linear pass using
+/// O(1) call stack depth.
+pub(crate) fn write_nd_indexed<F>(
+    out: &mut String,
+    total_len: usize,
+    dims: &[Dim],
+    offset: usize,
+    write_elem: &mut F,
+) where
+    F: FnMut(&mut String, usize),
+{
+    match compute_nd_layout(dims, total_len) {
+        NdLayout::Scalar => {
+            if total_len > 0 {
+                write_elem(out, offset);
+            }
+        }
+        NdLayout::Flat1D => {
+            out.push('[');
+            for i in 0..total_len {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_elem(out, offset + i);
+            }
+            out.push(']');
+        }
+        NdLayout::Empty => out.push_str("[]"),
+        NdLayout::Static(block_sizes) => {
+            let rank = block_sizes.len();
+            for _ in 0..rank {
+                out.push('[');
+            }
+            for i in 0..total_len {
+                write_elem(out, offset + i);
+                let next = i + 1;
+                if next < total_len {
+                    let mut closed = 0usize;
+                    for &bs in block_sizes[1..].iter().rev() {
+                        if next.is_multiple_of(bs) {
+                            out.push(']');
+                            closed += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push_str(", ");
+                    for _ in 0..closed {
+                        out.push('[');
+                    }
+                } else {
+                    for _ in 0..rank {
+                        out.push(']');
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Format a slice of `f32` or `i8` values as an MLIR `dense<...>` literal matching `shape`.
+pub fn format_dense_f32_literal(values: &[f32], shape: &[Dim]) -> String {
+    let Some(&first) = values.first() else {
+        return "0.0".to_string();
+    };
+    let mut zbuf = zmij::Buffer::new();
+    // Check if all elements are identical (splat)
+    if values.len() > 1 && values.iter().all(|&v| (v - first).abs() < 1e-7) {
+        let mut out = String::with_capacity(16);
+        write_mlir_f32(&mut out, &mut zbuf, first);
+        return out;
+    }
+    let cap = values
+        .len()
+        .saturating_mul(16)
+        .saturating_add(shape.len().saturating_mul(2))
+        .saturating_add(16);
+    let mut out = String::with_capacity(cap);
+    let mut write_elem = |out: &mut String, v: &f32| write_mlir_f32(out, &mut zbuf, *v);
+    if shape.len() >= 2 {
+        write_nd_slice(&mut out, values, shape, &mut write_elem);
+    } else {
+        write_1d_slice(&mut out, values, &mut write_elem);
+    }
+    out
+}
+
+pub fn format_dense_i8_literal(values: &[i8], shape: &[Dim]) -> String {
+    let Some(&first) = values.first() else {
+        return "0".to_string();
+    };
+    let mut ibuf = itoa::Buffer::new();
+    if values.len() > 1 && values.iter().all(|&v| v == first) {
+        return ibuf.format(first).to_string();
+    }
+    let cap = values
+        .len()
+        .saturating_mul(6)
+        .saturating_add(shape.len().saturating_mul(2))
+        .saturating_add(16);
+    let mut out = String::with_capacity(cap);
+    let mut write_elem = |out: &mut String, v: &i8| out.push_str(ibuf.format(*v));
+    if shape.len() >= 2 {
+        write_nd_slice(&mut out, values, shape, &mut write_elem);
+    } else {
+        write_1d_slice(&mut out, values, &mut write_elem);
+    }
+    out
 }
 
 fn default_max_tensor_store_bytes() -> usize {
@@ -5297,5 +5492,111 @@ mod tests {
         assert!(formatted.starts_with(&"[".repeat(50_001)));
         assert!(formatted.ends_with(&"]".repeat(50_001)));
         assert!(formatted.contains("1, 2"));
+
+        let mut high_dim_enums = vec![Dim::Static(1); 50_000];
+        high_dim_enums.push(Dim::Static(2));
+        let mut streamed = String::new();
+        write_nd_indexed(&mut streamed, 2, &high_dim_enums, 0, &mut |out, idx| {
+            out.push_str(if idx == 0 { "1" } else { "2" });
+        });
+        assert_eq!(streamed, formatted);
+    }
+
+    #[test]
+    fn test_format_dense_f32_and_i8_literals_all_ranks_and_specials() {
+        // Empty
+        assert_eq!(format_dense_f32_literal(&[], &[Dim::Static(0)]), "0.0");
+        assert_eq!(format_dense_i8_literal(&[], &[Dim::Static(0)]), "0");
+
+        // 0D & 1D
+        assert_eq!(format_dense_f32_literal(&[3.5], &[]), "[3.5]");
+        assert_eq!(format_dense_i8_literal(&[-7], &[]), "[-7]");
+        assert_eq!(
+            format_dense_f32_literal(&[1.0, 2.5, -3.0], &[Dim::Static(3)]),
+            "[1.0, 2.5, -3.0]"
+        );
+        assert_eq!(
+            format_dense_i8_literal(&[i8::MIN, 0, i8::MAX], &[Dim::Static(3)]),
+            "[-128, 0, 127]"
+        );
+
+        // 2D & 3D
+        assert_eq!(
+            format_dense_f32_literal(
+                &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                &[Dim::Static(2), Dim::Static(3)],
+            ),
+            "[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]"
+        );
+        assert_eq!(
+            format_dense_f32_literal(
+                &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+                &[Dim::Static(2), Dim::Static(2), Dim::Static(2)],
+            ),
+            "[[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]]"
+        );
+        assert_eq!(
+            format_dense_i8_literal(
+                &[1, -2, 3, -4, 5, -6, 7, -8],
+                &[Dim::Static(2), Dim::Static(2), Dim::Static(2)],
+            ),
+            "[[[1, -2], [3, -4]], [[5, -6], [7, -8]]]"
+        );
+
+        // Dynamic shape falls back to flat 1D brackets
+        assert_eq!(
+            format_dense_f32_literal(&[1.0, 2.0, 3.0, 4.0], &[Dim::Dynamic, Dim::Static(2)],),
+            "[1.0, 2.0, 3.0, 4.0]"
+        );
+        assert_eq!(
+            format_dense_i8_literal(&[1, 2, 3, 4], &[Dim::Dynamic, Dim::Static(2)]),
+            "[1, 2, 3, 4]"
+        );
+
+        // Splat detection
+        assert_eq!(
+            format_dense_f32_literal(&[2.0, 2.0, 2.0, 2.0], &[Dim::Static(2), Dim::Static(2)]),
+            "2.0"
+        );
+        assert_eq!(
+            format_dense_i8_literal(&[-5, -5, -5, -5], &[Dim::Static(2), Dim::Static(2)]),
+            "-5"
+        );
+
+        // Special floats and round-trip accuracy
+        let specials = [
+            0.0_f32,
+            -0.0_f32,
+            1.0_f32,
+            -42.0_f32,
+            1e-5_f32,
+            1e20_f32,
+            f32::MIN_POSITIVE,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        let lit = format_dense_f32_literal(&specials, &[Dim::Static(specials.len() as i64)]);
+        assert!(lit.contains("inf"));
+        assert!(lit.contains("-inf"));
+        assert!(lit.contains("NaN"));
+        // Every finite formatted token must have a decimal point or exponent
+        for tok in lit.trim_matches(['[', ']']).split(", ") {
+            if !matches!(tok, "NaN" | "inf" | "-inf") {
+                assert!(
+                    tok.contains('.') || tok.contains('e') || tok.contains('E'),
+                    "MLIR float literal `{tok}` missing decimal point or exponent"
+                );
+            }
+        }
+        let parsed = parse_dense_f32_literal(&lit, specials.len()).expect("round-trip parse");
+        assert_eq!(parsed.len(), specials.len());
+        for (a, b) in parsed.iter().zip(specials.iter()) {
+            if b.is_nan() {
+                assert!(a.is_nan());
+            } else {
+                assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch for {b:?} vs {a:?}");
+            }
+        }
     }
 }

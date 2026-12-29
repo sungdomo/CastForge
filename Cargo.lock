@@ -221,11 +221,13 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "indexmap",
+ "itoa",
  "serde",
  "serde_json",
  "slotmap",
  "smallvec",
  "thiserror",
+ "zmij",
 ]
 
 [[package]]
