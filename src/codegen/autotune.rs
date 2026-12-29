@@ -1629,7 +1629,7 @@ struct JitCacheEntry {
 ///
 /// Owns its temporary directory via an RAII guard so files are cleaned up automatically on drop.
 pub struct CompiledJitBinary {
-    _tmp_guard: TempDirGuard,
+    tmp_guard: TempDirGuard,
     target: CodegenTarget,
     config: TargetConfig,
     openmp_enabled: bool,
@@ -1655,7 +1655,7 @@ pub struct CompiledJitBinary {
 impl CompiledJitBinary {
     /// Returns the path to the temporary directory holding this compiled artifact.
     pub fn temp_dir(&self) -> &Path {
-        &self._tmp_guard.0
+        &self.tmp_guard.0
     }
 }
 
@@ -2206,7 +2206,7 @@ fn compile_jit_benchmark_inner(
         };
 
     Ok(CompiledJitBinary {
-        _tmp_guard: tmp_guard,
+        tmp_guard,
         target,
         config: *config,
         openmp_enabled: effective_openmp,

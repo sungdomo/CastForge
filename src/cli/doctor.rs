@@ -13,7 +13,7 @@ use anyhow::Result;
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -148,12 +148,12 @@ impl DoctorReport {
 
 /// Collects a full read-only [`DoctorReport`] for the live host environment.
 pub fn collect_doctor_report(options: &DoctorOptions) -> DoctorReport {
-    collect_doctor_report_with_cache(options, resolve_cache_dir(None))
+    collect_doctor_report_with_cache(options, resolve_cache_dir(None).as_deref())
 }
 
 fn collect_doctor_report_with_cache(
     options: &DoctorOptions,
-    cache_dir: Option<PathBuf>,
+    cache_dir: Option<&Path>,
 ) -> DoctorReport {
     let cc_bin = options.cc.as_deref().unwrap_or("cc");
     let ar_bin = options.ar.as_deref().unwrap_or("ar");
@@ -180,7 +180,7 @@ fn collect_doctor_report_with_cache(
         probe_openmp_runtime(),
         probe_wgpu_adapter(),
         probe_serving_feature(),
-        probe_cache_dir(cache_dir.as_deref()),
+        probe_cache_dir(cache_dir),
     ];
 
     build_report(current_host_triple(), CompiledFeatures::current(), checks)
@@ -627,6 +627,7 @@ fn is_dir_writable_readonly_check(dir: &Path, meta: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);

@@ -51,7 +51,7 @@ impl CsePass {
     /// Runs CSE/GVN/LICM and reports whether a follow-up canonicalization iteration is needed
     /// because LICM modified ops, inner `while` CSE removed ops that may unlock hoisting, or
     /// multi-block non-RPO CSE removed ops.
-    pub(crate) fn run_for_canonicalize(&mut self, module: &mut Module) -> (PassResult, bool) {
+    pub(crate) fn run_for_canonicalize(&self, module: &mut Module) -> (PassResult, bool) {
         let mut removed = 0usize;
         let mut modified = 0usize;
         let mut needs_rerun = false;

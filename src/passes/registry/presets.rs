@@ -63,7 +63,7 @@ pub struct OptO2Pass;
 
 impl OptO2Pass {
     pub(crate) fn run_with_options(
-        &mut self,
+        &self,
         module: &mut Module,
         pack_horizontal_weights: bool,
     ) -> Result<PassResult> {

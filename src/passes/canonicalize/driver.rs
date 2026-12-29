@@ -69,7 +69,7 @@ impl Pass for CanonicalizePass {
             .with_name(self.name()));
         }
 
-        let (mut all_steps, _) = self.run_fixpoint(module)?;
+        let (mut all_steps, _) = Self::run_fixpoint(module)?;
 
         if self.toposort {
             all_steps.push(TopologicalSortPass::default().run(module)?);
@@ -80,7 +80,7 @@ impl Pass for CanonicalizePass {
 }
 
 impl CanonicalizePass {
-    fn run_fixpoint(&self, module: &mut Module) -> Result<(Vec<PassResult>, usize)> {
+    fn run_fixpoint(module: &mut Module) -> Result<(Vec<PassResult>, usize)> {
         let mut all_steps = Vec::new();
         let mut iterations = 0usize;
         for _ in 0..8 {
@@ -468,8 +468,7 @@ module @cse_only_canon {
 }
 "#;
         let mut module = parse_mlir(mlir).expect("parse cse_only_canon");
-        let pass = CanonicalizePass::default();
-        let (steps, iters) = pass.run_fixpoint(&mut module).expect("run_fixpoint");
+        let (steps, iters) = CanonicalizePass::run_fixpoint(&mut module).expect("run_fixpoint");
 
         assert_eq!(iters, 1, "expected early exit after iteration 1");
         assert_eq!(steps.len(), 4);
@@ -499,8 +498,7 @@ module @alg_then_cse {
 }
 "#;
         let mut module = parse_mlir(mlir).expect("parse alg_then_cse");
-        let pass = CanonicalizePass::default();
-        let (_steps, iters) = pass.run_fixpoint(&mut module).expect("run_fixpoint");
+        let (_steps, iters) = CanonicalizePass::run_fixpoint(&mut module).expect("run_fixpoint");
 
         assert!(
             iters >= 2,
@@ -530,8 +528,7 @@ module @alg_then_cse {
 }"#;
         let mut module = crate::ir::import_hf_config_json_with_options(cfg, None, true)
             .expect("import 64-layer LLaMA");
-        let pass = CanonicalizePass::default();
-        let (steps, iters) = pass.run_fixpoint(&mut module).expect("run_fixpoint 64L");
+        let (steps, iters) = CanonicalizePass::run_fixpoint(&mut module).expect("run_fixpoint 64L");
 
         assert_eq!(iters, 1, "expected single iteration on 64-layer LLaMA");
         assert_eq!(steps.len(), 4);
@@ -566,8 +563,7 @@ module @while_cse_licm {
 }
 "#;
         let mut module = parse_mlir(mlir).expect("parse while_cse_licm");
-        let pass = CanonicalizePass::default();
-        let (_steps, iters) = pass.run_fixpoint(&mut module).expect("run_fixpoint");
+        let (_steps, iters) = CanonicalizePass::run_fixpoint(&mut module).expect("run_fixpoint");
         assert!(
             iters >= 2,
             "expected rerun when inner while CSE exposes LICM (iters={iters})"
