@@ -30,7 +30,8 @@ use crate::codegen::{
     trace_spans_from_records, validate_thread_count, validate_workgroup_size, write_chrome_trace,
 };
 use crate::ir::viz::{
-    TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
+    SharedTimelineFrame, TimelineSnapshot, VizFormat, build_graph_json, diff_modules,
+    render_module, render_shared_timeline_html,
 };
 use crate::ir::{
     BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim,
@@ -848,7 +849,7 @@ pub fn run() -> Result<()> {
                     pm.run_with_trace(&mut module)?
                 };
 
-                let mut frames: Vec<TimelineFrame> = Vec::with_capacity(trace_steps.len());
+                let mut frames: Vec<SharedTimelineFrame> = Vec::with_capacity(trace_steps.len());
                 let mut prev_module: Option<Arc<Module>> = None;
                 for step in trace_steps {
                     let (changed, rem, modif, creat) = match &step.result {
@@ -858,22 +859,17 @@ pub fn run() -> Result<()> {
                     let reuse_prev = prev_module
                         .as_ref()
                         .is_some_and(|prev| !changed || Arc::ptr_eq(prev, &step.module));
-                    let (mlir_text, graph, memory_plan) =
-                        if reuse_prev && let Some(prev_frame) = frames.last() {
-                            (
-                                prev_frame.mlir_text.clone(),
-                                prev_frame.graph.clone(),
-                                prev_frame.memory_plan.clone(),
-                            )
-                        } else {
-                            (
-                                print_mlir(&step.module),
-                                build_graph_json(&step.module),
-                                build_memory_plan(&step.module),
-                            )
-                        };
+                    let snapshot = if reuse_prev && let Some(prev_frame) = frames.last() {
+                        Arc::clone(&prev_frame.snapshot)
+                    } else {
+                        Arc::new(TimelineSnapshot {
+                            mlir_text: print_mlir(&step.module),
+                            graph: build_graph_json(&step.module),
+                            memory_plan: build_memory_plan(&step.module),
+                        })
+                    };
                     prev_module = Some(step.module);
-                    frames.push(TimelineFrame {
+                    frames.push(SharedTimelineFrame {
                         step_index: step.step_index,
                         pass_name: step.label,
                         preset: step.preset_origin,
@@ -881,12 +877,10 @@ pub fn run() -> Result<()> {
                         ops_removed: rem,
                         ops_modified: modif,
                         ops_created: creat,
-                        mlir_text,
-                        graph,
-                        memory_plan,
+                        snapshot,
                     });
                 }
-                render_timeline_html(&frames)
+                render_shared_timeline_html(&frames)
             } else {
                 if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
