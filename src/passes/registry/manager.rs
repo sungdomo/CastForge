@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Declarative specification of a single `key=value` option accepted by a pass in
 /// `config/passes.toml`.
@@ -51,11 +51,11 @@ pub struct PassCatalog {
 
 /// Returns the compile-time embedded [`PassCatalog`] parsed from `config/passes.toml`.
 pub fn pass_catalog() -> &'static PassCatalog {
-    static CATALOG: OnceLock<PassCatalog> = OnceLock::new();
-    CATALOG.get_or_init(|| {
+    static CATALOG: LazyLock<PassCatalog> = LazyLock::new(|| {
         toml::from_str(include_str!("../../../config/passes.toml"))
             .expect("config/passes.toml must be valid TOML matching PassCatalog")
-    })
+    });
+    &CATALOG
 }
 
 /// Statistics and change status returned by a single pass execution.
