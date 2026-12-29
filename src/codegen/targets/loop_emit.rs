@@ -1629,347 +1629,297 @@ fn emit_dense_rust_f32_bits_array(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_dense_const_array(
-    out: &mut String,
-    pad: &str,
-    dst: &str,
-    len: usize,
-    dst_dt: LoopDType,
+struct ConstFillContext<'a> {
+    pad: &'a str,
+    dst: &'a str,
     dialect: LoopDialect,
-    thread_var: &str,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-    mut write_range: impl FnMut(&mut String, std::ops::Range<usize>) -> Result<()>,
-) -> Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
-    let ty = target_type_name(dst_dt, dialect);
-    if matches!(dialect, LoopDialect::Wgsl) {
-        const WGSL_CHUNK_ELEMS: usize = 1024;
-        let (dst_buf, base_offset) = match arena_offsets
-            .and_then(|(arena_name, m)| m.get(dst).map(|&off| (arena_name, off)))
-        {
-            Some((arena_name, off)) => (arena_name, off),
-            None => (dst, 0),
-        };
-        let tmp_name = if dst_buf == "_cf_data" {
+    thread_var: &'a str,
+    arena_offsets: Option<(&'a str, &'a HashMap<&'a str, usize>)>,
+    dense_const_fast_threshold: usize,
+}
+
+impl ConstFillContext<'_> {
+    fn emit_dense_const_array(
+        &self,
+        out: &mut String,
+        len: usize,
+        dst_dt: LoopDType,
+        mut write_range: impl FnMut(&mut String, std::ops::Range<usize>) -> Result<()>,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let pad = self.pad;
+        let dst = self.dst;
+        let dialect = self.dialect;
+        let thread_var = self.thread_var;
+        let ty = target_type_name(dst_dt, dialect);
+        if matches!(dialect, LoopDialect::Wgsl) {
+            const WGSL_CHUNK_ELEMS: usize = 1024;
+            let (dst_buf, base_offset) = match self
+                .arena_offsets
+                .and_then(|(arena_name, m)| m.get(dst).map(|&off| (arena_name, off)))
+            {
+                Some((arena_name, off)) => (arena_name, off),
+                None => (dst, 0),
+            };
+            let tmp_name = if dst_buf == "_cf_data" {
+                "_cf_const_data"
+            } else {
+                "_cf_data"
+            };
+            let mut offset = 0usize;
+            while offset < len {
+                let chunk_len = (len - offset).min(WGSL_CHUNK_ELEMS);
+                writeln!(out, "{pad}{{")?;
+                write!(
+                    out,
+                    "{pad}    var {tmp_name}: array<{ty}, {chunk_len}> = array<{ty}, {chunk_len}>("
+                )?;
+                write_range(out, offset..offset + chunk_len)?;
+                writeln!(out, ");")?;
+                let total_offset = base_offset + offset;
+                if total_offset == 0 {
+                    writeln!(
+                        out,
+                        "{pad}    for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
+                         _ci = _ci + 1u) {{ {dst_buf}[_ci] = {tmp_name}[_ci]; }}"
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "{pad}    for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
+                         _ci = _ci + 1u) {{ {dst_buf}[{total_offset}u + _ci] = {tmp_name}[_ci]; }}"
+                    )?;
+                }
+                writeln!(out, "{pad}}}")?;
+                offset += chunk_len;
+            }
+            return Ok(());
+        }
+        let tmp_name = if dst == "_cf_data" {
             "_cf_const_data"
         } else {
             "_cf_data"
         };
-        let mut offset = 0usize;
-        while offset < len {
-            let chunk_len = (len - offset).min(WGSL_CHUNK_ELEMS);
-            writeln!(out, "{pad}{{")?;
-            write!(
-                out,
-                "{pad}    var {tmp_name}: array<{ty}, {chunk_len}> = array<{ty}, {chunk_len}>("
-            )?;
-            write_range(out, offset..offset + chunk_len)?;
-            writeln!(out, ");")?;
-            let total_offset = base_offset + offset;
-            if total_offset == 0 {
+        let rust_tmp_name = if dst == "_CF_DATA" {
+            "_CF_CONST_DATA"
+        } else {
+            "_CF_DATA"
+        };
+        match dialect {
+            LoopDialect::Rust => {
+                writeln!(out, "{pad}{{")?;
+                write!(out, "{pad}    static {rust_tmp_name}: [{ty}; {len}] = [")?;
+                write_range(out, 0..len)?;
+                writeln!(out, "];")?;
                 writeln!(
                     out,
-                    "{pad}    for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
-                     _ci = _ci + 1u) {{ {dst_buf}[_ci] = {tmp_name}[_ci]; }}"
+                    "{pad}    {dst}[..{len}].copy_from_slice(&{rust_tmp_name});"
                 )?;
-            } else {
+                writeln!(out, "{pad}}}")?;
+            }
+            LoopDialect::C99 => {
+                writeln!(out, "{pad}{{")?;
+                write!(out, "{pad}    static const {ty} {tmp_name}[{len}] = {{ ")?;
+                write_range(out, 0..len)?;
+                writeln!(out, " }};")?;
                 writeln!(
                     out,
-                    "{pad}    for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
-                     _ci = _ci + 1u) {{ {dst_buf}[{total_offset}u + _ci] = {tmp_name}[_ci]; }}"
+                    "{pad}    memcpy({dst}, {tmp_name}, sizeof({tmp_name}));"
                 )?;
-            }
-            writeln!(out, "{pad}}}")?;
-            offset += chunk_len;
-        }
-        return Ok(());
-    }
-    let tmp_name = if dst == "_cf_data" {
-        "_cf_const_data"
-    } else {
-        "_cf_data"
-    };
-    let rust_tmp_name = if dst == "_CF_DATA" {
-        "_CF_CONST_DATA"
-    } else {
-        "_CF_DATA"
-    };
-    match dialect {
-        LoopDialect::Rust => {
-            writeln!(out, "{pad}{{")?;
-            write!(out, "{pad}    static {rust_tmp_name}: [{ty}; {len}] = [")?;
-            write_range(out, 0..len)?;
-            writeln!(out, "];")?;
-            writeln!(
-                out,
-                "{pad}    {dst}[..{len}].copy_from_slice(&{rust_tmp_name});"
-            )?;
-            writeln!(out, "{pad}}}")?;
-        }
-        LoopDialect::C99 => {
-            writeln!(out, "{pad}{{")?;
-            write!(out, "{pad}    static const {ty} {tmp_name}[{len}] = {{ ")?;
-            write_range(out, 0..len)?;
-            writeln!(out, " }};")?;
-            writeln!(
-                out,
-                "{pad}    memcpy({dst}, {tmp_name}, sizeof({tmp_name}));"
-            )?;
-            writeln!(out, "{pad}}}")?;
-        }
-        LoopDialect::Msl => {
-            const GPU_C_CHUNK_ELEMS: usize = 1024;
-            let mut offset = 0usize;
-            while offset < len {
-                let chunk_len = (len - offset).min(GPU_C_CHUNK_ELEMS);
-                let end = offset + chunk_len;
-                writeln!(out, "{pad}{{")?;
-                write!(out, "{pad}    const {ty} {tmp_name}[{chunk_len}] = {{ ")?;
-                write_range(out, offset..end)?;
-                writeln!(out, " }};")?;
-                if offset == 0 {
-                    writeln!(
-                        out,
-                        "{pad}    if ({thread_var} < {chunk_len}u) \
-                         {{ {dst}[{thread_var}] = {tmp_name}[{thread_var}]; }}"
-                    )?;
-                } else {
-                    writeln!(
-                        out,
-                        "{pad}    if ({thread_var} >= {offset}u && {thread_var} < {end}u) \
-                         {{ {dst}[{thread_var}] = {tmp_name}[{thread_var} - {offset}u]; }}"
-                    )?;
-                }
                 writeln!(out, "{pad}}}")?;
-                offset += chunk_len;
             }
-        }
-        _ => {
-            const GPU_C_CHUNK_ELEMS: usize = 1024;
-            let stride = match dialect {
-                LoopDialect::OpenCl => "(int)get_global_size(0)",
-                _ => "blockDim.x * gridDim.x",
-            };
-            let mut offset = 0usize;
-            while offset < len {
-                let chunk_len = (len - offset).min(GPU_C_CHUNK_ELEMS);
-                writeln!(out, "{pad}{{")?;
-                write!(out, "{pad}    const {ty} {tmp_name}[{chunk_len}] = {{ ")?;
-                write_range(out, offset..offset + chunk_len)?;
-                writeln!(out, " }};")?;
-                if offset == 0 {
-                    writeln!(
-                        out,
-                        "{pad}    for (int _ci = {thread_var}; _ci < {chunk_len}; \
-                         _ci += {stride}) {{ {dst}[_ci] = {tmp_name}[_ci]; }}"
-                    )?;
-                } else {
-                    writeln!(
-                        out,
-                        "{pad}    for (int _ci = {thread_var}; _ci < {chunk_len}; \
-                         _ci += {stride}) {{ {dst}[{offset} + _ci] = {tmp_name}[_ci]; }}"
-                    )?;
+            LoopDialect::Msl => {
+                const GPU_C_CHUNK_ELEMS: usize = 1024;
+                let mut offset = 0usize;
+                while offset < len {
+                    let chunk_len = (len - offset).min(GPU_C_CHUNK_ELEMS);
+                    let end = offset + chunk_len;
+                    writeln!(out, "{pad}{{")?;
+                    write!(out, "{pad}    const {ty} {tmp_name}[{chunk_len}] = {{ ")?;
+                    write_range(out, offset..end)?;
+                    writeln!(out, " }};")?;
+                    if offset == 0 {
+                        writeln!(
+                            out,
+                            "{pad}    if ({thread_var} < {chunk_len}u) \
+                             {{ {dst}[{thread_var}] = {tmp_name}[{thread_var}]; }}"
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "{pad}    if ({thread_var} >= {offset}u && {thread_var} < {end}u) \
+                             {{ {dst}[{thread_var}] = {tmp_name}[{thread_var} - {offset}u]; }}"
+                        )?;
+                    }
+                    writeln!(out, "{pad}}}")?;
+                    offset += chunk_len;
                 }
-                writeln!(out, "{pad}}}")?;
-                offset += chunk_len;
+            }
+            _ => {
+                const GPU_C_CHUNK_ELEMS: usize = 1024;
+                let stride = match dialect {
+                    LoopDialect::OpenCl => "(int)get_global_size(0)",
+                    _ => "blockDim.x * gridDim.x",
+                };
+                let mut offset = 0usize;
+                while offset < len {
+                    let chunk_len = (len - offset).min(GPU_C_CHUNK_ELEMS);
+                    writeln!(out, "{pad}{{")?;
+                    write!(out, "{pad}    const {ty} {tmp_name}[{chunk_len}] = {{ ")?;
+                    write_range(out, offset..offset + chunk_len)?;
+                    writeln!(out, " }};")?;
+                    if offset == 0 {
+                        writeln!(
+                            out,
+                            "{pad}    for (int _ci = {thread_var}; _ci < {chunk_len}; \
+                             _ci += {stride}) {{ {dst}[_ci] = {tmp_name}[_ci]; }}"
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "{pad}    for (int _ci = {thread_var}; _ci < {chunk_len}; \
+                             _ci += {stride}) {{ {dst}[{offset} + _ci] = {tmp_name}[_ci]; }}"
+                        )?;
+                    }
+                    writeln!(out, "{pad}}}")?;
+                    offset += chunk_len;
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
-}
 
-#[allow(clippy::too_many_arguments)]
-fn emit_const_fill_elems(
-    out: &mut String,
-    pad: &str,
-    dst: &str,
-    values: &ConstFillValues,
-    dst_dt: LoopDType,
-    dialect: LoopDialect,
-    thread_var: &str,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-    dense_const_fast_threshold: usize,
-) -> Result<()> {
-    match values {
-        ConstFillValues::Splat { value, len } => emit_const_splat_loop(
-            out,
-            pad,
-            dst,
-            *len,
-            dialect,
-            thread_var,
-            arena_offsets,
-            |buf| write_const_elem_lit(buf, Some(*value), None, None, dst_dt, dialect),
-        ),
-        ConstFillValues::SplatF64 { value, len } => emit_const_splat_loop(
-            out,
-            pad,
-            dst,
-            *len,
-            dialect,
-            thread_var,
-            arena_offsets,
-            |buf| write_const_elem_lit(buf, None, Some(*value), None, dst_dt, dialect),
-        ),
-        ConstFillValues::SplatInt { value, len } => emit_const_splat_loop(
-            out,
-            pad,
-            dst,
-            *len,
-            dialect,
-            thread_var,
-            arena_offsets,
-            |buf| write_const_elem_lit(buf, None, None, Some(*value), dst_dt, dialect),
-        ),
-        ConstFillValues::Dense(vals)
-            if dst_dt == LoopDType::F32 && vals.len() >= dense_const_fast_threshold =>
-        {
-            if dialect == LoopDialect::Rust {
-                emit_dense_rust_f32_bits_array(out, pad, dst, vals)
-            } else {
-                emit_dense_const_array(
-                    out,
-                    pad,
-                    dst,
-                    vals.len(),
-                    dst_dt,
-                    dialect,
-                    thread_var,
-                    arena_offsets,
-                    |buf, range| {
+    fn emit_const_fill_elems(
+        &self,
+        out: &mut String,
+        values: &ConstFillValues,
+        dst_dt: LoopDType,
+    ) -> Result<()> {
+        let dialect = self.dialect;
+        match values {
+            ConstFillValues::Splat { value, len } => self.emit_const_splat_loop(out, *len, |buf| {
+                write_const_elem_lit(buf, Some(*value), None, None, dst_dt, dialect)
+            }),
+            ConstFillValues::SplatF64 { value, len } => {
+                self.emit_const_splat_loop(out, *len, |buf| {
+                    write_const_elem_lit(buf, None, Some(*value), None, dst_dt, dialect)
+                })
+            }
+            ConstFillValues::SplatInt { value, len } => {
+                self.emit_const_splat_loop(out, *len, |buf| {
+                    write_const_elem_lit(buf, None, None, Some(*value), dst_dt, dialect)
+                })
+            }
+            ConstFillValues::Dense(vals)
+                if dst_dt == LoopDType::F32 && vals.len() >= self.dense_const_fast_threshold =>
+            {
+                if dialect == LoopDialect::Rust {
+                    emit_dense_rust_f32_bits_array(out, self.pad, self.dst, vals)
+                } else {
+                    self.emit_dense_const_array(out, vals.len(), dst_dt, |buf, range| {
                         if dialect == LoopDialect::Wgsl {
                             write_wgsl_f32_hex_array(buf, &vals[range]);
                         } else {
                             write_c_f32_hex_array(buf, &vals[range]);
                         }
                         Ok(())
-                    },
-                )
+                    })
+                }
+            }
+            ConstFillValues::Dense(vals) => {
+                self.emit_dense_const_array(out, vals.len(), dst_dt, |buf, range| {
+                    write_dense_elem_range(buf, range, |b, i| {
+                        write_const_elem_lit(b, Some(vals[i]), None, None, dst_dt, dialect)
+                    })
+                })
+            }
+            ConstFillValues::DenseF64(vals) => {
+                self.emit_dense_const_array(out, vals.len(), dst_dt, |buf, range| {
+                    write_dense_elem_range(buf, range, |b, i| {
+                        write_const_elem_lit(b, None, Some(vals[i]), None, dst_dt, dialect)
+                    })
+                })
+            }
+            ConstFillValues::DenseInt(vals) => {
+                self.emit_dense_const_array(out, vals.len(), dst_dt, |buf, range| {
+                    write_dense_elem_range(buf, range, |b, i| {
+                        write_const_elem_lit(b, None, None, Some(vals[i]), dst_dt, dialect)
+                    })
+                })
             }
         }
-        ConstFillValues::Dense(vals) => emit_dense_const_array(
-            out,
-            pad,
-            dst,
-            vals.len(),
-            dst_dt,
-            dialect,
-            thread_var,
-            arena_offsets,
-            |buf, range| {
-                write_dense_elem_range(buf, range, |b, i| {
-                    write_const_elem_lit(b, Some(vals[i]), None, None, dst_dt, dialect)
-                })
-            },
-        ),
-        ConstFillValues::DenseF64(vals) => emit_dense_const_array(
-            out,
-            pad,
-            dst,
-            vals.len(),
-            dst_dt,
-            dialect,
-            thread_var,
-            arena_offsets,
-            |buf, range| {
-                write_dense_elem_range(buf, range, |b, i| {
-                    write_const_elem_lit(b, None, Some(vals[i]), None, dst_dt, dialect)
-                })
-            },
-        ),
-        ConstFillValues::DenseInt(vals) => emit_dense_const_array(
-            out,
-            pad,
-            dst,
-            vals.len(),
-            dst_dt,
-            dialect,
-            thread_var,
-            arena_offsets,
-            |buf, range| {
-                write_dense_elem_range(buf, range, |b, i| {
-                    write_const_elem_lit(b, None, None, Some(vals[i]), dst_dt, dialect)
-                })
-            },
-        ),
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn emit_const_splat_loop<F>(
-    out: &mut String,
-    pad: &str,
-    dst: &str,
-    len: usize,
-    dialect: LoopDialect,
-    thread_var: &str,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-    write_lit: F,
-) -> Result<()>
-where
-    F: FnOnce(&mut String) -> Result<()>,
-{
-    match dialect {
-        LoopDialect::Rust => {
-            write!(out, "{pad}for _ci in 0..{len} {{ {dst}[_ci] = ")?;
-        }
-        LoopDialect::Wgsl => match arena_offsets
-            .and_then(|(arena_name, m)| m.get(dst).map(|&off| (arena_name, off)))
-        {
-            Some((arena_name, 0)) => {
+    fn emit_const_splat_loop<F>(&self, out: &mut String, len: usize, write_lit: F) -> Result<()>
+    where
+        F: FnOnce(&mut String) -> Result<()>,
+    {
+        let pad = self.pad;
+        let dst = self.dst;
+        let thread_var = self.thread_var;
+        match self.dialect {
+            LoopDialect::Rust => {
+                write!(out, "{pad}for _ci in 0..{len} {{ {dst}[_ci] = ")?;
+            }
+            LoopDialect::Wgsl => match self
+                .arena_offsets
+                .and_then(|(arena_name, m)| m.get(dst).map(|&off| (arena_name, off)))
+            {
+                Some((arena_name, 0)) => {
+                    write!(
+                        out,
+                        "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
+                         {{ {arena_name}[_ci] = "
+                    )?;
+                }
+                Some((arena_name, off)) => {
+                    write!(
+                        out,
+                        "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
+                         {{ {arena_name}[{off}u + _ci] = "
+                    )?;
+                }
+                None => {
+                    write!(
+                        out,
+                        "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
+                         {{ {dst}[_ci] = "
+                    )?;
+                }
+            },
+            LoopDialect::Msl => {
                 write!(
                     out,
-                    "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
-                     {{ {arena_name}[_ci] = "
+                    "{pad}if ({thread_var} < {len}u) {{ {dst}[{thread_var}] = "
                 )?;
             }
-            Some((arena_name, off)) => {
+            LoopDialect::OpenCl => {
                 write!(
                     out,
-                    "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
-                     {{ {arena_name}[{off}u + _ci] = "
+                    "{pad}for (int _ci = {thread_var}; _ci < {len}; \
+                     _ci += (int)get_global_size(0)) {{ {dst}[_ci] = "
                 )?;
             }
-            None => {
+            LoopDialect::Cuda | LoopDialect::Hip => {
                 write!(
                     out,
-                    "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) {{ {dst}[_ci] = "
+                    "{pad}for (int _ci = {thread_var}; _ci < {len}; \
+                     _ci += blockDim.x * gridDim.x) {{ {dst}[_ci] = "
                 )?;
             }
-        },
-        LoopDialect::Msl => {
-            write!(
-                out,
-                "{pad}if ({thread_var} < {len}u) {{ {dst}[{thread_var}] = "
-            )?;
+            LoopDialect::C99 => {
+                write!(
+                    out,
+                    "{pad}for (int _ci = 0; _ci < {len}; ++_ci) {{ {dst}[_ci] = "
+                )?;
+            }
         }
-        LoopDialect::OpenCl => {
-            write!(
-                out,
-                "{pad}for (int _ci = {thread_var}; _ci < {len}; \
-                 _ci += (int)get_global_size(0)) {{ {dst}[_ci] = "
-            )?;
-        }
-        LoopDialect::Cuda | LoopDialect::Hip => {
-            write!(
-                out,
-                "{pad}for (int _ci = {thread_var}; _ci < {len}; \
-                 _ci += blockDim.x * gridDim.x) {{ {dst}[_ci] = "
-            )?;
-        }
-        LoopDialect::C99 => {
-            write!(
-                out,
-                "{pad}for (int _ci = 0; _ci < {len}; ++_ci) {{ {dst}[_ci] = "
-            )?;
-        }
+        write_lit(out)?;
+        writeln!(out, "; }}")?;
+        Ok(())
     }
-    write_lit(out)?;
-    writeln!(out, "; }}")?;
-    Ok(())
 }
 
 /// Emits a C-family statement (`C99`, `Cuda`, `Hip`, `Msl`, or `OpenCl`) from a typed [`LoopStmt`].
@@ -2001,6 +1951,171 @@ pub fn emit_c_family_loop_stmt(
     )
 }
 
+struct CFamilyLoopEmitter<'a> {
+    ret_names: &'a [&'a str],
+    dialect: LoopDialect,
+    thread_var: &'a str,
+    buf_dtypes: &'a IndexMap<String, LoopDType>,
+    heap_allocs: Option<&'a mut Vec<String>>,
+    dense_const_fast_threshold: usize,
+}
+
+impl CFamilyLoopEmitter<'_> {
+    fn emit_stmt(
+        &mut self,
+        out: &mut String,
+        stmt: &LoopStmt,
+        indent: usize,
+        map_outer_for_to_thread: bool,
+        grid_stride_for: bool,
+    ) -> Result<()> {
+        let pad = "    ".repeat(indent);
+        let dialect = self.dialect;
+        let thread_var = self.thread_var;
+        let buf_dtypes = self.buf_dtypes;
+        match stmt {
+            LoopStmt::Comment(c) => {
+                let safe = sanitize_comment(c);
+                writeln!(out, "{pad}// {safe}")?;
+            }
+            LoopStmt::Alloc { name, len } if !self.ret_names.contains(&name.as_str()) => {
+                let alloc_len = (*len).max(1);
+                let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+                let ty = target_type_name(dt, dialect);
+                if matches!(dialect, LoopDialect::C99) && alloc_len > STACK_ARENA_MAX_ELEMS {
+                    writeln!(
+                        out,
+                        "{pad}{ty}* {name} = ({ty}*)calloc({alloc_len}u, sizeof({ty}));"
+                    )?;
+                    if let Some(track) = self.heap_allocs.as_deref_mut() {
+                        track.push(name.clone());
+                    }
+                } else {
+                    writeln!(out, "{pad}{ty} {name}[{alloc_len}] = {{0}};")?;
+                }
+            }
+            LoopStmt::Alloc { .. } => {}
+            LoopStmt::ConstFill { dst, values } => {
+                let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
+                ConstFillContext {
+                    pad: &pad,
+                    dst,
+                    dialect,
+                    thread_var,
+                    arena_offsets: None,
+                    dense_const_fast_threshold: self.dense_const_fast_threshold,
+                }
+                .emit_const_fill_elems(out, values, dt)?;
+            }
+            LoopStmt::LetScalar { name, init } => {
+                let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+                let ty = target_type_name(dt, dialect);
+                let init_s = render_top_loop_expr_for_dst(init, dt, dialect, buf_dtypes, None);
+                writeln!(out, "{pad}{ty} {name} = {init_s};")?;
+            }
+            LoopStmt::SetScalar { name, expr } => {
+                let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+                let expr_s = render_top_loop_expr_for_dst(expr, dt, dialect, buf_dtypes, None);
+                writeln!(out, "{pad}{name} = {expr_s};")?;
+            }
+            LoopStmt::For {
+                var,
+                lower,
+                upper,
+                step,
+                unroll,
+                body,
+                ..
+            } => {
+                let st = (*step).max(1);
+                if *unroll > 1 && matches!(dialect, LoopDialect::Cuda) {
+                    writeln!(out, "{pad}#pragma unroll {unroll}")?;
+                }
+                if grid_stride_for {
+                    if st > 1 || *lower > 0 {
+                        writeln!(
+                            out,
+                            "{pad}for (int {var} = {lower} + {thread_var} * {st}; \
+                             {var} < {upper}; {var} += blockDim.x * gridDim.x * {st}) {{"
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "{pad}for (int {var} = {thread_var}; {var} < {upper}; \
+                             {var} += blockDim.x * gridDim.x) {{"
+                        )?;
+                    }
+                    for inner in body {
+                        self.emit_stmt(out, inner, indent + 1, false, false)?;
+                    }
+                    writeln!(out, "{pad}}}")?;
+                } else if map_outer_for_to_thread {
+                    let idx_ty = if matches!(dialect, LoopDialect::Msl) {
+                        "uint"
+                    } else {
+                        "const int"
+                    };
+                    if st > 1 || *lower > 0 {
+                        writeln!(out, "{pad}if ({lower} + {thread_var} * {st} < {upper}) {{")?;
+                        writeln!(
+                            out,
+                            "{pad}    {idx_ty} {var} = {lower} + {thread_var} * {st};"
+                        )?;
+                    } else {
+                        writeln!(out, "{pad}if ({thread_var} < {upper}) {{")?;
+                        writeln!(out, "{pad}    {idx_ty} {var} = {thread_var};")?;
+                    }
+                    for inner in body {
+                        self.emit_stmt(out, inner, indent + 1, false, false)?;
+                    }
+                    writeln!(out, "{pad}}}")?;
+                } else {
+                    writeln!(
+                        out,
+                        "{pad}for (int {var} = {lower}; {var} < {upper}; {var} += {st}) {{"
+                    )?;
+                    for inner in body {
+                        self.emit_stmt(out, inner, indent + 1, false, false)?;
+                    }
+                    writeln!(out, "{pad}}}")?;
+                }
+            }
+            LoopStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let c_str = render_loop_cond_typed(cond, dialect, buf_dtypes, None);
+                writeln!(out, "{pad}if ({c_str}) {{")?;
+                for inner in then_body {
+                    self.emit_stmt(out, inner, indent + 1, false, false)?;
+                }
+                if !else_body.is_empty() {
+                    writeln!(out, "{pad}}} else {{")?;
+                    for inner in else_body {
+                        self.emit_stmt(out, inner, indent + 1, false, false)?;
+                    }
+                }
+                writeln!(out, "{pad}}}")?;
+            }
+            LoopStmt::Assign { dst, index, expr } => {
+                let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
+                let idx_s = render_index_expr_typed(index, dialect, buf_dtypes, None);
+                let expr_s = render_top_loop_expr_for_dst(expr, dt, dialect, buf_dtypes, None);
+                writeln!(out, "{pad}{dst}[{idx_s}] = {expr_s};")?;
+            }
+            LoopStmt::Call {
+                callee, args, dst, ..
+            } => {
+                let mut call_args = args.clone();
+                call_args.push(dst.clone());
+                writeln!(out, "{pad}{callee}({});", call_args.join(", "))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_c_family_loop_stmt_with_threshold(
     out: &mut String,
@@ -2015,210 +2130,15 @@ pub(crate) fn emit_c_family_loop_stmt_with_threshold(
     heap_allocs: Option<&mut Vec<String>>,
     dense_const_fast_threshold: usize,
 ) -> Result<()> {
-    let mut heap_allocs = heap_allocs;
-    let pad = "    ".repeat(indent);
-    match stmt {
-        LoopStmt::Comment(c) => {
-            let safe = sanitize_comment(c);
-            writeln!(out, "{pad}// {safe}")?;
-        }
-        LoopStmt::Alloc { name, len } if !ret_names.contains(&name.as_str()) => {
-            let alloc_len = (*len).max(1);
-            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
-            let ty = target_type_name(dt, dialect);
-            if matches!(dialect, LoopDialect::C99) && alloc_len > STACK_ARENA_MAX_ELEMS {
-                writeln!(
-                    out,
-                    "{pad}{ty}* {name} = ({ty}*)calloc({alloc_len}u, sizeof({ty}));"
-                )?;
-                if let Some(track) = heap_allocs.as_deref_mut() {
-                    track.push(name.clone());
-                }
-            } else {
-                writeln!(out, "{pad}{ty} {name}[{alloc_len}] = {{0}};")?;
-            }
-        }
-        LoopStmt::Alloc { .. } => {}
-        LoopStmt::ConstFill { dst, values } => {
-            let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
-            emit_const_fill_elems(
-                out,
-                &pad,
-                dst,
-                values,
-                dt,
-                dialect,
-                thread_var,
-                None,
-                dense_const_fast_threshold,
-            )?;
-        }
-        LoopStmt::LetScalar { name, init } => {
-            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
-            let ty = target_type_name(dt, dialect);
-            let init_s = render_top_loop_expr_for_dst(init, dt, dialect, buf_dtypes, None);
-            writeln!(out, "{pad}{ty} {name} = {init_s};")?;
-        }
-        LoopStmt::SetScalar { name, expr } => {
-            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
-            let expr_s = render_top_loop_expr_for_dst(expr, dt, dialect, buf_dtypes, None);
-            writeln!(out, "{pad}{name} = {expr_s};")?;
-        }
-        LoopStmt::For {
-            var,
-            lower,
-            upper,
-            step,
-            unroll,
-            body,
-            ..
-        } => {
-            let st = (*step).max(1);
-            if *unroll > 1 && matches!(dialect, LoopDialect::Cuda) {
-                writeln!(out, "{pad}#pragma unroll {unroll}")?;
-            }
-            if grid_stride_for {
-                if st > 1 || *lower > 0 {
-                    writeln!(
-                        out,
-                        "{pad}for (int {var} = {lower} + {thread_var} * {st}; {var} < {upper}; \
-                         {var} += blockDim.x * gridDim.x * {st}) {{"
-                    )?;
-                } else {
-                    writeln!(
-                        out,
-                        "{pad}for (int {var} = {thread_var}; {var} < {upper}; \
-                         {var} += blockDim.x * gridDim.x) {{"
-                    )?;
-                }
-                for inner in body {
-                    emit_c_family_loop_stmt_with_threshold(
-                        out,
-                        inner,
-                        ret_names,
-                        dialect,
-                        thread_var,
-                        indent + 1,
-                        false,
-                        false,
-                        buf_dtypes,
-                        heap_allocs.as_deref_mut(),
-                        dense_const_fast_threshold,
-                    )?;
-                }
-                writeln!(out, "{pad}}}")?;
-            } else if map_outer_for_to_thread {
-                let idx_ty = if matches!(dialect, LoopDialect::Msl) {
-                    "uint"
-                } else {
-                    "const int"
-                };
-                if st > 1 || *lower > 0 {
-                    writeln!(out, "{pad}if ({lower} + {thread_var} * {st} < {upper}) {{")?;
-                    writeln!(
-                        out,
-                        "{pad}    {idx_ty} {var} = {lower} + {thread_var} * {st};"
-                    )?;
-                } else {
-                    writeln!(out, "{pad}if ({thread_var} < {upper}) {{")?;
-                    writeln!(out, "{pad}    {idx_ty} {var} = {thread_var};")?;
-                }
-                for inner in body {
-                    emit_c_family_loop_stmt_with_threshold(
-                        out,
-                        inner,
-                        ret_names,
-                        dialect,
-                        thread_var,
-                        indent + 1,
-                        false,
-                        false,
-                        buf_dtypes,
-                        heap_allocs.as_deref_mut(),
-                        dense_const_fast_threshold,
-                    )?;
-                }
-                writeln!(out, "{pad}}}")?;
-            } else {
-                writeln!(
-                    out,
-                    "{pad}for (int {var} = {lower}; {var} < {upper}; {var} += {st}) {{"
-                )?;
-                for inner in body {
-                    emit_c_family_loop_stmt_with_threshold(
-                        out,
-                        inner,
-                        ret_names,
-                        dialect,
-                        thread_var,
-                        indent + 1,
-                        false,
-                        false,
-                        buf_dtypes,
-                        heap_allocs.as_deref_mut(),
-                        dense_const_fast_threshold,
-                    )?;
-                }
-                writeln!(out, "{pad}}}")?;
-            }
-        }
-        LoopStmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            let c_str = render_loop_cond_typed(cond, dialect, buf_dtypes, None);
-            writeln!(out, "{pad}if ({c_str}) {{")?;
-            for inner in then_body {
-                emit_c_family_loop_stmt_with_threshold(
-                    out,
-                    inner,
-                    ret_names,
-                    dialect,
-                    thread_var,
-                    indent + 1,
-                    false,
-                    false,
-                    buf_dtypes,
-                    heap_allocs.as_deref_mut(),
-                    dense_const_fast_threshold,
-                )?;
-            }
-            if !else_body.is_empty() {
-                writeln!(out, "{pad}}} else {{")?;
-                for inner in else_body {
-                    emit_c_family_loop_stmt_with_threshold(
-                        out,
-                        inner,
-                        ret_names,
-                        dialect,
-                        thread_var,
-                        indent + 1,
-                        false,
-                        false,
-                        buf_dtypes,
-                        heap_allocs.as_deref_mut(),
-                        dense_const_fast_threshold,
-                    )?;
-                }
-            }
-            writeln!(out, "{pad}}}")?;
-        }
-        LoopStmt::Assign { dst, index, expr } => {
-            let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
-            let idx_s = render_index_expr_typed(index, dialect, buf_dtypes, None);
-            let expr_s = render_top_loop_expr_for_dst(expr, dt, dialect, buf_dtypes, None);
-            writeln!(out, "{pad}{dst}[{idx_s}] = {expr_s};")?;
-        }
-        LoopStmt::Call {
-            callee, args, dst, ..
-        } => {
-            let mut call_args = args.clone();
-            call_args.push(dst.clone());
-            writeln!(out, "{pad}{callee}({});", call_args.join(", "))?;
-        }
-    }
-    Ok(())
+    let mut emitter = CFamilyLoopEmitter {
+        ret_names,
+        dialect,
+        thread_var,
+        buf_dtypes,
+        heap_allocs,
+        dense_const_fast_threshold,
+    };
+    emitter.emit_stmt(out, stmt, indent, map_outer_for_to_thread, grid_stride_for)
 }
 
 /// Emits standalone Rust statements from a typed [`LoopStmt`].
@@ -2266,17 +2186,15 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
         LoopStmt::Alloc { .. } => {}
         LoopStmt::ConstFill { dst, values } => {
             let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
-            emit_const_fill_elems(
-                out,
-                &pad,
+            ConstFillContext {
+                pad: &pad,
                 dst,
-                values,
-                dt,
-                LoopDialect::Rust,
-                "",
-                None,
+                dialect: LoopDialect::Rust,
+                thread_var: "",
+                arena_offsets: None,
                 dense_const_fast_threshold,
-            )?;
+            }
+            .emit_const_fill_elems(out, values, dt)?;
         }
         LoopStmt::LetScalar { name, init } => {
             let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
@@ -2402,6 +2320,148 @@ pub fn emit_wgsl_loop_stmt(
     )
 }
 
+struct WgslLoopEmitter<'a> {
+    ret_names: &'a [&'a str],
+    buf_dtypes: &'a IndexMap<String, LoopDType>,
+    arena_offsets: Option<(&'a str, &'a HashMap<&'a str, usize>)>,
+    dense_const_fast_threshold: usize,
+}
+
+impl WgslLoopEmitter<'_> {
+    fn emit_stmt(
+        &self,
+        stmt: &LoopStmt,
+        indent: usize,
+        map_outer_to_gid: bool,
+        out: &mut String,
+    ) -> Result<()> {
+        let pad = "    ".repeat(indent);
+        let buf_dtypes = self.buf_dtypes;
+        let arena_offsets = self.arena_offsets;
+        match stmt {
+            LoopStmt::Comment(c) => {
+                let safe = sanitize_comment(c);
+                writeln!(out, "{pad}// {safe}")?;
+            }
+            LoopStmt::Alloc { name, len }
+                if !self.ret_names.contains(&name.as_str())
+                    && !arena_offsets.is_some_and(|(_, m)| m.contains_key(name.as_str())) =>
+            {
+                let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+                let ty = target_type_name(dt, LoopDialect::Wgsl);
+                writeln!(out, "{pad}var {name}: array<{ty}, {len}>;")?;
+            }
+            LoopStmt::Alloc { .. } => {}
+            LoopStmt::ConstFill { dst, values } => {
+                let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
+                ConstFillContext {
+                    pad: &pad,
+                    dst,
+                    dialect: LoopDialect::Wgsl,
+                    thread_var: "",
+                    arena_offsets,
+                    dense_const_fast_threshold: self.dense_const_fast_threshold,
+                }
+                .emit_const_fill_elems(out, values, dt)?;
+            }
+            LoopStmt::LetScalar { name, init } => {
+                let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+                let ty = target_type_name(dt, LoopDialect::Wgsl);
+                let init_s = render_top_loop_expr_for_dst(
+                    init,
+                    dt,
+                    LoopDialect::Wgsl,
+                    buf_dtypes,
+                    arena_offsets,
+                );
+                writeln!(out, "{pad}var {name}: {ty} = {init_s};")?;
+            }
+            LoopStmt::SetScalar { name, expr } => {
+                let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
+                let expr_s = render_top_loop_expr_for_dst(
+                    expr,
+                    dt,
+                    LoopDialect::Wgsl,
+                    buf_dtypes,
+                    arena_offsets,
+                );
+                writeln!(out, "{pad}{name} = {expr_s};")?;
+            }
+            LoopStmt::For {
+                var,
+                lower,
+                upper,
+                step,
+                body,
+                ..
+            } => {
+                let st = (*step).max(1);
+                if map_outer_to_gid && *lower == 0 && st == 1 {
+                    writeln!(out, "{pad}if (gid.x < {upper}u) {{")?;
+                    writeln!(out, "{pad}    let {var}: u32 = gid.x;")?;
+                    for inner in body {
+                        self.emit_stmt(inner, indent + 1, false, out)?;
+                    }
+                    writeln!(out, "{pad}}}")?;
+                } else {
+                    writeln!(
+                        out,
+                        "{pad}for (var {var}: u32 = {lower}u; {var} < {upper}u; \
+                         {var} = {var} + {st}u) {{"
+                    )?;
+                    for inner in body {
+                        self.emit_stmt(inner, indent + 1, false, out)?;
+                    }
+                    writeln!(out, "{pad}}}")?;
+                }
+            }
+            LoopStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let c_str =
+                    render_loop_cond_typed(cond, LoopDialect::Wgsl, buf_dtypes, arena_offsets);
+                writeln!(out, "{pad}if ({c_str}) {{")?;
+                for inner in then_body {
+                    self.emit_stmt(inner, indent + 1, false, out)?;
+                }
+                if !else_body.is_empty() {
+                    writeln!(out, "{pad}}} else {{")?;
+                    for inner in else_body {
+                        self.emit_stmt(inner, indent + 1, false, out)?;
+                    }
+                }
+                writeln!(out, "{pad}}}")?;
+            }
+            LoopStmt::Assign { dst, index, expr } => {
+                let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
+                let w_index =
+                    render_index_expr_typed(index, LoopDialect::Wgsl, buf_dtypes, arena_offsets);
+                let w_expr = render_top_loop_expr_for_dst(
+                    expr,
+                    dt,
+                    LoopDialect::Wgsl,
+                    buf_dtypes,
+                    arena_offsets,
+                );
+                let lhs = format_wgsl_buf_access(dst, &w_index, arena_offsets);
+                writeln!(out, "{pad}{lhs} = {w_expr};")?;
+            }
+            LoopStmt::Call {
+                callee, args, dst, ..
+            } => {
+                writeln!(
+                    out,
+                    "{pad}// Unsupported nested call @{callee}({}) -> {dst}",
+                    args.join(", ")
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_wgsl_loop_stmt_with_threshold(
     stmt: &LoopStmt,
@@ -2413,163 +2473,11 @@ pub(crate) fn emit_wgsl_loop_stmt_with_threshold(
     dense_const_fast_threshold: usize,
     out: &mut String,
 ) -> Result<()> {
-    let pad = "    ".repeat(indent);
-    match stmt {
-        LoopStmt::Comment(c) => {
-            let safe = sanitize_comment(c);
-            writeln!(out, "{pad}// {safe}")?;
-        }
-        LoopStmt::Alloc { name, len }
-            if !ret_names.contains(&name.as_str())
-                && !arena_offsets.is_some_and(|(_, m)| m.contains_key(name.as_str())) =>
-        {
-            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
-            let ty = target_type_name(dt, LoopDialect::Wgsl);
-            writeln!(out, "{pad}var {name}: array<{ty}, {len}>;")?;
-        }
-        LoopStmt::Alloc { .. } => {}
-        LoopStmt::ConstFill { dst, values } => {
-            let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
-            emit_const_fill_elems(
-                out,
-                &pad,
-                dst,
-                values,
-                dt,
-                LoopDialect::Wgsl,
-                "",
-                arena_offsets,
-                dense_const_fast_threshold,
-            )?;
-        }
-        LoopStmt::LetScalar { name, init } => {
-            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
-            let ty = target_type_name(dt, LoopDialect::Wgsl);
-            let init_s = render_top_loop_expr_for_dst(
-                init,
-                dt,
-                LoopDialect::Wgsl,
-                buf_dtypes,
-                arena_offsets,
-            );
-            writeln!(out, "{pad}var {name}: {ty} = {init_s};")?;
-        }
-        LoopStmt::SetScalar { name, expr } => {
-            let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
-            let expr_s = render_top_loop_expr_for_dst(
-                expr,
-                dt,
-                LoopDialect::Wgsl,
-                buf_dtypes,
-                arena_offsets,
-            );
-            writeln!(out, "{pad}{name} = {expr_s};")?;
-        }
-        LoopStmt::For {
-            var,
-            lower,
-            upper,
-            step,
-            body,
-            ..
-        } => {
-            let st = (*step).max(1);
-            if map_outer_to_gid && *lower == 0 && st == 1 {
-                writeln!(out, "{pad}if (gid.x < {upper}u) {{")?;
-                writeln!(out, "{pad}    let {var}: u32 = gid.x;")?;
-                for inner in body {
-                    emit_wgsl_loop_stmt_with_threshold(
-                        inner,
-                        ret_names,
-                        indent + 1,
-                        false,
-                        buf_dtypes,
-                        arena_offsets,
-                        dense_const_fast_threshold,
-                        out,
-                    )?;
-                }
-                writeln!(out, "{pad}}}")?;
-            } else {
-                writeln!(
-                    out,
-                    "{pad}for (var {var}: u32 = {lower}u; {var} < {upper}u; \
-                     {var} = {var} + {st}u) {{"
-                )?;
-                for inner in body {
-                    emit_wgsl_loop_stmt_with_threshold(
-                        inner,
-                        ret_names,
-                        indent + 1,
-                        false,
-                        buf_dtypes,
-                        arena_offsets,
-                        dense_const_fast_threshold,
-                        out,
-                    )?;
-                }
-                writeln!(out, "{pad}}}")?;
-            }
-        }
-        LoopStmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            let c_str = render_loop_cond_typed(cond, LoopDialect::Wgsl, buf_dtypes, arena_offsets);
-            writeln!(out, "{pad}if ({c_str}) {{")?;
-            for inner in then_body {
-                emit_wgsl_loop_stmt_with_threshold(
-                    inner,
-                    ret_names,
-                    indent + 1,
-                    false,
-                    buf_dtypes,
-                    arena_offsets,
-                    dense_const_fast_threshold,
-                    out,
-                )?;
-            }
-            if !else_body.is_empty() {
-                writeln!(out, "{pad}}} else {{")?;
-                for inner in else_body {
-                    emit_wgsl_loop_stmt_with_threshold(
-                        inner,
-                        ret_names,
-                        indent + 1,
-                        false,
-                        buf_dtypes,
-                        arena_offsets,
-                        dense_const_fast_threshold,
-                        out,
-                    )?;
-                }
-            }
-            writeln!(out, "{pad}}}")?;
-        }
-        LoopStmt::Assign { dst, index, expr } => {
-            let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
-            let w_index =
-                render_index_expr_typed(index, LoopDialect::Wgsl, buf_dtypes, arena_offsets);
-            let w_expr = render_top_loop_expr_for_dst(
-                expr,
-                dt,
-                LoopDialect::Wgsl,
-                buf_dtypes,
-                arena_offsets,
-            );
-            let lhs = format_wgsl_buf_access(dst, &w_index, arena_offsets);
-            writeln!(out, "{pad}{lhs} = {w_expr};")?;
-        }
-        LoopStmt::Call {
-            callee, args, dst, ..
-        } => {
-            writeln!(
-                out,
-                "{pad}// Unsupported nested call @{callee}({}) -> {dst}",
-                args.join(", ")
-            )?;
-        }
-    }
-    Ok(())
+    let emitter = WgslLoopEmitter {
+        ret_names,
+        buf_dtypes,
+        arena_offsets,
+        dense_const_fast_threshold,
+    };
+    emitter.emit_stmt(stmt, indent, map_outer_to_gid, out)
 }
