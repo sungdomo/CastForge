@@ -723,6 +723,37 @@ impl fmt::Display for VerifyError {
     }
 }
 
+impl VerifyError {
+    /// Returns the source [`Location`] attached to this verification error, if any.
+    pub fn location(&self) -> Option<&Location> {
+        match self {
+            VerifyError::DanglingOperand { ctx, .. }
+            | VerifyError::DanglingResult { ctx, .. }
+            | VerifyError::DanglingRegion { ctx, .. }
+            | VerifyError::DuplicateOp { ctx, .. }
+            | VerifyError::TerminatorNotLast { ctx, .. }
+            | VerifyError::UseBeforeDef { ctx, .. }
+            | VerifyError::UnresolvedCallee { ctx, .. }
+            | VerifyError::CallArityMismatch { ctx, .. }
+            | VerifyError::OpArityMismatch { ctx, .. }
+            | VerifyError::NonDominatingUse { ctx, .. }
+            | VerifyError::ImplicitBroadcast { ctx, .. }
+            | VerifyError::ShapeOrAttributeMismatch { ctx, .. } => Some(&ctx.location),
+            VerifyError::InvalidRootRegion
+            | VerifyError::DanglingBlockArgument
+            | VerifyError::DanglingBlock
+            | VerifyError::DanglingOp
+            | VerifyError::InvalidValueDef
+            | VerifyError::DuplicateBlock { .. }
+            | VerifyError::ArenaKeyMismatch { .. }
+            | VerifyError::ParentBlockIndexMismatch { .. }
+            | VerifyError::UseDefIndexMismatch { .. }
+            | VerifyError::RegionRefCountMismatch { .. }
+            | VerifyError::Multiple(_) => None,
+        }
+    }
+}
+
 impl std::error::Error for VerifyError {}
 
 static MAX_TENSOR_ELEMENTS_LIMIT: std::sync::atomic::AtomicI64 =

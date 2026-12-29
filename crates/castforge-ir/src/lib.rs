@@ -63,7 +63,10 @@ pub use mlir::{
     Operation, Region, RegionId, TensorType, Type, Value, ValueDef, ValueId, VerifyContext,
     VerifyError,
 };
-pub use parser::{MlirParseTranslator, MlirParser, ParseError, Span, parse_mlir, parse_type};
+pub use parser::{
+    MlirParseTranslator, MlirParser, ParseError, Span, parse_mlir,
+    parse_mlir_with_source_locations, parse_type,
+};
 pub use printer::{
     DEFAULT_MAX_INLINE_RESOURCE_BYTES, MlirPrintTranslator, MlirPrinter, OmittedResource,
     OmittedResourceReason, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, print_mlir,

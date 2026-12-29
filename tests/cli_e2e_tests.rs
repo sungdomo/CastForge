@@ -6834,3 +6834,273 @@ module @gguf_type_e2e {
 
     let _ = fs::remove_file(&mlir_path);
 }
+
+#[test]
+fn test_cli_verify_diagnostics_single_file_and_split_input_file() {
+    // 1. Single-file parse --verify-diagnostics with expected-error@+1
+    let single_src = concat!(
+        "module @single_bad {\n",
+        "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    // expected-error@+1 {{Undefined SSA value `%missing`}}\n",
+        "    %y = stablehlo.add %x, %missing : tensor<4xf32>\n",
+        "    return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let single_parse = run_cli(&["parse", "--verify-diagnostics"], Some(single_src));
+    assert!(
+        single_parse.status.success(),
+        "single-file parse --verify-diagnostics failed:\n{}",
+        String::from_utf8_lossy(&single_parse.stderr)
+    );
+    assert!(single_parse.stdout.is_empty());
+
+    let single_opt = run_cli(&["opt", "--verify-diagnostics=all", "-q"], Some(single_src));
+    assert!(
+        single_opt.status.success(),
+        "single-file opt --verify-diagnostics failed:\n{}",
+        String::from_utf8_lossy(&single_opt.stderr)
+    );
+
+    // 2. Multi-chunk --split-input-file with parse error, verifier error, --verify-shapes error,
+    //    and a clean passing chunk.
+    let split_src = concat!(
+        "module @chunk_parse_err {\n",
+        "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    // expected-error@+1 {{Unexpected token `bogus`}}\n",
+        "    %y = stablehlo.add %x, %x, bogus : tensor<4xf32>\n",
+        "    return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+        "// -----\n",
+        "module @chunk_broadcast_err {\n",
+        "  func.func @g(%x: tensor<4xf32>, %y: tensor<8xf32>) -> tensor<4xf32> {\n",
+        "    // expected-error@+1 {{implicit broadcast}}\n",
+        "    %z = stablehlo.add %x, %y : tensor<4xf32>\n",
+        "    return %z : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+        "// -----\n",
+        "module @chunk_shape_err {\n",
+        "  func.func @h(%x: tensor<2x4xf32>) -> tensor<3x3xf32> {\n",
+        "    // expected-error@+1 {{reshape}}\n",
+        "    %r = stablehlo.reshape %x : (tensor<2x4xf32>) -> tensor<3x3xf32>\n",
+        "    return %r : tensor<3x3xf32>\n",
+        "  }\n",
+        "}\n",
+        "// -----\n",
+        "module @chunk_ok {\n",
+        "  func.func @ok(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %y = stablehlo.add %x, %x : tensor<4xf32>\n",
+        "    return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let split_path = unique_tmp_path("verify_diag_split", "mlir");
+    fs::write(&split_path, split_src).expect("write split verify-diagnostics file");
+    let split_s = split_path.to_str().expect("split path utf8");
+
+    let parse_split = run_cli(
+        &[
+            "parse",
+            split_s,
+            "--split-input-file",
+            "--verify-shapes",
+            "--verify-diagnostics",
+        ],
+        None,
+    );
+    assert!(
+        parse_split.status.success(),
+        "split parse --verify-diagnostics failed:\n{}",
+        String::from_utf8_lossy(&parse_split.stderr)
+    );
+
+    let opt_split = run_cli(
+        &[
+            "opt",
+            split_s,
+            "-p",
+            "canonicalize",
+            "-q",
+            "--split-input-file",
+            "--verify-shapes",
+            "--verify-diagnostics",
+        ],
+        None,
+    );
+    assert!(
+        opt_split.status.success(),
+        "split opt --verify-diagnostics failed:\n{}",
+        String::from_utf8_lossy(&opt_split.stderr)
+    );
+
+    // 3. opt --verify-diagnostics catches post-pass verify_strict errors with exact line numbers.
+    let strict_err_src = concat!(
+        "module @strict_err {\n",
+        "  func.func @g(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    // expected-error@+1 {{undefined function `@missing_callee`}}\n",
+        "    %z = func.call @missing_callee(%x) : (tensor<4xf32>) -> tensor<4xf32>\n",
+        "    return %z : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let opt_strict = run_cli(
+        &["opt", "-p", "canonicalize", "-q", "--verify-diagnostics"],
+        Some(strict_err_src),
+    );
+    assert!(
+        opt_strict.status.success(),
+        "opt --verify-diagnostics strict verifier check failed:\n{}",
+        String::from_utf8_lossy(&opt_strict.stderr)
+    );
+
+    let _ = fs::remove_file(&split_path);
+}
+
+#[test]
+fn test_cli_verify_diagnostics_only_expected_and_mismatch_reporting() {
+    // Two shape errors in one chunk, but only one expected-error comment.
+    let two_errs_src = concat!(
+        "module @two_shape_errs {\n",
+        "  func.func @f(%x: tensor<2x4xf32>) -> tensor<3x3xf32> {\n",
+        "    // expected-error@+1 {{reshape}}\n",
+        "    %a = stablehlo.reshape %x : (tensor<2x4xf32>) -> tensor<3x3xf32>\n",
+        "    %b = stablehlo.reshape %x : (tensor<2x4xf32>) -> tensor<5x5xf32>\n",
+        "    return %a : tensor<3x3xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    // Default (`all`) mode must fail because line 5 is unexpected.
+    let all_out = run_cli(
+        &["parse", "--verify-shapes", "--verify-diagnostics"],
+        Some(two_errs_src),
+    );
+    assert!(
+        !all_out.status.success(),
+        "all mode must reject extra error"
+    );
+    let all_stderr = String::from_utf8_lossy(&all_out.stderr);
+    assert!(
+        all_stderr.contains("<stdin>:5: unexpected error:"),
+        "expected unexpected error on line 5, got:\n{all_stderr}"
+    );
+
+    // `only-expected` mode must succeed since the expected error on line 4 was produced.
+    let only_exp_out = run_cli(
+        &[
+            "parse",
+            "--verify-shapes",
+            "--verify-diagnostics=only-expected",
+        ],
+        Some(two_errs_src),
+    );
+    assert!(
+        only_exp_out.status.success(),
+        "only-expected mode should ignore extra error:\n{}",
+        String::from_utf8_lossy(&only_exp_out.stderr)
+    );
+
+    // Multi-chunk failure reporting: both chunks fail and both must be reported in one run.
+    let multi_fail_src = concat!(
+        "module @c1 {\n",
+        "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    // expected-error@+1 {{never happens}}\n",
+        "    return %x : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+        "// -----\n",
+        "module @c2 {\n",
+        "  func.func @g(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %y = stablehlo.add %x, %undef : tensor<4xf32>\n",
+        "    return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let multi_fail = run_cli(
+        &["opt", "-q", "--split-input-file", "--verify-diagnostics"],
+        Some(multi_fail_src),
+    );
+    assert!(!multi_fail.status.success());
+    let multi_stderr = String::from_utf8_lossy(&multi_fail.stderr);
+    assert!(
+        multi_stderr.contains("<stdin>:4: expected error not produced: \"never happens\""),
+        "expected chunk 1 failure on line 4, got:\n{multi_stderr}"
+    );
+    assert!(
+        multi_stderr.contains("<stdin>:10: unexpected error: Undefined SSA value `%undef`"),
+        "expected chunk 2 failure on line 10, got:\n{multi_stderr}"
+    );
+
+    // Malformed expected-error directive (missing `{{...}}`) must fail clearly.
+    let malformed_src = concat!(
+        "// expected-error@+1 missing delimiters\n",
+        "module @m {}\n",
+    );
+    let malformed = run_cli(&["parse", "--verify-diagnostics"], Some(malformed_src));
+    assert!(!malformed.status.success());
+    let malformed_stderr = String::from_utf8_lossy(&malformed.stderr);
+    assert!(
+        malformed_stderr.contains("malformed expected-error directive"),
+        "expected malformed directive error, got:\n{malformed_stderr}"
+    );
+}
+
+#[test]
+fn test_cli_verify_diagnostics_rejects_bytecode_flags_and_inputs() {
+    let ok_src = concat!(
+        "module @bc_test {\n",
+        "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    return %x : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    // Reject --emit-bytecode with --verify-diagnostics on both parse and opt.
+    let parse_emit_bc = run_cli(
+        &["parse", "--emit-bytecode", "--verify-diagnostics"],
+        Some(ok_src),
+    );
+    assert!(!parse_emit_bc.status.success());
+    assert!(
+        String::from_utf8_lossy(&parse_emit_bc.stderr)
+            .contains("--emit-bytecode is not supported with --verify-diagnostics")
+    );
+
+    let opt_emit_bc = run_cli(
+        &["opt", "--emit-bytecode", "--verify-diagnostics"],
+        Some(ok_src),
+    );
+    assert!(!opt_emit_bc.status.success());
+    assert!(
+        String::from_utf8_lossy(&opt_emit_bc.stderr)
+            .contains("--emit-bytecode is not supported with --verify-diagnostics")
+    );
+
+    // Emit a real .mlirbc bytecode file, then reject it in --verify-diagnostics mode.
+    let bc_path = unique_tmp_path("verify_diag_input", "mlirbc");
+    let bc_s = bc_path.to_str().expect("bc path utf8");
+    let emit_out = run_cli(&["parse", "--emit-bytecode", "-o", bc_s], Some(ok_src));
+    assert!(
+        emit_out.status.success(),
+        "failed to emit bytecode: {}",
+        String::from_utf8_lossy(&emit_out.stderr)
+    );
+
+    let parse_bc_in = run_cli(&["parse", bc_s, "--verify-diagnostics"], None);
+    assert!(!parse_bc_in.status.success());
+    assert!(
+        String::from_utf8_lossy(&parse_bc_in.stderr)
+            .contains("--verify-diagnostics is not supported for binary MLIR bytecode")
+    );
+
+    let opt_bc_in = run_cli(&["opt", bc_s, "--verify-diagnostics"], None);
+    assert!(!opt_bc_in.status.success());
+    assert!(
+        String::from_utf8_lossy(&opt_bc_in.stderr)
+            .contains("--verify-diagnostics is not supported for binary MLIR bytecode")
+    );
+
+    let _ = fs::remove_file(&bc_path);
+}

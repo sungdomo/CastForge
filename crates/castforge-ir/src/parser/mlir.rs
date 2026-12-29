@@ -215,18 +215,41 @@ impl MlirParser {
         }
     }
 
-    /// Parses a full MLIR textual module into a CastForge [`Module`].
+    /// Parses a full MLIR textual module into a CastForge [`Module`], defaulting unannotated
+    /// operations to [`Location::Unknown`].
     pub fn parse_module(&mut self, input: &str) -> Result<Module, ParseError> {
+        self.parse_module_inner(input, None, 0)
+    }
+
+    /// Parses a full MLIR textual module into a CastForge [`Module`], attaching
+    /// [`Location::FileLineCol`] from operation token spans (adjusted by 0-based `line_offset`)
+    /// whenever an operation does not specify an explicit trailing `loc(...)`.
+    pub fn parse_module_with_source_locations(
+        &mut self,
+        input: &str,
+        file: &str,
+        line_offset: usize,
+    ) -> Result<Module, ParseError> {
+        self.parse_module_inner(input, Some(file), line_offset)
+    }
+
+    fn parse_module_inner(
+        &mut self,
+        input: &str,
+        default_loc_file: Option<&str>,
+        line_offset: usize,
+    ) -> Result<Module, ParseError> {
         self.ssa_scope.clear();
         self.loc_aliases.clear();
         self.attr_aliases.clear();
 
-        let tokens = tokenize(input)?;
+        let tokens = tokenize(input).map_err(|err| offset_parse_error(err, line_offset))?;
         let mut cursor = ParserCursor {
             src: input,
             tokens,
             pos: 0,
-            line_offset: 0,
+            line_offset,
+            default_loc_file,
             ssa_scope: &mut self.ssa_scope,
             loc_aliases: &mut self.loc_aliases,
             attr_aliases: &mut self.attr_aliases,
@@ -240,6 +263,59 @@ impl MlirParser {
         let root_blk = module.body_block();
         cursor.parse_top_level(&mut module, root_blk)?;
         Ok(module)
+    }
+}
+
+fn offset_parse_error(err: ParseError, line_offset: usize) -> ParseError {
+    if line_offset == 0 {
+        return err;
+    }
+    match err {
+        ParseError::Syntax {
+            line,
+            col,
+            mut span,
+            message,
+        } => {
+            let line = line.saturating_add(line_offset);
+            span.line = span.line.saturating_add(line_offset);
+            ParseError::Syntax {
+                line,
+                col,
+                span,
+                message,
+            }
+        }
+        ParseError::UndefinedValue {
+            line,
+            col,
+            mut span,
+            name,
+        } => {
+            let line = line.saturating_add(line_offset);
+            span.line = span.line.saturating_add(line_offset);
+            ParseError::UndefinedValue {
+                line,
+                col,
+                span,
+                name,
+            }
+        }
+        ParseError::MemoryBudgetExceeded {
+            line,
+            col,
+            mut span,
+            message,
+        } => {
+            let line = line.saturating_add(line_offset);
+            span.line = span.line.saturating_add(line_offset);
+            ParseError::MemoryBudgetExceeded {
+                line,
+                col,
+                span,
+                message,
+            }
+        }
     }
 }
 
@@ -271,6 +347,7 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
         tokens,
         pos: 0,
         line_offset: line_no.saturating_sub(1),
+        default_loc_file: None,
         ssa_scope: &mut ssa_scope,
         loc_aliases: &mut locs,
         attr_aliases: &mut attrs,
@@ -304,6 +381,7 @@ pub(crate) fn parse_attribute_value(val_str: &str) -> Attribute {
         tokens,
         pos: 0,
         line_offset: 0,
+        default_loc_file: None,
         ssa_scope: &mut ssa_scope,
         loc_aliases: &mut locs,
         attr_aliases: &mut attrs,
@@ -321,6 +399,7 @@ struct ParserCursor<'a, 's> {
     tokens: Vec<Token<'a>>,
     pos: usize,
     line_offset: usize,
+    default_loc_file: Option<&'a str>,
     ssa_scope: &'s mut SsaScope,
     loc_aliases: &'s mut HashMap<String, Location>,
     attr_aliases: &'s mut HashMap<String, AttrAliasEntry>,
@@ -330,6 +409,17 @@ struct ParserCursor<'a, 's> {
 }
 
 impl<'a, 's> ParserCursor<'a, 's> {
+    fn default_loc(&self, sp: Span) -> Location {
+        match self.default_loc_file {
+            Some(file) => Location::FileLineCol {
+                file: file.to_string(),
+                line: u32::try_from(sp.line.saturating_add(self.line_offset)).unwrap_or(u32::MAX),
+                col: u32::try_from(sp.col).unwrap_or(u32::MAX),
+            },
+            None => Location::Unknown,
+        }
+    }
+
     fn cur(&self) -> &Token<'a> {
         &self.tokens[self.pos.min(self.tokens.len().saturating_sub(1))]
     }
@@ -1004,7 +1094,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         parent_block: BlockId,
         depth: usize,
     ) -> Result<(), ParseError> {
-        self.expect(&TokenKind::BareId("func.func"), "`func.func`")?;
+        let fn_sp = self.expect(&TokenKind::BareId("func.func"), "`func.func`")?;
         let visibility = match &self.cur().kind {
             TokenKind::BareId(vis @ ("private" | "public" | "nested")) => {
                 let v = (*vis).to_string();
@@ -1082,7 +1172,9 @@ impl<'a, 's> ParserCursor<'a, 's> {
             }
         }
 
-        let mut fn_loc = self.try_parse_trailing_loc()?.unwrap_or(Location::Unknown);
+        let mut fn_loc = self
+            .try_parse_trailing_loc()?
+            .unwrap_or_else(|| self.default_loc(fn_sp));
         let input_types: Vec<Type> = arg_specs.iter().map(|(_, ty)| ty.clone()).collect();
 
         let regions = if self.matches(&TokenKind::LBrace) {
@@ -1140,6 +1232,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         block: BlockId,
         depth: usize,
     ) -> Result<(), ParseError> {
+        let op_start_sp = self.span();
         let mut lhs_names = Vec::new();
         if matches!(self.cur().kind, TokenKind::PercentId(_)) {
             let mut look = 1usize;
@@ -1167,7 +1260,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         }
 
         if matches!(self.cur().kind, TokenKind::StringLit(_)) {
-            return self.parse_generic_op(module, block, lhs_names, depth);
+            return self.parse_generic_op(module, block, lhs_names, op_start_sp, depth);
         }
 
         let op_sp = self.span();
@@ -1193,39 +1286,39 @@ impl<'a, 's> ParserCursor<'a, 's> {
             } else {
                 OpName::new("func", "return")
             };
-            return self.parse_return_op(module, block, op_name);
+            return self.parse_return_op(module, block, op_name, op_start_sp);
         }
 
         let op_name = OpName::parse(op_str);
         if op_name.dialect == "func" && op_name.name == "call" {
-            return self.parse_func_call_op(module, block, lhs_names);
+            return self.parse_func_call_op(module, block, lhs_names, op_start_sp);
         }
         if op_name.dialect == "stablehlo" && op_name.name == "constant" {
-            return self.parse_constant_op(module, block, lhs_names);
+            return self.parse_constant_op(module, block, lhs_names, op_start_sp);
         }
         if op_name.dialect == "stablehlo"
             && op_name.name == "reduce"
             && self.matches(&TokenKind::LParen)
         {
-            return self.parse_reduce_short_op(module, block, lhs_names, depth);
+            return self.parse_reduce_short_op(module, block, lhs_names, op_start_sp, depth);
         }
         if op_name.dialect == "stablehlo"
             && op_name.name == "convolution"
             && self.matches(&TokenKind::LParen)
         {
-            return self.parse_convolution_op(module, block, lhs_names);
+            return self.parse_convolution_op(module, block, lhs_names, op_start_sp);
         }
         if op_name.dialect == "stablehlo" && op_name.name == "slice" {
-            return self.parse_slice_op(module, block, lhs_names);
+            return self.parse_slice_op(module, block, lhs_names, op_start_sp);
         }
         if op_name.dialect == "stablehlo" && op_name.name == "pad" {
-            return self.parse_pad_op(module, block, lhs_names);
+            return self.parse_pad_op(module, block, lhs_names, op_start_sp);
         }
         if op_name.dialect == "stablehlo" && op_name.name == "gather" {
-            return self.parse_gather_op(module, block, lhs_names);
+            return self.parse_gather_op(module, block, lhs_names, op_start_sp);
         }
 
-        self.parse_custom_op(module, block, lhs_names, op_name, depth)
+        self.parse_custom_op(module, block, lhs_names, op_name, op_start_sp, depth)
     }
 
     fn parse_return_op(
@@ -1233,6 +1326,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         module: &mut Module,
         block: BlockId,
         op_name: OpName,
+        op_start_sp: Span,
     ) -> Result<(), ParseError> {
         let mut operands = SmallVec::new();
         while let TokenKind::PercentId(name) = self.cur().kind {
@@ -1251,7 +1345,9 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 }
             }
         }
-        let loc = self.try_parse_trailing_loc()?.unwrap_or(Location::Unknown);
+        let loc = self
+            .try_parse_trailing_loc()?
+            .unwrap_or_else(|| self.default_loc(op_start_sp));
         module.add_operation(
             block,
             op_name,
@@ -1309,6 +1405,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         module: &mut Module,
         block: BlockId,
         lhs_names: Vec<String>,
+        op_start_sp: Span,
     ) -> Result<(), ParseError> {
         let sp = self.span();
         let callee = match &self.cur().kind {
@@ -1327,7 +1424,9 @@ impl<'a, 's> ParserCursor<'a, 's> {
         };
         self.expect(&TokenKind::Colon, "`:` type signature in `func.call`")?;
         let parsed_ty = self.parse_type_inner(0)?;
-        let loc = self.try_parse_trailing_loc()?.unwrap_or(Location::Unknown);
+        let loc = self
+            .try_parse_trailing_loc()?
+            .unwrap_or_else(|| self.default_loc(op_start_sp));
 
         let result_types = match parsed_ty {
             Type::Function { results, .. } => results,
@@ -1358,6 +1457,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         module: &mut Module,
         block: BlockId,
         lhs_names: Vec<String>,
+        op_start_sp: Span,
     ) -> Result<(), ParseError> {
         let lit_sp = self.span();
         enum ConstLit<'a> {
@@ -1377,7 +1477,9 @@ impl<'a, 's> ParserCursor<'a, 's> {
 
         self.expect(&TokenKind::Colon, "`: <type>` in `stablehlo.constant`")?;
         let ty = self.parse_type_inner(0)?;
-        let loc = self.try_parse_trailing_loc()?.unwrap_or(Location::Unknown);
+        let loc = self
+            .try_parse_trailing_loc()?
+            .unwrap_or_else(|| self.default_loc(op_start_sp));
         let tensor_ty = ty
             .as_tensor()
             .cloned()
@@ -1472,6 +1574,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         module: &mut Module,
         block: BlockId,
         lhs_names: Vec<String>,
+        op_start_sp: Span,
         depth: usize,
     ) -> Result<(), ParseError> {
         let open_sp = self.expect(&TokenKind::LParen, "`(` in `stablehlo.reduce`")?;
@@ -1535,7 +1638,9 @@ impl<'a, 's> ParserCursor<'a, 's> {
             "`:` type signature in `stablehlo.reduce`",
         )?;
         let parsed_ty = self.parse_type_inner(0)?;
-        let mut loc = self.try_parse_trailing_loc()?.unwrap_or(Location::Unknown);
+        let mut loc = self
+            .try_parse_trailing_loc()?
+            .unwrap_or_else(|| self.default_loc(op_start_sp));
 
         let mut regions = Vec::new();
         while self.matches(&TokenKind::LBrace) {
@@ -1577,6 +1682,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         module: &mut Module,
         block: BlockId,
         lhs_names: Vec<String>,
+        op_start_sp: Span,
         depth: usize,
     ) -> Result<(), ParseError> {
         let name_sp = self.span();
@@ -1690,7 +1796,9 @@ impl<'a, 's> ParserCursor<'a, 's> {
 
         self.expect(&TokenKind::Colon, "`:` type signature in generic op")?;
         let fn_ty = self.parse_type_inner(0)?;
-        let mut loc = self.try_parse_trailing_loc()?.unwrap_or(Location::Unknown);
+        let mut loc = self
+            .try_parse_trailing_loc()?
+            .unwrap_or_else(|| self.default_loc(op_start_sp));
 
         while self.matches(&TokenKind::LBrace) {
             regions.push(self.parse_region(module, None, false, depth + 1)?);
@@ -1729,6 +1837,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         block: BlockId,
         lhs_names: Vec<String>,
         op_name: OpName,
+        op_start_sp: Span,
         depth: usize,
     ) -> Result<(), ParseError> {
         let mut operands = SmallVec::new();
@@ -1870,7 +1979,9 @@ impl<'a, 's> ParserCursor<'a, 's> {
             &format!("`:` type signature in operation `{op_name}`"),
         )?;
         let parsed_ty = self.parse_type_inner(0)?;
-        let mut loc = self.try_parse_trailing_loc()?.unwrap_or(Location::Unknown);
+        let mut loc = self
+            .try_parse_trailing_loc()?
+            .unwrap_or_else(|| self.default_loc(op_start_sp));
 
         let mut regions = Vec::new();
         while self.matches(&TokenKind::LBrace) {
@@ -1910,6 +2021,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_simple_custom_op(
         &mut self,
         module: &mut Module,
@@ -1918,13 +2030,16 @@ impl<'a, 's> ParserCursor<'a, 's> {
         op_name: OpName,
         operands: SmallVec<[ValueId; 4]>,
         attrs: IndexMap<String, Attribute>,
+        op_start_sp: Span,
     ) -> Result<(), ParseError> {
         self.expect(
             &TokenKind::Colon,
             &format!("`:` type signature in operation `{op_name}`"),
         )?;
         let parsed_ty = self.parse_type_inner(0)?;
-        let loc = self.try_parse_trailing_loc()?.unwrap_or(Location::Unknown);
+        let loc = self
+            .try_parse_trailing_loc()?
+            .unwrap_or_else(|| self.default_loc(op_start_sp));
         let result_types = match parsed_ty {
             Type::Function { results, .. } => results,
             other => vec![other],
@@ -2075,6 +2190,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         module: &mut Module,
         block: BlockId,
         lhs_names: Vec<String>,
+        op_start_sp: Span,
     ) -> Result<(), ParseError> {
         let operands = self.parse_operand_list("`stablehlo.convolution`")?;
         let mut attrs = IndexMap::new();
@@ -2167,6 +2283,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
             OpName::new("stablehlo", "convolution"),
             operands,
             attrs,
+            op_start_sp,
         )
     }
 
@@ -2175,6 +2292,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         module: &mut Module,
         block: BlockId,
         lhs_names: Vec<String>,
+        op_start_sp: Span,
     ) -> Result<(), ParseError> {
         let mut operands = SmallVec::new();
         operands.push(self.parse_ssa_operand("`stablehlo.slice`")?);
@@ -2231,6 +2349,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
             OpName::new("stablehlo", "slice"),
             operands,
             attrs,
+            op_start_sp,
         )
     }
 
@@ -2239,6 +2358,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         module: &mut Module,
         block: BlockId,
         lhs_names: Vec<String>,
+        op_start_sp: Span,
     ) -> Result<(), ParseError> {
         let mut operands = SmallVec::new();
         operands.push(self.parse_ssa_operand("`stablehlo.pad`")?);
@@ -2303,6 +2423,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
             OpName::new("stablehlo", "pad"),
             operands,
             attrs,
+            op_start_sp,
         )
     }
 
@@ -2311,6 +2432,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         module: &mut Module,
         block: BlockId,
         lhs_names: Vec<String>,
+        op_start_sp: Span,
     ) -> Result<(), ParseError> {
         let operands = if self.matches(&TokenKind::LParen) {
             self.parse_operand_list("`stablehlo.gather`")?
@@ -2402,6 +2524,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
             OpName::new("stablehlo", "gather"),
             operands,
             attrs,
+            op_start_sp,
         )
     }
 
@@ -3236,6 +3359,18 @@ fn parse_dense_f32_within_budget(
 pub fn parse_mlir(input: &str) -> Result<Module, ParseError> {
     let mut parser = MlirParser::new();
     parser.parse_module(input)
+}
+
+/// Parse an MLIR text string into a CastForge `Module`, attaching [`Location::FileLineCol`]
+/// locations (adjusted by 0-based `line_offset`) from operation token spans whenever an operation
+/// has no explicit `loc(...)`.
+pub fn parse_mlir_with_source_locations(
+    input: &str,
+    file: &str,
+    line_offset: usize,
+) -> Result<Module, ParseError> {
+    let mut parser = MlirParser::new();
+    parser.parse_module_with_source_locations(input, file, line_offset)
 }
 
 /// A-to-B Translator (`Text(MLIR) -> Ir(Module)`).
@@ -4329,5 +4464,59 @@ mod tests {
         };
         assert_eq!(inner.get("x"), Some(&Attribute::Int(3)));
         assert_eq!(inner.get("y"), Some(&Attribute::DenseIntArray(vec![1, 2])));
+    }
+
+    #[test]
+    fn test_parse_mlir_with_source_locations_preserves_default_and_explicit_locs() {
+        let src = concat!(
+            "module @m {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %y = stablehlo.add %x, %x : tensor<4xf32>\n",
+            "    %z = stablehlo.negate %y : tensor<4xf32> loc(\"explicit.mlir\":99:1)\n",
+            "    return %z : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+
+        let default_mod = parse_mlir(src).expect("default parse_mlir");
+        let default_add = default_mod
+            .live_ops()
+            .into_iter()
+            .map(|id| &default_mod.ops[id])
+            .find(|op| op.name.name == "add")
+            .expect("find add op");
+        assert_eq!(default_add.location, Location::Unknown);
+
+        let loc_mod = parse_mlir_with_source_locations(src, "test.mlir", 10)
+            .expect("parse_mlir_with_source_locations");
+        let loc_add = loc_mod
+            .live_ops()
+            .into_iter()
+            .map(|id| &loc_mod.ops[id])
+            .find(|op| op.name.name == "add")
+            .expect("find add op");
+        assert_eq!(
+            loc_add.location,
+            Location::FileLineCol {
+                file: "test.mlir".to_string(),
+                line: 13,
+                col: 5,
+            }
+        );
+
+        let loc_neg = loc_mod
+            .live_ops()
+            .into_iter()
+            .map(|id| &loc_mod.ops[id])
+            .find(|op| op.name.name == "negate")
+            .expect("find negate op");
+        assert_eq!(
+            loc_neg.location,
+            Location::FileLineCol {
+                file: "explicit.mlir".to_string(),
+                line: 99,
+                col: 1,
+            }
+        );
     }
 }
