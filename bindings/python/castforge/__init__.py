@@ -1178,8 +1178,7 @@ class CastForge:
             else:
                 if not hasattr(self._lib, "castforge_export_model_with_options"):
                     raise CastForgeError(
-                        "Loaded libcastforge does not export "
-                        "`castforge_export_model_with_options`"
+                        "Loaded libcastforge does not export `castforge_export_model_with_options`"
                     )
                 opts: dict[str, Any] = dict(gguf_options) if gguf_options is not None else {}
                 if gguf_type is not None:
