@@ -2,8 +2,9 @@
 //! pass bisection engine (`verify_module_numerics`, `bisect_module_snapshots`).
 
 use crate::codegen::{
-    BatchedDotGeneralDims, FusedLoopArg, batched_dot_general_dims, compute_strides, conv2d_params,
-    norm_params, parse_fused_loop_chain_steps, reverse_dimensions, rowwise_shape,
+    BatchedDotGeneralDims, FusedLoopArg, ReduceWindowReducer, ReduceWindowSpec,
+    batched_dot_general_dims, compute_strides, conv2d_params, norm_params,
+    parse_fused_loop_chain_steps, reduce_window_general_plan, reverse_dimensions, rowwise_shape,
     scatter_update_kind, splat_f32_attr, tensor_len, tensor_shape_dims,
 };
 use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
@@ -1548,78 +1549,52 @@ fn eval_stablehlo_op(
                 );
             }
             let inp = get_v(inputs[0])?;
-            let in_dims = module.values[inputs[0]]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![inp.len().max(1)]);
-            let out_dims = module.values[res_val]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len.max(1)]);
-            let rank = in_dims.len();
+            let spec = ReduceWindowSpec {
+                window_dimensions: &window_dimensions,
+                window_strides: &window_strides,
+                base_dilations: &base_dilations,
+                window_dilations: &window_dilations,
+                padding: &padding,
+                reducer_op: reducer_op.as_deref(),
+            };
+            let plan =
+                reduce_window_general_plan(module, inputs[0], res_val, inp.len(), res_len, &spec)?;
+            let rank = plan.in_dims.len();
             let init = init_values
                 .first()
                 .map(|&v| get_v(v))
                 .transpose()?
                 .and_then(|v| v.first().copied())
                 .unwrap_or(0.0);
-            let red_op = reducer_op.as_deref().unwrap_or("add");
             let apply_red = |acc: f32, v: f32| -> f32 {
-                if red_op.contains("maximum") || red_op.contains("max") {
-                    acc.max(v)
-                } else if red_op.contains("minimum") || red_op.contains("min") {
-                    acc.min(v)
-                } else if red_op.contains("multiply") || red_op.contains("mul") {
-                    acc * v
-                } else {
-                    acc + v
+                match plan.reducer {
+                    ReduceWindowReducer::Max => acc.max(v),
+                    ReduceWindowReducer::Min => acc.min(v),
+                    ReduceWindowReducer::Mul => acc * v,
+                    ReduceWindowReducer::Add => acc + v,
                 }
             };
-            let win_dims: Vec<usize> = (0..rank)
-                .map(|d| window_dimensions.get(d).copied().unwrap_or(1).max(1) as usize)
-                .collect();
-            let strides: Vec<usize> = (0..rank)
-                .map(|d| window_strides.get(d).copied().unwrap_or(1).max(1) as usize)
-                .collect();
-            let base_dils: Vec<isize> = (0..rank)
-                .map(|d| base_dilations.get(d).copied().unwrap_or(1).max(1) as isize)
-                .collect();
-            let win_dils: Vec<usize> = (0..rank)
-                .map(|d| window_dilations.get(d).copied().unwrap_or(1).max(1) as usize)
-                .collect();
-            let pad_low: Vec<isize> = (0..rank)
-                .map(|d| padding.get(2 * d).copied().unwrap_or(0) as isize)
-                .collect();
-            let in_strides = compute_strides(&in_dims);
-            let out_strides = compute_strides(&out_dims);
-            let win_strides_flat = compute_strides(&win_dims);
-            let win_total: usize = win_dims
-                .iter()
-                .try_fold(1usize, |acc, &w| acc.checked_mul(w))
-                .ok_or_else(|| anyhow!("stablehlo.reduce_window: window size overflow"))?
-                .max(1);
             (0..res_len)
                 .map(|o| {
                     let mut acc = init;
-                    for wk in 0..win_total {
+                    for wk in 0..plan.win_total {
                         let mut in_idx = 0usize;
                         let mut in_bounds = true;
                         for d in 0..rank {
-                            let oc = (o / out_strides[d]) % out_dims[d].max(1);
-                            let wc = (wk / win_strides_flat[d]) % win_dims[d];
-                            let pos = (oc * strides[d] + wc * win_dils[d]) as isize - pad_low[d];
-                            if pos < 0 || pos % base_dils[d] != 0 {
+                            let oc = (o / plan.out_strides[d]) % plan.out_dims[d].max(1);
+                            let wc = (wk / plan.win_strides_flat[d]) % plan.win_dims[d];
+                            let pos = (oc * plan.strides[d] + wc * plan.win_dils[d]) as isize
+                                - plan.pad_low[d];
+                            if pos < 0 || pos % plan.base_dils[d] != 0 {
                                 in_bounds = false;
                                 break;
                             }
-                            let ic = (pos / base_dils[d]) as usize;
-                            if ic >= in_dims[d] {
+                            let ic = (pos / plan.base_dils[d]) as usize;
+                            if ic >= plan.in_dims[d] {
                                 in_bounds = false;
                                 break;
                             }
-                            in_idx += ic * in_strides[d];
+                            in_idx += ic * plan.in_strides[d];
                         }
                         let val = if in_bounds {
                             *inp.get(in_idx).unwrap_or(&init)

@@ -4,6 +4,7 @@
 use crate::codegen::{compute_strides, matmul_dims_ex, tensor_len, tensor_shape_dims};
 use crate::ir::{Attribute, Module, Operation, ValueId};
 use crate::stablehlo::DotDimensionNumbers;
+use anyhow::{Result, anyhow, bail};
 
 /// A single resolved argument token in a `castforge.fused_loop_chain` step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -800,6 +801,239 @@ pub(crate) fn qmatmul_params<'a>(
     }
 }
 
+/// Classified scalar reduction operator for `StableHloOp::ReduceWindow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReduceWindowReducer {
+    Max,
+    Min,
+    Mul,
+    Add,
+}
+
+impl ReduceWindowReducer {
+    /// Classifies a `stablehlo.reduce_window` reducer op name into a reducer kind.
+    pub(crate) fn from_op_name(reducer_op: Option<&str>) -> Self {
+        let red_op = reducer_op.unwrap_or("add");
+        if red_op.contains("maximum") || red_op.contains("max") {
+            Self::Max
+        } else if red_op.contains("minimum") || red_op.contains("min") {
+            Self::Min
+        } else if red_op.contains("multiply") || red_op.contains("mul") {
+            Self::Mul
+        } else {
+            Self::Add
+        }
+    }
+}
+
+/// Borrowed `StableHloOp::ReduceWindow` window attributes and reducer metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReduceWindowSpec<'a> {
+    pub(crate) window_dimensions: &'a [i64],
+    pub(crate) window_strides: &'a [i64],
+    pub(crate) base_dilations: &'a [i64],
+    pub(crate) window_dilations: &'a [i64],
+    pub(crate) padding: &'a [i64],
+    pub(crate) reducer_op: Option<&'a str>,
+}
+
+/// Specialized NCHW 2D pooling lowering plan for `StableHloOp::ReduceWindow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReduceWindowNchwPool2dPlan {
+    pub(crate) reducer: ReduceWindowReducer,
+    pub(crate) nc: usize,
+    pub(crate) ih: usize,
+    pub(crate) iw: usize,
+    pub(crate) oh: usize,
+    pub(crate) ow: usize,
+    pub(crate) kh: usize,
+    pub(crate) kw: usize,
+    pub(crate) sh: usize,
+    pub(crate) sw: usize,
+    pub(crate) dh: usize,
+    pub(crate) dw: usize,
+    pub(crate) ph: isize,
+    pub(crate) pw: isize,
+}
+
+/// General N-D lowering/evaluation plan for `StableHloOp::ReduceWindow`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReduceWindowGeneralPlan {
+    pub(crate) reducer: ReduceWindowReducer,
+    pub(crate) in_dims: Vec<usize>,
+    pub(crate) out_dims: Vec<usize>,
+    pub(crate) win_dims: Vec<usize>,
+    pub(crate) strides: Vec<usize>,
+    pub(crate) base_dils: Vec<isize>,
+    pub(crate) win_dils: Vec<usize>,
+    pub(crate) pad_low: Vec<isize>,
+    pub(crate) in_strides: Vec<usize>,
+    pub(crate) out_strides: Vec<usize>,
+    pub(crate) win_strides_flat: Vec<usize>,
+    pub(crate) win_total: usize,
+}
+
+/// Lowering plan for `StableHloOp::ReduceWindow` shared across C and Rust backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReduceWindowPlan {
+    NchwPool2d(ReduceWindowNchwPool2dPlan),
+    General(ReduceWindowGeneralPlan),
+}
+
+struct NormalizedReduceWindowDims {
+    win_dims: Vec<usize>,
+    strides: Vec<usize>,
+    base_dils: Vec<isize>,
+    win_dils: Vec<usize>,
+    pad_low: Vec<isize>,
+    pad_high: Vec<isize>,
+}
+
+fn normalize_reduce_window_dims(
+    rank: usize,
+    spec: &ReduceWindowSpec<'_>,
+) -> NormalizedReduceWindowDims {
+    let win_dims: Vec<usize> = (0..rank)
+        .map(|d| spec.window_dimensions.get(d).copied().unwrap_or(1).max(1) as usize)
+        .collect();
+    let strides: Vec<usize> = (0..rank)
+        .map(|d| spec.window_strides.get(d).copied().unwrap_or(1).max(1) as usize)
+        .collect();
+    let base_dils: Vec<isize> = (0..rank)
+        .map(|d| spec.base_dilations.get(d).copied().unwrap_or(1).max(1) as isize)
+        .collect();
+    let win_dils: Vec<usize> = (0..rank)
+        .map(|d| spec.window_dilations.get(d).copied().unwrap_or(1).max(1) as usize)
+        .collect();
+    let pad_low: Vec<isize> = (0..rank)
+        .map(|d| spec.padding.get(2 * d).copied().unwrap_or(0) as isize)
+        .collect();
+    let pad_high: Vec<isize> = (0..rank)
+        .map(|d| spec.padding.get(2 * d + 1).copied().unwrap_or(0) as isize)
+        .collect();
+    NormalizedReduceWindowDims {
+        win_dims,
+        strides,
+        base_dils,
+        win_dils,
+        pad_low,
+        pad_high,
+    }
+}
+
+fn build_reduce_window_general_plan(
+    reducer: ReduceWindowReducer,
+    in_dims: Vec<usize>,
+    out_dims: Vec<usize>,
+    norm: NormalizedReduceWindowDims,
+) -> Result<ReduceWindowGeneralPlan> {
+    let in_strides = compute_strides(&in_dims);
+    let out_strides = compute_strides(&out_dims);
+    let win_strides_flat = compute_strides(&norm.win_dims);
+    let win_total: usize = norm
+        .win_dims
+        .iter()
+        .try_fold(1usize, |acc, &w| acc.checked_mul(w))
+        .ok_or_else(|| anyhow!("stablehlo.reduce_window: window size overflow"))?
+        .max(1);
+    Ok(ReduceWindowGeneralPlan {
+        reducer,
+        in_dims,
+        out_dims,
+        win_dims: norm.win_dims,
+        strides: norm.strides,
+        base_dils: norm.base_dils,
+        win_dils: norm.win_dils,
+        pad_low: norm.pad_low,
+        in_strides,
+        out_strides,
+        win_strides_flat,
+        win_total,
+    })
+}
+
+/// Validates ranks and computes an NCHW 2D pooling or general N-D lowering plan for
+/// `StableHloOp::ReduceWindow`.
+pub(crate) fn reduce_window_plan(
+    module: &Module,
+    input: ValueId,
+    result: ValueId,
+    spec: &ReduceWindowSpec<'_>,
+) -> Result<ReduceWindowPlan> {
+    let in_dims = tensor_dims_or(module, input, Vec::new());
+    let out_dims = tensor_dims_or(module, result, Vec::new());
+    let rank = in_dims.len();
+    if rank == 0 || out_dims.len() != rank {
+        bail!(
+            "stablehlo.reduce_window: invalid input/output ranks ({rank}, {})",
+            out_dims.len()
+        );
+    }
+    let reducer = ReduceWindowReducer::from_op_name(spec.reducer_op);
+    let norm = normalize_reduce_window_dims(rank, spec);
+    let is_nchw_pool2d = rank == 4
+        && norm.win_dims[0] == 1
+        && norm.win_dims[1] == 1
+        && norm.strides[0] == 1
+        && norm.strides[1] == 1
+        && norm.pad_low[0] == 0
+        && norm.pad_low[1] == 0
+        && norm.pad_high[0] == 0
+        && norm.pad_high[1] == 0
+        && out_dims[0] == in_dims[0]
+        && out_dims[1] == in_dims[1]
+        && norm.base_dils.iter().all(|&b| b == 1);
+    if is_nchw_pool2d {
+        let (n, c, ih, iw) = (in_dims[0], in_dims[1], in_dims[2], in_dims[3]);
+        let (oh, ow) = (out_dims[2], out_dims[3]);
+        let (kh, kw) = (norm.win_dims[2], norm.win_dims[3]);
+        let (sh, sw) = (norm.strides[2], norm.strides[3]);
+        let (dh, dw) = (norm.win_dils[2], norm.win_dils[3]);
+        let (ph, pw) = (norm.pad_low[2], norm.pad_low[3]);
+        let nc = n
+            .checked_mul(c)
+            .ok_or_else(|| anyhow!("stablehlo.reduce_window: N*C extent overflow"))?;
+        Ok(ReduceWindowPlan::NchwPool2d(ReduceWindowNchwPool2dPlan {
+            reducer,
+            nc,
+            ih,
+            iw,
+            oh,
+            ow,
+            kh,
+            kw,
+            sh,
+            sw,
+            dh,
+            dw,
+            ph,
+            pw,
+        }))
+    } else {
+        Ok(ReduceWindowPlan::General(build_reduce_window_general_plan(
+            reducer, in_dims, out_dims, norm,
+        )?))
+    }
+}
+
+/// Computes a general N-D `StableHloOp::ReduceWindow` plan with 1D shape fallbacks when tensor
+/// shape metadata is absent (used by the reference evaluator).
+pub(crate) fn reduce_window_general_plan(
+    module: &Module,
+    input: ValueId,
+    result: ValueId,
+    in_fallback_len: usize,
+    out_fallback_len: usize,
+    spec: &ReduceWindowSpec<'_>,
+) -> Result<ReduceWindowGeneralPlan> {
+    let in_dims = tensor_dims_or(module, input, vec![in_fallback_len.max(1)]);
+    let out_dims = tensor_dims_or(module, result, vec![out_fallback_len.max(1)]);
+    let rank = in_dims.len();
+    let reducer = ReduceWindowReducer::from_op_name(spec.reducer_op);
+    let norm = normalize_reduce_window_dims(rank, spec);
+    build_reduce_window_general_plan(reducer, in_dims, out_dims, norm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1382,5 +1616,234 @@ mod tests {
 
         let op_empty = make_op(&mut module, vec![]);
         assert!(reverse_dimensions(&op_empty).is_empty());
+    }
+
+    #[test]
+    fn test_reduce_window_reducer_classification() {
+        assert_eq!(
+            ReduceWindowReducer::from_op_name(None),
+            ReduceWindowReducer::Add
+        );
+        assert_eq!(
+            ReduceWindowReducer::from_op_name(Some("stablehlo.add")),
+            ReduceWindowReducer::Add
+        );
+        assert_eq!(
+            ReduceWindowReducer::from_op_name(Some("stablehlo.maximum")),
+            ReduceWindowReducer::Max
+        );
+        assert_eq!(
+            ReduceWindowReducer::from_op_name(Some("max")),
+            ReduceWindowReducer::Max
+        );
+        assert_eq!(
+            ReduceWindowReducer::from_op_name(Some("stablehlo.minimum")),
+            ReduceWindowReducer::Min
+        );
+        assert_eq!(
+            ReduceWindowReducer::from_op_name(Some("min")),
+            ReduceWindowReducer::Min
+        );
+        assert_eq!(
+            ReduceWindowReducer::from_op_name(Some("stablehlo.multiply")),
+            ReduceWindowReducer::Mul
+        );
+        assert_eq!(
+            ReduceWindowReducer::from_op_name(Some("mul")),
+            ReduceWindowReducer::Mul
+        );
+        assert_eq!(
+            ReduceWindowReducer::from_op_name(Some("custom_op")),
+            ReduceWindowReducer::Add
+        );
+    }
+
+    #[test]
+    fn test_reduce_window_plan_nchw_pool2d() {
+        let mut module = Module::new(Some("m".to_string()));
+        let inp = make_tensor_val(&mut module, &[2, 3, 8, 6]);
+        let out = make_tensor_val(&mut module, &[2, 3, 4, 3]);
+        let spec = ReduceWindowSpec {
+            window_dimensions: &[1, 1, 2, 3],
+            window_strides: &[1, 1, 2, 2],
+            base_dilations: &[1, 1, 1, 1],
+            window_dilations: &[1, 1, 1, 2],
+            padding: &[0, 0, 0, 0, 1, 0, 2, 1],
+            reducer_op: Some("stablehlo.maximum"),
+        };
+        let Ok(plan) = reduce_window_plan(&module, inp, out, &spec) else {
+            panic!("expected valid NCHW 2D pool plan");
+        };
+        assert_eq!(
+            plan,
+            ReduceWindowPlan::NchwPool2d(ReduceWindowNchwPool2dPlan {
+                reducer: ReduceWindowReducer::Max,
+                nc: 6,
+                ih: 8,
+                iw: 6,
+                oh: 4,
+                ow: 3,
+                kh: 2,
+                kw: 3,
+                sh: 2,
+                sw: 2,
+                dh: 1,
+                dw: 2,
+                ph: 1,
+                pw: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn test_reduce_window_plan_general_strides_and_dilations() {
+        let mut module = Module::new(Some("m".to_string()));
+        let inp = make_tensor_val(&mut module, &[2, 3, 4]);
+        let out = make_tensor_val(&mut module, &[2, 2, 2]);
+        let spec = ReduceWindowSpec {
+            window_dimensions: &[1, 2, 3],
+            window_strides: &[1, 2, 0],
+            base_dilations: &[1, 2, -1],
+            window_dilations: &[1, 1, 2],
+            padding: &[0, 0, 1, 1, -1, 0],
+            reducer_op: Some("stablehlo.multiply"),
+        };
+        let Ok(plan) = reduce_window_plan(&module, inp, out, &spec) else {
+            panic!("expected valid general reduce_window plan");
+        };
+        assert_eq!(
+            plan,
+            ReduceWindowPlan::General(ReduceWindowGeneralPlan {
+                reducer: ReduceWindowReducer::Mul,
+                in_dims: vec![2, 3, 4],
+                out_dims: vec![2, 2, 2],
+                win_dims: vec![1, 2, 3],
+                strides: vec![1, 2, 1],
+                base_dils: vec![1, 2, 1],
+                win_dils: vec![1, 1, 2],
+                pad_low: vec![0, 1, -1],
+                in_strides: vec![12, 4, 1],
+                out_strides: vec![4, 2, 1],
+                win_strides_flat: vec![6, 3, 1],
+                win_total: 6,
+            })
+        );
+
+        // Non-unit base_dilations on 4D NCHW falls back to General.
+        let inp_4d = make_tensor_val(&mut module, &[1, 2, 4, 4]);
+        let out_4d = make_tensor_val(&mut module, &[1, 2, 4, 4]);
+        let spec_dil = ReduceWindowSpec {
+            window_dimensions: &[1, 1, 2, 2],
+            window_strides: &[1, 1, 1, 1],
+            base_dilations: &[1, 1, 2, 1],
+            window_dilations: &[],
+            padding: &[],
+            reducer_op: None,
+        };
+        let Ok(plan_4d) = reduce_window_plan(&module, inp_4d, out_4d, &spec_dil) else {
+            panic!("expected general plan for dilated 4D input");
+        };
+        assert!(matches!(plan_4d, ReduceWindowPlan::General(_)));
+    }
+
+    #[test]
+    fn test_reduce_window_plan_errors_and_overflows() {
+        let mut module = Module::new(Some("m".to_string()));
+        let block = module.body_block();
+        let scalar = module.add_block_argument(block, None, Type::Scalar(DType::F32));
+        let t2d = make_tensor_val(&mut module, &[2, 2]);
+        let t3d = make_tensor_val(&mut module, &[2, 2, 2]);
+        let empty_spec = ReduceWindowSpec {
+            window_dimensions: &[],
+            window_strides: &[],
+            base_dilations: &[],
+            window_dilations: &[],
+            padding: &[],
+            reducer_op: None,
+        };
+
+        let Err(err_zero) = reduce_window_plan(&module, scalar, scalar, &empty_spec) else {
+            panic!("expected zero-rank error");
+        };
+        assert!(
+            err_zero
+                .to_string()
+                .contains("invalid input/output ranks (0, 0)")
+        );
+
+        let Err(err_mismatch) = reduce_window_plan(&module, t2d, t3d, &empty_spec) else {
+            panic!("expected mismatched-rank error");
+        };
+        assert!(
+            err_mismatch
+                .to_string()
+                .contains("invalid input/output ranks (2, 3)")
+        );
+
+        let huge_nchw_in = make_tensor_val(&mut module, &[i64::MAX, 3, 2, 2]);
+        let huge_nchw_out = make_tensor_val(&mut module, &[i64::MAX, 3, 1, 1]);
+        let nchw_spec = ReduceWindowSpec {
+            window_dimensions: &[1, 1, 2, 2],
+            window_strides: &[1, 1, 1, 1],
+            base_dilations: &[],
+            window_dilations: &[],
+            padding: &[],
+            reducer_op: Some("add"),
+        };
+        let Err(err_nc) = reduce_window_plan(&module, huge_nchw_in, huge_nchw_out, &nchw_spec)
+        else {
+            panic!("expected N*C overflow error");
+        };
+        assert!(err_nc.to_string().contains("N*C extent overflow"));
+
+        let win_ovf_spec = ReduceWindowSpec {
+            window_dimensions: &[i64::MAX, 3],
+            window_strides: &[],
+            base_dilations: &[],
+            window_dilations: &[],
+            padding: &[],
+            reducer_op: Some("add"),
+        };
+        let Err(err_win) = reduce_window_plan(&module, t2d, t2d, &win_ovf_spec) else {
+            panic!("expected window size overflow error");
+        };
+        assert!(err_win.to_string().contains("window size overflow"));
+    }
+
+    #[test]
+    fn test_reduce_window_general_plan_1d_fallback() {
+        let mut module = Module::new(Some("m".to_string()));
+        let block = module.body_block();
+        let scalar_in = module.add_block_argument(block, None, Type::Scalar(DType::F32));
+        let scalar_out = module.add_block_argument(block, None, Type::Scalar(DType::F32));
+        let spec = ReduceWindowSpec {
+            window_dimensions: &[3],
+            window_strides: &[2],
+            base_dilations: &[1],
+            window_dilations: &[1],
+            padding: &[1, 1],
+            reducer_op: Some("minimum"),
+        };
+        let Ok(plan) = reduce_window_general_plan(&module, scalar_in, scalar_out, 8, 4, &spec)
+        else {
+            panic!("expected 1D fallback general plan");
+        };
+        assert_eq!(
+            plan,
+            ReduceWindowGeneralPlan {
+                reducer: ReduceWindowReducer::Min,
+                in_dims: vec![8],
+                out_dims: vec![4],
+                win_dims: vec![3],
+                strides: vec![2],
+                base_dils: vec![1],
+                win_dils: vec![1],
+                pad_low: vec![1],
+                in_strides: vec![1],
+                out_strides: vec![1],
+                win_strides_flat: vec![1],
+                win_total: 3,
+            }
+        );
     }
 }
