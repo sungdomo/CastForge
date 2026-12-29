@@ -3,8 +3,8 @@ set -eu
 
 usage() {
   cat <<'EOF' >&2
-Usage: scripts/check.sh [--fast | --full | --rust-workspace | --no-default-features |
-                         --fuzz-only | --capi-python | --wgsl-only]
+Usage: scripts/check.sh [--fast | --full | --rust-workspace | --default-features |
+                         --no-default-features | --fuzz-only | --capi-python | --wgsl-only]
                         [--skip-deny] [--skip-wgsl] [--skip-python]
                         [--skip-python-tests] [--skip-workflow-shell] [--strict]
 
@@ -15,12 +15,14 @@ Modes:
                          Python version consistency, and optional Python ruff
                          lint/format checks.
   --full                 Run all --fast checks plus --no-default-features,
-                         --rust-workspace, --fuzz-only (Clippy), --capi-python,
-                         and optional cargo-deny, mypy, shellcheck, actionlint,
-                         and naga WGSL validation (default).
+                         --default-features, --rust-workspace, --fuzz-only
+                         (Clippy), --capi-python, and optional cargo-deny, mypy,
+                         shellcheck, actionlint, and naga WGSL validation
+                         (default).
   --rust-workspace       Run Clippy (--all-features), Rustdoc, --all-features
                          workspace tests, showcase HTML trace freshness, and
                          embedded trace JS syntax check (node --check).
+  --default-features     Run tests and Clippy with default features (cli).
   --no-default-features  Run workspace tests and Clippy with
                          --no-default-features.
   --fuzz-only            Run fuzz/Cargo.toml formatting and Clippy checks.
@@ -60,6 +62,9 @@ for arg in "$@"; do
       ;;
     --rust-workspace)
       mode="rust-workspace"
+      ;;
+    --default-features)
+      mode="default-features"
       ;;
     --no-default-features)
       mode="no-default-features"
@@ -303,6 +308,14 @@ run_no_default_features() {
   cargo clippy --no-default-features --locked --all-targets -- -D warnings
 }
 
+run_default_features() {
+  echo "==> Running tests with default features"
+  cargo test --locked
+
+  echo "==> Running Clippy (default features)"
+  cargo clippy --locked --all-targets -- -D warnings
+}
+
 run_rust_workspace() {
   echo "==> Running Clippy (--all-features)"
   cargo clippy --workspace --all-features --locked --all-targets -- -D warnings
@@ -460,6 +473,10 @@ case "$mode" in
     run_no_default_features
     exit 0
     ;;
+  default-features)
+    run_default_features
+    exit 0
+    ;;
   rust-workspace)
     run_rust_workspace
     exit 0
@@ -475,6 +492,7 @@ case "$mode" in
   full)
     run_fast_checks
     run_no_default_features
+    run_default_features
     run_rust_workspace
     run_fuzz_checks
     run_capi_python
