@@ -42,7 +42,7 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 ./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python --skip-workflow-shell
 
 # Build C-ABI library and verify Python wheel packaging in a clean venv
-# Pass --auditwheel (requires auditwheel & patchelf) to match release CI manylinux repair
+# Pass --auditwheel (requires auditwheel==6.8.2 & patchelf==0.19.3.0) to match CI & release repair
 cargo build --locked -p castforge-capi
 CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 CASTFORGE_LIB_PATH=target/debug/libcastforge.so \
@@ -153,11 +153,15 @@ cargo llvm-cov report --workspace --lcov --output-path lcov.info
 cargo llvm-cov report --workspace --summary-only --fail-under-lines 75
 ```
 
-### Release Preflight Checks
+### Release Preflight & Dry-Run Checks
 
-Before pushing a release tag (`vX.Y.Z`), verify that the tag matches the workspace version, all
-workspace member manifests, internal crate dependency pins, and `bindings/python/pyproject.toml`,
-and run the release test suite (matching `.github/workflows/release.yml`):
+CI (`.github/workflows/ci.yml`) automatically verifies workspace and Python version alignment
+(`./scripts/verify-release-version.sh "v<version>"`) and `manylinux` wheel repair
+(`./scripts/verify_python_wheel.sh --auditwheel` with pinned `auditwheel==6.8.2` and
+`patchelf==0.19.3.0`) on every `main` run.
+
+Before pushing a release tag (`vX.Y.Z`), you can also run the preflight checks locally or trigger
+a read-only dry-run of `.github/workflows/release.yml`:
 
 ```sh
 # Verify release tag against all workspace manifests and Python package metadata
@@ -165,6 +169,12 @@ and run the release test suite (matching `.github/workflows/release.yml`):
 
 # Run the full workspace test suite in release mode
 cargo test --locked --release --workspace --all-features
+
+# Trigger a dry-run release workflow (runs preflight, build-release, and verify-release;
+# skips publish-release and publish-pypi)
+gh workflow run release.yml --ref main
+# Optionally validate an explicit tag in dry-run mode (defaults to v<workspace.package.version>)
+gh workflow run release.yml --ref main -f tag=v1.0.0
 ```
 
 On headless Linux without a hardware GPU, ensure the Vulkan prerequisite above is satisfied first.
