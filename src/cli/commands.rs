@@ -1768,7 +1768,6 @@ fn run_cli(cli: Cli) -> Result<()> {
                 external_data,
                 external_data_threshold,
                 external_data_location,
-                gguf_quant,
                 gguf_type,
                 gguf_pure,
                 gguf_leave_output_tensor,
@@ -1800,26 +1799,13 @@ fn run_cli(cli: Cli) -> Result<()> {
                 || gguf_pure
                 || gguf_leave_output_tensor
                 || gguf_output_tensor_type.is_some();
-            if gguf_quant.is_some() && gguf_type.is_some() {
+            if normalized_fmt != "gguf" && has_gguf_opts {
                 anyhow::bail!(
-                    "Cannot combine `--gguf-type` and `--gguf-quant`; specify only one target type"
+                    "GGUF quantization flags (`--gguf-type`, `--gguf-pure`, \
+                     `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`) are only \
+                     supported when exporting to `gguf` format \
+                     (resolved format: `{normalized_fmt}`)"
                 );
-            }
-            if normalized_fmt != "gguf" {
-                if gguf_quant.is_some() {
-                    anyhow::bail!(
-                        "`--gguf-quant` is only supported when exporting to `gguf` format \
-                         (resolved format: `{normalized_fmt}`)"
-                    );
-                }
-                if has_gguf_opts {
-                    anyhow::bail!(
-                        "GGUF quantization flags (`--gguf-type`, `--gguf-pure`, \
-                         `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`) are only \
-                         supported when exporting to `gguf` format \
-                         (resolved format: `{normalized_fmt}`)"
-                    );
-                }
             }
             if bytecode_version.is_some() && normalized_fmt != "mlirbc" {
                 anyhow::bail!(
@@ -1827,7 +1813,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                      (resolved format: `{normalized_fmt}`)"
                 );
             }
-            let mut module = load_mlir_module(input.as_ref())?;
+            let mut module = load_any_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -1863,20 +1849,12 @@ fn run_cli(cli: Cli) -> Result<()> {
                     atomic_write_bytes(&output, &bytes)?;
                 }
                 "gguf" => {
-                    let parsed_output_ty = gguf_output_tensor_type
-                        .as_deref()
-                        .map(GgmlType::parse_export_target)
-                        .transpose()?;
-                    if let Some(target) = gguf_quant {
-                        let opts = GgufExportOptions {
-                            target_type: Some(target.into()),
-                            pure: true,
-                            leave_output_tensor: gguf_leave_output_tensor,
-                            output_tensor_type: parsed_output_ty,
-                        };
-                        export_gguf_file_with_options(&module, &output, &opts)?;
-                    } else if has_gguf_opts {
+                    if has_gguf_opts {
                         let parsed_target = gguf_type
+                            .as_deref()
+                            .map(GgmlType::parse_export_target)
+                            .transpose()?;
+                        let parsed_output_ty = gguf_output_tensor_type
                             .as_deref()
                             .map(GgmlType::parse_export_target)
                             .transpose()?;

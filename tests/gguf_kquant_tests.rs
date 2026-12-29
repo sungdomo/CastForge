@@ -663,21 +663,20 @@ fn test_kquant_lazy_file_import_metadata_roundtrip_and_safetensors() {
         shape_256,
         updated_vals,
     );
-    let mixed_bytes = export_gguf_bytes_with_target(&edited, GgmlType::Q8_0).unwrap();
-    let mixed_rt = import_gguf_bytes(&mixed_bytes).expect("import mixed gguf");
-    assert_eq!(mixed_rt.gguf_metadata, meta);
-    match &mixed_rt
-        .tensor_store
-        .get("blk.0.attn_q.weight")
-        .expect("modified")
-        .backing
-    {
-        TensorBacking::QuantizedBlocks { ggml_type, .. } => {
-            assert_eq!(*ggml_type, GgmlType::Q8_0);
-        }
-        other => panic!("expected Q8_0 for modified tensor, got {other:?}"),
-    }
-    match &mixed_rt
+    // Default passthrough keeps untouched Q6_K verbatim while writing the modified F32 tensor.
+    let pt_bytes = export_gguf_bytes(&edited).expect("passthrough export");
+    let pt_rt = import_gguf_bytes(&pt_bytes).expect("import passthrough gguf");
+    assert_eq!(pt_rt.gguf_metadata, meta);
+    assert_eq!(
+        pt_rt
+            .tensor_store
+            .get("blk.0.attn_q.weight")
+            .expect("modified")
+            .ty
+            .dtype,
+        DType::F32
+    );
+    match &pt_rt
         .tensor_store
         .get("blk.0.ffn_down.weight")
         .expect("untouched Q6_K")
@@ -691,6 +690,19 @@ fn test_kquant_lazy_file_import_metadata_roundtrip_and_safetensors() {
             assert_eq!(rt_raw.as_slice(), &b_q6_k);
         }
         other => panic!("expected untouched Q6_K bytes, got {other:?}"),
+    }
+
+    // Explicit target export encodes modified F32 and re-quantizes differing blocks to Q8_0.
+    let mixed_bytes = export_gguf_bytes_with_target(&edited, GgmlType::Q8_0).unwrap();
+    let mixed_rt = import_gguf_bytes(&mixed_bytes).expect("import mixed gguf");
+    assert_eq!(mixed_rt.gguf_metadata, meta);
+    for name in ["blk.0.attn_q.weight", "blk.0.ffn_down.weight"] {
+        match &mixed_rt.tensor_store.get(name).expect(name).backing {
+            TensorBacking::QuantizedBlocks { ggml_type, .. } => {
+                assert_eq!(*ggml_type, GgmlType::Q8_0);
+            }
+            other => panic!("expected Q8_0 for `{name}`, got {other:?}"),
+        }
     }
 
     let _ = fs::remove_file(&tmp_path);

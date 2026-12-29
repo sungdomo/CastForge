@@ -5535,16 +5535,23 @@ fn test_cli_export_gguf_quant_targets_and_format_mismatch() {
             !imported.tensor_store.is_empty(),
             "exported GGUF should contain tensors for {flag_val}"
         );
-        for (name, entry) in imported.tensor_store.iter() {
-            assert!(
-                matches!(
-                    entry.backing,
-                    TensorBacking::QuantizedBlocks { ggml_type, .. }
-                        if ggml_type == expected_ggml
-                ),
-                "expected tensor `{name}` to use {expected_ggml:?} for --gguf-quant {flag_val}"
-            );
-        }
+        // Safe defaults (pure = false): 2D aligned `w` is quantized; 0D scalar `s` stays F32.
+        let w = imported.tensor_store.get("w").expect("w tensor");
+        assert!(
+            matches!(
+                w.backing,
+                TensorBacking::QuantizedBlocks { ggml_type, .. }
+                    if ggml_type == expected_ggml
+            ),
+            "expected tensor `w` to use {expected_ggml:?} for --gguf-quant {flag_val}"
+        );
+        let s = imported.tensor_store.get("s").expect("s tensor");
+        assert_eq!(
+            s.ty.dtype,
+            DType::F32,
+            "expected 0D scalar `s` to remain F32 for --gguf-quant {flag_val}"
+        );
+        assert!(!matches!(s.backing, TensorBacking::QuantizedBlocks { .. }));
     }
 
     // 2. Float targets (f32, f16, bf16).
@@ -5626,8 +5633,8 @@ fn test_cli_export_gguf_quant_targets_and_format_mismatch() {
         );
         let stderr = String::from_utf8_lossy(&res.stderr);
         assert!(
-            stderr.contains("--gguf-quant") && stderr.contains("gguf"),
-            "expected clear --gguf-quant error message, got:\n{stderr}"
+            stderr.contains("--gguf-type") && stderr.contains("gguf"),
+            "expected clear --gguf-type error message, got:\n{stderr}"
         );
         assert!(
             !out_path.exists(),
@@ -6805,15 +6812,90 @@ module @gguf_type_e2e {
         }
     }
 
-    // 2. --gguf-pure forces uniform quantization across 1D and unaligned tensors too.
-    let out_pure = unique_tmp_path("gguf_type_pure", "gguf");
-    let out_pure_s = out_pure.to_str().expect("pure path utf8");
-    let res_pure = run_cli(
+    // 2. --gguf-quant is a hidden compatibility alias producing byte-identical output to
+    //    --gguf-type on models with 1D, unaligned, and aligned tensors.
+    let out_alias_quant = unique_tmp_path("gguf_alias_quant", "gguf");
+    let out_alias_type = unique_tmp_path("gguf_alias_type", "gguf");
+    let res_alias_quant = run_cli(
         &[
             "export",
             mlir_s,
             "-o",
-            out_pure_s,
+            out_alias_quant.to_str().expect("alias quant path utf8"),
+            "--gguf-quant",
+            "q4_k",
+        ],
+        None,
+    );
+    assert!(
+        res_alias_quant.status.success(),
+        "export --gguf-quant q4_k failed: {}",
+        String::from_utf8_lossy(&res_alias_quant.stderr)
+    );
+    let res_alias_type = run_cli(
+        &[
+            "export",
+            mlir_s,
+            "-o",
+            out_alias_type.to_str().expect("alias type path utf8"),
+            "--gguf-type",
+            "q4_k",
+        ],
+        None,
+    );
+    assert!(res_alias_type.status.success());
+    let alias_quant_bytes = fs::read(&out_alias_quant).expect("read alias quant gguf");
+    let alias_type_bytes = fs::read(&out_alias_type).expect("read alias type gguf");
+    let _ = fs::remove_file(&out_alias_quant);
+    let _ = fs::remove_file(&out_alias_type);
+    assert_eq!(alias_quant_bytes, alias_type_bytes);
+
+    // 3. --gguf-pure rejects unaligned tensors with an actionable error naming tensor and block
+    //    size, and quantizes aligned tensors (including 1D aligned) uniformly.
+    let out_pure_fail = unique_tmp_path("gguf_type_pure_fail", "gguf");
+    let res_pure_fail = run_cli(
+        &[
+            "export",
+            mlir_s,
+            "-o",
+            out_pure_fail.to_str().expect("pure fail path utf8"),
+            "--gguf-type",
+            "q4_k",
+            "--gguf-pure",
+        ],
+        None,
+    );
+    assert!(
+        !res_pure_fail.status.success(),
+        "expected --gguf-type q4_k --gguf-pure to fail on unaligned tensor"
+    );
+    let stderr_pure = String::from_utf8_lossy(&res_pure_fail.stderr);
+    assert!(
+        stderr_pure.contains("unaligned") && stderr_pure.contains("256"),
+        "expected unaligned tensor name and block size 256 in stderr, got:\n{stderr_pure}"
+    );
+    assert!(!out_pure_fail.exists());
+
+    let aligned_mlir = r#"
+module @gguf_pure_aligned {
+  func.func @forward(%x: tensor<2x256xf32>) -> tensor<2x256xf32> {
+    %w = stablehlo.constant dense<1.25> : tensor<2x256xf32>
+    %norm = stablehlo.constant dense<1.0> : tensor<256xf32>
+    %y = stablehlo.add %x, %w : tensor<2x256xf32>
+    return %y : tensor<2x256xf32>
+  }
+}
+"#;
+    let aligned_mlir_path = unique_tmp_path("gguf_pure_aligned_input", "mlir");
+    fs::write(&aligned_mlir_path, aligned_mlir).expect("write aligned mlir");
+    let aligned_mlir_s = aligned_mlir_path.to_str().expect("aligned mlir path utf8");
+    let out_pure = unique_tmp_path("gguf_type_pure", "gguf");
+    let res_pure = run_cli(
+        &[
+            "export",
+            aligned_mlir_s,
+            "-o",
+            out_pure.to_str().expect("pure path utf8"),
             "--gguf-type",
             "q4_k",
             "--gguf-pure",
@@ -6822,11 +6904,12 @@ module @gguf_type_e2e {
     );
     assert!(
         res_pure.status.success(),
-        "export --gguf-type q4_k --gguf-pure failed: {}",
+        "export --gguf-type q4_k --gguf-pure on aligned model failed: {}",
         String::from_utf8_lossy(&res_pure.stderr)
     );
     let pure_bytes = fs::read(&out_pure).expect("read pure gguf");
     let _ = fs::remove_file(&out_pure);
+    let _ = fs::remove_file(&aligned_mlir_path);
     let pure_imported = import_gguf_bytes(&pure_bytes).expect("import pure gguf");
     for (name, entry) in pure_imported.tensor_store.iter() {
         assert!(
@@ -6841,7 +6924,85 @@ module @gguf_type_e2e {
         );
     }
 
-    // 3. Chain parity: `castforge chain -s "export-gguf(type=q4_k)"` matches `export --gguf-type`.
+    // 4. Re-quantizing an imported Q8_0 GGUF model to Q4_K re-encodes eligible weights and
+    //    re-exporting Q4_K with `--gguf-type q4_k` or no target flag copies Q4_K verbatim.
+    let q8_gguf = unique_tmp_path("gguf_requant_src_q8", "gguf");
+    let q8_gguf_s = q8_gguf.to_str().expect("q8 gguf path utf8");
+    let res_mk_q8 = run_cli(
+        &["export", mlir_s, "-o", q8_gguf_s, "--gguf-type", "q8_0"],
+        None,
+    );
+    assert!(res_mk_q8.status.success());
+
+    let q4k_from_q8 = unique_tmp_path("gguf_requant_dst_q4k", "gguf");
+    let q4k_from_q8_s = q4k_from_q8.to_str().expect("q4k dst path utf8");
+    let res_requant = run_cli(
+        &[
+            "export",
+            q8_gguf_s,
+            "-o",
+            q4k_from_q8_s,
+            "--gguf-type",
+            "q4_k",
+        ],
+        None,
+    );
+    assert!(
+        res_requant.status.success(),
+        "re-quantizing Q8_0 GGUF to Q4_K failed: {}",
+        String::from_utf8_lossy(&res_requant.stderr)
+    );
+    let q4k_bytes = fs::read(&q4k_from_q8).expect("read requantized q4k gguf");
+    let q4k_imported = import_gguf_bytes(&q4k_bytes).expect("import requantized q4k gguf");
+    let w_q4k_raw = match &q4k_imported.tensor_store.get("w").expect("w").backing {
+        TensorBacking::QuantizedBlocks {
+            ggml_type: GgmlType::Q4_K,
+            storage: castforge::ir::GgmlBlockStorage::InMemory(raw),
+        } => raw.clone(),
+        other => panic!("expected re-quantized Q4_K for `w`, got {other:?}"),
+    };
+
+    let q4k_same = unique_tmp_path("gguf_requant_same_q4k", "gguf");
+    let q4k_passthrough = unique_tmp_path("gguf_requant_pt_q4k", "gguf");
+    let res_same = run_cli(
+        &[
+            "export",
+            q4k_from_q8_s,
+            "-o",
+            q4k_same.to_str().expect("q4k same path utf8"),
+            "--gguf-type",
+            "q4_k",
+        ],
+        None,
+    );
+    assert!(res_same.status.success());
+    let res_pt = run_cli(
+        &[
+            "export",
+            q4k_from_q8_s,
+            "-o",
+            q4k_passthrough.to_str().expect("q4k pt path utf8"),
+        ],
+        None,
+    );
+    assert!(res_pt.status.success());
+    for (label, path) in [("same target", &q4k_same), ("no target", &q4k_passthrough)] {
+        let b = fs::read(path).expect("read re-exported q4k gguf");
+        let imp = import_gguf_bytes(&b).expect("import re-exported q4k gguf");
+        match &imp.tensor_store.get("w").expect("w").backing {
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                storage: castforge::ir::GgmlBlockStorage::InMemory(raw),
+            } => assert_eq!(raw, &w_q4k_raw, "{label} must copy Q4_K blocks verbatim"),
+            other => panic!("expected verbatim Q4_K for {label}, got {other:?}"),
+        }
+    }
+    let _ = fs::remove_file(&q8_gguf);
+    let _ = fs::remove_file(&q4k_from_q8);
+    let _ = fs::remove_file(&q4k_same);
+    let _ = fs::remove_file(&q4k_passthrough);
+
+    // 5. Chain parity: `castforge chain -s "export-gguf(type=q4_k)"` matches `export --gguf-type`.
     let out_cli_q4k = unique_tmp_path("gguf_parity_cli", "gguf");
     let out_chain_q4k = unique_tmp_path("gguf_parity_chain", "gguf");
     let res_cli = run_cli(

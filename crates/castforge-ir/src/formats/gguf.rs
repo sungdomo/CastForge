@@ -1181,9 +1181,9 @@ pub fn export_gguf_bytes(module: &Module) -> Result<Vec<u8>> {
     export_gguf_bytes_impl(module, &GgufExportOptions::default())
 }
 
-/// Serializes a CastForge [`Module`] into a binary GGUF v3 byte buffer, passing through
-/// unmodified block-quantized tensors verbatim and encoding modified/float tensors to
-/// `f32_target` (e.g., `Q4_0`, `Q8_0`, `Q8_K`, `F16`, `BF16`, or `F32`).
+/// Serializes a CastForge [`Module`] into a binary GGUF v3 byte buffer, encoding tensors to
+/// `f32_target` (e.g., `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `F16`, `BF16`, or `F32`)
+/// in pure mode and copying existing blocks verbatim when they already match `f32_target`.
 pub fn export_gguf_bytes_with_target(module: &Module, f32_target: GgmlType) -> Result<Vec<u8>> {
     let options = GgufExportOptions {
         target_type: Some(f32_target),
@@ -1237,18 +1237,34 @@ fn resolve_tensor_gguf_target(
     tensor: &TensorEntry,
     static_dims: &[u64],
     options: &GgufExportOptions,
-) -> Option<GgmlType> {
-    let requested = if is_output_tensor_name(name) {
+) -> Result<Option<GgmlType>> {
+    let Some(requested) = (if is_output_tensor_name(name) {
         if options.leave_output_tensor {
-            return None;
+            return Ok(None);
         }
         options.output_tensor_type.or(options.target_type)
     } else {
         options.target_type
-    }?;
+    }) else {
+        return Ok(None);
+    };
 
-    if !requested.is_block_quantized() || options.pure {
-        return Some(requested);
+    if !requested.is_block_quantized() {
+        return Ok(Some(requested));
+    }
+
+    let inner_dim = static_dims.last().copied().unwrap_or(1) as usize;
+    let block_elems = requested.block_elements();
+
+    if options.pure {
+        if !inner_dim.is_multiple_of(block_elems) {
+            bail!(
+                "Cannot quantize GGUF tensor `{name}` with shape {static_dims:?} to \
+                 {requested:?} in pure mode: inner dimension {inner_dim} is not divisible \
+                 by block size {block_elems}"
+            );
+        }
+        return Ok(Some(requested));
     }
 
     // Safe default fallback rules when `pure` is false:
@@ -1258,16 +1274,15 @@ fn resolve_tensor_gguf_target(
             DType::F16 => GgmlType::F16,
             _ => GgmlType::F32,
         };
-        return Some(fallback);
+        return Ok(Some(fallback));
     }
 
     // 2. Keep tensors whose inner-most dimension is not divisible by block_elements in F16.
-    let inner_dim = static_dims.last().copied().unwrap_or(1) as usize;
-    if !inner_dim.is_multiple_of(requested.block_elements()) {
-        return Some(GgmlType::F16);
+    if !inner_dim.is_multiple_of(block_elems) {
+        return Ok(Some(GgmlType::F16));
     }
 
-    Some(requested)
+    Ok(Some(requested))
 }
 
 fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Result<Vec<u8>> {
@@ -1348,7 +1363,7 @@ fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Resul
             .unwrap_or(1)
             .max(1);
 
-        let resolved_target = resolve_tensor_gguf_target(name, tensor, &static_dims, options);
+        let resolved_target = resolve_tensor_gguf_target(name, tensor, &static_dims, options)?;
         let native_float = dtype_to_ggml_float(&tensor.ty.dtype);
         let passthrough_float = resolved_target.is_none() || resolved_target == Some(native_float);
 
@@ -1369,13 +1384,29 @@ fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Resul
                         },
                     )?,
                 };
-                (*ggml_type, raw)
+                match resolved_target {
+                    None => (*ggml_type, raw),
+                    Some(target) if target == *ggml_type => (*ggml_type, raw),
+                    Some(target) => {
+                        let f32_vals = decode_ggml_blocks(&raw, expected_len, *ggml_type)
+                            .with_context(|| {
+                                format!(
+                                    "Failed to decode GGUF tensor `{name}` ({ggml_type:?}) \
+                                         for re-quantization to {target:?}"
+                                )
+                            })?;
+                        let encoded = encode_ggml_blocks(&f32_vals, target).with_context(|| {
+                            format!("Failed to encode GGUF tensor `{name}` as {target:?}")
+                        })?;
+                        (target, encoded)
+                    }
+                }
             }
             TensorBacking::QuantizedI8 {
                 data,
                 scale,
                 zero_point,
-            } if *zero_point == 0 => {
+            } if *zero_point == 0 && matches!(resolved_target, None | Some(GgmlType::Q8_0)) => {
                 // Q8_0 block: 2-byte f16 scale + 32 x i8 quants = 34 bytes per 32 elements
                 let blocks = data.len().max(1).div_ceil(32);
                 let mut b = Vec::with_capacity(blocks * 34);
@@ -1394,14 +1425,15 @@ fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Resul
                 scale,
                 zero_point,
             } => {
-                // GGUF Q8_0 has no zero-point field; dequantize asymmetric tensors to F32.
+                // Dequantize to F32 and encode to the resolved target (defaulting to F32 when
+                // asymmetric with no explicit target, since GGUF Q8_0 has no zero-point field).
                 let zp = *zero_point as f32;
-                let mut b = Vec::with_capacity(data.len() * 4);
-                for &q in data {
-                    let v = (q as f32 - zp) * *scale;
-                    b.extend_from_slice(&v.to_le_bytes());
-                }
-                (GgmlType::F32, b)
+                let f32_vals: Vec<f32> = data.iter().map(|&q| (q as f32 - zp) * *scale).collect();
+                let target = resolved_target.unwrap_or(GgmlType::F32);
+                let encoded = encode_ggml_blocks(&f32_vals, target).with_context(|| {
+                    format!("Failed to encode GGUF tensor `{name}` as {target:?}")
+                })?;
+                (target, encoded)
             }
             TensorBacking::InMemory(raw)
                 if passthrough_float
@@ -1482,9 +1514,9 @@ pub fn export_gguf_file(module: &Module, path: impl AsRef<Path>) -> Result<()> {
         .with_context(|| format!("Failed to write GGUF file {}", path.as_ref().display()))
 }
 
-/// Exports a CastForge [`Module`] to a binary GGUF v3 file on disk, passing through
-/// unmodified block-quantized tensors verbatim and encoding modified/float tensors to
-/// `f32_target` (e.g., `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`, `Q8_0`, `Q8_K`, `F16`, `BF16`, or `F32`).
+/// Exports a CastForge [`Module`] to a binary GGUF v3 file on disk, encoding tensors to
+/// `f32_target` (e.g., `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`, `Q8_0`, `Q8_K`, `F16`, `BF16`, or `F32`)
+/// in pure mode and copying existing blocks verbatim when they already match `f32_target`.
 pub fn export_gguf_file_with_target(
     module: &Module,
     path: impl AsRef<Path>,
@@ -2860,7 +2892,7 @@ mod tests {
         assert!(matches!(
             prequant.backing,
             TensorBacking::QuantizedBlocks {
-                ggml_type: GgmlType::Q8_0,
+                ggml_type: GgmlType::Q4_K,
                 ..
             }
         ));
@@ -2884,19 +2916,47 @@ mod tests {
             }
         ));
 
-        // 3. Pure mode forces uniform Q4_K encoding on 1D and unaligned float tensors.
+        // 3. Pure mode rejects unaligned tensors with an actionable error naming tensor, shape,
+        //    and required block size.
         let pure_opts = GgufExportOptions {
             target_type: Some(GgmlType::Q4_K),
             pure: true,
             leave_output_tensor: false,
             output_tensor_type: None,
         };
-        let bytes = export_gguf_bytes_with_options(&module, &pure_opts).expect("export pure gguf");
-        let imported = import_gguf_bytes(&bytes).expect("import pure gguf");
+        let pure_err = export_gguf_bytes_with_options(&module, &pure_opts)
+            .expect_err("pure mode must reject unaligned tensor");
+        let pure_msg = pure_err.to_string();
+        assert!(
+            pure_msg.contains("blk.0.unaligned.weight")
+                && pure_msg.contains("[2, 100]")
+                && pure_msg.contains("256"),
+            "expected tensor, shape, and block size in error, got: {pure_msg}"
+        );
+
+        // Pure mode succeeds when all tensors are block-aligned (including 1D aligned tensors).
+        let mut aligned_module = Module::new(Some("aligned_pure_test".to_string()));
+        aligned_module.tensor_store.insert(TensorEntry::from_f32(
+            "blk.0.attn_q.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32),
+            aligned_vals.clone(),
+        ));
+        aligned_module.tensor_store.insert(TensorEntry::from_f32(
+            "blk.0.attn_norm.weight",
+            TensorType::new(vec![Dim::Static(QK_K as i64)], DType::F32),
+            (0..QK_K).map(|i| 1.0 + i as f32 * 0.001).collect(),
+        ));
+        aligned_module.tensor_store.insert(TensorEntry::from_f32(
+            "output.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32),
+            aligned_vals,
+        ));
+        let bytes = export_gguf_bytes_with_options(&aligned_module, &pure_opts)
+            .expect("export aligned pure gguf");
+        let imported = import_gguf_bytes(&bytes).expect("import aligned pure gguf");
         for name in [
             "blk.0.attn_q.weight",
             "blk.0.attn_norm.weight",
-            "blk.0.unaligned.weight",
             "output.weight",
         ] {
             let entry = imported.tensor_store.get(name).expect(name);
@@ -2932,5 +2992,202 @@ mod tests {
                 .expect("bytes payload");
         let direct = export_gguf_bytes_with_options(&module, &default_opts).expect("direct export");
         assert_eq!(translated, direct);
+    }
+
+    #[test]
+    fn export_gguf_requantizes_quantized_blocks_and_preserves_matching_verbatim() {
+        let mut module = Module::new(Some("requant_blocks_test".to_string()));
+        let vals: Vec<f32> = (0..(2 * QK_K))
+            .map(|i| ((i as f32) - 256.0) * 0.01)
+            .collect();
+        let ty = TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32);
+        let q8_raw = encode_ggml_blocks(&vals, GgmlType::Q8_0).expect("encode q8_0");
+        let q4k_raw = encode_ggml_blocks(&vals, GgmlType::Q4_K).expect("encode q4_k");
+
+        module.tensor_store.insert(TensorEntry {
+            name: "w_q8".to_string(),
+            ty: ty.clone(),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q8_0,
+                storage: GgmlBlockStorage::InMemory(q8_raw.clone()),
+            },
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_q4k".to_string(),
+            ty,
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                storage: GgmlBlockStorage::InMemory(q4k_raw.clone()),
+            },
+        });
+
+        // Default passthrough (no target) copies both payloads verbatim.
+        let passthrough = export_gguf_bytes(&module).expect("passthrough export");
+        let imported_pt = import_gguf_bytes(&passthrough).expect("import passthrough");
+        match &imported_pt.tensor_store.get("w_q8").expect("w_q8").backing {
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q8_0,
+                storage: GgmlBlockStorage::InMemory(raw),
+            } => assert_eq!(raw, &q8_raw),
+            other => panic!("expected verbatim Q8_0, got {other:?}"),
+        }
+        match &imported_pt
+            .tensor_store
+            .get("w_q4k")
+            .expect("w_q4k")
+            .backing
+        {
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                storage: GgmlBlockStorage::InMemory(raw),
+            } => assert_eq!(raw, &q4k_raw),
+            other => panic!("expected verbatim Q4_K, got {other:?}"),
+        }
+
+        // Targeting Q4_K re-quantizes Q8_0 -> Q4_K and copies existing Q4_K verbatim.
+        let opts_q4k = GgufExportOptions {
+            target_type: Some(GgmlType::Q4_K),
+            ..GgufExportOptions::default()
+        };
+        let requant_bytes =
+            export_gguf_bytes_with_options(&module, &opts_q4k).expect("requant export");
+        let imported_rq = import_gguf_bytes(&requant_bytes).expect("import requant");
+        match &imported_rq.tensor_store.get("w_q8").expect("w_q8").backing {
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                ..
+            } => {}
+            other => panic!("expected re-quantized Q4_K for w_q8, got {other:?}"),
+        }
+        match &imported_rq
+            .tensor_store
+            .get("w_q4k")
+            .expect("w_q4k")
+            .backing
+        {
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                storage: GgmlBlockStorage::InMemory(raw),
+            } => assert_eq!(raw, &q4k_raw, "matching Q4_K must copy verbatim"),
+            other => panic!("expected verbatim Q4_K for w_q4k, got {other:?}"),
+        }
+
+        // Targeting F16 decodes both quantized tensors to F16.
+        let opts_f16 = GgufExportOptions {
+            target_type: Some(GgmlType::F16),
+            ..GgufExportOptions::default()
+        };
+        let f16_bytes = export_gguf_bytes_with_options(&module, &opts_f16).expect("f16 export");
+        let imported_f16 = import_gguf_bytes(&f16_bytes).expect("import f16");
+        for name in ["w_q8", "w_q4k"] {
+            let entry = imported_f16.tensor_store.get(name).expect(name);
+            assert_eq!(entry.ty.dtype, DType::F16);
+            assert!(!matches!(
+                entry.backing,
+                TensorBacking::QuantizedBlocks { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn export_gguf_quantized_i8_respects_resolved_target_and_zero_point() {
+        let mut module = Module::new(Some("quant_i8_export_test".to_string()));
+        let ty = TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32);
+        let data: Vec<i8> = (0..(2 * QK_K)).map(|i| ((i % 120) as i8) - 60).collect();
+
+        module.tensor_store.insert(TensorEntry {
+            name: "sym_i8".to_string(),
+            ty: ty.clone(),
+            backing: TensorBacking::QuantizedI8 {
+                data: data.clone(),
+                scale: 0.025,
+                zero_point: 0,
+            },
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "asym_i8".to_string(),
+            ty,
+            backing: TensorBacking::QuantizedI8 {
+                data,
+                scale: 0.025,
+                zero_point: 5,
+            },
+        });
+
+        // 1. Default export: sym_i8 -> direct Q8_0, asym_i8 -> F32.
+        let default_bytes = export_gguf_bytes(&module).expect("default i8 export");
+        let imported_def = import_gguf_bytes(&default_bytes).expect("import default i8");
+        let sym_def_raw = match &imported_def
+            .tensor_store
+            .get("sym_i8")
+            .expect("sym_i8")
+            .backing
+        {
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q8_0,
+                storage: GgmlBlockStorage::InMemory(raw),
+            } => raw.clone(),
+            other => panic!("expected Q8_0 for sym_i8 default, got {other:?}"),
+        };
+        assert_eq!(
+            imported_def
+                .tensor_store
+                .get("asym_i8")
+                .expect("asym_i8")
+                .ty
+                .dtype,
+            DType::F32
+        );
+
+        // 2. Target Q8_0: sym_i8 keeps direct Q8_0 packing (identical raw bytes), asym_i8 -> Q8_0.
+        let opts_q8 = GgufExportOptions {
+            target_type: Some(GgmlType::Q8_0),
+            ..GgufExportOptions::default()
+        };
+        let q8_bytes = export_gguf_bytes_with_options(&module, &opts_q8).expect("q8 i8 export");
+        let imported_q8 = import_gguf_bytes(&q8_bytes).expect("import q8 i8");
+        match &imported_q8
+            .tensor_store
+            .get("sym_i8")
+            .expect("sym_i8")
+            .backing
+        {
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q8_0,
+                storage: GgmlBlockStorage::InMemory(raw),
+            } => assert_eq!(raw, &sym_def_raw, "sym_i8 should keep direct Q8_0 packing"),
+            other => panic!("expected Q8_0 for sym_i8, got {other:?}"),
+        }
+        assert!(matches!(
+            imported_q8
+                .tensor_store
+                .get("asym_i8")
+                .expect("asym_i8")
+                .backing,
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q8_0,
+                ..
+            }
+        ));
+
+        // 3. Target Q4_K: both sym_i8 and asym_i8 encode to Q4_K.
+        let opts_q4k = GgufExportOptions {
+            target_type: Some(GgmlType::Q4_K),
+            ..GgufExportOptions::default()
+        };
+        let q4k_bytes = export_gguf_bytes_with_options(&module, &opts_q4k).expect("q4k i8 export");
+        let imported_q4k = import_gguf_bytes(&q4k_bytes).expect("import q4k i8");
+        for name in ["sym_i8", "asym_i8"] {
+            assert!(
+                matches!(
+                    imported_q4k.tensor_store.get(name).expect(name).backing,
+                    TensorBacking::QuantizedBlocks {
+                        ggml_type: GgmlType::Q4_K,
+                        ..
+                    }
+                ),
+                "expected `{name}` to encode as Q4_K"
+            );
+        }
     }
 }
