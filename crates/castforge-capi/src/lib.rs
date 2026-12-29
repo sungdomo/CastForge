@@ -116,7 +116,8 @@ pub unsafe extern "C" fn castforge_compile_mlir_with_config(
     }
 }
 
-/// Imports a `gguf`, `onnx`, `safetensors`, or `hf_config` model into MLIR text.
+/// Imports an `mlir`, `mlir-text`, `mlirbc`, `gguf`, `onnx`, `safetensors`, or `hf_config` model
+/// into MLIR text.
 ///
 /// # Safety
 ///
@@ -256,6 +257,80 @@ pub unsafe extern "C" fn castforge_session_create(
     unsafe {
         castforge::ffi::castforge_session_create(
             input_mlir,
+            func_name,
+            pipeline_spec,
+            weights_path,
+            config_json,
+            out_session,
+            out_error,
+        )
+    }
+}
+
+/// Creates a reusable inference session directly from a model file or directory (`mlir`,
+/// `mlirbc`, `onnx`, `onnx-json`, `gguf`, `safetensors`, or `hf_config`).
+///
+/// # Safety
+///
+/// - `input_path` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `format`, `func_name`, `pipeline_spec`, `weights_path`, and `config_json` may be null or
+///   valid UTF-8 C strings.
+/// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_session_create_from_file(
+    input_path: *const c_char,
+    format: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        castforge::ffi::castforge_session_create_from_file(
+            input_path,
+            format,
+            func_name,
+            pipeline_spec,
+            weights_path,
+            config_json,
+            out_session,
+            out_error,
+        )
+    }
+}
+
+/// Creates a reusable inference session directly from an in-memory serialized model byte buffer.
+///
+/// # Safety
+///
+/// - `data` must be a valid non-null pointer to at least `data_len` readable bytes
+///   (`data_len > 0`).
+/// - `format`, `func_name`, `pipeline_spec`, `weights_path`, and `config_json` may be null or
+///   valid UTF-8 C strings.
+/// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_session_create_from_bytes(
+    data: *const u8,
+    data_len: usize,
+    format: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        castforge::ffi::castforge_session_create_from_bytes(
+            data,
+            data_len,
+            format,
             func_name,
             pipeline_spec,
             weights_path,

@@ -1299,6 +1299,110 @@ class CastForgeSdkTests(unittest.TestCase):
 
             imp_mock.assert_called_once_with("numpy")
 
+    def test_session_native_file_and_bytes_loaders(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            mlir_path = root / "add.mlir"
+            mlir_path.write_text(ADD_MLIR, encoding="utf-8")
+
+            onnx_path = root / "add.onnx"
+            self.cf.export_model(ADD_MLIR, onnx_path, format="onnx")
+
+            onnx_json_path = root / "add.onnx.json"
+            self.cf.export_model(ADD_MLIR, onnx_json_path, format="onnx-json")
+
+            gguf_path = root / "model.gguf"
+            self.cf.export_model(WEIGHTED_MLIR, gguf_path, format="gguf")
+
+            st_path = root / "weights.safetensors"
+            _write_safetensors(st_path, {"w": ([2, 2], [1.0, 2.0, 3.0, 4.0])})
+
+            # 1. Single-line file path loading via str and Path
+            a1 = array.array("f", [1.0, 2.0, 3.0, 4.0])
+            b1 = array.array("f", [10.0, 20.0, 30.0, 40.0])
+            for model_arg in (str(onnx_path), onnx_path, str(onnx_json_path), str(mlir_path)):
+                with InferenceSession(model_arg, client=self.cf) as sess:
+                    outs = sess.run([a1, b1])
+                    self.assertEqual(len(outs), 1)
+                    got = [float(v) for v in outs[0]]
+                    self.assertEqual(got, [11.0, 22.0, 33.0, 44.0])
+
+            # 2. GGUF and SafeTensors file loading via Path and str
+            with InferenceSession(gguf_path, client=self.cf) as gguf_sess:
+                self.assertTrue(len(gguf_sess.function_name) > 0)
+            with InferenceSession(str(st_path), client=self.cf) as st_sess:
+                self.assertTrue(len(st_sess.get_outputs()) >= 1)
+
+            # 3. MLIR bytecode (.mlirbc) file and bytes loading + import_model
+            cli = _find_cli_binary()
+            if cli is not None:
+                mlirbc_path = root / "add.mlirbc"
+                subprocess.run(
+                    [str(cli), "opt", str(mlir_path), "--emit-bytecode", "-o", str(mlirbc_path)],
+                    check=True,
+                    capture_output=True,
+                )
+                imported_bc = self.cf.import_model(mlirbc_path)
+                self.assertIn("func.func @add", imported_bc)
+
+                a2 = array.array("f", [2.0, 3.0, 4.0, 5.0])
+                b2 = array.array("f", [1.0, 1.0, 1.0, 1.0])
+                with InferenceSession(str(mlirbc_path), client=self.cf) as bc_sess:
+                    outs = bc_sess.run([a2, b2])
+                    self.assertEqual([float(v) for v in outs[0]], [3.0, 4.0, 5.0, 6.0])
+
+                bc_bytes = mlirbc_path.read_bytes()
+                with InferenceSession(bc_bytes, client=self.cf) as bc_buf_sess:
+                    outs = bc_buf_sess.run([a2, b2])
+                    self.assertEqual([float(v) for v in outs[0]], [3.0, 4.0, 5.0, 6.0])
+
+            # 4. In-memory bytes loading (auto-detected and explicit from_bytes)
+            onnx_bytes = onnx_path.read_bytes()
+            mlir_bytes = ADD_MLIR.encode("utf-8")
+            gguf_bytes = gguf_path.read_bytes()
+
+            a3 = array.array("f", [1.0, 2.0, 3.0, 4.0])
+            b3 = array.array("f", [5.0, 6.0, 7.0, 8.0])
+            for buf_sess in (
+                InferenceSession(mlir_bytes, client=self.cf),
+                InferenceSession(onnx_bytes, client=self.cf),
+                InferenceSession.from_bytes(onnx_bytes, format="onnx", client=self.cf),
+                InferenceSession.from_file(onnx_path, format="onnx", client=self.cf),
+                self.cf.create_session(onnx_path),
+                self.cf.create_session(onnx_bytes),
+            ):
+                with buf_sess:
+                    outs = buf_sess.run([a3, b3])
+                    self.assertEqual([float(v) for v in outs[0]], [6.0, 8.0, 10.0, 12.0])
+
+            with InferenceSession.from_bytes(gguf_bytes, client=self.cf) as gguf_buf_sess:
+                self.assertTrue(len(gguf_buf_sess.function_name) > 0)
+
+    def test_session_missing_file_vs_invalid_mlir_errors(self) -> None:
+        # Missing file path string reports file-not-found rather than MLIR parse error
+        with self.assertRaises(CastForgeError) as missing_str_ctx:
+            InferenceSession("does_not_exist_model.onnx", client=self.cf)
+        self.assertIn("Model file not found", str(missing_str_ctx.exception))
+
+        # Missing PathLike routes to castforge_session_create_from_file
+        with self.assertRaises(CastForgeError) as missing_path_ctx:
+            InferenceSession(Path("/nonexistent/dir/missing.onnx"), client=self.cf)
+        self.assertNotIn("MLIR", str(missing_path_ctx.exception))
+
+        # Invalid inline MLIR still routes to castforge_session_create and reports parse error
+        with self.assertRaises(CastForgeError) as bad_mlir_ctx:
+            InferenceSession("module @broken { ??? }", client=self.cf)
+        self.assertNotIn("Model file not found", str(bad_mlir_ctx.exception))
+
+        # Empty bytes and unrecognized bytes return structured CastForgeError
+        with self.assertRaises(CastForgeError) as empty_ctx:
+            InferenceSession(b"", client=self.cf)
+        self.assertIn("Empty byte buffer", str(empty_ctx.exception))
+
+        with self.assertRaises(CastForgeError) as bad_bytes_ctx:
+            InferenceSession(b"\x00\xff\xfe\xfdnot a model", client=self.cf)
+        self.assertIn("Unable to auto-detect model format", str(bad_bytes_ctx.exception))
+
 
 def _current_test_host_triple() -> str:
     import platform
