@@ -600,15 +600,14 @@ fn run_cli(cli: Cli) -> Result<()> {
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let resolved_inputs =
                     resolve_aot_inputs(&session, raw_inputs.as_deref(), &input_files)?;
-                let out_vals = session
-                    .run_f32(&resolved_inputs)
+                let out_tensors = session
+                    .run_typed(&resolved_inputs)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                let outputs_vec = vec![out_vals];
                 let text = if json {
-                    let payload = serde_json::json!({ "outputs": outputs_vec });
+                    let payload = format_session_outputs_json(&out_tensors)?;
                     format!("{}\n", serde_json::to_string_pretty(&payload)?)
                 } else {
-                    format!("Outputs: {outputs_vec:?}\n")
+                    format_session_outputs_text(&out_tensors)?
                 };
                 write_text_output(output.as_ref(), &text)?;
                 return Ok(());
@@ -3359,54 +3358,540 @@ fn parse_cli_inputs(spec: &str) -> Result<Vec<LoadedInputTensor>> {
     Ok(tensors)
 }
 
-fn resolve_aot_inputs(
-    session: &crate::ffi::CastForgeSession,
-    raw_inputs: Option<&str>,
-    input_files: &[PathBuf],
-) -> Result<Vec<Vec<f32>>> {
-    if raw_inputs.is_some() && !input_files.is_empty() {
-        anyhow::bail!("Conflicting flags: specify either --inputs or --input-file, not both");
-    }
-    let specs = session.input_specs_summary();
-    if raw_inputs.is_none() && input_files.is_empty() {
-        let mut synthetic = Vec::with_capacity(specs.len());
-        for (arg_idx, (_, _, len)) in specs.iter().enumerate() {
-            let vals: Vec<f32> = (0..*len)
+fn synthetic_aot_input_bytes(
+    arg_idx: usize,
+    spec: &crate::ffi::SessionTensorInfo,
+) -> Result<Vec<u8>> {
+    use crate::ffi::CastForgeDType;
+    let len = spec.num_elements;
+    match spec.dtype {
+        CastForgeDType::F32 | CastForgeDType::F16 | CastForgeDType::BF16 => {
+            let vals: Vec<f32> = (0..len)
                 .map(|i| {
                     let raw = ((i * 7 + arg_idx * 13 + 3) % 19) as f32;
                     (raw - 9.0) * 0.1
                 })
                 .collect();
-            synthetic.push(vals);
+            spec.dtype
+                .encode_f32_slice(&vals)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+        CastForgeDType::F64 => {
+            let mut bytes = Vec::with_capacity(len * 8);
+            for i in 0..len {
+                let raw = ((i * 7 + arg_idx * 13 + 3) % 19) as f64;
+                bytes.extend_from_slice(&((raw - 9.0) * 0.1).to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::I1 => Ok((0..len)
+            .map(|i| u8::from(!(i + arg_idx).is_multiple_of(2)))
+            .collect()),
+        CastForgeDType::I8 => Ok((0..len)
+            .map(|i| ((((i * 7 + arg_idx * 13 + 3) % 19) as i8) - 9) as u8)
+            .collect()),
+        CastForgeDType::I16 => {
+            let mut bytes = Vec::with_capacity(len * 2);
+            for i in 0..len {
+                let v = (((i * 7 + arg_idx * 13 + 3) % 19) as i16) - 9;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::I32 => {
+            let mut bytes = Vec::with_capacity(len * 4);
+            for i in 0..len {
+                let v = (((i * 7 + arg_idx * 13 + 3) % 19) as i32) - 9;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::I64 | CastForgeDType::Index => {
+            let mut bytes = Vec::with_capacity(len * 8);
+            for i in 0..len {
+                let v = (((i * 7 + arg_idx * 13 + 3) % 19) as i64) - 9;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::U8 => Ok((0..len)
+            .map(|i| ((i * 7 + arg_idx * 13 + 3) % 19) as u8)
+            .collect()),
+        CastForgeDType::U16 => {
+            let mut bytes = Vec::with_capacity(len * 2);
+            for i in 0..len {
+                let v = ((i * 7 + arg_idx * 13 + 3) % 19) as u16;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::U32 => {
+            let mut bytes = Vec::with_capacity(len * 4);
+            for i in 0..len {
+                let v = ((i * 7 + arg_idx * 13 + 3) % 19) as u32;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::U64 => {
+            let mut bytes = Vec::with_capacity(len * 8);
+            for i in 0..len {
+                let v = ((i * 7 + arg_idx * 13 + 3) % 19) as u64;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        other => anyhow::bail!(
+            "Unsupported dtype `{}` for artifact input `{}`",
+            other.as_str(),
+            spec.name
+        ),
+    }
+}
+
+fn parse_typed_cli_tokens(
+    tokens: &[&str],
+    spec: &crate::ffi::SessionTensorInfo,
+) -> Result<Vec<u8>> {
+    use crate::ffi::CastForgeDType;
+    match spec.dtype {
+        CastForgeDType::F32 | CastForgeDType::F16 | CastForgeDType::BF16 => {
+            let mut vals = Vec::with_capacity(tokens.len());
+            for &t in tokens {
+                let v: f32 = t.parse().with_context(|| {
+                    format!(
+                        "Invalid {} value `{t}` in --inputs for `{}`",
+                        spec.dtype.as_str(),
+                        spec.name
+                    )
+                })?;
+                vals.push(v);
+            }
+            spec.dtype
+                .encode_f32_slice(&vals)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+        CastForgeDType::F64 => {
+            let mut bytes = Vec::with_capacity(tokens.len() * 8);
+            for &t in tokens {
+                let v: f64 = t.parse().with_context(|| {
+                    format!("Invalid f64 value `{t}` in --inputs for `{}`", spec.name)
+                })?;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::I1 => {
+            let mut bytes = Vec::with_capacity(tokens.len());
+            for &t in tokens {
+                let b = match t {
+                    "true" | "1" => 1u8,
+                    "false" | "0" => 0u8,
+                    _ => anyhow::bail!(
+                        "Invalid i1 boolean value `{t}` in --inputs for `{}` \
+                         (expected true/false or 1/0)",
+                        spec.name
+                    ),
+                };
+                bytes.push(b);
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::I8 => {
+            let mut bytes = Vec::with_capacity(tokens.len());
+            for &t in tokens {
+                let v: i8 = t.parse().with_context(|| {
+                    format!("Invalid i8 value `{t}` in --inputs for `{}`", spec.name)
+                })?;
+                bytes.push(v as u8);
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::I16 => {
+            let mut bytes = Vec::with_capacity(tokens.len() * 2);
+            for &t in tokens {
+                let v: i16 = t.parse().with_context(|| {
+                    format!("Invalid i16 value `{t}` in --inputs for `{}`", spec.name)
+                })?;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::I32 => {
+            let mut bytes = Vec::with_capacity(tokens.len() * 4);
+            for &t in tokens {
+                let v: i32 = t.parse().with_context(|| {
+                    format!("Invalid i32 value `{t}` in --inputs for `{}`", spec.name)
+                })?;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::I64 | CastForgeDType::Index => {
+            let mut bytes = Vec::with_capacity(tokens.len() * 8);
+            for &t in tokens {
+                let v: i64 = t.parse().with_context(|| {
+                    format!(
+                        "Invalid {} value `{t}` in --inputs for `{}`",
+                        spec.dtype.as_str(),
+                        spec.name
+                    )
+                })?;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::U8 => {
+            let mut bytes = Vec::with_capacity(tokens.len());
+            for &t in tokens {
+                let v: u8 = t.parse().with_context(|| {
+                    format!("Invalid ui8 value `{t}` in --inputs for `{}`", spec.name)
+                })?;
+                bytes.push(v);
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::U16 => {
+            let mut bytes = Vec::with_capacity(tokens.len() * 2);
+            for &t in tokens {
+                let v: u16 = t.parse().with_context(|| {
+                    format!("Invalid ui16 value `{t}` in --inputs for `{}`", spec.name)
+                })?;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::U32 => {
+            let mut bytes = Vec::with_capacity(tokens.len() * 4);
+            for &t in tokens {
+                let v: u32 = t.parse().with_context(|| {
+                    format!("Invalid ui32 value `{t}` in --inputs for `{}`", spec.name)
+                })?;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        CastForgeDType::U64 => {
+            let mut bytes = Vec::with_capacity(tokens.len() * 8);
+            for &t in tokens {
+                let v: u64 = t.parse().with_context(|| {
+                    format!("Invalid ui64 value `{t}` in --inputs for `{}`", spec.name)
+                })?;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        other => anyhow::bail!(
+            "Unsupported dtype `{}` for artifact input `{}`",
+            other.as_str(),
+            spec.name
+        ),
+    }
+}
+
+fn session_tensor_to_json_value(
+    tensor: &crate::ffi::SessionTensorData,
+) -> Result<serde_json::Value> {
+    use crate::ffi::CastForgeDType;
+    match tensor.dtype {
+        CastForgeDType::F32 | CastForgeDType::F16 | CastForgeDType::BF16 => {
+            let vals = tensor.to_f32_vec().map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(serde_json::to_value(vals)?)
+        }
+        CastForgeDType::F64 => {
+            let vals: Vec<f64> = tensor
+                .bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
+                .collect();
+            Ok(serde_json::to_value(vals)?)
+        }
+        CastForgeDType::I1 => {
+            let vals: Vec<bool> = tensor.bytes.iter().map(|&b| b != 0).collect();
+            Ok(serde_json::to_value(vals)?)
+        }
+        CastForgeDType::I8 => {
+            let vals: Vec<i8> = tensor.bytes.iter().map(|&b| b as i8).collect();
+            Ok(serde_json::to_value(vals)?)
+        }
+        CastForgeDType::I16 => {
+            let vals: Vec<i16> = tensor
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| i16::from_le_bytes(c))
+                .collect();
+            Ok(serde_json::to_value(vals)?)
+        }
+        CastForgeDType::I32 => {
+            let vals: Vec<i32> = tensor
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
+                .collect();
+            Ok(serde_json::to_value(vals)?)
+        }
+        CastForgeDType::I64 | CastForgeDType::Index => {
+            let vals: Vec<i64> = tensor
+                .bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| i64::from_le_bytes(c))
+                .collect();
+            Ok(serde_json::to_value(vals)?)
+        }
+        CastForgeDType::U8 => Ok(serde_json::to_value(&tensor.bytes)?),
+        CastForgeDType::U16 => {
+            let vals: Vec<u16> = tensor
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            Ok(serde_json::to_value(vals)?)
+        }
+        CastForgeDType::U32 => {
+            let vals: Vec<u32> = tensor
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect();
+            Ok(serde_json::to_value(vals)?)
+        }
+        CastForgeDType::U64 => {
+            let vals: Vec<u64> = tensor
+                .bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| u64::from_le_bytes(c))
+                .collect();
+            Ok(serde_json::to_value(vals)?)
+        }
+        other => anyhow::bail!(
+            "Unsupported dtype `{}` for artifact output `{}`",
+            other.as_str(),
+            tensor.name
+        ),
+    }
+}
+
+fn format_session_outputs_json(
+    outputs: &[crate::ffi::SessionTensorData],
+) -> Result<serde_json::Value> {
+    let mut json_outputs = Vec::with_capacity(outputs.len());
+    for tensor in outputs {
+        json_outputs.push(session_tensor_to_json_value(tensor)?);
+    }
+    Ok(serde_json::json!({ "outputs": json_outputs }))
+}
+
+fn format_session_tensor_text(tensor: &crate::ffi::SessionTensorData) -> Result<String> {
+    use crate::ffi::CastForgeDType;
+    match tensor.dtype {
+        CastForgeDType::F32 | CastForgeDType::F16 | CastForgeDType::BF16 => {
+            let vals = tensor.to_f32_vec().map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(format!("{vals:?}"))
+        }
+        CastForgeDType::F64 => {
+            let vals: Vec<f64> = tensor
+                .bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
+                .collect();
+            Ok(format!("{vals:?}"))
+        }
+        CastForgeDType::I1 => {
+            let vals: Vec<bool> = tensor.bytes.iter().map(|&b| b != 0).collect();
+            Ok(format!("{vals:?}"))
+        }
+        CastForgeDType::I8 => {
+            let vals: Vec<i8> = tensor.bytes.iter().map(|&b| b as i8).collect();
+            Ok(format!("{vals:?}"))
+        }
+        CastForgeDType::I16 => {
+            let vals: Vec<i16> = tensor
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| i16::from_le_bytes(c))
+                .collect();
+            Ok(format!("{vals:?}"))
+        }
+        CastForgeDType::I32 => {
+            let vals: Vec<i32> = tensor
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
+                .collect();
+            Ok(format!("{vals:?}"))
+        }
+        CastForgeDType::I64 | CastForgeDType::Index => {
+            let vals: Vec<i64> = tensor
+                .bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| i64::from_le_bytes(c))
+                .collect();
+            Ok(format!("{vals:?}"))
+        }
+        CastForgeDType::U8 => Ok(format!("{:?}", tensor.bytes)),
+        CastForgeDType::U16 => {
+            let vals: Vec<u16> = tensor
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            Ok(format!("{vals:?}"))
+        }
+        CastForgeDType::U32 => {
+            let vals: Vec<u32> = tensor
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect();
+            Ok(format!("{vals:?}"))
+        }
+        CastForgeDType::U64 => {
+            let vals: Vec<u64> = tensor
+                .bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| u64::from_le_bytes(c))
+                .collect();
+            Ok(format!("{vals:?}"))
+        }
+        other => anyhow::bail!(
+            "Unsupported dtype `{}` for artifact output `{}`",
+            other.as_str(),
+            tensor.name
+        ),
+    }
+}
+
+fn format_session_outputs_text(outputs: &[crate::ffi::SessionTensorData]) -> Result<String> {
+    let mut parts = Vec::with_capacity(outputs.len());
+    for tensor in outputs {
+        parts.push(format_session_tensor_text(tensor)?);
+    }
+    Ok(format!("Outputs: [{}]\n", parts.join(", ")))
+}
+
+enum AotInputSource<'a> {
+    InlineTokens(Vec<&'a str>),
+    LoadedF32(LoadedInputTensor),
+}
+
+fn resolve_aot_inputs(
+    session: &crate::ffi::CastForgeSession,
+    raw_inputs: Option<&str>,
+    input_files: &[PathBuf],
+) -> Result<Vec<Vec<u8>>> {
+    if raw_inputs.is_some() && !input_files.is_empty() {
+        anyhow::bail!("Conflicting flags: specify either --inputs or --input-file, not both");
+    }
+    let specs = session.input_specs().map_err(|e| anyhow::anyhow!("{e}"))?;
+    if raw_inputs.is_none() && input_files.is_empty() {
+        let mut synthetic = Vec::with_capacity(specs.len());
+        for (arg_idx, spec) in specs.iter().enumerate() {
+            synthetic.push(synthetic_aot_input_bytes(arg_idx, spec)?);
         }
         return Ok(synthetic);
     }
-    let tensors = if let Some(spec) = raw_inputs {
-        parse_cli_inputs(spec)?
-    } else {
-        let mut loaded = Vec::new();
-        for path in input_files {
-            loaded.extend(load_input_tensor_file(path)?);
+
+    let mut sources: Vec<AotInputSource<'_>> = Vec::new();
+    if let Some(spec_str) = raw_inputs {
+        for group in spec_str.split(';') {
+            let g = group.trim();
+            if g.is_empty() {
+                continue;
+            }
+            if let Some(raw_path) = g.strip_prefix('@') {
+                let p = raw_path.trim();
+                if p.is_empty() {
+                    anyhow::bail!("Empty file path after `@` in --inputs");
+                }
+                for tensor in load_input_tensor_file(Path::new(p))? {
+                    sources.push(AotInputSource::LoadedF32(tensor));
+                }
+            } else {
+                let tokens: Vec<&str> = g
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                sources.push(AotInputSource::InlineTokens(tokens));
+            }
         }
-        loaded
-    };
-    if tensors.len() != specs.len() {
+    } else {
+        for path in input_files {
+            for tensor in load_input_tensor_file(path)? {
+                sources.push(AotInputSource::LoadedF32(tensor));
+            }
+        }
+    }
+
+    if sources.len() != specs.len() {
         anyhow::bail!(
             "Input tensor count mismatch: artifact expects {} input(s), got {}",
             specs.len(),
-            tensors.len()
+            sources.len()
         );
     }
-    for (idx, ((name, _, expected_len), tensor)) in specs.iter().zip(tensors.iter()).enumerate() {
-        if tensor.values.len() != *expected_len {
-            anyhow::bail!(
-                "Input tensor #{idx} (`{name}`) length mismatch: expected {expected_len} \
-                 element(s), got {}",
-                tensor.values.len()
-            );
+    let mut encoded = Vec::with_capacity(specs.len());
+    for (idx, (spec, source)) in specs.iter().zip(sources.iter()).enumerate() {
+        match source {
+            AotInputSource::InlineTokens(tokens) => {
+                if tokens.len() != spec.num_elements {
+                    anyhow::bail!(
+                        "Input tensor #{idx} (`{}`) length mismatch: expected {} element(s), \
+                         got {}",
+                        spec.name,
+                        spec.num_elements,
+                        tokens.len()
+                    );
+                }
+                encoded.push(parse_typed_cli_tokens(tokens, spec)?);
+            }
+            AotInputSource::LoadedF32(tensor) => {
+                if tensor.values.len() != spec.num_elements {
+                    anyhow::bail!(
+                        "Input tensor #{idx} (`{}`) length mismatch: expected {} element(s), \
+                         got {}",
+                        spec.name,
+                        spec.num_elements,
+                        tensor.values.len()
+                    );
+                }
+                let bytes = spec
+                    .dtype
+                    .encode_f32_slice(&tensor.values)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                encoded.push(bytes);
+            }
         }
     }
-    Ok(tensors.into_iter().map(|t| t.values).collect())
+    Ok(encoded)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3426,25 +3911,29 @@ fn benchmark_precompiled_artifact(
     let resolved_inputs = resolve_aot_inputs(&session, raw_inputs, input_files)?;
     for _ in 0..warmup {
         let _ = session
-            .run_f32(&resolved_inputs)
+            .run_typed(&resolved_inputs)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     let min_time_ns = min_time.map(|s| s * 1e9_f64).unwrap_or(0.0);
     let mut rep_samples: Vec<Vec<f64>> = Vec::with_capacity(repetitions);
-    let mut last_out = Vec::new();
+    let mut last_outputs = Vec::new();
     for _ in 0..repetitions {
         let mut samples = Vec::with_capacity(iters);
         let mut elapsed_total = 0.0_f64;
         while samples.len() < iters || elapsed_total < min_time_ns {
             let t0 = std::time::Instant::now();
-            last_out = session
-                .run_f32(&resolved_inputs)
+            last_outputs = session
+                .run_typed(&resolved_inputs)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let dt = t0.elapsed().as_nanos() as f64;
             samples.push(dt);
             elapsed_total += dt;
         }
         rep_samples.push(samples);
+    }
+    let mut last_out = Vec::new();
+    for tensor in &last_outputs {
+        last_out.extend(tensor.to_f32_vec().map_err(|e| anyhow::anyhow!("{e}"))?);
     }
     let mut result = crate::codegen::build_benchmark_result_from_samples(
         session.function_name().to_string(),

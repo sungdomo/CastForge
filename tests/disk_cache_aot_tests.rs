@@ -763,6 +763,7 @@ fn test_sha256_vectors_traversal_symlink_tamper_and_ext_weight_key() {
     fs::write(&fake_so, b"not_matching_bytes").expect("write fake so");
     let meta = ArtifactMetadata {
         abi_version: CASTFORGE_ABI_VERSION,
+        session_abi_version: castforge::codegen::ARTIFACT_SESSION_ABI_VERSION,
         host_triple: current_host_triple(),
         function: "main".to_string(),
         symbol: "main".to_string(),
@@ -1426,11 +1427,13 @@ module @dyn_add {
         panic!("missing sidecar must fail");
     };
     assert!(
-        load_err.contains("non-`f32`")
+        load_err.contains("--no-sidecar")
             && load_err.contains("dynamic-shape")
-            && load_err.contains("multi-output")
-            && load_err.contains(">8-input"),
-        "missing-sidecar error should explain eligibility constraints, got: {load_err}"
+            && load_err.contains("zero-output")
+            && load_err.contains("unsupported-dtype")
+            && !load_err.contains("non-`f32`")
+            && !load_err.contains("multi-output"),
+        "missing-sidecar error should reflect current eligibility constraints, got: {load_err}"
     );
 
     // 5. --no-sidecar is rejected on non-lib targets.
@@ -1987,5 +1990,277 @@ fn bench_compute_artifact_cache_key_llama_8l_external_weights() {
         tensor_count,
         offset / (1024 * 1024),
         per_iter_us
+    );
+}
+
+#[test]
+fn test_abi_version_1_rejected_before_dlopen() {
+    assert_eq!(CASTFORGE_ABI_VERSION, 1);
+    assert_eq!(castforge::ffi::castforge_abi_version(), 1);
+    assert_eq!(castforge::codegen::ARTIFACT_SESSION_ABI_VERSION, 2);
+
+    let dir = fresh_temp_dir("abi_v1_reject");
+    let _cleanup = DirCleanup(dir.clone());
+    let missing_so = dir.join("legacy.so");
+    let sidecar = sidecar_path_for_lib(&missing_so);
+
+    // 1. Legacy session_abi_version=1 (same C-ABI v1) rejected before dlopen.
+    let legacy_meta = ArtifactMetadata {
+        abi_version: 1,
+        session_abi_version: 1,
+        host_triple: current_host_triple(),
+        function: "add_vec".to_string(),
+        symbol: "add_vec".to_string(),
+        lib_sha256: "0".repeat(64),
+        inputs: vec![],
+        outputs: vec![castforge::codegen::ArtifactTensorSpec {
+            name: "output_0".to_string(),
+            shape: vec![4],
+            dtype: "f32".to_string(),
+            dtype_code: CastForgeDType::F32 as i32,
+            num_elements: 4,
+            byte_len: 16,
+        }],
+        openmp_enabled: false,
+        intra_op_num_threads: Some(1),
+    };
+    let val_err = legacy_meta
+        .validate_for_runtime()
+        .expect_err("legacy session ABI v1 metadata must fail validation");
+    assert!(
+        val_err.contains("session ABI version `1`") && val_err.contains("session ABI version `2`"),
+        "unexpected session ABI v1 error: {val_err}"
+    );
+
+    // 2. Omitted session_abi_version JSON field defaults to 1 and is rejected before dlopen.
+    let mut legacy_json = serde_json::to_value(&legacy_meta).expect("serialize legacy meta");
+    legacy_json
+        .as_object_mut()
+        .expect("object")
+        .remove("session_abi_version");
+    fs::write(
+        &sidecar,
+        serde_json::to_string_pretty(&legacy_json).expect("serialize legacy json"),
+    )
+    .expect("write legacy sidecar");
+    let load_err = CastForgeSession::from_precompiled_lib(&missing_so, None)
+        .err()
+        .expect("from_precompiled_lib must reject legacy session ABI before dlopen");
+    assert!(
+        load_err.contains("session ABI version `1`") && !load_err.contains("dlopen"),
+        "expected early session ABI rejection before dlopen, got: {load_err}"
+    );
+
+    // 3. Mismatched C-ABI version (e.g. 2 vs runtime 1) is also rejected.
+    let mut bad_abi = legacy_meta;
+    bad_abi.abi_version = 2;
+    bad_abi.session_abi_version = castforge::codegen::ARTIFACT_SESSION_ABI_VERSION;
+    let abi_err = bad_abi
+        .validate_for_runtime()
+        .expect_err("ABI v2 metadata must fail validation on ABI v1 runtime");
+    assert!(
+        abi_err.contains("ABI version `2`") && abi_err.contains("ABI version `1`"),
+        "unexpected ABI mismatch error: {abi_err}"
+    );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_cli_run_and_bench_artifact_multi_output_and_non_f32() {
+    let dir = fresh_temp_dir("cli_typed_multi");
+    let _cleanup = DirCleanup(dir.clone());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // 1. Multi-output f32 artifact
+    let multi_mlir = dir.join("multi.mlir");
+    let multi_so = dir.join("libmulti.so");
+    fs::write(
+        &multi_mlir,
+        r#"
+module {
+  func.func @add_sub(%a: tensor<4xf32>, %b: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
+    %s = stablehlo.add %a, %b : tensor<4xf32>
+    %d = stablehlo.subtract %a, %b : tensor<4xf32>
+    func.return %s, %d : tensor<4xf32>, tensor<4xf32>
+  }
+}
+"#,
+    )
+    .expect("write multi mlir");
+    let cg = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&multi_so)
+        .arg(&multi_mlir)
+        .output()
+        .expect("codegen multi");
+    assert!(
+        cg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cg.stderr)
+    );
+
+    let run_multi = Command::new(bin)
+        .args([
+            "run",
+            "--json",
+            "--inputs",
+            "1,2,3,4;10,20,30,40",
+            "--artifact",
+        ])
+        .arg(&multi_so)
+        .output()
+        .expect("run multi");
+    assert!(
+        run_multi.status.success(),
+        "run multi failed: {}",
+        String::from_utf8_lossy(&run_multi.stderr)
+    );
+    let multi_json: serde_json::Value =
+        serde_json::from_slice(&run_multi.stdout).expect("parse multi json");
+    assert_eq!(
+        multi_json["outputs"],
+        serde_json::json!([[11.0, 22.0, 33.0, 44.0], [-9.0, -18.0, -27.0, -36.0]])
+    );
+
+    let bench_multi = Command::new(bin)
+        .args([
+            "bench",
+            "--json",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--artifact",
+        ])
+        .arg(&multi_so)
+        .output()
+        .expect("bench multi");
+    assert!(
+        bench_multi.status.success(),
+        "bench multi failed: {}",
+        String::from_utf8_lossy(&bench_multi.stderr)
+    );
+    let bench_multi_json: serde_json::Value =
+        serde_json::from_slice(&bench_multi.stdout).expect("parse bench multi json");
+    assert_eq!(bench_multi_json["function_name"], "add_sub");
+    assert_eq!(
+        bench_multi_json["outputs"].as_array().map(Vec::len),
+        Some(8)
+    );
+
+    // 2. i32 artifact
+    let i32_mlir = dir.join("add_i32.mlir");
+    let i32_so = dir.join("libadd_i32.so");
+    fs::write(
+        &i32_mlir,
+        r#"
+module {
+  func.func @add_i32(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> {
+    %c = stablehlo.add %a, %b : tensor<4xi32>
+    func.return %c : tensor<4xi32>
+  }
+}
+"#,
+    )
+    .expect("write i32 mlir");
+    let cg_i32 = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&i32_so)
+        .arg(&i32_mlir)
+        .output()
+        .expect("codegen i32");
+    assert!(
+        cg_i32.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cg_i32.stderr)
+    );
+
+    let run_i32 = Command::new(bin)
+        .args([
+            "run",
+            "--json",
+            "--inputs",
+            "1,-2,30,400;10,20,-5,600",
+            "--artifact",
+        ])
+        .arg(&i32_so)
+        .output()
+        .expect("run i32");
+    assert!(
+        run_i32.status.success(),
+        "run i32 failed: {}",
+        String::from_utf8_lossy(&run_i32.stderr)
+    );
+    let i32_json: serde_json::Value =
+        serde_json::from_slice(&run_i32.stdout).expect("parse i32 json");
+    assert_eq!(i32_json["outputs"], serde_json::json!([[11, 18, 25, 1000]]));
+
+    let bench_i32 = Command::new(bin)
+        .args(["bench", "--warmup", "1", "--iters", "2", "--artifact"])
+        .arg(&i32_so)
+        .output()
+        .expect("bench i32");
+    assert!(
+        bench_i32.status.success(),
+        "bench i32 failed: {}",
+        String::from_utf8_lossy(&bench_i32.stderr)
+    );
+
+    // 3. f64 artifact
+    let f64_mlir = dir.join("add_f64.mlir");
+    let f64_so = dir.join("libadd_f64.so");
+    fs::write(
+        &f64_mlir,
+        r#"
+module {
+  func.func @add_f64(%a: tensor<2xf64>, %b: tensor<2xf64>) -> tensor<2xf64> {
+    %c = stablehlo.add %a, %b : tensor<2xf64>
+    func.return %c : tensor<2xf64>
+  }
+}
+"#,
+    )
+    .expect("write f64 mlir");
+    let cg_f64 = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&f64_so)
+        .arg(&f64_mlir)
+        .output()
+        .expect("codegen f64");
+    assert!(
+        cg_f64.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cg_f64.stderr)
+    );
+
+    let run_f64 = Command::new(bin)
+        .args([
+            "run",
+            "--json",
+            "--inputs",
+            "1.25,-2.5;0.5,3.5",
+            "--artifact",
+        ])
+        .arg(&f64_so)
+        .output()
+        .expect("run f64");
+    assert!(
+        run_f64.status.success(),
+        "run f64 failed: {}",
+        String::from_utf8_lossy(&run_f64.stderr)
+    );
+    let f64_json: serde_json::Value =
+        serde_json::from_slice(&run_f64.stdout).expect("parse f64 json");
+    assert_eq!(f64_json["outputs"], serde_json::json!([[1.75, 1.0]]));
+
+    let bench_f64 = Command::new(bin)
+        .args(["bench", "--warmup", "1", "--iters", "2", "--artifact"])
+        .arg(&f64_so)
+        .output()
+        .expect("bench f64");
+    assert!(
+        bench_f64.status.success(),
+        "bench f64 failed: {}",
+        String::from_utf8_lossy(&bench_f64.stderr)
     );
 }

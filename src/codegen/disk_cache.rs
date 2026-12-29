@@ -1104,12 +1104,24 @@ pub struct ArtifactTensorSpec {
     pub byte_len: usize,
 }
 
+/// Compiled-kernel session entry-point ABI version (`__cf_session_entry`) recorded in
+/// [`ArtifactMetadata::session_abi_version`].
+pub const ARTIFACT_SESSION_ABI_VERSION: u32 = 2;
+
+fn default_legacy_session_abi_version() -> u32 {
+    1
+}
+
 /// Companion JSON sidecar metadata emitted alongside precompiled `.so` libraries by
 /// `castforge codegen -t lib` (`<lib_path>.castforge.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactMetadata {
     /// CastForge C ABI version (must match [`crate::ffi::CASTFORGE_ABI_VERSION`]).
     pub abi_version: u32,
+    /// Compiled-kernel session entry-point ABI version (defaults to `1` for legacy sidecars
+    /// emitted before `__cf_session_entry` v2).
+    #[serde(default = "default_legacy_session_abi_version")]
+    pub session_abi_version: u32,
     /// Target host triple the shared library was compiled for.
     pub host_triple: String,
     /// Original MLIR function name (without leading `@`).
@@ -1141,6 +1153,14 @@ impl ArtifactMetadata {
                 "Unsupported artifact ABI version `{}` \
                  (runtime supports ABI version `{expected_abi}`)",
                 self.abi_version
+            ));
+        }
+        if self.session_abi_version != ARTIFACT_SESSION_ABI_VERSION {
+            return Err(format!(
+                "Unsupported compiled session ABI version `{}` \
+                 (runtime supports session ABI version `{ARTIFACT_SESSION_ABI_VERSION}`); \
+                 rebuild the artifact with `castforge codegen -t lib`",
+                self.session_abi_version
             ));
         }
         let runtime_triple = current_host_triple();
