@@ -1187,6 +1187,14 @@ pub enum Commands {
         ar: Option<String>,
     },
 
+    /// Generate shell completion scripts for bash, zsh, fish, elvish, or PowerShell
+    #[command(visible_alias = "completions")]
+    GenerateShellCompletion {
+        /// Target shell to generate completions for
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+
     /// Dynamically invoke a single pass or preset directly by subcommand name
     /// (e.g., `castforge canonicalize model.mlir -o out.mlir`)
     #[command(external_subcommand)]

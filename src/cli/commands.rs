@@ -2078,6 +2078,11 @@ pub fn run() -> Result<()> {
             )?;
         }
 
+        Commands::GenerateShellCompletion { shell } => {
+            let script = generate_shell_completion_script(shell)?;
+            write_text_output(None, &script)?;
+        }
+
         Commands::DirectPass(args) => {
             let registry = PassRegistry::with_builtin_passes();
             run_direct_pass(&registry, &args)?;
@@ -3691,6 +3696,13 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     write_res.with_context(|| format!("Failed to write {}", path.display()))
 }
 
+fn generate_shell_completion_script(shell: clap_complete::Shell) -> Result<String> {
+    let mut cmd = Cli::command();
+    let mut buf = Vec::new();
+    clap_complete::generate(shell, &mut cmd, "castforge", &mut buf);
+    String::from_utf8(buf).context("Generated shell completion script was not valid UTF-8")
+}
+
 fn write_text_output(output: Option<&PathBuf>, content: &str) -> Result<()> {
     if let Some(out_path) = output {
         atomic_write_bytes(out_path, content.as_bytes())?;
@@ -5106,5 +5118,60 @@ mod tests {
         assert!(output_path_is_mlirbc(Some(&PathBuf::from("OUT.MLIRBC"))));
         assert!(!output_path_is_mlirbc(Some(&PathBuf::from("out.mlir"))));
         assert!(!output_path_is_mlirbc(None));
+    }
+
+    #[test]
+    fn test_generate_shell_completion_parsing_and_scripts() {
+        use crate::cli::Commands;
+        use clap_complete::Shell;
+
+        let cases = [
+            ("bash", Shell::Bash, "_castforge()"),
+            ("zsh", Shell::Zsh, "#compdef castforge"),
+            ("fish", Shell::Fish, "__fish_castforge"),
+            (
+                "elvish",
+                Shell::Elvish,
+                "edit:completion:arg-completer[castforge]",
+            ),
+            (
+                "powershell",
+                Shell::PowerShell,
+                "Register-ArgumentCompleter",
+            ),
+        ];
+
+        for (shell_name, expected_shell, expected_marker) in cases {
+            for subcmd in ["generate-shell-completion", "completions"] {
+                let parsed = Cli::try_parse_from(["castforge", subcmd, shell_name])
+                    .expect("valid shell completion command must parse");
+                match parsed.command {
+                    Commands::GenerateShellCompletion { shell } => {
+                        assert_eq!(shell, expected_shell);
+                    }
+                    _ => panic!("expected Commands::GenerateShellCompletion"),
+                }
+            }
+
+            let script = super::generate_shell_completion_script(expected_shell)
+                .expect("completion script generation must succeed");
+            assert!(
+                script.contains(expected_marker),
+                "expected `{expected_marker}` in {shell_name} script"
+            );
+            assert!(
+                script.contains("opt") && script.contains("generate-shell-completion"),
+                "expected built-in subcommands in {shell_name} script"
+            );
+        }
+
+        let err = Cli::try_parse_from(["castforge", "generate-shell-completion", "nushell"])
+            .err()
+            .expect("unsupported shell must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bash") && msg.contains("zsh") && msg.contains("fish"),
+            "expected valid shell list in error, got: {msg}"
+        );
     }
 }

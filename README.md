@@ -85,6 +85,28 @@ cargo run --bin castforge -- viz examples/weight_surgery.mlir \
 cargo run --bin castforge -- list-passes --tree
 ```
 
+### Shell Completion
+
+Generate tab-completion scripts for `bash`, `zsh`, `fish`, `elvish`, or `powershell` with
+`castforge generate-shell-completion <SHELL>` (alias: `castforge completions <SHELL>`):
+
+```bash
+# Bash (~/.bashrc)
+eval "$(castforge generate-shell-completion bash)"
+
+# Zsh (~/.zshrc)
+eval "$(castforge generate-shell-completion zsh)"
+
+# Fish (~/.config/fish/config.fish)
+castforge generate-shell-completion fish | source
+
+# Elvish (~/.config/elvish/rc.elv)
+eval (castforge generate-shell-completion elvish | slurp)
+
+# PowerShell ($PROFILE)
+castforge generate-shell-completion powershell | Out-String | Invoke-Expression
+```
+
 ### Cargo Features
 
 | Feature Flag | Default | Description |
