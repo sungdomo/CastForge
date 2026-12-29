@@ -2024,14 +2024,16 @@ function renderMlirPane(f, autoScrollDiff) {
 
 function lineMatchesNode(raw, node, ssa) {
   if (node.category === 'arg') {
+    if (!fnDeclRe.test(raw) && !/^\s*\^/.test(raw)) return false;
     const tok = node.label || '';
-    return tok && (raw.includes(tok + ':') || raw.includes(tok + ' '));
+    return Boolean(tok && (raw.includes(tok + ':') || raw.includes(tok + ' :')));
   }
   if (ssa) {
     const defTok = '%' + ssa;
     return raw.includes(defTok + ' =') || raw.includes(defTok + ',');
   }
   if (node.op_name && raw.includes(node.op_name)) return true;
+  if (node.op_name === 'func.return' && /^\s*return\b/.test(raw)) return true;
   return false;
 }
 
