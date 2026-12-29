@@ -882,6 +882,18 @@ class CastForge:
             ]
             self._lib.castforge_export_model.restype = ctypes.c_int32
 
+            if hasattr(self._lib, "castforge_export_model_with_options"):
+                self._lib.castforge_export_model_with_options.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                self._lib.castforge_export_model_with_options.restype = ctypes.c_int32
+
             self._lib.castforge_inspect_mlir.argtypes = [
                 ctypes.c_char_p,
                 ctypes.c_char_p,
@@ -1142,6 +1154,8 @@ class CastForge:
         format: str | None = None,
         pipeline: str = "",
         weights_path: str | os.PathLike[str] | None = None,
+        gguf_type: str | None = None,
+        gguf_options: Mapping[str, Any] | None = None,
     ) -> None:
         """Export an MLIR module to `gguf`, `onnx`, `onnx-json`, or `safetensors`."""
         src_bytes = self._encode_c_str(mlir_source, "mlir_source")
@@ -1151,17 +1165,44 @@ class CastForge:
         w_bytes = self._encode_optional_c_str(weights_path, "weights_path")
         out_err = ctypes.c_void_p()
         try:
-            rc = self._lib.castforge_export_model(
-                src_bytes,
-                out_bytes,
-                fmt_bytes,
-                pipe_bytes,
-                w_bytes,
-                ctypes.byref(out_err),
-            )
+            if gguf_type is None and gguf_options is None:
+                rc = self._lib.castforge_export_model(
+                    src_bytes,
+                    out_bytes,
+                    fmt_bytes,
+                    pipe_bytes,
+                    w_bytes,
+                    ctypes.byref(out_err),
+                )
+                fn_name = "castforge_export_model"
+            else:
+                if not hasattr(self._lib, "castforge_export_model_with_options"):
+                    raise CastForgeError(
+                        "Loaded libcastforge does not export "
+                        "`castforge_export_model_with_options`"
+                    )
+                opts: dict[str, Any] = dict(gguf_options) if gguf_options is not None else {}
+                if gguf_type is not None:
+                    if any(k in opts for k in ("gguf_type", "target_type", "type")):
+                        raise CastForgeError(
+                            "Specify either `gguf_type` or `gguf_type`/`target_type`/`type` "
+                            "in `gguf_options`, not both."
+                        )
+                    opts["gguf_type"] = gguf_type
+                opts_bytes = self._encode_c_str(json.dumps(opts), "gguf_options")
+                rc = self._lib.castforge_export_model_with_options(
+                    src_bytes,
+                    out_bytes,
+                    fmt_bytes,
+                    pipe_bytes,
+                    w_bytes,
+                    opts_bytes,
+                    ctypes.byref(out_err),
+                )
+                fn_name = "castforge_export_model_with_options"
             if rc != 0:
                 err_msg = self._take_string(out_err)
-                raise CastForgeError(err_msg or f"castforge_export_model failed (rc={rc})")
+                raise CastForgeError(err_msg or f"{fn_name} failed (rc={rc})")
         finally:
             self._free_ptr(out_err)
 

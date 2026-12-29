@@ -441,6 +441,49 @@ class CastForgeSdkTests(unittest.TestCase):
             with self.assertRaises(CastForgeError):
                 self.cf.export_model(WEIGHTED_MLIR, tmp / "out.json", format="hf_config")
 
+    def test_export_model_gguf_quantization_options(self) -> None:
+        quant_mlir = """
+module @py_gguf_quant {
+  func.func @forward(%x: tensor<2x256xf32>) -> tensor<2x256xf32> {
+    %w = stablehlo.constant dense<0.5> : tensor<2x256xf32>
+    %b = stablehlo.constant dense<0.1> : tensor<256xf32>
+    %y = stablehlo.add %x, %w : tensor<2x256xf32>
+    func.return %y : tensor<2x256xf32>
+  }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            out_q8 = tmp / "model_q8_0.gguf"
+            self.cf.export_model(quant_mlir, out_q8, gguf_type="q8_0")
+            self.assertTrue(out_q8.is_file())
+            self.assertTrue(out_q8.read_bytes().startswith(b"GGUF"))
+            imported_q8 = self.cf.import_model(out_q8, format="gguf")
+            self.assertIn("module ", imported_q8)
+
+            out_q4k = tmp / "model_q4_k_pure.gguf"
+            self.cf.export_model(
+                quant_mlir,
+                out_q4k,
+                gguf_type="q4_k",
+                gguf_options={"pure": True, "leave_output_tensor": False},
+            )
+            self.assertTrue(out_q4k.is_file())
+            self.assertTrue(out_q4k.read_bytes().startswith(b"GGUF"))
+
+            with self.assertRaises(CastForgeError) as ctx:
+                self.cf.export_model(quant_mlir, tmp / "bad.gguf", gguf_type="q99_bad")
+            self.assertIn("q4_k", str(ctx.exception))
+            self.assertIn("q8_0", str(ctx.exception))
+
+            with self.assertRaises(CastForgeError):
+                self.cf.export_model(
+                    quant_mlir,
+                    tmp / "mismatch.onnx",
+                    format="onnx",
+                    gguf_type="q4_k",
+                )
+
     def test_inspect(self) -> None:
         report = self.cf.inspect(ADD_MLIR)
         self.assertEqual(report["name"], "add_mod")

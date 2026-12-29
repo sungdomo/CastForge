@@ -121,6 +121,22 @@ int32_t castforge_export_model(
 );
 
 /**
+ * Exports an MLIR module to `output_path` in `format` (`gguf`, `onnx` [binary `.onnx` protobuf],
+ * `onnx-json` [`.onnx.json`], or `safetensors`) with optional JSON export options (`options_json`,
+ * NULL or empty for defaults). For `gguf`, `options_json` accepts `gguf_type` (or `type` /
+ * `target_type`), `pure`, `leave_output_tensor`, and `output_tensor_type`.
+ */
+int32_t castforge_export_model_with_options(
+    const char *input_mlir,
+    const char *output_path,
+    const char *format,
+    const char *pipeline_spec,
+    const char *weights_path,
+    const char *options_json,
+    char **out_error
+);
+
+/**
  * Inspects an MLIR module (optionally loading `weights_path`, which accepts both single
  * `.safetensors` files and sharded `.safetensors.index.json` manifests, and running
  * `pipeline_spec`) and writes the JSON-serialized `ModuleInspectionReport` into

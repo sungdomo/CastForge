@@ -175,6 +175,38 @@ pub unsafe extern "C" fn castforge_export_model(
     }
 }
 
+/// Exports an MLIR module to `gguf`, `onnx`, `onnx-json`, or `safetensors` with optional JSON
+/// export options (`options_json`).
+///
+/// # Safety
+///
+/// - `input_mlir` and `output_path` must be valid non-null NUL-terminated UTF-8 C strings.
+/// - `format`, `pipeline_spec`, `weights_path`, and `options_json` may be null or valid UTF-8 C
+///   strings.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_export_model_with_options(
+    input_mlir: *const c_char,
+    output_path: *const c_char,
+    format: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    options_json: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        castforge::ffi::castforge_export_model_with_options(
+            input_mlir,
+            output_path,
+            format,
+            pipeline_spec,
+            weights_path,
+            options_json,
+            out_error,
+        )
+    }
+}
+
 /// Inspects an MLIR module and returns a JSON `ModuleInspectionReport`.
 ///
 /// # Safety

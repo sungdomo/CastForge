@@ -32,14 +32,15 @@ use crate::ir::viz::{
 };
 use crate::ir::{
     BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim,
-    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions,
-    OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, TensorType,
-    collect_module_tensors, detect_export_format, detect_import_format, export_gguf_file,
-    export_gguf_file_with_target, export_onnx_binary_file_with_options, export_onnx_file,
-    format_shape_verify_errors, import_gguf_file, import_hf_model_dir_with_options,
-    import_onnx_file, import_safetensors_file, is_mlir_bytecode, load_npy_f32_file,
-    load_safetensors_f32_file, parse_mlir_bytecode, print_mlir, print_mlir_with_report,
-    verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
+    GgmlType, GgufExportOptions, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module,
+    OmittedResourceReason, OnnxExportOptions, OpId, Payload, PrintOptions, ResourceEmitPolicy,
+    ResourcePrintReport, TensorType, collect_module_tensors, detect_export_format,
+    detect_import_format, export_gguf_file, export_gguf_file_with_options,
+    export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
+    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
+    is_mlir_bytecode, load_npy_f32_file, load_safetensors_f32_file, parse_mlir_bytecode,
+    print_mlir, print_mlir_with_report, verify_module_stablehlo_shapes,
+    write_mlir_bytecode_with_report,
 };
 use crate::passes::{
     ComposeFunctionsPass, CrashReplayContext, CrashReproducerArtifact,
@@ -1617,6 +1618,10 @@ pub fn run() -> Result<()> {
             external_data_threshold,
             external_data_location,
             gguf_quant,
+            gguf_type,
+            gguf_pure,
+            gguf_leave_output_tensor,
+            gguf_output_tensor_type,
         } => {
             let fmt = match format {
                 Some(f) => f,
@@ -1640,11 +1645,30 @@ pub fn run() -> Result<()> {
                      (expected: mlirbc, onnx, onnx-json, gguf, or safetensors)"
                 );
             }
-            if gguf_quant.is_some() && normalized_fmt != "gguf" {
+            let has_gguf_opts = gguf_type.is_some()
+                || gguf_pure
+                || gguf_leave_output_tensor
+                || gguf_output_tensor_type.is_some();
+            if gguf_quant.is_some() && gguf_type.is_some() {
                 anyhow::bail!(
-                    "`--gguf-quant` is only supported when exporting to `gguf` format \
-                     (resolved format: `{normalized_fmt}`)"
+                    "Cannot combine `--gguf-type` and `--gguf-quant`; specify only one target type"
                 );
+            }
+            if normalized_fmt != "gguf" {
+                if gguf_quant.is_some() {
+                    anyhow::bail!(
+                        "`--gguf-quant` is only supported when exporting to `gguf` format \
+                         (resolved format: `{normalized_fmt}`)"
+                    );
+                }
+                if has_gguf_opts {
+                    anyhow::bail!(
+                        "GGUF quantization flags (`--gguf-type`, `--gguf-pure`, \
+                         `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`) are only \
+                         supported when exporting to `gguf` format \
+                         (resolved format: `{normalized_fmt}`)"
+                    );
+                }
             }
             if bytecode_version.is_some() && normalized_fmt != "mlirbc" {
                 anyhow::bail!(
@@ -1687,10 +1711,35 @@ pub fn run() -> Result<()> {
                     );
                     atomic_write_bytes(&output, &bytes)?;
                 }
-                "gguf" => match gguf_quant {
-                    Some(target) => export_gguf_file_with_target(&module, &output, target.into())?,
-                    None => export_gguf_file(&module, &output)?,
-                },
+                "gguf" => {
+                    let parsed_output_ty = gguf_output_tensor_type
+                        .as_deref()
+                        .map(GgmlType::parse_export_target)
+                        .transpose()?;
+                    if let Some(target) = gguf_quant {
+                        let opts = GgufExportOptions {
+                            target_type: Some(target.into()),
+                            pure: true,
+                            leave_output_tensor: gguf_leave_output_tensor,
+                            output_tensor_type: parsed_output_ty,
+                        };
+                        export_gguf_file_with_options(&module, &output, &opts)?;
+                    } else if has_gguf_opts {
+                        let parsed_target = gguf_type
+                            .as_deref()
+                            .map(GgmlType::parse_export_target)
+                            .transpose()?;
+                        let opts = GgufExportOptions {
+                            target_type: parsed_target,
+                            pure: gguf_pure,
+                            leave_output_tensor: gguf_leave_output_tensor,
+                            output_tensor_type: parsed_output_ty,
+                        };
+                        export_gguf_file_with_options(&module, &output, &opts)?;
+                    } else {
+                        export_gguf_file(&module, &output)?;
+                    }
+                }
                 "safetensors" | "st" => {
                     let store = collect_module_tensors(&module);
                     store.save_safetensors_file(&output)?;
