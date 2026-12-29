@@ -200,13 +200,29 @@ mod imp {
         get_or_try_init_context(&SHARED_CONTEXT, init_shared_wgpu_context)
     }
 
+    const EMPTY_STORAGE_BYTES: [u8; 4] = [0u8; 4];
+
+    struct WgpuMutableState {
+        staging_buffer: wgpu::Buffer,
+        upload_scratch: Vec<u8>,
+    }
+
+    struct StagingUnmapGuard<'a> {
+        buffer: &'a wgpu::Buffer,
+    }
+
+    impl Drop for StagingUnmapGuard<'_> {
+        fn drop(&mut self) {
+            self.buffer.unmap();
+        }
+    }
+
     /// Compiled, reusable `wgpu` compute pipeline and storage buffers for a WGSL kernel.
     pub struct WgpuExecutor {
         adapter_name: String,
         device: wgpu::Device,
         queue: wgpu::Queue,
         is_cpu_adapter: bool,
-        exec_lock: Mutex<()>,
         plan: WgslKernelDispatchPlan,
         pipelines: Vec<wgpu::ComputePipeline>,
         empty_bind_groups: Vec<wgpu::BindGroup>,
@@ -215,6 +231,7 @@ mod imp {
         workspace_buffers: Vec<wgpu::Buffer>,
         output_buffer: wgpu::Buffer,
         output_byte_size: u64,
+        state: Mutex<WgpuMutableState>,
     }
 
     impl WgpuExecutor {
@@ -373,12 +390,18 @@ mod imp {
                 )
             })?;
 
+            let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("castforge_wgsl_readback"),
+                size: output_byte_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+
             Ok(Self {
                 adapter_name,
                 device,
                 queue,
                 is_cpu_adapter,
-                exec_lock: Mutex::new(()),
                 plan,
                 pipelines,
                 empty_bind_groups,
@@ -387,6 +410,10 @@ mod imp {
                 workspace_buffers,
                 output_buffer,
                 output_byte_size,
+                state: Mutex::new(WgpuMutableState {
+                    staging_buffer,
+                    upload_scratch: Vec::new(),
+                }),
             })
         }
 
@@ -403,6 +430,48 @@ mod imp {
         /// Uploads `inputs`, dispatches all ordered WGSL compute stages, synchronizes completion,
         /// and reads back the output tensor.
         pub fn execute(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>> {
+            let mut state = self.lock_state();
+            let _cpu_guard = self.lock_cpu_adapter();
+            self.upload_inputs_locked(inputs, &mut state.upload_scratch)?;
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("castforge_wgsl_encoder"),
+                });
+            self.encode_compute_stages(&mut encoder)?;
+            encoder.copy_buffer_to_buffer(
+                &self.output_buffer,
+                0,
+                &state.staging_buffer,
+                0,
+                self.output_byte_size,
+            );
+            self.queue.submit(std::iter::once(encoder.finish()));
+
+            self.map_and_decode_staging(&state.staging_buffer)
+        }
+
+        fn lock_cpu_adapter(&self) -> Option<std::sync::MutexGuard<'static, ()>> {
+            self.is_cpu_adapter
+                .then(|| CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+
+        fn lock_state(&self) -> std::sync::MutexGuard<'_, WgpuMutableState> {
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn upload_inputs(&self, inputs: &[Vec<f32>]) -> Result<()> {
+            let mut state = self.lock_state();
+            let _cpu_guard = self.lock_cpu_adapter();
+            self.upload_inputs_locked(inputs, &mut state.upload_scratch)
+        }
+
+        fn upload_inputs_locked(
+            &self,
+            inputs: &[Vec<f32>],
+            upload_scratch: &mut Vec<u8>,
+        ) -> Result<()> {
             if inputs.len() != self.input_buffers.len() {
                 bail!(
                     "WGSL kernel `{}` expects {} input tensor(s), got {}",
@@ -411,11 +480,6 @@ mod imp {
                     inputs.len()
                 );
             }
-
-            let _exec_guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _cpu_guard = self
-                .is_cpu_adapter
-                .then(|| CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
 
             for (param_index, storage_type, expected_elems, buf) in &self.input_buffers {
                 let vals = inputs.get(*param_index).ok_or_else(|| {
@@ -433,16 +497,13 @@ mod imp {
                         vals.len()
                     );
                 }
-                let bytes = encode_f32_to_storage_bytes(vals, *storage_type);
-                self.queue.write_buffer(buf, 0, &bytes);
+                let bytes = encode_f32_to_storage_bytes(vals, *storage_type, upload_scratch);
+                self.queue.write_buffer(buf, 0, bytes);
             }
+            Ok(())
+        }
 
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("castforge_wgsl_encoder"),
-                });
-
+        fn encode_compute_stages(&self, encoder: &mut wgpu::CommandEncoder) -> Result<()> {
             for ws_buf in &self.workspace_buffers {
                 encoder.clear_buffer(ws_buf, 0, None);
             }
@@ -461,23 +522,47 @@ mod imp {
                 pass.set_bind_group(self.plan.group, &self.bind_group, &[]);
                 pass.dispatch_workgroups(stage.workgroups_x, 1, 1);
             }
+            Ok(())
+        }
 
-            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("castforge_wgsl_readback"),
-                size: self.output_byte_size,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+        fn dispatch_and_sync(&self) -> Result<()> {
+            let _state = self.lock_state();
+            let _cpu_guard = self.lock_cpu_adapter();
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("castforge_wgsl_encoder"),
+                });
+            self.encode_compute_stages(&mut encoder)?;
+            self.queue.submit(std::iter::once(encoder.finish()));
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| anyhow!("wgpu device poll failed: {e}"))?;
+            Ok(())
+        }
+
+        fn readback_output(&self) -> Result<Vec<f32>> {
+            let state = self.lock_state();
+            let _cpu_guard = self.lock_cpu_adapter();
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("castforge_wgsl_readback_encoder"),
+                });
             encoder.copy_buffer_to_buffer(
                 &self.output_buffer,
                 0,
-                &staging,
+                &state.staging_buffer,
                 0,
                 self.output_byte_size,
             );
-
             self.queue.submit(std::iter::once(encoder.finish()));
 
+            self.map_and_decode_staging(&state.staging_buffer)
+        }
+
+        fn map_and_decode_staging(&self, staging: &wgpu::Buffer) -> Result<Vec<f32>> {
+            let _unmap_guard = StagingUnmapGuard { buffer: staging };
             let slice = staging.slice(..);
             let (tx, rx) = mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -490,20 +575,14 @@ mod imp {
                 .context("wgpu readback channel closed unexpectedly")?
                 .map_err(|e| anyhow!("wgpu staging buffer map_async failed: {e}"))?;
 
-            let output = {
-                let mapped = slice
-                    .get_mapped_range()
-                    .map_err(|e| anyhow!("wgpu staging buffer get_mapped_range failed: {e}"))?;
-                decode_storage_bytes_to_f32(
-                    &mapped,
-                    self.plan.output_elems,
-                    self.plan.output_storage_type,
-                )?
-            };
-            staging.unmap();
-            drop(staging);
-
-            Ok(output)
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|e| anyhow!("wgpu staging buffer get_mapped_range failed: {e}"))?;
+            decode_storage_bytes_to_f32(
+                &mapped,
+                self.plan.output_elems,
+                self.plan.output_storage_type,
+            )
         }
     }
 
@@ -589,29 +668,43 @@ mod imp {
         Ok(pipeline)
     }
 
-    fn encode_f32_to_storage_bytes(vals: &[f32], storage_type: WgslStorageType) -> Vec<u8> {
+    fn encode_f32_to_storage_bytes<'a>(
+        vals: &'a [f32],
+        storage_type: WgslStorageType,
+        scratch: &'a mut Vec<u8>,
+    ) -> &'a [u8] {
         if vals.is_empty() {
-            return vec![0u8; 4];
+            return &EMPTY_STORAGE_BYTES;
         }
-        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        #[cfg(target_endian = "little")]
+        if storage_type == WgslStorageType::F32 {
+            // SAFETY: `f32` has no padding bytes, every bit pattern is valid as `u8`,
+            // `u8` has alignment 1, and little-endian layout matches `f32::to_le_bytes()`.
+            return unsafe {
+                std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), size_of_val(vals))
+            };
+        }
+
+        scratch.clear();
+        scratch.reserve(size_of_val(vals));
         match storage_type {
             WgslStorageType::F32 => {
                 for &v in vals {
-                    bytes.extend_from_slice(&v.to_le_bytes());
+                    scratch.extend_from_slice(&v.to_le_bytes());
                 }
             }
             WgslStorageType::I32 => {
                 for &v in vals {
-                    bytes.extend_from_slice(&(v.round() as i32).to_le_bytes());
+                    scratch.extend_from_slice(&(v.round() as i32).to_le_bytes());
                 }
             }
             WgslStorageType::U32 => {
                 for &v in vals {
-                    bytes.extend_from_slice(&(v.round().max(0.0) as u32).to_le_bytes());
+                    scratch.extend_from_slice(&(v.round().max(0.0) as u32).to_le_bytes());
                 }
             }
         }
-        bytes
+        scratch.as_slice()
     }
 
     fn decode_storage_bytes_to_f32(
@@ -671,18 +764,19 @@ mod imp {
         let reps = repetitions.max(1);
         let min_iters = iterations.max(1);
 
+        executor.upload_inputs(inputs)?;
+
         for _ in 0..warmup {
-            let _ = executor.execute(inputs)?;
+            executor.dispatch_and_sync()?;
         }
 
         let mut rep_samples = Vec::with_capacity(reps);
-        let mut last_output = Vec::new();
         for _ in 0..reps {
             let mut samples = Vec::with_capacity(min_iters);
             let mut rep_elapsed_ns = 0.0_f64;
             loop {
                 let start = Instant::now();
-                last_output = executor.execute(inputs)?;
+                executor.dispatch_and_sync()?;
                 let elapsed_ns = start.elapsed().as_nanos() as f64;
                 samples.push(elapsed_ns);
                 rep_elapsed_ns += elapsed_ns;
@@ -693,6 +787,7 @@ mod imp {
             rep_samples.push(samples);
         }
 
+        let last_output = executor.readback_output()?;
         Ok((rep_samples, last_output))
     }
 
@@ -744,6 +839,42 @@ mod imp {
             let recovered = get_or_try_init_context(&cell, || Ok(7usize))
                 .expect("should recover from poisoned mutex");
             assert_eq!(*recovered, 7);
+        }
+
+        #[test]
+        fn encode_f32_borrows_directly_on_le_and_reuses_scratch_for_ints() {
+            let vals = vec![1.5_f32, -2.25_f32, 0.0_f32, 42.75_f32];
+            let mut scratch = Vec::new();
+
+            let f32_bytes = encode_f32_to_storage_bytes(&vals, WgslStorageType::F32, &mut scratch);
+            let expected_f32: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            assert_eq!(f32_bytes, expected_f32.as_slice());
+            #[cfg(target_endian = "little")]
+            {
+                assert_eq!(f32_bytes.as_ptr(), vals.as_ptr().cast::<u8>());
+                assert_eq!(scratch.capacity(), 0);
+            }
+
+            let empty_bytes = encode_f32_to_storage_bytes(&[], WgslStorageType::F32, &mut scratch);
+            assert_eq!(empty_bytes, &[0u8; 4]);
+            assert_eq!(scratch.capacity(), 0);
+
+            let i32_bytes = encode_f32_to_storage_bytes(&vals, WgslStorageType::I32, &mut scratch);
+            let expected_i32: Vec<u8> = vals
+                .iter()
+                .flat_map(|v| (v.round() as i32).to_le_bytes())
+                .collect();
+            assert_eq!(i32_bytes, expected_i32.as_slice());
+            let cap_after_i32 = scratch.capacity();
+            assert!(cap_after_i32 >= 16);
+
+            let u32_bytes = encode_f32_to_storage_bytes(&vals, WgslStorageType::U32, &mut scratch);
+            let expected_u32: Vec<u8> = vals
+                .iter()
+                .flat_map(|v| (v.round().max(0.0) as u32).to_le_bytes())
+                .collect();
+            assert_eq!(u32_bytes, expected_u32.as_slice());
+            assert_eq!(scratch.capacity(), cap_after_i32);
         }
     }
 }
