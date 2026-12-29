@@ -254,10 +254,13 @@ EOF
 run_no_default_features() {
   echo "==> Running tests with --no-default-features"
   cargo test --locked --no-default-features
+
+  echo "==> Running Clippy (--no-default-features)"
+  cargo clippy --no-default-features --locked --all-targets -- -D warnings
 }
 
 run_rust_workspace() {
-  echo "==> Running Clippy"
+  echo "==> Running Clippy (--all-features)"
   cargo clippy --workspace --all-features --locked --all-targets -- -D warnings
 
   echo "==> Checking Rustdoc"
@@ -338,8 +341,8 @@ run_fuzz_checks() {
   echo "==> Checking fuzz target formatting"
   cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
 
-  echo "==> Checking fuzz targets compile"
-  cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
+  echo "==> Running Clippy on fuzz targets"
+  cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
 }
 
 run_capi_python() {

@@ -65,7 +65,7 @@ jobs:
         run: ./scripts/check.sh --rust-workspace --strict
 
   rust-no-default-features:
-    name: No-Default-Features Tests
+    name: No-Default-Features Tests & Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -73,6 +73,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
@@ -80,7 +81,7 @@ jobs:
         run: ./scripts/check.sh --no-default-features
 
   fuzz-check:
-    name: Fuzz Target Format & Compile
+    name: Fuzz Target Format & Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -88,7 +89,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-          components: rustfmt
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
