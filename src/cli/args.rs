@@ -1164,6 +1164,29 @@ pub enum Commands {
         bytecode: BytecodeEmitArgs,
     },
 
+    /// Probe host compilers, archivers, OpenMP, Vulkan adapters, features, and cache paths
+    Doctor {
+        /// Emit diagnostic report as formatted JSON
+        #[arg(long = "json")]
+        json: bool,
+
+        /// Optional output file path (defaults to stdout)
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+
+        /// Exit non-zero if any host environment probe reports a missing/failed prerequisite
+        #[arg(long = "strict")]
+        strict: bool,
+
+        /// Override C compiler executable to probe (default: `cc`)
+        #[arg(long = "cc")]
+        cc: Option<String>,
+
+        /// Override static archiver executable to probe (default: `ar`)
+        #[arg(long = "ar")]
+        ar: Option<String>,
+    },
+
     /// Dynamically invoke a single pass or preset directly by subcommand name
     /// (e.g., `castforge canonicalize model.mlir -o out.mlir`)
     #[command(external_subcommand)]

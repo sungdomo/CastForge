@@ -112,6 +112,7 @@ pub use targets::{
     emit_wgsl_with_metadata_from_loop_ir,
 };
 pub use wgpu_runtime::{
-    WgpuDispatchLimits, WgpuExecutor, benchmark_wgsl_module, emit_only_gpu_target_error,
-    execute_wgsl_module, validate_dispatch_plan_limits,
+    WgpuAdapterProbe, WgpuDispatchLimits, WgpuExecutor, benchmark_wgsl_module,
+    emit_only_gpu_target_error, execute_wgsl_module, probe_adapter_info,
+    validate_dispatch_plan_limits,
 };

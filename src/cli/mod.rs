@@ -5,6 +5,7 @@ pub mod args;
 pub mod chain;
 pub mod commands;
 mod diagnostics;
+pub mod doctor;
 pub mod inspect;
 mod io;
 
@@ -17,6 +18,10 @@ pub use commands::run;
 pub(crate) use diagnostics::{
     load_mlir_module, parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset,
     split_input_chunks,
+};
+pub use doctor::{
+    CompiledFeatures, DoctorCheck, DoctorOptions, DoctorReport, DoctorStatus, DoctorSummary,
+    collect_doctor_report, format_doctor_json, format_doctor_text, run_doctor,
 };
 pub use inspect::{
     ArchProfileInfo, ArchProfileSpec, FunctionSummary, ModuleInspectionReport, TargetBackendInfo,

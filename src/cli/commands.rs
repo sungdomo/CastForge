@@ -7,6 +7,7 @@ use crate::cli::chain::{
     build_translator_chain_with_input, parse_codegen_target_strict, parse_loop_order_strict,
     parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
+use crate::cli::doctor::{DoctorOptions, run_doctor};
 use crate::cli::inspect::{run_inspect, run_list_targets};
 use crate::cli::{
     load_mlir_module, parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset,
@@ -1977,6 +1978,28 @@ pub fn run() -> Result<()> {
             output,
         } => {
             run_list_targets(filter.as_deref(), json, output.as_ref())?;
+        }
+
+        Commands::Doctor {
+            json,
+            output,
+            strict,
+            cc,
+            ar,
+        } => {
+            let options = DoctorOptions {
+                cc,
+                ar,
+                ..DoctorOptions::default()
+            };
+            let (text, report) = run_doctor(&options, json)?;
+            write_text_output(output.as_ref(), &text)?;
+            if strict && report.has_failures() {
+                anyhow::bail!(
+                    "Host environment check failed ({} missing prerequisite(s))",
+                    report.summary.missing
+                );
+            }
         }
 
         Commands::Reduce {

@@ -15,6 +15,26 @@ pub fn emit_only_gpu_target_error(target_name: &str) -> anyhow::Error {
     )
 }
 
+/// Result of a read-only `wgpu` Vulkan adapter probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WgpuAdapterProbe {
+    /// A compatible Vulkan hardware or software adapter is available on the host.
+    Available {
+        /// Adapter name reported by the driver (e.g. `"llvmpipe (LLVM 19.1.7, 256 bits)"`).
+        name: String,
+        /// Graphics backend name (e.g. `"Vulkan"`).
+        backend: String,
+        /// Device category (e.g. `"DiscreteGpu"`, `"IntegratedGpu"`, `"Cpu"`).
+        device_type: String,
+        /// Whether the selected adapter is a software/CPU driver (e.g. Mesa Lavapipe).
+        is_software: bool,
+    },
+    /// The `gpu-wgpu` feature is enabled, but no compatible Vulkan adapter was found.
+    Unavailable(String),
+    /// CastForge was compiled without the optional `gpu-wgpu` Cargo feature.
+    FeatureDisabled,
+}
+
 /// Adapter compute limits validated against a [`WgslKernelDispatchPlan`] before allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WgpuDispatchLimits {
@@ -608,6 +628,36 @@ mod imp {
             .ok_or_else(|| anyhow!("No WGSL kernels available for execution"))
     }
 
+    /// Performs a read-only probe for a compatible Vulkan hardware or software adapter.
+    ///
+    /// Never creates a `wgpu::Device` or writes files; catches driver panics so diagnostic
+    /// callers such as `castforge doctor` cannot crash on headless hosts without Vulkan ICDs.
+    pub fn probe_adapter_info() -> super::WgpuAdapterProbe {
+        let probed = std::panic::catch_unwind(|| {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+            request_best_adapter(&instance).map(|adapter| {
+                let info = adapter.get_info();
+                let is_software = info.device_type == wgpu::DeviceType::Cpu;
+                super::WgpuAdapterProbe::Available {
+                    name: info.name,
+                    backend: format!("{:?}", info.backend),
+                    device_type: format!("{:?}", info.device_type),
+                    is_software,
+                }
+            })
+        });
+        match probed {
+            Ok(Ok(info)) => info,
+            Ok(Err(err)) => super::WgpuAdapterProbe::Unavailable(err.to_string()),
+            Err(_) => super::WgpuAdapterProbe::Unavailable(
+                "Vulkan adapter probe panicked in host graphics driver".to_string(),
+            ),
+        }
+    }
+
     fn request_best_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter> {
         let primary = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -924,6 +974,11 @@ mod imp {
         }
     }
 
+    /// Reports that CastForge was compiled without the optional `gpu-wgpu` Cargo feature.
+    pub fn probe_adapter_info() -> super::WgpuAdapterProbe {
+        super::WgpuAdapterProbe::FeatureDisabled
+    }
+
     /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
     pub fn execute_wgsl_module(
         _module: &Module,
@@ -950,4 +1005,4 @@ mod imp {
     }
 }
 
-pub use imp::{WgpuExecutor, benchmark_wgsl_module, execute_wgsl_module};
+pub use imp::{WgpuExecutor, benchmark_wgsl_module, execute_wgsl_module, probe_adapter_info};

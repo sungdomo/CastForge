@@ -6059,3 +6059,176 @@ fn test_cli_crash_reproducer_weights_replay_and_post_pass_capture() {
         "no reproducer file should be created on config error"
     );
 }
+
+#[test]
+fn test_cli_doctor_text_json_output_and_strict_exit_codes() {
+    // 1. Human-readable output with CASTFORGE_CACHE_DIR unset succeeds and prints summary table.
+    let text_out = Command::new(bin_path())
+        .args(["doctor"])
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .output()
+        .expect("run castforge doctor");
+    assert!(
+        text_out.status.success(),
+        "castforge doctor should exit 0 without --strict: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        stdout.contains("CastForge Host Environment Doctor"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Host Triple:"), "{stdout}");
+    assert!(stdout.contains("Features:"), "{stdout}");
+    for check_name in ["rustc", "cc", "ar", "openmp", "vulkan", "cache-dir"] {
+        assert!(
+            stdout.contains(check_name),
+            "missing {check_name} in:\n{stdout}"
+        );
+    }
+    assert!(stdout.contains("Summary:"), "{stdout}");
+
+    // 2. JSON output via -o writes valid JSON with expected fields.
+    let json_path = unique_tmp_path("doctor_report", "json");
+    let json_path_s = json_path.to_str().expect("json path utf8");
+    let json_out = Command::new(bin_path())
+        .args(["doctor", "--json", "-o", json_path_s])
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .output()
+        .expect("run castforge doctor --json -o");
+    assert!(
+        json_out.status.success(),
+        "castforge doctor --json -o failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json_text = fs::read_to_string(&json_path).expect("read doctor JSON file");
+    let _ = fs::remove_file(&json_path);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json_text).expect("parse doctor JSON output");
+    assert!(
+        parsed["host_triple"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(parsed["features"]["cli"], true);
+    assert!(parsed["features"]["serving"].is_boolean());
+    assert!(parsed["features"]["gpu-wgpu"].is_boolean());
+    assert!(parsed["summary"]["ok"].is_u64());
+    assert!(parsed["summary"]["warn"].is_u64());
+    assert!(parsed["summary"]["missing"].is_u64());
+    let checks = parsed["checks"].as_array().expect("checks array");
+    let cache_check = checks
+        .iter()
+        .find(|c| c["name"] == "cache-dir")
+        .expect("cache-dir check");
+    assert_eq!(cache_check["status"], "warn");
+    assert!(cache_check["hint"].as_str().is_some());
+
+    // 3. Missing custom --cc/--ar binaries: exit 0 without --strict, non-zero with --strict.
+    let missing_non_strict = Command::new(bin_path())
+        .args([
+            "doctor",
+            "--json",
+            "--cc",
+            "/nonexistent/castforge-cc-missing",
+            "--ar",
+            "/nonexistent/castforge-ar-missing",
+        ])
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .output()
+        .expect("run doctor with missing --cc/--ar");
+    assert!(
+        missing_non_strict.status.success(),
+        "doctor without --strict must exit 0 even with missing tools"
+    );
+    let missing_json: serde_json::Value =
+        serde_json::from_slice(&missing_non_strict.stdout).expect("parse non-strict JSON");
+    let missing_checks = missing_json["checks"].as_array().expect("checks array");
+    for tool in ["cc", "ar"] {
+        let entry = missing_checks
+            .iter()
+            .find(|c| c["name"] == tool)
+            .expect("tool check present");
+        assert_eq!(entry["status"], "missing", "expected missing for {tool}");
+        assert!(entry["hint"].as_str().is_some(), "expected hint for {tool}");
+    }
+
+    let missing_strict = Command::new(bin_path())
+        .args([
+            "doctor",
+            "--json",
+            "--strict",
+            "--cc",
+            "/nonexistent/castforge-cc-missing",
+        ])
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .output()
+        .expect("run doctor --strict with missing --cc");
+    assert!(
+        !missing_strict.status.success(),
+        "doctor --strict must exit non-zero when a probe reports missing"
+    );
+    let strict_json: serde_json::Value =
+        serde_json::from_slice(&missing_strict.stdout).expect("strict still emits JSON");
+    assert!(strict_json["summary"]["missing"].as_u64().unwrap_or(0) >= 1);
+}
+
+#[test]
+fn test_cli_doctor_cache_dir_is_strictly_readonly() {
+    let base = unique_tmp_path("doctor_cache_base", "dir");
+    fs::create_dir_all(&base).expect("create temp base dir");
+    let missing_cache = base.join("never_created_cache");
+
+    // 1. Non-existent CASTFORGE_CACHE_DIR must not be created on disk.
+    let out = Command::new(bin_path())
+        .args(["doctor", "--json"])
+        .env("CASTFORGE_CACHE_DIR", &missing_cache)
+        .output()
+        .expect("run doctor with nonexistent CASTFORGE_CACHE_DIR");
+    assert!(out.status.success());
+    assert!(
+        !missing_cache.exists(),
+        "castforge doctor must never create CASTFORGE_CACHE_DIR"
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse doctor JSON");
+    let cache_entry = parsed["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["name"] == "cache-dir")
+        .expect("cache-dir check");
+    assert_eq!(cache_entry["status"], "warn");
+
+    // 2. Read-only CASTFORGE_CACHE_DIR reports missing and fails --strict.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ro_dir = base.join("readonly_cache");
+        fs::create_dir_all(&ro_dir).expect("create readonly cache dir");
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+
+        let ro_strict = Command::new(bin_path())
+            .args(["doctor", "--json", "--strict"])
+            .env("CASTFORGE_CACHE_DIR", &ro_dir)
+            .output()
+            .expect("run doctor --strict on readonly CASTFORGE_CACHE_DIR");
+        let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+
+        assert!(
+            !ro_strict.status.success(),
+            "doctor --strict must fail on read-only CASTFORGE_CACHE_DIR"
+        );
+        let ro_parsed: serde_json::Value =
+            serde_json::from_slice(&ro_strict.stdout).expect("parse readonly doctor JSON");
+        let ro_entry = ro_parsed["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|c| c["name"] == "cache-dir")
+            .expect("cache-dir check");
+        assert_eq!(ro_entry["status"], "missing");
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
