@@ -9,37 +9,24 @@ Usage: scripts/check.sh [--fast | --full | --rust-workspace | --no-default-featu
                         [--skip-python-tests] [--skip-workflow-shell] [--strict]
 
 Modes:
-<<<<<<< HEAD
-  --fast                 Run formatting, 100-column line limit, zero-.unwrap(),
-                         mod.rs hygiene, GitHub Actions SHA-pinning, and POSIX
-                         shell syntax (sh -n) checks.
+  --fast                 Run root and fuzz/ formatting, 100-column line limit,
+                         zero-.unwrap(), mod.rs hygiene, GitHub Actions
+                         SHA-pinning, POSIX shell syntax (sh -n), and optional
+                         Python ruff lint/format checks.
   --full                 Run all --fast checks plus --no-default-features,
-                         --rust-workspace, --fuzz-only, --capi-python, and
-                         optional cargo-deny, ruff, mypy, shellcheck, actionlint,
+                         --rust-workspace, --fuzz-only (Clippy), --capi-python,
+                         and optional cargo-deny, mypy, shellcheck, actionlint,
                          and naga WGSL validation (default).
-  --rust-workspace       Run Clippy, Rustdoc, --all-features workspace tests,
-                         showcase HTML trace freshness, and embedded trace JS
-                         syntax check (node --check).
-  --no-default-features  Run workspace tests with --no-default-features.
-  --fuzz-only            Run fuzz/Cargo.toml formatting and compile checks.
+  --rust-workspace       Run Clippy (--all-features), Rustdoc, --all-features
+                         workspace tests, showcase HTML trace freshness, and
+                         embedded trace JS syntax check (node --check).
+  --no-default-features  Run workspace tests and Clippy with
+                         --no-default-features.
+  --fuzz-only            Run fuzz/Cargo.toml formatting and Clippy checks.
   --capi-python          Run C99 header lint, castforge-capi build, C FFI
                          (shared/static + pkg-config), and Python SDK checks.
   --wgsl-only            Emit and validate all four WGSL shaders with naga (fails
                          if naga is missing).
-=======
-  --fast         Run root and fuzz/ formatting, 100-column line limit,
-                 zero-.unwrap(), mod.rs hygiene, GitHub Actions SHA-pinning,
-                 POSIX shell syntax (sh -n), and optional Python ruff
-                 lint/format checks.
-  --full         Run all --fast checks plus workspace tests, Clippy, Rustdoc,
-                 fuzz target compile checks, showcase HTML trace freshness,
-                 embedded trace JS syntax check, C99 header lint, C FFI
-                 (shared/static + pkg-config)/Python SDK tests, and optional
-                 node, cargo-deny, pkg-config, mypy, shellcheck, actionlint,
-                 and naga WGSL validation (default).
-  --wgsl-only    Emit and validate all four WGSL shaders with naga (fails if
-                 naga is missing).
->>>>>>> 156fe2c (Run fuzz formatting and ruff checks in fast mode)
 
 Options:
   --skip-deny            Skip the cargo-deny check (e.g., in CI).
