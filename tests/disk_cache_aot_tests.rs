@@ -228,7 +228,9 @@ fn test_disk_cache_concurrent_atomic_reads_and_writes() {
     let dir = fresh_temp_dir("concurrent_cache");
     let _cleanup = DirCleanup(dir.clone());
     let cache = Arc::new(DiskArtifactCache::new(&dir));
-    let payload: Arc<Vec<u8>> = Arc::new((0..65_536u32).map(|i| (i % 251) as u8).collect());
+    let mut raw_payload = b"\x7fELF".to_vec();
+    raw_payload.extend((4..65_536u32).map(|i| (i % 251) as u8));
+    let payload: Arc<Vec<u8>> = Arc::new(raw_payload);
     let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     let mut handles = Vec::new();
@@ -2064,6 +2066,198 @@ fn test_abi_version_1_rejected_before_dlopen() {
     );
 }
 
+#[test]
+fn test_corrupt_and_truncated_so_and_bench_evicted_and_recovered() {
+    let dir = fresh_temp_dir("corrupt_recovery");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+    let mod_add = parse_mlir(ADD_MLIR).expect("parse add");
+    let cfg = TargetConfig::default();
+
+    // 1. Populate native `.so` cache and verify companion `.sha256` sidecar exists.
+    let opts = NativeCompileOptions {
+        cache_dir: Some(cache_dir.clone()),
+        ..NativeCompileOptions::default()
+    };
+    let good_so = compile_native_artifact(&mod_add, &cfg, &opts).expect("cold compile so");
+    let so_path = fs::read_dir(&cache_dir)
+        .expect("read cache dir")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("so"))
+        .expect("cached .so must exist");
+    let sidecar_path = PathBuf::from(format!("{}.sha256", so_path.display()));
+    assert!(
+        sidecar_path.is_file(),
+        "companion .sha256 sidecar must be created"
+    );
+
+    // Truncate `.so` to 0 bytes -> DiskArtifactCache evicts and caller recompiles cleanly.
+    fs::write(&so_path, b"").expect("truncate so");
+    let cache = DiskArtifactCache::new(&cache_dir);
+    let key = so_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .expect("so stem")
+        .to_string();
+    assert!(
+        cache.get_path(&key, "so").is_none(),
+        "truncated .so must be rejected as cache miss"
+    );
+    assert!(
+        !so_path.exists() && !sidecar_path.exists(),
+        "corrupt .so and sidecar must be evicted"
+    );
+
+    // Recompile heals the cache.
+    let healed_so = compile_native_artifact(&mod_add, &cfg, &opts).expect("healed compile so");
+    assert_eq!(healed_so.len(), good_so.len());
+    assert!(so_path.is_file() && sidecar_path.is_file());
+
+    // Flip a byte in the cached `.so` (checksum mismatch) -> caller automatically recovers.
+    let mut tampered = fs::read(&so_path).expect("read healed so");
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    fs::write(&so_path, &tampered).expect("write tampered so");
+    let recovered_so =
+        compile_native_artifact(&mod_add, &cfg, &opts).expect("recover from tampered so");
+    assert_eq!(recovered_so.len(), good_so.len());
+    assert!(cache.get_path(&key, "so").is_some());
+
+    // 2. Test `DiskArtifactCache::evict` is idempotent when files are already absent.
+    cache.evict(&key, "so").expect("evict present");
+    assert!(!so_path.exists() && !sidecar_path.exists());
+    cache.evict(&key, "so").expect("evict absent must succeed");
+
+    // 3. Corrupt a cached `.bench` binary and confirm JIT benchmark recovers cleanly.
+    #[cfg(feature = "cli")]
+    {
+        let bench_opts = JitBenchmarkOptions {
+            warmup: 1,
+            iterations: 2,
+            cache_dir: Some(cache_dir.clone()),
+            ..JitBenchmarkOptions::default()
+        };
+        let res1 =
+            jit_execute_and_benchmark_with_options(&mod_add, CodegenTarget::C, &cfg, &bench_opts)
+                .expect("cold jit bench");
+        assert!(res1.numerics_verified);
+
+        let bench_path = fs::read_dir(&cache_dir)
+            .expect("read cache dir")
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("bench"))
+            .expect("cached .bench must exist");
+        let bench_key = bench_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("bench stem")
+            .to_string();
+
+        // Truncate `.bench` -> integrity check evicts and recompiles cleanly.
+        fs::write(&bench_path, b"\x7fELF").expect("truncate bench");
+        let res2 =
+            jit_execute_and_benchmark_with_options(&mod_add, CodegenTarget::C, &cfg, &bench_opts)
+                .expect("recover from truncated bench");
+        assert!(res2.numerics_verified);
+
+        // Replace `.bench` with a valid-sidecar ELF header + garbage body so `get_path` hits
+        // but execution fails -> single-retry execution recovery evicts and recompiles cleanly!
+        let mut fake_elf = b"\x7fELF".to_vec();
+        fake_elf.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33]);
+        cache
+            .put_atomic(&bench_key, "bench", &fake_elf, true)
+            .expect("poison bench with valid sidecar");
+        assert!(
+            cache.get_path(&bench_key, "bench").is_some(),
+            "poisoned bench with ELF magic + valid sidecar must pass integrity pre-check"
+        );
+        let res3 =
+            jit_execute_and_benchmark_with_options(&mod_add, CodegenTarget::C, &cfg, &bench_opts)
+                .expect("recover from failing cached bench execution");
+        assert!(res3.numerics_verified);
+        assert_eq!(res3.outputs, res1.outputs);
+    }
+}
+
+#[test]
+fn test_session_dlopen_failure_on_cached_path_evicts_and_recovers_once() {
+    let dir = fresh_temp_dir("session_dlopen_recovery");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+    let mlir_c = CString::new(ADD_MLIR).expect("mlir cstr");
+    let cfg_json = serde_json::json!({
+        "execution_mode": "compiled",
+        "cache_dir": cache_dir.to_string_lossy(),
+    })
+    .to_string();
+    let cfg_c = CString::new(cfg_json).expect("cfg cstr");
+
+    // Step 1: Create a session to populate the cache key.
+    let mut sess1: *mut CastForgeSession = std::ptr::null_mut();
+    let mut err1: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc1 = unsafe {
+        castforge_session_create(
+            mlir_c.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            cfg_c.as_ptr(),
+            &raw mut sess1,
+            &raw mut err1,
+        )
+    };
+    let e1 = take_c_err(err1);
+    assert_eq!(rc1, 0, "cold session create failed: {e1}");
+    unsafe { castforge_session_destroy(sess1) };
+
+    // Step 2: Poison the cached `.so` with valid ELF magic + matching SHA-256 sidecar so
+    // `DiskArtifactCache::get_path` returns `CachedPath`, but `dlopen` fails!
+    let so_path = fs::read_dir(&cache_dir)
+        .expect("read cache dir")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("so"))
+        .expect("cached .so must exist");
+    let key = so_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .expect("so stem")
+        .to_string();
+    let cache = DiskArtifactCache::new(&cache_dir);
+    let mut poisoned_elf = b"\x7fELF".to_vec();
+    poisoned_elf.extend_from_slice(&[0xffu8; 64]);
+    cache
+        .put_atomic(&key, "so", &poisoned_elf, true)
+        .expect("write poisoned so with valid sidecar");
+    assert!(
+        cache.get_path(&key, "so").is_some(),
+        "poisoned .so must pass sidecar pre-check so dlopen failure path is exercised"
+    );
+
+    // Step 3: Session creation must catch dlopen failure, evict, recompile once, and succeed.
+    let mut sess2: *mut CastForgeSession = std::ptr::null_mut();
+    let mut err2: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc2 = unsafe {
+        castforge_session_create(
+            mlir_c.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            cfg_c.as_ptr(),
+            &raw mut sess2,
+            &raw mut err2,
+        )
+    };
+    let e2 = take_c_err(err2);
+    assert_eq!(rc2, 0, "dlopen recovery failed: {e2}");
+    let out = run_session_f32_pair(sess2, &[2.0, 4.0, 6.0, 8.0], &[1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(out, vec![3.0, 5.0, 7.0, 9.0]);
+    unsafe { castforge_session_destroy(sess2) };
+
+    // Verify the healed `.so` is now valid and larger than the poisoned stub.
+    let healed_bytes = fs::read(&so_path).expect("read healed so");
+    assert!(healed_bytes.len() > poisoned_elf.len());
+}
+
 #[cfg(feature = "cli")]
 #[test]
 fn test_cli_run_and_bench_artifact_multi_output_and_non_f32() {
@@ -2263,4 +2457,176 @@ module {
         "bench f64 failed: {}",
         String::from_utf8_lossy(&bench_f64.stderr)
     );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_cli_bench_no_cache_and_cache_subcommands_and_doctor() {
+    let dir = fresh_temp_dir("cli_cache_controls");
+    let _cleanup = DirCleanup(dir.clone());
+    let mlir_path = dir.join("add.mlir");
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&cache_dir).expect("create cache dir");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // 1. `castforge bench --no-cache` with CASTFORGE_CACHE_DIR set must not write to cache_dir.
+    let no_cache_out = Command::new(bin)
+        .env("CASTFORGE_CACHE_DIR", &cache_dir)
+        .args([
+            "bench",
+            "-t",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--no-cache",
+            "--json",
+        ])
+        .arg(&mlir_path)
+        .output()
+        .expect("run bench --no-cache");
+    assert!(
+        no_cache_out.status.success(),
+        "bench --no-cache failed: {}",
+        String::from_utf8_lossy(&no_cache_out.stderr)
+    );
+    let entries_after_no_cache: Vec<_> = fs::read_dir(&cache_dir)
+        .expect("read cache dir")
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        entries_after_no_cache.is_empty(),
+        "bench --no-cache must not populate CASTFORGE_CACHE_DIR, found: {entries_after_no_cache:?}"
+    );
+
+    // 2. Populate cache with normal bench, plus add an unrelated file, corrupt entry, and orphan.
+    let cached_out = Command::new(bin)
+        .env("CASTFORGE_CACHE_DIR", &cache_dir)
+        .args([
+            "bench", "-t", "c", "--warmup", "1", "--iters", "2", "--json",
+        ])
+        .arg(&mlir_path)
+        .output()
+        .expect("run cached bench");
+    assert!(
+        cached_out.status.success(),
+        "cached bench failed: {}",
+        String::from_utf8_lossy(&cached_out.stderr)
+    );
+
+    let unrelated = cache_dir.join("README.md");
+    fs::write(&unrelated, b"keep me").expect("write unrelated");
+    let corrupt_so = cache_dir.join("corrupt_entry.so");
+    fs::write(&corrupt_so, b"corrupt").expect("write corrupt");
+    let orphan_sc = cache_dir.join("orphan_entry.so.sha256");
+    fs::write(&orphan_sc, b"{}").expect("write orphan sidecar");
+
+    // 3. `castforge doctor --json` reports entry count, bytes, and corrupt/orphan files read-only.
+    let doc_out = Command::new(bin)
+        .env("CASTFORGE_CACHE_DIR", &cache_dir)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor");
+    assert!(doc_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).expect("doctor json");
+    let cache_check = doc_json["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["name"] == "cache-dir")
+        .expect("cache-dir check");
+    let detail = cache_check["detail"].as_str().expect("detail str");
+    assert!(
+        detail.contains("1 entries")
+            && detail.contains("1 corrupt")
+            && detail.contains("1 orphan sidecars"),
+        "unexpected doctor cache-dir detail: {detail}"
+    );
+    assert!(
+        corrupt_so.is_file() && orphan_sc.is_file(),
+        "doctor must be read-only"
+    );
+
+    // 4. `castforge cache status --json`
+    let status_out = Command::new(bin)
+        .args(["cache", "status", "--json", "--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("cache status");
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_out.stdout).expect("status json");
+    assert_eq!(status_json["entry_count"], 1);
+    assert_eq!(status_json["corrupt_entries"], 1);
+    assert_eq!(status_json["orphan_sidecars"], 1);
+
+    // 5. `castforge cache prune --json` removes corrupt + orphan while keeping valid + unrelated.
+    let prune_out = Command::new(bin)
+        .args(["cache", "prune", "--json", "--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("cache prune");
+    assert!(prune_out.status.success());
+    assert!(!corrupt_so.exists(), "prune must remove corrupt entry");
+    assert!(!orphan_sc.exists(), "prune must remove orphan sidecar");
+    assert!(
+        unrelated.is_file(),
+        "prune must never remove unrelated files"
+    );
+
+    let status_after_prune = Command::new(bin)
+        .args(["cache", "status", "--json", "--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("cache status after prune");
+    let status_p: serde_json::Value =
+        serde_json::from_slice(&status_after_prune.stdout).expect("status json");
+    assert_eq!(status_p["entry_count"], 1);
+    assert_eq!(status_p["corrupt_entries"], 0);
+    assert_eq!(status_p["orphan_sidecars"], 0);
+
+    // 6. `castforge cache prune --max-bytes 0` evicts valid entries safely.
+    let prune_bytes_out = Command::new(bin)
+        .args([
+            "cache",
+            "prune",
+            "--max-bytes",
+            "0",
+            "--json",
+            "--cache-dir",
+        ])
+        .arg(&cache_dir)
+        .output()
+        .expect("cache prune --max-bytes 0");
+    assert!(prune_bytes_out.status.success());
+    let status_after_bytes = Command::new(bin)
+        .args(["cache", "status", "--json", "--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("status after max-bytes");
+    let status_b: serde_json::Value =
+        serde_json::from_slice(&status_after_bytes.stdout).expect("status json");
+    assert_eq!(status_b["entry_count"], 0);
+    assert!(unrelated.is_file(), "unrelated file must remain intact");
+
+    // 7. Repopulate and test `castforge cache clear` leaves unrelated files untouched.
+    let cache = DiskArtifactCache::new(&cache_dir);
+    let mut dummy_elf = b"\x7fELF".to_vec();
+    dummy_elf.extend_from_slice(&[1u8; 32]);
+    cache
+        .put_atomic("clear_test_key", "so", &dummy_elf, true)
+        .expect("put dummy");
+    let clear_out = Command::new(bin)
+        .args(["cache", "clear", "--json", "--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("cache clear");
+    assert!(clear_out.status.success());
+    let clear_json: serde_json::Value =
+        serde_json::from_slice(&clear_out.stdout).expect("clear json");
+    assert_eq!(clear_json["removed_entries"], 1);
+    assert!(unrelated.is_file(), "clear must leave unrelated files");
 }

@@ -4,7 +4,9 @@
 //! availability, compiled Cargo features, host target triple, and `CASTFORGE_CACHE_DIR`
 //! permissions without creating directories or temporary files on disk.
 
-use crate::codegen::disk_cache::{CACHE_DIR_ENV, current_host_triple, resolve_cache_dir};
+use crate::codegen::disk_cache::{
+    CACHE_DIR_ENV, DiskArtifactCache, current_host_triple, resolve_cache_dir,
+};
 use crate::codegen::run_command_with_timeout;
 use crate::codegen::wgpu_runtime::{WgpuAdapterProbe, probe_adapter_info};
 use anyhow::Result;
@@ -471,18 +473,54 @@ fn probe_cache_dir(cache_dir: Option<&Path>) -> DoctorCheck {
                     )),
                 };
             }
+            let inspect_res = DiskArtifactCache::new(path).inspect();
+            let stats_suffix = match &inspect_res {
+                Ok(report) => {
+                    let problems = report.problem_count();
+                    if problems == 0 {
+                        format!(
+                            "; {} entries, {} bytes",
+                            report.entry_count, report.total_bytes
+                        )
+                    } else {
+                        format!(
+                            "; {} entries, {} bytes, {} corrupt, {} orphan sidecars, \
+                             {} orphan temp files",
+                            report.entry_count,
+                            report.total_bytes,
+                            report.corrupt_entries,
+                            report.orphan_sidecars,
+                            report.orphan_temp_files
+                        )
+                    }
+                }
+                Err(err) => format!("; inspection error: {err}"),
+            };
             if is_dir_writable_readonly_check(path, &meta) {
-                DoctorCheck {
-                    name: "cache-dir".to_string(),
-                    status: DoctorStatus::Ok,
-                    detail: format!("{} (writable)", path.display()),
-                    hint: None,
+                let problems = inspect_res.as_ref().map_or(0, |r| r.problem_count());
+                if problems > 0 {
+                    DoctorCheck {
+                        name: "cache-dir".to_string(),
+                        status: DoctorStatus::Warn,
+                        detail: format!("{} (writable{stats_suffix})", path.display()),
+                        hint: Some(
+                            "Run `castforge cache prune` to remove corrupt or orphaned cache files"
+                                .to_string(),
+                        ),
+                    }
+                } else {
+                    DoctorCheck {
+                        name: "cache-dir".to_string(),
+                        status: DoctorStatus::Ok,
+                        detail: format!("{} (writable{stats_suffix})", path.display()),
+                        hint: None,
+                    }
                 }
             } else {
                 DoctorCheck {
                     name: "cache-dir".to_string(),
                     status: DoctorStatus::Missing,
-                    detail: format!("{} is not writable", path.display()),
+                    detail: format!("{} is not writable{stats_suffix}", path.display()),
                     hint: Some(format!(
                         "Grant write permissions to `{}` or set `{CACHE_DIR_ENV}` to a writable \
                          directory",
@@ -785,5 +823,63 @@ mod tests {
             .find(|c| c["name"] == "serving")
             .expect("serving check in doctor JSON");
         assert_eq!(json_entry["status"], check.status.as_str());
+    }
+
+    #[test]
+    fn test_probe_cache_dir_reports_entries_bytes_and_corrupt_orphans_readonly() {
+        let dir = unique_tmp_dir("inspect_stats");
+        fs::create_dir_all(&dir).expect("create cache dir");
+        let cache = DiskArtifactCache::new(&dir);
+
+        // 1 valid ELF entry
+        let mut valid_elf = b"\x7fELF".to_vec();
+        valid_elf.extend_from_slice(&[0u8; 64]);
+        let _ = cache
+            .put_atomic("valid_key_01", "so", &valid_elf, true)
+            .expect("put valid entry");
+
+        let clean = probe_cache_dir(Some(&dir));
+        assert_eq!(clean.status, DoctorStatus::Ok);
+        assert!(
+            clean.detail.contains("1 entries"),
+            "expected entry count in detail: {}",
+            clean.detail
+        );
+        assert!(
+            clean.detail.contains("bytes"),
+            "expected byte count in detail: {}",
+            clean.detail
+        );
+
+        // Add 1 corrupt entry (bad bytes) and 1 orphan sidecar and 1 orphan temp file.
+        let corrupt_so = cache.artifact_path("corrupt_key_02", "so");
+        fs::write(&corrupt_so, b"not_elf").expect("write corrupt so");
+        let orphan_sc = cache.sidecar_path("orphan_key_03", "so");
+        fs::write(&orphan_sc, b"{}").expect("write orphan sidecar");
+        let orphan_tmp = dir.join(".tmp.leftover.123.0.so");
+        fs::write(&orphan_tmp, b"partial").expect("write orphan tmp");
+
+        let dirty = probe_cache_dir(Some(&dir));
+        assert_eq!(dirty.status, DoctorStatus::Warn);
+        assert!(
+            dirty.detail.contains("1 entries")
+                && dirty.detail.contains("1 corrupt")
+                && dirty.detail.contains("1 orphan sidecars")
+                && dirty.detail.contains("1 orphan temp files"),
+            "unexpected doctor cache detail: {}",
+            dirty.detail
+        );
+        assert!(
+            dirty
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("castforge cache prune"))
+        );
+        // Verify strictly read-only: corrupt and orphan files must still exist.
+        assert!(corrupt_so.is_file());
+        assert!(orphan_sc.is_file());
+        assert!(orphan_tmp.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

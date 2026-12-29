@@ -720,6 +720,10 @@ pub struct BenchArgs {
     #[arg(long = "cache-dir")]
     pub cache_dir: Option<PathBuf>,
 
+    /// Disable persistent disk caching for this run (overrides `CASTFORGE_CACHE_DIR`)
+    #[arg(long = "no-cache", conflicts_with = "cache_dir")]
+    pub no_cache: bool,
+
     /// Precompiled native `.so` artifact (with `.castforge.json` sidecar) to benchmark
     /// without MLIR parsing or a host compiler
     #[arg(long = "artifact")]
@@ -1022,6 +1026,42 @@ pub struct ReduceArgs {
     pub bytecode: BytecodeEmitArgs,
 }
 
+/// Command-line arguments for `castforge cache`.
+#[derive(Args, Debug)]
+pub struct CacheArgs {
+    /// Persistent disk cache directory (overrides `CASTFORGE_CACHE_DIR`)
+    #[arg(long = "cache-dir", global = true)]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Emit cache report as formatted JSON
+    #[arg(long = "json", global = true)]
+    pub json: bool,
+
+    /// Cache management action (`status`, `prune`, or `clear`)
+    #[command(subcommand)]
+    pub command: CacheCommand,
+}
+
+/// Subcommands for `castforge cache`.
+#[derive(Subcommand, Debug)]
+pub enum CacheCommand {
+    /// Show disk cache entry count, total bytes, and corrupt or orphan files
+    Status,
+    /// Remove all regular cached artifacts and integrity sidecars
+    Clear,
+    /// Prune corrupt/orphan files and evict entries exceeding age or byte limits
+    Prune {
+        /// Remove entries older than this duration (e.g. `7d`, `24h`, `30m`, `60s`)
+        #[arg(long = "max-age", value_name = "DURATION")]
+        max_age: Option<String>,
+
+        /// Evict oldest entries until total size is at or below this byte limit
+        /// (e.g. `512M`, `2G`, `1048576`)
+        #[arg(long = "max-bytes", value_name = "BYTES")]
+        max_bytes: Option<String>,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     /// Run a configurable pipeline of IR transformation passes (via -p or --config)
@@ -1297,6 +1337,9 @@ pub enum Commands {
 
     /// Delta-reduce an MLIR module to a minimal valid reproducer using `ddmin`
     Reduce(Box<ReduceArgs>),
+
+    /// Inspect, prune, or clear the persistent disk artifact cache
+    Cache(CacheArgs),
 
     /// Probe host compilers, archivers, OpenMP, Vulkan adapters, features, and cache paths
     Doctor {
