@@ -245,6 +245,10 @@ fn test_wgsl_execution_without_feature_returns_actionable_error() {
         msg.contains("--features gpu-wgpu"),
         "unexpected FFI error: {msg}"
     );
+    assert!(
+        msg.contains("castforge-capi"),
+        "expected castforge-capi build hint in FFI error: {msg}"
+    );
 }
 
 #[cfg(feature = "gpu-wgpu")]
@@ -631,5 +635,171 @@ module @wgpu_fast_hex_const {
             let diff = (g - e).abs();
             assert!(diff < 1e-5, "idx={idx}: got={g} expected={e} diff={diff}");
         }
+    }
+
+    #[derive(Clone, Copy)]
+    struct SendSyncSessionPtr(*const CastForgeSession);
+    // SAFETY: CastForgeSession is designed to allow concurrent immutable calls to
+    // castforge_session_run across threads; WgpuExecutor serializes GPU buffer access.
+    unsafe impl Send for SendSyncSessionPtr {}
+    unsafe impl Sync for SendSyncSessionPtr {}
+
+    #[test]
+    fn test_wgpu_concurrent_executor_and_ffi_session_run() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let module = Arc::new(parse_mlir(MULTI_STAGE_ARENA_MLIR).expect("parse multi-stage MLIR"));
+        let fn_id = module.functions()[0];
+        let exec = Arc::new(
+            WgpuExecutor::compile(&module, &TargetConfig::default(), Some("forward"))
+                .expect("compile multi-stage wgpu executor"),
+        );
+
+        let num_threads = 6;
+        let iters_per_thread = 6;
+        let barrier = Arc::new(Barrier::new(num_threads));
+        let mut handles = Vec::with_capacity(num_threads);
+
+        for tid in 0..num_threads {
+            let exec = Arc::clone(&exec);
+            let module = Arc::clone(&module);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..iters_per_thread {
+                    let seed = (tid * 100 + iter) as f32;
+                    let x: Vec<f32> = (0..16).map(|i| seed * 0.03 + (i as f32) * 0.1).collect();
+                    let w: Vec<f32> = (0..16)
+                        .map(|i| ((i + tid) % 5) as f32 * 0.2 - 0.3)
+                        .collect();
+                    let b: Vec<f32> = vec![0.25 + (tid as f32) * 0.1; 16];
+                    let expected =
+                        evaluate_function(&module, fn_id, &[x.clone(), w.clone(), b.clone()])
+                            .expect("CPU reference eval");
+                    let actual = exec.execute(&[x, w, b]).expect("concurrent wgpu execute");
+                    let rep = compare_output_tensors_with_tol(&expected, &[actual], 1e-4, 1e-4)
+                        .expect("compare outputs");
+                    assert!(
+                        rep.passed,
+                        "thread {tid} iter {iter} WgpuExecutor mismatch: {}",
+                        rep.format_failure()
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("WgpuExecutor worker thread panicked");
+        }
+
+        // Now test concurrent FFI castforge_session_run on one shared CastForgeSession.
+        let mlir_c = CString::new(MULTI_STAGE_ARENA_MLIR).expect("CString");
+        let cfg_c = CString::new(r#"{"execution_mode":"wgpu"}"#).expect("CString");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg_c.as_ptr(),
+                &raw mut sess,
+                &raw mut err_ptr,
+            )
+        };
+        assert_eq!(rc, 0, "castforge_session_create(wgpu) failed");
+        assert!(!sess.is_null());
+
+        let shared_sess = SendSyncSessionPtr(sess);
+        let ffi_barrier = Arc::new(Barrier::new(num_threads));
+        let mut ffi_handles = Vec::with_capacity(num_threads);
+
+        for tid in 0..num_threads {
+            let module = Arc::clone(&module);
+            let barrier = Arc::clone(&ffi_barrier);
+            ffi_handles.push(thread::spawn(move || {
+                let sess_ptr = shared_sess;
+                barrier.wait();
+                for iter in 0..iters_per_thread {
+                    let seed = (tid * 50 + iter + 1) as f32;
+                    let x: Vec<f32> = (0..16).map(|i| seed * 0.05 - (i as f32) * 0.08).collect();
+                    let w: Vec<f32> = (0..16)
+                        .map(|i| ((i + iter + tid) % 7) as f32 * 0.15 - 0.2)
+                        .collect();
+                    let b: Vec<f32> = vec![0.1 + (iter as f32) * 0.05; 16];
+                    let expected =
+                        evaluate_function(&module, fn_id, &[x.clone(), w.clone(), b.clone()])
+                            .expect("CPU reference eval");
+
+                    let mut byte_bufs: Vec<Vec<u8>> = [x, w, b]
+                        .iter()
+                        .map(|vals| vals.iter().flat_map(|v| v.to_le_bytes()).collect())
+                        .collect();
+                    let mut shapes: Vec<Vec<i64>> = vec![vec![4, 4]; 3];
+                    let tensors: Vec<CastForgeTensor> = byte_bufs
+                        .iter_mut()
+                        .zip(shapes.iter_mut())
+                        .map(|(bytes, shape)| CastForgeTensor {
+                            data: bytes.as_mut_ptr(),
+                            byte_len: bytes.len(),
+                            shape: shape.as_mut_ptr(),
+                            rank: shape.len(),
+                            dtype: CastForgeDType::F32 as i32,
+                        })
+                        .collect();
+
+                    let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+                    let mut out_num: usize = 0;
+                    let mut run_err: *mut std::ffi::c_char = std::ptr::null_mut();
+                    let run_rc = unsafe {
+                        castforge_session_run(
+                            sess_ptr.0,
+                            tensors.as_ptr(),
+                            tensors.len(),
+                            &raw mut out_ptr,
+                            &raw mut out_num,
+                            &raw mut run_err,
+                        )
+                    };
+                    if run_rc != 0 {
+                        let msg = if run_err.is_null() {
+                            "unknown error".to_string()
+                        } else {
+                            let s = unsafe { CStr::from_ptr(run_err) }
+                                .to_string_lossy()
+                                .into_owned();
+                            unsafe { castforge_free_string(run_err) };
+                            s
+                        };
+                        panic!("thread {tid} iter {iter} castforge_session_run failed: {msg}");
+                    }
+                    assert_eq!(out_num, 1);
+                    let out_tensor = unsafe { &*out_ptr };
+                    let out_bytes =
+                        unsafe { std::slice::from_raw_parts(out_tensor.data, out_tensor.byte_len) };
+                    let actual: Vec<f32> = out_bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&chunk| f32::from_le_bytes(chunk))
+                        .collect();
+                    unsafe { castforge_free_tensors(out_ptr, out_num) };
+
+                    let rep = compare_output_tensors_with_tol(&expected, &[actual], 1e-4, 1e-4)
+                        .expect("compare FFI outputs");
+                    assert!(
+                        rep.passed,
+                        "thread {tid} iter {iter} FFI session mismatch: {}",
+                        rep.format_failure()
+                    );
+                }
+            }));
+        }
+        for h in ffi_handles {
+            h.join().expect("FFI session worker thread panicked");
+        }
+
+        unsafe { castforge_session_destroy(sess) };
     }
 }

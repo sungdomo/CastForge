@@ -677,6 +677,51 @@ fn validate_compiled_specs(
     Ok(())
 }
 
+fn validate_wgpu_specs(
+    inputs: &[SessionTensorSpec],
+    outputs: &[SessionTensorSpec],
+) -> Result<(), String> {
+    for (idx, spec) in inputs.iter().enumerate() {
+        if spec.shape.iter().any(|&d| d < 0) {
+            return Err(format!(
+                "Wgpu execution mode requires static shapes; input {idx} (`{}`) \
+                 has dynamic shape {:?}",
+                spec.name, spec.shape
+            ));
+        }
+        if spec.dtype_code != CastForgeDType::F32 as i32 {
+            return Err(format!(
+                "Wgpu execution mode currently supports `f32` tensors only; \
+                 input {idx} (`{}`) has dtype `{}` (use `execution_mode=\"interpreter\"`)",
+                spec.name, spec.dtype
+            ));
+        }
+    }
+    for (idx, spec) in outputs.iter().enumerate() {
+        if spec.shape.iter().any(|&d| d < 0) {
+            return Err(format!(
+                "Wgpu execution mode requires static shapes; output {idx} (`{}`) \
+                 has dynamic shape {:?}",
+                spec.name, spec.shape
+            ));
+        }
+        if spec.dtype_code != CastForgeDType::F32 as i32 {
+            return Err(format!(
+                "Wgpu execution mode currently supports `f32` tensors only; \
+                 output {idx} (`{}`) has dtype `{}` (use `execution_mode=\"interpreter\"`)",
+                spec.name, spec.dtype
+            ));
+        }
+    }
+    if outputs.len() != 1 {
+        return Err(format!(
+            "Wgpu execution mode requires exactly 1 function output, got {}",
+            outputs.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Creates a reusable inference session by parsing `input_mlir`, optionally loading `.safetensors`
 /// weights (`weights_path`), optionally applying `pipeline_spec`, and optionally compiling a
 /// native shared library when `config_json` requests `"execution_mode": "compiled"`.
@@ -931,30 +976,7 @@ unsafe fn session_create_inner(
     };
 
     let wgpu_executor = if execution_mode == ExecutionMode::Wgpu {
-        for (idx, spec) in inputs.iter().enumerate() {
-            if spec.shape.iter().any(|&d| d < 0) {
-                return Err(format!(
-                    "Wgpu execution mode requires static shapes; input {idx} (`{}`) \
-                     has dynamic shape {:?}",
-                    spec.name, spec.shape
-                ));
-            }
-        }
-        for (idx, spec) in outputs.iter().enumerate() {
-            if spec.shape.iter().any(|&d| d < 0) {
-                return Err(format!(
-                    "Wgpu execution mode requires static shapes; output {idx} (`{}`) \
-                     has dynamic shape {:?}",
-                    spec.name, spec.shape
-                ));
-            }
-        }
-        if outputs.len() != 1 {
-            return Err(format!(
-                "Wgpu execution mode requires exactly 1 function output, got {}",
-                outputs.len()
-            ));
-        }
+        validate_wgpu_specs(&inputs, &outputs)?;
         let exec =
             crate::codegen::WgpuExecutor::compile(&module, &target_cfg, Some(&function_name))
                 .map_err(|e| e.to_string())?;
@@ -3234,6 +3256,116 @@ mod tests {
         unsafe {
             castforge_free_tensors(out_ptr, out_len);
             castforge_session_destroy(sess);
+        }
+    }
+
+    #[test]
+    fn test_wgpu_session_rejects_non_f32_inputs_and_outputs() {
+        let cfg = CString::new(r#"{"execution_mode":"wgpu"}"#).expect("cfg");
+        let input_cases = [
+            (
+                "i32",
+                "module @m { func.func @f(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> \
+                 { %c = stablehlo.add %a, %b : tensor<4xi32> func.return %c : tensor<4xi32> } }",
+            ),
+            (
+                "ui32",
+                "module @m { func.func @f(%a: tensor<4xui32>, %b: tensor<4xui32>) -> \
+                 tensor<4xui32> { %c = stablehlo.add %a, %b : tensor<4xui32> \
+                 func.return %c : tensor<4xui32> } }",
+            ),
+            (
+                "i64",
+                "module @m { func.func @f(%a: tensor<4xi64>, %b: tensor<4xi64>) -> tensor<4xi64> \
+                 { %c = stablehlo.add %a, %b : tensor<4xi64> func.return %c : tensor<4xi64> } }",
+            ),
+            (
+                "f64",
+                "module @m { func.func @f(%a: tensor<4xf64>, %b: tensor<4xf64>) -> tensor<4xf64> \
+                 { %c = stablehlo.add %a, %b : tensor<4xf64> func.return %c : tensor<4xf64> } }",
+            ),
+        ];
+
+        for (dtype_label, mlir) in input_cases {
+            let mlir_c = CString::new(mlir).expect("mlir");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create(
+                    mlir_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_ne!(rc, 0, "expected {dtype_label} input to be rejected");
+            assert!(sess.is_null());
+            let msg = take_c_string(err);
+            assert!(msg.contains("input 0"), "missing input index: {msg}");
+            assert!(msg.contains("a"), "missing tensor name: {msg}");
+            assert!(msg.contains(dtype_label), "missing dtype: {msg}");
+            assert!(
+                msg.contains("execution_mode=\"interpreter\""),
+                "missing fallback recommendation: {msg}"
+            );
+        }
+
+        // Verify output-only non-f32 dtype rejection (f32 input -> i32/u32/i64/f64 output).
+        let output_cases = [
+            (
+                "i32",
+                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xi32> \
+                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xi32> \
+                 func.return %y : tensor<4xi32> } }",
+            ),
+            (
+                "ui32",
+                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xui32> \
+                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xui32> \
+                 func.return %y : tensor<4xui32> } }",
+            ),
+            (
+                "i64",
+                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xi64> \
+                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xi64> \
+                 func.return %y : tensor<4xi64> } }",
+            ),
+            (
+                "f64",
+                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xf64> \
+                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xf64> \
+                 func.return %y : tensor<4xf64> } }",
+            ),
+        ];
+
+        for (dtype_label, mlir) in output_cases {
+            let mlir_c = CString::new(mlir).expect("mlir");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create(
+                    mlir_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_ne!(rc, 0, "expected {dtype_label} output to be rejected");
+            assert!(sess.is_null());
+            let msg = take_c_string(err);
+            assert!(msg.contains("output 0"), "missing output index: {msg}");
+            assert!(msg.contains("output_0"), "missing output name: {msg}");
+            assert!(msg.contains(dtype_label), "missing dtype: {msg}");
+            assert!(
+                msg.contains("execution_mode=\"interpreter\""),
+                "missing fallback recommendation: {msg}"
+            );
         }
     }
 }

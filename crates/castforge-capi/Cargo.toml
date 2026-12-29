@@ -10,6 +10,9 @@ name = "castforge"
 crate-type = ["cdylib", "staticlib"]
 doc = false
 
+[features]
+gpu-wgpu = ["castforge/gpu-wgpu"]
+
 [dependencies]
 castforge = { version = "1.0.0", path = "../..", default-features = false }
 

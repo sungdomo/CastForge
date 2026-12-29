@@ -190,6 +190,8 @@ See [**`docs/PASSES.md`**](docs/PASSES.md) for the complete catalog, tiers, and 
 > **Note:** Enable `--features gpu-wgpu` to execute, verify, and benchmark `wgsl` targets via
 > `castforge run --target wgsl`, `castforge bench -t wgsl`,
 > `castforge autotune --bench-jit -t wgsl`, and `CastForgeSession` (`"execution_mode": "wgpu"`).
+> For C and Python callers using the C ABI library, build with
+> `cargo build -p castforge-capi --features gpu-wgpu`.
 > Experimental GPU backends (`CUDA`, `Metal`, `HIP`, `OpenCL`) remain emit-only source generators
 > without vendor SDK runtimes.
 
