@@ -14,6 +14,12 @@ use thiserror::Error;
 /// Maximum nested region depth allowed during parsing to prevent stack overflow on crafted inputs.
 pub const MAX_REGION_NESTING_DEPTH: usize = 64;
 
+/// Maximum cumulative attribute nodes parsed or expanded across an MLIR module.
+pub const MAX_PARSED_ATTR_NODES: usize = 262_144;
+
+/// Maximum cumulative attribute bytes parsed or cloned across an MLIR module.
+pub const MAX_PARSED_ATTR_BYTES: usize = 64 * 1024 * 1024;
+
 const MAX_TYPE_ATTR_DEPTH: usize = 64;
 
 #[derive(Debug, Error)]
@@ -126,11 +132,64 @@ enum RegionScopeGuard {
     Tracked(usize),
 }
 
+struct AttrAliasEntry {
+    attr: Attribute,
+    effective_depth: usize,
+    node_count: usize,
+    byte_cost: usize,
+}
+
+fn attr_metrics(attr: &Attribute) -> (usize, usize, usize) {
+    match attr {
+        Attribute::Array(items) => {
+            let mut max_child_depth = 0usize;
+            let mut total_nodes = 1usize;
+            let mut total_bytes = 0usize;
+            for item in items {
+                let (d, n, b) = attr_metrics(item);
+                max_child_depth = max_child_depth.max(d);
+                total_nodes = total_nodes.saturating_add(n);
+                total_bytes = total_bytes.saturating_add(b);
+            }
+            (max_child_depth.saturating_add(1), total_nodes, total_bytes)
+        }
+        Attribute::Dictionary(map) => {
+            let mut max_child_depth = 0usize;
+            let mut total_nodes = 1usize;
+            let mut total_bytes = 0usize;
+            for (k, val) in map {
+                let (d, n, b) = attr_metrics(val);
+                max_child_depth = max_child_depth.max(d);
+                total_nodes = total_nodes.saturating_add(n);
+                total_bytes = total_bytes.saturating_add(k.len()).saturating_add(b);
+            }
+            (max_child_depth.saturating_add(1), total_nodes, total_bytes)
+        }
+        Attribute::DenseIntArray(vals) => (
+            0,
+            1usize.saturating_add(vals.len()),
+            vals.len().saturating_mul(size_of::<i64>()),
+        ),
+        Attribute::DenseF64Array(vals) => (
+            0,
+            1usize.saturating_add(vals.len()),
+            vals.len().saturating_mul(size_of::<f64>()),
+        ),
+        Attribute::String(s) | Attribute::SymbolRef(s) | Attribute::Opaque(s) => (0, 1, s.len()),
+        Attribute::TensorRef { key, .. } => (0, 1, key.len()),
+        // DenseElements stores raw_literal in Arc<str>, so cloning an alias is O(1).
+        Attribute::DenseElements { .. } => (0, 1, 0),
+        Attribute::Bool(_) | Attribute::Int(_) | Attribute::Float(_) | Attribute::Type(_) => {
+            (0, 1, 0)
+        }
+    }
+}
+
 /// Recursive-descent MLIR and StableHLO parser.
 pub struct MlirParser {
     ssa_scope: SsaScope,
     loc_aliases: HashMap<String, Location>,
-    attr_aliases: HashMap<String, Attribute>,
+    attr_aliases: HashMap<String, AttrAliasEntry>,
     max_tensor_store_bytes: usize,
 }
 
@@ -172,6 +231,8 @@ impl MlirParser {
             loc_aliases: &mut self.loc_aliases,
             attr_aliases: &mut self.attr_aliases,
             resource_ref_types: HashMap::new(),
+            parsed_attr_nodes: 0,
+            parsed_attr_bytes: 0,
         };
 
         let mut module = Module::new(None);
@@ -214,6 +275,8 @@ pub fn parse_type(s: &str, line_no: usize) -> Result<Type, ParseError> {
         loc_aliases: &mut locs,
         attr_aliases: &mut attrs,
         resource_ref_types: HashMap::new(),
+        parsed_attr_nodes: 0,
+        parsed_attr_bytes: 0,
     };
     let ty = cursor.parse_type_inner(0)?;
     if !cursor.at_eof() {
@@ -245,6 +308,8 @@ pub(crate) fn parse_attribute_value(val_str: &str) -> Attribute {
         loc_aliases: &mut locs,
         attr_aliases: &mut attrs,
         resource_ref_types: HashMap::new(),
+        parsed_attr_nodes: 0,
+        parsed_attr_bytes: 0,
     };
     cursor
         .parse_attribute_value_inner(0)
@@ -258,8 +323,10 @@ struct ParserCursor<'a, 's> {
     line_offset: usize,
     ssa_scope: &'s mut SsaScope,
     loc_aliases: &'s mut HashMap<String, Location>,
-    attr_aliases: &'s mut HashMap<String, Attribute>,
+    attr_aliases: &'s mut HashMap<String, AttrAliasEntry>,
     resource_ref_types: HashMap<String, TensorType>,
+    parsed_attr_nodes: usize,
+    parsed_attr_bytes: usize,
 }
 
 impl<'a, 's> ParserCursor<'a, 's> {
@@ -320,6 +387,40 @@ impl<'a, 's> ParserCursor<'a, 's> {
             span: Span { line, ..sp },
             message: message.into(),
         }
+    }
+
+    fn charge_attr_nodes(&mut self, sp: Span, count: usize) -> Result<(), ParseError> {
+        let next = self
+            .parsed_attr_nodes
+            .checked_add(count)
+            .filter(|&total| total <= MAX_PARSED_ATTR_NODES)
+            .ok_or_else(|| {
+                self.budget_err(
+                    sp,
+                    format!(
+                        "Attribute node budget exceeded (limit: {MAX_PARSED_ATTR_NODES} nodes)"
+                    ),
+                )
+            })?;
+        self.parsed_attr_nodes = next;
+        Ok(())
+    }
+
+    fn charge_attr_bytes(&mut self, sp: Span, bytes: usize) -> Result<(), ParseError> {
+        let next = self
+            .parsed_attr_bytes
+            .checked_add(bytes)
+            .filter(|&total| total <= MAX_PARSED_ATTR_BYTES)
+            .ok_or_else(|| {
+                self.budget_err(
+                    sp,
+                    format!(
+                        "Attribute byte budget exceeded (limit: {MAX_PARSED_ATTR_BYTES} bytes)"
+                    ),
+                )
+            })?;
+        self.parsed_attr_bytes = next;
+        Ok(())
     }
 
     fn bump(&mut self) -> &Token<'a> {
@@ -735,7 +836,16 @@ impl<'a, 's> ParserCursor<'a, 's> {
         }
 
         let attr = self.parse_attribute_value_inner(0)?;
-        self.attr_aliases.insert(alias, attr);
+        let (effective_depth, node_count, byte_cost) = attr_metrics(&attr);
+        self.attr_aliases.insert(
+            alias,
+            AttrAliasEntry {
+                attr,
+                effective_depth,
+                node_count,
+                byte_cost,
+            },
+        );
         Ok(())
     }
 
@@ -2372,8 +2482,11 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 }
             };
             let val = if self.eat(&TokenKind::Equal) {
+                self.charge_attr_bytes(k_sp, key.len())?;
                 self.parse_attribute_value_inner(depth + 1)?
             } else {
+                self.charge_attr_nodes(k_sp, 1)?;
+                self.charge_attr_bytes(k_sp, key.len())?;
                 Attribute::Bool(true)
             };
             attrs.insert(key, val);
@@ -2397,20 +2510,26 @@ impl<'a, 's> ParserCursor<'a, 's> {
         match &self.cur().kind {
             TokenKind::BareId("true") => {
                 self.bump();
+                self.charge_attr_nodes(sp, 1)?;
                 Ok(Attribute::Bool(true))
             }
             TokenKind::BareId("false") => {
                 self.bump();
+                self.charge_attr_nodes(sp, 1)?;
                 Ok(Attribute::Bool(false))
             }
             TokenKind::StringLit(s) => {
                 let v = s.clone();
                 self.bump();
+                self.charge_attr_nodes(sp, 1)?;
+                self.charge_attr_bytes(sp, v.len())?;
                 Ok(Attribute::String(v))
             }
             TokenKind::AtId(s) => {
                 let v = s.clone();
                 self.bump();
+                self.charge_attr_nodes(sp, 1)?;
+                self.charge_attr_bytes(sp, v.len())?;
                 Ok(Attribute::SymbolRef(v))
             }
             TokenKind::HashId(alias) => {
@@ -2420,13 +2539,34 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 if self.matches(&TokenKind::LAngle) {
                     let _ = self.slice_balanced(&TokenKind::LAngle, &TokenKind::RAngle, "<")?;
                     let end = self.tokens[self.pos.saturating_sub(1)].span.end;
-                    return Ok(Attribute::Opaque(self.src[start..end].to_string()));
+                    let opaque = self.src[start..end].to_string();
+                    self.charge_attr_nodes(sp, 1)?;
+                    self.charge_attr_bytes(sp, opaque.len())?;
+                    return Ok(Attribute::Opaque(opaque));
                 }
-                Ok(self
+                if let Some((effective_depth, node_count, byte_cost)) = self
                     .attr_aliases
                     .get(&alias_name)
-                    .cloned()
-                    .unwrap_or_else(|| Attribute::Opaque(format!("#{alias_name}"))))
+                    .map(|entry| (entry.effective_depth, entry.node_count, entry.byte_cost))
+                {
+                    if depth.saturating_add(effective_depth) > MAX_TYPE_ATTR_DEPTH {
+                        return Err(self.syntax_err(
+                            sp,
+                            format!(
+                                "Attribute nesting depth exceeds limit ({MAX_TYPE_ATTR_DEPTH})"
+                            ),
+                        ));
+                    }
+                    self.charge_attr_nodes(sp, node_count)?;
+                    self.charge_attr_bytes(sp, byte_cost)?;
+                    if let Some(entry) = self.attr_aliases.get(&alias_name) {
+                        return Ok(entry.attr.clone());
+                    }
+                }
+                let opaque = format!("#{alias_name}");
+                self.charge_attr_nodes(sp, 1)?;
+                self.charge_attr_bytes(sp, opaque.len())?;
+                Ok(Attribute::Opaque(opaque))
             }
             TokenKind::BareId("array")
                 if self.peek(1).is_some_and(|t| t.kind == TokenKind::LAngle) =>
@@ -2434,19 +2574,26 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 self.bump();
                 let inner = self.slice_balanced(&TokenKind::LAngle, &TokenKind::RAngle, "<")?;
                 if let Some(rest) = inner.strip_prefix("i64:") {
-                    let nums = rest
+                    let nums: Vec<i64> = rest
                         .split(',')
                         .filter_map(|x| x.trim().parse::<i64>().ok())
                         .collect();
+                    self.charge_attr_nodes(sp, 1usize.saturating_add(nums.len()))?;
+                    self.charge_attr_bytes(sp, nums.len().saturating_mul(size_of::<i64>()))?;
                     Ok(Attribute::DenseIntArray(nums))
                 } else if let Some(rest) = inner.strip_prefix("f64:") {
-                    let nums = rest
+                    let nums: Vec<f64> = rest
                         .split(',')
                         .filter_map(|x| x.trim().parse::<f64>().ok())
                         .collect();
+                    self.charge_attr_nodes(sp, 1usize.saturating_add(nums.len()))?;
+                    self.charge_attr_bytes(sp, nums.len().saturating_mul(size_of::<f64>()))?;
                     Ok(Attribute::DenseF64Array(nums))
                 } else {
-                    Ok(Attribute::Opaque(format!("array<{inner}>")))
+                    let opaque = format!("array<{inner}>");
+                    self.charge_attr_nodes(sp, 1)?;
+                    self.charge_attr_bytes(sp, opaque.len())?;
+                    Ok(Attribute::Opaque(opaque))
                 }
             }
             TokenKind::BareId("dense_resource")
@@ -2464,6 +2611,8 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 } else {
                     TensorType::new(Vec::new(), DType::F32)
                 };
+                self.charge_attr_nodes(sp, 1)?;
+                self.charge_attr_bytes(sp, key.len())?;
                 self.resource_ref_types.insert(key.to_string(), ty.clone());
                 Ok(Attribute::TensorRef {
                     key: key.to_string(),
@@ -2485,17 +2634,23 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 } else {
                     TensorType::new(Vec::new(), DType::F32)
                 };
+                self.charge_attr_nodes(sp, 1)?;
+                self.charge_attr_bytes(sp, inner.len())?;
                 Ok(Attribute::DenseElements {
                     ty,
                     raw_literal: std::sync::Arc::from(inner),
                 })
             }
-            TokenKind::LBrace => Ok(Attribute::Dictionary(
-                self.parse_attr_dict_inner(depth + 1)?,
-            )),
+            TokenKind::LBrace => {
+                self.charge_attr_nodes(sp, 1)?;
+                Ok(Attribute::Dictionary(
+                    self.parse_attr_dict_inner(depth + 1)?,
+                ))
+            }
             TokenKind::LBracket => {
                 let open_sp = self.span();
                 self.bump();
+                self.charge_attr_nodes(open_sp, 1)?;
                 let mut items = Vec::new();
                 while !self.matches(&TokenKind::RBracket) {
                     if self.at_eof() {
@@ -2532,6 +2687,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
                     return Err(self.syntax_err(sp, "Expected numeric literal"));
                 };
                 self.bump();
+                self.charge_attr_nodes(sp, 1)?;
                 let num_text = if neg {
                     format!("-{num_raw}")
                 } else {
@@ -2569,7 +2725,9 @@ impl<'a, 's> ParserCursor<'a, 's> {
                         return Ok(Attribute::Float(f));
                     }
                     let _ = ty_sp;
-                    return Ok(Attribute::Opaque(format!("{num_text} : {ty_tok}")));
+                    let opaque = format!("{num_text} : {ty_tok}");
+                    self.charge_attr_bytes(sp, opaque.len())?;
+                    return Ok(Attribute::Opaque(opaque));
                 }
                 let _ = raw_start;
                 if is_int_lit && let Ok(i) = num_text.parse::<i64>() {
@@ -2577,6 +2735,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 } else if let Ok(f) = num_text.parse::<f64>() {
                     Ok(Attribute::Float(f))
                 } else {
+                    self.charge_attr_bytes(sp, num_text.len())?;
                     Ok(Attribute::Opaque(num_text))
                 }
             }
@@ -2587,7 +2746,10 @@ impl<'a, 's> ParserCursor<'a, 's> {
                     let _ = self.slice_balanced(&TokenKind::LAngle, &TokenKind::RAngle, "<")?;
                 }
                 let end = self.tokens[self.pos.saturating_sub(1)].span.end;
-                Ok(Attribute::Opaque(self.src[start..end].to_string()))
+                let opaque = self.src[start..end].to_string();
+                self.charge_attr_nodes(sp, 1)?;
+                self.charge_attr_bytes(sp, opaque.len())?;
+                Ok(Attribute::Opaque(opaque))
             }
             _ => Err(self.syntax_err(
                 sp,
@@ -4030,5 +4192,142 @@ mod tests {
                 if message.contains("MAX_TENSOR_RANK")),
             "unexpected error: {dyn_err:?}"
         );
+    }
+
+    #[test]
+    fn test_attr_alias_array_dag_exceeds_node_budget() {
+        let mut lines = vec!["#a0 = [0, 0]".to_string()];
+        for i in 1..20 {
+            lines.push(format!("#a{i} = [#a{}, #a{}]", i - 1, i - 1));
+        }
+        lines.push("module {}".to_string());
+        let src = lines.join("\n");
+
+        let err = parse_mlir(&src).expect_err("20-level array alias DAG must exceed node budget");
+        assert!(
+            matches!(err, ParseError::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_attr_alias_dict_dag_exceeds_node_budget() {
+        let mut lines = vec!["#d0 = {a = 0, b = 0}".to_string()];
+        for i in 1..20 {
+            lines.push(format!("#d{i} = {{a = #d{}, b = #d{}}}", i - 1, i - 1));
+        }
+        lines.push("module {}".to_string());
+        let src = lines.join("\n");
+
+        let err = parse_mlir(&src).expect_err("20-level dict alias DAG must exceed node budget");
+        assert!(
+            matches!(err, ParseError::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_attr_alias_linear_chain_exceeds_depth_limit() {
+        let mut lines = vec!["#a0 = [0]".to_string()];
+        for i in 1..=65 {
+            lines.push(format!("#a{i} = [#a{}]", i - 1));
+        }
+        lines.push("module {}".to_string());
+        let src = lines.join("\n");
+
+        let err = parse_mlir(&src).expect_err("65-level alias chain must exceed depth limit");
+        assert!(
+            matches!(
+                err,
+                ParseError::Syntax { ref message, .. }
+                    if message.contains("Attribute nesting depth exceeds limit")
+            ),
+            "expected depth Syntax error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_attr_alias_repeated_op_refs_charge_shared_budget() {
+        // Build a valid ~4095-node alias (#a10), then reference it repeatedly in an op dict.
+        let mut lines = vec!["#a0 = [0, 0]".to_string()];
+        for i in 1..=10 {
+            lines.push(format!("#a{i} = [#a{}, #a{}]", i - 1, i - 1));
+        }
+        let mut entries = Vec::new();
+        for i in 0..70 {
+            entries.push(format!("k{i} = #a10"));
+        }
+        lines.push(format!(
+            "module @m {{\n  func.func @f() attributes {{{}}} {{\n    return\n  }}\n}}",
+            entries.join(", ")
+        ));
+        let src = lines.join("\n");
+
+        let err =
+            parse_mlir(&src).expect_err("repeated large alias references must exceed node budget");
+        assert!(
+            matches!(err, ParseError::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_attr_alias_string_byte_amplification_exceeds_byte_budget() {
+        // 16 KiB string duplicated through a shallow binary DAG stays well under
+        // MAX_PARSED_ATTR_NODES (262_144) but exceeds MAX_PARSED_ATTR_BYTES (64 MiB).
+        let payload = "a".repeat(16 * 1024);
+        let mut lines = vec![format!("#s0 = \"{payload}\"")];
+        for i in 1..=12 {
+            lines.push(format!("#s{i} = [#s{}, #s{}]", i - 1, i - 1));
+        }
+        lines.push("module {}".to_string());
+        let src = lines.join("\n");
+
+        let err = parse_mlir(&src).expect_err("string alias amplification must exceed byte budget");
+        assert!(
+            matches!(
+                err,
+                ParseError::MemoryBudgetExceeded { ref message, .. }
+                    if message.contains("Attribute byte budget exceeded")
+            ),
+            "expected byte MemoryBudgetExceeded, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_attr_alias_shallow_valid_aliases_parse_normally() {
+        let src = concat!(
+            "#a0 = [1, 2]\n",
+            "#a1 = [#a0, #a0]\n",
+            "#d0 = {x = 3, y = #a0}\n",
+            "#d1 = {inner = #d0, arr = #a1}\n",
+            "module @ok {\n",
+            "  func.func @main() attributes {meta = #d1} {\n",
+            "    return\n",
+            "  }\n",
+            "}\n",
+        );
+
+        let module = parse_mlir(src).expect("shallow valid aliases must parse");
+        let fn_id = module.functions()[0];
+        let meta = module.ops[fn_id]
+            .attributes
+            .get("meta")
+            .expect("meta attribute present");
+        let Attribute::Dictionary(top) = meta else {
+            panic!("expected Dictionary for meta, got {meta:?}");
+        };
+        assert_eq!(
+            top.get("arr"),
+            Some(&Attribute::Array(vec![
+                Attribute::DenseIntArray(vec![1, 2]),
+                Attribute::DenseIntArray(vec![1, 2]),
+            ]))
+        );
+        let Some(Attribute::Dictionary(inner)) = top.get("inner") else {
+            panic!("expected inner Dictionary");
+        };
+        assert_eq!(inner.get("x"), Some(&Attribute::Int(3)));
+        assert_eq!(inner.get("y"), Some(&Attribute::DenseIntArray(vec![1, 2])));
     }
 }
