@@ -2,9 +2,8 @@
 
 use super::onnx_proto::{
     OnnxAttributeProto, OnnxDim, OnnxGraphProto, OnnxModelProto, OnnxNodeProto, OnnxOpsetIdProto,
-    OnnxRawData, OnnxTensorProto, OnnxValueInfoProto, dtype_byte_width,
-    encode_model_proto_to_writer, encoded_model_proto_len, ir_dtype_to_onnx, pack_4bit_nibbles,
-    validate_static_dims,
+    OnnxRawData, OnnxTensorProto, OnnxValueInfoProto, encode_model_proto_to_writer,
+    encoded_model_proto_len, ir_dtype_to_onnx, pack_4bit_nibbles, validate_static_dims,
 };
 use super::{fmt_shape, sanitize_name};
 use crate::{
@@ -1128,7 +1127,7 @@ fn estimate_onnx_initializer_bytes(module: &Module) -> u64 {
         let bytes = if matches!(ty.dtype, DType::I4 | DType::U4) {
             elems.div_ceil(2)
         } else {
-            elems.saturating_mul(dtype_byte_width(&ty.dtype) as u64)
+            elems.saturating_mul(ty.dtype.storage_byte_width() as u64)
         };
         total = total.saturating_add(bytes);
     }
@@ -1316,7 +1315,7 @@ fn validate_f32_backing_dtype(dtype: &DType, name: &str) -> Result<()> {
 }
 
 fn encode_f32_slice_as_dtype(vals: &[f32], dtype: &DType, name: &str) -> Result<Vec<u8>> {
-    let mut raw = Vec::with_capacity(vals.len().saturating_mul(dtype_byte_width(dtype)));
+    let mut raw = Vec::with_capacity(vals.len().saturating_mul(dtype.storage_byte_width()));
     write_f32_slice_as_dtype(vals, dtype, name, &mut raw)?;
     Ok(raw)
 }
@@ -1328,7 +1327,7 @@ fn write_f32_slice_as_dtype<W: std::io::Write>(
     writer: &mut W,
 ) -> Result<()> {
     const CHUNK_ELEMS: usize = 16 * 1024;
-    let mut buf = Vec::with_capacity(CHUNK_ELEMS * dtype_byte_width(dtype));
+    let mut buf = Vec::with_capacity(CHUNK_ELEMS * dtype.storage_byte_width());
     match dtype {
         DType::F32 => {
             for chunk in vals.chunks(CHUNK_ELEMS) {
@@ -1582,7 +1581,7 @@ fn encode_constant_initializer<'a>(
     let num_elems = validate_static_dims(&dims, &format!("initializer `{name}`"))?;
     let is_4bit = matches!(ty.dtype, DType::I4 | DType::U4);
     let expected_bytes = num_elems
-        .checked_mul(dtype_byte_width(&ty.dtype))
+        .checked_mul(ty.dtype.storage_byte_width())
         .ok_or_else(|| anyhow!("ONNX initializer `{name}` byte length overflow"))?;
     let expected_bytes_u64 = u64::try_from(expected_bytes)
         .map_err(|_| anyhow!("ONNX initializer `{name}` byte length overflows u64"))?;

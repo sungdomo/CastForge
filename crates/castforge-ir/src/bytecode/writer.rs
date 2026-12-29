@@ -1078,7 +1078,7 @@ fn serialized_resource_byte_len(entry: &TensorEntry) -> Option<usize> {
             if count > MAX_INLINE_DENSE_ELEMENTS {
                 return None;
             }
-            count.checked_mul(dtype_encoded_byte_len(&entry.ty.dtype))
+            count.checked_mul(entry.ty.dtype.storage_byte_width())
         }
         TensorBacking::QuantizedI8 { data, .. } => Some(data.len()),
         TensorBacking::ExternalFile { .. }
@@ -1125,7 +1125,7 @@ fn serialize_tensor_entry_bytes(entry: &TensorEntry) -> Option<Vec<u8>> {
             if count > MAX_INLINE_DENSE_ELEMENTS {
                 return None;
             }
-            let elem_bytes = dtype_encoded_byte_len(&entry.ty.dtype);
+            let elem_bytes = entry.ty.dtype.storage_byte_width();
             let total_bytes = count.checked_mul(elem_bytes)?;
             let mut out = Vec::with_capacity(total_bytes);
             if count > 0 {
@@ -1178,18 +1178,18 @@ fn encode_dense_elements_blob(ty: &TensorType, raw_literal: &str) -> Option<Vec<
     // Scalar splat (numeric)
     if !trimmed.starts_with('[') {
         if let Ok(v) = trimmed.parse::<i64>() {
-            let mut out = Vec::with_capacity(dtype_encoded_byte_len(&ty.dtype));
+            let mut out = Vec::with_capacity(ty.dtype.storage_byte_width());
             push_i64_as_dtype_bytes(&ty.dtype, v, &mut out);
             return Some(out);
         }
         if let Ok(v) = trimmed.parse::<f64>() {
-            let mut out = Vec::with_capacity(dtype_encoded_byte_len(&ty.dtype));
+            let mut out = Vec::with_capacity(ty.dtype.storage_byte_width());
             push_f64_as_dtype_bytes(&ty.dtype, v, &mut out);
             return Some(out);
         }
         return None;
     }
-    let elem_bytes = dtype_encoded_byte_len(&ty.dtype);
+    let elem_bytes = ty.dtype.storage_byte_width();
     // Bracketed array
     if ty.dtype.is_float() {
         let expected_len = usize::try_from(ty.num_elements()?).ok()?;
@@ -1236,22 +1236,6 @@ fn encode_dense_elements_blob(ty: &TensorType, raw_literal: &str) -> Option<Vec<
         return Some(packed);
     }
     Some(out)
-}
-
-fn dtype_encoded_byte_len(dtype: &DType) -> usize {
-    match dtype {
-        DType::I1
-        | DType::I4
-        | DType::U4
-        | DType::I8
-        | DType::U8
-        | DType::F8E4M3FN
-        | DType::F8E5M2
-        | DType::QuantUniform { .. } => 1,
-        DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 2,
-        DType::F32 | DType::I32 | DType::U32 => 4,
-        DType::F64 | DType::I64 | DType::U64 | DType::Index => 8,
-    }
 }
 
 fn push_f64_as_dtype_bytes(dtype: &DType, val: f64, out: &mut Vec<u8>) {
