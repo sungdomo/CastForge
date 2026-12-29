@@ -1166,6 +1166,13 @@ pub struct JitBenchmarkResult {
     /// Optional per-operator runtime timings populated when `config.profile_ops` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_profiles: Option<Vec<crate::codegen::OpProfileRecord>>,
+    /// Whether the benchmarked native binary was effectively built and linked with OpenMP.
+    #[serde(default)]
+    pub openmp_enabled: bool,
+    /// Effective intra-op thread count used for the benchmarked native binary (`None` = OpenMP
+    /// runtime default when OpenMP is enabled, or `Some(1)` when single-threaded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intra_op_num_threads: Option<usize>,
 }
 
 impl JitBenchmarkResult {
@@ -1459,6 +1466,7 @@ pub struct CompiledJitBinary {
     _tmp_guard: TempDirGuard,
     target: CodegenTarget,
     config: TargetConfig,
+    openmp_enabled: bool,
     fn_op_id: OpId,
     fn_name: String,
     ret_len: usize,
@@ -1640,26 +1648,28 @@ pub fn compile_jit_benchmark(
 
     write_inputs_binary(&inputs_path, &eval_inputs)?;
 
-    let cache_lookup = crate::codegen::resolve_cache_dir(options.cache_dir.as_deref()).map(|dir| {
-        let arg_lens_str = arg_lens
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let ret_len_str = ret_len.to_string();
-        let warm_str = warm.to_string();
-        let iters_str = iters.to_string();
-        let reps_str = reps.to_string();
-        let min_time_bits = min_time_ns.to_bits().to_string();
-        let compiler_flags = match target {
-            CodegenTarget::Rust => "opt-level=3,target-cpu=native",
-            CodegenTarget::C => "-std=c99,-O3,-march=native",
-            _ => "",
-        };
-        let key = crate::codegen::compute_artifact_cache_key(
+    let requested_omp = target == CodegenTarget::C && config.uses_openmp_parallel();
+    let arg_lens_str = arg_lens
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let ret_len_str = ret_len.to_string();
+    let warm_str = warm.to_string();
+    let iters_str = iters.to_string();
+    let reps_str = reps.to_string();
+    let min_time_bits = min_time_ns.to_bits().to_string();
+    let compiler_flags = match target {
+        CodegenTarget::Rust => "opt-level=3,target-cpu=native",
+        CodegenTarget::C => "-std=c99,-O3,-march=native",
+        _ => "",
+    };
+    let jit_cache_key = |openmp_enabled: bool| -> String {
+        crate::codegen::compute_artifact_cache_key_with_openmp(
             "jit-bench",
             module,
             config,
+            openmp_enabled,
             &[
                 ("target", target.as_str()),
                 ("compiler_flags", compiler_flags),
@@ -1671,14 +1681,19 @@ pub fn compile_jit_benchmark(
                 ("reps", &reps_str),
                 ("min_time_bits", &min_time_bits),
             ],
-        );
-        (crate::codegen::DiskArtifactCache::new(dir), key)
+        )
+    };
+    let cache_lookup = crate::codegen::resolve_cache_dir(options.cache_dir.as_deref()).map(|dir| {
+        (
+            crate::codegen::DiskArtifactCache::new(dir),
+            jit_cache_key(requested_omp),
+        )
     });
 
-    let exec_bin_path = if let Some((cache, key)) = &cache_lookup
+    let (exec_bin_path, effective_openmp) = if let Some((cache, key)) = &cache_lookup
         && let Some(cached_path) = cache.get_path(key, "bench")
     {
-        cached_path
+        (cached_path, requested_omp)
     } else {
         let mut code = generate_code_with_config(module, target, config)?;
         if fn_name == "main" {
@@ -1687,6 +1702,7 @@ pub fn compile_jit_benchmark(
                 .replace("void main(", "void castforge_entry(");
         }
         let bin_path = tmp_dir.join("kernel_bench");
+        let mut effective_openmp = requested_omp;
         match target {
             CodegenTarget::Rust => {
                 emit_rust_bench_harness(
@@ -1753,8 +1769,30 @@ pub fn compile_jit_benchmark(
                     run_command_with_timeout(&mut cmd, Duration::from_secs(30), "cc JIT")
                 };
                 let use_omp = config.uses_openmp_parallel();
+                effective_openmp = use_omp;
                 let mut status = run_cc(use_omp)?;
                 if !status.status.success() && use_omp {
+                    let omp_stderr = String::from_utf8_lossy(&status.stderr);
+                    let cc_desc = "cc -std=c99 -O3 -march=native";
+                    if config.requires_openmp_parallel() {
+                        bail!(
+                            "{}",
+                            crate::codegen::targets::format_openmp_explicit_error(
+                                cc_desc,
+                                status.status,
+                                &omp_stderr,
+                            )
+                        );
+                    }
+                    eprintln!(
+                        "{}",
+                        crate::codegen::targets::format_openmp_fallback_warning(
+                            cc_desc,
+                            status.status,
+                            &omp_stderr,
+                        )
+                    );
+                    effective_openmp = false;
                     status = run_cc(false)?;
                 }
                 if !status.status.success() {
@@ -1770,19 +1808,26 @@ pub fn compile_jit_benchmark(
                 bail!("Native CPU JIT execution supports Rust and C99 targets");
             }
         }
-        if let Some((cache, key)) = &cache_lookup {
+        let path = if let Some((cache, key)) = &cache_lookup {
+            let store_key = if effective_openmp == requested_omp {
+                key.clone()
+            } else {
+                jit_cache_key(effective_openmp)
+            };
             let bin_bytes = fs::read(&bin_path)
                 .context("Failed to read compiled JIT benchmark binary for caching")?;
-            cache.put_atomic(key, "bench", &bin_bytes, true)?
+            cache.put_atomic(&store_key, "bench", &bin_bytes, true)?
         } else {
             bin_path
-        }
+        };
+        (path, effective_openmp)
     };
 
     Ok(CompiledJitBinary {
         _tmp_guard: tmp_guard,
         target,
         config: *config,
+        openmp_enabled: effective_openmp,
         fn_op_id,
         fn_name,
         ret_len,
@@ -1812,7 +1857,9 @@ pub fn execute_compiled_jit_benchmark(
         .arg(&compiled.inputs_path)
         .arg(&compiled.samples_path)
         .arg(&compiled.outputs_path);
-    if let Some(threads) = compiled.config.intra_op_num_threads {
+    if compiled.openmp_enabled
+        && let Some(threads) = compiled.config.intra_op_num_threads
+    {
         run_cmd.env("OMP_NUM_THREADS", threads.to_string());
     }
     let run_out =
@@ -1899,6 +1946,12 @@ pub fn execute_compiled_jit_benchmark(
         worst_mismatch,
         failure_detail,
         op_profiles,
+        openmp_enabled: compiled.openmp_enabled,
+        intra_op_num_threads: if compiled.openmp_enabled {
+            compiled.config.intra_op_num_threads
+        } else {
+            Some(1)
+        },
     })
 }
 
@@ -2079,6 +2132,8 @@ pub fn build_benchmark_result_from_samples(
         worst_mismatch: None,
         failure_detail: None,
         op_profiles: None,
+        openmp_enabled: false,
+        intra_op_num_threads: Some(1),
     }
 }
 
@@ -3044,6 +3099,8 @@ mod tests {
             worst_mismatch: None,
             failure_detail: None,
             op_profiles: None,
+            openmp_enabled: false,
+            intra_op_num_threads: Some(1),
         }
     }
 

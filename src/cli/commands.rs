@@ -19,11 +19,11 @@ use crate::codegen::{
     NativeEmitFormat, OpProfiler, OptimizeLoopIrPass, TargetConfig, TuningDatabase,
     analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
     autotune_module_jit_with_options, autotune_module_with_search_space, build_memory_plan,
-    compare_output_tensors_with_tol, compile_native_artifact, compute_workload_hash, emit_c_header,
-    evaluate_function, evaluate_function_profiled, evaluate_module, format_op_profile_table,
-    generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark_with_options,
-    tensor_len, trace_spans_from_records, validate_thread_count, validate_workgroup_size,
-    write_chrome_trace,
+    compare_output_tensors_with_tol, compile_native_artifact_detailed, compute_workload_hash,
+    emit_c_header, evaluate_function, evaluate_function_profiled, evaluate_module,
+    format_op_profile_table, generate_code_with_config, generate_synthetic_inputs,
+    jit_execute_and_benchmark_with_options, tensor_len, trace_spans_from_records,
+    validate_thread_count, validate_workgroup_size, write_chrome_trace,
 };
 use crate::ir::viz::{
     TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
@@ -863,6 +863,7 @@ pub fn run() -> Result<()> {
             }
             if let Some(par_flag) = parallel {
                 cfg.parallel = par_flag;
+                cfg.parallel_explicit = par_flag;
             }
             if let Some(n) = threads {
                 let valid = validate_thread_count(n)?;
@@ -875,8 +876,12 @@ pub fn run() -> Result<()> {
                 cfg.intra_op_num_threads = Some(valid);
                 if valid == 1 {
                     cfg.parallel = false;
-                } else if parallel.is_none() {
-                    cfg.parallel = true;
+                    cfg.parallel_explicit = false;
+                } else {
+                    if parallel.is_none() {
+                        cfg.parallel = true;
+                    }
+                    cfg.parallel_explicit = true;
                 }
             }
             if let Some(l2) = l2_tile_size {
@@ -938,8 +943,8 @@ pub fn run() -> Result<()> {
                         emit_format: parsed_format,
                         cache_dir: None,
                     };
-                    let bytes = compile_native_artifact(&module, &cfg, &native_opts)?;
-                    write_binary_output(output.as_ref(), &bytes)?;
+                    let compiled = compile_native_artifact_detailed(&module, &cfg, &native_opts)?;
+                    write_binary_output(output.as_ref(), &compiled.bytes)?;
                     if parsed_format == NativeEmitFormat::Shared
                         && let Some(out_path) = output.as_ref()
                     {
@@ -950,7 +955,13 @@ pub fn run() -> Result<()> {
                             native_opts.target_triple.as_deref(),
                         ) {
                             Ok(mut meta) => {
-                                meta.lib_sha256 = crate::codegen::sha256_hex(&bytes);
+                                meta.lib_sha256 = crate::codegen::sha256_hex(&compiled.bytes);
+                                meta.openmp_enabled = compiled.openmp_enabled;
+                                meta.intra_op_num_threads = if compiled.openmp_enabled {
+                                    cfg.intra_op_num_threads
+                                } else {
+                                    Some(1)
+                                };
                                 let meta_json =
                                     format!("{}\n", serde_json::to_string_pretty(&meta)?);
                                 fs::write(&sidecar_path, meta_json)?;
@@ -1137,6 +1148,7 @@ pub fn run() -> Result<()> {
                 let valid = validate_thread_count(n)?;
                 cfg.intra_op_num_threads = Some(valid);
                 cfg.parallel = valid > 1;
+                cfg.parallel_explicit = valid > 1;
             }
             let bench_opts = JitBenchmarkOptions {
                 func: Some(fn_id),
@@ -2575,6 +2587,20 @@ fn format_bench_human(bench: &JitBenchmarkResult, warmup: usize) -> String {
         bench.stddev_ns
     );
     let _ = writeln!(out, "Throughput: {:.2} inf/s", bench.throughput_ips);
+    let threads_label = match bench.intra_op_num_threads {
+        Some(n) => n.to_string(),
+        None if bench.openmp_enabled => "default".to_string(),
+        None => "1".to_string(),
+    };
+    let _ = writeln!(
+        out,
+        "OpenMP: {} (intra_op_num_threads={threads_label})",
+        if bench.openmp_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
     if bench.repetition_results.len() > 1 {
         let _ = writeln!(out, "Repetitions:");
         for rep in &bench.repetition_results {
@@ -2896,13 +2922,16 @@ fn benchmark_precompiled_artifact(
         }
         rep_samples.push(samples);
     }
-    Ok(crate::codegen::build_benchmark_result_from_samples(
+    let mut result = crate::codegen::build_benchmark_result_from_samples(
         session.function_name().to_string(),
         &rep_samples,
         last_out,
         atol,
         rtol,
-    ))
+    );
+    result.openmp_enabled = session.openmp_enabled();
+    result.intra_op_num_threads = session.intra_op_num_threads();
+    Ok(result)
 }
 
 fn resolve_eval_inputs(

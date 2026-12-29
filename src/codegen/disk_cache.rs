@@ -106,9 +106,30 @@ pub fn sidecar_path_for_lib(lib_path: &Path) -> PathBuf {
 #[derive(Debug, Clone)]
 pub enum CompiledArtifact {
     /// Shared library persisted in the disk cache (must not be deleted on session drop).
-    CachedPath(PathBuf),
+    CachedPath {
+        /// Path to the cached `.so` file.
+        path: PathBuf,
+        /// Whether the compiled library was effectively built and linked with OpenMP.
+        openmp_enabled: bool,
+    },
     /// Ephemeral in-memory shared library bytes (written to a temporary directory on load).
-    InMemory(Vec<u8>),
+    InMemory {
+        /// Compiled `.so` bytes.
+        bytes: Vec<u8>,
+        /// Whether the compiled library was effectively built and linked with OpenMP.
+        openmp_enabled: bool,
+    },
+}
+
+impl CompiledArtifact {
+    /// Returns `true` when the compiled shared library was effectively linked with OpenMP.
+    pub fn openmp_enabled(&self) -> bool {
+        match self {
+            Self::CachedPath { openmp_enabled, .. } | Self::InMemory { openmp_enabled, .. } => {
+                *openmp_enabled
+            }
+        }
+    }
 }
 
 /// Pure-Rust SHA-256 hasher (FIPS 180-4) with zero external crate dependencies.
@@ -314,20 +335,43 @@ impl Sha256 {
 
 /// Computes a deterministic 64-character hex SHA-256 cache key for a compiled native artifact.
 ///
+/// Uses `config.uses_openmp_parallel()` as the effective OpenMP linkage state. To compute keys
+/// for an explicit effective OpenMP state (for example, separating single-threaded fallback
+/// binaries from OpenMP-linked builds), call [`compute_artifact_cache_key_with_openmp`].
+pub fn compute_artifact_cache_key(
+    namespace: &str,
+    module: &Module,
+    config: &TargetConfig,
+    extra_fields: &[(&str, &str)],
+) -> String {
+    compute_artifact_cache_key_with_openmp(
+        namespace,
+        module,
+        config,
+        config.uses_openmp_parallel(),
+        extra_fields,
+    )
+}
+
+/// Computes a deterministic 64-character hex SHA-256 cache key for a compiled native artifact,
+/// incorporating the effective `openmp_enabled` linkage state.
+///
 /// The key incorporates:
 /// - `namespace` (e.g. `"native-c"` or `"jit-bench"`)
 /// - Structural IR hash (`compute_module_structural_hash`)
 /// - Module name and all `func.func` `sym_name`s
 /// - Out-of-line `TensorStore` weights (sorted by name, including dtype, shape, and raw bytes)
 /// - Canonical `TargetConfig`
+/// - Effective OpenMP linkage state (`openmp_enabled`)
 /// - Host target triple (`current_host_triple`)
 /// - CastForge compiler version (`CARGO_PKG_VERSION`)
 /// - CastForge ABI version (`CASTFORGE_ABI_VERSION`)
 /// - Arbitrary artifact-specific discriminator key/value pairs (`extra_fields`)
-pub fn compute_artifact_cache_key(
+pub fn compute_artifact_cache_key_with_openmp(
     namespace: &str,
     module: &Module,
     config: &TargetConfig,
+    openmp_enabled: bool,
     extra_fields: &[(&str, &str)],
 ) -> String {
     let mut hasher = Sha256::new();
@@ -388,6 +432,7 @@ pub fn compute_artifact_cache_key(
 
     let cfg_json = serde_json::to_string(config).unwrap_or_else(|_| format!("{config:?}"));
     hasher.update_len_prefixed(b"target_config", cfg_json.as_bytes());
+    hasher.update_len_prefixed(b"openmp_enabled", if openmp_enabled { b"1" } else { b"0" });
 
     for (k, v) in extra_fields {
         hasher.update_len_prefixed(k.as_bytes(), v.as_bytes());
@@ -657,6 +702,13 @@ pub struct ArtifactMetadata {
     pub inputs: Vec<ArtifactTensorSpec>,
     /// Static output tensor specifications.
     pub outputs: Vec<ArtifactTensorSpec>,
+    /// Whether the compiled shared library was effectively built and linked with OpenMP.
+    #[serde(default)]
+    pub openmp_enabled: bool,
+    /// Effective intra-op thread count configured for this artifact (`None` = OpenMP runtime
+    /// default when OpenMP is enabled, or `Some(1)` when single-threaded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intra_op_num_threads: Option<usize>,
 }
 
 impl ArtifactMetadata {

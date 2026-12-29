@@ -736,6 +736,7 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
     }
     if let Some(v) = req.parallel {
         cfg.parallel = v;
+        cfg.parallel_explicit = v;
     }
     if let Some(v) = req.intra_op_num_threads {
         let valid = validate_thread_count(v).map_err(|e| e.to_string())?;
@@ -748,8 +749,12 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
         cfg.intra_op_num_threads = Some(valid);
         if valid == 1 {
             cfg.parallel = false;
-        } else if req.parallel.is_none() {
-            cfg.parallel = true;
+            cfg.parallel_explicit = false;
+        } else {
+            if req.parallel.is_none() {
+                cfg.parallel = true;
+            }
+            cfg.parallel_explicit = true;
         }
     }
     if let Some(v) = req.l2_tile_size {

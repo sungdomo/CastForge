@@ -1106,18 +1106,65 @@ pub(crate) fn plan_native_compile(
     })
 }
 
+/// Compiled native artifact bytes together with effective OpenMP linkage status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledNativeOutput {
+    /// Compiled shared library (`.so`), object (`.o`), or static archive (`.a`) bytes.
+    pub bytes: Vec<u8>,
+    /// Whether the compiled artifact was effectively built and linked with `-fopenmp`.
+    pub openmp_enabled: bool,
+}
+
+pub(crate) fn format_openmp_explicit_error(
+    cc_desc: &str,
+    status: std::process::ExitStatus,
+    stderr: &str,
+) -> String {
+    let detail = stderr.trim();
+    let detail_str = if detail.is_empty() {
+        "<no compiler stderr>"
+    } else {
+        detail
+    };
+    format!(
+        "Explicit OpenMP compilation failed (`{cc_desc} -fopenmp` exited with {status}):\n\
+         {detail_str}\n\
+         Recovery: install OpenMP compiler/runtime support (e.g. `libgomp` or `libomp`), \
+         or disable multi-threading with `intra_op_num_threads = 1` (`--threads 1` or \
+         `--parallel=false`)."
+    )
+}
+
+pub(crate) fn format_openmp_fallback_warning(
+    cc_desc: &str,
+    status: std::process::ExitStatus,
+    stderr: &str,
+) -> String {
+    let detail = stderr.trim();
+    let first_line = detail.lines().next().unwrap_or("<no compiler stderr>");
+    format!(
+        "[castforge:warning] Default OpenMP compilation failed (`{cc_desc} -fopenmp` exited \
+         with {status}: {first_line}); falling back to single-threaded compilation without \
+         `-fopenmp`. Install OpenMP support (e.g. `libgomp` or `libomp`) to enable \
+         multi-threading, or pass `intra_op_num_threads = 1` (`--threads 1` / \
+         `--parallel=false`) to silence this warning."
+    )
+}
+
 fn native_artifact_cache_key(
     module: &Module,
     config: &TargetConfig,
     plan: &NativeCompilePlan,
+    openmp_enabled: bool,
 ) -> String {
     let cc_args = plan.cc_args.join("\0");
     let link_libs = plan.link_libs.join("\0");
     let ar = plan.ar.as_deref().unwrap_or("");
-    crate::codegen::compute_artifact_cache_key(
+    crate::codegen::compute_artifact_cache_key_with_openmp(
         "native-c",
         module,
         config,
+        openmp_enabled,
         &[
             ("emit_format", plan.emit_format.as_str()),
             ("cc", &plan.cc),
@@ -1140,7 +1187,7 @@ fn compile_native_artifact_uncached(
     module: &Module,
     config: &TargetConfig,
     plan: &NativeCompilePlan,
-) -> Result<Vec<u8>> {
+) -> Result<CompiledNativeOutput> {
     let c_src = generate_code_with_config(module, CodegenTarget::C, config)?;
     let tmp_dir = create_secure_temp_dir("castforge_shlib")?;
     struct TempDirGuard(std::path::PathBuf);
@@ -1171,8 +1218,22 @@ fn compile_native_artifact_uncached(
         run_command_with_timeout(&mut cmd, Duration::from_secs(30), &label)
     };
     let use_omp = config.uses_openmp_parallel();
+    let mut effective_openmp = use_omp;
     let mut out = run_cc(use_omp)?;
     if !out.status.success() && use_omp {
+        let omp_stderr = String::from_utf8_lossy(&out.stderr);
+        let cc_desc = format!("{} {}", plan.cc, plan.cc_args.join(" "));
+        if config.requires_openmp_parallel() {
+            bail!(
+                "{}",
+                format_openmp_explicit_error(&cc_desc, out.status, &omp_stderr)
+            );
+        }
+        eprintln!(
+            "{}",
+            format_openmp_fallback_warning(&cc_desc, out.status, &omp_stderr)
+        );
+        effective_openmp = false;
         out = run_cc(false)?;
     }
     if !out.status.success() {
@@ -1204,7 +1265,46 @@ fn compile_native_artifact_uncached(
     };
 
     let bytes = fs::read(&final_path).context("Failed to read compiled native artifact")?;
-    Ok(bytes)
+    Ok(CompiledNativeOutput {
+        bytes,
+        openmp_enabled: effective_openmp,
+    })
+}
+
+/// Compiles `module` into a native shared library (`.so`), relocatable object (`.o`), or static
+/// archive (`.a`) together with its effective OpenMP linkage status.
+///
+/// When `options.cache_dir` or `CASTFORGE_CACHE_DIR` is configured, checks and populates the
+/// content-addressed disk artifact cache keyed by effective OpenMP state so single-threaded
+/// fallback binaries never poison multi-threaded cache entries.
+pub fn compile_native_artifact_detailed(
+    module: &Module,
+    config: &TargetConfig,
+    options: &NativeCompileOptions,
+) -> Result<CompiledNativeOutput> {
+    let plan = plan_native_compile(config, options, std::env::consts::ARCH)?;
+    if let Some(cache_root) = crate::codegen::resolve_cache_dir(options.cache_dir.as_deref()) {
+        let cache = crate::codegen::DiskArtifactCache::new(cache_root);
+        let requested_omp = config.uses_openmp_parallel();
+        let lookup_key = native_artifact_cache_key(module, config, &plan, requested_omp);
+        let ext = native_artifact_ext(plan.emit_format);
+        if let Some(bytes) = cache.get_bytes(&lookup_key, ext)? {
+            return Ok(CompiledNativeOutput {
+                bytes,
+                openmp_enabled: requested_omp,
+            });
+        }
+        let compiled = compile_native_artifact_uncached(module, config, &plan)?;
+        let store_key = if compiled.openmp_enabled == requested_omp {
+            lookup_key
+        } else {
+            native_artifact_cache_key(module, config, &plan, compiled.openmp_enabled)
+        };
+        let executable = plan.emit_format == NativeEmitFormat::Shared;
+        let _ = cache.put_atomic(&store_key, ext, &compiled.bytes, executable)?;
+        return Ok(compiled);
+    }
+    compile_native_artifact_uncached(module, config, &plan)
 }
 
 /// Compiles `module` into a native shared library (`.so`), relocatable object (`.o`), or static
@@ -1217,20 +1317,7 @@ pub fn compile_native_artifact(
     config: &TargetConfig,
     options: &NativeCompileOptions,
 ) -> Result<Vec<u8>> {
-    let plan = plan_native_compile(config, options, std::env::consts::ARCH)?;
-    if let Some(cache_root) = crate::codegen::resolve_cache_dir(options.cache_dir.as_deref()) {
-        let cache = crate::codegen::DiskArtifactCache::new(cache_root);
-        let key = native_artifact_cache_key(module, config, &plan);
-        let ext = native_artifact_ext(plan.emit_format);
-        if let Some(bytes) = cache.get_bytes(&key, ext)? {
-            return Ok(bytes);
-        }
-        let bytes = compile_native_artifact_uncached(module, config, &plan)?;
-        let executable = plan.emit_format == NativeEmitFormat::Shared;
-        let _ = cache.put_atomic(&key, ext, &bytes, executable)?;
-        return Ok(bytes);
-    }
-    compile_native_artifact_uncached(module, config, &plan)
+    Ok(compile_native_artifact_detailed(module, config, options)?.bytes)
 }
 
 /// Compiles `module` into a native shared library (`.so`) byte vector.
@@ -1252,16 +1339,31 @@ pub fn compile_shared_lib_cached(
     let plan = plan_native_compile(config, &options, std::env::consts::ARCH)?;
     if let Some(cache_root) = crate::codegen::resolve_cache_dir(cache_dir) {
         let cache = crate::codegen::DiskArtifactCache::new(cache_root);
-        let key = native_artifact_cache_key(module, config, &plan);
-        if let Some(path) = cache.get_path(&key, "so") {
-            return Ok(crate::codegen::CompiledArtifact::CachedPath(path));
+        let requested_omp = config.uses_openmp_parallel();
+        let lookup_key = native_artifact_cache_key(module, config, &plan, requested_omp);
+        if let Some(path) = cache.get_path(&lookup_key, "so") {
+            return Ok(crate::codegen::CompiledArtifact::CachedPath {
+                path,
+                openmp_enabled: requested_omp,
+            });
         }
-        let bytes = compile_native_artifact_uncached(module, config, &plan)?;
-        let path = cache.put_atomic(&key, "so", &bytes, true)?;
-        return Ok(crate::codegen::CompiledArtifact::CachedPath(path));
+        let compiled = compile_native_artifact_uncached(module, config, &plan)?;
+        let store_key = if compiled.openmp_enabled == requested_omp {
+            lookup_key
+        } else {
+            native_artifact_cache_key(module, config, &plan, compiled.openmp_enabled)
+        };
+        let path = cache.put_atomic(&store_key, "so", &compiled.bytes, true)?;
+        return Ok(crate::codegen::CompiledArtifact::CachedPath {
+            path,
+            openmp_enabled: compiled.openmp_enabled,
+        });
     }
-    let bytes = compile_native_artifact_uncached(module, config, &plan)?;
-    Ok(crate::codegen::CompiledArtifact::InMemory(bytes))
+    let compiled = compile_native_artifact_uncached(module, config, &plan)?;
+    Ok(crate::codegen::CompiledArtifact::InMemory {
+        bytes: compiled.bytes,
+        openmp_enabled: compiled.openmp_enabled,
+    })
 }
 
 /// Emits portable C99 source code from a lowered [`LoopModule`].

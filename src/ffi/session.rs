@@ -207,6 +207,9 @@ struct SessionTensorSpec {
 struct SessionMetadata {
     function: String,
     execution_mode: String,
+    openmp_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intra_op_num_threads: Option<usize>,
     inputs: Vec<SessionTensorSpec>,
     outputs: Vec<SessionTensorSpec>,
 }
@@ -316,12 +319,17 @@ impl CompiledNativeLib {
         }
 
         #[cfg(target_os = "linux")]
-        if uses_openmp && !unsafe { pin_loaded_openmp_runtime() } {
-            let pinned =
-                unsafe { dlopen(path_cstr.as_ptr(), RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) };
-            if !pinned.is_null() {
-                unsafe {
-                    let _ = dlclose(pinned);
+        {
+            // Always pin any already-loaded OpenMP runtime (RTLD_NOLOAD is a no-op if absent)
+            // so legacy sidecars omitting `openmp_enabled` stay safe across dlclose.
+            let omp_pinned = unsafe { pin_loaded_openmp_runtime() };
+            if uses_openmp && !omp_pinned {
+                let pinned =
+                    unsafe { dlopen(path_cstr.as_ptr(), RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) };
+                if !pinned.is_null() {
+                    unsafe {
+                        let _ = dlclose(pinned);
+                    }
                 }
             }
         }
@@ -438,6 +446,8 @@ pub struct CastForgeSession {
     interpreter_state: Option<(Module, OpId)>,
     function_name: String,
     execution_mode: ExecutionMode,
+    openmp_enabled: bool,
+    intra_op_num_threads: Option<usize>,
     inputs: Vec<SessionTensorSpec>,
     outputs: Vec<SessionTensorSpec>,
     compiled_lib: Option<CompiledNativeLib>,
@@ -483,7 +493,7 @@ impl CastForgeSession {
             ));
         }
 
-        let lib = CompiledNativeLib::load_path(lib_path, &meta.symbol, true)?;
+        let lib = CompiledNativeLib::load_path(lib_path, &meta.symbol, meta.openmp_enabled)?;
         let inputs = meta
             .inputs
             .into_iter()
@@ -494,11 +504,18 @@ impl CastForgeSession {
             .into_iter()
             .map(session_spec_from_artifact)
             .collect();
+        let effective_threads = if meta.openmp_enabled {
+            meta.intra_op_num_threads
+        } else {
+            meta.intra_op_num_threads.or(Some(1))
+        };
 
         Ok(Self {
             interpreter_state: None,
             function_name: meta.function,
             execution_mode: ExecutionMode::Compiled,
+            openmp_enabled: meta.openmp_enabled,
+            intra_op_num_threads: effective_threads,
             inputs,
             outputs,
             compiled_lib: Some(lib),
@@ -509,6 +526,16 @@ impl CastForgeSession {
     /// Returns the target function name bound to this session.
     pub fn function_name(&self) -> &str {
         &self.function_name
+    }
+
+    /// Returns `true` when the loaded native session library was effectively linked with OpenMP.
+    pub fn openmp_enabled(&self) -> bool {
+        self.openmp_enabled
+    }
+
+    /// Returns the effective intra-op thread count configured for this session.
+    pub fn intra_op_num_threads(&self) -> Option<usize> {
+        self.intra_op_num_threads
     }
 
     /// Returns `(name, shape, num_elements)` for each session input tensor.
@@ -599,6 +626,8 @@ pub fn build_artifact_metadata(
             .into_iter()
             .map(artifact_spec_from_session)
             .collect(),
+        openmp_enabled: false,
+        intra_op_num_threads: None,
     })
 }
 
@@ -956,24 +985,39 @@ unsafe fn session_create_inner(
         }
     }
 
-    let compiled_lib = if execution_mode == ExecutionMode::Compiled {
-        validate_compiled_specs(&inputs, &outputs)?;
-        let artifact = compile_shared_lib_cached(&module, &target_cfg, cache_dir.as_deref())
-            .map_err(|e| e.to_string())?;
-        let sym = sanitize_ident(&function_name);
-        let use_omp = target_cfg.uses_openmp_parallel();
-        let loaded = match artifact {
-            CompiledArtifact::CachedPath(path) => {
-                CompiledNativeLib::load_path(&path, &sym, use_omp)?
-            }
-            CompiledArtifact::InMemory(so_bytes) => {
-                CompiledNativeLib::load(&so_bytes, &sym, use_omp)?
-            }
+    let (compiled_lib, openmp_enabled, intra_op_num_threads) =
+        if execution_mode == ExecutionMode::Compiled {
+            validate_compiled_specs(&inputs, &outputs)?;
+            let artifact = compile_shared_lib_cached(&module, &target_cfg, cache_dir.as_deref())
+                .map_err(|e| e.to_string())?;
+            let sym = sanitize_ident(&function_name);
+            let (loaded, effective_openmp) = match artifact {
+                CompiledArtifact::CachedPath {
+                    path,
+                    openmp_enabled,
+                } => (
+                    CompiledNativeLib::load_path(&path, &sym, openmp_enabled)?,
+                    openmp_enabled,
+                ),
+                CompiledArtifact::InMemory {
+                    bytes,
+                    openmp_enabled,
+                } => (
+                    CompiledNativeLib::load(&bytes, &sym, openmp_enabled)?,
+                    openmp_enabled,
+                ),
+            };
+            let effective_threads = if effective_openmp {
+                target_cfg.intra_op_num_threads
+            } else {
+                Some(1)
+            };
+            (Some(loaded), effective_openmp, effective_threads)
+        } else if execution_mode == ExecutionMode::Interpreter {
+            (None, false, Some(1))
+        } else {
+            (None, false, None)
         };
-        Some(loaded)
-    } else {
-        None
-    };
 
     let wgpu_executor = if execution_mode == ExecutionMode::Wgpu {
         validate_wgpu_specs(&inputs, &outputs)?;
@@ -989,6 +1033,8 @@ unsafe fn session_create_inner(
         interpreter_state: Some((module, fn_id)),
         function_name,
         execution_mode,
+        openmp_enabled,
+        intra_op_num_threads,
         inputs,
         outputs,
         compiled_lib,
@@ -1034,6 +1080,8 @@ unsafe fn session_metadata_inner(
     let meta = SessionMetadata {
         function: sess.function_name.clone(),
         execution_mode: sess.execution_mode.as_str().to_string(),
+        openmp_enabled: sess.openmp_enabled,
+        intra_op_num_threads: sess.intra_op_num_threads,
         inputs: sess.inputs.clone(),
         outputs: sess.outputs.clone(),
     };
