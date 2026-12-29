@@ -1307,7 +1307,7 @@ unsafe fn build_session_from_module(
     fn_opt: Option<&str>,
     execution_mode: ExecutionMode,
     target_cfg: TargetConfig,
-    cache_dir: Option<PathBuf>,
+    cache_dir: Option<&Path>,
     wgpu_device: &crate::codegen::WgpuDeviceOptions,
     out_session: *mut *mut CastForgeSession,
 ) -> Result<(), String> {
@@ -1338,7 +1338,7 @@ unsafe fn build_session_from_module(
     let (compiled_lib, openmp_enabled, intra_op_num_threads) =
         if execution_mode == ExecutionMode::Compiled {
             validate_compiled_specs(&inputs, &outputs)?;
-            let artifact = compile_shared_lib_cached(&module, &target_cfg, cache_dir.as_deref())
+            let artifact = compile_shared_lib_cached(&module, &target_cfg, cache_dir)
                 .map_err(|e| e.to_string())?;
             let sym = session_entry_symbol(&sanitize_ident(&function_name));
             let (loaded, effective_openmp) = match artifact {
@@ -1357,7 +1357,7 @@ unsafe fn build_session_from_module(
                         let fresh = crate::codegen::targets::recompile_shared_lib_cached(
                             &module,
                             &target_cfg,
-                            cache_dir.as_deref(),
+                            cache_dir,
                         )
                         .map_err(|e| e.to_string())?;
                         match fresh {
@@ -1480,7 +1480,7 @@ where
             fn_opt,
             execution_mode,
             target_cfg,
-            cache_dir,
+            cache_dir.as_deref(),
             &wgpu_device,
             out_session,
         )
