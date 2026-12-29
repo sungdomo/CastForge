@@ -4386,6 +4386,157 @@ fn test_pr237_review_hardening_and_edge_cases() {
     );
     assert!(import_onnx_bytes(&conv_3d_bytes).is_err());
 
+    let w_4d = enc_tensor_f32("w4", &[2, 1, 1, 1], &[1.0, 2.0]);
+    let bad_bias = enc_tensor_f32("bb", &[3], &[0.0, 0.0, 0.0]);
+    let conv_bad_bias_bytes = enc_model(
+        "conv_bad_bias",
+        &[enc_value_info("x", 1, &[1, 1, 2, 2])],
+        &[enc_value_info("y", 1, &[1, 2, 2, 2])],
+        &[w_4d, bad_bias],
+        &[enc_node("Conv", "cb", &["x", "w4", "bb"], &["y"], &[])],
+    );
+    assert!(
+        import_onnx_bytes(&conv_bad_bias_bytes).is_err(),
+        "Conv must reject mismatched bias shape"
+    );
+
+    // 8b. ConvTranspose negative total_pad on explicit output_shape, output_shape+VALID mismatch,
+    //     SAME_LOWER k=1 s=2 pixel anchoring, Resize identity+invalid coord_mode, fractional
+    //     half_pixel_symmetric, and export_onnx_bytes negative pad / non-positive attr rejections.
+    let ct_w_os = enc_tensor_f32("w_os", &[1, 1, 2, 2], &[1.0; 4]);
+    let ct_oversized_os = enc_model(
+        "ct_oversized_os",
+        &[enc_value_info("x", 1, &[1, 1, 2, 2])],
+        &[enc_value_info("y", 1, &[1, 1, 10, 10])],
+        std::slice::from_ref(&ct_w_os),
+        &[enc_node(
+            "ConvTranspose",
+            "ct_os",
+            &["x", "w_os"],
+            &["y"],
+            &[
+                enc_attr_ints("strides", &[2, 2]),
+                enc_attr_ints("output_shape", &[10, 10]),
+            ],
+        )],
+    );
+    assert!(
+        import_onnx_bytes(&ct_oversized_os).is_err(),
+        "ConvTranspose must reject oversized explicit output_shape"
+    );
+
+    let ct_valid_os = enc_model(
+        "ct_valid_os",
+        &[enc_value_info("x", 1, &[1, 1, 2, 2])],
+        &[enc_value_info("y", 1, &[1, 1, 3, 3])],
+        &[ct_w_os],
+        &[enc_node(
+            "ConvTranspose",
+            "ct_vos",
+            &["x", "w_os"],
+            &["y"],
+            &[
+                enc_attr_ints("strides", &[2, 2]),
+                enc_attr_str("auto_pad", "VALID"),
+                enc_attr_ints("output_shape", &[3, 3]),
+            ],
+        )],
+    );
+    assert!(
+        import_onnx_bytes(&ct_valid_os).is_err(),
+        "ConvTranspose must reject VALID auto_pad when output_shape requires padding"
+    );
+
+    let ct_sl_w = enc_tensor_f32("w_sl", &[1, 1, 1, 1], &[3.0]);
+    let ct_same_lower = enc_model(
+        "ct_same_lower_k1_s2",
+        &[enc_value_info("x", 1, &[1, 1, 1, 2])],
+        &[enc_value_info("y", 1, &[1, 1, 2, 4])],
+        &[ct_sl_w],
+        &[enc_node(
+            "ConvTranspose",
+            "ct_sl",
+            &["x", "w_sl"],
+            &["y"],
+            &[
+                enc_attr_ints("strides", &[2, 2]),
+                enc_attr_str("auto_pad", "SAME_LOWER"),
+            ],
+        )],
+    );
+    let ct_sl_mod = import_onnx_bytes(&ct_same_lower).expect("import SAME_LOWER k=1 s=2");
+    assert!(ct_sl_mod.verify_strict().is_ok());
+    let ct_sl_out = castforge::codegen::evaluate_module(&ct_sl_mod, &[vec![1.0, 2.0]]).unwrap();
+    // Anchored at index 0 (no left shift): row 0 = [3, 0, 6, 0], row 1 = [0, 0, 0, 0].
+    assert_approx_eq(
+        &ct_sl_out[0],
+        &[3.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        1e-5,
+        "SAME_LOWER k=1 s=2 anchored",
+    );
+
+    let sc_id = enc_tensor_f32("sc_id", &[4], &[1.0, 1.0, 1.0, 1.0]);
+    let rsz_id_bad_mode = enc_model(
+        "rsz_id_bad_mode",
+        &[enc_value_info("x", 1, &[1, 1, 2, 2])],
+        &[enc_value_info("y", 1, &[1, 1, 2, 2])],
+        &[sc_id],
+        &[enc_node(
+            "Resize",
+            "r_bad",
+            &["x", "", "sc_id"],
+            &["y"],
+            &[enc_attr_str(
+                "coordinate_transformation_mode",
+                "tf_crop_and_resize",
+            )],
+        )],
+    );
+    assert!(
+        import_onnx_bytes(&rsz_id_bad_mode).is_err(),
+        "Resize must validate coord_mode even when scales are identity"
+    );
+
+    // Fractional scale half_pixel_symmetric (in=3, scale=1.5 -> out=4, adj=4/4.5 != 1.0).
+    let sc_hps_frac = enc_tensor_f32("sc_hps_frac", &[4], &[1.0, 1.0, 1.0, 1.5]);
+    let rsz_hps_frac = enc_model(
+        "rsz_hps_frac",
+        &[enc_value_info("x", 1, &[1, 1, 1, 3])],
+        &[enc_value_info("y", 1, &[1, 1, 1, 4])],
+        &[sc_hps_frac],
+        &[enc_node(
+            "Resize",
+            "r_hpsf",
+            &["x", "", "sc_hps_frac"],
+            &["y"],
+            &[
+                enc_attr_str("mode", "linear"),
+                enc_attr_str("coordinate_transformation_mode", "half_pixel_symmetric"),
+            ],
+        )],
+    );
+    let rsz_frac_mod = import_onnx_bytes(&rsz_hps_frac).expect("import fractional hps resize");
+    let rsz_frac_out =
+        castforge::codegen::evaluate_module(&rsz_frac_mod, &[vec![10.0, 20.0, 30.0]]).unwrap();
+    let expected_frac: Vec<f32> = (0..4)
+        .map(|i| {
+            let adj = 4.0_f64 / (3.0 * 1.5);
+            let offset = 1.5 * (1.0 - adj);
+            let x = (offset + (i as f64 + 0.5) / 1.5 - 0.5).clamp(0.0, 2.0);
+            let lo = x.floor() as usize;
+            let hi = (lo + 1).min(2);
+            let t = x - lo as f64;
+            let vals = [10.0_f64, 20.0, 30.0];
+            (vals[lo] * (1.0 - t) + vals[hi] * t) as f32
+        })
+        .collect();
+    assert_approx_eq(
+        &rsz_frac_out[0],
+        &expected_frac,
+        1e-4,
+        "fractional half_pixel_symmetric",
+    );
+
     // 9. LoopIR + WGSL handle standard ReduceWindow, direct WGSL fails closed when LoopIR
     //    rejects base_dilations != 1, ONNX exporter rejects non-identity init_value, and
     //    verifier rejects wrong-typed optional attributes.
@@ -4412,6 +4563,64 @@ fn test_pr237_review_hardening_and_edge_cases() {
     assert!(
         castforge::codegen::emit_wgsl_module(&rw_mod).is_ok(),
         "WGSL via LoopIR should succeed on standard ReduceWindow"
+    );
+    // dense<-inf> roundtrips cleanly through both MLIR bytecode and ONNX export/re-import.
+    let rw_bc = castforge::ir::write_mlir_bytecode(&rw_mod).expect("write rw bytecode");
+    let rw_bc_mod = castforge::ir::parse_mlir_bytecode(&rw_bc).expect("read rw bytecode");
+    assert!(rw_bc_mod.verify_strict().is_ok());
+    let rw_onnx = export_onnx_bytes(&rw_mod).expect("export dense<-inf> maxpool ONNX");
+    let rw_reimported = import_onnx_bytes(&rw_onnx).expect("reimport dense<-inf> maxpool ONNX");
+    assert!(rw_reimported.verify_strict().is_ok());
+    let rw_in: Vec<f32> = (0..16)
+        .map(|i| if i == 0 { -f32::MAX } else { i as f32 })
+        .collect();
+    let rw_orig_out =
+        castforge::codegen::evaluate_module(&rw_mod, std::slice::from_ref(&rw_in)).unwrap();
+    let rw_bc_out =
+        castforge::codegen::evaluate_module(&rw_bc_mod, std::slice::from_ref(&rw_in)).unwrap();
+    let rw_re_out = castforge::codegen::evaluate_module(&rw_reimported, &[rw_in]).unwrap();
+    assert_approx_eq(
+        &rw_bc_out[0],
+        &rw_orig_out[0],
+        1e-5,
+        "rw bytecode roundtrip",
+    );
+    assert_approx_eq(&rw_re_out[0], &rw_orig_out[0], 1e-5, "rw onnx roundtrip");
+
+    // Negative padding and non-positive window/stride are rejected by ONNX pooling export.
+    let rw_neg_pad_mlir = concat!(
+        "module @rw_neg_pad {\n",
+        "  func.func @main(%x: tensor<1x1x4x4xf32>) -> tensor<1x1x1x2xf32> {\n",
+        "    %init = stablehlo.constant dense<0.0> : tensor<f32>\n",
+        "    %y = stablehlo.reduce_window(%x init: %init) applies stablehlo.add {",
+        "window_dimensions = [1, 1, 2, 2], window_strides = [1, 1, 2, 2], ",
+        "padding = [0, 0, 0, 0, -1, 0, 0, 0]} : ",
+        "(tensor<1x1x4x4xf32>, tensor<f32>) -> tensor<1x1x1x2xf32>\n",
+        "    return %y : tensor<1x1x1x2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let rw_neg_pad = parse_mlir(rw_neg_pad_mlir).expect("parse rw_neg_pad");
+    assert!(
+        export_onnx_bytes(&rw_neg_pad).is_err(),
+        "ONNX export must reject negative reduce_window padding"
+    );
+    let rw_zero_win_mlir = concat!(
+        "module @rw_zero_win {\n",
+        "  func.func @main(%x: tensor<1x1x4x4xf32>) -> tensor<1x1x2x2xf32> {\n",
+        "    %init = stablehlo.constant dense<0.0> : tensor<f32>\n",
+        "    %y = stablehlo.reduce_window(%x init: %init) applies stablehlo.add {",
+        "window_dimensions = [1, 1, 0, 2], window_strides = [1, 1, 2, 2], ",
+        "padding = [0, 0, 0, 0, 0, 0, 0, 0]} : ",
+        "(tensor<1x1x4x4xf32>, tensor<f32>) -> tensor<1x1x2x2xf32>\n",
+        "    return %y : tensor<1x1x2x2xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let rw_zero_win = parse_mlir(rw_zero_win_mlir).expect("parse rw_zero_win");
+    assert!(
+        export_onnx_bytes(&rw_zero_win).is_err(),
+        "ONNX export must reject non-positive reduce_window window dimension"
     );
 
     let rw_bdil_mlir = concat!(

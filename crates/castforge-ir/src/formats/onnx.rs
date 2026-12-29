@@ -2243,6 +2243,21 @@ fn emit_reduce_window_to_onnx<'a>(
     for s in 0..spatial_rank {
         onnx_pads.push(pads[2 * (2 + s) + 1]);
     }
+    if let Some(&k) = kernel_shape.iter().find(|&&k| k <= 0) {
+        bail!("stablehlo.reduce_window `{out_name}` has non-positive window dimension {k}");
+    }
+    if let Some(&s) = spatial_strides.iter().find(|&&s| s <= 0) {
+        bail!("stablehlo.reduce_window `{out_name}` has non-positive window stride {s}");
+    }
+    if let Some(&d) = spatial_dils.iter().find(|&&d| d <= 0) {
+        bail!("stablehlo.reduce_window `{out_name}` has non-positive window dilation {d}");
+    }
+    if let Some(&p) = onnx_pads.iter().find(|&&p| p < 0) {
+        bail!(
+            "stablehlo.reduce_window `{out_name}` has negative padding {p}, which is not \
+             supported by ONNX pooling export"
+        );
+    }
 
     let reducer = op
         .attributes

@@ -3155,6 +3155,19 @@ fn lower_conv_transpose(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
             let total_pad = base
                 .checked_sub(targets[s])
                 .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} pad overflow"))?;
+            if total_pad < 0 {
+                bail!(
+                    "ONNX ConvTranspose node {idx} output_shape {targets:?} exceeds \
+                     stride/kernel extent on axis {s} (total_pad={total_pad})"
+                );
+            }
+            if auto_pad == "VALID" && total_pad != 0 {
+                bail!(
+                    "ONNX ConvTranspose node {idx} with auto_pad=VALID cannot apply \
+                     non-zero padding (total_pad={total_pad} on axis {s}) for \
+                     output_shape {targets:?}"
+                );
+            }
             if auto_pad == "SAME_LOWER" {
                 pad_hi[s] = total_pad / 2;
                 pad_lo[s] = total_pad - pad_hi[s];
@@ -3224,7 +3237,11 @@ fn lower_conv_transpose(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
                         .and_then(|v| v.checked_add(eff_k))
                         .and_then(|v| v.checked_sub(od))
                         .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} pad overflow"))?;
-                    if auto_pad == "SAME_UPPER" {
+                    if total_pad < 0 {
+                        // Keep negative shortfall on the high edge so output pixels stay anchored.
+                        pad_lo[s] = 0;
+                        pad_hi[s] = total_pad;
+                    } else if auto_pad == "SAME_UPPER" {
                         pad_lo[s] = total_pad / 2;
                         pad_hi[s] = total_pad - pad_lo[s];
                     } else {
@@ -3589,8 +3606,29 @@ fn lower_resize(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
     }
     let coord_mode_raw = attr_str(node, "coordinate_transformation_mode");
     let coord_mode = coord_mode_raw.as_deref().unwrap_or("half_pixel");
+    if !matches!(
+        coord_mode,
+        "half_pixel"
+            | "half_pixel_symmetric"
+            | "pytorch_half_pixel"
+            | "asymmetric"
+            | "align_corners"
+    ) {
+        bail!(
+            "ONNX Resize node {idx} does not support \
+             coordinate_transformation_mode=`{coord_mode}`"
+        );
+    }
     let nearest_mode_raw = attr_str(node, "nearest_mode");
     let nearest_mode = nearest_mode_raw.as_deref().unwrap_or("round_prefer_floor");
+    if !is_linear
+        && !matches!(
+            nearest_mode,
+            "round_prefer_floor" | "round_prefer_ceil" | "floor" | "ceil"
+        )
+    {
+        bail!("ONNX Resize node {idx} does not support nearest_mode=`{nearest_mode}`");
+    }
 
     let in_dims = static_dims_of(&x_ty.shape).ok_or_else(|| {
         anyhow!("ONNX Resize node {idx} requires static input dimensions (got {x_ty})")
