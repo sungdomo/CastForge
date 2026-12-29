@@ -198,7 +198,7 @@ fn emit_rust_simd_mkn_inner(
         writeln!(out, "{indent}        let c_row = ap.add({c_idx});")?;
         writeln!(
             out,
-            "{indent}        let b_row = ap.add({b_idx}) as *const f32;"
+            "{indent}        let b_row = ap.add({b_idx}).cast_const();"
         )?;
     } else {
         match simd.c_off {
@@ -571,9 +571,8 @@ fn emit_rust_func(
             continue;
         }
 
-        let res_val = match op.results.first() {
-            Some(&v) => v,
-            None => continue,
+        let Some(&res_val) = op.results.first() else {
+            continue;
         };
         let res_name = value_ident(module, res_val, &mut names, &mut counter);
         let res_len = tensor_len(module, res_val);
@@ -841,7 +840,7 @@ fn emit_rust_hlo_op(
         | StableHloOp::Abs { operand, .. }
         | StableHloOp::Negate { operand, .. }
         | StableHloOp::Logistic { operand, .. }
-        | StableHloOp::Convert { operand, .. }
+        | StableHloOp::RoundNearestEven { operand, .. }
         | StableHloOp::Reshape { operand, .. } => {
             let x = r_idx(module, plan, operand, "i", names, counter);
             let dst = r_idx(module, plan, res_val, "i", names, counter);
@@ -856,6 +855,31 @@ fn emit_rust_hlo_op(
                 "abs" => format!("({x}).abs()"),
                 "negate" => format!("-({x})"),
                 "logistic" => format!("1.0_f32 / (1.0_f32 + (-({x})).exp())"),
+                "round_nearest_even" => format!("({x}).round_ties_even()"),
+                _ => x,
+            };
+            writeln!(out, "    for i in 0..{res_len} {{")?;
+            writeln!(out, "        {dst} = {expr};")?;
+            writeln!(out, "    }}")?;
+        }
+        StableHloOp::Convert { operand, result } => {
+            let x = r_idx(module, plan, operand, "i", names, counter);
+            let dst = r_idx(module, plan, res_val, "i", names, counter);
+            let dst_dtype = module.values[result].ty.as_tensor().map(|t| &t.dtype);
+            let expr = match dst_dtype {
+                Some(DType::I1) => {
+                    format!("if ({x}) != 0.0_f32 {{ 1.0_f32 }} else {{ 0.0_f32 }}")
+                }
+                Some(DType::I4) => format!("({x}).trunc().clamp(-8.0_f32, 7.0_f32)"),
+                Some(DType::U4) => format!("({x}).trunc().clamp(0.0_f32, 15.0_f32)"),
+                Some(DType::I8) => format!("({x}).trunc().clamp(-128.0_f32, 127.0_f32)"),
+                Some(DType::U8) => format!("({x}).trunc().clamp(0.0_f32, 255.0_f32)"),
+                Some(DType::I16) => format!("({x}).trunc().clamp(-32768.0_f32, 32767.0_f32)"),
+                Some(DType::U16) => format!("({x}).trunc().clamp(0.0_f32, 65535.0_f32)"),
+                Some(DType::I32) => {
+                    format!("({x}).trunc().clamp(-2147483648.0_f32, 2147483520.0_f32)")
+                }
+                Some(DType::U32) => format!("({x}).trunc().clamp(0.0_f32, 4294967040.0_f32)"),
                 _ => x,
             };
             writeln!(out, "    for i in 0..{res_len} {{")?;
@@ -1114,8 +1138,8 @@ fn emit_rust_hlo_op(
             reducer_op,
             ..
         } => {
-            if inputs.is_empty() || init_values.is_empty() {
-                bail!("stablehlo.reduce_window: missing input or init_value operand");
+            if inputs.len() != 1 || init_values.len() != 1 {
+                bail!("stablehlo.reduce_window: requires exactly 1 input and 1 init_value");
             }
             let in_dims = module.values[inputs[0]]
                 .ty
@@ -1162,6 +1186,9 @@ fn emit_rust_hlo_op(
             let pad_low: Vec<isize> = (0..rank)
                 .map(|d| padding.get(2 * d).copied().unwrap_or(0) as isize)
                 .collect();
+            let pad_high: Vec<isize> = (0..rank)
+                .map(|d| padding.get(2 * d + 1).copied().unwrap_or(0) as isize)
+                .collect();
 
             let is_nchw_pool2d = rank == 4
                 && win_dims[0] == 1
@@ -1170,6 +1197,10 @@ fn emit_rust_hlo_op(
                 && strides[1] == 1
                 && pad_low[0] == 0
                 && pad_low[1] == 0
+                && pad_high[0] == 0
+                && pad_high[1] == 0
+                && out_dims[0] == in_dims[0]
+                && out_dims[1] == in_dims[1]
                 && base_dils.iter().all(|&b| b == 1);
             if is_nchw_pool2d {
                 let (n, c, ih, iw) = (in_dims[0], in_dims[1], in_dims[2], in_dims[3]);
@@ -1178,7 +1209,9 @@ fn emit_rust_hlo_op(
                 let (sh, sw) = (strides[2], strides[3]);
                 let (dh, dw) = (win_dils[2], win_dils[3]);
                 let (ph, pw) = (pad_low[2], pad_low[3]);
-                let nc = n * c;
+                let nc = n
+                    .checked_mul(c)
+                    .ok_or_else(|| anyhow!("stablehlo.reduce_window: N*C extent overflow"))?;
                 let src = r_idx(
                     module,
                     plan,
@@ -1226,7 +1259,11 @@ fn emit_rust_hlo_op(
                 let in_strides = compute_strides(&in_dims);
                 let out_strides = compute_strides(&out_dims);
                 let win_strides_flat = compute_strides(&win_dims);
-                let win_total: usize = win_dims.iter().product::<usize>().max(1);
+                let win_total: usize = win_dims
+                    .iter()
+                    .try_fold(1usize, |acc, &w| acc.checked_mul(w))
+                    .ok_or_else(|| anyhow!("stablehlo.reduce_window: window size overflow"))?
+                    .max(1);
                 let src = r_idx(module, plan, inputs[0], "in_idx", names, counter);
                 let dst = r_idx(module, plan, res_val, "o", names, counter);
                 let step_in = step_for(&src);
@@ -2541,4 +2578,46 @@ fn emit_rust_hlo_op(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::codegen::{CodegenTarget, SimdIsa, TargetConfig, generate_code_with_config};
+    use crate::ir::parse_mlir;
+
+    #[test]
+    fn test_simd_matmul_arena_emits_cast_const() {
+        let mlir = r#"
+module @simd_matmul_arena {
+  func.func @forward(
+    %a: tensor<13x17xf32>,
+    %b: tensor<17x19xf32>,
+    %bias: tensor<13x19xf32>
+  ) -> tensor<13x19xf32> {
+    %a1 = stablehlo.add %a, %a : tensor<13x17xf32>
+    %b1 = stablehlo.add %b, %b : tensor<17x19xf32>
+    %mm = stablehlo.dot_general %a1, %b1, contracting_dims = [1] x [0]
+      : (tensor<13x17xf32>, tensor<17x19xf32>) -> tensor<13x19xf32>
+    %out = stablehlo.add %mm, %bias : tensor<13x19xf32>
+    func.return %out : tensor<13x19xf32>
+  }
+}
+"#;
+        let module = parse_mlir(mlir).expect("parse simd_matmul_arena");
+        for cfg in [
+            TargetConfig::cpu_tiled(8).with_simd_isa(SimdIsa::Avx2),
+            TargetConfig::default().with_simd_isa(SimdIsa::Avx2),
+        ] {
+            let rust_code = generate_code_with_config(&module, CodegenTarget::Rust, &cfg)
+                .expect("rust codegen");
+            assert!(
+                rust_code.contains(".cast_const()"),
+                "expected .cast_const() in emitted Rust SIMD matmul code:\n{rust_code}"
+            );
+            assert!(
+                !rust_code.contains("as *const f32"),
+                "unexpected legacy `as *const f32` cast in emitted Rust code:\n{rust_code}"
+            );
+        }
+    }
 }

@@ -22,6 +22,12 @@ pub const ALIGNMENT_BYTE: u8 = 0xCB;
 /// Maximum nesting depth allowed when decoding recursive types or attributes.
 pub const MAX_TYPE_ATTR_DEPTH: usize = 64;
 
+/// Maximum cumulative expanded attribute and type nodes decoded by a single bytecode reader.
+pub const MAX_EXPANDED_ATTR_TYPE_NODES: usize = 1_048_576;
+
+/// Maximum cumulative estimated heap bytes for expanded attributes and types in a single reader.
+pub const MAX_EXPANDED_ATTR_TYPE_BYTES: usize = 128 * 1024 * 1024;
+
 /// Maximum initial `Vec::with_capacity` pre-allocation for untrusted bytecode counts.
 pub(crate) const MAX_PREALLOC_CAPACITY: usize = 1024;
 

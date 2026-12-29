@@ -4,6 +4,7 @@
 use crate::tensor_store::resolve_relative_file_in_dir;
 use crate::{DType, Dim, TensorBacking, TensorEntry, TensorStore, TensorType};
 use anyhow::{Context, Result, anyhow, bail};
+use std::io::Write;
 use std::path::Path;
 
 /// Maximum nested protobuf message depth allowed to prevent stack overflow on crafted inputs.
@@ -276,9 +277,182 @@ pub(crate) struct OnnxValueInfoProto {
     pub(crate) dims: Option<Vec<OnnxDim>>,
 }
 
+/// Raw payload backing for `TensorProto.raw_data` (field 9).
+///
+/// Supports both owned decoded bytes and zero-copy / streaming export payloads borrowed directly
+/// from `TensorStore`.
+#[derive(Debug, Clone)]
+pub(crate) enum OnnxRawData<'a> {
+    Owned(Vec<u8>),
+    BorrowedBytes(&'a [u8]),
+    BorrowedF32 {
+        vals: &'a [f32],
+        dtype: DType,
+    },
+    SplatF32 {
+        val: f32,
+        num_elems: usize,
+        dtype: DType,
+    },
+}
+
+impl Default for OnnxRawData<'_> {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl From<Vec<u8>> for OnnxRawData<'_> {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Owned(bytes)
+    }
+}
+
+impl<'a> OnnxRawData<'a> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.len(),
+            Self::BorrowedBytes(bytes) => bytes.len(),
+            Self::BorrowedF32 { vals, dtype } => vals.len().saturating_mul(dtype_byte_width(dtype)),
+            Self::SplatF32 {
+                num_elems, dtype, ..
+            } => num_elems.saturating_mul(dtype_byte_width(dtype)),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Owned(bytes) => Some(bytes.as_slice()),
+            Self::BorrowedBytes(bytes) => Some(bytes),
+            Self::BorrowedF32 { .. } | Self::SplatF32 { .. } => None,
+        }
+    }
+
+    fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        match self {
+            Self::Owned(bytes) => writer.write_all(bytes),
+            Self::BorrowedBytes(bytes) => writer.write_all(bytes),
+            Self::BorrowedF32 { vals, dtype } => write_f32_slice_le(vals, dtype, writer),
+            Self::SplatF32 {
+                val,
+                num_elems,
+                dtype,
+            } => write_splat_f32_le(*val, *num_elems, dtype, writer),
+        }
+    }
+}
+
+fn write_f32_slice_le<W: Write>(
+    vals: &[f32],
+    dtype: &DType,
+    writer: &mut W,
+) -> std::io::Result<()> {
+    const CHUNK_ELEMS: usize = 4096;
+    match dtype {
+        DType::F32 => {
+            let mut buf = [0u8; CHUNK_ELEMS * 4];
+            for chunk in vals.chunks(CHUNK_ELEMS) {
+                for (dst, &v) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                    *dst = v.to_le_bytes();
+                }
+                writer.write_all(&buf[..chunk.len() * 4])?;
+            }
+            Ok(())
+        }
+        DType::F64 => {
+            let mut buf = [0u8; CHUNK_ELEMS * 8];
+            for chunk in vals.chunks(CHUNK_ELEMS) {
+                for (dst, &v) in buf.as_chunks_mut::<8>().0.iter_mut().zip(chunk) {
+                    *dst = f64::from(v).to_le_bytes();
+                }
+                writer.write_all(&buf[..chunk.len() * 8])?;
+            }
+            Ok(())
+        }
+        DType::F16 => {
+            let mut buf = [0u8; CHUNK_ELEMS * 2];
+            for chunk in vals.chunks(CHUNK_ELEMS) {
+                for (dst, &v) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                    *dst = crate::f32_to_f16_bits(v).to_le_bytes();
+                }
+                writer.write_all(&buf[..chunk.len() * 2])?;
+            }
+            Ok(())
+        }
+        DType::BF16 => {
+            let mut buf = [0u8; CHUNK_ELEMS * 2];
+            for chunk in vals.chunks(CHUNK_ELEMS) {
+                for (dst, &v) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                    *dst = crate::f32_to_bf16_bits(v).to_le_bytes();
+                }
+                writer.write_all(&buf[..chunk.len() * 2])?;
+            }
+            Ok(())
+        }
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Unsupported F32 raw_data target dtype `{other}`"),
+        )),
+    }
+}
+
+fn write_splat_f32_le<W: Write>(
+    val: f32,
+    num_elems: usize,
+    dtype: &DType,
+    writer: &mut W,
+) -> std::io::Result<()> {
+    if num_elems == 0 {
+        return Ok(());
+    }
+    let mut elem_buf = [0u8; 8];
+    let elem_len = match dtype {
+        DType::F32 => {
+            elem_buf[..4].copy_from_slice(&val.to_le_bytes());
+            4
+        }
+        DType::F64 => {
+            elem_buf[..8].copy_from_slice(&f64::from(val).to_le_bytes());
+            8
+        }
+        DType::F16 => {
+            elem_buf[..2].copy_from_slice(&crate::f32_to_f16_bits(val).to_le_bytes());
+            2
+        }
+        DType::BF16 => {
+            elem_buf[..2].copy_from_slice(&crate::f32_to_bf16_bits(val).to_le_bytes());
+            2
+        }
+        other => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Unsupported splat F32 raw_data target dtype `{other}`"),
+            ));
+        }
+    };
+    const CHUNK_BYTES: usize = 16 * 1024;
+    let elems_per_chunk = CHUNK_BYTES / elem_len;
+    let mut chunk = [0u8; CHUNK_BYTES];
+    let elem = &elem_buf[..elem_len];
+    for dst in chunk[..elems_per_chunk * elem_len].chunks_exact_mut(elem_len) {
+        dst.copy_from_slice(elem);
+    }
+    let mut remaining = num_elems;
+    while remaining > 0 {
+        let count = remaining.min(elems_per_chunk);
+        writer.write_all(&chunk[..count * elem_len])?;
+        remaining -= count;
+    }
+    Ok(())
+}
+
 /// Decoded ONNX `TensorProto`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct OnnxTensorProto {
+pub(crate) struct OnnxTensorProto<'a> {
     pub(crate) dims: Vec<i64>,
     pub(crate) data_type: i32,
     pub(crate) float_data: Vec<f32>,
@@ -286,7 +460,7 @@ pub(crate) struct OnnxTensorProto {
     pub(crate) int64_data: Vec<i64>,
     pub(crate) double_data: Vec<f64>,
     pub(crate) uint64_data: Vec<u64>,
-    pub(crate) raw_data: Vec<u8>,
+    pub(crate) raw_data: OnnxRawData<'a>,
     pub(crate) name: String,
     pub(crate) external_data: Vec<(String, String)>,
     pub(crate) data_location: i32,
@@ -295,37 +469,37 @@ pub(crate) struct OnnxTensorProto {
 
 /// Decoded ONNX `AttributeProto`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct OnnxAttributeProto {
+pub(crate) struct OnnxAttributeProto<'a> {
     pub(crate) name: String,
     pub(crate) attr_type: i32,
     pub(crate) f: Option<f32>,
     pub(crate) i: Option<i64>,
     pub(crate) s: Option<Vec<u8>>,
-    pub(crate) t: Option<OnnxTensorProto>,
-    pub(crate) g: Option<Box<OnnxGraphProto>>,
+    pub(crate) t: Option<OnnxTensorProto<'a>>,
+    pub(crate) g: Option<Box<OnnxGraphProto<'a>>>,
     pub(crate) floats: Vec<f32>,
     pub(crate) ints: Vec<i64>,
     pub(crate) strings: Vec<Vec<u8>>,
-    pub(crate) graphs: Vec<OnnxGraphProto>,
+    pub(crate) graphs: Vec<OnnxGraphProto<'a>>,
 }
 
 /// Decoded ONNX `NodeProto`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct OnnxNodeProto {
+pub(crate) struct OnnxNodeProto<'a> {
     pub(crate) input: Vec<String>,
     pub(crate) output: Vec<String>,
     pub(crate) name: String,
     pub(crate) op_type: String,
     pub(crate) domain: String,
-    pub(crate) attribute: Vec<OnnxAttributeProto>,
+    pub(crate) attribute: Vec<OnnxAttributeProto<'a>>,
 }
 
 /// Decoded ONNX `GraphProto`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct OnnxGraphProto {
-    pub(crate) node: Vec<OnnxNodeProto>,
+pub(crate) struct OnnxGraphProto<'a> {
+    pub(crate) node: Vec<OnnxNodeProto<'a>>,
     pub(crate) name: String,
-    pub(crate) initializer: Vec<OnnxTensorProto>,
+    pub(crate) initializer: Vec<OnnxTensorProto<'a>>,
     pub(crate) input: Vec<OnnxValueInfoProto>,
     pub(crate) output: Vec<OnnxValueInfoProto>,
     pub(crate) value_info: Vec<OnnxValueInfoProto>,
@@ -333,24 +507,24 @@ pub(crate) struct OnnxGraphProto {
 
 /// Decoded ONNX `ModelProto`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct OnnxModelProto {
+pub(crate) struct OnnxModelProto<'a> {
     pub(crate) ir_version: i64,
     pub(crate) producer_name: String,
     pub(crate) domain: String,
     pub(crate) model_version: i64,
-    pub(crate) graph: Option<OnnxGraphProto>,
+    pub(crate) graph: Option<OnnxGraphProto<'a>>,
     pub(crate) opset_import: Vec<OnnxOpsetIdProto>,
 }
 
 /// Decodes a binary ONNX `ModelProto` from raw protobuf bytes.
-pub(crate) fn decode_model_proto(bytes: &[u8]) -> Result<OnnxModelProto> {
+pub(crate) fn decode_model_proto(bytes: &[u8]) -> Result<OnnxModelProto<'static>> {
     if bytes.is_empty() {
         bail!("Empty ONNX protobuf payload");
     }
     decode_model_proto_depth(bytes, 0)
 }
 
-fn decode_model_proto_depth(bytes: &[u8], depth: usize) -> Result<OnnxModelProto> {
+fn decode_model_proto_depth(bytes: &[u8], depth: usize) -> Result<OnnxModelProto<'static>> {
     check_depth(depth)?;
     let mut r = WireReader::new(bytes);
     let mut model = OnnxModelProto::default();
@@ -414,7 +588,7 @@ fn decode_opset_id(bytes: &[u8], depth: usize) -> Result<OnnxOpsetIdProto> {
     Ok(opset)
 }
 
-fn decode_graph_proto(bytes: &[u8], depth: usize) -> Result<OnnxGraphProto> {
+fn decode_graph_proto(bytes: &[u8], depth: usize) -> Result<OnnxGraphProto<'static>> {
     check_depth(depth)?;
     let mut r = WireReader::new(bytes);
     let mut graph = OnnxGraphProto::default();
@@ -476,7 +650,7 @@ fn decode_graph_proto(bytes: &[u8], depth: usize) -> Result<OnnxGraphProto> {
     Ok(graph)
 }
 
-fn decode_node_proto(bytes: &[u8], depth: usize) -> Result<OnnxNodeProto> {
+fn decode_node_proto(bytes: &[u8], depth: usize) -> Result<OnnxNodeProto<'static>> {
     check_depth(depth)?;
     let mut r = WireReader::new(bytes);
     let mut node = OnnxNodeProto::default();
@@ -518,7 +692,7 @@ fn decode_node_proto(bytes: &[u8], depth: usize) -> Result<OnnxNodeProto> {
     Ok(node)
 }
 
-fn decode_attribute_proto(bytes: &[u8], depth: usize) -> Result<OnnxAttributeProto> {
+fn decode_attribute_proto(bytes: &[u8], depth: usize) -> Result<OnnxAttributeProto<'static>> {
     check_depth(depth)?;
     let mut r = WireReader::new(bytes);
     let mut attr = OnnxAttributeProto::default();
@@ -606,7 +780,7 @@ fn decode_attribute_proto(bytes: &[u8], depth: usize) -> Result<OnnxAttributePro
     Ok(attr)
 }
 
-fn decode_tensor_proto(bytes: &[u8], depth: usize) -> Result<OnnxTensorProto> {
+fn decode_tensor_proto(bytes: &[u8], depth: usize) -> Result<OnnxTensorProto<'static>> {
     check_depth(depth)?;
     let mut r = WireReader::new(bytes);
     let mut tensor = OnnxTensorProto::default();
@@ -684,7 +858,7 @@ fn decode_tensor_proto(bytes: &[u8], depth: usize) -> Result<OnnxTensorProto> {
             }
             9 => {
                 expect_wire(wire, WireType::LengthDelimited, "TensorProto.raw_data")?;
-                tensor.raw_data = r.read_bytes()?.to_vec();
+                tensor.raw_data = OnnxRawData::Owned(r.read_bytes()?.to_vec());
             }
             10 => match wire {
                 WireType::Fixed64 => {
@@ -893,7 +1067,7 @@ pub(crate) fn onnx_dtype_to_ir(code: i32) -> Result<DType> {
         16 => Ok(DType::BF16),
         17 => Ok(DType::F8E4M3FN),
         19 => Ok(DType::F8E5M2),
-        21 => Ok(DType::U8),
+        21 => Ok(DType::U4),
         22 => Ok(DType::I4),
         other => bail!("Unsupported ONNX TensorProto.DataType code {other}"),
     }
@@ -901,7 +1075,13 @@ pub(crate) fn onnx_dtype_to_ir(code: i32) -> Result<DType> {
 
 pub(crate) fn dtype_byte_width(dtype: &DType) -> usize {
     match dtype {
-        DType::I1 | DType::I4 | DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 1,
+        DType::I1
+        | DType::I4
+        | DType::U4
+        | DType::I8
+        | DType::U8
+        | DType::F8E4M3FN
+        | DType::F8E5M2 => 1,
         DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
         DType::I32 | DType::U32 | DType::F32 => 4,
         DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
@@ -990,21 +1170,26 @@ pub(crate) fn decode_tensor_entry_with_base_dir(
     let (backing, const_ints) = match tensor.data_location {
         0 => {
             if !tensor.raw_data.is_empty() {
-                if tensor.raw_data.len() != expected_bytes {
+                let raw = tensor.raw_data.as_bytes().ok_or_else(|| {
+                    anyhow!(
+                        "ONNX tensor `{label}` uses non-materialized streaming raw_data during \
+                         decode"
+                    )
+                })?;
+                if raw.len() != expected_bytes {
                     bail!(
                         "ONNX tensor `{label}` raw_data byte length ({}) does not match shape \
                          {:?} and dtype {} (expected {expected_bytes} bytes)",
-                        tensor.raw_data.len(),
+                        raw.len(),
                         tensor.dims,
                         dtype
                     );
                 }
                 if is_4bit {
-                    let unpacked =
-                        unpack_4bit_nibbles(&tensor.raw_data, num_elems, tensor.data_type == 22);
+                    let unpacked = unpack_4bit_nibbles(raw, num_elems, tensor.data_type == 22);
                     (TensorBacking::InMemory(unpacked), None)
                 } else {
-                    decode_from_raw_bytes(&tensor.raw_data, &dtype, num_elems)
+                    decode_from_raw_bytes(raw, &dtype, num_elems)
                 }
             } else {
                 decode_from_typed_fields(tensor, &dtype, num_elems, label)?
@@ -1212,6 +1397,19 @@ pub(crate) fn unpack_4bit_nibbles(raw: &[u8], num_elems: usize, signed: bool) ->
     out
 }
 
+/// Packs 1-byte-per-element 4-bit values (two's-complement `i8` bytes for `INT4` or `0..=15`
+/// `u8` bytes for `UINT4`) into ONNX opset-21 low-nibble-first packed bytes of length
+/// `unpacked.len().div_ceil(2)`.
+pub(crate) fn pack_4bit_nibbles(unpacked: &[u8]) -> Vec<u8> {
+    let mut packed = Vec::with_capacity(unpacked.len().div_ceil(2));
+    for chunk in unpacked.chunks(2) {
+        let lo = chunk[0] & 0x0f;
+        let hi = chunk.get(1).copied().unwrap_or(0) & 0x0f;
+        packed.push(lo | (hi << 4));
+    }
+    packed
+}
+
 fn decode_from_raw_bytes(
     raw: &[u8],
     dtype: &DType,
@@ -1356,7 +1554,7 @@ fn decode_from_typed_fields(
             }
             Ok((TensorBacking::InMemory(raw), None))
         }
-        DType::I4 => {
+        DType::I4 | DType::U4 => {
             let signed = tensor.data_type == 22;
             let packed_len = num_elems.div_ceil(2);
             if tensor.int32_data.len() == num_elems {
@@ -1423,300 +1621,650 @@ pub(crate) fn ir_dtype_to_onnx(dtype: &DType) -> Result<i32> {
         DType::BF16 => Ok(16),
         DType::F8E4M3FN => Ok(17),
         DType::F8E5M2 => Ok(19),
+        DType::U4 => Ok(21),
+        DType::I4 => Ok(22),
         other => bail!("Unsupported dtype `{other}` for binary ONNX protobuf export"),
     }
 }
 
-/// Pure-Rust protobuf v3 wire writer.
-#[derive(Default)]
-struct WireWriter {
-    buf: Vec<u8>,
+#[inline]
+fn varint_len(val: u64) -> usize {
+    if val == 0 {
+        1
+    } else {
+        ((64 - val.leading_zeros()) as usize).div_ceil(7)
+    }
 }
 
-impl WireWriter {
-    fn new() -> Self {
-        Self { buf: Vec::new() }
+#[inline]
+fn tag_len(field: u32, wire: WireType) -> usize {
+    varint_len((u64::from(field) << 3) | (wire as u64))
+}
+
+#[inline]
+fn i64_field_len(field: u32, val: i64) -> usize {
+    tag_len(field, WireType::Varint) + varint_len(val as u64)
+}
+
+#[inline]
+fn i32_field_len(field: u32, val: i32) -> usize {
+    tag_len(field, WireType::Varint) + varint_len(i64::from(val) as u64)
+}
+
+#[inline]
+fn f32_field_len(field: u32) -> usize {
+    tag_len(field, WireType::Fixed32) + 4
+}
+
+#[inline]
+fn bytes_field_len(field: u32, payload_len: usize) -> usize {
+    tag_len(field, WireType::LengthDelimited)
+        .saturating_add(varint_len(payload_len as u64))
+        .saturating_add(payload_len)
+}
+
+#[inline]
+fn string_field_len(field: u32, s: &str) -> usize {
+    bytes_field_len(field, s.len())
+}
+
+fn packed_i64_payload_len(vals: &[i64]) -> usize {
+    vals.iter()
+        .fold(0usize, |acc, &v| acc.saturating_add(varint_len(v as u64)))
+}
+
+fn packed_i64_field_len(field: u32, vals: &[i64]) -> usize {
+    if vals.is_empty() {
+        0
+    } else {
+        bytes_field_len(field, packed_i64_payload_len(vals))
+    }
+}
+
+fn packed_i32_payload_len(vals: &[i32]) -> usize {
+    vals.iter().fold(0usize, |acc, &v| {
+        acc.saturating_add(varint_len(i64::from(v) as u64))
+    })
+}
+
+fn packed_i32_field_len(field: u32, vals: &[i32]) -> usize {
+    if vals.is_empty() {
+        0
+    } else {
+        bytes_field_len(field, packed_i32_payload_len(vals))
+    }
+}
+
+fn packed_u64_payload_len(vals: &[u64]) -> usize {
+    vals.iter()
+        .fold(0usize, |acc, &v| acc.saturating_add(varint_len(v)))
+}
+
+fn packed_u64_field_len(field: u32, vals: &[u64]) -> usize {
+    if vals.is_empty() {
+        0
+    } else {
+        bytes_field_len(field, packed_u64_payload_len(vals))
+    }
+}
+
+fn packed_f32_field_len(field: u32, vals: &[f32]) -> usize {
+    if vals.is_empty() {
+        0
+    } else {
+        bytes_field_len(field, vals.len().saturating_mul(4))
+    }
+}
+
+fn packed_f64_field_len(field: u32, vals: &[f64]) -> usize {
+    if vals.is_empty() {
+        0
+    } else {
+        bytes_field_len(field, vals.len().saturating_mul(8))
+    }
+}
+
+/// Computes the exact encoded protobuf v3 byte length of an [`OnnxModelProto`].
+pub(crate) fn encoded_model_proto_len(model: &OnnxModelProto<'_>) -> usize {
+    let mut len = 0usize;
+    if model.ir_version != 0 {
+        len = len.saturating_add(i64_field_len(1, model.ir_version));
+    }
+    if !model.producer_name.is_empty() {
+        len = len.saturating_add(string_field_len(2, &model.producer_name));
+    }
+    if !model.domain.is_empty() {
+        len = len.saturating_add(string_field_len(4, &model.domain));
+    }
+    if model.model_version != 0 {
+        len = len.saturating_add(i64_field_len(5, model.model_version));
+    }
+    if let Some(graph) = &model.graph {
+        len = len.saturating_add(bytes_field_len(7, encoded_graph_proto_len(graph)));
+    }
+    for opset in &model.opset_import {
+        len = len.saturating_add(bytes_field_len(8, encoded_opset_id_len(opset)));
+    }
+    len
+}
+
+fn encoded_opset_id_len(opset: &OnnxOpsetIdProto) -> usize {
+    let mut len = 0usize;
+    if !opset.domain.is_empty() {
+        len = len.saturating_add(string_field_len(1, &opset.domain));
+    }
+    if opset.version != 0 {
+        len = len.saturating_add(i64_field_len(2, opset.version));
+    }
+    len
+}
+
+fn encoded_graph_proto_len(graph: &OnnxGraphProto<'_>) -> usize {
+    let mut len = 0usize;
+    for node in &graph.node {
+        len = len.saturating_add(bytes_field_len(1, encoded_node_proto_len(node)));
+    }
+    if !graph.name.is_empty() {
+        len = len.saturating_add(string_field_len(2, &graph.name));
+    }
+    for init in &graph.initializer {
+        len = len.saturating_add(bytes_field_len(5, encoded_tensor_proto_len(init)));
+    }
+    for inp in &graph.input {
+        len = len.saturating_add(bytes_field_len(11, encoded_value_info_len(inp)));
+    }
+    for out in &graph.output {
+        len = len.saturating_add(bytes_field_len(12, encoded_value_info_len(out)));
+    }
+    for vi in &graph.value_info {
+        len = len.saturating_add(bytes_field_len(13, encoded_value_info_len(vi)));
+    }
+    len
+}
+
+fn encoded_node_proto_len(node: &OnnxNodeProto<'_>) -> usize {
+    let mut len = 0usize;
+    for inp in &node.input {
+        len = len.saturating_add(string_field_len(1, inp));
+    }
+    for out in &node.output {
+        len = len.saturating_add(string_field_len(2, out));
+    }
+    if !node.name.is_empty() {
+        len = len.saturating_add(string_field_len(3, &node.name));
+    }
+    if !node.op_type.is_empty() {
+        len = len.saturating_add(string_field_len(4, &node.op_type));
+    }
+    for attr in &node.attribute {
+        len = len.saturating_add(bytes_field_len(5, encoded_attribute_proto_len(attr)));
+    }
+    if !node.domain.is_empty() {
+        len = len.saturating_add(string_field_len(7, &node.domain));
+    }
+    len
+}
+
+fn encoded_attribute_proto_len(attr: &OnnxAttributeProto<'_>) -> usize {
+    let mut len = 0usize;
+    if !attr.name.is_empty() {
+        len = len.saturating_add(string_field_len(1, &attr.name));
+    }
+    if attr.f.is_some() {
+        len = len.saturating_add(f32_field_len(2));
+    }
+    if let Some(i) = attr.i {
+        len = len.saturating_add(i64_field_len(3, i));
+    }
+    if let Some(s) = &attr.s {
+        len = len.saturating_add(bytes_field_len(4, s.len()));
+    }
+    if let Some(t) = &attr.t {
+        len = len.saturating_add(bytes_field_len(5, encoded_tensor_proto_len(t)));
+    }
+    if let Some(g) = &attr.g {
+        len = len.saturating_add(bytes_field_len(6, encoded_graph_proto_len(g)));
+    }
+    len = len.saturating_add(packed_f32_field_len(7, &attr.floats));
+    len = len.saturating_add(packed_i64_field_len(8, &attr.ints));
+    for s in &attr.strings {
+        len = len.saturating_add(bytes_field_len(9, s.len()));
+    }
+    for g in &attr.graphs {
+        len = len.saturating_add(bytes_field_len(10, encoded_graph_proto_len(g)));
+    }
+    if attr.attr_type != 0 {
+        len = len.saturating_add(i32_field_len(20, attr.attr_type));
+    }
+    len
+}
+
+fn encoded_string_string_entry_len(key: &str, value: &str) -> usize {
+    let mut len = 0usize;
+    if !key.is_empty() {
+        len = len.saturating_add(string_field_len(1, key));
+    }
+    if !value.is_empty() {
+        len = len.saturating_add(string_field_len(2, value));
+    }
+    len
+}
+
+fn encoded_tensor_proto_len(tensor: &OnnxTensorProto<'_>) -> usize {
+    let mut len = 0usize;
+    len = len.saturating_add(packed_i64_field_len(1, &tensor.dims));
+    if tensor.data_type != 0 {
+        len = len.saturating_add(i32_field_len(2, tensor.data_type));
+    }
+    len = len.saturating_add(packed_f32_field_len(4, &tensor.float_data));
+    len = len.saturating_add(packed_i32_field_len(5, &tensor.int32_data));
+    len = len.saturating_add(packed_i64_field_len(7, &tensor.int64_data));
+    if !tensor.name.is_empty() {
+        len = len.saturating_add(string_field_len(8, &tensor.name));
+    }
+    let raw_len = tensor.raw_data.len();
+    if raw_len != 0 {
+        len = len.saturating_add(bytes_field_len(9, raw_len));
+    }
+    len = len.saturating_add(packed_f64_field_len(10, &tensor.double_data));
+    len = len.saturating_add(packed_u64_field_len(11, &tensor.uint64_data));
+    for (key, value) in &tensor.external_data {
+        let entry_len = encoded_string_string_entry_len(key, value);
+        len = len.saturating_add(bytes_field_len(13, entry_len));
+    }
+    if tensor.data_location != 0 {
+        len = len.saturating_add(i32_field_len(14, tensor.data_location));
+    }
+    len
+}
+
+fn encoded_dim_len(d: &OnnxDim) -> usize {
+    match d {
+        OnnxDim::Value(v) => i64_field_len(1, *v),
+        OnnxDim::Param(p) => string_field_len(2, p),
+        OnnxDim::Unknown => 0,
+    }
+}
+
+fn encoded_shape_len(dims: &[OnnxDim]) -> usize {
+    dims.iter().fold(0usize, |acc, d| {
+        acc.saturating_add(bytes_field_len(1, encoded_dim_len(d)))
+    })
+}
+
+fn encoded_tensor_type_len(elem_type: i32, dims: Option<&[OnnxDim]>) -> usize {
+    let mut len = 0usize;
+    if elem_type != 0 {
+        len = len.saturating_add(i32_field_len(1, elem_type));
+    }
+    if let Some(dims) = dims {
+        len = len.saturating_add(bytes_field_len(2, encoded_shape_len(dims)));
+    }
+    len
+}
+
+fn encoded_type_proto_len(elem_type: i32, dims: Option<&[OnnxDim]>) -> usize {
+    bytes_field_len(1, encoded_tensor_type_len(elem_type, dims))
+}
+
+fn encoded_value_info_len(vi: &OnnxValueInfoProto) -> usize {
+    let mut len = 0usize;
+    if !vi.name.is_empty() {
+        len = len.saturating_add(string_field_len(1, &vi.name));
+    }
+    if vi.elem_type != 0 || vi.dims.is_some() {
+        let type_len = encoded_type_proto_len(vi.elem_type, vi.dims.as_deref());
+        len = len.saturating_add(bytes_field_len(2, type_len));
+    }
+    len
+}
+
+/// Pure-Rust protobuf v3 wire writer streaming directly into any [`std::io::Write`] sink.
+struct WireWriter<W> {
+    writer: W,
+}
+
+impl<W: Write> WireWriter<W> {
+    fn new(writer: W) -> Self {
+        Self { writer }
     }
 
-    fn into_bytes(self) -> Vec<u8> {
-        self.buf
-    }
-
-    fn write_varint(&mut self, mut val: u64) {
+    #[inline]
+    fn write_varint(&mut self, mut val: u64) -> std::io::Result<()> {
+        let mut buf = [0u8; 10];
+        let mut idx = 0usize;
         loop {
             let mut b = (val & 0x7f) as u8;
             val >>= 7;
             if val != 0 {
                 b |= 0x80;
             }
-            self.buf.push(b);
+            buf[idx] = b;
+            idx += 1;
             if val == 0 {
                 break;
             }
         }
+        self.writer.write_all(&buf[..idx])
     }
 
-    fn write_tag(&mut self, field: u32, wire: WireType) {
-        self.write_varint((u64::from(field) << 3) | (wire as u64));
+    #[inline]
+    fn write_tag(&mut self, field: u32, wire: WireType) -> std::io::Result<()> {
+        self.write_varint((u64::from(field) << 3) | (wire as u64))
     }
 
-    fn write_i64(&mut self, field: u32, val: i64) {
-        self.write_tag(field, WireType::Varint);
-        self.write_varint(val as u64);
+    #[inline]
+    fn write_length_prefix(&mut self, field: u32, len: usize) -> std::io::Result<()> {
+        self.write_tag(field, WireType::LengthDelimited)?;
+        self.write_varint(len as u64)
     }
 
-    fn write_i32(&mut self, field: u32, val: i32) {
-        self.write_tag(field, WireType::Varint);
-        self.write_varint(i64::from(val) as u64);
+    fn write_i64(&mut self, field: u32, val: i64) -> std::io::Result<()> {
+        self.write_tag(field, WireType::Varint)?;
+        self.write_varint(val as u64)
     }
 
-    fn write_f32(&mut self, field: u32, val: f32) {
-        self.write_tag(field, WireType::Fixed32);
-        self.buf.extend_from_slice(&val.to_le_bytes());
+    fn write_i32(&mut self, field: u32, val: i32) -> std::io::Result<()> {
+        self.write_tag(field, WireType::Varint)?;
+        self.write_varint(i64::from(val) as u64)
     }
 
-    fn write_bytes(&mut self, field: u32, data: &[u8]) {
-        self.write_tag(field, WireType::LengthDelimited);
-        self.write_varint(data.len() as u64);
-        self.buf.extend_from_slice(data);
+    fn write_f32(&mut self, field: u32, val: f32) -> std::io::Result<()> {
+        self.write_tag(field, WireType::Fixed32)?;
+        self.writer.write_all(&val.to_le_bytes())
     }
 
-    fn write_string(&mut self, field: u32, s: &str) {
-        self.write_bytes(field, s.as_bytes());
+    fn write_bytes(&mut self, field: u32, data: &[u8]) -> std::io::Result<()> {
+        self.write_length_prefix(field, data.len())?;
+        self.writer.write_all(data)
     }
 
-    pub(crate) fn write_packed_i64(&mut self, field: u32, vals: &[i64]) {
+    fn write_string(&mut self, field: u32, s: &str) -> std::io::Result<()> {
+        self.write_bytes(field, s.as_bytes())
+    }
+
+    fn write_packed_i64(&mut self, field: u32, vals: &[i64]) -> std::io::Result<()> {
         if vals.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut packed = WireWriter::new();
+        self.write_length_prefix(field, packed_i64_payload_len(vals))?;
         for &v in vals {
-            packed.write_varint(v as u64);
+            self.write_varint(v as u64)?;
         }
-        self.write_bytes(field, &packed.into_bytes());
+        Ok(())
     }
 
-    pub(crate) fn write_packed_i32(&mut self, field: u32, vals: &[i32]) {
+    fn write_packed_i32(&mut self, field: u32, vals: &[i32]) -> std::io::Result<()> {
         if vals.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut packed = WireWriter::new();
+        self.write_length_prefix(field, packed_i32_payload_len(vals))?;
         for &v in vals {
-            packed.write_varint(i64::from(v) as u64);
+            self.write_varint(i64::from(v) as u64)?;
         }
-        self.write_bytes(field, &packed.into_bytes());
+        Ok(())
     }
 
-    pub(crate) fn write_packed_u64(&mut self, field: u32, vals: &[u64]) {
+    fn write_packed_u64(&mut self, field: u32, vals: &[u64]) -> std::io::Result<()> {
         if vals.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut packed = WireWriter::new();
+        self.write_length_prefix(field, packed_u64_payload_len(vals))?;
         for &v in vals {
-            packed.write_varint(v);
+            self.write_varint(v)?;
         }
-        self.write_bytes(field, &packed.into_bytes());
+        Ok(())
     }
 
-    pub(crate) fn write_packed_f32(&mut self, field: u32, vals: &[f32]) {
+    fn write_packed_f32(&mut self, field: u32, vals: &[f32]) -> std::io::Result<()> {
         if vals.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut packed = Vec::with_capacity(vals.len() * 4);
+        self.write_length_prefix(field, vals.len().saturating_mul(4))?;
         for &v in vals {
-            packed.extend_from_slice(&v.to_le_bytes());
+            self.writer.write_all(&v.to_le_bytes())?;
         }
-        self.write_bytes(field, &packed);
+        Ok(())
     }
 
-    pub(crate) fn write_packed_f64(&mut self, field: u32, vals: &[f64]) {
+    fn write_packed_f64(&mut self, field: u32, vals: &[f64]) -> std::io::Result<()> {
         if vals.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut packed = Vec::with_capacity(vals.len() * 8);
+        self.write_length_prefix(field, vals.len().saturating_mul(8))?;
         for &v in vals {
-            packed.extend_from_slice(&v.to_le_bytes());
+            self.writer.write_all(&v.to_le_bytes())?;
         }
-        self.write_bytes(field, &packed);
+        Ok(())
+    }
+
+    fn write_raw_data(&mut self, field: u32, raw_data: &OnnxRawData<'_>) -> std::io::Result<()> {
+        let len = raw_data.len();
+        if len == 0 {
+            return Ok(());
+        }
+        self.write_length_prefix(field, len)?;
+        raw_data.write_to(&mut self.writer)
     }
 }
 
-/// Encodes an [`OnnxModelProto`] into standard binary ONNX protobuf v3 bytes.
-pub(crate) fn encode_model_proto(model: &OnnxModelProto) -> Vec<u8> {
-    let mut w = WireWriter::new();
+/// Streams an [`OnnxModelProto`] directly into a [`std::io::Write`] sink using two-pass sizing
+/// with zero intermediate message buffers.
+pub(crate) fn encode_model_proto_to_writer<W: Write>(
+    model: &OnnxModelProto<'_>,
+    writer: &mut W,
+) -> std::io::Result<()> {
+    let mut w = WireWriter::new(writer);
+    write_model_proto(model, &mut w)
+}
+
+/// Encodes an [`OnnxModelProto`] into standard binary ONNX protobuf v3 bytes using a single
+/// pre-sized buffer.
+#[cfg(test)]
+pub(crate) fn encode_model_proto(model: &OnnxModelProto<'_>) -> Vec<u8> {
+    let total_len = encoded_model_proto_len(model);
+    let mut buf = Vec::with_capacity(total_len);
+    let _ = encode_model_proto_to_writer(model, &mut buf);
+    debug_assert_eq!(buf.len(), total_len);
+    buf
+}
+
+fn write_model_proto<W: Write>(
+    model: &OnnxModelProto<'_>,
+    w: &mut WireWriter<W>,
+) -> std::io::Result<()> {
     if model.ir_version != 0 {
-        w.write_i64(1, model.ir_version);
+        w.write_i64(1, model.ir_version)?;
     }
     if !model.producer_name.is_empty() {
-        w.write_string(2, &model.producer_name);
+        w.write_string(2, &model.producer_name)?;
     }
     if !model.domain.is_empty() {
-        w.write_string(4, &model.domain);
+        w.write_string(4, &model.domain)?;
     }
     if model.model_version != 0 {
-        w.write_i64(5, model.model_version);
+        w.write_i64(5, model.model_version)?;
     }
     if let Some(graph) = &model.graph {
-        w.write_bytes(7, &encode_graph_proto(graph));
+        w.write_length_prefix(7, encoded_graph_proto_len(graph))?;
+        write_graph_proto(graph, w)?;
     }
     for opset in &model.opset_import {
-        w.write_bytes(8, &encode_opset_id(opset));
+        w.write_length_prefix(8, encoded_opset_id_len(opset))?;
+        write_opset_id(opset, w)?;
     }
-    w.into_bytes()
+    Ok(())
 }
 
-fn encode_opset_id(opset: &OnnxOpsetIdProto) -> Vec<u8> {
-    let mut w = WireWriter::new();
+fn write_opset_id<W: Write>(
+    opset: &OnnxOpsetIdProto,
+    w: &mut WireWriter<W>,
+) -> std::io::Result<()> {
     if !opset.domain.is_empty() {
-        w.write_string(1, &opset.domain);
+        w.write_string(1, &opset.domain)?;
     }
     if opset.version != 0 {
-        w.write_i64(2, opset.version);
+        w.write_i64(2, opset.version)?;
     }
-    w.into_bytes()
+    Ok(())
 }
 
-fn encode_graph_proto(graph: &OnnxGraphProto) -> Vec<u8> {
-    let mut w = WireWriter::new();
+fn write_graph_proto<W: Write>(
+    graph: &OnnxGraphProto<'_>,
+    w: &mut WireWriter<W>,
+) -> std::io::Result<()> {
     for node in &graph.node {
-        w.write_bytes(1, &encode_node_proto(node));
+        w.write_length_prefix(1, encoded_node_proto_len(node))?;
+        write_node_proto(node, w)?;
     }
     if !graph.name.is_empty() {
-        w.write_string(2, &graph.name);
+        w.write_string(2, &graph.name)?;
     }
     for init in &graph.initializer {
-        w.write_bytes(5, &encode_tensor_proto(init));
+        w.write_length_prefix(5, encoded_tensor_proto_len(init))?;
+        write_tensor_proto(init, w)?;
     }
     for inp in &graph.input {
-        w.write_bytes(11, &encode_value_info(inp));
+        w.write_length_prefix(11, encoded_value_info_len(inp))?;
+        write_value_info(inp, w)?;
     }
     for out in &graph.output {
-        w.write_bytes(12, &encode_value_info(out));
+        w.write_length_prefix(12, encoded_value_info_len(out))?;
+        write_value_info(out, w)?;
     }
     for vi in &graph.value_info {
-        w.write_bytes(13, &encode_value_info(vi));
+        w.write_length_prefix(13, encoded_value_info_len(vi))?;
+        write_value_info(vi, w)?;
     }
-    w.into_bytes()
+    Ok(())
 }
 
-fn encode_node_proto(node: &OnnxNodeProto) -> Vec<u8> {
-    let mut w = WireWriter::new();
+fn write_node_proto<W: Write>(
+    node: &OnnxNodeProto<'_>,
+    w: &mut WireWriter<W>,
+) -> std::io::Result<()> {
     for inp in &node.input {
-        w.write_string(1, inp);
+        w.write_string(1, inp)?;
     }
     for out in &node.output {
-        w.write_string(2, out);
+        w.write_string(2, out)?;
     }
     if !node.name.is_empty() {
-        w.write_string(3, &node.name);
+        w.write_string(3, &node.name)?;
     }
     if !node.op_type.is_empty() {
-        w.write_string(4, &node.op_type);
+        w.write_string(4, &node.op_type)?;
     }
     for attr in &node.attribute {
-        w.write_bytes(5, &encode_attribute_proto(attr));
+        w.write_length_prefix(5, encoded_attribute_proto_len(attr))?;
+        write_attribute_proto(attr, w)?;
     }
     if !node.domain.is_empty() {
-        w.write_string(7, &node.domain);
+        w.write_string(7, &node.domain)?;
     }
-    w.into_bytes()
+    Ok(())
 }
 
-fn encode_attribute_proto(attr: &OnnxAttributeProto) -> Vec<u8> {
-    let mut w = WireWriter::new();
+fn write_attribute_proto<W: Write>(
+    attr: &OnnxAttributeProto<'_>,
+    w: &mut WireWriter<W>,
+) -> std::io::Result<()> {
     if !attr.name.is_empty() {
-        w.write_string(1, &attr.name);
+        w.write_string(1, &attr.name)?;
     }
     if let Some(f) = attr.f {
-        w.write_f32(2, f);
+        w.write_f32(2, f)?;
     }
     if let Some(i) = attr.i {
-        w.write_i64(3, i);
+        w.write_i64(3, i)?;
     }
     if let Some(s) = &attr.s {
-        w.write_bytes(4, s);
+        w.write_bytes(4, s)?;
     }
     if let Some(t) = &attr.t {
-        w.write_bytes(5, &encode_tensor_proto(t));
+        w.write_length_prefix(5, encoded_tensor_proto_len(t))?;
+        write_tensor_proto(t, w)?;
     }
     if let Some(g) = &attr.g {
-        w.write_bytes(6, &encode_graph_proto(g));
+        w.write_length_prefix(6, encoded_graph_proto_len(g))?;
+        write_graph_proto(g, w)?;
     }
-    w.write_packed_f32(7, &attr.floats);
-    w.write_packed_i64(8, &attr.ints);
+    w.write_packed_f32(7, &attr.floats)?;
+    w.write_packed_i64(8, &attr.ints)?;
     for s in &attr.strings {
-        w.write_bytes(9, s);
+        w.write_bytes(9, s)?;
     }
     for g in &attr.graphs {
-        w.write_bytes(10, &encode_graph_proto(g));
+        w.write_length_prefix(10, encoded_graph_proto_len(g))?;
+        write_graph_proto(g, w)?;
     }
     if attr.attr_type != 0 {
-        w.write_i32(20, attr.attr_type);
+        w.write_i32(20, attr.attr_type)?;
     }
-    w.into_bytes()
+    Ok(())
 }
 
-fn encode_tensor_proto(tensor: &OnnxTensorProto) -> Vec<u8> {
-    let mut w = WireWriter::new();
-    w.write_packed_i64(1, &tensor.dims);
+fn write_tensor_proto<W: Write>(
+    tensor: &OnnxTensorProto<'_>,
+    w: &mut WireWriter<W>,
+) -> std::io::Result<()> {
+    w.write_packed_i64(1, &tensor.dims)?;
     if tensor.data_type != 0 {
-        w.write_i32(2, tensor.data_type);
+        w.write_i32(2, tensor.data_type)?;
     }
-    w.write_packed_f32(4, &tensor.float_data);
-    w.write_packed_i32(5, &tensor.int32_data);
-    w.write_packed_i64(7, &tensor.int64_data);
+    w.write_packed_f32(4, &tensor.float_data)?;
+    w.write_packed_i32(5, &tensor.int32_data)?;
+    w.write_packed_i64(7, &tensor.int64_data)?;
     if !tensor.name.is_empty() {
-        w.write_string(8, &tensor.name);
+        w.write_string(8, &tensor.name)?;
     }
-    if !tensor.raw_data.is_empty() {
-        w.write_bytes(9, &tensor.raw_data);
-    }
-    w.write_packed_f64(10, &tensor.double_data);
-    w.write_packed_u64(11, &tensor.uint64_data);
+    w.write_raw_data(9, &tensor.raw_data)?;
+    w.write_packed_f64(10, &tensor.double_data)?;
+    w.write_packed_u64(11, &tensor.uint64_data)?;
     for (key, value) in &tensor.external_data {
-        let mut entry = WireWriter::new();
+        w.write_length_prefix(13, encoded_string_string_entry_len(key, value))?;
         if !key.is_empty() {
-            entry.write_string(1, key);
+            w.write_string(1, key)?;
         }
         if !value.is_empty() {
-            entry.write_string(2, value);
+            w.write_string(2, value)?;
         }
-        w.write_bytes(13, &entry.into_bytes());
     }
     if tensor.data_location != 0 {
-        w.write_i32(14, tensor.data_location);
+        w.write_i32(14, tensor.data_location)?;
     }
-    w.into_bytes()
+    Ok(())
 }
 
-fn encode_value_info(vi: &OnnxValueInfoProto) -> Vec<u8> {
-    let mut w = WireWriter::new();
+fn write_value_info<W: Write>(
+    vi: &OnnxValueInfoProto,
+    w: &mut WireWriter<W>,
+) -> std::io::Result<()> {
     if !vi.name.is_empty() {
-        w.write_string(1, &vi.name);
+        w.write_string(1, &vi.name)?;
     }
     if vi.elem_type != 0 || vi.dims.is_some() {
-        let mut tensor_ty = WireWriter::new();
+        let dims = vi.dims.as_deref();
+        let tensor_ty_len = encoded_tensor_type_len(vi.elem_type, dims);
+        let type_len = bytes_field_len(1, tensor_ty_len);
+        w.write_length_prefix(2, type_len)?;
+        w.write_length_prefix(1, tensor_ty_len)?;
         if vi.elem_type != 0 {
-            tensor_ty.write_i32(1, vi.elem_type);
+            w.write_i32(1, vi.elem_type)?;
         }
-        if let Some(dims) = &vi.dims {
-            let mut shape_w = WireWriter::new();
+        if let Some(dims) = dims {
+            w.write_length_prefix(2, encoded_shape_len(dims))?;
             for d in dims {
-                let mut dim_w = WireWriter::new();
+                w.write_length_prefix(1, encoded_dim_len(d))?;
                 match d {
-                    OnnxDim::Value(v) => dim_w.write_i64(1, *v),
-                    OnnxDim::Param(p) => dim_w.write_string(2, p),
+                    OnnxDim::Value(v) => w.write_i64(1, *v)?,
+                    OnnxDim::Param(p) => w.write_string(2, p)?,
                     OnnxDim::Unknown => {}
                 }
-                shape_w.write_bytes(1, &dim_w.into_bytes());
             }
-            tensor_ty.write_bytes(2, &shape_w.into_bytes());
         }
-        let mut type_w = WireWriter::new();
-        type_w.write_bytes(1, &tensor_ty.into_bytes());
-        w.write_bytes(2, &type_w.into_bytes());
     }
-    w.into_bytes()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2133,11 +2681,14 @@ mod tests {
             DType::BF16,
             DType::F8E4M3FN,
             DType::F8E5M2,
+            DType::U4,
+            DType::I4,
         ] {
             let code = ir_dtype_to_onnx(&dt).expect("supported dtype");
             assert_eq!(onnx_dtype_to_ir(code).expect("round-trip dtype"), dt);
         }
-        assert!(ir_dtype_to_onnx(&DType::I4).is_err());
+        assert_eq!(ir_dtype_to_onnx(&DType::U4).expect("UINT4"), 21);
+        assert_eq!(ir_dtype_to_onnx(&DType::I4).expect("INT4"), 22);
         assert!(ir_dtype_to_onnx(&DType::Index).is_err());
 
         let model = OnnxModelProto {
@@ -2174,10 +2725,12 @@ mod tests {
                     name: "w".to_string(),
                     dims: vec![4],
                     data_type: 1,
-                    raw_data: [1.0_f32, 2.0, 3.0, 4.0]
-                        .iter()
-                        .flat_map(|v| v.to_le_bytes())
-                        .collect(),
+                    raw_data: OnnxRawData::Owned(
+                        [1.0_f32, 2.0, 3.0, 4.0]
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect(),
+                    ),
                     ..Default::default()
                 }],
                 node: vec![OnnxNodeProto {
@@ -2379,7 +2932,7 @@ mod tests {
 
     #[test]
     fn test_decode_opset21_uint4_and_int4_nibble_unpacking() {
-        assert_eq!(onnx_dtype_to_ir(21).expect("UINT4"), DType::U8);
+        assert_eq!(onnx_dtype_to_ir(21).expect("UINT4"), DType::U4);
         assert_eq!(onnx_dtype_to_ir(22).expect("INT4"), DType::I4);
 
         // UINT4 (code 21), odd element count 5: [1, 15, 0, 9, 7]
@@ -2388,12 +2941,12 @@ mod tests {
             name: "u4_w".to_string(),
             dims: vec![5],
             data_type: 21,
-            raw_data: vec![0xF1, 0x90, 0x07],
+            raw_data: OnnxRawData::Owned(vec![0xF1, 0x90, 0x07]),
             ..Default::default()
         };
         let (u4_entry, _) =
             decode_tensor_entry(&u4_tensor, "u4_w".to_string()).expect("decode UINT4");
-        assert_eq!(u4_entry.ty.dtype, DType::U8);
+        assert_eq!(u4_entry.ty.dtype, DType::U4);
         assert_eq!(
             u4_entry.to_f32_vec().expect("u4 to f32"),
             vec![1.0, 15.0, 0.0, 9.0, 7.0]
@@ -2405,7 +2958,7 @@ mod tests {
             name: "i4_w".to_string(),
             dims: vec![2, 2],
             data_type: 22,
-            raw_data: vec![0x78, 0x0F],
+            raw_data: OnnxRawData::Owned(vec![0x78, 0x0F]),
             ..Default::default()
         };
         let (i4_entry, _) =
@@ -2432,6 +2985,506 @@ mod tests {
         assert!(
             err.to_string().contains("MAX_TENSOR_RANK"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_binary_onnx_int4_and_uint4_roundtrip_odd_and_even() {
+        use crate::formats::{
+            OnnxExportOptions, OnnxExternalDataMode, export_onnx_binary_file_with_options,
+            export_onnx_bytes, import_onnx_bytes, import_onnx_file,
+        };
+
+        // Direct nibble pack/unpack round-trips for odd (5) and even (4) counts.
+        let u4_odd_unpacked = vec![1u8, 15, 0, 9, 7];
+        let u4_odd_packed = pack_4bit_nibbles(&u4_odd_unpacked);
+        assert_eq!(u4_odd_packed, vec![0xF1, 0x90, 0x07]);
+        assert_eq!(
+            unpack_4bit_nibbles(&u4_odd_packed, u4_odd_unpacked.len(), false),
+            u4_odd_unpacked
+        );
+
+        let u4_even_unpacked = vec![0u8, 8, 15, 3];
+        let u4_even_packed = pack_4bit_nibbles(&u4_even_unpacked);
+        assert_eq!(u4_even_packed, vec![0x80, 0x3F]);
+        assert_eq!(
+            unpack_4bit_nibbles(&u4_even_packed, u4_even_unpacked.len(), false),
+            u4_even_unpacked
+        );
+
+        let i4_even_unpacked: Vec<u8> = [-8i8, 7, -1, 0].into_iter().map(|v| v as u8).collect();
+        let i4_even_packed = pack_4bit_nibbles(&i4_even_unpacked);
+        assert_eq!(i4_even_packed, vec![0x78, 0x0F]);
+        assert_eq!(
+            unpack_4bit_nibbles(&i4_even_packed, i4_even_unpacked.len(), true),
+            i4_even_unpacked
+        );
+
+        let i4_odd_unpacked: Vec<u8> = [-8i8, 7, -1, 0, -5].into_iter().map(|v| v as u8).collect();
+        let i4_odd_packed = pack_4bit_nibbles(&i4_odd_unpacked);
+        assert_eq!(i4_odd_packed, vec![0x78, 0x0F, 0x0B]);
+        assert_eq!(
+            unpack_4bit_nibbles(&i4_odd_packed, i4_odd_unpacked.len(), true),
+            i4_odd_unpacked
+        );
+
+        // Build binary ONNX models containing INT4 & UINT4 initializers (odd and even counts),
+        // import -> export -> re-import, and verify identical tensors & packed raw_data lengths.
+        type FourBitCase<'a> = (&'a str, i32, DType, &'a [i64], &'a [u8], &'a [f32]);
+        let cases: &[FourBitCase<'_>] = &[
+            (
+                "u4_odd",
+                21,
+                DType::U4,
+                &[5],
+                &[0xF1, 0x90, 0x07],
+                &[1.0, 15.0, 0.0, 9.0, 7.0],
+            ),
+            (
+                "u4_even",
+                21,
+                DType::U4,
+                &[2, 2],
+                &[0x80, 0x3F],
+                &[0.0, 8.0, 15.0, 3.0],
+            ),
+            (
+                "i4_even",
+                22,
+                DType::I4,
+                &[2, 2],
+                &[0x78, 0x0F],
+                &[-8.0, 7.0, -1.0, 0.0],
+            ),
+            (
+                "i4_odd",
+                22,
+                DType::I4,
+                &[5],
+                &[0x78, 0x0F, 0x0B],
+                &[-8.0, 7.0, -1.0, 0.0, -5.0],
+            ),
+        ];
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("castforge_4bit_rt_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp_dir");
+
+        for &(name, onnx_code, ref expected_dt, dims, packed_bytes, expected_vals) in cases {
+            let model = OnnxModelProto {
+                ir_version: 10,
+                opset_import: vec![OnnxOpsetIdProto {
+                    domain: String::new(),
+                    version: 21,
+                }],
+                graph: Some(OnnxGraphProto {
+                    name: format!("g_{name}"),
+                    input: vec![],
+                    output: vec![OnnxValueInfoProto {
+                        name: "y".to_string(),
+                        elem_type: 1,
+                        dims: Some(dims.iter().copied().map(OnnxDim::Value).collect()),
+                    }],
+                    initializer: vec![OnnxTensorProto {
+                        name: "w".to_string(),
+                        dims: dims.to_vec(),
+                        data_type: onnx_code,
+                        raw_data: OnnxRawData::Owned(packed_bytes.to_vec()),
+                        ..Default::default()
+                    }],
+                    node: vec![OnnxNodeProto {
+                        input: vec!["w".to_string()],
+                        output: vec!["y".to_string()],
+                        name: "cast0".to_string(),
+                        op_type: "Cast".to_string(),
+                        domain: String::new(),
+                        attribute: vec![OnnxAttributeProto {
+                            name: "to".to_string(),
+                            attr_type: 2,
+                            i: Some(1),
+                            ..Default::default()
+                        }],
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            let orig_bytes = encode_model_proto(&model);
+            let imported = import_onnx_bytes(&orig_bytes).expect("import orig 4-bit model");
+            imported.verify_strict().expect("verify imported");
+
+            // 1. Inline raw_data export & re-import round-trip.
+            let exported_bytes = export_onnx_bytes(&imported).expect("export inline 4-bit model");
+            let decoded_proto = decode_model_proto(&exported_bytes).expect("decode exported proto");
+            let graph = decoded_proto.graph.expect("exported graph");
+            assert_eq!(graph.initializer.len(), 1);
+            assert_eq!(graph.initializer[0].data_type, onnx_code);
+            assert_eq!(graph.initializer[0].raw_data.as_bytes(), Some(packed_bytes));
+
+            let reimported = import_onnx_bytes(&exported_bytes).expect("reimport inline 4-bit");
+            reimported.verify_strict().expect("verify reimported");
+            let (_, entry) = reimported
+                .tensor_store
+                .iter()
+                .next()
+                .expect("reimported initializer");
+            assert_eq!(&entry.ty.dtype, expected_dt);
+            assert_eq!(
+                entry.to_f32_vec().expect("reimported f32"),
+                expected_vals,
+                "inline round-trip mismatch for {name}"
+            );
+
+            // 2. External sidecar export (threshold = 1 byte) & re-import round-trip.
+            let onnx_path = tmp_dir.join(format!("{name}.onnx"));
+            let data_name = format!("{name}.onnx.data");
+            let opts = OnnxExportOptions {
+                external_data_mode: OnnxExternalDataMode::Always,
+                size_threshold_bytes: 1,
+                external_data_location: Some(data_name.clone()),
+                ..Default::default()
+            };
+            export_onnx_binary_file_with_options(&imported, &onnx_path, &opts)
+                .expect("export external 4-bit model");
+            let sidecar_bytes =
+                std::fs::read(tmp_dir.join(&data_name)).expect("read 4-bit sidecar");
+            assert_eq!(
+                sidecar_bytes, packed_bytes,
+                "sidecar packed bytes mismatch for {name}"
+            );
+            let reloaded = import_onnx_file(&onnx_path).expect("reimport external 4-bit");
+            reloaded.verify_strict().expect("verify reloaded external");
+            let (_, ext_entry) = reloaded
+                .tensor_store
+                .iter()
+                .next()
+                .expect("reloaded initializer");
+            assert_eq!(&ext_entry.ty.dtype, expected_dt);
+            assert_eq!(
+                ext_entry.to_f32_vec().expect("reloaded f32"),
+                expected_vals,
+                "external sidecar round-trip mismatch for {name}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_varint_len_matches_written_bytes() {
+        let samples = [
+            0u64,
+            1,
+            127,
+            128,
+            255,
+            16_383,
+            16_384,
+            (1u64 << 21) - 1,
+            1u64 << 21,
+            u64::from(u32::MAX),
+            i64::MAX as u64,
+            1u64 << 63,
+            u64::MAX,
+            (-1i64) as u64,
+            i64::MIN as u64,
+            i64::from(-1i32) as u64,
+            i64::from(i32::MIN) as u64,
+        ];
+        for val in samples {
+            let mut buf = Vec::new();
+            let mut w = WireWriter::new(&mut buf);
+            w.write_varint(val).expect("write varint");
+            assert_eq!(
+                varint_len(val),
+                buf.len(),
+                "varint_len mismatch for {val:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_encoded_lengths_match_written_bytes_all_message_types() {
+        let borrowed_bytes: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        let borrowed_f32: [f32; 4] = [-1.5, 0.0, 2.25, 42.0];
+
+        let all_dtypes = [
+            DType::F32,
+            DType::U8,
+            DType::I8,
+            DType::U16,
+            DType::I16,
+            DType::I32,
+            DType::I64,
+            DType::I1,
+            DType::F16,
+            DType::F64,
+            DType::U32,
+            DType::U64,
+            DType::BF16,
+            DType::F8E4M3FN,
+            DType::F8E5M2,
+        ];
+
+        let mut initializers: Vec<OnnxTensorProto<'_>> = Vec::new();
+        for (idx, dtype) in all_dtypes.iter().enumerate() {
+            let width = dtype_byte_width(dtype);
+            let raw: Vec<u8> = (0..(width * 2)).map(|b| ((idx + b) & 0xff) as u8).collect();
+            initializers.push(OnnxTensorProto {
+                name: format!("owned_{dtype}"),
+                dims: vec![2],
+                data_type: ir_dtype_to_onnx(dtype).expect("dtype code"),
+                raw_data: OnnxRawData::Owned(raw),
+                ..Default::default()
+            });
+        }
+        initializers.push(OnnxTensorProto {
+            name: "borrowed_bytes".to_string(),
+            dims: vec![2, 4],
+            data_type: 2, // U8
+            raw_data: OnnxRawData::BorrowedBytes(&borrowed_bytes),
+            ..Default::default()
+        });
+        for dtype in [DType::F32, DType::F64, DType::F16, DType::BF16] {
+            initializers.push(OnnxTensorProto {
+                name: format!("borrowed_f32_as_{dtype}"),
+                dims: vec![4],
+                data_type: ir_dtype_to_onnx(&dtype).expect("dtype code"),
+                raw_data: OnnxRawData::BorrowedF32 {
+                    vals: &borrowed_f32,
+                    dtype: dtype.clone(),
+                },
+                ..Default::default()
+            });
+            initializers.push(OnnxTensorProto {
+                name: format!("splat_f32_as_{dtype}"),
+                dims: vec![3],
+                data_type: ir_dtype_to_onnx(&dtype).expect("dtype code"),
+                raw_data: OnnxRawData::SplatF32 {
+                    val: 1.5,
+                    num_elems: 3,
+                    dtype,
+                },
+                ..Default::default()
+            });
+        }
+        initializers.push(OnnxTensorProto {
+            name: "typed_fields_and_ext".to_string(),
+            dims: vec![-1, 2, 0],
+            data_type: 1,
+            float_data: vec![1.0, -2.5],
+            int32_data: vec![-1, 0, 127, 128, i32::MIN],
+            int64_data: vec![-1, 0, i64::MAX, i64::MIN],
+            double_data: vec![0.25, -3.5],
+            uint64_data: vec![0, 128, u64::MAX],
+            external_data: vec![
+                ("location".to_string(), "weights.bin".to_string()),
+                (String::new(), String::new()),
+            ],
+            data_location: 1,
+            ..Default::default()
+        });
+
+        let sub_graph = OnnxGraphProto {
+            name: "nested_sub".to_string(),
+            input: vec![OnnxValueInfoProto {
+                name: "sub_in".to_string(),
+                elem_type: 1,
+                dims: Some(vec![]),
+            }],
+            output: vec![OnnxValueInfoProto {
+                name: "sub_out".to_string(),
+                elem_type: 7,
+                dims: None,
+            }],
+            initializer: vec![OnnxTensorProto {
+                name: "sub_w".to_string(),
+                dims: vec![4],
+                data_type: 1,
+                raw_data: OnnxRawData::BorrowedF32 {
+                    vals: &borrowed_f32,
+                    dtype: DType::F32,
+                },
+                ..Default::default()
+            }],
+            node: vec![OnnxNodeProto {
+                input: vec!["sub_in".to_string(), "sub_w".to_string()],
+                output: vec!["sub_out".to_string()],
+                name: "sub_add".to_string(),
+                op_type: "Add".to_string(),
+                domain: "ai.test".to_string(),
+                attribute: vec![],
+            }],
+            value_info: vec![],
+        };
+
+        let rich_attr_node = OnnxNodeProto {
+            input: vec!["x".to_string()],
+            output: vec!["y".to_string()],
+            name: "rich_node".to_string(),
+            op_type: "CustomOp".to_string(),
+            domain: "ai.custom".to_string(),
+            attribute: vec![
+                OnnxAttributeProto {
+                    name: "all_fields".to_string(),
+                    attr_type: 5,
+                    f: Some(-0.25),
+                    i: Some(-42),
+                    s: Some(b"hello".to_vec()),
+                    t: Some(OnnxTensorProto {
+                        name: "attr_t".to_string(),
+                        dims: vec![2],
+                        data_type: 1,
+                        raw_data: OnnxRawData::BorrowedF32 {
+                            vals: &borrowed_f32[..2],
+                            dtype: DType::F32,
+                        },
+                        ..Default::default()
+                    }),
+                    g: Some(Box::new(sub_graph.clone())),
+                    floats: vec![1.0, 2.0, -3.0],
+                    ints: vec![-100, 0, 100000],
+                    strings: vec![b"a".to_vec(), Vec::new(), b"xyz".to_vec()],
+                    graphs: vec![sub_graph],
+                },
+                OnnxAttributeProto {
+                    name: "empty_s".to_string(),
+                    attr_type: 3,
+                    s: Some(Vec::new()),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let value_infos = vec![
+            OnnxValueInfoProto {
+                name: "x".to_string(),
+                elem_type: 1,
+                dims: Some(vec![
+                    OnnxDim::Param("batch".to_string()),
+                    OnnxDim::Value(128),
+                    OnnxDim::Unknown,
+                ]),
+            },
+            OnnxValueInfoProto {
+                name: "scalar".to_string(),
+                elem_type: 6,
+                dims: Some(vec![]),
+            },
+            OnnxValueInfoProto {
+                name: "rankless".to_string(),
+                elem_type: 11,
+                dims: None,
+            },
+            OnnxValueInfoProto {
+                name: "name_only".to_string(),
+                elem_type: 0,
+                dims: None,
+            },
+        ];
+
+        let opsets = vec![
+            OnnxOpsetIdProto {
+                domain: String::new(),
+                version: 18,
+            },
+            OnnxOpsetIdProto {
+                domain: "ai.custom".to_string(),
+                version: 2,
+            },
+        ];
+
+        let graph = OnnxGraphProto {
+            name: "root_graph".to_string(),
+            node: vec![rich_attr_node],
+            initializer: initializers,
+            input: value_infos.clone(),
+            output: value_infos[..2].to_vec(),
+            value_info: value_infos[2..].to_vec(),
+        };
+
+        // Check every individual sub-message length helper against direct WireWriter output.
+        for opset in &opsets {
+            let mut b = Vec::new();
+            let mut w = WireWriter::new(&mut b);
+            write_opset_id(opset, &mut w).expect("write opset");
+            assert_eq!(encoded_opset_id_len(opset), b.len());
+        }
+        for vi in &graph.input {
+            let mut b = Vec::new();
+            let mut w = WireWriter::new(&mut b);
+            write_value_info(vi, &mut w).expect("write vi");
+            assert_eq!(encoded_value_info_len(vi), b.len());
+        }
+        for tensor in &graph.initializer {
+            let mut b = Vec::new();
+            let mut w = WireWriter::new(&mut b);
+            write_tensor_proto(tensor, &mut w).expect("write tensor");
+            assert_eq!(
+                encoded_tensor_proto_len(tensor),
+                b.len(),
+                "tensor length mismatch for {}",
+                tensor.name
+            );
+        }
+        for node in &graph.node {
+            for attr in &node.attribute {
+                let mut b = Vec::new();
+                let mut w = WireWriter::new(&mut b);
+                write_attribute_proto(attr, &mut w).expect("write attr");
+                assert_eq!(encoded_attribute_proto_len(attr), b.len());
+            }
+            let mut b = Vec::new();
+            let mut w = WireWriter::new(&mut b);
+            write_node_proto(node, &mut w).expect("write node");
+            assert_eq!(encoded_node_proto_len(node), b.len());
+        }
+        {
+            let mut b = Vec::new();
+            let mut w = WireWriter::new(&mut b);
+            write_graph_proto(&graph, &mut w).expect("write graph");
+            assert_eq!(encoded_graph_proto_len(&graph), b.len());
+        }
+
+        let model = OnnxModelProto {
+            ir_version: 9,
+            producer_name: "castforge".to_string(),
+            domain: "ai.castforge".to_string(),
+            model_version: 3,
+            graph: Some(graph),
+            opset_import: opsets,
+        };
+
+        let expected_len = encoded_model_proto_len(&model);
+        let encoded = encode_model_proto(&model);
+        assert_eq!(encoded.len(), expected_len);
+
+        // Verify round-trip decoding of borrowed F32 and splat payloads.
+        let decoded = decode_model_proto(&encoded).expect("decode rich model");
+        let dg = decoded.graph.expect("decoded graph");
+        let f32_init = dg
+            .initializer
+            .iter()
+            .find(|t| t.name == "borrowed_f32_as_f32")
+            .expect("borrowed_f32_as_f32 present");
+        let (entry, _) =
+            decode_tensor_entry(f32_init, f32_init.name.clone()).expect("decode f32_init");
+        assert_eq!(
+            entry.to_f32_vec().expect("to_f32_vec"),
+            borrowed_f32.to_vec()
+        );
+
+        let splat_init = dg
+            .initializer
+            .iter()
+            .find(|t| t.name == "splat_f32_as_bf16")
+            .expect("splat_f32_as_bf16 present");
+        let (splat_entry, _) =
+            decode_tensor_entry(splat_init, splat_init.name.clone()).expect("decode splat_init");
+        assert_eq!(
+            splat_entry.to_f32_vec().expect("splat to_f32_vec"),
+            vec![1.5, 1.5, 1.5]
         );
     }
 }

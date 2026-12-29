@@ -305,6 +305,7 @@ fn test_phase0_security_dos_and_escaping_hardening() {
     let slash_frame = TimelineFrame {
         step_index: 0,
         pass_name: "\\".repeat(32),
+        preset: None,
         changed: false,
         ops_removed: 0,
         ops_modified: 0,
@@ -749,6 +750,7 @@ module @xss {
     let frame = TimelineFrame {
         step_index: 0,
         pass_name: "</script><b>pwn</b>".to_string(),
+        preset: None,
         changed: true,
         ops_removed: 0,
         ops_modified: 0,
@@ -1726,6 +1728,7 @@ module @xss_diff {
         TimelineFrame {
             step_index: 0,
             pass_name: "Initial IR".to_string(),
+            preset: None,
             changed: false,
             ops_removed: 0,
             ops_modified: 0,
@@ -1737,6 +1740,7 @@ module @xss_diff {
         TimelineFrame {
             step_index: 1,
             pass_name: "</script><b>rewrite</b>".to_string(),
+            preset: None,
             changed: true,
             ops_removed: 1,
             ops_modified: 0,
@@ -1748,6 +1752,7 @@ module @xss_diff {
         TimelineFrame {
             step_index: 2,
             pass_name: "empty-step".to_string(),
+            preset: None,
             changed: true,
             ops_removed: 2,
             ops_modified: 0,
@@ -1789,7 +1794,8 @@ module @xss_diff {
         "@media (max-width: 1024px)",
         "<nav ",
         "<main ",
-        "<aside ",
+        "<section class=\"canvas-pane\"",
+        "<section class=\"code-pane\"",
         "<h2 class=\"pane-header\">",
         "<div class=\"pane-header\">",
         "<h2 id=\"mlirHeaderTitle\" class=\"pane-header-title\">MLIR IR Snapshot</h2>",
@@ -1925,6 +1931,7 @@ module @xss_diff {
         TimelineFrame {
             step_index: 0,
             pass_name: "Initial IR".to_string(),
+            preset: None,
             changed: false,
             ops_removed: 0,
             ops_modified: 0,
@@ -1936,6 +1943,7 @@ module @xss_diff {
         TimelineFrame {
             step_index: 1,
             pass_name: "noop-pass".to_string(),
+            preset: None,
             changed: false,
             ops_removed: 0,
             ops_modified: 0,
@@ -1947,6 +1955,7 @@ module @xss_diff {
         TimelineFrame {
             step_index: 2,
             pass_name: adversarial_pass.clone(),
+            preset: None,
             changed: true,
             ops_removed: 1,
             ops_modified: 0,
@@ -1958,6 +1967,7 @@ module @xss_diff {
         TimelineFrame {
             step_index: 3,
             pass_name: "noop-after-change".to_string(),
+            preset: None,
             changed: false,
             ops_removed: 0,
             ops_modified: 0,

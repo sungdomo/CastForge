@@ -94,6 +94,10 @@ pub enum StableHloOp {
         operand: ValueId,
         result: ValueId,
     },
+    RoundNearestEven {
+        operand: ValueId,
+        result: ValueId,
+    },
     Power {
         lhs: ValueId,
         rhs: ValueId,
@@ -328,6 +332,10 @@ impl StableHloOp {
                 result: first_res?,
             }),
             "logistic" => Some(StableHloOp::Logistic {
+                operand: *op.operands.first()?,
+                result: first_res?,
+            }),
+            "round_nearest_even" => Some(StableHloOp::RoundNearestEven {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
@@ -1023,17 +1031,16 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Box<S
             results,
             ..
         } => {
-            if inputs.is_empty() || inputs.len() != init_values.len() {
+            if inputs.len() != 1 || init_values.len() != 1 {
                 return Err(make_err(
-                    "stablehlo.reduce_window requires equal non-zero input and init_value counts"
+                    "stablehlo.reduce_window requires exactly 1 input and 1 init_value operand"
                         .to_string(),
                 ));
             }
-            if results.len() != inputs.len() {
+            if results.len() != 1 {
                 return Err(make_err(format!(
-                    "stablehlo.reduce_window result count {} != input count {}",
-                    results.len(),
-                    inputs.len()
+                    "stablehlo.reduce_window result count {} != 1",
+                    results.len()
                 )));
             }
             if let Some(&inp) = inputs.first()
@@ -1117,20 +1124,55 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Box<S
                         if let (Dim::Static(in_d), Dim::Static(out_d)) =
                             (&in_ty.shape[d], &out_ty.shape[d])
                         {
+                            if *in_d < 0 {
+                                return Err(make_err(format!(
+                                    "stablehlo.reduce_window axis {d}: negative input dim {in_d}"
+                                )));
+                            }
                             let dilated_in = if *in_d == 0 {
-                                0
+                                0i64
                             } else {
-                                (in_d - 1) * base_dilations[d] + 1
+                                (*in_d - 1)
+                                    .checked_mul(base_dilations[d])
+                                    .and_then(|v| v.checked_add(1))
+                                    .ok_or_else(|| {
+                                        make_err(format!(
+                                            "stablehlo.reduce_window axis {d}: \
+                                             dilated input overflow"
+                                        ))
+                                    })?
                             };
-                            let eff_win = (window_dimensions[d] - 1) * window_dilations[d] + 1;
-                            let padded = dilated_in + padding[2 * d] + padding[2 * d + 1];
+                            let eff_win = (window_dimensions[d] - 1)
+                                .checked_mul(window_dilations[d])
+                                .and_then(|v| v.checked_add(1))
+                                .ok_or_else(|| {
+                                    make_err(format!(
+                                        "stablehlo.reduce_window axis {d}: \
+                                         effective window overflow"
+                                    ))
+                                })?;
+                            let padded = dilated_in
+                                .checked_add(padding[2 * d])
+                                .and_then(|v| v.checked_add(padding[2 * d + 1]))
+                                .ok_or_else(|| {
+                                    make_err(format!(
+                                        "stablehlo.reduce_window axis {d}: \
+                                         padded extent overflow"
+                                    ))
+                                })?;
                             if padded < eff_win {
                                 return Err(make_err(format!(
                                     "stablehlo.reduce_window axis {d}: window {eff_win} exceeds \
                                      padded input {padded}"
                                 )));
                             }
-                            let expected = (padded - eff_win) / window_strides[d] + 1;
+                            let expected = ((padded - eff_win) / window_strides[d])
+                                .checked_add(1)
+                                .ok_or_else(|| {
+                                    make_err(format!(
+                                        "stablehlo.reduce_window axis {d}: output dim overflow"
+                                    ))
+                                })?;
                             if *out_d != expected {
                                 return Err(make_err(format!(
                                     "stablehlo.reduce_window axis {d}: output dim {out_d} != \
@@ -1255,6 +1297,7 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Box<S
         | StableHloOp::Abs { operand, result }
         | StableHloOp::Negate { operand, result }
         | StableHloOp::Logistic { operand, result }
+        | StableHloOp::RoundNearestEven { operand, result }
         | StableHloOp::UniformDequantize { operand, result } => {
             if let (Some(in_ty), Some(out_ty)) = (
                 module.values[operand].ty.as_tensor(),

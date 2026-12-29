@@ -479,7 +479,16 @@ fn test_lazy_splats_end_to_end_ffi_passes_and_loop_lowering() {
     }
     splat_mlir.push_str("    func.return %c0 : tensor<16777216xf32>\n  }\n}\n");
 
-    let mut module = parse_mlir(&splat_mlir).unwrap();
+    // Default parse defers inline dense literals without populating tensor_store.
+    let deferred = parse_mlir(&splat_mlir).unwrap();
+    assert_eq!(deferred.tensor_store.len(), 0);
+    assert_eq!(deferred.tensor_store.materialized_bytes(), 0);
+
+    // Eager inline dense parsing stores lazy splat entries without materializing 64 MiB vectors.
+    let mut module = castforge::ir::MlirParser::new()
+        .with_eager_inline_dense(true)
+        .parse_module(&splat_mlir)
+        .unwrap();
     assert_eq!(module.tensor_store.len(), 10);
     assert_eq!(module.tensor_store.materialized_bytes(), 0);
 

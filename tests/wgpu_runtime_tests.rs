@@ -2,9 +2,11 @@
 //! and end-to-end `wgpu` execution across library APIs, `CastForgeSession` FFI, and CLI.
 
 use castforge::codegen::{
-    CodegenTarget, HardwareRoofline, JitAutotuneOptions, TargetConfig, WgpuDispatchLimits,
-    WgslBindingKind, WgslStorageType, autotune_module_jit_with_options,
-    emit_wgsl_module_with_metadata, jit_execute_and_benchmark, validate_dispatch_plan_limits,
+    CodegenTarget, HardwareRoofline, JitAutotuneOptions, TargetConfig,
+    WGPU_MAX_STAGES_PER_QUERY_SET, WGPU_QUERY_RESOLVE_ALIGNMENT, WgpuDispatchLimits,
+    WgslBindingKind, WgslStorageType, align_up_u64, autotune_module_jit_with_options,
+    emit_wgsl_module_with_metadata, jit_execute_and_benchmark, plan_timestamp_query_chunks,
+    validate_dispatch_plan_limits,
 };
 use castforge::ir::parse_mlir;
 
@@ -41,6 +43,17 @@ module @i32_add {
 }
 "#;
 
+const MULTI_OUTPUT_MLIR: &str = r#"
+module @multi_output {
+  func.func @forward(%a: tensor<4xf32>, %b: tensor<4xf32>, %c: tensor<8xf32>)
+      -> (tensor<4xf32>, tensor<8xf32>) {
+    %sum = stablehlo.add %a, %b : tensor<4xf32>
+    %sq = stablehlo.multiply %c, %c : tensor<8xf32>
+    func.return %sum, %sq : tensor<4xf32>, tensor<8xf32>
+  }
+}
+"#;
+
 #[test]
 fn test_wgsl_metadata_single_stage_and_i32() {
     let module = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse single-stage MLIR");
@@ -55,8 +68,9 @@ fn test_wgsl_metadata_single_stage_and_i32() {
     assert_eq!(plan.workgroup_size, 32);
     assert_eq!(plan.arena_elems, 0);
     assert!(plan.non_arena_workspaces.is_empty());
-    assert_eq!(plan.output_elems, 8);
-    assert_eq!(plan.output_storage_type, WgslStorageType::F32);
+    assert_eq!(plan.outputs.len(), 1);
+    assert_eq!(plan.outputs[0].elem_count, 8);
+    assert_eq!(plan.outputs[0].storage_type, WgslStorageType::F32);
     assert_eq!(plan.bindings.len(), 3);
     assert_eq!(plan.bindings[0].binding, 0);
     assert_eq!(
@@ -70,7 +84,10 @@ fn test_wgsl_metadata_single_stage_and_i32() {
         WgslBindingKind::Input { param_index: 1 }
     );
     assert_eq!(plan.bindings[2].binding, 2);
-    assert_eq!(plan.bindings[2].kind, WgslBindingKind::Output);
+    assert_eq!(
+        plan.bindings[2].kind,
+        WgslBindingKind::Output { output_index: 0 }
+    );
     assert!(!plan.bindings[2].read_only);
     assert_eq!(plan.stages.len(), 1);
     assert_eq!(plan.stages[0].entry_point, "forward_wgsl");
@@ -81,7 +98,8 @@ fn test_wgsl_metadata_single_stage_and_i32() {
     let i32_compiled =
         emit_wgsl_module_with_metadata(&i32_mod, &TargetConfig::default()).expect("emit i32 WGSL");
     let i32_plan = &i32_compiled.kernels[0];
-    assert_eq!(i32_plan.output_storage_type, WgslStorageType::I32);
+    assert_eq!(i32_plan.outputs.len(), 1);
+    assert_eq!(i32_plan.outputs[0].storage_type, WgslStorageType::I32);
     assert!(
         i32_plan
             .bindings
@@ -165,6 +183,53 @@ fn test_wgsl_dispatch_plan_limit_validation() {
 }
 
 #[test]
+fn test_wgsl_metadata_multi_output_and_storage_binding_limit() {
+    let module = parse_mlir(MULTI_OUTPUT_MLIR).expect("parse multi-output MLIR");
+    let compiled = emit_wgsl_module_with_metadata(&module, &TargetConfig::default())
+        .expect("emit multi-output WGSL");
+    assert_eq!(compiled.kernels.len(), 1);
+    let plan = &compiled.kernels[0];
+    assert_eq!(plan.outputs.len(), 2);
+    assert_eq!(plan.outputs[0].elem_count, 4);
+    assert_eq!(plan.outputs[0].storage_type, WgslStorageType::F32);
+    assert_eq!(plan.outputs[1].elem_count, 8);
+    assert_eq!(plan.outputs[1].storage_type, WgslStorageType::F32);
+
+    let out_bindings: Vec<_> = plan
+        .bindings
+        .iter()
+        .filter(|b| matches!(b.kind, WgslBindingKind::Output { .. }))
+        .collect();
+    assert_eq!(out_bindings.len(), 2);
+    assert_eq!(
+        out_bindings[0].kind,
+        WgslBindingKind::Output { output_index: 0 }
+    );
+    assert!(!out_bindings[0].read_only);
+    assert_eq!(
+        out_bindings[1].kind,
+        WgslBindingKind::Output { output_index: 1 }
+    );
+    assert!(!out_bindings[1].read_only);
+
+    let too_few_bindings = WgpuDispatchLimits {
+        max_storage_buffers_per_shader_stage: (plan.bindings.len() as u32).saturating_sub(1),
+        max_storage_buffer_binding_size: 1 << 20,
+        max_buffer_size: 1 << 20,
+        max_compute_workgroup_size_x: 256,
+        max_compute_invocations_per_workgroup: 256,
+        max_compute_workgroups_per_dimension: 65535,
+    };
+    let err = validate_dispatch_plan_limits(plan, &too_few_bindings)
+        .expect_err("should reject multi-output shader exceeding storage binding limit");
+    assert!(
+        err.to_string()
+            .contains("max_storage_buffers_per_shader_stage"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn test_emit_only_gpu_targets_return_clear_diagnostic() {
     let module = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse MLIR");
     let roofline = HardwareRoofline::default();
@@ -199,12 +264,87 @@ fn test_emit_only_gpu_targets_return_clear_diagnostic() {
     }
 }
 
+#[test]
+fn test_timestamp_query_chunk_planning_and_alignment() {
+    assert_eq!(
+        align_up_u64(0, WGPU_QUERY_RESOLVE_ALIGNMENT).expect("align 0"),
+        0
+    );
+    assert_eq!(
+        align_up_u64(16, WGPU_QUERY_RESOLVE_ALIGNMENT).expect("align 16"),
+        256
+    );
+    assert_eq!(
+        align_up_u64(256, WGPU_QUERY_RESOLVE_ALIGNMENT).expect("align 256"),
+        256
+    );
+    assert_eq!(
+        align_up_u64(257, WGPU_QUERY_RESOLVE_ALIGNMENT).expect("align 257"),
+        512
+    );
+    assert!(align_up_u64(16, 0).is_err());
+
+    let (chunks_1, total_1) =
+        plan_timestamp_query_chunks(1, WGPU_MAX_STAGES_PER_QUERY_SET).expect("1 stage");
+    assert_eq!(chunks_1, vec![(1, 0)]);
+    assert_eq!(total_1, 256);
+
+    let (chunks_16, total_16) =
+        plan_timestamp_query_chunks(16, WGPU_MAX_STAGES_PER_QUERY_SET).expect("16 stages");
+    assert_eq!(chunks_16, vec![(16, 0)]);
+    assert_eq!(total_16, 256);
+
+    let (chunks_17, total_17) =
+        plan_timestamp_query_chunks(17, WGPU_MAX_STAGES_PER_QUERY_SET).expect("17 stages");
+    assert_eq!(chunks_17, vec![(17, 0)]);
+    assert_eq!(total_17, 512);
+
+    let (chunks_many, total_many) =
+        plan_timestamp_query_chunks(5000, WGPU_MAX_STAGES_PER_QUERY_SET).expect("5000 stages");
+    assert_eq!(chunks_many.len(), 3);
+    assert_eq!(chunks_many[0], (2048, 0));
+    assert_eq!(chunks_many[1], (2048, 32_768));
+    assert_eq!(chunks_many[2], (904, 65_536));
+    for &(count, offset) in &chunks_many {
+        assert!(count <= WGPU_MAX_STAGES_PER_QUERY_SET);
+        assert_eq!(offset % WGPU_QUERY_RESOLVE_ALIGNMENT, 0);
+    }
+    assert_eq!(total_many % WGPU_QUERY_RESOLVE_ALIGNMENT, 0);
+    assert!(total_many >= 65_536 + (904 * 16));
+}
+
 #[cfg(not(feature = "gpu-wgpu"))]
 #[test]
 fn test_wgsl_execution_without_feature_returns_actionable_error() {
-    use castforge::codegen::execute_wgsl_module;
-    use castforge::ffi::{CastForgeSession, castforge_free_string, castforge_session_create};
+    use castforge::codegen::{
+        WgpuDeviceOptions, execute_wgsl_module, execute_wgsl_module_profiled,
+        execute_wgsl_module_with_device, list_wgpu_devices,
+    };
+    use castforge::ffi::{
+        CastForgeSession, castforge_free_string, castforge_list_devices, castforge_session_create,
+    };
     use std::ffi::{CStr, CString};
+
+    let list_err = list_wgpu_devices().expect_err("list_wgpu_devices should require gpu-wgpu");
+    assert!(
+        list_err.to_string().contains("--features gpu-wgpu"),
+        "unexpected list_wgpu_devices error: {list_err}"
+    );
+
+    let mut devs_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mut list_err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let list_rc = unsafe { castforge_list_devices(&raw mut devs_ptr, &raw mut list_err_ptr) };
+    assert_ne!(list_rc, 0);
+    assert!(devs_ptr.is_null());
+    assert!(!list_err_ptr.is_null());
+    let list_ffi_msg = unsafe { CStr::from_ptr(list_err_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { castforge_free_string(list_err_ptr) };
+    assert!(
+        list_ffi_msg.contains("--features gpu-wgpu"),
+        "unexpected castforge_list_devices error: {list_ffi_msg}"
+    );
 
     let module = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse MLIR");
     let err = execute_wgsl_module(
@@ -217,6 +357,34 @@ fn test_wgsl_execution_without_feature_returns_actionable_error() {
     assert!(
         err.to_string().contains("--features gpu-wgpu"),
         "unexpected error: {err}"
+    );
+
+    let prof_err = execute_wgsl_module_profiled(
+        &module,
+        &TargetConfig::default(),
+        Some("forward"),
+        &[vec![1.0; 8], vec![2.0; 8]],
+    )
+    .expect_err("profiled execution should require gpu-wgpu feature");
+    assert!(
+        prof_err.to_string().contains("--features gpu-wgpu"),
+        "unexpected profiled error: {prof_err}"
+    );
+
+    let dev_err = execute_wgsl_module_with_device(
+        &module,
+        &TargetConfig::default(),
+        Some("forward"),
+        &[vec![1.0; 8], vec![2.0; 8]],
+        &WgpuDeviceOptions {
+            device: Some("vulkan://0".to_string()),
+            allow_cpu_fallback: false,
+        },
+    )
+    .expect_err("execute_wgsl_module_with_device should require gpu-wgpu");
+    assert!(
+        dev_err.to_string().contains("--features gpu-wgpu"),
+        "unexpected error: {dev_err}"
     );
 
     let mlir_c = CString::new(SINGLE_STAGE_ADD_MLIR).expect("CString");
@@ -245,13 +413,17 @@ fn test_wgsl_execution_without_feature_returns_actionable_error() {
         msg.contains("--features gpu-wgpu"),
         "unexpected FFI error: {msg}"
     );
+    assert!(
+        msg.contains("castforge-capi"),
+        "expected castforge-capi build hint in FFI error: {msg}"
+    );
 }
 
 #[cfg(feature = "gpu-wgpu")]
 mod gpu_tests {
     use super::*;
     use castforge::codegen::{
-        AutotuneCandidateStatus, JitBenchmarkOptions, WgpuExecutor,
+        AutotuneCandidateStatus, JitBenchmarkOptions, WgpuExecutor, benchmark_wgsl_module,
         compare_output_tensors_with_tol, evaluate_function, generate_synthetic_inputs,
         jit_execute_and_benchmark_with_options,
     };
@@ -630,6 +802,965 @@ module @wgpu_fast_hex_const {
         for (idx, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
             let diff = (g - e).abs();
             assert!(diff < 1e-5, "idx={idx}: got={g} expected={e} diff={diff}");
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct SendSyncSessionPtr(*const CastForgeSession);
+    // SAFETY: CastForgeSession is designed to allow concurrent immutable calls to
+    // castforge_session_run across threads; WgpuExecutor serializes GPU buffer access.
+    unsafe impl Send for SendSyncSessionPtr {}
+    unsafe impl Sync for SendSyncSessionPtr {}
+
+    #[test]
+    fn test_wgpu_concurrent_executor_and_ffi_session_run() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let module = Arc::new(parse_mlir(MULTI_STAGE_ARENA_MLIR).expect("parse multi-stage MLIR"));
+        let fn_id = module.functions()[0];
+        let exec = Arc::new(
+            WgpuExecutor::compile(&module, &TargetConfig::default(), Some("forward"))
+                .expect("compile multi-stage wgpu executor"),
+        );
+
+        let num_threads = 6;
+        let iters_per_thread = 6;
+        let barrier = Arc::new(Barrier::new(num_threads));
+        let mut handles = Vec::with_capacity(num_threads);
+
+        for tid in 0..num_threads {
+            let exec = Arc::clone(&exec);
+            let module = Arc::clone(&module);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..iters_per_thread {
+                    let seed = (tid * 100 + iter) as f32;
+                    let x: Vec<f32> = (0..16).map(|i| seed * 0.03 + (i as f32) * 0.1).collect();
+                    let w: Vec<f32> = (0..16)
+                        .map(|i| ((i + tid) % 5) as f32 * 0.2 - 0.3)
+                        .collect();
+                    let b: Vec<f32> = vec![0.25 + (tid as f32) * 0.1; 16];
+                    let expected =
+                        evaluate_function(&module, fn_id, &[x.clone(), w.clone(), b.clone()])
+                            .expect("CPU reference eval");
+                    let actual = exec.execute(&[x, w, b]).expect("concurrent wgpu execute");
+                    let rep = compare_output_tensors_with_tol(&expected, &[actual], 1e-4, 1e-4)
+                        .expect("compare outputs");
+                    assert!(
+                        rep.passed,
+                        "thread {tid} iter {iter} WgpuExecutor mismatch: {}",
+                        rep.format_failure()
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("WgpuExecutor worker thread panicked");
+        }
+
+        // Now test concurrent FFI castforge_session_run on one shared CastForgeSession.
+        let mlir_c = CString::new(MULTI_STAGE_ARENA_MLIR).expect("CString");
+        let cfg_c = CString::new(r#"{"execution_mode":"wgpu"}"#).expect("CString");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg_c.as_ptr(),
+                &raw mut sess,
+                &raw mut err_ptr,
+            )
+        };
+        assert_eq!(rc, 0, "castforge_session_create(wgpu) failed");
+        assert!(!sess.is_null());
+
+        let shared_sess = SendSyncSessionPtr(sess);
+        let ffi_barrier = Arc::new(Barrier::new(num_threads));
+        let mut ffi_handles = Vec::with_capacity(num_threads);
+
+        for tid in 0..num_threads {
+            let module = Arc::clone(&module);
+            let barrier = Arc::clone(&ffi_barrier);
+            ffi_handles.push(thread::spawn(move || {
+                let sess_ptr = shared_sess;
+                barrier.wait();
+                for iter in 0..iters_per_thread {
+                    let seed = (tid * 50 + iter + 1) as f32;
+                    let x: Vec<f32> = (0..16).map(|i| seed * 0.05 - (i as f32) * 0.08).collect();
+                    let w: Vec<f32> = (0..16)
+                        .map(|i| ((i + iter + tid) % 7) as f32 * 0.15 - 0.2)
+                        .collect();
+                    let b: Vec<f32> = vec![0.1 + (iter as f32) * 0.05; 16];
+                    let expected =
+                        evaluate_function(&module, fn_id, &[x.clone(), w.clone(), b.clone()])
+                            .expect("CPU reference eval");
+
+                    let mut byte_bufs: Vec<Vec<u8>> = [x, w, b]
+                        .iter()
+                        .map(|vals| vals.iter().flat_map(|v| v.to_le_bytes()).collect())
+                        .collect();
+                    let mut shapes: Vec<Vec<i64>> = vec![vec![4, 4]; 3];
+                    let tensors: Vec<CastForgeTensor> = byte_bufs
+                        .iter_mut()
+                        .zip(shapes.iter_mut())
+                        .map(|(bytes, shape)| CastForgeTensor {
+                            data: bytes.as_mut_ptr(),
+                            byte_len: bytes.len(),
+                            shape: shape.as_mut_ptr(),
+                            rank: shape.len(),
+                            dtype: CastForgeDType::F32 as i32,
+                        })
+                        .collect();
+
+                    let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+                    let mut out_num: usize = 0;
+                    let mut run_err: *mut std::ffi::c_char = std::ptr::null_mut();
+                    let run_rc = unsafe {
+                        castforge_session_run(
+                            sess_ptr.0,
+                            tensors.as_ptr(),
+                            tensors.len(),
+                            &raw mut out_ptr,
+                            &raw mut out_num,
+                            &raw mut run_err,
+                        )
+                    };
+                    if run_rc != 0 {
+                        let msg = if run_err.is_null() {
+                            "unknown error".to_string()
+                        } else {
+                            let s = unsafe { CStr::from_ptr(run_err) }
+                                .to_string_lossy()
+                                .into_owned();
+                            unsafe { castforge_free_string(run_err) };
+                            s
+                        };
+                        panic!("thread {tid} iter {iter} castforge_session_run failed: {msg}");
+                    }
+                    assert_eq!(out_num, 1);
+                    let out_tensor = unsafe { &*out_ptr };
+                    let out_bytes =
+                        unsafe { std::slice::from_raw_parts(out_tensor.data, out_tensor.byte_len) };
+                    let actual: Vec<f32> = out_bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&chunk| f32::from_le_bytes(chunk))
+                        .collect();
+                    unsafe { castforge_free_tensors(out_ptr, out_num) };
+
+                    let rep = compare_output_tensors_with_tol(&expected, &[actual], 1e-4, 1e-4)
+                        .expect("compare FFI outputs");
+                    assert!(
+                        rep.passed,
+                        "thread {tid} iter {iter} FFI session mismatch: {}",
+                        rep.format_failure()
+                    );
+                }
+            }));
+        }
+        for h in ffi_handles {
+            h.join().expect("FFI session worker thread panicked");
+        }
+
+        unsafe { castforge_session_destroy(sess) };
+    }
+
+    #[test]
+    fn test_wgpu_repeated_execute_and_benchmark_exact_outputs() {
+        let add_mod = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse add MLIR");
+        let add_exec = WgpuExecutor::compile(&add_mod, &TargetConfig::default(), Some("forward"))
+            .expect("compile add");
+
+        let f32_cases = [
+            (
+                vec![1.0, 2.0, 3.0, 4.0, -1.5, 0.25, 10.0, 0.0],
+                vec![0.5, -2.0, 1.0, 2.0, 1.5, 0.75, -3.0, 42.0],
+            ),
+            (
+                vec![-8.0, 7.5, -6.25, 5.0, -4.0, 3.125, -2.0, 1.0],
+                vec![8.0, -7.5, 6.25, -5.0, 4.0, -3.125, 2.0, -1.0],
+            ),
+            (
+                vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+                vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0],
+            ),
+        ];
+
+        for (a, b) in &f32_cases {
+            let got = add_exec
+                .execute(&[a.clone(), b.clone()])
+                .expect("repeated execute f32");
+            let expected =
+                evaluate_function(&add_mod, add_mod.functions()[0], &[a.clone(), b.clone()])
+                    .expect("CPU eval");
+            let rep =
+                compare_output_tensors_with_tol(&expected, &[got], 1e-5, 1e-5).expect("cmp f32");
+            assert!(rep.passed, "{}", rep.format_failure());
+        }
+
+        // Verify error paths leave the executor and reusable staging buffer healthy.
+        let wrong_count = add_exec
+            .execute(&[vec![1.0; 8]])
+            .expect_err("wrong input count should fail");
+        assert!(wrong_count.to_string().contains("expects 2 input"));
+        let wrong_len = add_exec
+            .execute(&[vec![1.0; 4], vec![2.0; 8]])
+            .expect_err("wrong element count should fail");
+        assert!(wrong_len.to_string().contains("element count mismatch"));
+
+        let post_err_out = add_exec
+            .execute(&[f32_cases[0].0.clone(), f32_cases[0].1.clone()])
+            .expect("execute after error should succeed");
+        let post_err_expected = evaluate_function(
+            &add_mod,
+            add_mod.functions()[0],
+            &[f32_cases[0].0.clone(), f32_cases[0].1.clone()],
+        )
+        .expect("CPU eval");
+        let post_err_rep =
+            compare_output_tensors_with_tol(&post_err_expected, &[post_err_out], 1e-5, 1e-5)
+                .expect("cmp post-error");
+        assert!(post_err_rep.passed, "{}", post_err_rep.format_failure());
+
+        // Repeated I32 executions reuse scratch and staging buffers.
+        let i32_mod = parse_mlir(I32_ADD_MLIR).expect("parse i32 MLIR");
+        let i32_exec = WgpuExecutor::compile(&i32_mod, &TargetConfig::default(), Some("forward"))
+            .expect("compile i32");
+        let i32_cases = [
+            (
+                vec![1.0, -5.0, 10.0, 100.0],
+                vec![2.0, 8.0, -3.0, 23.0],
+                vec![3.0, 3.0, 7.0, 123.0],
+            ),
+            (
+                vec![-10.0, 0.0, 42.0, -7.0],
+                vec![10.0, 99.0, -2.0, -3.0],
+                vec![0.0, 99.0, 40.0, -10.0],
+            ),
+        ];
+        for (a, b, expected) in &i32_cases {
+            let got = i32_exec
+                .execute(&[a.clone(), b.clone()])
+                .expect("repeated execute i32");
+            assert_eq!(&got, expected);
+        }
+
+        // Direct benchmark_wgsl_module check on multi-stage arena kernel.
+        let arena_mod = parse_mlir(MULTI_STAGE_ARENA_MLIR).expect("parse arena MLIR");
+        let synth = generate_synthetic_inputs(&arena_mod, Some(arena_mod.functions()[0]))
+            .expect("synthetic inputs");
+        let arena_expected =
+            evaluate_function(&arena_mod, arena_mod.functions()[0], &synth).expect("CPU eval");
+
+        let (rep_samples, bench_out, op_profiles) = benchmark_wgsl_module(
+            &arena_mod,
+            &TargetConfig::default(),
+            Some("forward"),
+            &synth,
+            2,
+            4,
+            2,
+            0.0,
+            false,
+        )
+        .expect("benchmark_wgsl_module should succeed");
+        assert!(op_profiles.is_none());
+        assert_eq!(rep_samples.len(), 2);
+        for samples in &rep_samples {
+            assert_eq!(samples.len(), 4);
+            assert!(samples.iter().all(|&ns| ns > 0.0));
+        }
+        let bench_rep = compare_output_tensors_with_tol(&arena_expected, &[bench_out], 1e-4, 1e-4)
+            .expect("cmp benchmark output");
+        assert!(bench_rep.passed, "{}", bench_rep.format_failure());
+
+        // Also verify warmup = 0 still returns exact output.
+        let (zero_warmup_samples, zero_warmup_out, zero_warmup_profiles) = benchmark_wgsl_module(
+            &add_mod,
+            &TargetConfig::default(),
+            Some("forward"),
+            &[f32_cases[2].0.clone(), f32_cases[2].1.clone()],
+            0,
+            2,
+            1,
+            0.0,
+            false,
+        )
+        .expect("benchmark_wgsl_module with warmup=0 should succeed");
+        assert!(zero_warmup_profiles.is_none());
+        assert_eq!(zero_warmup_samples.len(), 1);
+        assert_eq!(zero_warmup_samples[0].len(), 2);
+        let add_expected = evaluate_function(
+            &add_mod,
+            add_mod.functions()[0],
+            &[f32_cases[2].0.clone(), f32_cases[2].1.clone()],
+        )
+        .expect("CPU eval");
+        let zw_rep = compare_output_tensors_with_tol(&add_expected, &[zero_warmup_out], 1e-5, 1e-5)
+            .expect("cmp zero-warmup output");
+        assert!(zw_rep.passed, "{}", zw_rep.format_failure());
+    }
+
+    #[test]
+    fn test_wgpu_executor_profiled_and_host_fallback() {
+        for (label, mlir) in [
+            ("single_stage", SINGLE_STAGE_ADD_MLIR),
+            ("multi_stage", MULTI_STAGE_ARENA_MLIR),
+        ] {
+            let module = parse_mlir(mlir).expect("parse MLIR");
+            let fn_id = module.functions()[0];
+            let inputs = generate_synthetic_inputs(&module, Some(fn_id)).expect("synthetic inputs");
+            let expected = evaluate_function(&module, fn_id, &inputs).expect("CPU eval");
+
+            let exec = WgpuExecutor::compile(&module, &TargetConfig::default(), Some("forward"))
+                .expect("compile wgpu executor");
+            let stage_count = exec.plan().stages.len();
+
+            let (out_prof, records) = exec
+                .execute_profiled(&inputs)
+                .expect("execute_profiled should succeed");
+            let rep = compare_output_tensors_with_tol(&expected, &[out_prof], 1e-4, 1e-4)
+                .expect("compare profiled output");
+            assert!(rep.passed, "{label} profiled: {}", rep.format_failure());
+            assert_eq!(records.len(), stage_count, "{label} record count mismatch");
+            for rec in &records {
+                assert_eq!(rec.dialect, "wgsl");
+                assert_eq!(rec.calls, 1);
+                assert!(rec.min_ns.is_finite() && rec.min_ns >= 0.0);
+                assert!(rec.avg_ns.is_finite() && rec.avg_ns >= 0.0);
+                assert!(rec.total_ns.is_finite() && rec.total_ns >= 0.0);
+                assert!(rec.pct_total.is_finite() && rec.pct_total >= 0.0);
+            }
+
+            let (out_fb, fb_records) = exec
+                .execute_profiled_host_fallback(&inputs)
+                .expect("host fallback profiled execution should succeed");
+            let rep_fb = compare_output_tensors_with_tol(&expected, &[out_fb], 1e-4, 1e-4)
+                .expect("compare fallback output");
+            assert!(
+                rep_fb.passed,
+                "{label} fallback: {}",
+                rep_fb.format_failure()
+            );
+            assert_eq!(
+                fb_records.len(),
+                stage_count,
+                "{label} fallback record count mismatch"
+            );
+            for rec in &fb_records {
+                assert_eq!(rec.dialect, "wgsl");
+                assert_eq!(rec.calls, 1);
+                assert!(rec.total_ns.is_finite() && rec.total_ns >= 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_wgpu_bench_profile_ops_populates_and_omits_records() {
+        let module = parse_mlir(MULTI_STAGE_ARENA_MLIR).expect("parse MLIR");
+        let profiled_cfg = TargetConfig::default().with_profile_ops(true);
+        let bench_prof = jit_execute_and_benchmark_with_options(
+            &module,
+            CodegenTarget::Wgsl,
+            &profiled_cfg,
+            &JitBenchmarkOptions {
+                warmup: 1,
+                iterations: 3,
+                repetitions: 2,
+                ..JitBenchmarkOptions::default()
+            },
+        )
+        .expect("profiled WGSL bench should succeed");
+        assert_eq!(bench_prof.target, CodegenTarget::Wgsl);
+        assert!(bench_prof.numerics_verified);
+        let recs = bench_prof
+            .op_profiles
+            .as_deref()
+            .expect("op_profiles should be populated when profile_ops is true");
+        assert!(recs.len() >= 2, "expected multi-stage op_profiles");
+        for rec in recs {
+            assert_eq!(rec.dialect, "wgsl");
+            assert_eq!(rec.calls, 6);
+            assert!(rec.min_ns.is_finite() && rec.min_ns >= 0.0);
+            assert!(rec.avg_ns.is_finite() && rec.avg_ns >= 0.0);
+            assert!(rec.total_ns.is_finite() && rec.total_ns >= 0.0);
+        }
+
+        let default_bench = jit_execute_and_benchmark_with_options(
+            &module,
+            CodegenTarget::Wgsl,
+            &TargetConfig::default(),
+            &JitBenchmarkOptions {
+                warmup: 1,
+                iterations: 2,
+                repetitions: 1,
+                ..JitBenchmarkOptions::default()
+            },
+        )
+        .expect("default WGSL bench should succeed");
+        assert!(default_bench.op_profiles.is_none());
+    }
+
+    #[cfg(feature = "cli")]
+    fn assert_valid_chrome_trace(
+        path: &std::path::Path,
+        min_events: usize,
+    ) -> Vec<serde_json::Value> {
+        let raw = std::fs::read_to_string(path).expect("read Chrome trace JSON");
+        let doc: serde_json::Value = serde_json::from_str(&raw).expect("parse Chrome trace JSON");
+        let events = doc
+            .get("traceEvents")
+            .and_then(|v| v.as_array())
+            .expect("traceEvents array")
+            .clone();
+        assert!(
+            events.len() >= min_events,
+            "expected at least {min_events} trace events, got {}",
+            events.len()
+        );
+        for ev in &events {
+            assert!(ev.get("name").and_then(|v| v.as_str()).is_some());
+            assert!(ev.get("cat").and_then(|v| v.as_str()).is_some());
+            assert_eq!(ev.get("ph").and_then(|v| v.as_str()), Some("X"));
+            assert!(ev.get("ts").and_then(|v| v.as_f64()).is_some());
+            assert!(ev.get("dur").and_then(|v| v.as_f64()).is_some());
+            assert_eq!(ev.get("pid").and_then(|v| v.as_i64()), Some(1));
+            assert_eq!(ev.get("tid").and_then(|v| v.as_i64()), Some(1));
+            let args = ev.get("args").and_then(|v| v.as_object()).expect("args");
+            assert!(args.contains_key("result"));
+            assert!(args.contains_key("shape"));
+            assert!(args.contains_key("dtype"));
+            assert!(args.contains_key("calls"));
+        }
+        events
+    }
+
+    #[test]
+    fn test_wgpu_list_devices_ffi_and_multi_session_selection() {
+        use castforge::codegen::{WgpuDeviceOptions, list_wgpu_devices};
+        use castforge::ffi::castforge_list_devices;
+
+        let devices = list_wgpu_devices().expect("list_wgpu_devices");
+        assert!(!devices.is_empty(), "expected at least one wgpu adapter");
+        for dev in &devices {
+            assert!(
+                dev.uri.contains("://"),
+                "expected canonical URI, got {}",
+                dev.uri
+            );
+            assert!(!dev.name.is_empty());
+            assert!(dev.limits.max_compute_workgroup_size_x > 0);
+        }
+
+        // Verify C FFI castforge_list_devices returns matching JSON.
+        let mut devs_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe { castforge_list_devices(&raw mut devs_ptr, &raw mut err_ptr) };
+        assert_eq!(rc, 0, "castforge_list_devices failed");
+        assert!(!devs_ptr.is_null());
+        let json_str = unsafe { CStr::from_ptr(devs_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { castforge_free_string(devs_ptr) };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_str).expect("parse castforge_list_devices JSON");
+        let ffi_devs = parsed["devices"].as_array().expect("devices array");
+        assert_eq!(ffi_devs.len(), devices.len());
+        assert_eq!(ffi_devs[0]["uri"], devices[0].uri);
+
+        // Selecting an unknown URI fails and lists available adapters.
+        let module = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse MLIR");
+        let bad_err = WgpuExecutor::compile_with_device(
+            &module,
+            &TargetConfig::default(),
+            Some("forward"),
+            &WgpuDeviceOptions {
+                device: Some("vulkan://999".to_string()),
+                allow_cpu_fallback: true,
+            },
+        )
+        .err()
+        .expect("unknown URI should fail");
+        let bad_msg = bad_err.to_string();
+        assert!(bad_msg.contains("vulkan://999"), "got: {bad_msg}");
+        assert!(bad_msg.contains(&devices[0].uri), "got: {bad_msg}");
+
+        // If the host only has CPU adapters, --no-cpu-fallback must reject auto mode.
+        if devices.iter().all(|d| d.is_cpu) {
+            let no_cpu_err = WgpuExecutor::compile_with_device(
+                &module,
+                &TargetConfig::default(),
+                Some("forward"),
+                &WgpuDeviceOptions {
+                    device: Some("auto".to_string()),
+                    allow_cpu_fallback: false,
+                },
+            )
+            .err()
+            .expect("no-cpu-fallback on CPU-only host should fail");
+            assert!(
+                no_cpu_err.to_string().contains(&devices[0].uri),
+                "got: {no_cpu_err}"
+            );
+        }
+
+        // Two executors created in the same process with explicit selectors both work.
+        let first_uri = devices[0].uri.clone();
+        let second_uri = devices
+            .get(1)
+            .map(|d| d.uri.clone())
+            .unwrap_or_else(|| first_uri.clone());
+        let exec1 = WgpuExecutor::compile_with_device(
+            &module,
+            &TargetConfig::default(),
+            Some("forward"),
+            &WgpuDeviceOptions {
+                device: Some(first_uri.clone()),
+                allow_cpu_fallback: true,
+            },
+        )
+        .expect("compile exec1");
+        let exec2 = WgpuExecutor::compile_with_device(
+            &module,
+            &TargetConfig::default(),
+            Some("forward"),
+            &WgpuDeviceOptions {
+                device: Some(second_uri.clone()),
+                allow_cpu_fallback: true,
+            },
+        )
+        .expect("compile exec2");
+        assert_eq!(exec1.device_uri(), first_uri);
+        assert_eq!(exec2.device_uri(), second_uri);
+
+        let a = vec![1.0_f32; 8];
+        let b = vec![2.0_f32; 8];
+        assert_eq!(
+            exec1.execute(&[a.clone(), b.clone()]).expect("e1"),
+            vec![3.0; 8]
+        );
+        assert_eq!(exec2.execute(&[a, b]).expect("e2"), vec![3.0; 8]);
+
+        // Two FFI sessions with explicit device URIs report their bound device in metadata.
+        let mlir_c = CString::new(SINGLE_STAGE_ADD_MLIR).expect("CString");
+        let cfg1 = CString::new(
+            serde_json::json!({
+                "execution_mode": "wgpu",
+                "device": first_uri,
+            })
+            .to_string(),
+        )
+        .expect("cfg1");
+        let cfg2 = CString::new(
+            serde_json::json!({
+                "execution_mode": "wgpu",
+                "device": second_uri,
+            })
+            .to_string(),
+        )
+        .expect("cfg2");
+        let mut s1: *mut CastForgeSession = std::ptr::null_mut();
+        let mut s2: *mut CastForgeSession = std::ptr::null_mut();
+        let mut e1: *mut std::ffi::c_char = std::ptr::null_mut();
+        let mut e2: *mut std::ffi::c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                castforge_session_create(
+                    mlir_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg1.as_ptr(),
+                    &raw mut s1,
+                    &raw mut e1,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                castforge_session_create(
+                    mlir_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg2.as_ptr(),
+                    &raw mut s2,
+                    &raw mut e2,
+                )
+            },
+            0
+        );
+
+        let mut meta_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { castforge_session_metadata(s1, &raw mut meta_ptr, &raw mut e1) },
+            0
+        );
+        let meta_str = unsafe { CStr::from_ptr(meta_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { castforge_free_string(meta_ptr) };
+        let meta_json: serde_json::Value = serde_json::from_str(&meta_str).expect("meta JSON");
+        assert_eq!(meta_json["device_uri"], devices[0].uri);
+        assert!(meta_json["adapter_name"].is_string());
+
+        unsafe {
+            castforge_session_destroy(s1);
+            castforge_session_destroy(s2);
+        }
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_cli_wgsl_run_and_bench_profile_ops_and_chrome_trace() {
+        use std::process::Command;
+
+        let bin = env!("CARGO_BIN_EXE_castforge");
+        let pid = std::process::id();
+
+        for (label, mlir, min_stages) in [
+            ("single", SINGLE_STAGE_ADD_MLIR, 1usize),
+            ("multi", MULTI_STAGE_ARENA_MLIR, 2usize),
+        ] {
+            let model_path =
+                std::env::temp_dir().join(format!("castforge_wgsl_prof_{label}_{pid}.mlir"));
+            std::fs::write(&model_path, mlir).expect("write temp MLIR");
+            let model_s = model_path.to_str().expect("model path");
+
+            // 1. `castforge run -t wgsl --profile-ops --trace-out` (text)
+            let run_trace =
+                std::env::temp_dir().join(format!("castforge_wgsl_run_{label}_{pid}.json"));
+            let _ = std::fs::remove_file(&run_trace);
+            let run_text = Command::new(bin)
+                .args([
+                    "run",
+                    model_s,
+                    "-t",
+                    "wgsl",
+                    "--profile-ops",
+                    "--trace-out",
+                    run_trace.to_str().expect("trace path"),
+                ])
+                .output()
+                .expect("run castforge run -t wgsl --profile-ops");
+            assert!(
+                run_text.status.success(),
+                "run text failed ({label}): {}",
+                String::from_utf8_lossy(&run_text.stderr)
+            );
+            let run_stdout = String::from_utf8_lossy(&run_text.stdout);
+            assert!(run_stdout.contains("=== Per-Operator Runtime Profile ==="));
+            assert!(run_stdout.contains("Chrome Trace written to:"));
+            let run_events = assert_valid_chrome_trace(&run_trace, min_stages);
+            assert_eq!(run_events[0]["args"]["calls"], 1);
+            let _ = std::fs::remove_file(&run_trace);
+
+            // 2. `castforge run -t wgsl --profile-ops --trace-out --json`
+            let run_json_trace =
+                std::env::temp_dir().join(format!("castforge_wgsl_run_json_{label}_{pid}.json"));
+            let _ = std::fs::remove_file(&run_json_trace);
+            let run_json_out = Command::new(bin)
+                .args([
+                    "run",
+                    model_s,
+                    "-t",
+                    "wgsl",
+                    "--profile-ops",
+                    "--trace-out",
+                    run_json_trace.to_str().expect("trace path"),
+                    "--json",
+                ])
+                .output()
+                .expect("run castforge run -t wgsl --profile-ops --json");
+            assert!(
+                run_json_out.status.success(),
+                "run json failed ({label}): {}",
+                String::from_utf8_lossy(&run_json_out.stderr)
+            );
+            let run_json: serde_json::Value =
+                serde_json::from_slice(&run_json_out.stdout).expect("parse run json");
+            assert_eq!(run_json["target"], "wgsl");
+            assert_eq!(run_json["passed"], true);
+            let run_ops = run_json["op_profiles"]
+                .as_array()
+                .expect("op_profiles array in wgsl run json");
+            assert!(run_ops.len() >= min_stages);
+            let _ = assert_valid_chrome_trace(&run_json_trace, min_stages);
+            let _ = std::fs::remove_file(&run_json_trace);
+
+            // 3. `castforge bench -t wgsl --profile-ops --trace-out` (text)
+            let bench_trace =
+                std::env::temp_dir().join(format!("castforge_wgsl_bench_{label}_{pid}.json"));
+            let _ = std::fs::remove_file(&bench_trace);
+            let bench_text = Command::new(bin)
+                .args([
+                    "bench",
+                    model_s,
+                    "-t",
+                    "wgsl",
+                    "--warmup",
+                    "1",
+                    "--iters",
+                    "3",
+                    "--profile-ops",
+                    "--trace-out",
+                    bench_trace.to_str().expect("trace path"),
+                ])
+                .output()
+                .expect("run castforge bench -t wgsl --profile-ops");
+            assert!(
+                bench_text.status.success(),
+                "bench text failed ({label}): {}",
+                String::from_utf8_lossy(&bench_text.stderr)
+            );
+            let bench_stdout = String::from_utf8_lossy(&bench_text.stdout);
+            assert!(bench_stdout.contains("=== Per-Operator Runtime Profile ==="));
+            assert!(bench_stdout.contains("Whole Function (avg):"));
+            assert!(bench_stdout.contains("Chrome Trace written to:"));
+            let bench_events = assert_valid_chrome_trace(&bench_trace, min_stages);
+            assert_eq!(bench_events[0]["args"]["calls"], 3);
+            let _ = std::fs::remove_file(&bench_trace);
+
+            // 4. `castforge bench -t wgsl --trace-out --json` (implicit --profile-ops)
+            let bench_json_trace =
+                std::env::temp_dir().join(format!("castforge_wgsl_bench_json_{label}_{pid}.json"));
+            let _ = std::fs::remove_file(&bench_json_trace);
+            let bench_json_out = Command::new(bin)
+                .args([
+                    "bench",
+                    model_s,
+                    "-t",
+                    "wgsl",
+                    "--warmup",
+                    "1",
+                    "--iters",
+                    "2",
+                    "--trace-out",
+                    bench_json_trace.to_str().expect("trace path"),
+                    "--json",
+                ])
+                .output()
+                .expect("run castforge bench -t wgsl --trace-out --json");
+            assert!(
+                bench_json_out.status.success(),
+                "bench json failed ({label}): {}",
+                String::from_utf8_lossy(&bench_json_out.stderr)
+            );
+            let bench_json: serde_json::Value =
+                serde_json::from_slice(&bench_json_out.stdout).expect("parse bench json");
+            assert_eq!(bench_json["numerics_verified"], true);
+            let bench_ops = bench_json["op_profiles"]
+                .as_array()
+                .expect("op_profiles array in wgsl bench json");
+            assert!(bench_ops.len() >= min_stages);
+            assert_eq!(bench_ops[0]["calls"], 2);
+            let _ = assert_valid_chrome_trace(&bench_json_trace, min_stages);
+            let _ = std::fs::remove_file(&bench_json_trace);
+
+            // 5. Default run & bench without profiling omit op_profiles and Chrome Trace line
+            let def_run = Command::new(bin)
+                .args(["run", model_s, "-t", "wgsl"])
+                .output()
+                .expect("default run wgsl");
+            assert!(def_run.status.success());
+            let def_run_stdout = String::from_utf8_lossy(&def_run.stdout);
+            assert!(!def_run_stdout.contains("=== Per-Operator Runtime Profile ==="));
+            assert!(!def_run_stdout.contains("Chrome Trace written to:"));
+
+            let def_bench = Command::new(bin)
+                .args([
+                    "bench", model_s, "-t", "wgsl", "--warmup", "1", "--iters", "2",
+                ])
+                .output()
+                .expect("default bench wgsl");
+            assert!(def_bench.status.success());
+            let def_bench_stdout = String::from_utf8_lossy(&def_bench.stdout);
+            assert!(!def_bench_stdout.contains("=== Per-Operator Runtime Profile ==="));
+            assert!(!def_bench_stdout.contains("Chrome Trace written to:"));
+
+            let _ = std::fs::remove_file(&model_path);
+        }
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_cli_list_devices_and_device_selection() {
+        use std::process::Command;
+
+        let bin = env!("CARGO_BIN_EXE_castforge");
+        let list_out = Command::new(bin)
+            .args(["list-devices", "--json"])
+            .output()
+            .expect("castforge list-devices --json");
+        assert!(
+            list_out.status.success(),
+            "list-devices failed: {}",
+            String::from_utf8_lossy(&list_out.stderr)
+        );
+        let list_json: serde_json::Value =
+            serde_json::from_slice(&list_out.stdout).expect("parse list-devices JSON");
+        let devs = list_json["devices"].as_array().expect("devices array");
+        assert!(!devs.is_empty());
+        let first_uri = devs[0]["uri"].as_str().expect("uri str");
+
+        let model_path = std::env::temp_dir().join(format!(
+            "castforge_wgsl_dev_cli_{}.mlir",
+            std::process::id()
+        ));
+        std::fs::write(&model_path, SINGLE_STAGE_ADD_MLIR).expect("write temp MLIR");
+
+        let run_out = Command::new(bin)
+            .args([
+                "run",
+                model_path.to_str().expect("path"),
+                "-t",
+                "wgsl",
+                "--device",
+                first_uri,
+                "--json",
+            ])
+            .output()
+            .expect("castforge run --device");
+        assert!(
+            run_out.status.success(),
+            "run --device failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let run_json: serde_json::Value =
+            serde_json::from_slice(&run_out.stdout).expect("parse run JSON");
+        assert_eq!(run_json["device_uri"], first_uri);
+        assert!(run_json["adapter_name"].is_string());
+
+        let bad_run = Command::new(bin)
+            .args([
+                "run",
+                model_path.to_str().expect("path"),
+                "-t",
+                "wgsl",
+                "--device",
+                "vulkan://999",
+            ])
+            .output()
+            .expect("castforge run --device vulkan://999");
+        assert!(!bad_run.status.success());
+        let stderr = String::from_utf8_lossy(&bad_run.stderr);
+        assert!(stderr.contains(first_uri), "stderr: {stderr}");
+
+        let _ = std::fs::remove_file(&model_path);
+    }
+
+    #[test]
+    fn test_wgpu_multi_output_executor_and_session_matches_interpreter() {
+        let module = parse_mlir(MULTI_OUTPUT_MLIR).expect("parse multi-output MLIR");
+        let fn_id = module.functions()[0];
+        let a = vec![1.0_f32, -2.5, 3.0, 4.25];
+        let b = vec![0.5_f32, 2.5, -1.0, 5.75];
+        let c = vec![1.0_f32, -2.0, 3.0, -4.0, 0.5, 1.5, -2.5, 6.0];
+        let expected =
+            evaluate_function(&module, fn_id, &[a.clone(), b.clone(), c.clone()]).expect("eval");
+        assert_eq!(expected.len(), 2);
+
+        let exec = WgpuExecutor::compile(&module, &TargetConfig::default(), Some("forward"))
+            .expect("compile multi-output wgpu");
+        let actual_all = exec
+            .execute_all(&[a.clone(), b.clone(), c.clone()])
+            .expect("execute_all multi-output wgpu");
+        assert_eq!(actual_all.len(), 2);
+        let rep = compare_output_tensors_with_tol(&expected, &actual_all, 1e-4, 1e-4)
+            .expect("compare executor outputs");
+        assert!(rep.passed, "{}", rep.format_failure());
+
+        let mlir_c = CString::new(MULTI_OUTPUT_MLIR).expect("CString");
+        let cfg_c = CString::new(r#"{"execution_mode":"wgpu"}"#).expect("CString");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg_c.as_ptr(),
+                &raw mut sess,
+                &raw mut err_ptr,
+            )
+        };
+        assert_eq!(rc, 0, "multi-output wgpu session create failed");
+        assert!(!sess.is_null());
+
+        let mut a_bytes: Vec<u8> = a.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut c_bytes: Vec<u8> = c.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut shape4 = [4_i64];
+        let mut shape8 = [8_i64];
+        let tensors = [
+            CastForgeTensor {
+                data: a_bytes.as_mut_ptr(),
+                byte_len: a_bytes.len(),
+                shape: shape4.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+            CastForgeTensor {
+                data: b_bytes.as_mut_ptr(),
+                byte_len: b_bytes.len(),
+                shape: shape4.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+            CastForgeTensor {
+                data: c_bytes.as_mut_ptr(),
+                byte_len: c_bytes.len(),
+                shape: shape8.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+        ];
+
+        let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut out_num: usize = 0;
+        let run_rc = unsafe {
+            castforge_session_run(
+                sess,
+                tensors.as_ptr(),
+                tensors.len(),
+                &raw mut out_ptr,
+                &raw mut out_num,
+                &raw mut err_ptr,
+            )
+        };
+        assert_eq!(run_rc, 0, "multi-output wgpu session run failed");
+        assert_eq!(out_num, 2);
+
+        let mut session_outs: Vec<Vec<f32>> = Vec::with_capacity(out_num);
+        for i in 0..out_num {
+            let t = unsafe { &*out_ptr.add(i) };
+            let out_bytes = unsafe { std::slice::from_raw_parts(t.data, t.byte_len) };
+            let vals: Vec<f32> = out_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&chunk| f32::from_le_bytes(chunk))
+                .collect();
+            session_outs.push(vals);
+        }
+        assert_eq!(session_outs[0].len(), 4);
+        assert_eq!(session_outs[1].len(), 8);
+
+        let sess_rep = compare_output_tensors_with_tol(&expected, &session_outs, 1e-4, 1e-4)
+            .expect("compare session outputs");
+        assert!(sess_rep.passed, "{}", sess_rep.format_failure());
+
+        unsafe {
+            castforge_free_tensors(out_ptr, out_num);
+            castforge_session_destroy(sess);
         }
     }
 }

@@ -2,9 +2,9 @@
 //! (`codegen-header`), and Native Shared Library Compiler (`compile-lib`).
 
 pub use super::c_composites::{
-    CHeaderTranslator, NativeCompileOptions, NativeEmitFormat, SharedLibTranslator,
-    compile_native_artifact, compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir,
-    emit_c_header,
+    CHeaderTranslator, CompiledNativeOutput, NativeCompileOptions, NativeEmitFormat,
+    SharedLibTranslator, compile_native_artifact, compile_native_artifact_detailed,
+    compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir, emit_c_header,
 };
 use super::c_composites::{
     emit_c_fused_attention, emit_c_fused_loop_chain, emit_c_gated_mlp, emit_c_layernorm,
@@ -305,6 +305,31 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
     } else {
         writeln!(out, "#include <stdint.h>\n#include <math.h>")?;
     }
+    let has_round_nearest_even = module
+        .live_ops()
+        .into_iter()
+        .any(|op_id| module.ops[op_id].is_op("stablehlo", "round_nearest_even"));
+    if has_round_nearest_even {
+        writeln!(
+            out,
+            "static inline float cf_round_ties_even_f32(float x) {{"
+        )?;
+        writeln!(
+            out,
+            "    if (!(x == x) || fabsf(x) >= 8388608.0f) return x;"
+        )?;
+        writeln!(out, "    float a = fabsf(x);")?;
+        writeln!(out, "    if (a < 0.5f) return copysignf(0.0f, x);")?;
+        writeln!(out, "    float f = floorf(a);")?;
+        writeln!(out, "    float d = a - f;")?;
+        writeln!(
+            out,
+            "    float r = (d > 0.5f) ? (f + 1.0f) : (d < 0.5f) ? f \
+             : ((floorf(f * 0.5f) == f * 0.5f) ? f : (f + 1.0f));"
+        )?;
+        writeln!(out, "    return copysignf(r, x);")?;
+        writeln!(out, "}}")?;
+    }
     let has_profiling = module.live_ops().into_iter().any(|op_id| {
         let op = &module.ops[op_id];
         op.attributes.contains_key("castforge.profiled")
@@ -443,10 +468,17 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
             if let Some(&reg_id) = fn_op.regions.first()
                 && let Some(&blk_id) = module.regions[reg_id].blocks.first()
             {
+                let num_outputs = c_func_output_count(module, fn_op, &module.blocks[blk_id]);
                 let mut proto_params: Vec<String> = (0..module.blocks[blk_id].arguments.len())
                     .map(|i| format!("const float* restrict arg_{i}"))
                     .collect();
-                proto_params.push("float* restrict out_buf".to_string());
+                if num_outputs == 1 {
+                    proto_params.push("float* restrict out_buf".to_string());
+                } else {
+                    for out_idx in 0..num_outputs {
+                        proto_params.push(format!("float* restrict out_buf_{out_idx}"));
+                    }
+                }
                 writeln!(out, "void {fn_name}({});", proto_params.join(", "))?;
             }
         }
@@ -533,6 +565,25 @@ fn emit_c_profiler_prelude(out: &mut String, num_slots: usize) -> Result<()> {
     Ok(())
 }
 
+fn c_func_output_count(
+    module: &Module,
+    fn_op: &crate::ir::Operation,
+    block: &crate::ir::Block,
+) -> usize {
+    if let Some(Attribute::Type(crate::ir::Type::Function { results, .. })) =
+        fn_op.attributes.get("function_type")
+    {
+        return results.len();
+    }
+    block
+        .ops
+        .iter()
+        .copied()
+        .find(|&op_id| module.ops[op_id].is_op("func", "return"))
+        .map(|op_id| module.ops[op_id].operands.len())
+        .unwrap_or(1)
+}
+
 fn emit_c_func(
     module: &Module,
     fn_op_id: OpId,
@@ -552,9 +603,15 @@ fn emit_c_func(
             .and_then(|a| a.as_str())
             .unwrap_or("forward"),
     );
+    let is_private = fn_op
+        .attributes
+        .get("sym_visibility")
+        .and_then(|a| a.as_str())
+        .is_some_and(|v| v == "private");
     let region_id = fn_op.regions[0];
     let block_id = module.regions[region_id].blocks[0];
     let block = &module.blocks[block_id];
+    let num_outputs = c_func_output_count(module, fn_op, block);
 
     let mut names: HashMap<ValueId, String> = HashMap::new();
     let mut counter = 0usize;
@@ -564,7 +621,13 @@ fn emit_c_func(
         let name = value_ident(module, arg_id, &mut names, &mut counter);
         params.push(format!("const float* restrict {name}"));
     }
-    params.push("float* restrict out_buf".to_string());
+    if num_outputs == 1 {
+        params.push("float* restrict out_buf".to_string());
+    } else {
+        for out_idx in 0..num_outputs {
+            params.push(format!("float* restrict out_buf_{out_idx}"));
+        }
+    }
 
     writeln!(out, "void {fn_name}({}) {{", params.join(", "))?;
 
@@ -589,38 +652,57 @@ fn emit_c_func(
     if config.profile_ops {
         writeln!(out, "    struct timespec __castforge_t0, __castforge_t1;")?;
     }
-    let expected_ret_len: Option<usize> = match fn_op.attributes.get("function_type") {
+    let expected_ret_lens: Vec<Option<usize>> = match fn_op.attributes.get("function_type") {
         Some(Attribute::Type(crate::ir::Type::Function { results, .. })) => results
-            .first()
-            .and_then(|t| t.as_tensor())
-            .and_then(|t| t.num_elements())
-            .and_then(|n| usize::try_from(n).ok())
-            .map(|n| n.max(1)),
-        _ => None,
+            .iter()
+            .map(|t| {
+                t.as_tensor()
+                    .and_then(|t| t.num_elements())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map(|n| n.max(1))
+            })
+            .collect(),
+        _ => Vec::new(),
     };
 
     for &op_id in &block.ops {
         let op = &module.ops[op_id];
         if op.is_op("func", "return") {
-            if let Some(&ret_val) = op.operands.first() {
+            if !expected_ret_lens.is_empty() && op.operands.len() != expected_ret_lens.len() {
+                if op.operands.is_empty()
+                    && let Some(Some(exp_len)) = expected_ret_lens.first()
+                {
+                    bail!(
+                        "func.return in `{fn_name}` has no operand, expected {exp_len}-element \
+                         result"
+                    );
+                }
+                bail!(
+                    "func.return in `{fn_name}` returns {} operand(s), expected {}",
+                    op.operands.len(),
+                    expected_ret_lens.len()
+                );
+            }
+            for (out_idx, &ret_val) in op.operands.iter().enumerate() {
                 let r_name = value_ident(module, ret_val, &mut names, &mut counter);
                 let r_len = tensor_len(module, ret_val);
-                if let Some(exp_len) = expected_ret_len
-                    && r_len != exp_len
+                if let Some(Some(exp_len)) = expected_ret_lens.get(out_idx)
+                    && r_len != *exp_len
                 {
                     bail!(
                         "func.return in `{fn_name}` returns {r_len} elements, expected {exp_len}"
                     );
                 }
                 ensure_i32_extent("func.return", "return length", r_len)?;
+                let out_param = if num_outputs == 1 {
+                    "out_buf".to_string()
+                } else {
+                    format!("out_buf_{out_idx}")
+                };
                 writeln!(
                     out,
-                    "    for (int i = 0; i < {r_len}; ++i) out_buf[i] = {r_name}[i];"
+                    "    for (int i = 0; i < {r_len}; ++i) {out_param}[i] = {r_name}[i];"
                 )?;
-            } else if let Some(exp_len) = expected_ret_len {
-                bail!(
-                    "func.return in `{fn_name}` has no operand, expected {exp_len}-element result"
-                );
             }
             continue;
         }
@@ -864,6 +946,24 @@ fn emit_c_func(
         writeln!(out, "    free(arena);")?;
     }
     writeln!(out, "}}")?;
+    if !is_private {
+        let mut call_args = Vec::with_capacity(block.arguments.len() + num_outputs);
+        for i in 0..block.arguments.len() {
+            call_args.push(format!("(const float*)inputs[{i}]"));
+        }
+        for i in 0..num_outputs {
+            call_args.push(format!("(float*)outputs[{i}]"));
+        }
+        writeln!(
+            out,
+            "\nvoid {fn_name}__cf_session_entry(\
+             const void* const* inputs, void* const* outputs) {{"
+        )?;
+        writeln!(out, "    (void)inputs;")?;
+        writeln!(out, "    (void)outputs;")?;
+        writeln!(out, "    {fn_name}({});", call_args.join(", "))?;
+        writeln!(out, "}}")?;
+    }
     Ok(())
 }
 
@@ -950,7 +1050,7 @@ fn emit_c_hlo_op(
         | StableHloOp::Abs { operand, .. }
         | StableHloOp::Negate { operand, .. }
         | StableHloOp::Logistic { operand, .. }
-        | StableHloOp::Convert { operand, .. }
+        | StableHloOp::RoundNearestEven { operand, .. }
         | StableHloOp::Reshape { operand, .. } => {
             let op_name = op.name.full_name();
             let src_len = tensor_len(module, operand);
@@ -970,6 +1070,35 @@ fn emit_c_hlo_op(
                 "abs" => format!("fabsf({x}[i])"),
                 "negate" => format!("-{x}[i]"),
                 "logistic" => format!("1.0f / (1.0f + expf(-{x}[i]))"),
+                "round_nearest_even" => format!("cf_round_ties_even_f32({x}[i])"),
+                _ => format!("{x}[i]"),
+            };
+            writeln!(
+                out,
+                "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {expr};"
+            )?;
+        }
+        StableHloOp::Convert { operand, result } => {
+            let op_name = op.name.full_name();
+            let src_len = tensor_len(module, operand);
+            if res_len > src_len {
+                bail!("{op_name}: result length {res_len} exceeds operand length {src_len}");
+            }
+            ensure_i32_extent(&op_name, "result extent", res_len)?;
+            let x = value_ident(module, operand, names, counter);
+            let dst_dtype = module.values[result].ty.as_tensor().map(|t| &t.dtype);
+            let expr = match dst_dtype {
+                Some(DType::I1) => format!("({x}[i] != 0.0f ? 1.0f : 0.0f)"),
+                Some(DType::I4) => format!("fminf(fmaxf(truncf({x}[i]), -8.0f), 7.0f)"),
+                Some(DType::U4) => format!("fminf(fmaxf(truncf({x}[i]), 0.0f), 15.0f)"),
+                Some(DType::I8) => format!("fminf(fmaxf(truncf({x}[i]), -128.0f), 127.0f)"),
+                Some(DType::U8) => format!("fminf(fmaxf(truncf({x}[i]), 0.0f), 255.0f)"),
+                Some(DType::I16) => format!("fminf(fmaxf(truncf({x}[i]), -32768.0f), 32767.0f)"),
+                Some(DType::U16) => format!("fminf(fmaxf(truncf({x}[i]), 0.0f), 65535.0f)"),
+                Some(DType::I32) => {
+                    format!("fminf(fmaxf(truncf({x}[i]), -2147483648.0f), 2147483520.0f)")
+                }
+                Some(DType::U32) => format!("fminf(fmaxf(truncf({x}[i]), 0.0f), 4294967040.0f)"),
                 _ => format!("{x}[i]"),
             };
             writeln!(
@@ -1256,8 +1385,10 @@ fn emit_c_hlo_op(
             reducer_op,
             results,
         } => {
-            if inputs.is_empty() || init_values.is_empty() || results.is_empty() {
-                bail!("stablehlo.reduce_window: missing input, init_value, or result");
+            if inputs.len() != 1 || init_values.len() != 1 || results.len() != 1 {
+                bail!(
+                    "stablehlo.reduce_window: requires exactly 1 input, 1 init_value, and 1 result"
+                );
             }
             let inp = value_ident(module, inputs[0], names, counter);
             let init = value_ident(module, init_values[0], names, counter);
@@ -1311,6 +1442,9 @@ fn emit_c_hlo_op(
             let pad_low: Vec<isize> = (0..rank)
                 .map(|d| padding.get(2 * d).copied().unwrap_or(0) as isize)
                 .collect();
+            let pad_high: Vec<isize> = (0..rank)
+                .map(|d| padding.get(2 * d + 1).copied().unwrap_or(0) as isize)
+                .collect();
 
             let is_nchw_pool2d = rank == 4
                 && win_dims[0] == 1
@@ -1319,6 +1453,10 @@ fn emit_c_hlo_op(
                 && strides[1] == 1
                 && pad_low[0] == 0
                 && pad_low[1] == 0
+                && pad_high[0] == 0
+                && pad_high[1] == 0
+                && out_dims[0] == in_dims[0]
+                && out_dims[1] == in_dims[1]
                 && base_dils.iter().all(|&b| b == 1);
             if is_nchw_pool2d {
                 let (n, c, ih, iw) = (in_dims[0], in_dims[1], in_dims[2], in_dims[3]);
@@ -1327,7 +1465,12 @@ fn emit_c_hlo_op(
                 let (sh, sw) = (strides[2], strides[3]);
                 let (dh, dw) = (win_dils[2], win_dils[3]);
                 let (ph, pw) = (pad_low[2], pad_low[3]);
-                let nc = n * c;
+                let nc = n
+                    .checked_mul(c)
+                    .ok_or_else(|| anyhow!("stablehlo.reduce_window: N*C extent overflow"))?;
+                ensure_i32_extent("stablehlo.reduce_window", "N*C extent", nc)?;
+                ensure_i32_extent("stablehlo.reduce_window", "kernel height", kh)?;
+                ensure_i32_extent("stablehlo.reduce_window", "kernel width", kw)?;
                 let step_in = step_for(&format!("{inp}[(nc * {ih} + iy) * {iw} + ix]"));
                 let step_pad = step_for(&format!("{init}[0]"));
                 writeln!(out, "    for (int nc = 0; nc < {nc}; ++nc) {{")?;
@@ -1365,7 +1508,12 @@ fn emit_c_hlo_op(
                 let in_strides = compute_strides(&in_dims);
                 let out_strides = compute_strides(&out_dims);
                 let win_strides_flat = compute_strides(&win_dims);
-                let win_total: usize = win_dims.iter().product::<usize>().max(1);
+                let win_total: usize = win_dims
+                    .iter()
+                    .try_fold(1usize, |acc, &w| acc.checked_mul(w))
+                    .ok_or_else(|| anyhow!("stablehlo.reduce_window: window size overflow"))?
+                    .max(1);
+                ensure_i32_extent("stablehlo.reduce_window", "window extent", win_total)?;
                 let step_in = step_for(&format!("{inp}[in_idx]"));
                 let step_pad = step_for(&format!("{init}[0]"));
                 writeln!(out, "    for (int o = 0; o < {res_len}; ++o) {{")?;

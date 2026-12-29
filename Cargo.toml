@@ -17,12 +17,17 @@ unsafe_op_in_unsafe_fn = "warn"
 unused_qualifications = "warn"
 
 [workspace.lints.clippy]
+as_ptr_cast_mut = "warn"
 borrow_as_ptr = "warn"
 dbg_macro = "warn"
 if_then_some_else_none = "warn"
+manual_let_else = "warn"
+ptr_as_ptr = "warn"
+ptr_cast_constness = "warn"
 redundant_clone = "warn"
 todo = "warn"
 unimplemented = "warn"
+unnecessary_wraps = "warn"
 
 [package]
 name = "castforge"
@@ -53,7 +58,7 @@ harness = false
 
 [features]
 default = ["cli"]
-cli = ["dep:clap", "dep:getrandom"]
+cli = ["dep:clap", "dep:clap_complete", "dep:getrandom"]
 serving = ["dep:castforge-serving"]
 gpu-wgpu = ["dep:wgpu", "dep:pollster"]
 
@@ -67,6 +72,7 @@ serde_json = "1.0"
 toml = "1.2"
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"], optional = true }
+clap_complete = { version = "4.5", optional = true }
 getrandom = { version = "0.4", optional = true }
 pollster = { version = "1.0.3", optional = true }
 strsim = "0.11"

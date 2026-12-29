@@ -583,8 +583,10 @@ pub fn emit_c_header(module: &Module) -> Result<String> {
                 format!("const {ty} {n}[{len}]")
             })
             .collect();
-        let out_ty = target_type_name(kernel.buffer_dtype(&kernel.output.0), LoopDialect::C99);
-        args.push(format!("{out_ty} {}[{}]", kernel.output.0, kernel.output.1));
+        for (out_name, out_len) in &kernel.outputs {
+            let out_ty = target_type_name(kernel.buffer_dtype(out_name), LoopDialect::C99);
+            args.push(format!("{out_ty} {out_name}[{out_len}]"));
+        }
         writeln!(out, "void {}({});", kernel.name, args.join(", "))?;
     }
 
@@ -665,6 +667,7 @@ pub(crate) struct NativeCompilePlan {
     pub link_libs: Vec<String>,
     pub ar: Option<String>,
     pub emit_format: NativeEmitFormat,
+    pub target_triple: Option<String>,
 }
 
 fn normalize_arch_name(arch: &str) -> &str {
@@ -853,6 +856,51 @@ fn cc_matches_target_triple(cc: &str, triple: &str) -> bool {
     false
 }
 
+fn is_known_cpu_arch_prefix(arch: &str) -> bool {
+    matches!(
+        arch,
+        "x86_64"
+            | "amd64"
+            | "x86"
+            | "i386"
+            | "i686"
+            | "aarch64"
+            | "arm64"
+            | "arm"
+            | "armv7"
+            | "riscv64"
+            | "riscv32"
+            | "wasm32"
+            | "wasm64"
+            | "powerpc64"
+            | "powerpc64le"
+            | "s390x"
+            | "mips"
+            | "mips64"
+            | "loongarch64"
+    )
+}
+
+fn target_triple_from_cc(cc: &str, host_arch: &str) -> Option<String> {
+    let file_name = Path::new(cc).file_name()?.to_str()?;
+    let lower = file_name.to_ascii_lowercase();
+    let trimmed = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let prefix_len = trimmed
+        .rfind("-gcc")
+        .or_else(|| trimmed.rfind("-clang"))
+        .or_else(|| trimmed.rfind("-cc"))?;
+    let prefix = &file_name[..prefix_len];
+    if !prefix.contains('-') {
+        return None;
+    }
+    let raw_arch = prefix.split('-').next()?.to_ascii_lowercase();
+    if !is_known_cpu_arch_prefix(&raw_arch) {
+        return None;
+    }
+    let cc_arch = normalize_arch_name(&raw_arch);
+    (cc_arch != host_arch).then(|| prefix.to_string())
+}
+
 fn push_unique(flags: &mut Vec<String>, flag: String) {
     if !flags.contains(&flag) {
         flags.push(flag);
@@ -986,19 +1034,23 @@ pub(crate) fn plan_native_compile(
 
     let mut cc_args = vec!["-O3".to_string()];
 
-    if is_clang_driver(&cc) {
-        let clang_triple = explicit_triple.or_else(|| {
-            if requested_arch.is_some_and(|a| a != host) {
-                profile
-                    .and_then(|p| p.default_target_triple.as_deref())
-                    .or_else(|| requested_arch.and_then(default_triple_for_arch))
-            } else {
-                None
-            }
-        });
-        if let Some(triple) = clang_triple {
-            push_unique(&mut cc_args, format!("--target={triple}"));
-        }
+    let inferred_cross_triple = if requested_arch.is_some_and(|a| a != host) {
+        profile
+            .and_then(|p| p.default_target_triple.as_deref())
+            .or_else(|| requested_arch.and_then(default_triple_for_arch))
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let target_triple = explicit_triple
+        .map(str::to_string)
+        .or_else(|| target_triple_from_cc(&cc, host))
+        .or(inferred_cross_triple);
+
+    if is_clang_driver(&cc)
+        && let Some(triple) = target_triple.as_deref()
+    {
+        push_unique(&mut cc_args, format!("--target={triple}"));
     }
 
     let has_explicit_target = explicit_arch.is_some()
@@ -1103,22 +1155,74 @@ pub(crate) fn plan_native_compile(
         link_libs,
         ar,
         emit_format: options.emit_format,
+        target_triple,
     })
 }
+
+/// Compiled native artifact bytes together with effective OpenMP linkage status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledNativeOutput {
+    /// Compiled shared library (`.so`), object (`.o`), or static archive (`.a`) bytes.
+    pub bytes: Vec<u8>,
+    /// Whether the compiled artifact was effectively built and linked with `-fopenmp`.
+    pub openmp_enabled: bool,
+}
+
+pub(crate) fn format_openmp_explicit_error(
+    cc_desc: &str,
+    status: std::process::ExitStatus,
+    stderr: &str,
+) -> String {
+    let detail = stderr.trim();
+    let detail_str = if detail.is_empty() {
+        "<no compiler stderr>"
+    } else {
+        detail
+    };
+    format!(
+        "Explicit OpenMP compilation failed (`{cc_desc} -fopenmp` exited with {status}):\n\
+         {detail_str}\n\
+         Recovery: install OpenMP compiler/runtime support (e.g. `libgomp` or `libomp`), \
+         or disable multi-threading with `intra_op_num_threads = 1` (`--threads 1` or \
+         `--parallel=false`)."
+    )
+}
+
+pub(crate) fn format_openmp_fallback_warning(
+    cc_desc: &str,
+    status: std::process::ExitStatus,
+    stderr: &str,
+) -> String {
+    let detail = stderr.trim();
+    let first_line = detail.lines().next().unwrap_or("<no compiler stderr>");
+    format!(
+        "[castforge:warning] Default OpenMP compilation failed (`{cc_desc} -fopenmp` exited \
+         with {status}: {first_line}); falling back to single-threaded compilation without \
+         `-fopenmp`. Install OpenMP support (e.g. `libgomp` or `libomp`) to enable \
+         multi-threading, or pass `intra_op_num_threads = 1` (`--threads 1` / \
+         `--parallel=false`) to silence this warning."
+    )
+}
+
+/// Compiled session entry ABI version included in native disk-cache keys.
+pub(crate) const COMPILED_SESSION_ABI_VERSION: &str = "2";
 
 fn native_artifact_cache_key(
     module: &Module,
     config: &TargetConfig,
     plan: &NativeCompilePlan,
+    openmp_enabled: bool,
 ) -> String {
     let cc_args = plan.cc_args.join("\0");
     let link_libs = plan.link_libs.join("\0");
     let ar = plan.ar.as_deref().unwrap_or("");
-    crate::codegen::compute_artifact_cache_key(
+    crate::codegen::compute_artifact_cache_key_with_openmp(
         "native-c",
         module,
         config,
+        openmp_enabled,
         &[
+            ("session_abi_version", COMPILED_SESSION_ABI_VERSION),
             ("emit_format", plan.emit_format.as_str()),
             ("cc", &plan.cc),
             ("cc_args", &cc_args),
@@ -1140,7 +1244,7 @@ fn compile_native_artifact_uncached(
     module: &Module,
     config: &TargetConfig,
     plan: &NativeCompilePlan,
-) -> Result<Vec<u8>> {
+) -> Result<CompiledNativeOutput> {
     let c_src = generate_code_with_config(module, CodegenTarget::C, config)?;
     let tmp_dir = create_secure_temp_dir("castforge_shlib")?;
     struct TempDirGuard(std::path::PathBuf);
@@ -1171,8 +1275,22 @@ fn compile_native_artifact_uncached(
         run_command_with_timeout(&mut cmd, Duration::from_secs(30), &label)
     };
     let use_omp = config.uses_openmp_parallel();
+    let mut effective_openmp = use_omp;
     let mut out = run_cc(use_omp)?;
     if !out.status.success() && use_omp {
+        let omp_stderr = String::from_utf8_lossy(&out.stderr);
+        let cc_desc = format!("{} {}", plan.cc, plan.cc_args.join(" "));
+        if config.requires_openmp_parallel() {
+            bail!(
+                "{}",
+                format_openmp_explicit_error(&cc_desc, out.status, &omp_stderr)
+            );
+        }
+        eprintln!(
+            "{}",
+            format_openmp_fallback_warning(&cc_desc, out.status, &omp_stderr)
+        );
+        effective_openmp = false;
         out = run_cc(false)?;
     }
     if !out.status.success() {
@@ -1204,7 +1322,46 @@ fn compile_native_artifact_uncached(
     };
 
     let bytes = fs::read(&final_path).context("Failed to read compiled native artifact")?;
-    Ok(bytes)
+    Ok(CompiledNativeOutput {
+        bytes,
+        openmp_enabled: effective_openmp,
+    })
+}
+
+/// Compiles `module` into a native shared library (`.so`), relocatable object (`.o`), or static
+/// archive (`.a`) together with its effective OpenMP linkage status.
+///
+/// When `options.cache_dir` or `CASTFORGE_CACHE_DIR` is configured, checks and populates the
+/// content-addressed disk artifact cache keyed by effective OpenMP state so single-threaded
+/// fallback binaries never poison multi-threaded cache entries.
+pub fn compile_native_artifact_detailed(
+    module: &Module,
+    config: &TargetConfig,
+    options: &NativeCompileOptions,
+) -> Result<CompiledNativeOutput> {
+    let plan = plan_native_compile(config, options, std::env::consts::ARCH)?;
+    if let Some(cache_root) = crate::codegen::resolve_cache_dir(options.cache_dir.as_deref()) {
+        let cache = crate::codegen::DiskArtifactCache::new(cache_root);
+        let requested_omp = config.uses_openmp_parallel();
+        let lookup_key = native_artifact_cache_key(module, config, &plan, requested_omp);
+        let ext = native_artifact_ext(plan.emit_format);
+        if let Some(bytes) = cache.get_bytes(&lookup_key, ext)? {
+            return Ok(CompiledNativeOutput {
+                bytes,
+                openmp_enabled: requested_omp,
+            });
+        }
+        let compiled = compile_native_artifact_uncached(module, config, &plan)?;
+        let store_key = if compiled.openmp_enabled == requested_omp {
+            lookup_key
+        } else {
+            native_artifact_cache_key(module, config, &plan, compiled.openmp_enabled)
+        };
+        let executable = plan.emit_format == NativeEmitFormat::Shared;
+        let _ = cache.put_atomic(&store_key, ext, &compiled.bytes, executable)?;
+        return Ok(compiled);
+    }
+    compile_native_artifact_uncached(module, config, &plan)
 }
 
 /// Compiles `module` into a native shared library (`.so`), relocatable object (`.o`), or static
@@ -1217,20 +1374,7 @@ pub fn compile_native_artifact(
     config: &TargetConfig,
     options: &NativeCompileOptions,
 ) -> Result<Vec<u8>> {
-    let plan = plan_native_compile(config, options, std::env::consts::ARCH)?;
-    if let Some(cache_root) = crate::codegen::resolve_cache_dir(options.cache_dir.as_deref()) {
-        let cache = crate::codegen::DiskArtifactCache::new(cache_root);
-        let key = native_artifact_cache_key(module, config, &plan);
-        let ext = native_artifact_ext(plan.emit_format);
-        if let Some(bytes) = cache.get_bytes(&key, ext)? {
-            return Ok(bytes);
-        }
-        let bytes = compile_native_artifact_uncached(module, config, &plan)?;
-        let executable = plan.emit_format == NativeEmitFormat::Shared;
-        let _ = cache.put_atomic(&key, ext, &bytes, executable)?;
-        return Ok(bytes);
-    }
-    compile_native_artifact_uncached(module, config, &plan)
+    Ok(compile_native_artifact_detailed(module, config, options)?.bytes)
 }
 
 /// Compiles `module` into a native shared library (`.so`) byte vector.
@@ -1252,16 +1396,31 @@ pub fn compile_shared_lib_cached(
     let plan = plan_native_compile(config, &options, std::env::consts::ARCH)?;
     if let Some(cache_root) = crate::codegen::resolve_cache_dir(cache_dir) {
         let cache = crate::codegen::DiskArtifactCache::new(cache_root);
-        let key = native_artifact_cache_key(module, config, &plan);
-        if let Some(path) = cache.get_path(&key, "so") {
-            return Ok(crate::codegen::CompiledArtifact::CachedPath(path));
+        let requested_omp = config.uses_openmp_parallel();
+        let lookup_key = native_artifact_cache_key(module, config, &plan, requested_omp);
+        if let Some(path) = cache.get_path(&lookup_key, "so") {
+            return Ok(crate::codegen::CompiledArtifact::CachedPath {
+                path,
+                openmp_enabled: requested_omp,
+            });
         }
-        let bytes = compile_native_artifact_uncached(module, config, &plan)?;
-        let path = cache.put_atomic(&key, "so", &bytes, true)?;
-        return Ok(crate::codegen::CompiledArtifact::CachedPath(path));
+        let compiled = compile_native_artifact_uncached(module, config, &plan)?;
+        let store_key = if compiled.openmp_enabled == requested_omp {
+            lookup_key
+        } else {
+            native_artifact_cache_key(module, config, &plan, compiled.openmp_enabled)
+        };
+        let path = cache.put_atomic(&store_key, "so", &compiled.bytes, true)?;
+        return Ok(crate::codegen::CompiledArtifact::CachedPath {
+            path,
+            openmp_enabled: compiled.openmp_enabled,
+        });
     }
-    let bytes = compile_native_artifact_uncached(module, config, &plan)?;
-    Ok(crate::codegen::CompiledArtifact::InMemory(bytes))
+    let compiled = compile_native_artifact_uncached(module, config, &plan)?;
+    Ok(crate::codegen::CompiledArtifact::InMemory {
+        bytes: compiled.bytes,
+        openmp_enabled: compiled.openmp_enabled,
+    })
 }
 
 /// Emits portable C99 source code from a lowered [`LoopModule`].
@@ -1313,6 +1472,7 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
     }
     writeln!(out)?;
     emit_half_conversion_helpers(&mut out, LoopDialect::C99, need_f16, need_bf16)?;
+    super::loop_emit::emit_round_ties_even_helpers(&mut out, LoopDialect::C99, loop_mod)?;
     let ordered: Vec<_> = loop_mod
         .kernels
         .iter()
@@ -1328,8 +1488,11 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
                 format!("const {ty} {n}[{len}]")
             })
             .collect();
-        let out_ty = target_type_name(kernel.buffer_dtype(&kernel.output.0), LoopDialect::C99);
-        sig.push(format!("{out_ty} {}[{}]", kernel.output.0, kernel.output.1));
+        for (out_name, out_len) in &kernel.outputs {
+            let out_ty = target_type_name(kernel.buffer_dtype(out_name), LoopDialect::C99);
+            sig.push(format!("{out_ty} {out_name}[{out_len}]"));
+        }
+        let out_names: Vec<&str> = kernel.outputs.iter().map(|(n, _)| n.as_str()).collect();
         let prefix = if kernel.is_private { "static " } else { "" };
         writeln!(out, "{prefix}void {}({}) {{", kernel.name, sig.join(", "))?;
         let mut heap_allocs = Vec::new();
@@ -1350,7 +1513,7 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
         for stmt in &kernel.body {
             if use_arena
                 && let crate::codegen::LoopStmt::Alloc { name, .. } = stmt
-                && name != &kernel.output.0
+                && !kernel.is_output_buffer(name)
                 && let Some(&off) = kernel.arena_offsets.get(name)
             {
                 writeln!(out, "    float* {name} = cf_arena + {off};")?;
@@ -1359,7 +1522,7 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
             emit_c_family_loop_stmt_with_threshold(
                 &mut out,
                 stmt,
-                &kernel.output.0,
+                &out_names,
                 LoopDialect::C99,
                 "0",
                 1,
@@ -1374,6 +1537,27 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
             writeln!(out, "    free({name});")?;
         }
         writeln!(out, "}}\n")?;
+        if !kernel.is_private {
+            let mut call_args = Vec::with_capacity(kernel.params.len() + kernel.outputs.len());
+            for (idx, (n, _)) in kernel.params.iter().enumerate() {
+                let ty = target_type_name(kernel.buffer_dtype(n), LoopDialect::C99);
+                call_args.push(format!("(const {ty}*)inputs[{idx}]"));
+            }
+            for (idx, (n, _)) in kernel.outputs.iter().enumerate() {
+                let ty = target_type_name(kernel.buffer_dtype(n), LoopDialect::C99);
+                call_args.push(format!("({ty}*)outputs[{idx}]"));
+            }
+            writeln!(
+                out,
+                "void {}__cf_session_entry(\
+                 const void* const* inputs, void* const* outputs) {{",
+                kernel.name
+            )?;
+            writeln!(out, "    (void)inputs;")?;
+            writeln!(out, "    (void)outputs;")?;
+            writeln!(out, "    {}({});", kernel.name, call_args.join(", "))?;
+            writeln!(out, "}}\n")?;
+        }
     }
     Ok(out)
 }
@@ -1990,6 +2174,93 @@ mod tests {
                 .contains(&"-march=armv8-a+simd".to_string()),
             "scalar override must omit profile NEON flag: {:?}",
             plan_arm_scalar.cc_args
+        );
+    }
+
+    #[test]
+    fn test_plan_native_compile_resolves_target_triple() {
+        let host_plan = plan_native_compile(
+            &TargetConfig::default(),
+            &NativeCompileOptions::default(),
+            "x86_64",
+        )
+        .expect("host default plan");
+        assert_eq!(host_plan.target_triple, None);
+
+        let clang_aarch64 = plan_native_compile(
+            &TargetConfig::for_arch("aarch64-neon"),
+            &NativeCompileOptions {
+                arch: Some("aarch64-neon".to_string()),
+                cc: Some("clang".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("clang aarch64 plan");
+        assert_eq!(
+            clang_aarch64.target_triple.as_deref(),
+            Some("aarch64-unknown-linux-gnu")
+        );
+        assert!(
+            clang_aarch64
+                .cc_args
+                .contains(&"--target=aarch64-unknown-linux-gnu".to_string())
+        );
+
+        let gcc_prefixed = plan_native_compile(
+            &TargetConfig::default(),
+            &NativeCompileOptions {
+                cc: Some("/usr/bin/aarch64-linux-gnu-gcc".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("prefixed cross gcc plan");
+        assert_eq!(
+            gcc_prefixed.target_triple.as_deref(),
+            Some("aarch64-linux-gnu")
+        );
+
+        let explicit = plan_native_compile(
+            &TargetConfig::for_arch("aarch64-neon"),
+            &NativeCompileOptions {
+                arch: Some("aarch64-neon".to_string()),
+                target_triple: Some("aarch64-apple-darwin".to_string()),
+                cc: Some("clang".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("explicit triple plan");
+        assert_eq!(
+            explicit.target_triple.as_deref(),
+            Some("aarch64-apple-darwin")
+        );
+
+        let wrapper = plan_native_compile(
+            &TargetConfig::default(),
+            &NativeCompileOptions {
+                cc: Some("/tmp/my-wrapper-clang".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("hyphenated wrapper plan");
+        assert_eq!(wrapper.target_triple, None);
+
+        let musl_cross = plan_native_compile(
+            &TargetConfig::for_arch("aarch64-neon"),
+            &NativeCompileOptions {
+                arch: Some("aarch64-neon".to_string()),
+                cc: Some("aarch64-alpine-linux-musl-gcc".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("musl cross gcc plan");
+        assert_eq!(
+            musl_cross.target_triple.as_deref(),
+            Some("aarch64-alpine-linux-musl")
         );
     }
 }

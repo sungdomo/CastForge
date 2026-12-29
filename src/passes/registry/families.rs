@@ -276,7 +276,10 @@ impl PassRegistry {
                 let mut p = OptionParser::new("fuse-gemm", opts);
                 let kind = p.string_or(&["kind"], "all");
                 p.finish()?;
-                Ok(Box::new(FuseGemmPass { kind }))
+                Ok(Box::new(FuseGemmPass {
+                    kind,
+                    pack_horizontal_weights: false,
+                }))
             },
         );
         reg.register(

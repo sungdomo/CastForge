@@ -331,6 +331,7 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                 shared_expert,
                 top_k,
                 capacity_factor,
+                pack_horizontal_weights: false,
             }))
         },
     );

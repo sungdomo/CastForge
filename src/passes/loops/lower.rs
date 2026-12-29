@@ -7,9 +7,9 @@ use crate::codegen::{
     splat_f32_attr, tensor_len, tensor_shape_dims, value_ident,
 };
 use crate::ir::{
-    Attribute, BinaryLoopOp, CmpLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopDType, LoopExpr,
-    LoopKernel, LoopModule, LoopStmt, Module, Operation, ParsedDenseF32, Payload, TensorBacking,
-    Translator, UnaryLoopOp, ValueId, parse_dense_f32_literal_lazy,
+    Attribute, BinaryLoopOp, CmpLoopOp, ConstFillValues, DType, IndexExpr, LoopCond, LoopDType,
+    LoopExpr, LoopKernel, LoopModule, LoopStmt, Module, Operation, ParsedDenseF32, Payload,
+    TensorBacking, Translator, UnaryLoopOp, ValueId, parse_dense_f32_literal_lazy,
 };
 use anyhow::{Result, bail};
 use indexmap::IndexMap;
@@ -110,12 +110,12 @@ fn lower_to_loop_ir_inner(
             mem_plan.reusable_slot_count,
             mem_plan.saved_activation_bytes()
         )));
-        let mut output = ("out".to_string(), 1usize);
+        let mut outputs: Vec<(String, usize)> = Vec::new();
 
         for &op_id in &block.ops {
             let op = &module.ops[op_id];
             if op.is_op("func", "return") || op.is_op("stablehlo", "return") {
-                if let Some(&ret_val) = op.operands.first() {
+                for &ret_val in &op.operands {
                     let r_name = value_ident(module, ret_val, &mut names, &mut counter);
                     let r_len = tensor_len(module, ret_val);
                     let r_dt = module.values[ret_val]
@@ -123,10 +123,15 @@ fn lower_to_loop_ir_inner(
                         .as_tensor()
                         .map(|t| LoopDType::from_ir_dtype(&t.dtype))
                         .unwrap_or(LoopDType::F32);
-                    if params.iter().any(|(p, _)| p == &r_name) {
+                    let aliases_param_or_output = params.iter().any(|(p, _)| p == &r_name)
+                        || outputs.iter().any(|(o, _)| o == &r_name);
+                    if aliases_param_or_output {
                         let mut out_buf = "out".to_string();
                         let mut suffix = 0usize;
-                        while params.iter().any(|(p, _)| p == &out_buf) {
+                        while params.iter().any(|(p, _)| p == &out_buf)
+                            || outputs.iter().any(|(o, _)| o == &out_buf)
+                            || names.values().any(|n| n == &out_buf)
+                        {
                             suffix += 1;
                             out_buf = format!("out_{suffix}");
                         }
@@ -143,12 +148,12 @@ fn lower_to_loop_ir_inner(
                                 expr: LoopExpr::load(r_name, IndexExpr::var("idx")),
                             }],
                         ));
-                        output = (out_buf, r_len);
+                        outputs.push((out_buf, r_len));
                     } else {
                         if r_dt != LoopDType::F32 {
                             buffer_dtypes.insert(r_name.clone(), r_dt);
                         }
-                        output = (r_name, r_len);
+                        outputs.push((r_name, r_len));
                     }
                 }
                 continue;
@@ -179,7 +184,7 @@ fn lower_to_loop_ir_inner(
                     body.push(LoopStmt::Comment(format!(
                         "Arena bind {dst} -> slot #{slot} (byte_offset={off}, f32_offset={f32_off})"
                     )));
-                    if dst_dtype == LoopDType::F32 && dst != output.0 {
+                    if dst_dtype == LoopDType::F32 {
                         arena_offsets.insert(dst.clone(), f32_off);
                         max_arena_end = max_arena_end.max(f32_off + len.max(1));
                     }
@@ -229,7 +234,12 @@ fn lower_to_loop_ir_inner(
             }
         }
 
-        arena_offsets.shift_remove(&output.0);
+        if outputs.is_empty() {
+            outputs.push(("out".to_string(), 1usize));
+        }
+        for (out_name, _) in &outputs {
+            arena_offsets.shift_remove(out_name);
+        }
         for stmt in &body {
             if let LoopStmt::Call { args, dst, .. } = stmt {
                 arena_offsets.shift_remove(dst);
@@ -246,7 +256,7 @@ fn lower_to_loop_ir_inner(
         kernels.push(LoopKernel {
             name: fn_name,
             params,
-            output,
+            outputs,
             is_private,
             buffer_dtypes,
             arena_len,
@@ -382,6 +392,7 @@ fn apply_prologue_op(op: &Operation, expr: LoopExpr) -> LoopExpr {
         Some("sqrt") => LoopExpr::unary(UnaryLoopOp::Sqrt, expr),
         Some("rsqrt") => LoopExpr::unary(UnaryLoopOp::Rsqrt, expr),
         Some("logistic") => LoopExpr::unary(UnaryLoopOp::Logistic, expr),
+        Some("round_nearest_even") => LoopExpr::unary(UnaryLoopOp::RoundNearestEven, expr),
         _ => expr,
     }
 }
@@ -511,13 +522,70 @@ fn lower_single_op(
             lower_iota(ctx, body);
             return Ok(());
         }
-        ("stablehlo", "reshape" | "convert" | "copy") if !ctx.op.operands.is_empty() => {
+        ("stablehlo", "reshape" | "copy") if !ctx.op.operands.is_empty() => {
             let x = ctx.ident(ctx.op.operands[0]);
             body.push(pointwise_for(
                 ctx,
                 IndexExpr::var("idx"),
                 LoopExpr::load(x, IndexExpr::var("idx")),
             ));
+            return Ok(());
+        }
+        ("stablehlo", "convert") if !ctx.op.operands.is_empty() => {
+            let x = ctx.ident(ctx.op.operands[0]);
+            let src = LoopExpr::load(x, IndexExpr::var("idx"));
+            let src_is_float = ctx.module.values[ctx.op.operands[0]]
+                .ty
+                .as_tensor()
+                .is_some_and(|t| t.dtype.is_float());
+            let dst_dtype = ctx.module.values[ctx.op.results[0]]
+                .ty
+                .as_tensor()
+                .map(|t| &t.dtype);
+            let expr = if src_is_float {
+                let clamp_trunc = |lo: f32, hi: f32| {
+                    let t = LoopExpr::unary(UnaryLoopOp::Trunc, src.clone());
+                    LoopExpr::binary(
+                        BinaryLoopOp::Min,
+                        LoopExpr::binary(BinaryLoopOp::Max, t, LoopExpr::ConstF32(lo)),
+                        LoopExpr::ConstF32(hi),
+                    )
+                };
+                match dst_dtype {
+                    Some(DType::I1) => LoopExpr::select(
+                        LoopExpr::cmp(CmpLoopOp::Ne, src, LoopExpr::ConstF32(0.0)),
+                        LoopExpr::ConstF32(1.0),
+                        LoopExpr::ConstF32(0.0),
+                    ),
+                    Some(DType::I4) => clamp_trunc(-8.0, 7.0),
+                    Some(DType::U4) => clamp_trunc(0.0, 15.0),
+                    Some(DType::I8) => clamp_trunc(-128.0, 127.0),
+                    Some(DType::U8) => clamp_trunc(0.0, 255.0),
+                    Some(DType::I16) => clamp_trunc(-32768.0, 32767.0),
+                    Some(DType::U16) => clamp_trunc(0.0, 65535.0),
+                    Some(DType::I32) => clamp_trunc(i32::MIN as f32, 2147483520.0_f32),
+                    Some(DType::U32) => clamp_trunc(0.0, 4294967040.0_f32),
+                    Some(DType::I64) => {
+                        clamp_trunc(-9223372036854775808.0_f32, 9223371487098961920.0_f32)
+                    }
+                    Some(DType::U64) => clamp_trunc(0.0, 18446742974197923840.0_f32),
+                    _ => src,
+                }
+            } else {
+                let clamp_int = |lo: f32, hi: f32| {
+                    LoopExpr::binary(
+                        BinaryLoopOp::Min,
+                        LoopExpr::binary(BinaryLoopOp::Max, src.clone(), LoopExpr::ConstF32(lo)),
+                        LoopExpr::ConstF32(hi),
+                    )
+                };
+                match dst_dtype {
+                    Some(DType::I4) => clamp_int(-8.0, 7.0),
+                    Some(DType::U4) => clamp_int(0.0, 15.0),
+                    _ => src,
+                }
+            };
+            body.push(pointwise_for(ctx, IndexExpr::var("idx"), expr));
             return Ok(());
         }
         ("stablehlo", "transpose") if !ctx.op.operands.is_empty() => {
@@ -592,6 +660,9 @@ fn lower_single_op(
         ("stablehlo", "reduce") if !ctx.op.operands.is_empty() => {
             lower_reduce(ctx, body);
             return Ok(());
+        }
+        ("stablehlo", "reduce_window") if ctx.op.operands.len() == 2 => {
+            return lower_reduce_window(ctx, body);
         }
         ("stablehlo", "gather") if ctx.op.operands.len() >= 2 => {
             lower_gather(ctx, body);
@@ -2540,6 +2611,9 @@ fn lower_fused_loop_chain(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> R
             ("sigmoid", [a]) => {
                 LoopExpr::unary(UnaryLoopOp::Logistic, resolve_tok(a, &step_exprs)?)
             }
+            ("round_nearest_even", [a]) => {
+                LoopExpr::unary(UnaryLoopOp::RoundNearestEven, resolve_tok(a, &step_exprs)?)
+            }
             ("gelu", [a]) => gelu_expr(resolve_tok(a, &step_exprs)?),
             ("add", [a, b]) => LoopExpr::binary(
                 BinaryLoopOp::Add,
@@ -2688,6 +2762,149 @@ fn lower_reduce(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     ));
 }
 
+fn lower_reduce_window(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+    let src = ctx.ident(ctx.op.operands[0]);
+    let init_buf = ctx.ident(ctx.op.operands[1]);
+    let in_dims = ctx.dims_of(ctx.op.operands[0]);
+    let out_dims = ctx.res_dims;
+    let rank = in_dims.len();
+    if rank == 0 || out_dims.len() != rank {
+        if ctx.strict {
+            bail!(
+                "stablehlo.reduce_window: invalid input/output ranks ({rank}, {})",
+                out_dims.len()
+            );
+        }
+        return Ok(());
+    }
+    let get_ints = |key: &str, default: i64, len: usize| -> Vec<i64> {
+        ctx.op
+            .attributes
+            .get(key)
+            .and_then(|a| a.as_int_slice())
+            .map(<[i64]>::to_vec)
+            .unwrap_or_else(|| vec![default; len])
+    };
+    let win_dims_i = get_ints("window_dimensions", 1, rank);
+    let strides_i = get_ints("window_strides", 1, rank);
+    let base_dils_i = get_ints("base_dilations", 1, rank);
+    let win_dils_i = get_ints("window_dilations", 1, rank);
+    let pads_i = get_ints("padding", 0, rank * 2);
+    if base_dils_i.iter().any(|&b| b != 1) {
+        if ctx.strict {
+            bail!(
+                "stablehlo.reduce_window with base_dilations != 1 is not supported in LoopIR \
+                 lowering"
+            );
+        }
+        return Ok(());
+    }
+    let win_dims: Vec<usize> = (0..rank)
+        .map(|d| win_dims_i.get(d).copied().unwrap_or(1).max(1) as usize)
+        .collect();
+    let strides: Vec<usize> = (0..rank)
+        .map(|d| strides_i.get(d).copied().unwrap_or(1).max(1) as usize)
+        .collect();
+    let win_dils: Vec<usize> = (0..rank)
+        .map(|d| win_dils_i.get(d).copied().unwrap_or(1).max(1) as usize)
+        .collect();
+    let pad_low: Vec<i64> = (0..rank)
+        .map(|d| pads_i.get(2 * d).copied().unwrap_or(0))
+        .collect();
+    let in_strides = compute_strides(&in_dims);
+    let out_strides = compute_strides(out_dims);
+    let win_strides_flat = compute_strides(&win_dims);
+    let win_total: usize = win_dims
+        .iter()
+        .try_fold(1usize, |acc, &w| acc.checked_mul(w))
+        .ok_or_else(|| anyhow::anyhow!("stablehlo.reduce_window: window size overflow"))?
+        .max(1);
+
+    let reducer = ctx
+        .op
+        .attributes
+        .get("reducer")
+        .and_then(|a| a.as_str())
+        .unwrap_or("stablehlo.add");
+    let bin_op = if reducer.contains("max") {
+        BinaryLoopOp::Max
+    } else if reducer.contains("min") {
+        BinaryLoopOp::Min
+    } else if reducer.contains("mul") {
+        BinaryLoopOp::Mul
+    } else {
+        BinaryLoopOp::Add
+    };
+
+    let mut cond_opt: Option<LoopCond> = None;
+    let mut in_idx_opt: Option<IndexExpr> = None;
+    for d in 0..rank {
+        let oc = linear_coord_expr(&out_strides, "o", d);
+        let wc = linear_coord_expr(&win_strides_flat, "wk", d);
+        let mut pos = oc * IndexExpr::u(strides[d]) + wc * IndexExpr::u(win_dils[d]);
+        if pad_low[d] != 0 {
+            pos = pos - IndexExpr::c(pad_low[d]);
+        }
+        let in_b = LoopCond::in_bounds(pos.clone(), 0, in_dims[d] as i64);
+        cond_opt = Some(match cond_opt {
+            None => in_b,
+            Some(prev) => LoopCond::and(prev, in_b),
+        });
+        let term = if in_strides[d] <= 1 {
+            pos
+        } else {
+            pos * IndexExpr::u(in_strides[d])
+        };
+        in_idx_opt = Some(match in_idx_opt {
+            None => term,
+            Some(acc) => acc + term,
+        });
+    }
+    let dst_cur = LoopExpr::load(ctx.dst, IndexExpr::var("o"));
+    let src_val = LoopExpr::load(src, in_idx_opt.unwrap_or_else(|| IndexExpr::u(0)));
+    let init_val = LoopExpr::load(init_buf, IndexExpr::u(0));
+    let then_stmt = LoopStmt::Assign {
+        dst: ctx.dst.to_string(),
+        index: IndexExpr::var("o"),
+        expr: LoopExpr::binary(bin_op, dst_cur.clone(), src_val),
+    };
+    let else_stmt = LoopStmt::Assign {
+        dst: ctx.dst.to_string(),
+        index: IndexExpr::var("o"),
+        expr: LoopExpr::binary(bin_op, dst_cur, init_val.clone()),
+    };
+    let step_stmt = match cond_opt {
+        Some(cond) => LoopStmt::If {
+            cond,
+            then_body: vec![then_stmt],
+            else_body: vec![else_stmt],
+        },
+        None => then_stmt,
+    };
+    let init_assign = LoopStmt::Assign {
+        dst: ctx.dst.to_string(),
+        index: IndexExpr::var("o"),
+        expr: init_val,
+    };
+    let w_loop = LoopStmt::For {
+        var: "wk".to_string(),
+        lower: 0,
+        upper: win_total,
+        step: 1,
+        parallel: false,
+        vectorized: false,
+        unroll: 1,
+        body: vec![step_stmt],
+    };
+    body.push(par_for(
+        "o",
+        ctx.len,
+        ctx.cfg.parallel,
+        vec![init_assign, w_loop],
+    ));
+    Ok(())
+}
+
 fn lower_gather(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let tbl = ctx.ident(ctx.op.operands[0]);
     let idx_buf = ctx.ident(ctx.op.operands[1]);
@@ -2819,6 +3036,7 @@ fn lower_elementwise_expr(
         ("logistic", [a]) => LoopExpr::unary(UnaryLoopOp::Logistic, a.clone()),
         ("floor", [a]) => LoopExpr::unary(UnaryLoopOp::Floor, a.clone()),
         ("ceil", [a]) => LoopExpr::unary(UnaryLoopOp::Ceil, a.clone()),
+        ("round_nearest_even", [a]) => LoopExpr::unary(UnaryLoopOp::RoundNearestEven, a.clone()),
         ("sign", [a]) => LoopExpr::unary(UnaryLoopOp::Sign, a.clone()),
         ("fused_gelu", [a]) => gelu_expr(a.clone()),
         ("fma" | "fused_fma", [a, b, c]) => LoopExpr::binary(
@@ -2903,7 +3121,7 @@ impl Translator for TensorToLoopTranslator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{DType, Dim, GgmlBlockStorage, GgmlType, TensorEntry, TensorType, parse_mlir};
+    use crate::ir::{Dim, GgmlBlockStorage, GgmlType, TensorEntry, TensorType, parse_mlir};
 
     fn assert_no_zero_splat(loop_mod: &LoopModule) {
         for kernel in &loop_mod.kernels {

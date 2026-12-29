@@ -1,49 +1,57 @@
 //! Command execution handlers (`run`) for all `castforge` CLI subcommands.
 
 use crate::cli::args::{
-    BytecodeEmitArgs, Cli, Commands, MlirPrintArgs, ResourceEmitArgs, SplitInputArgs,
+    AutotuneArgs, BenchArgs, BytecodeEmitArgs, Cli, CodegenArgs, Commands, DiffArgs, ExportArgs,
+    MlirPrintArgs, OptArgs, ReduceArgs, ResourceEmitArgs, RunArgs, SplitInputArgs,
 };
 use crate::cli::chain::{
     build_translator_chain_with_input, parse_codegen_target_strict, parse_loop_order_strict,
     parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
-use crate::cli::inspect::{run_inspect, run_list_targets};
+use crate::cli::doctor::{DoctorOptions, run_doctor};
+use crate::cli::inspect::{run_inspect, run_list_devices, run_list_targets};
 use crate::cli::{
+    InputChunk, ObservedDiagnostic, diagnostic_from_parse_error, diagnostics_from_anyhow_error,
+    diagnostics_from_shape_errors, diagnostics_from_verify_error, load_any_module,
     load_mlir_module, parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset,
-    read_input_bytes, split_input_chunks,
+    read_input_bytes, source_label, split_input_chunks, verify_chunk_diagnostics,
 };
 use crate::codegen::config::target_catalog;
 use crate::codegen::{
     AutotuneSearchSpace, CodegenTarget, GemmLoopOrder, HardwareRoofline, JitAutotuneOptions,
     JitBenchmarkOptions, JitBenchmarkResult, ModuleCostReport, NativeCompileOptions,
-    NativeEmitFormat, OpProfiler, OptimizeLoopIrPass, TargetConfig, TuningDatabase,
-    analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
-    autotune_module_jit_with_options, autotune_module_with_search_space, build_memory_plan,
-    compare_output_tensors_with_tol, compile_native_artifact, compute_workload_hash, emit_c_header,
-    evaluate_function, evaluate_function_profiled, evaluate_module, format_op_profile_table,
-    generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark_with_options,
-    tensor_len, trace_spans_from_records, validate_thread_count, validate_workgroup_size,
-    write_chrome_trace,
+    NativeEmitFormat, NumericDiffReport, OpProfiler, OptimizeLoopIrPass, TargetConfig,
+    TuningDatabase, VerificationSkipReason, analyze_module_cost_with_roofline,
+    apply_schedule_to_module, autotune_module, autotune_module_jit_with_options,
+    autotune_module_with_search_space, build_memory_plan, compare_output_tensors_with_metrics,
+    compare_output_tensors_with_tol, compile_native_artifact_detailed, compute_workload_hash,
+    emit_c_header, evaluate_function, evaluate_function_profiled, evaluate_module,
+    format_op_profile_table, generate_code_with_config, generate_synthetic_inputs,
+    jit_execute_and_benchmark_with_options, plan_native_compile, tensor_len,
+    trace_spans_from_records, validate_thread_count, validate_workgroup_size, write_chrome_trace,
 };
 use crate::ir::viz::{
-    TimelineFrame, VizFormat, build_graph_json, diff_modules, render_module, render_timeline_html,
+    SharedTimelineFrame, TimelineSnapshot, VizFormat, build_graph_json, diff_modules,
+    render_module, render_shared_timeline_html,
 };
 use crate::ir::{
     BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim,
-    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OnnxExportOptions, OpId, Payload,
-    PrintOptions, ResourceEmitPolicy, ResourcePrintReport, TensorType, collect_module_tensors,
-    detect_export_format, detect_import_format, export_gguf_file, export_gguf_file_with_target,
+    GgmlType, GgufExportOptions, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module,
+    OmittedResourceReason, OnnxExportOptions, OpId, Payload, PrintOptions, ResourceEmitPolicy,
+    ResourcePrintReport, TensorType, collect_module_tensors, detect_export_format,
+    detect_import_format, export_gguf_file, export_gguf_file_with_options,
     export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
     import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
     is_mlir_bytecode, load_npy_f32_file, load_safetensors_f32_file, parse_mlir_bytecode,
-    print_mlir, print_mlir_with_report, verify_module_stablehlo_shapes, write_mlir_bytecode,
-    write_mlir_bytecode_with_report,
+    parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
+    verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
 use crate::passes::{
-    ComposeFunctionsPass, CrashReproducerInstrumentation, CrashReproducerMode, ExternalCmdStatus,
-    InterestingnessResult, IrPrintConfig, IrPrintingInstrumentation, IrTreeDumpInstrumentation,
-    Pass, PassManager, PassRegistry, PassResult, PassTimingInstrumentation, PrefixCheckResult,
-    ReduceConfig, ddmin_reduce_module_with_diagnostics, format_pass_timing_table, link_modules,
+    ComposeFunctionsPass, CrashReplayContext, CrashReproducerArtifact,
+    CrashReproducerInstrumentation, CrashReproducerMode, ExternalCmdStatus, InterestingnessResult,
+    IrPrintConfig, IrPrintingInstrumentation, IrTreeDumpInstrumentation, Pass, PassManager,
+    PassRegistry, PassResult, PassTimingInstrumentation, PrefixCheckResult, ReduceConfig,
+    ddmin_reduce_module_with_diagnostics, format_pass_timing_table, link_modules,
     run_external_command_on_mlir, run_external_command_on_mlir_with_options,
 };
 use anyhow::{Context, Result};
@@ -59,61 +67,87 @@ pub fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Opt {
-            input,
-            passes,
-            config,
-            output,
-            weights,
-            save_weights,
-            mlir_print:
-                MlirPrintArgs {
-                    generic,
-                    bytecode:
-                        BytecodeEmitArgs {
-                            emit_bytecode,
-                            bytecode_version,
-                        },
-                    locations,
-                    resources:
-                        ResourceEmitArgs {
-                            emit_resources,
-                            max_inline_resource_bytes,
-                        },
-                },
-            verify_shapes,
-            stats,
-            quiet,
-            verify_numerics,
-            bisect,
-            bisect_cmd,
-            tolerance,
-            print_ir_before,
-            print_ir_before_all,
-            print_ir_after,
-            print_ir_after_all,
-            print_ir_after_change,
-            print_ir_after_failure,
-            print_ir_tree_dir,
-            crash_reproducer,
-            local_reproducer,
-            dump_pass_pipeline,
-            pass_timing,
-            telemetry_json,
-            verify_each,
-            strict_rewrites,
-            atol,
-            rtol,
-            inputs: raw_inputs,
-            input_files,
-            split_input:
-                SplitInputArgs {
-                    split_input_file,
-                    output_split_marker,
-                },
-        } => {
+        Commands::Opt(args) => {
+            let OptArgs {
+                input,
+                passes,
+                config,
+                output,
+                weights,
+                save_weights,
+                mlir_print:
+                    MlirPrintArgs {
+                        generic,
+                        bytecode:
+                            BytecodeEmitArgs {
+                                emit_bytecode,
+                                bytecode_version,
+                            },
+                        locations,
+                        resources:
+                            ResourceEmitArgs {
+                                emit_resources,
+                                max_inline_resource_bytes,
+                            },
+                    },
+                verify_shapes,
+                stats,
+                quiet,
+                verify_numerics,
+                bisect,
+                bisect_cmd,
+                tolerance,
+                print_ir_before,
+                print_ir_before_all,
+                print_ir_after,
+                print_ir_after_all,
+                print_ir_after_change,
+                print_ir_after_failure,
+                print_ir_tree_dir,
+                crash_reproducer,
+                local_reproducer,
+                dump_pass_pipeline,
+                pass_timing,
+                telemetry_json,
+                verify_each,
+                strict_rewrites,
+                atol,
+                rtol,
+                inputs: raw_inputs,
+                input_files,
+                verify_diagnostics,
+                split_input:
+                    SplitInputArgs {
+                        split_input_file,
+                        output_split_marker,
+                    },
+            } = *args;
             let show_stats = stats && !quiet;
-            validate_emit_bytecode_flags(emit_bytecode, generic, split_input_file.is_some())?;
+            let inferred_mlirbc = !emit_bytecode && output_path_is_mlirbc(output.as_ref());
+            let emit_bytecode = emit_bytecode || inferred_mlirbc;
+            validate_emit_bytecode_flags(
+                emit_bytecode,
+                inferred_mlirbc,
+                generic,
+                split_input_file.is_some(),
+            )?;
+            if verify_diagnostics.is_some() {
+                if emit_bytecode {
+                    anyhow::bail!("--emit-bytecode is not supported with --verify-diagnostics");
+                }
+                if output.is_some() {
+                    anyhow::bail!("-o/--output is not supported with --verify-diagnostics");
+                }
+                if save_weights.is_some() {
+                    anyhow::bail!("--save-weights is not supported with --verify-diagnostics");
+                }
+                if verify_numerics {
+                    anyhow::bail!("--verify-numerics is not supported with --verify-diagnostics");
+                }
+                if bisect {
+                    anyhow::bail!("--bisect is not supported with --verify-diagnostics");
+                }
+            }
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
             if raw_inputs.is_some() && !input_files.is_empty() {
                 anyhow::bail!(
@@ -122,20 +156,27 @@ pub fn run() -> Result<()> {
             }
             let registry = PassRegistry::with_builtin_passes();
             let raw_bytes = read_input_bytes(input.as_ref())?;
-            let split_src: Option<String> = if split_input_file.is_some() {
-                if is_mlir_bytecode(&raw_bytes) {
-                    anyhow::bail!(
-                        "--split-input-file is not supported for binary MLIR bytecode (.mlirbc) \
-                         inputs"
-                    );
-                }
-                let text = String::from_utf8(raw_bytes.clone()).map_err(|err| {
-                    anyhow::anyhow!("Failed to read input as UTF-8 MLIR text: {err}")
-                })?;
-                Some(text)
-            } else {
-                None
-            };
+            if verify_diagnostics.is_some() && is_mlir_bytecode(&raw_bytes) {
+                anyhow::bail!(
+                    "--verify-diagnostics is not supported for binary MLIR bytecode (.mlirbc) \
+                     inputs"
+                );
+            }
+            let split_src: Option<String> =
+                if split_input_file.is_some() || verify_diagnostics.is_some() {
+                    if split_input_file.is_some() && is_mlir_bytecode(&raw_bytes) {
+                        anyhow::bail!(
+                            "--split-input-file is not supported for binary MLIR bytecode \
+                             (.mlirbc) inputs"
+                        );
+                    }
+                    let text = String::from_utf8(raw_bytes.clone()).map_err(|err| {
+                        anyhow::anyhow!("Failed to read input as UTF-8 MLIR text: {err}")
+                    })?;
+                    Some(text)
+                } else {
+                    None
+                };
             let split_chunks = match (split_input_file.as_deref(), split_src.as_deref()) {
                 (Some(marker), Some(src)) => {
                     let chunks = split_input_chunks(src, marker)?;
@@ -176,14 +217,23 @@ pub fn run() -> Result<()> {
                 _ => None,
             };
 
-            let mut pm = if let Some(cfg_path) = config {
-                let toml_str = fs::read_to_string(&cfg_path)
-                    .with_context(|| format!("Failed to read config {}", cfg_path.display()))?;
-                PassManager::from_toml_str(&registry, &toml_str)?
+            let pm_result = if let Some(ref cfg_path) = config {
+                fs::read_to_string(cfg_path)
+                    .with_context(|| format!("Failed to read config {}", cfg_path.display()))
+                    .and_then(|toml_str| PassManager::from_toml_str(&registry, &toml_str))
             } else if let Some(ref spec) = passes {
-                PassManager::from_pipeline_str(&registry, spec)?
+                PassManager::from_pipeline_str(&registry, spec)
             } else {
-                PassManager::from_pipeline_str(&registry, "canonicalize")?
+                PassManager::from_pipeline_str(&registry, "canonicalize")
+            };
+            let mut pm = match pm_result {
+                Ok(pm) => pm,
+                Err(err) => {
+                    if let Some(ref repro_path) = crash_reproducer {
+                        note_no_crash_reproducer(repro_path);
+                    }
+                    return Err(err);
+                }
             };
 
             if let Some(verify) = verify_each {
@@ -219,6 +269,12 @@ pub fn run() -> Result<()> {
                     emit_resources.into(),
                     save_weights.is_some(),
                 ),
+                max_inline_resource_bytes,
+            };
+            let repro_print_opts = PrintOptions {
+                generic_form: generic,
+                print_locations: locations,
+                emit_resources: emit_resources.into(),
                 max_inline_resource_bytes,
             };
             let has_explicit_ir_print = print_ir_before_all
@@ -259,20 +315,44 @@ pub fn run() -> Result<()> {
                 }));
             }
 
-            let crash_repro_slot = crash_reproducer.as_ref().map(|_| {
-                let slot = Arc::new(Mutex::new(None));
-                let mode = if local_reproducer {
-                    CrashReproducerMode::Local
+            let crash_replay_context = CrashReplayContext {
+                verify_after_each_pass: pm.verify_after_each_pass,
+                max_iterations: pm.max_iterations.max(1),
+                failing_iteration: None,
+                config_path: config,
+                weights_path: weights.clone(),
+                verify_shapes,
+                verify_numerics,
+                atol: (verify_numerics && (atol.is_some() || tolerance.is_some()))
+                    .then_some(atol_val),
+                rtol: (verify_numerics && rtol.is_some()).then_some(rtol_val),
+                raw_inputs: verify_numerics.then(|| raw_inputs.clone()).flatten(),
+                input_files: if verify_numerics {
+                    input_files.clone()
                 } else {
-                    CrashReproducerMode::Global
-                };
-                pm.add_instrumentation(CrashReproducerInstrumentation::new(
-                    mode,
-                    pm.step_configs().to_vec(),
-                    Arc::clone(&slot),
-                ));
-                slot
-            });
+                    Vec::new()
+                },
+            };
+            let crash_repro_slot = crash_reproducer
+                .as_ref()
+                .filter(|_| verify_diagnostics.is_none())
+                .map(|_| {
+                    let slot = Arc::new(Mutex::new(None));
+                    let mode = if local_reproducer {
+                        CrashReproducerMode::Local
+                    } else {
+                        CrashReproducerMode::Global
+                    };
+                    pm.add_instrumentation(
+                        CrashReproducerInstrumentation::new(
+                            mode,
+                            pm.step_configs().to_vec(),
+                            Arc::clone(&slot),
+                        )
+                        .with_replay_context(crash_replay_context.clone()),
+                    );
+                    slot
+                });
 
             let telemetry_records = (pass_timing || telemetry_json.is_some()).then(|| {
                 let records = Arc::new(Mutex::new(Vec::new()));
@@ -295,9 +375,39 @@ pub fn run() -> Result<()> {
                 rtol_val,
                 raw_inputs: raw_inputs.as_deref(),
                 input_files: &input_files,
+                crash_repro_slot: crash_repro_slot.as_ref(),
+                crash_replay_context: &crash_replay_context,
             };
 
-            let exec_result: Result<OptOutput> = (|| -> Result<OptOutput> {
+            let exec_result: Result<Option<OptOutput>> = (|| -> Result<Option<OptOutput>> {
+                if let Some(diag_mode) = verify_diagnostics {
+                    let label = source_label(input.as_ref());
+                    let chunks: Vec<InputChunk<'_>> = match split_chunks {
+                        Some(chunks) => chunks,
+                        None => vec![InputChunk {
+                            text: split_src.as_deref().unwrap_or(""),
+                            line_offset: 0,
+                        }],
+                    };
+                    let mut all_failures = Vec::new();
+                    for chunk in chunks {
+                        let observed = collect_opt_chunk_diagnostics(
+                            chunk,
+                            &label,
+                            &mut pm,
+                            weights.as_ref(),
+                            verify_shapes,
+                            show_stats,
+                        );
+                        all_failures.extend(verify_chunk_diagnostics(
+                            chunk, &label, diag_mode, &observed,
+                        ));
+                    }
+                    if !all_failures.is_empty() {
+                        anyhow::bail!("{}", all_failures.join("\n"));
+                    }
+                    return Ok(None);
+                }
                 if let Some(chunks) = split_chunks {
                     let mut formatted_chunks = Vec::with_capacity(chunks.len());
                     for chunk in chunks {
@@ -316,12 +426,12 @@ pub fn run() -> Result<()> {
                         }
                     }
                     let out_marker = output_split_marker.as_deref().unwrap_or("// -----");
-                    Ok(OptOutput::Text(
+                    Ok(Some(OptOutput::Text(
                         formatted_chunks.join(&format!("{out_marker}\n")),
-                    ))
+                    )))
                 } else {
                     let mut module = parse_mlir_bytes_with_diagnostics(&raw_bytes, input.as_ref())?;
-                    execute_opt_module(&registry, &mut pm, &mut module, &opt_cfg)
+                    execute_opt_module(&registry, &mut pm, &mut module, &opt_cfg).map(Some)
                 }
             })();
 
@@ -360,7 +470,15 @@ pub fn run() -> Result<()> {
                         {
                             Ok(mut guard) => {
                                 if let Some(artifact) = guard.take() {
-                                    let repro_text = artifact.format_mlir(print_opts);
+                                    let (repro_text, repro_report) =
+                                        artifact.format_mlir_with_report(repro_print_opts);
+                                    warn_omitted_resources(
+                                        "reproducer",
+                                        &repro_report,
+                                        false,
+                                        ResourceWarningMode::Reproducer(weights.as_deref()),
+                                        false,
+                                    );
                                     match atomic_write_bytes(&repro_path, repro_text.as_bytes()) {
                                         Ok(()) => eprintln!(
                                             "[castforge:reproducer] Saved crash reproducer to {}",
@@ -372,6 +490,8 @@ pub fn run() -> Result<()> {
                                             repro_path.display()
                                         ),
                                     }
+                                } else {
+                                    note_no_crash_reproducer(&repro_path);
                                 }
                             }
                             Err(lock_err) => eprintln!(
@@ -384,38 +504,56 @@ pub fn run() -> Result<()> {
             };
 
             match output_payload {
-                OptOutput::Text(text) => write_text_output(output.as_ref(), &text)?,
-                OptOutput::Bytes(bytes) => write_bytecode_output(output.as_ref(), &bytes)?,
+                Some(OptOutput::Text(text)) => write_text_output(output.as_ref(), &text)?,
+                Some(OptOutput::Bytes(bytes)) => write_bytecode_output(output.as_ref(), &bytes)?,
+                None => {}
             }
         }
 
-        Commands::Run {
-            input,
-            passes,
-            weights,
-            func,
-            artifact,
-            target,
-            inputs: raw_inputs,
-            input_files,
-            bisect,
-            bisect_cmd,
-            tolerance,
-            atol,
-            rtol,
-            json,
-            profile_ops,
-            trace_out,
-            output,
-            threads,
-            split_input:
-                SplitInputArgs {
-                    split_input_file,
-                    output_split_marker,
-                },
-        } => {
+        Commands::Run(args) => {
+            let RunArgs {
+                input,
+                passes,
+                weights,
+                func,
+                artifact,
+                target,
+                device,
+                no_cpu_fallback,
+                inputs: raw_inputs,
+                input_files,
+                bisect,
+                bisect_cmd,
+                tolerance,
+                atol,
+                rtol,
+                json,
+                profile_ops,
+                trace_out,
+                output,
+                threads,
+                split_input:
+                    SplitInputArgs {
+                        split_input_file,
+                        output_split_marker,
+                    },
+            } = *args;
             if let Some(n) = threads {
-                validate_thread_count(n)?;
+                let valid = validate_thread_count(n)?;
+                if artifact.is_some() {
+                    anyhow::bail!(
+                        "`--threads {valid}` is not supported with `castforge run --artifact`: \
+                         OpenMP thread counts are baked into precompiled artifacts at compile \
+                         time. Recompile with `castforge codegen -t lib --threads {valid}` or \
+                         use `castforge bench --threads {valid}` in JIT mode."
+                    );
+                }
+                anyhow::bail!(
+                    "`--threads {valid}` is not supported with `castforge run`: the reference \
+                     interpreter is single-threaded and OpenMP thread counts are baked at \
+                     compile time. Use `castforge codegen --threads {valid}` or \
+                     `castforge bench --threads {valid}` in JIT mode."
+                );
             }
             let run_target = match target.as_deref() {
                 None => None,
@@ -446,11 +584,13 @@ pub fn run() -> Result<()> {
                     || split_input_file.is_some()
                     || enable_profile
                     || run_target.is_some()
+                    || device.is_some()
+                    || no_cpu_fallback
                 {
                     anyhow::bail!(
                         "--artifact cannot be combined with input MLIR, --func, --passes, \
-                         --bisect, --weights, --target, --split-input-file, --profile-ops, or \
-                         --trace-out"
+                         --bisect, --weights, --target, --device, --no-cpu-fallback, \
+                         --split-input-file, --profile-ops, or --trace-out"
                     );
                 }
                 let session =
@@ -471,13 +611,24 @@ pub fn run() -> Result<()> {
                 write_text_output(output.as_ref(), &text)?;
                 return Ok(());
             }
+            if run_target != Some(CodegenTarget::Wgsl) && (device.is_some() || no_cpu_fallback) {
+                anyhow::bail!(
+                    "--device and --no-cpu-fallback are only supported with `-t wgsl` in \
+                     `castforge run`"
+                );
+            }
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
             let raw_bytes = read_input_bytes(input.as_ref())?;
+            let wgpu_device = crate::codegen::WgpuDeviceOptions::from_arg_or_env(
+                device.as_deref(),
+                !no_cpu_fallback,
+            );
             let run_cfg = RunExecConfig {
                 passes: passes.as_deref(),
                 weights: weights.as_ref(),
                 func: func.as_deref(),
                 target: run_target,
+                wgpu_device,
                 raw_inputs: raw_inputs.as_deref(),
                 input_files: &input_files,
                 bisect,
@@ -581,14 +732,60 @@ pub fn run() -> Result<()> {
                         },
                 },
             verify_shapes,
+            verify_diagnostics,
             split_input:
                 SplitInputArgs {
                     split_input_file,
                     output_split_marker,
                 },
         } => {
-            validate_emit_bytecode_flags(emit_bytecode, generic, split_input_file.is_some())?;
+            let inferred_mlirbc = !emit_bytecode && output_path_is_mlirbc(output.as_ref());
+            let emit_bytecode = emit_bytecode || inferred_mlirbc;
+            validate_emit_bytecode_flags(
+                emit_bytecode,
+                inferred_mlirbc,
+                generic,
+                split_input_file.is_some(),
+            )?;
+            if verify_diagnostics.is_some() {
+                if emit_bytecode {
+                    anyhow::bail!("--emit-bytecode is not supported with --verify-diagnostics");
+                }
+                if output.is_some() {
+                    anyhow::bail!("-o/--output is not supported with --verify-diagnostics");
+                }
+            }
             let raw_bytes = read_input_bytes(input.as_ref())?;
+            if let Some(diag_mode) = verify_diagnostics {
+                if is_mlir_bytecode(&raw_bytes) {
+                    anyhow::bail!(
+                        "--verify-diagnostics is not supported for binary MLIR bytecode (.mlirbc) \
+                         inputs"
+                    );
+                }
+                let src = String::from_utf8(raw_bytes).map_err(|err| {
+                    anyhow::anyhow!("Failed to read input as UTF-8 MLIR text: {err}")
+                })?;
+                let label = source_label(input.as_ref());
+                let chunks = match split_input_file.as_deref() {
+                    Some(marker) => split_input_chunks(&src, marker)?,
+                    None => vec![InputChunk {
+                        text: &src,
+                        line_offset: 0,
+                    }],
+                };
+                let mut all_failures = Vec::new();
+                for chunk in chunks {
+                    let observed = collect_parse_chunk_diagnostics(chunk, &label, verify_shapes);
+                    all_failures.extend(verify_chunk_diagnostics(
+                        chunk, &label, diag_mode, &observed,
+                    ));
+                }
+                if !all_failures.is_empty() {
+                    anyhow::bail!("{}", all_failures.join("\n"));
+                }
+                return Ok(());
+            }
             let print_opts = PrintOptions {
                 generic_form: generic,
                 print_locations: locations,
@@ -618,7 +815,13 @@ pub fn run() -> Result<()> {
                         verify_all_stablehlo_shapes(&module)?;
                     }
                     let (formatted, report) = print_mlir_with_report(&module, print_opts);
-                    warn_omitted_resources("parse", &report, false, false);
+                    warn_omitted_resources(
+                        "parse",
+                        &report,
+                        false,
+                        ResourceWarningMode::InlineOnly,
+                        false,
+                    );
                     formatted_chunks.push(formatted);
                 }
                 let out_marker = output_split_marker.as_deref().unwrap_or("// -----");
@@ -664,7 +867,7 @@ pub fn run() -> Result<()> {
                     pm.run_with_trace(&mut module)?
                 };
 
-                let mut frames: Vec<TimelineFrame> = Vec::with_capacity(trace_steps.len());
+                let mut frames: Vec<SharedTimelineFrame> = Vec::with_capacity(trace_steps.len());
                 let mut prev_module: Option<Arc<Module>> = None;
                 for step in trace_steps {
                     let (changed, rem, modif, creat) = match &step.result {
@@ -674,34 +877,28 @@ pub fn run() -> Result<()> {
                     let reuse_prev = prev_module
                         .as_ref()
                         .is_some_and(|prev| !changed || Arc::ptr_eq(prev, &step.module));
-                    let (mlir_text, graph, memory_plan) =
-                        if reuse_prev && let Some(prev_frame) = frames.last() {
-                            (
-                                prev_frame.mlir_text.clone(),
-                                prev_frame.graph.clone(),
-                                prev_frame.memory_plan.clone(),
-                            )
-                        } else {
-                            (
-                                print_mlir(&step.module),
-                                build_graph_json(&step.module),
-                                build_memory_plan(&step.module),
-                            )
-                        };
+                    let snapshot = if reuse_prev && let Some(prev_frame) = frames.last() {
+                        Arc::clone(&prev_frame.snapshot)
+                    } else {
+                        Arc::new(TimelineSnapshot {
+                            mlir_text: print_mlir(&step.module),
+                            graph: build_graph_json(&step.module),
+                            memory_plan: build_memory_plan(&step.module),
+                        })
+                    };
                     prev_module = Some(step.module);
-                    frames.push(TimelineFrame {
+                    frames.push(SharedTimelineFrame {
                         step_index: step.step_index,
                         pass_name: step.label,
+                        preset: step.preset_origin,
                         changed,
                         ops_removed: rem,
                         ops_modified: modif,
                         ops_created: creat,
-                        mlir_text,
-                        graph,
-                        memory_plan,
+                        snapshot,
                     });
                 }
-                render_timeline_html(&frames)
+                render_shared_timeline_html(&frames)
             } else {
                 if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
@@ -721,39 +918,41 @@ pub fn run() -> Result<()> {
             }
         }
 
-        Commands::Codegen {
-            input,
-            target,
-            passes,
-            weights,
-            output,
-            emit_header,
-            autotune,
-            tuning_records,
-            tile_size,
-            workgroup_size,
-            loop_order,
-            unroll,
-            vectorize,
-            reg_tile,
-            collapse_loops,
-            parallel,
-            threads,
-            l2_tile_size,
-            prefetch,
-            split_k,
-            loop_skew,
-            double_buffer,
-            simd_isa,
-            arch,
-            target_triple,
-            target_cpu,
-            target_features,
-            cc,
-            ar,
-            emit_format,
-            strict_rewrites,
-        } => {
+        Commands::Codegen(args) => {
+            let CodegenArgs {
+                input,
+                target,
+                passes,
+                weights,
+                output,
+                emit_header,
+                autotune,
+                tuning_records,
+                tile_size,
+                workgroup_size,
+                loop_order,
+                unroll,
+                vectorize,
+                reg_tile,
+                collapse_loops,
+                parallel,
+                threads,
+                l2_tile_size,
+                prefetch,
+                split_k,
+                loop_skew,
+                double_buffer,
+                simd_isa,
+                arch,
+                target_triple,
+                target_cpu,
+                target_features,
+                cc,
+                ar,
+                emit_format,
+                no_sidecar,
+                strict_rewrites,
+            } = *args;
             let target_lower = target.trim().to_ascii_lowercase();
             let is_lib_target =
                 matches!(target_lower.as_str(), "lib" | "shared-lib" | "so" | "dylib");
@@ -778,6 +977,7 @@ pub fn run() -> Result<()> {
                     ("--cc", cc.is_some()),
                     ("--ar", ar.is_some()),
                     ("--emit-format", emit_format.is_some()),
+                    ("--no-sidecar", no_sidecar),
                 ];
                 let bad_flags: Vec<&str> = native_flags
                     .into_iter()
@@ -862,6 +1062,7 @@ pub fn run() -> Result<()> {
             }
             if let Some(par_flag) = parallel {
                 cfg.parallel = par_flag;
+                cfg.parallel_explicit = par_flag;
             }
             if let Some(n) = threads {
                 let valid = validate_thread_count(n)?;
@@ -874,8 +1075,12 @@ pub fn run() -> Result<()> {
                 cfg.intra_op_num_threads = Some(valid);
                 if valid == 1 {
                     cfg.parallel = false;
-                } else if parallel.is_none() {
-                    cfg.parallel = true;
+                    cfg.parallel_explicit = false;
+                } else {
+                    if parallel.is_none() {
+                        cfg.parallel = true;
+                    }
+                    cfg.parallel_explicit = true;
                 }
             }
             if let Some(l2) = l2_tile_size {
@@ -937,45 +1142,57 @@ pub fn run() -> Result<()> {
                         emit_format: parsed_format,
                         cache_dir: None,
                     };
-                    let bytes = compile_native_artifact(&module, &cfg, &native_opts)?;
-                    write_binary_output(output.as_ref(), &bytes)?;
-                    if parsed_format == NativeEmitFormat::Shared
+                    let compile_plan =
+                        plan_native_compile(&cfg, &native_opts, std::env::consts::ARCH)?;
+                    let pending_sidecar = if parsed_format == NativeEmitFormat::Shared
+                        && !no_sidecar
                         && let Some(out_path) = output.as_ref()
                     {
                         let sidecar_path = crate::codegen::sidecar_path_for_lib(out_path);
-                        match crate::ffi::build_artifact_metadata(
+                        let meta = crate::ffi::build_artifact_metadata(
                             &module,
                             None,
-                            native_opts.target_triple.as_deref(),
-                        ) {
-                            Ok(mut meta) => {
-                                meta.lib_sha256 = crate::codegen::sha256_hex(&bytes);
-                                let meta_json =
-                                    format!("{}\n", serde_json::to_string_pretty(&meta)?);
-                                fs::write(&sidecar_path, meta_json)?;
-                            }
-                            Err(_) => {
-                                let _ = fs::remove_file(&sidecar_path);
-                            }
-                        }
+                            compile_plan.target_triple.as_deref(),
+                        )
+                        .map_err(|err| {
+                            anyhow::anyhow!(
+                                "Failed to emit artifact metadata sidecar `{}`: {err}. \
+                                 Pass `--no-sidecar` to emit the shared library without a \
+                                 runtime metadata sidecar.",
+                                sidecar_path.display()
+                            )
+                        })?;
+                        Some((sidecar_path, meta))
+                    } else {
+                        None
+                    };
+                    let compiled = compile_native_artifact_detailed(&module, &cfg, &native_opts)?;
+                    write_binary_output(output.as_ref(), &compiled.bytes)?;
+                    if let Some((sidecar_path, mut meta)) = pending_sidecar {
+                        meta.lib_sha256 = crate::codegen::sha256_hex(&compiled.bytes);
+                        meta.openmp_enabled = compiled.openmp_enabled;
+                        meta.intra_op_num_threads = if compiled.openmp_enabled {
+                            cfg.intra_op_num_threads
+                        } else {
+                            Some(1)
+                        };
+                        let meta_json = format!("{}\n", serde_json::to_string_pretty(&meta)?);
+                        fs::write(&sidecar_path, meta_json)?;
                     }
                 }
                 _ => {
-                    let tgt = match parse_codegen_target_strict(&target) {
-                        Ok(t) => t,
-                        Err(_) => {
-                            let all_targets = [
-                                "rust", "c", "wgsl", "cuda", "msl", "hip", "opencl", "header",
-                                "loop-ir", "lib",
-                            ];
-                            let suggestions =
-                                crate::suggest::closest_matches(&target_lower, all_targets, 3);
-                            let hint = crate::suggest::format_did_you_mean(&suggestions);
-                            anyhow::bail!(
-                                "Unknown codegen target `{target}` (expected: rust, c, wgsl, \
-                                 cuda, msl, hip, opencl, header, loop-ir, or lib).{hint}"
-                            );
-                        }
+                    let Ok(tgt) = parse_codegen_target_strict(&target) else {
+                        let all_targets = [
+                            "rust", "c", "wgsl", "cuda", "msl", "hip", "opencl", "header",
+                            "loop-ir", "lib",
+                        ];
+                        let suggestions =
+                            crate::suggest::closest_matches(&target_lower, all_targets, 3);
+                        let hint = crate::suggest::format_did_you_mean(&suggestions);
+                        anyhow::bail!(
+                            "Unknown codegen target `{target}` (expected: rust, c, wgsl, \
+                             cuda, msl, hip, opencl, header, loop-ir, or lib).{hint}"
+                        );
                     };
                     eprintln!(
                         "[castforge:codegen] Target: {:?} | Constant Weights: {} B | \
@@ -993,34 +1210,37 @@ pub fn run() -> Result<()> {
             }
         }
 
-        Commands::Bench {
-            input,
-            target,
-            passes,
-            weights,
-            func,
-            inputs: raw_inputs,
-            input_files,
-            arch,
-            threads,
-            autotune,
-            tuning_records,
-            warmup,
-            iters,
-            min_time,
-            repetitions,
-            skip_verify,
-            tolerance,
-            atol,
-            rtol,
-            json,
-            csv,
-            profile_ops,
-            trace_out,
-            output,
-            cache_dir,
-            artifact,
-        } => {
+        Commands::Bench(args) => {
+            let BenchArgs {
+                input,
+                target,
+                passes,
+                weights,
+                func,
+                inputs: raw_inputs,
+                input_files,
+                arch,
+                threads,
+                autotune,
+                tuning_records,
+                warmup,
+                iters,
+                min_time,
+                repetitions,
+                skip_verify,
+                tolerance,
+                atol,
+                rtol,
+                json,
+                csv,
+                profile_ops,
+                trace_out,
+                output,
+                cache_dir,
+                artifact,
+                device,
+                no_cpu_fallback,
+            } = *args;
             if json && csv {
                 anyhow::bail!("Conflicting flags: specify either --json or --csv, not both");
             }
@@ -1063,15 +1283,30 @@ pub fn run() -> Result<()> {
                     || tuning_records.is_some()
                     || enable_profile
                     || cache_dir.is_some()
+                    || device.is_some()
+                    || no_cpu_fallback
                 {
                     anyhow::bail!(
                         "--artifact cannot be combined with input MLIR, --func, --passes, \
                          --weights, --arch, --autotune, --tuning-records, --profile-ops, \
-                         --trace-out, or --cache-dir"
+                         --trace-out, --cache-dir, --device, or --no-cpu-fallback"
+                    );
+                }
+                if let Some(t) = target.as_deref() {
+                    anyhow::bail!(
+                        "`-t/--target {t}` is not supported with `castforge bench --artifact`: \
+                         precompiled artifacts already contain compiled native code. \
+                         Omit `-t/--target`, or remove `--artifact` to benchmark in JIT mode."
                     );
                 }
                 if let Some(n) = threads {
-                    validate_thread_count(n)?;
+                    let valid = validate_thread_count(n)?;
+                    anyhow::bail!(
+                        "`--threads {valid}` is not supported with `castforge bench --artifact`: \
+                         OpenMP thread counts are baked into precompiled artifacts at compile \
+                         time. Recompile with `castforge codegen -t lib --threads {valid}` or \
+                         use `castforge bench --threads {valid}` in JIT mode."
+                    );
                 }
                 let bench = benchmark_precompiled_artifact(
                     artifact_path,
@@ -1104,7 +1339,8 @@ pub fn run() -> Result<()> {
             let fn_id = resolve_target_func(&module, func.as_deref())?;
             let resolved_inputs =
                 resolve_eval_inputs(&module, Some(fn_id), raw_inputs.as_deref(), &input_files)?;
-            let tgt = match parse_codegen_target_strict(&target)? {
+            let target_name = target.as_deref().unwrap_or("rust");
+            let tgt = match parse_codegen_target_strict(target_name)? {
                 CodegenTarget::Rust => CodegenTarget::Rust,
                 CodegenTarget::C => CodegenTarget::C,
                 CodegenTarget::Wgsl => CodegenTarget::Wgsl,
@@ -1112,6 +1348,12 @@ pub fn run() -> Result<()> {
                     return Err(crate::codegen::emit_only_gpu_target_error(other.as_str()));
                 }
             };
+            if tgt != CodegenTarget::Wgsl && (device.is_some() || no_cpu_fallback) {
+                anyhow::bail!(
+                    "--device and --no-cpu-fallback are only supported with `-t wgsl` in \
+                     `castforge bench`"
+                );
+            }
             let mut cfg = match &arch {
                 Some(a) => {
                     validate_arch_profile(a)?;
@@ -1139,7 +1381,12 @@ pub fn run() -> Result<()> {
                 let valid = validate_thread_count(n)?;
                 cfg.intra_op_num_threads = Some(valid);
                 cfg.parallel = valid > 1;
+                cfg.parallel_explicit = valid > 1;
             }
+            let wgpu_device = crate::codegen::WgpuDeviceOptions::from_arg_or_env(
+                device.as_deref(),
+                !no_cpu_fallback,
+            );
             let bench_opts = JitBenchmarkOptions {
                 func: Some(fn_id),
                 inputs: Some(resolved_inputs),
@@ -1151,15 +1398,22 @@ pub fn run() -> Result<()> {
                 atol: atol_val,
                 rtol: rtol_val,
                 cache_dir,
+                wgpu_device,
             };
             let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &bench_opts)?;
             let mut written_trace: Option<&PathBuf> = None;
-            if let (Some(trace_path), Some(records)) =
-                (trace_out.as_ref(), bench.op_profiles.as_deref())
-            {
-                let spans = trace_spans_from_records(records, tgt.as_str());
-                write_chrome_trace(trace_path, &spans, tgt.as_str())?;
-                written_trace = Some(trace_path);
+            if let Some(trace_path) = trace_out.as_ref() {
+                if let Some(records) = bench.op_profiles.as_deref() {
+                    let spans = trace_spans_from_records(records, tgt.as_str());
+                    write_chrome_trace(trace_path, &spans, tgt.as_str())?;
+                    written_trace = Some(trace_path);
+                } else {
+                    anyhow::bail!(
+                        "--trace-out was requested, but target `{}` produced no operator profile \
+                         records",
+                        tgt.as_str()
+                    );
+                }
             }
             let text = if json {
                 format!("{}\n", serde_json::to_string_pretty(&bench)?)
@@ -1177,7 +1431,7 @@ pub fn run() -> Result<()> {
                         Some(bench.avg_latency_ns),
                     ));
                 }
-                if let Some(trace_path) = trace_out.as_ref() {
+                if let Some(trace_path) = written_trace {
                     s.push_str(&format!(
                         "Chrome Trace written to: {}\n",
                         trace_path.display()
@@ -1235,30 +1489,33 @@ pub fn run() -> Result<()> {
             }
         }
 
-        Commands::Autotune {
-            input,
-            passes,
-            weights,
-            peak_gflops,
-            peak_bw_gbps,
-            top_k,
-            bench_jit,
-            target,
-            tuning_db,
-            cache_compile_failures,
-            allow_analytical_fallback,
-            jobs,
-            tile_sizes,
-            l2_tile_sizes,
-            unrolls,
-            split_k_values,
-            simd_isa,
-            max_candidates,
-            arch,
-            json,
-            output,
-            report_out,
-        } => {
+        Commands::Autotune(args) => {
+            let AutotuneArgs {
+                input,
+                passes,
+                weights,
+                peak_gflops,
+                peak_bw_gbps,
+                top_k,
+                bench_jit,
+                target,
+                device,
+                no_cpu_fallback,
+                tuning_db,
+                cache_compile_failures,
+                allow_analytical_fallback,
+                jobs,
+                tile_sizes,
+                l2_tile_sizes,
+                unrolls,
+                split_k_values,
+                simd_isa,
+                max_candidates,
+                arch,
+                json,
+                output,
+                report_out,
+            } = *args;
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let worker_jobs = match jobs {
                 Some(0) => anyhow::bail!("Invalid --jobs `0`: worker count must be >= 1"),
@@ -1287,6 +1544,12 @@ pub fn run() -> Result<()> {
             } else {
                 None
             };
+            if jit_target != Some(CodegenTarget::Wgsl) && (device.is_some() || no_cpu_fallback) {
+                anyhow::bail!(
+                    "--device and --no-cpu-fallback are only supported with `--bench-jit -t wgsl` \
+                     in `castforge autotune`"
+                );
+            }
             let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
@@ -1294,6 +1557,10 @@ pub fn run() -> Result<()> {
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
+            let wgpu_device = crate::codegen::WgpuDeviceOptions::from_arg_or_env(
+                device.as_deref(),
+                !no_cpu_fallback,
+            );
             let report = if let Some(jit_target) = jit_target {
                 autotune_module_jit_with_options(
                     &module,
@@ -1306,6 +1573,7 @@ pub fn run() -> Result<()> {
                         cache_compile_failures,
                         jobs: worker_jobs,
                         search_space: Some(&search_space),
+                        wgpu_device,
                     },
                 )?
             } else {
@@ -1334,18 +1602,30 @@ pub fn run() -> Result<()> {
             write_text_output(report_out.as_ref(), &report_text)?;
         }
 
-        Commands::Diff {
-            input,
-            second,
-            passes,
-            weights,
-            output,
-        } => {
-            let mut mod_a = load_mlir_module(input.as_ref())?;
+        Commands::Diff(args) => {
+            let DiffArgs {
+                input,
+                second,
+                passes,
+                weights,
+                weights_second,
+                numeric,
+                func,
+                inputs: raw_inputs,
+                input_files,
+                atol,
+                rtol,
+                min_cosine,
+                max_rmse,
+                json,
+                output,
+            } = *args;
+            let mut mod_a = load_any_module(input.as_ref())?;
             load_optional_weights(&mut mod_a, weights.as_ref(), false)?;
             let mod_b = if let Some(sec_path) = second {
-                let mut parsed_b = load_mlir_module(Some(&sec_path))?;
-                load_optional_weights(&mut parsed_b, weights.as_ref(), false)?;
+                let mut parsed_b = load_any_module(Some(&sec_path))?;
+                let second_weights = weights_second.as_ref().or(weights.as_ref());
+                load_optional_weights(&mut parsed_b, second_weights, false)?;
                 parsed_b
             } else {
                 let mut cloned = mod_a.clone();
@@ -1355,8 +1635,27 @@ pub fn run() -> Result<()> {
                 pm.run(&mut cloned)?;
                 cloned
             };
-            let diff_txt = diff_modules(&mod_a, &mod_b);
-            write_text_output(output.as_ref(), &diff_txt)?;
+
+            if !numeric {
+                let diff_txt = diff_modules(&mod_a, &mod_b);
+                write_text_output(output.as_ref(), &diff_txt)?;
+            } else {
+                let (atol_val, rtol_val) = resolve_tolerances(None, atol, rtol)?;
+                let fn_a = resolve_target_func(&mod_a, func.as_deref())?;
+                let fn_b = resolve_target_func(&mod_b, func.as_deref())?;
+                let eval_inputs =
+                    resolve_eval_inputs(&mod_a, Some(fn_a), raw_inputs.as_deref(), &input_files)?;
+                let out_a = evaluate_function(&mod_a, fn_a, &eval_inputs)?;
+                let out_b = evaluate_function(&mod_b, fn_b, &eval_inputs)?;
+                let rep = compare_output_tensors_with_metrics(
+                    &out_a, &out_b, atol_val, rtol_val, min_cosine, max_rmse,
+                )?;
+                let text = format_numeric_diff_output(&rep, json)?;
+                write_text_output(output.as_ref(), &text)?;
+                if !rep.passed {
+                    anyhow::bail!("{}", rep.format_failure());
+                }
+            }
         }
 
         Commands::Inspect {
@@ -1450,17 +1749,82 @@ pub fn run() -> Result<()> {
             )?;
         }
 
-        Commands::Export {
-            input,
-            output,
-            format,
-            passes,
-            weights,
-            external_data,
-            external_data_threshold,
-            external_data_location,
-            gguf_quant,
-        } => {
+        Commands::Export(args) => {
+            let ExportArgs {
+                input,
+                output,
+                format,
+                passes,
+                weights,
+                save_weights,
+                bytecode_version,
+                resources:
+                    ResourceEmitArgs {
+                        emit_resources,
+                        max_inline_resource_bytes,
+                    },
+                external_data,
+                external_data_threshold,
+                external_data_location,
+                gguf_quant,
+                gguf_type,
+                gguf_pure,
+                gguf_leave_output_tensor,
+                gguf_output_tensor_type,
+            } = *args;
+            let fmt = match format {
+                Some(f) => f,
+                None => detect_export_format(&output)?.to_string(),
+            };
+            let normalized_fmt = fmt.trim().to_ascii_lowercase();
+            if !matches!(
+                normalized_fmt.as_str(),
+                "mlirbc"
+                    | "gguf"
+                    | "safetensors"
+                    | "st"
+                    | "onnx"
+                    | "onnx-bytes"
+                    | "onnx-json"
+                    | "onnx.json"
+                    | "json"
+            ) {
+                anyhow::bail!(
+                    "Unknown export format `{normalized_fmt}` \
+                     (expected: mlirbc, onnx, onnx-json, gguf, or safetensors)"
+                );
+            }
+            let has_gguf_opts = gguf_type.is_some()
+                || gguf_pure
+                || gguf_leave_output_tensor
+                || gguf_output_tensor_type.is_some();
+            if gguf_quant.is_some() && gguf_type.is_some() {
+                anyhow::bail!(
+                    "Cannot combine `--gguf-type` and `--gguf-quant`; specify only one target type"
+                );
+            }
+            if normalized_fmt != "gguf" {
+                if gguf_quant.is_some() {
+                    anyhow::bail!(
+                        "`--gguf-quant` is only supported when exporting to `gguf` format \
+                         (resolved format: `{normalized_fmt}`)"
+                    );
+                }
+                if has_gguf_opts {
+                    anyhow::bail!(
+                        "GGUF quantization flags (`--gguf-type`, `--gguf-pure`, \
+                         `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`) are only \
+                         supported when exporting to `gguf` format \
+                         (resolved format: `{normalized_fmt}`)"
+                    );
+                }
+            }
+            if bytecode_version.is_some() && normalized_fmt != "mlirbc" {
+                anyhow::bail!(
+                    "`--bytecode-version` is only supported when exporting to `mlirbc` format \
+                     (resolved format: `{normalized_fmt}`)"
+                );
+            }
             let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
@@ -1468,26 +1832,63 @@ pub fn run() -> Result<()> {
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
-            let fmt = match format {
-                Some(f) => f,
-                None => detect_export_format(&output)?.to_string(),
-            };
-            let normalized_fmt = fmt.trim().to_ascii_lowercase();
-            if gguf_quant.is_some() && normalized_fmt != "gguf" {
-                anyhow::bail!(
-                    "`--gguf-quant` is only supported when exporting to `gguf` format \
-                     (resolved format: `{normalized_fmt}`)"
-                );
+            let saved_weights = save_weights.is_some();
+            if let Some(sw_path) = save_weights {
+                module
+                    .tensor_store
+                    .save_safetensors_file(&sw_path)
+                    .with_context(|| format!("Failed to save weights {}", sw_path.display()))?;
             }
             match normalized_fmt.as_str() {
                 "mlirbc" => {
-                    let bytes = write_mlir_bytecode(&module)?;
+                    let bc_opts = BytecodeWriteOptions {
+                        version: bytecode_version.unwrap_or(DEFAULT_BYTECODE_VERSION),
+                        emit_resources: effective_resource_policy(
+                            emit_resources.into(),
+                            saved_weights,
+                        ),
+                        max_inline_resource_bytes,
+                        ..BytecodeWriteOptions::default()
+                    };
+                    let (bytes, report) = write_mlir_bytecode_with_report(&module, bc_opts)?;
+                    warn_omitted_resources(
+                        "export",
+                        &report,
+                        saved_weights,
+                        ResourceWarningMode::SaveWeights,
+                        true,
+                    );
                     atomic_write_bytes(&output, &bytes)?;
                 }
-                "gguf" => match gguf_quant {
-                    Some(target) => export_gguf_file_with_target(&module, &output, target.into())?,
-                    None => export_gguf_file(&module, &output)?,
-                },
+                "gguf" => {
+                    let parsed_output_ty = gguf_output_tensor_type
+                        .as_deref()
+                        .map(GgmlType::parse_export_target)
+                        .transpose()?;
+                    if let Some(target) = gguf_quant {
+                        let opts = GgufExportOptions {
+                            target_type: Some(target.into()),
+                            pure: true,
+                            leave_output_tensor: gguf_leave_output_tensor,
+                            output_tensor_type: parsed_output_ty,
+                        };
+                        export_gguf_file_with_options(&module, &output, &opts)?;
+                    } else if has_gguf_opts {
+                        let parsed_target = gguf_type
+                            .as_deref()
+                            .map(GgmlType::parse_export_target)
+                            .transpose()?;
+                        let opts = GgufExportOptions {
+                            target_type: parsed_target,
+                            pure: gguf_pure,
+                            leave_output_tensor: gguf_leave_output_tensor,
+                            output_tensor_type: parsed_output_ty,
+                        };
+                        export_gguf_file_with_options(&module, &output, &opts)?;
+                    } else {
+                        export_gguf_file(&module, &output)?;
+                    }
+                }
                 "safetensors" | "st" => {
                     let store = collect_module_tensors(&module);
                     store.save_safetensors_file(&output)?;
@@ -1808,25 +2209,56 @@ pub fn run() -> Result<()> {
             run_list_targets(filter.as_deref(), json, output.as_ref())?;
         }
 
-        Commands::Reduce {
-            input,
-            test,
+        Commands::Doctor {
+            json,
             output,
-            weights,
-            timeout,
-            max_steps,
-            verify_shapes,
-            resources:
-                ResourceEmitArgs {
-                    emit_resources,
-                    max_inline_resource_bytes,
-                },
-            bytecode:
-                BytecodeEmitArgs {
-                    emit_bytecode,
-                    bytecode_version,
-                },
+            strict,
+            cc,
+            ar,
         } => {
+            let options = DoctorOptions {
+                cc,
+                ar,
+                ..DoctorOptions::default()
+            };
+            let (text, report) = run_doctor(&options, json)?;
+            write_text_output(output.as_ref(), &text)?;
+            if strict && report.has_failures() {
+                anyhow::bail!(
+                    "Host environment check failed ({} missing prerequisite(s))",
+                    report.summary.missing
+                );
+            }
+        }
+
+        Commands::ListDevices {
+            filter,
+            json,
+            output,
+        } => {
+            run_list_devices(filter.as_deref(), json, output.as_ref())?;
+        }
+
+        Commands::Reduce(args) => {
+            let ReduceArgs {
+                input,
+                test,
+                output,
+                weights,
+                timeout,
+                max_steps,
+                verify_shapes,
+                resources:
+                    ResourceEmitArgs {
+                        emit_resources,
+                        max_inline_resource_bytes,
+                    },
+                bytecode:
+                    BytecodeEmitArgs {
+                        emit_bytecode,
+                        bytecode_version,
+                    },
+            } = *args;
             let module = load_mlir_module(input.as_ref())?;
             if let Some(ref weights_path) = weights {
                 if !weights_path.exists() {
@@ -1884,9 +2316,33 @@ pub fn run() -> Result<()> {
             )?;
         }
 
+        Commands::GenerateShellCompletion { shell } => {
+            let script = generate_shell_completion_script(shell)?;
+            write_text_output(None, &script)?;
+        }
+
         Commands::DirectPass(args) => {
             let registry = PassRegistry::with_builtin_passes();
             run_direct_pass(&registry, &args)?;
+        }
+
+        #[cfg(feature = "serving")]
+        Commands::Serve {
+            model,
+            metadata,
+            host,
+            port,
+            workers,
+            max_body_bytes,
+        } => {
+            crate::cli::serve::run_serve(&crate::cli::serve::ServeOptions {
+                model: &model,
+                metadata: metadata.as_deref(),
+                host: &host,
+                port,
+                workers,
+                max_body_bytes,
+            })?;
         }
     }
 
@@ -2345,10 +2801,12 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     }
 
     let (atol_val, rtol_val) = resolve_tolerances(Some(tolerance), atol, rtol)?;
+    let inferred_mlirbc = !emit_bytecode && output_path_is_mlirbc(output_path.as_ref());
+    let emit_bytecode = emit_bytecode || inferred_mlirbc;
     if bytecode_version.is_some() && !emit_bytecode {
-        anyhow::bail!("--bytecode-version requires --emit-bytecode");
+        anyhow::bail!("--bytecode-version requires --emit-bytecode or an `.mlirbc` output path");
     }
-    validate_emit_bytecode_flags(emit_bytecode, generic, false)?;
+    validate_emit_bytecode_flags(emit_bytecode, inferred_mlirbc, generic, false)?;
     if raw_inputs.is_some() && !input_files.is_empty() {
         anyhow::bail!("Conflicting flags: specify either --inputs or --input-file, not both");
     }
@@ -2468,7 +2926,10 @@ fn format_bench_csv(bench: &JitBenchmarkResult) -> String {
     let target_str = bench.target.as_str();
     let func_str = csv_escape_field(&bench.function_name);
     let verified_str = if bench.verification_skipped {
-        "skipped"
+        match bench.verification_skip_reason {
+            Some(VerificationSkipReason::PrecompiledArtifact) => "unavailable",
+            _ => "skipped",
+        }
     } else if bench.numerics_verified {
         "true"
     } else {
@@ -2556,6 +3017,9 @@ fn format_bench_human(bench: &JitBenchmarkResult, warmup: usize) -> String {
         "=== CastForge Native JIT Benchmark ({:?} | @{}) ===",
         bench.target, bench.function_name
     );
+    if let (Some(uri), Some(name)) = (&bench.device_uri, &bench.adapter_name) {
+        let _ = writeln!(out, "Device: {uri} ({name})");
+    }
     let _ = writeln!(
         out,
         "Iterations: {} (Warmup: {}, Repetitions: {})",
@@ -2577,6 +3041,20 @@ fn format_bench_human(bench: &JitBenchmarkResult, warmup: usize) -> String {
         bench.stddev_ns
     );
     let _ = writeln!(out, "Throughput: {:.2} inf/s", bench.throughput_ips);
+    let threads_label = match bench.intra_op_num_threads {
+        Some(n) => n.to_string(),
+        None if bench.openmp_enabled => "default".to_string(),
+        None => "1".to_string(),
+    };
+    let _ = writeln!(
+        out,
+        "OpenMP: {} (intra_op_num_threads={threads_label})",
+        if bench.openmp_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
     if bench.repetition_results.len() > 1 {
         let _ = writeln!(out, "Repetitions:");
         for rep in &bench.repetition_results {
@@ -2620,7 +3098,17 @@ fn format_bench_human(bench: &JitBenchmarkResult, warmup: usize) -> String {
         );
     }
     if bench.verification_skipped {
-        let _ = writeln!(out, "Numerics Verified: SKIPPED (--skip-verify)");
+        match bench.verification_skip_reason {
+            Some(VerificationSkipReason::PrecompiledArtifact) => {
+                let _ = writeln!(
+                    out,
+                    "Numerics Verified: UNAVAILABLE (precompiled artifact; no MLIR reference)"
+                );
+            }
+            _ => {
+                let _ = writeln!(out, "Numerics Verified: SKIPPED (--skip-verify)");
+            }
+        }
     } else {
         let _ = writeln!(
             out,
@@ -2689,6 +3177,75 @@ fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<OpId>
         shown.join(", ")
     };
     anyhow::bail!("Function `@{clean}` not found in module.{hint} Available functions: {avail_str}")
+}
+
+fn json_float(v: f64) -> serde_json::Value {
+    if v.is_nan() {
+        serde_json::Value::String("NaN".to_string())
+    } else if v == f64::INFINITY {
+        serde_json::Value::String("Infinity".to_string())
+    } else if v == f64::NEG_INFINITY {
+        serde_json::Value::String("-Infinity".to_string())
+    } else {
+        serde_json::json!(v)
+    }
+}
+
+fn format_numeric_diff_output(rep: &NumericDiffReport, json: bool) -> Result<String> {
+    if json {
+        let worst_mismatch = rep.verification.worst_mismatch.map(|m| {
+            serde_json::json!({
+                "output_index": m.output_index,
+                "element_index": m.element_index,
+                "expected": json_float(f64::from(m.expected)),
+                "actual": json_float(f64::from(m.actual)),
+                "abs_diff": json_float(f64::from(m.abs_diff)),
+                "non_finite_kind": m.non_finite_kind,
+            })
+        });
+        let payload = serde_json::json!({
+            "passed": rep.passed,
+            "tolerance_passed": rep.verification.passed,
+            "rmse_passed": rep.rmse_passed,
+            "cosine_passed": rep.cosine_passed,
+            "max_abs_diff": json_float(f64::from(rep.verification.max_abs_diff)),
+            "max_rel_diff": json_float(f64::from(rep.verification.max_rel_diff)),
+            "rmse": json_float(rep.rmse),
+            "cosine_similarity": json_float(rep.cosine_similarity),
+            "atol": rep.verification.atol,
+            "rtol": rep.verification.rtol,
+            "min_cosine": rep.min_cosine,
+            "max_rmse": rep.max_rmse,
+            "num_outputs_checked": rep.verification.num_outputs_checked,
+            "worst_mismatch": worst_mismatch,
+        });
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&payload)?));
+    }
+
+    let status = if rep.passed { "PASSED" } else { "FAILED" };
+    let rmse_thresh = rep
+        .max_rmse
+        .map(|limit| format!(" (max_rmse = {limit:.2e})"))
+        .unwrap_or_default();
+    let cos_thresh = rep
+        .min_cosine
+        .map(|limit| format!(" (min_cosine = {limit:.6})"))
+        .unwrap_or_default();
+    Ok(format!(
+        "Numeric diff: {status}\n\
+         \x20 max_abs_diff:      {:.6e} (atol = {:.2e})\n\
+         \x20 max_rel_diff:      {:.6e} (rtol = {:.2e})\n\
+         \x20 rmse:              {:.6e}{rmse_thresh}\n\
+         \x20 cosine_similarity: {:.6}{cos_thresh}\n\
+         \x20 elements_checked:  {}\n",
+        rep.verification.max_abs_diff,
+        rep.verification.atol,
+        rep.verification.max_rel_diff,
+        rep.verification.rtol,
+        rep.rmse,
+        rep.cosine_similarity,
+        rep.verification.num_outputs_checked,
+    ))
 }
 
 fn resolve_tolerances(
@@ -2898,13 +3455,16 @@ fn benchmark_precompiled_artifact(
         }
         rep_samples.push(samples);
     }
-    Ok(crate::codegen::build_benchmark_result_from_samples(
+    let mut result = crate::codegen::build_benchmark_result_from_samples(
         session.function_name().to_string(),
         &rep_samples,
         last_out,
         atol,
         rtol,
-    ))
+    );
+    result.openmp_enabled = session.openmp_enabled();
+    result.intra_op_num_threads = session.intra_op_num_threads();
+    Ok(result)
 }
 
 fn resolve_eval_inputs(
@@ -3465,6 +4025,13 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     write_res.with_context(|| format!("Failed to write {}", path.display()))
 }
 
+fn generate_shell_completion_script(shell: clap_complete::Shell) -> Result<String> {
+    let mut cmd = Cli::command();
+    let mut buf = Vec::new();
+    clap_complete::generate(shell, &mut cmd, "castforge", &mut buf);
+    String::from_utf8(buf).context("Generated shell completion script was not valid UTF-8")
+}
+
 fn write_text_output(output: Option<&PathBuf>, content: &str) -> Result<()> {
     if let Some(out_path) = output {
         atomic_write_bytes(out_path, content.as_bytes())?;
@@ -3536,6 +4103,38 @@ struct OptExecConfig<'a> {
     rtol_val: f32,
     raw_inputs: Option<&'a str>,
     input_files: &'a [PathBuf],
+    crash_repro_slot: Option<&'a Arc<Mutex<Option<CrashReproducerArtifact>>>>,
+    crash_replay_context: &'a CrashReplayContext,
+}
+
+fn note_no_crash_reproducer(repro_path: &Path) {
+    eprintln!(
+        "[castforge:reproducer] No crash reproducer written to {}: no pass or post-pass \
+         verification failure was captured",
+        repro_path.display()
+    );
+}
+
+fn record_post_pass_reproducer(
+    slot: Option<&Arc<Mutex<Option<CrashReproducerArtifact>>>>,
+    snapshot: Option<&Module>,
+    failing_stage: &str,
+    pm: &PassManager,
+    replay_context: &CrashReplayContext,
+    err: &anyhow::Error,
+) {
+    if let (Some(slot), Some(snapshot)) = (slot, snapshot)
+        && let Ok(mut guard) = slot.lock()
+    {
+        *guard = Some(CrashReproducerArtifact {
+            failing_pass: failing_stage.to_string(),
+            error_summary: format!("{err:#}"),
+            replay_pipeline: pm.canonical_pipeline_spec(),
+            mode: CrashReproducerMode::Global,
+            replay_context: replay_context.clone(),
+            module: snapshot.clone(),
+        });
+    }
 }
 
 fn execute_opt_module(
@@ -3545,6 +4144,9 @@ fn execute_opt_module(
     cfg: &OptExecConfig<'_>,
 ) -> Result<OptOutput> {
     load_optional_weights(module, cfg.weights, cfg.show_stats)?;
+    let pre_pipeline_snapshot = (cfg.crash_repro_slot.is_some()
+        && (cfg.verify_numerics || cfg.verify_shapes))
+        .then(|| module.clone());
 
     let baseline_eval = if cfg.verify_numerics {
         let inputs = resolve_eval_inputs(module, None, cfg.raw_inputs, cfg.input_files)?;
@@ -3596,37 +4198,65 @@ fn execute_opt_module(
             warn_non_rewrite_tiers(registry, &results);
         }
         if let Some((inputs, out_before)) = &baseline_eval {
-            let out_after = evaluate_module(module, inputs)?;
-            let rep = compare_output_tensors_with_tol(
-                out_before,
-                &out_after,
-                cfg.atol_val,
-                cfg.rtol_val,
-            )?;
-            if rep.passed {
-                if cfg.show_stats {
-                    eprintln!(
-                        "[castforge:verify] passed: true | max_abs_diff: {:.6e} | \
-                         max_rel_diff: {:.6e} (atol: {:.2e}, rtol: {:.2e}, \
-                         checked {} elements)",
-                        rep.max_abs_diff,
-                        rep.max_rel_diff,
-                        rep.atol,
-                        rep.rtol,
-                        rep.num_outputs_checked
-                    );
+            let numeric_check: Result<()> = (|| {
+                let out_after = evaluate_module(module, inputs)?;
+                let rep = compare_output_tensors_with_tol(
+                    out_before,
+                    &out_after,
+                    cfg.atol_val,
+                    cfg.rtol_val,
+                )?;
+                if rep.passed {
+                    if cfg.show_stats {
+                        eprintln!(
+                            "[castforge:verify] passed: true | max_abs_diff: {:.6e} | \
+                             max_rel_diff: {:.6e} (atol: {:.2e}, rtol: {:.2e}, \
+                             checked {} elements)",
+                            rep.max_abs_diff,
+                            rep.max_rel_diff,
+                            rep.atol,
+                            rep.rtol,
+                            rep.num_outputs_checked
+                        );
+                    }
+                    Ok(())
+                } else {
+                    let detail = rep.format_failure();
+                    eprintln!("[castforge:verify] {detail}");
+                    anyhow::bail!("{detail}");
                 }
-            } else {
-                let detail = rep.format_failure();
-                eprintln!("[castforge:verify] {detail}");
-                anyhow::bail!("{detail}");
+            })();
+            if let Err(err) = numeric_check {
+                record_post_pass_reproducer(
+                    cfg.crash_repro_slot,
+                    pre_pipeline_snapshot.as_ref(),
+                    "verify-numerics",
+                    pm,
+                    cfg.crash_replay_context,
+                    &err,
+                );
+                return Err(err);
             }
         }
     }
 
     if cfg.verify_shapes {
-        module.verify()?;
-        verify_all_stablehlo_shapes(module)?;
+        let shape_check: Result<()> = (|| {
+            module.verify()?;
+            verify_all_stablehlo_shapes(module)?;
+            Ok(())
+        })();
+        if let Err(err) = shape_check {
+            record_post_pass_reproducer(
+                cfg.crash_repro_slot,
+                pre_pipeline_snapshot.as_ref(),
+                "verify-shapes",
+                pm,
+                cfg.crash_replay_context,
+                &err,
+            );
+            return Err(err);
+        }
     }
 
     if let Some(sw_path) = cfg.save_weights {
@@ -3651,11 +4281,23 @@ fn execute_opt_module(
             ..BytecodeWriteOptions::default()
         };
         let (bytes, report) = write_mlir_bytecode_with_report(module, bc_opts)?;
-        warn_omitted_resources("opt", &report, cfg.save_weights.is_some(), true);
+        warn_omitted_resources(
+            "opt",
+            &report,
+            cfg.save_weights.is_some(),
+            ResourceWarningMode::SaveWeights,
+            true,
+        );
         Ok(OptOutput::Bytes(bytes))
     } else {
         let (formatted, report) = print_mlir_with_report(module, cfg.print_opts);
-        warn_omitted_resources("opt", &report, cfg.save_weights.is_some(), true);
+        warn_omitted_resources(
+            "opt",
+            &report,
+            cfg.save_weights.is_some(),
+            ResourceWarningMode::SaveWeights,
+            false,
+        );
         Ok(OptOutput::Text(formatted))
     }
 }
@@ -3671,14 +4313,37 @@ fn effective_resource_policy(
     }
 }
 
-fn warn_omitted_resources(
+enum ResourceWarningMode<'a> {
+    SaveWeights,
+    InlineOnly,
+    Reproducer(Option<&'a Path>),
+}
+
+#[cfg(test)]
+fn format_omitted_resources_warning(
     cmd_label: &str,
     report: &ResourcePrintReport,
     saved_weights: bool,
     supports_save_weights: bool,
-) {
+    is_bytecode: bool,
+) -> Option<String> {
+    let mode = if supports_save_weights {
+        ResourceWarningMode::SaveWeights
+    } else {
+        ResourceWarningMode::InlineOnly
+    };
+    format_omitted_resources_warning_with_mode(cmd_label, report, saved_weights, mode, is_bytecode)
+}
+
+fn format_omitted_resources_warning_with_mode(
+    cmd_label: &str,
+    report: &ResourcePrintReport,
+    saved_weights: bool,
+    mode: ResourceWarningMode<'_>,
+    is_bytecode: bool,
+) -> Option<String> {
     if saved_weights || report.omitted.is_empty() {
-        return;
+        return None;
     }
     let count = report.omitted.len();
     let total_bytes = report.omitted_bytes();
@@ -3693,18 +4358,112 @@ fn warn_omitted_resources(
     } else {
         String::new()
     };
-    let remediation = if supports_save_weights {
-        "Pass `--save-weights <path>` to export weights to `.safetensors`, or \
-         `--emit-resources=always` / `--max-inline-resource-bytes <bytes>` to inline them."
+    let output_format = if is_bytecode {
+        "MLIR bytecode"
     } else {
-        "Pass `--emit-resources=always` or increase `--max-inline-resource-bytes <bytes>` \
-         to inline eligible weights."
+        "printed MLIR"
     };
-    eprintln!(
+    let has_inlineable = report.omitted.iter().any(|entry| {
+        matches!(
+            entry.reason,
+            OmittedResourceReason::ExceedsByteCap | OmittedResourceReason::PolicyNever
+        )
+    });
+    let has_external_or_quantized = report.omitted.iter().any(|entry| {
+        matches!(
+            entry.reason,
+            OmittedResourceReason::ExternalFile | OmittedResourceReason::QuantizedBlocks
+        )
+    });
+    let remediation = match (has_inlineable, has_external_or_quantized, mode) {
+        (true, false, ResourceWarningMode::SaveWeights) => {
+            "Pass `--save-weights <path>` to export weights to `.safetensors`, or \
+             `--emit-resources=always` / `--max-inline-resource-bytes <bytes>` to inline them."
+                .to_string()
+        }
+        (true, false, ResourceWarningMode::InlineOnly) => {
+            "Pass `--emit-resources=always` or increase `--max-inline-resource-bytes <bytes>` \
+             to inline eligible weights."
+                .to_string()
+        }
+        (false, true, ResourceWarningMode::SaveWeights) => {
+            "External-file and quantized-block weights stay out-of-line; keep the source weight \
+             file alongside the output or pass `--save-weights <path>` to export a companion \
+             `.safetensors` file."
+                .to_string()
+        }
+        (false, true, ResourceWarningMode::InlineOnly) => {
+            "External-file and quantized-block weights stay out-of-line; keep the source weight \
+             file alongside the output."
+                .to_string()
+        }
+        (true, true, ResourceWarningMode::SaveWeights) => {
+            "Pass `--save-weights <path>` to export weights to `.safetensors` (or keep the \
+             source weight file for external/quantized tensors), or pass `--emit-resources=always` \
+             / `--max-inline-resource-bytes <bytes>` to inline eligible in-memory weights."
+                .to_string()
+        }
+        (true, true, ResourceWarningMode::InlineOnly) => {
+            "Keep the source weight file for external/quantized tensors, and pass \
+             `--emit-resources=always` or increase `--max-inline-resource-bytes <bytes>` to \
+             inline eligible in-memory weights."
+                .to_string()
+        }
+        (true, false, ResourceWarningMode::Reproducer(weights_path)) => {
+            let weights_flag = weights_path
+                .map(|p| format!("-w \"{}\"", p.display()))
+                .unwrap_or_else(|| "-w <weights.safetensors>".to_string());
+            format!(
+                "Replay with `{weights_flag}`, or pass `--emit-resources=always` / increase \
+                 `--max-inline-resource-bytes <bytes>` to inline eligible weights."
+            )
+        }
+        (false, true, ResourceWarningMode::Reproducer(weights_path)) => {
+            let weights_flag = weights_path
+                .map(|p| format!("-w \"{}\"", p.display()))
+                .unwrap_or_else(|| "-w <weights.safetensors>".to_string());
+            format!(
+                "External-file and quantized-block weights stay out-of-line; keep the source \
+                 weight file and replay with `{weights_flag}`."
+            )
+        }
+        (true, true, ResourceWarningMode::Reproducer(weights_path)) => {
+            let weights_flag = weights_path
+                .map(|p| format!("-w \"{}\"", p.display()))
+                .unwrap_or_else(|| "-w <weights.safetensors>".to_string());
+            format!(
+                "Replay with `{weights_flag}` (keeping source files for external/quantized \
+                 tensors), or pass `--emit-resources=always` / increase \
+                 `--max-inline-resource-bytes <bytes>` to inline eligible in-memory weights."
+            )
+        }
+        (false, false, _) => {
+            "Symbolic weight tensors have no concrete payload to serialize inline.".to_string()
+        }
+    };
+    Some(format!(
         "[castforge:{cmd_label}] warning: omitted {count} referenced weight resource(s) \
-         ({total_bytes} bytes) from printed MLIR [{}{suffix}]. {remediation}",
+         ({total_bytes} bytes) from {output_format} [{}{suffix}]. {remediation}",
         preview.join(", ")
-    );
+    ))
+}
+
+fn warn_omitted_resources(
+    cmd_label: &str,
+    report: &ResourcePrintReport,
+    saved_weights: bool,
+    mode: ResourceWarningMode<'_>,
+    is_bytecode: bool,
+) {
+    if let Some(msg) = format_omitted_resources_warning_with_mode(
+        cmd_label,
+        report,
+        saved_weights,
+        mode,
+        is_bytecode,
+    ) {
+        eprintln!("{msg}");
+    }
 }
 
 struct RunExecConfig<'a> {
@@ -3712,6 +4471,7 @@ struct RunExecConfig<'a> {
     weights: Option<&'a PathBuf>,
     func: Option<&'a str>,
     target: Option<CodegenTarget>,
+    wgpu_device: crate::codegen::WgpuDeviceOptions,
     raw_inputs: Option<&'a str>,
     input_files: &'a [PathBuf],
     bisect: bool,
@@ -3762,18 +4522,50 @@ fn execute_run_module(
             .attributes
             .get("sym_name")
             .and_then(|a| a.as_str());
-        let wgsl_out = crate::codegen::execute_wgsl_module(
-            module,
-            &TargetConfig::default(),
-            fn_name,
-            &inputs,
-        )?;
-        let wgsl_outputs = vec![wgsl_out];
+        let (wgsl_res, op_records) = if cfg.enable_profile {
+            let (res, records) = crate::codegen::execute_wgsl_module_profiled_with_device(
+                module,
+                &TargetConfig::default(),
+                fn_name,
+                &inputs,
+                &cfg.wgpu_device,
+            )?;
+            (res, Some(records))
+        } else {
+            let res = crate::codegen::execute_wgsl_module_with_device(
+                module,
+                &TargetConfig::default(),
+                fn_name,
+                &inputs,
+                &cfg.wgpu_device,
+            )?;
+            (res, None)
+        };
+        let mut trace_written = false;
+        if let Some(trace_path) = cfg.trace_out {
+            if let Some(records) = op_records.as_deref() {
+                let spans = trace_spans_from_records(records, "wgsl");
+                write_chrome_trace(trace_path, &spans, "wgsl")?;
+                trace_written = true;
+            } else {
+                anyhow::bail!(
+                    "--trace-out was requested, but target `wgsl` produced no operator profile \
+                     records"
+                );
+            }
+        }
+        let wgsl_outputs = vec![wgsl_res.outputs];
+        let device = wgsl_res.device;
         let rep =
             compare_output_tensors_with_tol(&baseline, &wgsl_outputs, cfg.atol_val, cfg.rtol_val)?;
         let chunk_out = if cfg.json {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "target": "wgsl",
+                "device_uri": device.uri,
+                "adapter_name": device.name,
+                "device_backend": device.backend,
+                "device_type": device.device_type,
+                "is_cpu_adapter": device.is_cpu,
                 "passed": rep.passed,
                 "max_abs_diff": rep.max_abs_diff,
                 "max_rel_diff": rep.max_rel_diff,
@@ -3782,19 +4574,41 @@ fn execute_run_module(
                 "rtol": rep.rtol,
                 "outputs": wgsl_outputs,
             });
+            if let (Some(records), Some(obj)) = (op_records.as_ref(), payload.as_object_mut()) {
+                obj.insert("op_profiles".to_string(), serde_json::to_value(records)?);
+            }
             RunChunkOutput::Json(payload)
         } else {
-            let s = format!(
+            let cpu_note = if device.is_cpu {
+                " [software CPU fallback]"
+            } else {
+                ""
+            };
+            let mut s = format!(
                 "Target: wgsl\n\
+                 Device: {} ({}, {}){cpu_note}\n\
                  Numerical verification: {} (max_abs_diff = {:.6e}, \
                  max_rel_diff = {:.6e}, atol = {:.2e}, rtol = {:.2e})\n\
                  Outputs: {wgsl_outputs:?}\n",
+                device.uri,
+                device.name,
+                device.backend,
                 if rep.passed { "PASSED" } else { "FAILED" },
                 rep.max_abs_diff,
                 rep.max_rel_diff,
                 rep.atol,
                 rep.rtol
             );
+            if let Some(records) = op_records.as_deref() {
+                s.push('\n');
+                s.push_str(&format_op_profile_table(records, None));
+            }
+            if trace_written && let Some(trace_path) = cfg.trace_out {
+                s.push_str(&format!(
+                    "Chrome Trace written to: {}\n",
+                    trace_path.display()
+                ));
+            }
             RunChunkOutput::Text(s)
         };
         let failure = if rep.passed {
@@ -3923,15 +4737,90 @@ fn verify_all_stablehlo_shapes(module: &Module) -> Result<()> {
     Ok(())
 }
 
+fn output_path_is_mlirbc(output: Option<&PathBuf>) -> bool {
+    output.is_some_and(|p| {
+        p.to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".mlirbc")
+    })
+}
+
+fn collect_parse_chunk_diagnostics(
+    chunk: InputChunk<'_>,
+    file_label: &str,
+    verify_shapes: bool,
+) -> Vec<ObservedDiagnostic> {
+    let mut observed = Vec::new();
+    match parse_mlir_with_source_locations(chunk.text, file_label, chunk.line_offset) {
+        Err(parse_err) => observed.push(diagnostic_from_parse_error(&parse_err)),
+        Ok(module) => match module.verify() {
+            Err(verify_err) => observed.extend(diagnostics_from_verify_error(&verify_err)),
+            Ok(()) => {
+                if verify_shapes {
+                    let shape_errs = verify_module_stablehlo_shapes(&module);
+                    observed.extend(diagnostics_from_shape_errors(&shape_errs));
+                }
+            }
+        },
+    }
+    observed
+}
+
+fn collect_opt_chunk_diagnostics(
+    chunk: InputChunk<'_>,
+    file_label: &str,
+    pm: &mut PassManager,
+    weights: Option<&PathBuf>,
+    verify_shapes: bool,
+    show_stats: bool,
+) -> Vec<ObservedDiagnostic> {
+    let mut observed = Vec::new();
+    let mut module =
+        match parse_mlir_with_source_locations(chunk.text, file_label, chunk.line_offset) {
+            Ok(module) => module,
+            Err(parse_err) => {
+                observed.push(diagnostic_from_parse_error(&parse_err));
+                return observed;
+            }
+        };
+    if let Err(err) = load_optional_weights(&mut module, weights, show_stats) {
+        observed.extend(diagnostics_from_anyhow_error(&err));
+        return observed;
+    }
+    if let Err(err) = pm.run(&mut module) {
+        observed.extend(diagnostics_from_anyhow_error(&err));
+        return observed;
+    }
+    if verify_shapes {
+        match module.verify() {
+            Err(verify_err) => observed.extend(diagnostics_from_verify_error(&verify_err)),
+            Ok(()) => {
+                let shape_errs = verify_module_stablehlo_shapes(&module);
+                observed.extend(diagnostics_from_shape_errors(&shape_errs));
+            }
+        }
+    }
+    observed
+}
+
 fn validate_emit_bytecode_flags(
     emit_bytecode: bool,
+    inferred_from_output: bool,
     generic: bool,
     split_input_file: bool,
 ) -> Result<()> {
     if emit_bytecode && generic {
+        if inferred_from_output {
+            anyhow::bail!("`.mlirbc` binary bytecode output cannot be combined with --generic");
+        }
         anyhow::bail!("--emit-bytecode cannot be combined with --generic");
     }
     if emit_bytecode && split_input_file {
+        if inferred_from_output {
+            anyhow::bail!(
+                "`.mlirbc` binary bytecode output is not supported with --split-input-file"
+            );
+        }
         anyhow::bail!("--emit-bytecode is not supported with --split-input-file");
     }
     Ok(())
@@ -3948,6 +4837,7 @@ fn emit_module_output(
     saved_weights: bool,
     suggest_save_weights: bool,
 ) -> Result<()> {
+    let emit_bytecode = emit_bytecode || output_path_is_mlirbc(output);
     if emit_bytecode {
         let bc_opts = BytecodeWriteOptions {
             version: bytecode_version.unwrap_or(DEFAULT_BYTECODE_VERSION),
@@ -3956,11 +4846,21 @@ fn emit_module_output(
             ..BytecodeWriteOptions::default()
         };
         let (bytes, report) = write_mlir_bytecode_with_report(module, bc_opts)?;
-        warn_omitted_resources(cmd_name, &report, saved_weights, suggest_save_weights);
+        let warning_mode = if suggest_save_weights {
+            ResourceWarningMode::SaveWeights
+        } else {
+            ResourceWarningMode::InlineOnly
+        };
+        warn_omitted_resources(cmd_name, &report, saved_weights, warning_mode, true);
         write_bytecode_output(output, &bytes)
     } else {
         let (formatted, report) = print_mlir_with_report(module, print_opts);
-        warn_omitted_resources(cmd_name, &report, saved_weights, suggest_save_weights);
+        let warning_mode = if suggest_save_weights {
+            ResourceWarningMode::SaveWeights
+        } else {
+            ResourceWarningMode::InlineOnly
+        };
+        warn_omitted_resources(cmd_name, &report, saved_weights, warning_mode, false);
         write_text_output(output, &formatted)
     }
 }
@@ -4498,21 +5398,21 @@ mod tests {
         let cg = Cli::try_parse_from(["castforge", "codegen", "-t", "c", "--threads", "4"])
             .expect("codegen --threads 4");
         match cg.command {
-            Commands::Codegen { threads, .. } => assert_eq!(threads, Some(4)),
+            Commands::Codegen(args) => assert_eq!(args.threads, Some(4)),
             _ => panic!("expected Codegen"),
         }
 
         let bench = Cli::try_parse_from(["castforge", "bench", "-t", "c", "--threads", "2"])
             .expect("bench --threads 2");
         match bench.command {
-            Commands::Bench { threads, .. } => assert_eq!(threads, Some(2)),
+            Commands::Bench(args) => assert_eq!(args.threads, Some(2)),
             _ => panic!("expected Bench"),
         }
 
         let run =
             Cli::try_parse_from(["castforge", "run", "--threads", "1"]).expect("run --threads 1");
         match run.command {
-            Commands::Run { threads, .. } => assert_eq!(threads, Some(1)),
+            Commands::Run(args) => assert_eq!(args.threads, Some(1)),
             _ => panic!("expected Run"),
         }
 
@@ -4530,5 +5430,184 @@ mod tests {
                 "unexpected CLI error: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn test_format_omitted_resources_warning_reason_and_format_aware() {
+        use super::format_omitted_resources_warning;
+        use crate::ir::{OmittedResource, OmittedResourceReason, ResourcePrintReport};
+
+        let make_report = |reasons: &[OmittedResourceReason]| ResourcePrintReport {
+            emitted_count: 0,
+            emitted_bytes: 0,
+            omitted: reasons
+                .iter()
+                .enumerate()
+                .map(|(i, &reason)| OmittedResource {
+                    key: format!("w{i}"),
+                    byte_len: 1024,
+                    reason,
+                })
+                .collect(),
+        };
+
+        // Saved weights or empty report suppresses warnings.
+        let ext_report = make_report(&[OmittedResourceReason::ExternalFile]);
+        assert!(
+            format_omitted_resources_warning("export", &ext_report, true, true, true).is_none()
+        );
+        let empty = make_report(&[]);
+        assert!(format_omitted_resources_warning("export", &empty, false, true, true).is_none());
+
+        // ExternalFile in MLIR bytecode: names MLIR bytecode and external-file,
+        // without suggesting --emit-resources=always.
+        let ext_msg = format_omitted_resources_warning("export", &ext_report, false, true, true)
+            .expect("external warning");
+        assert!(ext_msg.contains("from MLIR bytecode"), "{ext_msg}");
+        assert!(ext_msg.contains("external-file"), "{ext_msg}");
+        assert!(ext_msg.contains("--save-weights"), "{ext_msg}");
+        assert!(ext_msg.contains("keep the source weight file"), "{ext_msg}");
+        assert!(!ext_msg.contains("--emit-resources=always"), "{ext_msg}");
+        assert!(
+            !ext_msg.contains("--max-inline-resource-bytes"),
+            "{ext_msg}"
+        );
+
+        // QuantizedBlocks without save_weights support: omits inline and save-weights flags.
+        let q_report = make_report(&[OmittedResourceReason::QuantizedBlocks]);
+        let q_msg = format_omitted_resources_warning("parse", &q_report, false, false, false)
+            .expect("quantized warning");
+        assert!(q_msg.contains("from printed MLIR"), "{q_msg}");
+        assert!(q_msg.contains("quantized-blocks"), "{q_msg}");
+        assert!(q_msg.contains("keep the source weight file"), "{q_msg}");
+        assert!(!q_msg.contains("--emit-resources=always"), "{q_msg}");
+        assert!(!q_msg.contains("--save-weights"), "{q_msg}");
+
+        // Symbolic only: no --emit-resources=always.
+        let sym_report = make_report(&[OmittedResourceReason::Symbolic]);
+        let sym_msg = format_omitted_resources_warning("opt", &sym_report, false, true, true)
+            .expect("symbolic warning");
+        assert!(sym_msg.contains("from MLIR bytecode"), "{sym_msg}");
+        assert!(sym_msg.contains("symbolic"), "{sym_msg}");
+        assert!(!sym_msg.contains("--emit-resources=always"), "{sym_msg}");
+
+        // ExceedsByteCap: suggests --emit-resources=always and --max-inline-resource-bytes.
+        let cap_report = make_report(&[OmittedResourceReason::ExceedsByteCap]);
+        let cap_msg = format_omitted_resources_warning("export", &cap_report, false, true, true)
+            .expect("cap warning");
+        assert!(cap_msg.contains("from MLIR bytecode"), "{cap_msg}");
+        assert!(cap_msg.contains("over-byte-cap"), "{cap_msg}");
+        assert!(cap_msg.contains("--emit-resources=always"), "{cap_msg}");
+        assert!(cap_msg.contains("--max-inline-resource-bytes"), "{cap_msg}");
+        assert!(cap_msg.contains("--save-weights"), "{cap_msg}");
+
+        // Mixed ExternalFile + PolicyNever: advises both out-of-line handling and inline flags.
+        let mixed_report = make_report(&[
+            OmittedResourceReason::ExternalFile,
+            OmittedResourceReason::PolicyNever,
+        ]);
+        let mixed_msg =
+            format_omitted_resources_warning("import", &mixed_report, false, true, false)
+                .expect("mixed warning");
+        assert!(mixed_msg.contains("from printed MLIR"), "{mixed_msg}");
+        assert!(mixed_msg.contains("--save-weights"), "{mixed_msg}");
+        assert!(mixed_msg.contains("--emit-resources=always"), "{mixed_msg}");
+        assert!(mixed_msg.contains("external/quantized"), "{mixed_msg}");
+    }
+
+    #[test]
+    fn test_export_cli_mlirbc_flags_and_extension_inference_helper() {
+        use super::output_path_is_mlirbc;
+        use crate::cli::Commands;
+        use crate::cli::args::EmitResourcesArg;
+        use clap::Parser;
+
+        let parsed = Cli::try_parse_from([
+            "castforge",
+            "export",
+            "model.mlir",
+            "-o",
+            "out.mlirbc",
+            "--emit-resources=always",
+            "--max-inline-resource-bytes",
+            "65536",
+            "--bytecode-version",
+            "4",
+            "--save-weights",
+            "weights.safetensors",
+        ])
+        .expect("export mlirbc flags parse");
+        match parsed.command {
+            Commands::Export(args) => {
+                assert_eq!(
+                    args.save_weights,
+                    Some(PathBuf::from("weights.safetensors"))
+                );
+                assert_eq!(args.bytecode_version, Some(4));
+                assert_eq!(args.resources.emit_resources, EmitResourcesArg::Always);
+                assert_eq!(args.resources.max_inline_resource_bytes, 65536);
+            }
+            _ => panic!("expected Export"),
+        }
+
+        assert!(output_path_is_mlirbc(Some(&PathBuf::from("out.mlirbc"))));
+        assert!(output_path_is_mlirbc(Some(&PathBuf::from("OUT.MLIRBC"))));
+        assert!(!output_path_is_mlirbc(Some(&PathBuf::from("out.mlir"))));
+        assert!(!output_path_is_mlirbc(None));
+    }
+
+    #[test]
+    fn test_generate_shell_completion_parsing_and_scripts() {
+        use crate::cli::Commands;
+        use clap_complete::Shell;
+
+        let cases = [
+            ("bash", Shell::Bash, "_castforge()"),
+            ("zsh", Shell::Zsh, "#compdef castforge"),
+            ("fish", Shell::Fish, "__fish_castforge"),
+            (
+                "elvish",
+                Shell::Elvish,
+                "edit:completion:arg-completer[castforge]",
+            ),
+            (
+                "powershell",
+                Shell::PowerShell,
+                "Register-ArgumentCompleter",
+            ),
+        ];
+
+        for (shell_name, expected_shell, expected_marker) in cases {
+            for subcmd in ["generate-shell-completion", "completions"] {
+                let parsed = Cli::try_parse_from(["castforge", subcmd, shell_name])
+                    .expect("valid shell completion command must parse");
+                match parsed.command {
+                    Commands::GenerateShellCompletion { shell } => {
+                        assert_eq!(shell, expected_shell);
+                    }
+                    _ => panic!("expected Commands::GenerateShellCompletion"),
+                }
+            }
+
+            let script = super::generate_shell_completion_script(expected_shell)
+                .expect("completion script generation must succeed");
+            assert!(
+                script.contains(expected_marker),
+                "expected `{expected_marker}` in {shell_name} script"
+            );
+            assert!(
+                script.contains("opt") && script.contains("generate-shell-completion"),
+                "expected built-in subcommands in {shell_name} script"
+            );
+        }
+
+        let err = Cli::try_parse_from(["castforge", "generate-shell-completion", "nushell"])
+            .err()
+            .expect("unsupported shell must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bash") && msg.contains("zsh") && msg.contains("fish"),
+            "expected valid shell list in error, got: {msg}"
+        );
     }
 }

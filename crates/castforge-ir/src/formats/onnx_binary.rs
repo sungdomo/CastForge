@@ -230,6 +230,30 @@ impl LowerCtx {
         Ok(name)
     }
 
+    fn emit_dtype_min_const(&mut self, dtype: &DType) -> Result<String> {
+        let lit = if dtype.is_float() {
+            "-inf".to_string()
+        } else {
+            match dtype {
+                DType::I8 => i8::MIN.to_string(),
+                DType::I16 => i16::MIN.to_string(),
+                DType::I32 => i32::MIN.to_string(),
+                DType::I64 => i64::MIN.to_string(),
+                DType::I4 => "-8".to_string(),
+                DType::U8 | DType::U16 | DType::U32 | DType::U64 | DType::U4 => "0".to_string(),
+                DType::I1 => "false".to_string(),
+                other => bail!("MaxPool does not support dtype {other}"),
+            }
+        };
+        let name = self.fresh_tmp("cmin");
+        let ty = TensorType::new(Vec::new(), dtype.clone());
+        writeln!(
+            self.mlir,
+            "    %{name} = stablehlo.constant dense<{lit}> : {ty}"
+        )?;
+        Ok(name)
+    }
+
     fn emit_broadcast(
         &mut self,
         src_ssa: &str,
@@ -298,6 +322,16 @@ impl LowerCtx {
 
 fn format_scalar_literal(val: f64, dtype: &DType) -> String {
     if dtype.is_float() {
+        if val.is_nan() {
+            return "NaN".to_string();
+        }
+        if val.is_infinite() {
+            return if val.is_sign_negative() {
+                "-inf".to_string()
+            } else {
+                "inf".to_string()
+            };
+        }
         let s = format!("{val}");
         if s.contains('.') || s.contains('e') || s.contains('E') {
             s
@@ -468,14 +502,14 @@ fn attr_str(node: &OnnxNodeProto, name: &str) -> Option<String> {
         .map(|b| String::from_utf8_lossy(b).into_owned())
 }
 
-fn attr_tensor<'a>(node: &'a OnnxNodeProto, name: &str) -> Option<&'a OnnxTensorProto> {
+fn attr_tensor<'a, 'b>(node: &'a OnnxNodeProto<'b>, name: &str) -> Option<&'a OnnxTensorProto<'b>> {
     node.attribute
         .iter()
         .find(|a| a.name == name)
         .and_then(|a| a.t.as_ref())
 }
 
-fn attr_graph<'a>(node: &'a OnnxNodeProto, name: &str) -> Option<&'a OnnxGraphProto> {
+fn attr_graph<'a, 'b>(node: &'a OnnxNodeProto<'b>, name: &str) -> Option<&'a OnnxGraphProto<'b>> {
     node.attribute
         .iter()
         .find(|a| a.name == name)
@@ -619,9 +653,8 @@ fn lower_node(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
         }
         "Add" | "Sub" | "Mul" | "Div" | "Max" | "Min" | "Pow" => lower_binary(ctx, node, idx),
         "Relu" => lower_relu(ctx, node, idx),
-        "Tanh" | "Exp" | "Log" | "Sqrt" | "Rsqrt" | "Sigmoid" | "Sin" | "Cos" | "Abs" | "Neg" => {
-            lower_unary(ctx, node, idx)
-        }
+        "Tanh" | "Exp" | "Log" | "Sqrt" | "Rsqrt" | "Sigmoid" | "Sin" | "Cos" | "Abs" | "Neg"
+        | "Round" => lower_unary(ctx, node, idx),
         "Reciprocal" => lower_reciprocal(ctx, node, idx),
         "Clip" => lower_clip(ctx, node, idx),
         "Gather" => lower_gather(ctx, node, idx),
@@ -654,7 +687,7 @@ fn lower_node(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     }
 }
 
-fn first_output(node: &OnnxNodeProto, idx: usize) -> Result<&str> {
+fn first_output<'a>(node: &'a OnnxNodeProto<'_>, idx: usize) -> Result<&'a str> {
     node.output
         .first()
         .map(String::as_str)
@@ -670,7 +703,7 @@ fn input_at<'a>(node: &'a OnnxNodeProto, pos: usize, label: &str) -> Result<&'a 
         .ok_or_else(|| anyhow!("ONNX {} missing input `{label}`", node.op_type))
 }
 
-fn optional_input(node: &OnnxNodeProto, pos: usize) -> Option<&str> {
+fn optional_input<'a>(node: &'a OnnxNodeProto<'_>, pos: usize) -> Option<&'a str> {
     node.input
         .get(pos)
         .map(String::as_str)
@@ -1257,16 +1290,11 @@ fn lower_batch_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Res
     Ok(())
 }
 
-fn quant_clamp_bounds(out_dtype: &DType, onnx_code: Option<i64>, idx: usize) -> Result<(f64, f64)> {
+fn quant_clamp_bounds(out_dtype: &DType, idx: usize) -> Result<(f64, f64)> {
     match out_dtype {
         DType::I4 => Ok((-8.0, 7.0)),
-        DType::U8 => {
-            if onnx_code == Some(21) {
-                Ok((0.0, 15.0))
-            } else {
-                Ok((0.0, 255.0))
-            }
-        }
+        DType::U4 => Ok((0.0, 15.0)),
+        DType::U8 => Ok((0.0, 255.0)),
         DType::I8 => Ok((-128.0, 127.0)),
         DType::U16 => Ok((0.0, 65535.0)),
         DType::I16 => Ok((-32768.0, 32767.0)),
@@ -1437,7 +1465,7 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
     } else {
         DType::U8
     };
-    let (q_min, q_max) = quant_clamp_bounds(&out_dtype, output_dtype_attr, idx)?;
+    let (q_min, q_max) = quant_clamp_bounds(&out_dtype, idx)?;
     let out_ty = TensorType::new(x_ty.shape.clone(), out_dtype.clone());
 
     if block_size == 0 {
@@ -1475,12 +1503,17 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
         } else {
             scaled
         };
+        let rounded = ctx.fresh_tmp("ql_round");
+        writeln!(
+            ctx.mlir,
+            "    %{rounded} = stablehlo.round_nearest_even %{shifted} : {x_ty}"
+        )?;
         let lo_c = ctx.emit_scalar_const(q_min, &x_ty.dtype, &x_ty.shape)?;
         let hi_c = ctx.emit_scalar_const(q_max, &x_ty.dtype, &x_ty.shape)?;
         let clamped = ctx.fresh_tmp("ql_clamp");
         writeln!(
             ctx.mlir,
-            "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{shifted}, %{hi_c}) \
+            "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{rounded}, %{hi_c}) \
              : ({x_ty}, {x_ty}, {x_ty}) -> {x_ty}"
         )?;
         writeln!(
@@ -1570,12 +1603,17 @@ fn lower_quantize_linear(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -
     } else {
         scaled
     };
+    let rounded = ctx.fresh_tmp("ql_round");
+    writeln!(
+        ctx.mlir,
+        "    %{rounded} = stablehlo.round_nearest_even %{shifted} : {blocked_f_ty}"
+    )?;
     let lo_c = ctx.emit_scalar_const(q_min, &x_ty.dtype, &blocked_shape)?;
     let hi_c = ctx.emit_scalar_const(q_max, &x_ty.dtype, &blocked_shape)?;
     let clamped = ctx.fresh_tmp("ql_clamp");
     writeln!(
         ctx.mlir,
-        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{shifted}, %{hi_c}) \
+        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{rounded}, %{hi_c}) \
          : ({blocked_f_ty}, {blocked_f_ty}, {blocked_f_ty}) -> {blocked_f_ty}"
     )?;
     let q_blk = ctx.fresh_tmp("ql_qblk");
@@ -2081,6 +2119,7 @@ fn lower_unary(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<(
         "Cos" => "cosine",
         "Abs" => "abs",
         "Neg" => "negate",
+        "Round" => "round_nearest_even",
         _ => "logistic",
     };
     writeln!(
@@ -2557,29 +2596,34 @@ fn lower_conv(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
         out_ssa.clone()
     };
 
-    if x_ty.shape.len() == 4 && w_ty.shape.len() == 4 && out_ty.shape.len() == 4 {
-        emit_nchw_convolution(
-            ctx,
-            (&x_ssa, &x_ty),
-            (&w_ssa, &w_ty),
-            (&conv_ssa, &out_ty),
-            &strides,
-            &hlo_pads,
-            &dilations,
-            group,
-        )?;
-    } else {
-        let attr_str = fmt_conv_attrs(&strides, &hlo_pads, &dilations, group);
-        writeln!(
-            ctx.mlir,
-            "    %{conv_ssa} = stablehlo.convolution %{x_ssa}, %{w_ssa} \
-             {{{attr_str}}} : ({x_ty}, {w_ty}) -> {out_ty}"
-        )?;
-    }
+    emit_nchw_convolution(
+        ctx,
+        (&x_ssa, &x_ty),
+        (&w_ssa, &w_ty),
+        (&conv_ssa, &out_ty),
+        &strides,
+        &hlo_pads,
+        &dilations,
+        group,
+    )?;
 
     if let Some(b_name) = bias_opt {
         let b_ssa = ctx.ssa_of(b_name)?;
         let b_ty = ctx.type_of(b_name)?;
+        if b_ty.shape.len() != 1 || b_ty.shape[0] != w_ty.shape[0] {
+            bail!(
+                "ONNX Conv node {idx} bias B must be 1D with length matching output channels \
+                 ({}), got {b_ty}",
+                w_ty.shape[0]
+            );
+        }
+        if b_ty.dtype != x_ty.dtype {
+            bail!(
+                "ONNX Conv node {idx} bias B dtype {} does not match input dtype {}",
+                b_ty.dtype,
+                x_ty.dtype
+            );
+        }
         let b_bc = ctx.emit_broadcast_channel(&b_ssa, &b_ty, &out_shape, 1)?;
         writeln!(
             ctx.mlir,
@@ -2589,6 +2633,8 @@ fn lower_conv(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     ctx.types.insert(out_orig.to_string(), out_ty);
     Ok(())
 }
+
+const MAX_POOL_MASK_ELEMS: i64 = 16 * 1024 * 1024;
 
 fn lower_pool(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
     let op_name = node.op_type.as_str();
@@ -2601,6 +2647,12 @@ fn lower_pool(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     let x_name = input_at(node, 0, "X")?;
     let x_ssa = ctx.ssa_of(x_name)?;
     let x_ty = ctx.type_of(x_name)?;
+    if !is_max && !x_ty.dtype.is_float() {
+        bail!(
+            "ONNX {op_name} node {idx} requires floating-point input dtype, got {}",
+            x_ty.dtype
+        );
+    }
     let rank = x_ty.shape.len();
     if rank < 3 {
         bail!("ONNX {op_name} node {idx} requires rank >= 3 (N, C, spatial...), got rank {rank}");
@@ -2635,6 +2687,12 @@ fn lower_pool(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     let auto_pad = auto_pad_raw.as_deref().unwrap_or("NOTSET");
     let ceil_mode = attr_i64(node, "ceil_mode").unwrap_or(0) != 0;
     let count_include_pad = attr_i64(node, "count_include_pad").unwrap_or(0) != 0;
+    if ceil_mode && matches!(auto_pad, "SAME_UPPER" | "SAME_LOWER") {
+        bail!(
+            "ONNX {op_name} node {idx} does not support ceil_mode=1 combined with \
+             auto_pad=`{auto_pad}`"
+        );
+    }
 
     let mut pad_lo = vec![0i64; spatial_rank];
     let mut pad_hi = vec![0i64; spatial_rank];
@@ -2657,9 +2715,25 @@ fn lower_pool(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
                          spatial dimensions"
                     );
                 };
-                let eff_k = (kernel_shape[s] - 1) * dilations[s] + 1;
-                let out_d = (in_d + strides[s] - 1) / strides[s];
-                let total = ((out_d - 1) * strides[s] + eff_k - in_d).max(0);
+                if in_d <= 0 {
+                    bail!("ONNX {op_name} node {idx} requires positive spatial dim, got {in_d}");
+                }
+                let eff_k = (kernel_shape[s] - 1)
+                    .checked_mul(dilations[s])
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or_else(|| {
+                        anyhow!("ONNX {op_name} node {idx} effective kernel overflow")
+                    })?;
+                let out_d = in_d
+                    .checked_add(strides[s] - 1)
+                    .map(|v| v / strides[s])
+                    .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} output dim overflow"))?;
+                let total = (out_d - 1)
+                    .checked_mul(strides[s])
+                    .and_then(|v| v.checked_add(eff_k))
+                    .and_then(|v| v.checked_sub(in_d))
+                    .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} padding overflow"))?
+                    .max(0);
                 if auto_pad == "SAME_UPPER" {
                     pad_lo[s] = total / 2;
                     pad_hi[s] = total - pad_lo[s];
@@ -2678,20 +2752,53 @@ fn lower_pool(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     for s in 0..spatial_rank {
         let dim = match &x_ty.shape[2 + s] {
             Dim::Static(in_d) => {
-                let eff_k = (kernel_shape[s] - 1) * dilations[s] + 1;
-                let padded = in_d + pad_lo[s] + pad_hi[s];
+                if *in_d <= 0 {
+                    bail!("ONNX {op_name} node {idx} requires positive spatial dim, got {in_d}");
+                }
+                let eff_k = (kernel_shape[s] - 1)
+                    .checked_mul(dilations[s])
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or_else(|| {
+                        anyhow!("ONNX {op_name} node {idx} effective kernel overflow")
+                    })?;
+                let padded = in_d
+                    .checked_add(pad_lo[s])
+                    .and_then(|v| v.checked_add(pad_hi[s]))
+                    .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} padded extent overflow"))?;
                 if padded < eff_k {
                     bail!(
                         "ONNX {op_name} node {idx} effective kernel {eff_k} exceeds padded \
                          input {padded}"
                     );
                 }
-                let out_d = if ceil_mode {
-                    (padded - eff_k + strides[s] - 1) / strides[s] + 1
+                let mut out_d = if ceil_mode {
+                    (padded - eff_k)
+                        .checked_add(strides[s] - 1)
+                        .and_then(|v| (v / strides[s]).checked_add(1))
+                        .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} output dim overflow"))?
                 } else {
-                    (padded - eff_k) / strides[s] + 1
+                    ((padded - eff_k) / strides[s])
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} output dim overflow"))?
                 };
-                let needed_hi = ((out_d - 1) * strides[s] + eff_k - in_d - pad_lo[s]).max(0);
+                if ceil_mode && out_d > 1 {
+                    let last_start = (out_d - 1)
+                        .checked_mul(strides[s])
+                        .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} stride overflow"))?;
+                    let valid_end = in_d
+                        .checked_add(pad_lo[s])
+                        .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} pad overflow"))?;
+                    if last_start >= valid_end {
+                        out_d -= 1;
+                    }
+                }
+                let needed_hi = (out_d - 1)
+                    .checked_mul(strides[s])
+                    .and_then(|v| v.checked_add(eff_k))
+                    .and_then(|v| v.checked_sub(*in_d))
+                    .and_then(|v| v.checked_sub(pad_lo[s]))
+                    .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} ceil pad overflow"))?
+                    .max(0);
                 if needed_hi > pad_hi[s] {
                     eff_pad_hi[s] = needed_hi;
                     has_extra_ceil_pad = true;
@@ -2732,12 +2839,7 @@ fn lower_pool(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     let scalar_ty = TensorType::new(Vec::new(), x_ty.dtype.clone());
 
     if is_max {
-        let init_val = if x_ty.dtype.is_float() {
-            -3.402823e38_f64
-        } else {
-            f64::from(i32::MIN)
-        };
-        let init_ssa = ctx.emit_scalar_const(init_val, &x_ty.dtype, &[])?;
+        let init_ssa = ctx.emit_dtype_min_const(&x_ty.dtype)?;
         writeln!(
             ctx.mlir,
             "    %{out_ssa} = stablehlo.reduce_window %{x_ssa}, %{init_ssa} \
@@ -2763,7 +2865,10 @@ fn lower_pool(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
         let any_pad =
             pad_lo.iter().any(|&p| p > 0) || pad_hi.iter().any(|&p| p > 0) || has_extra_ceil_pad;
         if !any_pad || (count_include_pad && !has_extra_ceil_pad) {
-            let area: i64 = kernel_shape.iter().copied().product();
+            let area: i64 = kernel_shape
+                .iter()
+                .try_fold(1i64, |acc, &k| acc.checked_mul(k))
+                .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} kernel area overflow"))?;
             let inv = ctx.emit_scalar_const(1.0 / (area.max(1) as f64), &x_ty.dtype, &out_shape)?;
             writeln!(
                 ctx.mlir,
@@ -2773,6 +2878,7 @@ fn lower_pool(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
             // Compute per-position valid element count via reduce_window over a 1x1x... ones mask.
             let mut mask_shape = vec![Dim::Static(1), Dim::Static(1)];
             let mut mask_pads = vec![0i64, 0, 0, 0];
+            let mut mask_elems = 1i64;
             for s in 0..spatial_rank {
                 let Dim::Static(in_d) = x_ty.shape[2 + s] else {
                     bail!(
@@ -2780,21 +2886,35 @@ fn lower_pool(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
                          requires static spatial dimensions"
                     );
                 };
-                if count_include_pad {
+                let m_d = if count_include_pad {
                     // Explicit pads count as valid; only extra ceil_mode padding is excluded.
-                    mask_shape.push(Dim::Static(in_d + pad_lo[s] + pad_hi[s]));
                     mask_pads.push(0);
                     mask_pads.push(eff_pad_hi[s] - pad_hi[s]);
+                    in_d.checked_add(pad_lo[s])
+                        .and_then(|v| v.checked_add(pad_hi[s]))
+                        .ok_or_else(|| {
+                            anyhow!("ONNX AveragePool node {idx} mask extent overflow")
+                        })?
                 } else {
-                    mask_shape.push(Dim::Static(in_d));
                     mask_pads.push(pad_lo[s]);
                     mask_pads.push(eff_pad_hi[s]);
+                    in_d
+                };
+                mask_elems = mask_elems.checked_mul(m_d).ok_or_else(|| {
+                    anyhow!("ONNX AveragePool node {idx} mask element count overflow")
+                })?;
+                if mask_elems > MAX_POOL_MASK_ELEMS {
+                    bail!(
+                        "ONNX AveragePool node {idx} mask tensor size {mask_elems} exceeds \
+                         limit {MAX_POOL_MASK_ELEMS}"
+                    );
                 }
+                mask_shape.push(Dim::Static(m_d));
             }
             let mask_ty = TensorType::new(mask_shape.clone(), x_ty.dtype.clone());
             let mut cnt_shape = vec![Dim::Static(1), Dim::Static(1)];
             cnt_shape.extend_from_slice(&out_shape[2..]);
-            let cnt_ty = TensorType::new(cnt_shape, x_ty.dtype.clone());
+            let cnt_ty = TensorType::new(cnt_shape.clone(), x_ty.dtype.clone());
             let ones_ssa = ctx.emit_scalar_const(1.0, &x_ty.dtype, &mask_shape)?;
             let cnt_ssa = ctx.fresh_tmp("avgpool_cnt");
             writeln!(
@@ -2806,7 +2926,14 @@ fn lower_pool(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
                 fmt_i64_list(&win_strides),
                 fmt_i64_list(&mask_pads),
             )?;
-            let cnt_bc = ctx.emit_broadcast(&cnt_ssa, &cnt_ty, &out_shape)?;
+            // Guard against 0/0 = NaN on windows that land completely inside explicit padding.
+            let one_cnt_ssa = ctx.emit_scalar_const(1.0, &x_ty.dtype, &cnt_shape)?;
+            let safe_cnt_ssa = ctx.fresh_tmp("avgpool_safe_cnt");
+            writeln!(
+                ctx.mlir,
+                "    %{safe_cnt_ssa} = stablehlo.maximum %{cnt_ssa}, %{one_cnt_ssa} : {cnt_ty}"
+            )?;
+            let cnt_bc = ctx.emit_broadcast(&safe_cnt_ssa, &cnt_ty, &out_shape)?;
             writeln!(
                 ctx.mlir,
                 "    %{out_ssa} = stablehlo.divide %{sum_ssa}, %{cnt_bc} : {out_ty}"
@@ -2823,6 +2950,12 @@ fn lower_global_average_pool(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usiz
     let x_name = input_at(node, 0, "X")?;
     let x_ssa = ctx.ssa_of(x_name)?;
     let x_ty = ctx.type_of(x_name)?;
+    if !x_ty.dtype.is_float() {
+        bail!(
+            "ONNX GlobalAveragePool node {idx} requires floating-point input dtype, got {}",
+            x_ty.dtype
+        );
+    }
     let rank = x_ty.shape.len();
     if rank < 3 {
         bail!(
@@ -2888,10 +3021,10 @@ fn lower_conv_transpose(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
     let w_ty = ctx.type_of(w_name)?;
 
     let rank = x_ty.shape.len();
-    if rank < 3 || w_ty.shape.len() != rank {
+    if rank != 4 || w_ty.shape.len() != 4 {
         bail!(
-            "ONNX ConvTranspose node {idx} requires matching input/weight ranks >= 3, \
-             got {rank} and {}",
+            "ONNX ConvTranspose node {idx} only supports 4D NCHW tensors (2D spatial), \
+             got input rank {rank} and weight rank {}",
             w_ty.shape.len()
         );
     }
@@ -2905,6 +3038,9 @@ fn lower_conv_transpose(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
     else {
         bail!("ONNX ConvTranspose node {idx} requires static channel dimensions");
     };
+    if *c_in <= 0 || *w_out_g <= 0 {
+        bail!("ONNX ConvTranspose node {idx} requires positive channel dimensions");
+    }
     if *c_in != *w_in {
         bail!("ONNX ConvTranspose node {idx} input channels {c_in} != weight dim[0] {w_in}");
     }
@@ -2912,7 +3048,9 @@ fn lower_conv_transpose(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
         bail!("ONNX ConvTranspose node {idx} input channels {c_in} not divisible by group={group}");
     }
     let c_in_g = *c_in / group;
-    let c_out = *w_out_g * group;
+    let c_out = w_out_g
+        .checked_mul(group)
+        .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} output channel overflow"))?;
 
     let strides: Vec<i64> = attr_ints(node, "strides")
         .map(<[i64]>::to_vec)
@@ -2946,40 +3084,109 @@ fn lower_conv_transpose(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
         let (Dim::Static(in_d), Dim::Static(k_d)) = (&x_ty.shape[2 + s], &w_ty.shape[2 + s]) else {
             bail!("ONNX ConvTranspose node {idx} requires static spatial dimensions");
         };
+        if *in_d <= 0 || *k_d <= 0 {
+            bail!(
+                "ONNX ConvTranspose node {idx} requires positive spatial/kernel dims, \
+                 got in={in_d}, k={k_d}"
+            );
+        }
         in_spatial.push(*in_d);
         k_dims.push(*k_d);
     }
+    if let Some(ks) = attr_ints(node, "kernel_shape")
+        && (ks.len() != spatial_rank || ks != k_dims.as_slice())
+    {
+        bail!(
+            "ONNX ConvTranspose node {idx} kernel_shape {ks:?} does not match weight spatial \
+             dims {k_dims:?}"
+        );
+    }
 
-    match auto_pad {
-        "NOTSET" => {
-            if let Some(raw_pads) = attr_ints(node, "pads") {
-                if raw_pads.len() != 2 * spatial_rank || raw_pads.iter().any(|&p| p < 0) {
-                    bail!("ONNX ConvTranspose node {idx} has invalid pads {raw_pads:?}");
-                }
-                pad_lo[..spatial_rank].copy_from_slice(&raw_pads[..spatial_rank]);
-                pad_hi[..spatial_rank].copy_from_slice(&raw_pads[spatial_rank..2 * spatial_rank]);
+    let explicit_spatial: Option<Vec<i64>> = if let Some(ref eos) = explicit_out_shape {
+        if eos.len() == spatial_rank {
+            if eos.iter().any(|&d| d <= 0) {
+                bail!("ONNX ConvTranspose node {idx} has non-positive output_shape {eos:?}");
             }
-            for s in 0..spatial_rank {
-                let eff_k = (k_dims[s] - 1) * dilations[s] + 1;
-                if let Some(ref eos) = explicit_out_shape {
-                    let target = eos
-                        .get(eos.len().saturating_sub(spatial_rank) + s)
-                        .copied()
-                        .ok_or_else(|| {
-                            anyhow!("ONNX ConvTranspose node {idx} invalid output_shape")
-                        })?;
-                    let total_pad =
-                        strides[s] * (in_spatial[s] - 1) + output_padding[s] + eff_k - target;
-                    if total_pad < 0 {
-                        bail!("ONNX ConvTranspose node {idx} output_shape {target} too large");
+            Some(eos.clone())
+        } else if eos.len() == rank {
+            if eos.iter().any(|&d| d <= 0) {
+                bail!("ONNX ConvTranspose node {idx} has non-positive output_shape {eos:?}");
+            }
+            if let Dim::Static(n) = x_ty.shape[0]
+                && eos[0] != n
+            {
+                bail!(
+                    "ONNX ConvTranspose node {idx} output_shape batch {} != input batch {n}",
+                    eos[0]
+                );
+            }
+            if eos[1] != c_out {
+                bail!(
+                    "ONNX ConvTranspose node {idx} output_shape channels {} != {c_out}",
+                    eos[1]
+                );
+            }
+            Some(eos[2..].to_vec())
+        } else {
+            bail!(
+                "ONNX ConvTranspose node {idx} output_shape {eos:?} must have length \
+                 {spatial_rank} or {rank}"
+            );
+        }
+    } else {
+        None
+    };
+
+    if !matches!(auto_pad, "NOTSET" | "VALID" | "SAME_UPPER" | "SAME_LOWER") {
+        bail!("ONNX ConvTranspose node {idx} has unsupported auto_pad=`{auto_pad}`");
+    }
+
+    if let Some(ref targets) = explicit_spatial {
+        for s in 0..spatial_rank {
+            let eff_k = (k_dims[s] - 1)
+                .checked_mul(dilations[s])
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} eff_k overflow"))?;
+            let base = strides[s]
+                .checked_mul(in_spatial[s] - 1)
+                .and_then(|v| v.checked_add(output_padding[s]))
+                .and_then(|v| v.checked_add(eff_k))
+                .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} extent overflow"))?;
+            let total_pad = base
+                .checked_sub(targets[s])
+                .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} pad overflow"))?;
+            if auto_pad == "SAME_LOWER" {
+                pad_hi[s] = total_pad / 2;
+                pad_lo[s] = total_pad - pad_hi[s];
+            } else {
+                pad_lo[s] = total_pad / 2;
+                pad_hi[s] = total_pad - pad_lo[s];
+            }
+            out_spatial.push(targets[s]);
+        }
+    } else {
+        match auto_pad {
+            "NOTSET" => {
+                if let Some(raw_pads) = attr_ints(node, "pads") {
+                    if raw_pads.len() != 2 * spatial_rank || raw_pads.iter().any(|&p| p < 0) {
+                        bail!("ONNX ConvTranspose node {idx} has invalid pads {raw_pads:?}");
                     }
-                    pad_lo[s] = total_pad / 2;
-                    pad_hi[s] = total_pad - pad_lo[s];
-                    out_spatial.push(target);
-                } else {
-                    let od = strides[s] * (in_spatial[s] - 1) + output_padding[s] + eff_k
-                        - pad_lo[s]
-                        - pad_hi[s];
+                    pad_lo[..spatial_rank].copy_from_slice(&raw_pads[..spatial_rank]);
+                    pad_hi[..spatial_rank]
+                        .copy_from_slice(&raw_pads[spatial_rank..2 * spatial_rank]);
+                }
+                for s in 0..spatial_rank {
+                    let eff_k = (k_dims[s] - 1)
+                        .checked_mul(dilations[s])
+                        .and_then(|v| v.checked_add(1))
+                        .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} eff_k overflow"))?;
+                    let od = strides[s]
+                        .checked_mul(in_spatial[s] - 1)
+                        .and_then(|v| v.checked_add(output_padding[s]))
+                        .and_then(|v| v.checked_add(eff_k))
+                        .and_then(|v| v.checked_sub(pad_lo[s]))
+                        .and_then(|v| v.checked_sub(pad_hi[s]))
+                        .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} output overflow"))?;
                     if od <= 0 {
                         bail!(
                             "ONNX ConvTranspose node {idx} computed non-positive output dim {od}"
@@ -2988,30 +3195,47 @@ fn lower_conv_transpose(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
                     out_spatial.push(od);
                 }
             }
-        }
-        "VALID" => {
-            for s in 0..spatial_rank {
-                let eff_k = (k_dims[s] - 1) * dilations[s] + 1;
-                out_spatial.push(strides[s] * (in_spatial[s] - 1) + output_padding[s] + eff_k);
-            }
-        }
-        "SAME_UPPER" | "SAME_LOWER" => {
-            for s in 0..spatial_rank {
-                let eff_k = (k_dims[s] - 1) * dilations[s] + 1;
-                let od = in_spatial[s] * strides[s];
-                let total_pad =
-                    (strides[s] * (in_spatial[s] - 1) + output_padding[s] + eff_k - od).max(0);
-                if auto_pad == "SAME_UPPER" {
-                    pad_lo[s] = total_pad / 2;
-                    pad_hi[s] = total_pad - pad_lo[s];
-                } else {
-                    pad_hi[s] = total_pad / 2;
-                    pad_lo[s] = total_pad - pad_hi[s];
+            "VALID" => {
+                for s in 0..spatial_rank {
+                    let eff_k = (k_dims[s] - 1)
+                        .checked_mul(dilations[s])
+                        .and_then(|v| v.checked_add(1))
+                        .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} eff_k overflow"))?;
+                    let od = strides[s]
+                        .checked_mul(in_spatial[s] - 1)
+                        .and_then(|v| v.checked_add(output_padding[s]))
+                        .and_then(|v| v.checked_add(eff_k))
+                        .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} output overflow"))?;
+                    out_spatial.push(od);
                 }
-                out_spatial.push(od);
             }
+            "SAME_UPPER" | "SAME_LOWER" => {
+                for s in 0..spatial_rank {
+                    let eff_k = (k_dims[s] - 1)
+                        .checked_mul(dilations[s])
+                        .and_then(|v| v.checked_add(1))
+                        .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} eff_k overflow"))?;
+                    let od = in_spatial[s]
+                        .checked_mul(strides[s])
+                        .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} output overflow"))?;
+                    let total_pad = strides[s]
+                        .checked_mul(in_spatial[s] - 1)
+                        .and_then(|v| v.checked_add(output_padding[s]))
+                        .and_then(|v| v.checked_add(eff_k))
+                        .and_then(|v| v.checked_sub(od))
+                        .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} pad overflow"))?;
+                    if auto_pad == "SAME_UPPER" {
+                        pad_lo[s] = total_pad / 2;
+                        pad_hi[s] = total_pad - pad_lo[s];
+                    } else {
+                        pad_hi[s] = total_pad / 2;
+                        pad_lo[s] = total_pad - pad_hi[s];
+                    }
+                    out_spatial.push(od);
+                }
+            }
+            _ => unreachable!(),
         }
-        other => bail!("ONNX ConvTranspose node {idx} has unsupported auto_pad=`{other}`"),
     }
 
     // 1. Pad X with interior_padding = stride - 1 and edge padding = eff_k - 1 - pad (+ out_pad).
@@ -3024,19 +3248,32 @@ fn lower_conv_transpose(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
     let mut needs_slice = false;
 
     for s in 0..spatial_rank {
-        let eff_k = (k_dims[s] - 1) * dilations[s] + 1;
-        let cp_lo = eff_k - 1 - pad_lo[s];
-        let cp_hi = eff_k - 1 - pad_hi[s] + output_padding[s];
+        let eff_k = (k_dims[s] - 1)
+            .checked_mul(dilations[s])
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} eff_k overflow"))?;
+        let cp_lo = (eff_k - 1)
+            .checked_sub(pad_lo[s])
+            .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} cp_lo overflow"))?;
+        let cp_hi = (eff_k - 1)
+            .checked_sub(pad_hi[s])
+            .and_then(|v| v.checked_add(output_padding[s]))
+            .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} cp_hi overflow"))?;
         let e_lo = cp_lo.max(0);
         let e_hi = cp_hi.max(0);
         let intr = strides[s] - 1;
         edge_lo.push(e_lo);
         edge_hi.push(e_hi);
         interior.push(intr);
-        let padded_d = in_spatial[s] + (in_spatial[s] - 1) * intr + e_lo + e_hi;
+        let padded_d = (in_spatial[s] - 1)
+            .checked_mul(intr)
+            .and_then(|v| v.checked_add(in_spatial[s]))
+            .and_then(|v| v.checked_add(e_lo))
+            .and_then(|v| v.checked_add(e_hi))
+            .ok_or_else(|| anyhow!("ONNX ConvTranspose node {idx} padded extent overflow"))?;
         padded_shape.push(Dim::Static(padded_d));
-        let crop_lo = (-cp_lo).max(0);
-        let crop_hi = (-cp_hi).max(0);
+        let crop_lo = cp_lo.checked_neg().unwrap_or(0).max(0);
+        let crop_hi = cp_hi.checked_neg().unwrap_or(0).max(0);
         if crop_lo > 0 || crop_hi > 0 {
             needs_slice = true;
         }
@@ -3165,29 +3402,32 @@ fn lower_conv_transpose(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
     };
     let unit_strides = vec![1i64; spatial_rank];
     let zero_pads = vec![0i64; spatial_rank * 2];
-    if rank == 4 {
-        emit_nchw_convolution(
-            ctx,
-            (&x_ready_ssa, &x_ready_ty),
-            (&w_rev_ssa, &w_oihw_ty),
-            (&conv_ssa, &out_ty),
-            &unit_strides,
-            &zero_pads,
-            &dilations,
-            group,
-        )?;
-    } else {
-        let attr_str = fmt_conv_attrs(&unit_strides, &zero_pads, &dilations, group);
-        writeln!(
-            ctx.mlir,
-            "    %{conv_ssa} = stablehlo.convolution %{x_ready_ssa}, %{w_rev_ssa} \
-             {{{attr_str}}} : ({x_ready_ty}, {w_oihw_ty}) -> {out_ty}"
-        )?;
-    }
+    emit_nchw_convolution(
+        ctx,
+        (&x_ready_ssa, &x_ready_ty),
+        (&w_rev_ssa, &w_oihw_ty),
+        (&conv_ssa, &out_ty),
+        &unit_strides,
+        &zero_pads,
+        &dilations,
+        group,
+    )?;
 
     if let Some(b_name) = bias_opt {
         let b_ssa = ctx.ssa_of(b_name)?;
         let b_ty = ctx.type_of(b_name)?;
+        if b_ty.shape != [Dim::Static(c_out)] {
+            bail!(
+                "ONNX ConvTranspose node {idx} bias B must be 1D with length {c_out}, got {b_ty}"
+            );
+        }
+        if b_ty.dtype != x_ty.dtype {
+            bail!(
+                "ONNX ConvTranspose node {idx} bias B dtype {} does not match input dtype {}",
+                b_ty.dtype,
+                x_ty.dtype
+            );
+        }
         let b_bc = ctx.emit_broadcast_channel(&b_ssa, &b_ty, &out_shape, 1)?;
         writeln!(
             ctx.mlir,
@@ -3197,6 +3437,9 @@ fn lower_conv_transpose(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
     ctx.types.insert(out_orig.to_string(), out_ty);
     Ok(())
 }
+
+const MAX_RESIZE_AXIS_LEN: i64 = 1_048_576;
+const MAX_RESIZE_TOTAL_ELEMS: i64 = 64 * 1024 * 1024;
 
 fn resize_transform_coord(
     x_resized: f64,
@@ -3208,10 +3451,9 @@ fn resize_transform_coord(
     match coord_mode {
         "half_pixel" => Ok((x_resized + 0.5) / scale - 0.5),
         "half_pixel_symmetric" => {
-            let adj = (out_len as f64) / (in_len as f64);
+            let adjustment = (out_len as f64) / ((in_len as f64) * scale);
             let center = (in_len as f64) / 2.0;
-            let offset = center * (1.0 - (in_len as f64) / (out_len as f64));
-            let _ = adj;
+            let offset = center * (1.0 - adjustment);
             Ok(offset + (x_resized + 0.5) / scale - 0.5)
         }
         "pytorch_half_pixel" => {
@@ -3316,9 +3558,35 @@ fn lower_resize(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
     }
     let is_linear = match mode {
         "nearest" => false,
-        "linear" | "bilinear" => true,
+        "linear" => true,
         other => bail!("ONNX Resize node {idx} does not support mode=`{other}`"),
     };
+    if is_linear && !x_ty.dtype.is_float() {
+        bail!(
+            "ONNX Resize node {idx} linear mode requires floating-point dtype, got {}",
+            x_ty.dtype
+        );
+    }
+    if attr_ints(node, "axes").is_some_and(|a| !a.is_empty()) {
+        bail!("ONNX Resize node {idx} does not support `axes` attribute");
+    }
+    if attr_i64(node, "antialias").unwrap_or(0) != 0 {
+        bail!("ONNX Resize node {idx} does not support antialias != 0");
+    }
+    if attr_i64(node, "exclude_outside").unwrap_or(0) != 0 {
+        bail!("ONNX Resize node {idx} does not support exclude_outside != 0");
+    }
+    if attr_f32(node, "extrapolation_value").is_some_and(|v| !v.is_finite() || v != 0.0) {
+        bail!("ONNX Resize node {idx} does not support non-zero extrapolation_value");
+    }
+    if let Some(policy) = attr_str(node, "keep_aspect_ratio_policy")
+        && policy != "stretch"
+    {
+        bail!(
+            "ONNX Resize node {idx} does not support keep_aspect_ratio_policy=`{policy}` \
+             (only `stretch` is supported)"
+        );
+    }
     let coord_mode_raw = attr_str(node, "coordinate_transformation_mode");
     let coord_mode = coord_mode_raw.as_deref().unwrap_or("half_pixel");
     let nearest_mode_raw = attr_str(node, "nearest_mode");
@@ -3327,6 +3595,9 @@ fn lower_resize(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
     let in_dims = static_dims_of(&x_ty.shape).ok_or_else(|| {
         anyhow!("ONNX Resize node {idx} requires static input dimensions (got {x_ty})")
     })?;
+    if in_dims.iter().any(|&d| d <= 0) {
+        bail!("ONNX Resize node {idx} requires positive input dimensions, got {in_dims:?}");
+    }
 
     // Opset 10 uses (X, scales); opset 11+ uses (X, roi, scales, sizes).
     let (scales_opt, sizes_opt) = if node.input.len() == 2 {
@@ -3339,11 +3610,11 @@ fn lower_resize(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
         let sz = ctx.const_ints.get(sz_name).cloned().ok_or_else(|| {
             anyhow!("ONNX Resize node {idx} requires constant static `sizes` input")
         })?;
-        if sz.len() != rank || sz.iter().any(|&d| d <= 0) {
-            bail!("ONNX Resize node {idx} has invalid sizes {sz:?} for rank {rank}");
+        if sz.len() != rank || sz.iter().any(|&d| d <= 0 || d > MAX_RESIZE_AXIS_LEN) {
+            bail!("ONNX Resize node {idx} has invalid or oversized sizes {sz:?} for rank {rank}");
         }
         let sc: Vec<f64> = (0..rank)
-            .map(|d| (sz[d] as f64) / (in_dims[d].max(1) as f64))
+            .map(|d| (sz[d] as f64) / (in_dims[d] as f64))
             .collect();
         (sz, sc)
     } else if let Some(sc_name) = scales_opt {
@@ -3353,19 +3624,39 @@ fn lower_resize(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
         if sc.len() != rank || sc.iter().any(|&s| !s.is_finite() || s <= 0.0) {
             bail!("ONNX Resize node {idx} has invalid scales {sc:?} for rank {rank}");
         }
-        let od: Vec<i64> = (0..rank)
-            .map(|d| ((in_dims[d] as f64) * sc[d]).floor().max(1.0) as i64)
-            .collect();
+        let mut od = Vec::with_capacity(rank);
+        for d in 0..rank {
+            let scaled = ((in_dims[d] as f64) * sc[d]).floor();
+            if !scaled.is_finite() || scaled < 1.0 || scaled > (MAX_RESIZE_AXIS_LEN as f64) {
+                bail!(
+                    "ONNX Resize node {idx} scaled dim {scaled} on axis {d} out of supported \
+                     range [1, {MAX_RESIZE_AXIS_LEN}]"
+                );
+            }
+            od.push(scaled as i64);
+        }
         (od, sc)
     } else {
         bail!("ONNX Resize node {idx} requires either `scales` or `sizes` input");
     };
+    let total_out_elems = out_dims
+        .iter()
+        .try_fold(1i64, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| anyhow!("ONNX Resize node {idx} output element count overflow"))?;
+    if total_out_elems > MAX_RESIZE_TOTAL_ELEMS {
+        bail!(
+            "ONNX Resize node {idx} output element count {total_out_elems} exceeds limit \
+             {MAX_RESIZE_TOTAL_ELEMS}"
+        );
+    }
 
     let mut cur_ssa = x_ssa;
     let mut cur_dims = in_dims;
     let dtype = x_ty.dtype.clone();
 
-    let resized_axes: Vec<usize> = (0..rank).filter(|&d| out_dims[d] != cur_dims[d]).collect();
+    let resized_axes: Vec<usize> = (0..rank)
+        .filter(|&d| out_dims[d] != cur_dims[d] || (scales[d] - 1.0).abs() > 1e-12)
+        .collect();
     if resized_axes.is_empty() {
         let out_ty = x_ty.clone();
         writeln!(
@@ -5141,7 +5432,7 @@ fn lower_qlinear_matmul(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
 
     // Requantize Y
     let y_dtype = y_zp_ty.dtype.clone();
-    let (q_min, q_max) = quant_clamp_bounds(&y_dtype, None, idx)?;
+    let (q_min, q_max) = quant_clamp_bounds(&y_dtype, idx)?;
     let out_ty = TensorType::new(out_shape.clone(), y_dtype);
     let ysc_bc = ctx.emit_broadcast(&y_sc_ssa, &y_sc_ty, &out_shape)?;
     let yzp_f = ctx.fresh_tmp("qlmm_yzpf");
@@ -5161,12 +5452,17 @@ fn lower_qlinear_matmul(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) ->
         ctx.mlir,
         "    %{add} = stablehlo.add %{div}, %{yzp_bc} : {out_f_ty}"
     )?;
+    let rounded = ctx.fresh_tmp("qlmm_round");
+    writeln!(
+        ctx.mlir,
+        "    %{rounded} = stablehlo.round_nearest_even %{add} : {out_f_ty}"
+    )?;
     let lo_c = ctx.emit_scalar_const(q_min, &f_dtype, &out_shape)?;
     let hi_c = ctx.emit_scalar_const(q_max, &f_dtype, &out_shape)?;
     let clamped = ctx.fresh_tmp("qlmm_clamp");
     writeln!(
         ctx.mlir,
-        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{add}, %{hi_c}) \
+        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{rounded}, %{hi_c}) \
          : ({out_f_ty}, {out_f_ty}, {out_f_ty}) -> {out_f_ty}"
     )?;
     writeln!(
@@ -5547,38 +5843,60 @@ fn parse_conv_attrs_and_out_shape(
     idx: usize,
 ) -> Result<ConvAttrsResult> {
     let op_name = &node.op_type;
+    if x_ty.shape.len() != 4 || w_ty.shape.len() != 4 {
+        bail!(
+            "ONNX {op_name} node {idx} only supports 4D NCHW tensors (2D spatial), \
+             got input rank {} and weight rank {}",
+            x_ty.shape.len(),
+            w_ty.shape.len()
+        );
+    }
     let group = attr_i64(node, "group").unwrap_or(1);
     if group <= 0 {
         bail!("ONNX {op_name} node {idx} has non-positive group={group}");
     }
-    if x_ty.shape.len() >= 3 && w_ty.shape.len() == x_ty.shape.len() {
-        if let (Dim::Static(c_in), Dim::Static(w_c)) = (&x_ty.shape[1], &w_ty.shape[1])
-            && *c_in != *w_c * group
-        {
+    if let (Dim::Static(c_in), Dim::Static(w_c)) = (&x_ty.shape[1], &w_ty.shape[1]) {
+        let expected_c_in = w_c
+            .checked_mul(group)
+            .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} channel*group overflow"))?;
+        if *c_in != expected_c_in {
             bail!(
                 "ONNX {op_name} node {idx} input channels {c_in} != weight_channels ({w_c}) \
                  * group ({group})"
             );
         }
-        if let Dim::Static(m_out) = &w_ty.shape[0]
-            && *m_out % group != 0
-        {
-            bail!(
-                "ONNX {op_name} node {idx} output channels {m_out} not divisible by group={group}"
-            );
+    }
+    if let Dim::Static(m_out) = &w_ty.shape[0]
+        && *m_out % group != 0
+    {
+        bail!("ONNX {op_name} node {idx} output channels {m_out} not divisible by group={group}");
+    }
+    let spatial_rank = 2usize;
+    if let Some(ks) = attr_ints(node, "kernel_shape") {
+        if ks.len() != spatial_rank || ks.iter().any(|&k| k <= 0) {
+            bail!("ONNX {op_name} node {idx} has invalid kernel_shape {ks:?}");
+        }
+        for s in 0..spatial_rank {
+            if let Dim::Static(w_k) = w_ty.shape[2 + s]
+                && ks[s] != w_k
+            {
+                bail!(
+                    "ONNX {op_name} node {idx} kernel_shape[{s}]={} != weight dim {w_k}",
+                    ks[s]
+                );
+            }
         }
     }
-    let spatial_rank = x_ty.shape.len().saturating_sub(2);
     let strides: Vec<i64> = attr_ints(node, "strides")
         .map(<[i64]>::to_vec)
-        .unwrap_or_else(|| vec![1; spatial_rank.max(1)]);
+        .unwrap_or_else(|| vec![1; spatial_rank]);
     let dilations: Vec<i64> = attr_ints(node, "dilations")
         .map(<[i64]>::to_vec)
-        .unwrap_or_else(|| vec![1; spatial_rank.max(1)]);
+        .unwrap_or_else(|| vec![1; spatial_rank]);
     if dilations.iter().any(|&d| d <= 0) {
         bail!("ONNX {op_name} node {idx} has non-positive dilation in {dilations:?}");
     }
-    if spatial_rank > 0 && dilations.len() != spatial_rank {
+    if dilations.len() != spatial_rank {
         bail!(
             "ONNX {op_name} node {idx} expected {spatial_rank} dilations, got {}",
             dilations.len()
@@ -5587,7 +5905,7 @@ fn parse_conv_attrs_and_out_shape(
     if strides.iter().any(|&s| s <= 0) {
         bail!("ONNX {op_name} node {idx} has non-positive stride in {strides:?}");
     }
-    if spatial_rank > 0 && strides.len() != spatial_rank {
+    if strides.len() != spatial_rank {
         bail!(
             "ONNX {op_name} node {idx} expected {spatial_rank} strides, got {}",
             strides.len()
@@ -5600,20 +5918,14 @@ fn parse_conv_attrs_and_out_shape(
         "NOTSET" => {
             let p = attr_ints(node, "pads")
                 .map(<[i64]>::to_vec)
-                .unwrap_or_else(|| vec![0; spatial_rank.max(1) * 2]);
-            if p.iter().any(|&v| v < 0)
-                || !p.len().is_multiple_of(2)
-                || (spatial_rank > 0 && p.len() != 2 * spatial_rank)
-            {
+                .unwrap_or_else(|| vec![0; spatial_rank * 2]);
+            if p.iter().any(|&v| v < 0) || p.len() != 2 * spatial_rank {
                 bail!("ONNX {op_name} node {idx} has invalid pads {p:?}");
             }
             p
         }
-        "VALID" => vec![0; spatial_rank.max(1) * 2],
+        "VALID" => vec![0; spatial_rank * 2],
         "SAME_UPPER" | "SAME_LOWER" => {
-            if spatial_rank == 0 || w_ty.shape.len() != x_ty.shape.len() {
-                bail!("ONNX {op_name} node {idx} with auto_pad=`{auto_pad}` requires rank >= 3");
-            }
             let mut p_lo = Vec::with_capacity(spatial_rank);
             let mut p_hi = Vec::with_capacity(spatial_rank);
             for s in 0..spatial_rank {
@@ -5625,9 +5937,26 @@ fn parse_conv_attrs_and_out_shape(
                          spatial dimensions"
                     );
                 };
-                let eff_k = (k_d - 1) * dilations[s] + 1;
-                let out_d = (in_d + strides[s] - 1) / strides[s];
-                let pad_total = ((out_d - 1) * strides[s] + eff_k - in_d).max(0);
+                if *in_d <= 0 || *k_d <= 0 {
+                    bail!(
+                        "ONNX {op_name} node {idx} requires positive spatial/kernel dims, \
+                         got in={in_d}, k={k_d}"
+                    );
+                }
+                let eff_k = (k_d - 1)
+                    .checked_mul(dilations[s])
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} eff_k overflow"))?;
+                let out_d = in_d
+                    .checked_add(strides[s] - 1)
+                    .map(|v| v / strides[s])
+                    .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} output dim overflow"))?;
+                let pad_total = (out_d - 1)
+                    .checked_mul(strides[s])
+                    .and_then(|v| v.checked_add(eff_k))
+                    .and_then(|v| v.checked_sub(*in_d))
+                    .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} padding overflow"))?
+                    .max(0);
                 if auto_pad == "SAME_UPPER" {
                     let lo = pad_total / 2;
                     p_lo.push(lo);
@@ -5644,47 +5973,61 @@ fn parse_conv_attrs_and_out_shape(
         other => bail!("ONNX {op_name} node {idx} has unsupported auto_pad=`{other}`"),
     };
 
-    let out_shape = if let Some(h) = hint {
-        h.shape.clone()
-    } else if x_ty.shape.len() >= 3 && w_ty.shape.len() == x_ty.shape.len() {
-        let mut sh = vec![x_ty.shape[0].clone(), w_ty.shape[0].clone()];
-        for s in 0..spatial_rank {
-            let dim = match (&x_ty.shape[2 + s], &w_ty.shape[2 + s]) {
-                (Dim::Static(in_d), Dim::Static(k_d)) => {
-                    let pad_lo = pads.get(s).copied().unwrap_or(0);
-                    let pad_hi = pads.get(s + spatial_rank).copied().unwrap_or(pad_lo);
-                    let stride = strides.get(s).copied().unwrap_or(1);
-                    let dil = dilations.get(s).copied().unwrap_or(1);
-                    let eff_k = (k_d - 1)
-                        .checked_mul(dil)
-                        .and_then(|v| v.checked_add(1))
-                        .ok_or_else(|| {
-                            anyhow!("ONNX {op_name} node {idx} effective kernel overflow")
-                        })?;
-                    let padded = in_d
-                        .checked_add(pad_lo)
-                        .and_then(|v| v.checked_add(pad_hi))
-                        .ok_or_else(|| {
-                            anyhow!("ONNX {op_name} node {idx} padded extent overflow")
-                        })?;
-                    if padded < eff_k {
-                        bail!(
-                            "ONNX {op_name} node {idx} effective kernel {eff_k} > padded \
-                             input {padded}"
-                        );
-                    }
-                    let out_d = ((padded - eff_k) / stride).checked_add(1).ok_or_else(|| {
-                        anyhow!("ONNX {op_name} node {idx} output extent overflow")
-                    })?;
-                    Dim::Static(out_d)
+    let mut computed_shape = vec![x_ty.shape[0].clone(), w_ty.shape[0].clone()];
+    for s in 0..spatial_rank {
+        let dim = match (&x_ty.shape[2 + s], &w_ty.shape[2 + s]) {
+            (Dim::Static(in_d), Dim::Static(k_d)) => {
+                if *in_d <= 0 || *k_d <= 0 {
+                    bail!(
+                        "ONNX {op_name} node {idx} requires positive spatial/kernel dims, \
+                         got in={in_d}, k={k_d}"
+                    );
                 }
-                _ => Dim::Dynamic,
-            };
-            sh.push(dim);
+                let pad_lo = pads[s];
+                let pad_hi = pads[s + spatial_rank];
+                let stride = strides[s];
+                let dil = dilations[s];
+                let eff_k = (k_d - 1)
+                    .checked_mul(dil)
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or_else(|| {
+                        anyhow!("ONNX {op_name} node {idx} effective kernel overflow")
+                    })?;
+                let padded = in_d
+                    .checked_add(pad_lo)
+                    .and_then(|v| v.checked_add(pad_hi))
+                    .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} padded extent overflow"))?;
+                if padded < eff_k {
+                    bail!(
+                        "ONNX {op_name} node {idx} effective kernel {eff_k} > padded \
+                         input {padded}"
+                    );
+                }
+                let out_d = ((padded - eff_k) / stride)
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("ONNX {op_name} node {idx} output extent overflow"))?;
+                Dim::Static(out_d)
+            }
+            _ => Dim::Dynamic,
+        };
+        computed_shape.push(dim);
+    }
+
+    let out_shape = if let Some(h) = hint {
+        if h.shape.len() == 4 {
+            computed_shape
+                .into_iter()
+                .zip(h.shape.iter())
+                .map(|(c, hd)| match c {
+                    Dim::Dynamic => hd.clone(),
+                    static_dim => static_dim,
+                })
+                .collect()
+        } else {
+            computed_shape
         }
-        sh
     } else {
-        x_ty.shape.clone()
+        computed_shape
     };
 
     let pad_rank = pads.len() / 2;
@@ -5989,7 +6332,7 @@ fn lower_qlinear_conv(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> R
 
     // Requantize Y
     let y_dtype = y_zp_ty.dtype.clone();
-    let (q_min, q_max) = quant_clamp_bounds(&y_dtype, None, idx)?;
+    let (q_min, q_max) = quant_clamp_bounds(&y_dtype, idx)?;
     let out_ty = TensorType::new(out_shape.clone(), y_dtype);
     let ysc_bc = ctx.emit_broadcast(&y_sc_ssa, &y_sc_ty, &out_shape)?;
     let yzp_f = ctx.fresh_tmp("qlc_yzpf");
@@ -6009,12 +6352,17 @@ fn lower_qlinear_conv(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> R
         ctx.mlir,
         "    %{add} = stablehlo.add %{div}, %{yzp_bc} : {out_f_ty}"
     )?;
+    let rounded = ctx.fresh_tmp("qlc_round");
+    writeln!(
+        ctx.mlir,
+        "    %{rounded} = stablehlo.round_nearest_even %{add} : {out_f_ty}"
+    )?;
     let lo_c = ctx.emit_scalar_const(q_min, &f_dtype, &out_shape)?;
     let hi_c = ctx.emit_scalar_const(q_max, &f_dtype, &out_shape)?;
     let clamped = ctx.fresh_tmp("qlc_clamp");
     writeln!(
         ctx.mlir,
-        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{add}, %{hi_c}) \
+        "    %{clamped} = \"stablehlo.clamp\"(%{lo_c}, %{rounded}, %{hi_c}) \
          : ({out_f_ty}, {out_f_ty}, {out_f_ty}) -> {out_f_ty}"
     )?;
     writeln!(

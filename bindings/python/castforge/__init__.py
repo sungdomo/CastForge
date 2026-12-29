@@ -42,6 +42,7 @@ class CastForgeDType(IntEnum):
     F64 = 15
     INDEX = 16
     QUANT_UNIFORM = 17
+    U4 = 18
 
 
 @dataclass(frozen=True)
@@ -881,6 +882,18 @@ class CastForge:
             ]
             self._lib.castforge_export_model.restype = ctypes.c_int32
 
+            if hasattr(self._lib, "castforge_export_model_with_options"):
+                self._lib.castforge_export_model_with_options.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                self._lib.castforge_export_model_with_options.restype = ctypes.c_int32
+
             self._lib.castforge_inspect_mlir.argtypes = [
                 ctypes.c_char_p,
                 ctypes.c_char_p,
@@ -910,6 +923,33 @@ class CastForge:
                 ctypes.POINTER(ctypes.c_void_p),
             ]
             self._lib.castforge_session_create.restype = ctypes.c_int32
+
+            if hasattr(self._lib, "castforge_session_create_from_file"):
+                self._lib.castforge_session_create_from_file.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                self._lib.castforge_session_create_from_file.restype = ctypes.c_int32
+
+            if hasattr(self._lib, "castforge_session_create_from_bytes"):
+                self._lib.castforge_session_create_from_bytes.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                self._lib.castforge_session_create_from_bytes.restype = ctypes.c_int32
 
             if hasattr(self._lib, "castforge_session_create_from_lib"):
                 self._lib.castforge_session_create_from_lib.argtypes = [
@@ -1114,6 +1154,8 @@ class CastForge:
         format: str | None = None,
         pipeline: str = "",
         weights_path: str | os.PathLike[str] | None = None,
+        gguf_type: str | None = None,
+        gguf_options: Mapping[str, Any] | None = None,
     ) -> None:
         """Export an MLIR module to `gguf`, `onnx`, `onnx-json`, or `safetensors`."""
         src_bytes = self._encode_c_str(mlir_source, "mlir_source")
@@ -1123,17 +1165,43 @@ class CastForge:
         w_bytes = self._encode_optional_c_str(weights_path, "weights_path")
         out_err = ctypes.c_void_p()
         try:
-            rc = self._lib.castforge_export_model(
-                src_bytes,
-                out_bytes,
-                fmt_bytes,
-                pipe_bytes,
-                w_bytes,
-                ctypes.byref(out_err),
-            )
+            if gguf_type is None and gguf_options is None:
+                rc = self._lib.castforge_export_model(
+                    src_bytes,
+                    out_bytes,
+                    fmt_bytes,
+                    pipe_bytes,
+                    w_bytes,
+                    ctypes.byref(out_err),
+                )
+                fn_name = "castforge_export_model"
+            else:
+                if not hasattr(self._lib, "castforge_export_model_with_options"):
+                    raise CastForgeError(
+                        "Loaded libcastforge does not export `castforge_export_model_with_options`"
+                    )
+                opts: dict[str, Any] = dict(gguf_options) if gguf_options is not None else {}
+                if gguf_type is not None:
+                    if any(k in opts for k in ("gguf_type", "target_type", "type")):
+                        raise CastForgeError(
+                            "Specify either `gguf_type` or `gguf_type`/`target_type`/`type` "
+                            "in `gguf_options`, not both."
+                        )
+                    opts["gguf_type"] = gguf_type
+                opts_bytes = self._encode_c_str(json.dumps(opts), "gguf_options")
+                rc = self._lib.castforge_export_model_with_options(
+                    src_bytes,
+                    out_bytes,
+                    fmt_bytes,
+                    pipe_bytes,
+                    w_bytes,
+                    opts_bytes,
+                    ctypes.byref(out_err),
+                )
+                fn_name = "castforge_export_model_with_options"
             if rc != 0:
                 err_msg = self._take_string(out_err)
-                raise CastForgeError(err_msg or f"castforge_export_model failed (rc={rc})")
+                raise CastForgeError(err_msg or f"{fn_name} failed (rc={rc})")
         finally:
             self._free_ptr(out_err)
 
@@ -1206,8 +1274,9 @@ class CastForge:
 
     def create_session(
         self,
-        mlir_source: str,
+        model: str | bytes | os.PathLike[str],
         *,
+        format: str | None = None,
         func: str | None = None,
         pipeline: str = "",
         weights_path: str | os.PathLike[str] | None = None,
@@ -1217,9 +1286,14 @@ class CastForge:
         intra_op_num_threads: int | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
     ) -> InferenceSession:
-        """Create a reusable `InferenceSession` backed by this `CastForge` native library."""
+        """Create a reusable `InferenceSession` backed by this `CastForge` native library.
+
+        `model` may be a filesystem path (`str` or `os.PathLike`), serialized model `bytes`,
+        or an inline MLIR text string.
+        """
         return InferenceSession(
-            mlir_source,
+            model,
+            format=format,
             func=func,
             pipeline=pipeline,
             weights_path=weights_path,
@@ -1232,27 +1306,44 @@ class CastForge:
         )
 
 
+_MODEL_PATH_SUFFIXES: tuple[str, ...] = (
+    ".onnx",
+    ".onnx.json",
+    ".gguf",
+    ".mlir",
+    ".mlirbc",
+    ".safetensors",
+    ".st",
+    ".safetensors.index.json",
+    "config.json",
+)
+
+
+def _looks_like_model_path(value: str) -> bool:
+    """Return True when a single-line string resembles a model file path rather than MLIR."""
+    if "\n" in value or "\r" in value or "\x00" in value:
+        return False
+    stripped = value.strip()
+    if not stripped or "{" in stripped:
+        return False
+    lower = stripped.lower()
+    if any(lower.endswith(suffix) for suffix in _MODEL_PATH_SUFFIXES):
+        return True
+    return stripped.startswith(("/", "./", "../", "~/"))
+
+
 class InferenceSession:
     """Reusable CastForge inference session with binary tensor transport and N-D NumPy support."""
 
-    def __init__(
-        self,
-        mlir_source: str,
+    @staticmethod
+    def _build_session_config(
         *,
-        func: str | None = None,
-        pipeline: str = "",
-        weights_path: str | os.PathLike[str] | None = None,
-        execution_mode: str = "interpreter",
-        config: TargetConfig | Mapping[str, Any] | None = None,
-        arch: str | None = None,
-        intra_op_num_threads: int | None = None,
-        cache_dir: str | os.PathLike[str] | None = None,
-        lib_path: str | os.PathLike[str] | None = None,
-        client: CastForge | None = None,
-    ) -> None:
-        self._client = client if client is not None else CastForge(lib_path=lib_path)
-        self._handle = ctypes.c_void_p()
-
+        execution_mode: str,
+        config: TargetConfig | Mapping[str, Any] | None,
+        arch: str | None,
+        intra_op_num_threads: int | None,
+        cache_dir: str | os.PathLike[str] | None,
+    ) -> dict[str, Any]:
         cfg_dict: dict[str, Any] = {}
         if isinstance(config, TargetConfig):
             cfg_dict.update(config.to_dict())
@@ -1267,7 +1358,18 @@ class InferenceSession:
         if cache_dir is not None:
             cfg_dict["cache_dir"] = os.fspath(cache_dir)
         cfg_dict["execution_mode"] = execution_mode
+        return cfg_dict
 
+    def _init_from_mlir_text(
+        self,
+        mlir_source: str,
+        *,
+        func: str | None,
+        pipeline: str,
+        weights_path: str | os.PathLike[str] | None,
+        execution_mode: str,
+        cfg_dict: dict[str, Any],
+    ) -> None:
         src_bytes = self._client._encode_c_str(mlir_source, "mlir_source")
         fn_bytes = self._client._encode_optional_c_str(func, "func")
         pipe_bytes = self._client._encode_c_str(pipeline, "pipeline") if pipeline else None
@@ -1294,6 +1396,273 @@ class InferenceSession:
             self._client._free_ptr(out_err)
 
         self._init_metadata(execution_mode)
+
+    def _init_from_file(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        format: str | None,
+        func: str | None,
+        pipeline: str,
+        weights_path: str | os.PathLike[str] | None,
+        execution_mode: str,
+        cfg_dict: dict[str, Any],
+    ) -> None:
+        if not hasattr(self._client._lib, "castforge_session_create_from_file"):
+            raise CastForgeError(
+                "Loaded libcastforge does not export `castforge_session_create_from_file`"
+            )
+        path_bytes = self._client._encode_c_str(os.fspath(path), "path")
+        fmt_bytes = self._client._encode_optional_c_str(format, "format")
+        fn_bytes = self._client._encode_optional_c_str(func, "func")
+        pipe_bytes = self._client._encode_c_str(pipeline, "pipeline") if pipeline else None
+        w_bytes = self._client._encode_optional_c_str(weights_path, "weights_path")
+        cfg_bytes = self._client._encode_c_str(json.dumps(cfg_dict), "config")
+
+        out_sess = ctypes.c_void_p()
+        out_err = ctypes.c_void_p()
+        try:
+            rc = self._client._lib.castforge_session_create_from_file(
+                path_bytes,
+                fmt_bytes,
+                fn_bytes,
+                pipe_bytes,
+                w_bytes,
+                cfg_bytes,
+                ctypes.byref(out_sess),
+                ctypes.byref(out_err),
+            )
+            if rc != 0:
+                err_msg = self._client._take_string(out_err)
+                raise CastForgeError(
+                    err_msg or f"castforge_session_create_from_file failed (rc={rc})"
+                )
+            self._handle = out_sess
+        finally:
+            self._client._free_ptr(out_err)
+
+        self._init_metadata(execution_mode)
+
+    def _init_from_bytes(
+        self,
+        data: bytes,
+        *,
+        format: str | None,
+        func: str | None,
+        pipeline: str,
+        weights_path: str | os.PathLike[str] | None,
+        execution_mode: str,
+        cfg_dict: dict[str, Any],
+    ) -> None:
+        if not hasattr(self._client._lib, "castforge_session_create_from_bytes"):
+            raise CastForgeError(
+                "Loaded libcastforge does not export `castforge_session_create_from_bytes`"
+            )
+        fmt_bytes = self._client._encode_optional_c_str(format, "format")
+        fn_bytes = self._client._encode_optional_c_str(func, "func")
+        pipe_bytes = self._client._encode_c_str(pipeline, "pipeline") if pipeline else None
+        w_bytes = self._client._encode_optional_c_str(weights_path, "weights_path")
+        cfg_bytes = self._client._encode_c_str(json.dumps(cfg_dict), "config")
+
+        out_sess = ctypes.c_void_p()
+        out_err = ctypes.c_void_p()
+        try:
+            rc = self._client._lib.castforge_session_create_from_bytes(
+                data,
+                len(data),
+                fmt_bytes,
+                fn_bytes,
+                pipe_bytes,
+                w_bytes,
+                cfg_bytes,
+                ctypes.byref(out_sess),
+                ctypes.byref(out_err),
+            )
+            if rc != 0:
+                err_msg = self._client._take_string(out_err)
+                raise CastForgeError(
+                    err_msg or f"castforge_session_create_from_bytes failed (rc={rc})"
+                )
+            self._handle = out_sess
+        finally:
+            self._client._free_ptr(out_err)
+
+        self._init_metadata(execution_mode)
+
+    def __init__(
+        self,
+        model: str | bytes | os.PathLike[str],
+        *,
+        format: str | None = None,
+        func: str | None = None,
+        pipeline: str = "",
+        weights_path: str | os.PathLike[str] | None = None,
+        execution_mode: str = "interpreter",
+        config: TargetConfig | Mapping[str, Any] | None = None,
+        arch: str | None = None,
+        intra_op_num_threads: int | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
+        lib_path: str | os.PathLike[str] | None = None,
+        client: CastForge | None = None,
+    ) -> None:
+        self._client = client if client is not None else CastForge(lib_path=lib_path)
+        self._handle = ctypes.c_void_p()
+        cfg_dict = self._build_session_config(
+            execution_mode=execution_mode,
+            config=config,
+            arch=arch,
+            intra_op_num_threads=intra_op_num_threads,
+            cache_dir=cache_dir,
+        )
+
+        if isinstance(model, os.PathLike):
+            self._init_from_file(
+                model,
+                format=format,
+                func=func,
+                pipeline=pipeline,
+                weights_path=weights_path,
+                execution_mode=execution_mode,
+                cfg_dict=cfg_dict,
+            )
+            return
+
+        if isinstance(model, (bytes, bytearray, memoryview)):
+            self._init_from_bytes(
+                bytes(model),
+                format=format,
+                func=func,
+                pipeline=pipeline,
+                weights_path=weights_path,
+                execution_mode=execution_mode,
+                cfg_dict=cfg_dict,
+            )
+            return
+
+        if not isinstance(model, str):
+            raise TypeError(
+                "Expected model path (str | os.PathLike), inline MLIR (str), or serialized "
+                f"bytes; got {type(model).__name__}"
+            )
+
+        if "\x00" in model:
+            raise ValueError("model must not contain NUL bytes")
+
+        path_exists = False
+        if "\n" not in model and "\r" not in model:
+            try:
+                path_exists = os.path.exists(model)
+            except OSError:
+                path_exists = False
+
+        if path_exists:
+            self._init_from_file(
+                model,
+                format=format,
+                func=func,
+                pipeline=pipeline,
+                weights_path=weights_path,
+                execution_mode=execution_mode,
+                cfg_dict=cfg_dict,
+            )
+            return
+
+        norm_fmt = format.strip().lower() if format is not None else ""
+        if (norm_fmt and norm_fmt not in ("mlir", "mlir-text")) or _looks_like_model_path(model):
+            raise CastForgeError(
+                f"Model file not found: `{model}`. Pass an existing path, use "
+                "`InferenceSession.from_bytes(...)` for in-memory buffers, or pass inline "
+                "MLIR text."
+            )
+
+        self._init_from_mlir_text(
+            model,
+            func=func,
+            pipeline=pipeline,
+            weights_path=weights_path,
+            execution_mode=execution_mode,
+            cfg_dict=cfg_dict,
+        )
+
+    @classmethod
+    def from_file(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        format: str | None = None,
+        func: str | None = None,
+        pipeline: str = "",
+        weights_path: str | os.PathLike[str] | None = None,
+        execution_mode: str = "interpreter",
+        config: TargetConfig | Mapping[str, Any] | None = None,
+        arch: str | None = None,
+        intra_op_num_threads: int | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
+        lib_path: str | os.PathLike[str] | None = None,
+        client: CastForge | None = None,
+    ) -> InferenceSession:
+        """Create an `InferenceSession` directly from a model file or directory on disk."""
+        self = cls.__new__(cls)
+        self._client = client if client is not None else CastForge(lib_path=lib_path)
+        self._handle = ctypes.c_void_p()
+        cfg_dict = cls._build_session_config(
+            execution_mode=execution_mode,
+            config=config,
+            arch=arch,
+            intra_op_num_threads=intra_op_num_threads,
+            cache_dir=cache_dir,
+        )
+        self._init_from_file(
+            path,
+            format=format,
+            func=func,
+            pipeline=pipeline,
+            weights_path=weights_path,
+            execution_mode=execution_mode,
+            cfg_dict=cfg_dict,
+        )
+        return self
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes | bytearray | memoryview,
+        *,
+        format: str | None = None,
+        func: str | None = None,
+        pipeline: str = "",
+        weights_path: str | os.PathLike[str] | None = None,
+        execution_mode: str = "interpreter",
+        config: TargetConfig | Mapping[str, Any] | None = None,
+        arch: str | None = None,
+        intra_op_num_threads: int | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
+        lib_path: str | os.PathLike[str] | None = None,
+        client: CastForge | None = None,
+    ) -> InferenceSession:
+        """Create an `InferenceSession` directly from an in-memory serialized model buffer."""
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError(f"Expected bytes-like object for `data`; got {type(data).__name__}")
+        self = cls.__new__(cls)
+        self._client = client if client is not None else CastForge(lib_path=lib_path)
+        self._handle = ctypes.c_void_p()
+        cfg_dict = cls._build_session_config(
+            execution_mode=execution_mode,
+            config=config,
+            arch=arch,
+            intra_op_num_threads=intra_op_num_threads,
+            cache_dir=cache_dir,
+        )
+        self._init_from_bytes(
+            bytes(data),
+            format=format,
+            func=func,
+            pipeline=pipeline,
+            weights_path=weights_path,
+            execution_mode=execution_mode,
+            cfg_dict=cfg_dict,
+        )
+        return self
 
     @classmethod
     def from_lib(

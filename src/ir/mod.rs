@@ -13,7 +13,8 @@ pub use castforge_ir::{
 pub mod viz;
 
 pub use viz::{
-    GraphEdgeJson, GraphJson, GraphNodeJson, IrDiffTranslator, SnapshotIrTranslator, TimelineFrame,
-    VizFormat, VizTranslator, build_graph_json, diff_mlir_strings, diff_modules, render_dot,
-    render_json, render_mermaid, render_module, render_timeline_html,
+    GraphEdgeJson, GraphJson, GraphNodeJson, IrDiffTranslator, SharedTimelineFrame,
+    SnapshotIrTranslator, TimelineFrame, TimelineSnapshot, VizFormat, VizTranslator,
+    build_graph_json, diff_mlir_hunks, diff_mlir_strings, diff_modules, render_dot, render_json,
+    render_mermaid, render_module, render_shared_timeline_html, render_timeline_html,
 };

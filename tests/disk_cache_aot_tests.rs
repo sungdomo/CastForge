@@ -8,6 +8,10 @@ use castforge::codegen::{
 use castforge::codegen::{
     CodegenTarget, JitBenchmarkOptions, jit_execute_and_benchmark_with_options,
 };
+#[cfg(unix)]
+use castforge::codegen::{
+    compile_native_artifact_detailed, compute_artifact_cache_key_with_openmp,
+};
 use castforge::ffi::{
     CASTFORGE_ABI_VERSION, CastForgeDType, CastForgeSession, CastForgeTensor,
     castforge_free_string, castforge_free_tensors, castforge_session_create,
@@ -74,19 +78,21 @@ fn take_c_err(ptr: *mut std::ffi::c_char) -> String {
 }
 
 fn run_session_f32_pair(session: *const CastForgeSession, a: &[f32], b: &[f32]) -> Vec<f32> {
+    let mut bytes_a: Vec<u8> = a.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let mut bytes_b: Vec<u8> = b.iter().flat_map(|v| v.to_ne_bytes()).collect();
     let mut shape_a = [a.len() as i64];
     let mut shape_b = [b.len() as i64];
     let inputs = [
         CastForgeTensor {
-            data: a.as_ptr() as *mut u8,
-            byte_len: size_of_val(a),
+            data: bytes_a.as_mut_ptr(),
+            byte_len: bytes_a.len(),
             shape: shape_a.as_mut_ptr(),
             rank: 1,
             dtype: CastForgeDType::F32 as i32,
         },
         CastForgeTensor {
-            data: b.as_ptr() as *mut u8,
-            byte_len: size_of_val(b),
+            data: bytes_b.as_mut_ptr(),
+            byte_len: bytes_b.len(),
             shape: shape_b.as_mut_ptr(),
             rank: 1,
             dtype: CastForgeDType::F32 as i32,
@@ -165,6 +171,56 @@ fn test_cache_key_changes_on_ir_config_symbol_and_weights() {
     let k_w1 = compute_artifact_cache_key("native-c", &mod_w1, &cfg_default, &[]);
     let k_w2 = compute_artifact_cache_key("native-c", &mod_w2, &cfg_default, &[]);
     assert_ne!(k_w1, k_w2, "weight change must invalidate cache key");
+}
+
+#[test]
+fn test_module_artifact_digest_matches_compute_artifact_cache_key() {
+    let mut module = parse_mlir(ADD_MLIR).expect("parse add");
+    let ty = TensorType::new(vec![Dim::Static(4)], DType::F32);
+    module
+        .tensor_store
+        .insert(TensorEntry::from_f32("w", ty, vec![1.5, -2.0, 3.25, 0.5]));
+
+    let digest = castforge::codegen::ModuleArtifactDigest::new("jit-bench", &module);
+    let configs = [
+        TargetConfig::default(),
+        TargetConfig {
+            tile_m: 16,
+            tile_n: 32,
+            tile_k: 8,
+            ..TargetConfig::default()
+        },
+    ];
+    let extras_list: [&[(&str, &str)]; 2] = [
+        &[],
+        &[
+            ("target", "c"),
+            ("compiler_flags", "-std=c99,-O3,-march=native"),
+            ("warmup", "3"),
+            ("iters", "15"),
+        ],
+    ];
+
+    for cfg in &configs {
+        for extras in &extras_list {
+            let split_key = digest.finalize_key(cfg, extras);
+            let direct_key = compute_artifact_cache_key("jit-bench", &module, cfg, extras);
+            assert_eq!(
+                split_key, direct_key,
+                "ModuleArtifactDigest::finalize_key must be bit-for-bit identical"
+            );
+            #[cfg(unix)]
+            for omp in [false, true] {
+                let split_omp = digest.finalize_key_with_openmp(cfg, omp, extras);
+                let direct_omp =
+                    compute_artifact_cache_key_with_openmp("jit-bench", &module, cfg, omp, extras);
+                assert_eq!(
+                    split_omp, direct_omp,
+                    "finalize_key_with_openmp must match compute_artifact_cache_key_with_openmp"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -720,12 +776,13 @@ fn test_sha256_vectors_traversal_symlink_tamper_and_ext_weight_key() {
             num_elements: 1,
             byte_len: 4,
         }],
+        openmp_enabled: false,
+        intra_op_num_threads: None,
     };
     let sidecar = sidecar_path_for_lib(&fake_so);
     fs::write(&sidecar, serde_json::to_string(&meta).expect("json")).expect("write sidecar");
-    let err = match CastForgeSession::from_precompiled_lib(&fake_so, None) {
-        Ok(_) => panic!("tampered .so must be rejected"),
-        Err(e) => e,
+    let Err(err) = CastForgeSession::from_precompiled_lib(&fake_so, None) else {
+        panic!("tampered .so must be rejected");
     };
     assert!(
         err.contains("integrity mismatch"),
@@ -773,4 +830,1162 @@ module @ext_key {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+fn write_toggleable_openmp_cc_wrapper(wrapper_path: &Path, fail_openmp: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = if fail_openmp {
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = \"-fopenmp\" ]; then\n\
+             echo \"mock-cc: fatal error: omp.h: No such file or directory\" >&2\n\
+             exit 1\n\
+           fi\n\
+         done\n\
+         exec /usr/bin/cc \"$@\"\n"
+    } else {
+        "#!/bin/sh\n\
+         exec /usr/bin/cc \"$@\"\n"
+    };
+    fs::write(wrapper_path, script).expect("write wrapper cc");
+    fs::set_permissions(wrapper_path, fs::Permissions::from_mode(0o755)).expect("chmod wrapper cc");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_openmp_explicit_fail_fast_with_stderr_and_recovery_guidance() {
+    let dir = fresh_temp_dir("omp_fail_fast");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+    let fake_cc = dir.join("cc");
+    write_toggleable_openmp_cc_wrapper(&fake_cc, true);
+
+    let mod_add = parse_mlir(ADD_MLIR).expect("parse add");
+    let opts = NativeCompileOptions {
+        cc: Some(fake_cc.to_string_lossy().into_owned()),
+        cache_dir: Some(cache_dir.clone()),
+        ..NativeCompileOptions::default()
+    };
+
+    for cfg in [
+        TargetConfig::default().with_intra_op_num_threads(2),
+        TargetConfig::default().with_parallel(true),
+    ] {
+        let err = compile_native_artifact_detailed(&mod_add, &cfg, &opts)
+            .expect_err("explicit OpenMP build must fail fast when -fopenmp fails");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("omp.h: No such file or directory"),
+            "error must include compiler stderr, got: {msg}"
+        );
+        assert!(
+            msg.contains("intra_op_num_threads = 1") && msg.contains("install OpenMP"),
+            "error must include recovery guidance, got: {msg}"
+        );
+    }
+    assert!(
+        !cache_dir.exists()
+            || fs::read_dir(&cache_dir)
+                .expect("read cache")
+                .next()
+                .is_none(),
+        "failed explicit OpenMP builds must not write anything to disk cache"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_openmp_default_fallback_cache_separation_and_recovery() {
+    let dir = fresh_temp_dir("omp_fallback_cache");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+    let fake_cc = dir.join("cc");
+    write_toggleable_openmp_cc_wrapper(&fake_cc, true);
+
+    let mod_add = parse_mlir(ADD_MLIR).expect("parse add");
+    let default_par_cfg = TargetConfig {
+        parallel: true,
+        ..TargetConfig::default()
+    };
+    assert!(default_par_cfg.uses_openmp_parallel());
+    assert!(!default_par_cfg.requires_openmp_parallel());
+
+    let k_omp =
+        compute_artifact_cache_key_with_openmp("native-c", &mod_add, &default_par_cfg, true, &[]);
+    let k_no_omp =
+        compute_artifact_cache_key_with_openmp("native-c", &mod_add, &default_par_cfg, false, &[]);
+    assert_ne!(
+        k_omp, k_no_omp,
+        "effective openmp_enabled must separate multi-threaded and single-threaded cache keys"
+    );
+
+    let opts = NativeCompileOptions {
+        cc: Some(fake_cc.to_string_lossy().into_owned()),
+        cache_dir: Some(cache_dir.clone()),
+        ..NativeCompileOptions::default()
+    };
+
+    // Run 1: default parallel build with failing -fopenmp falls back to single-threaded.
+    let fallback =
+        compile_native_artifact_detailed(&mod_add, &default_par_cfg, &opts).expect("fallback");
+    assert!(!fallback.bytes.is_empty());
+    assert!(
+        !fallback.openmp_enabled,
+        "fallback build must report openmp_enabled = false"
+    );
+    let so_after_fallback: Vec<PathBuf> = fs::read_dir(&cache_dir)
+        .expect("read cache after fallback")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("so"))
+        .collect();
+    assert_eq!(
+        so_after_fallback.len(),
+        1,
+        "fallback must store only under the single-threaded key"
+    );
+
+    // Run 2: OpenMP becomes available at the same compiler path -> compiles & caches OpenMP build
+    // without manual cache clearing.
+    write_toggleable_openmp_cc_wrapper(&fake_cc, false);
+    let recovered =
+        compile_native_artifact_detailed(&mod_add, &default_par_cfg, &opts).expect("recovered");
+    assert!(!recovered.bytes.is_empty());
+    assert!(
+        recovered.openmp_enabled,
+        "subsequent build with working OpenMP must compile with openmp_enabled = true"
+    );
+    let so_after_recovery: Vec<PathBuf> = fs::read_dir(&cache_dir)
+        .expect("read cache after recovery")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("so"))
+        .collect();
+    assert_eq!(
+        so_after_recovery.len(),
+        2,
+        "single-threaded fallback and OpenMP-linked builds must occupy distinct cache entries"
+    );
+}
+
+#[cfg(all(unix, feature = "cli"))]
+#[test]
+fn test_cli_openmp_fail_fast_default_warning_and_metadata_reporting() {
+    let dir = fresh_temp_dir("cli_omp_e2e");
+    let _cleanup = DirCleanup(dir.clone());
+    let mlir_path = dir.join("add.mlir");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let fake_bin = dir.join("bin");
+    fs::create_dir_all(&fake_bin).expect("create fake bin");
+    let fake_cc = fake_bin.join("cc");
+    write_toggleable_openmp_cc_wrapper(&fake_cc, true);
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let wrapped_path = format!("{}:{orig_path}", fake_bin.display());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let bench_cache = dir.join("bench_cache");
+
+    // 1. Explicit `bench -t c --threads 2` fails fast with compiler stderr & recovery steps.
+    let bench_fail = Command::new(bin)
+        .args([
+            "bench",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "c",
+            "--threads",
+            "2",
+            "--iters",
+            "2",
+            "--warmup",
+            "1",
+            "--cache-dir",
+            bench_cache.to_str().expect("cache"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run bench fail");
+    assert!(
+        !bench_fail.status.success(),
+        "explicit --threads 2 bench must fail fast when -fopenmp fails"
+    );
+    let bench_fail_stderr = String::from_utf8_lossy(&bench_fail.stderr);
+    assert!(
+        bench_fail_stderr.contains("omp.h: No such file or directory"),
+        "bench failure must surface compiler stderr, got: {bench_fail_stderr}"
+    );
+    assert!(
+        bench_fail_stderr.contains("intra_op_num_threads = 1"),
+        "bench failure must include recovery guidance, got: {bench_fail_stderr}"
+    );
+
+    // 2. Explicit `codegen -t lib --parallel=true` fails fast.
+    let explicit_so = dir.join("explicit.so");
+    let cg_fail = Command::new(bin)
+        .args([
+            "codegen",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "lib",
+            "--parallel=true",
+            "-o",
+            explicit_so.to_str().expect("so"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run codegen fail");
+    assert!(!cg_fail.status.success());
+    let cg_fail_stderr = String::from_utf8_lossy(&cg_fail.stderr);
+    assert!(cg_fail_stderr.contains("omp.h: No such file or directory"));
+    assert!(cg_fail_stderr.contains("intra_op_num_threads = 1"));
+
+    // 3. Default parallelism via host arch profile warns and falls back cleanly, writing
+    //    `openmp_enabled: false` into the sidecar.
+    let host_par_arch = if cfg!(target_arch = "aarch64") {
+        "aarch64-neon"
+    } else {
+        "x86_64-avx2"
+    };
+    let fallback_so = dir.join("fallback.so");
+    let cg_fallback = Command::new(bin)
+        .args([
+            "codegen",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "lib",
+            "--arch",
+            host_par_arch,
+            "-o",
+            fallback_so.to_str().expect("so"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run codegen fallback");
+    assert!(
+        cg_fallback.status.success(),
+        "default arch build must fall back cleanly: {}",
+        String::from_utf8_lossy(&cg_fallback.stderr)
+    );
+    let fallback_stderr = String::from_utf8_lossy(&cg_fallback.stderr);
+    assert!(
+        fallback_stderr.contains("[castforge:warning]")
+            && fallback_stderr.contains("falling back to single-threaded"),
+        "default fallback must emit warning, got: {fallback_stderr}"
+    );
+    let fallback_sidecar: ArtifactMetadata = serde_json::from_str(
+        &fs::read_to_string(sidecar_path_for_lib(&fallback_so)).expect("read sidecar"),
+    )
+    .expect("parse fallback sidecar");
+    assert!(!fallback_sidecar.openmp_enabled);
+    assert_eq!(fallback_sidecar.intra_op_num_threads, Some(1));
+
+    // 3b. Default parallelism in `bench -t c --arch <host_par_arch>` warns, falls back cleanly,
+    //     and does not poison the OpenMP-enabled `jit-bench` cache key.
+    let bench_fallback = Command::new(bin)
+        .args([
+            "bench",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "c",
+            "--arch",
+            host_par_arch,
+            "--iters",
+            "2",
+            "--warmup",
+            "1",
+            "--json",
+            "--cache-dir",
+            bench_cache.to_str().expect("cache"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run bench fallback");
+    assert!(
+        bench_fallback.status.success(),
+        "default arch bench must fall back cleanly: {}",
+        String::from_utf8_lossy(&bench_fallback.stderr)
+    );
+    let bench_fallback_stderr = String::from_utf8_lossy(&bench_fallback.stderr);
+    assert!(
+        bench_fallback_stderr.contains("[castforge:warning]")
+            && bench_fallback_stderr.contains("falling back to single-threaded"),
+        "default bench fallback must emit warning, got: {bench_fallback_stderr}"
+    );
+    let bench_fallback_json: serde_json::Value =
+        serde_json::from_slice(&bench_fallback.stdout).expect("parse bench fallback json");
+    assert_eq!(bench_fallback_json["openmp_enabled"], false);
+    assert_eq!(bench_fallback_json["intra_op_num_threads"], 1);
+
+    // 4. Enable OpenMP on wrapper `cc` -> default arch bench recovers with OpenMP enabled without
+    //    manual cache clearing, and explicit `--threads 2` succeeds and reports
+    //    `openmp_enabled: true` in both AOT sidecar, session metadata, and JIT bench JSON.
+    write_toggleable_openmp_cc_wrapper(&fake_cc, false);
+    let bench_recovered = Command::new(bin)
+        .args([
+            "bench",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "c",
+            "--arch",
+            host_par_arch,
+            "--iters",
+            "2",
+            "--warmup",
+            "1",
+            "--json",
+            "--cache-dir",
+            bench_cache.to_str().expect("cache"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run bench recovered");
+    assert!(
+        bench_recovered.status.success(),
+        "recovered arch bench must succeed: {}",
+        String::from_utf8_lossy(&bench_recovered.stderr)
+    );
+    let bench_recovered_json: serde_json::Value =
+        serde_json::from_slice(&bench_recovered.stdout).expect("parse bench recovered json");
+    assert_eq!(bench_recovered_json["openmp_enabled"], true);
+    let omp_so = dir.join("omp.so");
+    let cg_ok = Command::new(bin)
+        .args([
+            "codegen",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "lib",
+            "--threads",
+            "2",
+            "-o",
+            omp_so.to_str().expect("so"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run codegen ok");
+    assert!(
+        cg_ok.status.success(),
+        "codegen --threads 2 must succeed with working OpenMP: {}",
+        String::from_utf8_lossy(&cg_ok.stderr)
+    );
+    let omp_sidecar: ArtifactMetadata = serde_json::from_str(
+        &fs::read_to_string(sidecar_path_for_lib(&omp_so)).expect("read omp sidecar"),
+    )
+    .expect("parse omp sidecar");
+    assert!(omp_sidecar.openmp_enabled);
+    assert_eq!(omp_sidecar.intra_op_num_threads, Some(2));
+
+    let loaded_omp =
+        CastForgeSession::from_precompiled_lib(&omp_so, None).expect("load omp precompiled lib");
+    assert!(loaded_omp.openmp_enabled());
+    assert_eq!(loaded_omp.intra_op_num_threads(), Some(2));
+
+    let bench_ok = Command::new(bin)
+        .args([
+            "bench",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "c",
+            "--threads",
+            "2",
+            "--iters",
+            "2",
+            "--warmup",
+            "1",
+            "--json",
+            "--cache-dir",
+            bench_cache.to_str().expect("cache"),
+        ])
+        .env("PATH", &wrapped_path)
+        .output()
+        .expect("run bench ok");
+    assert!(
+        bench_ok.status.success(),
+        "bench --threads 2 must succeed with working OpenMP: {}",
+        String::from_utf8_lossy(&bench_ok.stderr)
+    );
+    let bench_json: serde_json::Value =
+        serde_json::from_slice(&bench_ok.stdout).expect("parse bench json");
+    assert_eq!(bench_json["openmp_enabled"], true);
+    assert_eq!(bench_json["intra_op_num_threads"], 2);
+}
+
+#[cfg(all(unix, feature = "cli"))]
+#[test]
+fn test_legacy_sidecar_compatibility_and_session_metadata_openmp_fields() {
+    let dir = fresh_temp_dir("legacy_sidecar_omp");
+    let _cleanup = DirCleanup(dir.clone());
+    let mlir_path = dir.join("add.mlir");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+    let lib_path = dir.join("legacy_add.so");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let cg = Command::new(bin)
+        .args([
+            "codegen",
+            mlir_path.to_str().expect("mlir"),
+            "-t",
+            "lib",
+            "--threads",
+            "1",
+            "-o",
+            lib_path.to_str().expect("so"),
+        ])
+        .output()
+        .expect("run codegen");
+    assert!(
+        cg.status.success(),
+        "codegen failed: {}",
+        String::from_utf8_lossy(&cg.stderr)
+    );
+
+    // Strip the new OpenMP fields to simulate a legacy `<lib_path>.castforge.json` sidecar.
+    let sidecar_path = sidecar_path_for_lib(&lib_path);
+    let mut raw_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&sidecar_path).expect("read sidecar"))
+            .expect("parse json");
+    let obj = raw_val.as_object_mut().expect("json object");
+    obj.remove("openmp_enabled");
+    obj.remove("intra_op_num_threads");
+    fs::write(
+        &sidecar_path,
+        serde_json::to_string_pretty(&raw_val).expect("serialize legacy sidecar"),
+    )
+    .expect("write legacy sidecar");
+
+    let parsed: ArtifactMetadata =
+        serde_json::from_str(&fs::read_to_string(&sidecar_path).expect("read legacy"))
+            .expect("legacy sidecar must deserialize cleanly");
+    assert!(!parsed.openmp_enabled);
+    assert_eq!(parsed.intra_op_num_threads, None);
+
+    let lib_c = CString::new(lib_path.to_str().expect("so")).expect("cstr");
+    let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+    let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc = unsafe {
+        castforge_session_create_from_lib(
+            lib_c.as_ptr(),
+            std::ptr::null(),
+            &raw mut sess,
+            &raw mut err_ptr,
+        )
+    };
+    let err = take_c_err(err_ptr);
+    assert_eq!(rc, 0, "legacy sidecar load must succeed: {err}");
+    let out = run_session_f32_pair(sess, &[1.0, 2.0, 3.0, 4.0], &[5.0, 6.0, 7.0, 8.0]);
+    assert_eq!(out, vec![6.0, 8.0, 10.0, 12.0]);
+
+    let mut meta_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mut meta_err: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mrc = unsafe { castforge_session_metadata(sess, &raw mut meta_ptr, &raw mut meta_err) };
+    assert_eq!(mrc, 0, "metadata error: {}", take_c_err(meta_err));
+    let meta_json: serde_json::Value =
+        serde_json::from_str(&take_c_err(meta_ptr)).expect("parse session metadata");
+    assert_eq!(meta_json["openmp_enabled"], false);
+    assert_eq!(meta_json["intra_op_num_threads"], 1);
+    unsafe { castforge_session_destroy(sess) };
+
+    // Also verify compiled FFI session with explicit threads reports `openmp_enabled: true`.
+    let mlir_c = CString::new(ADD_MLIR).expect("mlir cstr");
+    let cfg_c = CString::new(r#"{"execution_mode":"compiled","intra_op_num_threads":2}"#)
+        .expect("cfg cstr");
+    let mut omp_sess: *mut CastForgeSession = std::ptr::null_mut();
+    let mut omp_err: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc2 = unsafe {
+        castforge_session_create(
+            mlir_c.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            cfg_c.as_ptr(),
+            &raw mut omp_sess,
+            &raw mut omp_err,
+        )
+    };
+    assert_eq!(
+        rc2,
+        0,
+        "compiled omp session failed: {}",
+        take_c_err(omp_err)
+    );
+    let mut omp_meta_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mut omp_meta_err: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mrc2 = unsafe {
+        castforge_session_metadata(omp_sess, &raw mut omp_meta_ptr, &raw mut omp_meta_err)
+    };
+    assert_eq!(mrc2, 0, "omp metadata error: {}", take_c_err(omp_meta_err));
+    let omp_meta_json: serde_json::Value =
+        serde_json::from_str(&take_c_err(omp_meta_ptr)).expect("parse omp session metadata");
+    assert_eq!(omp_meta_json["openmp_enabled"], true);
+    assert_eq!(omp_meta_json["intra_op_num_threads"], 2);
+    unsafe { castforge_session_destroy(omp_sess) };
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_codegen_lib_sidecar_failure_reports_reason_and_preserves_existing_sidecar() {
+    let dir = fresh_temp_dir("sidecar_err");
+    let _cleanup = DirCleanup(dir.clone());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    let i32_mlir = r#"
+module @i32_add {
+  func.func @add_i32(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> {
+    %c = stablehlo.add %a, %b : tensor<4xi32>
+    func.return %c : tensor<4xi32>
+  }
+}
+"#;
+    let fp8_mlir = r#"
+module @fp8_id {
+  func.func @id_fp8(%a: tensor<4xf8E4M3FN>) -> tensor<4xf8E4M3FN> {
+    func.return %a : tensor<4xf8E4M3FN>
+  }
+}
+"#;
+    let dyn_mlir = r#"
+module @dyn_add {
+  func.func @add_dyn(%a: tensor<?xf32>, %b: tensor<?xf32>) -> tensor<?xf32> {
+    %c = stablehlo.add %a, %b : tensor<?xf32>
+    func.return %c : tensor<?xf32>
+  }
+}
+"#;
+    let i32_path = dir.join("i32.mlir");
+    let fp8_path = dir.join("fp8.mlir");
+    let dyn_path = dir.join("dyn.mlir");
+    fs::write(&i32_path, i32_mlir).expect("write i32 mlir");
+    fs::write(&fp8_path, fp8_mlir).expect("write fp8 mlir");
+    fs::write(&dyn_path, dyn_mlir).expect("write dyn mlir");
+
+    let so_path = dir.join("existing.so");
+    let sidecar_path = sidecar_path_for_lib(&so_path);
+    let sentinel = "{\"sentinel\":true}\n";
+    fs::write(&sidecar_path, sentinel).expect("write sentinel sidecar");
+
+    // 1. Unsupported dtype module fails non-zero, prints validate_compiled_specs reason,
+    //    and preserves the existing sidecar.
+    let fp8_out = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&so_path)
+        .arg(&fp8_path)
+        .output()
+        .expect("run codegen -t lib on fp8");
+    assert!(
+        !fp8_out.status.success(),
+        "codegen -t lib on unsupported fp8 module must fail without --no-sidecar"
+    );
+    let fp8_err = String::from_utf8_lossy(&fp8_out.stderr);
+    assert!(
+        fp8_err.contains("Unsupported dtype `f8E4M3FN`") && fp8_err.contains("--no-sidecar"),
+        "expected validate_compiled_specs unsupported dtype reason and --no-sidecar hint, \
+         got: {fp8_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&sidecar_path).expect("sentinel sidecar must remain intact"),
+        sentinel
+    );
+
+    // 2. Dynamic-shape module fails non-zero with static-shape reason and preserves sidecar.
+    let dyn_out = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&so_path)
+        .arg(&dyn_path)
+        .output()
+        .expect("run codegen -t lib on dynamic shape");
+    assert!(
+        !dyn_out.status.success(),
+        "codegen -t lib on dynamic shape must fail without --no-sidecar"
+    );
+    let dyn_err = String::from_utf8_lossy(&dyn_out.stderr);
+    assert!(
+        dyn_err.contains("requires static shapes") && dyn_err.contains("--no-sidecar"),
+        "expected static-shape reason and --no-sidecar hint, got: {dyn_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&sidecar_path).expect("sentinel sidecar must remain intact"),
+        sentinel
+    );
+
+    // 3. Explicit --no-sidecar allows emitting the raw .so without creating a sidecar.
+    let no_sidecar_so = dir.join("i32_only.so");
+    let ok_out = Command::new(bin)
+        .args(["codegen", "-t", "lib", "--no-sidecar", "-o"])
+        .arg(&no_sidecar_so)
+        .arg(&i32_path)
+        .output()
+        .expect("run codegen -t lib --no-sidecar");
+    assert!(
+        ok_out.status.success(),
+        "codegen -t lib --no-sidecar failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(no_sidecar_so.is_file());
+    assert!(!sidecar_path_for_lib(&no_sidecar_so).exists());
+
+    // 4. Loading a .so without a sidecar explains the compile-time eligibility constraints.
+    let Err(load_err) = CastForgeSession::from_precompiled_lib(&no_sidecar_so, None) else {
+        panic!("missing sidecar must fail");
+    };
+    assert!(
+        load_err.contains("non-`f32`")
+            && load_err.contains("dynamic-shape")
+            && load_err.contains("multi-output")
+            && load_err.contains(">8-input"),
+        "missing-sidecar error should explain eligibility constraints, got: {load_err}"
+    );
+
+    // 5. --no-sidecar is rejected on non-lib targets.
+    let bad_flag = Command::new(bin)
+        .args(["codegen", "-t", "c", "--no-sidecar"])
+        .arg(&i32_path)
+        .output()
+        .expect("run codegen -t c --no-sidecar");
+    assert!(!bad_flag.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_flag.stderr);
+    assert!(
+        bad_err.contains("--no-sidecar") && bad_err.contains("-t lib"),
+        "expected --no-sidecar target error, got: {bad_err}"
+    );
+}
+
+#[cfg(all(feature = "cli", unix))]
+#[test]
+fn test_codegen_lib_cross_compile_clang_writes_inferred_target_triple_to_sidecar() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = fresh_temp_dir("cross_sidecar");
+    let _cleanup = DirCleanup(dir.clone());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    let mlir_path = dir.join("add.mlir");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let (cross_arch, expected_triple) = if std::env::consts::ARCH == "aarch64" {
+        ("x86_64-avx2", "x86_64-unknown-linux-gnu")
+    } else {
+        ("aarch64-neon", "aarch64-unknown-linux-gnu")
+    };
+
+    // Stub clang wrapper verifies --target=<expected_triple> and writes fake output bytes.
+    let fake_clang = dir.join("clang");
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         found_target=0\n\
+         out_file=\"\"\n\
+         prev_o=0\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$prev_o\" -eq 1 ]; then\n\
+             out_file=\"$arg\"\n\
+             prev_o=0\n\
+             continue\n\
+           fi\n\
+           if [ \"$arg\" = \"-o\" ]; then\n\
+             prev_o=1\n\
+             continue\n\
+           fi\n\
+           if [ \"$arg\" = \"--target={expected_triple}\" ]; then\n\
+             found_target=1\n\
+           fi\n\
+         done\n\
+         if [ \"$found_target\" -ne 1 ]; then\n\
+           echo \"missing --target={expected_triple}\" >&2\n\
+           exit 1\n\
+         fi\n\
+         printf '\\177ELFcross_stub' > \"$out_file\"\n"
+    );
+    fs::write(&fake_clang, script).expect("write stub clang");
+    let mut perms = fs::metadata(&fake_clang).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_clang, perms).expect("chmod stub clang");
+
+    let so_path = dir.join("cross_model.so");
+    let out = Command::new(bin)
+        .args(["codegen", "-t", "lib", "--arch", cross_arch, "--cc"])
+        .arg(&fake_clang)
+        .arg("-o")
+        .arg(&so_path)
+        .arg(&mlir_path)
+        .output()
+        .expect("run cross codegen -t lib");
+    assert!(
+        out.status.success(),
+        "cross codegen -t lib failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let sidecar = sidecar_path_for_lib(&so_path);
+    let meta: ArtifactMetadata =
+        serde_json::from_str(&fs::read_to_string(&sidecar).expect("read sidecar"))
+            .expect("parse sidecar");
+    assert_eq!(meta.host_triple, expected_triple);
+    assert_ne!(meta.host_triple, current_host_triple());
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_cli_run_and_bench_artifact_reject_unsupported_flags_and_report_unavailable_verify() {
+    let dir = fresh_temp_dir("cli_flags_verify");
+    let _cleanup = DirCleanup(dir.clone());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    let mlir_path = dir.join("add.mlir");
+    let so_path = dir.join("add_model.so");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let cg = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&so_path)
+        .arg(&mlir_path)
+        .output()
+        .expect("codegen -t lib");
+    assert!(
+        cg.status.success(),
+        "codegen -t lib failed: {}",
+        String::from_utf8_lossy(&cg.stderr)
+    );
+
+    // 1. `castforge run --threads 4` fails fast with actionable guidance.
+    let run_thr = Command::new(bin)
+        .args(["run", "--threads", "4"])
+        .arg(&mlir_path)
+        .output()
+        .expect("run --threads 4");
+    assert!(!run_thr.status.success());
+    let run_thr_err = String::from_utf8_lossy(&run_thr.stderr);
+    assert!(
+        run_thr_err.contains("--threads 4")
+            && run_thr_err.contains("codegen --threads 4")
+            && run_thr_err.contains("bench --threads 4"),
+        "unexpected run --threads error: {run_thr_err}"
+    );
+
+    // 2. `castforge run --artifact foo.so --threads 4` fails fast.
+    let run_art_thr = Command::new(bin)
+        .args(["run", "--artifact"])
+        .arg(&so_path)
+        .args(["--threads", "4"])
+        .output()
+        .expect("run --artifact --threads 4");
+    assert!(!run_art_thr.status.success());
+    let run_art_thr_err = String::from_utf8_lossy(&run_art_thr.stderr);
+    assert!(
+        run_art_thr_err.contains("--threads 4")
+            && run_art_thr_err.contains("codegen -t lib --threads 4")
+            && run_art_thr_err.contains("bench --threads 4"),
+        "unexpected run --artifact --threads error: {run_art_thr_err}"
+    );
+
+    // 3. `castforge bench --artifact foo.so --threads 4` fails fast.
+    let bench_art_thr = Command::new(bin)
+        .args(["bench", "--artifact"])
+        .arg(&so_path)
+        .args(["--threads", "4"])
+        .output()
+        .expect("bench --artifact --threads 4");
+    assert!(!bench_art_thr.status.success());
+    let bench_art_thr_err = String::from_utf8_lossy(&bench_art_thr.stderr);
+    assert!(
+        bench_art_thr_err.contains("--threads 4")
+            && bench_art_thr_err.contains("codegen -t lib --threads 4")
+            && bench_art_thr_err.contains("bench --threads 4"),
+        "unexpected bench --artifact --threads error: {bench_art_thr_err}"
+    );
+
+    // 4. `castforge bench --artifact foo.so -t c` fails fast.
+    let bench_art_tgt = Command::new(bin)
+        .args(["bench", "--artifact"])
+        .arg(&so_path)
+        .args(["-t", "c"])
+        .output()
+        .expect("bench --artifact -t c");
+    assert!(!bench_art_tgt.status.success());
+    let bench_art_tgt_err = String::from_utf8_lossy(&bench_art_tgt.stderr);
+    assert!(
+        bench_art_tgt_err.contains("-t/--target c")
+            && bench_art_tgt_err.contains("bench --artifact"),
+        "unexpected bench --artifact -t c error: {bench_art_tgt_err}"
+    );
+
+    // 5. `castforge bench --artifact foo.so` human output says UNAVAILABLE, not --skip-verify.
+    let bench_human = Command::new(bin)
+        .args(["bench", "--warmup", "1", "--iters", "2", "--artifact"])
+        .arg(&so_path)
+        .output()
+        .expect("bench --artifact human");
+    assert!(
+        bench_human.status.success(),
+        "bench --artifact human failed: {}",
+        String::from_utf8_lossy(&bench_human.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&bench_human.stdout);
+    assert!(
+        human_stdout.contains("Numerics Verified: UNAVAILABLE"),
+        "expected UNAVAILABLE verification line, got:\n{human_stdout}"
+    );
+    assert!(
+        !human_stdout.contains("SKIPPED (--skip-verify)"),
+        "must not falsely claim --skip-verify was passed:\n{human_stdout}"
+    );
+
+    // 6. JSON and CSV outputs report precompiled_artifact / unavailable.
+    let bench_json = Command::new(bin)
+        .args([
+            "bench",
+            "--json",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--artifact",
+        ])
+        .arg(&so_path)
+        .output()
+        .expect("bench --artifact json");
+    assert!(bench_json.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&bench_json.stdout).expect("parse bench json");
+    assert_eq!(parsed["verification_skipped"], serde_json::json!(true));
+    assert_eq!(
+        parsed["verification_skip_reason"],
+        serde_json::json!("precompiled_artifact")
+    );
+
+    let bench_csv = Command::new(bin)
+        .args([
+            "bench",
+            "--csv",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--artifact",
+        ])
+        .arg(&so_path)
+        .output()
+        .expect("bench --artifact csv");
+    assert!(bench_csv.status.success());
+    let csv_stdout = String::from_utf8_lossy(&bench_csv.stdout);
+    assert!(
+        csv_stdout.contains(",unavailable,"),
+        "expected unavailable in CSV output, got:\n{csv_stdout}"
+    );
+}
+
+#[test]
+fn test_cache_key_invalidates_on_attr_dtype_resource_and_structure() {
+    let base_mlir = r#"
+module @semantic_key {
+  func.func @forward(%x: tensor<4x4xf32>, %y: tensor<4x4xf32>) -> tensor<4x4xf32> {
+    %w = stablehlo.constant dense_resource<w0> : tensor<4x4xf32>
+    %a = stablehlo.add %x, %w : tensor<4x4xf32>
+    %b = stablehlo.dot_general %a, %y, contracting_dims = [1] x [0]
+      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    func.return %b : tensor<4x4xf32>
+  }
+}
+"#;
+    let diff_attr_mlir = r#"
+module @semantic_key {
+  func.func @forward(%x: tensor<4x4xf32>, %y: tensor<4x4xf32>) -> tensor<4x4xf32> {
+    %w = stablehlo.constant dense_resource<w0> : tensor<4x4xf32>
+    %a = stablehlo.add %x, %w : tensor<4x4xf32>
+    %b = stablehlo.dot_general %a, %y, contracting_dims = [0] x [1]
+      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    func.return %b : tensor<4x4xf32>
+  }
+}
+"#;
+    let diff_dtype_mlir = r#"
+module @semantic_key {
+  func.func @forward(%x: tensor<4x4xf16>, %y: tensor<4x4xf16>) -> tensor<4x4xf16> {
+    %w = stablehlo.constant dense_resource<w0> : tensor<4x4xf16>
+    %a = stablehlo.add %x, %w : tensor<4x4xf16>
+    %b = stablehlo.dot_general %a, %y, contracting_dims = [1] x [0]
+      : (tensor<4x4xf16>, tensor<4x4xf16>) -> tensor<4x4xf16>
+    func.return %b : tensor<4x4xf16>
+  }
+}
+"#;
+    let diff_resource_mlir = base_mlir.replace("dense_resource<w0>", "dense_resource<w1>");
+    let diff_sym_mlir = base_mlir.replace("@forward", "@forward_v2");
+    let diff_operand_mlir = base_mlir.replace("stablehlo.add %x, %w", "stablehlo.add %y, %w");
+
+    let cfg = TargetConfig::default();
+    let k_base =
+        compute_artifact_cache_key("native-c", &parse_mlir(base_mlir).expect("base"), &cfg, &[]);
+    let k_attr = compute_artifact_cache_key(
+        "native-c",
+        &parse_mlir(diff_attr_mlir).expect("attr"),
+        &cfg,
+        &[],
+    );
+    let k_dtype = compute_artifact_cache_key(
+        "native-c",
+        &parse_mlir(diff_dtype_mlir).expect("dtype"),
+        &cfg,
+        &[],
+    );
+    let k_res = compute_artifact_cache_key(
+        "native-c",
+        &parse_mlir(&diff_resource_mlir).expect("res"),
+        &cfg,
+        &[],
+    );
+    let k_sym = compute_artifact_cache_key(
+        "native-c",
+        &parse_mlir(&diff_sym_mlir).expect("sym"),
+        &cfg,
+        &[],
+    );
+    let k_op = compute_artifact_cache_key(
+        "native-c",
+        &parse_mlir(&diff_operand_mlir).expect("op"),
+        &cfg,
+        &[],
+    );
+
+    assert_ne!(k_base, k_attr, "op attribute mutation must invalidate key");
+    assert_ne!(k_base, k_dtype, "tensor dtype mutation must invalidate key");
+    assert_ne!(
+        k_base, k_res,
+        "dense_resource key mutation must invalidate key"
+    );
+    assert_ne!(
+        k_base, k_sym,
+        "function symbol mutation must invalidate key"
+    );
+    assert_ne!(
+        k_base, k_op,
+        "SSA operand wiring mutation must invalidate key"
+    );
+}
+
+#[test]
+fn test_cache_key_chunked_f32_and_qi8_single_element_sensitivity() {
+    use castforge::ir::TensorBacking;
+
+    let cfg = TargetConfig::default();
+
+    // F32Data spanning multiple 4 KiB chunks (2500 elements = 10,000 bytes).
+    let n_f32 = 2500usize;
+    let base_f32: Vec<f32> = (0..n_f32).map(|i| i as f32 * 0.25).collect();
+    let ty_f32 = TensorType::new(vec![Dim::Static(n_f32 as i64)], DType::F32);
+
+    let key_for_f32 = |vals: Vec<f32>| {
+        let mut m = parse_mlir(ADD_MLIR).expect("parse add");
+        m.tensor_store
+            .insert(TensorEntry::from_f32("w", ty_f32.clone(), vals));
+        compute_artifact_cache_key("native-c", &m, &cfg, &[])
+    };
+
+    let k_f32_base = key_for_f32(base_f32.clone());
+    assert_eq!(
+        k_f32_base,
+        key_for_f32(base_f32.clone()),
+        "F32Data chunked hashing must be deterministic"
+    );
+    for pos in [0usize, n_f32 / 2, n_f32 - 1] {
+        let mut mutated = base_f32.clone();
+        mutated[pos] += 1.0;
+        assert_ne!(
+            k_f32_base,
+            key_for_f32(mutated),
+            "F32Data mutation at position {pos} must invalidate cache key"
+        );
+    }
+
+    // QuantizedI8 spanning multiple 4 KiB chunks (10,000 elements = 10,000 bytes).
+    let n_i8 = 10_000usize;
+    let base_i8: Vec<i8> = (0..n_i8).map(|i| ((i % 251) as i16 - 125) as i8).collect();
+    let ty_i8 = TensorType::new(vec![Dim::Static(n_i8 as i64)], DType::I8);
+
+    let key_for_i8 = |data: Vec<i8>| {
+        let mut m = parse_mlir(ADD_MLIR).expect("parse add");
+        m.tensor_store.insert(TensorEntry {
+            name: "wq".to_string(),
+            ty: ty_i8.clone(),
+            backing: TensorBacking::QuantizedI8 {
+                data,
+                scale: 0.05,
+                zero_point: -3,
+            },
+        });
+        compute_artifact_cache_key("native-c", &m, &cfg, &[])
+    };
+
+    let k_i8_base = key_for_i8(base_i8.clone());
+    assert_eq!(
+        k_i8_base,
+        key_for_i8(base_i8.clone()),
+        "QuantizedI8 chunked hashing must be deterministic"
+    );
+    for pos in [0usize, n_i8 / 2, n_i8 - 1] {
+        let mut mutated = base_i8.clone();
+        mutated[pos] = mutated[pos].wrapping_add(1);
+        assert_ne!(
+            k_i8_base,
+            key_for_i8(mutated),
+            "QuantizedI8 mutation at position {pos} must invalidate cache key"
+        );
+    }
+}
+
+#[test]
+fn test_cache_key_external_file_metadata_and_head_tail_sampling() {
+    use castforge::ir::TensorBacking;
+
+    let dir = fresh_temp_dir("ext_sampling");
+    let _cleanup = DirCleanup(dir.clone());
+    let ext_path = dir.join("weights.bin");
+
+    // 32 KiB file so head (4 KiB) and tail (4 KiB) are disjoint.
+    let mut payload = vec![0x5Au8; 32 * 1024];
+    fs::write(&ext_path, &payload).expect("write initial external weights");
+
+    let cfg = TargetConfig::default();
+    let make_mod = |offset: u64, length: u64| {
+        let mut m = parse_mlir(ADD_MLIR).expect("parse add");
+        m.tensor_store.insert(TensorEntry {
+            name: "w_ext".to_string(),
+            ty: TensorType::new(vec![Dim::Static((length / 4) as i64)], DType::F32),
+            backing: TensorBacking::ExternalFile {
+                path: ext_path.clone(),
+                offset,
+                length,
+            },
+        });
+        m
+    };
+
+    let mod_base = make_mod(1024, 16 * 1024);
+    let k_base = compute_artifact_cache_key("native-c", &mod_base, &cfg, &[]);
+    assert_eq!(
+        k_base,
+        compute_artifact_cache_key("native-c", &mod_base, &cfg, &[]),
+        "external file key must be deterministic"
+    );
+
+    // Offset change invalidates key.
+    let k_diff_off = compute_artifact_cache_key("native-c", &make_mod(2048, 16 * 1024), &cfg, &[]);
+    assert_ne!(k_base, k_diff_off, "offset change must invalidate key");
+
+    // Length change invalidates key.
+    let k_diff_len = compute_artifact_cache_key("native-c", &make_mod(1024, 12 * 1024), &cfg, &[]);
+    assert_ne!(k_base, k_diff_len, "length change must invalidate key");
+
+    // Head byte mutation invalidates key.
+    payload[1024 + 17] ^= 0xFF;
+    fs::write(&ext_path, &payload).expect("write mutated head");
+    let k_head_mut = compute_artifact_cache_key("native-c", &mod_base, &cfg, &[]);
+    assert_ne!(
+        k_base, k_head_mut,
+        "head-sample byte mutation must invalidate key"
+    );
+
+    // Tail byte mutation invalidates key.
+    payload[1024 + 16 * 1024 - 19] ^= 0xFF;
+    fs::write(&ext_path, &payload).expect("write mutated tail");
+    let k_tail_mut = compute_artifact_cache_key("native-c", &mod_base, &cfg, &[]);
+    assert_ne!(
+        k_head_mut, k_tail_mut,
+        "tail-sample byte mutation must invalidate key"
+    );
+
+    // File size change invalidates key even if slice bytes are unchanged.
+    payload.extend_from_slice(&[0x11; 64]);
+    fs::write(&ext_path, &payload).expect("write extended file");
+    let k_size_mut = compute_artifact_cache_key("native-c", &mod_base, &cfg, &[]);
+    assert_ne!(
+        k_tail_mut, k_size_mut,
+        "external file size change must invalidate key"
+    );
+    // Middle-of-file mutation with identical file size and preserved mtime must still invalidate.
+    let saved_mtime = fs::metadata(&ext_path)
+        .expect("stat external weights")
+        .modified()
+        .expect("read mtime");
+    payload[1024 + 8 * 1024] ^= 0xFF;
+    fs::write(&ext_path, &payload).expect("write mutated middle");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&ext_path)
+        .expect("open to restore mtime")
+        .set_modified(saved_mtime)
+        .expect("restore mtime");
+    let k_mid_mut = compute_artifact_cache_key("native-c", &mod_base, &cfg, &[]);
+    assert_ne!(
+        k_size_mut, k_mid_mut,
+        "middle-of-file mutation with preserved mtime must invalidate cache key"
+    );
+}
+
+#[test]
+#[ignore = "microbenchmark for before/after cache key latency"]
+fn bench_compute_artifact_cache_key_llama_8l_external_weights() {
+    use castforge::ir::{TensorBacking, import_hf_config_json_with_options};
+    use std::io::Write;
+    use std::time::Instant;
+
+    let dir = fresh_temp_dir("bench_llama8l_cache_key");
+    let _cleanup = DirCleanup(dir.clone());
+    let ext_path = dir.join("llama_8l_weights.bin");
+
+    let llama_cfg = r#"{
+  "architectures": ["LlamaForCausalLM"],
+  "model_type": "llama",
+  "hidden_size": 64,
+  "intermediate_size": 128,
+  "num_hidden_layers": 8,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "vocab_size": 128,
+  "rms_norm_eps": 1e-5
+}"#;
+    let template_mod =
+        import_hf_config_json_with_options(llama_cfg, None, true).expect("import 8L LLaMA");
+
+    // Materialize a single external weight file backing all 56 tensors with 256 KiB slices
+    // (14 MiB total) and re-import using `dense_resource<...>` references.
+    let mut file = fs::File::create(&ext_path).expect("create external weight file");
+    let mut ext_store = castforge::ir::TensorStore::default();
+    let mut offset = 0u64;
+    let chunk = vec![0x3Cu8; 256 * 1024];
+    let mut tensor_count = 0usize;
+    for (name, entry) in template_mod.tensor_store.iter() {
+        let len = chunk.len() as u64;
+        file.write_all(&chunk).expect("write ext weight");
+        ext_store.insert(TensorEntry {
+            name: name.clone(),
+            ty: entry.ty.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: ext_path.clone(),
+                offset,
+                length: len,
+            },
+        });
+        offset += len;
+        tensor_count += 1;
+    }
+    drop(file);
+
+    let module = import_hf_config_json_with_options(llama_cfg, Some(ext_store), false)
+        .expect("import 8L LLaMA with external weights");
+
+    let cfg = TargetConfig::default();
+    let warmup_key = compute_artifact_cache_key("native-c", &module, &cfg, &[]);
+    assert_eq!(warmup_key.len(), 64);
+
+    let iters = 100usize;
+    let start = Instant::now();
+    for _ in 0..iters {
+        let k = compute_artifact_cache_key("native-c", &module, &cfg, &[]);
+        std::hint::black_box(k);
+    }
+    let per_iter_us = start.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+    println!(
+        "compute_artifact_cache_key (8L LLaMA, {} external tensors, {} MiB total): {:.2} us/iter",
+        tensor_count,
+        offset / (1024 * 1024),
+        per_iter_us
+    );
 }

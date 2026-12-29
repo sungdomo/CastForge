@@ -66,6 +66,8 @@
   input:focus-visible,
   .step-item:focus-visible,
   .node-card:focus-visible,
+  .arg-chip:focus-visible,
+  .pane-splitter:focus-visible,
   #mlirCode:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -86,19 +88,67 @@
     background: rgba(56, 189, 248, 0.18);
     color: var(--text);
   }
+  .mini-btn.copied {
+    border-color: #4ade80;
+    background: rgba(74, 222, 128, 0.16);
+    color: #bbf7d0;
+  }
+  body.resizing-pane {
+    cursor: col-resize;
+    user-select: none;
+  }
   .workspace {
     flex: 1;
     display: grid;
     grid-template-columns:
       clamp(180px, 18vw, 250px)
-      minmax(420px, 1fr)
-      clamp(280px, 27vw, 420px);
+      minmax(0, 1fr);
     min-height: 0;
   }
   .workspace.single-frame {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .workspace-main {
+    display: grid;
     grid-template-columns:
       minmax(420px, 1fr)
-      clamp(280px, 30vw, 440px);
+      6px
+      var(--code-pane-width, clamp(280px, 27vw, 420px));
+    min-height: 0;
+    min-width: 0;
+  }
+  .workspace.single-frame .workspace-main {
+    grid-template-columns:
+      minmax(420px, 1fr)
+      6px
+      var(--code-pane-width, clamp(280px, 30vw, 440px));
+  }
+  .pane-splitter {
+    width: 6px;
+    cursor: col-resize;
+    background: #0b1120;
+    border-left: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    touch-action: none;
+    transition: background 0.15s;
+  }
+  .pane-splitter-grip {
+    width: 2px;
+    height: 32px;
+    border-radius: 999px;
+    background: #475569;
+    transition: background 0.15s;
+  }
+  .pane-splitter:hover,
+  .pane-splitter.dragging {
+    background: rgba(56, 189, 248, 0.16);
+  }
+  .pane-splitter:hover .pane-splitter-grip,
+  .pane-splitter.dragging .pane-splitter-grip {
+    background: var(--accent);
   }
   .single-frame .sidebar {
     display: none;
@@ -162,6 +212,9 @@
     border: 1px dashed var(--border);
     border-radius: 8px;
   }
+  .sidebar-reset-btn {
+    margin-top: 8px;
+  }
   .step-item {
     display: block;
     width: 100%;
@@ -203,16 +256,29 @@
     color: #cbd5e1;
     border: 1px solid var(--border);
   }
+  .badge.pinned {
+    margin-left: auto;
+    color: var(--muted);
+    background: transparent;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+  }
+  .badge.preset {
+    color: #cbd5e1;
+    border: 1px solid var(--border);
+    font-weight: 600;
+  }
   .canvas-pane {
     position: relative;
     overflow: auto;
     background: radial-gradient(#1e293b 1px, transparent 1px);
     background-size: 20px 20px;
-    padding: 18px 24px 28px;
+    padding: 16px 20px 28px;
     min-width: 0;
   }
   .graph-toolbar {
-    width: min(560px, 100%);
+    width: min(980px, 100%);
     margin: 0 auto 14px;
     display: flex;
     flex-direction: column;
@@ -307,7 +373,7 @@
     display: inline-block;
   }
   .fn-section {
-    width: min(560px, 100%);
+    width: min(1080px, 100%);
     border: 1px solid var(--border);
     border-radius: 10px;
     background: rgba(15, 23, 42, 0.72);
@@ -336,8 +402,97 @@
   .fn-body {
     display: flex;
     flex-direction: column;
-    align-items: center;
+    align-items: stretch;
+    gap: 12px;
     padding: 14px 16px;
+  }
+  .inputs-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(9, 16, 29, 0.85);
+  }
+  .inputs-strip-header {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .inputs-chip-list {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .arg-chip {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 100%;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(56, 189, 248, 0.6);
+    background: rgba(12, 42, 64, 0.82);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.3;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+    transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+  }
+  .arg-chip:hover {
+    border-color: #7dd3fc;
+    background: rgba(14, 65, 98, 0.9);
+  }
+  .arg-chip.selected {
+    border-color: #7dd3fc;
+    box-shadow: 0 0 0 2px var(--accent), 0 4px 12px rgba(56, 189, 248, 0.28);
+  }
+  .arg-chip.is-producer {
+    outline: 2px dashed #f59e0b;
+    outline-offset: 2px;
+  }
+  .arg-chip.is-consumer {
+    outline: 2px dashed #10b981;
+    outline-offset: 2px;
+  }
+  .arg-chip.is-producer:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #f59e0b, 0 4px 12px rgba(0,0,0,0.25);
+  }
+  .arg-chip.is-consumer:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);
+  }
+  .arg-chip-ssa {
+    font-weight: 700;
+    color: #7dd3fc;
+  }
+  .arg-chip-ty {
+    font-size: 11px;
+    color: #cbd5e1;
+  }
+  .rank-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 100%;
+  }
+  .rank-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: stretch;
+    gap: 10px;
+    width: 100%;
   }
   .empty-state {
     margin: 24px auto;
@@ -392,6 +547,12 @@
     font-weight: inherit;
     color: inherit;
   }
+  .pane-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
   .diff-summary-bar {
     padding: 6px 14px;
     background: rgba(15, 23, 42, 0.92);
@@ -431,6 +592,21 @@
     font-size: 12px;
     line-height: 1.55;
   }
+  pre.wrap-lines {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    overflow-x: hidden;
+  }
+  pre.wrap-lines .code-line,
+  pre.wrap-lines .diff-add,
+  pre.wrap-lines .diff-del,
+  pre.wrap-lines .diff-ctx,
+  pre.wrap-lines .diff-meta {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
   .code-line {
     display: block;
     padding: 0 4px;
@@ -451,6 +627,15 @@
     background: rgba(248, 113, 113, 0.08);
   }
   .diff-meta { color: var(--accent); display: block; padding: 0 4px; }
+  .diff-hunk {
+    color: var(--accent);
+    display: block;
+    margin-top: 6px;
+    padding: 2px 6px;
+    background: rgba(56, 189, 248, 0.1);
+    border-left: 2px solid var(--accent);
+    font-weight: 600;
+  }
   .diff-ctx {
     color: var(--text);
     display: block;
@@ -481,6 +666,41 @@
     background: rgba(56, 189, 248, 0.22);
     border-left-color: var(--accent);
     box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
+  }
+  .mlir-linkable {
+    cursor: pointer;
+    position: relative;
+    transition: background 0.12s;
+  }
+  .mlir-linkable:hover {
+    background: rgba(56, 189, 248, 0.14);
+  }
+  .mlir-linkable:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .mlir-linkable:hover,
+  .mlir-linkable:focus-visible,
+  .mlir-linkable.mlir-line-match {
+    padding-right: 84px;
+  }
+  .mlir-linkable:hover::after,
+  .mlir-linkable:focus-visible::after,
+  .mlir-linkable.mlir-line-match::after {
+    content: 'Jump to node';
+    position: absolute;
+    right: 6px;
+    top: 1px;
+    padding: 0 6px;
+    border-radius: 4px;
+    background: rgba(8, 47, 73, 0.92);
+    border: 1px solid rgba(56, 189, 248, 0.55);
+    color: #7dd3fc;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.5;
+    pointer-events: none;
   }
   .arena-panel {
     padding: 10px 14px;
@@ -594,13 +814,17 @@
   }
   .node-card {
     position: relative;
-    display: block;
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 190px;
+    max-width: 340px;
+    min-width: 0;
+    width: 100%;
     color: inherit;
     font: inherit;
-    width: min(330px, 100%);
     border-radius: 8px;
     padding: 0;
-    margin: 6px 0;
+    margin: 0;
     border: 1.5px solid var(--border);
     background: #1e293b;
     cursor: pointer;
@@ -621,6 +845,16 @@
   .node-card.is-consumer {
     outline: 2px dashed #10b981;
     outline-offset: 3px;
+  }
+  .node-card.is-producer:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #f59e0b, 0 4px 12px rgba(0,0,0,0.25);
+  }
+  .node-card.is-consumer:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);
   }
   .rel-tag {
     padding: 1px 6px;
@@ -680,8 +914,15 @@
     word-break: break-all;
   }
   .node-body {
-    display: block;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    flex: 1;
+    gap: 6px;
     padding: 8px 12px 10px;
+  }
+  .node-main {
+    display: block;
   }
   .node-op-row {
     display: flex;
@@ -690,7 +931,13 @@
     gap: 6px;
     flex-wrap: wrap;
   }
-  .node-op { display: inline-block; font-family: monospace; font-weight: 700; font-size: 13px; }
+  .node-op {
+    display: inline-block;
+    font-family: monospace;
+    font-weight: 700;
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+  }
   .node-target {
     display: inline-block;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -711,20 +958,38 @@
     margin-top: 4px;
     word-break: break-all;
   }
-  .edge-arrow {
-    color: #94a3b8;
-    font-size: 11px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    margin: 2px 0;
-    text-align: center;
-    word-break: break-word;
+  .node-inputs {
+    display: flex;
+    justify-content: center;
+    padding-top: 6px;
+    border-top: 1px solid rgba(148, 163, 184, 0.2);
+  }
+  .node-input-pill {
+    display: inline-block;
     max-width: 100%;
+    padding: 2px 8px;
+    border-radius: 5px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(15, 23, 42, 0.78);
+    color: #cbd5e1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+  @media (max-width: 640px) {
+    .rank-row .node-card {
+      flex: 1 1 100%;
+      max-width: 100%;
+    }
   }
   @media (max-width: 1024px) {
     body {
-      height: 100vh;
-      height: 100dvh;
-      overflow: hidden;
+      height: auto;
+      min-height: 100vh;
+      min-height: 100dvh;
+      overflow-y: auto;
+      overflow-x: hidden;
     }
     header {
       flex-shrink: 0;
@@ -734,9 +999,16 @@
     .workspace.single-frame {
       display: flex;
       flex-direction: column;
-      flex: 1;
+      flex: 1 0 auto;
       min-height: 0;
-      overflow: hidden;
+      overflow: visible;
+    }
+    .workspace-main {
+      display: flex;
+      flex-direction: column;
+      flex: 1 0 auto;
+      min-height: 0;
+      overflow: visible;
     }
     .sidebar {
       flex-shrink: 0;
@@ -825,13 +1097,16 @@
     }
     .canvas-pane {
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       overflow: auto;
       padding: 14px 16px 24px;
     }
+    .pane-splitter {
+      display: none;
+    }
     .code-pane {
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       border-left: none;
       overflow: hidden;
     }
@@ -845,7 +1120,7 @@
     .workspace[data-active-pane="mlir"] .mlir-section {
       display: flex;
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
     }
     .workspace[data-active-pane="inspector"] .canvas-pane,
     .workspace[data-active-pane="inspector"] .mlir-section {
@@ -854,7 +1129,7 @@
     .workspace[data-active-pane="inspector"] .inspector-section {
       display: flex;
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       overflow-y: auto;
     }
     pre {
@@ -865,6 +1140,20 @@
       flex: 1;
       min-height: 0;
       max-height: none;
+    }
+  }
+  @media (max-height: 500px) {
+    body {
+      height: auto;
+      min-height: 100vh;
+      min-height: 100dvh;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }
+    .workspace,
+    .workspace.single-frame {
+      flex: 1 0 auto;
+      overflow: visible;
     }
   }
 </style>
@@ -899,114 +1188,153 @@
     </div>
     <div id="sidebarList"></div>
   </nav>
-  <div class="compact-tabs" id="compactTabs" role="tablist" aria-label="Debugger panes">
-    <button
-      id="tabGraph"
-      type="button"
-      class="compact-tab"
-      role="tab"
-      aria-selected="true"
-      aria-controls="canvasPane"
-      data-pane="graph"
-      tabindex="0"
-    >Graph</button>
-    <button
-      id="tabMlir"
-      type="button"
-      class="compact-tab"
-      role="tab"
-      aria-selected="false"
-      aria-controls="mlirPanel"
-      data-pane="mlir"
-      tabindex="-1"
-    >MLIR</button>
-    <button
-      id="tabInspector"
-      type="button"
-      class="compact-tab"
-      role="tab"
-      aria-selected="false"
-      aria-controls="inspectorPanel"
-      data-pane="inspector"
-      tabindex="-1"
-    >Inspector<span id="inspectorTabBadge" class="tab-badge" hidden></span></button>
-  </div>
-  <main class="canvas-pane" id="canvasPane" aria-label="Computation graph">
-    <h2 class="sr-only">Computation Graph</h2>
-    <div class="graph-toolbar" id="graphToolbar">
-      <div class="graph-search-row">
-        <input
-          id="graphSearchInput"
-          class="graph-search-input"
-          type="search"
-          placeholder="Filter ops, SSA values, or types..."
-          aria-label="Filter graph nodes"
-        />
-        <span
-          id="graphMatchCount"
-          class="graph-match-count"
-          role="status"
-          aria-live="polite"
-          aria-atomic="true"
-        >0 matching nodes</span>
-      </div>
-      <div id="legendHost"></div>
+  <main class="workspace-main" id="workspaceMain">
+    <div class="compact-tabs" id="compactTabs" role="tablist" aria-label="Debugger panes">
+      <button
+        id="tabGraph"
+        type="button"
+        class="compact-tab"
+        role="tab"
+        aria-selected="true"
+        aria-controls="canvasPane"
+        data-pane="graph"
+        tabindex="0"
+      >Graph</button>
+      <button
+        id="tabMlir"
+        type="button"
+        class="compact-tab"
+        role="tab"
+        aria-selected="false"
+        aria-controls="mlirPanel"
+        data-pane="mlir"
+        tabindex="-1"
+      >MLIR</button>
+      <button
+        id="tabInspector"
+        type="button"
+        class="compact-tab"
+        role="tab"
+        aria-selected="false"
+        aria-controls="inspectorPanel"
+        data-pane="inspector"
+        tabindex="-1"
+      >Inspector<span id="inspectorTabBadge" class="tab-badge" hidden></span></button>
     </div>
-    <div id="canvasContent"></div>
-  </main>
-  <aside class="code-pane" id="codePane" aria-label="IR and operation inspector">
-    <div class="mlir-section" id="mlirPanel">
-      <div class="pane-header">
-        <h2 id="mlirHeaderTitle" class="pane-header-title">MLIR IR Snapshot</h2>
-        <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
-          Show Diff
-        </button>
-      </div>
-      <div id="diffSummaryBar" class="diff-summary-bar" hidden>
-        <span class="diff-counts">
-          <span id="diffCountDel" class="diff-count-del">-0 removed</span>
-          /
-          <span id="diffCountAdd" class="diff-count-add">+0 added</span>
-        </span>
-        <span class="diff-nav">
+    <section class="canvas-pane" id="canvasPane" aria-label="Computation graph">
+      <h2 class="sr-only">Computation Graph</h2>
+      <div class="graph-toolbar" id="graphToolbar">
+        <div class="graph-search-row">
+          <input
+            id="graphSearchInput"
+            class="graph-search-input"
+            type="search"
+            placeholder="Filter ops, SSA values, or types..."
+            aria-label="Filter graph nodes"
+          />
           <span
-            id="diffNavPos"
-            class="diff-nav-pos"
+            id="graphMatchCount"
+            class="graph-match-count"
             role="status"
             aria-live="polite"
             aria-atomic="true"
-          ></span>
-          <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
-          <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
-        </span>
+          >0 matching nodes</span>
+        </div>
+        <div id="legendHost"></div>
       </div>
-      <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
+      <div id="canvasContent"></div>
+    </section>
+    <div
+      id="paneSplitter"
+      class="pane-splitter"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize MLIR code pane"
+      aria-controls="codePane"
+      aria-valuemin="280"
+      aria-valuemax="800"
+      aria-valuenow="400"
+      tabindex="0"
+      title="Drag or use Left/Right arrows to resize MLIR pane (double-click to reset)"
+    >
+      <span class="pane-splitter-grip" aria-hidden="true"></span>
     </div>
-    <div class="inspector-section" id="inspectorPanel">
-      <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
-      <div id="arenaPanel" class="arena-panel"></div>
-      <div class="pane-header">
-        <h2 class="pane-header-title">Selected Operation Inspector</h2>
-        <button
-          id="clearSelectionBtn"
-          type="button"
-          class="mini-btn inspector-clear-btn"
-          title="Clear selection (Esc)"
-          aria-keyshortcuts="Escape"
-          hidden
-        >
-          <span>Clear</span>
-          <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
-        </button>
+    <section class="code-pane" id="codePane" aria-label="IR and operation inspector">
+      <div class="mlir-section" id="mlirPanel">
+        <div class="pane-header">
+          <h2 id="mlirHeaderTitle" class="pane-header-title">MLIR IR Snapshot</h2>
+          <div class="pane-header-actions">
+            <button
+              id="wrapToggleBtn"
+              type="button"
+              class="mini-btn"
+              aria-pressed="false"
+              title="Toggle soft line wrapping in MLIR pane"
+            >Wrap</button>
+            <button
+              id="copyMlirBtn"
+              type="button"
+              class="mini-btn"
+              title="Copy active MLIR text to clipboard"
+            >Copy</button>
+            <span
+              id="copyMlirStatus"
+              class="sr-only"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            ></span>
+            <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
+              Show Diff
+            </button>
+          </div>
+        </div>
+        <div id="diffSummaryBar" class="diff-summary-bar" hidden>
+          <span class="diff-counts">
+            <span id="diffCountDel" class="diff-count-del">-0 removed</span>
+            /
+            <span id="diffCountAdd" class="diff-count-add">+0 added</span>
+          </span>
+          <span class="diff-nav">
+            <span
+              id="diffNavPos"
+              class="diff-nav-pos"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            ></span>
+            <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
+            <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
+          </span>
+        </div>
+        <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
       </div>
-      <div class="inspector" id="inspector" aria-live="polite">
-        Click any node in the graph to inspect its tensor types and attributes.
+      <div class="inspector-section" id="inspectorPanel">
+        <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
+        <div id="arenaPanel" class="arena-panel"></div>
+        <div class="pane-header">
+          <h2 class="pane-header-title">Selected Operation Inspector</h2>
+          <button
+            id="clearSelectionBtn"
+            type="button"
+            class="mini-btn inspector-clear-btn"
+            title="Clear selection (Esc)"
+            aria-keyshortcuts="Escape"
+            hidden
+          >
+            <span>Clear</span>
+            <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
+          </button>
+        </div>
+        <div class="inspector" id="inspector" aria-live="polite">
+          Click any node in the graph to inspect its tensor types and attributes.
+        </div>
       </div>
-    </div>
-  </aside>
+    </section>
+  </main>
 </div>
 <script>
-const TIMELINE_DATA = {"snapshots":[{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_expert_a = stablehlo.constant dense\u003c[\n      [1.0, 0.05, 2.0, -0.02],\n      [0.8, -0.01, 1.5, 0.03],\n      [1.2, 0.02, 2.5, -0.01]\n    ]\u003e : tensor\u003c3x4xf32\u003e\n    %w_expert_b = stablehlo.constant dense\u003c[\n      [1.4, -0.03, 1.8, 0.01],\n      [1.0, 0.02, 1.7, -0.02],\n      [0.9, 0.01, 2.1, 0.04]\n    ]\u003e : tensor\u003c3x4xf32\u003e\n    %w_merged = stablehlo.custom_call %w_expert_a, %w_expert_b {call_target_name = \"castforge.merge\"} : (tensor\u003c3x4xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_expert_a = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_expert_a"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[\n      [1.0, 0.05, 2.0, -0.02],\n      [0.8, -0.01, 1.5, 0.03],\n      [1.2, 0.02, 2.5, -0.01]\n    ]\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n3","label":"%w_expert_b = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_expert_b"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[\n      [1.4, -0.03, 1.8, 0.01],\n      [1.0, 0.02, 1.7, -0.02],\n      [0.9, 0.01, 2.1, 0.04]\n    ]\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n4","label":"%w_merged = stablehlo.custom_call (castforge.merge)","op_name":"stablehlo.custom_call","category":"compute","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":"castforge.merge","attributes":{"call_target_name":"\"castforge.merge\""},"function_name":"forward"},{"id":"n5","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n6","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n2","to":"n4","ssa_name":"w_expert_a","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"w_expert_b","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n1","to":"n5","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n4","to":"n5","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n5","to":"n6","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":96,"total_activation_bytes":104,"naive_activation_bytes":104,"reusable_slot_count":2,"arena_workspace_bytes":80,"inplace_reuse_count":0}},{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_merged = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n3","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n4","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n1","to":"n3","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n2","to":"n3","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":48,"total_activation_bytes":56,"naive_activation_bytes":56,"reusable_slot_count":1,"arena_workspace_bytes":32,"inplace_reuse_count":0}},{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_merged = stablehlo.constant dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e\n    %w_merged_deq = stablehlo.uniform_dequantize %w_merged : (tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e) -\u003e tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged_deq {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_merged = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"},"function_name":"forward"},{"id":"n3","label":"%w_merged_deq = stablehlo.uniform_dequantize","op_name":"stablehlo.uniform_dequantize","category":"quant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged_deq"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n4","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n5","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n2","to":"n3","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"},{"from":"n1","to":"n4","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"w_merged_deq","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n4","to":"n5","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":12,"total_activation_bytes":104,"naive_activation_bytes":104,"reusable_slot_count":2,"arena_workspace_bytes":80,"inplace_reuse_count":0}}],"frames":[{"step_index":0,"pass_name":"Initial IR","changed":false,"ops_removed":0,"ops_modified":0,"ops_created":0,"snapshot_index":0,"mlir_diff":null},{"step_index":1,"pass_name":"merge-weights","changed":true,"ops_removed":2,"ops_modified":1,"ops_created":0,"snapshot_index":1,"mlir_diff":"--- a/module.mlir\n+++ b/module.mlir\n  module @weight_surgery_demo {\n    func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n-     %w_expert_a = stablehlo.constant dense\u003c[\n-       [1.0, 0.05, 2.0, -0.02],\n-       [0.8, -0.01, 1.5, 0.03],\n-       [1.2, 0.02, 2.5, -0.01]\n-     ]\u003e : tensor\u003c3x4xf32\u003e\n-     %w_expert_b = stablehlo.constant dense\u003c[\n-       [1.4, -0.03, 1.8, 0.01],\n-       [1.0, 0.02, 1.7, -0.02],\n-       [0.9, 0.01, 2.1, 0.04]\n-     ]\u003e : tensor\u003c3x4xf32\u003e\n-     %w_merged = stablehlo.custom_call %w_expert_a, %w_expert_b {call_target_name = \"castforge.merge\"} : (tensor\u003c3x4xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c3x4xf32\u003e\n+     %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n      %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n      return %out : tensor\u003c2x4xf32\u003e\n    }\n  }\n// Summary: -11 removed / +1 added lines\n"},{"step_index":2,"pass_name":"quantize","changed":true,"ops_removed":0,"ops_modified":1,"ops_created":1,"snapshot_index":2,"mlir_diff":"--- a/module.mlir\n+++ b/module.mlir\n  module @weight_surgery_demo {\n    func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n-     %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n-     %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n+     %w_merged = stablehlo.constant dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e\n+     %w_merged_deq = stablehlo.uniform_dequantize %w_merged : (tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e) -\u003e tensor\u003c3x4xf32\u003e\n+     %out = stablehlo.dot_general %x, %w_merged_deq {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n      return %out : tensor\u003c2x4xf32\u003e\n    }\n  }\n// Summary: -2 removed / +3 added lines\n"}]};
+const TIMELINE_DATA = {"snapshots":[{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_expert_a = stablehlo.constant dense\u003c[\n      [1.0, 0.05, 2.0, -0.02],\n      [0.8, -0.01, 1.5, 0.03],\n      [1.2, 0.02, 2.5, -0.01]\n    ]\u003e : tensor\u003c3x4xf32\u003e\n    %w_expert_b = stablehlo.constant dense\u003c[\n      [1.4, -0.03, 1.8, 0.01],\n      [1.0, 0.02, 1.7, -0.02],\n      [0.9, 0.01, 2.1, 0.04]\n    ]\u003e : tensor\u003c3x4xf32\u003e\n    %w_merged = stablehlo.custom_call %w_expert_a, %w_expert_b {call_target_name = \"castforge.merge\"} : (tensor\u003c3x4xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_expert_a = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_expert_a"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[\n      [1.0, 0.05, 2.0, -0.02],\n      [0.8, -0.01, 1.5, 0.03],\n      [1.2, 0.02, 2.5, -0.01]\n    ]\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n3","label":"%w_expert_b = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_expert_b"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[\n      [1.4, -0.03, 1.8, 0.01],\n      [1.0, 0.02, 1.7, -0.02],\n      [0.9, 0.01, 2.1, 0.04]\n    ]\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n4","label":"%w_merged = stablehlo.custom_call (castforge.merge)","op_name":"stablehlo.custom_call","category":"compute","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":"castforge.merge","attributes":{"call_target_name":"\"castforge.merge\""},"function_name":"forward"},{"id":"n5","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n6","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n2","to":"n4","ssa_name":"w_expert_a","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"w_expert_b","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n1","to":"n5","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n4","to":"n5","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n5","to":"n6","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":96,"total_activation_bytes":104,"naive_activation_bytes":104,"reusable_slot_count":2,"arena_workspace_bytes":80,"inplace_reuse_count":0}},{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_merged = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.005021... (152 bytes total)\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n3","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n4","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n1","to":"n3","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n2","to":"n3","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":48,"total_activation_bytes":56,"naive_activation_bytes":56,"reusable_slot_count":1,"arena_workspace_bytes":32,"inplace_reuse_count":0}},{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_merged = stablehlo.constant dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e\n    %w_merged_deq = stablehlo.uniform_dequantize %w_merged : (tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e) -\u003e tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged_deq {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_merged = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"},"function_name":"forward"},{"id":"n3","label":"%w_merged_deq = stablehlo.uniform_dequantize","op_name":"stablehlo.uniform_dequantize","category":"quant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged_deq"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n4","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n5","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n2","to":"n3","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"},{"from":"n1","to":"n4","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"w_merged_deq","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n4","to":"n5","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":12,"total_activation_bytes":104,"naive_activation_bytes":104,"reusable_slot_count":2,"arena_workspace_bytes":80,"inplace_reuse_count":0}}],"frames":[{"step_index":0,"pass_name":"Initial IR","changed":false,"ops_removed":0,"ops_modified":0,"ops_created":0,"snapshot_index":0,"mlir_diff":null},{"step_index":1,"pass_name":"merge-weights","changed":true,"ops_removed":2,"ops_modified":1,"ops_created":0,"snapshot_index":1,"mlir_diff":"--- a/module.mlir\n+++ b/module.mlir\n@@ -1,16 +1,6 @@\n  module @weight_surgery_demo {\n    func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n-     %w_expert_a = stablehlo.constant dense\u003c[\n-       [1.0, 0.05, 2.0, -0.02],\n-       [0.8, -0.01, 1.5, 0.03],\n-       [1.2, 0.02, 2.5, -0.01]\n-     ]\u003e : tensor\u003c3x4xf32\u003e\n-     %w_expert_b = stablehlo.constant dense\u003c[\n-       [1.4, -0.03, 1.8, 0.01],\n-       [1.0, 0.02, 1.7, -0.02],\n-       [0.9, 0.01, 2.1, 0.04]\n-     ]\u003e : tensor\u003c3x4xf32\u003e\n-     %w_merged = stablehlo.custom_call %w_expert_a, %w_expert_b {call_target_name = \"castforge.merge\"} : (tensor\u003c3x4xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c3x4xf32\u003e\n+     %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n      %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n      return %out : tensor\u003c2x4xf32\u003e\n    }\n// Summary: -11 removed / +1 added lines\n"},{"step_index":2,"pass_name":"quantize","changed":true,"ops_removed":0,"ops_modified":1,"ops_created":1,"snapshot_index":2,"mlir_diff":"--- a/module.mlir\n+++ b/module.mlir\n@@ -1,7 +1,8 @@\n  module @weight_surgery_demo {\n    func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n-     %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n-     %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n+     %w_merged = stablehlo.constant dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e\n+     %w_merged_deq = stablehlo.uniform_dequantize %w_merged : (tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e) -\u003e tensor\u003c3x4xf32\u003e\n+     %out = stablehlo.dot_general %x, %w_merged_deq {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n      return %out : tensor\u003c2x4xf32\u003e\n    }\n  }\n// Summary: -2 removed / +3 added lines\n"}]};
 const SNAPSHOTS = TIMELINE_DATA.snapshots || [];
 const FRAMES = (TIMELINE_DATA.frames || []).map(f => {
   const snap = SNAPSHOTS[f.snapshot_index] || {};
@@ -1031,8 +1359,16 @@ const CATEGORIES = [
 const CATEGORY_LABELS = new Map(CATEGORIES);
 const DIFF_CONTEXT = 3;
 const MATCH_COUNT_DEBOUNCE_MS = 200;
+const MIN_CODE_PANE_WIDTH = 280;
+const MIN_CANVAS_WIDTH = 420;
+const SPLITTER_WIDTH = 6;
+const SPLITTER_STEP = 32;
+const COPY_FEEDBACK_MS = 1600;
+const fnDeclRe = /\bfunc\.func\s+(?:private\s+|public\s+|nested\s+)?@([A-Za-z0-9_$.-]+)/;
+const ssaDefRe = /^\s*(%[A-Za-z0-9_$.-]+(?:\s*,\s*%[A-Za-z0-9_$.-]+)*)\s*=/;
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
 let showDiff = false;
+let wrapMlir = false;
 let changedOnly = false;
 let searchQuery = '';
 const activeCategories = new Set();
@@ -1041,6 +1377,7 @@ let selectedNodeId = null;
 let diffChangeEls = [];
 let currentChangeIdx = -1;
 let matchCountTimer = null;
+let copyFeedbackTimer = null;
 let activeCompactPane = 'graph';
 let compactTimelineOpen = false;
 
@@ -1058,6 +1395,30 @@ function updateInspectorTabBadge(label) {
     badge.hidden = true;
     tab.classList.remove('has-selection');
   }
+}
+
+const compactViewportQuery = window.matchMedia
+  ? window.matchMedia('(max-width: 1024px)')
+  : null;
+
+function syncCompactTabpanelSemantics() {
+  const isCompact = Boolean(compactViewportQuery && compactViewportQuery.matches);
+  const panels = [
+    ['canvasPane', 'tabGraph'],
+    ['mlirPanel', 'tabMlir'],
+    ['inspectorPanel', 'tabInspector']
+  ];
+  panels.forEach(([panelId, tabId]) => {
+    const panel = document.getElementById(panelId);
+    if (!panel) return;
+    if (isCompact) {
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', tabId);
+    } else {
+      panel.removeAttribute('role');
+      panel.removeAttribute('aria-labelledby');
+    }
+  });
 }
 
 function setActiveCompactPane(pane, shouldFocus) {
@@ -1214,6 +1575,79 @@ function scrollCodeElIntoView(codeEl, targetEl) {
   codeEl.scrollTop = targetScroll;
 }
 
+function extractFunctionName(rawLine) {
+  const m = String(rawLine || '').match(fnDeclRe);
+  return m ? m[1] : null;
+}
+
+function getCurrentGraphData() {
+  const f = FRAMES[currentIdx];
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
+  return { nodes, edges };
+}
+
+function resolveNodeForMlirLine(rawLine, fnName, nodes, edges) {
+  const raw = String(rawLine || '');
+  if (!raw.trim() || !nodes || nodes.length === 0) return null;
+  const scoped = fnName
+    ? nodes.filter(n => (n.function_name || 'main') === fnName)
+    : nodes;
+  if (scoped.length === 0) return null;
+
+  const defMatch = raw.match(ssaDefRe);
+  if (defMatch) {
+    const defs = defMatch[1].split(',').map(s => s.trim().replace(/^%/, ''));
+    for (const n of scoped) {
+      if (n.category === 'arg') continue;
+      const primary = getPrimarySsa(n, edges);
+      if (primary && defs.includes(primary)) return n;
+      const resNames = Array.isArray(n.result_names) ? n.result_names : [];
+      if (resNames.some(r => defs.includes(String(r || '').replace(/^%/, '')))) {
+        return n;
+      }
+    }
+  }
+
+  if (fnDeclRe.test(raw) || /^\s*\^/.test(raw)) {
+    for (const n of scoped) {
+      if (n.category === 'arg') {
+        const tok = n.label || '';
+        if (tok && (raw.includes(tok + ':') || raw.includes(tok + ' :'))) return n;
+      }
+    }
+  }
+
+  for (const n of scoped) {
+    if (n.category === 'arg') continue;
+    const primary = getPrimarySsa(n, edges);
+    if (
+      !primary
+      && (
+        (n.op_name && raw.includes(n.op_name))
+        || (n.op_name === 'func.return' && /^\s*return\b/.test(raw))
+      )
+    ) {
+      return n;
+    }
+  }
+  return null;
+}
+
+function annotateMlirLine(span, rawLine, fnName, diffType, nodes, edges) {
+  span.dataset.rawLine = rawLine;
+  span.dataset.fn = fnName || '';
+  if (diffType) span.dataset.diffType = diffType;
+  if (diffType === 'del') return;
+  const matched = resolveNodeForMlirLine(rawLine, fnName, nodes, edges);
+  if (!matched) return;
+  span.dataset.nodeId = matched.id;
+  span.classList.add('mlir-linkable');
+  span.tabIndex = 0;
+  span.setAttribute('role', 'button');
+  span.title = 'Click or press Enter to jump to graph node';
+}
+
 function parseUnifiedDiff(diffText) {
   const rawLines = diffText.split('\n');
   if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
@@ -1221,31 +1655,47 @@ function parseUnifiedDiff(diffText) {
   const body = [];
   let removed = 0;
   let added = 0;
+  let currentFn = '';
   for (const line of rawLines) {
     if (line.startsWith('---') || line.startsWith('+++')) {
       headers.push(line);
     } else if (line.startsWith('// Summary:')) {
       continue;
-    } else if (line.startsWith('+ ')) {
-      added++;
-      body.push({ type: 'add', text: line });
-    } else if (line.startsWith('- ')) {
-      removed++;
-      body.push({ type: 'del', text: line });
+    } else if (line.startsWith('@@ ')) {
+      const headerFn = extractFunctionName(line);
+      if (headerFn) currentFn = headerFn;
+      body.push({ type: 'hunk', text: line });
     } else {
-      body.push({ type: 'ctx', text: line });
+      const raw = line.length >= 2 ? line.slice(2) : line;
+      const declaredFn = extractFunctionName(raw);
+      if (declaredFn) currentFn = declaredFn;
+      if (line.startsWith('+ ')) {
+        added++;
+        body.push({ type: 'add', text: line, fn: currentFn });
+      } else if (line.startsWith('- ')) {
+        removed++;
+        body.push({ type: 'del', text: line, fn: currentFn });
+      } else {
+        body.push({ type: 'ctx', text: line, fn: currentFn });
+      }
     }
   }
   return { headers, body, removed, added };
 }
 
-function createDiffLineSpan(entry) {
+function createDiffLineSpan(entry, nodes, edges) {
   const span = document.createElement('span');
   if (entry.type === 'add') span.className = 'diff-add';
   else if (entry.type === 'del') span.className = 'diff-del';
+  else if (entry.type === 'hunk') span.className = 'diff-hunk';
   else span.className = 'diff-ctx';
-  span.dataset.rawLine = entry.text.slice(2);
-  span.dataset.diffType = entry.type;
+  if (entry.type === 'hunk') {
+    span.dataset.diffType = 'hunk';
+    span.textContent = entry.text;
+    return span;
+  }
+  const raw = entry.text.slice(2);
+  annotateMlirLine(span, raw, entry.fn || '', entry.type, nodes, edges);
   span.textContent = entry.text;
   return span;
 }
@@ -1313,15 +1763,18 @@ function updateDiffNavButtons() {
   }
 }
 
-function renderSnapshotLines(codeEl, text) {
+function renderSnapshotLines(codeEl, text, nodes, edges) {
   codeEl.innerHTML = '';
   const lines = (text || '').split('\n');
   const frag = document.createDocumentFragment();
+  let currentFn = '';
   lines.forEach((line, idx) => {
+    const declaredFn = extractFunctionName(line);
+    if (declaredFn) currentFn = declaredFn;
     const span = document.createElement('span');
     span.className = 'code-line';
     span.dataset.lineIdx = String(idx);
-    span.dataset.rawLine = line;
+    annotateMlirLine(span, line, currentFn, '', nodes, edges);
     span.textContent = line;
     frag.appendChild(span);
   });
@@ -1331,6 +1784,7 @@ function renderSnapshotLines(codeEl, text) {
 function expandFoldButton(btn) {
   if (!btn || !btn._hiddenEntries || !btn.parentNode) return [];
   const codeEl = document.getElementById('mlirCode');
+  const { nodes, edges } = getCurrentGraphData();
   const folds = codeEl
     ? Array.from(codeEl.querySelectorAll('.diff-fold-btn'))
     : [];
@@ -1342,7 +1796,7 @@ function expandFoldButton(btn) {
       const frag = document.createDocumentFragment();
       const inserted = [];
       btn._hiddenEntries.forEach(entry => {
-        const sp = createDiffLineSpan(entry);
+        const sp = createDiffLineSpan(entry, nodes, edges);
         inserted.push(sp);
         frag.appendChild(sp);
       });
@@ -1353,15 +1807,102 @@ function expandFoldButton(btn) {
   );
 }
 
+function setMlirWrap(enabled) {
+  wrapMlir = Boolean(enabled);
+  const codeEl = document.getElementById('mlirCode');
+  const btn = document.getElementById('wrapToggleBtn');
+  if (codeEl) codeEl.classList.toggle('wrap-lines', wrapMlir);
+  if (btn) btn.setAttribute('aria-pressed', wrapMlir ? 'true' : 'false');
+}
+
+function getActiveMlirCopyText() {
+  if (FRAMES.length === 0) return '';
+  const f = FRAMES[currentIdx];
+  if (!f) return '';
+  const isSingle = FRAMES.length <= 1;
+  const hasDiff = !isSingle && currentIdx > 0 && typeof f.mlir_diff === 'string';
+  if (showDiff && hasDiff) return f.mlir_diff || '';
+  return f.mlir_text || '';
+}
+
+function showCopyFeedback(ok) {
+  const btn = document.getElementById('copyMlirBtn');
+  const statusEl = document.getElementById('copyMlirStatus');
+  if (copyFeedbackTimer !== null) {
+    clearTimeout(copyFeedbackTimer);
+    copyFeedbackTimer = null;
+  }
+  if (btn) {
+    btn.textContent = ok ? 'Copied' : 'Copy failed';
+    btn.classList.toggle('copied', ok);
+  }
+  if (statusEl) {
+    statusEl.textContent = '';
+    setTimeout(() => {
+      setStatusText(
+        statusEl,
+        ok ? 'Copied MLIR to clipboard' : 'Failed to copy MLIR'
+      );
+    }, 10);
+  }
+  copyFeedbackTimer = setTimeout(() => {
+    copyFeedbackTimer = null;
+    if (btn) {
+      btn.textContent = 'Copy';
+      btn.classList.remove('copied');
+    }
+  }, COPY_FEEDBACK_MS);
+}
+
+function fallbackCopyText(text) {
+  const prevFocus = document.activeElement;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.readOnly = true;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  ta.style.pointerEvents = 'none';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch (_err) {
+    ok = false;
+  }
+  document.body.removeChild(ta);
+  if (prevFocus && typeof prevFocus.focus === 'function') {
+    prevFocus.focus({ preventScroll: true });
+  }
+  return ok;
+}
+
+function copyActiveMlir() {
+  const text = getActiveMlirCopyText();
+  if (!text) return;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    navigator.clipboard.writeText(text).then(
+      () => showCopyFeedback(true),
+      () => showCopyFeedback(fallbackCopyText(text))
+    );
+  } else {
+    showCopyFeedback(fallbackCopyText(text));
+  }
+}
+
 function renderMlirPane(f, autoScrollDiff) {
   const codeEl = document.getElementById('mlirCode');
   const titleEl = document.getElementById('mlirHeaderTitle');
   const diffBtn = document.getElementById('diffToggleBtn');
+  const copyBtn = document.getElementById('copyMlirBtn');
   const summaryBar = document.getElementById('diffSummaryBar');
   const isSingle = FRAMES.length <= 1;
   const hasDiff = !isSingle && currentIdx > 0 && typeof f.mlir_diff === 'string';
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
   diffChangeEls = [];
   currentChangeIdx = -1;
+  if (copyBtn) copyBtn.disabled = false;
 
   if (isSingle) {
     diffBtn.hidden = true;
@@ -1379,7 +1920,7 @@ function renderMlirPane(f, autoScrollDiff) {
     summaryBar.hidden = true;
     setStatusText(document.getElementById('diffNavPos'), '');
     titleEl.textContent = 'MLIR IR Snapshot';
-    renderSnapshotLines(codeEl, f.mlir_text || '');
+    renderSnapshotLines(codeEl, f.mlir_text || '', nodes, edges);
     return;
   }
 
@@ -1407,7 +1948,10 @@ function renderMlirPane(f, autoScrollDiff) {
 
     const visible = new Array(parsed.body.length).fill(false);
     for (let i = 0; i < parsed.body.length; i++) {
-      if (parsed.body[i].type !== 'ctx') {
+      const t = parsed.body[i].type;
+      if (t === 'hunk') {
+        visible[i] = true;
+      } else if (t === 'add' || t === 'del') {
         const lo = Math.max(0, i - DIFF_CONTEXT);
         const hi = Math.min(parsed.body.length - 1, i + DIFF_CONTEXT);
         for (let k = lo; k <= hi; k++) visible[k] = true;
@@ -1427,8 +1971,8 @@ function renderMlirPane(f, autoScrollDiff) {
     while (i < parsed.body.length) {
       if (visible[i]) {
         const entry = parsed.body[i];
-        const sp = createDiffLineSpan(entry);
-        if (entry.type !== 'ctx') {
+        const sp = createDiffLineSpan(entry, nodes, edges);
+        if (entry.type === 'add' || entry.type === 'del') {
           if (!inChangeBlock) {
             diffChangeEls.push(sp);
             inChangeBlock = true;
@@ -1450,6 +1994,8 @@ function renderMlirPane(f, autoScrollDiff) {
         foldBtn.className = 'diff-fold-btn';
         const unit = hidden.length === 1 ? 'line' : 'lines';
         foldBtn.textContent = `⋮ Show ${hidden.length} unchanged ${unit}`;
+        const foldFns = Array.from(new Set(hidden.map(e => e.fn).filter(Boolean)));
+        foldBtn.dataset.fns = foldFns.join(',');
         foldBtn._hiddenEntries = hidden;
         foldBtn.onclick = () => expandFoldButton(foldBtn);
         frag.appendChild(foldBtn);
@@ -1472,7 +2018,7 @@ function renderMlirPane(f, autoScrollDiff) {
     summaryBar.hidden = true;
     setStatusText(document.getElementById('diffNavPos'), '');
     titleEl.textContent = 'MLIR IR Snapshot';
-    renderSnapshotLines(codeEl, f.mlir_text || '');
+    renderSnapshotLines(codeEl, f.mlir_text || '', nodes, edges);
   }
 }
 
@@ -1497,21 +2043,18 @@ function highlightMlirForNode(node, edges, shouldScroll) {
   if (!node) return;
   const ssa = getPrimarySsa(node, edges);
   const targetFn = node.function_name || 'main';
-  const fnDeclRe = /\bfunc\.func\s+(?:private\s+|public\s+|nested\s+)?@([A-Za-z0-9_$.-]+)/;
+  const allSpans = Array.from(codeEl.querySelectorAll('[data-raw-line]'));
+  const allFolds = Array.from(codeEl.querySelectorAll('.diff-fold-btn'));
+  const docHasFn = allSpans.some(sp => Boolean(sp.dataset.fn))
+    || allFolds.some(fold => Boolean(fold.dataset.fns));
 
   const findInSpans = (spans) => {
-    let inFn = false;
-    let sawAnyFn = false;
     let preferred = null;
     let fallback = null;
     for (const sp of spans) {
+      const spFn = sp.dataset.fn || '';
+      if (docHasFn && spFn !== targetFn) continue;
       const raw = sp.dataset.rawLine || '';
-      const fnMatch = raw.match(fnDeclRe);
-      if (fnMatch) {
-        sawAnyFn = true;
-        inFn = fnMatch[1] === targetFn;
-      }
-      if (sawAnyFn && !inFn) continue;
       if (!lineMatchesNode(raw, node, ssa)) continue;
       const dt = sp.dataset.diffType || '';
       if (dt === 'del') {
@@ -1524,12 +2067,16 @@ function highlightMlirForNode(node, edges, shouldScroll) {
     return preferred || fallback;
   };
 
-  let match = findInSpans(Array.from(codeEl.querySelectorAll('[data-raw-line]')));
+  let match = findInSpans(allSpans);
   if (!match) {
-    const folds = Array.from(codeEl.querySelectorAll('.diff-fold-btn'));
-    for (const fold of folds) {
+    const entryMatches = (e) => {
+      const eFn = e.fn || '';
+      if (docHasFn && eFn !== targetFn) return false;
+      return lineMatchesNode(e.text.slice(2), node, ssa);
+    };
+    for (const fold of allFolds) {
       const entries = fold._hiddenEntries || [];
-      if (entries.some(e => lineMatchesNode(e.text.slice(2), node, ssa))) {
+      if (entries.some(entryMatches)) {
         const expanded = expandFoldButton(fold);
         match = findInSpans(expanded);
         if (match) break;
@@ -1543,7 +2090,7 @@ function highlightMlirForNode(node, edges, shouldScroll) {
 }
 
 function clearNodeHighlights() {
-  document.querySelectorAll('.node-card').forEach(el => {
+  document.querySelectorAll('.node-card, .arg-chip').forEach(el => {
     el.classList.remove('selected', 'is-producer', 'is-consumer');
     el.setAttribute('aria-pressed', 'false');
     el.querySelectorAll('.rel-tag').forEach(tag => tag.remove());
@@ -1552,7 +2099,7 @@ function clearNodeHighlights() {
 
 function findRenderedCardById(nodeId) {
   if (!nodeId) return null;
-  const cards = document.querySelectorAll('.node-card');
+  const cards = document.querySelectorAll('.node-card, .arg-chip');
   for (const el of cards) {
     if (el.dataset.nodeId === nodeId) return el;
   }
@@ -1656,7 +2203,7 @@ function selectNode(node, cardEl, shouldScroll) {
 
   const producerIds = new Set(edges.filter(e => e.to === node.id).map(e => e.from));
   const consumerIds = new Set(edges.filter(e => e.from === node.id).map(e => e.to));
-  document.querySelectorAll('.node-card').forEach(el => {
+  document.querySelectorAll('.node-card, .arg-chip').forEach(el => {
     const nid = el.dataset.nodeId;
     if (!nid || nid === node.id) return;
     const tagHost = el.querySelector('.node-head') || el;
@@ -1786,10 +2333,90 @@ function formatEdgeSource(edge, nodeById) {
   return `${origin} : ${edge.tensor_type}`;
 }
 
+function formatEdgeInputLabel(edge, nodeById) {
+  if (edge.ssa_name) {
+    return edge.ssa_name.startsWith('%') ? edge.ssa_name : '%' + edge.ssa_name;
+  }
+  const src = nodeById.get(edge.from);
+  return src ? (src.label || src.op_name) : edge.from;
+}
+
+function formatCompactType(ty) {
+  const raw = String(ty || '()').trim();
+  if (raw.startsWith('tensor<') && raw.endsWith('>')) {
+    return raw.slice(7, -1);
+  }
+  return raw;
+}
+
+function computeTopologicalRanks(opNodes, edges) {
+  if (opNodes.length === 0) return [];
+  const opIndex = new Map();
+  const preds = new Map();
+  const succs = new Map();
+  const inDeg = new Map();
+  const rank = new Map();
+  opNodes.forEach((n, i) => {
+    opIndex.set(n.id, i);
+    preds.set(n.id, new Set());
+    succs.set(n.id, new Set());
+    inDeg.set(n.id, 0);
+    rank.set(n.id, 0);
+  });
+  edges.forEach(e => {
+    if (!opIndex.has(e.from) || !opIndex.has(e.to) || e.from === e.to) return;
+    const s = succs.get(e.from);
+    if (!s.has(e.to)) {
+      s.add(e.to);
+      preds.get(e.to).add(e.from);
+      inDeg.set(e.to, inDeg.get(e.to) + 1);
+    }
+  });
+  const queue = [];
+  opNodes.forEach(n => {
+    if (inDeg.get(n.id) === 0) queue.push(n.id);
+  });
+  const visited = new Set();
+  let head = 0;
+  let maxVisitedRank = -1;
+  while (head < queue.length) {
+    const id = queue[head++];
+    visited.add(id);
+    const r = rank.get(id);
+    if (r > maxVisitedRank) maxVisitedRank = r;
+    succs.get(id).forEach(nextId => {
+      if (r + 1 > rank.get(nextId)) rank.set(nextId, r + 1);
+      const deg = inDeg.get(nextId) - 1;
+      inDeg.set(nextId, deg);
+      if (deg === 0) queue.push(nextId);
+    });
+  }
+  if (visited.size < opNodes.length) {
+    const fallbackRank = maxVisitedRank + 1;
+    opNodes.forEach(n => {
+      if (visited.has(n.id)) return;
+      let predMax = -1;
+      preds.get(n.id).forEach(p => {
+        if (visited.has(p) && rank.get(p) > predMax) predMax = rank.get(p);
+      });
+      rank.set(n.id, predMax >= 0 ? predMax + 1 : fallbackRank);
+    });
+  }
+  const buckets = new Map();
+  opNodes.forEach(n => {
+    const r = rank.get(n.id) || 0;
+    if (!buckets.has(r)) buckets.set(r, []);
+    buckets.get(r).push(n);
+  });
+  return Array.from(buckets.keys())
+    .sort((a, b) => a - b)
+    .map(r => buckets.get(r));
+}
+
 function getVisibleFrameIndices() {
   const indices = [];
   for (let i = 0; i < FRAMES.length; i++) {
-    if (!changedOnly || FRAMES[i].changed === true) {
+    if (!changedOnly || i === 0 || FRAMES[i].changed === true) {
       indices.push(i);
     }
   }
@@ -1829,7 +2456,7 @@ function updateChangedOnlyButton() {
   if (!changedBtn) return;
   changedBtn.setAttribute('aria-pressed', changedOnly ? 'true' : 'false');
   const labelEl = document.getElementById('changedOnlyLabel');
-  const changedCount = FRAMES.filter(f => f.changed === true).length;
+  const changedCount = FRAMES.filter((f, i) => i > 0 && f.changed === true).length;
   const totalPasses = Math.max(0, FRAMES.length - 1);
   const labelText = `Changed only (${changedCount}/${totalPasses})`;
   if (labelEl) {
@@ -1854,7 +2481,9 @@ function selectStep(idx) {
 function renderSidebar() {
   const sb = document.getElementById('sidebarList');
   updateChangedOnlyButton();
-  const hadSidebarFocus = sb.contains(document.activeElement);
+  const activeEl = document.activeElement;
+  const wasResetBtn = Boolean(activeEl && activeEl.id === 'showAllPassesBtn');
+  const hadSidebarFocus = !wasResetBtn && sb.contains(activeEl);
   sb.innerHTML = '';
   let activeBtn = null;
   const visibleIndices = getVisibleFrameIndices();
@@ -1872,11 +2501,17 @@ function renderSidebar() {
     const isBaseline = idx === 0;
     let badgesHtml = '';
     if (isBaseline) {
-      badgesHtml = '<span class="badge baseline">BASELINE</span>';
+      const pinnedHtml = changedOnly ? '<span class="badge pinned">PINNED</span>' : '';
+      badgesHtml = `<span class="badge baseline">BASELINE</span>${pinnedHtml}`;
     } else {
+      const presetHtml = f.preset
+        ? `<span class="badge preset" title="From preset ${esc(f.preset)}">`
+          + `${esc(f.preset)}</span>`
+        : '';
       const statusCls = f.changed ? 'changed' : '';
       const statusTxt = f.changed ? 'CHANGED' : 'NO-OP';
       badgesHtml = `
+        ${presetHtml}
         <span class="badge ${statusCls}">${statusTxt}</span>
         <span class="badge">-${f.ops_removed}</span>
         <span class="badge">~${f.ops_modified}</span>
@@ -1892,10 +2527,30 @@ function renderSidebar() {
     `;
     sb.appendChild(btn);
   });
-  if (visibleIndices.length === 0 && FRAMES.length > 0) {
+  if (changedOnly && FRAMES.length > 1 && visibleIndices.length <= 1) {
     const empty = document.createElement('div');
     empty.className = 'sidebar-empty';
-    empty.textContent = 'No changed passes in this trace.';
+    empty.setAttribute('role', 'status');
+    const msg = document.createElement('div');
+    msg.textContent = 'No passes modified the IR.';
+    const resetBtn = document.createElement('button');
+    resetBtn.id = 'showAllPassesBtn';
+    resetBtn.type = 'button';
+    resetBtn.className = 'mini-btn sidebar-reset-btn';
+    resetBtn.textContent = 'Show all passes';
+    resetBtn.onclick = () => {
+      withFocusHandoff(
+        resetBtn,
+        () => {
+          changedOnly = false;
+          renderSidebar();
+          renderMain();
+        },
+        ['#changedOnlyBtn', '#sidebarList .step-item.active']
+      );
+    };
+    empty.appendChild(msg);
+    empty.appendChild(resetBtn);
     sb.appendChild(empty);
   }
   if (hadSidebarFocus && activeBtn) activeBtn.focus();
@@ -2023,56 +2678,126 @@ function renderGraph(debounceCount = false) {
     const body = document.createElement('div');
     body.className = 'fn-body';
 
-    grp.nodes.forEach(n => {
-      const incoming = edges.filter(e => e.to === n.id);
-      if (incoming.length > 0) {
-        const edgeLabel = incoming
-          .map(e => formatEdgeSource(e, nodeById))
-          .join(' | ');
-        const arrow = document.createElement('div');
-        arrow.className = 'edge-arrow';
-        arrow.textContent = '↓ ' + edgeLabel;
-        body.appendChild(arrow);
-      }
-      const card = document.createElement('button');
-      card.type = 'button';
-      card.className = `node-card cat-${esc(n.category)}`;
-      card.dataset.nodeId = n.id;
-      card.setAttribute('aria-pressed', 'false');
-      const resNames = Array.isArray(n.result_names) ? n.result_names : [];
-      const ssaHtml = resNames.length > 0
-        ? `<span class="node-ssa">${esc(resNames.join(', '))}</span>`
-        : '';
-      const targetHtml = n.target_name
-        ? `<span class="node-target">${esc(n.target_name)}</span>`
-        : '';
-      const resTypes = Array.isArray(n.result_types) ? n.result_types : [];
-      const tyText = resTypes.length > 1
-        ? `(${resTypes.join(', ')})`
-        : (resTypes[0] || n.result_type || '()');
-      card.innerHTML = `
-        <span class="node-head">
-          <span class="node-cat">${esc(formatCategoryLabel(n.category))}</span>
-          ${ssaHtml}
-        </span>
-        <span class="node-body">
-          <span class="node-op-row">
-            <span class="node-op">${esc(n.op_name)}</span>
-            ${targetHtml}
-          </span>
-          <span class="node-ty">${esc(tyText)}</span>
-        </span>
-      `;
-      card.onclick = () => {
-        if (selectedNodeId === n.id) {
-          clearSelection();
-        } else {
-          selectNode(n, card, true);
-        }
-      };
-      cardById.set(n.id, card);
-      body.appendChild(card);
-    });
+    const argNodes = grp.nodes.filter(n => n.category === 'arg');
+    const opNodes = grp.nodes.filter(n => n.category !== 'arg');
+
+    if (argNodes.length > 0) {
+      const strip = document.createElement('div');
+      strip.className = 'inputs-strip';
+      const stripHdr = document.createElement('div');
+      stripHdr.className = 'inputs-strip-header';
+      stripHdr.textContent = `Inputs (${argNodes.length})`;
+      strip.appendChild(stripHdr);
+
+      const chipList = document.createElement('div');
+      chipList.className = 'inputs-chip-list';
+      argNodes.forEach(n => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'arg-chip cat-arg';
+        chip.dataset.nodeId = n.id;
+        chip.setAttribute('aria-pressed', 'false');
+        const resNames = Array.isArray(n.result_names) ? n.result_names : [];
+        const ssaText = resNames[0] || n.label || n.id;
+        const fullTy = n.result_type || '()';
+        chip.title = `${ssaText} : ${fullTy}`;
+        chip.innerHTML = `
+          <span class="arg-chip-ssa">${esc(ssaText)}</span>
+          <span class="arg-chip-ty">${esc(formatCompactType(fullTy))}</span>
+        `;
+        chip.onclick = () => {
+          if (selectedNodeId === n.id) {
+            clearSelection();
+          } else {
+            selectNode(n, chip, true);
+          }
+        };
+        cardById.set(n.id, chip);
+        chipList.appendChild(chip);
+      });
+      strip.appendChild(chipList);
+      body.appendChild(strip);
+    }
+
+    if (opNodes.length > 0) {
+      const rankRows = document.createElement('div');
+      rankRows.className = 'rank-rows';
+      const rows = computeTopologicalRanks(opNodes, edges);
+      rows.forEach((rowNodes, rankIdx) => {
+        const rowEl = document.createElement('div');
+        rowEl.className = 'rank-row';
+        rowEl.dataset.rank = String(rankIdx);
+
+        rowNodes.forEach(n => {
+          const incoming = edges.filter(e => e.to === n.id);
+          let inputsHtml = '';
+          if (incoming.length > 0) {
+            const seen = new Set();
+            const inputLabels = [];
+            incoming.forEach(e => {
+              const lbl = formatEdgeInputLabel(e, nodeById);
+              if (!seen.has(lbl)) {
+                seen.add(lbl);
+                inputLabels.push(lbl);
+              }
+            });
+            const fullTitle = incoming
+              .map(e => formatEdgeSource(e, nodeById))
+              .join(' | ');
+            inputsHtml = `
+              <span class="node-inputs">
+                <span class="node-input-pill" title="${esc(fullTitle)}">`
+                  + `&#8592; ${esc(inputLabels.join(', '))}</span>
+              </span>
+            `;
+          }
+          const card = document.createElement('button');
+          card.type = 'button';
+          card.className = `node-card cat-${esc(n.category)}`;
+          card.dataset.nodeId = n.id;
+          card.setAttribute('aria-pressed', 'false');
+          const resNames = Array.isArray(n.result_names) ? n.result_names : [];
+          const ssaHtml = resNames.length > 0
+            ? `<span class="node-ssa">${esc(resNames.join(', '))}</span>`
+            : '';
+          const targetHtml = n.target_name
+            ? `<span class="node-target">${esc(n.target_name)}</span>`
+            : '';
+          const resTypes = Array.isArray(n.result_types) ? n.result_types : [];
+          const tyText = resTypes.length > 1
+            ? `(${resTypes.join(', ')})`
+            : (resTypes[0] || n.result_type || '()');
+          card.innerHTML = `
+            <span class="node-head">
+              <span class="node-cat">${esc(formatCategoryLabel(n.category))}</span>
+              ${ssaHtml}
+            </span>
+            <span class="node-body">
+              <span class="node-main">
+                <span class="node-op-row">
+                  <span class="node-op">${esc(n.op_name)}</span>
+                  ${targetHtml}
+                </span>
+                <span class="node-ty">${esc(tyText)}</span>
+              </span>
+              ${inputsHtml}
+            </span>
+          `;
+          card.onclick = () => {
+            if (selectedNodeId === n.id) {
+              clearSelection();
+            } else {
+              selectNode(n, card, true);
+            }
+          };
+          cardById.set(n.id, card);
+          rowEl.appendChild(card);
+        });
+
+        rankRows.appendChild(rowEl);
+      });
+      body.appendChild(rankRows);
+    }
 
     section.appendChild(body);
     canvas.appendChild(section);
@@ -2120,6 +2845,9 @@ function renderMain() {
     diffBtn.disabled = true;
     diffBtn.hidden = true;
     diffBtn.setAttribute('aria-pressed', 'false');
+    diffBtn.textContent = 'Show Diff';
+    const copyBtn = document.getElementById('copyMlirBtn');
+    if (copyBtn) copyBtn.disabled = true;
     document.getElementById('diffSummaryBar').hidden = true;
     setStatusText(document.getElementById('diffNavPos'), '');
     document.getElementById('stepIndicator').textContent = 'No frames';
@@ -2134,6 +2862,7 @@ function renderMain() {
     empty.className = 'empty-state';
     empty.textContent = 'No timeline frames.';
     canvas.appendChild(empty);
+    syncSplitterAria();
     return;
   }
 
@@ -2147,8 +2876,10 @@ function renderMain() {
   if (isSingle) {
     setStatusText(ind, f.pass_name);
   } else if (changedOnly) {
-    const filteredNum = visiblePos >= 0 ? visiblePos + 1 : 0;
-    const prefix = `Changed ${filteredNum} / ${visible.length}`;
+    const changedCount = Math.max(0, visible.length - 1);
+    const prefix = currentIdx === 0 || visiblePos <= 0
+      ? `Baseline (${changedCount} changed)`
+      : `Baseline + ${visiblePos} / ${changedCount} changed`;
     setStatusText(ind, `${prefix} · Step #${f.step_index}: ${f.pass_name}`);
   } else {
     setStatusText(ind, `Step ${f.step_index} / ${total}: ${f.pass_name}`);
@@ -2186,6 +2917,125 @@ function renderMain() {
 
   if (!selectedNodeKey) resetInspector();
   renderGraph();
+  syncSplitterAria();
+}
+
+function getCodePaneBounds() {
+  const ws = document.getElementById('workspace');
+  const sb = document.getElementById('sidebar');
+  if (!ws) return { min: MIN_CODE_PANE_WIDTH, max: 600 };
+  const wsWidth = ws.getBoundingClientRect().width;
+  const sbWidth = (sb && !ws.classList.contains('single-frame'))
+    ? sb.getBoundingClientRect().width
+    : 0;
+  const available = Math.floor(wsWidth - sbWidth - MIN_CANVAS_WIDTH - SPLITTER_WIDTH);
+  const max = Math.max(MIN_CODE_PANE_WIDTH, available);
+  return { min: MIN_CODE_PANE_WIDTH, max };
+}
+
+function syncSplitterAria() {
+  const splitter = document.getElementById('paneSplitter');
+  const codePane = document.getElementById('codePane');
+  if (!splitter || !codePane) return;
+  const bounds = getCodePaneBounds();
+  const cur = Math.round(codePane.getBoundingClientRect().width || bounds.min);
+  const clamped = Math.max(bounds.min, Math.min(bounds.max, cur));
+  splitter.setAttribute('aria-valuemin', String(bounds.min));
+  splitter.setAttribute('aria-valuemax', String(bounds.max));
+  splitter.setAttribute('aria-valuenow', String(clamped));
+}
+
+function applyCodePaneWidth(px) {
+  const ws = document.getElementById('workspace');
+  const splitter = document.getElementById('paneSplitter');
+  if (!ws) return;
+  const bounds = getCodePaneBounds();
+  const clamped = Math.round(Math.max(bounds.min, Math.min(bounds.max, px)));
+  ws.style.setProperty('--code-pane-width', clamped + 'px');
+  if (splitter) {
+    splitter.setAttribute('aria-valuemin', String(bounds.min));
+    splitter.setAttribute('aria-valuemax', String(bounds.max));
+    splitter.setAttribute('aria-valuenow', String(clamped));
+  }
+}
+
+function resetCodePaneWidth() {
+  const ws = document.getElementById('workspace');
+  if (!ws) return;
+  ws.style.removeProperty('--code-pane-width');
+  syncSplitterAria();
+}
+
+function setupPaneSplitter() {
+  const splitter = document.getElementById('paneSplitter');
+  const codePane = document.getElementById('codePane');
+  if (!splitter || !codePane) return;
+  let dragging = false;
+  let startX = 0;
+  let startWidth = 0;
+
+  const stopDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove('dragging');
+    document.body.classList.remove('resizing-pane');
+    if (e && typeof splitter.releasePointerCapture === 'function') {
+      try { splitter.releasePointerCapture(e.pointerId); } catch (_err) {}
+    }
+  };
+
+  splitter.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragging = true;
+    startX = e.clientX;
+    startWidth = codePane.getBoundingClientRect().width;
+    splitter.classList.add('dragging');
+    document.body.classList.add('resizing-pane');
+    if (typeof splitter.setPointerCapture === 'function') {
+      try { splitter.setPointerCapture(e.pointerId); } catch (_err) {}
+    }
+  });
+  splitter.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    applyCodePaneWidth(startWidth + (startX - e.clientX));
+  });
+  splitter.addEventListener('pointerup', stopDrag);
+  splitter.addEventListener('pointercancel', stopDrag);
+  splitter.addEventListener('lostpointercapture', stopDrag);
+  splitter.addEventListener('dblclick', () => resetCodePaneWidth());
+  splitter.addEventListener('keydown', e => {
+    const bounds = getCodePaneBounds();
+    const cur = codePane.getBoundingClientRect().width;
+    const step = e.shiftKey ? SPLITTER_STEP * 2 : SPLITTER_STEP;
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      e.stopPropagation();
+      applyCodePaneWidth(cur + step);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      e.stopPropagation();
+      applyCodePaneWidth(cur - step);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      e.stopPropagation();
+      applyCodePaneWidth(bounds.min);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      e.stopPropagation();
+      applyCodePaneWidth(bounds.max);
+    }
+  });
+  window.addEventListener('resize', () => {
+    if (compactViewportQuery && compactViewportQuery.matches) return;
+    const ws = document.getElementById('workspace');
+    if (ws && ws.style.getPropertyValue('--code-pane-width')) {
+      const cur = parseFloat(ws.style.getPropertyValue('--code-pane-width'));
+      if (!Number.isNaN(cur)) applyCodePaneWidth(cur);
+    } else {
+      syncSplitterAria();
+    }
+  });
 }
 
 document.getElementById('prevBtn').onclick = () => stepVisible(-1);
@@ -2249,6 +3099,10 @@ document.getElementById('prevChangeBtn').onclick = () => {
 document.getElementById('nextChangeBtn').onclick = () => {
   jumpToDiffChange(currentChangeIdx + 1);
 };
+document.getElementById('wrapToggleBtn').onclick = () => {
+  setMlirWrap(!wrapMlir);
+};
+document.getElementById('copyMlirBtn').onclick = () => copyActiveMlir();
 document.getElementById('diffToggleBtn').onclick = () => {
   if (FRAMES.length <= 1 || currentIdx === 0) return;
   showDiff = !showDiff;
@@ -2259,6 +3113,32 @@ document.getElementById('diffToggleBtn').onclick = () => {
     if (node) highlightMlirForNode(node, f.graph.edges || [], !showDiff);
   }
 };
+const mlirCodeEl = document.getElementById('mlirCode');
+if (mlirCodeEl) {
+  const activateMlirLine = (lineEl) => {
+    const targetId = lineEl && lineEl.dataset ? lineEl.dataset.nodeId : '';
+    if (!targetId) return;
+    if (window.matchMedia && window.matchMedia('(max-width: 1024px)').matches) {
+      setActiveCompactPane('graph', false);
+    }
+    jumpToNodeById(targetId);
+  };
+  mlirCodeEl.addEventListener('click', e => {
+    const sel = window.getSelection ? String(window.getSelection()) : '';
+    if (sel.length > 0) return;
+    const lineEl = e.target.closest('[data-node-id]');
+    if (!lineEl || !mlirCodeEl.contains(lineEl)) return;
+    activateMlirLine(lineEl);
+  });
+  mlirCodeEl.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const lineEl = e.target.closest('[data-node-id]');
+    if (!lineEl || !mlirCodeEl.contains(lineEl)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    activateMlirLine(lineEl);
+  });
+}
 document.getElementById('clearSelectionBtn').onclick = () => clearSelection();
 window.addEventListener('keydown', e => {
   const active = document.activeElement;
@@ -2273,6 +3153,8 @@ window.addEventListener('keydown', e => {
     active
     && (
       active.id === 'mlirCode'
+      || active.id === 'paneSplitter'
+      || active.closest('#mlirCode')
       || inTextInput
       || active.closest('[role="tablist"]')
     )
@@ -2283,6 +3165,16 @@ window.addEventListener('keydown', e => {
   if (e.key === 'ArrowRight') stepVisible(1);
 });
 
+if (compactViewportQuery) {
+  if (typeof compactViewportQuery.addEventListener === 'function') {
+    compactViewportQuery.addEventListener('change', syncCompactTabpanelSemantics);
+  } else if (typeof compactViewportQuery.addListener === 'function') {
+    compactViewportQuery.addListener(syncCompactTabpanelSemantics);
+  }
+}
+syncCompactTabpanelSemantics();
+setupPaneSplitter();
+setMlirWrap(false);
 setCompactTimelineOpen(false);
 setActiveCompactPane('graph', false);
 selectStep(FRAMES.length - 1);

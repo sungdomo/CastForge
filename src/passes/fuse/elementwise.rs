@@ -92,6 +92,7 @@ impl Pass for FuseElementwisePass {
                 shared_expert: self.shared_expert,
                 top_k: self.top_k,
                 capacity_factor: self.capacity_factor,
+                pack_horizontal_weights: false,
             }
             .run(module)?
             .with_name(self.name()));
@@ -106,6 +107,7 @@ impl Pass for FuseElementwisePass {
                     shared_expert: self.shared_expert,
                     top_k: self.top_k,
                     capacity_factor: self.capacity_factor,
+                    pack_horizontal_weights: false,
                 }
                 .run(module)?,
                 FuseMapReducePass.run(module)?,

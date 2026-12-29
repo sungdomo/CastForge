@@ -34,18 +34,20 @@ pub use diagnostic::{
 };
 pub use formats::{
     DEFAULT_ONNX_AUTO_EXTERNAL_DATA_LIMIT, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, GgmlType,
-    GgufExportTranslator, GgufImportTranslator, GgufMetadataValue, GgufValueType,
-    HfConfigImportTranslator, HfModelConfig, MAX_ONNX_PROTOBUF_BYTES, OnnxBinaryExportTranslator,
-    OnnxBinaryImportTranslator, OnnxExportOptions, OnnxExportTranslator, OnnxExternalDataMode,
-    OnnxImportTranslator, OnnxJsonInitializer, OnnxJsonModel, OnnxJsonNode, OnnxJsonValueInfo,
+    GgufExportOptions, GgufExportTranslator, GgufImportTranslator, GgufMetadataValue,
+    GgufValueType, HfConfigImportTranslator, HfModelConfig, MAX_ONNX_PROTOBUF_BYTES,
+    OnnxBinaryExportTranslator, OnnxBinaryImportTranslator, OnnxExportOptions,
+    OnnxExportTranslator, OnnxExternalDataMode, OnnxImportTranslator, OnnxJsonInitializer,
+    OnnxJsonModel, OnnxJsonNode, OnnxJsonValueInfo, SUPPORTED_GGUF_EXPORT_TYPES,
     SafetensorsExportTranslator, SafetensorsImportTranslator, collect_module_tensors,
     decode_ggml_blocks, detect_export_format, detect_import_format, encode_ggml_blocks,
-    export_gguf_bytes, export_gguf_bytes_with_target, export_gguf_file,
-    export_gguf_file_with_target, export_onnx_binary_file, export_onnx_binary_file_with_options,
-    export_onnx_bytes, export_onnx_file, export_onnx_json, import_gguf_bytes, import_gguf_file,
-    import_hf_config_json, import_hf_config_json_with_options, import_hf_model_dir,
-    import_hf_model_dir_with_options, import_onnx_bytes, import_onnx_file, import_onnx_json,
-    import_safetensors_bytes, import_safetensors_file,
+    export_gguf_bytes, export_gguf_bytes_with_options, export_gguf_bytes_with_target,
+    export_gguf_file, export_gguf_file_with_options, export_gguf_file_with_target,
+    export_onnx_binary_file, export_onnx_binary_file_with_options, export_onnx_bytes,
+    export_onnx_file, export_onnx_json, import_gguf_bytes, import_gguf_file, import_hf_config_json,
+    import_hf_config_json_with_options, import_hf_model_dir, import_hf_model_dir_with_options,
+    import_onnx_bytes, import_onnx_file, import_onnx_json, import_safetensors_bytes,
+    import_safetensors_file,
 };
 pub use hash::{
     FNV_OFFSET_BASIS, FNV_PRIME, compute_function_structural_hashes,
@@ -57,11 +59,14 @@ pub use loops::{
     LoopModule, LoopStmt, UnaryLoopOp,
 };
 pub use mlir::{
-    Attribute, Block, BlockId, BlockPositionIndex, DType, Dim, Location, Module, OpId, OpName,
-    Operation, Region, RegionId, TensorType, Type, Value, ValueDef, ValueId, VerifyContext,
-    VerifyError,
+    Attribute, Block, BlockId, BlockPositionIndex, BlockRewriter, DType, Dim, Location, Module,
+    OpId, OpName, Operation, Region, RegionId, TensorType, Type, Value, ValueDef, ValueId,
+    VerifyContext, VerifyError,
 };
-pub use parser::{MlirParseTranslator, MlirParser, ParseError, Span, parse_mlir, parse_type};
+pub use parser::{
+    MlirParseTranslator, MlirParser, ParseError, Span, parse_mlir,
+    parse_mlir_with_source_locations, parse_type,
+};
 pub use printer::{
     DEFAULT_MAX_INLINE_RESOURCE_BYTES, MlirPrintTranslator, MlirPrinter, OmittedResource,
     OmittedResourceReason, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, print_mlir,

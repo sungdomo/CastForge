@@ -3,26 +3,38 @@ set -eu
 
 usage() {
   cat <<'EOF' >&2
-Usage: scripts/check.sh [--fast | --full | --wgsl-only] [--skip-deny] [--skip-wgsl]
-                        [--skip-python] [--skip-workflow-shell] [--strict]
+Usage: scripts/check.sh [--fast | --full | --rust-workspace | --no-default-features |
+                         --fuzz-only | --capi-python | --wgsl-only]
+                        [--skip-deny] [--skip-wgsl] [--skip-python]
+                        [--skip-python-tests] [--skip-workflow-shell] [--strict]
 
 Modes:
-  --fast         Run formatting, 100-column line limit, zero-.unwrap(), mod.rs
-                 hygiene, GitHub Actions SHA-pinning, and POSIX shell syntax
-                 (sh -n) checks.
-  --full         Run all --fast checks plus workspace tests, Clippy, Rustdoc,
-                 fuzz target checks, showcase HTML trace freshness, embedded
-                 trace JS syntax check, C99 header lint, C FFI (shared/static +
-                 pkg-config)/Python SDK tests, and optional node, cargo-deny,
-                 pkg-config, ruff, mypy, shellcheck, actionlint, and naga WGSL
-                 validation (default).
-  --wgsl-only    Emit and validate all four WGSL shaders with naga (fails if
-                 naga is missing).
+  --fast                 Run root and fuzz/ formatting, 100-column line limit,
+                         zero-.unwrap(), mod.rs hygiene, GitHub Actions
+                         SHA-pinning, POSIX shell syntax (sh -n), and optional
+                         Python ruff lint/format checks.
+  --full                 Run all --fast checks plus --no-default-features,
+                         --rust-workspace, --fuzz-only (Clippy), --capi-python,
+                         and optional cargo-deny, mypy, shellcheck, actionlint,
+                         and naga WGSL validation (default).
+  --rust-workspace       Run Clippy (--all-features), Rustdoc, --all-features
+                         workspace tests, showcase HTML trace freshness, and
+                         embedded trace JS syntax check (node --check).
+  --no-default-features  Run workspace tests and Clippy with
+                         --no-default-features.
+  --fuzz-only            Run fuzz/Cargo.toml formatting and Clippy checks.
+  --capi-python          Run C99 header lint, castforge-capi build, C FFI
+                         (shared/static + pkg-config), and Python SDK checks.
+  --wgsl-only            Emit and validate all four WGSL shaders with naga (fails
+                         if naga is missing).
 
 Options:
   --skip-deny            Skip the cargo-deny check (e.g., in CI).
   --skip-wgsl            Skip the naga WGSL shader validation check.
-  --skip-python          Skip Python ruff/mypy checks in --full mode.
+  --skip-python          Skip Python ruff (in --fast/--full) and mypy (in
+                         --full) checks.
+  --skip-python-tests    Skip bindings/python/tests unittest discovery (e.g., when
+                         verify_python_wheel.sh runs them immediately afterward).
   --skip-workflow-shell  Skip shellcheck and actionlint checks in --full mode.
   --strict               Fail instead of warning when optional tools (node,
                          cargo-deny, pkg-config, ruff, mypy, shellcheck,
@@ -33,6 +45,7 @@ EOF
 mode="full"
 skip_deny=0
 skip_python=0
+skip_python_tests=0
 skip_wgsl=0
 skip_workflow_shell=0
 strict=0
@@ -44,6 +57,18 @@ for arg in "$@"; do
     --full)
       mode="full"
       ;;
+    --rust-workspace)
+      mode="rust-workspace"
+      ;;
+    --no-default-features)
+      mode="no-default-features"
+      ;;
+    --fuzz-only)
+      mode="fuzz-only"
+      ;;
+    --capi-python)
+      mode="capi-python"
+      ;;
     --wgsl-only)
       mode="wgsl-only"
       ;;
@@ -52,6 +77,9 @@ for arg in "$@"; do
       ;;
     --skip-python)
       skip_python=1
+      ;;
+    --skip-python-tests)
+      skip_python_tests=1
       ;;
     --skip-wgsl)
       skip_wgsl=1
@@ -135,132 +163,144 @@ EOF
   naga "$tmp_dir/i32_add.wgsl"
 }
 
-if [ "$mode" = "wgsl-only" ]; then
-  run_wgsl_validation
-  exit 0
-fi
+run_fast_checks() {
+  echo "==> Checking formatting (cargo fmt)"
+  cargo fmt --all -- --check
 
-echo "==> Checking formatting (cargo fmt)"
-cargo fmt --all -- --check
+  echo "==> Checking fuzz target formatting"
+  cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
 
-echo "==> Checking 100-column line length limit"
-awk_col_limit=$(cat <<'EOF'
-  BEGIN { bad = 0 }
-  {
-    sub(/\r$/, "")
-    if (length($0) > 100) {
-      print FILENAME ":" FNR ":" length($0) ":" $0
-      bad = 1
+  echo "==> Checking 100-column line length limit"
+  awk_col_limit=$(cat <<'EOF'
+    BEGIN { bad = 0 }
+    {
+      sub(/\r$/, "")
+      if (length($0) > 100) {
+        print FILENAME ":" FNR ":" length($0) ":" $0
+        bad = 1
+      }
     }
-  }
-  END { exit bad }
+    END { exit bad }
 EOF
-)
-git ls-files -z -- . ':(exclude)examples/weight_surgery_trace.html' \
-  | xargs -0 awk "$awk_col_limit"
+  )
+  git ls-files -z -- . ':(exclude)examples/weight_surgery_trace.html' \
+    | xargs -0 awk "$awk_col_limit"
 
-echo "==> Checking zero .unwrap() in workspace src/"
-unwrap_status=0
-grep -rn '\.unwrap()' \
-  src/ \
-  crates/castforge-ir/src/ \
-  crates/castforge-serving/src/ \
-  crates/castforge-capi/src/ || unwrap_status=$?
-if [ "$unwrap_status" -eq 0 ]; then
-  echo "Found forbidden .unwrap() in workspace src/" >&2
-  exit 1
-elif [ "$unwrap_status" -ne 1 ]; then
-  exit "$unwrap_status"
-fi
+  echo "==> Checking zero .unwrap() in workspace src/"
+  unwrap_status=0
+  grep -rn '\.unwrap()' \
+    src/ \
+    crates/castforge-ir/src/ \
+    crates/castforge-serving/src/ \
+    crates/castforge-capi/src/ || unwrap_status=$?
+  if [ "$unwrap_status" -eq 0 ]; then
+    echo "Found forbidden .unwrap() in workspace src/" >&2
+    exit 1
+  elif [ "$unwrap_status" -ne 1 ]; then
+    exit "$unwrap_status"
+  fi
 
-echo "==> Checking mod.rs hygiene"
-awk_mod_hygiene=$(cat <<'EOF'
-  BEGIN { bad = 0 }
-  {
-    line = $0
-    sub(/\r$/, "", line)
-    sub(/^[[:space:]]+/, "", line)
-    if (line ~ /^\/\//) next
-    sub(/^pub(\([^)]*\))?[[:space:]]+/, "", line)
-    while (sub(/^(unsafe|async)[[:space:]]+/, "", line)) {}
-    if (line ~ /^(fn|struct|enum|trait|const|static|type)[[:space:]]/ ||
-        line ~ /^impl([[:space:]]|<)/ ||
-        line ~ /^macro_rules!/ ||
-        line ~ /^mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*\{/) {
-      print FILENAME ":" FNR ":" $0
-      bad = 1
-    }
-  }
-  END { exit bad }
-EOF
-)
-git ls-files -z ':(glob)**/mod.rs' | xargs -0 awk "$awk_mod_hygiene"
-
-echo "==> Checking GitHub Actions SHA pinning"
-awk_sha_pin=$(cat <<'EOF'
-  BEGIN { bad = 0 }
-  {
-    line = $0
-    sub(/\r$/, "", line)
-    if (line ~ /^[[:space:]]*#/) next
-    if (line ~ /^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*/) {
-      val = line
-      sub(/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*/, "", val)
-      sub(/[[:space:]]+#.*$/, "", val)
-      sub(/[[:space:]]+$/, "", val)
-      gsub(/^["']|["']$/, "", val)
-      if (val ~ /^\.\//) next
-      at = index(val, "@")
-      ref = (at > 0) ? substr(val, at + 1) : ""
-      if (length(ref) != 40 || ref !~ /^[0-9a-fA-F]+$/) {
+  echo "==> Checking mod.rs hygiene"
+  awk_mod_hygiene=$(cat <<'EOF'
+    BEGIN { bad = 0 }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      sub(/^[[:space:]]+/, "", line)
+      if (line ~ /^\/\//) next
+      sub(/^pub(\([^)]*\))?[[:space:]]+/, "", line)
+      while (sub(/^(unsafe|async)[[:space:]]+/, "", line)) {}
+      if (line ~ /^(fn|struct|enum|trait|const|static|type)[[:space:]]/ ||
+          line ~ /^impl([[:space:]]|<)/ ||
+          line ~ /^macro_rules!/ ||
+          line ~ /^mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*\{/) {
         print FILENAME ":" FNR ":" $0
         bad = 1
       }
     }
-  }
-  END { exit bad }
+    END { exit bad }
 EOF
-)
-git ls-files -z '.github/workflows/*.yml' '.github/workflows/*.yaml' \
-  | xargs -0 awk "$awk_sha_pin"
+  )
+  git ls-files -z ':(glob)**/mod.rs' | xargs -0 awk "$awk_mod_hygiene"
 
-echo "==> Checking POSIX shell syntax (sh -n)"
-for script in scripts/*.sh .githooks/*; do
-  sh -n "$script"
-done
+  echo "==> Checking GitHub Actions SHA pinning"
+  awk_sha_pin=$(cat <<'EOF'
+    BEGIN { bad = 0 }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^[[:space:]]*#/) next
+      if (line ~ /^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*/) {
+        val = line
+        sub(/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*/, "", val)
+        sub(/[[:space:]]+#.*$/, "", val)
+        sub(/[[:space:]]+$/, "", val)
+        gsub(/^["']|["']$/, "", val)
+        if (val ~ /^\.\//) next
+        at = index(val, "@")
+        ref = (at > 0) ? substr(val, at + 1) : ""
+        if (length(ref) != 40 || ref !~ /^[0-9a-fA-F]+$/) {
+          print FILENAME ":" FNR ":" $0
+          bad = 1
+        }
+      }
+    }
+    END { exit bad }
+EOF
+  )
+  git ls-files -z '.github/workflows/*.yml' '.github/workflows/*.yaml' \
+    | xargs -0 awk "$awk_sha_pin"
 
-if [ "$mode" = "fast" ]; then
-  exit 0
-fi
+  echo "==> Checking POSIX shell syntax (sh -n)"
+  for script in scripts/*.sh .githooks/*; do
+    sh -n "$script"
+  done
 
-echo "==> Running tests with --no-default-features"
-cargo test --locked --no-default-features
+  if [ "$skip_python" -eq 0 ]; then
+    if command -v ruff >/dev/null 2>&1; then
+      echo "==> Running ruff check"
+      ruff check bindings/python/
+      echo "==> Checking Python formatting (ruff)"
+      ruff format --check bindings/python/
+    elif [ "$strict" -eq 1 ]; then
+      echo "ERROR: ruff is not installed; Python lint and format checks are required." >&2
+      echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
+      exit 1
+    else
+      echo "WARNING: ruff is not installed; skipping Python lint and format checks." >&2
+      echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
+    fi
+  fi
+}
 
-echo "==> Running Clippy"
-cargo clippy --workspace --all-features --locked --all-targets -- -D warnings
+run_no_default_features() {
+  echo "==> Running tests with --no-default-features"
+  cargo test --locked --no-default-features
 
-echo "==> Checking Rustdoc"
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --locked --no-deps
+  echo "==> Running Clippy (--no-default-features)"
+  cargo clippy --no-default-features --locked --all-targets -- -D warnings
+}
 
-echo "==> Running workspace test suite"
-cargo test --workspace --all-features --locked
+run_rust_workspace() {
+  echo "==> Running Clippy (--all-features)"
+  cargo clippy --workspace --all-features --locked --all-targets -- -D warnings
 
-echo "==> Checking fuzz target formatting"
-cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+  echo "==> Checking Rustdoc"
+  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --locked --no-deps
 
-echo "==> Checking fuzz targets compile"
-cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
+  echo "==> Running workspace test suite"
+  cargo test --workspace --all-features --locked
 
-echo "==> Checking showcase HTML trace freshness"
-ensure_tmp_dir
-trace_html="$tmp_dir/weight_surgery_trace.html"
-cargo run --locked --bin castforge -- viz examples/weight_surgery.mlir \
-  -p "merge-weights(method=slerp,t=0.5),quantize(bits=8)" \
-  --format html -o "$trace_html"
-diff -u examples/weight_surgery_trace.html "$trace_html"
+  echo "==> Checking showcase HTML trace freshness"
+  ensure_tmp_dir
+  trace_html="$tmp_dir/weight_surgery_trace.html"
+  cargo run --locked --all-features --bin castforge -- viz examples/weight_surgery.mlir \
+    -p "merge-weights(method=slerp,t=0.5),quantize(bits=8)" \
+    --format html -o "$trace_html"
+  diff -u examples/weight_surgery_trace.html "$trace_html"
 
-trace_js="$tmp_dir/weight_surgery_trace.js"
-python3 - "$trace_html" "$trace_js" <<'EOF'
+  trace_js="$tmp_dir/weight_surgery_trace.js"
+  python3 - "$trace_html" "$trace_js" <<'EOF'
 from html.parser import HTMLParser
 import sys
 
@@ -306,63 +346,75 @@ with open(dst, "w", encoding="utf-8") as fh:
     fh.write(script)
 EOF
 
-if command -v node >/dev/null 2>&1; then
-  echo "==> Checking embedded debugger JavaScript syntax (node)"
-  node --check "$trace_js"
-elif [ "$strict" -eq 1 ]; then
-  echo "ERROR: node is not installed; embedded trace JavaScript check is required." >&2
-  echo "Install Node.js (https://nodejs.org/) and ensure 'node' is on PATH." >&2
-  exit 1
-else
-  echo "WARNING: node is not installed; skipping embedded trace JavaScript check." >&2
-  echo "Install Node.js (https://nodejs.org/) and ensure 'node' is on PATH." >&2
-fi
+  if command -v node >/dev/null 2>&1; then
+    echo "==> Checking embedded debugger JavaScript syntax (node)"
+    node --check "$trace_js"
+  elif [ "$strict" -eq 1 ]; then
+    echo "ERROR: node is not installed; embedded trace JavaScript check is required." >&2
+    echo "Install Node.js (https://nodejs.org/) and ensure 'node' is on PATH." >&2
+    exit 1
+  else
+    echo "WARNING: node is not installed; skipping embedded trace JavaScript check." >&2
+    echo "Install Node.js (https://nodejs.org/) and ensure 'node' is on PATH." >&2
+  fi
+}
 
-echo "==> Checking C99 header, C FFI (shared/static, pkg-config), and Python SDK"
-cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
-cargo build --locked -p castforge-capi
-lib_dir="${CARGO_TARGET_DIR:-target}/debug"
-abs_lib_dir=$(CDPATH='' cd -- "$lib_dir" && pwd)
-lib_path="$lib_dir/libcastforge.so"
-ensure_tmp_dir
-cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c \
-  -L"$abs_lib_dir" -Wl,-rpath,"$abs_lib_dir" -lcastforge -o "$tmp_dir/c_embed"
-"$tmp_dir/c_embed"
-cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c \
-  "$abs_lib_dir/libcastforge.a" -lpthread -ldl -lm -o "$tmp_dir/c_embed_static"
-"$tmp_dir/c_embed_static"
-crate_version=$(awk '
-  /^\[workspace\.package\]/ { in_ws_pkg = 1; next }
-  /^\[/ { in_ws_pkg = 0 }
-  in_ws_pkg && /^version[[:space:]]*=/ {
-    gsub(/^version[[:space:]]*=[[:space:]]*"|".*$/, "")
-    print
-    exit
-  }
-' Cargo.toml)
-if [ -z "$crate_version" ]; then
-  echo "ERROR: Could not determine workspace version from Cargo.toml." >&2
-  exit 1
-fi
-sed -e "s|@PREFIX@|$repo_root|g" \
-  -e "s|@LIBDIR@|$abs_lib_dir|g" \
-  -e "s|@INCLUDEDIR@|$repo_root/include|g" \
-  -e "s|@VERSION@|$crate_version|g" \
-  crates/castforge-capi/castforge.pc.in > "$tmp_dir/castforge.pc"
-if command -v pkg-config >/dev/null 2>&1; then
-  PKG_CONFIG_PATH="$tmp_dir" pkg-config --validate castforge
-  pc_flags=$(PKG_CONFIG_PATH="$tmp_dir" pkg-config --cflags --libs castforge)
-  # shellcheck disable=SC2086
-  cc -Wall -Wextra -Werror -std=c99 examples/c_embed.c \
-    $pc_flags -Wl,-rpath,"$abs_lib_dir" -o "$tmp_dir/c_embed_pc"
-  "$tmp_dir/c_embed_pc"
-elif [ "$strict" -eq 1 ] || [ -n "${CI:-}" ]; then
-  echo "ERROR: pkg-config is not installed; castforge.pc validation is required." >&2
-  exit 1
-else
-  echo "WARNING: pkg-config is not installed; skipping castforge.pc validation." >&2
-fi
-CASTFORGE_LIB_PATH="$lib_path" python3 - <<'EOF'
+run_fuzz_checks() {
+  if [ "$mode" != "full" ]; then
+    echo "==> Checking fuzz target formatting"
+    cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+  fi
+
+  echo "==> Running Clippy on fuzz targets"
+  cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
+}
+
+run_capi_python() {
+  echo "==> Checking C99 header, C FFI (shared/static, pkg-config), and Python SDK"
+  cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
+  cargo build --locked -p castforge-capi
+  lib_dir="${CARGO_TARGET_DIR:-target}/debug"
+  abs_lib_dir=$(CDPATH='' cd -- "$lib_dir" && pwd)
+  lib_path="$lib_dir/libcastforge.so"
+  ensure_tmp_dir
+  cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c \
+    -L"$abs_lib_dir" -Wl,-rpath,"$abs_lib_dir" -lcastforge -o "$tmp_dir/c_embed"
+  "$tmp_dir/c_embed"
+  cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c \
+    "$abs_lib_dir/libcastforge.a" -lpthread -ldl -lm -o "$tmp_dir/c_embed_static"
+  "$tmp_dir/c_embed_static"
+  crate_version=$(awk '
+    /^\[workspace\.package\]/ { in_ws_pkg = 1; next }
+    /^\[/ { in_ws_pkg = 0 }
+    in_ws_pkg && /^version[[:space:]]*=/ {
+      gsub(/^version[[:space:]]*=[[:space:]]*"|".*$/, "")
+      print
+      exit
+    }
+  ' Cargo.toml)
+  if [ -z "$crate_version" ]; then
+    echo "ERROR: Could not determine workspace version from Cargo.toml." >&2
+    exit 1
+  fi
+  sed -e "s|@PREFIX@|$repo_root|g" \
+    -e "s|@LIBDIR@|$abs_lib_dir|g" \
+    -e "s|@INCLUDEDIR@|$repo_root/include|g" \
+    -e "s|@VERSION@|$crate_version|g" \
+    crates/castforge-capi/castforge.pc.in > "$tmp_dir/castforge.pc"
+  if command -v pkg-config >/dev/null 2>&1; then
+    PKG_CONFIG_PATH="$tmp_dir" pkg-config --validate castforge
+    pc_flags=$(PKG_CONFIG_PATH="$tmp_dir" pkg-config --cflags --libs castforge)
+    # shellcheck disable=SC2086
+    cc -Wall -Wextra -Werror -std=c99 examples/c_embed.c \
+      $pc_flags -Wl,-rpath,"$abs_lib_dir" -o "$tmp_dir/c_embed_pc"
+    "$tmp_dir/c_embed_pc"
+  elif [ "$strict" -eq 1 ] || [ -n "${CI:-}" ]; then
+    echo "ERROR: pkg-config is not installed; castforge.pc validation is required." >&2
+    exit 1
+  else
+    echo "WARNING: pkg-config is not installed; skipping castforge.pc validation." >&2
+  fi
+  CASTFORGE_LIB_PATH="$lib_path" python3 - <<'EOF'
 import sys
 sys.path.insert(0, "bindings/python")
 from castforge import CastForge
@@ -379,8 +431,45 @@ opt_mlir, tel = cf.optimize(src, "O1")
 assert "func.func @f" in opt_mlir
 assert "void f(" in cf.compile(src, "c", "O1")
 EOF
-CASTFORGE_LIB_PATH="$lib_path" \
-  python3 -m unittest discover -s bindings/python/tests -v
+  if [ "$skip_python_tests" -eq 0 ]; then
+    CASTFORGE_LIB_PATH="$lib_path" \
+      python3 -m unittest discover -s bindings/python/tests -v
+  fi
+}
+
+case "$mode" in
+  wgsl-only)
+    run_wgsl_validation
+    exit 0
+    ;;
+  fast)
+    run_fast_checks
+    exit 0
+    ;;
+  no-default-features)
+    run_no_default_features
+    exit 0
+    ;;
+  rust-workspace)
+    run_rust_workspace
+    exit 0
+    ;;
+  fuzz-only)
+    run_fuzz_checks
+    exit 0
+    ;;
+  capi-python)
+    run_capi_python
+    exit 0
+    ;;
+  full)
+    run_fast_checks
+    run_no_default_features
+    run_rust_workspace
+    run_fuzz_checks
+    run_capi_python
+    ;;
+esac
 
 if [ "$skip_deny" -eq 0 ]; then
   if command -v cargo-deny >/dev/null 2>&1; then
@@ -397,20 +486,6 @@ if [ "$skip_deny" -eq 0 ]; then
 fi
 
 if [ "$skip_python" -eq 0 ]; then
-  if command -v ruff >/dev/null 2>&1; then
-    echo "==> Running ruff check"
-    ruff check bindings/python/
-    echo "==> Checking Python formatting (ruff)"
-    ruff format --check bindings/python/
-  elif [ "$strict" -eq 1 ]; then
-    echo "ERROR: ruff is not installed; Python lint and format checks are required." >&2
-    echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
-    exit 1
-  else
-    echo "WARNING: ruff is not installed; skipping Python lint and format checks." >&2
-    echo "Install with: python3 -m pip install ruff==0.17.6 mypy==2.4.1" >&2
-  fi
-
   if command -v mypy >/dev/null 2>&1; then
     echo "==> Running mypy typecheck"
     mypy --config-file bindings/python/pyproject.toml --strict bindings/python/

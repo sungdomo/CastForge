@@ -17,10 +17,73 @@ env:
   RUSTDOCFLAGS: "-D warnings"
 
 jobs:
-  check:
-    name: Format, Clippy, Docs, 100-Col & Tests
+  static-checks:
+    name: Format, 100-Col, Hygiene & Shell Syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Run fast static checks
+        run: ./scripts/check.sh --fast --skip-python
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Verify workspace and Python version consistency
+        run: |
+          version="$(python3 -c '
+          import pathlib, tomllib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ver = data.get("workspace", {}).get("package", {}).get("version", "")
+          if not isinstance(ver, str) or not ver:
+              raise SystemExit("Could not read [workspace.package].version from Cargo.toml")
+          print(ver)
+          ')"
+          ./scripts/verify-release-version.sh "v${version}"
+
+  rust-workspace:
+    name: Clippy, Docs, Workspace Tests & Trace
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Install Mesa Lavapipe Vulkan software adapter
+        run: >-
+          sudo apt-get update &&
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+      - name: Run Clippy, Rustdoc, workspace tests, and trace HTML/JS checks
+        run: ./scripts/check.sh --rust-workspace --strict
+
+  rust-no-default-features:
+    name: No-Default-Features Tests & Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Run --no-default-features tests
+        run: ./scripts/check.sh --no-default-features
+
+  fuzz-check:
+    name: Fuzz Target Format & Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -29,22 +92,37 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          cache-on-failure: true
           workspaces: |
-            . -> target
             fuzz -> target
+      - name: Check fuzz target formatting and compilation
+        run: ./scripts/check.sh --fuzz-only
+
+  capi-python:
+    name: C FFI & Python Wheel
+    # Pin Ubuntu 24.04 (glibc 2.39) so auditwheel==6.8.2 can repair manylinux wheels
+    # (ubuntu-latest / Ubuntu 26.04 links GLIBC_2.43 symbols beyond manylinux_2_41).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Install Mesa Lavapipe Vulkan software adapter
-        run: >-
-          sudo apt-get update &&
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
-      - name: Run workspace, trace HTML/JS, C99, and Python SDK checks
-        run: >-
-          ./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python
-          --skip-workflow-shell
+      - name: Run C99 header, C FFI, and Python FFI smoke checks
+        run: ./scripts/check.sh --capi-python --strict --skip-python-tests
+      - name: Install auditwheel and patchelf
+        run: python3 -m pip install auditwheel==6.8.2 patchelf==0.19.3.0
       - name: Verify Python wheel packaging
-        run: CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
+        env:
+          CASTFORGE_LIB_PATH: target/debug/libcastforge.so
+        run: ./scripts/verify_python_wheel.sh --auditwheel
 
   workflow-shell-lint:
     name: Workflow & Shell Lint
@@ -111,6 +189,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
       - name: Install naga-cli
         run: cargo install --locked --version =31.0.1 naga-cli
       - name: Emit and validate WGSL shaders
@@ -127,6 +207,8 @@ jobs:
           toolchain: stable
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-llvm-cov

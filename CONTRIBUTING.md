@@ -18,15 +18,20 @@ git config core.hooksPath .githooks
 You can also run the shared check script manually at any time:
 
 ```sh
-./scripts/check.sh --fast      # fmt, 100-col limit, zero .unwrap(), mod.rs, SHA pin, sh -n
-./scripts/check.sh --full      # all --fast + tests, Clippy, Rustdoc, fuzz, HTML/JS trace,
+./scripts/check.sh --fast      # root + fuzz fmt, 100-col limit, zero .unwrap(), mod.rs,
+                               # SHA pin, sh -n, and optional ruff
+./scripts/check.sh --full      # all --fast + tests, Clippy, Rustdoc, fuzz Clippy, HTML/JS trace,
                                # C99/FFI/Python SDK, and optional node, deny, pkg-config,
-                               # ruff/mypy, shellcheck/actionlint, naga
+                               # mypy, shellcheck/actionlint, naga
 ./scripts/check.sh --wgsl-only # emit and validate all four WGSL shaders (requires naga)
-./scripts/check.sh --full --strict  # fail if optional tools are missing
-# Matches the CI `check` job (run together; enforces node and pkg-config):
-./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python --skip-workflow-shell
-CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
+./scripts/check.sh --full --strict  # fail if optional tools are missing (also works with --fast)
+# Run individual CI lanes locally:
+./scripts/check.sh --rust-workspace --strict
+./scripts/check.sh --no-default-features
+./scripts/check.sh --fuzz-only
+./scripts/check.sh --capi-python --strict --skip-python-tests
+# Pass --auditwheel (requires auditwheel & patchelf) to match CI manylinux repair
+CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh --auditwheel
 ```
 
 **Vulkan Prerequisite (`gpu-wgpu`)**: `./scripts/check.sh --full` and other `--all-features`
@@ -66,7 +71,8 @@ Every pull request is validated against strict repository checks:
 5. **GitHub Actions SHA Pinning**: Every external `uses:` reference in `.github/workflows/*.yml`
    and `.github/workflows/*.yaml` must be pinned to a full 40-character hexadecimal commit SHA
    (local `./` actions are allowed).
-6. **No-Default-Features Tests**: `cargo test --locked --no-default-features` must pass.
+6. **No-Default-Features Tests & Clippy**: `cargo test --locked --no-default-features` and
+   `cargo clippy --no-default-features --locked --all-targets -- -D warnings` must pass.
 7. **Zero Clippy Warnings**:
    `cargo clippy --workspace --all-features --locked --all-targets -- -D warnings` must pass.
 8. **Zero Rustdoc Warnings**:
@@ -74,10 +80,11 @@ Every pull request is validated against strict repository checks:
 9. **Workspace Test Suite**: `cargo test --workspace --all-features --locked` must pass across all
    unit, integration, negative, and scaling suites (enables `gpu-wgpu`, which requires a Vulkan
    adapter or Mesa Lavapipe on systems without a hardware GPU).
-10. **Fuzz Target Formatting & Compile Checks**: `fuzz/Cargo.toml` (a standalone excluded workspace
-    without `[workspace.lints]` inheritance) must pass
-    `cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check` and
-    `cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`.
+10. **Fuzz Target Formatting & Clippy Checks**: `fuzz/Cargo.toml` (a standalone excluded workspace
+    mirroring root `[workspace.lints]`) must pass
+    `cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check` (run in `--fast` and `--full`) and
+    `cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings` (run in
+    `--full` and `--fuzz-only`).
 11. **Showcase HTML Trace Freshness & Embedded JS Syntax**: Regenerating
     `examples/weight_surgery_trace.html` from `examples/weight_surgery.mlir` must match the tracked
     file with zero `diff -u` output, and its single embedded `<script>` block must pass
@@ -90,9 +97,11 @@ Every pull request is validated against strict repository checks:
     under `--strict` or `CI`), the Python FFI smoke test, and
     `python3 -m unittest discover -s bindings/python/tests -v` must pass.
 13. **Python Wheel Packaging Verification**:
-    `CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh` must build,
-    install, and smoke-test the Python wheel in a clean virtual environment (enforced in the CI
-    `check` job after `scripts/check.sh`).
+    `CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh --auditwheel`
+    must build, repair (manylinux via `auditwheel` & `patchelf`), install, and smoke-test the
+    Python wheel in a clean virtual environment (enforced in the CI `capi-python` job after
+    `./scripts/check.sh --capi-python --strict --skip-python-tests`; omit `--auditwheel` locally
+    if `auditwheel`/`patchelf` are not installed).
 14. **Advisories & License Policy (`cargo-deny`)**: `cargo deny check --all-features --locked`
     must pass against `deny.toml` (enforced in the CI `deny` job; runs in `--full` when
     `cargo-deny` is installed, warns if missing unless `--strict` is set).
@@ -100,7 +109,9 @@ Every pull request is validated against strict repository checks:
     `python3 -m pip install ruff==0.17.6 mypy==2.4.1`, then run `ruff check bindings/python/`,
     `ruff format --check bindings/python/`, and
     `mypy --config-file bindings/python/pyproject.toml --strict bindings/python/` (enforced in the
-    CI `python-lint` job; runs in `--full` when installed, warns if missing unless `--strict`).
+    CI `python-lint` job; `ruff` runs in `--fast` and `--full` while `mypy` runs in `--full` when
+    installed, warning if missing unless `--strict` is set, and skipped in both modes via
+    `--skip-python`).
 16. **WGSL Shader Validation (`naga`)**: Install with
     `cargo install --locked --version =31.0.1 naga-cli`; all four emitted WGSL shaders must
     validate cleanly with `naga` (enforced in the CI `wgsl-validate` job via

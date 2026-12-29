@@ -2,13 +2,14 @@
 //! (`CastForgeTensor`, `CastForgeDType`).
 
 use super::{
-    WeightLoadMode, init_out_ptr, prepare_mlir_module, read_optional_c_str, read_required_c_str,
-    resolve_target_config, resolve_target_func, run_ffi_checked, write_c_string,
+    WeightLoadMode, init_out_ptr, prepare_mlir_module, prepare_module_from_bytes,
+    prepare_module_from_file, read_optional_c_str, read_required_c_str, resolve_target_config,
+    resolve_target_func, run_ffi_checked, write_c_string,
 };
 use crate::codegen::{
-    ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, compile_shared_lib_cached,
-    create_secure_temp_dir, current_host_triple, evaluate_function, sanitize_ident,
-    sidecar_path_for_lib,
+    ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, TargetConfig,
+    compile_shared_lib_cached, create_secure_temp_dir, current_host_triple, evaluate_function,
+    sanitize_ident, sidecar_path_for_lib,
 };
 use crate::ir::{DType, Dim, Module, OpId, Type};
 use serde::Serialize;
@@ -56,6 +57,8 @@ pub enum CastForgeDType {
     Index = 16,
     /// Uniform quantized type (`!quant.uniform<...>`).
     QuantUniform = 17,
+    /// 4-bit unsigned integer (`ui4`).
+    U4 = 18,
 }
 
 impl CastForgeDType {
@@ -68,6 +71,7 @@ impl CastForgeDType {
             DType::I16 => Self::I16,
             DType::I32 => Self::I32,
             DType::I64 => Self::I64,
+            DType::U4 => Self::U4,
             DType::U8 => Self::U8,
             DType::U16 => Self::U16,
             DType::U32 => Self::U32,
@@ -104,6 +108,7 @@ impl CastForgeDType {
             15 => Ok(Self::F64),
             16 => Ok(Self::Index),
             17 => Ok(Self::QuantUniform),
+            18 => Ok(Self::U4),
             other => Err(format!("Unknown CastForgeDType tag `{other}`")),
         }
     }
@@ -113,6 +118,7 @@ impl CastForgeDType {
         match self {
             Self::I1
             | Self::I4
+            | Self::U4
             | Self::I8
             | Self::U8
             | Self::F8E4M3FN
@@ -133,6 +139,7 @@ impl CastForgeDType {
             Self::I16 => "i16",
             Self::I32 => "i32",
             Self::I64 => "i64",
+            Self::U4 => "ui4",
             Self::U8 => "ui8",
             Self::U16 => "ui16",
             Self::U32 => "ui32",
@@ -150,11 +157,28 @@ impl CastForgeDType {
 
     /// Returns `true` if this dtype is supported for binary FFI conversion in
     /// [`CastForgeSession`].
-    fn is_supported_in_session(self) -> bool {
+    pub(crate) fn is_supported_in_session(self) -> bool {
         !matches!(
             self,
-            Self::I4 | Self::F8E4M3FN | Self::F8E5M2 | Self::QuantUniform
+            Self::I4 | Self::U4 | Self::F8E4M3FN | Self::F8E5M2 | Self::QuantUniform
         )
+    }
+
+    /// Returns the required C99 scalar alignment in bytes for native compiled kernels.
+    fn c_alignment(self) -> usize {
+        match self {
+            Self::I1
+            | Self::I4
+            | Self::U4
+            | Self::I8
+            | Self::U8
+            | Self::F8E4M3FN
+            | Self::F8E5M2
+            | Self::QuantUniform => 1,
+            Self::I16 | Self::U16 | Self::F16 | Self::BF16 => 2,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::I64 | Self::U64 | Self::F64 | Self::Index => 8,
+        }
     }
 }
 
@@ -207,8 +231,23 @@ struct SessionTensorSpec {
 struct SessionMetadata {
     function: String,
     execution_mode: String,
+    openmp_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intra_op_num_threads: Option<usize>,
     inputs: Vec<SessionTensorSpec>,
     outputs: Vec<SessionTensorSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adapter_name: Option<String>,
+}
+
+#[derive(Debug)]
+struct ParsedSessionConfig {
+    mode: ExecutionMode,
+    target_cfg: TargetConfig,
+    cache_dir: Option<PathBuf>,
+    wgpu_device: crate::codegen::WgpuDeviceOptions,
 }
 
 #[cfg(unix)]
@@ -250,6 +289,12 @@ unsafe fn pin_loaded_openmp_runtime() -> bool {
         }
     }
     pinned
+}
+
+const SESSION_ENTRY_SUFFIX: &str = "__cf_session_entry";
+
+fn session_entry_symbol(symbol_name: &str) -> String {
+    format!("{symbol_name}{SESSION_ENTRY_SUFFIX}")
 }
 
 struct CompiledNativeLib {
@@ -316,12 +361,17 @@ impl CompiledNativeLib {
         }
 
         #[cfg(target_os = "linux")]
-        if uses_openmp && !unsafe { pin_loaded_openmp_runtime() } {
-            let pinned =
-                unsafe { dlopen(path_cstr.as_ptr(), RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) };
-            if !pinned.is_null() {
-                unsafe {
-                    let _ = dlclose(pinned);
+        {
+            // Always pin any already-loaded OpenMP runtime (RTLD_NOLOAD is a no-op if absent)
+            // so legacy sidecars omitting `openmp_enabled` stay safe across dlclose.
+            let omp_pinned = unsafe { pin_loaded_openmp_runtime() };
+            if uses_openmp && !omp_pinned {
+                let pinned =
+                    unsafe { dlopen(path_cstr.as_ptr(), RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) };
+                if !pinned.is_null() {
+                    unsafe {
+                        let _ = dlclose(pinned);
+                    }
                 }
             }
         }
@@ -331,12 +381,22 @@ impl CompiledNativeLib {
         let fn_ptr = unsafe { dlsym(handle, sym_cstr.as_ptr()) };
         if fn_ptr.is_null() {
             let err_msg = unsafe { last_dlerror() };
+            let legacy_hint = symbol_name
+                .strip_suffix(SESSION_ENTRY_SUFFIX)
+                .and_then(|legacy_sym| CString::new(legacy_sym).ok())
+                .filter(|legacy_cstr| unsafe { !dlsym(handle, legacy_cstr.as_ptr()).is_null() })
+                .map(|_| {
+                    " (found legacy pre-multi-output ABI symbol without `__cf_session_entry`; \
+                     rebuild this shared library with the current CastForge version)"
+                })
+                .unwrap_or("");
             unsafe {
                 let _ = dlclose(handle);
             }
             cleanup(&temp_dir);
             return Err(format!(
-                "dlsym failed for symbol `{symbol_name}` in compiled session: {err_msg}"
+                "dlsym failed for symbol `{symbol_name}` in compiled session: \
+                 {err_msg}{legacy_hint}"
             ));
         }
 
@@ -374,50 +434,20 @@ impl CompiledNativeLib {
         Err("Compiled native session execution is only supported on Unix/Linux hosts".to_string())
     }
 
-    unsafe fn invoke(
-        &self,
-        input_ptrs: &[*const c_void],
-        out_ptr: *mut c_void,
-    ) -> Result<(), String> {
-        let p = self.fn_ptr;
-        macro_rules! call_fn {
-            ($($idx:literal => $arg_ty:ty),*) => {{
-                let f: unsafe extern "C" fn($($arg_ty,)* *mut c_void) =
-                    unsafe { std::mem::transmute(p) };
-                unsafe { f($(input_ptrs[$idx],)* out_ptr) };
-            }};
-        }
-        match input_ptrs.len() {
-            0 => call_fn!(),
-            1 => call_fn!(0 => *const c_void),
-            2 => call_fn!(0 => *const c_void, 1 => *const c_void),
-            3 => call_fn!(0 => *const c_void, 1 => *const c_void, 2 => *const c_void),
-            4 => call_fn!(
-                0 => *const c_void, 1 => *const c_void, 2 => *const c_void, 3 => *const c_void
-            ),
-            5 => call_fn!(
-                0 => *const c_void, 1 => *const c_void, 2 => *const c_void, 3 => *const c_void,
-                4 => *const c_void
-            ),
-            6 => call_fn!(
-                0 => *const c_void, 1 => *const c_void, 2 => *const c_void, 3 => *const c_void,
-                4 => *const c_void, 5 => *const c_void
-            ),
-            7 => call_fn!(
-                0 => *const c_void, 1 => *const c_void, 2 => *const c_void, 3 => *const c_void,
-                4 => *const c_void, 5 => *const c_void, 6 => *const c_void
-            ),
-            8 => call_fn!(
-                0 => *const c_void, 1 => *const c_void, 2 => *const c_void, 3 => *const c_void,
-                4 => *const c_void, 5 => *const c_void, 6 => *const c_void, 7 => *const c_void
-            ),
-            n => {
-                return Err(format!(
-                    "Compiled session supports up to 8 input tensors, got {n}"
-                ));
-            }
-        }
-        Ok(())
+    unsafe fn invoke(&self, input_ptrs: &[*const c_void], output_ptrs: &[*mut c_void]) {
+        let f: unsafe extern "C" fn(*const *const c_void, *const *mut c_void) =
+            unsafe { std::mem::transmute(self.fn_ptr) };
+        let in_ptr = if input_ptrs.is_empty() {
+            std::ptr::null()
+        } else {
+            input_ptrs.as_ptr()
+        };
+        let out_ptr = if output_ptrs.is_empty() {
+            std::ptr::null()
+        } else {
+            output_ptrs.as_ptr()
+        };
+        unsafe { f(in_ptr, out_ptr) };
     }
 }
 
@@ -438,6 +468,8 @@ pub struct CastForgeSession {
     interpreter_state: Option<(Module, OpId)>,
     function_name: String,
     execution_mode: ExecutionMode,
+    openmp_enabled: bool,
+    intra_op_num_threads: Option<usize>,
     inputs: Vec<SessionTensorSpec>,
     outputs: Vec<SessionTensorSpec>,
     compiled_lib: Option<CompiledNativeLib>,
@@ -455,10 +487,20 @@ impl CastForgeSession {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| sidecar_path_for_lib(lib_path));
         let meta_raw = std::fs::read_to_string(&sidecar).map_err(|e| {
-            format!(
-                "Failed to read artifact metadata sidecar `{}`: {e}",
-                sidecar.display()
-            )
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "Failed to read artifact metadata sidecar `{}`: {e}. \
+                     Note: `castforge codegen -t lib` omits or fails sidecar generation for \
+                     non-`f32`, dynamic-shape, multi-output, or >8-input functions (or when \
+                     `--no-sidecar` was passed).",
+                    sidecar.display()
+                )
+            } else {
+                format!(
+                    "Failed to read artifact metadata sidecar `{}`: {e}",
+                    sidecar.display()
+                )
+            }
         })?;
         let meta: ArtifactMetadata = serde_json::from_str(&meta_raw).map_err(|e| {
             format!(
@@ -483,7 +525,8 @@ impl CastForgeSession {
             ));
         }
 
-        let lib = CompiledNativeLib::load_path(lib_path, &meta.symbol, true)?;
+        let entry_sym = session_entry_symbol(&meta.symbol);
+        let lib = CompiledNativeLib::load_path(lib_path, &entry_sym, meta.openmp_enabled)?;
         let inputs = meta
             .inputs
             .into_iter()
@@ -494,11 +537,18 @@ impl CastForgeSession {
             .into_iter()
             .map(session_spec_from_artifact)
             .collect();
+        let effective_threads = if meta.openmp_enabled {
+            meta.intra_op_num_threads
+        } else {
+            meta.intra_op_num_threads.or(Some(1))
+        };
 
         Ok(Self {
             interpreter_state: None,
             function_name: meta.function,
             execution_mode: ExecutionMode::Compiled,
+            openmp_enabled: meta.openmp_enabled,
+            intra_op_num_threads: effective_threads,
             inputs,
             outputs,
             compiled_lib: Some(lib),
@@ -511,6 +561,16 @@ impl CastForgeSession {
         &self.function_name
     }
 
+    /// Returns `true` when the loaded native session library was effectively linked with OpenMP.
+    pub fn openmp_enabled(&self) -> bool {
+        self.openmp_enabled
+    }
+
+    /// Returns the effective intra-op thread count configured for this session.
+    pub fn intra_op_num_threads(&self) -> Option<usize> {
+        self.intra_op_num_threads
+    }
+
     /// Returns `(name, shape, num_elements)` for each session input tensor.
     pub fn input_specs_summary(&self) -> Vec<(String, Vec<i64>, usize)> {
         self.inputs
@@ -519,9 +579,47 @@ impl CastForgeSession {
             .collect()
     }
 
+    /// Returns `(name, shape, num_elements)` for each session output tensor.
+    pub fn output_specs_summary(&self) -> Vec<(String, Vec<i64>, usize)> {
+        self.outputs
+            .iter()
+            .map(|s| (s.name.clone(), s.shape.clone(), s.num_elements))
+            .collect()
+    }
+
+    /// Validates that all session inputs and outputs are `f32` and the session has exactly one
+    /// output tensor (required by `castforge serve`).
+    pub fn validate_f32_single_output(&self) -> Result<(), String> {
+        if self.outputs.len() != 1 {
+            return Err(format!(
+                "castforge serve currently supports single-output models, got {} outputs",
+                self.outputs.len()
+            ));
+        }
+        for spec in &self.inputs {
+            if spec.dtype_code != CastForgeDType::F32 as i32 {
+                return Err(format!(
+                    "castforge serve currently supports only f32 inputs; input `{}` has dtype `{}`",
+                    spec.name, spec.dtype
+                ));
+            }
+        }
+        for spec in &self.outputs {
+            if spec.dtype_code != CastForgeDType::F32 as i32 {
+                return Err(format!(
+                    "castforge serve currently supports only f32 outputs; output `{}` has \
+                     dtype `{}`",
+                    spec.name, spec.dtype
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Executes a compiled session directly on `f32` input slices, returning the `f32` output
     /// vector without requiring FFI pointer marshaling.
     pub fn run_f32(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>, String> {
+        self.validate_f32_single_output()?;
         if inputs.len() != self.inputs.len() {
             return Err(format!(
                 "Expected {} input tensor(s) for `@{}` but got {}",
@@ -567,7 +665,7 @@ impl CastForgeSession {
             out_f32.as_mut_ptr().cast::<c_void>()
         };
         unsafe {
-            lib.invoke(&input_ptrs, out_ptr)?;
+            lib.invoke(&input_ptrs, &[out_ptr]);
         }
         Ok(out_f32)
     }
@@ -599,6 +697,8 @@ pub fn build_artifact_metadata(
             .into_iter()
             .map(artifact_spec_from_session)
             .collect(),
+        openmp_enabled: false,
+        intra_op_num_threads: None,
     })
 }
 
@@ -638,11 +738,11 @@ fn validate_compiled_specs(
                 spec.name, spec.shape
             ));
         }
-        if spec.dtype_code != CastForgeDType::F32 as i32 {
+        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        if !dtype.is_supported_in_session() {
             return Err(format!(
-                "Compiled execution mode currently supports `f32` tensors only; \
-                 input {idx} (`{}`) has dtype `{}` (use `execution_mode=\"interpreter\"`)",
-                spec.name, spec.dtype
+                "Unsupported dtype `{}` for compiled session input {idx} (`{}`)",
+                spec.dtype, spec.name
             ));
         }
     }
@@ -654,25 +754,60 @@ fn validate_compiled_specs(
                 spec.name, spec.shape
             ));
         }
+        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        if !dtype.is_supported_in_session() {
+            return Err(format!(
+                "Unsupported dtype `{}` for compiled session output {idx} (`{}`)",
+                spec.dtype, spec.name
+            ));
+        }
+    }
+    if outputs.is_empty() {
+        return Err(
+            "Compiled execution mode requires at least 1 function output, got 0".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_wgpu_specs(
+    inputs: &[SessionTensorSpec],
+    outputs: &[SessionTensorSpec],
+) -> Result<(), String> {
+    for (idx, spec) in inputs.iter().enumerate() {
+        if spec.shape.iter().any(|&d| d < 0) {
+            return Err(format!(
+                "Wgpu execution mode requires static shapes; input {idx} (`{}`) \
+                 has dynamic shape {:?}",
+                spec.name, spec.shape
+            ));
+        }
         if spec.dtype_code != CastForgeDType::F32 as i32 {
             return Err(format!(
-                "Compiled execution mode currently supports `f32` tensors only; \
+                "Wgpu execution mode currently supports `f32` tensors only; \
+                 input {idx} (`{}`) has dtype `{}` (use `execution_mode=\"interpreter\"`)",
+                spec.name, spec.dtype
+            ));
+        }
+    }
+    for (idx, spec) in outputs.iter().enumerate() {
+        if spec.shape.iter().any(|&d| d < 0) {
+            return Err(format!(
+                "Wgpu execution mode requires static shapes; output {idx} (`{}`) \
+                 has dynamic shape {:?}",
+                spec.name, spec.shape
+            ));
+        }
+        if spec.dtype_code != CastForgeDType::F32 as i32 {
+            return Err(format!(
+                "Wgpu execution mode currently supports `f32` tensors only; \
                  output {idx} (`{}`) has dtype `{}` (use `execution_mode=\"interpreter\"`)",
                 spec.name, spec.dtype
             ));
         }
     }
-    if outputs.len() != 1 {
-        return Err(format!(
-            "Compiled execution mode requires exactly 1 function output, got {}",
-            outputs.len()
-        ));
-    }
-    if inputs.len() > 8 {
-        return Err(format!(
-            "Compiled execution mode supports at most 8 inputs, got {}",
-            inputs.len()
-        ));
+    if outputs.is_empty() {
+        return Err("Wgpu execution mode requires at least 1 function output, got 0".to_string());
     }
     Ok(())
 }
@@ -709,6 +844,101 @@ pub unsafe extern "C" fn castforge_session_create(
         || unsafe {
             session_create_inner(
                 input_mlir,
+                func_name,
+                pipeline_spec,
+                weights_path,
+                config_json,
+                out_session,
+            )
+        },
+    )
+}
+
+/// Creates a reusable inference session directly from a model file or directory (`mlir`,
+/// `mlirbc`, `onnx`, `onnx-json`, `gguf`, `safetensors`, or `hf_config`), optionally loading
+/// extra `.safetensors` weights (`weights_path`), optionally applying `pipeline_spec`, and
+/// optionally compiling a native shared library when `config_json` requests
+/// `"execution_mode": "compiled"`.
+///
+/// # Safety
+///
+/// - `input_path` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `format`, `func_name`, `pipeline_spec`, `weights_path`, and `config_json` may be null or
+///   valid UTF-8 C strings.
+/// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn castforge_session_create_from_file(
+    input_path: *const c_char,
+    format: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_session);
+        init_out_ptr(out_error);
+    }
+    run_ffi_checked(
+        "castforge_session_create_from_file",
+        &[out_session.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe {
+            session_create_from_file_inner(
+                input_path,
+                format,
+                func_name,
+                pipeline_spec,
+                weights_path,
+                config_json,
+                out_session,
+            )
+        },
+    )
+}
+
+/// Creates a reusable inference session directly from an in-memory serialized model byte buffer,
+/// auto-detecting the format when `format` is null or empty (`ML\xefR` bytecode, `GGUF`,
+/// SafeTensors, UTF-8 MLIR text, ONNX-JSON / HF config JSON, or binary ONNX protobuf).
+///
+/// # Safety
+///
+/// - `data` must be a valid non-null pointer to at least `data_len` readable bytes
+///   (`data_len > 0`).
+/// - `format`, `func_name`, `pipeline_spec`, `weights_path`, and `config_json` may be null or
+///   valid UTF-8 C strings.
+/// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn castforge_session_create_from_bytes(
+    data: *const u8,
+    data_len: usize,
+    format: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_session);
+        init_out_ptr(out_error);
+    }
+    run_ffi_checked(
+        "castforge_session_create_from_bytes",
+        &[out_session.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe {
+            session_create_from_bytes_inner(
+                data,
+                data_len,
+                format,
                 func_name,
                 pipeline_spec,
                 weights_path,
@@ -828,6 +1058,42 @@ pub unsafe extern "C" fn castforge_session_run(
     )
 }
 
+/// Enumerates live host `wgpu` compute adapters and writes a JSON object (`{"devices": [...]}`)
+/// containing canonical URIs, backend names, device types, and compute limits into
+/// `*out_devices_json`.
+///
+/// # Safety
+///
+/// - `out_devices_json` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+pub unsafe extern "C" fn castforge_list_devices(
+    out_devices_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_devices_json);
+        init_out_ptr(out_error);
+    }
+    run_ffi_checked(
+        "castforge_list_devices",
+        &[out_devices_json.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe { list_devices_inner(out_devices_json) },
+    )
+}
+
+unsafe fn list_devices_inner(out_devices_json: *mut *mut c_char) -> Result<(), String> {
+    if out_devices_json.is_null() {
+        return Err("Null pointer passed to castforge_list_devices".to_string());
+    }
+    let devices = crate::codegen::list_wgpu_devices().map_err(|e| e.to_string())?;
+    let payload = serde_json::json!({ "devices": devices });
+    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    unsafe { write_c_string(out_devices_json, &json) };
+    Ok(())
+}
+
 /// Frees an owned [`CastForgeTensor`] array and its inner `data` and `shape` buffers returned by
 /// [`castforge_session_run`]. Safe to call with null or `num_tensors == 0`.
 ///
@@ -858,6 +1124,104 @@ pub unsafe extern "C" fn castforge_free_tensors(tensors: *mut CastForgeTensor, n
     drop(boxed);
 }
 
+unsafe fn build_session_from_module(
+    module: Module,
+    fn_opt: Option<&str>,
+    execution_mode: ExecutionMode,
+    target_cfg: TargetConfig,
+    cache_dir: Option<PathBuf>,
+    wgpu_device: &crate::codegen::WgpuDeviceOptions,
+    out_session: *mut *mut CastForgeSession,
+) -> Result<(), String> {
+    let (fn_id, function_name) = resolve_target_func(&module, fn_opt)?;
+    let (inputs, outputs) = extract_function_specs(&module, fn_id)?;
+
+    for (idx, spec) in inputs.iter().enumerate() {
+        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        if !dtype.is_supported_in_session() {
+            return Err(format!(
+                "Unsupported dtype `{}` for session input {idx} (`{}`): \
+                 FP8, I4/U4, and quantized tensors are not supported by CastForgeSession",
+                spec.dtype, spec.name
+            ));
+        }
+    }
+    for (idx, spec) in outputs.iter().enumerate() {
+        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        if !dtype.is_supported_in_session() {
+            return Err(format!(
+                "Unsupported dtype `{}` for session output {idx} (`{}`): \
+                 FP8, I4/U4, and quantized tensors are not supported by CastForgeSession",
+                spec.dtype, spec.name
+            ));
+        }
+    }
+
+    let (compiled_lib, openmp_enabled, intra_op_num_threads) =
+        if execution_mode == ExecutionMode::Compiled {
+            validate_compiled_specs(&inputs, &outputs)?;
+            let artifact = compile_shared_lib_cached(&module, &target_cfg, cache_dir.as_deref())
+                .map_err(|e| e.to_string())?;
+            let sym = session_entry_symbol(&sanitize_ident(&function_name));
+            let (loaded, effective_openmp) = match artifact {
+                CompiledArtifact::CachedPath {
+                    path,
+                    openmp_enabled,
+                } => (
+                    CompiledNativeLib::load_path(&path, &sym, openmp_enabled)?,
+                    openmp_enabled,
+                ),
+                CompiledArtifact::InMemory {
+                    bytes,
+                    openmp_enabled,
+                } => (
+                    CompiledNativeLib::load(&bytes, &sym, openmp_enabled)?,
+                    openmp_enabled,
+                ),
+            };
+            let effective_threads = if effective_openmp {
+                target_cfg.intra_op_num_threads
+            } else {
+                Some(1)
+            };
+            (Some(loaded), effective_openmp, effective_threads)
+        } else if execution_mode == ExecutionMode::Interpreter {
+            (None, false, Some(1))
+        } else {
+            (None, false, None)
+        };
+
+    let wgpu_executor = if execution_mode == ExecutionMode::Wgpu {
+        validate_wgpu_specs(&inputs, &outputs)?;
+        let exec = crate::codegen::WgpuExecutor::compile_with_device(
+            &module,
+            &target_cfg,
+            Some(&function_name),
+            wgpu_device,
+        )
+        .map_err(|e| e.to_string())?;
+        Some(exec)
+    } else {
+        None
+    };
+
+    let session = Box::new(CastForgeSession {
+        interpreter_state: Some((module, fn_id)),
+        function_name,
+        execution_mode,
+        openmp_enabled,
+        intra_op_num_threads,
+        inputs,
+        outputs,
+        compiled_lib,
+        wgpu_executor,
+    });
+    unsafe {
+        *out_session = Box::into_raw(session);
+    }
+    Ok(())
+}
+
 unsafe fn session_create_inner(
     input_mlir: *const c_char,
     func_name: *const c_char,
@@ -883,99 +1247,147 @@ unsafe fn session_create_inner(
         .unwrap_or("")
         .trim();
 
-    let (execution_mode, target_cfg, cache_dir) = parse_session_config(cfg_str)?;
-
+    let ParsedSessionConfig {
+        mode: execution_mode,
+        target_cfg,
+        cache_dir,
+        wgpu_device,
+    } = parse_session_config(cfg_str)?;
     let module = prepare_mlir_module(src, weights, spec, WeightLoadMode::EagerSingleFile)?;
-
-    let (fn_id, function_name) = resolve_target_func(&module, fn_opt)?;
-    let (inputs, outputs) = extract_function_specs(&module, fn_id)?;
-
-    for (idx, spec) in inputs.iter().enumerate() {
-        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
-        if !dtype.is_supported_in_session() {
-            return Err(format!(
-                "Unsupported dtype `{}` for session input {idx} (`{}`): \
-                 FP8, I4, and quantized tensors are not supported by CastForgeSession",
-                spec.dtype, spec.name
-            ));
-        }
-    }
-    for (idx, spec) in outputs.iter().enumerate() {
-        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
-        if !dtype.is_supported_in_session() {
-            return Err(format!(
-                "Unsupported dtype `{}` for session output {idx} (`{}`): \
-                 FP8, I4, and quantized tensors are not supported by CastForgeSession",
-                spec.dtype, spec.name
-            ));
-        }
-    }
-
-    let compiled_lib = if execution_mode == ExecutionMode::Compiled {
-        validate_compiled_specs(&inputs, &outputs)?;
-        let artifact = compile_shared_lib_cached(&module, &target_cfg, cache_dir.as_deref())
-            .map_err(|e| e.to_string())?;
-        let sym = sanitize_ident(&function_name);
-        let use_omp = target_cfg.uses_openmp_parallel();
-        let loaded = match artifact {
-            CompiledArtifact::CachedPath(path) => {
-                CompiledNativeLib::load_path(&path, &sym, use_omp)?
-            }
-            CompiledArtifact::InMemory(so_bytes) => {
-                CompiledNativeLib::load(&so_bytes, &sym, use_omp)?
-            }
-        };
-        Some(loaded)
-    } else {
-        None
-    };
-
-    let wgpu_executor = if execution_mode == ExecutionMode::Wgpu {
-        for (idx, spec) in inputs.iter().enumerate() {
-            if spec.shape.iter().any(|&d| d < 0) {
-                return Err(format!(
-                    "Wgpu execution mode requires static shapes; input {idx} (`{}`) \
-                     has dynamic shape {:?}",
-                    spec.name, spec.shape
-                ));
-            }
-        }
-        for (idx, spec) in outputs.iter().enumerate() {
-            if spec.shape.iter().any(|&d| d < 0) {
-                return Err(format!(
-                    "Wgpu execution mode requires static shapes; output {idx} (`{}`) \
-                     has dynamic shape {:?}",
-                    spec.name, spec.shape
-                ));
-            }
-        }
-        if outputs.len() != 1 {
-            return Err(format!(
-                "Wgpu execution mode requires exactly 1 function output, got {}",
-                outputs.len()
-            ));
-        }
-        let exec =
-            crate::codegen::WgpuExecutor::compile(&module, &target_cfg, Some(&function_name))
-                .map_err(|e| e.to_string())?;
-        Some(exec)
-    } else {
-        None
-    };
-
-    let session = Box::new(CastForgeSession {
-        interpreter_state: Some((module, fn_id)),
-        function_name,
-        execution_mode,
-        inputs,
-        outputs,
-        compiled_lib,
-        wgpu_executor,
-    });
     unsafe {
-        *out_session = Box::into_raw(session);
+        build_session_from_module(
+            module,
+            fn_opt,
+            execution_mode,
+            target_cfg,
+            cache_dir,
+            &wgpu_device,
+            out_session,
+        )
     }
-    Ok(())
+}
+
+unsafe fn session_create_from_file_inner(
+    input_path: *const c_char,
+    format: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+) -> Result<(), String> {
+    if input_path.is_null() || out_session.is_null() {
+        return Err("Null pointer passed to castforge_session_create_from_file".to_string());
+    }
+    let path_str = unsafe { read_required_c_str(input_path, "input_path") }?.trim();
+    if path_str.is_empty() {
+        return Err("input_path must not be empty".to_string());
+    }
+    let fmt_opt = unsafe { read_optional_c_str(format, "format") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let fn_opt = unsafe { read_optional_c_str(func_name, "func_name") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
+        .unwrap_or("")
+        .trim();
+    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cfg_str = unsafe { read_optional_c_str(config_json, "config_json") }?
+        .unwrap_or("")
+        .trim();
+
+    let ParsedSessionConfig {
+        mode: execution_mode,
+        target_cfg,
+        cache_dir,
+        wgpu_device,
+    } = parse_session_config(cfg_str)?;
+    let module = prepare_module_from_file(
+        Path::new(path_str),
+        fmt_opt,
+        weights,
+        spec,
+        WeightLoadMode::EagerSingleFile,
+    )?;
+    unsafe {
+        build_session_from_module(
+            module,
+            fn_opt,
+            execution_mode,
+            target_cfg,
+            cache_dir,
+            &wgpu_device,
+            out_session,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn session_create_from_bytes_inner(
+    data: *const u8,
+    data_len: usize,
+    format: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+) -> Result<(), String> {
+    if data.is_null() || out_session.is_null() {
+        return Err("Null pointer passed to castforge_session_create_from_bytes".to_string());
+    }
+    if data_len == 0 {
+        return Err("Empty byte buffer passed to castforge_session_create_from_bytes".to_string());
+    }
+    if data_len > isize::MAX as usize {
+        return Err(
+            "Invalid byte buffer length passed to castforge_session_create_from_bytes".to_string(),
+        );
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, data_len) };
+    let fmt_opt = unsafe { read_optional_c_str(format, "format") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let fn_opt = unsafe { read_optional_c_str(func_name, "func_name") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
+        .unwrap_or("")
+        .trim();
+    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cfg_str = unsafe { read_optional_c_str(config_json, "config_json") }?
+        .unwrap_or("")
+        .trim();
+
+    let ParsedSessionConfig {
+        mode: execution_mode,
+        target_cfg,
+        cache_dir,
+        wgpu_device,
+    } = parse_session_config(cfg_str)?;
+    let module = prepare_module_from_bytes(
+        bytes,
+        fmt_opt,
+        weights,
+        spec,
+        WeightLoadMode::EagerSingleFile,
+    )?;
+    unsafe {
+        build_session_from_module(
+            module,
+            fn_opt,
+            execution_mode,
+            target_cfg,
+            cache_dir,
+            &wgpu_device,
+            out_session,
+        )
+    }
 }
 
 unsafe fn session_create_from_lib_inner(
@@ -1012,8 +1424,18 @@ unsafe fn session_metadata_inner(
     let meta = SessionMetadata {
         function: sess.function_name.clone(),
         execution_mode: sess.execution_mode.as_str().to_string(),
+        openmp_enabled: sess.openmp_enabled,
+        intra_op_num_threads: sess.intra_op_num_threads,
         inputs: sess.inputs.clone(),
         outputs: sess.outputs.clone(),
+        device_uri: sess
+            .wgpu_executor
+            .as_ref()
+            .map(|e| e.device_uri().to_string()),
+        adapter_name: sess
+            .wgpu_executor
+            .as_ref()
+            .map(|e| e.adapter_name().to_string()),
     };
     let json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
     unsafe { write_c_string(out_metadata_json, &json) };
@@ -1113,83 +1535,73 @@ unsafe fn session_run_inner(
                 .compiled_lib
                 .as_ref()
                 .ok_or_else(|| "Compiled native library is not loaded".to_string())?;
-            let out_spec = sess
-                .outputs
-                .first()
-                .ok_or_else(|| "Compiled session has no output specification".to_string())?;
-            let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
-            // Generated C99 kernels take `const float* restrict` / `float* restrict`.
-            // Pass aligned, non-overlapping caller `f32` buffers directly on little-endian
-            // hosts; stage only unaligned, aliased, or non-f32 inputs into owned `Vec<f32>`.
+            if sess.outputs.is_empty() {
+                return Err("Compiled session has no output specification".to_string());
+            }
             let prepared_inputs = prepare_compiled_inputs(&validated_inputs)?;
-            let dummy_ins = [0.0_f32; 8];
-            let mut input_ptrs = [std::ptr::null::<c_void>(); 8];
-            if prepared_inputs.len() > input_ptrs.len() {
-                return Err(format!(
-                    "Compiled session supports up to {} input tensors, got {}",
-                    input_ptrs.len(),
-                    prepared_inputs.len()
-                ));
-            }
-            for (idx, input) in prepared_inputs.iter().enumerate() {
-                input_ptrs[idx] = input.as_kernel_ptr(&dummy_ins[idx]);
-            }
-            let input_ptr_slice = &input_ptrs[..prepared_inputs.len()];
+            let dummy_ins = vec![0u64; prepared_inputs.len()];
+            let input_ptrs: Vec<*const c_void> = prepared_inputs
+                .iter()
+                .enumerate()
+                .map(|(idx, input)| input.as_kernel_ptr(&dummy_ins[idx]))
+                .collect();
 
-            let mut dummy_out: f32 = 0.0;
-            let out_bytes = if out_spec.byte_len == 0 {
-                let out_ptr = (&raw mut dummy_out).cast::<c_void>();
-                unsafe {
-                    lib.invoke(input_ptr_slice, out_ptr)?;
-                }
-                Vec::new()
-            } else if cfg!(target_endian = "little")
-                && out_dtype == CastForgeDType::F32
-                && out_spec.num_elements.checked_mul(size_of::<f32>()) == Some(out_spec.byte_len)
-            {
-                let mut out_bytes = vec![0u8; out_spec.byte_len];
-                if out_bytes.as_mut_ptr().cast::<f32>().is_aligned() {
-                    let out_ptr = out_bytes.as_mut_ptr().cast::<c_void>();
-                    unsafe {
-                        lib.invoke(input_ptr_slice, out_ptr)?;
-                    }
-                    out_bytes
-                } else {
-                    drop(out_bytes);
-                    let mut out_f32 = vec![0.0_f32; out_spec.num_elements];
-                    let out_ptr = out_f32.as_mut_ptr().cast::<c_void>();
-                    unsafe {
-                        lib.invoke(input_ptr_slice, out_ptr)?;
-                    }
-                    f32_slice_to_bytes(&out_f32, out_dtype)?
-                }
-            } else {
-                let mut out_f32 = vec![0.0_f32; out_spec.num_elements];
-                let out_ptr = out_f32.as_mut_ptr().cast::<c_void>();
-                unsafe {
-                    lib.invoke(input_ptr_slice, out_ptr)?;
-                }
-                f32_slice_to_bytes(&out_f32, out_dtype)?
-            };
-            vec![build_owned_tensor(out_bytes, &out_spec.shape, out_dtype)]
+            let mut out_dtypes = Vec::with_capacity(sess.outputs.len());
+            let mut prepared_outputs = Vec::with_capacity(sess.outputs.len());
+            for out_spec in &sess.outputs {
+                let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
+                out_dtypes.push(out_dtype);
+                prepared_outputs.push(prepare_compiled_output(out_spec.byte_len, out_dtype));
+            }
+            let mut dummy_outs = vec![0u64; prepared_outputs.len()];
+            let output_ptrs: Vec<*mut c_void> = prepared_outputs
+                .iter_mut()
+                .zip(dummy_outs.iter_mut())
+                .map(|(out, dummy)| out.as_kernel_ptr(dummy))
+                .collect();
+
+            unsafe {
+                lib.invoke(&input_ptrs, &output_ptrs);
+            }
+
+            prepared_outputs
+                .into_iter()
+                .zip(sess.outputs.iter().zip(out_dtypes))
+                .map(|(out, (out_spec, out_dtype))| {
+                    let out_bytes = out.into_bytes(out_dtype);
+                    build_owned_tensor(out_bytes, &out_spec.shape, out_dtype)
+                })
+                .collect()
         }
         ExecutionMode::Wgpu => {
             let executor = sess
                 .wgpu_executor
                 .as_ref()
                 .ok_or_else(|| "Wgpu compute executor is not initialized".to_string())?;
-            let out_spec = sess
-                .outputs
-                .first()
-                .ok_or_else(|| "Wgpu session has no output specification".to_string())?;
-            let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
+            if sess.outputs.is_empty() {
+                return Err("Wgpu session has no output specification".to_string());
+            }
             let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
             for (bytes, _, dtype) in &validated_inputs {
                 f32_inputs.push(bytes_to_f32_vec(bytes, *dtype)?);
             }
-            let out_f32 = executor.execute(&f32_inputs).map_err(|e| e.to_string())?;
-            let out_bytes = f32_slice_to_bytes(&out_f32, out_dtype)?;
-            vec![build_owned_tensor(out_bytes, &out_spec.shape, out_dtype)]
+            let out_f32s = executor
+                .execute_all(&f32_inputs)
+                .map_err(|e| e.to_string())?;
+            if out_f32s.len() != sess.outputs.len() {
+                return Err(format!(
+                    "Wgpu executor returned {} output(s), expected {}",
+                    out_f32s.len(),
+                    sess.outputs.len()
+                ));
+            }
+            let mut tensors = Vec::with_capacity(out_f32s.len());
+            for (vals, out_spec) in out_f32s.iter().zip(sess.outputs.iter()) {
+                let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
+                let out_bytes = f32_slice_to_bytes(vals, out_dtype)?;
+                tensors.push(build_owned_tensor(out_bytes, &out_spec.shape, out_dtype));
+            }
+            tensors
         }
     };
 
@@ -1197,7 +1609,7 @@ unsafe fn session_run_inner(
     let out_arr_ptr = if out_count == 0 {
         std::ptr::null_mut()
     } else {
-        Box::into_raw(owned_outputs.into_boxed_slice()) as *mut CastForgeTensor
+        Box::into_raw(owned_outputs.into_boxed_slice()).cast::<CastForgeTensor>()
     };
     unsafe {
         *out_outputs = out_arr_ptr;
@@ -1206,15 +1618,14 @@ unsafe fn session_run_inner(
     Ok(())
 }
 
-fn parse_session_config(
-    cfg_str: &str,
-) -> Result<(ExecutionMode, crate::codegen::TargetConfig, Option<PathBuf>), String> {
+fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
     if cfg_str.is_empty() {
-        return Ok((
-            ExecutionMode::Interpreter,
-            crate::codegen::TargetConfig::default(),
-            None,
-        ));
+        return Ok(ParsedSessionConfig {
+            mode: ExecutionMode::Interpreter,
+            target_cfg: TargetConfig::default(),
+            cache_dir: None,
+            wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
+        });
     }
     let mut val: serde_json::Value =
         serde_json::from_str(cfg_str).map_err(|e| format!("Invalid config_json: {e}"))?;
@@ -1255,13 +1666,46 @@ fn parse_session_config(
         }
     };
 
+    let device = match obj.remove("device") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return Err("Invalid `device` in config_json: expected string".to_string());
+        }
+    };
+
+    let allow_cpu_fallback = match obj.remove("allow_cpu_fallback") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(_) => {
+            return Err(
+                "Invalid `allow_cpu_fallback` in config_json: expected boolean".to_string(),
+            );
+        }
+    };
+
     let target_cfg = if obj.is_empty() {
-        crate::codegen::TargetConfig::default()
+        TargetConfig::default()
     } else {
         let rem = serde_json::to_string(&val).map_err(|e| e.to_string())?;
         resolve_target_config(&rem)?
     };
-    Ok((mode, target_cfg, cache_dir))
+    Ok(ParsedSessionConfig {
+        mode,
+        target_cfg,
+        cache_dir,
+        wgpu_device: crate::codegen::WgpuDeviceOptions {
+            device,
+            allow_cpu_fallback,
+        },
+    })
 }
 
 fn extract_function_specs(
@@ -1533,17 +1977,109 @@ fn resolve_output_shape(
 enum CompiledInput<'a> {
     Empty,
     Direct(&'a [u8]),
-    Staged(Vec<f32>),
+    Staged(Vec<u64>),
 }
 
 impl CompiledInput<'_> {
-    fn as_kernel_ptr(&self, dummy: &f32) -> *const c_void {
+    fn as_kernel_ptr(&self, dummy: &u64) -> *const c_void {
         match self {
             Self::Empty => std::ptr::from_ref(dummy).cast::<c_void>(),
             Self::Direct(bytes) => bytes.as_ptr().cast::<c_void>(),
             Self::Staged(buf) => buf.as_ptr().cast::<c_void>(),
         }
     }
+}
+
+enum CompiledOutput {
+    Empty,
+    Direct(Vec<u8>),
+    Staged { words: Vec<u64>, byte_len: usize },
+}
+
+impl CompiledOutput {
+    fn as_kernel_ptr(&mut self, dummy: &mut u64) -> *mut c_void {
+        match self {
+            Self::Empty => std::ptr::from_mut(dummy).cast::<c_void>(),
+            Self::Direct(bytes) => bytes.as_mut_ptr().cast::<c_void>(),
+            Self::Staged { words, .. } => words.as_mut_ptr().cast::<c_void>(),
+        }
+    }
+
+    fn into_bytes(self, dtype: CastForgeDType) -> Vec<u8> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Direct(bytes) => bytes,
+            Self::Staged { words, byte_len } => {
+                let raw =
+                    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), byte_len) };
+                if cfg!(target_endian = "little") || dtype.byte_size() == 1 {
+                    raw.to_vec()
+                } else {
+                    swap_endian_elements(raw, dtype.byte_size())
+                }
+            }
+        }
+    }
+}
+
+fn prepare_compiled_output(byte_len: usize, dtype: CastForgeDType) -> CompiledOutput {
+    if byte_len == 0 {
+        return CompiledOutput::Empty;
+    }
+    if cfg!(target_endian = "little") || dtype.byte_size() == 1 {
+        let mut bytes = vec![0u8; byte_len];
+        if bytes
+            .as_mut_ptr()
+            .addr()
+            .is_multiple_of(dtype.c_alignment())
+        {
+            return CompiledOutput::Direct(bytes);
+        }
+    }
+    CompiledOutput::Staged {
+        words: vec![0u64; byte_len.div_ceil(8)],
+        byte_len,
+    }
+}
+
+fn swap_endian_elements(bytes: &[u8], elem_size: usize) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    if elem_size > 1 {
+        for chunk in out.chunks_exact_mut(elem_size) {
+            chunk.reverse();
+        }
+    }
+    out
+}
+
+fn stage_native_input_bytes(bytes: &[u8], dtype: CastForgeDType) -> Result<Vec<u64>, String> {
+    let elem_size = dtype.byte_size();
+    if !bytes.len().is_multiple_of(elem_size) {
+        return Err(format!(
+            "Buffer length {} is not a multiple of {} byte element size",
+            bytes.len(),
+            elem_size
+        ));
+    }
+    let mut words = vec![0u64; bytes.len().div_ceil(8)];
+    let dst =
+        unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), bytes.len()) };
+    if dtype == CastForgeDType::I1 {
+        for (d, &b) in dst.iter_mut().zip(bytes.iter()) {
+            *d = u8::from(b != 0);
+        }
+    } else if cfg!(target_endian = "little") || elem_size == 1 {
+        dst.copy_from_slice(bytes);
+    } else {
+        for (d, src) in dst
+            .chunks_exact_mut(elem_size)
+            .zip(bytes.chunks_exact(elem_size))
+        {
+            d.copy_from_slice(src);
+            d.reverse();
+        }
+    }
+    Ok(words)
 }
 
 fn byte_ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
@@ -1559,9 +2095,10 @@ fn prepare_compiled_inputs<'a>(
             prepared.push(CompiledInput::Empty);
             continue;
         }
-        let can_direct = cfg!(target_endian = "little")
-            && dtype == CastForgeDType::F32
-            && bytes.as_ptr().cast::<f32>().is_aligned();
+        let bool_canonical = dtype != CastForgeDType::I1 || bytes.iter().all(|&b| b <= 1);
+        let can_direct = (cfg!(target_endian = "little") || dtype.byte_size() == 1)
+            && bytes.as_ptr().addr().is_multiple_of(dtype.c_alignment())
+            && bool_canonical;
         if can_direct {
             let start = bytes.as_ptr().addr();
             let end = start.saturating_add(bytes.len());
@@ -1579,7 +2116,9 @@ fn prepare_compiled_inputs<'a>(
                 continue;
             }
         }
-        prepared.push(CompiledInput::Staged(bytes_to_f32_vec(bytes, dtype)?));
+        prepared.push(CompiledInput::Staged(stage_native_input_bytes(
+            bytes, dtype,
+        )?));
     }
     Ok(prepared)
 }
@@ -1589,13 +2128,13 @@ fn build_owned_tensor(data: Vec<u8>, shape: &[i64], dtype: CastForgeDType) -> Ca
     let data_ptr = if byte_len == 0 {
         std::ptr::null_mut()
     } else {
-        Box::into_raw(data.into_boxed_slice()) as *mut u8
+        Box::into_raw(data.into_boxed_slice()).cast::<u8>()
     };
     let rank = shape.len();
     let shape_ptr = if rank == 0 {
         std::ptr::null_mut()
     } else {
-        Box::into_raw(shape.to_vec().into_boxed_slice()) as *mut i64
+        Box::into_raw(shape.to_vec().into_boxed_slice()).cast::<i64>()
     };
     CastForgeTensor {
         data: data_ptr,
@@ -1688,6 +2227,7 @@ fn bytes_to_f32_vec(bytes: &[u8], dtype: CastForgeDType) -> Result<Vec<f32>, Str
             }
         }
         CastForgeDType::I4
+        | CastForgeDType::U4
         | CastForgeDType::F8E4M3FN
         | CastForgeDType::F8E5M2
         | CastForgeDType::QuantUniform => {
@@ -1786,6 +2326,7 @@ fn f32_slice_to_bytes(values: &[f32], dtype: CastForgeDType) -> Result<Vec<u8>, 
             }
         }
         CastForgeDType::I4
+        | CastForgeDType::U4
         | CastForgeDType::F8E4M3FN
         | CastForgeDType::F8E5M2
         | CastForgeDType::QuantUniform => {
@@ -2286,7 +2827,7 @@ mod tests {
             castforge_session_destroy(add_sess);
         }
 
-        // 3. Non-f32 dtype (i8) is rejected in compiled mode and works in interpreter mode
+        // 3. Non-f32 dtype (i8) works in both compiled mode and interpreter mode
         let i8_mlir = CString::new(
             "module @i8_mod {\n\
                func.func @add_i8(%a: tensor<4xi8>, %b: tensor<4xi8>) -> tensor<4xi8> {\n\
@@ -2308,14 +2849,13 @@ mod tests {
                 &raw mut err,
             )
         };
-        assert_ne!(
-            rc_i8_compiled, 0,
-            "compiled mode must reject non-f32 tensors"
+        assert_eq!(
+            rc_i8_compiled,
+            0,
+            "compiled mode must accept native i8 tensors: {}",
+            take_c_string(err)
         );
-        assert!(i8_compiled_sess.is_null());
-        let i8_err = take_c_string(err);
-        assert!(i8_err.contains("f32"), "unexpected error: {i8_err}");
-        assert!(i8_err.contains("interpreter"), "unexpected error: {i8_err}");
+        assert!(!i8_compiled_sess.is_null());
 
         let mut i8_sess: *mut CastForgeSession = std::ptr::null_mut();
         let rc_i8 = unsafe {
@@ -2353,6 +2893,38 @@ mod tests {
                 dtype: CastForgeDType::I8 as i32,
             },
         ];
+        let mut i8_comp_out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut i8_comp_out_len: usize = 0;
+        let rc_i8_comp_run = unsafe {
+            castforge_session_run(
+                i8_compiled_sess,
+                i8_inputs.as_ptr(),
+                i8_inputs.len(),
+                &raw mut i8_comp_out_ptr,
+                &raw mut i8_comp_out_len,
+                &raw mut err,
+            )
+        };
+        assert_eq!(
+            rc_i8_comp_run,
+            0,
+            "i8 compiled run failed: {}",
+            take_c_string(err)
+        );
+        assert_eq!(i8_comp_out_len, 1);
+        let i8_comp_got: Vec<i8> = unsafe {
+            let t = &*i8_comp_out_ptr;
+            assert_eq!(t.dtype, CastForgeDType::I8 as i32);
+            std::slice::from_raw_parts(t.data, t.byte_len)
+                .iter()
+                .map(|&b| b as i8)
+                .collect()
+        };
+        assert_eq!(i8_comp_got, vec![11i8, 22, 5, 4]);
+        unsafe {
+            castforge_free_tensors(i8_comp_out_ptr, i8_comp_out_len);
+            castforge_session_destroy(i8_compiled_sess);
+        }
         let mut i8_out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
         let mut i8_out_len: usize = 0;
         let rc_i8_run = unsafe {
@@ -2450,6 +3022,7 @@ mod tests {
             CastForgeDType::F8E4M3FN,
             CastForgeDType::F8E5M2,
             CastForgeDType::I4,
+            CastForgeDType::U4,
             CastForgeDType::QuantUniform,
         ] {
             let err_in = bytes_to_f32_vec(&[0x3c, 0x40], unsupported)
@@ -2854,18 +3427,18 @@ mod tests {
 
     #[test]
     fn test_session_intra_op_num_threads_config_and_compiled_execution() {
-        let (mode, cfg2, _) =
+        let parsed2 =
             parse_session_config(r#"{"execution_mode": "compiled", "intra_op_num_threads": 2}"#)
                 .expect("valid session config");
-        assert_eq!(mode, ExecutionMode::Compiled);
-        assert!(cfg2.parallel);
-        assert_eq!(cfg2.intra_op_num_threads, Some(2));
+        assert_eq!(parsed2.mode, ExecutionMode::Compiled);
+        assert!(parsed2.target_cfg.parallel);
+        assert_eq!(parsed2.target_cfg.intra_op_num_threads, Some(2));
 
-        let (_, cfg1, _) =
+        let parsed1 =
             parse_session_config(r#"{"execution_mode": "compiled", "intra_op_num_threads": 1}"#)
                 .expect("single-thread session config");
-        assert!(!cfg1.parallel);
-        assert_eq!(cfg1.intra_op_num_threads, Some(1));
+        assert!(!parsed1.target_cfg.parallel);
+        assert_eq!(parsed1.target_cfg.intra_op_num_threads, Some(1));
 
         let err0 = parse_session_config(r#"{"intra_op_num_threads": 0}"#)
             .expect_err("zero threads must fail");
@@ -2968,7 +3541,7 @@ mod tests {
         ])
         .expect("prepare aligned inputs");
         assert_eq!(prepared.len(), 2);
-        let dummies = [0.0_f32; 8];
+        let dummies = [0u64; 8];
         if cfg!(target_endian = "little") {
             assert!(matches!(prepared[0], CompiledInput::Direct(_)));
             assert!(matches!(prepared[1], CompiledInput::Direct(_)));
@@ -2982,17 +3555,19 @@ mod tests {
             );
         }
 
-        // 2. Unaligned f32 input falls back to an aligned Staged Vec<f32>.
+        // 2. Unaligned f32 input falls back to an 8-byte-aligned Staged buffer.
         let mut padded = vec![0xCCu8; 1 + a_bytes.len()];
         padded[1..].copy_from_slice(a_bytes);
         let unaligned = &padded[1..];
         assert!(!unaligned.as_ptr().cast::<f32>().is_aligned());
         let prep_unaligned = prepare_compiled_inputs(&[(unaligned, &shape, CastForgeDType::F32)])
             .expect("prepare unaligned");
-        assert!(matches!(prep_unaligned[0], CompiledInput::Staged(ref v) if v == &a_vals));
+        assert!(matches!(prep_unaligned[0], CompiledInput::Staged(_)));
         let unaligned_ptr = prep_unaligned[0].as_kernel_ptr(&dummies[0]);
         assert_ne!(unaligned_ptr, unaligned.as_ptr().cast::<c_void>());
         assert!(unaligned_ptr.cast::<f32>().is_aligned());
+        let staged_f32 = unsafe { std::slice::from_raw_parts(unaligned_ptr.cast::<f32>(), 4) };
+        assert_eq!(staged_f32, &a_vals);
 
         // 3. Exact aliased aligned inputs: first stays Direct, second is Staged.
         let prep_exact_alias = prepare_compiled_inputs(&[
@@ -3003,11 +3578,11 @@ mod tests {
         if cfg!(target_endian = "little") {
             assert!(matches!(prep_exact_alias[0], CompiledInput::Direct(_)));
         }
-        assert!(matches!(prep_exact_alias[1], CompiledInput::Staged(ref v) if v == &a_vals));
-        assert_ne!(
-            prep_exact_alias[0].as_kernel_ptr(&dummies[0]),
-            prep_exact_alias[1].as_kernel_ptr(&dummies[1])
-        );
+        assert!(matches!(prep_exact_alias[1], CompiledInput::Staged(_)));
+        let alias_ptr = prep_exact_alias[1].as_kernel_ptr(&dummies[1]);
+        assert_ne!(prep_exact_alias[0].as_kernel_ptr(&dummies[0]), alias_ptr);
+        let alias_f32 = unsafe { std::slice::from_raw_parts(alias_ptr.cast::<f32>(), 4) };
+        assert_eq!(alias_f32, &a_vals);
 
         // 4. Partially overlapping vs adjacent slices of the same aligned buffer.
         let combined = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
@@ -3026,10 +3601,11 @@ mod tests {
         if cfg!(target_endian = "little") {
             assert!(matches!(prep_partial[0], CompiledInput::Direct(_)));
         }
-        assert!(matches!(
-            prep_partial[1],
-            CompiledInput::Staged(ref v) if v == &[3.0, 4.0, 5.0, 6.0]
-        ));
+        assert!(matches!(prep_partial[1], CompiledInput::Staged(_)));
+        let partial_f32 = unsafe {
+            std::slice::from_raw_parts(prep_partial[1].as_kernel_ptr(&dummies[1]).cast::<f32>(), 4)
+        };
+        assert_eq!(partial_f32, &[3.0, 4.0, 5.0, 6.0]);
 
         let prep_adjacent = prepare_compiled_inputs(&[
             (slice_0_4, &shape, CastForgeDType::F32),
@@ -3056,14 +3632,20 @@ mod tests {
         assert_ne!(p0, p1);
         assert!(p0.cast::<f32>().is_aligned() && p1.cast::<f32>().is_aligned());
 
-        // 6. Non-F32 fallback staging path.
+        // 6. Native non-F32 types: aligned i8 stays Direct; non-canonical i1 stages to 0/1.
         let i8_raw = [1i8 as u8, (-2i8) as u8, 3i8 as u8, 4i8 as u8];
         let prep_i8 = prepare_compiled_inputs(&[(&i8_raw, &shape, CastForgeDType::I8)])
-            .expect("prepare i8 fallback");
-        assert!(matches!(
-            prep_i8[0],
-            CompiledInput::Staged(ref v) if v == &[1.0, -2.0, 3.0, 4.0]
-        ));
+            .expect("prepare native i8");
+        assert!(matches!(prep_i8[0], CompiledInput::Direct(_)));
+
+        let non_canon_bool = [0u8, 2u8, 1u8, 255u8];
+        let prep_bool = prepare_compiled_inputs(&[(&non_canon_bool, &shape, CastForgeDType::I1)])
+            .expect("prepare non-canonical bool");
+        assert!(matches!(prep_bool[0], CompiledInput::Staged(_)));
+        let staged_bool = unsafe {
+            std::slice::from_raw_parts(prep_bool[0].as_kernel_ptr(&dummies[0]).cast::<u8>(), 4)
+        };
+        assert_eq!(staged_bool, &[0u8, 1u8, 1u8, 1u8]);
     }
 
     #[test]
@@ -3235,5 +3817,801 @@ mod tests {
             castforge_free_tensors(out_ptr, out_len);
             castforge_session_destroy(sess);
         }
+    }
+
+    #[test]
+    fn test_wgpu_session_rejects_non_f32_inputs_and_outputs() {
+        let cfg = CString::new(r#"{"execution_mode":"wgpu"}"#).expect("cfg");
+        let input_cases = [
+            (
+                "i32",
+                "module @m { func.func @f(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> \
+                 { %c = stablehlo.add %a, %b : tensor<4xi32> func.return %c : tensor<4xi32> } }",
+            ),
+            (
+                "ui32",
+                "module @m { func.func @f(%a: tensor<4xui32>, %b: tensor<4xui32>) -> \
+                 tensor<4xui32> { %c = stablehlo.add %a, %b : tensor<4xui32> \
+                 func.return %c : tensor<4xui32> } }",
+            ),
+            (
+                "i64",
+                "module @m { func.func @f(%a: tensor<4xi64>, %b: tensor<4xi64>) -> tensor<4xi64> \
+                 { %c = stablehlo.add %a, %b : tensor<4xi64> func.return %c : tensor<4xi64> } }",
+            ),
+            (
+                "f64",
+                "module @m { func.func @f(%a: tensor<4xf64>, %b: tensor<4xf64>) -> tensor<4xf64> \
+                 { %c = stablehlo.add %a, %b : tensor<4xf64> func.return %c : tensor<4xf64> } }",
+            ),
+        ];
+
+        for (dtype_label, mlir) in input_cases {
+            let mlir_c = CString::new(mlir).expect("mlir");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create(
+                    mlir_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_ne!(rc, 0, "expected {dtype_label} input to be rejected");
+            assert!(sess.is_null());
+            let msg = take_c_string(err);
+            assert!(msg.contains("input 0"), "missing input index: {msg}");
+            assert!(msg.contains("a"), "missing tensor name: {msg}");
+            assert!(msg.contains(dtype_label), "missing dtype: {msg}");
+            assert!(
+                msg.contains("execution_mode=\"interpreter\""),
+                "missing fallback recommendation: {msg}"
+            );
+        }
+
+        // Verify output-only non-f32 dtype rejection (f32 input -> i32/u32/i64/f64 output).
+        let output_cases = [
+            (
+                "i32",
+                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xi32> \
+                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xi32> \
+                 func.return %y : tensor<4xi32> } }",
+            ),
+            (
+                "ui32",
+                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xui32> \
+                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xui32> \
+                 func.return %y : tensor<4xui32> } }",
+            ),
+            (
+                "i64",
+                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xi64> \
+                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xi64> \
+                 func.return %y : tensor<4xi64> } }",
+            ),
+            (
+                "f64",
+                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xf64> \
+                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xf64> \
+                 func.return %y : tensor<4xf64> } }",
+            ),
+        ];
+
+        for (dtype_label, mlir) in output_cases {
+            let mlir_c = CString::new(mlir).expect("mlir");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create(
+                    mlir_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_ne!(rc, 0, "expected {dtype_label} output to be rejected");
+            assert!(sess.is_null());
+            let msg = take_c_string(err);
+            assert!(msg.contains("output 0"), "missing output index: {msg}");
+            assert!(msg.contains("output_0"), "missing output name: {msg}");
+            assert!(msg.contains(dtype_label), "missing dtype: {msg}");
+            assert!(
+                msg.contains("execution_mode=\"interpreter\""),
+                "missing fallback recommendation: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_session_create_from_file_formats_and_inference() {
+        let dir = create_secure_temp_dir("cf_sess_file").expect("temp dir");
+        let add_src = concat!(
+            "module @add_mod {\n",
+            "  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+            "    func.return %c : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let add_mod = crate::ir::parse_mlir(add_src).expect("parse add");
+
+        let mlir_path = dir.join("add.mlir");
+        std::fs::write(&mlir_path, add_src).expect("write mlir");
+
+        let mlirbc_path = dir.join("add.mlirbc");
+        let mlirbc_bytes = crate::ir::write_mlir_bytecode(&add_mod).expect("write mlirbc");
+        std::fs::write(&mlirbc_path, &mlirbc_bytes).expect("write mlirbc file");
+
+        let onnx_path = dir.join("add.onnx");
+        crate::ir::export_onnx_binary_file(&add_mod, &onnx_path).expect("export onnx");
+
+        let onnx_json_path = dir.join("add.onnx.json");
+        crate::ir::export_onnx_file(&add_mod, &onnx_json_path).expect("export onnx.json");
+
+        for path in [&mlir_path, &mlirbc_path, &onnx_path, &onnx_json_path] {
+            let p_c = CString::new(path.to_string_lossy().as_ref()).expect("path cstr");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create_from_file(
+                    p_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(
+                rc,
+                0,
+                "from_file failed for {}: {}",
+                path.display(),
+                take_c_string(err)
+            );
+            assert!(!sess.is_null());
+
+            let mut a = [1.0_f32, 2.0, 3.0, 4.0];
+            let mut b = [10.0_f32, 20.0, 30.0, 40.0];
+            let mut shape = [4_i64];
+            let inputs = [
+                CastForgeTensor {
+                    data: a.as_mut_ptr().cast::<u8>(),
+                    byte_len: 16,
+                    shape: shape.as_mut_ptr(),
+                    rank: 1,
+                    dtype: CastForgeDType::F32 as i32,
+                },
+                CastForgeTensor {
+                    data: b.as_mut_ptr().cast::<u8>(),
+                    byte_len: 16,
+                    shape: shape.as_mut_ptr(),
+                    rank: 1,
+                    dtype: CastForgeDType::F32 as i32,
+                },
+            ];
+            let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let rc_run = unsafe {
+                castforge_session_run(
+                    sess,
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    &raw mut out_ptr,
+                    &raw mut out_len,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc_run, 0, "run failed: {}", take_c_string(err));
+            assert_eq!(out_len, 1);
+            let out_t = unsafe { &*out_ptr };
+            assert_eq!(read_f32_tensor(out_t), vec![11.0, 22.0, 33.0, 44.0]);
+            unsafe {
+                castforge_free_tensors(out_ptr, out_len);
+                castforge_session_destroy(sess);
+            }
+        }
+
+        // GGUF file session creation
+        let w_src = concat!(
+            "module @w_mod {\n",
+            "  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %w = stablehlo.constant dense<2.0> : tensor<4xf32>\n",
+            "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+            "    func.return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let w_mod = crate::ir::parse_mlir(w_src).expect("parse w_mod");
+        let gguf_path = dir.join("model.gguf");
+        crate::ir::export_gguf_file(&w_mod, &gguf_path).expect("export gguf");
+        let gguf_c = CString::new(gguf_path.to_string_lossy().as_ref()).expect("gguf cstr");
+        let mut gguf_sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut gguf_err: *mut c_char = std::ptr::null_mut();
+        let rc_gguf = unsafe {
+            castforge_session_create_from_file(
+                gguf_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut gguf_sess,
+                &raw mut gguf_err,
+            )
+        };
+        assert_eq!(
+            rc_gguf,
+            0,
+            "gguf from_file failed: {}",
+            take_c_string(gguf_err)
+        );
+        assert!(!gguf_sess.is_null());
+        unsafe { castforge_session_destroy(gguf_sess) };
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_session_create_from_bytes_autodetect_and_errors() {
+        let add_src = concat!(
+            "module @add_mod {\n",
+            "  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+            "    func.return %c : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let add_mod = crate::ir::parse_mlir(add_src).expect("parse add");
+        let mlirbc_bytes = crate::ir::write_mlir_bytecode(&add_mod).expect("write mlirbc");
+        let onnx_bytes = crate::ir::export_onnx_bytes(&add_mod).expect("export onnx bytes");
+
+        let w_src = concat!(
+            "module @w_mod {\n",
+            "  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %w = stablehlo.constant dense<2.0> : tensor<4xf32>\n",
+            "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+            "    func.return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let w_mod = crate::ir::parse_mlir(w_src).expect("parse w_mod");
+        let gguf_bytes = crate::ir::export_gguf_bytes(&w_mod).expect("export gguf bytes");
+
+        // Auto-detect MLIR text, MLIRBC, and ONNX binary bytes + run inference
+        for (label, buf, fmt) in [
+            ("mlir_auto", add_src.as_bytes(), None),
+            ("mlirbc_auto", mlirbc_bytes.as_slice(), None),
+            ("onnx_auto", onnx_bytes.as_slice(), None),
+            ("onnx_explicit", onnx_bytes.as_slice(), Some("onnx")),
+        ] {
+            let fmt_c = fmt.map(|f| CString::new(f).expect("fmt"));
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create_from_bytes(
+                    buf.as_ptr(),
+                    buf.len(),
+                    fmt_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc, 0, "from_bytes `{label}` failed: {}", take_c_string(err));
+            assert!(!sess.is_null());
+
+            let mut a = [2.0_f32, 4.0, 6.0, 8.0];
+            let mut b = [1.0_f32, 1.0, 1.0, 1.0];
+            let mut shape = [4_i64];
+            let inputs = [
+                CastForgeTensor {
+                    data: a.as_mut_ptr().cast::<u8>(),
+                    byte_len: 16,
+                    shape: shape.as_mut_ptr(),
+                    rank: 1,
+                    dtype: CastForgeDType::F32 as i32,
+                },
+                CastForgeTensor {
+                    data: b.as_mut_ptr().cast::<u8>(),
+                    byte_len: 16,
+                    shape: shape.as_mut_ptr(),
+                    rank: 1,
+                    dtype: CastForgeDType::F32 as i32,
+                },
+            ];
+            let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let rc_run = unsafe {
+                castforge_session_run(
+                    sess,
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    &raw mut out_ptr,
+                    &raw mut out_len,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc_run, 0, "run `{label}` failed: {}", take_c_string(err));
+            assert_eq!(out_len, 1);
+            let out_t = unsafe { &*out_ptr };
+            assert_eq!(read_f32_tensor(out_t), vec![3.0, 5.0, 7.0, 9.0]);
+            unsafe {
+                castforge_free_tensors(out_ptr, out_len);
+                castforge_session_destroy(sess);
+            }
+        }
+
+        // Auto-detect GGUF bytes
+        let mut gguf_sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut gguf_err: *mut c_char = std::ptr::null_mut();
+        let rc_gguf = unsafe {
+            castforge_session_create_from_bytes(
+                gguf_bytes.as_ptr(),
+                gguf_bytes.len(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut gguf_sess,
+                &raw mut gguf_err,
+            )
+        };
+        assert_eq!(
+            rc_gguf,
+            0,
+            "gguf from_bytes failed: {}",
+            take_c_string(gguf_err)
+        );
+        unsafe { castforge_session_destroy(gguf_sess) };
+
+        // Error handling: null pointers, zero-length buffer, unrecognized bytes, missing file
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc_null_file = unsafe {
+            castforge_session_create_from_file(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_null_file, 1);
+        assert!(sess.is_null());
+        assert!(take_c_string(err).contains("Null pointer"));
+
+        let missing_c = CString::new("/nonexistent/castforge_missing.onnx").expect("missing");
+        let rc_missing = unsafe {
+            castforge_session_create_from_file(
+                missing_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_missing, 1);
+        assert!(sess.is_null());
+        assert!(!take_c_string(err).is_empty());
+
+        let rc_null_bytes = unsafe {
+            castforge_session_create_from_bytes(
+                std::ptr::null(),
+                4,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_null_bytes, 1);
+        assert!(take_c_string(err).contains("Null pointer"));
+
+        let dummy = [1_u8, 2, 3, 4];
+        let rc_zero = unsafe {
+            castforge_session_create_from_bytes(
+                dummy.as_ptr(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_zero, 1);
+        assert!(take_c_string(err).contains("Empty byte buffer"));
+
+        let garbage = b"\x00\xff\xfe\xfdnot a valid model";
+        let rc_garbage = unsafe {
+            castforge_session_create_from_bytes(
+                garbage.as_ptr(),
+                garbage.len(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_garbage, 1);
+        assert!(take_c_string(err).contains("Unable to auto-detect model format"));
+    }
+
+    #[test]
+    fn test_parse_session_config_wgpu_device_and_cpu_fallback() {
+        let def = parse_session_config("").expect("empty config");
+        assert_eq!(def.mode, ExecutionMode::Interpreter);
+        assert_eq!(def.wgpu_device.device, None);
+        assert!(def.wgpu_device.allow_cpu_fallback);
+
+        let parsed = parse_session_config(
+            r#"{"execution_mode": "wgpu", "device": "vulkan://1", "allow_cpu_fallback": false}"#,
+        )
+        .expect("wgpu device config");
+        assert_eq!(parsed.mode, ExecutionMode::Wgpu);
+        assert_eq!(parsed.wgpu_device.device.as_deref(), Some("vulkan://1"));
+        assert!(!parsed.wgpu_device.allow_cpu_fallback);
+
+        let trimmed = parse_session_config(
+            r#"{"execution_mode": "wgpu", "device": "  ", "allow_cpu_fallback": null}"#,
+        )
+        .expect("blank device config");
+        assert_eq!(trimmed.wgpu_device.device, None);
+        assert!(trimmed.wgpu_device.allow_cpu_fallback);
+
+        let bad_device = parse_session_config(r#"{"execution_mode": "wgpu", "device": 42}"#)
+            .expect_err("non-string device must fail");
+        assert!(
+            bad_device.contains("Invalid `device` in config_json"),
+            "{bad_device}"
+        );
+
+        let bad_fallback =
+            parse_session_config(r#"{"execution_mode": "wgpu", "allow_cpu_fallback": "no"}"#)
+                .expect_err("non-bool allow_cpu_fallback must fail");
+        assert!(
+            bad_fallback.contains("Invalid `allow_cpu_fallback` in config_json"),
+            "{bad_fallback}"
+        );
+    }
+
+    #[test]
+    fn test_compiled_session_multi_output_mixed_dtypes_matches_interpreter() {
+        let mlir = CString::new(
+            "module @multi_dtype_mod {\n\
+               func.func @forward(\n\
+                 %a: tensor<4xi64>,\n\
+                 %b: tensor<4xf16>,\n\
+                 %c: tensor<4xbf16>,\n\
+                 %d: tensor<4xi1>,\n\
+                 %e: tensor<4xf32>\n\
+               ) -> (tensor<4xi64>, tensor<4xf16>, tensor<4xbf16>, \
+                     tensor<4xi1>, tensor<4xf32>) {\n\
+                 %o0 = stablehlo.add %a, %a : tensor<4xi64>\n\
+                 %o1 = stablehlo.add %b, %b : tensor<4xf16>\n\
+                 %o2 = stablehlo.add %c, %c : tensor<4xbf16>\n\
+                 %sq = stablehlo.multiply %e, %e : tensor<4xf32>\n\
+                 %o4 = stablehlo.select %d, %sq, %e \
+                   : (tensor<4xi1>, tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>\n\
+                 func.return %o0, %o1, %o2, %d, %o4 \
+                   : tensor<4xi64>, tensor<4xf16>, tensor<4xbf16>, \
+                     tensor<4xi1>, tensor<4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("mixed dtype mlir");
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "castforge_multi_dtype_cache_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let compiled_cfg = CString::new(
+            serde_json::json!({
+                "execution_mode": "compiled",
+                "cache_dir": cache_dir.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect("compiled cfg");
+
+        let mut i64_bytes: Vec<u8> = [10_i64, -25_i64, 1_000_000_000_i64, 0_i64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut f16_bytes: Vec<u8> = [1.0_f32, -2.5_f32, 0.5_f32, 4.0_f32]
+            .iter()
+            .flat_map(|&v| crate::ir::f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let mut bf16_bytes: Vec<u8> = [1.5_f32, -3.0_f32, 0.25_f32, 8.0_f32]
+            .iter()
+            .flat_map(|&v| crate::ir::f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+        // Include non-canonical non-zero byte (2u8) to verify i1 canonicalization.
+        let mut i1_bytes: Vec<u8> = vec![0u8, 1u8, 2u8, 0u8];
+        let mut f32_in_bytes: Vec<u8> = [1.5_f32, -2.0_f32, 3.25_f32, 0.5_f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut shape = [4_i64];
+
+        let inputs = [
+            CastForgeTensor {
+                data: i64_bytes.as_mut_ptr(),
+                byte_len: i64_bytes.len(),
+                shape: shape.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::I64 as i32,
+            },
+            CastForgeTensor {
+                data: f16_bytes.as_mut_ptr(),
+                byte_len: f16_bytes.len(),
+                shape: shape.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F16 as i32,
+            },
+            CastForgeTensor {
+                data: bf16_bytes.as_mut_ptr(),
+                byte_len: bf16_bytes.len(),
+                shape: shape.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::BF16 as i32,
+            },
+            CastForgeTensor {
+                data: i1_bytes.as_mut_ptr(),
+                byte_len: i1_bytes.len(),
+                shape: shape.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::I1 as i32,
+            },
+            CastForgeTensor {
+                data: f32_in_bytes.as_mut_ptr(),
+                byte_len: f32_in_bytes.len(),
+                shape: shape.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            },
+        ];
+
+        let run_mode = |cfg_ptr: *const c_char| -> Vec<(i32, Vec<i64>, Vec<u8>)> {
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc_create = unsafe {
+                castforge_session_create(
+                    mlir.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg_ptr,
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc_create, 0, "create failed: {}", take_c_string(err));
+            assert!(!sess.is_null());
+
+            let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let rc_run = unsafe {
+                castforge_session_run(
+                    sess,
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    &raw mut out_ptr,
+                    &raw mut out_len,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc_run, 0, "run failed: {}", take_c_string(err));
+            assert_eq!(out_len, 5);
+
+            let mut results = Vec::with_capacity(out_len);
+            for i in 0..out_len {
+                let t = unsafe { &*out_ptr.add(i) };
+                let t_shape = unsafe { std::slice::from_raw_parts(t.shape, t.rank).to_vec() };
+                let t_bytes = unsafe { std::slice::from_raw_parts(t.data, t.byte_len).to_vec() };
+                results.push((t.dtype, t_shape, t_bytes));
+            }
+            unsafe {
+                castforge_free_tensors(out_ptr, out_len);
+                castforge_session_destroy(sess);
+            }
+            results
+        };
+
+        let interp_out = run_mode(std::ptr::null());
+        let compiled_cold = run_mode(compiled_cfg.as_ptr());
+        let compiled_cached = run_mode(compiled_cfg.as_ptr());
+
+        assert_eq!(compiled_cold, interp_out);
+        assert_eq!(compiled_cached, interp_out);
+        assert_eq!(compiled_cold[0].0, CastForgeDType::I64 as i32);
+        assert_eq!(compiled_cold[1].0, CastForgeDType::F16 as i32);
+        assert_eq!(compiled_cold[2].0, CastForgeDType::BF16 as i32);
+        assert_eq!(compiled_cold[3].0, CastForgeDType::I1 as i32);
+        assert_eq!(compiled_cold[3].2, vec![0u8, 1u8, 1u8, 0u8]);
+        assert_eq!(compiled_cold[4].0, CastForgeDType::F32 as i32);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_compiled_session_high_arity_inputs_and_multi_outputs() {
+        let mlir = CString::new(
+            "module @high_arity_mod {\n\
+               func.func @forward(\n\
+                 %x0: tensor<4xf32>, %x1: tensor<4xf32>, %x2: tensor<4xf32>,\n\
+                 %x3: tensor<4xf32>, %x4: tensor<4xf32>, %x5: tensor<4xf32>,\n\
+                 %x6: tensor<4xf32>, %x7: tensor<4xf32>, %x8: tensor<4xf32>,\n\
+                 %x9: tensor<4xf32>, %x10: tensor<4xf32>, %x11: tensor<4xf32>\n\
+               ) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>) {\n\
+                 %s0 = stablehlo.add %x0, %x1 : tensor<4xf32>\n\
+                 %s1 = stablehlo.add %s0, %x2 : tensor<4xf32>\n\
+                 %s2 = stablehlo.add %s1, %x3 : tensor<4xf32>\n\
+                 %s3 = stablehlo.add %s2, %x4 : tensor<4xf32>\n\
+                 %s4 = stablehlo.add %s3, %x5 : tensor<4xf32>\n\
+                 %s5 = stablehlo.add %x6, %x7 : tensor<4xf32>\n\
+                 %s6 = stablehlo.add %s5, %x8 : tensor<4xf32>\n\
+                 %s7 = stablehlo.add %s6, %x9 : tensor<4xf32>\n\
+                 %s8 = stablehlo.add %s7, %x10 : tensor<4xf32>\n\
+                 %s9 = stablehlo.add %s8, %x11 : tensor<4xf32>\n\
+                 func.return %s4, %s9, %x11 \
+                   : tensor<4xf32>, tensor<4xf32>, tensor<4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("high arity mlir");
+
+        let compiled_cfg = CString::new(r#"{"execution_mode":"compiled"}"#).expect("cfg");
+        let mut shape = [4_i64];
+        let mut buffers: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let base = (i + 1) as f32;
+                f32_bytes(&[base, base + 0.5, base - 0.25, base * 2.0])
+            })
+            .collect();
+        let inputs: Vec<CastForgeTensor> = buffers
+            .iter_mut()
+            .map(|buf| CastForgeTensor {
+                data: buf.as_mut_ptr(),
+                byte_len: buf.len(),
+                shape: shape.as_mut_ptr(),
+                rank: 1,
+                dtype: CastForgeDType::F32 as i32,
+            })
+            .collect();
+
+        let run_mode = |cfg_ptr: *const c_char| -> Vec<Vec<f32>> {
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc_create = unsafe {
+                castforge_session_create(
+                    mlir.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg_ptr,
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc_create, 0, "create failed: {}", take_c_string(err));
+            let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let rc_run = unsafe {
+                castforge_session_run(
+                    sess,
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    &raw mut out_ptr,
+                    &raw mut out_len,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc_run, 0, "run failed: {}", take_c_string(err));
+            assert_eq!(out_len, 3);
+            let outs = (0..out_len)
+                .map(|i| read_f32_tensor(unsafe { &*out_ptr.add(i) }))
+                .collect();
+            unsafe {
+                castforge_free_tensors(out_ptr, out_len);
+                castforge_session_destroy(sess);
+            }
+            outs
+        };
+
+        let interp_out = run_mode(std::ptr::null());
+        let compiled_out = run_mode(compiled_cfg.as_ptr());
+        assert_eq!(compiled_out, interp_out);
+    }
+
+    #[test]
+    fn test_run_f32_rejects_multi_output_and_non_f32_compiled_sessions() {
+        let cfg = CString::new(r#"{"execution_mode":"compiled"}"#).expect("cfg");
+
+        let multi_mlir = CString::new(
+            "module @m {\n\
+               func.func @f(%a: tensor<4xf32>, %b: tensor<4xf32>) \
+                 -> (tensor<4xf32>, tensor<4xf32>) {\n\
+                 %s = stablehlo.add %a, %b : tensor<4xf32>\n\
+                 %d = stablehlo.subtract %a, %b : tensor<4xf32>\n\
+                 func.return %s, %d : tensor<4xf32>, tensor<4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("multi mlir");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                multi_mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg.as_ptr(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "multi create failed: {}", take_c_string(err));
+        let res = unsafe { &*sess }.run_f32(&[vec![1.0; 4], vec![2.0; 4]]);
+        let msg = res.expect_err("run_f32 must reject multi-output compiled session");
+        assert!(msg.contains("single-output"), "unexpected msg: {msg}");
+        unsafe { castforge_session_destroy(sess) };
+
+        let i32_mlir = CString::new(
+            "module @m {\n\
+               func.func @f(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> {\n\
+                 %s = stablehlo.add %a, %b : tensor<4xi32>\n\
+                 func.return %s : tensor<4xi32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("i32 mlir");
+        let mut sess_i32: *mut CastForgeSession = std::ptr::null_mut();
+        let rc_i32 = unsafe {
+            castforge_session_create(
+                i32_mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg.as_ptr(),
+                &raw mut sess_i32,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_i32, 0, "i32 create failed: {}", take_c_string(err));
+        let res_i32 = unsafe { &*sess_i32 }.run_f32(&[vec![1.0; 4], vec![2.0; 4]]);
+        let msg_i32 = res_i32.expect_err("run_f32 must reject non-f32 compiled session");
+        assert!(msg_i32.contains("only f32"), "unexpected msg: {msg_i32}");
+        unsafe { castforge_session_destroy(sess_i32) };
     }
 }

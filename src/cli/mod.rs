@@ -5,22 +5,36 @@ pub mod args;
 pub mod chain;
 pub mod commands;
 mod diagnostics;
+pub mod doctor;
 pub mod inspect;
 mod io;
+#[cfg(feature = "serving")]
+pub mod serve;
 
-pub use args::{BytecodeEmitArgs, Cli, Commands, MlirPrintArgs, ResourceEmitArgs, SplitInputArgs};
+pub use args::{
+    AutotuneArgs, BenchArgs, BytecodeEmitArgs, Cli, CodegenArgs, Commands, DiffArgs, ExportArgs,
+    MlirPrintArgs, OptArgs, ReduceArgs, ResourceEmitArgs, RunArgs, SplitInputArgs,
+    VerifyDiagnosticsArg,
+};
 pub use chain::{
     LoadWeightsTranslator, build_translator_chain, build_translator_chain_with_input,
     build_translator_chain_with_weights,
 };
 pub use commands::run;
 pub(crate) use diagnostics::{
-    load_mlir_module, parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset,
-    split_input_chunks,
+    InputChunk, ObservedDiagnostic, diagnostic_from_parse_error, diagnostics_from_anyhow_error,
+    diagnostics_from_shape_errors, diagnostics_from_verify_error, load_mlir_module,
+    parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset, source_label,
+    split_input_chunks, verify_chunk_diagnostics,
 };
+pub use doctor::{
+    CompiledFeatures, DoctorCheck, DoctorOptions, DoctorReport, DoctorStatus, DoctorSummary,
+    collect_doctor_report, format_doctor_json, format_doctor_text, run_doctor,
+};
+pub(crate) use inspect::load_any_module;
 pub use inspect::{
     ArchProfileInfo, ArchProfileSpec, FunctionSummary, ModuleInspectionReport, TargetBackendInfo,
     TargetCatalog, TranslatorStageInfo, WeightTensorSummary, inspect_module, run_inspect,
-    run_list_targets, target_catalog,
+    run_list_devices, run_list_targets, target_catalog,
 };
 pub(crate) use io::read_input_bytes;

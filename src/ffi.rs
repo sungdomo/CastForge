@@ -6,9 +6,12 @@ use crate::codegen::{
     generate_synthetic_inputs, inspect_module, validate_thread_count, validate_workgroup_size,
 };
 use crate::ir::{
-    Module, OpId, collect_module_tensors, detect_export_format, detect_import_format,
-    export_gguf_file, export_onnx_binary_file, export_onnx_file, import_gguf_file,
-    import_hf_model_dir, import_onnx_file, import_safetensors_file, parse_mlir, print_mlir,
+    GgmlType, GgufExportOptions, Module, OpId, collect_module_tensors, detect_export_format,
+    detect_import_format, export_gguf_file, export_gguf_file_with_options, export_onnx_binary_file,
+    export_onnx_file, import_gguf_bytes, import_gguf_file, import_hf_config_json,
+    import_hf_model_dir, import_onnx_bytes, import_onnx_file, import_onnx_json,
+    import_safetensors_bytes, import_safetensors_file, is_mlir_bytecode, parse_mlir,
+    parse_mlir_bytecode, print_mlir,
 };
 use crate::passes::{PassManager, PassRegistry};
 use serde::Deserialize;
@@ -20,14 +23,59 @@ mod session;
 
 pub use session::{
     CastForgeDType, CastForgeSession, CastForgeTensor, build_artifact_metadata,
-    castforge_free_tensors, castforge_session_create, castforge_session_create_from_lib,
-    castforge_session_destroy, castforge_session_metadata, castforge_session_run,
+    castforge_free_tensors, castforge_list_devices, castforge_session_create,
+    castforge_session_create_from_bytes, castforge_session_create_from_file,
+    castforge_session_create_from_lib, castforge_session_destroy, castforge_session_metadata,
+    castforge_session_run,
 };
 
 /// ABI version exported by [`castforge_abi_version`] (matches `CASTFORGE_ABI_VERSION`).
 pub const CASTFORGE_ABI_VERSION: u32 = 1;
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ExportOptionsJson {
+    #[serde(alias = "type", alias = "target_type")]
+    gguf_type: Option<String>,
+    #[serde(alias = "gguf_pure")]
+    pure: Option<bool>,
+    #[serde(alias = "gguf_leave_output_tensor")]
+    leave_output_tensor: Option<bool>,
+    #[serde(alias = "gguf_output_tensor_type")]
+    output_tensor_type: Option<String>,
+}
+
+impl ExportOptionsJson {
+    fn has_gguf_options(&self) -> bool {
+        self.gguf_type.is_some()
+            || self.pure.is_some()
+            || self.leave_output_tensor.is_some()
+            || self.output_tensor_type.is_some()
+    }
+
+    fn into_gguf_options(self) -> Result<GgufExportOptions, String> {
+        let target_type = self
+            .gguf_type
+            .as_deref()
+            .map(GgmlType::parse_export_target)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let output_tensor_type = self
+            .output_tensor_type
+            .as_deref()
+            .map(GgmlType::parse_export_target)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        Ok(GgufExportOptions {
+            target_type,
+            pure: self.pure.unwrap_or(false),
+            leave_output_tensor: self.leave_output_tensor.unwrap_or(false),
+            output_tensor_type,
+        })
+    }
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -190,9 +238,9 @@ pub unsafe extern "C" fn castforge_compile_mlir_with_config(
     )
 }
 
-/// Imports a model file or directory (`gguf`, `onnx`, `safetensors`, or `hf_config`), optionally
-/// runs `pipeline_spec`, optionally saves weights to `save_weights_path`, and writes the
-/// resulting MLIR text to `*out_mlir`.
+/// Imports a model file or directory (`mlirbc`, `gguf`, `onnx`, `safetensors`, or `hf_config`),
+/// optionally runs `pipeline_spec`, optionally saves weights to `save_weights_path`, and writes
+/// the resulting MLIR text to `*out_mlir`.
 ///
 /// Returns `0` on success or a non-zero status code on failure (populating `*out_error` when
 /// non-null).
@@ -255,7 +303,56 @@ pub unsafe extern "C" fn castforge_export_model(
         init_out_ptr(out_error);
     }
     run_ffi_guarded(out_error, || unsafe {
-        export_model_inner(input_mlir, output_path, format, pipeline_spec, weights_path)
+        export_model_inner(
+            "castforge_export_model",
+            input_mlir,
+            output_path,
+            format,
+            pipeline_spec,
+            weights_path,
+            std::ptr::null(),
+        )
+    })
+}
+
+/// Exports an MLIR module (optionally loading `.safetensors` `weights_path`, running
+/// `pipeline_spec`, and applying JSON `options_json`) to `output_path` in `format` (`gguf`,
+/// `onnx`, `onnx-json`, or `safetensors`).
+///
+/// For `gguf` export, `options_json` may specify `gguf_type` (or `type` / `target_type`), `pure`,
+/// `leave_output_tensor`, and `output_tensor_type`.
+///
+/// Returns `0` on success or a non-zero status code on failure (populating `*out_error` when
+/// non-null).
+///
+/// # Safety
+///
+/// - `input_mlir` and `output_path` must be valid non-null NUL-terminated UTF-8 C strings.
+/// - `format`, `pipeline_spec`, `weights_path`, and `options_json` may be null or valid UTF-8 C
+///   strings.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+pub unsafe extern "C" fn castforge_export_model_with_options(
+    input_mlir: *const c_char,
+    output_path: *const c_char,
+    format: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    options_json: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_error);
+    }
+    run_ffi_guarded(out_error, || unsafe {
+        export_model_inner(
+            "castforge_export_model_with_options",
+            input_mlir,
+            output_path,
+            format,
+            pipeline_spec,
+            weights_path,
+            options_json,
+        )
     })
 }
 
@@ -406,13 +503,12 @@ enum WeightLoadMode {
     EagerSingleFile,
 }
 
-fn prepare_mlir_module(
-    src: &str,
+fn finalize_loaded_module(
+    mut module: Module,
     weights: Option<&str>,
     pipeline_spec: &str,
     weight_mode: WeightLoadMode,
 ) -> Result<Module, String> {
-    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
     if let Some(w_path) = weights {
         let p = Path::new(w_path);
         let load_res = match weight_mode {
@@ -432,6 +528,228 @@ fn prepare_mlir_module(
         pm.run(&mut module).map_err(|e| e.to_string())?;
     }
     Ok(module)
+}
+
+fn prepare_mlir_module(
+    src: &str,
+    weights: Option<&str>,
+    pipeline_spec: &str,
+    weight_mode: WeightLoadMode,
+) -> Result<Module, String> {
+    let module = parse_mlir(src).map_err(|e| e.to_string())?;
+    finalize_loaded_module(module, weights, pipeline_spec, weight_mode)
+}
+
+fn is_json_object_bytes(bytes: &[u8]) -> bool {
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    slice
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'{')
+}
+
+fn looks_like_safetensors_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 10 {
+        return false;
+    }
+    let Ok(len_bytes) = <[u8; 8]>::try_from(&bytes[..8]) else {
+        return false;
+    };
+    let hdr_len = u64::from_le_bytes(len_bytes);
+    let Ok(hdr_len) = usize::try_from(hdr_len) else {
+        return false;
+    };
+    if hdr_len < 2 || bytes.len().saturating_sub(8) < hdr_len {
+        return false;
+    }
+    let header = &bytes[8..8 + hdr_len];
+    let first = header.iter().find(|b| !b.is_ascii_whitespace()).copied();
+    let last = header
+        .iter()
+        .rev()
+        .find(|b| !b.is_ascii_whitespace())
+        .copied();
+    first == Some(b'{') && last == Some(b'}') && std::str::from_utf8(header).is_ok()
+}
+
+fn looks_like_mlir_text(text: &str) -> bool {
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with("//") {
+            continue;
+        }
+        return l.starts_with("module")
+            || l.starts_with("builtin.module")
+            || l.starts_with("func.func");
+    }
+    false
+}
+
+fn load_module_from_file(path: &Path, fmt_opt: Option<&str>) -> Result<Module, String> {
+    let fmt = match fmt_opt {
+        Some(f) => f.to_ascii_lowercase(),
+        None => {
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            if lower.ends_with(".mlir") {
+                "mlir".to_string()
+            } else {
+                detect_import_format(path)
+                    .map_err(|e| e.to_string())?
+                    .to_string()
+            }
+        }
+    };
+
+    match fmt.as_str() {
+        "mlir" | "mlir-text" => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("Failed to read MLIR file `{}`: {e}", path.display()))?;
+            if is_mlir_bytecode(&bytes) {
+                parse_mlir_bytecode(&bytes).map_err(|e| e.to_string())
+            } else {
+                let text = std::str::from_utf8(&bytes).map_err(|e| {
+                    format!(
+                        "MLIR file `{}` is not valid UTF-8 (and does not start with \
+                         `ML\\xefR` bytecode magic): {e}",
+                        path.display()
+                    )
+                })?;
+                parse_mlir(text).map_err(|e| e.to_string())
+            }
+        }
+        "mlirbc" | "mlir-bytecode" | "bytecode" => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                format!(
+                    "Failed to read MLIR bytecode file `{}`: {e}",
+                    path.display()
+                )
+            })?;
+            parse_mlir_bytecode(&bytes).map_err(|e| e.to_string())
+        }
+        "gguf" => import_gguf_file(path).map_err(|e| e.to_string()),
+        "safetensors" | "st" => import_safetensors_file(path).map_err(|e| e.to_string()),
+        "hf_config" | "hf" | "huggingface" | "config.json" => {
+            import_hf_model_dir(path).map_err(|e| e.to_string())
+        }
+        "onnx" | "onnx.json" | "onnx-json" | "json" => {
+            import_onnx_file(path).map_err(|e| e.to_string())
+        }
+        other => Err(format!(
+            "Unknown model format `{other}` (expected: mlir, mlirbc, onnx, onnx-json, gguf, \
+             safetensors, or hf_config)"
+        )),
+    }
+}
+
+fn load_module_from_bytes(bytes: &[u8], fmt_opt: Option<&str>) -> Result<Module, String> {
+    if bytes.is_empty() {
+        return Err("Model byte buffer must not be empty".to_string());
+    }
+
+    if let Some(raw_fmt) = fmt_opt {
+        let fmt = raw_fmt.to_ascii_lowercase();
+        return match fmt.as_str() {
+            "mlir" | "mlir-text" => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|e| format!("Invalid UTF-8 in MLIR text buffer: {e}"))?;
+                parse_mlir(text).map_err(|e| e.to_string())
+            }
+            "mlirbc" | "mlir-bytecode" | "bytecode" => {
+                parse_mlir_bytecode(bytes).map_err(|e| e.to_string())
+            }
+            "gguf" => import_gguf_bytes(bytes).map_err(|e| e.to_string()),
+            "safetensors" | "st" => import_safetensors_bytes(bytes).map_err(|e| e.to_string()),
+            "onnx" => {
+                if is_json_object_bytes(bytes) {
+                    let text = std::str::from_utf8(bytes)
+                        .map_err(|e| format!("Invalid UTF-8 in ONNX JSON buffer: {e}"))?;
+                    import_onnx_json(text).map_err(|e| e.to_string())
+                } else {
+                    import_onnx_bytes(bytes).map_err(|e| e.to_string())
+                }
+            }
+            "onnx.json" | "onnx-json" | "json" => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|e| format!("Invalid UTF-8 in ONNX JSON buffer: {e}"))?;
+                import_onnx_json(text).map_err(|e| e.to_string())
+            }
+            "hf_config" | "hf" | "huggingface" | "config.json" => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|e| format!("Invalid UTF-8 in HuggingFace config buffer: {e}"))?;
+                import_hf_config_json(text, None).map_err(|e| e.to_string())
+            }
+            other => Err(format!(
+                "Unknown model format `{other}` (expected: mlir, mlirbc, onnx, onnx-json, gguf, \
+                 safetensors, or hf_config)"
+            )),
+        };
+    }
+
+    if is_mlir_bytecode(bytes) {
+        return parse_mlir_bytecode(bytes).map_err(|e| e.to_string());
+    }
+    if bytes.starts_with(b"GGUF") {
+        return import_gguf_bytes(bytes).map_err(|e| e.to_string());
+    }
+    if looks_like_safetensors_bytes(bytes) {
+        return import_safetensors_bytes(bytes).map_err(|e| e.to_string());
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if is_json_object_bytes(bytes) {
+            let val: serde_json::Value = serde_json::from_str(text)
+                .map_err(|e| format!("Invalid JSON model buffer: {e}"))?;
+            if let Some(obj) = val.as_object() {
+                if obj.contains_key("nodes")
+                    || (obj.contains_key("inputs") && obj.contains_key("outputs"))
+                {
+                    return import_onnx_json(text).map_err(|e| e.to_string());
+                }
+                if obj.contains_key("model_type") || obj.contains_key("architectures") {
+                    return import_hf_config_json(text, None).map_err(|e| e.to_string());
+                }
+            }
+            return Err(
+                "Ambiguous JSON model buffer: unable to distinguish ONNX-JSON vs HuggingFace \
+                 config; specify `format` explicitly (`onnx-json` or `hf_config`)"
+                    .to_string(),
+            );
+        }
+        if looks_like_mlir_text(text) {
+            return parse_mlir(text).map_err(|e| e.to_string());
+        }
+    }
+    if let Ok(module) = import_onnx_bytes(bytes) {
+        return Ok(module);
+    }
+
+    Err(
+        "Unable to auto-detect model format from byte buffer; specify `format` explicitly \
+         (expected: mlir, mlirbc, onnx, onnx-json, gguf, safetensors, or hf_config)"
+            .to_string(),
+    )
+}
+
+fn prepare_module_from_file(
+    path: &Path,
+    format: Option<&str>,
+    weights: Option<&str>,
+    pipeline_spec: &str,
+    weight_mode: WeightLoadMode,
+) -> Result<Module, String> {
+    let module = load_module_from_file(path, format)?;
+    finalize_loaded_module(module, weights, pipeline_spec, weight_mode)
+}
+
+fn prepare_module_from_bytes(
+    bytes: &[u8],
+    format: Option<&str>,
+    weights: Option<&str>,
+    pipeline_spec: &str,
+    weight_mode: WeightLoadMode,
+) -> Result<Module, String> {
+    let module = load_module_from_bytes(bytes, format)?;
+    finalize_loaded_module(module, weights, pipeline_spec, weight_mode)
 }
 
 unsafe fn compile_mlir_core(
@@ -526,26 +844,7 @@ unsafe fn import_model_inner(
         .filter(|s| !s.is_empty());
 
     let path = Path::new(path_str);
-    let fmt = match fmt_opt {
-        Some(f) => f.to_ascii_lowercase(),
-        None => detect_import_format(path)
-            .map_err(|e| e.to_string())?
-            .to_string(),
-    };
-
-    let mut module = match fmt.as_str() {
-        "gguf" => import_gguf_file(path).map_err(|e| e.to_string())?,
-        "safetensors" | "st" => import_safetensors_file(path).map_err(|e| e.to_string())?,
-        "hf_config" | "hf" | "huggingface" | "config.json" => {
-            import_hf_model_dir(path).map_err(|e| e.to_string())?
-        }
-        "onnx" | "onnx.json" | "json" => import_onnx_file(path).map_err(|e| e.to_string())?,
-        other => {
-            return Err(format!(
-                "Unknown import format `{other}` (expected: gguf, onnx, safetensors, or hf_config)"
-            ));
-        }
-    };
+    let mut module = load_module_from_file(path, fmt_opt)?;
 
     if !spec.is_empty() {
         let mut pm = build_pass_manager(spec)?;
@@ -563,14 +862,16 @@ unsafe fn import_model_inner(
 }
 
 unsafe fn export_model_inner(
+    fn_name: &str,
     input_mlir: *const c_char,
     output_path: *const c_char,
     format: *const c_char,
     pipeline_spec: *const c_char,
     weights_path: *const c_char,
+    options_json: *const c_char,
 ) -> Result<(), String> {
     if input_mlir.is_null() || output_path.is_null() {
-        return Err("Null pointer passed to castforge_export_model".to_string());
+        return Err(format!("Null pointer passed to {fn_name}"));
     }
     let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
     let out_path_str = unsafe { read_required_c_str(output_path, "output_path") }?.trim();
@@ -586,8 +887,14 @@ unsafe fn export_model_inner(
     let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let opts_str = unsafe { read_optional_c_str(options_json, "options_json") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let module = prepare_mlir_module(src, weights, spec, WeightLoadMode::LazyPath)?;
+    let parsed_opts: ExportOptionsJson = match opts_str {
+        Some(raw) => serde_json::from_str(raw).map_err(|e| format!("Invalid options_json: {e}"))?,
+        None => ExportOptionsJson::default(),
+    };
 
     let out_path = Path::new(out_path_str);
     let fmt = match fmt_opt {
@@ -597,8 +904,27 @@ unsafe fn export_model_inner(
             .to_string(),
     };
 
+    if fmt != "gguf" && parsed_opts.has_gguf_options() {
+        return Err(format!(
+            "GGUF quantization options are only supported when exporting to `gguf` format \
+             (resolved format: `{fmt}`)"
+        ));
+    }
+
+    let gguf_options = if fmt == "gguf" && parsed_opts.has_gguf_options() {
+        Some(parsed_opts.into_gguf_options()?)
+    } else {
+        None
+    };
+
+    let module = prepare_mlir_module(src, weights, spec, WeightLoadMode::LazyPath)?;
+
     match fmt.as_str() {
-        "gguf" => export_gguf_file(&module, out_path).map_err(|e| e.to_string())?,
+        "gguf" => match gguf_options {
+            Some(opts) => export_gguf_file_with_options(&module, out_path, &opts)
+                .map_err(|e| e.to_string())?,
+            None => export_gguf_file(&module, out_path).map_err(|e| e.to_string())?,
+        },
         "safetensors" | "st" => {
             let store = collect_module_tensors(&module);
             store
@@ -736,6 +1062,7 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
     }
     if let Some(v) = req.parallel {
         cfg.parallel = v;
+        cfg.parallel_explicit = v;
     }
     if let Some(v) = req.intra_op_num_threads {
         let valid = validate_thread_count(v).map_err(|e| e.to_string())?;
@@ -748,8 +1075,12 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
         cfg.intra_op_num_threads = Some(valid);
         if valid == 1 {
             cfg.parallel = false;
-        } else if req.parallel.is_none() {
-            cfg.parallel = true;
+            cfg.parallel_explicit = false;
+        } else {
+            if req.parallel.is_none() {
+                cfg.parallel = true;
+            }
+            cfg.parallel_explicit = true;
         }
     }
     if let Some(v) = req.l2_tile_size {
@@ -1203,7 +1534,7 @@ mod tests {
                     !raw.starts_with(b"{"),
                     "expected binary protobuf bytes for .onnx, got JSON"
                 );
-                let rt = crate::ir::import_onnx_bytes(&raw).expect("round-trip binary onnx");
+                let rt = import_onnx_bytes(&raw).expect("round-trip binary onnx");
                 assert!(rt.verify().is_ok());
             } else if fmt == "onnx-json" {
                 let text = std::fs::read_to_string(path).expect("read onnx-json");
@@ -1250,7 +1581,7 @@ mod tests {
             let raw = std::fs::read(path).expect("read exported file");
             assert_eq!(raw.starts_with(b"{"), expect_json);
             if !expect_json {
-                assert!(crate::ir::import_onnx_bytes(&raw).is_ok());
+                assert!(import_onnx_bytes(&raw).is_ok());
             }
             let _ = std::fs::remove_file(path);
         }
@@ -1683,5 +2014,152 @@ mod tests {
             code.contains("num_threads(3)"),
             "missing num_threads(3):\n{code}"
         );
+    }
+
+    #[test]
+    fn test_ffi_import_model_mlirbc() {
+        let src = concat!(
+            "module @bc_mod {\n",
+            "  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+            "    func.return %c : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = parse_mlir(src).expect("parse mlir");
+        let bc_bytes = crate::ir::write_mlir_bytecode(&module).expect("write mlirbc");
+        let bc_path = temp_path("import_test.mlirbc");
+        std::fs::write(&bc_path, &bc_bytes).expect("write mlirbc file");
+        let bc_c = CString::new(bc_path.to_string_lossy().as_ref()).expect("bc path");
+
+        // Auto-detect .mlirbc with format = NULL
+        let mut out_mlir: *mut c_char = std::ptr::null_mut();
+        let mut out_err: *mut c_char = std::ptr::null_mut();
+        let rc_auto = unsafe {
+            castforge_import_model(
+                bc_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut out_mlir,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(rc_auto, 0, "auto-detect mlirbc import failed");
+        assert!(out_err.is_null());
+        let text_auto = take_c_string(out_mlir);
+        assert!(text_auto.contains("func.func @add"));
+
+        // Explicit format = "mlirbc"
+        let fmt_c = CString::new("mlirbc").expect("fmt");
+        let mut out_mlir2: *mut c_char = std::ptr::null_mut();
+        let mut out_err2: *mut c_char = std::ptr::null_mut();
+        let rc_exp = unsafe {
+            castforge_import_model(
+                bc_c.as_ptr(),
+                fmt_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut out_mlir2,
+                &raw mut out_err2,
+            )
+        };
+        assert_eq!(rc_exp, 0, "explicit mlirbc import failed");
+        assert!(out_err2.is_null());
+        let text_exp = take_c_string(out_mlir2);
+        assert!(text_exp.contains("func.func @add"));
+
+        let _ = std::fs::remove_file(&bc_path);
+    }
+
+    #[test]
+    fn test_ffi_export_model_with_options_gguf_quantization() {
+        let mlir = CString::new(
+            "module @gguf_ffi_quant {\n  func.func @forward(%x: tensor<2x256xf32>) -> \
+             tensor<2x256xf32> {\n    %w = stablehlo.constant dense<0.5> : tensor<2x256xf32>\n    \
+             %b = stablehlo.constant dense<0.1> : tensor<256xf32>\n    \
+             %y = stablehlo.add %x, %w : tensor<2x256xf32>\n    \
+             func.return %y : tensor<2x256xf32>\n  }\n}\n",
+        )
+        .expect("mlir");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("castforge_ffi_gguf_opts_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let out_gguf = tmp_dir.join("quant_q8_0.gguf");
+        let out_gguf_c = CString::new(out_gguf.to_str().expect("utf8 path")).expect("cstr");
+        let opts_q8 = CString::new(r#"{"gguf_type":"q8_0"}"#).expect("opts");
+        let mut out_err: *mut c_char = std::ptr::null_mut();
+
+        let rc = unsafe {
+            castforge_export_model_with_options(
+                mlir.as_ptr(),
+                out_gguf_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                opts_q8.as_ptr(),
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(rc, 0, "expected success for q8_0 export");
+        assert!(out_err.is_null());
+
+        let imported = import_gguf_file(&out_gguf).expect("import exported q8_0 gguf");
+        let w = imported.tensor_store.get("w").expect("w tensor");
+        assert!(matches!(
+            w.backing,
+            crate::ir::TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q8_0,
+                ..
+            }
+        ));
+        let b = imported.tensor_store.get("b").expect("1D b tensor");
+        assert_eq!(b.ty.dtype, crate::ir::DType::F32);
+
+        // Invalid GGUF type returns clear error listing valid types.
+        let bad_opts = CString::new(r#"{"gguf_type":"q99_invalid"}"#).expect("bad opts");
+        let mut bad_err: *mut c_char = std::ptr::null_mut();
+        let rc_bad = unsafe {
+            castforge_export_model_with_options(
+                mlir.as_ptr(),
+                out_gguf_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                bad_opts.as_ptr(),
+                &raw mut bad_err,
+            )
+        };
+        assert_ne!(rc_bad, 0);
+        let msg = take_c_string(bad_err);
+        assert!(
+            msg.contains("q4_k") && msg.contains("q8_0"),
+            "expected valid types in error message, got: {msg}"
+        );
+
+        // Non-GGUF format rejects GGUF quantization options.
+        let out_onnx = tmp_dir.join("mismatch.onnx");
+        let out_onnx_c = CString::new(out_onnx.to_str().expect("utf8 path")).expect("cstr");
+        let mut fmt_err: *mut c_char = std::ptr::null_mut();
+        let rc_fmt = unsafe {
+            castforge_export_model_with_options(
+                mlir.as_ptr(),
+                out_onnx_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                opts_q8.as_ptr(),
+                &raw mut fmt_err,
+            )
+        };
+        assert_ne!(rc_fmt, 0);
+        let fmt_msg = take_c_string(fmt_err);
+        assert!(
+            fmt_msg.contains("gguf"),
+            "expected gguf-only error message, got: {fmt_msg}"
+        );
+        assert!(!out_onnx.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

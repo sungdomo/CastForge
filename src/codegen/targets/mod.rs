@@ -10,11 +10,17 @@ mod rust_composites;
 pub mod wgsl;
 
 pub use c::{
-    CHeaderTranslator, NativeCompileOptions, NativeEmitFormat, SharedLibTranslator,
-    compile_native_artifact, compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir,
-    emit_c_header, emit_c_module, emit_c_module_with_config,
+    CHeaderTranslator, CompiledNativeOutput, NativeCompileOptions, NativeEmitFormat,
+    SharedLibTranslator, compile_native_artifact, compile_native_artifact_detailed,
+    compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir, emit_c_header,
+    emit_c_module, emit_c_module_with_config,
 };
-pub(crate) use c_composites::emit_c_from_loop_ir_with_threshold;
+#[cfg(feature = "cli")]
+pub(crate) use c_composites::plan_native_compile;
+pub(crate) use c_composites::{
+    emit_c_from_loop_ir_with_threshold, format_openmp_explicit_error,
+    format_openmp_fallback_warning,
+};
 pub(super) use const_resolve::{resolve_const_f32_values, resolve_const_i8_values};
 pub use gpu_c::{
     emit_cuda_from_loop_ir, emit_cuda_module_with_config, emit_hip_from_loop_ir,
@@ -25,7 +31,7 @@ pub use gpu_c::{
 pub use rust::{emit_rust_from_loop_ir, emit_rust_module, emit_rust_module_with_config};
 pub(crate) use rust_composites::emit_rust_from_loop_ir_with_threshold;
 pub use wgsl::{
-    WgslBindingDesc, WgslBindingKind, WgslCompiledModule, WgslKernelDispatchPlan,
+    WgslBindingDesc, WgslBindingKind, WgslCompiledModule, WgslKernelDispatchPlan, WgslOutputDesc,
     WgslStageDispatch, WgslStorageType, emit_wgsl_from_loop_ir,
     emit_wgsl_from_loop_ir_with_workgroup, emit_wgsl_module, emit_wgsl_module_with_config,
     emit_wgsl_module_with_metadata, emit_wgsl_with_metadata_from_loop_ir,

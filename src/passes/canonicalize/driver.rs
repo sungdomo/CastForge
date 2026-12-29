@@ -69,26 +69,33 @@ impl Pass for CanonicalizePass {
             .with_name(self.name()));
         }
 
-        let mut all_steps = Vec::new();
-        for _ in 0..8 {
-            let steps = [
-                CsePass::default().run(module)?,
-                SimplifyAlgebraicPass::default().run(module)?,
-                FoldViewsPass::default().run(module)?,
-                DeadCodeEliminationPass::default().run(module)?,
-            ];
-            let iter_changed = steps.iter().any(|r| r.changed);
-            all_steps.extend(steps);
-            if !iter_changed {
-                break;
-            }
-        }
+        let (mut all_steps, _) = self.run_fixpoint(module)?;
 
         if self.toposort {
             all_steps.push(TopologicalSortPass::default().run(module)?);
         }
 
         Ok(PassResult::aggregate(self.name(), &all_steps))
+    }
+}
+
+impl CanonicalizePass {
+    fn run_fixpoint(&self, module: &mut Module) -> Result<(Vec<PassResult>, usize)> {
+        let mut all_steps = Vec::new();
+        let mut iterations = 0usize;
+        for _ in 0..8 {
+            iterations += 1;
+            let (cse_res, cse_needs_rerun) = CsePass::default().run_for_canonicalize(module);
+            let alg_res = SimplifyAlgebraicPass::default().run(module)?;
+            let views_res = FoldViewsPass::default().run(module)?;
+            let dce_res = DeadCodeEliminationPass::default().run(module)?;
+            let downstream_changed = alg_res.changed || views_res.changed || dce_res.changed;
+            all_steps.extend([cse_res, alg_res, views_res, dce_res]);
+            if !downstream_changed && !cse_needs_rerun {
+                break;
+            }
+        }
+        Ok((all_steps, iterations))
     }
 }
 
@@ -441,4 +448,148 @@ fn val_bytes(module: &Module, val_id: ValueId) -> i64 {
             Some(((elems.max(1) * (t.dtype.bit_width() as i64)) + 7) / 8)
         })
         .unwrap_or(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::parse_mlir;
+
+    #[test]
+    fn test_canonicalize_skips_second_iteration_when_only_cse_changes() {
+        let mlir = r#"
+module @cse_only_canon {
+  func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+    %a = stablehlo.add %x, %y : tensor<4xf32>
+    %b = stablehlo.add %x, %y : tensor<4xf32>
+    %c = stablehlo.multiply %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+        let mut module = parse_mlir(mlir).expect("parse cse_only_canon");
+        let pass = CanonicalizePass::default();
+        let (steps, iters) = pass.run_fixpoint(&mut module).expect("run_fixpoint");
+
+        assert_eq!(iters, 1, "expected early exit after iteration 1");
+        assert_eq!(steps.len(), 4);
+        assert!(steps[0].changed);
+        assert!(!steps[1].changed && !steps[2].changed && !steps[3].changed);
+        assert!(module.verify().is_ok());
+
+        // A follow-up canonicalize pass must report no further changes.
+        let follow_up = CanonicalizePass::default()
+            .run(&mut module)
+            .expect("follow-up canonicalize");
+        assert!(!follow_up.changed);
+    }
+
+    #[test]
+    fn test_canonicalize_iterates_when_downstream_pass_exposes_new_cse() {
+        let mlir = r#"
+module @alg_then_cse {
+  func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+    %zero = stablehlo.constant dense<0.0> : tensor<4xf32>
+    %x0 = stablehlo.add %x, %zero : tensor<4xf32>
+    %a = stablehlo.multiply %x, %y : tensor<4xf32>
+    %b = stablehlo.multiply %x0, %y : tensor<4xf32>
+    %out = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %out : tensor<4xf32>
+  }
+}
+"#;
+        let mut module = parse_mlir(mlir).expect("parse alg_then_cse");
+        let pass = CanonicalizePass::default();
+        let (_steps, iters) = pass.run_fixpoint(&mut module).expect("run_fixpoint");
+
+        assert!(
+            iters >= 2,
+            "expected multiple iterations when algebraic simplification exposes CSE"
+        );
+        let mul_count = module
+            .live_ops()
+            .into_iter()
+            .filter(|&id| module.ops[id].is_op("stablehlo", "multiply"))
+            .count();
+        assert_eq!(mul_count, 1);
+        assert!(module.verify().is_ok());
+    }
+
+    #[test]
+    fn test_canonicalize_single_iteration_on_64_layer_llama() {
+        let cfg = r#"{
+  "architectures": ["LlamaForCausalLM"],
+  "model_type": "llama",
+  "hidden_size": 64,
+  "intermediate_size": 128,
+  "num_hidden_layers": 64,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "vocab_size": 128,
+  "rms_norm_eps": 1e-5
+}"#;
+        let mut module = crate::ir::import_hf_config_json_with_options(cfg, None, true)
+            .expect("import 64-layer LLaMA");
+        let pass = CanonicalizePass::default();
+        let (steps, iters) = pass.run_fixpoint(&mut module).expect("run_fixpoint 64L");
+
+        assert_eq!(iters, 1, "expected single iteration on 64-layer LLaMA");
+        assert_eq!(steps.len(), 4);
+        assert!(steps[0].changed);
+        assert!(!steps[1].changed && !steps[2].changed && !steps[3].changed);
+        assert!(module.verify().is_ok());
+
+        let follow_up = CanonicalizePass::default()
+            .run(&mut module)
+            .expect("follow-up canonicalize on 64L");
+        assert!(!follow_up.changed);
+    }
+
+    #[test]
+    fn test_canonicalize_reruns_when_while_cse_exposes_licm() {
+        let mlir = r#"
+module @while_cse_licm {
+  func.func @main(
+    %init: tensor<4xf32>, %x: tensor<4xf32>, %y: tensor<4xf32>, %z: tensor<4xf32>
+  ) -> tensor<4xf32> {
+    %a = stablehlo.divide %x, %y : tensor<4xf32>
+    %loop_out = stablehlo.while %init : (tensor<4xf32>) -> tensor<4xf32> {
+      ^bb0(%acc: tensor<4xf32>):
+        %b = stablehlo.divide %x, %y : tensor<4xf32>
+        %c = stablehlo.add %b, %z : tensor<4xf32>
+        %next_acc = stablehlo.add %acc, %c : tensor<4xf32>
+        stablehlo.return %next_acc : tensor<4xf32>
+    }
+    %out = stablehlo.add %a, %loop_out : tensor<4xf32>
+    func.return %out : tensor<4xf32>
+  }
+}
+"#;
+        let mut module = parse_mlir(mlir).expect("parse while_cse_licm");
+        let pass = CanonicalizePass::default();
+        let (_steps, iters) = pass.run_fixpoint(&mut module).expect("run_fixpoint");
+        assert!(
+            iters >= 2,
+            "expected rerun when inner while CSE exposes LICM (iters={iters})"
+        );
+        assert!(module.verify().is_ok());
+
+        // `%c = add %a, %z` must have been hoisted out of the while loop body.
+        let fn_id = module.functions()[0];
+        let body_blk = module.regions[module.ops[fn_id].regions[0]].blocks[0];
+        let outer_adds = module.blocks[body_blk]
+            .ops
+            .iter()
+            .filter(|&&id| module.ops[id].is_op("stablehlo", "add"))
+            .count();
+        assert!(
+            outer_adds >= 2,
+            "expected hoisted add in outer block, got {outer_adds}"
+        );
+
+        let follow_up = CanonicalizePass::default()
+            .run(&mut module)
+            .expect("follow-up canonicalize");
+        assert!(!follow_up.changed);
+    }
 }

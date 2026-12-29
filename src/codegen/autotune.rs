@@ -24,7 +24,7 @@ use std::io::{BufReader, BufWriter, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Verification and measurement provenance for an [`AutotuneCandidate`].
@@ -1031,6 +1031,8 @@ pub struct JitBenchmarkOptions {
     pub rtol: f32,
     /// Optional persistent disk cache directory (falls back to `CASTFORGE_CACHE_DIR`).
     pub cache_dir: Option<PathBuf>,
+    /// Device selection and CPU-fallback policy when benchmarking the `wgsl` target.
+    pub wgpu_device: crate::codegen::WgpuDeviceOptions,
 }
 
 impl Default for JitBenchmarkOptions {
@@ -1046,6 +1048,7 @@ impl Default for JitBenchmarkOptions {
             atol: 1e-3,
             rtol: 0.0,
             cache_dir: None,
+            wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
         }
     }
 }
@@ -1107,6 +1110,16 @@ pub struct JitRepetitionAggregates {
     /// Standard deviation of per-repetition throughput (inferences/sec).
     pub stddev_throughput_ips: f64,
 }
+/// Reason numerical verification did not run for a [`JitBenchmarkResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationSkipReason {
+    /// User explicitly requested `--skip-verify`.
+    SkipVerifyFlag,
+    /// Precompiled AOT artifact benchmark has no MLIR reference module to verify against.
+    PrecompiledArtifact,
+}
+
 /// Result of compiling and benchmarking a generated kernel on the native host CPU.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JitBenchmarkResult {
@@ -1142,8 +1155,11 @@ pub struct JitBenchmarkResult {
     pub repetition_aggregates: JitRepetitionAggregates,
     /// Output tensor elements produced by the compiled native binary.
     pub outputs: Vec<f32>,
-    /// Whether reference interpreter verification was skipped (`--skip-verify`).
+    /// Whether reference interpreter verification was skipped or unavailable.
     pub verification_skipped: bool,
+    /// Specific reason verification did not run when `verification_skipped` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_skip_reason: Option<VerificationSkipReason>,
     /// Whether the native binary outputs matched the reference IR interpreter within tolerance.
     pub numerics_verified: bool,
     /// Maximum absolute difference between native binary output and reference interpreter.
@@ -1166,6 +1182,19 @@ pub struct JitBenchmarkResult {
     /// Optional per-operator runtime timings populated when `config.profile_ops` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_profiles: Option<Vec<crate::codegen::OpProfileRecord>>,
+    /// Whether the benchmarked native binary was effectively built and linked with OpenMP.
+    #[serde(default)]
+    pub openmp_enabled: bool,
+    /// Effective intra-op thread count used for the benchmarked native binary (`None` = OpenMP
+    /// runtime default when OpenMP is enabled, or `Some(1)` when single-threaded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intra_op_num_threads: Option<usize>,
+    /// Canonical URI of the resolved `wgpu` adapter when benchmarking the `wgsl` target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_uri: Option<String>,
+    /// Human-readable adapter name when benchmarking the `wgsl` target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_name: Option<String>,
 }
 
 impl JitBenchmarkResult {
@@ -1452,6 +1481,136 @@ impl Drop for TempDirGuard {
     }
 }
 
+struct SharedInputsFile {
+    _tmp_guard: TempDirGuard,
+    inputs_path: PathBuf,
+}
+
+/// Session-scoped shared evaluation context reused across the baseline and all candidate
+/// schedules in a single [`autotune_module_jit_with_options`] run.
+///
+/// All fields initialize lazily on first use so warm `TuningDatabase` hits avoid synthetic input
+/// generation, temporary `inputs.bin` writes, module digest hashing, and reference CPU
+/// evaluation. Safe to share across parallel compile worker threads (`Sync`).
+struct AutotuneEvalContext {
+    eval_inputs: OnceLock<Result<Arc<Vec<Vec<f32>>>, String>>,
+    inputs_file: OnceLock<Result<SharedInputsFile, String>>,
+    module_digest: OnceLock<crate::codegen::ModuleArtifactDigest>,
+    ref_outputs: OnceLock<Result<Vec<Vec<f32>>, String>>,
+    #[cfg(test)]
+    eval_count: AtomicUsize,
+    #[cfg(test)]
+    input_gen_count: AtomicUsize,
+    #[cfg(test)]
+    input_write_count: AtomicUsize,
+    #[cfg(test)]
+    digest_count: AtomicUsize,
+}
+
+impl AutotuneEvalContext {
+    fn new() -> Self {
+        Self {
+            eval_inputs: OnceLock::new(),
+            inputs_file: OnceLock::new(),
+            module_digest: OnceLock::new(),
+            ref_outputs: OnceLock::new(),
+            #[cfg(test)]
+            eval_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            input_gen_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            input_write_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            digest_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn get_or_try_init_once<T, F>(cell: &OnceLock<Result<T, String>>, f: F) -> Result<&T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        match cell.get_or_init(|| f().map_err(|e| format!("{e:#}"))) {
+            Ok(val) => Ok(val),
+            Err(msg) => bail!("{msg}"),
+        }
+    }
+
+    fn get_or_init_inputs(
+        &self,
+        module: &Module,
+        fn_op_id: OpId,
+        custom: Option<&[Vec<f32>]>,
+    ) -> Result<Arc<Vec<Vec<f32>>>> {
+        let inputs = Self::get_or_try_init_once(&self.eval_inputs, || match custom {
+            Some(vals) => Ok(Arc::new(vals.to_vec())),
+            None => {
+                #[cfg(test)]
+                self.input_gen_count.fetch_add(1, Ordering::SeqCst);
+                generate_synthetic_inputs(module, Some(fn_op_id)).map(Arc::new)
+            }
+        })?;
+        Ok(Arc::clone(inputs))
+    }
+
+    fn get_or_write_inputs_path(&self, eval_inputs: &[Vec<f32>]) -> Result<&Path> {
+        let shared = Self::get_or_try_init_once(&self.inputs_file, || {
+            let tmp_dir = create_secure_temp_dir("castforge_jit_inputs")?;
+            let tmp_guard = TempDirGuard(tmp_dir.clone());
+            let inputs_path = tmp_dir.join("inputs.bin");
+            #[cfg(test)]
+            self.input_write_count.fetch_add(1, Ordering::SeqCst);
+            write_inputs_binary(&inputs_path, eval_inputs)?;
+            Ok(SharedInputsFile {
+                _tmp_guard: tmp_guard,
+                inputs_path,
+            })
+        })?;
+        Ok(&shared.inputs_path)
+    }
+
+    fn get_or_init_module_digest(&self, module: &Module) -> &crate::codegen::ModuleArtifactDigest {
+        self.module_digest.get_or_init(|| {
+            #[cfg(test)]
+            self.digest_count.fetch_add(1, Ordering::SeqCst);
+            crate::codegen::ModuleArtifactDigest::new("jit-bench", module)
+        })
+    }
+
+    fn get_or_eval_reference(
+        &self,
+        module: &Module,
+        fn_op_id: OpId,
+        eval_inputs: &[Vec<f32>],
+    ) -> Result<&[Vec<f32>]> {
+        let outputs = Self::get_or_try_init_once(&self.ref_outputs, || {
+            #[cfg(test)]
+            self.eval_count.fetch_add(1, Ordering::SeqCst);
+            evaluate_function(module, fn_op_id, eval_inputs)
+        })?;
+        Ok(outputs.as_slice())
+    }
+
+    #[cfg(test)]
+    fn eval_count(&self) -> usize {
+        self.eval_count.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn input_gen_count(&self) -> usize {
+        self.input_gen_count.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn input_write_count(&self) -> usize {
+        self.input_write_count.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn digest_count(&self) -> usize {
+        self.digest_count.load(Ordering::SeqCst)
+    }
+}
+
 /// Compiled native JIT benchmark binary ready for serial execution and numerical verification.
 ///
 /// Owns its temporary directory via an RAII guard so files are cleaned up automatically on drop.
@@ -1459,10 +1618,11 @@ pub struct CompiledJitBinary {
     _tmp_guard: TempDirGuard,
     target: CodegenTarget,
     config: TargetConfig,
+    openmp_enabled: bool,
     fn_op_id: OpId,
     fn_name: String,
     ret_len: usize,
-    eval_inputs: Vec<Vec<f32>>,
+    eval_inputs: Arc<Vec<Vec<f32>>>,
     bin_path: PathBuf,
     inputs_path: PathBuf,
     samples_path: PathBuf,
@@ -1490,6 +1650,16 @@ pub fn compile_jit_benchmark(
     target: CodegenTarget,
     config: &TargetConfig,
     options: &JitBenchmarkOptions,
+) -> Result<CompiledJitBinary> {
+    compile_jit_benchmark_with_context(module, target, config, options, None)
+}
+
+fn compile_jit_benchmark_with_context(
+    module: &Module,
+    target: CodegenTarget,
+    config: &TargetConfig,
+    options: &JitBenchmarkOptions,
+    eval_ctx: Option<&AutotuneEvalContext>,
 ) -> Result<CompiledJitBinary> {
     if options.iterations == 0 {
         bail!("Invalid iterations `0`: must be >= 1");
@@ -1591,27 +1761,30 @@ pub fn compile_jit_benchmark(
         .map(|&arg_id| tensor_len(module, arg_id))
         .collect();
 
-    let eval_inputs = match &options.inputs {
-        Some(custom) => {
-            if custom.len() != arg_lens.len() {
+    if let Some(custom) = &options.inputs {
+        if custom.len() != arg_lens.len() {
+            bail!(
+                "Input tensor count mismatch for `@{fn_name}`: expected {}, got {}",
+                arg_lens.len(),
+                custom.len()
+            );
+        }
+        for (idx, (vals, &expected_len)) in custom.iter().zip(arg_lens.iter()).enumerate() {
+            if vals.len() != expected_len {
                 bail!(
-                    "Input tensor count mismatch for `@{fn_name}`: expected {}, got {}",
-                    arg_lens.len(),
-                    custom.len()
+                    "Input[{idx}] element count mismatch for `@{fn_name}`: \
+                     expected {expected_len}, got {}",
+                    vals.len()
                 );
             }
-            for (idx, (vals, &expected_len)) in custom.iter().zip(arg_lens.iter()).enumerate() {
-                if vals.len() != expected_len {
-                    bail!(
-                        "Input[{idx}] element count mismatch for `@{fn_name}`: \
-                         expected {expected_len}, got {}",
-                        vals.len()
-                    );
-                }
-            }
-            custom.clone()
         }
-        None => generate_synthetic_inputs(module, Some(fn_op_id))?,
+    }
+    let eval_inputs = match eval_ctx {
+        Some(ctx) => ctx.get_or_init_inputs(module, fn_op_id, options.inputs.as_deref())?,
+        None => Arc::new(match &options.inputs {
+            Some(custom) => custom.clone(),
+            None => generate_synthetic_inputs(module, Some(fn_op_id))?,
+        }),
     };
 
     let call_fn = if fn_name == "main" {
@@ -1634,59 +1807,79 @@ pub fn compile_jit_benchmark(
 
     let tmp_dir = create_secure_temp_dir("castforge_jit")?;
     let tmp_guard = TempDirGuard(tmp_dir.clone());
-    let inputs_path = tmp_dir.join("inputs.bin");
+    let inputs_path = match eval_ctx {
+        Some(ctx) => ctx.get_or_write_inputs_path(&eval_inputs)?.to_path_buf(),
+        None => {
+            let path = tmp_dir.join("inputs.bin");
+            write_inputs_binary(&path, &eval_inputs)?;
+            path
+        }
+    };
     let samples_path = tmp_dir.join("samples.bin");
     let outputs_path = tmp_dir.join("outputs.bin");
 
-    write_inputs_binary(&inputs_path, &eval_inputs)?;
-
+    let requested_omp = target == CodegenTarget::C && config.uses_openmp_parallel();
+    let arg_lens_str = arg_lens
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let ret_len_str = ret_len.to_string();
+    let warm_str = warm.to_string();
+    let iters_str = iters.to_string();
+    let reps_str = reps.to_string();
+    let min_time_bits = min_time_ns.to_bits().to_string();
+    let compiler_flags = match target {
+        CodegenTarget::Rust => "opt-level=3,target-cpu=native",
+        CodegenTarget::C => "-std=c99,-O3,-march=native",
+        _ => "",
+    };
+    let jit_cache_key = |openmp_enabled: bool| -> String {
+        let extra_fields = [
+            ("target", target.as_str()),
+            ("compiler_flags", compiler_flags),
+            ("call_fn", call_fn.as_str()),
+            ("arg_lens", arg_lens_str.as_str()),
+            ("ret_len", ret_len_str.as_str()),
+            ("warmup", warm_str.as_str()),
+            ("iters", iters_str.as_str()),
+            ("reps", reps_str.as_str()),
+            ("min_time_bits", min_time_bits.as_str()),
+        ];
+        match eval_ctx {
+            Some(ctx) => ctx
+                .get_or_init_module_digest(module)
+                .finalize_key_with_openmp(config, openmp_enabled, &extra_fields),
+            None => crate::codegen::compute_artifact_cache_key_with_openmp(
+                "jit-bench",
+                module,
+                config,
+                openmp_enabled,
+                &extra_fields,
+            ),
+        }
+    };
     let cache_lookup = crate::codegen::resolve_cache_dir(options.cache_dir.as_deref()).map(|dir| {
-        let arg_lens_str = arg_lens
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let ret_len_str = ret_len.to_string();
-        let warm_str = warm.to_string();
-        let iters_str = iters.to_string();
-        let reps_str = reps.to_string();
-        let min_time_bits = min_time_ns.to_bits().to_string();
-        let compiler_flags = match target {
-            CodegenTarget::Rust => "opt-level=3,target-cpu=native",
-            CodegenTarget::C => "-std=c99,-O3,-march=native",
-            _ => "",
-        };
-        let key = crate::codegen::compute_artifact_cache_key(
-            "jit-bench",
-            module,
-            config,
-            &[
-                ("target", target.as_str()),
-                ("compiler_flags", compiler_flags),
-                ("call_fn", &call_fn),
-                ("arg_lens", &arg_lens_str),
-                ("ret_len", &ret_len_str),
-                ("warmup", &warm_str),
-                ("iters", &iters_str),
-                ("reps", &reps_str),
-                ("min_time_bits", &min_time_bits),
-            ],
-        );
-        (crate::codegen::DiskArtifactCache::new(dir), key)
+        (
+            crate::codegen::DiskArtifactCache::new(dir),
+            jit_cache_key(requested_omp),
+        )
     });
 
-    let exec_bin_path = if let Some((cache, key)) = &cache_lookup
+    let (exec_bin_path, effective_openmp) = if let Some((cache, key)) = &cache_lookup
         && let Some(cached_path) = cache.get_path(key, "bench")
     {
-        cached_path
+        (cached_path, requested_omp)
     } else {
         let mut code = generate_code_with_config(module, target, config)?;
         if fn_name == "main" {
             code = code
                 .replace("pub fn main(", "pub fn castforge_entry(")
-                .replace("void main(", "void castforge_entry(");
+                .replace("void main(", "void castforge_entry(")
+                .replace("    main(", "    castforge_entry(");
         }
         let bin_path = tmp_dir.join("kernel_bench");
+        let mut effective_openmp = requested_omp;
         match target {
             CodegenTarget::Rust => {
                 emit_rust_bench_harness(
@@ -1753,8 +1946,30 @@ pub fn compile_jit_benchmark(
                     run_command_with_timeout(&mut cmd, Duration::from_secs(30), "cc JIT")
                 };
                 let use_omp = config.uses_openmp_parallel();
+                effective_openmp = use_omp;
                 let mut status = run_cc(use_omp)?;
                 if !status.status.success() && use_omp {
+                    let omp_stderr = String::from_utf8_lossy(&status.stderr);
+                    let cc_desc = "cc -std=c99 -O3 -march=native";
+                    if config.requires_openmp_parallel() {
+                        bail!(
+                            "{}",
+                            crate::codegen::targets::format_openmp_explicit_error(
+                                cc_desc,
+                                status.status,
+                                &omp_stderr,
+                            )
+                        );
+                    }
+                    eprintln!(
+                        "{}",
+                        crate::codegen::targets::format_openmp_fallback_warning(
+                            cc_desc,
+                            status.status,
+                            &omp_stderr,
+                        )
+                    );
+                    effective_openmp = false;
                     status = run_cc(false)?;
                 }
                 if !status.status.success() {
@@ -1770,19 +1985,26 @@ pub fn compile_jit_benchmark(
                 bail!("Native CPU JIT execution supports Rust and C99 targets");
             }
         }
-        if let Some((cache, key)) = &cache_lookup {
+        let path = if let Some((cache, key)) = &cache_lookup {
+            let store_key = if effective_openmp == requested_omp {
+                key.clone()
+            } else {
+                jit_cache_key(effective_openmp)
+            };
             let bin_bytes = fs::read(&bin_path)
                 .context("Failed to read compiled JIT benchmark binary for caching")?;
-            cache.put_atomic(key, "bench", &bin_bytes, true)?
+            cache.put_atomic(&store_key, "bench", &bin_bytes, true)?
         } else {
             bin_path
-        }
+        };
+        (path, effective_openmp)
     };
 
     Ok(CompiledJitBinary {
         _tmp_guard: tmp_guard,
         target,
         config: *config,
+        openmp_enabled: effective_openmp,
         fn_op_id,
         fn_name,
         ret_len,
@@ -1807,12 +2029,22 @@ pub fn execute_compiled_jit_benchmark(
     module: &Module,
     compiled: CompiledJitBinary,
 ) -> Result<JitBenchmarkResult> {
+    execute_compiled_jit_benchmark_with_context(module, compiled, None)
+}
+
+fn execute_compiled_jit_benchmark_with_context(
+    module: &Module,
+    compiled: CompiledJitBinary,
+    eval_ctx: Option<&AutotuneEvalContext>,
+) -> Result<JitBenchmarkResult> {
     let mut run_cmd = Command::new(&compiled.bin_path);
     run_cmd
         .arg(&compiled.inputs_path)
         .arg(&compiled.samples_path)
         .arg(&compiled.outputs_path);
-    if let Some(threads) = compiled.config.intra_op_num_threads {
+    if compiled.openmp_enabled
+        && let Some(threads) = compiled.config.intra_op_num_threads
+    {
         run_cmd.env("OMP_NUM_THREADS", threads.to_string());
     }
     let run_out =
@@ -1855,10 +2087,19 @@ pub fn execute_compiled_jit_benchmark(
         if compiled.skip_verify {
             (false, 0.0_f32, 0.0_f32, None, None)
         } else {
-            let ref_outputs_all =
-                evaluate_function(module, compiled.fn_op_id, &compiled.eval_inputs)?;
+            let ref_outputs_owned;
+            let ref_outputs_all: &[Vec<f32>] = match eval_ctx {
+                Some(ctx) => {
+                    ctx.get_or_eval_reference(module, compiled.fn_op_id, &compiled.eval_inputs)?
+                }
+                None => {
+                    ref_outputs_owned =
+                        evaluate_function(module, compiled.fn_op_id, &compiled.eval_inputs)?;
+                    &ref_outputs_owned
+                }
+            };
             let report = compare_output_tensors_with_tol(
-                &ref_outputs_all,
+                ref_outputs_all,
                 std::slice::from_ref(&outputs),
                 compiled.atol,
                 compiled.rtol,
@@ -1891,6 +2132,9 @@ pub fn execute_compiled_jit_benchmark(
         repetition_aggregates,
         outputs,
         verification_skipped: compiled.skip_verify,
+        verification_skip_reason: compiled
+            .skip_verify
+            .then_some(VerificationSkipReason::SkipVerifyFlag),
         numerics_verified,
         max_abs_diff,
         max_rel_diff,
@@ -1899,6 +2143,14 @@ pub fn execute_compiled_jit_benchmark(
         worst_mismatch,
         failure_detail,
         op_profiles,
+        openmp_enabled: compiled.openmp_enabled,
+        intra_op_num_threads: if compiled.openmp_enabled {
+            compiled.config.intra_op_num_threads
+        } else {
+            Some(1)
+        },
+        device_uri: None,
+        adapter_name: None,
     })
 }
 
@@ -1930,6 +2182,15 @@ fn benchmark_wgsl_jit_result(
     module: &Module,
     config: &TargetConfig,
     options: &JitBenchmarkOptions,
+) -> Result<JitBenchmarkResult> {
+    benchmark_wgsl_jit_result_with_context(module, config, options, None)
+}
+
+fn benchmark_wgsl_jit_result_with_context(
+    module: &Module,
+    config: &TargetConfig,
+    options: &JitBenchmarkOptions,
+    eval_ctx: Option<&AutotuneEvalContext>,
 ) -> Result<JitBenchmarkResult> {
     if options.iterations == 0 {
         bail!("Invalid iterations `0`: must be >= 1");
@@ -1978,25 +2239,31 @@ fn benchmark_wgsl_jit_result(
         .and_then(|a| a.as_str())
         .unwrap_or("forward")
         .to_string();
-    let eval_inputs = match &options.inputs {
-        Some(custom) => custom.clone(),
-        None => generate_synthetic_inputs(module, Some(fn_op_id))?,
+    let eval_inputs = match eval_ctx {
+        Some(ctx) => ctx.get_or_init_inputs(module, fn_op_id, options.inputs.as_deref())?,
+        None => Arc::new(match &options.inputs {
+            Some(custom) => custom.clone(),
+            None => generate_synthetic_inputs(module, Some(fn_op_id))?,
+        }),
     };
     let min_time_ns = options.min_time_secs.map(|s| s * 1e9_f64).unwrap_or(0.0);
     if !min_time_ns.is_finite() {
         bail!("Invalid min_time: nanosecond conversion overflowed");
     }
 
-    let (rep_samples, outputs) = crate::codegen::wgpu_runtime::benchmark_wgsl_module(
-        module,
-        config,
-        Some(&fn_name),
-        &eval_inputs,
-        options.warmup,
-        options.iterations,
-        options.repetitions,
-        min_time_ns,
-    )?;
+    let (rep_samples, outputs, op_profiles, device_info) =
+        crate::codegen::wgpu_runtime::benchmark_wgsl_module_with_device(
+            module,
+            config,
+            Some(&fn_name),
+            &eval_inputs,
+            options.warmup,
+            options.iterations,
+            options.repetitions,
+            min_time_ns,
+            config.profile_ops,
+            &options.wgpu_device,
+        )?;
 
     let mut result = build_benchmark_result_from_samples(
         fn_name,
@@ -2006,19 +2273,35 @@ fn benchmark_wgsl_jit_result(
         options.rtol,
     );
     result.target = CodegenTarget::Wgsl;
+    result.config = *config;
+    result.op_profiles = op_profiles;
+    result.device_uri = Some(device_info.uri);
+    result.adapter_name = Some(device_info.name);
     if !options.skip_verify {
-        let ref_outputs_all = evaluate_function(module, fn_op_id, &eval_inputs)?;
+        let ref_outputs_owned;
+        let ref_outputs_all: &[Vec<f32>] = match eval_ctx {
+            Some(ctx) => ctx.get_or_eval_reference(module, fn_op_id, &eval_inputs)?,
+            None => {
+                ref_outputs_owned = evaluate_function(module, fn_op_id, &eval_inputs)?;
+                &ref_outputs_owned
+            }
+        };
         let report = compare_output_tensors_with_tol(
-            &ref_outputs_all,
+            ref_outputs_all,
             std::slice::from_ref(&result.outputs),
             options.atol,
             options.rtol,
         )?;
+        result.verification_skipped = false;
+        result.verification_skip_reason = None;
         result.numerics_verified = report.passed;
         result.max_abs_diff = report.max_abs_diff;
         result.max_rel_diff = report.max_rel_diff;
         result.worst_mismatch = report.worst_mismatch;
         result.failure_detail = (!report.passed).then(|| report.format_failure());
+    } else {
+        result.verification_skipped = true;
+        result.verification_skip_reason = Some(VerificationSkipReason::SkipVerifyFlag);
     }
     Ok(result)
 }
@@ -2071,6 +2354,7 @@ pub fn build_benchmark_result_from_samples(
         repetition_aggregates,
         outputs,
         verification_skipped: true,
+        verification_skip_reason: Some(VerificationSkipReason::PrecompiledArtifact),
         numerics_verified: false,
         max_abs_diff: 0.0,
         max_rel_diff: 0.0,
@@ -2079,6 +2363,10 @@ pub fn build_benchmark_result_from_samples(
         worst_mismatch: None,
         failure_detail: None,
         op_profiles: None,
+        openmp_enabled: false,
+        intra_op_num_threads: Some(1),
+        device_uri: None,
+        adapter_name: None,
     }
 }
 
@@ -2522,6 +2810,8 @@ pub struct JitAutotuneOptions<'a> {
     pub jobs: usize,
     /// Optional custom schedule search space (defaults to [`AutotuneSearchSpace::default`]).
     pub search_space: Option<&'a AutotuneSearchSpace>,
+    /// Device selection and CPU-fallback policy when auto-tuning the `wgsl` target.
+    pub wgpu_device: crate::codegen::WgpuDeviceOptions,
 }
 
 impl Default for JitAutotuneOptions<'_> {
@@ -2534,6 +2824,7 @@ impl Default for JitAutotuneOptions<'_> {
             cache_compile_failures: false,
             jobs: 1,
             search_space: None,
+            wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
         }
     }
 }
@@ -2567,6 +2858,23 @@ pub fn autotune_module_jit_with_options(
     roofline: &HardwareRoofline,
     options: &JitAutotuneOptions<'_>,
 ) -> Result<AutotuneReport> {
+    let bench_opts = JitBenchmarkOptions {
+        warmup: 3,
+        iterations: 15,
+        wgpu_device: options.wgpu_device.clone(),
+        ..JitBenchmarkOptions::default()
+    };
+    let eval_ctx = AutotuneEvalContext::new();
+    autotune_module_jit_with_context(module, roofline, options, &bench_opts, &eval_ctx)
+}
+
+fn autotune_module_jit_with_context(
+    module: &Module,
+    roofline: &HardwareRoofline,
+    options: &JitAutotuneOptions<'_>,
+    bench_opts: &JitBenchmarkOptions,
+    eval_ctx: &AutotuneEvalContext,
+) -> Result<AutotuneReport> {
     match options.target {
         CodegenTarget::Rust | CodegenTarget::C | CodegenTarget::Wgsl => {}
         CodegenTarget::Cuda | CodegenTarget::Msl | CodegenTarget::Hip | CodegenTarget::OpenCl => {
@@ -2575,11 +2883,18 @@ pub fn autotune_module_jit_with_options(
             ));
         }
     }
-    let bench_opts = JitBenchmarkOptions {
-        warmup: 3,
-        iterations: 15,
-        ..JitBenchmarkOptions::default()
-    };
+    let default_dev = crate::codegen::WgpuDeviceOptions::default();
+    let merged_bench_opts;
+    let effective_bench_opts =
+        if bench_opts.wgpu_device == default_dev && options.wgpu_device != default_dev {
+            merged_bench_opts = JitBenchmarkOptions {
+                wgpu_device: options.wgpu_device.clone(),
+                ..bench_opts.clone()
+            };
+            &merged_bench_opts
+        } else {
+            bench_opts
+        };
     if options.target == CodegenTarget::Wgsl {
         let mut wgsl_opts = options.clone();
         wgsl_opts.jobs = 1;
@@ -2589,11 +2904,11 @@ pub fn autotune_module_jit_with_options(
             &wgsl_opts,
             |_cfg| Ok(()),
             |cfg, ()| {
-                jit_execute_and_benchmark_with_options(
+                benchmark_wgsl_jit_result_with_context(
                     module,
-                    CodegenTarget::Wgsl,
                     cfg,
-                    &bench_opts,
+                    effective_bench_opts,
+                    Some(eval_ctx),
                 )
             },
         );
@@ -2602,8 +2917,18 @@ pub fn autotune_module_jit_with_options(
         module,
         roofline,
         options,
-        |cfg| compile_jit_benchmark(module, options.target, cfg, &bench_opts),
-        |_cfg, compiled| execute_compiled_jit_benchmark(module, compiled),
+        |cfg| {
+            compile_jit_benchmark_with_context(
+                module,
+                options.target,
+                cfg,
+                effective_bench_opts,
+                Some(eval_ctx),
+            )
+        },
+        |_cfg, compiled| {
+            execute_compiled_jit_benchmark_with_context(module, compiled, Some(eval_ctx))
+        },
     )
 }
 
@@ -3036,6 +3361,7 @@ mod tests {
             repetition_aggregates,
             outputs: vec![0.0; 16],
             verification_skipped: false,
+            verification_skip_reason: None,
             numerics_verified,
             max_abs_diff,
             max_rel_diff: 0.0,
@@ -3044,6 +3370,10 @@ mod tests {
             worst_mismatch: None,
             failure_detail: None,
             op_profiles: None,
+            openmp_enabled: false,
+            intra_op_num_threads: Some(1),
+            device_uri: None,
+            adapter_name: None,
         }
     }
 
@@ -4135,6 +4465,7 @@ module @two_funcs {
             atol: 1e-3,
             rtol: 0.0,
             cache_dir: None,
+            wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
         };
         for target in [CodegenTarget::Rust, CodegenTarget::C] {
             let res = jit_execute_and_benchmark_with_options(&module, target, &cfg, &opts)
@@ -4533,5 +4864,181 @@ module @two_funcs {
         if let Some(parent) = db_path.parent() {
             let _ = fs::remove_dir_all(parent);
         }
+    }
+
+    #[test]
+    fn test_autotune_eval_context_runs_setup_and_reference_once_and_zero_on_warm_db() {
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let roofline = HardwareRoofline::default();
+        let db_path = temp_tuning_db_path("castforge_tdb_eval_ctx");
+        let cache_dir = create_secure_temp_dir("castforge_cache_eval_ctx").expect("cache dir");
+        let _cache_guard = TempDirGuard(cache_dir.clone());
+
+        let bench_opts = JitBenchmarkOptions {
+            warmup: 1,
+            iterations: 2,
+            cache_dir: Some(cache_dir),
+            ..JitBenchmarkOptions::default()
+        };
+        let tune_opts = JitAutotuneOptions {
+            top_k_empirically: 5,
+            target: CodegenTarget::C,
+            tuning_db_path: Some(&db_path),
+            jobs: 2,
+            ..JitAutotuneOptions::default()
+        };
+
+        let eval_ctx_cold = AutotuneEvalContext::new();
+        let report_cold = autotune_module_jit_with_context(
+            &module,
+            &roofline,
+            &tune_opts,
+            &bench_opts,
+            &eval_ctx_cold,
+        )
+        .expect("cold autotune run succeeds");
+
+        assert_eq!(
+            report_cold.best.status,
+            AutotuneCandidateStatus::JitVerified
+        );
+        assert_eq!(
+            eval_ctx_cold.eval_count(),
+            1,
+            "evaluate_function must run at most once across baseline + top_k_empirically=5"
+        );
+        assert_eq!(
+            eval_ctx_cold.input_gen_count(),
+            1,
+            "generate_synthetic_inputs must run once per autotune session"
+        );
+        assert_eq!(
+            eval_ctx_cold.input_write_count(),
+            1,
+            "write_inputs_binary must run once per autotune session"
+        );
+        assert_eq!(
+            eval_ctx_cold.digest_count(),
+            1,
+            "module-level cache digest must run once per autotune session"
+        );
+
+        let eval_ctx_warm = AutotuneEvalContext::new();
+        let report_warm = autotune_module_jit_with_context(
+            &module,
+            &roofline,
+            &tune_opts,
+            &bench_opts,
+            &eval_ctx_warm,
+        )
+        .expect("warm autotune run succeeds");
+
+        assert_eq!(
+            report_warm.best.status,
+            AutotuneCandidateStatus::JitVerified
+        );
+        assert_eq!(report_warm.best.config, report_cold.best.config);
+        assert_eq!(
+            eval_ctx_warm.eval_count(),
+            0,
+            "warm TuningDatabase must invoke evaluate_function zero times"
+        );
+        assert_eq!(
+            eval_ctx_warm.input_gen_count(),
+            0,
+            "warm TuningDatabase must not generate synthetic inputs"
+        );
+        assert_eq!(
+            eval_ctx_warm.input_write_count(),
+            0,
+            "warm TuningDatabase must not write inputs.bin"
+        );
+        assert_eq!(
+            eval_ctx_warm.digest_count(),
+            0,
+            "warm TuningDatabase must not hash module"
+        );
+
+        if let Some(parent) = db_path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn test_autotune_eval_context_matches_standalone_numerics_rust_and_c() {
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let configs = [
+            TargetConfig::default(),
+            TargetConfig {
+                tile_m: 2,
+                tile_n: 2,
+                tile_k: 2,
+                ..TargetConfig::default()
+            },
+        ];
+        let bench_opts = JitBenchmarkOptions {
+            warmup: 1,
+            iterations: 2,
+            ..JitBenchmarkOptions::default()
+        };
+
+        for target in [CodegenTarget::C, CodegenTarget::Rust] {
+            let eval_ctx = AutotuneEvalContext::new();
+            for cfg in &configs {
+                let compiled = compile_jit_benchmark_with_context(
+                    &module,
+                    target,
+                    cfg,
+                    &bench_opts,
+                    Some(&eval_ctx),
+                )
+                .expect("compile with shared context");
+                let shared_res =
+                    execute_compiled_jit_benchmark_with_context(&module, compiled, Some(&eval_ctx))
+                        .expect("execute with shared context");
+                let standalone_res =
+                    jit_execute_and_benchmark_with_options(&module, target, cfg, &bench_opts)
+                        .expect("standalone execute");
+
+                assert_eq!(
+                    shared_res.numerics_verified,
+                    standalone_res.numerics_verified
+                );
+                assert!(shared_res.numerics_verified);
+                assert_eq!(shared_res.max_abs_diff, standalone_res.max_abs_diff);
+                assert_eq!(shared_res.max_rel_diff, standalone_res.max_rel_diff);
+                assert_eq!(shared_res.worst_mismatch, standalone_res.worst_mismatch);
+            }
+            assert_eq!(eval_ctx.eval_count(), 1);
+            assert_eq!(eval_ctx.input_gen_count(), 1);
+            assert_eq!(eval_ctx.input_write_count(), 1);
+        }
+    }
+
+    #[test]
+    fn test_autotune_eval_context_wgsl_reuses_inputs_and_reference_lazily() {
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let fn_op_id = *module.functions().first().expect("entry function");
+        let eval_ctx = AutotuneEvalContext::new();
+
+        let inputs_a = eval_ctx
+            .get_or_init_inputs(&module, fn_op_id, None)
+            .expect("first inputs");
+        let inputs_b = eval_ctx
+            .get_or_init_inputs(&module, fn_op_id, None)
+            .expect("second inputs");
+        assert!(Arc::ptr_eq(&inputs_a, &inputs_b));
+        assert_eq!(eval_ctx.input_gen_count(), 1);
+        assert_eq!(eval_ctx.input_write_count(), 0);
+        assert_eq!(eval_ctx.eval_count(), 0);
+
+        let ref_a = eval_ctx
+            .get_or_eval_reference(&module, fn_op_id, &inputs_a)
+            .expect("first reference eval");
+        let ref_b = eval_ctx
+            .get_or_eval_reference(&module, fn_op_id, &inputs_b)
+            .expect("second reference eval");
+        assert_eq!(ref_a, ref_b);
+        assert_eq!(eval_ctx.eval_count(), 1);
     }
 }

@@ -13,43 +13,55 @@ Defined in `Cargo.toml` (Rust edition 2024):
 - `crates/castforge-capi` (`castforge-capi`): Standalone C-ABI shared/static library (`cdylib` /
   `staticlib`).
 - Excluded from workspace: `fuzz/` (standalone `libfuzzer-sys` workspace with its own
-  `fuzz/Cargo.lock`, checked on stable Rust via `./scripts/check.sh --full`).
+  `fuzz/Cargo.lock`; formatted in `--fast` and compile-checked on stable Rust via
+  `./scripts/check.sh --full`).
 
 ## Local Verification Commands
 
 Run the shared check script (also invoked by `.githooks/` and `.github/workflows/ci.yml`):
 
 ```sh
-# Fast pre-commit gates: fmt, 100-column line limit, zero .unwrap() in workspace src/,
-# mod.rs hygiene, GitHub Actions SHA pinning, and POSIX shell syntax (sh -n)
+# Fast pre-commit gates: root + fuzz/ fmt, 100-column line limit, zero .unwrap() in workspace
+# src/, mod.rs hygiene, GitHub Actions SHA pinning, POSIX shell syntax (sh -n), and optional ruff
 ./scripts/check.sh --fast
 
-# Full pre-push / CI gates: all --fast checks plus --no-default-features tests, Clippy
-# (-D warnings), Rustdoc (-D warnings), workspace tests, fuzz/Cargo.toml fmt & compile checks,
-# showcase HTML trace freshness, embedded trace JS syntax check, C99 header lint, C FFI build
-# (shared/static + pkg-config), Python SDK tests, and optional node, cargo-deny, pkg-config,
-# ruff/mypy, shellcheck/actionlint, and naga WGSL shader validation
+# Full pre-push / CI gates: all --fast checks plus --no-default-features tests and Clippy
+# (-D warnings), workspace --all-features Clippy (-D warnings), Rustdoc (-D warnings), workspace
+# tests, fuzz/Cargo.toml Clippy (-D warnings), showcase HTML trace freshness, embedded trace JS
+# syntax check, C99 header lint, C FFI build (shared/static + pkg-config), Python SDK tests, and
+# optional node, cargo-deny, pkg-config, mypy, shellcheck/actionlint, and naga WGSL validation
 ./scripts/check.sh --full
 
 # Fail if optional tools (node, cargo-deny, pkg-config, ruff, mypy, shellcheck, actionlint, naga)
-# are missing
+# are missing (also works with --fast for ruff)
 ./scripts/check.sh --full --strict
 
 # Run only the four WGSL shader emission and naga validation checks (requires naga)
 ./scripts/check.sh --wgsl-only
 
-# CI-equivalent check job (skips tools run in dedicated CI jobs; enforces node & pkg-config)
-./scripts/check.sh --full --strict --skip-deny --skip-wgsl --skip-python --skip-workflow-shell
+# Run individual CI lanes locally (matching the parallel jobs in .github/workflows/ci.yml):
+# - static-checks job:
+./scripts/check.sh --fast
+# - rust-workspace job (Clippy, Rustdoc, --all-features tests, showcase trace HTML/JS):
+./scripts/check.sh --rust-workspace --strict
+# - rust-no-default-features job:
+./scripts/check.sh --no-default-features
+# - fuzz-check job:
+./scripts/check.sh --fuzz-only
+# - capi-python job (pass --skip-python-tests when verify_python_wheel.sh runs next):
+./scripts/check.sh --capi-python --strict --skip-python-tests
+CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 
 # Build C-ABI library and verify Python wheel packaging in a clean venv
-# Pass --auditwheel (requires auditwheel & patchelf) to match release CI manylinux repair
+# Pass --auditwheel (requires auditwheel==6.8.2 & patchelf==0.19.3.0) to match CI & release repair
 cargo build --locked -p castforge-capi
 CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
 CASTFORGE_LIB_PATH=target/debug/libcastforge.so \
   ./scripts/verify_python_wheel.sh --auditwheel --wheel-dir wheelhouse
 
-# Direct local compile check for all fuzz targets (stable Rust)
-cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
+# Direct local Clippy checks for --no-default-features and fuzz targets (stable Rust)
+cargo clippy --no-default-features --locked --all-targets -- -D warnings
+cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
 ```
 
 Enable the tracked Git hooks once per clone:
@@ -72,10 +84,10 @@ sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulk
 
 ### Optional Tools & Separate CI Jobs (`node`, `cargo-deny`, `naga`)
 
-- **`node` (`check` job)**: `./scripts/check.sh --full` extracts the single embedded `<script>`
-  block from the generated `examples/weight_surgery_trace.html` and runs `node --check` when
-  `node` is installed, warns if it is missing, and fails when `--strict` is set. CI passes
-  `--strict` to the `check` job using the runner's preinstalled `node` binary.
+- **`node` (`rust-workspace` job)**: `./scripts/check.sh --full` and `--rust-workspace` extract the
+  single embedded `<script>` block from the generated `examples/weight_surgery_trace.html` and run
+  `node --check` when `node` is installed, warn if it is missing, and fail when `--strict` is set.
+  CI passes `--strict` to the `rust-workspace` job using the runner's preinstalled `node` binary.
 - **`cargo-deny` (`deny` job)**: CI runs `cargo deny check --all-features --locked` against
   `deny.toml`. `./scripts/check.sh --full` runs it automatically when `cargo-deny` is installed,
   warns if it is missing, and fails when `--strict` is set.
@@ -87,8 +99,10 @@ sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulk
 ### Python Static Analysis (`ruff` & `mypy`)
 
 CI runs Python linting, formatting, and strict typechecking in the `python-lint` job against
-`bindings/python/pyproject.toml`. `./scripts/check.sh --full` runs them automatically when `ruff`
-and `mypy` are installed, warns if either is missing, and skips them with `--skip-python`.
+`bindings/python/pyproject.toml`. `./scripts/check.sh --fast` (and `--full`) runs `ruff check` and
+`ruff format --check` automatically when `ruff` is installed, while `./scripts/check.sh --full`
+also runs `mypy` when installed. Both warn if missing (or fail when `--strict` is set) and are
+skipped in both modes when `--skip-python` is passed.
 
 Install the pinned tools:
 
@@ -153,11 +167,15 @@ cargo llvm-cov report --workspace --lcov --output-path lcov.info
 cargo llvm-cov report --workspace --summary-only --fail-under-lines 75
 ```
 
-### Release Preflight Checks
+### Release Preflight & Dry-Run Checks
 
-Before pushing a release tag (`vX.Y.Z`), verify that the tag matches the workspace version, all
-workspace member manifests, internal crate dependency pins, and `bindings/python/pyproject.toml`,
-and run the release test suite (matching `.github/workflows/release.yml`):
+CI (`.github/workflows/ci.yml`) automatically verifies workspace and Python version alignment
+(`./scripts/verify-release-version.sh "v<version>"`) and `manylinux` wheel repair
+(`./scripts/verify_python_wheel.sh --auditwheel` with pinned `auditwheel==6.8.2` and
+`patchelf==0.19.3.0`) on every `main` run.
+
+Before pushing a release tag (`vX.Y.Z`), you can also run the preflight checks locally or trigger
+a read-only dry-run of `.github/workflows/release.yml`:
 
 ```sh
 # Verify release tag against all workspace manifests and Python package metadata
@@ -165,6 +183,12 @@ and run the release test suite (matching `.github/workflows/release.yml`):
 
 # Run the full workspace test suite in release mode
 cargo test --locked --release --workspace --all-features
+
+# Trigger a dry-run release workflow (runs preflight, build-release, and verify-release;
+# skips publish-release and publish-pypi)
+gh workflow run release.yml --ref main
+# Optionally validate an explicit tag in dry-run mode (defaults to v<workspace.package.version>)
+gh workflow run release.yml --ref main -f tag=v1.0.0
 ```
 
 On headless Linux without a hardware GPU, ensure the Vulkan prerequisite above is satisfied first.
@@ -184,7 +208,10 @@ On headless Linux without a hardware GPU, ensure the Vulkan prerequisite above i
   must be pinned to a full 40-character commit SHA with a concise inline version comment (keeping
   each line `<= 100` characters). Enforced by `./scripts/check.sh --fast` and kept current via
   `.github/dependabot.yml`.
-- **Workspace Lints**: `redundant_imports`, `unsafe_op_in_unsafe_fn`, `unused_qualifications`,
-  `clippy::borrow_as_ptr`, `clippy::dbg_macro`, `clippy::if_then_some_else_none`,
-  `clippy::redundant_clone`, `clippy::todo`, and `clippy::unimplemented` are enabled at workspace
-  level and treated as errors under Clippy (`-D warnings`).
+- **Workspace & Fuzz Lints**: `redundant_imports`, `unsafe_op_in_unsafe_fn`,
+  `unused_qualifications`, `clippy::as_ptr_cast_mut`, `clippy::borrow_as_ptr`, `clippy::dbg_macro`,
+  `clippy::if_then_some_else_none`, `clippy::manual_let_else`, `clippy::ptr_as_ptr`,
+  `clippy::ptr_cast_constness`, `clippy::redundant_clone`, `clippy::todo`,
+  `clippy::unimplemented`, and `clippy::unnecessary_wraps` are enabled in root `Cargo.toml` and
+  `fuzz/Cargo.toml`, and treated as errors under Clippy (`-D warnings`) for
+  `--no-default-features`, `--all-features`, and `fuzz/`.

@@ -8,12 +8,12 @@ use crate::codegen::{
 };
 use crate::ir::viz::{IrDiffTranslator, SnapshotIrTranslator, VizFormat, VizTranslator};
 use crate::ir::{
-    BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, GgufExportTranslator, GgufImportTranslator,
-    HfConfigImportTranslator, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION,
-    MlirBytecodeParseTranslator, MlirBytecodeWriteTranslator, MlirParseTranslator,
-    MlirPrintTranslator, OnnxBinaryExportTranslator, OnnxBinaryImportTranslator,
-    OnnxExportTranslator, OnnxImportTranslator, Payload, PrintOptions, SafetensorsExportTranslator,
-    SafetensorsImportTranslator, Translator, TranslatorChain,
+    BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, GgmlType, GgufExportOptions,
+    GgufExportTranslator, GgufImportTranslator, HfConfigImportTranslator, MAX_BYTECODE_VERSION,
+    MIN_BYTECODE_VERSION, MlirBytecodeParseTranslator, MlirBytecodeWriteTranslator,
+    MlirParseTranslator, MlirPrintTranslator, OnnxBinaryExportTranslator,
+    OnnxBinaryImportTranslator, OnnxExportTranslator, OnnxImportTranslator, Payload, PrintOptions,
+    SafetensorsExportTranslator, SafetensorsImportTranslator, Translator, TranslatorChain,
 };
 use crate::passes::{OptionParser, PassRegistry, parse_pass_spec_item, split_pipeline_spec};
 use anyhow::{Context, Result};
@@ -302,8 +302,21 @@ pub fn build_translator_chain_with_input(
                 last_out = "bytes";
             }
             "export-gguf" => {
-                OptionParser::new(&name, &opts).finish()?;
-                chain.push(Box::new(GgufExportTranslator));
+                let mut p = OptionParser::new(&name, &opts);
+                let target_type = p.parse_opt(&["type"], GgmlType::parse_export_target)?;
+                let pure = p.bool_or(&["pure"], false)?;
+                let leave_output_tensor = p.bool_or(&["leave_output_tensor"], false)?;
+                let output_tensor_type =
+                    p.parse_opt(&["output_tensor_type"], GgmlType::parse_export_target)?;
+                p.finish()?;
+                chain.push(Box::new(GgufExportTranslator {
+                    options: GgufExportOptions {
+                        target_type,
+                        pure,
+                        leave_output_tensor,
+                        output_tensor_type,
+                    },
+                }));
                 last_out = "bytes";
             }
             "export-safetensors" => {
@@ -582,6 +595,7 @@ pub(crate) fn parse_target_config_and_arch_opts(
     }
     if let Some(v) = p.bool_opt(&["parallel"])? {
         cfg.parallel = v;
+        cfg.parallel_explicit = v;
     }
     if let Some(n) = p.usize_opt(&["l2_tile_size"])? {
         cfg.l2_tile_size = n;
@@ -647,9 +661,9 @@ mod tests {
             "--bisect",
         ])
         .expect("opt flags parse cleanly");
-        if let Commands::Opt { stats, bisect, .. } = cli.command {
-            assert!(!stats);
-            assert!(bisect);
+        if let Commands::Opt(args) = cli.command {
+            assert!(!args.stats);
+            assert!(args.bisect);
         } else {
             panic!("expected Commands::Opt");
         }
@@ -666,18 +680,11 @@ mod tests {
             "--autotune",
         ])
         .expect("codegen flags parse cleanly");
-        if let Commands::Codegen {
-            arch,
-            tile_size,
-            vectorize,
-            autotune,
-            ..
-        } = cli_cg.command
-        {
-            assert_eq!(arch.as_deref(), Some("x86_64-avx512"));
-            assert_eq!(tile_size, Some(128));
-            assert_eq!(vectorize, Some(false));
-            assert!(autotune);
+        if let Commands::Codegen(args) = cli_cg.command {
+            assert_eq!(args.arch.as_deref(), Some("x86_64-avx512"));
+            assert_eq!(args.tile_size, Some(128));
+            assert_eq!(args.vectorize, Some(false));
+            assert!(args.autotune);
         } else {
             panic!("expected Commands::Codegen");
         }
@@ -750,11 +757,11 @@ mod tests {
             "--json",
         ])
         .expect("bench parses");
-        assert!(matches!(cli_bench.command, Commands::Bench { .. }));
+        assert!(matches!(cli_bench.command, Commands::Bench(_)));
 
         let cli_diff =
             Cli::try_parse_from(["castforge", "diff", "a.mlir", "b.mlir"]).expect("diff parses");
-        assert!(matches!(cli_diff.command, Commands::Diff { .. }));
+        assert!(matches!(cli_diff.command, Commands::Diff(_)));
 
         let cli_inspect = Cli::try_parse_from(["castforge", "inspect", "model.mlir", "--json"])
             .expect("inspect parses");
@@ -966,7 +973,10 @@ mod tests {
             let mut argv = vec!["castforge".to_string(), "codegen".to_string()];
             argv.extend(flags.split_whitespace().map(str::to_string));
             let cli = Cli::try_parse_from(&argv).expect("codegen parses autotune flags");
-            let Commands::Codegen {
+            let Commands::Codegen(args) = cli.command else {
+                panic!("expected Commands::Codegen");
+            };
+            let crate::cli::CodegenArgs {
                 tile_size,
                 loop_order,
                 unroll,
@@ -980,10 +990,7 @@ mod tests {
                 loop_skew,
                 double_buffer,
                 ..
-            } = cli.command
-            else {
-                panic!("expected Commands::Codegen");
-            };
+            } = *args;
             let mut parsed_cfg = TargetConfig::default();
             if let Some(ts) = tile_size {
                 parsed_cfg.tile_m = ts;
@@ -1107,16 +1114,10 @@ mod tests {
             "records.jsonl",
         ])
         .expect("autotune tuning-db flags parse");
-        if let Commands::Autotune {
-            bench_jit,
-            target,
-            tuning_db,
-            ..
-        } = cli_auto.command
-        {
-            assert!(bench_jit);
-            assert_eq!(target.as_deref(), Some("c"));
-            assert_eq!(tuning_db, Some(PathBuf::from("records.jsonl")));
+        if let Commands::Autotune(args) = cli_auto.command {
+            assert!(args.bench_jit);
+            assert_eq!(args.target.as_deref(), Some("c"));
+            assert_eq!(args.tuning_db, Some(PathBuf::from("records.jsonl")));
         } else {
             panic!("expected Commands::Autotune");
         }
@@ -1133,14 +1134,9 @@ mod tests {
             "nkm",
         ])
         .expect("codegen tuning-records flags parse");
-        if let Commands::Codegen {
-            tuning_records,
-            loop_order,
-            ..
-        } = cli_cg.command
-        {
-            assert_eq!(tuning_records, Some(PathBuf::from("records.jsonl")));
-            assert_eq!(loop_order.as_deref(), Some("nkm"));
+        if let Commands::Codegen(args) = cli_cg.command {
+            assert_eq!(args.tuning_records, Some(PathBuf::from("records.jsonl")));
+            assert_eq!(args.loop_order.as_deref(), Some("nkm"));
         } else {
             panic!("expected Commands::Codegen");
         }
@@ -1155,14 +1151,9 @@ mod tests {
             "records.jsonl",
         ])
         .expect("bench tuning-records flags parse");
-        if let Commands::Bench {
-            target,
-            tuning_records,
-            ..
-        } = cli_bench.command
-        {
-            assert_eq!(target, "c");
-            assert_eq!(tuning_records, Some(PathBuf::from("records.jsonl")));
+        if let Commands::Bench(args) = cli_bench.command {
+            assert_eq!(args.target.as_deref(), Some("c"));
+            assert_eq!(args.tuning_records, Some(PathBuf::from("records.jsonl")));
         } else {
             panic!("expected Commands::Bench");
         }
@@ -1177,12 +1168,8 @@ mod tests {
             "--cache-compile-failures",
         ])
         .expect("autotune --cache-compile-failures parses");
-        if let Commands::Autotune {
-            cache_compile_failures,
-            ..
-        } = cli_auto_cache.command
-        {
-            assert!(cache_compile_failures);
+        if let Commands::Autotune(args) = cli_auto_cache.command {
+            assert!(args.cache_compile_failures);
         } else {
             panic!("expected Commands::Autotune");
         }
@@ -1204,9 +1191,8 @@ mod tests {
         );
 
         // target= without tuning_records= is rejected with a clear error.
-        let err_no_rec = match build_translator_chain(&reg, "autotune-schedule(target=c)") {
-            Ok(_) => panic!("target= without tuning_records= must fail"),
-            Err(e) => e,
+        let Err(err_no_rec) = build_translator_chain(&reg, "autotune-schedule(target=c)") else {
+            panic!("target= without tuning_records= must fail");
         };
         assert!(
             err_no_rec.to_string().contains("tuning_records"),
@@ -1214,12 +1200,11 @@ mod tests {
         );
 
         // tuning_records= without target= and without downstream codegen-* stage is rejected.
-        let err_no_tgt = match build_translator_chain(
+        let Err(err_no_tgt) = build_translator_chain(
             &reg,
             "autotune-schedule(tuning_records=records.jsonl) | print-mlir",
-        ) {
-            Ok(_) => panic!("tuning_records= without target= or downstream codegen must fail"),
-            Err(e) => e,
+        ) else {
+            panic!("tuning_records= without target= or downstream codegen must fail");
         };
         assert!(err_no_tgt.to_string().contains("target="), "{err_no_tgt}");
 
@@ -1331,26 +1316,15 @@ mod tests {
             "static",
         ])
         .expect("codegen cross-compile flags parse cleanly");
-        if let Commands::Codegen {
-            target,
-            arch,
-            target_triple,
-            target_cpu,
-            target_features,
-            cc,
-            ar,
-            emit_format,
-            ..
-        } = cli.command
-        {
-            assert_eq!(target, "lib");
-            assert_eq!(arch.as_deref(), Some("aarch64-neon"));
-            assert_eq!(target_triple.as_deref(), Some("aarch64-linux-gnu"));
-            assert_eq!(target_cpu.as_deref(), Some("cortex-a76"));
-            assert_eq!(target_features.as_deref(), Some("+neon,-fp16"));
-            assert_eq!(cc.as_deref(), Some("clang"));
-            assert_eq!(ar.as_deref(), Some("llvm-ar"));
-            assert_eq!(emit_format.as_deref(), Some("static"));
+        if let Commands::Codegen(args) = cli.command {
+            assert_eq!(args.target, "lib");
+            assert_eq!(args.arch.as_deref(), Some("aarch64-neon"));
+            assert_eq!(args.target_triple.as_deref(), Some("aarch64-linux-gnu"));
+            assert_eq!(args.target_cpu.as_deref(), Some("cortex-a76"));
+            assert_eq!(args.target_features.as_deref(), Some("+neon,-fp16"));
+            assert_eq!(args.cc.as_deref(), Some("clang"));
+            assert_eq!(args.ar.as_deref(), Some("llvm-ar"));
+            assert_eq!(args.emit_format.as_deref(), Some("static"));
         } else {
             panic!("expected Commands::Codegen");
         }
@@ -1437,14 +1411,13 @@ mod tests {
                     peak_gflops,
                     peak_bw_gbps,
                     ..
-                }
-                | Commands::Autotune {
-                    peak_gflops,
-                    peak_bw_gbps,
-                    ..
                 } => {
                     assert_eq!(peak_gflops, Some(-1.0));
                     assert_eq!(peak_bw_gbps, Some(-2.5));
+                }
+                Commands::Autotune(args) => {
+                    assert_eq!(args.peak_gflops, Some(-1.0));
+                    assert_eq!(args.peak_bw_gbps, Some(-2.5));
                 }
                 _ => panic!("expected Profile or Autotune"),
             }

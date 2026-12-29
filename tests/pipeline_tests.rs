@@ -184,6 +184,128 @@ fn test_run_with_trace_captures_every_pass_step() {
 }
 
 #[test]
+fn test_run_with_trace_expands_presets_and_matches_direct_run_verbatim() {
+    use castforge::passes::{OptO1Pass, OptO2Pass, OptO3Pass, OptimizeServingPass, Pass};
+
+    let llama_mlir = include_str!("../examples/llama_block.mlir");
+    let registry = PassRegistry::with_builtin_passes();
+
+    // 1. O1 expansion & verbatim IR equivalence
+    let mut direct_o1 = parse_mlir(llama_mlir).expect("parse llama_block");
+    OptO1Pass.run(&mut direct_o1).expect("OptO1Pass::run");
+    let mut trace_o1 = parse_mlir(llama_mlir).expect("parse llama_block");
+    let mut pm_o1 = PassManager::from_pipeline_str(&registry, "O1").expect("build O1");
+    let steps_o1 = pm_o1.run_with_trace(&mut trace_o1).expect("trace O1");
+    assert_eq!(steps_o1.len(), 4);
+    assert_eq!(steps_o1[0].label, "Initial IR");
+    assert_eq!(steps_o1[0].preset_origin, None);
+    let o1_labels: Vec<&str> = steps_o1[1..].iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(
+        o1_labels,
+        vec!["inline-calls", "canonicalize", "topological-sort"]
+    );
+    assert!(
+        steps_o1[1..]
+            .iter()
+            .all(|s| s.preset_origin.as_deref() == Some("O1"))
+    );
+    assert_eq!(print_mlir(&trace_o1), print_mlir(&direct_o1));
+
+    // 2. O2 recursive expansion (including nested O1) & verbatim IR equivalence
+    let mut direct_o2 = parse_mlir(llama_mlir).expect("parse llama_block");
+    OptO2Pass.run(&mut direct_o2).expect("OptO2Pass::run");
+    let mut trace_o2 = parse_mlir(llama_mlir).expect("parse llama_block");
+    let mut pm_o2 = PassManager::from_pipeline_str(&registry, "O2").expect("build O2");
+    let steps_o2 = pm_o2.run_with_trace(&mut trace_o2).expect("trace O2");
+    assert_eq!(steps_o2.len(), 13);
+    let o2_labels: Vec<&str> = steps_o2[1..].iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(
+        o2_labels,
+        vec![
+            "inline-calls",
+            "canonicalize",
+            "topological-sort",
+            "merge-weights",
+            "fold-weights",
+            "fuse-norm",
+            "fuse-attention",
+            "fuse-activations",
+            "fuse-attention",
+            "fuse-gemm",
+            "fuse-add-max",
+            "canonicalize",
+        ]
+    );
+    assert!(
+        steps_o2[1..]
+            .iter()
+            .all(|s| s.preset_origin.as_deref() == Some("O2"))
+    );
+    assert_eq!(print_mlir(&trace_o2), print_mlir(&direct_o2));
+
+    // 3. O3 recursive expansion (including nested O2 -> O1) & verbatim IR equivalence
+    let mut direct_o3 = parse_mlir(llama_mlir).expect("parse llama_block");
+    OptO3Pass::default()
+        .run(&mut direct_o3)
+        .expect("OptO3Pass::run");
+    let mut trace_o3 = parse_mlir(llama_mlir).expect("parse llama_block");
+    let mut pm_o3 = PassManager::from_pipeline_str(&registry, "O3").expect("build O3");
+    let steps_o3 = pm_o3.run_with_trace(&mut trace_o3).expect("trace O3");
+    assert_eq!(steps_o3.len(), 20);
+    assert_eq!(steps_o3[1].label, "specialize-shapes");
+    assert_eq!(steps_o3[2].label, "inline-calls");
+    assert_eq!(steps_o3[19].label, "topological-sort");
+    assert!(
+        steps_o3[1..]
+            .iter()
+            .all(|s| s.preset_origin.as_deref() == Some("O3"))
+    );
+    assert_eq!(print_mlir(&trace_o3), print_mlir(&direct_o3));
+
+    // 4. optimize-serving expansion (all & mode-filtered) & verbatim IR equivalence
+    let mut direct_srv = parse_mlir(llama_mlir).expect("parse llama_block");
+    OptimizeServingPass {
+        mode: "layout".to_string(),
+    }
+    .run(&mut direct_srv)
+    .expect("OptimizeServingPass::run");
+    let mut trace_srv = parse_mlir(llama_mlir).expect("parse llama_block");
+    let mut pm_srv = PassManager::from_pipeline_str(&registry, "optimize-serving(mode=layout)")
+        .expect("build optimize-serving");
+    let steps_srv = pm_srv
+        .run_with_trace(&mut trace_srv)
+        .expect("trace optimize-serving");
+    let srv_labels: Vec<&str> = steps_srv[1..].iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(
+        srv_labels,
+        vec![
+            "sink-transposes",
+            "flatten-elementwise",
+            "fuse-reshape-epilogue",
+        ]
+    );
+    assert!(
+        steps_srv[1..]
+            .iter()
+            .all(|s| s.preset_origin.as_deref() == Some("optimize-serving"))
+    );
+    assert_eq!(print_mlir(&trace_srv), print_mlir(&direct_srv));
+
+    // 5. Mixed leaf + preset pipeline keeps preset_origin scoped to preset children only
+    let mut mixed = parse_mlir(llama_mlir).expect("parse llama_block");
+    let mut pm_mixed =
+        PassManager::from_pipeline_str(&registry, "dce,O1,cse").expect("build mixed");
+    let steps_mixed = pm_mixed.run_with_trace(&mut mixed).expect("trace mixed");
+    assert_eq!(steps_mixed.len(), 6);
+    assert_eq!(steps_mixed[1].label, "dce");
+    assert_eq!(steps_mixed[1].preset_origin, None);
+    assert_eq!(steps_mixed[2].preset_origin.as_deref(), Some("O1"));
+    assert_eq!(steps_mixed[4].preset_origin.as_deref(), Some("O1"));
+    assert_eq!(steps_mixed[5].label, "cse");
+    assert_eq!(steps_mixed[5].preset_origin, None);
+}
+
+#[test]
 fn test_mlir_general_passes_inliner_symbol_dce_sccp_toposort_and_debuginfo() {
     let mlir = r#"
 module @general_passes {

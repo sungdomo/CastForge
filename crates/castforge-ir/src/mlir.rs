@@ -19,6 +19,7 @@ pub enum DType {
     I16,
     I32,
     I64,
+    U4,
     U8,
     U16,
     U32,
@@ -42,7 +43,7 @@ impl DType {
     pub fn bit_width(&self) -> usize {
         match self {
             DType::I1 => 1,
-            DType::I4 => 4,
+            DType::I4 | DType::U4 => 4,
             DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 8,
             DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 16,
             DType::I32 | DType::U32 | DType::F32 => 32,
@@ -68,6 +69,7 @@ impl fmt::Display for DType {
             DType::I16 => write!(f, "i16"),
             DType::I32 => write!(f, "i32"),
             DType::I64 => write!(f, "i64"),
+            DType::U4 => write!(f, "ui4"),
             DType::U8 => write!(f, "ui8"),
             DType::U16 => write!(f, "ui16"),
             DType::U32 => write!(f, "ui32"),
@@ -171,7 +173,13 @@ impl TensorType {
     pub fn checked_byte_len(&self) -> Option<usize> {
         let elems = usize::try_from(self.num_elements()?).ok()?;
         let elem_bytes = match &self.dtype {
-            DType::I1 | DType::I4 | DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 1,
+            DType::I1
+            | DType::I4
+            | DType::U4
+            | DType::I8
+            | DType::U8
+            | DType::F8E4M3FN
+            | DType::F8E5M2 => 1,
             DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
             DType::I32 | DType::U32 | DType::F32 => 4,
             DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
@@ -711,6 +719,37 @@ impl fmt::Display for VerifyError {
                 }
                 Ok(())
             }
+        }
+    }
+}
+
+impl VerifyError {
+    /// Returns the source [`Location`] attached to this verification error, if any.
+    pub fn location(&self) -> Option<&Location> {
+        match self {
+            VerifyError::DanglingOperand { ctx, .. }
+            | VerifyError::DanglingResult { ctx, .. }
+            | VerifyError::DanglingRegion { ctx, .. }
+            | VerifyError::DuplicateOp { ctx, .. }
+            | VerifyError::TerminatorNotLast { ctx, .. }
+            | VerifyError::UseBeforeDef { ctx, .. }
+            | VerifyError::UnresolvedCallee { ctx, .. }
+            | VerifyError::CallArityMismatch { ctx, .. }
+            | VerifyError::OpArityMismatch { ctx, .. }
+            | VerifyError::NonDominatingUse { ctx, .. }
+            | VerifyError::ImplicitBroadcast { ctx, .. }
+            | VerifyError::ShapeOrAttributeMismatch { ctx, .. } => Some(&ctx.location),
+            VerifyError::InvalidRootRegion
+            | VerifyError::DanglingBlockArgument
+            | VerifyError::DanglingBlock
+            | VerifyError::DanglingOp
+            | VerifyError::InvalidValueDef
+            | VerifyError::DuplicateBlock { .. }
+            | VerifyError::ArenaKeyMismatch { .. }
+            | VerifyError::ParentBlockIndexMismatch { .. }
+            | VerifyError::UseDefIndexMismatch { .. }
+            | VerifyError::RegionRefCountMismatch { .. }
+            | VerifyError::Multiple(_) => None,
         }
     }
 }
@@ -1357,13 +1396,14 @@ impl Module {
         )
     }
 
-    /// Creates a new operation and inserts it at `index` (clamped to `block.ops.len()`) in
-    /// `block`, updating parent-block, position, use-def, and region ownership indices.
+    /// Creates a new operation in the module arenas and registers its operand uses and nested
+    /// region ownership without linking it into any block's operation list.
+    ///
+    /// Intended for batch block rewrites (such as [`BlockRewriter`]) that link many newly created
+    /// operations into `block.ops` in a single linear pass.
     #[allow(clippy::too_many_arguments)]
-    pub fn insert_operation_at(
+    pub fn create_operation_unlinked(
         &mut self,
-        block: BlockId,
-        index: usize,
         name: OpName,
         operands: SmallVec<[ValueId; 4]>,
         result_types: Vec<(Option<String>, Type)>,
@@ -1401,6 +1441,33 @@ impl Module {
         let regions_copy = self.ops[op_id].regions.clone();
         self.register_op_operands(op_id, &operands_copy);
         self.register_op_regions(&regions_copy);
+        op_id
+    }
+
+    /// Creates a new operation and inserts it at `index` (clamped to `block.ops.len()`) in
+    /// `block`, updating parent-block, position, use-def, and region ownership indices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_operation_at(
+        &mut self,
+        block: BlockId,
+        index: usize,
+        name: OpName,
+        operands: SmallVec<[ValueId; 4]>,
+        result_types: Vec<(Option<String>, Type)>,
+        attributes: IndexMap<String, Attribute>,
+        regions: Vec<RegionId>,
+        custom_syntax: bool,
+        location: Location,
+    ) -> OpId {
+        let op_id = self.create_operation_unlinked(
+            name,
+            operands,
+            result_types,
+            attributes,
+            regions,
+            custom_syntax,
+            location,
+        );
 
         let delta = self.block_shift_hint.get(block).copied().unwrap_or(0);
         let blk_ops = &mut self.blocks[block].ops;
@@ -2818,10 +2885,9 @@ impl Module {
                 if op.name.dialect == "stablehlo" {
                     let expected_arity = match op.name.name.as_str() {
                         "exponential" | "tanh" | "rsqrt" | "sqrt" | "log" | "sine" | "cosine"
-                        | "abs" | "negate" | "logistic" | "transpose" | "reshape"
-                        | "broadcast_in_dim" | "convert" | "slice" | "uniform_dequantize" => {
-                            Some(1)
-                        }
+                        | "abs" | "negate" | "logistic" | "round_nearest_even" | "transpose"
+                        | "reshape" | "broadcast_in_dim" | "convert" | "slice"
+                        | "uniform_dequantize" => Some(1),
                         "add" | "subtract" | "multiply" | "divide" | "maximum" | "minimum"
                         | "power" | "dot_general" | "convolution" | "compare" | "gather" => Some(2),
                         "scatter" => Some(3),
@@ -2966,7 +3032,7 @@ impl Module {
 
         match op.name.name.as_str() {
             "reshape" | "convert" | "exponential" | "tanh" | "rsqrt" | "sqrt" | "log" | "sine"
-            | "cosine" | "abs" | "negate" | "logistic" => {
+            | "cosine" | "abs" | "negate" | "logistic" | "round_nearest_even" => {
                 let op_name = op.name.full_name();
                 let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
                     (Some(s), Some(r)) if op.operands.len() == 1 => (s, r),
@@ -3073,9 +3139,9 @@ impl Module {
             }
             "slice" => {
                 let op_name = "stablehlo.slice";
-                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
-                    (Some(s), Some(r)) => (s, r),
-                    _ => return Err(shape_err(op_name, "requires 1 operand and 1 result".into())),
+                let (Some(&src_id), Some(&res_id)) = (op.operands.first(), op.results.first())
+                else {
+                    return Err(shape_err(op_name, "requires 1 operand and 1 result".into()));
                 };
                 let (Some(in_ty), Some(out_ty)) = (
                     self.values[src_id].ty.as_tensor(),
@@ -3172,9 +3238,9 @@ impl Module {
             }
             "transpose" => {
                 let op_name = "stablehlo.transpose";
-                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
-                    (Some(s), Some(r)) => (s, r),
-                    _ => return Err(shape_err(op_name, "requires 1 operand and 1 result".into())),
+                let (Some(&src_id), Some(&res_id)) = (op.operands.first(), op.results.first())
+                else {
+                    return Err(shape_err(op_name, "requires 1 operand and 1 result".into()));
                 };
                 let (Some(in_ty), Some(out_ty)) = (
                     self.values[src_id].ty.as_tensor(),
@@ -3328,9 +3394,9 @@ impl Module {
             }
             "uniform_dequantize" => {
                 let op_name = "stablehlo.uniform_dequantize";
-                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
-                    (Some(s), Some(r)) => (s, r),
-                    _ => return Err(shape_err(op_name, "requires 1 operand and 1 result".into())),
+                let (Some(&src_id), Some(&res_id)) = (op.operands.first(), op.results.first())
+                else {
+                    return Err(shape_err(op_name, "requires 1 operand and 1 result".into()));
                 };
                 if let (Some(in_ty), Some(out_ty)) = (
                     self.values[src_id].ty.as_tensor(),
@@ -3446,17 +3512,19 @@ impl Module {
             }
             "reduce_window" => {
                 let op_name = "stablehlo.reduce_window";
-                if op.operands.len() < 2 || !op.operands.len().is_multiple_of(2) {
+                if op.operands.len() != 2 {
                     return Err(shape_err(
                         op_name,
-                        "requires an even number of operands (>= 2: inputs and init_values)".into(),
+                        format!(
+                            "requires exactly 2 operands (input and init_value), got {}",
+                            op.operands.len()
+                        ),
                     ));
                 }
-                let n_in = op.operands.len() / 2;
-                if op.results.len() != n_in {
+                if op.results.len() != 1 {
                     return Err(shape_err(
                         op_name,
-                        format!("result count {} != input count {n_in}", op.results.len()),
+                        format!("requires exactly 1 result, got {}", op.results.len()),
                     ));
                 }
                 let Some(win_dims) = op
@@ -3466,7 +3534,8 @@ impl Module {
                 else {
                     return Err(shape_err(
                         op_name,
-                        "missing required `window_dimensions` attribute".into(),
+                        "missing or non-integer-array required `window_dimensions` attribute"
+                            .into(),
                     ));
                 };
                 if win_dims.is_empty() {
@@ -3481,7 +3550,13 @@ impl Module {
                     ("base_dilations", 1),
                     ("window_dilations", 1),
                 ] {
-                    if let Some(arr) = op.attributes.get(key).and_then(|a| a.as_int_slice()) {
+                    if let Some(raw_attr) = op.attributes.get(key) {
+                        let Some(arr) = raw_attr.as_int_slice() else {
+                            return Err(shape_err(
+                                op_name,
+                                format!("{key} attribute must be an integer array"),
+                            ));
+                        };
                         if arr.len() != win_dims.len() {
                             return Err(shape_err(
                                 op_name,
@@ -3500,7 +3575,13 @@ impl Module {
                         }
                     }
                 }
-                if let Some(pads) = op.attributes.get("padding").and_then(|a| a.as_int_slice()) {
+                if let Some(raw_pads) = op.attributes.get("padding") {
+                    let Some(pads) = raw_pads.as_int_slice() else {
+                        return Err(shape_err(
+                            op_name,
+                            "padding attribute must be an integer array".into(),
+                        ));
+                    };
                     if pads.len() != win_dims.len() * 2 {
                         return Err(shape_err(
                             op_name,
@@ -3518,7 +3599,13 @@ impl Module {
                         ));
                     }
                 }
-                if let Some(reducer) = op.attributes.get("reducer").and_then(|a| a.as_str()) {
+                if let Some(raw_red) = op.attributes.get("reducer") {
+                    let Some(reducer) = raw_red.as_str() else {
+                        return Err(shape_err(
+                            op_name,
+                            "reducer attribute must be a string".into(),
+                        ));
+                    };
                     let ok = reducer.contains("add")
                         || reducer.contains("max")
                         || reducer.contains("min")
@@ -3572,14 +3659,45 @@ impl Module {
                         if let (Dim::Static(in_d), Dim::Static(out_d)) =
                             (&in_ty.shape[d], &out_ty.shape[d])
                         {
+                            if *in_d < 0 {
+                                return Err(shape_err(
+                                    op_name,
+                                    format!("axis {d}: negative input dim {in_d}"),
+                                ));
+                            }
                             let bd = base_dils.and_then(|a| a.get(d)).copied().unwrap_or(1);
                             let wd = win_dils.and_then(|a| a.get(d)).copied().unwrap_or(1);
                             let st = strides.and_then(|a| a.get(d)).copied().unwrap_or(1);
                             let p_lo = pads.and_then(|a| a.get(2 * d)).copied().unwrap_or(0);
                             let p_hi = pads.and_then(|a| a.get(2 * d + 1)).copied().unwrap_or(0);
-                            let dilated_in = if *in_d == 0 { 0 } else { (in_d - 1) * bd + 1 };
-                            let eff_win = (win_dims[d] - 1) * wd + 1;
-                            let padded = dilated_in + p_lo + p_hi;
+                            let dilated_in = if *in_d == 0 {
+                                0i64
+                            } else {
+                                (*in_d - 1)
+                                    .checked_mul(bd)
+                                    .and_then(|v| v.checked_add(1))
+                                    .ok_or_else(|| {
+                                        shape_err(
+                                            op_name,
+                                            format!("axis {d}: dilated input overflow"),
+                                        )
+                                    })?
+                            };
+                            let eff_win = (win_dims[d] - 1)
+                                .checked_mul(wd)
+                                .and_then(|v| v.checked_add(1))
+                                .ok_or_else(|| {
+                                    shape_err(
+                                        op_name,
+                                        format!("axis {d}: effective window overflow"),
+                                    )
+                                })?;
+                            let padded = dilated_in
+                                .checked_add(p_lo)
+                                .and_then(|v| v.checked_add(p_hi))
+                                .ok_or_else(|| {
+                                    shape_err(op_name, format!("axis {d}: padded extent overflow"))
+                                })?;
                             if padded < eff_win {
                                 return Err(shape_err(
                                     op_name,
@@ -3589,7 +3707,10 @@ impl Module {
                                     ),
                                 ));
                             }
-                            let expected = (padded - eff_win) / st + 1;
+                            let expected =
+                                ((padded - eff_win) / st).checked_add(1).ok_or_else(|| {
+                                    shape_err(op_name, format!("axis {d}: output dim overflow"))
+                                })?;
                             if *out_d != expected {
                                 return Err(shape_err(
                                     op_name,
@@ -3787,9 +3908,9 @@ impl Module {
 
         match short {
             "im2col" => {
-                let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
-                    (Some(s), Some(r)) => (s, r),
-                    _ => return Err(shape_err("requires >= 1 operand and 1 result".into())),
+                let (Some(&src_id), Some(&res_id)) = (op.operands.first(), op.results.first())
+                else {
+                    return Err(shape_err("requires >= 1 operand and 1 result".into()));
                 };
                 let (Some(in_dims), Some(res_elems)) =
                     (static_dims(src_id)?, static_elems(res_id)?)
@@ -4415,6 +4536,251 @@ impl BlockPositionIndex {
     /// `def_pos` and `use_pos` in $O(1)$ time.
     pub fn has_barrier_between(&self, def_pos: usize, use_pos: usize) -> bool {
         self.barriers_between(def_pos, use_pos) > 0
+    }
+}
+
+/// Linear-time batch rewriter for a single [`Block`].
+///
+/// Collects deferred op insertions (before or after anchor ops) and removals without shifting
+/// `block.ops` on every edit, then rebuilds `block.ops` and refreshes block position indices in
+/// one $O(N)$ pass via [`BlockRewriter::apply`].
+///
+/// Also maintains an $O(1)$ position map of the block's initial operations and a live membership
+/// set so passes can predicate [`Module::replace_all_uses_if`] without cloning `block.ops`.
+///
+/// **Invariant:** Always call [`apply`](Self::apply) after recording edits. Because
+/// [`create_and_insert_before`](Self::create_and_insert_before),
+/// [`create_and_insert_after`](Self::create_and_insert_after), and
+/// [`erase_op`](Self::erase_op) mutate `module.ops` immediately while deferring `block.ops`
+/// updates, dropping a dirty `BlockRewriter` without calling `apply` (for example, on an early
+/// `?` return) leaves orphan ops or dangling `block.ops` entries.
+#[must_use = "BlockRewriter edits are deferred until apply(module) is called"]
+#[derive(Debug)]
+pub struct BlockRewriter {
+    block: BlockId,
+    initial_pos: SecondaryMap<OpId, usize>,
+    member_ops: SecondaryMap<OpId, ()>,
+    insert_before: SecondaryMap<OpId, SmallVec<[OpId; 2]>>,
+    insert_after: SecondaryMap<OpId, SmallVec<[OpId; 2]>>,
+    removed: SecondaryMap<OpId, ()>,
+    inserted_count: usize,
+    removed_count: usize,
+    dirty: bool,
+}
+
+impl BlockRewriter {
+    /// Creates a new `BlockRewriter` snapshotting initial op positions and membership for `block`.
+    pub fn new(module: &Module, block: BlockId) -> Self {
+        let cap = module.blocks.get(block).map_or(0, |b| b.ops.len());
+        let mut initial_pos = SecondaryMap::with_capacity(cap);
+        let mut member_ops = SecondaryMap::with_capacity(cap);
+        if let Some(blk) = module.blocks.get(block) {
+            for (idx, &op_id) in blk.ops.iter().enumerate() {
+                initial_pos.insert(op_id, idx);
+                member_ops.insert(op_id, ());
+            }
+        }
+        Self {
+            block,
+            initial_pos,
+            member_ops,
+            insert_before: SecondaryMap::new(),
+            insert_after: SecondaryMap::new(),
+            removed: SecondaryMap::new(),
+            inserted_count: 0,
+            removed_count: 0,
+            dirty: false,
+        }
+    }
+
+    /// Returns the target [`BlockId`] managed by this rewriter.
+    pub fn block(&self) -> BlockId {
+        self.block
+    }
+
+    /// Returns the initial 0-based index of `op_id` in `block` at rewriter creation time, if any.
+    #[inline]
+    pub fn initial_position(&self, op_id: OpId) -> Option<usize> {
+        self.initial_pos.get(op_id).copied()
+    }
+
+    /// Returns `true` if `op_id` was present in `block` when this rewriter was created.
+    #[inline]
+    pub fn contains_initial(&self, op_id: OpId) -> bool {
+        self.initial_pos.contains_key(op_id)
+    }
+
+    /// Returns `true` if `op_id` is currently a live member of `block` (either initially present
+    /// or scheduled for insertion, and not marked removed).
+    #[inline]
+    pub fn contains_op(&self, op_id: OpId) -> bool {
+        self.member_ops.contains_key(op_id)
+    }
+
+    /// Schedules an already-created unlinked `new_op` to be inserted immediately before `anchor`
+    /// in insertion order when [`apply`](Self::apply) runs.
+    ///
+    /// `anchor` must belong to this block (either an initial op, even if marked removed, or an
+    /// op previously scheduled for insertion via this rewriter).
+    pub fn insert_before(&mut self, anchor: OpId, new_op: OpId) {
+        debug_assert!(
+            self.contains_initial(anchor) || self.contains_op(anchor),
+            "BlockRewriter::insert_before anchor must belong to this block"
+        );
+        if let Some(list) = self.insert_before.get_mut(anchor) {
+            list.push(new_op);
+        } else {
+            let mut list = SmallVec::new();
+            list.push(new_op);
+            self.insert_before.insert(anchor, list);
+        }
+        self.member_ops.insert(new_op, ());
+        self.inserted_count += 1;
+        self.dirty = true;
+    }
+
+    /// Schedules an already-created unlinked `new_op` to be inserted immediately after `anchor`
+    /// in insertion order when [`apply`](Self::apply) runs.
+    ///
+    /// `anchor` must belong to this block (either an initial op, even if marked removed, or an
+    /// op previously scheduled for insertion via this rewriter).
+    pub fn insert_after(&mut self, anchor: OpId, new_op: OpId) {
+        debug_assert!(
+            self.contains_initial(anchor) || self.contains_op(anchor),
+            "BlockRewriter::insert_after anchor must belong to this block"
+        );
+        if let Some(list) = self.insert_after.get_mut(anchor) {
+            list.push(new_op);
+        } else {
+            let mut list = SmallVec::new();
+            list.push(new_op);
+            self.insert_after.insert(anchor, list);
+        }
+        self.member_ops.insert(new_op, ());
+        self.inserted_count += 1;
+        self.dirty = true;
+    }
+
+    /// Creates a new unlinked operation in `module` and schedules it for insertion immediately
+    /// before `anchor` when [`apply`](Self::apply) runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_and_insert_before(
+        &mut self,
+        module: &mut Module,
+        anchor: OpId,
+        name: OpName,
+        operands: SmallVec<[ValueId; 4]>,
+        result_types: Vec<(Option<String>, Type)>,
+        attributes: IndexMap<String, Attribute>,
+        regions: Vec<RegionId>,
+        custom_syntax: bool,
+        location: Location,
+    ) -> OpId {
+        let op_id = module.create_operation_unlinked(
+            name,
+            operands,
+            result_types,
+            attributes,
+            regions,
+            custom_syntax,
+            location,
+        );
+        self.insert_before(anchor, op_id);
+        op_id
+    }
+
+    /// Creates a new unlinked operation in `module` and schedules it for insertion immediately
+    /// after `anchor` when [`apply`](Self::apply) runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_and_insert_after(
+        &mut self,
+        module: &mut Module,
+        anchor: OpId,
+        name: OpName,
+        operands: SmallVec<[ValueId; 4]>,
+        result_types: Vec<(Option<String>, Type)>,
+        attributes: IndexMap<String, Attribute>,
+        regions: Vec<RegionId>,
+        custom_syntax: bool,
+        location: Location,
+    ) -> OpId {
+        let op_id = module.create_operation_unlinked(
+            name,
+            operands,
+            result_types,
+            attributes,
+            regions,
+            custom_syntax,
+            location,
+        );
+        self.insert_after(anchor, op_id);
+        op_id
+    }
+
+    /// Marks `op_id` for removal from `block` (and from `module` arenas on [`apply`](Self::apply)).
+    pub fn mark_removed(&mut self, op_id: OpId) {
+        if self.removed.insert(op_id, ()).is_none() {
+            self.removed_count += 1;
+        }
+        self.member_ops.remove(op_id);
+        self.dirty = true;
+    }
+
+    /// Immediately removes `op_id` from `module` arenas and incremental use-def indices while
+    /// deferring its unlinking from `block.ops` until [`apply`](Self::apply).
+    pub fn erase_op(&mut self, module: &mut Module, op_id: OpId) {
+        self.mark_removed(op_id);
+        module.remove_op_unlinked(op_id);
+    }
+
+    /// Rebuilds `block.ops` in a single $O(N)$ pass, refreshes block position indices, and
+    /// deletes any remaining marked-removed operations from `module` arenas.
+    pub fn apply(self, module: &mut Module) {
+        if !self.dirty {
+            return;
+        }
+        let Some(blk) = module.blocks.get(self.block) else {
+            return;
+        };
+        let cap = blk
+            .ops
+            .len()
+            .saturating_add(self.inserted_count)
+            .saturating_sub(self.removed_count);
+        let mut new_ops = Vec::with_capacity(cap);
+        let mut stack: Vec<(OpId, u8)> = Vec::with_capacity(blk.ops.len());
+        for &op_id in blk.ops.iter().rev() {
+            stack.push((op_id, 0));
+        }
+        while let Some((op_id, phase)) = stack.pop() {
+            match phase {
+                0 => {
+                    stack.push((op_id, 1));
+                    if let Some(before) = self.insert_before.get(op_id) {
+                        for &ins in before.iter().rev() {
+                            stack.push((ins, 0));
+                        }
+                    }
+                }
+                1 => {
+                    if !self.removed.contains_key(op_id) {
+                        new_ops.push(op_id);
+                    }
+                    if let Some(after) = self.insert_after.get(op_id) {
+                        for &ins in after.iter().rev() {
+                            stack.push((ins, 0));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        module.set_block_ops(self.block, new_ops);
+        for (op_id, ()) in self.removed {
+            if module.ops.contains_key(op_id) {
+                module.remove_op_unlinked(op_id);
+            }
+        }
     }
 }
 
@@ -5835,5 +6201,156 @@ module @block_pos_test {
         assert_eq!(idx.barriers_between(2, 4), 0);
         assert_eq!(idx.barriers_between(3, 3), 0);
         assert_eq!(idx.barriers_between(0, 99), 1);
+    }
+
+    #[test]
+    fn test_block_rewriter_batch_insert_before_after_and_erase() {
+        let ir = r#"
+module @rewriter_test {
+  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %a = stablehlo.tanh %x : tensor<4xf32>
+    %dead = stablehlo.abs %x : tensor<4xf32>
+    %b = stablehlo.negate %a : tensor<4xf32>
+    func.return %b : tensor<4xf32>
+  }
+}
+"#;
+        let mut m = parse_mlir(ir).expect("parse rewriter test IR");
+        let fn_id = m.functions()[0];
+        let blk = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let ops = m.block_ops(blk);
+        let (op_a, op_dead, op_b, op_ret) = (ops[0], ops[1], ops[2], ops[3]);
+        let val_x = m.blocks[blk].arguments[0];
+        let val_a = m.ops[op_a].results[0];
+        let ty = m.values[val_x].ty.clone();
+
+        // No-op apply leaves block unchanged.
+        let noop = BlockRewriter::new(&m, blk);
+        assert_eq!(noop.block(), blk);
+        assert_eq!(noop.initial_position(op_a), Some(0));
+        assert_eq!(noop.initial_position(op_b), Some(2));
+        noop.apply(&mut m);
+        assert_eq!(m.block_ops(blk), ops);
+
+        // Batch before/after insertions + immediate erase.
+        let mut rw = BlockRewriter::new(&m, blk);
+        let pre1 = rw.create_and_insert_before(
+            &mut m,
+            op_a,
+            OpName::new("stablehlo", "floor"),
+            SmallVec::from_slice(&[val_x]),
+            vec![(Some("pre1".to_string()), ty.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let pre1_val = m.ops[pre1].results[0];
+        let pre2 = rw.create_and_insert_before(
+            &mut m,
+            op_a,
+            OpName::new("stablehlo", "ceil"),
+            SmallVec::from_slice(&[pre1_val]),
+            vec![(Some("pre2".to_string()), ty.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let pre2_val = m.ops[pre2].results[0];
+        m.set_operand(op_a, 0, pre2_val);
+
+        let post = rw.create_and_insert_after(
+            &mut m,
+            op_a,
+            OpName::new("stablehlo", "abs"),
+            SmallVec::from_slice(&[val_a]),
+            vec![(Some("post".to_string()), ty)],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let post_val = m.ops[post].results[0];
+        assert!(rw.contains_op(post));
+        assert!(!rw.contains_initial(post));
+
+        let replaced = m.replace_all_uses_if(val_a, post_val, |u| {
+            rw.initial_position(u).is_some_and(|p| p > 0)
+        });
+        assert_eq!(replaced, 1);
+
+        rw.erase_op(&mut m, op_dead);
+        assert!(!rw.contains_op(op_dead));
+        assert!(!m.ops.contains_key(op_dead));
+
+        rw.apply(&mut m);
+
+        assert_eq!(m.block_ops(blk), vec![pre1, pre2, op_a, post, op_b, op_ret]);
+        assert_eq!(m.ops[op_b].operands[0], post_val);
+        assert_eq!(m.parent_block(pre1), Some(blk));
+        assert_eq!(m.parent_block(post), Some(blk));
+        assert_eq!(m.parent_block(op_dead), None);
+        m.verify().expect("rewritten module must verify");
+    }
+
+    #[test]
+    fn test_block_rewriter_nested_anchor_on_inserted_op() {
+        let src = concat!(
+            "module @nested_rw {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %a = stablehlo.tanh %x : tensor<4xf32>\n",
+            "    func.return %a : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut m = parse_mlir(src).expect("parse");
+        let fn_id = m.functions()[0];
+        let blk = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let op_a = m.blocks[blk].ops[0];
+        let op_ret = m.blocks[blk].ops[1];
+        let arg_x = m.blocks[blk].arguments[0];
+        let ty = m.values[arg_x].ty.clone();
+
+        let mut rw = BlockRewriter::new(&m, blk);
+        let mid1 = rw.create_and_insert_after(
+            &mut m,
+            op_a,
+            OpName::new("stablehlo", "abs"),
+            SmallVec::from_slice(&[arg_x]),
+            vec![(Some("mid1".to_string()), ty.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let mid_pre = rw.create_and_insert_before(
+            &mut m,
+            mid1,
+            OpName::new("stablehlo", "negate"),
+            SmallVec::from_slice(&[arg_x]),
+            vec![(Some("mid_pre".to_string()), ty.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        let mid_post = rw.create_and_insert_after(
+            &mut m,
+            mid1,
+            OpName::new("stablehlo", "sqrt"),
+            SmallVec::from_slice(&[arg_x]),
+            vec![(Some("mid_post".to_string()), ty)],
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+        rw.apply(&mut m);
+        assert_eq!(
+            m.block_ops(blk),
+            vec![op_a, mid_pre, mid1, mid_post, op_ret]
+        );
+        m.verify().expect("nested rewrite module must verify");
     }
 }

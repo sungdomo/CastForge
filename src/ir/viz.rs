@@ -4,8 +4,11 @@
 use crate::codegen::{MemoryPlan, build_memory_plan};
 use crate::ir::{Attribute, BlockId, Module, OpId, ValueDef, ValueId, print_mlir};
 use serde::Serialize;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VizFormat {
@@ -53,11 +56,21 @@ pub struct GraphEdgeJson {
     pub tensor_type: String,
 }
 
+/// Immutable snapshot payload shared across unchanged timeline frames.
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineSnapshot {
+    pub mlir_text: String,
+    pub graph: GraphJson,
+    pub memory_plan: MemoryPlan,
+}
+
 /// Frame passed to the interactive HTML Pass Timeline Debugger.
 #[derive(Debug, Clone, Serialize)]
 pub struct TimelineFrame {
     pub step_index: usize,
     pub pass_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     pub changed: bool,
     pub ops_removed: usize,
     pub ops_modified: usize,
@@ -65,6 +78,21 @@ pub struct TimelineFrame {
     pub mlir_text: String,
     pub graph: GraphJson,
     pub memory_plan: MemoryPlan,
+}
+
+/// Frame backed by a shared [`Arc<TimelineSnapshot>`] for O(1) snapshot reuse across
+/// unchanged pass steps in the interactive HTML Pass Timeline Debugger.
+#[derive(Debug, Clone, Serialize)]
+pub struct SharedTimelineFrame {
+    pub step_index: usize,
+    pub pass_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    pub changed: bool,
+    pub ops_removed: usize,
+    pub ops_modified: usize,
+    pub ops_created: usize,
+    pub snapshot: Arc<TimelineSnapshot>,
 }
 
 /// Render a single `Module` into Mermaid, Graphviz DOT, JSON, or standalone HTML.
@@ -77,6 +105,7 @@ pub fn render_module(module: &Module, format: VizFormat) -> String {
             let frame = TimelineFrame {
                 step_index: 0,
                 pass_name: "Module Snapshot".to_string(),
+                preset: None,
                 changed: false,
                 ops_removed: 0,
                 ops_modified: 0,
@@ -135,6 +164,51 @@ fn classify_op_category(op_name: &str) -> &'static str {
         "return"
     } else {
         "compute"
+    }
+}
+
+const MAX_GRAPH_DENSE_LITERAL_CHARS: usize = 96;
+
+fn format_graph_attribute(attr: &Attribute) -> String {
+    match attr {
+        Attribute::DenseElements { ty, raw_literal } => {
+            if let Some((cutoff, _)) = raw_literal
+                .char_indices()
+                .nth(MAX_GRAPH_DENSE_LITERAL_CHARS)
+                && raw_literal.len() > cutoff.saturating_add(32)
+            {
+                let prefix = raw_literal[..cutoff].trim_end();
+                format!(
+                    "dense<{prefix}... ({} bytes total)> : {ty}",
+                    raw_literal.len()
+                )
+            } else {
+                format!("dense<{raw_literal}> : {ty}")
+            }
+        }
+        Attribute::Dictionary(map) => {
+            let mut out = String::from("{");
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{k} = {}", format_graph_attribute(v));
+            }
+            out.push('}');
+            out
+        }
+        Attribute::Array(items) => {
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format_graph_attribute(item));
+            }
+            out.push(']');
+            out
+        }
+        other => other.to_string(),
     }
 }
 
@@ -209,7 +283,7 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
             let display_label = format_op_display_label(module, op_id);
             let mut attrs = HashMap::new();
             for (k, v) in &op.attributes {
-                attrs.insert(k.clone(), v.to_string());
+                attrs.insert(k.clone(), format_graph_attribute(v));
             }
             nodes.push(GraphNodeJson {
                 id: nid.clone(),
@@ -858,6 +932,173 @@ pub fn diff_mlir_strings(before_txt: &str, after_txt: &str) -> String {
     out
 }
 
+const TIMELINE_DIFF_CONTEXT: usize = 3;
+
+/// Computes a bounded-context unified hunk diff between two MLIR text strings, emitting
+/// standard `@@ -old_start,old_count +new_start,new_count @@` hunk headers with at most
+/// `context` unchanged lines around each change plus the summary line.
+pub fn diff_mlir_hunks(before_txt: &str, after_txt: &str, context: usize) -> String {
+    let a: Vec<&str> = before_txt.lines().collect();
+    let b: Vec<&str> = after_txt.lines().collect();
+
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    let max_suffix = (a.len() - prefix).min(b.len() - prefix);
+    while suffix < max_suffix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
+
+    let mut out = String::new();
+    let _ = writeln!(out, "--- a/module.mlir");
+    let _ = writeln!(out, "+++ b/module.mlir");
+
+    if a_mid.is_empty() && b_mid.is_empty() {
+        let _ = writeln!(out, "// Summary: -0 removed / +0 added lines");
+        return out;
+    }
+
+    let lead_ctx = prefix.min(context);
+    let trail_ctx = suffix.min(context);
+    let mut window_ops: Vec<DiffOp<'_>> =
+        Vec::with_capacity(lead_ctx + trail_ctx + a_mid.len() + b_mid.len());
+
+    for &line in &a[prefix - lead_ctx..prefix] {
+        window_ops.push(DiffOp::Equal(line));
+    }
+
+    if a_mid.is_empty() {
+        for &line in b_mid {
+            window_ops.push(DiffOp::Insert(line));
+        }
+    } else if b_mid.is_empty() {
+        for &line in a_mid {
+            window_ops.push(DiffOp::Delete(line));
+        }
+    } else if let Some(ops) = bounded_myers_diff(a_mid, b_mid, MAX_DIFF_EDIT_DISTANCE) {
+        window_ops.extend(ops);
+    } else {
+        for &line in a_mid {
+            window_ops.push(DiffOp::Delete(line));
+        }
+        for &line in b_mid {
+            window_ops.push(DiffOp::Insert(line));
+        }
+    }
+
+    let suffix_start = a.len() - suffix;
+    for &line in &a[suffix_start..suffix_start + trail_ctx] {
+        window_ops.push(DiffOp::Equal(line));
+    }
+
+    let mut coords: Vec<(usize, usize)> = Vec::with_capacity(window_ops.len());
+    let mut old_line = prefix - lead_ctx + 1;
+    let mut new_line = prefix - lead_ctx + 1;
+    let mut removed = 0usize;
+    let mut added = 0usize;
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+
+    for (idx, op) in window_ops.iter().enumerate() {
+        coords.push((old_line, new_line));
+        match op {
+            DiffOp::Equal(_) => {
+                old_line += 1;
+                new_line += 1;
+            }
+            DiffOp::Delete(_) => {
+                old_line += 1;
+                removed += 1;
+                let lo = idx.saturating_sub(context);
+                let hi = (idx + context + 1).min(window_ops.len());
+                if let Some(last) = hunks.last_mut()
+                    && lo <= last.1
+                {
+                    last.1 = last.1.max(hi);
+                } else {
+                    hunks.push((lo, hi));
+                }
+            }
+            DiffOp::Insert(_) => {
+                new_line += 1;
+                added += 1;
+                let lo = idx.saturating_sub(context);
+                let hi = (idx + context + 1).min(window_ops.len());
+                if let Some(last) = hunks.last_mut()
+                    && lo <= last.1
+                {
+                    last.1 = last.1.max(hi);
+                } else {
+                    hunks.push((lo, hi));
+                }
+            }
+        }
+    }
+
+    for (lo, hi) in hunks {
+        let mut old_count = 0usize;
+        let mut new_count = 0usize;
+        for op in &window_ops[lo..hi] {
+            match op {
+                DiffOp::Equal(_) => {
+                    old_count += 1;
+                    new_count += 1;
+                }
+                DiffOp::Delete(_) => old_count += 1,
+                DiffOp::Insert(_) => new_count += 1,
+            }
+        }
+        let (hunk_old, hunk_new) = coords[lo];
+        let old_hdr = if old_count == 0 {
+            hunk_old.saturating_sub(1)
+        } else {
+            hunk_old
+        };
+        let new_hdr = if new_count == 0 {
+            hunk_new.saturating_sub(1)
+        } else {
+            hunk_new
+        };
+        fn find_enclosing_fn<'a>(lines: &[&'a str], one_based_start: usize) -> Option<&'a str> {
+            let end = one_based_start.min(lines.len());
+            lines[..end].iter().rev().find_map(|line| {
+                let trimmed = line.trim();
+                trimmed.contains("func.func @").then_some(trimmed)
+            })
+        }
+        let fn_ctx = find_enclosing_fn(&b, hunk_new).or_else(|| find_enclosing_fn(&a, hunk_old));
+        if let Some(ctx) = fn_ctx {
+            let _ = writeln!(
+                out,
+                "@@ -{old_hdr},{old_count} +{new_hdr},{new_count} @@ {ctx}"
+            );
+        } else {
+            let _ = writeln!(out, "@@ -{old_hdr},{old_count} +{new_hdr},{new_count} @@");
+        }
+        for op in &window_ops[lo..hi] {
+            match op {
+                DiffOp::Equal(line) => {
+                    let _ = writeln!(out, "  {line}");
+                }
+                DiffOp::Delete(line) => {
+                    let _ = writeln!(out, "- {line}");
+                }
+                DiffOp::Insert(line) => {
+                    let _ = writeln!(out, "+ {line}");
+                }
+            }
+        }
+    }
+
+    let _ = writeln!(out, "// Summary: -{removed} removed / +{added} added lines");
+    out
+}
+
 /// Pipeable IR Snapshot Translator (`Ir(Module) -> Ir(Module)`).
 ///
 /// Captures the current MLIR text into the root `builtin.module` attribute
@@ -965,10 +1206,66 @@ fn escape_json_for_html_script(json: &str) -> String {
     escaped
 }
 
+struct TimelineFrameView<'a> {
+    step_index: usize,
+    pass_name: &'a str,
+    preset: Option<&'a str>,
+    changed: bool,
+    ops_removed: usize,
+    ops_modified: usize,
+    ops_created: usize,
+    mlir_text: &'a str,
+    graph: &'a GraphJson,
+    memory_plan: &'a MemoryPlan,
+    snapshot_ptr: Option<usize>,
+}
+
 /// Renders a self-contained, zero-dependency interactive HTML Pass Debugger
 /// allowing users to scrub through each pass step, inspect the DAG, and diff MLIR code.
 pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
-    #[derive(PartialEq, Eq, Serialize)]
+    let views: Vec<TimelineFrameView<'_>> = frames
+        .iter()
+        .map(|f| TimelineFrameView {
+            step_index: f.step_index,
+            pass_name: &f.pass_name,
+            preset: f.preset.as_deref(),
+            changed: f.changed,
+            ops_removed: f.ops_removed,
+            ops_modified: f.ops_modified,
+            ops_created: f.ops_created,
+            mlir_text: &f.mlir_text,
+            graph: &f.graph,
+            memory_plan: &f.memory_plan,
+            snapshot_ptr: None,
+        })
+        .collect();
+    render_timeline_html_views(&views)
+}
+
+/// Renders the interactive HTML Pass Debugger from frames sharing [`Arc<TimelineSnapshot>`]
+/// payloads, fast-pathing identical snapshot pointers in O(1) without deep copies or hashing.
+pub fn render_shared_timeline_html(frames: &[SharedTimelineFrame]) -> String {
+    let views: Vec<TimelineFrameView<'_>> = frames
+        .iter()
+        .map(|f| TimelineFrameView {
+            step_index: f.step_index,
+            pass_name: &f.pass_name,
+            preset: f.preset.as_deref(),
+            changed: f.changed,
+            ops_removed: f.ops_removed,
+            ops_modified: f.ops_modified,
+            ops_created: f.ops_created,
+            mlir_text: &f.snapshot.mlir_text,
+            graph: &f.snapshot.graph,
+            memory_plan: &f.snapshot.memory_plan,
+            snapshot_ptr: Some(Arc::as_ptr(&f.snapshot) as usize),
+        })
+        .collect();
+    render_timeline_html_views(&views)
+}
+
+fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
+    #[derive(PartialEq, Eq, Hash, Serialize)]
     struct HtmlMemoryPlanSummary {
         total_constant_bytes: usize,
         total_activation_bytes: usize,
@@ -989,6 +1286,8 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     struct HtmlTimelineFrame<'a> {
         step_index: usize,
         pass_name: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preset: Option<&'a str>,
         changed: bool,
         ops_removed: usize,
         ops_modified: usize,
@@ -1003,40 +1302,104 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
         frames: Vec<HtmlTimelineFrame<'a>>,
     }
 
+    fn hash_snapshot_key(
+        mlir_text: &str,
+        graph: &GraphJson,
+        memory_plan: &HtmlMemoryPlanSummary,
+    ) -> u64 {
+        let mut h = DefaultHasher::new();
+        mlir_text.hash(&mut h);
+        memory_plan.hash(&mut h);
+        graph.module_name.hash(&mut h);
+        graph.nodes.len().hash(&mut h);
+        for node in &graph.nodes {
+            node.id.hash(&mut h);
+            node.label.hash(&mut h);
+            node.op_name.hash(&mut h);
+            node.category.hash(&mut h);
+            node.result_type.hash(&mut h);
+            node.result_names.hash(&mut h);
+            node.result_types.hash(&mut h);
+            node.target_name.hash(&mut h);
+            node.function_name.hash(&mut h);
+            node.attributes.len().hash(&mut h);
+            let mut attr_acc = 0u64;
+            for (k, v) in &node.attributes {
+                let mut eh = DefaultHasher::new();
+                k.hash(&mut eh);
+                v.hash(&mut eh);
+                attr_acc = attr_acc.wrapping_add(eh.finish());
+            }
+            attr_acc.hash(&mut h);
+        }
+        graph.edges.len().hash(&mut h);
+        for edge in &graph.edges {
+            edge.from.hash(&mut h);
+            edge.to.hash(&mut h);
+            edge.ssa_name.hash(&mut h);
+            edge.tensor_type.hash(&mut h);
+        }
+        h.finish()
+    }
+
     let mut snapshots: Vec<HtmlSnapshot<'_>> = Vec::new();
+    let mut ptr_to_snapshot: HashMap<usize, usize> = HashMap::new();
+    let mut hash_buckets: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut html_frames: Vec<HtmlTimelineFrame<'_>> = Vec::with_capacity(frames.len());
 
     for (idx, frame) in frames.iter().enumerate() {
-        let memory_plan = HtmlMemoryPlanSummary {
-            total_constant_bytes: frame.memory_plan.total_constant_bytes,
-            total_activation_bytes: frame.memory_plan.total_activation_bytes,
-            naive_activation_bytes: frame.memory_plan.naive_activation_bytes,
-            reusable_slot_count: frame.memory_plan.reusable_slot_count,
-            arena_workspace_bytes: frame.memory_plan.arena_workspace_bytes,
-            inplace_reuse_count: frame.memory_plan.inplace_reuse_count,
-        };
-        let snapshot_index = if let Some(existing) = snapshots.iter().rposition(|snap| {
-            snap.mlir_text == frame.mlir_text
-                && snap.graph == &frame.graph
-                && snap.memory_plan == memory_plan
-        }) {
+        let snapshot_index = if let Some(ptr) = frame.snapshot_ptr
+            && let Some(&existing) = ptr_to_snapshot.get(&ptr)
+        {
             existing
         } else {
-            let new_idx = snapshots.len();
-            snapshots.push(HtmlSnapshot {
-                mlir_text: &frame.mlir_text,
-                graph: &frame.graph,
-                memory_plan,
+            let memory_plan = HtmlMemoryPlanSummary {
+                total_constant_bytes: frame.memory_plan.total_constant_bytes,
+                total_activation_bytes: frame.memory_plan.total_activation_bytes,
+                naive_activation_bytes: frame.memory_plan.naive_activation_bytes,
+                reusable_slot_count: frame.memory_plan.reusable_slot_count,
+                arena_workspace_bytes: frame.memory_plan.arena_workspace_bytes,
+                inplace_reuse_count: frame.memory_plan.inplace_reuse_count,
+            };
+            let key_hash = hash_snapshot_key(frame.mlir_text, frame.graph, &memory_plan);
+            let existing = hash_buckets.get(&key_hash).and_then(|candidates| {
+                candidates.iter().copied().find(|&cand_idx| {
+                    let snap = &snapshots[cand_idx];
+                    snap.mlir_text == frame.mlir_text
+                        && snap.graph == frame.graph
+                        && snap.memory_plan == memory_plan
+                })
             });
-            new_idx
+            let resolved = if let Some(found) = existing {
+                found
+            } else {
+                let new_idx = snapshots.len();
+                snapshots.push(HtmlSnapshot {
+                    mlir_text: frame.mlir_text,
+                    graph: frame.graph,
+                    memory_plan,
+                });
+                hash_buckets.entry(key_hash).or_default().push(new_idx);
+                new_idx
+            };
+            if let Some(ptr) = frame.snapshot_ptr {
+                ptr_to_snapshot.insert(ptr, resolved);
+            }
+            resolved
         };
 
-        let mlir_diff = (idx > 0 && frame.changed)
-            .then(|| diff_mlir_strings(&frames[idx - 1].mlir_text, &frame.mlir_text));
+        let mlir_diff = (idx > 0 && frame.changed).then(|| {
+            diff_mlir_hunks(
+                frames[idx - 1].mlir_text,
+                frame.mlir_text,
+                TIMELINE_DIFF_CONTEXT,
+            )
+        });
 
         html_frames.push(HtmlTimelineFrame {
             step_index: frame.step_index,
-            pass_name: &frame.pass_name,
+            pass_name: frame.pass_name,
+            preset: frame.preset,
             changed: frame.changed,
             ops_removed: frame.ops_removed,
             ops_modified: frame.ops_modified,
@@ -1123,6 +1486,8 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   input:focus-visible,
   .step-item:focus-visible,
   .node-card:focus-visible,
+  .arg-chip:focus-visible,
+  .pane-splitter:focus-visible,
   #mlirCode:focus-visible {{
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -1143,19 +1508,67 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     background: rgba(56, 189, 248, 0.18);
     color: var(--text);
   }}
+  .mini-btn.copied {{
+    border-color: #4ade80;
+    background: rgba(74, 222, 128, 0.16);
+    color: #bbf7d0;
+  }}
+  body.resizing-pane {{
+    cursor: col-resize;
+    user-select: none;
+  }}
   .workspace {{
     flex: 1;
     display: grid;
     grid-template-columns:
       clamp(180px, 18vw, 250px)
-      minmax(420px, 1fr)
-      clamp(280px, 27vw, 420px);
+      minmax(0, 1fr);
     min-height: 0;
   }}
   .workspace.single-frame {{
+    grid-template-columns: minmax(0, 1fr);
+  }}
+  .workspace-main {{
+    display: grid;
     grid-template-columns:
       minmax(420px, 1fr)
-      clamp(280px, 30vw, 440px);
+      6px
+      var(--code-pane-width, clamp(280px, 27vw, 420px));
+    min-height: 0;
+    min-width: 0;
+  }}
+  .workspace.single-frame .workspace-main {{
+    grid-template-columns:
+      minmax(420px, 1fr)
+      6px
+      var(--code-pane-width, clamp(280px, 30vw, 440px));
+  }}
+  .pane-splitter {{
+    width: 6px;
+    cursor: col-resize;
+    background: #0b1120;
+    border-left: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    touch-action: none;
+    transition: background 0.15s;
+  }}
+  .pane-splitter-grip {{
+    width: 2px;
+    height: 32px;
+    border-radius: 999px;
+    background: #475569;
+    transition: background 0.15s;
+  }}
+  .pane-splitter:hover,
+  .pane-splitter.dragging {{
+    background: rgba(56, 189, 248, 0.16);
+  }}
+  .pane-splitter:hover .pane-splitter-grip,
+  .pane-splitter.dragging .pane-splitter-grip {{
+    background: var(--accent);
   }}
   .single-frame .sidebar {{
     display: none;
@@ -1219,6 +1632,9 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     border: 1px dashed var(--border);
     border-radius: 8px;
   }}
+  .sidebar-reset-btn {{
+    margin-top: 8px;
+  }}
   .step-item {{
     display: block;
     width: 100%;
@@ -1260,16 +1676,29 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     color: #cbd5e1;
     border: 1px solid var(--border);
   }}
+  .badge.pinned {{
+    margin-left: auto;
+    color: var(--muted);
+    background: transparent;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+  }}
+  .badge.preset {{
+    color: #cbd5e1;
+    border: 1px solid var(--border);
+    font-weight: 600;
+  }}
   .canvas-pane {{
     position: relative;
     overflow: auto;
     background: radial-gradient(#1e293b 1px, transparent 1px);
     background-size: 20px 20px;
-    padding: 18px 24px 28px;
+    padding: 16px 20px 28px;
     min-width: 0;
   }}
   .graph-toolbar {{
-    width: min(560px, 100%);
+    width: min(980px, 100%);
     margin: 0 auto 14px;
     display: flex;
     flex-direction: column;
@@ -1364,7 +1793,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     display: inline-block;
   }}
   .fn-section {{
-    width: min(560px, 100%);
+    width: min(1080px, 100%);
     border: 1px solid var(--border);
     border-radius: 10px;
     background: rgba(15, 23, 42, 0.72);
@@ -1393,8 +1822,97 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   .fn-body {{
     display: flex;
     flex-direction: column;
-    align-items: center;
+    align-items: stretch;
+    gap: 12px;
     padding: 14px 16px;
+  }}
+  .inputs-strip {{
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(9, 16, 29, 0.85);
+  }}
+  .inputs-strip-header {{
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }}
+  .inputs-chip-list {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }}
+  .arg-chip {{
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 100%;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(56, 189, 248, 0.6);
+    background: rgba(12, 42, 64, 0.82);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.3;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+    transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+  }}
+  .arg-chip:hover {{
+    border-color: #7dd3fc;
+    background: rgba(14, 65, 98, 0.9);
+  }}
+  .arg-chip.selected {{
+    border-color: #7dd3fc;
+    box-shadow: 0 0 0 2px var(--accent), 0 4px 12px rgba(56, 189, 248, 0.28);
+  }}
+  .arg-chip.is-producer {{
+    outline: 2px dashed #f59e0b;
+    outline-offset: 2px;
+  }}
+  .arg-chip.is-consumer {{
+    outline: 2px dashed #10b981;
+    outline-offset: 2px;
+  }}
+  .arg-chip.is-producer:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #f59e0b, 0 4px 12px rgba(0,0,0,0.25);
+  }}
+  .arg-chip.is-consumer:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);
+  }}
+  .arg-chip-ssa {{
+    font-weight: 700;
+    color: #7dd3fc;
+  }}
+  .arg-chip-ty {{
+    font-size: 11px;
+    color: #cbd5e1;
+  }}
+  .rank-rows {{
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 100%;
+  }}
+  .rank-row {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: stretch;
+    gap: 10px;
+    width: 100%;
   }}
   .empty-state {{
     margin: 24px auto;
@@ -1449,6 +1967,12 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     font-weight: inherit;
     color: inherit;
   }}
+  .pane-header-actions {{
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }}
   .diff-summary-bar {{
     padding: 6px 14px;
     background: rgba(15, 23, 42, 0.92);
@@ -1488,6 +2012,21 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     font-size: 12px;
     line-height: 1.55;
   }}
+  pre.wrap-lines {{
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    overflow-x: hidden;
+  }}
+  pre.wrap-lines .code-line,
+  pre.wrap-lines .diff-add,
+  pre.wrap-lines .diff-del,
+  pre.wrap-lines .diff-ctx,
+  pre.wrap-lines .diff-meta {{
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }}
   .code-line {{
     display: block;
     padding: 0 4px;
@@ -1508,6 +2047,15 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     background: rgba(248, 113, 113, 0.08);
   }}
   .diff-meta {{ color: var(--accent); display: block; padding: 0 4px; }}
+  .diff-hunk {{
+    color: var(--accent);
+    display: block;
+    margin-top: 6px;
+    padding: 2px 6px;
+    background: rgba(56, 189, 248, 0.1);
+    border-left: 2px solid var(--accent);
+    font-weight: 600;
+  }}
   .diff-ctx {{
     color: var(--text);
     display: block;
@@ -1538,6 +2086,41 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     background: rgba(56, 189, 248, 0.22);
     border-left-color: var(--accent);
     box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
+  }}
+  .mlir-linkable {{
+    cursor: pointer;
+    position: relative;
+    transition: background 0.12s;
+  }}
+  .mlir-linkable:hover {{
+    background: rgba(56, 189, 248, 0.14);
+  }}
+  .mlir-linkable:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }}
+  .mlir-linkable:hover,
+  .mlir-linkable:focus-visible,
+  .mlir-linkable.mlir-line-match {{
+    padding-right: 84px;
+  }}
+  .mlir-linkable:hover::after,
+  .mlir-linkable:focus-visible::after,
+  .mlir-linkable.mlir-line-match::after {{
+    content: 'Jump to node';
+    position: absolute;
+    right: 6px;
+    top: 1px;
+    padding: 0 6px;
+    border-radius: 4px;
+    background: rgba(8, 47, 73, 0.92);
+    border: 1px solid rgba(56, 189, 248, 0.55);
+    color: #7dd3fc;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.5;
+    pointer-events: none;
   }}
   .arena-panel {{
     padding: 10px 14px;
@@ -1651,13 +2234,17 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   }}
   .node-card {{
     position: relative;
-    display: block;
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 190px;
+    max-width: 340px;
+    min-width: 0;
+    width: 100%;
     color: inherit;
     font: inherit;
-    width: min(330px, 100%);
     border-radius: 8px;
     padding: 0;
-    margin: 6px 0;
+    margin: 0;
     border: 1.5px solid var(--border);
     background: #1e293b;
     cursor: pointer;
@@ -1678,6 +2265,16 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
   .node-card.is-consumer {{
     outline: 2px dashed #10b981;
     outline-offset: 3px;
+  }}
+  .node-card.is-producer:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #f59e0b, 0 4px 12px rgba(0,0,0,0.25);
+  }}
+  .node-card.is-consumer:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);
   }}
   .rel-tag {{
     padding: 1px 6px;
@@ -1737,8 +2334,15 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     word-break: break-all;
   }}
   .node-body {{
-    display: block;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    flex: 1;
+    gap: 6px;
     padding: 8px 12px 10px;
+  }}
+  .node-main {{
+    display: block;
   }}
   .node-op-row {{
     display: flex;
@@ -1747,7 +2351,13 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     gap: 6px;
     flex-wrap: wrap;
   }}
-  .node-op {{ display: inline-block; font-family: monospace; font-weight: 700; font-size: 13px; }}
+  .node-op {{
+    display: inline-block;
+    font-family: monospace;
+    font-weight: 700;
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+  }}
   .node-target {{
     display: inline-block;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -1768,20 +2378,38 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     margin-top: 4px;
     word-break: break-all;
   }}
-  .edge-arrow {{
-    color: #94a3b8;
-    font-size: 11px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    margin: 2px 0;
-    text-align: center;
-    word-break: break-word;
+  .node-inputs {{
+    display: flex;
+    justify-content: center;
+    padding-top: 6px;
+    border-top: 1px solid rgba(148, 163, 184, 0.2);
+  }}
+  .node-input-pill {{
+    display: inline-block;
     max-width: 100%;
+    padding: 2px 8px;
+    border-radius: 5px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(15, 23, 42, 0.78);
+    color: #cbd5e1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }}
+  @media (max-width: 640px) {{
+    .rank-row .node-card {{
+      flex: 1 1 100%;
+      max-width: 100%;
+    }}
   }}
   @media (max-width: 1024px) {{
     body {{
-      height: 100vh;
-      height: 100dvh;
-      overflow: hidden;
+      height: auto;
+      min-height: 100vh;
+      min-height: 100dvh;
+      overflow-y: auto;
+      overflow-x: hidden;
     }}
     header {{
       flex-shrink: 0;
@@ -1791,9 +2419,16 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     .workspace.single-frame {{
       display: flex;
       flex-direction: column;
-      flex: 1;
+      flex: 1 0 auto;
       min-height: 0;
-      overflow: hidden;
+      overflow: visible;
+    }}
+    .workspace-main {{
+      display: flex;
+      flex-direction: column;
+      flex: 1 0 auto;
+      min-height: 0;
+      overflow: visible;
     }}
     .sidebar {{
       flex-shrink: 0;
@@ -1882,13 +2517,16 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     }}
     .canvas-pane {{
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       overflow: auto;
       padding: 14px 16px 24px;
     }}
+    .pane-splitter {{
+      display: none;
+    }}
     .code-pane {{
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       border-left: none;
       overflow: hidden;
     }}
@@ -1902,7 +2540,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     .workspace[data-active-pane="mlir"] .mlir-section {{
       display: flex;
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
     }}
     .workspace[data-active-pane="inspector"] .canvas-pane,
     .workspace[data-active-pane="inspector"] .mlir-section {{
@@ -1911,7 +2549,7 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     .workspace[data-active-pane="inspector"] .inspector-section {{
       display: flex;
       flex: 1;
-      min-height: 0;
+      min-height: 220px;
       overflow-y: auto;
     }}
     pre {{
@@ -1922,6 +2560,20 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
       flex: 1;
       min-height: 0;
       max-height: none;
+    }}
+  }}
+  @media (max-height: 500px) {{
+    body {{
+      height: auto;
+      min-height: 100vh;
+      min-height: 100dvh;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }}
+    .workspace,
+    .workspace.single-frame {{
+      flex: 1 0 auto;
+      overflow: visible;
     }}
   }}
 </style>
@@ -1956,111 +2608,150 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
     </div>
     <div id="sidebarList"></div>
   </nav>
-  <div class="compact-tabs" id="compactTabs" role="tablist" aria-label="Debugger panes">
-    <button
-      id="tabGraph"
-      type="button"
-      class="compact-tab"
-      role="tab"
-      aria-selected="true"
-      aria-controls="canvasPane"
-      data-pane="graph"
-      tabindex="0"
-    >Graph</button>
-    <button
-      id="tabMlir"
-      type="button"
-      class="compact-tab"
-      role="tab"
-      aria-selected="false"
-      aria-controls="mlirPanel"
-      data-pane="mlir"
-      tabindex="-1"
-    >MLIR</button>
-    <button
-      id="tabInspector"
-      type="button"
-      class="compact-tab"
-      role="tab"
-      aria-selected="false"
-      aria-controls="inspectorPanel"
-      data-pane="inspector"
-      tabindex="-1"
-    >Inspector<span id="inspectorTabBadge" class="tab-badge" hidden></span></button>
-  </div>
-  <main class="canvas-pane" id="canvasPane" aria-label="Computation graph">
-    <h2 class="sr-only">Computation Graph</h2>
-    <div class="graph-toolbar" id="graphToolbar">
-      <div class="graph-search-row">
-        <input
-          id="graphSearchInput"
-          class="graph-search-input"
-          type="search"
-          placeholder="Filter ops, SSA values, or types..."
-          aria-label="Filter graph nodes"
-        />
-        <span
-          id="graphMatchCount"
-          class="graph-match-count"
-          role="status"
-          aria-live="polite"
-          aria-atomic="true"
-        >0 matching nodes</span>
-      </div>
-      <div id="legendHost"></div>
+  <main class="workspace-main" id="workspaceMain">
+    <div class="compact-tabs" id="compactTabs" role="tablist" aria-label="Debugger panes">
+      <button
+        id="tabGraph"
+        type="button"
+        class="compact-tab"
+        role="tab"
+        aria-selected="true"
+        aria-controls="canvasPane"
+        data-pane="graph"
+        tabindex="0"
+      >Graph</button>
+      <button
+        id="tabMlir"
+        type="button"
+        class="compact-tab"
+        role="tab"
+        aria-selected="false"
+        aria-controls="mlirPanel"
+        data-pane="mlir"
+        tabindex="-1"
+      >MLIR</button>
+      <button
+        id="tabInspector"
+        type="button"
+        class="compact-tab"
+        role="tab"
+        aria-selected="false"
+        aria-controls="inspectorPanel"
+        data-pane="inspector"
+        tabindex="-1"
+      >Inspector<span id="inspectorTabBadge" class="tab-badge" hidden></span></button>
     </div>
-    <div id="canvasContent"></div>
-  </main>
-  <aside class="code-pane" id="codePane" aria-label="IR and operation inspector">
-    <div class="mlir-section" id="mlirPanel">
-      <div class="pane-header">
-        <h2 id="mlirHeaderTitle" class="pane-header-title">MLIR IR Snapshot</h2>
-        <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
-          Show Diff
-        </button>
-      </div>
-      <div id="diffSummaryBar" class="diff-summary-bar" hidden>
-        <span class="diff-counts">
-          <span id="diffCountDel" class="diff-count-del">-0 removed</span>
-          /
-          <span id="diffCountAdd" class="diff-count-add">+0 added</span>
-        </span>
-        <span class="diff-nav">
+    <section class="canvas-pane" id="canvasPane" aria-label="Computation graph">
+      <h2 class="sr-only">Computation Graph</h2>
+      <div class="graph-toolbar" id="graphToolbar">
+        <div class="graph-search-row">
+          <input
+            id="graphSearchInput"
+            class="graph-search-input"
+            type="search"
+            placeholder="Filter ops, SSA values, or types..."
+            aria-label="Filter graph nodes"
+          />
           <span
-            id="diffNavPos"
-            class="diff-nav-pos"
+            id="graphMatchCount"
+            class="graph-match-count"
             role="status"
             aria-live="polite"
             aria-atomic="true"
-          ></span>
-          <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
-          <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
-        </span>
+          >0 matching nodes</span>
+        </div>
+        <div id="legendHost"></div>
       </div>
-      <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
+      <div id="canvasContent"></div>
+    </section>
+    <div
+      id="paneSplitter"
+      class="pane-splitter"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize MLIR code pane"
+      aria-controls="codePane"
+      aria-valuemin="280"
+      aria-valuemax="800"
+      aria-valuenow="400"
+      tabindex="0"
+      title="Drag or use Left/Right arrows to resize MLIR pane (double-click to reset)"
+    >
+      <span class="pane-splitter-grip" aria-hidden="true"></span>
     </div>
-    <div class="inspector-section" id="inspectorPanel">
-      <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
-      <div id="arenaPanel" class="arena-panel"></div>
-      <div class="pane-header">
-        <h2 class="pane-header-title">Selected Operation Inspector</h2>
-        <button
-          id="clearSelectionBtn"
-          type="button"
-          class="mini-btn inspector-clear-btn"
-          title="Clear selection (Esc)"
-          aria-keyshortcuts="Escape"
-          hidden
-        >
-          <span>Clear</span>
-          <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
-        </button>
+    <section class="code-pane" id="codePane" aria-label="IR and operation inspector">
+      <div class="mlir-section" id="mlirPanel">
+        <div class="pane-header">
+          <h2 id="mlirHeaderTitle" class="pane-header-title">MLIR IR Snapshot</h2>
+          <div class="pane-header-actions">
+            <button
+              id="wrapToggleBtn"
+              type="button"
+              class="mini-btn"
+              aria-pressed="false"
+              title="Toggle soft line wrapping in MLIR pane"
+            >Wrap</button>
+            <button
+              id="copyMlirBtn"
+              type="button"
+              class="mini-btn"
+              title="Copy active MLIR text to clipboard"
+            >Copy</button>
+            <span
+              id="copyMlirStatus"
+              class="sr-only"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            ></span>
+            <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
+              Show Diff
+            </button>
+          </div>
+        </div>
+        <div id="diffSummaryBar" class="diff-summary-bar" hidden>
+          <span class="diff-counts">
+            <span id="diffCountDel" class="diff-count-del">-0 removed</span>
+            /
+            <span id="diffCountAdd" class="diff-count-add">+0 added</span>
+          </span>
+          <span class="diff-nav">
+            <span
+              id="diffNavPos"
+              class="diff-nav-pos"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            ></span>
+            <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
+            <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
+          </span>
+        </div>
+        <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
       </div>
-      <div class="inspector" id="inspector" aria-live="polite">
-        Click any node in the graph to inspect its tensor types and attributes.
+      <div class="inspector-section" id="inspectorPanel">
+        <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
+        <div id="arenaPanel" class="arena-panel"></div>
+        <div class="pane-header">
+          <h2 class="pane-header-title">Selected Operation Inspector</h2>
+          <button
+            id="clearSelectionBtn"
+            type="button"
+            class="mini-btn inspector-clear-btn"
+            title="Clear selection (Esc)"
+            aria-keyshortcuts="Escape"
+            hidden
+          >
+            <span>Clear</span>
+            <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
+          </button>
+        </div>
+        <div class="inspector" id="inspector" aria-live="polite">
+          Click any node in the graph to inspect its tensor types and attributes.
+        </div>
       </div>
-    </div>
-  </aside>
+    </section>
+  </main>
 </div>
 <script>
 const TIMELINE_DATA = {payload_json};
@@ -2088,8 +2779,16 @@ const CATEGORIES = [
 const CATEGORY_LABELS = new Map(CATEGORIES);
 const DIFF_CONTEXT = 3;
 const MATCH_COUNT_DEBOUNCE_MS = 200;
+const MIN_CODE_PANE_WIDTH = 280;
+const MIN_CANVAS_WIDTH = 420;
+const SPLITTER_WIDTH = 6;
+const SPLITTER_STEP = 32;
+const COPY_FEEDBACK_MS = 1600;
+const fnDeclRe = /\bfunc\.func\s+(?:private\s+|public\s+|nested\s+)?@([A-Za-z0-9_$.-]+)/;
+const ssaDefRe = /^\s*(%[A-Za-z0-9_$.-]+(?:\s*,\s*%[A-Za-z0-9_$.-]+)*)\s*=/;
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
 let showDiff = false;
+let wrapMlir = false;
 let changedOnly = false;
 let searchQuery = '';
 const activeCategories = new Set();
@@ -2098,6 +2797,7 @@ let selectedNodeId = null;
 let diffChangeEls = [];
 let currentChangeIdx = -1;
 let matchCountTimer = null;
+let copyFeedbackTimer = null;
 let activeCompactPane = 'graph';
 let compactTimelineOpen = false;
 
@@ -2115,6 +2815,30 @@ function updateInspectorTabBadge(label) {{
     badge.hidden = true;
     tab.classList.remove('has-selection');
   }}
+}}
+
+const compactViewportQuery = window.matchMedia
+  ? window.matchMedia('(max-width: 1024px)')
+  : null;
+
+function syncCompactTabpanelSemantics() {{
+  const isCompact = Boolean(compactViewportQuery && compactViewportQuery.matches);
+  const panels = [
+    ['canvasPane', 'tabGraph'],
+    ['mlirPanel', 'tabMlir'],
+    ['inspectorPanel', 'tabInspector']
+  ];
+  panels.forEach(([panelId, tabId]) => {{
+    const panel = document.getElementById(panelId);
+    if (!panel) return;
+    if (isCompact) {{
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', tabId);
+    }} else {{
+      panel.removeAttribute('role');
+      panel.removeAttribute('aria-labelledby');
+    }}
+  }});
 }}
 
 function setActiveCompactPane(pane, shouldFocus) {{
@@ -2271,6 +2995,79 @@ function scrollCodeElIntoView(codeEl, targetEl) {{
   codeEl.scrollTop = targetScroll;
 }}
 
+function extractFunctionName(rawLine) {{
+  const m = String(rawLine || '').match(fnDeclRe);
+  return m ? m[1] : null;
+}}
+
+function getCurrentGraphData() {{
+  const f = FRAMES[currentIdx];
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
+  return {{ nodes, edges }};
+}}
+
+function resolveNodeForMlirLine(rawLine, fnName, nodes, edges) {{
+  const raw = String(rawLine || '');
+  if (!raw.trim() || !nodes || nodes.length === 0) return null;
+  const scoped = fnName
+    ? nodes.filter(n => (n.function_name || 'main') === fnName)
+    : nodes;
+  if (scoped.length === 0) return null;
+
+  const defMatch = raw.match(ssaDefRe);
+  if (defMatch) {{
+    const defs = defMatch[1].split(',').map(s => s.trim().replace(/^%/, ''));
+    for (const n of scoped) {{
+      if (n.category === 'arg') continue;
+      const primary = getPrimarySsa(n, edges);
+      if (primary && defs.includes(primary)) return n;
+      const resNames = Array.isArray(n.result_names) ? n.result_names : [];
+      if (resNames.some(r => defs.includes(String(r || '').replace(/^%/, '')))) {{
+        return n;
+      }}
+    }}
+  }}
+
+  if (fnDeclRe.test(raw) || /^\s*\^/.test(raw)) {{
+    for (const n of scoped) {{
+      if (n.category === 'arg') {{
+        const tok = n.label || '';
+        if (tok && (raw.includes(tok + ':') || raw.includes(tok + ' :'))) return n;
+      }}
+    }}
+  }}
+
+  for (const n of scoped) {{
+    if (n.category === 'arg') continue;
+    const primary = getPrimarySsa(n, edges);
+    if (
+      !primary
+      && (
+        (n.op_name && raw.includes(n.op_name))
+        || (n.op_name === 'func.return' && /^\s*return\b/.test(raw))
+      )
+    ) {{
+      return n;
+    }}
+  }}
+  return null;
+}}
+
+function annotateMlirLine(span, rawLine, fnName, diffType, nodes, edges) {{
+  span.dataset.rawLine = rawLine;
+  span.dataset.fn = fnName || '';
+  if (diffType) span.dataset.diffType = diffType;
+  if (diffType === 'del') return;
+  const matched = resolveNodeForMlirLine(rawLine, fnName, nodes, edges);
+  if (!matched) return;
+  span.dataset.nodeId = matched.id;
+  span.classList.add('mlir-linkable');
+  span.tabIndex = 0;
+  span.setAttribute('role', 'button');
+  span.title = 'Click or press Enter to jump to graph node';
+}}
+
 function parseUnifiedDiff(diffText) {{
   const rawLines = diffText.split('\n');
   if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
@@ -2278,31 +3075,47 @@ function parseUnifiedDiff(diffText) {{
   const body = [];
   let removed = 0;
   let added = 0;
+  let currentFn = '';
   for (const line of rawLines) {{
     if (line.startsWith('---') || line.startsWith('+++')) {{
       headers.push(line);
     }} else if (line.startsWith('// Summary:')) {{
       continue;
-    }} else if (line.startsWith('+ ')) {{
-      added++;
-      body.push({{ type: 'add', text: line }});
-    }} else if (line.startsWith('- ')) {{
-      removed++;
-      body.push({{ type: 'del', text: line }});
+    }} else if (line.startsWith('@@ ')) {{
+      const headerFn = extractFunctionName(line);
+      if (headerFn) currentFn = headerFn;
+      body.push({{ type: 'hunk', text: line }});
     }} else {{
-      body.push({{ type: 'ctx', text: line }});
+      const raw = line.length >= 2 ? line.slice(2) : line;
+      const declaredFn = extractFunctionName(raw);
+      if (declaredFn) currentFn = declaredFn;
+      if (line.startsWith('+ ')) {{
+        added++;
+        body.push({{ type: 'add', text: line, fn: currentFn }});
+      }} else if (line.startsWith('- ')) {{
+        removed++;
+        body.push({{ type: 'del', text: line, fn: currentFn }});
+      }} else {{
+        body.push({{ type: 'ctx', text: line, fn: currentFn }});
+      }}
     }}
   }}
   return {{ headers, body, removed, added }};
 }}
 
-function createDiffLineSpan(entry) {{
+function createDiffLineSpan(entry, nodes, edges) {{
   const span = document.createElement('span');
   if (entry.type === 'add') span.className = 'diff-add';
   else if (entry.type === 'del') span.className = 'diff-del';
+  else if (entry.type === 'hunk') span.className = 'diff-hunk';
   else span.className = 'diff-ctx';
-  span.dataset.rawLine = entry.text.slice(2);
-  span.dataset.diffType = entry.type;
+  if (entry.type === 'hunk') {{
+    span.dataset.diffType = 'hunk';
+    span.textContent = entry.text;
+    return span;
+  }}
+  const raw = entry.text.slice(2);
+  annotateMlirLine(span, raw, entry.fn || '', entry.type, nodes, edges);
   span.textContent = entry.text;
   return span;
 }}
@@ -2370,15 +3183,18 @@ function updateDiffNavButtons() {{
   }}
 }}
 
-function renderSnapshotLines(codeEl, text) {{
+function renderSnapshotLines(codeEl, text, nodes, edges) {{
   codeEl.innerHTML = '';
   const lines = (text || '').split('\n');
   const frag = document.createDocumentFragment();
+  let currentFn = '';
   lines.forEach((line, idx) => {{
+    const declaredFn = extractFunctionName(line);
+    if (declaredFn) currentFn = declaredFn;
     const span = document.createElement('span');
     span.className = 'code-line';
     span.dataset.lineIdx = String(idx);
-    span.dataset.rawLine = line;
+    annotateMlirLine(span, line, currentFn, '', nodes, edges);
     span.textContent = line;
     frag.appendChild(span);
   }});
@@ -2388,6 +3204,7 @@ function renderSnapshotLines(codeEl, text) {{
 function expandFoldButton(btn) {{
   if (!btn || !btn._hiddenEntries || !btn.parentNode) return [];
   const codeEl = document.getElementById('mlirCode');
+  const {{ nodes, edges }} = getCurrentGraphData();
   const folds = codeEl
     ? Array.from(codeEl.querySelectorAll('.diff-fold-btn'))
     : [];
@@ -2399,7 +3216,7 @@ function expandFoldButton(btn) {{
       const frag = document.createDocumentFragment();
       const inserted = [];
       btn._hiddenEntries.forEach(entry => {{
-        const sp = createDiffLineSpan(entry);
+        const sp = createDiffLineSpan(entry, nodes, edges);
         inserted.push(sp);
         frag.appendChild(sp);
       }});
@@ -2410,15 +3227,102 @@ function expandFoldButton(btn) {{
   );
 }}
 
+function setMlirWrap(enabled) {{
+  wrapMlir = Boolean(enabled);
+  const codeEl = document.getElementById('mlirCode');
+  const btn = document.getElementById('wrapToggleBtn');
+  if (codeEl) codeEl.classList.toggle('wrap-lines', wrapMlir);
+  if (btn) btn.setAttribute('aria-pressed', wrapMlir ? 'true' : 'false');
+}}
+
+function getActiveMlirCopyText() {{
+  if (FRAMES.length === 0) return '';
+  const f = FRAMES[currentIdx];
+  if (!f) return '';
+  const isSingle = FRAMES.length <= 1;
+  const hasDiff = !isSingle && currentIdx > 0 && typeof f.mlir_diff === 'string';
+  if (showDiff && hasDiff) return f.mlir_diff || '';
+  return f.mlir_text || '';
+}}
+
+function showCopyFeedback(ok) {{
+  const btn = document.getElementById('copyMlirBtn');
+  const statusEl = document.getElementById('copyMlirStatus');
+  if (copyFeedbackTimer !== null) {{
+    clearTimeout(copyFeedbackTimer);
+    copyFeedbackTimer = null;
+  }}
+  if (btn) {{
+    btn.textContent = ok ? 'Copied' : 'Copy failed';
+    btn.classList.toggle('copied', ok);
+  }}
+  if (statusEl) {{
+    statusEl.textContent = '';
+    setTimeout(() => {{
+      setStatusText(
+        statusEl,
+        ok ? 'Copied MLIR to clipboard' : 'Failed to copy MLIR'
+      );
+    }}, 10);
+  }}
+  copyFeedbackTimer = setTimeout(() => {{
+    copyFeedbackTimer = null;
+    if (btn) {{
+      btn.textContent = 'Copy';
+      btn.classList.remove('copied');
+    }}
+  }}, COPY_FEEDBACK_MS);
+}}
+
+function fallbackCopyText(text) {{
+  const prevFocus = document.activeElement;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.readOnly = true;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  ta.style.pointerEvents = 'none';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {{
+    ok = document.execCommand('copy');
+  }} catch (_err) {{
+    ok = false;
+  }}
+  document.body.removeChild(ta);
+  if (prevFocus && typeof prevFocus.focus === 'function') {{
+    prevFocus.focus({{ preventScroll: true }});
+  }}
+  return ok;
+}}
+
+function copyActiveMlir() {{
+  const text = getActiveMlirCopyText();
+  if (!text) return;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {{
+    navigator.clipboard.writeText(text).then(
+      () => showCopyFeedback(true),
+      () => showCopyFeedback(fallbackCopyText(text))
+    );
+  }} else {{
+    showCopyFeedback(fallbackCopyText(text));
+  }}
+}}
+
 function renderMlirPane(f, autoScrollDiff) {{
   const codeEl = document.getElementById('mlirCode');
   const titleEl = document.getElementById('mlirHeaderTitle');
   const diffBtn = document.getElementById('diffToggleBtn');
+  const copyBtn = document.getElementById('copyMlirBtn');
   const summaryBar = document.getElementById('diffSummaryBar');
   const isSingle = FRAMES.length <= 1;
   const hasDiff = !isSingle && currentIdx > 0 && typeof f.mlir_diff === 'string';
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
   diffChangeEls = [];
   currentChangeIdx = -1;
+  if (copyBtn) copyBtn.disabled = false;
 
   if (isSingle) {{
     diffBtn.hidden = true;
@@ -2436,7 +3340,7 @@ function renderMlirPane(f, autoScrollDiff) {{
     summaryBar.hidden = true;
     setStatusText(document.getElementById('diffNavPos'), '');
     titleEl.textContent = 'MLIR IR Snapshot';
-    renderSnapshotLines(codeEl, f.mlir_text || '');
+    renderSnapshotLines(codeEl, f.mlir_text || '', nodes, edges);
     return;
   }}
 
@@ -2464,7 +3368,10 @@ function renderMlirPane(f, autoScrollDiff) {{
 
     const visible = new Array(parsed.body.length).fill(false);
     for (let i = 0; i < parsed.body.length; i++) {{
-      if (parsed.body[i].type !== 'ctx') {{
+      const t = parsed.body[i].type;
+      if (t === 'hunk') {{
+        visible[i] = true;
+      }} else if (t === 'add' || t === 'del') {{
         const lo = Math.max(0, i - DIFF_CONTEXT);
         const hi = Math.min(parsed.body.length - 1, i + DIFF_CONTEXT);
         for (let k = lo; k <= hi; k++) visible[k] = true;
@@ -2484,8 +3391,8 @@ function renderMlirPane(f, autoScrollDiff) {{
     while (i < parsed.body.length) {{
       if (visible[i]) {{
         const entry = parsed.body[i];
-        const sp = createDiffLineSpan(entry);
-        if (entry.type !== 'ctx') {{
+        const sp = createDiffLineSpan(entry, nodes, edges);
+        if (entry.type === 'add' || entry.type === 'del') {{
           if (!inChangeBlock) {{
             diffChangeEls.push(sp);
             inChangeBlock = true;
@@ -2507,6 +3414,8 @@ function renderMlirPane(f, autoScrollDiff) {{
         foldBtn.className = 'diff-fold-btn';
         const unit = hidden.length === 1 ? 'line' : 'lines';
         foldBtn.textContent = `⋮ Show ${{hidden.length}} unchanged ${{unit}}`;
+        const foldFns = Array.from(new Set(hidden.map(e => e.fn).filter(Boolean)));
+        foldBtn.dataset.fns = foldFns.join(',');
         foldBtn._hiddenEntries = hidden;
         foldBtn.onclick = () => expandFoldButton(foldBtn);
         frag.appendChild(foldBtn);
@@ -2529,7 +3438,7 @@ function renderMlirPane(f, autoScrollDiff) {{
     summaryBar.hidden = true;
     setStatusText(document.getElementById('diffNavPos'), '');
     titleEl.textContent = 'MLIR IR Snapshot';
-    renderSnapshotLines(codeEl, f.mlir_text || '');
+    renderSnapshotLines(codeEl, f.mlir_text || '', nodes, edges);
   }}
 }}
 
@@ -2554,21 +3463,18 @@ function highlightMlirForNode(node, edges, shouldScroll) {{
   if (!node) return;
   const ssa = getPrimarySsa(node, edges);
   const targetFn = node.function_name || 'main';
-  const fnDeclRe = /\bfunc\.func\s+(?:private\s+|public\s+|nested\s+)?@([A-Za-z0-9_$.-]+)/;
+  const allSpans = Array.from(codeEl.querySelectorAll('[data-raw-line]'));
+  const allFolds = Array.from(codeEl.querySelectorAll('.diff-fold-btn'));
+  const docHasFn = allSpans.some(sp => Boolean(sp.dataset.fn))
+    || allFolds.some(fold => Boolean(fold.dataset.fns));
 
   const findInSpans = (spans) => {{
-    let inFn = false;
-    let sawAnyFn = false;
     let preferred = null;
     let fallback = null;
     for (const sp of spans) {{
+      const spFn = sp.dataset.fn || '';
+      if (docHasFn && spFn !== targetFn) continue;
       const raw = sp.dataset.rawLine || '';
-      const fnMatch = raw.match(fnDeclRe);
-      if (fnMatch) {{
-        sawAnyFn = true;
-        inFn = fnMatch[1] === targetFn;
-      }}
-      if (sawAnyFn && !inFn) continue;
       if (!lineMatchesNode(raw, node, ssa)) continue;
       const dt = sp.dataset.diffType || '';
       if (dt === 'del') {{
@@ -2581,12 +3487,16 @@ function highlightMlirForNode(node, edges, shouldScroll) {{
     return preferred || fallback;
   }};
 
-  let match = findInSpans(Array.from(codeEl.querySelectorAll('[data-raw-line]')));
+  let match = findInSpans(allSpans);
   if (!match) {{
-    const folds = Array.from(codeEl.querySelectorAll('.diff-fold-btn'));
-    for (const fold of folds) {{
+    const entryMatches = (e) => {{
+      const eFn = e.fn || '';
+      if (docHasFn && eFn !== targetFn) return false;
+      return lineMatchesNode(e.text.slice(2), node, ssa);
+    }};
+    for (const fold of allFolds) {{
       const entries = fold._hiddenEntries || [];
-      if (entries.some(e => lineMatchesNode(e.text.slice(2), node, ssa))) {{
+      if (entries.some(entryMatches)) {{
         const expanded = expandFoldButton(fold);
         match = findInSpans(expanded);
         if (match) break;
@@ -2600,7 +3510,7 @@ function highlightMlirForNode(node, edges, shouldScroll) {{
 }}
 
 function clearNodeHighlights() {{
-  document.querySelectorAll('.node-card').forEach(el => {{
+  document.querySelectorAll('.node-card, .arg-chip').forEach(el => {{
     el.classList.remove('selected', 'is-producer', 'is-consumer');
     el.setAttribute('aria-pressed', 'false');
     el.querySelectorAll('.rel-tag').forEach(tag => tag.remove());
@@ -2609,7 +3519,7 @@ function clearNodeHighlights() {{
 
 function findRenderedCardById(nodeId) {{
   if (!nodeId) return null;
-  const cards = document.querySelectorAll('.node-card');
+  const cards = document.querySelectorAll('.node-card, .arg-chip');
   for (const el of cards) {{
     if (el.dataset.nodeId === nodeId) return el;
   }}
@@ -2713,7 +3623,7 @@ function selectNode(node, cardEl, shouldScroll) {{
 
   const producerIds = new Set(edges.filter(e => e.to === node.id).map(e => e.from));
   const consumerIds = new Set(edges.filter(e => e.from === node.id).map(e => e.to));
-  document.querySelectorAll('.node-card').forEach(el => {{
+  document.querySelectorAll('.node-card, .arg-chip').forEach(el => {{
     const nid = el.dataset.nodeId;
     if (!nid || nid === node.id) return;
     const tagHost = el.querySelector('.node-head') || el;
@@ -2843,10 +3753,90 @@ function formatEdgeSource(edge, nodeById) {{
   return `${{origin}} : ${{edge.tensor_type}}`;
 }}
 
+function formatEdgeInputLabel(edge, nodeById) {{
+  if (edge.ssa_name) {{
+    return edge.ssa_name.startsWith('%') ? edge.ssa_name : '%' + edge.ssa_name;
+  }}
+  const src = nodeById.get(edge.from);
+  return src ? (src.label || src.op_name) : edge.from;
+}}
+
+function formatCompactType(ty) {{
+  const raw = String(ty || '()').trim();
+  if (raw.startsWith('tensor<') && raw.endsWith('>')) {{
+    return raw.slice(7, -1);
+  }}
+  return raw;
+}}
+
+function computeTopologicalRanks(opNodes, edges) {{
+  if (opNodes.length === 0) return [];
+  const opIndex = new Map();
+  const preds = new Map();
+  const succs = new Map();
+  const inDeg = new Map();
+  const rank = new Map();
+  opNodes.forEach((n, i) => {{
+    opIndex.set(n.id, i);
+    preds.set(n.id, new Set());
+    succs.set(n.id, new Set());
+    inDeg.set(n.id, 0);
+    rank.set(n.id, 0);
+  }});
+  edges.forEach(e => {{
+    if (!opIndex.has(e.from) || !opIndex.has(e.to) || e.from === e.to) return;
+    const s = succs.get(e.from);
+    if (!s.has(e.to)) {{
+      s.add(e.to);
+      preds.get(e.to).add(e.from);
+      inDeg.set(e.to, inDeg.get(e.to) + 1);
+    }}
+  }});
+  const queue = [];
+  opNodes.forEach(n => {{
+    if (inDeg.get(n.id) === 0) queue.push(n.id);
+  }});
+  const visited = new Set();
+  let head = 0;
+  let maxVisitedRank = -1;
+  while (head < queue.length) {{
+    const id = queue[head++];
+    visited.add(id);
+    const r = rank.get(id);
+    if (r > maxVisitedRank) maxVisitedRank = r;
+    succs.get(id).forEach(nextId => {{
+      if (r + 1 > rank.get(nextId)) rank.set(nextId, r + 1);
+      const deg = inDeg.get(nextId) - 1;
+      inDeg.set(nextId, deg);
+      if (deg === 0) queue.push(nextId);
+    }});
+  }}
+  if (visited.size < opNodes.length) {{
+    const fallbackRank = maxVisitedRank + 1;
+    opNodes.forEach(n => {{
+      if (visited.has(n.id)) return;
+      let predMax = -1;
+      preds.get(n.id).forEach(p => {{
+        if (visited.has(p) && rank.get(p) > predMax) predMax = rank.get(p);
+      }});
+      rank.set(n.id, predMax >= 0 ? predMax + 1 : fallbackRank);
+    }});
+  }}
+  const buckets = new Map();
+  opNodes.forEach(n => {{
+    const r = rank.get(n.id) || 0;
+    if (!buckets.has(r)) buckets.set(r, []);
+    buckets.get(r).push(n);
+  }});
+  return Array.from(buckets.keys())
+    .sort((a, b) => a - b)
+    .map(r => buckets.get(r));
+}}
+
 function getVisibleFrameIndices() {{
   const indices = [];
   for (let i = 0; i < FRAMES.length; i++) {{
-    if (!changedOnly || FRAMES[i].changed === true) {{
+    if (!changedOnly || i === 0 || FRAMES[i].changed === true) {{
       indices.push(i);
     }}
   }}
@@ -2886,7 +3876,7 @@ function updateChangedOnlyButton() {{
   if (!changedBtn) return;
   changedBtn.setAttribute('aria-pressed', changedOnly ? 'true' : 'false');
   const labelEl = document.getElementById('changedOnlyLabel');
-  const changedCount = FRAMES.filter(f => f.changed === true).length;
+  const changedCount = FRAMES.filter((f, i) => i > 0 && f.changed === true).length;
   const totalPasses = Math.max(0, FRAMES.length - 1);
   const labelText = `Changed only (${{changedCount}}/${{totalPasses}})`;
   if (labelEl) {{
@@ -2911,7 +3901,9 @@ function selectStep(idx) {{
 function renderSidebar() {{
   const sb = document.getElementById('sidebarList');
   updateChangedOnlyButton();
-  const hadSidebarFocus = sb.contains(document.activeElement);
+  const activeEl = document.activeElement;
+  const wasResetBtn = Boolean(activeEl && activeEl.id === 'showAllPassesBtn');
+  const hadSidebarFocus = !wasResetBtn && sb.contains(activeEl);
   sb.innerHTML = '';
   let activeBtn = null;
   const visibleIndices = getVisibleFrameIndices();
@@ -2929,11 +3921,17 @@ function renderSidebar() {{
     const isBaseline = idx === 0;
     let badgesHtml = '';
     if (isBaseline) {{
-      badgesHtml = '<span class="badge baseline">BASELINE</span>';
+      const pinnedHtml = changedOnly ? '<span class="badge pinned">PINNED</span>' : '';
+      badgesHtml = `<span class="badge baseline">BASELINE</span>${{pinnedHtml}}`;
     }} else {{
+      const presetHtml = f.preset
+        ? `<span class="badge preset" title="From preset ${{esc(f.preset)}}">`
+          + `${{esc(f.preset)}}</span>`
+        : '';
       const statusCls = f.changed ? 'changed' : '';
       const statusTxt = f.changed ? 'CHANGED' : 'NO-OP';
       badgesHtml = `
+        ${{presetHtml}}
         <span class="badge ${{statusCls}}">${{statusTxt}}</span>
         <span class="badge">-${{f.ops_removed}}</span>
         <span class="badge">~${{f.ops_modified}}</span>
@@ -2949,10 +3947,30 @@ function renderSidebar() {{
     `;
     sb.appendChild(btn);
   }});
-  if (visibleIndices.length === 0 && FRAMES.length > 0) {{
+  if (changedOnly && FRAMES.length > 1 && visibleIndices.length <= 1) {{
     const empty = document.createElement('div');
     empty.className = 'sidebar-empty';
-    empty.textContent = 'No changed passes in this trace.';
+    empty.setAttribute('role', 'status');
+    const msg = document.createElement('div');
+    msg.textContent = 'No passes modified the IR.';
+    const resetBtn = document.createElement('button');
+    resetBtn.id = 'showAllPassesBtn';
+    resetBtn.type = 'button';
+    resetBtn.className = 'mini-btn sidebar-reset-btn';
+    resetBtn.textContent = 'Show all passes';
+    resetBtn.onclick = () => {{
+      withFocusHandoff(
+        resetBtn,
+        () => {{
+          changedOnly = false;
+          renderSidebar();
+          renderMain();
+        }},
+        ['#changedOnlyBtn', '#sidebarList .step-item.active']
+      );
+    }};
+    empty.appendChild(msg);
+    empty.appendChild(resetBtn);
     sb.appendChild(empty);
   }}
   if (hadSidebarFocus && activeBtn) activeBtn.focus();
@@ -3080,56 +4098,126 @@ function renderGraph(debounceCount = false) {{
     const body = document.createElement('div');
     body.className = 'fn-body';
 
-    grp.nodes.forEach(n => {{
-      const incoming = edges.filter(e => e.to === n.id);
-      if (incoming.length > 0) {{
-        const edgeLabel = incoming
-          .map(e => formatEdgeSource(e, nodeById))
-          .join(' | ');
-        const arrow = document.createElement('div');
-        arrow.className = 'edge-arrow';
-        arrow.textContent = '↓ ' + edgeLabel;
-        body.appendChild(arrow);
-      }}
-      const card = document.createElement('button');
-      card.type = 'button';
-      card.className = `node-card cat-${{esc(n.category)}}`;
-      card.dataset.nodeId = n.id;
-      card.setAttribute('aria-pressed', 'false');
-      const resNames = Array.isArray(n.result_names) ? n.result_names : [];
-      const ssaHtml = resNames.length > 0
-        ? `<span class="node-ssa">${{esc(resNames.join(', '))}}</span>`
-        : '';
-      const targetHtml = n.target_name
-        ? `<span class="node-target">${{esc(n.target_name)}}</span>`
-        : '';
-      const resTypes = Array.isArray(n.result_types) ? n.result_types : [];
-      const tyText = resTypes.length > 1
-        ? `(${{resTypes.join(', ')}})`
-        : (resTypes[0] || n.result_type || '()');
-      card.innerHTML = `
-        <span class="node-head">
-          <span class="node-cat">${{esc(formatCategoryLabel(n.category))}}</span>
-          ${{ssaHtml}}
-        </span>
-        <span class="node-body">
-          <span class="node-op-row">
-            <span class="node-op">${{esc(n.op_name)}}</span>
-            ${{targetHtml}}
-          </span>
-          <span class="node-ty">${{esc(tyText)}}</span>
-        </span>
-      `;
-      card.onclick = () => {{
-        if (selectedNodeId === n.id) {{
-          clearSelection();
-        }} else {{
-          selectNode(n, card, true);
-        }}
-      }};
-      cardById.set(n.id, card);
-      body.appendChild(card);
-    }});
+    const argNodes = grp.nodes.filter(n => n.category === 'arg');
+    const opNodes = grp.nodes.filter(n => n.category !== 'arg');
+
+    if (argNodes.length > 0) {{
+      const strip = document.createElement('div');
+      strip.className = 'inputs-strip';
+      const stripHdr = document.createElement('div');
+      stripHdr.className = 'inputs-strip-header';
+      stripHdr.textContent = `Inputs (${{argNodes.length}})`;
+      strip.appendChild(stripHdr);
+
+      const chipList = document.createElement('div');
+      chipList.className = 'inputs-chip-list';
+      argNodes.forEach(n => {{
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'arg-chip cat-arg';
+        chip.dataset.nodeId = n.id;
+        chip.setAttribute('aria-pressed', 'false');
+        const resNames = Array.isArray(n.result_names) ? n.result_names : [];
+        const ssaText = resNames[0] || n.label || n.id;
+        const fullTy = n.result_type || '()';
+        chip.title = `${{ssaText}} : ${{fullTy}}`;
+        chip.innerHTML = `
+          <span class="arg-chip-ssa">${{esc(ssaText)}}</span>
+          <span class="arg-chip-ty">${{esc(formatCompactType(fullTy))}}</span>
+        `;
+        chip.onclick = () => {{
+          if (selectedNodeId === n.id) {{
+            clearSelection();
+          }} else {{
+            selectNode(n, chip, true);
+          }}
+        }};
+        cardById.set(n.id, chip);
+        chipList.appendChild(chip);
+      }});
+      strip.appendChild(chipList);
+      body.appendChild(strip);
+    }}
+
+    if (opNodes.length > 0) {{
+      const rankRows = document.createElement('div');
+      rankRows.className = 'rank-rows';
+      const rows = computeTopologicalRanks(opNodes, edges);
+      rows.forEach((rowNodes, rankIdx) => {{
+        const rowEl = document.createElement('div');
+        rowEl.className = 'rank-row';
+        rowEl.dataset.rank = String(rankIdx);
+
+        rowNodes.forEach(n => {{
+          const incoming = edges.filter(e => e.to === n.id);
+          let inputsHtml = '';
+          if (incoming.length > 0) {{
+            const seen = new Set();
+            const inputLabels = [];
+            incoming.forEach(e => {{
+              const lbl = formatEdgeInputLabel(e, nodeById);
+              if (!seen.has(lbl)) {{
+                seen.add(lbl);
+                inputLabels.push(lbl);
+              }}
+            }});
+            const fullTitle = incoming
+              .map(e => formatEdgeSource(e, nodeById))
+              .join(' | ');
+            inputsHtml = `
+              <span class="node-inputs">
+                <span class="node-input-pill" title="${{esc(fullTitle)}}">`
+                  + `&#8592; ${{esc(inputLabels.join(', '))}}</span>
+              </span>
+            `;
+          }}
+          const card = document.createElement('button');
+          card.type = 'button';
+          card.className = `node-card cat-${{esc(n.category)}}`;
+          card.dataset.nodeId = n.id;
+          card.setAttribute('aria-pressed', 'false');
+          const resNames = Array.isArray(n.result_names) ? n.result_names : [];
+          const ssaHtml = resNames.length > 0
+            ? `<span class="node-ssa">${{esc(resNames.join(', '))}}</span>`
+            : '';
+          const targetHtml = n.target_name
+            ? `<span class="node-target">${{esc(n.target_name)}}</span>`
+            : '';
+          const resTypes = Array.isArray(n.result_types) ? n.result_types : [];
+          const tyText = resTypes.length > 1
+            ? `(${{resTypes.join(', ')}})`
+            : (resTypes[0] || n.result_type || '()');
+          card.innerHTML = `
+            <span class="node-head">
+              <span class="node-cat">${{esc(formatCategoryLabel(n.category))}}</span>
+              ${{ssaHtml}}
+            </span>
+            <span class="node-body">
+              <span class="node-main">
+                <span class="node-op-row">
+                  <span class="node-op">${{esc(n.op_name)}}</span>
+                  ${{targetHtml}}
+                </span>
+                <span class="node-ty">${{esc(tyText)}}</span>
+              </span>
+              ${{inputsHtml}}
+            </span>
+          `;
+          card.onclick = () => {{
+            if (selectedNodeId === n.id) {{
+              clearSelection();
+            }} else {{
+              selectNode(n, card, true);
+            }}
+          }};
+          cardById.set(n.id, card);
+          rowEl.appendChild(card);
+        }});
+
+        rankRows.appendChild(rowEl);
+      }});
+      body.appendChild(rankRows);
+    }}
 
     section.appendChild(body);
     canvas.appendChild(section);
@@ -3177,6 +4265,9 @@ function renderMain() {{
     diffBtn.disabled = true;
     diffBtn.hidden = true;
     diffBtn.setAttribute('aria-pressed', 'false');
+    diffBtn.textContent = 'Show Diff';
+    const copyBtn = document.getElementById('copyMlirBtn');
+    if (copyBtn) copyBtn.disabled = true;
     document.getElementById('diffSummaryBar').hidden = true;
     setStatusText(document.getElementById('diffNavPos'), '');
     document.getElementById('stepIndicator').textContent = 'No frames';
@@ -3191,6 +4282,7 @@ function renderMain() {{
     empty.className = 'empty-state';
     empty.textContent = 'No timeline frames.';
     canvas.appendChild(empty);
+    syncSplitterAria();
     return;
   }}
 
@@ -3204,8 +4296,10 @@ function renderMain() {{
   if (isSingle) {{
     setStatusText(ind, f.pass_name);
   }} else if (changedOnly) {{
-    const filteredNum = visiblePos >= 0 ? visiblePos + 1 : 0;
-    const prefix = `Changed ${{filteredNum}} / ${{visible.length}}`;
+    const changedCount = Math.max(0, visible.length - 1);
+    const prefix = currentIdx === 0 || visiblePos <= 0
+      ? `Baseline (${{changedCount}} changed)`
+      : `Baseline + ${{visiblePos}} / ${{changedCount}} changed`;
     setStatusText(ind, `${{prefix}} · Step #${{f.step_index}}: ${{f.pass_name}}`);
   }} else {{
     setStatusText(ind, `Step ${{f.step_index}} / ${{total}}: ${{f.pass_name}}`);
@@ -3243,6 +4337,125 @@ function renderMain() {{
 
   if (!selectedNodeKey) resetInspector();
   renderGraph();
+  syncSplitterAria();
+}}
+
+function getCodePaneBounds() {{
+  const ws = document.getElementById('workspace');
+  const sb = document.getElementById('sidebar');
+  if (!ws) return {{ min: MIN_CODE_PANE_WIDTH, max: 600 }};
+  const wsWidth = ws.getBoundingClientRect().width;
+  const sbWidth = (sb && !ws.classList.contains('single-frame'))
+    ? sb.getBoundingClientRect().width
+    : 0;
+  const available = Math.floor(wsWidth - sbWidth - MIN_CANVAS_WIDTH - SPLITTER_WIDTH);
+  const max = Math.max(MIN_CODE_PANE_WIDTH, available);
+  return {{ min: MIN_CODE_PANE_WIDTH, max }};
+}}
+
+function syncSplitterAria() {{
+  const splitter = document.getElementById('paneSplitter');
+  const codePane = document.getElementById('codePane');
+  if (!splitter || !codePane) return;
+  const bounds = getCodePaneBounds();
+  const cur = Math.round(codePane.getBoundingClientRect().width || bounds.min);
+  const clamped = Math.max(bounds.min, Math.min(bounds.max, cur));
+  splitter.setAttribute('aria-valuemin', String(bounds.min));
+  splitter.setAttribute('aria-valuemax', String(bounds.max));
+  splitter.setAttribute('aria-valuenow', String(clamped));
+}}
+
+function applyCodePaneWidth(px) {{
+  const ws = document.getElementById('workspace');
+  const splitter = document.getElementById('paneSplitter');
+  if (!ws) return;
+  const bounds = getCodePaneBounds();
+  const clamped = Math.round(Math.max(bounds.min, Math.min(bounds.max, px)));
+  ws.style.setProperty('--code-pane-width', clamped + 'px');
+  if (splitter) {{
+    splitter.setAttribute('aria-valuemin', String(bounds.min));
+    splitter.setAttribute('aria-valuemax', String(bounds.max));
+    splitter.setAttribute('aria-valuenow', String(clamped));
+  }}
+}}
+
+function resetCodePaneWidth() {{
+  const ws = document.getElementById('workspace');
+  if (!ws) return;
+  ws.style.removeProperty('--code-pane-width');
+  syncSplitterAria();
+}}
+
+function setupPaneSplitter() {{
+  const splitter = document.getElementById('paneSplitter');
+  const codePane = document.getElementById('codePane');
+  if (!splitter || !codePane) return;
+  let dragging = false;
+  let startX = 0;
+  let startWidth = 0;
+
+  const stopDrag = (e) => {{
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove('dragging');
+    document.body.classList.remove('resizing-pane');
+    if (e && typeof splitter.releasePointerCapture === 'function') {{
+      try {{ splitter.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
+    }}
+  }};
+
+  splitter.addEventListener('pointerdown', e => {{
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragging = true;
+    startX = e.clientX;
+    startWidth = codePane.getBoundingClientRect().width;
+    splitter.classList.add('dragging');
+    document.body.classList.add('resizing-pane');
+    if (typeof splitter.setPointerCapture === 'function') {{
+      try {{ splitter.setPointerCapture(e.pointerId); }} catch (_err) {{}}
+    }}
+  }});
+  splitter.addEventListener('pointermove', e => {{
+    if (!dragging) return;
+    applyCodePaneWidth(startWidth + (startX - e.clientX));
+  }});
+  splitter.addEventListener('pointerup', stopDrag);
+  splitter.addEventListener('pointercancel', stopDrag);
+  splitter.addEventListener('lostpointercapture', stopDrag);
+  splitter.addEventListener('dblclick', () => resetCodePaneWidth());
+  splitter.addEventListener('keydown', e => {{
+    const bounds = getCodePaneBounds();
+    const cur = codePane.getBoundingClientRect().width;
+    const step = e.shiftKey ? SPLITTER_STEP * 2 : SPLITTER_STEP;
+    if (e.key === 'ArrowLeft') {{
+      e.preventDefault();
+      e.stopPropagation();
+      applyCodePaneWidth(cur + step);
+    }} else if (e.key === 'ArrowRight') {{
+      e.preventDefault();
+      e.stopPropagation();
+      applyCodePaneWidth(cur - step);
+    }} else if (e.key === 'Home') {{
+      e.preventDefault();
+      e.stopPropagation();
+      applyCodePaneWidth(bounds.min);
+    }} else if (e.key === 'End') {{
+      e.preventDefault();
+      e.stopPropagation();
+      applyCodePaneWidth(bounds.max);
+    }}
+  }});
+  window.addEventListener('resize', () => {{
+    if (compactViewportQuery && compactViewportQuery.matches) return;
+    const ws = document.getElementById('workspace');
+    if (ws && ws.style.getPropertyValue('--code-pane-width')) {{
+      const cur = parseFloat(ws.style.getPropertyValue('--code-pane-width'));
+      if (!Number.isNaN(cur)) applyCodePaneWidth(cur);
+    }} else {{
+      syncSplitterAria();
+    }}
+  }});
 }}
 
 document.getElementById('prevBtn').onclick = () => stepVisible(-1);
@@ -3306,6 +4519,10 @@ document.getElementById('prevChangeBtn').onclick = () => {{
 document.getElementById('nextChangeBtn').onclick = () => {{
   jumpToDiffChange(currentChangeIdx + 1);
 }};
+document.getElementById('wrapToggleBtn').onclick = () => {{
+  setMlirWrap(!wrapMlir);
+}};
+document.getElementById('copyMlirBtn').onclick = () => copyActiveMlir();
 document.getElementById('diffToggleBtn').onclick = () => {{
   if (FRAMES.length <= 1 || currentIdx === 0) return;
   showDiff = !showDiff;
@@ -3316,6 +4533,32 @@ document.getElementById('diffToggleBtn').onclick = () => {{
     if (node) highlightMlirForNode(node, f.graph.edges || [], !showDiff);
   }}
 }};
+const mlirCodeEl = document.getElementById('mlirCode');
+if (mlirCodeEl) {{
+  const activateMlirLine = (lineEl) => {{
+    const targetId = lineEl && lineEl.dataset ? lineEl.dataset.nodeId : '';
+    if (!targetId) return;
+    if (window.matchMedia && window.matchMedia('(max-width: 1024px)').matches) {{
+      setActiveCompactPane('graph', false);
+    }}
+    jumpToNodeById(targetId);
+  }};
+  mlirCodeEl.addEventListener('click', e => {{
+    const sel = window.getSelection ? String(window.getSelection()) : '';
+    if (sel.length > 0) return;
+    const lineEl = e.target.closest('[data-node-id]');
+    if (!lineEl || !mlirCodeEl.contains(lineEl)) return;
+    activateMlirLine(lineEl);
+  }});
+  mlirCodeEl.addEventListener('keydown', e => {{
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const lineEl = e.target.closest('[data-node-id]');
+    if (!lineEl || !mlirCodeEl.contains(lineEl)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    activateMlirLine(lineEl);
+  }});
+}}
 document.getElementById('clearSelectionBtn').onclick = () => clearSelection();
 window.addEventListener('keydown', e => {{
   const active = document.activeElement;
@@ -3330,6 +4573,8 @@ window.addEventListener('keydown', e => {{
     active
     && (
       active.id === 'mlirCode'
+      || active.id === 'paneSplitter'
+      || active.closest('#mlirCode')
       || inTextInput
       || active.closest('[role="tablist"]')
     )
@@ -3340,6 +4585,16 @@ window.addEventListener('keydown', e => {{
   if (e.key === 'ArrowRight') stepVisible(1);
 }});
 
+if (compactViewportQuery) {{
+  if (typeof compactViewportQuery.addEventListener === 'function') {{
+    compactViewportQuery.addEventListener('change', syncCompactTabpanelSemantics);
+  }} else if (typeof compactViewportQuery.addListener === 'function') {{
+    compactViewportQuery.addListener(syncCompactTabpanelSemantics);
+  }}
+}}
+syncCompactTabpanelSemantics();
+setupPaneSplitter();
+setMlirWrap(false);
 setCompactTimelineOpen(false);
 setActiveCompactPane('graph', false);
 selectStep(FRAMES.length - 1);
@@ -3855,17 +5110,23 @@ mod tests {
         for needle in [
             r#"id="changedOnlyLabel""#,
             "function getVisibleFrameIndices()",
+            "if (!changedOnly || i === 0 || FRAMES[i].changed === true)",
             "function findNearestVisibleIndex(visible, targetIdx)",
             "function stepVisible(delta)",
             "function updateChangedOnlyButton()",
             "Changed only (${changedCount}/${totalPasses})",
-            "Changed ${filteredNum} / ${visible.length}",
+            "Baseline (${changedCount} changed)",
+            "Baseline + ${visiblePos} / ${changedCount} changed",
             "${prefix} · Step #${f.step_index}: ${f.pass_name}",
             "document.getElementById('prevBtn').onclick = () => stepVisible(-1);",
             "document.getElementById('nextBtn').onclick = () => stepVisible(1);",
             "if (e.key === 'ArrowLeft') stepVisible(-1);",
             "if (e.key === 'ArrowRight') stepVisible(1);",
-            "No changed passes in this trace.",
+            "No passes modified the IR.",
+            "Show all passes",
+            "showAllPassesBtn",
+            "badge preset",
+            "badge pinned",
         ] {
             assert!(html.contains(needle), "rendered HTML missing `{needle}`");
         }
@@ -3924,23 +5185,70 @@ mod tests {
             ".workspace.single-frame must use proportional clamp() track for right code pane"
         );
 
-        // Compact viewport stays bounded (never sets overflow: visible on .canvas-pane).
+        // Compact viewport unlocks vertical document scroll while keeping inner
+        // horizontal/vertical scroll on .canvas-pane.
         let compact_block = html
             .split("@media (max-width: 1024px)")
             .nth(1)
-            .expect("@media (max-width: 1024px) block must exist");
+            .expect("@media (max-width: 1024px) block must exist")
+            .split("@media (max-height: 500px)")
+            .next()
+            .expect("@media (max-width: 1024px) must precede @media (max-height: 500px)");
         assert!(
-            !compact_block.contains("overflow: visible;"),
-            "compact layout must not set overflow: visible on .canvas-pane"
+            compact_block.contains("height: auto;")
+                && compact_block.contains("min-height: 100vh;")
+                && compact_block.contains("min-height: 100dvh;")
+                && compact_block.contains("overflow-y: auto;")
+                && compact_block.contains("overflow-x: hidden;")
+                && compact_block.contains("flex: 1 0 auto;")
+                && compact_block.contains("overflow: visible;"),
+            "compact layout must unlock vertical body scroll and allow workspace expansion"
         );
+        let compact_workspace_main_rule = compact_block
+            .split(".workspace-main {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("compact .workspace-main rule must exist");
         assert!(
-            compact_block.contains("height: 100dvh;")
-                && compact_block.contains("overflow: hidden;"),
-            "compact layout must keep a bounded viewport shell"
+            compact_workspace_main_rule.contains("flex: 1 0 auto;")
+                && compact_workspace_main_rule.contains("overflow: visible;")
+                && !compact_workspace_main_rule.contains("overflow: hidden;"),
+            "compact .workspace-main must preserve vertical scroll expansion"
+        );
+        let compact_canvas_rule = compact_block
+            .split(".canvas-pane {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("compact .canvas-pane rule must exist");
+        assert!(
+            compact_canvas_rule.contains("overflow: auto;")
+                && !compact_canvas_rule.contains("overflow: visible;")
+                && compact_canvas_rule.contains("min-height: 220px;"),
+            "compact .canvas-pane must keep overflow: auto and a usable min-height"
+        );
+
+        let short_block = html
+            .split("@media (max-height: 500px)")
+            .nth(1)
+            .expect("@media (max-height: 500px) block must exist")
+            .split("</style>")
+            .next()
+            .expect("@media (max-height: 500px) must appear inside <style>");
+        assert!(
+            short_block.contains("height: auto;")
+                && short_block.contains("min-height: 100dvh;")
+                && short_block.contains("overflow-y: auto;")
+                && short_block.contains("overflow-x: hidden;")
+                && short_block.contains("flex: 1 0 auto;")
+                && short_block.contains("overflow: visible;"),
+            "short-viewport media block must unlock vertical body scroll and workspace expansion"
         );
 
         // Accessible compact tablist and collapsible timeline controls.
         for needle in [
+            r#"<main class="workspace-main""#,
+            r#"<section class="canvas-pane""#,
+            r#"<section class="code-pane""#,
             r#"id="compactTabs""#,
             r#"role="tablist""#,
             r#"role="tab""#,
@@ -3953,6 +5261,9 @@ mod tests {
             r#"id="timelineToggleBtn""#,
             r#"aria-controls="sidebarList""#,
             r#"data-active-pane="graph""#,
+            "syncCompactTabpanelSemantics",
+            "matchMedia('(max-width: 1024px)')",
+            "role', 'tabpanel'",
             "setActiveCompactPane",
             "updateInspectorTabBadge",
             "setCompactTimelineOpen",
@@ -3962,5 +5273,362 @@ mod tests {
                 "rendered HTML missing compact pane switcher invariant `{needle}`"
             );
         }
+    }
+
+    #[test]
+    fn timeline_html_preserves_focus_outlines_on_producer_and_consumer_cards() {
+        let html = render_timeline_html(&[]);
+
+        let producer_pos = html
+            .find(".node-card.is-producer {")
+            .expect(".node-card.is-producer rule must exist");
+        let consumer_pos = html
+            .find(".node-card.is-consumer {")
+            .expect(".node-card.is-consumer rule must exist");
+        let producer_focus_pos = html
+            .find(".node-card.is-producer:focus-visible {")
+            .expect(".node-card.is-producer:focus-visible rule must exist");
+        let consumer_focus_pos = html
+            .find(".node-card.is-consumer:focus-visible {")
+            .expect(".node-card.is-consumer:focus-visible rule must exist");
+
+        assert!(
+            producer_focus_pos > producer_pos && producer_focus_pos > consumer_pos,
+            "producer :focus-visible rule must appear after unfocused relation outline rules"
+        );
+        assert!(
+            consumer_focus_pos > producer_pos && consumer_focus_pos > consumer_pos,
+            "consumer :focus-visible rule must appear after unfocused relation outline rules"
+        );
+
+        let producer_focus_block = html[producer_focus_pos..]
+            .split('}')
+            .next()
+            .expect("producer :focus-visible block must be terminated");
+        assert!(
+            producer_focus_block.contains("outline: 2px solid var(--accent);"),
+            "producer :focus-visible rule must restore the shared accent focus outline"
+        );
+        assert!(
+            producer_focus_block.contains("outline-offset: 4px;"),
+            "producer :focus-visible rule must offset the focus outline outside the ring"
+        );
+        assert!(
+            producer_focus_block
+                .contains("box-shadow: 0 0 0 2px #f59e0b, 0 4px 12px rgba(0,0,0,0.25);"),
+            "producer :focus-visible rule must preserve the amber producer highlight"
+        );
+
+        let consumer_focus_block = html[consumer_focus_pos..]
+            .split('}')
+            .next()
+            .expect("consumer :focus-visible block must be terminated");
+        assert!(
+            consumer_focus_block.contains("outline: 2px solid var(--accent);"),
+            "consumer :focus-visible rule must restore the shared accent focus outline"
+        );
+        assert!(
+            consumer_focus_block.contains("outline-offset: 4px;"),
+            "consumer :focus-visible rule must offset the focus outline outside the ring"
+        );
+        assert!(
+            consumer_focus_block
+                .contains("box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);"),
+            "consumer :focus-visible rule must preserve the emerald consumer highlight"
+        );
+    }
+
+    #[test]
+    fn build_graph_json_truncates_large_dense_elements_and_preserves_type() {
+        let large_vals = (0..256)
+            .map(|i| format!("{i}.0"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mlir = format!(
+            concat!(
+                "module @dense_trunc {{\n",
+                "  func.func @main() -> (tensor<2xf32>, tensor<256xf32>) {{\n",
+                "    %s = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>\n",
+                "    %big = stablehlo.constant dense<[{vals}]> : tensor<256xf32>\n",
+                "    func.return %s, %big : tensor<2xf32>, tensor<256xf32>\n",
+                "  }}\n",
+                "}}\n",
+            ),
+            vals = large_vals
+        );
+        let module = crate::ir::parse_mlir(&mlir).expect("parse dense module");
+        let graph = build_graph_json(&module);
+
+        let small_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.result_names.iter().any(|r| r == "%s"))
+            .expect("small constant node");
+        assert_eq!(
+            small_node.attributes.get("value").map(String::as_str),
+            Some("dense<[1.0, 2.0]> : tensor<2xf32>")
+        );
+
+        let big_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.result_names.iter().any(|r| r == "%big"))
+            .expect("large constant node");
+        let big_val = big_node
+            .attributes
+            .get("value")
+            .expect("large constant value attribute");
+        assert!(big_val.starts_with("dense<[0.0, 1.0, "));
+        assert!(big_val.contains("bytes total)> : tensor<256xf32>"));
+        assert!(
+            big_val.len() < 200,
+            "truncated DenseElements attribute should stay compact, got {} bytes",
+            big_val.len()
+        );
+    }
+
+    #[test]
+    fn timeline_html_groups_args_and_renders_topological_rank_rows() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            "width: min(980px, 100%);",
+            "width: min(1080px, 100%);",
+            ".inputs-strip {",
+            ".arg-chip {",
+            ".rank-row {",
+            ".node-input-pill {",
+            "@media (max-width: 640px)",
+            "function computeTopologicalRanks(opNodes, edges)",
+            "function formatCompactType(ty)",
+            "function formatEdgeInputLabel(edge, nodeById)",
+            "Inputs (${argNodes.length})",
+            "document.querySelectorAll('.node-card, .arg-chip')",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing arg-strip/rank-row invariant `{needle}`"
+            );
+        }
+        assert!(
+            !html.contains(".edge-arrow"),
+            "linear .edge-arrow divs should be replaced by per-card input pills"
+        );
+        let arg_consumer_pos = html
+            .find(".arg-chip.is-consumer {")
+            .expect(".arg-chip.is-consumer rule must exist");
+        let arg_prod_focus_pos = html
+            .find(".arg-chip.is-producer:focus-visible {")
+            .expect(".arg-chip.is-producer:focus-visible rule must exist");
+        let arg_cons_focus_pos = html
+            .find(".arg-chip.is-consumer:focus-visible {")
+            .expect(".arg-chip.is-consumer:focus-visible rule must exist");
+        assert!(arg_prod_focus_pos > arg_consumer_pos && arg_cons_focus_pos > arg_consumer_pos);
+        assert!(
+            html[arg_prod_focus_pos..].contains("outline: 2px solid var(--accent);")
+                && html[arg_prod_focus_pos..].contains("box-shadow: 0 0 0 2px #f59e0b")
+                && html[arg_cons_focus_pos..].contains("box-shadow: 0 0 0 2px #10b981")
+        );
+    }
+
+    #[test]
+    fn diff_mlir_hunks_omits_distant_unchanged_lines_and_emits_hunk_headers() {
+        let mut before_lines: Vec<String> = (0..30).map(|i| format!("line_{i}")).collect();
+        let mut after_lines = before_lines.clone();
+        after_lines[5] = "changed_5".to_string();
+        after_lines[24] = "changed_24".to_string();
+        before_lines.push(String::new());
+        after_lines.push(String::new());
+
+        let diff = diff_mlir_hunks(&before_lines.join("\n"), &after_lines.join("\n"), 3);
+        assert!(diff.starts_with("--- a/module.mlir\n+++ b/module.mlir\n"));
+        assert!(diff.contains("@@ -3,7 +3,7 @@\n"));
+        assert!(diff.contains("@@ -22,7 +22,7 @@\n"));
+        assert!(diff.contains("- line_5\n+ changed_5\n"));
+        assert!(diff.contains("- line_24\n+ changed_24\n"));
+        assert!(diff.ends_with("// Summary: -2 removed / +2 added lines\n"));
+        // Distant unchanged lines outside the 3-line context window must not appear.
+        assert!(!diff.contains("line_0\n"));
+        assert!(!diff.contains("line_14\n"));
+        assert!(!diff.contains("line_29\n"));
+
+        // Identical inputs emit zero hunks and a zero summary.
+        let same = diff_mlir_hunks("a\nb\nc\n", "a\nb\nc\n", 3);
+        assert_eq!(
+            same,
+            "--- a/module.mlir\n+++ b/module.mlir\n// Summary: -0 removed / +0 added lines\n"
+        );
+    }
+
+    #[test]
+    fn timeline_html_emits_resizable_splitter_toolbar_and_two_way_sync() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            r#"id="paneSplitter""#,
+            r#"role="separator""#,
+            r#"aria-orientation="vertical""#,
+            r#"aria-controls="codePane""#,
+            "var(--code-pane-width, clamp(280px, 27vw, 420px))",
+            "var(--code-pane-width, clamp(280px, 30vw, 440px))",
+            "function setupPaneSplitter()",
+            "function applyCodePaneWidth(px)",
+            "function resetCodePaneWidth()",
+            r#"id="wrapToggleBtn""#,
+            r#"id="copyMlirBtn""#,
+            r#"id="copyMlirStatus""#,
+            "function setMlirWrap(enabled)",
+            "function copyActiveMlir()",
+            "diffBtn.textContent = 'Show Diff';",
+            "splitter.addEventListener('lostpointercapture', stopDrag);",
+            "n.op_name === 'func.return' && /^\\s*return\\b/.test(raw)",
+            "function extractFunctionName(rawLine)",
+            "function resolveNodeForMlirLine(rawLine, fnName, nodes, edges)",
+            "function annotateMlirLine(span, rawLine, fnName, diffType, nodes, edges)",
+            "span.dataset.fn = fnName || '';",
+            "foldBtn.dataset.fns = foldFns.join(',');",
+            "span.classList.add('mlir-linkable');",
+            "pre.wrap-lines {",
+            ".mlir-linkable {",
+            "Jump to node",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing split-pane/toolbar/sync invariant `{needle}`"
+            );
+        }
+
+        let compact_block = html
+            .split("@media (max-width: 1024px)")
+            .nth(1)
+            .expect("@media (max-width: 1024px) block must exist");
+        assert!(
+            compact_block.contains(".pane-splitter {\n      display: none;\n    }"),
+            "compact layout must hide desktop .pane-splitter"
+        );
+    }
+
+    #[test]
+    fn render_shared_timeline_html_deduplicates_arc_and_hash_and_renders_hunks() {
+        let before_mlir = (0..20)
+            .map(|i| format!("  %v{i} = stablehlo.constant dense<{i}.0> : tensor<f32>"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let after_mlir = before_mlir.replace("dense<10.0>", "dense<99.0>");
+
+        let snap0 = Arc::new(TimelineSnapshot {
+            mlir_text: before_mlir.clone(),
+            graph: GraphJson {
+                module_name: Some("m".to_string()),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            memory_plan: MemoryPlan::default(),
+        });
+        // Distinct Arc with identical content tests the hash-bucket dedup path.
+        let snap0_dup = Arc::new(TimelineSnapshot {
+            mlir_text: before_mlir,
+            graph: GraphJson {
+                module_name: Some("m".to_string()),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            memory_plan: MemoryPlan::default(),
+        });
+        let snap1 = Arc::new(TimelineSnapshot {
+            mlir_text: after_mlir,
+            graph: GraphJson {
+                module_name: Some("m".to_string()),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            memory_plan: MemoryPlan::default(),
+        });
+
+        let frames = vec![
+            SharedTimelineFrame {
+                step_index: 0,
+                pass_name: "Initial IR".to_string(),
+                preset: None,
+                changed: false,
+                ops_removed: 0,
+                ops_modified: 0,
+                ops_created: 0,
+                snapshot: Arc::clone(&snap0),
+            },
+            SharedTimelineFrame {
+                step_index: 1,
+                pass_name: "noop-arc".to_string(),
+                preset: None,
+                changed: false,
+                ops_removed: 0,
+                ops_modified: 0,
+                ops_created: 0,
+                snapshot: Arc::clone(&snap0),
+            },
+            SharedTimelineFrame {
+                step_index: 2,
+                pass_name: "noop-hash".to_string(),
+                preset: None,
+                changed: false,
+                ops_removed: 0,
+                ops_modified: 0,
+                ops_created: 0,
+                snapshot: snap0_dup,
+            },
+            SharedTimelineFrame {
+                step_index: 3,
+                pass_name: "rewrite".to_string(),
+                preset: None,
+                changed: true,
+                ops_removed: 1,
+                ops_modified: 0,
+                ops_created: 1,
+                snapshot: snap1,
+            },
+        ];
+
+        let html = render_shared_timeline_html(&frames);
+        let marker = "const TIMELINE_DATA = ";
+        let start = html.find(marker).expect("TIMELINE_DATA marker") + marker.len();
+        let tail = &html[start..];
+        let end = tail.find(";\n").expect("TIMELINE_DATA terminator");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&tail[..end]).expect("valid TIMELINE_DATA JSON");
+
+        let snaps = parsed["snapshots"].as_array().expect("snapshots array");
+        assert_eq!(snaps.len(), 2, "expected 2 unique snapshots after dedup");
+        let out_frames = parsed["frames"].as_array().expect("frames array");
+        assert_eq!(out_frames[0]["snapshot_index"], 0);
+        assert_eq!(out_frames[1]["snapshot_index"], 0);
+        assert_eq!(out_frames[2]["snapshot_index"], 0);
+        assert_eq!(out_frames[3]["snapshot_index"], 1);
+
+        let diff_str = out_frames[3]["mlir_diff"]
+            .as_str()
+            .expect("changed frame must include mlir_diff");
+        assert!(diff_str.contains("@@ -8,7 +8,7 @@\n"));
+        assert!(!diff_str.contains("%v0 ="));
+        assert!(!diff_str.contains("%v19 ="));
+        assert!(html.contains(".diff-hunk {"));
+        assert!(html.contains("line.startsWith('@@ ')"));
+
+        // Verify enclosing func.func @name is emitted in hunk header for two-way sync.
+        let fn_before = (0..12)
+            .map(|i| {
+                if i == 0 {
+                    "  func.func @target_fn(%x: tensor<f32>) -> tensor<f32> {".to_string()
+                } else {
+                    format!("    %v{i} = stablehlo.constant dense<{i}.0> : tensor<f32>")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fn_after = fn_before.replace("dense<9.0>", "dense<42.0>");
+        let fn_diff = diff_mlir_hunks(&fn_before, &fn_after, 3);
+        assert!(
+            fn_diff.contains("@@ -7,6 +7,6 @@ func.func @target_fn("),
+            "expected enclosing func.func header in hunk: {fn_diff}"
+        );
     }
 }

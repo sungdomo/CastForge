@@ -461,18 +461,34 @@ pub(crate) fn emit_rust_from_loop_ir_with_threshold(
                 format!("{n}: &[{ty}; {len}]")
             })
             .collect();
-        let (out_name, out_len) = (&kernel.output.0, kernel.output.1);
-        let out_dt = kernel.buffer_dtype(out_name);
-        let out_ty = target_type_name(out_dt, LoopDialect::Rust);
-        let out_zero = target_zero_lit(out_dt, LoopDialect::Rust);
+        let out_names: Vec<&str> = kernel.outputs.iter().map(|(n, _)| n.as_str()).collect();
+        let ret_ty = if kernel.outputs.len() == 1 {
+            let (out_name, out_len) = &kernel.outputs[0];
+            let out_ty = target_type_name(kernel.buffer_dtype(out_name), LoopDialect::Rust);
+            format!("[{out_ty}; {out_len}]")
+        } else {
+            let parts: Vec<String> = kernel
+                .outputs
+                .iter()
+                .map(|(out_name, out_len)| {
+                    let out_ty = target_type_name(kernel.buffer_dtype(out_name), LoopDialect::Rust);
+                    format!("[{out_ty}; {out_len}]")
+                })
+                .collect();
+            format!("({})", parts.join(", "))
+        };
         let vis = if kernel.is_private { "" } else { "pub " };
         writeln!(
             out,
-            "{vis}fn {}({}) -> [{out_ty}; {out_len}] {{",
+            "{vis}fn {}({}) -> {ret_ty} {{",
             kernel.name,
             params.join(", ")
         )?;
-        writeln!(out, "    let mut {out_name} = [{out_zero}; {out_len}];")?;
+        for (out_name, out_len) in &kernel.outputs {
+            let out_dt = kernel.buffer_dtype(out_name);
+            let out_zero = target_zero_lit(out_dt, LoopDialect::Rust);
+            writeln!(out, "    let mut {out_name} = [{out_zero}; {out_len}];")?;
+        }
         let use_arena = kernel.arena_len > 0 && !kernel.arena_offsets.is_empty();
         if use_arena {
             writeln!(
@@ -542,14 +558,18 @@ pub(crate) fn emit_rust_from_loop_ir_with_threshold(
             };
             emit_rust_loop_stmt_with_threshold(
                 &effective,
-                &kernel.output.0,
+                &out_names,
                 1,
                 &kernel.buffer_dtypes,
                 dense_const_fast_threshold,
                 &mut out,
             )?;
         }
-        writeln!(out, "    {out_name}")?;
+        if kernel.outputs.len() == 1 {
+            writeln!(out, "    {}", kernel.outputs[0].0)?;
+        } else {
+            writeln!(out, "    ({})", out_names.join(", "))?;
+        }
         writeln!(out, "}}\n")?;
     }
     Ok(out)

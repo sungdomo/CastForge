@@ -301,6 +301,19 @@ impl Pass for LowerConvToGemmPass {
                 else {
                     continue;
                 };
+                let is_grouped = op
+                    .attributes
+                    .get("feature_group_count")
+                    .is_some_and(|a| matches!(a, Attribute::Int(v) if *v > 1));
+                let is_dilated = ["rhs_dilation", "lhs_dilation"].iter().any(|k| {
+                    op.attributes
+                        .get(*k)
+                        .and_then(|a| a.as_int_slice())
+                        .is_some_and(|s| s.iter().any(|&d| d > 1))
+                });
+                if is_grouped || is_dilated {
+                    continue;
+                }
 
                 let lhs_dims = static_dims(module, lhs);
                 let rhs_dims = static_dims(module, rhs);

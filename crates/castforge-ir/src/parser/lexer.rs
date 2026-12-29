@@ -82,6 +82,16 @@ const STRING_PLAIN_ASCII: [bool; 256] = {
     table
 };
 
+/// Counts Unicode scalar values (1-based column increments) in a valid UTF-8 byte slice.
+#[inline]
+fn count_utf8_cols(chunk: &[u8]) -> usize {
+    if chunk.is_ascii() {
+        chunk.len()
+    } else {
+        chunk.iter().filter(|&&b| (b & 0xc0) != 0x80).count()
+    }
+}
+
 /// Decodes standard MLIR string escape sequences inside `"..."`.
 pub(crate) fn unescape_mlir_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -162,24 +172,33 @@ impl<'a> Lexer<'a> {
         let open_start = self.pos;
 
         // Opening `<` already verified by caller.
-        let mut pos = self.pos + 1;
+        let mut pos = self.pos.saturating_add(1);
         let mut line = self.line;
-        let mut col = self.col + 1;
+        let mut col = self.col.saturating_add(1);
         let content_start = pos;
         let mut depth = 1usize;
 
         while pos < len {
-            let b = bytes[pos];
+            let rem = &bytes[pos..];
+            let limit_rel = memchr::memchr3(b'>', b'<', b'\n', rem).unwrap_or(rem.len());
+            let next_rel = memchr::memchr2(b'"', b'/', &rem[..limit_rel]).unwrap_or(limit_rel);
+            if next_rel > 0 {
+                col = col.saturating_add(count_utf8_cols(&rem[..next_rel]));
+                pos = pos.saturating_add(next_rel);
+            }
+            let Some(&b) = bytes.get(pos) else {
+                break;
+            };
             if b == b'<' {
-                depth += 1;
-                pos += 1;
-                col += 1;
+                depth = depth.saturating_add(1);
+                pos = pos.saturating_add(1);
+                col = col.saturating_add(1);
             } else if b == b'>' {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 if depth == 0 {
                     let content_end = pos;
-                    pos += 1;
-                    col += 1;
+                    pos = pos.saturating_add(1);
+                    col = col.saturating_add(1);
                     self.pos = pos;
                     self.line = line;
                     self.col = col;
@@ -193,70 +212,69 @@ impl<'a> Lexer<'a> {
                         },
                     });
                 }
-                pos += 1;
-                col += 1;
-            } else if b == b'/' && pos + 1 < len && bytes[pos + 1] == b'/' {
-                pos += 2;
-                col += 2;
-                while pos < len && bytes[pos] != b'\n' {
-                    if bytes[pos] < 0x80 {
-                        pos += 1;
-                        col += 1;
-                    } else if let Some(ch) = self.src[pos..].chars().next() {
-                        pos += ch.len_utf8();
-                        col += 1;
-                    } else {
-                        pos += 1;
-                        col += 1;
+                pos = pos.saturating_add(1);
+                col = col.saturating_add(1);
+            } else if b == b'/' {
+                if bytes.get(pos.saturating_add(1)) == Some(&b'/') {
+                    pos = pos.saturating_add(2);
+                    col = col.saturating_add(2);
+                    let comment_rem = &bytes[pos..];
+                    let comment_len =
+                        memchr::memchr(b'\n', comment_rem).unwrap_or(comment_rem.len());
+                    if comment_len > 0 {
+                        col = col.saturating_add(count_utf8_cols(&comment_rem[..comment_len]));
+                        pos = pos.saturating_add(comment_len);
                     }
+                } else {
+                    pos = pos.saturating_add(1);
+                    col = col.saturating_add(1);
                 }
             } else if b == b'"' {
                 let q_line = line;
                 let q_col = col;
                 let q_start = pos;
                 let mut closed = false;
-                pos += 1;
-                col += 1;
+                pos = pos.saturating_add(1);
+                col = col.saturating_add(1);
                 while pos < len {
-                    let sb = bytes[pos];
+                    let str_rem = &bytes[pos..];
+                    let str_rel =
+                        memchr::memchr3(b'"', b'\\', b'\n', str_rem).unwrap_or(str_rem.len());
+                    if str_rel > 0 {
+                        col = col.saturating_add(count_utf8_cols(&str_rem[..str_rel]));
+                        pos = pos.saturating_add(str_rel);
+                    }
+                    let Some(&sb) = bytes.get(pos) else {
+                        break;
+                    };
                     if sb == b'\\' {
-                        pos += 1;
-                        col += 1;
-                        if pos < len {
-                            let eb = bytes[pos];
+                        pos = pos.saturating_add(1);
+                        col = col.saturating_add(1);
+                        if let Some(&eb) = bytes.get(pos) {
                             if eb == b'\n' {
-                                pos += 1;
-                                line += 1;
+                                pos = pos.saturating_add(1);
+                                line = line.saturating_add(1);
                                 col = 1;
                             } else if eb < 0x80 {
-                                pos += 1;
-                                col += 1;
+                                pos = pos.saturating_add(1);
+                                col = col.saturating_add(1);
                             } else if let Some(ch) = self.src[pos..].chars().next() {
-                                pos += ch.len_utf8();
-                                col += 1;
+                                pos = pos.saturating_add(ch.len_utf8());
+                                col = col.saturating_add(1);
                             } else {
-                                pos += 1;
-                                col += 1;
+                                pos = pos.saturating_add(1);
+                                col = col.saturating_add(1);
                             }
                         }
                     } else if sb == b'"' {
-                        pos += 1;
-                        col += 1;
+                        pos = pos.saturating_add(1);
+                        col = col.saturating_add(1);
                         closed = true;
                         break;
                     } else if sb == b'\n' {
-                        pos += 1;
-                        line += 1;
+                        pos = pos.saturating_add(1);
+                        line = line.saturating_add(1);
                         col = 1;
-                    } else if sb < 0x80 {
-                        pos += 1;
-                        col += 1;
-                    } else if let Some(ch) = self.src[pos..].chars().next() {
-                        pos += ch.len_utf8();
-                        col += 1;
-                    } else {
-                        pos += 1;
-                        col += 1;
                     }
                 }
                 if !closed {
@@ -276,18 +294,9 @@ impl<'a> Lexer<'a> {
                     });
                 }
             } else if b == b'\n' {
-                pos += 1;
-                line += 1;
+                pos = pos.saturating_add(1);
+                line = line.saturating_add(1);
                 col = 1;
-            } else if b < 0x80 {
-                pos += 1;
-                col += 1;
-            } else if let Some(ch) = self.src[pos..].chars().next() {
-                pos += ch.len_utf8();
-                col += 1;
-            } else {
-                pos += 1;
-                col += 1;
             }
         }
 
@@ -939,6 +948,73 @@ mod tests {
                 },
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn test_scan_raw_angle_payload_bulk_utf8_comments_escapes_and_spans() {
+        // Multi-line payload mixing nested `<...>`, single `/`, `//` comment with UTF-8 and `>`,
+        // escaped quotes/newlines/UTF-8 inside strings, and UTF-8 outside strings.
+        let src = concat!(
+            "dense<\n",
+            "  a/b + nested<x> // comment 🚀 > \"ignored\n",
+            "  \"esc\\\"\\\\\\n\\é>still_str\n",
+            "  line4\" + héllo 🚀\n",
+            "> : tensor<1xf32>\n",
+        );
+        let tokens = tokenize(src).expect("tokenize complex dense payload");
+        assert_eq!(tokens[0].kind, TokenKind::BareId("dense"));
+        assert!(matches!(tokens[1].kind, TokenKind::DensePayload(_)));
+        assert_eq!(tokens[1].span.line, 1);
+        assert_eq!(tokens[1].span.col, 6);
+        assert_eq!(tokens[2].kind, TokenKind::Colon);
+        assert_eq!(tokens[2].span.line, 5);
+        assert_eq!(tokens[2].span.col, 3);
+
+        // Single-line UTF-8 inside `<...>` advances column by Unicode scalar count, not bytes.
+        let utf8_line = "dense<héllo 🚀> : tensor<1xf32>";
+        let utf8_tokens = tokenize(utf8_line).expect("tokenize utf8 dense payload");
+        assert_eq!(utf8_tokens[1].kind, TokenKind::DensePayload("héllo 🚀"));
+        // "dense<" (6 cols) + "héllo 🚀" (7 chars) + ">" (1 col) + " " (1 col) => `:` at col 16.
+        assert_eq!(utf8_tokens[2].kind, TokenKind::Colon);
+        assert_eq!(utf8_tokens[2].span.line, 1);
+        assert_eq!(utf8_tokens[2].span.col, 16);
+
+        // Unterminated string after UTF-8 and multiline content reports exact opening quote span.
+        let bad_utf8_str = "dense<héllo\n  // 🚀\n  \"unclosed\\";
+        let err = tokenize(bad_utf8_str).expect_err("unterminated string after utf8 must fail");
+        assert!(matches!(
+            err,
+            ParseError::Syntax {
+                line: 3,
+                col: 3,
+                span: Span {
+                    line: 3,
+                    col: 3,
+                    end,
+                    ..
+                },
+                ..
+            } if end == bad_utf8_str.len()
+        ));
+
+        // Unclosed nested `<` reports exact opening `<` span.
+        let unclosed_nested = "  dense<outer<inner>";
+        let nested_err =
+            tokenize(unclosed_nested).expect_err("unclosed nested angle payload must fail");
+        assert!(matches!(
+            nested_err,
+            ParseError::Syntax {
+                line: 1,
+                col: 8,
+                span: Span {
+                    line: 1,
+                    col: 8,
+                    start: 7,
+                    end,
+                },
+                ..
+            } if end == unclosed_nested.len()
         ));
     }
 

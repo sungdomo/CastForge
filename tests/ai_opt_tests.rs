@@ -1105,6 +1105,9 @@ module @o3_keep_inline_64 {{
         budget_opt.tensor_store.materialized_bytes(),
         initial_bytes + 16
     );
+    budget_opt
+        .tensor_store
+        .set_max_bytes(large_before.tensor_store.max_bytes());
     let budget_rep = verify_module_numerics(&large_before, &budget_opt, 1e-5)
         .expect("verify budget-limited numerics");
     assert!(
@@ -1329,5 +1332,265 @@ module @ad_splat {
             );
         }
         other => panic!("expected compact scalar splat DenseElements, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_o3_direct_packed_horizontal_fusion_and_o2_layout_parity() {
+    use castforge::ir::{Attribute, DType, Dim, TensorEntry, TensorType, ValueDef};
+    use castforge::passes::{FoldWeightsPass, FuseActivationsPass, FuseGemmPass, Pass};
+
+    let registry = PassRegistry::with_builtin_passes();
+
+    // Multi-group block: Q/K/V parallel projections (3-way) + SwiGLU gate/up projections (2-way)
+    // using TensorRef weights so TensorStore materialization is exercised.
+    let src = r#"
+module @o3_direct_pack_multi_group {
+  func.func @forward(%x: tensor<2x4xf32>, %h: tensor<2x4xf32>) -> tensor<2x8xf32> {
+    %wq = stablehlo.constant dense_resource<wq_res> : tensor<4x2xf32>
+    %wk = stablehlo.constant dense_resource<wk_res> : tensor<4x2xf32>
+    %wv = stablehlo.constant dense_resource<wv_res> : tensor<4x2xf32>
+    %q = stablehlo.dot_general %x, %wq, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x2xf32>) -> tensor<2x2xf32>
+    %k = stablehlo.dot_general %x, %wk, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x2xf32>) -> tensor<2x2xf32>
+    %v = stablehlo.dot_general %x, %wv, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x2xf32>) -> tensor<2x2xf32>
+    %qkv = stablehlo.concatenate %q, %k, %v {dimension = 1}
+      : (tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x6xf32>
+
+    %wg = stablehlo.constant dense_resource<wg_res> : tensor<4x2xf32>
+    %wu = stablehlo.constant dense_resource<wu_res> : tensor<4x2xf32>
+    %gate = stablehlo.dot_general %h, %wg, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x2xf32>) -> tensor<2x2xf32>
+    %up = stablehlo.dot_general %h, %wu, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x2xf32>) -> tensor<2x2xf32>
+    %zero = stablehlo.constant dense<0.0> : tensor<2x2xf32>
+    %one = stablehlo.constant dense<1.0> : tensor<2x2xf32>
+    %neg = stablehlo.subtract %zero, %gate : tensor<2x2xf32>
+    %exp = stablehlo.exponential %neg : tensor<2x2xf32>
+    %den = stablehlo.add %one, %exp : tensor<2x2xf32>
+    %silu = stablehlo.divide %gate, %den : tensor<2x2xf32>
+    %mlp = stablehlo.multiply %silu, %up : tensor<2x2xf32>
+
+    %out = stablehlo.concatenate %qkv, %mlp {dimension = 1}
+      : (tensor<2x6xf32>, tensor<2x2xf32>) -> tensor<2x8xf32>
+    func.return %out : tensor<2x8xf32>
+  }
+}
+"#;
+    let mut base = parse_mlir(src).expect("parse multi-group");
+    let w_ty = TensorType::static_shape(&[4, 2], DType::F32);
+    for (idx, key) in ["wq_res", "wk_res", "wv_res", "wg_res", "wu_res"]
+        .iter()
+        .enumerate()
+    {
+        let vals: Vec<f32> = (0..8)
+            .map(|i| ((idx * 8 + i) as f32 - 15.0) * 0.125)
+            .collect();
+        base.tensor_store
+            .insert(TensorEntry::from_f32(*key, w_ty.clone(), vals));
+    }
+
+    // 1. Standalone O2 must preserve [K, total_N] layout and rhs_contracting_dimensions = [0].
+    let mut mod_o2 = base.clone();
+    PassManager::from_pipeline_str(&registry, "O2")
+        .expect("O2 pm")
+        .run(&mut mod_o2)
+        .expect("run O2");
+    assert!(mod_o2.verify_strict().is_ok());
+    assert_eq!(mod_o2.audit_orphans(), (0, 0));
+    let o2_dot = mod_o2
+        .ops
+        .values()
+        .find(|op| {
+            op.is_op("stablehlo", "dot_general")
+                && op.attributes.get("castforge.horizontal_weights_folded")
+                    == Some(&Attribute::Bool(true))
+        })
+        .expect("O2 horizontal dot_general");
+    let Some(castforge::stablehlo::StableHloOp::DotGeneral {
+        dimension_numbers: o2_dims,
+        ..
+    }) = castforge::stablehlo::StableHloOp::from_op(o2_dot)
+    else {
+        panic!("expected DotGeneral");
+    };
+    assert_eq!(o2_dims.rhs_contracting_dimensions, vec![0]);
+    assert_ne!(
+        o2_dot.attributes.get("packed_rhs"),
+        Some(&Attribute::Bool(true))
+    );
+    let o2_rhs_ty = mod_o2.values[o2_dot.operands[1]]
+        .ty
+        .as_tensor()
+        .expect("O2 rhs tensor");
+    assert_eq!(o2_rhs_ty.shape, vec![Dim::Static(4), Dim::Static(6)]);
+    let o2_rep = verify_module_numerics(&base, &mod_o2, 1e-5).expect("verify O2 numerics");
+    assert!(o2_rep.passed, "O2 max_abs_diff = {}", o2_rep.max_abs_diff);
+
+    // 2. O3 must emit directly packed [total_N, K] horizontal weights with packed_rhs = true.
+    let mut mod_o3 = base.clone();
+    PassManager::from_pipeline_str(&registry, "O3")
+        .expect("O3 pm")
+        .run(&mut mod_o3)
+        .expect("run O3");
+    assert!(mod_o3.verify_strict().is_ok());
+    assert_eq!(mod_o3.audit_orphans(), (0, 0));
+    let o3_dot = mod_o3
+        .ops
+        .values()
+        .find(|op| {
+            op.is_op("stablehlo", "dot_general")
+                && op.attributes.get("castforge.horizontal_weights_folded")
+                    == Some(&Attribute::Bool(true))
+        })
+        .expect("O3 horizontal dot_general");
+    assert_eq!(
+        o3_dot.attributes.get("lhs_contracting_dimensions"),
+        Some(&Attribute::DenseIntArray(vec![1]))
+    );
+    assert_eq!(
+        o3_dot.attributes.get("rhs_contracting_dimensions"),
+        Some(&Attribute::DenseIntArray(vec![1]))
+    );
+    assert_eq!(
+        o3_dot.attributes.get("packed_rhs"),
+        Some(&Attribute::Bool(true))
+    );
+    let o3_rhs_ty = mod_o3.values[o3_dot.operands[1]]
+        .ty
+        .as_tensor()
+        .expect("O3 rhs tensor");
+    assert_eq!(o3_rhs_ty.shape, vec![Dim::Static(6), Dim::Static(4)]);
+    let o3_mlp = mod_o3
+        .ops
+        .values()
+        .find(|op| {
+            op.is_op("stablehlo", "composite")
+                && op.attributes.get("name").and_then(|a| a.as_str())
+                    == Some("castforge.fused_gated_mlp")
+        })
+        .expect("O3 fused_gated_mlp");
+    assert_eq!(
+        o3_mlp.attributes.get("packed_rhs"),
+        Some(&Attribute::Bool(true))
+    );
+    let o3_mlp_w_ty = mod_o3.values[o3_mlp.operands[1]]
+        .ty
+        .as_tensor()
+        .expect("O3 mlp weight tensor");
+    assert_eq!(o3_mlp_w_ty.shape, vec![Dim::Static(4), Dim::Static(4)]);
+    let o3_rep = verify_module_numerics(&base, &mod_o3, 1e-5).expect("verify O3 numerics");
+    assert!(o3_rep.passed, "O3 max_abs_diff = {}", o3_rep.max_abs_diff);
+
+    // 3. Direct packed FuseActivationsPass + FuseGemmPass must cause fold-weights(mode=pack)
+    //    to skip already-packed horizontal weights (0 ops modified).
+    let mut mod_direct = base.clone();
+    let act_res = FuseActivationsPass {
+        kind: "gated_mlp".to_string(),
+        pack_horizontal_weights: true,
+        ..Default::default()
+    }
+    .run(&mut mod_direct)
+    .expect("run packed fuse-activations");
+    assert!(act_res.changed);
+    assert!(mod_direct.verify_strict().is_ok());
+    let pack_after_act = FoldWeightsPass {
+        mode: "pack".to_string(),
+        ..Default::default()
+    }
+    .run(&mut mod_direct)
+    .expect("run fold-weights pack after packed fuse-activations");
+    assert!(!pack_after_act.changed);
+    assert_eq!(pack_after_act.ops_modified, 0);
+
+    // Also verify FuseGemmPass(kind=horizontal, pack_horizontal_weights=true) directly.
+    let mut mod_gemm = base.clone();
+    let gemm_res = FuseGemmPass {
+        kind: "horizontal".to_string(),
+        pack_horizontal_weights: true,
+    }
+    .run(&mut mod_gemm)
+    .expect("run packed fuse-gemm horizontal");
+    assert!(gemm_res.changed);
+    assert!(mod_gemm.verify_strict().is_ok());
+    let pack_after_gemm = FoldWeightsPass {
+        mode: "pack".to_string(),
+        ..Default::default()
+    }
+    .run(&mut mod_gemm)
+    .expect("run fold-weights pack after packed fuse-gemm");
+    assert!(!pack_after_gemm.changed);
+    assert_eq!(pack_after_gemm.ops_modified, 0);
+    let gemm_rep = verify_module_numerics(&base, &mod_gemm, 1e-5).expect("verify gemm numerics");
+    assert!(
+        gemm_rep.passed,
+        "gemm max_abs_diff = {}",
+        gemm_rep.max_abs_diff
+    );
+
+    // 4. Exercise cache-blocked transpose with non-tile-multiple dimensions (K=37, N=35+33=68,
+    //    plus an unpacked standalone dot_general of 37x39 packed by fold-weights).
+    let tiled_src = r#"
+module @tiled_transpose_check {
+  func.func @forward(%x: tensor<2x37xf32>) -> tensor<2x107xf32> {
+    %w1 = stablehlo.constant dense_resource<tw1> : tensor<37x35xf32>
+    %w2 = stablehlo.constant dense_resource<tw2> : tensor<37x33xf32>
+    %w3 = stablehlo.constant dense_resource<tw3> : tensor<37x39xf32>
+    %y1 = stablehlo.dot_general %x, %w1, contracting_dims = [1] x [0]
+      : (tensor<2x37xf32>, tensor<37x35xf32>) -> tensor<2x35xf32>
+    %y2 = stablehlo.dot_general %x, %w2, contracting_dims = [1] x [0]
+      : (tensor<2x37xf32>, tensor<37x33xf32>) -> tensor<2x33xf32>
+    %h = stablehlo.concatenate %y1, %y2 {dimension = 1}
+      : (tensor<2x35xf32>, tensor<2x33xf32>) -> tensor<2x68xf32>
+    %s = stablehlo.add %x, %x : tensor<2x37xf32>
+    %y3 = stablehlo.dot_general %s, %w3, contracting_dims = [1] x [0]
+      : (tensor<2x37xf32>, tensor<37x39xf32>) -> tensor<2x39xf32>
+    %out = stablehlo.concatenate %h, %y3 {dimension = 1}
+      : (tensor<2x68xf32>, tensor<2x39xf32>) -> tensor<2x107xf32>
+    func.return %out : tensor<2x107xf32>
+  }
+}
+"#;
+    let mut tiled_base = parse_mlir(tiled_src).expect("parse tiled");
+    for (key, cols, seed) in [("tw1", 35usize, 1usize), ("tw2", 33, 2), ("tw3", 39, 3)] {
+        let vals: Vec<f32> = (0..37 * cols)
+            .map(|i| (((i * 17 + seed * 31) % 97) as f32 - 48.0) * 0.02)
+            .collect();
+        tiled_base.tensor_store.insert(TensorEntry::from_f32(
+            key,
+            TensorType::static_shape(&[37, cols as i64], DType::F32),
+            vals,
+        ));
+    }
+    let mut tiled_o3 = tiled_base.clone();
+    PassManager::from_pipeline_str(&registry, "O3")
+        .expect("O3 pm")
+        .run(&mut tiled_o3)
+        .expect("run O3 on tiled");
+    assert!(tiled_o3.verify_strict().is_ok());
+    let tiled_rep =
+        verify_module_numerics(&tiled_base, &tiled_o3, 1e-4).expect("verify tiled numerics");
+    assert!(
+        tiled_rep.passed,
+        "tiled max_abs_diff = {}",
+        tiled_rep.max_abs_diff
+    );
+    // Confirm the standalone dot_general weight was packed via fold-weights too.
+    let packed_dots: Vec<_> = tiled_o3
+        .ops
+        .values()
+        .filter(|op| {
+            op.is_op("stablehlo", "dot_general")
+                && op.attributes.get("packed_rhs") == Some(&Attribute::Bool(true))
+        })
+        .collect();
+    assert_eq!(packed_dots.len(), 2);
+    for dot in packed_dots {
+        let ValueDef::OpResult { op: w_op, .. } = tiled_o3.values[dot.operands[1]].def else {
+            panic!("expected constant weight op");
+        };
+        assert!(tiled_o3.ops[w_op].is_op("stablehlo", "constant"));
     }
 }

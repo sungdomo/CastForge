@@ -42,42 +42,55 @@ impl Pass for CsePass {
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
+        let (res, _) = self.run_for_canonicalize(module);
+        Ok(res)
+    }
+}
+
+impl CsePass {
+    /// Runs CSE/GVN/LICM and reports whether a follow-up canonicalization iteration is needed
+    /// because LICM modified ops, inner `while` CSE removed ops that may unlock hoisting, or
+    /// multi-block non-RPO CSE removed ops.
+    pub(crate) fn run_for_canonicalize(&mut self, module: &mut Module) -> (PassResult, bool) {
         let mut removed = 0usize;
         let mut modified = 0usize;
+        let mut needs_rerun = false;
         let mut value_leader: HashMap<ValueId, ValueId> = HashMap::new();
 
         for fn_id in module.functions() {
             let regions: Vec<RegionId> = module.ops[fn_id].regions.clone();
             let mut env: GvnEnv = HashMap::new();
             for reg_id in regions {
-                let (rem, modif) = self.process_region(module, reg_id, &mut env, &mut value_leader);
+                let (rem, modif, rerun) =
+                    self.process_region(module, reg_id, &mut env, &mut value_leader);
                 removed += rem;
                 modified += modif;
+                needs_rerun |= rerun;
             }
         }
 
-        Ok(PassResult {
+        let res = PassResult {
             pass_name: self.name().to_string(),
             changed: removed > 0 || modified > 0,
             ops_removed: removed,
             ops_modified: modified,
             ops_created: 0,
-        })
+        };
+        (res, modified > 0 || needs_rerun)
     }
-}
 
-impl CsePass {
     fn process_region(
         &self,
         module: &mut Module,
         region_id: RegionId,
         outer_env: &mut GvnEnv,
         value_leader: &mut HashMap<ValueId, ValueId>,
-    ) -> (usize, usize) {
+    ) -> (usize, usize, bool) {
         let mut removed = 0usize;
         let mut modified = 0usize;
+        let mut needs_rerun = false;
         let Some(reg) = module.regions.get(region_id) else {
-            return (0, 0);
+            return (0, 0, false);
         };
         let blocks: Vec<BlockId> = reg.blocks.clone();
 
@@ -86,6 +99,7 @@ impl CsePass {
             let ops = module.block_ops(block_id);
             let mut const_ops: Vec<OpId> = Vec::new();
             let mut non_const_ops: Vec<OpId> = Vec::with_capacity(ops.len());
+            let mut block_removed = 0usize;
             let mut gvn = GvnBlockState {
                 block_env: if self.gvn {
                     outer_env.clone()
@@ -123,6 +137,7 @@ impl CsePass {
                         };
                         if self.try_gvn_dedup(module, hoisted_op_id, h_op, &mut gvn) {
                             removed += 1;
+                            block_removed += 1;
                             continue;
                         }
                         if self.hoist_constants && h_op.is_op("stablehlo", "constant") {
@@ -139,10 +154,11 @@ impl CsePass {
                     } else {
                         gvn.block_env.clone()
                     };
-                    let (rem, modif) =
+                    let (inner_rem, modif, inner_rerun) =
                         self.process_region(module, nested_reg, &mut child_env, gvn.value_leader);
-                    removed += rem;
+                    removed += inner_rem;
                     modified += modif;
+                    needs_rerun |= inner_rerun || (is_while && inner_rem > 0);
                 }
 
                 let Some(op) = module.ops.get(op_id) else {
@@ -150,6 +166,7 @@ impl CsePass {
                 };
                 if self.try_gvn_dedup(module, op_id, op, &mut gvn) {
                     removed += 1;
+                    block_removed += 1;
                     continue;
                 }
 
@@ -158,6 +175,10 @@ impl CsePass {
                 } else {
                     non_const_ops.push(op_id);
                 }
+            }
+
+            if multi_block && block_removed > 0 {
+                needs_rerun = true;
             }
 
             let mut new_order = Vec::with_capacity(const_ops.len() + non_const_ops.len());
@@ -182,7 +203,7 @@ impl CsePass {
             }
         }
 
-        (removed, modified)
+        (removed, modified, needs_rerun)
     }
 
     fn try_gvn_dedup(
@@ -291,10 +312,17 @@ fn extract_region_invariant_ops(module: &mut Module, regions: &[RegionId]) -> Ve
         }
     }
 
+    let mut hoisted_by_block: HashMap<BlockId, HashSet<OpId>> = HashMap::new();
     let mut out = Vec::with_capacity(hoisted_ops.len());
     for (from_blk, hoisted_op_id) in hoisted_ops {
-        module.retain_block_ops(from_blk, |id| id != hoisted_op_id);
+        hoisted_by_block
+            .entry(from_blk)
+            .or_default()
+            .insert(hoisted_op_id);
         out.push(hoisted_op_id);
+    }
+    for (from_blk, hoisted_set) in hoisted_by_block {
+        module.retain_block_ops(from_blk, |id| !hoisted_set.contains(&id));
     }
     out
 }
@@ -340,10 +368,26 @@ fn hash_bytes_fast(mut hash: u64, bytes: &[u8]) -> u64 {
     fnv1a_bytes(hash, remainder)
 }
 
+const DENSE_LITERAL_FULL_HASH_THRESHOLD: usize = 256;
+const DENSE_LITERAL_SAMPLE_LEN: usize = 64;
+
 #[inline]
 fn gvn_hash_str(hash: u64, s: &str) -> u64 {
     let hash = mix_u64(hash, s.len() as u64);
     hash_bytes_fast(hash, s.as_bytes())
+}
+
+#[inline]
+fn gvn_hash_dense_literal(hash: u64, raw_literal: &str) -> u64 {
+    let bytes = raw_literal.as_bytes();
+    if bytes.len() <= DENSE_LITERAL_FULL_HASH_THRESHOLD {
+        return gvn_hash_str(hash, raw_literal);
+    }
+    let mid = (bytes.len() - DENSE_LITERAL_SAMPLE_LEN) / 2;
+    let mut h = mix_u64(hash, bytes.len() as u64);
+    h = hash_bytes_fast(h, &bytes[..DENSE_LITERAL_SAMPLE_LEN]);
+    h = hash_bytes_fast(h, &bytes[mid..mid + DENSE_LITERAL_SAMPLE_LEN]);
+    hash_bytes_fast(h, &bytes[bytes.len() - DENSE_LITERAL_SAMPLE_LEN..])
 }
 
 fn gvn_hash_dtype(hash: u64, dtype: &DType) -> u64 {
@@ -354,6 +398,7 @@ fn gvn_hash_dtype(hash: u64, dtype: &DType) -> u64 {
         DType::I16 => mix_u64(hash, 4),
         DType::I32 => mix_u64(hash, 5),
         DType::I64 => mix_u64(hash, 6),
+        DType::U4 => mix_u64(hash, 19),
         DType::U8 => mix_u64(hash, 7),
         DType::U16 => mix_u64(hash, 8),
         DType::U32 => mix_u64(hash, 9),
@@ -453,7 +498,7 @@ fn gvn_hash_attr(hash: u64, attr: &Attribute) -> u64 {
         }
         Attribute::DenseElements { ty, raw_literal } => {
             let h = gvn_hash_tensor_type(mix_u64(hash, 10), ty);
-            gvn_hash_str(h, raw_literal)
+            gvn_hash_dense_literal(h, raw_literal)
         }
         Attribute::TensorRef { key, ty } => {
             let h = gvn_hash_str(mix_u64(hash, 11), key);
@@ -777,5 +822,120 @@ mod tests {
         };
 
         assert!(Arc::ptr_eq(orig_lit, cloned_lit));
+    }
+
+    #[test]
+    fn test_cse_large_dense_elements_sampled_hash_collision_never_merges() {
+        let elems_a: Vec<String> = (0..128).map(|i| format!("{:06.2}", i as f32)).collect();
+        let mut elems_b = elems_a.clone();
+        // Mutate an element strictly between the 64-byte prefix and 64-byte middle samples.
+        elems_b[20] = "999.99".to_string();
+
+        let lit_a = format!("[{}]", elems_a.join(", "));
+        let lit_b = format!("[{}]", elems_b.join(", "));
+        assert!(lit_a.len() > DENSE_LITERAL_FULL_HASH_THRESHOLD);
+        assert_eq!(lit_a.len(), lit_b.len());
+        assert_ne!(lit_a, lit_b);
+
+        // Verify the sampled hashes intentionally collide while full strings differ.
+        let hash_a = gvn_hash_dense_literal(FNV_OFFSET_BASIS, &lit_a);
+        let hash_b = gvn_hash_dense_literal(FNV_OFFSET_BASIS, &lit_b);
+        assert_eq!(hash_a, hash_b, "expected sampled hashes to collide");
+
+        let mlir = format!(
+            "module @large_const_collision {{\n\
+               func.func @main() -> tensor<128xf32> {{\n\
+                 %c1 = stablehlo.constant dense<{lit_a}> : tensor<128xf32>\n\
+                 %c2 = stablehlo.constant dense<{lit_b}> : tensor<128xf32>\n\
+                 %c3 = stablehlo.constant dense<{lit_a}> : tensor<128xf32>\n\
+                 %s1 = stablehlo.add %c1, %c2 : tensor<128xf32>\n\
+                 %s2 = stablehlo.add %s1, %c3 : tensor<128xf32>\n\
+                 func.return %s2 : tensor<128xf32>\n\
+               }}\n\
+             }}\n"
+        );
+
+        let mut module = parse_mlir(&mlir).expect("parse large_const_collision");
+        let res = CsePass::default()
+            .run(&mut module)
+            .expect("run CsePass on large_const_collision");
+        assert!(res.changed);
+        assert_eq!(res.ops_removed, 1);
+
+        let const_lits: Vec<String> = module
+            .live_ops()
+            .into_iter()
+            .filter_map(|id| {
+                let op = &module.ops[id];
+                if !op.is_op("stablehlo", "constant") {
+                    return None;
+                }
+                match op.attributes.get("value") {
+                    Some(Attribute::DenseElements { raw_literal, .. }) => {
+                        Some(raw_literal.to_string())
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(const_lits.len(), 2);
+        assert!(const_lits.contains(&lit_a));
+        assert!(const_lits.contains(&lit_b));
+        assert!(module.verify().is_ok());
+
+        // CsePass must be idempotent on its own output.
+        let res2 = CsePass::default().run(&mut module).expect("re-run CsePass");
+        assert!(!res2.changed);
+    }
+
+    #[test]
+    fn test_extract_region_invariant_ops_batches_multiple_hoists_in_order() {
+        let mlir = r#"
+module @licm_batch {
+  func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+    %w = stablehlo.while %x : (tensor<4xf32>) -> tensor<4xf32> {
+    ^bb0(%arg0: tensor<4xf32>):
+      %inv1 = stablehlo.add %x, %y : tensor<4xf32>
+      %inv2 = stablehlo.multiply %inv1, %y : tensor<4xf32>
+      %inv3 = stablehlo.subtract %inv2, %x : tensor<4xf32>
+      %body = stablehlo.add %arg0, %inv3 : tensor<4xf32>
+      stablehlo.return %body : tensor<4xf32>
+    }
+    func.return %w : tensor<4xf32>
+  }
+}
+"#;
+        let mut module = parse_mlir(mlir).expect("parse licm_batch");
+        let res = CsePass::default()
+            .run(&mut module)
+            .expect("run CsePass LICM");
+        assert!(res.changed);
+        assert_eq!(res.ops_modified, 4);
+        assert!(module.verify().is_ok());
+
+        let fn_id = module.functions()[0];
+        let entry_blk = module.regions[module.ops[fn_id].regions[0]].blocks[0];
+        let outer_op_names: Vec<&str> = module.blocks[entry_blk]
+            .ops
+            .iter()
+            .map(|&id| module.ops[id].name.name.as_str())
+            .collect();
+        assert_eq!(
+            outer_op_names,
+            vec!["add", "multiply", "subtract", "while", "return"]
+        );
+
+        let while_op_id = module
+            .live_ops()
+            .into_iter()
+            .find(|&id| module.ops[id].is_op("stablehlo", "while"))
+            .expect("find while op");
+        let inner_blk = module.regions[module.ops[while_op_id].regions[0]].blocks[0];
+        let inner_op_names: Vec<&str> = module.blocks[inner_blk]
+            .ops
+            .iter()
+            .map(|&id| module.ops[id].name.name.as_str())
+            .collect();
+        assert_eq!(inner_op_names, vec!["add", "return"]);
     }
 }

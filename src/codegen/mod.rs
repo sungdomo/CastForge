@@ -29,10 +29,11 @@ pub use autotune::{
     AutotuneCandidate, AutotuneCandidateStatus, AutotuneReport, AutotuneScheduleTranslator,
     AutotuneSearchSpace, CompiledJitBinary, JitAutotuneOptions, JitBenchmarkOptions,
     JitBenchmarkResult, JitRepetitionAggregates, JitRepetitionResult, TUNING_RECORD_SCHEMA_VERSION,
-    TuningDatabase, TuningRecord, apply_schedule_to_module, autotune_module, autotune_module_jit,
-    autotune_module_jit_with_fallback, autotune_module_jit_with_options,
-    autotune_module_with_search_space, build_benchmark_result_from_samples, compile_jit_benchmark,
-    compute_workload_hash, execute_compiled_jit_benchmark, jit_execute_and_benchmark,
+    TuningDatabase, TuningRecord, VerificationSkipReason, apply_schedule_to_module,
+    autotune_module, autotune_module_jit, autotune_module_jit_with_fallback,
+    autotune_module_jit_with_options, autotune_module_with_search_space,
+    build_benchmark_result_from_samples, compile_jit_benchmark, compute_workload_hash,
+    execute_compiled_jit_benchmark, jit_execute_and_benchmark,
     jit_execute_and_benchmark_with_options,
 };
 pub use backend::{
@@ -62,13 +63,14 @@ pub use cost_model::{
 };
 pub use disk_cache::{
     ArtifactMetadata, ArtifactTensorSpec, CACHE_DIR_ENV, CompiledArtifact, DiskArtifactCache,
-    compute_artifact_cache_key, current_host_triple, resolve_cache_dir, sha256_hex,
-    sidecar_path_for_lib,
+    ModuleArtifactDigest, compute_artifact_cache_key, compute_artifact_cache_key_with_openmp,
+    current_host_triple, resolve_cache_dir, sha256_hex, sidecar_path_for_lib,
 };
 pub use eval::{
-    BisectReport, BisectStep, NonFiniteKind, NumericMismatchDetail, NumericVerificationReport,
-    bisect_module_snapshots, compare_output_tensors, compare_output_tensors_with_tol,
-    evaluate_function, evaluate_function_profiled, evaluate_module, evaluate_module_profiled,
+    BisectReport, BisectStep, NonFiniteKind, NumericDiffReport, NumericMismatchDetail,
+    NumericVerificationReport, bisect_module_snapshots, compare_output_tensors,
+    compare_output_tensors_with_metrics, compare_output_tensors_with_tol, evaluate_function,
+    evaluate_function_profiled, evaluate_module, evaluate_module_profiled,
     generate_synthetic_inputs, verify_module_numerics,
 };
 pub use inspect::{
@@ -94,10 +96,13 @@ pub use profiler::{
     write_chrome_trace,
 };
 pub(crate) use profiler::{collect_module_profiled_ops, is_profiled_codegen_op};
+#[cfg(feature = "cli")]
+pub(crate) use targets::plan_native_compile;
 pub use targets::{
-    CHeaderTranslator, NativeCompileOptions, NativeEmitFormat, SharedLibTranslator,
-    WgslBindingDesc, WgslBindingKind, WgslCompiledModule, WgslKernelDispatchPlan,
-    WgslStageDispatch, WgslStorageType, compile_native_artifact, compile_shared_lib,
+    CHeaderTranslator, CompiledNativeOutput, NativeCompileOptions, NativeEmitFormat,
+    SharedLibTranslator, WgslBindingDesc, WgslBindingKind, WgslCompiledModule,
+    WgslKernelDispatchPlan, WgslOutputDesc, WgslStageDispatch, WgslStorageType,
+    compile_native_artifact, compile_native_artifact_detailed, compile_shared_lib,
     compile_shared_lib_cached, emit_c_from_loop_ir, emit_c_header, emit_c_module,
     emit_c_module_with_config, emit_cuda_from_loop_ir, emit_cuda_module_with_config,
     emit_hip_from_loop_ir, emit_hip_module_with_config, emit_msl_from_loop_ir,
@@ -108,6 +113,13 @@ pub use targets::{
     emit_wgsl_module_with_metadata, emit_wgsl_with_metadata_from_loop_ir,
 };
 pub use wgpu_runtime::{
-    WgpuDispatchLimits, WgpuExecutor, benchmark_wgsl_module, emit_only_gpu_target_error,
-    execute_wgsl_module, validate_dispatch_plan_limits,
+    WGPU_DEVICE_ENV, WGPU_MAX_STAGES_PER_QUERY_SET, WGPU_QUERY_RESOLVE_ALIGNMENT, WgpuAdapterProbe,
+    WgpuDeviceInfo, WgpuDeviceOptions, WgpuDeviceSelector, WgpuDispatchLimits, WgpuExecutionResult,
+    WgpuExecutor, WgslBenchmarkOutput, WgslBenchmarkWithDeviceOutput, align_up_u64,
+    benchmark_wgsl_module, benchmark_wgsl_module_with_device, emit_only_gpu_target_error,
+    execute_wgsl_module, execute_wgsl_module_all, execute_wgsl_module_profiled,
+    execute_wgsl_module_profiled_with_device, execute_wgsl_module_with_device,
+    format_available_adapters, list_wgpu_devices, parse_device_selector,
+    plan_timestamp_query_chunks, probe_adapter_info, select_adapter_from_list,
+    select_adapter_index, validate_dispatch_plan_limits,
 };

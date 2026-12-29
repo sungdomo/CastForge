@@ -13,7 +13,7 @@ use crate::{
     f32_to_f16_bits, parse_dense_f32_literal,
 };
 use anyhow::Result;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use std::collections::HashMap;
 
 /// Serializes a CastForge [`Module`] into binary MLIR bytecode (`.mlirbc`) using default options.
@@ -81,9 +81,57 @@ impl Translator for MlirBytecodeWriteTranslator {
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
 struct EncodedEntry {
     bytes: Vec<u8>,
     has_custom_encoding: bool,
+}
+
+struct ScopedValueMap {
+    map: HashMap<ValueId, u64>,
+    undo: Vec<(ValueId, Option<u64>)>,
+    scope_depth: usize,
+}
+
+impl ScopedValueMap {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            undo: Vec::new(),
+            scope_depth: 0,
+        }
+    }
+
+    fn get(&self, id: &ValueId) -> Option<u64> {
+        self.map.get(id).copied()
+    }
+
+    fn define(&mut self, id: ValueId) -> u64 {
+        let vid = self.map.len() as u64;
+        let prev = self.map.insert(id, vid);
+        if self.scope_depth > 0 {
+            self.undo.push((id, prev));
+        }
+        vid
+    }
+
+    fn push_scope(&mut self) -> usize {
+        self.scope_depth += 1;
+        self.undo.len()
+    }
+
+    fn pop_scope(&mut self, mark: usize) {
+        self.scope_depth = self.scope_depth.saturating_sub(1);
+        while self.undo.len() > mark {
+            if let Some((id, prev)) = self.undo.pop() {
+                if let Some(old_vid) = prev {
+                    self.map.insert(id, old_vid);
+                } else {
+                    self.map.remove(&id);
+                }
+            }
+        }
+    }
 }
 
 struct ResourceRecord {
@@ -99,10 +147,8 @@ pub struct MlirBytecodeWriter<'a> {
     strings: IndexMap<String, u64>,
     dialects: IndexMap<String, u64>,
     op_names: IndexMap<(u64, String), u64>,
-    types: Vec<EncodedEntry>,
-    type_dedup: HashMap<(bool, Vec<u8>), u64>,
-    attrs: Vec<EncodedEntry>,
-    attr_dedup: HashMap<(bool, Vec<u8>), u64>,
+    types: IndexSet<EncodedEntry>,
+    attrs: IndexSet<EncodedEntry>,
     resource_handles: IndexMap<String, u64>,
     resource_records: Vec<ResourceRecord>,
     resource_report: ResourcePrintReport,
@@ -117,10 +163,8 @@ impl<'a> MlirBytecodeWriter<'a> {
             strings: IndexMap::new(),
             dialects: IndexMap::new(),
             op_names: IndexMap::new(),
-            types: Vec::new(),
-            type_dedup: HashMap::new(),
-            attrs: Vec::new(),
-            attr_dedup: HashMap::new(),
+            types: IndexSet::new(),
+            attrs: IndexSet::new(),
             resource_handles: IndexMap::new(),
             resource_records: Vec::new(),
             resource_report: ResourcePrintReport::default(),
@@ -274,24 +318,32 @@ impl<'a> MlirBytecodeWriter<'a> {
                 | TensorBacking::F32Data(_)
                 | TensorBacking::SplatF32(_)
                 | TensorBacking::QuantizedI8 { .. } => {
-                    if let Some(raw) = serialize_tensor_entry_bytes(entry) {
+                    if let Some(payload_len) = serialized_resource_byte_len(entry) {
                         let within_cap = match self.options.emit_resources {
                             ResourceEmitPolicy::Auto => self
                                 .resource_report
                                 .emitted_bytes
-                                .checked_add(raw.len())
+                                .checked_add(payload_len)
                                 .is_some_and(|t| t <= self.options.max_inline_resource_bytes),
                             ResourceEmitPolicy::Always => true,
                             ResourceEmitPolicy::Never => false,
                         };
-                        if within_cap {
+                        if !within_cap {
+                            self.resource_report.omitted.push(OmittedResource {
+                                key,
+                                byte_len: payload_len,
+                                reason: OmittedResourceReason::ExceedsByteCap,
+                            });
+                            None
+                        } else if let Some(raw) = serialize_tensor_entry_bytes(entry) {
                             self.resource_report.emitted_count += 1;
-                            self.resource_report.emitted_bytes += raw.len();
+                            self.resource_report.emitted_bytes =
+                                self.resource_report.emitted_bytes.saturating_add(raw.len());
                             Some(raw)
                         } else {
                             self.resource_report.omitted.push(OmittedResource {
                                 key,
-                                byte_len: raw.len(),
+                                byte_len: entry.storage_bytes(),
                                 reason: OmittedResourceReason::ExceedsByteCap,
                             });
                             None
@@ -328,31 +380,19 @@ impl<'a> MlirBytecodeWriter<'a> {
     }
 
     fn intern_type_entry(&mut self, bytes: Vec<u8>, has_custom_encoding: bool) -> u64 {
-        let key = (has_custom_encoding, bytes);
-        if let Some(&id) = self.type_dedup.get(&key) {
-            return id;
-        }
-        let id = self.types.len() as u64;
-        self.types.push(EncodedEntry {
-            bytes: key.1.clone(),
+        let (idx, _) = self.types.insert_full(EncodedEntry {
+            bytes,
             has_custom_encoding,
         });
-        self.type_dedup.insert(key, id);
-        id
+        idx as u64
     }
 
     fn intern_attr_entry(&mut self, bytes: Vec<u8>, has_custom_encoding: bool) -> u64 {
-        let key = (has_custom_encoding, bytes);
-        if let Some(&id) = self.attr_dedup.get(&key) {
-            return id;
-        }
-        let id = self.attrs.len() as u64;
-        self.attrs.push(EncodedEntry {
-            bytes: key.1.clone(),
+        let (idx, _) = self.attrs.insert_full(EncodedEntry {
+            bytes,
             has_custom_encoding,
         });
-        self.attr_dedup.insert(key, id);
-        id
+        idx as u64
     }
 
     fn intern_dtype(&mut self, dtype: &DType) -> u64 {
@@ -381,6 +421,10 @@ impl<'a> MlirBytecodeWriter<'a> {
             DType::I64 => {
                 encode_varint(builtin_type::INTEGER, &mut buf);
                 encode_varint(64 << 2, &mut buf);
+            }
+            DType::U4 => {
+                encode_varint(builtin_type::INTEGER, &mut buf);
+                encode_varint((4 << 2) | 2, &mut buf);
             }
             DType::U8 => {
                 encode_varint(builtin_type::INTEGER, &mut buf);
@@ -668,7 +712,7 @@ impl<'a> MlirBytecodeWriter<'a> {
         encode_varint((1u64 << 1) | 1, &mut out);
 
         let mut reg_buf = Vec::new();
-        let mut val_map = HashMap::new();
+        let mut val_map = ScopedValueMap::new();
         self.encode_region(self.module.root_region, &mut reg_buf, &mut val_map)?;
 
         if self.options.version >= 1 {
@@ -683,7 +727,7 @@ impl<'a> MlirBytecodeWriter<'a> {
         &mut self,
         region_id: RegionId,
         out: &mut Vec<u8>,
-        val_map: &mut HashMap<ValueId, u64>,
+        val_map: &mut ScopedValueMap,
     ) -> Result<(), BytecodeError> {
         let region =
             self.module
@@ -708,7 +752,7 @@ impl<'a> MlirBytecodeWriter<'a> {
         &mut self,
         blk_id: BlockId,
         out: &mut Vec<u8>,
-        val_map: &mut HashMap<ValueId, u64>,
+        val_map: &mut ScopedValueMap,
     ) -> Result<(), BytecodeError> {
         let block = self
             .module
@@ -734,8 +778,7 @@ impl<'a> MlirBytecodeWriter<'a> {
                 let tid = self.intern_type(&arg.ty);
                 encode_varint(tid, out);
                 encode_varint(unk_loc, out);
-                let vid = val_map.len() as u64;
-                val_map.insert(arg_id, vid);
+                val_map.define(arg_id);
             }
         }
         for &op_id in &block.ops {
@@ -748,7 +791,7 @@ impl<'a> MlirBytecodeWriter<'a> {
         &mut self,
         op_id: OpId,
         out: &mut Vec<u8>,
-        val_map: &mut HashMap<ValueId, u64>,
+        val_map: &mut ScopedValueMap,
     ) -> Result<(), BytecodeError> {
         let op = self
             .module
@@ -801,7 +844,7 @@ impl<'a> MlirBytecodeWriter<'a> {
         if !op.operands.is_empty() {
             encode_varint(op.operands.len() as u64, out);
             for &operand_id in &op.operands {
-                let &vid = val_map
+                let vid = val_map
                     .get(&operand_id)
                     .ok_or_else(|| BytecodeError::EncodeError {
                         message: format!(
@@ -815,8 +858,7 @@ impl<'a> MlirBytecodeWriter<'a> {
 
         // Register results in value map after operands (matching MLIR numbering).
         for &res_id in &op.results {
-            let vid = val_map.len() as u64;
-            val_map.insert(res_id, vid);
+            val_map.define(res_id);
         }
 
         if !op.regions.is_empty() {
@@ -825,7 +867,7 @@ impl<'a> MlirBytecodeWriter<'a> {
             encode_varint(raw, out);
             if is_isolated {
                 let mut inner_buf = Vec::new();
-                let mut inner_vals = HashMap::new();
+                let mut inner_vals = ScopedValueMap::new();
                 for &reg_id in &op.regions {
                     self.encode_region(reg_id, &mut inner_buf, &mut inner_vals)?;
                 }
@@ -836,8 +878,10 @@ impl<'a> MlirBytecodeWriter<'a> {
                 }
             } else {
                 for &reg_id in &op.regions {
-                    let mut scoped_vals = val_map.clone();
-                    self.encode_region(reg_id, out, &mut scoped_vals)?;
+                    let mark = val_map.push_scope();
+                    let res = self.encode_region(reg_id, out, val_map);
+                    val_map.pop_scope(mark);
+                    res?;
                 }
             }
         }
@@ -1018,6 +1062,31 @@ fn collect_tensor_refs_in_attr(attr: &Attribute, out: &mut IndexMap<String, Tens
     }
 }
 
+fn serialized_resource_byte_len(entry: &TensorEntry) -> Option<usize> {
+    match &entry.backing {
+        TensorBacking::InMemory(bytes) => Some(bytes.len()),
+        TensorBacking::F32Data(vals) => {
+            let elem_bytes = match entry.ty.dtype {
+                DType::F16 | DType::BF16 => 2usize,
+                DType::F64 => 8usize,
+                _ => 4usize,
+            };
+            vals.len().checked_mul(elem_bytes)
+        }
+        TensorBacking::SplatF32(_) => {
+            let count = usize::try_from(entry.ty.num_elements()?).ok()?;
+            if count > MAX_INLINE_DENSE_ELEMENTS {
+                return None;
+            }
+            count.checked_mul(dtype_encoded_byte_len(&entry.ty.dtype))
+        }
+        TensorBacking::QuantizedI8 { data, .. } => Some(data.len()),
+        TensorBacking::ExternalFile { .. }
+        | TensorBacking::Symbolic
+        | TensorBacking::QuantizedBlocks { .. } => None,
+    }
+}
+
 fn serialize_tensor_entry_bytes(entry: &TensorEntry) -> Option<Vec<u8>> {
     match &entry.backing {
         TensorBacking::InMemory(bytes) => Some(bytes.clone()),
@@ -1056,10 +1125,15 @@ fn serialize_tensor_entry_bytes(entry: &TensorEntry) -> Option<Vec<u8>> {
             if count > MAX_INLINE_DENSE_ELEMENTS {
                 return None;
             }
-            let elem = encode_f64_as_dtype_bytes(&entry.ty.dtype, f64::from(*val));
-            let mut out = Vec::with_capacity(count.checked_mul(elem.len())?);
-            for _ in 0..count {
-                out.extend_from_slice(&elem);
+            let elem_bytes = dtype_encoded_byte_len(&entry.ty.dtype);
+            let total_bytes = count.checked_mul(elem_bytes)?;
+            let mut out = Vec::with_capacity(total_bytes);
+            if count > 0 {
+                push_f64_as_dtype_bytes(&entry.ty.dtype, f64::from(*val), &mut out);
+                let elem_len = out.len();
+                for _ in 1..count {
+                    out.extend_from_within(0..elem_len);
+                }
             }
             Some(out)
         }
@@ -1104,24 +1178,37 @@ fn encode_dense_elements_blob(ty: &TensorType, raw_literal: &str) -> Option<Vec<
     // Scalar splat (numeric)
     if !trimmed.starts_with('[') {
         if let Ok(v) = trimmed.parse::<i64>() {
-            return Some(encode_i64_as_dtype_bytes(&ty.dtype, v));
+            let mut out = Vec::with_capacity(dtype_encoded_byte_len(&ty.dtype));
+            push_i64_as_dtype_bytes(&ty.dtype, v, &mut out);
+            return Some(out);
         }
         if let Ok(v) = trimmed.parse::<f64>() {
-            return Some(encode_f64_as_dtype_bytes(&ty.dtype, v));
+            let mut out = Vec::with_capacity(dtype_encoded_byte_len(&ty.dtype));
+            push_f64_as_dtype_bytes(&ty.dtype, v, &mut out);
+            return Some(out);
         }
         return None;
     }
+    let elem_bytes = dtype_encoded_byte_len(&ty.dtype);
     // Bracketed array
     if ty.dtype.is_float() {
         let expected_len = usize::try_from(ty.num_elements()?).ok()?;
         let vals = parse_dense_f32_literal(trimmed, expected_len)?;
-        let mut out = Vec::new();
+        let cap = vals.len().checked_mul(elem_bytes)?;
+        let mut out = Vec::with_capacity(cap);
         for v in vals {
-            out.extend_from_slice(&encode_f64_as_dtype_bytes(&ty.dtype, f64::from(v)));
+            push_f64_as_dtype_bytes(&ty.dtype, f64::from(v), &mut out);
         }
         return Some(out);
     }
-    let mut out = Vec::new();
+    let max_tokens = trimmed.len() / 2 + 1;
+    let cap = ty
+        .num_elements()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(max_tokens))
+        .and_then(|n| n.checked_mul(elem_bytes))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(cap);
     for tok in trimmed.split(',') {
         let t = tok.trim().trim_matches(|c| c == '[' || c == ']').trim();
         if t.is_empty() {
@@ -1136,7 +1223,7 @@ fn encode_dense_elements_blob(ty: &TensorType, raw_literal: &str) -> Option<Vec<
             out.push(b);
         } else {
             let v = t.parse::<i64>().ok()?;
-            out.extend_from_slice(&encode_i64_as_dtype_bytes(&ty.dtype, v));
+            push_i64_as_dtype_bytes(&ty.dtype, v, &mut out);
         }
     }
     if matches!(ty.dtype, DType::I1) {
@@ -1151,39 +1238,55 @@ fn encode_dense_elements_blob(ty: &TensorType, raw_literal: &str) -> Option<Vec<
     Some(out)
 }
 
-fn encode_f64_as_dtype_bytes(dtype: &DType, val: f64) -> Vec<u8> {
+fn dtype_encoded_byte_len(dtype: &DType) -> usize {
     match dtype {
-        DType::F16 => f32_to_f16_bits(val as f32).to_le_bytes().to_vec(),
-        DType::BF16 => f32_to_bf16_bits(val as f32).to_le_bytes().to_vec(),
-        DType::F32 => (val as f32).to_le_bytes().to_vec(),
-        DType::F64 => val.to_le_bytes().to_vec(),
-        DType::I1 => vec![u8::from(val != 0.0)],
-        DType::I4 | DType::I8 | DType::QuantUniform { .. } => vec![(val as i8) as u8],
-        DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => vec![val as u8],
-        DType::I16 => (val as i16).to_le_bytes().to_vec(),
-        DType::U16 => (val as u16).to_le_bytes().to_vec(),
-        DType::I32 => (val as i32).to_le_bytes().to_vec(),
-        DType::U32 => (val as u32).to_le_bytes().to_vec(),
-        DType::I64 | DType::Index => (val as i64).to_le_bytes().to_vec(),
-        DType::U64 => (val as u64).to_le_bytes().to_vec(),
+        DType::I1
+        | DType::I4
+        | DType::U4
+        | DType::I8
+        | DType::U8
+        | DType::F8E4M3FN
+        | DType::F8E5M2
+        | DType::QuantUniform { .. } => 1,
+        DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 2,
+        DType::F32 | DType::I32 | DType::U32 => 4,
+        DType::F64 | DType::I64 | DType::U64 | DType::Index => 8,
     }
 }
 
-fn encode_i64_as_dtype_bytes(dtype: &DType, val: i64) -> Vec<u8> {
+fn push_f64_as_dtype_bytes(dtype: &DType, val: f64, out: &mut Vec<u8>) {
     match dtype {
-        DType::I1 => vec![u8::from(val != 0)],
-        DType::I4 | DType::I8 | DType::QuantUniform { .. } => vec![(val as i8) as u8],
-        DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => vec![val as u8],
-        DType::I16 => (val as i16).to_le_bytes().to_vec(),
-        DType::U16 => (val as u16).to_le_bytes().to_vec(),
-        DType::I32 => (val as i32).to_le_bytes().to_vec(),
-        DType::U32 => (val as u32).to_le_bytes().to_vec(),
-        DType::I64 | DType::Index => val.to_le_bytes().to_vec(),
-        DType::U64 => (val as u64).to_le_bytes().to_vec(),
-        DType::F16 => f32_to_f16_bits(val as f32).to_le_bytes().to_vec(),
-        DType::BF16 => f32_to_bf16_bits(val as f32).to_le_bytes().to_vec(),
-        DType::F32 => (val as f32).to_le_bytes().to_vec(),
-        DType::F64 => (val as f64).to_le_bytes().to_vec(),
+        DType::F16 => out.extend_from_slice(&f32_to_f16_bits(val as f32).to_le_bytes()),
+        DType::BF16 => out.extend_from_slice(&f32_to_bf16_bits(val as f32).to_le_bytes()),
+        DType::F32 => out.extend_from_slice(&(val as f32).to_le_bytes()),
+        DType::F64 => out.extend_from_slice(&val.to_le_bytes()),
+        DType::I1 => out.push(u8::from(val != 0.0)),
+        DType::I4 | DType::I8 | DType::QuantUniform { .. } => out.push((val as i8) as u8),
+        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => out.push(val as u8),
+        DType::I16 => out.extend_from_slice(&(val as i16).to_le_bytes()),
+        DType::U16 => out.extend_from_slice(&(val as u16).to_le_bytes()),
+        DType::I32 => out.extend_from_slice(&(val as i32).to_le_bytes()),
+        DType::U32 => out.extend_from_slice(&(val as u32).to_le_bytes()),
+        DType::I64 | DType::Index => out.extend_from_slice(&(val as i64).to_le_bytes()),
+        DType::U64 => out.extend_from_slice(&(val as u64).to_le_bytes()),
+    }
+}
+
+fn push_i64_as_dtype_bytes(dtype: &DType, val: i64, out: &mut Vec<u8>) {
+    match dtype {
+        DType::I1 => out.push(u8::from(val != 0)),
+        DType::I4 | DType::I8 | DType::QuantUniform { .. } => out.push((val as i8) as u8),
+        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => out.push(val as u8),
+        DType::I16 => out.extend_from_slice(&(val as i16).to_le_bytes()),
+        DType::U16 => out.extend_from_slice(&(val as u16).to_le_bytes()),
+        DType::I32 => out.extend_from_slice(&(val as i32).to_le_bytes()),
+        DType::U32 => out.extend_from_slice(&(val as u32).to_le_bytes()),
+        DType::I64 | DType::Index => out.extend_from_slice(&val.to_le_bytes()),
+        DType::U64 => out.extend_from_slice(&(val as u64).to_le_bytes()),
+        DType::F16 => out.extend_from_slice(&f32_to_f16_bits(val as f32).to_le_bytes()),
+        DType::BF16 => out.extend_from_slice(&f32_to_bf16_bits(val as f32).to_le_bytes()),
+        DType::F32 => out.extend_from_slice(&(val as f32).to_le_bytes()),
+        DType::F64 => out.extend_from_slice(&(val as f64).to_le_bytes()),
     }
 }
 
@@ -1445,5 +1548,330 @@ mod tests {
         let reencoded =
             encode_dense_elements_blob(&ty, raw_literal).expect("re-encode decoded hex literal");
         assert_eq!(reencoded, encoded_blob);
+    }
+
+    #[test]
+    fn test_dense_elements_in_place_encoding_and_roundtrip() {
+        let f32_ty = TensorType::static_shape(&[3], DType::F32);
+        let f32_blob =
+            encode_dense_elements_blob(&f32_ty, "[1.0, -2.5, 3.25]").expect("encode f32 array");
+        let mut expected_f32 = Vec::new();
+        for v in [1.0f32, -2.5f32, 3.25f32] {
+            expected_f32.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(f32_blob, expected_f32);
+
+        let i32_ty = TensorType::static_shape(&[4], DType::I32);
+        let i32_blob =
+            encode_dense_elements_blob(&i32_ty, "[10, -20, 30, 40]").expect("encode i32 array");
+        let mut expected_i32 = Vec::new();
+        for v in [10i32, -20, 30, 40] {
+            expected_i32.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(i32_blob, expected_i32);
+
+        let i1_ty = TensorType::static_shape(&[4], DType::I1);
+        let i1_blob = encode_dense_elements_blob(&i1_ty, "[true, false, true, true]")
+            .expect("encode i1 array");
+        assert_eq!(i1_blob, vec![0b1101]);
+
+        let mlir = concat!(
+            "module @dense_test {\n",
+            "  func.func @main() -> tensor<2x2xf32> {\n",
+            "    %a = stablehlo.constant dense<[[1.0, 2.0], [3.0, 4.0]]> : tensor<2x2xf32>\n",
+            "    %b = stablehlo.constant dense<[[1.0, 2.0], [3.0, 4.0]]> : tensor<2x2xf32>\n",
+            "    %c = stablehlo.add %a, %b : tensor<2x2xf32>\n",
+            "    return %c : tensor<2x2xf32>\n",
+            "  }\n",
+            "}\n"
+        );
+        let module = parse_mlir(mlir).expect("parse dense mlir");
+        let bc = write_mlir_bytecode(&module).expect("encode dense mlir");
+        let decoded = parse_mlir_bytecode(&bc).expect("decode dense mlir");
+        assert!(decoded.verify().is_ok());
+    }
+
+    #[test]
+    fn test_encode_dense_elements_caps_integer_prealloc_to_literal_len() {
+        let huge_ty = TensorType::static_shape(&[1_000_000_000], DType::I64);
+        let blob = encode_dense_elements_blob(&huge_ty, "[1, 2]").expect("encode small literal");
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&1i64.to_le_bytes());
+        expected.extend_from_slice(&2i64.to_le_bytes());
+        assert_eq!(blob, expected);
+        assert!(blob.capacity() <= 64);
+
+        let u4_ty = TensorType::static_shape(&[2], DType::U4);
+        assert_eq!(
+            encode_dense_elements_blob(&u4_ty, "[3, 15]"),
+            Some(vec![3, 15])
+        );
+        assert_eq!(encode_dense_elements_blob(&u4_ty, "7"), Some(vec![7]));
+    }
+
+    #[test]
+    fn test_capped_16mb_resource_reports_exact_omitted_len() {
+        let mut module = Module::new(Some("capped_big".to_string()));
+        let ty = TensorType::static_shape(&[2048, 2048], DType::F32);
+        let vals = vec![0.5f32; 2048 * 2048];
+        module
+            .tensor_store
+            .try_insert(TensorEntry::from_f32("w_16mb", ty.clone(), vals))
+            .expect("insert 16MB weight");
+
+        let fn_blk = module.create_block(None);
+        let mut c_attrs = IndexMap::new();
+        c_attrs.insert(
+            "value".to_string(),
+            Attribute::TensorRef {
+                key: "w_16mb".to_string(),
+                ty: ty.clone(),
+            },
+        );
+        let c_op = module.add_operation(
+            fn_blk,
+            crate::OpName::new("stablehlo", "constant"),
+            smallvec::SmallVec::new(),
+            vec![(Some("w".to_string()), Type::Tensor(ty.clone()))],
+            c_attrs,
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        let c_val = module.ops[c_op].results[0];
+        module.add_operation(
+            fn_blk,
+            crate::OpName::new("func", "return"),
+            smallvec::smallvec![c_val],
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        let fn_reg = module.create_region(vec![fn_blk]);
+        let mut fn_attrs = IndexMap::new();
+        fn_attrs.insert(
+            "sym_name".to_string(),
+            Attribute::String("main".to_string()),
+        );
+        fn_attrs.insert(
+            "function_type".to_string(),
+            Attribute::Type(Type::Function {
+                inputs: Vec::new(),
+                results: vec![Type::Tensor(ty)],
+            }),
+        );
+        let root_blk = module.body_block();
+        module.add_operation(
+            root_blk,
+            crate::OpName::new("func", "func"),
+            smallvec::SmallVec::new(),
+            Vec::new(),
+            fn_attrs,
+            vec![fn_reg],
+            false,
+            Location::Unknown,
+        );
+
+        let (bc, report) = write_mlir_bytecode_with_report(
+            &module,
+            BytecodeWriteOptions {
+                max_inline_resource_bytes: 1024,
+                ..BytecodeWriteOptions::default()
+            },
+        )
+        .expect("encode capped 16MB");
+        assert_eq!(report.emitted_count, 0);
+        assert_eq!(report.emitted_bytes, 0);
+        assert_eq!(report.omitted.len(), 1);
+        assert_eq!(report.omitted[0].key, "w_16mb");
+        assert_eq!(report.omitted[0].byte_len, 16 * 1024 * 1024);
+        assert_eq!(
+            report.omitted[0].reason,
+            OmittedResourceReason::ExceedsByteCap
+        );
+
+        let decoded = parse_mlir_bytecode(&bc).expect("decode capped 16MB");
+        assert!(decoded.tensor_store.get("w_16mb").is_none());
+    }
+
+    #[test]
+    fn test_scoped_value_map_rollback_and_nested_non_isolated_regions() {
+        // Direct rollback verification for inserted and shadowed keys.
+        let mut module = Module::new(Some("nested_regions".to_string()));
+        let ty = Type::Tensor(TensorType::static_shape(&[4], DType::F32));
+        let cond_ty = Type::Tensor(TensorType::static_shape(&[], DType::I1));
+
+        let fn_blk = module.create_block(None);
+        let pred_arg = module.add_block_argument(fn_blk, Some("pred".to_string()), cond_ty);
+        let x_arg = module.add_block_argument(fn_blk, Some("x".to_string()), ty.clone());
+
+        // Inner nested non-isolated region inside the `then` branch.
+        let inner_blk = module.create_block(None);
+        let inner_add = module.add_operation(
+            inner_blk,
+            crate::OpName::new("stablehlo", "add"),
+            smallvec::smallvec![x_arg, x_arg],
+            vec![(Some("inner_sum".to_string()), ty.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        let inner_val = module.ops[inner_add].results[0];
+        module.add_operation(
+            inner_blk,
+            crate::OpName::new("stablehlo", "return"),
+            smallvec::smallvec![inner_val],
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        let inner_reg = module.create_region(vec![inner_blk]);
+
+        let then_blk = module.create_block(None);
+        let nested_if = module.add_operation(
+            then_blk,
+            crate::OpName::new("stablehlo", "if"),
+            smallvec::smallvec![pred_arg],
+            vec![(Some("nested_res".to_string()), ty.clone())],
+            IndexMap::new(),
+            vec![inner_reg],
+            false,
+            Location::Unknown,
+        );
+        let nested_res = module.ops[nested_if].results[0];
+        module.add_operation(
+            then_blk,
+            crate::OpName::new("stablehlo", "return"),
+            smallvec::smallvec![nested_res],
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        let then_reg = module.create_region(vec![then_blk]);
+
+        let else_blk = module.create_block(None);
+        let else_mul = module.add_operation(
+            else_blk,
+            crate::OpName::new("stablehlo", "multiply"),
+            smallvec::smallvec![x_arg, x_arg],
+            vec![(Some("else_prod".to_string()), ty.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        let else_val = module.ops[else_mul].results[0];
+        module.add_operation(
+            else_blk,
+            crate::OpName::new("stablehlo", "return"),
+            smallvec::smallvec![else_val],
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        let else_reg = module.create_region(vec![else_blk]);
+
+        let outer_if = module.add_operation(
+            fn_blk,
+            crate::OpName::new("stablehlo", "if"),
+            smallvec::smallvec![pred_arg],
+            vec![(Some("if_res".to_string()), ty.clone())],
+            IndexMap::new(),
+            vec![then_reg, else_reg],
+            false,
+            Location::Unknown,
+        );
+        let if_res = module.ops[outer_if].results[0];
+        let final_add = module.add_operation(
+            fn_blk,
+            crate::OpName::new("stablehlo", "add"),
+            smallvec::smallvec![if_res, x_arg],
+            vec![(Some("out".to_string()), ty.clone())],
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        let out_val = module.ops[final_add].results[0];
+        module.add_operation(
+            fn_blk,
+            crate::OpName::new("func", "return"),
+            smallvec::smallvec![out_val],
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+
+        let fn_reg = module.create_region(vec![fn_blk]);
+        let mut fn_attrs = IndexMap::new();
+        fn_attrs.insert(
+            "sym_name".to_string(),
+            Attribute::String("nested_if".to_string()),
+        );
+        fn_attrs.insert(
+            "function_type".to_string(),
+            Attribute::Type(Type::Function {
+                inputs: vec![
+                    Type::Tensor(TensorType::static_shape(&[], DType::I1)),
+                    ty.clone(),
+                ],
+                results: vec![ty],
+            }),
+        );
+        let root_blk = module.body_block();
+        module.add_operation(
+            root_blk,
+            crate::OpName::new("func", "func"),
+            smallvec::SmallVec::new(),
+            Vec::new(),
+            fn_attrs,
+            vec![fn_reg],
+            false,
+            Location::Unknown,
+        );
+
+        // Verify ScopedValueMap rollback on inserted + shadowed keys directly.
+        let mut svm = ScopedValueMap::new();
+        assert_eq!(svm.define(pred_arg), 0);
+        assert_eq!(svm.define(x_arg), 1);
+        let m1 = svm.push_scope();
+        assert_eq!(svm.define(inner_val), 2);
+        // Shadow existing key `x_arg`.
+        assert_eq!(svm.define(x_arg), 3);
+        assert_eq!(svm.get(&x_arg), Some(3));
+        let m2 = svm.push_scope();
+        assert_eq!(svm.define(else_val), 3);
+        svm.pop_scope(m2);
+        assert_eq!(svm.get(&else_val), None);
+        assert_eq!(svm.get(&x_arg), Some(3));
+        svm.pop_scope(m1);
+        assert_eq!(svm.get(&inner_val), None);
+        assert_eq!(svm.get(&x_arg), Some(1));
+        assert_eq!(svm.get(&pred_arg), Some(0));
+
+        // Round-trip nested non-isolated regions across all bytecode versions.
+        for ver in MIN_BYTECODE_VERSION..=MAX_BYTECODE_VERSION {
+            let bc = write_mlir_bytecode_with_options(
+                &module,
+                BytecodeWriteOptions {
+                    version: ver,
+                    ..BytecodeWriteOptions::default()
+                },
+            )
+            .expect("encode nested non-isolated regions");
+            let decoded = parse_mlir_bytecode(&bc).expect("decode nested non-isolated regions");
+            assert!(decoded.verify().is_ok());
+        }
     }
 }

@@ -2,18 +2,17 @@
 //! (`castforge_ir::bytecode::reader`).
 
 use super::encoding::{
-    ALIGNMENT_BYTE, BytecodeError, MAX_BYTECODE_VERSION, MAX_PREALLOC_CAPACITY,
-    MAX_TYPE_ATTR_DEPTH, MIN_BYTECODE_VERSION, MLIR_BYTECODE_MAGIC, ResourceKind, SectionId,
-    builtin_attr, builtin_type, decode_signed_varint, decode_varint, op_mask, stablehlo_attr,
-    stablehlo_type,
+    ALIGNMENT_BYTE, BytecodeError, MAX_BYTECODE_VERSION, MAX_EXPANDED_ATTR_TYPE_BYTES,
+    MAX_EXPANDED_ATTR_TYPE_NODES, MAX_PREALLOC_CAPACITY, MAX_TYPE_ATTR_DEPTH, MIN_BYTECODE_VERSION,
+    MLIR_BYTECODE_MAGIC, ResourceKind, SectionId, builtin_attr, builtin_type, decode_signed_varint,
+    decode_varint, op_mask, stablehlo_attr, stablehlo_type,
 };
 use crate::parser::{MAX_REGION_NESTING_DEPTH, parse_attribute_value, parse_type};
-use crate::tensor_store::format_nd_slice;
+use crate::tensor_store::{write_mlir_f32, write_mlir_f64, write_nd_indexed, write_nd_slice};
 use crate::{
     Attribute, BlockId, DEFAULT_MAX_TENSOR_STORE_BYTES, DType, Dim, Location,
     MAX_INLINE_DENSE_ELEMENTS, Module, OpName, Payload, RegionId, TensorBacking, TensorEntry,
     TensorStore, TensorType, Translator, Type, ValueId, bf16_bits_to_f32, f16_bits_to_f32,
-    format_dense_f32_literal,
 };
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -92,6 +91,52 @@ struct AttrTypeEntryMeta {
 enum ResolvedAttr {
     Attr(Attribute),
     Loc(Location),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ExpansionCost {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl ExpansionCost {
+    fn single_type(extra_bytes: usize) -> Self {
+        Self {
+            nodes: 1,
+            bytes: size_of::<Type>().saturating_add(extra_bytes),
+        }
+    }
+
+    fn single_attr(extra_bytes: usize) -> Self {
+        Self {
+            nodes: 1,
+            bytes: size_of::<Attribute>().saturating_add(extra_bytes),
+        }
+    }
+
+    fn single_loc(extra_bytes: usize) -> Self {
+        Self {
+            nodes: 1,
+            bytes: size_of::<Location>().saturating_add(extra_bytes),
+        }
+    }
+
+    fn checked_add(self, rhs: Self) -> Option<Self> {
+        Some(Self {
+            nodes: self.nodes.checked_add(rhs.nodes)?,
+            bytes: self.bytes.checked_add(rhs.bytes)?,
+        })
+    }
+}
+
+struct CachedAttr {
+    value: ResolvedAttr,
+    cost: ExpansionCost,
+}
+
+struct CachedType {
+    value: Type,
+    cost: ExpansionCost,
 }
 
 struct Cursor<'a> {
@@ -290,10 +335,12 @@ pub struct MlirBytecodeReader<'a> {
     attr_type_section: SectionSlice<'a>,
     attr_metas: Vec<AttrTypeEntryMeta>,
     type_metas: Vec<AttrTypeEntryMeta>,
-    resolved_attrs: Vec<Option<ResolvedAttr>>,
-    resolved_types: Vec<Option<Type>>,
+    resolved_attrs: Vec<Option<CachedAttr>>,
+    resolved_types: Vec<Option<CachedType>>,
     resolving_attrs: Vec<bool>,
     resolving_types: Vec<bool>,
+    expanded_nodes: usize,
+    expanded_bytes: usize,
     properties_blobs: Vec<SectionSlice<'a>>,
     loaded_resource_blobs: HashMap<String, (TensorType, &'a [u8])>,
     loaded_resource_bytes: usize,
@@ -320,6 +367,8 @@ impl<'a> MlirBytecodeReader<'a> {
             resolved_types: Vec::new(),
             resolving_attrs: Vec::new(),
             resolving_types: Vec::new(),
+            expanded_nodes: 0,
+            expanded_bytes: 0,
             properties_blobs: Vec::new(),
             loaded_resource_blobs: HashMap::new(),
             loaded_resource_bytes: 0,
@@ -328,6 +377,8 @@ impl<'a> MlirBytecodeReader<'a> {
 
     /// Parses the bytecode buffer into a [`Module`].
     pub fn parse(&mut self) -> Result<Module, BytecodeError> {
+        self.expanded_nodes = 0;
+        self.expanded_bytes = 0;
         let mut cursor = Cursor::new(self.input, 0, None);
         let magic = cursor.read_bytes(4, "magic header")?;
         if magic != MLIR_BYTECODE_MAGIC {
@@ -857,11 +908,79 @@ impl<'a> MlirBytecodeReader<'a> {
             });
         }
 
-        self.resolved_attrs = vec![None; num_attrs];
-        self.resolved_types = vec![None; num_types];
+        self.resolved_attrs = (0..num_attrs).map(|_| None).collect();
+        self.resolved_types = (0..num_types).map(|_| None).collect();
         self.resolving_attrs = vec![false; num_attrs];
         self.resolving_types = vec![false; num_types];
         Ok(())
+    }
+
+    fn charge_expansion(
+        &mut self,
+        nodes: usize,
+        bytes: usize,
+        offset: usize,
+    ) -> Result<(), BytecodeError> {
+        let next_nodes = self.expanded_nodes.checked_add(nodes).ok_or_else(|| {
+            BytecodeError::MemoryBudgetExceeded {
+                offset,
+                version: self.version,
+                message: format!(
+                    "expanded attribute/type node count overflows budget \
+                     ({MAX_EXPANDED_ATTR_TYPE_NODES})"
+                ),
+            }
+        })?;
+        if next_nodes > MAX_EXPANDED_ATTR_TYPE_NODES {
+            return Err(BytecodeError::MemoryBudgetExceeded {
+                offset,
+                version: self.version,
+                message: format!(
+                    "expanded attribute/type node count ({next_nodes}) exceeds budget \
+                     ({MAX_EXPANDED_ATTR_TYPE_NODES})"
+                ),
+            });
+        }
+        let next_bytes = self.expanded_bytes.checked_add(bytes).ok_or_else(|| {
+            BytecodeError::MemoryBudgetExceeded {
+                offset,
+                version: self.version,
+                message: format!(
+                    "expanded attribute/type byte estimate overflows budget \
+                     ({MAX_EXPANDED_ATTR_TYPE_BYTES} bytes)"
+                ),
+            }
+        })?;
+        if next_bytes > MAX_EXPANDED_ATTR_TYPE_BYTES {
+            return Err(BytecodeError::MemoryBudgetExceeded {
+                offset,
+                version: self.version,
+                message: format!(
+                    "expanded attribute/type byte estimate ({next_bytes} bytes) exceeds budget \
+                     ({MAX_EXPANDED_ATTR_TYPE_BYTES} bytes)"
+                ),
+            });
+        }
+        self.expanded_nodes = next_nodes;
+        self.expanded_bytes = next_bytes;
+        Ok(())
+    }
+
+    fn add_cost(
+        &self,
+        lhs: ExpansionCost,
+        rhs: ExpansionCost,
+        offset: usize,
+    ) -> Result<ExpansionCost, BytecodeError> {
+        lhs.checked_add(rhs)
+            .ok_or_else(|| BytecodeError::MemoryBudgetExceeded {
+                offset,
+                version: self.version,
+                message: format!(
+                    "expanded attribute/type cost overflows budget \
+                     ({MAX_EXPANDED_ATTR_TYPE_NODES} nodes, {MAX_EXPANDED_ATTR_TYPE_BYTES} bytes)"
+                ),
+            })
     }
 
     fn resolve_type(
@@ -870,6 +989,16 @@ impl<'a> MlirBytecodeReader<'a> {
         ref_offset: usize,
         depth: usize,
     ) -> Result<Type, BytecodeError> {
+        self.resolve_type_with_cost(idx_u64, ref_offset, depth)
+            .map(|(ty, _)| ty)
+    }
+
+    fn resolve_type_with_cost(
+        &mut self,
+        idx_u64: u64,
+        ref_offset: usize,
+        depth: usize,
+    ) -> Result<(Type, ExpansionCost), BytecodeError> {
         if depth > MAX_TYPE_ATTR_DEPTH {
             return Err(BytecodeError::NestingDepthExceeded {
                 offset: ref_offset,
@@ -893,8 +1022,11 @@ impl<'a> MlirBytecodeReader<'a> {
                 count: self.type_metas.len(),
             });
         }
-        if let Some(cached) = &self.resolved_types[idx] {
-            return Ok(cached.clone());
+        if let Some(cost) = self.resolved_types[idx].as_ref().map(|c| c.cost) {
+            self.charge_expansion(cost.nodes, cost.bytes, ref_offset)?;
+            if let Some(cached) = &self.resolved_types[idx] {
+                return Ok((cached.value.clone(), cost));
+            }
         }
         if self.resolving_types[idx] {
             return Err(BytecodeError::InvalidIr {
@@ -914,15 +1046,21 @@ impl<'a> MlirBytecodeReader<'a> {
                 version: self.version,
                 context: "assembly type fallback",
             })?;
-            Ok(parse_type(text, 1).unwrap_or_else(|_| Type::Opaque(text.to_string())))
+            let ty = parse_type(text, 1).unwrap_or_else(|_| Type::Opaque(text.to_string()));
+            let cost = estimate_type_cost(&ty, base_off, self.version)?;
+            self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+            Ok((ty, cost))
         } else {
             let dialect = self.dialects[meta.dialect_idx].name.clone();
             self.decode_custom_type(&dialect, slice, base_off, depth)
         };
         self.resolving_types[idx] = false;
-        let ty = result?;
-        self.resolved_types[idx] = Some(ty.clone());
-        Ok(ty)
+        let (ty, cost) = result?;
+        self.resolved_types[idx] = Some(CachedType {
+            value: ty.clone(),
+            cost,
+        });
+        Ok((ty, cost))
     }
 
     fn decode_custom_type(
@@ -931,207 +1069,331 @@ impl<'a> MlirBytecodeReader<'a> {
         slice: &'a [u8],
         base_off: usize,
         depth: usize,
-    ) -> Result<Type, BytecodeError> {
+    ) -> Result<(Type, ExpansionCost), BytecodeError> {
         let mut cur = Cursor::new(slice, base_off, Some(self.version));
         let code_off = cur.abs_offset();
         let code = cur.read_varint("custom type code")?;
         match dialect {
-            "builtin" => {
-                match code {
-                    builtin_type::INTEGER => {
-                        let width_and_sign = cur.read_varint("integer type width/signedness")?;
-                        let width = width_and_sign >> 2;
-                        let sign = width_and_sign & 0b11;
-                        let dtype = match (sign, width) {
-                            (0 | 1, 1) => DType::I1,
-                            (0 | 1, 4) => DType::I4,
-                            (0 | 1, 8) => DType::I8,
-                            (0 | 1, 16) => DType::I16,
-                            (0 | 1, 32) => DType::I32,
-                            (0 | 1, 64) => DType::I64,
-                            (2, 8) => DType::U8,
-                            (2, 16) => DType::U16,
-                            (2, 32) => DType::U32,
-                            (2, 64) => DType::U64,
-                            (1, w) => return Ok(Type::Opaque(format!("si{w}"))),
-                            (2, w) => return Ok(Type::Opaque(format!("ui{w}"))),
-                            (_, w) => return Ok(Type::Opaque(format!("i{w}"))),
-                        };
-                        Ok(Type::Scalar(dtype))
+            "builtin" => match code {
+                builtin_type::INTEGER => {
+                    let width_and_sign = cur.read_varint("integer type width/signedness")?;
+                    let width = width_and_sign >> 2;
+                    let sign = width_and_sign & 0b11;
+                    let ty = match (sign, width) {
+                        (0 | 1, 1) => Type::Scalar(DType::I1),
+                        (0 | 1, 4) => Type::Scalar(DType::I4),
+                        (0 | 1, 8) => Type::Scalar(DType::I8),
+                        (0 | 1, 16) => Type::Scalar(DType::I16),
+                        (0 | 1, 32) => Type::Scalar(DType::I32),
+                        (0 | 1, 64) => Type::Scalar(DType::I64),
+                        (2, 4) => Type::Scalar(DType::U4),
+                        (2, 8) => Type::Scalar(DType::U8),
+                        (2, 16) => Type::Scalar(DType::U16),
+                        (2, 32) => Type::Scalar(DType::U32),
+                        (2, 64) => Type::Scalar(DType::U64),
+                        (1, w) => Type::Opaque(format!("si{w}")),
+                        (2, w) => Type::Opaque(format!("ui{w}")),
+                        (_, w) => Type::Opaque(format!("i{w}")),
+                    };
+                    let cost = estimate_type_cost(&ty, base_off, self.version)?;
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((ty, cost))
+                }
+                builtin_type::INDEX => {
+                    let cost = ExpansionCost::single_type(0);
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((Type::Scalar(DType::Index), cost))
+                }
+                builtin_type::BF16 => {
+                    let cost = ExpansionCost::single_type(0);
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((Type::Scalar(DType::BF16), cost))
+                }
+                builtin_type::F16 => {
+                    let cost = ExpansionCost::single_type(0);
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((Type::Scalar(DType::F16), cost))
+                }
+                builtin_type::F32 => {
+                    let cost = ExpansionCost::single_type(0);
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((Type::Scalar(DType::F32), cost))
+                }
+                builtin_type::F64 => {
+                    let cost = ExpansionCost::single_type(0);
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((Type::Scalar(DType::F64), cost))
+                }
+                builtin_type::F80 => {
+                    let cost = ExpansionCost::single_type(3);
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((Type::Opaque("f80".to_string()), cost))
+                }
+                builtin_type::F128 => {
+                    let cost = ExpansionCost::single_type(4);
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((Type::Opaque("f128".to_string()), cost))
+                }
+                builtin_type::F8E5M2 => {
+                    let cost = ExpansionCost::single_type(0);
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((Type::Scalar(DType::F8E5M2), cost))
+                }
+                builtin_type::F8E4M3FN => {
+                    let cost = ExpansionCost::single_type(0);
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((Type::Scalar(DType::F8E4M3FN), cost))
+                }
+                builtin_type::NONE => {
+                    let cost = ExpansionCost::single_type(4);
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((Type::Opaque("none".to_string()), cost))
+                }
+                builtin_type::FUNCTION => {
+                    let mut total = ExpansionCost::single_type(0);
+                    self.charge_expansion(total.nodes, total.bytes, base_off)?;
+                    let num_in = usize::try_from(cur.read_varint("function input count")?)
+                        .map_err(|_| BytecodeError::InvalidIr {
+                            offset: cur.abs_offset(),
+                            version: self.version,
+                            message: "function input count out of range".to_string(),
+                        })?;
+                    let mut inputs = Vec::with_capacity(num_in.min(MAX_PREALLOC_CAPACITY));
+                    for _ in 0..num_in {
+                        let off = cur.abs_offset();
+                        let tid = cur.read_varint("function input type")?;
+                        let (ty, child_cost) = self.resolve_type_with_cost(tid, off, depth + 1)?;
+                        total = self.add_cost(total, child_cost, off)?;
+                        inputs.push(ty);
                     }
-                    builtin_type::INDEX => Ok(Type::Scalar(DType::Index)),
-                    builtin_type::BF16 => Ok(Type::Scalar(DType::BF16)),
-                    builtin_type::F16 => Ok(Type::Scalar(DType::F16)),
-                    builtin_type::F32 => Ok(Type::Scalar(DType::F32)),
-                    builtin_type::F64 => Ok(Type::Scalar(DType::F64)),
-                    builtin_type::F80 => Ok(Type::Opaque("f80".to_string())),
-                    builtin_type::F128 => Ok(Type::Opaque("f128".to_string())),
-                    builtin_type::F8E5M2 => Ok(Type::Scalar(DType::F8E5M2)),
-                    builtin_type::F8E4M3FN => Ok(Type::Scalar(DType::F8E4M3FN)),
-                    builtin_type::NONE => Ok(Type::Opaque("none".to_string())),
-                    builtin_type::FUNCTION => {
-                        let num_in = usize::try_from(cur.read_varint("function input count")?)
-                            .map_err(|_| BytecodeError::InvalidIr {
-                                offset: cur.abs_offset(),
-                                version: self.version,
-                                message: "function input count out of range".to_string(),
-                            })?;
-                        let mut inputs = Vec::with_capacity(num_in.min(MAX_PREALLOC_CAPACITY));
-                        for _ in 0..num_in {
-                            let off = cur.abs_offset();
-                            let tid = cur.read_varint("function input type")?;
-                            inputs.push(self.resolve_type(tid, off, depth + 1)?);
-                        }
-                        let num_res = usize::try_from(cur.read_varint("function result count")?)
-                            .map_err(|_| BytecodeError::InvalidIr {
-                                offset: cur.abs_offset(),
-                                version: self.version,
-                                message: "function result count out of range".to_string(),
-                            })?;
-                        let mut results = Vec::with_capacity(num_res.min(MAX_PREALLOC_CAPACITY));
-                        for _ in 0..num_res {
-                            let off = cur.abs_offset();
-                            let tid = cur.read_varint("function result type")?;
-                            results.push(self.resolve_type(tid, off, depth + 1)?);
-                        }
-                        Ok(Type::Function { inputs, results })
+                    let num_res = usize::try_from(cur.read_varint("function result count")?)
+                        .map_err(|_| BytecodeError::InvalidIr {
+                            offset: cur.abs_offset(),
+                            version: self.version,
+                            message: "function result count out of range".to_string(),
+                        })?;
+                    let mut results = Vec::with_capacity(num_res.min(MAX_PREALLOC_CAPACITY));
+                    for _ in 0..num_res {
+                        let off = cur.abs_offset();
+                        let tid = cur.read_varint("function result type")?;
+                        let (ty, child_cost) = self.resolve_type_with_cost(tid, off, depth + 1)?;
+                        total = self.add_cost(total, child_cost, off)?;
+                        results.push(ty);
                     }
-                    builtin_type::RANKED_TENSOR | builtin_type::RANKED_TENSOR_WITH_ENCODING => {
-                        let rank =
-                            usize::try_from(cur.read_varint("tensor rank")?).map_err(|_| {
-                                BytecodeError::InvalidIr {
-                                    offset: cur.abs_offset(),
-                                    version: self.version,
-                                    message: "tensor rank out of range".to_string(),
-                                }
-                            })?;
-                        if rank > TensorType::MAX_TENSOR_RANK {
+                    Ok((Type::Function { inputs, results }, total))
+                }
+                builtin_type::RANKED_TENSOR | builtin_type::RANKED_TENSOR_WITH_ENCODING => {
+                    let rank = usize::try_from(cur.read_varint("tensor rank")?).map_err(|_| {
+                        BytecodeError::InvalidIr {
+                            offset: cur.abs_offset(),
+                            version: self.version,
+                            message: "tensor rank out of range".to_string(),
+                        }
+                    })?;
+                    if rank > TensorType::MAX_TENSOR_RANK {
+                        return Err(BytecodeError::InvalidIr {
+                            offset: base_off,
+                            version: self.version,
+                            message: format!(
+                                "tensor rank {rank} exceeds MAX_TENSOR_RANK ({})",
+                                TensorType::MAX_TENSOR_RANK
+                            ),
+                        });
+                    }
+                    let mut shape = Vec::with_capacity(rank.min(MAX_PREALLOC_CAPACITY));
+                    for _ in 0..rank {
+                        let d = cur.read_signed_varint("tensor dim")?;
+                        if d < 0 {
+                            shape.push(Dim::Dynamic);
+                        } else {
+                            shape.push(Dim::Static(d));
+                        }
+                    }
+                    let elem_off = cur.abs_offset();
+                    let elem_tid = cur.read_varint("tensor element type")?;
+                    let (elem_ty, _elem_cost) =
+                        self.resolve_type_with_cost(elem_tid, elem_off, depth + 1)?;
+                    let dtype = match elem_ty {
+                        Type::Scalar(dt) => dt,
+                        other => {
                             return Err(BytecodeError::InvalidIr {
-                                offset: base_off,
+                                offset: elem_off,
                                 version: self.version,
-                                message: format!(
-                                    "tensor rank {rank} exceeds MAX_TENSOR_RANK ({})",
-                                    TensorType::MAX_TENSOR_RANK
-                                ),
+                                message: format!("unsupported tensor element type `{other}`"),
                             });
                         }
-                        let mut shape = Vec::with_capacity(rank.min(MAX_PREALLOC_CAPACITY));
-                        for _ in 0..rank {
-                            let d = cur.read_signed_varint("tensor dim")?;
-                            if d < 0 {
-                                shape.push(Dim::Dynamic);
-                            } else {
-                                shape.push(Dim::Static(d));
-                            }
-                        }
-                        let elem_off = cur.abs_offset();
-                        let elem_tid = cur.read_varint("tensor element type")?;
-                        let elem_ty = self.resolve_type(elem_tid, elem_off, depth + 1)?;
-                        let dtype = match elem_ty {
-                            Type::Scalar(dt) => dt,
-                            other => {
-                                return Err(BytecodeError::InvalidIr {
-                                    offset: elem_off,
-                                    version: self.version,
-                                    message: format!("unsupported tensor element type `{other}`"),
-                                });
-                            }
-                        };
-                        let encoding = if code == builtin_type::RANKED_TENSOR_WITH_ENCODING {
-                            let enc_off = cur.abs_offset();
-                            let enc_aid = cur.read_varint("tensor encoding attr")?;
-                            let enc_attr = self.resolve_attr_value(enc_aid, enc_off, depth + 1)?;
-                            Some(enc_attr.to_string())
-                        } else {
-                            None
-                        };
-                        let tensor_ty = TensorType {
-                            shape,
-                            dtype,
-                            encoding,
-                        };
-                        self.validate_tensor_element_limit(&tensor_ty, base_off)?;
-                        Ok(Type::Tensor(tensor_ty))
-                    }
-                    builtin_type::UNRANKED_TENSOR => {
-                        let elem_off = cur.abs_offset();
-                        let elem_tid = cur.read_varint("unranked tensor element type")?;
-                        let elem_ty = self.resolve_type(elem_tid, elem_off, depth + 1)?;
-                        Ok(Type::Opaque(format!("tensor<*x{elem_ty}>")))
-                    }
-                    builtin_type::TUPLE => {
-                        let count = usize::try_from(cur.read_varint("tuple element count")?)
-                            .map_err(|_| BytecodeError::InvalidIr {
+                    };
+                    let encoding = if code == builtin_type::RANKED_TENSOR_WITH_ENCODING {
+                        let enc_off = cur.abs_offset();
+                        let enc_aid = cur.read_varint("tensor encoding attr")?;
+                        let (enc_attr, enc_cost) =
+                            self.resolve_attr_value_with_cost(enc_aid, enc_off, depth + 1)?;
+                        self.charge_expansion(0, enc_cost.bytes, enc_off)?;
+                        Some(enc_attr.to_string())
+                    } else {
+                        None
+                    };
+                    let tensor_ty = TensorType {
+                        shape,
+                        dtype,
+                        encoding,
+                    };
+                    self.validate_tensor_element_limit(&tensor_ty, base_off)?;
+                    let ty = Type::Tensor(tensor_ty);
+                    let cost = estimate_type_cost(&ty, base_off, self.version)?;
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((ty, cost))
+                }
+                builtin_type::UNRANKED_TENSOR => {
+                    let elem_off = cur.abs_offset();
+                    let elem_tid = cur.read_varint("unranked tensor element type")?;
+                    let (elem_ty, elem_cost) =
+                        self.resolve_type_with_cost(elem_tid, elem_off, depth + 1)?;
+                    let est_bytes = "tensor<*x>"
+                        .len()
+                        .checked_add(elem_cost.bytes)
+                        .and_then(|b| b.checked_add(size_of::<Type>()))
+                        .ok_or_else(|| BytecodeError::MemoryBudgetExceeded {
+                            offset: elem_off,
+                            version: self.version,
+                            message: format!(
+                                "expanded attribute/type byte estimate overflows budget \
+                                     ({MAX_EXPANDED_ATTR_TYPE_BYTES} bytes)"
+                            ),
+                        })?;
+                    self.charge_expansion(1, est_bytes, elem_off)?;
+                    let s = format!("tensor<*x{elem_ty}>");
+                    let cost = ExpansionCost::single_type(s.len());
+                    Ok((Type::Opaque(s), cost))
+                }
+                builtin_type::TUPLE => {
+                    let mut total = ExpansionCost::single_type(0);
+                    self.charge_expansion(total.nodes, total.bytes, base_off)?;
+                    let count =
+                        usize::try_from(cur.read_varint("tuple element count")?).map_err(|_| {
+                            BytecodeError::InvalidIr {
                                 offset: cur.abs_offset(),
                                 version: self.version,
                                 message: "tuple element count out of range".to_string(),
-                            })?;
-                        let mut elems = Vec::with_capacity(count.min(MAX_PREALLOC_CAPACITY));
-                        for _ in 0..count {
-                            let off = cur.abs_offset();
-                            let tid = cur.read_varint("tuple element type")?;
-                            elems.push(self.resolve_type(tid, off, depth + 1)?);
-                        }
-                        Ok(Type::Tuple(elems))
-                    }
-                    builtin_type::COMPLEX => {
+                            }
+                        })?;
+                    let mut elems = Vec::with_capacity(count.min(MAX_PREALLOC_CAPACITY));
+                    for _ in 0..count {
                         let off = cur.abs_offset();
-                        let tid = cur.read_varint("complex element type")?;
-                        let elem = self.resolve_type(tid, off, depth + 1)?;
-                        Ok(Type::Opaque(format!("complex<{elem}>")))
+                        let tid = cur.read_varint("tuple element type")?;
+                        let (ty, child_cost) = self.resolve_type_with_cost(tid, off, depth + 1)?;
+                        total = self.add_cost(total, child_cost, off)?;
+                        elems.push(ty);
                     }
-                    builtin_type::VECTOR | builtin_type::MEMREF => {
-                        let rank = usize::try_from(cur.read_varint("shaped type rank")?).map_err(
-                            |_| BytecodeError::InvalidIr {
+                    Ok((Type::Tuple(elems), total))
+                }
+                builtin_type::COMPLEX => {
+                    let off = cur.abs_offset();
+                    let tid = cur.read_varint("complex element type")?;
+                    let (elem, elem_cost) = self.resolve_type_with_cost(tid, off, depth + 1)?;
+                    let est_bytes = "complex<>"
+                        .len()
+                        .checked_add(elem_cost.bytes)
+                        .and_then(|b| b.checked_add(size_of::<Type>()))
+                        .ok_or_else(|| BytecodeError::MemoryBudgetExceeded {
+                            offset: off,
+                            version: self.version,
+                            message: format!(
+                                "expanded attribute/type byte estimate overflows budget \
+                                     ({MAX_EXPANDED_ATTR_TYPE_BYTES} bytes)"
+                            ),
+                        })?;
+                    self.charge_expansion(1, est_bytes, off)?;
+                    let s = format!("complex<{elem}>");
+                    let cost = ExpansionCost::single_type(s.len());
+                    Ok((Type::Opaque(s), cost))
+                }
+                builtin_type::VECTOR | builtin_type::MEMREF => {
+                    let rank =
+                        usize::try_from(cur.read_varint("shaped type rank")?).map_err(|_| {
+                            BytecodeError::InvalidIr {
                                 offset: cur.abs_offset(),
                                 version: self.version,
                                 message: "shaped type rank out of range".to_string(),
-                            },
-                        )?;
-                        if rank > TensorType::MAX_TENSOR_RANK {
-                            return Err(BytecodeError::InvalidIr {
-                                offset: base_off,
+                            }
+                        })?;
+                    if rank > TensorType::MAX_TENSOR_RANK {
+                        return Err(BytecodeError::InvalidIr {
+                            offset: base_off,
+                            version: self.version,
+                            message: format!(
+                                "shaped type rank {rank} exceeds MAX_TENSOR_RANK ({})",
+                                TensorType::MAX_TENSOR_RANK
+                            ),
+                        });
+                    }
+                    let mut dims = Vec::with_capacity(rank.min(MAX_PREALLOC_CAPACITY));
+                    let mut dims_bytes = 0usize;
+                    for _ in 0..rank {
+                        let d = cur.read_signed_varint("shaped dim")?;
+                        let dim_str = if d < 0 {
+                            "?".to_string()
+                        } else {
+                            d.to_string()
+                        };
+                        dims_bytes = dims_bytes
+                            .checked_add(dim_str.len().saturating_add(1))
+                            .ok_or_else(|| BytecodeError::MemoryBudgetExceeded {
+                                offset: cur.abs_offset(),
                                 version: self.version,
                                 message: format!(
-                                    "shaped type rank {rank} exceeds MAX_TENSOR_RANK ({})",
-                                    TensorType::MAX_TENSOR_RANK
+                                    "expanded attribute/type byte estimate overflows budget \
+                                         ({MAX_EXPANDED_ATTR_TYPE_BYTES} bytes)"
                                 ),
-                            });
-                        }
-                        let mut dims = Vec::with_capacity(rank.min(MAX_PREALLOC_CAPACITY));
-                        for _ in 0..rank {
-                            let d = cur.read_signed_varint("shaped dim")?;
-                            dims.push(if d < 0 {
-                                "?".to_string()
-                            } else {
-                                d.to_string()
-                            });
-                        }
-                        let off = cur.abs_offset();
-                        let tid = cur.read_varint("shaped element type")?;
-                        let elem = self.resolve_type(tid, off, depth + 1)?;
-                        let prefix = if code == builtin_type::VECTOR {
-                            "vector"
-                        } else {
-                            "memref"
-                        };
-                        if dims.is_empty() {
-                            Ok(Type::Opaque(format!("{prefix}<{elem}>")))
-                        } else {
-                            Ok(Type::Opaque(format!("{prefix}<{}x{elem}>", dims.join("x"))))
-                        }
+                            })?;
+                        dims.push(dim_str);
                     }
-                    other => Err(BytecodeError::UnsupportedDialectEncoding {
-                        offset: code_off,
-                        version: self.version,
-                        dialect: dialect.to_string(),
-                        code: other,
-                        kind: "type",
-                    }),
+                    let off = cur.abs_offset();
+                    let tid = cur.read_varint("shaped element type")?;
+                    let (elem, elem_cost) = self.resolve_type_with_cost(tid, off, depth + 1)?;
+                    let prefix = if code == builtin_type::VECTOR {
+                        "vector"
+                    } else {
+                        "memref"
+                    };
+                    let est_bytes = prefix
+                        .len()
+                        .saturating_add(3)
+                        .checked_add(dims_bytes)
+                        .and_then(|b| b.checked_add(elem_cost.bytes))
+                        .and_then(|b| b.checked_add(size_of::<Type>()))
+                        .ok_or_else(|| BytecodeError::MemoryBudgetExceeded {
+                            offset: off,
+                            version: self.version,
+                            message: format!(
+                                "expanded attribute/type byte estimate overflows budget \
+                                     ({MAX_EXPANDED_ATTR_TYPE_BYTES} bytes)"
+                            ),
+                        })?;
+                    self.charge_expansion(1, est_bytes, off)?;
+                    let s = if dims.is_empty() {
+                        format!("{prefix}<{elem}>")
+                    } else {
+                        format!("{prefix}<{}x{elem}>", dims.join("x"))
+                    };
+                    let cost = ExpansionCost::single_type(s.len());
+                    Ok((Type::Opaque(s), cost))
                 }
-            }
+                other => Err(BytecodeError::UnsupportedDialectEncoding {
+                    offset: code_off,
+                    version: self.version,
+                    dialect: dialect.to_string(),
+                    code: other,
+                    kind: "type",
+                }),
+            },
             "stablehlo" => match code {
-                stablehlo_type::TOKEN => Ok(Type::Opaque("!stablehlo.token".to_string())),
+                stablehlo_type::TOKEN => {
+                    let s = "!stablehlo.token".to_string();
+                    let cost = ExpansionCost::single_type(s.len());
+                    self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                    Ok((Type::Opaque(s), cost))
+                }
                 other => Err(BytecodeError::UnsupportedDialectEncoding {
                     offset: code_off,
                     version: self.version,
@@ -1156,6 +1418,16 @@ impl<'a> MlirBytecodeReader<'a> {
         ref_offset: usize,
         depth: usize,
     ) -> Result<ResolvedAttr, BytecodeError> {
+        self.resolve_attr_with_cost(idx_u64, ref_offset, depth)
+            .map(|(attr, _)| attr)
+    }
+
+    fn resolve_attr_with_cost(
+        &mut self,
+        idx_u64: u64,
+        ref_offset: usize,
+        depth: usize,
+    ) -> Result<(ResolvedAttr, ExpansionCost), BytecodeError> {
         if depth > MAX_TYPE_ATTR_DEPTH {
             return Err(BytecodeError::NestingDepthExceeded {
                 offset: ref_offset,
@@ -1179,8 +1451,11 @@ impl<'a> MlirBytecodeReader<'a> {
                 count: self.attr_metas.len(),
             });
         }
-        if let Some(cached) = &self.resolved_attrs[idx] {
-            return Ok(cached.clone());
+        if let Some(cost) = self.resolved_attrs[idx].as_ref().map(|c| c.cost) {
+            self.charge_expansion(cost.nodes, cost.bytes, ref_offset)?;
+            if let Some(cached) = &self.resolved_attrs[idx] {
+                return Ok((cached.value.clone(), cost));
+            }
         }
         if self.resolving_attrs[idx] {
             return Err(BytecodeError::InvalidIr {
@@ -1200,16 +1475,23 @@ impl<'a> MlirBytecodeReader<'a> {
                 version: self.version,
                 context: "assembly attribute fallback",
             })?;
-            Ok(ResolvedAttr::Attr(parse_attribute_value(text)))
+            let resolved = ResolvedAttr::Attr(parse_attribute_value(text));
+            let decode_cost = estimate_resolved_attr_cost(&resolved, base_off, self.version)?;
+            self.charge_expansion(decode_cost.nodes, decode_cost.bytes, base_off)?;
+            let clone_cost = estimate_resolved_attr_clone_cost(&resolved, base_off, self.version)?;
+            Ok((resolved, clone_cost))
         } else {
             let dialect = self.dialects[meta.dialect_idx].name.clone();
             let shlo_ver = self.dialects[meta.dialect_idx].stablehlo_version;
             self.decode_custom_attr(&dialect, shlo_ver, slice, base_off, depth)
         };
         self.resolving_attrs[idx] = false;
-        let resolved = result?;
-        self.resolved_attrs[idx] = Some(resolved.clone());
-        Ok(resolved)
+        let (resolved, cost) = result?;
+        self.resolved_attrs[idx] = Some(CachedAttr {
+            value: resolved.clone(),
+            cost,
+        });
+        Ok((resolved, cost))
     }
 
     fn resolve_attr_value(
@@ -1218,9 +1500,25 @@ impl<'a> MlirBytecodeReader<'a> {
         ref_offset: usize,
         depth: usize,
     ) -> Result<Attribute, BytecodeError> {
-        match self.resolve_attr(idx_u64, ref_offset, depth)? {
-            ResolvedAttr::Attr(a) => Ok(a),
-            ResolvedAttr::Loc(loc) => Ok(Attribute::Opaque(loc.to_string())),
+        self.resolve_attr_value_with_cost(idx_u64, ref_offset, depth)
+            .map(|(attr, _)| attr)
+    }
+
+    fn resolve_attr_value_with_cost(
+        &mut self,
+        idx_u64: u64,
+        ref_offset: usize,
+        depth: usize,
+    ) -> Result<(Attribute, ExpansionCost), BytecodeError> {
+        match self.resolve_attr_with_cost(idx_u64, ref_offset, depth)? {
+            (ResolvedAttr::Attr(a), cost) => Ok((a, cost)),
+            (ResolvedAttr::Loc(loc), loc_cost) => {
+                let extra_bytes = loc_cost.bytes.saturating_add(16);
+                self.charge_expansion(0, extra_bytes, ref_offset)?;
+                let s = loc.to_string();
+                let cost = ExpansionCost::single_attr(s.len());
+                Ok((Attribute::Opaque(s), cost))
+            }
         }
     }
 
@@ -1243,13 +1541,21 @@ impl<'a> MlirBytecodeReader<'a> {
         slice: &'a [u8],
         base_off: usize,
         depth: usize,
-    ) -> Result<ResolvedAttr, BytecodeError> {
+    ) -> Result<(ResolvedAttr, ExpansionCost), BytecodeError> {
         let mut cur = Cursor::new(slice, base_off, Some(self.version));
         let code_off = cur.abs_offset();
         let code = cur.read_varint("custom attribute code")?;
         match dialect {
             "builtin" => self.decode_builtin_attr(code, code_off, &mut cur, depth),
-            "stablehlo" => self.decode_stablehlo_attr(code, code_off, stablehlo_version, &mut cur),
+            "stablehlo" => {
+                let resolved =
+                    self.decode_stablehlo_attr(code, code_off, stablehlo_version, &mut cur)?;
+                let decode_cost = estimate_resolved_attr_cost(&resolved, code_off, self.version)?;
+                self.charge_expansion(decode_cost.nodes, decode_cost.bytes, code_off)?;
+                let clone_cost =
+                    estimate_resolved_attr_clone_cost(&resolved, code_off, self.version)?;
+                Ok((resolved, clone_cost))
+            }
             _ => Err(BytecodeError::UnsupportedDialectEncoding {
                 offset: code_off,
                 version: self.version,
@@ -1266,9 +1572,11 @@ impl<'a> MlirBytecodeReader<'a> {
         code_off: usize,
         cur: &mut Cursor<'a>,
         depth: usize,
-    ) -> Result<ResolvedAttr, BytecodeError> {
+    ) -> Result<(ResolvedAttr, ExpansionCost), BytecodeError> {
         match code {
             builtin_attr::ARRAY => {
+                let mut total = ExpansionCost::single_attr(0);
+                self.charge_expansion(total.nodes, total.bytes, code_off)?;
                 let count =
                     usize::try_from(cur.read_varint("array attr length")?).map_err(|_| {
                         BytecodeError::InvalidIr {
@@ -1281,11 +1589,16 @@ impl<'a> MlirBytecodeReader<'a> {
                 for _ in 0..count {
                     let off = cur.abs_offset();
                     let aid = cur.read_varint("array attr element")?;
-                    items.push(self.resolve_attr_value(aid, off, depth + 1)?);
+                    let (val, child_cost) =
+                        self.resolve_attr_value_with_cost(aid, off, depth + 1)?;
+                    total = self.add_cost(total, child_cost, off)?;
+                    items.push(val);
                 }
-                Ok(ResolvedAttr::Attr(Attribute::Array(items)))
+                Ok((ResolvedAttr::Attr(Attribute::Array(items)), total))
             }
             builtin_attr::DICTIONARY => {
+                let mut total = ExpansionCost::single_attr(0);
+                self.charge_expansion(total.nodes, total.bytes, code_off)?;
                 let count =
                     usize::try_from(cur.read_varint("dict attr length")?).map_err(|_| {
                         BytecodeError::InvalidIr {
@@ -1298,36 +1611,57 @@ impl<'a> MlirBytecodeReader<'a> {
                 for _ in 0..count {
                     let koff = cur.abs_offset();
                     let key_idx = cur.read_varint("dict attr key")?;
+                    let key_len = self.get_string(key_idx, koff)?.len();
+                    let key_cost = ExpansionCost {
+                        nodes: 0,
+                        bytes: size_of::<String>().saturating_add(key_len),
+                    };
+                    self.charge_expansion(key_cost.nodes, key_cost.bytes, koff)?;
                     let key = self.get_string(key_idx, koff)?.to_string();
+                    total = self.add_cost(total, key_cost, koff)?;
                     let voff = cur.abs_offset();
                     let val_idx = cur.read_varint("dict attr value")?;
-                    let val = self.resolve_attr_value(val_idx, voff, depth + 1)?;
+                    let (val, val_cost) =
+                        self.resolve_attr_value_with_cost(val_idx, voff, depth + 1)?;
+                    total = self.add_cost(total, val_cost, voff)?;
                     map.insert(key, val);
                 }
-                Ok(ResolvedAttr::Attr(Attribute::Dictionary(map)))
+                Ok((ResolvedAttr::Attr(Attribute::Dictionary(map)), total))
             }
             builtin_attr::STRING => {
                 let off = cur.abs_offset();
                 let sidx = cur.read_varint("string attr value")?;
+                let len = self.get_string(sidx, off)?.len();
+                let cost = ExpansionCost::single_attr(len);
+                self.charge_expansion(cost.nodes, cost.bytes, off)?;
                 let s = self.get_string(sidx, off)?.to_string();
-                Ok(ResolvedAttr::Attr(Attribute::String(s)))
+                Ok((ResolvedAttr::Attr(Attribute::String(s)), cost))
             }
             builtin_attr::STRING_WITH_TYPE => {
                 let off = cur.abs_offset();
                 let sidx = cur.read_varint("typed string attr value")?;
+                let len = self.get_string(sidx, off)?.len();
+                let cost = ExpansionCost::single_attr(len);
+                self.charge_expansion(cost.nodes, cost.bytes, off)?;
                 let s = self.get_string(sidx, off)?.to_string();
                 let _ty_idx = cur.read_varint("typed string attr type")?;
-                Ok(ResolvedAttr::Attr(Attribute::String(s)))
+                Ok((ResolvedAttr::Attr(Attribute::String(s)), cost))
             }
             builtin_attr::FLAT_SYMBOL_REF => {
                 let off = cur.abs_offset();
                 let sidx = cur.read_varint("flat symbol ref")?;
+                let len = self.get_string(sidx, off)?.len();
+                let cost = ExpansionCost::single_attr(len);
+                self.charge_expansion(cost.nodes, cost.bytes, off)?;
                 let s = self.get_string(sidx, off)?.to_string();
-                Ok(ResolvedAttr::Attr(Attribute::SymbolRef(s)))
+                Ok((ResolvedAttr::Attr(Attribute::SymbolRef(s)), cost))
             }
             builtin_attr::SYMBOL_REF => {
                 let off = cur.abs_offset();
                 let root_idx = cur.read_varint("symbol ref root")?;
+                let root_len = self.get_string(root_idx, off)?.len();
+                let mut total = ExpansionCost::single_attr(root_len);
+                self.charge_expansion(total.nodes, total.bytes, off)?;
                 let mut full = self.get_string(root_idx, off)?.to_string();
                 let nested_cnt = usize::try_from(cur.read_varint("symbol ref nested count")?)
                     .map_err(|_| BytecodeError::InvalidIr {
@@ -1338,21 +1672,48 @@ impl<'a> MlirBytecodeReader<'a> {
                 for _ in 0..nested_cnt {
                     let noff = cur.abs_offset();
                     let naid = cur.read_varint("symbol ref nested element")?;
-                    let nested = self.resolve_attr_value(naid, noff, depth + 1)?;
+                    let (nested, _nested_cost) =
+                        self.resolve_attr_value_with_cost(naid, noff, depth + 1)?;
                     if let Some(s) = nested.as_str() {
+                        let add_bytes = 3usize.checked_add(s.len()).ok_or_else(|| {
+                            BytecodeError::MemoryBudgetExceeded {
+                                offset: noff,
+                                version: self.version,
+                                message: format!(
+                                    "expanded attribute/type byte estimate overflows budget \
+                                     ({MAX_EXPANDED_ATTR_TYPE_BYTES} bytes)"
+                                ),
+                            }
+                        })?;
+                        self.charge_expansion(0, add_bytes, noff)?;
+                        total = self.add_cost(
+                            total,
+                            ExpansionCost {
+                                nodes: 0,
+                                bytes: add_bytes,
+                            },
+                            noff,
+                        )?;
                         full.push_str("::@");
                         full.push_str(s);
                     }
                 }
-                Ok(ResolvedAttr::Attr(Attribute::SymbolRef(full)))
+                Ok((ResolvedAttr::Attr(Attribute::SymbolRef(full)), total))
             }
             builtin_attr::TYPE => {
                 let off = cur.abs_offset();
                 let tid = cur.read_varint("type attr value")?;
-                let ty = self.resolve_type(tid, off, depth + 1)?;
-                Ok(ResolvedAttr::Attr(Attribute::Type(ty)))
+                let (ty, ty_cost) = self.resolve_type_with_cost(tid, off, depth + 1)?;
+                let self_cost = ExpansionCost::single_attr(0);
+                self.charge_expansion(self_cost.nodes, self_cost.bytes, code_off)?;
+                let total = self.add_cost(self_cost, ty_cost, off)?;
+                Ok((ResolvedAttr::Attr(Attribute::Type(ty)), total))
             }
-            builtin_attr::UNIT => Ok(ResolvedAttr::Attr(Attribute::Bool(true))),
+            builtin_attr::UNIT => {
+                let cost = ExpansionCost::single_attr(0);
+                self.charge_expansion(cost.nodes, cost.bytes, code_off)?;
+                Ok((ResolvedAttr::Attr(Attribute::Bool(true)), cost))
+            }
             builtin_attr::INTEGER => {
                 let off = cur.abs_offset();
                 let tid = cur.read_varint("integer attr type")?;
@@ -1382,10 +1743,12 @@ impl<'a> MlirBytecodeReader<'a> {
                         }
                         low
                     };
+                let cost = ExpansionCost::single_attr(0);
+                self.charge_expansion(cost.nodes, cost.bytes, code_off)?;
                 if matches!(ty, Type::Scalar(DType::I1)) {
-                    Ok(ResolvedAttr::Attr(Attribute::Bool(val_i64 != 0)))
+                    Ok((ResolvedAttr::Attr(Attribute::Bool(val_i64 != 0)), cost))
                 } else {
-                    Ok(ResolvedAttr::Attr(Attribute::Int(val_i64)))
+                    Ok((ResolvedAttr::Attr(Attribute::Int(val_i64)), cost))
                 }
             }
             builtin_attr::FLOAT => {
@@ -1418,27 +1781,45 @@ impl<'a> MlirBytecodeReader<'a> {
                         f64::from_bits(bits)
                     }
                 };
-                Ok(ResolvedAttr::Attr(Attribute::Float(val)))
+                let cost = ExpansionCost::single_attr(0);
+                self.charge_expansion(cost.nodes, cost.bytes, code_off)?;
+                Ok((ResolvedAttr::Attr(Attribute::Float(val)), cost))
             }
-            builtin_attr::UNKNOWN_LOC => Ok(ResolvedAttr::Loc(Location::Unknown)),
+            builtin_attr::UNKNOWN_LOC => {
+                let cost = ExpansionCost::single_loc(0);
+                self.charge_expansion(cost.nodes, cost.bytes, code_off)?;
+                Ok((ResolvedAttr::Loc(Location::Unknown), cost))
+            }
             builtin_attr::NAME_LOC => {
                 let off = cur.abs_offset();
                 let sidx = cur.read_varint("name loc string")?;
+                let name_len = self.get_string(sidx, off)?.len();
+                let cost = ExpansionCost::single_loc(name_len);
+                self.charge_expansion(cost.nodes, cost.bytes, off)?;
                 let name = self.get_string(sidx, off)?.to_string();
                 let _child = cur.read_varint("name loc child")?;
-                Ok(ResolvedAttr::Loc(Location::Named(name)))
+                Ok((ResolvedAttr::Loc(Location::Named(name)), cost))
             }
             builtin_attr::FILE_LINE_COL_LOC => {
                 let off = cur.abs_offset();
                 let fidx = cur.read_varint("file loc filename")?;
+                let file_len = self.get_string(fidx, off)?.len();
+                let cost = ExpansionCost::single_loc(file_len);
+                self.charge_expansion(cost.nodes, cost.bytes, off)?;
                 let file = self.get_string(fidx, off)?.to_string();
                 let line = cur.read_varint("file loc line")? as u32;
                 let col = cur.read_varint("file loc col")? as u32;
-                Ok(ResolvedAttr::Loc(Location::FileLineCol { file, line, col }))
+                Ok((
+                    ResolvedAttr::Loc(Location::FileLineCol { file, line, col }),
+                    cost,
+                ))
             }
             builtin_attr::FILE_LINE_COL_RANGE => {
                 let off = cur.abs_offset();
                 let fidx = cur.read_varint("file range loc filename")?;
+                let file_len = self.get_string(fidx, off)?.len();
+                let cost = ExpansionCost::single_loc(file_len);
+                self.charge_expansion(cost.nodes, cost.bytes, off)?;
                 let file = self.get_string(fidx, off)?.to_string();
                 let line = cur.read_varint("file range loc start line")? as u32;
                 let col = cur.read_varint("file range loc start col")? as u32;
@@ -1448,14 +1829,19 @@ impl<'a> MlirBytecodeReader<'a> {
                 if !cur.is_eof() {
                     let _ = cur.read_varint("file range loc end col");
                 }
-                Ok(ResolvedAttr::Loc(Location::FileLineCol { file, line, col }))
+                Ok((
+                    ResolvedAttr::Loc(Location::FileLineCol { file, line, col }),
+                    cost,
+                ))
             }
             builtin_attr::CALL_SITE_LOC => {
                 let off = cur.abs_offset();
                 let callee_id = cur.read_varint("callsite loc callee")?;
                 let _caller_id = cur.read_varint("callsite loc caller")?;
                 let loc = self.resolve_location(callee_id, off, depth + 1)?;
-                Ok(ResolvedAttr::Loc(loc))
+                let resolved = ResolvedAttr::Loc(loc);
+                let cost = estimate_resolved_attr_cost(&resolved, code_off, self.version)?;
+                Ok((resolved, cost))
             }
             builtin_attr::FUSED_LOC | builtin_attr::FUSED_LOC_WITH_METADATA => {
                 let count = usize::try_from(cur.read_varint("fused loc count")?).map_err(|_| {
@@ -1477,7 +1863,12 @@ impl<'a> MlirBytecodeReader<'a> {
                 if code == builtin_attr::FUSED_LOC_WITH_METADATA {
                     let _meta = cur.read_varint("fused loc metadata")?;
                 }
-                Ok(ResolvedAttr::Loc(first))
+                let resolved = ResolvedAttr::Loc(first);
+                let cost = estimate_resolved_attr_cost(&resolved, code_off, self.version)?;
+                if count == 0 {
+                    self.charge_expansion(cost.nodes, cost.bytes, code_off)?;
+                }
+                Ok((resolved, cost))
             }
             builtin_attr::DENSE_RESOURCE_ELEMENTS => {
                 let toff = cur.abs_offset();
@@ -1547,10 +1938,10 @@ impl<'a> MlirBytecodeReader<'a> {
                     self.loaded_resource_blobs
                         .insert(key.clone(), (tensor_ty.clone(), blob));
                 }
-                Ok(ResolvedAttr::Attr(Attribute::TensorRef {
-                    key,
-                    ty: tensor_ty,
-                }))
+                let resolved = ResolvedAttr::Attr(Attribute::TensorRef { key, ty: tensor_ty });
+                let cost = estimate_resolved_attr_cost(&resolved, code_off, self.version)?;
+                self.charge_expansion(cost.nodes, cost.bytes, code_off)?;
+                Ok((resolved, cost))
             }
             builtin_attr::DENSE_ARRAY => {
                 let toff = cur.abs_offset();
@@ -1571,7 +1962,10 @@ impl<'a> MlirBytecodeReader<'a> {
                     })?;
                 let blob = cur.read_bytes(blob_len, "dense array payload")?;
                 let attr = decode_dense_array_blob(&elem_ty, count, blob, toff, self.version)?;
-                Ok(ResolvedAttr::Attr(attr))
+                let resolved = ResolvedAttr::Attr(attr);
+                let cost = estimate_resolved_attr_cost(&resolved, code_off, self.version)?;
+                self.charge_expansion(cost.nodes, cost.bytes, code_off)?;
+                Ok((resolved, cost))
             }
             builtin_attr::DENSE_INT_OR_FP_ELEMENTS => {
                 let toff = cur.abs_offset();
@@ -1599,10 +1993,20 @@ impl<'a> MlirBytecodeReader<'a> {
                     })?;
                 let blob = cur.read_bytes(blob_len, "dense elements payload")?;
                 let raw_literal = decode_dense_elements_blob(&tensor_ty, blob, toff, self.version)?;
-                Ok(ResolvedAttr::Attr(Attribute::DenseElements {
+                let ty_bytes =
+                    estimate_tensor_type_extra_bytes(&tensor_ty, code_off, self.version)?;
+                let decode_bytes = ty_bytes
+                    .checked_add(raw_literal.len())
+                    .ok_or_else(|| cost_overflow_err(code_off, self.version))?;
+                let decode_cost = ExpansionCost::single_attr(decode_bytes);
+                self.charge_expansion(decode_cost.nodes, decode_cost.bytes, code_off)?;
+                // `raw_literal` is stored in `Arc<str>`, so cache hits do not copy its bytes.
+                let clone_cost = ExpansionCost::single_attr(ty_bytes);
+                let resolved = ResolvedAttr::Attr(Attribute::DenseElements {
                     ty: tensor_ty,
                     raw_literal: Arc::from(raw_literal),
-                }))
+                });
+                Ok((resolved, clone_cost))
             }
             builtin_attr::DENSE_STRING_ELEMENTS => {
                 let toff = cur.abs_offset();
@@ -1616,18 +2020,28 @@ impl<'a> MlirBytecodeReader<'a> {
                         let _ = cur.read_varint("dense string element")?;
                     }
                 }
-                match ty {
-                    Type::Tensor(tensor_ty) => Ok(ResolvedAttr::Attr(Attribute::DenseElements {
+                let resolved = match ty {
+                    Type::Tensor(tensor_ty) => ResolvedAttr::Attr(Attribute::DenseElements {
                         ty: tensor_ty,
                         raw_literal: Arc::from(format!("\"{}\"", first.escape_default())),
-                    })),
-                    _ => Ok(ResolvedAttr::Attr(Attribute::String(first))),
-                }
+                    }),
+                    _ => ResolvedAttr::Attr(Attribute::String(first)),
+                };
+                let decode_cost = estimate_resolved_attr_cost(&resolved, code_off, self.version)?;
+                self.charge_expansion(decode_cost.nodes, decode_cost.bytes, code_off)?;
+                let clone_cost =
+                    estimate_resolved_attr_clone_cost(&resolved, code_off, self.version)?;
+                Ok((resolved, clone_cost))
             }
             builtin_attr::DISTINCT => {
                 let off = cur.abs_offset();
                 let inner_id = cur.read_varint("distinct referenced attr")?;
-                self.resolve_attr(inner_id, off, depth + 1)
+                let (resolved, inner_cost) =
+                    self.resolve_attr_with_cost(inner_id, off, depth + 1)?;
+                let self_cost = ExpansionCost { nodes: 1, bytes: 0 };
+                self.charge_expansion(self_cost.nodes, self_cost.bytes, code_off)?;
+                let total = self.add_cost(self_cost, inner_cost, off)?;
+                Ok((resolved, total))
             }
             other => Err(BytecodeError::UnsupportedDialectEncoding {
                 offset: code_off,
@@ -2623,7 +3037,13 @@ fn decode_dense_elements_blob(
         return Ok("[]".to_string());
     }
     let elem_bytes = match ty.dtype {
-        DType::I1 | DType::I4 | DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 1,
+        DType::I1
+        | DType::I4
+        | DType::U4
+        | DType::I8
+        | DType::U8
+        | DType::F8E4M3FN
+        | DType::F8E5M2 => 1,
         DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
         DType::I32 | DType::U32 | DType::F32 => 4,
         DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
@@ -2632,7 +3052,9 @@ fn decode_dense_elements_blob(
 
     // Splat detection: MLIR encodes splats as a single element in `blob`.
     if blob.len() == elem_bytes {
-        return Ok(format_scalar_element(&ty.dtype, blob));
+        let mut out = String::with_capacity(24);
+        write_scalar_element(&mut out, &ty.dtype, blob);
+        return Ok(out);
     }
 
     // For i1 bit-packed dense elements:
@@ -2642,7 +3064,17 @@ fn decode_dense_elements_blob(
             if num_elems > MAX_INLINE_DENSE_ELEMENTS {
                 return Ok(format_hex_literal(blob));
             }
-            return Ok(format_bitpacked_i1_literal(blob, num_elems, &ty.shape));
+            let cap = num_elems
+                .saturating_mul(7)
+                .saturating_add(ty.shape.len().saturating_mul(2))
+                .saturating_add(16);
+            let mut out = String::with_capacity(cap);
+            write_nd_indexed(&mut out, num_elems, &ty.shape, 0, &mut |out, i| {
+                let byte = blob.get(i / 8).copied().unwrap_or(0);
+                let bit = (byte >> (i % 8)) & 1;
+                out.push_str(if bit != 0 { "true" } else { "false" });
+            });
+            return Ok(out);
         }
     }
 
@@ -2665,138 +3097,243 @@ fn decode_dense_elements_blob(
         return Ok(format_hex_literal(blob));
     }
 
+    let per_elem_bytes: usize = match ty.dtype {
+        DType::I1 => 7,
+        DType::I4 | DType::U4 | DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 6,
+        DType::QuantUniform { .. } => 6,
+        DType::I16 | DType::U16 => 8,
+        DType::I32 | DType::U32 => 13,
+        DType::F16 | DType::BF16 | DType::F32 => 16,
+        DType::I64 | DType::U64 | DType::Index => 22,
+        DType::F64 => 24,
+    };
+    let cap = num_elems
+        .saturating_mul(per_elem_bytes)
+        .saturating_add(ty.shape.len().saturating_mul(2))
+        .saturating_add(16);
+
     match ty.dtype {
         DType::F32 => {
-            let vals: Vec<f32> = blob
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            Ok(format_dense_f32_literal(&vals, &ty.shape))
+            let chunks = blob.as_chunks::<4>().0;
+            let mut zbuf = zmij::Buffer::new();
+            if let Some(&first_bytes) = chunks.first() {
+                let first = f32::from_le_bytes(first_bytes);
+                if chunks.len() > 1
+                    && chunks
+                        .iter()
+                        .all(|c| (f32::from_le_bytes(*c) - first).abs() < 1e-7)
+                {
+                    let mut out = String::with_capacity(16);
+                    write_mlir_f32(&mut out, &mut zbuf, first);
+                    return Ok(out);
+                }
+            }
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                write_mlir_f32(out, &mut zbuf, f32::from_le_bytes(*c));
+            });
+            Ok(out)
         }
         DType::F16 => {
-            let vals: Vec<f32> = blob
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16_bits_to_f32(u16::from_le_bytes(*c)))
-                .collect();
-            Ok(format_dense_f32_literal(&vals, &ty.shape))
+            let chunks = blob.as_chunks::<2>().0;
+            let mut zbuf = zmij::Buffer::new();
+            if let Some(&first_bytes) = chunks.first() {
+                let first = f16_bits_to_f32(u16::from_le_bytes(first_bytes));
+                if chunks.len() > 1
+                    && chunks
+                        .iter()
+                        .all(|c| (f16_bits_to_f32(u16::from_le_bytes(*c)) - first).abs() < 1e-7)
+                {
+                    let mut out = String::with_capacity(16);
+                    write_mlir_f32(&mut out, &mut zbuf, first);
+                    return Ok(out);
+                }
+            }
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                write_mlir_f32(out, &mut zbuf, f16_bits_to_f32(u16::from_le_bytes(*c)));
+            });
+            Ok(out)
         }
         DType::BF16 => {
-            let vals: Vec<f32> = blob
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| bf16_bits_to_f32(u16::from_le_bytes(*c)))
-                .collect();
-            Ok(format_dense_f32_literal(&vals, &ty.shape))
-        }
-        _ => {
-            let mut items = Vec::with_capacity(num_elems);
-            for chunk in blob.chunks(elem_bytes) {
-                items.push(format_scalar_element(&ty.dtype, chunk));
+            let chunks = blob.as_chunks::<2>().0;
+            let mut zbuf = zmij::Buffer::new();
+            if let Some(&first_bytes) = chunks.first() {
+                let first = bf16_bits_to_f32(u16::from_le_bytes(first_bytes));
+                if chunks.len() > 1
+                    && chunks
+                        .iter()
+                        .all(|c| (bf16_bits_to_f32(u16::from_le_bytes(*c)) - first).abs() < 1e-7)
+                {
+                    let mut out = String::with_capacity(16);
+                    write_mlir_f32(&mut out, &mut zbuf, first);
+                    return Ok(out);
+                }
             }
-            Ok(format_nd_strings(&items, &ty.shape))
-        }
-    }
-}
-
-fn format_scalar_element(dtype: &DType, bytes: &[u8]) -> String {
-    match dtype {
-        DType::I1 => {
-            if bytes.first().copied().unwrap_or(0) != 0 {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        DType::I4 | DType::I8 | DType::QuantUniform { .. } => {
-            format!("{}", bytes.first().copied().unwrap_or(0) as i8)
-        }
-        DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => {
-            format!("{}", bytes.first().copied().unwrap_or(0))
-        }
-        DType::I16 => {
-            let mut arr = [0u8; 2];
-            arr.copy_from_slice(&bytes[..2]);
-            format!("{}", i16::from_le_bytes(arr))
-        }
-        DType::U16 => {
-            let mut arr = [0u8; 2];
-            arr.copy_from_slice(&bytes[..2]);
-            format!("{}", u16::from_le_bytes(arr))
-        }
-        DType::F16 => {
-            let mut arr = [0u8; 2];
-            arr.copy_from_slice(&bytes[..2]);
-            format_f64_clean(f64::from(f16_bits_to_f32(u16::from_le_bytes(arr))))
-        }
-        DType::BF16 => {
-            let mut arr = [0u8; 2];
-            arr.copy_from_slice(&bytes[..2]);
-            format_f64_clean(f64::from(bf16_bits_to_f32(u16::from_le_bytes(arr))))
-        }
-        DType::I32 => {
-            let mut arr = [0u8; 4];
-            arr.copy_from_slice(&bytes[..4]);
-            format!("{}", i32::from_le_bytes(arr))
-        }
-        DType::U32 => {
-            let mut arr = [0u8; 4];
-            arr.copy_from_slice(&bytes[..4]);
-            format!("{}", u32::from_le_bytes(arr))
-        }
-        DType::F32 => {
-            let mut arr = [0u8; 4];
-            arr.copy_from_slice(&bytes[..4]);
-            format_f64_clean(f64::from(f32::from_le_bytes(arr)))
-        }
-        DType::I64 | DType::Index => {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(&bytes[..8]);
-            format!("{}", i64::from_le_bytes(arr))
-        }
-        DType::U64 => {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(&bytes[..8]);
-            format!("{}", u64::from_le_bytes(arr))
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                write_mlir_f32(out, &mut zbuf, bf16_bits_to_f32(u16::from_le_bytes(*c)));
+            });
+            Ok(out)
         }
         DType::F64 => {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(&bytes[..8]);
-            format_f64_clean(f64::from_le_bytes(arr))
+            let chunks = blob.as_chunks::<8>().0;
+            let mut zbuf = zmij::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                write_mlir_f64(out, &mut zbuf, f64::from_le_bytes(*c));
+            });
+            Ok(out)
+        }
+        DType::I1 => {
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, blob, &ty.shape, &mut |out, &b| {
+                out.push_str(if b != 0 { "true" } else { "false" });
+            });
+            Ok(out)
+        }
+        DType::I4 | DType::I8 | DType::QuantUniform { .. } => {
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, blob, &ty.shape, &mut |out, &b| {
+                out.push_str(ibuf.format(b as i8));
+            });
+            Ok(out)
+        }
+        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => {
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, blob, &ty.shape, &mut |out, &b| {
+                out.push_str(ibuf.format(b));
+            });
+            Ok(out)
+        }
+        DType::I16 => {
+            let chunks = blob.as_chunks::<2>().0;
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                out.push_str(ibuf.format(i16::from_le_bytes(*c)));
+            });
+            Ok(out)
+        }
+        DType::U16 => {
+            let chunks = blob.as_chunks::<2>().0;
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                out.push_str(ibuf.format(u16::from_le_bytes(*c)));
+            });
+            Ok(out)
+        }
+        DType::I32 => {
+            let chunks = blob.as_chunks::<4>().0;
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                out.push_str(ibuf.format(i32::from_le_bytes(*c)));
+            });
+            Ok(out)
+        }
+        DType::U32 => {
+            let chunks = blob.as_chunks::<4>().0;
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                out.push_str(ibuf.format(u32::from_le_bytes(*c)));
+            });
+            Ok(out)
+        }
+        DType::I64 | DType::Index => {
+            let chunks = blob.as_chunks::<8>().0;
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                out.push_str(ibuf.format(i64::from_le_bytes(*c)));
+            });
+            Ok(out)
+        }
+        DType::U64 => {
+            let chunks = blob.as_chunks::<8>().0;
+            let mut ibuf = itoa::Buffer::new();
+            let mut out = String::with_capacity(cap);
+            write_nd_slice(&mut out, chunks, &ty.shape, &mut |out, c| {
+                out.push_str(ibuf.format(u64::from_le_bytes(*c)));
+            });
+            Ok(out)
         }
     }
 }
 
-fn format_f64_clean(v: f64) -> String {
-    let s = format!("{v:?}");
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        s
-    } else {
-        format!("{s}.0")
+fn write_scalar_element(out: &mut String, dtype: &DType, bytes: &[u8]) {
+    let mut ibuf = itoa::Buffer::new();
+    let mut zbuf = zmij::Buffer::new();
+    match dtype {
+        DType::I1 => {
+            out.push_str(if bytes.first().copied().unwrap_or(0) != 0 {
+                "true"
+            } else {
+                "false"
+            });
+        }
+        DType::I4 | DType::I8 | DType::QuantUniform { .. } => {
+            out.push_str(ibuf.format(bytes.first().copied().unwrap_or(0) as i8));
+        }
+        DType::U4 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => {
+            out.push_str(ibuf.format(bytes.first().copied().unwrap_or(0)));
+        }
+        DType::I16 => {
+            if let Some(&arr) = bytes.first_chunk::<2>() {
+                out.push_str(ibuf.format(i16::from_le_bytes(arr)));
+            }
+        }
+        DType::U16 => {
+            if let Some(&arr) = bytes.first_chunk::<2>() {
+                out.push_str(ibuf.format(u16::from_le_bytes(arr)));
+            }
+        }
+        DType::F16 => {
+            if let Some(&arr) = bytes.first_chunk::<2>() {
+                write_mlir_f32(out, &mut zbuf, f16_bits_to_f32(u16::from_le_bytes(arr)));
+            }
+        }
+        DType::BF16 => {
+            if let Some(&arr) = bytes.first_chunk::<2>() {
+                write_mlir_f32(out, &mut zbuf, bf16_bits_to_f32(u16::from_le_bytes(arr)));
+            }
+        }
+        DType::I32 => {
+            if let Some(&arr) = bytes.first_chunk::<4>() {
+                out.push_str(ibuf.format(i32::from_le_bytes(arr)));
+            }
+        }
+        DType::U32 => {
+            if let Some(&arr) = bytes.first_chunk::<4>() {
+                out.push_str(ibuf.format(u32::from_le_bytes(arr)));
+            }
+        }
+        DType::F32 => {
+            if let Some(&arr) = bytes.first_chunk::<4>() {
+                write_mlir_f32(out, &mut zbuf, f32::from_le_bytes(arr));
+            }
+        }
+        DType::I64 | DType::Index => {
+            if let Some(&arr) = bytes.first_chunk::<8>() {
+                out.push_str(ibuf.format(i64::from_le_bytes(arr)));
+            }
+        }
+        DType::U64 => {
+            if let Some(&arr) = bytes.first_chunk::<8>() {
+                out.push_str(ibuf.format(u64::from_le_bytes(arr)));
+            }
+        }
+        DType::F64 => {
+            if let Some(&arr) = bytes.first_chunk::<8>() {
+                write_mlir_f64(out, &mut zbuf, f64::from_le_bytes(arr));
+            }
+        }
     }
 }
-
-fn format_nd_strings(items: &[String], shape: &[Dim]) -> String {
-    if shape.is_empty() {
-        return items.first().cloned().unwrap_or_default();
-    }
-    let static_dims: Option<Vec<usize>> = shape
-        .iter()
-        .map(|d| match d {
-            Dim::Static(n) if *n >= 0 => usize::try_from(*n).ok(),
-            _ => None,
-        })
-        .collect();
-    let Some(dims) = static_dims else {
-        return format!("[{}]", items.join(", "));
-    };
-    format_nd_slice(items, &dims, |s, out| out.push_str(s))
-}
-
 fn format_hex_literal(blob: &[u8]) -> String {
     let mut hex = String::with_capacity(blob.len().saturating_mul(2).saturating_add(4));
     hex.push_str("\"0x");
@@ -2809,108 +3346,9 @@ fn format_hex_literal(blob: &[u8]) -> String {
     hex
 }
 
-fn format_bitpacked_i1_literal(blob: &[u8], num_elems: usize, shape: &[Dim]) -> String {
-    let bit_str = |idx: usize| -> &'static str {
-        let bit = (blob[idx / 8] >> (idx % 8)) & 1;
-        if bit != 0 { "true" } else { "false" }
-    };
-    if shape.is_empty() {
-        return if num_elems == 0 {
-            String::new()
-        } else {
-            bit_str(0).to_string()
-        };
-    }
-    let static_dims: Option<Vec<usize>> = shape
-        .iter()
-        .map(|d| match d {
-            Dim::Static(n) if *n >= 0 => usize::try_from(*n).ok(),
-            _ => None,
-        })
-        .collect();
-    let mut out = String::with_capacity(num_elems.saturating_mul(7).saturating_add(2));
-    let Some(dims) = static_dims else {
-        out.push('[');
-        for i in 0..num_elems {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(bit_str(i));
-        }
-        out.push(']');
-        return out;
-    };
-
-    fn write_nd(out: &mut String, blob: &[u8], base: usize, dims: &[usize]) {
-        if dims.len() == 1 {
-            out.push('[');
-            for i in 0..dims[0] {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                let idx = base + i;
-                let bit = (blob[idx / 8] >> (idx % 8)) & 1;
-                out.push_str(if bit != 0 { "true" } else { "false" });
-            }
-            out.push(']');
-            return;
-        }
-        let stride: usize = dims[1..].iter().product();
-        if stride == 0 {
-            out.push_str("[]");
-            return;
-        }
-        out.push('[');
-        for i in 0..dims[0] {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            write_nd(out, blob, base + i * stride, &dims[1..]);
-        }
-        out.push(']');
-    }
-
-    write_nd(&mut out, blob, 0, &dims);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_format_nd_strings_iterative_equivalence_and_high_rank() {
-        let s = |v: &str| v.to_string();
-        assert_eq!(format_nd_strings(&[s("42")], &[]), "42");
-        assert_eq!(
-            format_nd_strings(&[s("1"), s("2")], &[Dim::Dynamic]),
-            "[1, 2]"
-        );
-        assert_eq!(
-            format_nd_strings(&[], &[Dim::Static(2), Dim::Static(0)]),
-            "[]"
-        );
-        assert_eq!(
-            format_nd_strings(
-                &[s("a"), s("b"), s("c"), s("d")],
-                &[Dim::Static(2), Dim::Static(2)]
-            ),
-            "[[a, b], [c, d]]"
-        );
-        assert_eq!(
-            format_nd_strings(
-                &[s("true"), s("false")],
-                &[Dim::Static(2), Dim::Static(1), Dim::Static(1)]
-            ),
-            "[[[true]], [[false]]]"
-        );
-
-        let mut high_shape = vec![Dim::Static(1); 50_000];
-        high_shape.push(Dim::Static(2));
-        let formatted = format_nd_strings(&[s("1"), s("2")], &high_shape);
-        assert_eq!(formatted.len(), 50_001 * 2 + 4);
-        assert!(formatted.contains("1, 2"));
-    }
 
     #[test]
     fn test_decode_bitpacked_i1_over_cap_returns_hex_literal() {
@@ -2975,6 +3413,553 @@ mod tests {
         assert_eq!(
             lit_2d,
             "[[true, false, true, false, false], [true, false, true, false, true]]"
+        );
+    }
+}
+
+fn cost_overflow_err(offset: usize, version: u64) -> BytecodeError {
+    BytecodeError::MemoryBudgetExceeded {
+        offset,
+        version,
+        message: format!(
+            "expanded attribute/type cost overflows budget \
+             ({MAX_EXPANDED_ATTR_TYPE_NODES} nodes, {MAX_EXPANDED_ATTR_TYPE_BYTES} bytes)"
+        ),
+    }
+}
+
+fn estimate_tensor_type_extra_bytes(
+    ty: &TensorType,
+    offset: usize,
+    version: u64,
+) -> Result<usize, BytecodeError> {
+    let mut bytes = ty
+        .shape
+        .len()
+        .checked_mul(size_of::<Dim>())
+        .ok_or_else(|| cost_overflow_err(offset, version))?;
+    for dim in &ty.shape {
+        if let Dim::Symbolic(s) = dim {
+            bytes = bytes
+                .checked_add(s.len())
+                .ok_or_else(|| cost_overflow_err(offset, version))?;
+        }
+    }
+    if let Some(enc) = &ty.encoding {
+        bytes = bytes
+            .checked_add(enc.len())
+            .ok_or_else(|| cost_overflow_err(offset, version))?;
+    }
+    Ok(bytes)
+}
+
+fn estimate_type_cost(
+    ty: &Type,
+    offset: usize,
+    version: u64,
+) -> Result<ExpansionCost, BytecodeError> {
+    match ty {
+        Type::Scalar(_) => Ok(ExpansionCost::single_type(0)),
+        Type::Opaque(s) => Ok(ExpansionCost::single_type(s.len())),
+        Type::Tensor(t) => {
+            let extra = estimate_tensor_type_extra_bytes(t, offset, version)?;
+            Ok(ExpansionCost::single_type(extra))
+        }
+        Type::Tuple(elems) => {
+            let mut total = ExpansionCost::single_type(0);
+            for elem in elems {
+                let c = estimate_type_cost(elem, offset, version)?;
+                total = total
+                    .checked_add(c)
+                    .ok_or_else(|| cost_overflow_err(offset, version))?;
+            }
+            Ok(total)
+        }
+        Type::Function { inputs, results } => {
+            let mut total = ExpansionCost::single_type(0);
+            for inp in inputs {
+                let c = estimate_type_cost(inp, offset, version)?;
+                total = total
+                    .checked_add(c)
+                    .ok_or_else(|| cost_overflow_err(offset, version))?;
+            }
+            for res in results {
+                let c = estimate_type_cost(res, offset, version)?;
+                total = total
+                    .checked_add(c)
+                    .ok_or_else(|| cost_overflow_err(offset, version))?;
+            }
+            Ok(total)
+        }
+    }
+}
+
+fn estimate_attr_cost_with_mode(
+    attr: &Attribute,
+    offset: usize,
+    version: u64,
+    include_shared_dense_bytes: bool,
+) -> Result<ExpansionCost, BytecodeError> {
+    match attr {
+        Attribute::Bool(_) | Attribute::Int(_) | Attribute::Float(_) => {
+            Ok(ExpansionCost::single_attr(0))
+        }
+        Attribute::String(s) | Attribute::SymbolRef(s) | Attribute::Opaque(s) => {
+            Ok(ExpansionCost::single_attr(s.len()))
+        }
+        Attribute::Type(ty) => {
+            let ty_cost = estimate_type_cost(ty, offset, version)?;
+            ExpansionCost::single_attr(0)
+                .checked_add(ty_cost)
+                .ok_or_else(|| cost_overflow_err(offset, version))
+        }
+        Attribute::Array(items) => {
+            let mut total = ExpansionCost::single_attr(0);
+            for item in items {
+                let c = estimate_attr_cost_with_mode(
+                    item,
+                    offset,
+                    version,
+                    include_shared_dense_bytes,
+                )?;
+                total = total
+                    .checked_add(c)
+                    .ok_or_else(|| cost_overflow_err(offset, version))?;
+            }
+            Ok(total)
+        }
+        Attribute::DenseIntArray(vals) => {
+            let extra = vals
+                .len()
+                .checked_mul(size_of::<i64>())
+                .ok_or_else(|| cost_overflow_err(offset, version))?;
+            Ok(ExpansionCost::single_attr(extra))
+        }
+        Attribute::DenseF64Array(vals) => {
+            let extra = vals
+                .len()
+                .checked_mul(size_of::<f64>())
+                .ok_or_else(|| cost_overflow_err(offset, version))?;
+            Ok(ExpansionCost::single_attr(extra))
+        }
+        Attribute::DenseElements { ty, raw_literal } => {
+            let ty_bytes = estimate_tensor_type_extra_bytes(ty, offset, version)?;
+            let extra = if include_shared_dense_bytes {
+                ty_bytes
+                    .checked_add(raw_literal.len())
+                    .ok_or_else(|| cost_overflow_err(offset, version))?
+            } else {
+                ty_bytes
+            };
+            Ok(ExpansionCost::single_attr(extra))
+        }
+        Attribute::TensorRef { key, ty } => {
+            let ty_bytes = estimate_tensor_type_extra_bytes(ty, offset, version)?;
+            let extra = ty_bytes
+                .checked_add(key.len())
+                .ok_or_else(|| cost_overflow_err(offset, version))?;
+            Ok(ExpansionCost::single_attr(extra))
+        }
+        Attribute::Dictionary(map) => {
+            let mut total = ExpansionCost::single_attr(0);
+            for (k, v) in map {
+                let key_cost = ExpansionCost {
+                    nodes: 0,
+                    bytes: size_of::<String>().saturating_add(k.len()),
+                };
+                total = total
+                    .checked_add(key_cost)
+                    .ok_or_else(|| cost_overflow_err(offset, version))?;
+                let val_cost =
+                    estimate_attr_cost_with_mode(v, offset, version, include_shared_dense_bytes)?;
+                total = total
+                    .checked_add(val_cost)
+                    .ok_or_else(|| cost_overflow_err(offset, version))?;
+            }
+            Ok(total)
+        }
+    }
+}
+
+fn estimate_resolved_attr_cost(
+    resolved: &ResolvedAttr,
+    offset: usize,
+    version: u64,
+) -> Result<ExpansionCost, BytecodeError> {
+    match resolved {
+        ResolvedAttr::Attr(a) => estimate_attr_cost_with_mode(a, offset, version, true),
+        ResolvedAttr::Loc(loc) => match loc {
+            Location::Unknown => Ok(ExpansionCost::single_loc(0)),
+            Location::Named(s) => Ok(ExpansionCost::single_loc(s.len())),
+            Location::FileLineCol { file, .. } => Ok(ExpansionCost::single_loc(file.len())),
+        },
+    }
+}
+
+fn estimate_resolved_attr_clone_cost(
+    resolved: &ResolvedAttr,
+    offset: usize,
+    version: u64,
+) -> Result<ExpansionCost, BytecodeError> {
+    match resolved {
+        ResolvedAttr::Attr(a) => estimate_attr_cost_with_mode(a, offset, version, false),
+        ResolvedAttr::Loc(loc) => match loc {
+            Location::Unknown => Ok(ExpansionCost::single_loc(0)),
+            Location::Named(s) => Ok(ExpansionCost::single_loc(s.len())),
+            Location::FileLineCol { file, .. } => Ok(ExpansionCost::single_loc(file.len())),
+        },
+    }
+}
+
+#[cfg(test)]
+mod expansion_budget_tests {
+    use super::*;
+    use crate::bytecode::encoding::{DEFAULT_BYTECODE_VERSION, emit_section, encode_varint};
+
+    fn build_dag_mlirbc(
+        strings: &[&str],
+        attr_entries: &[Vec<u8>],
+        type_entries: &[Vec<u8>],
+        module_dict_attr_idx: u64,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&MLIR_BYTECODE_MAGIC);
+        encode_varint(DEFAULT_BYTECODE_VERSION, &mut out);
+        out.extend_from_slice(b"CastForge-test\0");
+
+        let mut str_sec = Vec::new();
+        encode_varint(strings.len() as u64, &mut str_sec);
+        for s in strings {
+            encode_varint((s.len() + 1) as u64, &mut str_sec);
+        }
+        for s in strings.iter().rev() {
+            str_sec.extend_from_slice(s.as_bytes());
+            str_sec.push(0);
+        }
+        emit_section(&mut out, SectionId::String, &str_sec, None);
+
+        // Dialect section: dialect 0 = "builtin" (str 0), op 0 = "module" (str 1)
+        let mut dial_sec = Vec::new();
+        encode_varint(1, &mut dial_sec); // 1 dialect
+        encode_varint(0, &mut dial_sec); // str 0 ("builtin"), has_ver = 0
+        encode_varint(0, &mut dial_sec); // op group dialect 0
+        encode_varint(1, &mut dial_sec); // 1 op
+        encode_varint(1 << 1, &mut dial_sec); // str 1 ("module"), registered = 0
+        emit_section(&mut out, SectionId::Dialect, &dial_sec, None);
+
+        // AttrType and AttrTypeOffset sections
+        let mut at_sec = Vec::new();
+        let mut off_sec = Vec::new();
+        encode_varint(attr_entries.len() as u64, &mut off_sec);
+        encode_varint(type_entries.len() as u64, &mut off_sec);
+        let total = attr_entries.len() + type_entries.len();
+        encode_varint(0, &mut off_sec); // dialect 0 ("builtin")
+        encode_varint(total as u64, &mut off_sec);
+        for entry in attr_entries.iter().chain(type_entries.iter()) {
+            encode_varint(((entry.len() as u64) << 1) | 1, &mut off_sec);
+            at_sec.extend_from_slice(entry);
+        }
+        emit_section(&mut out, SectionId::AttrType, &at_sec, None);
+        emit_section(&mut out, SectionId::AttrTypeOffset, &off_sec, None);
+
+        // IR section: builtin.module (op 0), HAS_ATTRS, loc=0, attr=module_dict_attr_idx
+        let mut ir_sec = Vec::new();
+        encode_varint(0, &mut ir_sec); // op 0 (builtin.module)
+        ir_sec.push(op_mask::HAS_ATTRS);
+        encode_varint(0, &mut ir_sec); // loc = attr 0 (UNKNOWN_LOC)
+        encode_varint(module_dict_attr_idx, &mut ir_sec);
+        emit_section(&mut out, SectionId::Ir, &ir_sec, None);
+        out
+    }
+
+    fn build_array_attr_dag(depth: usize) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        // attr 0: UNKNOWN_LOC
+        let mut loc = Vec::new();
+        encode_varint(builtin_attr::UNKNOWN_LOC, &mut loc);
+        attrs.push(loc);
+        // attr 1: STRING("x")
+        let mut leaf = Vec::new();
+        encode_varint(builtin_attr::STRING, &mut leaf);
+        encode_varint(2, &mut leaf);
+        attrs.push(leaf);
+        // attrs 2..=depth+1: ARRAY([prev, prev])
+        for k in 0..depth {
+            let prev = (1 + k) as u64;
+            let mut arr = Vec::new();
+            encode_varint(builtin_attr::ARRAY, &mut arr);
+            encode_varint(2, &mut arr);
+            encode_varint(prev, &mut arr);
+            encode_varint(prev, &mut arr);
+            attrs.push(arr);
+        }
+        // top dict attr: { "x": root }
+        let root_idx = (1 + depth) as u64;
+        let mut dict = Vec::new();
+        encode_varint(builtin_attr::DICTIONARY, &mut dict);
+        encode_varint(1, &mut dict);
+        encode_varint(2, &mut dict);
+        encode_varint(root_idx, &mut dict);
+        attrs.push(dict);
+        let dict_idx = (attrs.len() - 1) as u64;
+        build_dag_mlirbc(&["builtin", "module", "x"], &attrs, &[], dict_idx)
+    }
+
+    fn build_dict_attr_dag(depth: usize) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        let mut loc = Vec::new();
+        encode_varint(builtin_attr::UNKNOWN_LOC, &mut loc);
+        attrs.push(loc);
+        let mut leaf = Vec::new();
+        encode_varint(builtin_attr::UNIT, &mut leaf);
+        attrs.push(leaf);
+        for k in 0..depth {
+            let prev = (1 + k) as u64;
+            let mut d = Vec::new();
+            encode_varint(builtin_attr::DICTIONARY, &mut d);
+            encode_varint(2, &mut d);
+            encode_varint(2, &mut d); // key "a"
+            encode_varint(prev, &mut d);
+            encode_varint(3, &mut d); // key "b"
+            encode_varint(prev, &mut d);
+            attrs.push(d);
+        }
+        let dict_idx = (attrs.len() - 1) as u64;
+        build_dag_mlirbc(&["builtin", "module", "a", "b"], &attrs, &[], dict_idx)
+    }
+
+    fn build_symbol_ref_dag(depth: usize) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        let mut loc = Vec::new();
+        encode_varint(builtin_attr::UNKNOWN_LOC, &mut loc);
+        attrs.push(loc);
+        let mut leaf = Vec::new();
+        encode_varint(builtin_attr::FLAT_SYMBOL_REF, &mut leaf);
+        encode_varint(2, &mut leaf); // "s"
+        attrs.push(leaf);
+        for k in 0..depth {
+            let prev = (1 + k) as u64;
+            let mut sym = Vec::new();
+            encode_varint(builtin_attr::SYMBOL_REF, &mut sym);
+            encode_varint(2, &mut sym); // root "s"
+            encode_varint(2, &mut sym); // 2 nested refs
+            encode_varint(prev, &mut sym);
+            encode_varint(prev, &mut sym);
+            attrs.push(sym);
+        }
+        let root_idx = (1 + depth) as u64;
+        let mut dict = Vec::new();
+        encode_varint(builtin_attr::DICTIONARY, &mut dict);
+        encode_varint(1, &mut dict);
+        encode_varint(2, &mut dict);
+        encode_varint(root_idx, &mut dict);
+        attrs.push(dict);
+        let dict_idx = (attrs.len() - 1) as u64;
+        build_dag_mlirbc(&["builtin", "module", "s"], &attrs, &[], dict_idx)
+    }
+
+    fn build_tuple_type_dag(depth: usize) -> Vec<u8> {
+        let mut types = Vec::new();
+        // type 0: F32
+        let mut f32_ty = Vec::new();
+        encode_varint(builtin_type::F32, &mut f32_ty);
+        types.push(f32_ty);
+        // types 1..=depth: TUPLE([prev, prev])
+        for k in 0..depth {
+            let prev = k as u64;
+            let mut tup = Vec::new();
+            encode_varint(builtin_type::TUPLE, &mut tup);
+            encode_varint(2, &mut tup);
+            encode_varint(prev, &mut tup);
+            encode_varint(prev, &mut tup);
+            types.push(tup);
+        }
+        let root_tid = depth as u64;
+        let mut attrs = Vec::new();
+        let mut loc = Vec::new();
+        encode_varint(builtin_attr::UNKNOWN_LOC, &mut loc);
+        attrs.push(loc);
+        let mut ty_attr = Vec::new();
+        encode_varint(builtin_attr::TYPE, &mut ty_attr);
+        encode_varint(root_tid, &mut ty_attr);
+        attrs.push(ty_attr);
+        let mut dict = Vec::new();
+        encode_varint(builtin_attr::DICTIONARY, &mut dict);
+        encode_varint(1, &mut dict);
+        encode_varint(2, &mut dict);
+        encode_varint(1, &mut dict);
+        attrs.push(dict);
+        build_dag_mlirbc(&["builtin", "module", "t"], &attrs, &types, 2)
+    }
+
+    fn build_function_type_dag(depth: usize) -> Vec<u8> {
+        let mut types = Vec::new();
+        let mut f32_ty = Vec::new();
+        encode_varint(builtin_type::F32, &mut f32_ty);
+        types.push(f32_ty);
+        for k in 0..depth {
+            let prev = k as u64;
+            let mut func = Vec::new();
+            encode_varint(builtin_type::FUNCTION, &mut func);
+            encode_varint(1, &mut func); // 1 input
+            encode_varint(prev, &mut func);
+            encode_varint(1, &mut func); // 1 result
+            encode_varint(prev, &mut func);
+            types.push(func);
+        }
+        let root_tid = depth as u64;
+        let mut attrs = Vec::new();
+        let mut loc = Vec::new();
+        encode_varint(builtin_attr::UNKNOWN_LOC, &mut loc);
+        attrs.push(loc);
+        let mut ty_attr = Vec::new();
+        encode_varint(builtin_attr::TYPE, &mut ty_attr);
+        encode_varint(root_tid, &mut ty_attr);
+        attrs.push(ty_attr);
+        let mut dict = Vec::new();
+        encode_varint(builtin_attr::DICTIONARY, &mut dict);
+        encode_varint(1, &mut dict);
+        encode_varint(2, &mut dict);
+        encode_varint(1, &mut dict);
+        attrs.push(dict);
+        build_dag_mlirbc(&["builtin", "module", "f"], &attrs, &types, 2)
+    }
+
+    #[test]
+    fn test_array_attr_dag_enforces_expansion_budget() {
+        let control = build_array_attr_dag(2);
+        assert!(parse_mlir_bytecode(&control).is_ok());
+
+        let bomb = build_array_attr_dag(26);
+        let err = parse_mlir_bytecode(&bomb).expect_err("depth-26 ArrayAttr DAG must fail");
+        assert!(
+            matches!(err, BytecodeError::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_dictionary_attr_dag_enforces_expansion_budget() {
+        let control = build_dict_attr_dag(2);
+        assert!(parse_mlir_bytecode(&control).is_ok());
+
+        let bomb = build_dict_attr_dag(26);
+        let err = parse_mlir_bytecode(&bomb).expect_err("depth-26 DictionaryAttr DAG must fail");
+        assert!(
+            matches!(err, BytecodeError::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_symbol_ref_attr_dag_enforces_expansion_budget() {
+        let control = build_symbol_ref_dag(2);
+        assert!(parse_mlir_bytecode(&control).is_ok());
+
+        let bomb = build_symbol_ref_dag(26);
+        let err = parse_mlir_bytecode(&bomb).expect_err("depth-26 SymbolRefAttr DAG must fail");
+        assert!(
+            matches!(err, BytecodeError::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_tuple_type_dag_enforces_expansion_budget() {
+        let control = build_tuple_type_dag(2);
+        assert!(parse_mlir_bytecode(&control).is_ok());
+
+        let bomb = build_tuple_type_dag(26);
+        let err = parse_mlir_bytecode(&bomb).expect_err("depth-26 TupleType DAG must fail");
+        assert!(
+            matches!(err, BytecodeError::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_function_type_dag_enforces_expansion_budget() {
+        let control = build_function_type_dag(2);
+        assert!(parse_mlir_bytecode(&control).is_ok());
+
+        let bomb = build_function_type_dag(26);
+        let err = parse_mlir_bytecode(&bomb).expect_err("depth-26 FunctionType DAG must fail");
+        assert!(
+            matches!(err, BytecodeError::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_shared_dense_elements_reuse_charges_raw_literal_once() {
+        // Build a single 1024-element f32 DenseElements attr and reuse it 8 times via ArrayAttr.
+        // Because `raw_literal` is stored in `Arc<str>`, cache hits must not re-charge its bytes.
+        let mut types = Vec::new();
+        let mut f32_ty = Vec::new();
+        encode_varint(builtin_type::F32, &mut f32_ty);
+        types.push(f32_ty);
+
+        let mut tensor_ty = Vec::new();
+        encode_varint(builtin_type::RANKED_TENSOR, &mut tensor_ty);
+        encode_varint(1, &mut tensor_ty);
+        crate::bytecode::encoding::encode_signed_varint(1024, &mut tensor_ty);
+        encode_varint(0, &mut tensor_ty); // f32
+        types.push(tensor_ty);
+
+        let mut blob = Vec::with_capacity(1024 * 4);
+        for i in 0..1024u32 {
+            blob.extend_from_slice(&(i as f32 + 0.25).to_le_bytes());
+        }
+        let mut attrs = Vec::new();
+        let mut loc = Vec::new();
+        encode_varint(builtin_attr::UNKNOWN_LOC, &mut loc);
+        attrs.push(loc); // attr 0
+
+        let mut dense = Vec::new();
+        encode_varint(builtin_attr::DENSE_INT_OR_FP_ELEMENTS, &mut dense);
+        encode_varint(1, &mut dense); // tensor<1024xf32>
+        encode_varint(blob.len() as u64, &mut dense);
+        dense.extend_from_slice(&blob);
+        attrs.push(dense); // attr 1
+
+        let mut arr = Vec::new();
+        encode_varint(builtin_attr::ARRAY, &mut arr);
+        encode_varint(8, &mut arr);
+        for _ in 0..8 {
+            encode_varint(1, &mut arr);
+        }
+        attrs.push(arr); // attr 2
+
+        let mut dict = Vec::new();
+        encode_varint(builtin_attr::DICTIONARY, &mut dict);
+        encode_varint(1, &mut dict);
+        encode_varint(2, &mut dict); // key "d"
+        encode_varint(2, &mut dict); // attr 2 (array of 8 shared dense refs)
+        attrs.push(dict); // attr 3
+
+        let bytes = build_dag_mlirbc(&["builtin", "module", "d"], &attrs, &types, 3);
+        let mut reader = MlirBytecodeReader::new(&bytes, DEFAULT_MAX_TENSOR_STORE_BYTES);
+        let _module = reader
+            .parse()
+            .expect("shared DenseElements reuse should parse cleanly");
+        let Some(CachedAttr {
+            value: ResolvedAttr::Attr(Attribute::DenseElements { raw_literal, .. }),
+            cost: clone_cost,
+        }) = reader.resolved_attrs.get(1).and_then(|o| o.as_ref())
+        else {
+            panic!("expected cached DenseElements attribute at index 1");
+        };
+        let raw_len = raw_literal.len();
+        assert!(raw_len > 2048, "expected large raw_literal, got {raw_len}");
+        assert!(
+            clone_cost.bytes < raw_len,
+            "expected clone_cost ({}) to exclude Arc<str> raw_literal ({raw_len})",
+            clone_cost.bytes
+        );
+        assert!(
+            reader.expanded_bytes < raw_len * 2,
+            "expected raw_literal charged once (expanded_bytes={}, raw_len={raw_len})",
+            reader.expanded_bytes
         );
     }
 }

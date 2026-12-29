@@ -276,7 +276,7 @@ impl<'a> MlirPrinter<'a> {
             write!(out, "      ")?;
             write_metadata_key(out, key)?;
             write!(out, ": \"0x")?;
-            write_entry_hex_payload(out, entry)?;
+            write_entry_hex_payload(out, entry);
             if idx + 1 < entries_to_emit.len() {
                 writeln!(out, "\",")?;
             } else {
@@ -513,6 +513,7 @@ impl<'a> MlirPrinter<'a> {
         } else if op.is_op("stablehlo", "reduce_window")
             && op.operands.len() == 2
             && op.results.len() == 1
+            && op.regions.is_empty()
             && op.attributes.contains_key("reducer")
         {
             let reducer = op
@@ -873,7 +874,12 @@ fn serialized_resource_byte_len(entry: &TensorEntry) -> Option<usize> {
                 return None;
             }
             let elem_bytes = match entry.ty.dtype {
-                DType::I1 | DType::I4 | DType::I8 | DType::U8 | DType::QuantUniform { .. } => 1,
+                DType::I1
+                | DType::I4
+                | DType::U4
+                | DType::I8
+                | DType::U8
+                | DType::QuantUniform { .. } => 1,
                 DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 2,
                 DType::F64 | DType::I64 | DType::U64 | DType::Index => 8,
                 _ => 4,
@@ -1000,7 +1006,7 @@ fn push_hex_repeated(out: &mut String, elem_bytes: &[u8], count: usize) {
     }
 }
 
-fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) -> fmt::Result {
+fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) {
     match &entry.backing {
         TensorBacking::InMemory(bytes) => {
             push_hex_bytes(out, bytes);
@@ -1024,7 +1030,7 @@ fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) -> fmt::Result
                 DType::I8 | DType::QuantUniform { .. } => {
                     push_hex_repeated(out, &[(*val as i8) as u8], count);
                 }
-                DType::U8 | DType::I1 | DType::I4 => {
+                DType::U8 | DType::U4 | DType::I1 | DType::I4 => {
                     push_hex_repeated(out, &[*val as u8], count);
                 }
                 DType::I16 => push_hex_repeated(out, &(*val as i16).to_le_bytes(), count),
@@ -1045,7 +1051,6 @@ fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) -> fmt::Result
         | TensorBacking::Symbolic
         | TensorBacking::QuantizedBlocks { .. } => {}
     }
-    Ok(())
 }
 
 /// A-to-B Translator (`Ir(Module) -> Text(MLIR)`).
