@@ -614,34 +614,9 @@ where
             .saturating_mul(6)
             .saturating_add(rank.saturating_mul(2)),
     );
-    for _ in 0..rank {
-        out.push('[');
-    }
-
-    let total = values.len();
-    for (i, val) in values.iter().enumerate() {
-        write_elem(val, &mut out);
-        let next = i + 1;
-        if next < total {
-            let mut closed = 0usize;
-            for &bs in block_sizes[1..].iter().rev() {
-                if next.is_multiple_of(bs) {
-                    out.push(']');
-                    closed += 1;
-                } else {
-                    break;
-                }
-            }
-            out.push_str(", ");
-            for _ in 0..closed {
-                out.push('[');
-            }
-        } else {
-            for _ in 0..rank {
-                out.push(']');
-            }
-        }
-    }
+    write_nd_static_brackets(&mut out, values.len(), &block_sizes, |out, i| {
+        write_elem(&values[i], out);
+    });
     out
 }
 
@@ -745,51 +720,51 @@ where
     out.push(']');
 }
 
+#[inline]
+fn write_nd_static_brackets(
+    out: &mut String,
+    total: usize,
+    block_sizes: &[usize],
+    mut write_at: impl FnMut(&mut String, usize),
+) {
+    let rank = block_sizes.len();
+    for _ in 0..rank {
+        out.push('[');
+    }
+    for i in 0..total {
+        write_at(out, i);
+        let next = i + 1;
+        if next < total {
+            let mut closed = 0usize;
+            for &bs in block_sizes[1..].iter().rev() {
+                if next.is_multiple_of(bs) {
+                    out.push(']');
+                    closed += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push_str(", ");
+            for _ in 0..closed {
+                out.push('[');
+            }
+        } else {
+            for _ in 0..rank {
+                out.push(']');
+            }
+        }
+    }
+}
+
 /// Streams nested MLIR dense literal brackets matching `dims` in a single linear pass using
 /// O(1) call stack depth.
 pub(crate) fn write_nd_slice<T, F>(out: &mut String, values: &[T], dims: &[Dim], write_elem: &mut F)
 where
     F: FnMut(&mut String, &T),
 {
-    match compute_nd_layout(dims, values.len()) {
-        NdLayout::Scalar => {
-            if let Some(first) = values.first() {
-                write_elem(out, first);
-            }
-        }
-        NdLayout::Flat1D => write_1d_slice(out, values, write_elem),
-        NdLayout::Empty => out.push_str("[]"),
-        NdLayout::Static(block_sizes) => {
-            let rank = block_sizes.len();
-            for _ in 0..rank {
-                out.push('[');
-            }
-            let total = values.len();
-            for (i, val) in values.iter().enumerate() {
-                write_elem(out, val);
-                let next = i + 1;
-                if next < total {
-                    let mut closed = 0usize;
-                    for &bs in block_sizes[1..].iter().rev() {
-                        if next.is_multiple_of(bs) {
-                            out.push(']');
-                            closed += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    out.push_str(", ");
-                    for _ in 0..closed {
-                        out.push('[');
-                    }
-                } else {
-                    for _ in 0..rank {
-                        out.push(']');
-                    }
-                }
-            }
-        }
-    }
+    write_nd_indexed(out, values.len(), dims, 0, &mut |out, i| {
+        write_elem(out, &values[i]);
+    });
 }
 
 /// Streams nested MLIR dense literal brackets by element index in a single linear pass using
@@ -821,33 +796,9 @@ pub(crate) fn write_nd_indexed<F>(
         }
         NdLayout::Empty => out.push_str("[]"),
         NdLayout::Static(block_sizes) => {
-            let rank = block_sizes.len();
-            for _ in 0..rank {
-                out.push('[');
-            }
-            for i in 0..total_len {
+            write_nd_static_brackets(out, total_len, &block_sizes, |out, i| {
                 write_elem(out, offset + i);
-                let next = i + 1;
-                if next < total_len {
-                    let mut closed = 0usize;
-                    for &bs in block_sizes[1..].iter().rev() {
-                        if next.is_multiple_of(bs) {
-                            out.push(']');
-                            closed += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    out.push_str(", ");
-                    for _ in 0..closed {
-                        out.push('[');
-                    }
-                } else {
-                    for _ in 0..rank {
-                        out.push(']');
-                    }
-                }
-            }
+            });
         }
     }
 }
