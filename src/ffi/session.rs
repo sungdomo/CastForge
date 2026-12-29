@@ -1222,6 +1222,67 @@ unsafe fn build_session_from_module(
     Ok(())
 }
 
+struct RawSessionOptions {
+    format: *const c_char,
+    func_name: *const c_char,
+    pipeline_spec: *const c_char,
+    weights_path: *const c_char,
+    config_json: *const c_char,
+}
+
+/// Parses optional FFI C-string session arguments, decodes `config_json`, invokes `load_module`
+/// with [`WeightLoadMode::EagerSingleFile`], and builds the resulting [`CastForgeSession`].
+///
+/// # Safety
+///
+/// - Each pointer in `opts` (`format`, `func_name`, `pipeline_spec`, `weights_path`,
+///   `config_json`) must be either null or a valid NUL-terminated C string readable for the
+///   duration of this call.
+/// - `out_session` must be a valid non-null writable pointer to `*mut CastForgeSession`.
+unsafe fn create_session_with_loader<F>(
+    opts: RawSessionOptions,
+    out_session: *mut *mut CastForgeSession,
+    load_module: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Option<&str>, Option<&str>, &str, WeightLoadMode) -> Result<Module, String>,
+{
+    let fmt_opt = unsafe { read_optional_c_str(opts.format, "format") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let fn_opt = unsafe { read_optional_c_str(opts.func_name, "func_name") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spec = unsafe { read_optional_c_str(opts.pipeline_spec, "pipeline_spec") }?
+        .unwrap_or("")
+        .trim();
+    let weights = unsafe { read_optional_c_str(opts.weights_path, "weights_path") }?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cfg_str = unsafe { read_optional_c_str(opts.config_json, "config_json") }?
+        .unwrap_or("")
+        .trim();
+
+    let ParsedSessionConfig {
+        mode: execution_mode,
+        target_cfg,
+        cache_dir,
+        wgpu_device,
+    } = parse_session_config(cfg_str)?;
+    let module = load_module(fmt_opt, weights, spec, WeightLoadMode::EagerSingleFile)?;
+    unsafe {
+        build_session_from_module(
+            module,
+            fn_opt,
+            execution_mode,
+            target_cfg,
+            cache_dir,
+            &wgpu_device,
+            out_session,
+        )
+    }
+}
+
 unsafe fn session_create_inner(
     input_mlir: *const c_char,
     func_name: *const c_char,
@@ -1234,36 +1295,17 @@ unsafe fn session_create_inner(
         return Err("Null pointer passed to castforge_session_create".to_string());
     }
     let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
-    let fn_opt = unsafe { read_optional_c_str(func_name, "func_name") }?
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
-        .unwrap_or("")
-        .trim();
-    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let cfg_str = unsafe { read_optional_c_str(config_json, "config_json") }?
-        .unwrap_or("")
-        .trim();
-
-    let ParsedSessionConfig {
-        mode: execution_mode,
-        target_cfg,
-        cache_dir,
-        wgpu_device,
-    } = parse_session_config(cfg_str)?;
-    let module = prepare_mlir_module(src, weights, spec, WeightLoadMode::EagerSingleFile)?;
+    let opts = RawSessionOptions {
+        format: std::ptr::null(),
+        func_name,
+        pipeline_spec,
+        weights_path,
+        config_json,
+    };
     unsafe {
-        build_session_from_module(
-            module,
-            fn_opt,
-            execution_mode,
-            target_cfg,
-            cache_dir,
-            &wgpu_device,
-            out_session,
-        )
+        create_session_with_loader(opts, out_session, |_fmt, weights, spec, load_mode| {
+            prepare_mlir_module(src, weights, spec, load_mode)
+        })
     }
 }
 
@@ -1283,45 +1325,17 @@ unsafe fn session_create_from_file_inner(
     if path_str.is_empty() {
         return Err("input_path must not be empty".to_string());
     }
-    let fmt_opt = unsafe { read_optional_c_str(format, "format") }?
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let fn_opt = unsafe { read_optional_c_str(func_name, "func_name") }?
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
-        .unwrap_or("")
-        .trim();
-    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let cfg_str = unsafe { read_optional_c_str(config_json, "config_json") }?
-        .unwrap_or("")
-        .trim();
-
-    let ParsedSessionConfig {
-        mode: execution_mode,
-        target_cfg,
-        cache_dir,
-        wgpu_device,
-    } = parse_session_config(cfg_str)?;
-    let module = prepare_module_from_file(
-        Path::new(path_str),
-        fmt_opt,
-        weights,
-        spec,
-        WeightLoadMode::EagerSingleFile,
-    )?;
+    let opts = RawSessionOptions {
+        format,
+        func_name,
+        pipeline_spec,
+        weights_path,
+        config_json,
+    };
     unsafe {
-        build_session_from_module(
-            module,
-            fn_opt,
-            execution_mode,
-            target_cfg,
-            cache_dir,
-            &wgpu_device,
-            out_session,
-        )
+        create_session_with_loader(opts, out_session, |fmt_opt, weights, spec, load_mode| {
+            prepare_module_from_file(Path::new(path_str), fmt_opt, weights, spec, load_mode)
+        })
     }
 }
 
@@ -1348,45 +1362,17 @@ unsafe fn session_create_from_bytes_inner(
         );
     }
     let bytes = unsafe { std::slice::from_raw_parts(data, data_len) };
-    let fmt_opt = unsafe { read_optional_c_str(format, "format") }?
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let fn_opt = unsafe { read_optional_c_str(func_name, "func_name") }?
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
-        .unwrap_or("")
-        .trim();
-    let weights = unsafe { read_optional_c_str(weights_path, "weights_path") }?
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let cfg_str = unsafe { read_optional_c_str(config_json, "config_json") }?
-        .unwrap_or("")
-        .trim();
-
-    let ParsedSessionConfig {
-        mode: execution_mode,
-        target_cfg,
-        cache_dir,
-        wgpu_device,
-    } = parse_session_config(cfg_str)?;
-    let module = prepare_module_from_bytes(
-        bytes,
-        fmt_opt,
-        weights,
-        spec,
-        WeightLoadMode::EagerSingleFile,
-    )?;
+    let opts = RawSessionOptions {
+        format,
+        func_name,
+        pipeline_spec,
+        weights_path,
+        config_json,
+    };
     unsafe {
-        build_session_from_module(
-            module,
-            fn_opt,
-            execution_mode,
-            target_cfg,
-            cache_dir,
-            &wgpu_device,
-            out_session,
-        )
+        create_session_with_loader(opts, out_session, |fmt_opt, weights, spec, load_mode| {
+            prepare_module_from_bytes(bytes, fmt_opt, weights, spec, load_mode)
+        })
     }
 }
 
@@ -4613,5 +4599,131 @@ mod tests {
         let msg_i32 = res_i32.expect_err("run_f32 must reject non-f32 compiled session");
         assert!(msg_i32.contains("only f32"), "unexpected msg: {msg_i32}");
         unsafe { castforge_session_destroy(sess_i32) };
+    }
+
+    #[test]
+    fn test_session_create_invalid_utf8_option_error_order() {
+        let bad_utf8: [u8; 2] = [0xFF, 0x00];
+        let bad_ptr = bad_utf8.as_ptr().cast::<c_char>();
+        let mlir = CString::new("module @m {}").expect("mlir");
+        let path = CString::new("/nonexistent/model.mlir").expect("path");
+        let bytes = b"module @m {}";
+
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+
+        // castforge_session_create_from_bytes: format -> func_name -> pipeline_spec
+        // -> weights_path -> config_json
+        let bytes_cases = [
+            ("format", bad_ptr, bad_ptr, bad_ptr, bad_ptr, bad_ptr),
+            (
+                "func_name",
+                std::ptr::null(),
+                bad_ptr,
+                bad_ptr,
+                bad_ptr,
+                bad_ptr,
+            ),
+            (
+                "pipeline_spec",
+                std::ptr::null(),
+                std::ptr::null(),
+                bad_ptr,
+                bad_ptr,
+                bad_ptr,
+            ),
+            (
+                "weights_path",
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                bad_ptr,
+                bad_ptr,
+            ),
+            (
+                "config_json",
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                bad_ptr,
+            ),
+        ];
+        for (expected_field, fmt, func, spec, weights, cfg) in bytes_cases {
+            let rc = unsafe {
+                castforge_session_create_from_bytes(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    fmt,
+                    func,
+                    spec,
+                    weights,
+                    cfg,
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc, 1);
+            assert!(sess.is_null());
+            let msg = take_c_string(err);
+            assert!(
+                msg.contains(&format!("Invalid UTF-8 in {expected_field}")),
+                "from_bytes expected `{expected_field}` error, got: {msg}"
+            );
+        }
+
+        // castforge_session_create_from_file: format -> func_name -> config_json
+        let file_cases = [
+            ("format", bad_ptr, bad_ptr, bad_ptr),
+            ("func_name", std::ptr::null(), bad_ptr, bad_ptr),
+            ("config_json", std::ptr::null(), std::ptr::null(), bad_ptr),
+        ];
+        for (expected_field, fmt, func, cfg) in file_cases {
+            let rc = unsafe {
+                castforge_session_create_from_file(
+                    path.as_ptr(),
+                    fmt,
+                    func,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg,
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc, 1);
+            assert!(sess.is_null());
+            let msg = take_c_string(err);
+            assert!(
+                msg.contains(&format!("Invalid UTF-8 in {expected_field}")),
+                "from_file expected `{expected_field}` error, got: {msg}"
+            );
+        }
+
+        // castforge_session_create: func_name -> config_json (format is always null)
+        let create_cases = [
+            ("func_name", bad_ptr, bad_ptr),
+            ("config_json", std::ptr::null(), bad_ptr),
+        ];
+        for (expected_field, func, cfg) in create_cases {
+            let rc = unsafe {
+                castforge_session_create(
+                    mlir.as_ptr(),
+                    func,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg,
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc, 1);
+            assert!(sess.is_null());
+            let msg = take_c_string(err);
+            assert!(
+                msg.contains(&format!("Invalid UTF-8 in {expected_field}")),
+                "session_create expected `{expected_field}` error, got: {msg}"
+            );
+        }
     }
 }
