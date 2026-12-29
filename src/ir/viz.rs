@@ -1547,7 +1547,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     width: 6px;
     cursor: col-resize;
     background: #0b1120;
-    border-left: 1px solid var(--border);
+    border-left: 1px solid var(--border-interactive);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1559,7 +1559,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     width: 2px;
     height: 32px;
     border-radius: 999px;
-    background: #475569;
+    background: var(--muted);
     transition: background 0.15s;
   }}
   .pane-splitter:hover,
@@ -5505,6 +5505,30 @@ mod tests {
         assert!(
             compact_block.contains(".pane-splitter {\n      display: none;\n    }"),
             "compact layout must hide desktop .pane-splitter"
+        );
+
+        let splitter_rule = html
+            .split("  .pane-splitter {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("desktop .pane-splitter CSS rule must exist");
+        assert!(
+            splitter_rule.contains("border-left: 1px solid var(--border-interactive);"),
+            "desktop .pane-splitter border must use var(--border-interactive) for >= 3:1 contrast"
+        );
+
+        let grip_rule = html
+            .split("  .pane-splitter-grip {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect(".pane-splitter-grip CSS rule must exist");
+        assert!(
+            grip_rule.contains("background: var(--muted);"),
+            ".pane-splitter-grip fill must use var(--muted) for >= 3:1 contrast"
+        );
+        assert!(
+            !grip_rule.contains("#475569"),
+            ".pane-splitter-grip must not use low-contrast #475569 fill"
         );
     }
 
