@@ -63,9 +63,10 @@ pub use cost_model::{
 };
 pub use disk_cache::{
     ARTIFACT_SESSION_ABI_VERSION, ArtifactMetadata, ArtifactTensorSpec, CACHE_DIR_ENV,
-    CompiledArtifact, DiskArtifactCache, ModuleArtifactDigest, compute_artifact_cache_key,
-    compute_artifact_cache_key_with_openmp, current_host_triple, resolve_cache_dir, sha256_hex,
-    sidecar_path_for_lib,
+    CompiledArtifact, DiskArtifactCache, DiskCacheCleanReport, DiskCacheReport,
+    ModuleArtifactDigest, compiler_version_fingerprint, compute_artifact_cache_key,
+    compute_artifact_cache_key_with_openmp, current_host_triple, has_valid_binary_magic,
+    resolve_cache_dir, sha256_hex, sidecar_path_for_lib,
 };
 pub use eval::{
     BisectReport, BisectStep, NonFiniteKind, NumericDiffReport, NumericMismatchDetail,

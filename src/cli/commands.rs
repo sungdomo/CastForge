@@ -1,8 +1,9 @@
 //! Command execution handlers (`run`) for all `castforge` CLI subcommands.
 
 use crate::cli::args::{
-    AutotuneArgs, BenchArgs, BytecodeEmitArgs, Cli, CodegenArgs, Commands, DiffArgs, ExportArgs,
-    MlirPrintArgs, OptArgs, ReduceArgs, ResourceEmitArgs, RunArgs, SplitInputArgs,
+    AutotuneArgs, BenchArgs, BytecodeEmitArgs, CacheArgs, CacheCommand, Cli, CodegenArgs, Commands,
+    DiffArgs, ExportArgs, MlirPrintArgs, OptArgs, ReduceArgs, ResourceEmitArgs, RunArgs,
+    SplitInputArgs,
 };
 use crate::cli::chain::{
     build_translator_chain_with_input, parse_codegen_target_strict, parse_loop_order_strict,
@@ -18,17 +19,18 @@ use crate::cli::{
 };
 use crate::codegen::config::target_catalog;
 use crate::codegen::{
-    AutotuneSearchSpace, CodegenTarget, GemmLoopOrder, HardwareRoofline, JitAutotuneOptions,
-    JitBenchmarkOptions, JitBenchmarkResult, ModuleCostReport, NativeCompileOptions,
-    NativeEmitFormat, NumericDiffReport, OpProfiler, OptimizeLoopIrPass, TargetConfig,
-    TuningDatabase, VerificationSkipReason, analyze_module_cost_with_roofline,
-    apply_schedule_to_module, autotune_module, autotune_module_jit_with_options,
-    autotune_module_with_search_space, build_memory_plan, compare_output_tensors_with_metrics,
-    compare_output_tensors_with_tol, compile_native_artifact_detailed, compute_workload_hash,
-    emit_c_header, evaluate_function, evaluate_function_profiled, evaluate_module,
-    format_op_profile_table, generate_code_with_config, generate_synthetic_inputs,
-    jit_execute_and_benchmark_with_options, plan_native_compile, tensor_len,
-    trace_spans_from_records, validate_thread_count, validate_workgroup_size, write_chrome_trace,
+    AutotuneSearchSpace, CACHE_DIR_ENV, CodegenTarget, DiskArtifactCache, GemmLoopOrder,
+    HardwareRoofline, JitAutotuneOptions, JitBenchmarkOptions, JitBenchmarkResult,
+    ModuleCostReport, NativeCompileOptions, NativeEmitFormat, NumericDiffReport, OpProfiler,
+    OptimizeLoopIrPass, TargetConfig, TuningDatabase, VerificationSkipReason,
+    analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
+    autotune_module_jit_with_options, autotune_module_with_search_space, build_memory_plan,
+    compare_output_tensors_with_metrics, compare_output_tensors_with_tol,
+    compile_native_artifact_detailed, compute_workload_hash, emit_c_header, evaluate_function,
+    evaluate_function_profiled, evaluate_module, format_op_profile_table,
+    generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark_with_options,
+    plan_native_compile, resolve_cache_dir, tensor_len, trace_spans_from_records,
+    validate_thread_count, validate_workgroup_size, write_chrome_trace,
 };
 use crate::ir::viz::{
     SharedTimelineFrame, TimelineSnapshot, VizFormat, build_graph_json, diff_modules,
@@ -1238,6 +1240,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 trace_out,
                 output,
                 cache_dir,
+                no_cache,
                 artifact,
                 device,
                 no_cpu_fallback,
@@ -1284,13 +1287,14 @@ fn run_cli(cli: Cli) -> Result<()> {
                     || tuning_records.is_some()
                     || enable_profile
                     || cache_dir.is_some()
+                    || no_cache
                     || device.is_some()
                     || no_cpu_fallback
                 {
                     anyhow::bail!(
                         "--artifact cannot be combined with input MLIR, --func, --passes, \
                          --weights, --arch, --autotune, --tuning-records, --profile-ops, \
-                         --trace-out, --cache-dir, --device, or --no-cpu-fallback"
+                         --trace-out, --cache-dir, --no-cache, --device, or --no-cpu-fallback"
                     );
                 }
                 if let Some(t) = target.as_deref() {
@@ -1399,6 +1403,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 atol: atol_val,
                 rtol: rtol_val,
                 cache_dir,
+                no_cache,
                 wgpu_device,
             };
             let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &bench_opts)?;
@@ -2186,6 +2191,10 @@ fn run_cli(cli: Cli) -> Result<()> {
             output,
         } => {
             run_list_targets(filter.as_deref(), json, output.as_ref())?;
+        }
+
+        Commands::Cache(args) => {
+            run_cache_command(args)?;
         }
 
         Commands::Doctor {
@@ -4782,6 +4791,157 @@ fn execute_opt_module(
     }
 }
 
+fn parse_duration_arg(raw: &str) -> Result<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!(
+            "Invalid --max-age ``: expected a non-empty duration (e.g. 60s, 30m, 24h, 7d)"
+        );
+    }
+    let (num_part, mult_secs): (&str, u64) = if let Some(s) = trimmed.strip_suffix('d') {
+        (s, 86_400)
+    } else if let Some(s) = trimmed.strip_suffix('h') {
+        (s, 3_600)
+    } else if let Some(s) = trimmed.strip_suffix('m') {
+        (s, 60)
+    } else if let Some(s) = trimmed.strip_suffix('s') {
+        (s, 1)
+    } else {
+        (trimmed, 1)
+    };
+    let val: u64 = num_part.trim().parse().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid --max-age `{raw}`: expected non-negative integer with optional s/m/h/d suffix"
+        )
+    })?;
+    let total_secs = val
+        .checked_mul(mult_secs)
+        .ok_or_else(|| anyhow::anyhow!("Invalid --max-age `{raw}`: duration overflows u64"))?;
+    Ok(Duration::from_secs(total_secs))
+}
+
+fn parse_byte_size_arg(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Invalid --max-bytes ``: expected a byte size (e.g. 1048576, 512M, 2G)");
+    }
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (num_part, unit_part) = trimmed.split_at(split_idx);
+    if num_part.is_empty() {
+        anyhow::bail!("Invalid --max-bytes `{raw}`: expected leading non-negative integer");
+    }
+    let val: u64 = num_part
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid --max-bytes `{raw}`: integer overflow"))?;
+    let mult: u64 = match unit_part.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        other => anyhow::bail!(
+            "Invalid --max-bytes `{raw}`: unrecognized unit `{other}` (expected B, K, M, or G)"
+        ),
+    };
+    val.checked_mul(mult)
+        .ok_or_else(|| anyhow::anyhow!("Invalid --max-bytes `{raw}`: byte size overflows u64"))
+}
+
+fn run_cache_command(args: CacheArgs) -> Result<()> {
+    let resolved = resolve_cache_dir(args.cache_dir.as_deref());
+    match args.command {
+        CacheCommand::Status => {
+            let Some(dir) = resolved else {
+                if args.json {
+                    let payload = serde_json::json!({
+                        "configured": false,
+                        "cache_dir": null,
+                        "exists": false,
+                        "entry_count": 0,
+                        "total_bytes": 0,
+                        "sidecar_bytes": 0,
+                        "corrupt_entries": 0,
+                        "orphan_sidecars": 0,
+                        "orphan_temp_files": 0,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else {
+                    println!(
+                        "Persistent disk cache is disabled ({CACHE_DIR_ENV} is not set and \
+                         --cache-dir was not provided)"
+                    );
+                }
+                return Ok(());
+            };
+            let report = DiskArtifactCache::new(&dir).inspect()?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if !report.exists {
+                println!("Cache directory: {} (does not exist yet)", dir.display());
+                println!("Entries: 0 | Total bytes: 0");
+            } else {
+                println!("Cache directory: {}", report.cache_dir.display());
+                println!(
+                    "Valid entries: {} | Total bytes: {} (sidecars: {} bytes)",
+                    report.entry_count, report.total_bytes, report.sidecar_bytes
+                );
+                if report.problem_count() > 0 {
+                    println!(
+                        "Problems: {} corrupt entries, {} orphan sidecars, {} orphan temp files",
+                        report.corrupt_entries, report.orphan_sidecars, report.orphan_temp_files
+                    );
+                }
+            }
+            Ok(())
+        }
+        CacheCommand::Clear => {
+            let Some(dir) = resolved else {
+                anyhow::bail!(
+                    "No cache directory configured; pass `--cache-dir <DIR>` or set \
+                     `{CACHE_DIR_ENV}`"
+                );
+            };
+            let cleaned = DiskArtifactCache::new(&dir).clear()?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&cleaned)?);
+            } else {
+                println!(
+                    "Cleared cache `{}`: removed {} entries ({} files, {} bytes freed)",
+                    dir.display(),
+                    cleaned.removed_entries,
+                    cleaned.removed_files,
+                    cleaned.freed_bytes
+                );
+            }
+            Ok(())
+        }
+        CacheCommand::Prune { max_age, max_bytes } => {
+            let Some(dir) = resolved else {
+                anyhow::bail!(
+                    "No cache directory configured; pass `--cache-dir <DIR>` or set \
+                     `{CACHE_DIR_ENV}`"
+                );
+            };
+            let parsed_age = max_age.as_deref().map(parse_duration_arg).transpose()?;
+            let parsed_bytes = max_bytes.as_deref().map(parse_byte_size_arg).transpose()?;
+            let cleaned = DiskArtifactCache::new(&dir).prune(parsed_age, parsed_bytes)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&cleaned)?);
+            } else {
+                println!(
+                    "Pruned cache `{}`: removed {} entries ({} files, {} bytes freed)",
+                    dir.display(),
+                    cleaned.removed_entries,
+                    cleaned.removed_files,
+                    cleaned.freed_bytes
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 fn effective_resource_policy(
     policy: ResourceEmitPolicy,
     has_save_weights: bool,
@@ -6113,5 +6273,95 @@ mod tests {
             !msg.contains("Unknown subcommand or pass"),
             "serve must not fall through to DirectPass, got: {msg}"
         );
+    }
+
+    #[test]
+    fn test_cache_cli_arg_parsing_and_unit_parsers() {
+        use crate::cli::{CacheCommand, Commands};
+        use std::time::Duration;
+
+        assert_eq!(
+            super::parse_duration_arg("30s").expect("30s"),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            super::parse_duration_arg("5m").expect("5m"),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            super::parse_duration_arg("2h").expect("2h"),
+            Duration::from_secs(7200)
+        );
+        assert_eq!(
+            super::parse_duration_arg("7d").expect("7d"),
+            Duration::from_secs(7 * 86_400)
+        );
+        assert_eq!(
+            super::parse_duration_arg("0s").expect("0s"),
+            Duration::from_secs(0)
+        );
+        assert!(super::parse_duration_arg("").is_err());
+        assert!(super::parse_duration_arg("-5s").is_err());
+        assert!(super::parse_duration_arg("10w").is_err());
+
+        assert_eq!(super::parse_byte_size_arg("0").expect("0"), 0);
+        assert_eq!(super::parse_byte_size_arg("1024").expect("1024"), 1024);
+        assert_eq!(super::parse_byte_size_arg("4K").expect("4K"), 4 * 1024);
+        assert_eq!(
+            super::parse_byte_size_arg("2MiB").expect("2MiB"),
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            super::parse_byte_size_arg("1G").expect("1G"),
+            1024 * 1024 * 1024
+        );
+        assert!(super::parse_byte_size_arg("").is_err());
+        assert!(super::parse_byte_size_arg("10TB").is_err());
+
+        let parsed_bench =
+            Cli::try_parse_from(["castforge", "bench", "--no-cache"]).expect("bench --no-cache");
+        match parsed_bench.command {
+            Commands::Bench(args) => assert!(args.no_cache),
+            _ => panic!("expected Commands::Bench"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "bench",
+                "--no-cache",
+                "--cache-dir",
+                "/tmp/cache",
+            ])
+            .is_err(),
+            "--no-cache must conflict with --cache-dir"
+        );
+
+        let parsed_prune = Cli::try_parse_from([
+            "castforge",
+            "cache",
+            "prune",
+            "--cache-dir",
+            "/tmp/cache",
+            "--max-age",
+            "24h",
+            "--max-bytes",
+            "128M",
+            "--json",
+        ])
+        .expect("cache prune");
+        match parsed_prune.command {
+            Commands::Cache(args) => {
+                assert!(args.json);
+                assert_eq!(args.cache_dir, Some(PathBuf::from("/tmp/cache")));
+                match args.command {
+                    CacheCommand::Prune { max_age, max_bytes } => {
+                        assert_eq!(max_age.as_deref(), Some("24h"));
+                        assert_eq!(max_bytes.as_deref(), Some("128M"));
+                    }
+                    _ => panic!("expected CacheCommand::Prune"),
+                }
+            }
+            _ => panic!("expected Commands::Cache"),
+        }
     }
 }

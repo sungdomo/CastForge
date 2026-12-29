@@ -1212,6 +1212,7 @@ fn native_artifact_cache_key(
     config: &TargetConfig,
     plan: &NativeCompilePlan,
     openmp_enabled: bool,
+    cc_version: &str,
 ) -> String {
     let cc_args = plan.cc_args.join("\0");
     let link_libs = plan.link_libs.join("\0");
@@ -1225,6 +1226,7 @@ fn native_artifact_cache_key(
             ("session_abi_version", COMPILED_SESSION_ABI_VERSION),
             ("emit_format", plan.emit_format.as_str()),
             ("cc", &plan.cc),
+            ("cc_version", cc_version),
             ("cc_args", &cc_args),
             ("link_libs", &link_libs),
             ("ar", ar),
@@ -1342,23 +1344,36 @@ pub fn compile_native_artifact_detailed(
     let plan = plan_native_compile(config, options, std::env::consts::ARCH)?;
     if let Some(cache_root) = crate::codegen::resolve_cache_dir(options.cache_dir.as_deref()) {
         let cache = crate::codegen::DiskArtifactCache::new(cache_root);
+        let cc_version = cache.resolve_compiler_version(&plan.cc);
         let requested_omp = config.uses_openmp_parallel();
-        let lookup_key = native_artifact_cache_key(module, config, &plan, requested_omp);
+        let lookup_key =
+            native_artifact_cache_key(module, config, &plan, requested_omp, &cc_version);
         let ext = native_artifact_ext(plan.emit_format);
+        let candidate_path = cache.artifact_path(&lookup_key, ext);
+        let existed_before =
+            fs::symlink_metadata(&candidate_path).is_ok_and(|m| m.file_type().is_file());
         if let Some(bytes) = cache.get_bytes(&lookup_key, ext)? {
             return Ok(CompiledNativeOutput {
                 bytes,
                 openmp_enabled: requested_omp,
             });
         }
+        if existed_before {
+            eprintln!(
+                "warning: cached native artifact `{}` failed integrity verification; \
+                 evicted entry and recompiling from source",
+                candidate_path.display()
+            );
+        }
         let compiled = compile_native_artifact_uncached(module, config, &plan)?;
         let store_key = if compiled.openmp_enabled == requested_omp {
             lookup_key
         } else {
-            native_artifact_cache_key(module, config, &plan, compiled.openmp_enabled)
+            native_artifact_cache_key(module, config, &plan, compiled.openmp_enabled, &cc_version)
         };
         let executable = plan.emit_format == NativeEmitFormat::Shared;
         let _ = cache.put_atomic(&store_key, ext, &compiled.bytes, executable)?;
+        cache.record_compiler_version(&plan.cc, &cc_version);
         return Ok(compiled);
     }
     compile_native_artifact_uncached(module, config, &plan)
@@ -1389,6 +1404,25 @@ pub fn compile_shared_lib_cached(
     config: &TargetConfig,
     cache_dir: Option<&Path>,
 ) -> Result<crate::codegen::CompiledArtifact> {
+    compile_shared_lib_cached_inner(module, config, cache_dir, false)
+}
+
+/// Recompiles `module` cleanly from source, bypassing any existing cached `.so` lookup and
+/// atomically repopulating the disk cache when configured.
+pub(crate) fn recompile_shared_lib_cached(
+    module: &Module,
+    config: &TargetConfig,
+    cache_dir: Option<&Path>,
+) -> Result<crate::codegen::CompiledArtifact> {
+    compile_shared_lib_cached_inner(module, config, cache_dir, true)
+}
+
+fn compile_shared_lib_cached_inner(
+    module: &Module,
+    config: &TargetConfig,
+    cache_dir: Option<&Path>,
+    skip_cache_read: bool,
+) -> Result<crate::codegen::CompiledArtifact> {
     let options = NativeCompileOptions {
         cache_dir: cache_dir.map(Path::to_path_buf),
         ..NativeCompileOptions::default()
@@ -1396,21 +1430,36 @@ pub fn compile_shared_lib_cached(
     let plan = plan_native_compile(config, &options, std::env::consts::ARCH)?;
     if let Some(cache_root) = crate::codegen::resolve_cache_dir(cache_dir) {
         let cache = crate::codegen::DiskArtifactCache::new(cache_root);
+        let cc_version = cache.resolve_compiler_version(&plan.cc);
         let requested_omp = config.uses_openmp_parallel();
-        let lookup_key = native_artifact_cache_key(module, config, &plan, requested_omp);
-        if let Some(path) = cache.get_path(&lookup_key, "so") {
-            return Ok(crate::codegen::CompiledArtifact::CachedPath {
-                path,
-                openmp_enabled: requested_omp,
-            });
+        let lookup_key =
+            native_artifact_cache_key(module, config, &plan, requested_omp, &cc_version);
+        if !skip_cache_read {
+            let candidate_path = cache.artifact_path(&lookup_key, "so");
+            let existed_before =
+                fs::symlink_metadata(&candidate_path).is_ok_and(|m| m.file_type().is_file());
+            if let Some(path) = cache.get_path(&lookup_key, "so") {
+                return Ok(crate::codegen::CompiledArtifact::CachedPath {
+                    path,
+                    openmp_enabled: requested_omp,
+                });
+            }
+            if existed_before {
+                eprintln!(
+                    "warning: cached shared library `{}` failed integrity verification; \
+                     evicted entry and recompiling from source",
+                    candidate_path.display()
+                );
+            }
         }
         let compiled = compile_native_artifact_uncached(module, config, &plan)?;
         let store_key = if compiled.openmp_enabled == requested_omp {
             lookup_key
         } else {
-            native_artifact_cache_key(module, config, &plan, compiled.openmp_enabled)
+            native_artifact_cache_key(module, config, &plan, compiled.openmp_enabled, &cc_version)
         };
         let path = cache.put_atomic(&store_key, "so", &compiled.bytes, true)?;
+        cache.record_compiler_version(&plan.cc, &cc_version);
         return Ok(crate::codegen::CompiledArtifact::CachedPath {
             path,
             openmp_enabled: compiled.openmp_enabled,
@@ -2262,5 +2311,26 @@ mod tests {
             musl_cross.target_triple.as_deref(),
             Some("aarch64-alpine-linux-musl")
         );
+    }
+
+    #[test]
+    fn test_native_artifact_cache_key_changes_with_compiler_version() {
+        let src = r#"
+module {
+  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+        let module = crate::ir::parse_mlir(src).expect("parse module");
+        let cfg = TargetConfig::default();
+        let plan = plan_native_compile(&cfg, &NativeCompileOptions::default(), "x86_64")
+            .expect("native compile plan");
+        let k1 = native_artifact_cache_key(&module, &cfg, &plan, false, "gcc 12.2.0");
+        let k2 = native_artifact_cache_key(&module, &cfg, &plan, false, "gcc 13.1.0");
+        let k1_again = native_artifact_cache_key(&module, &cfg, &plan, false, "gcc 12.2.0");
+        assert_eq!(k1, k1_again);
+        assert_ne!(k1, k2, "compiler version change must invalidate cache key");
     }
 }

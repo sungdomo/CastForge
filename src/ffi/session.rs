@@ -7,7 +7,7 @@ use super::{
     resolve_target_func, run_ffi_checked, write_c_string,
 };
 use crate::codegen::{
-    ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, TargetConfig,
+    ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, DiskArtifactCache, TargetConfig,
     compile_shared_lib_cached, create_secure_temp_dir, current_host_triple, evaluate_function,
     sanitize_ident, sidecar_path_for_lib,
 };
@@ -1345,10 +1345,36 @@ unsafe fn build_session_from_module(
                 CompiledArtifact::CachedPath {
                     path,
                     openmp_enabled,
-                } => (
-                    CompiledNativeLib::load_path(&path, &sym, openmp_enabled)?,
-                    openmp_enabled,
-                ),
+                } => match CompiledNativeLib::load_path(&path, &sym, openmp_enabled) {
+                    Ok(lib) => (lib, openmp_enabled),
+                    Err(first_err) => {
+                        let _ = DiskArtifactCache::evict_path(&path);
+                        eprintln!(
+                            "warning: failed to load cached shared library `{}` ({first_err}); \
+                             evicting entry and recompiling once from source",
+                            path.display()
+                        );
+                        let fresh = crate::codegen::targets::recompile_shared_lib_cached(
+                            &module,
+                            &target_cfg,
+                            cache_dir.as_deref(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        match fresh {
+                            CompiledArtifact::CachedPath {
+                                path: fresh_path,
+                                openmp_enabled: fresh_omp,
+                            } => (
+                                CompiledNativeLib::load_path(&fresh_path, &sym, fresh_omp)?,
+                                fresh_omp,
+                            ),
+                            CompiledArtifact::InMemory {
+                                bytes,
+                                openmp_enabled: fresh_omp,
+                            } => (CompiledNativeLib::load(&bytes, &sym, fresh_omp)?, fresh_omp),
+                        }
+                    }
+                },
                 CompiledArtifact::InMemory {
                     bytes,
                     openmp_enabled,

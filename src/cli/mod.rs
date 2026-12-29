@@ -12,9 +12,9 @@ mod io;
 pub mod serve;
 
 pub use args::{
-    AutotuneArgs, BenchArgs, BytecodeEmitArgs, Cli, CodegenArgs, Commands, DiffArgs, ExportArgs,
-    MlirPrintArgs, OptArgs, ReduceArgs, ResourceEmitArgs, RunArgs, SplitInputArgs,
-    VerifyDiagnosticsArg,
+    AutotuneArgs, BenchArgs, BytecodeEmitArgs, CacheArgs, CacheCommand, Cli, CodegenArgs, Commands,
+    DiffArgs, ExportArgs, MlirPrintArgs, OptArgs, ReduceArgs, ResourceEmitArgs, RunArgs,
+    SplitInputArgs, VerifyDiagnosticsArg,
 };
 pub use chain::{
     LoadWeightsTranslator, build_translator_chain, build_translator_chain_with_input,

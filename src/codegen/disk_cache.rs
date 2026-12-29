@@ -9,10 +9,19 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CACHE_KEY_VERSION: &str = "v2";
+const CACHE_KEY_VERSION: &str = "v3";
+const INTEGRITY_SIDECAR_EXT: &str = "sha256";
+const COMPILER_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const STALE_TEMP_FILE_MAX_AGE: Duration = Duration::from_secs(3600);
+const STALE_LOCK_FILE_MAX_AGE: Duration = Duration::from_secs(60);
+const KEY_LOCK_MAX_RETRIES: usize = 200;
+const KEY_LOCK_RETRY_SLEEP: Duration = Duration::from_millis(10);
+const MAX_INTEGRITY_SIDECAR_BYTES: u64 = 4096;
 const HASH_CHUNK_BYTES: usize = 4096;
 const FULL_EXTERNAL_HASH_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_EXTERNAL_HASH_SLICE_BYTES: u64 = 64 * 1024 * 1024;
@@ -57,6 +66,73 @@ fn is_valid_c_ident(sym: &str) -> bool {
 pub const CACHE_DIR_ENV: &str = "CASTFORGE_CACHE_DIR";
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static COMPILER_VERSION_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+/// Captures a process-local memoized version fingerprint for `compiler` (e.g. `cc` or `rustc`)
+/// by invoking `<compiler> --version` once per distinct executable name.
+///
+/// Returns `None` if `compiler` cannot be executed (for example when `PATH` is empty in a
+/// pre-warmed runtime container).
+pub fn try_compiler_version_fingerprint(compiler: &str) -> Option<String> {
+    let trimmed = compiler.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cache = COMPILER_VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(trimmed) {
+            return existing.clone();
+        }
+    }
+
+    let fingerprint = probe_compiler_version(trimmed);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(trimmed.to_string())
+        .or_insert(fingerprint)
+        .clone()
+}
+
+/// Captures a process-local memoized version fingerprint for `compiler` (e.g. `cc` or `rustc`),
+/// falling back to `"unavailable:<compiler>"` when the binary cannot be invoked.
+///
+/// Mixing this fingerprint into artifact cache keys ensures host toolchain upgrades automatically
+/// invalidate stale cached binaries without manual cache cleanup.
+pub fn compiler_version_fingerprint(compiler: &str) -> String {
+    try_compiler_version_fingerprint(compiler).unwrap_or_else(|| {
+        let trimmed = compiler.trim();
+        if trimmed.is_empty() {
+            "unavailable:empty".to_string()
+        } else {
+            format!("unavailable:{trimmed}")
+        }
+    })
+}
+
+fn probe_compiler_version(compiler: &str) -> Option<String> {
+    let mut cmd = Command::new(compiler);
+    cmd.arg("--version");
+    let label = format!("{compiler} --version");
+    let out =
+        crate::codegen::run_command_with_timeout(&mut cmd, COMPILER_VERSION_PROBE_TIMEOUT, &label)
+            .ok()?;
+    let text = if !out.stdout.is_empty() {
+        String::from_utf8_lossy(&out.stdout)
+    } else {
+        String::from_utf8_lossy(&out.stderr)
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(lines.join(" | "))
+}
 
 /// Resolves the effective disk cache directory from an explicit override or [`CACHE_DIR_ENV`].
 ///
@@ -943,7 +1019,297 @@ fn hash_external_file_ref<'a>(
     }
 }
 
-/// Content-addressed persistent disk cache storing compiled native binaries with atomic writes.
+/// Companion integrity sidecar stored alongside every cached artifact (`<key>.<ext>.sha256`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct IntegritySidecar {
+    byte_len: u64,
+    sha256: String,
+}
+
+/// Read-only health and disk-usage summary returned by [`DiskArtifactCache::inspect`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskCacheReport {
+    /// Root directory of the inspected cache.
+    pub cache_dir: PathBuf,
+    /// Whether the cache directory currently exists on disk.
+    pub exists: bool,
+    /// Number of valid cached binary entries.
+    pub entry_count: usize,
+    /// Total bytes occupied by cached binaries, sidecars, and leftover temp files.
+    pub total_bytes: u64,
+    /// Total bytes occupied by integrity sidecar files.
+    pub sidecar_bytes: u64,
+    /// Number of cached binary entries failing size, magic, or SHA-256 verification.
+    pub corrupt_entries: usize,
+    /// Number of `.sha256` sidecar files without a corresponding cached binary.
+    pub orphan_sidecars: usize,
+    /// Number of leftover `.tmp.*` temporary files in the cache directory.
+    pub orphan_temp_files: usize,
+}
+
+impl DiskCacheReport {
+    /// Returns the total number of corrupt or orphaned files detected in the cache directory.
+    pub fn problem_count(&self) -> usize {
+        self.corrupt_entries + self.orphan_sidecars + self.orphan_temp_files
+    }
+}
+
+/// Summary of entries and bytes removed by [`DiskArtifactCache::clear`] or
+/// [`DiskArtifactCache::prune`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskCacheCleanReport {
+    /// Number of cache entries removed.
+    pub removed_entries: usize,
+    /// Total number of individual files (binaries, sidecars, and temp files) removed.
+    pub removed_files: usize,
+    /// Total bytes freed on disk.
+    pub freed_bytes: u64,
+}
+
+fn is_known_cache_artifact_ext(ext: &str) -> bool {
+    matches!(ext, "so" | "o" | "a" | "bench" | "dylib" | "dll" | "exe")
+}
+
+/// Returns `true` if `bytes` begins with a recognized platform binary or archive magic header
+/// for `ext` (ELF, Mach-O 32/64/Fat, PE, or Unix `ar` archive for `.a`).
+pub fn has_valid_binary_magic(ext: &str, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if ext == "a" {
+        return bytes.starts_with(b"!<arch>\n");
+    }
+    // ELF (Linux / BSD / etc.)
+    if bytes.starts_with(b"\x7fELF") {
+        return true;
+    }
+    // Mach-O 32-bit, 64-bit, and Universal/Fat (big & little endian)
+    if bytes.len() >= 4 {
+        let head = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        if matches!(
+            head,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+                | [0xca, 0xfe, 0xba, 0xbf]
+                | [0xbf, 0xba, 0xfe, 0xca]
+        ) {
+            return true;
+        }
+    }
+    // Windows COFF object files (.o / .obj) start with the 2-byte Machine field (no MZ header).
+    if matches!(ext, "o" | "obj")
+        && bytes.len() >= 20
+        && matches!(
+            [bytes[0], bytes[1]],
+            [0x64, 0x86] | [0x4c, 0x01] | [0x64, 0xaa]
+        )
+    {
+        return true;
+    }
+    // PE / MZ (Windows)
+    bytes.starts_with(b"MZ")
+}
+
+fn parse_sidecar_filename(name: &str) -> Option<(String, String)> {
+    let base = name.strip_suffix(".sha256")?;
+    let (key, ext) = base.rsplit_once('.')?;
+    (validate_cache_key(key).is_ok()
+        && validate_cache_ext(ext).is_ok()
+        && ext != INTEGRITY_SIDECAR_EXT)
+        .then(|| (key.to_string(), ext.to_string()))
+}
+
+fn parse_artifact_filename(name: &str) -> Option<(String, String)> {
+    if name.starts_with('.') {
+        return None;
+    }
+    let (key, ext) = name.rsplit_once('.')?;
+    (validate_cache_key(key).is_ok()
+        && validate_cache_ext(ext).is_ok()
+        && ext != INTEGRITY_SIDECAR_EXT)
+        .then(|| (key.to_string(), ext.to_string()))
+}
+
+fn remove_regular_file_if_present(path: &Path) -> Result<Option<u64>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let len = meta.len();
+            match fs::remove_file(path) {
+                Ok(()) => Ok(Some(len)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e)
+                    .with_context(|| format!("Failed to remove cached file `{}`", path.display())),
+            }
+        }
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => {
+            Err(e).with_context(|| format!("Failed to stat cached file `{}`", path.display()))
+        }
+    }
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: Option<u64>) -> std::io::Result<Vec<u8>> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if !lmeta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read non-regular or symlinked cache file",
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x20000); // O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x10000); // O_NOFOLLOW
+    }
+
+    let file = opts.open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened cache file is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cache file changed identity during open",
+            ));
+        }
+    }
+
+    if let Some(cap) = max_bytes {
+        if fmeta.len() > cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "cache metadata file exceeds size limit",
+            ));
+        }
+        let mut buf = Vec::with_capacity((fmeta.len().min(cap)) as usize);
+        file.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
+        if buf.len() as u64 > cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "cache metadata file exceeds size limit",
+            ));
+        }
+        return Ok(buf);
+    }
+
+    let mut buf = Vec::new();
+    let mut file = file;
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_and_validate_sidecar(sidecar_path: &Path, expected_len: u64) -> Option<IntegritySidecar> {
+    let raw_bytes =
+        read_regular_file_bounded(sidecar_path, Some(MAX_INTEGRITY_SIDECAR_BYTES)).ok()?;
+    let raw = std::str::from_utf8(&raw_bytes).ok()?;
+    let sidecar: IntegritySidecar = serde_json::from_str(raw).ok()?;
+    if sidecar.byte_len == 0 || sidecar.byte_len != expected_len {
+        return None;
+    }
+    if sidecar.sha256.len() != 64 || !sidecar.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(sidecar)
+}
+
+fn is_fresh_lock_file(lock_path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(lock_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(mtime)
+        .unwrap_or(Duration::ZERO)
+        < STALE_LOCK_FILE_MAX_AGE
+}
+
+struct CacheKeyLock {
+    path: PathBuf,
+}
+
+impl CacheKeyLock {
+    fn lock_path(root: &Path, key: &str, ext: &str) -> PathBuf {
+        root.join(format!(".lock.{key}.{ext}"))
+    }
+
+    fn acquire(root: &Path, key: &str, ext: &str) -> Result<Self> {
+        let path = Self::lock_path(root, key, ext);
+        for _ in 0..KEY_LOCK_MAX_RETRIES {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    let _ = write!(f, "{}", std::process::id());
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !is_fresh_lock_file(&path) {
+                        let _ = remove_regular_file_if_present(&path);
+                        continue;
+                    }
+                    std::thread::sleep(KEY_LOCK_RETRY_SLEEP);
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("Failed to acquire disk cache lock `{}`", path.display())
+                    });
+                }
+            }
+        }
+        bail!("Timed out waiting for disk cache lock `{}`", path.display());
+    }
+
+    fn try_acquire(root: &Path, key: &str, ext: &str) -> Option<Self> {
+        let path = Self::lock_path(root, key, ext);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                let _ = write!(f, "{}", std::process::id());
+                Some(Self { path })
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+impl Drop for CacheKeyLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Content-addressed persistent disk cache storing compiled native binaries with atomic writes
+/// and companion SHA-256 integrity sidecars.
 #[derive(Debug, Clone)]
 pub struct DiskArtifactCache {
     root: PathBuf,
@@ -965,6 +1331,52 @@ impl DiskArtifactCache {
         self.root.join(format!("{key}.{ext}"))
     }
 
+    /// Returns the deterministic integrity sidecar path (`<root>/<key>.<ext>.sha256`).
+    pub fn sidecar_path(&self, key: &str, ext: &str) -> PathBuf {
+        self.root
+            .join(format!("{key}.{ext}.{INTEGRITY_SIDECAR_EXT}"))
+    }
+
+    fn toolchain_version_path(&self, compiler: &str) -> PathBuf {
+        let tag = sha256_hex(compiler.trim().as_bytes());
+        self.root.join(format!(".toolchain.{}.version", &tag[..16]))
+    }
+
+    /// Resolves the compiler version fingerprint for cache keying: always prefers the live
+    /// `<compiler> --version` probe (so toolchain upgrades immediately invalidate stale entries),
+    /// and falls back to the last recorded toolchain fingerprint in this cache directory only when
+    /// `compiler` is unavailable in `PATH` (e.g. a pre-warmed runtime container).
+    pub fn resolve_compiler_version(&self, compiler: &str) -> String {
+        if let Some(live) = try_compiler_version_fingerprint(compiler) {
+            return live;
+        }
+        let marker = self.toolchain_version_path(compiler);
+        if let Ok(raw_bytes) = read_regular_file_bounded(&marker, Some(MAX_INTEGRITY_SIDECAR_BYTES))
+            && let Ok(raw) = std::str::from_utf8(&raw_bytes)
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        compiler_version_fingerprint(compiler)
+    }
+
+    /// Atomically records the live `version` fingerprint for `compiler` inside this cache
+    /// directory so subsequent `PATH`-less warm runs can look up the matching cache key.
+    pub fn record_compiler_version(&self, compiler: &str, version: &str) {
+        let trimmed = version.trim();
+        if trimmed.is_empty() || trimmed.starts_with("unavailable:") {
+            return;
+        }
+        if self.ensure_root_dir().is_err() {
+            return;
+        }
+        let marker = self.toolchain_version_path(compiler);
+        let tag = sha256_hex(compiler.trim().as_bytes());
+        let _ = self.write_atomic_file(&tag[..16], "toolchain", &marker, trimmed.as_bytes(), false);
+    }
+
     /// Validates `key` and `ext` against path traversal and returns the artifact path.
     pub fn validated_artifact_path(&self, key: &str, ext: &str) -> Result<PathBuf> {
         validate_cache_key(key)?;
@@ -972,19 +1384,64 @@ impl DiskArtifactCache {
         Ok(self.root.join(format!("{key}.{ext}")))
     }
 
-    /// Returns the path to a cached artifact if it already exists as a regular non-symlink file.
-    pub fn get_path(&self, key: &str, ext: &str) -> Option<PathBuf> {
-        let path = self.validated_artifact_path(key, ext).ok()?;
-        fs::symlink_metadata(&path)
-            .is_ok_and(|m| m.file_type().is_file())
-            .then_some(path)
+    /// Validates `key` and `ext` against path traversal and returns the integrity sidecar path.
+    pub fn validated_sidecar_path(&self, key: &str, ext: &str) -> Result<PathBuf> {
+        validate_cache_key(key)?;
+        validate_cache_ext(ext)?;
+        Ok(self
+            .root
+            .join(format!("{key}.{ext}.{INTEGRITY_SIDECAR_EXT}")))
     }
 
-    /// Reads cached artifact bytes if present as a regular non-symlink file on disk.
-    pub fn get_bytes(&self, key: &str, ext: &str) -> Result<Option<Vec<u8>>> {
+    /// Safely removes the cached artifact `<key>.<ext>` and its companion integrity sidecar
+    /// without failing when either file is already absent. Never deletes symlinks or directories.
+    pub fn evict(&self, key: &str, ext: &str) -> Result<()> {
+        let artifact = self.validated_artifact_path(key, ext)?;
+        let sidecar = self.validated_sidecar_path(key, ext)?;
+        let _ = remove_regular_file_if_present(&artifact)?;
+        let _ = remove_regular_file_if_present(&sidecar)?;
+        Ok(())
+    }
+
+    /// Safely evicts a cached artifact and its companion integrity sidecar given the artifact's
+    /// full file path (e.g. from [`CompiledArtifact::CachedPath`]).
+    pub fn evict_path(path: &Path) -> Result<()> {
+        let Some(parent) = path.parent() else {
+            bail!(
+                "Cannot evict cached artifact `{}` without a parent directory",
+                path.display()
+            );
+        };
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            bail!(
+                "Cannot evict cached artifact `{}` with non-UTF-8 file name",
+                path.display()
+            );
+        };
+        let Some((key, ext)) = parse_artifact_filename(file_name) else {
+            bail!(
+                "Refusing to evict non-cache artifact path `{}`",
+                path.display()
+            );
+        };
+        if !is_known_cache_artifact_ext(&ext) {
+            bail!(
+                "Refusing to evict non-cache artifact path `{}`",
+                path.display()
+            );
+        }
+        Self::new(parent).evict(&key, &ext)
+    }
+
+    fn read_verified_entry_no_evict(
+        &self,
+        key: &str,
+        ext: &str,
+    ) -> Result<Option<(PathBuf, Vec<u8>)>> {
         let path = self.validated_artifact_path(key, ext)?;
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_file() => {}
+        let sidecar_path = self.validated_sidecar_path(key, ext)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => meta,
             Ok(_) => bail!(
                 "Refusing to read non-regular or symlinked cached artifact `{}`",
                 path.display()
@@ -995,25 +1452,80 @@ impl DiskArtifactCache {
                     format!("Failed to stat cached artifact `{}`", path.display())
                 });
             }
+        };
+
+        if meta.len() == 0 {
+            return Ok(None);
         }
-        match fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e)
-                .with_context(|| format!("Failed to read cached artifact `{}`", path.display())),
+
+        let Some(sidecar) = read_and_validate_sidecar(&sidecar_path, meta.len()) else {
+            return Ok(None);
+        };
+
+        let bytes = match read_regular_file_bounded(&path, None) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to read cached artifact `{}`", path.display())
+                });
+            }
+        };
+
+        if bytes.len() as u64 != sidecar.byte_len
+            || !has_valid_binary_magic(ext, &bytes)
+            || !sha256_hex(&bytes).eq_ignore_ascii_case(&sidecar.sha256)
+        {
+            return Ok(None);
         }
+
+        Ok(Some((path, bytes)))
     }
 
-    /// Atomically writes `bytes` to `<root>/<key>.<ext>` via a same-directory temporary file and
-    /// `rename(2)`, ensuring concurrent readers never observe a partially written binary.
-    pub fn put_atomic(
-        &self,
-        key: &str,
-        ext: &str,
-        bytes: &[u8],
-        executable: bool,
-    ) -> Result<PathBuf> {
-        let final_path = self.validated_artifact_path(key, ext)?;
+    fn verify_and_read_entry(&self, key: &str, ext: &str) -> Result<Option<(PathBuf, Vec<u8>)>> {
+        if let Some(valid) = self.read_verified_entry_no_evict(key, ext)? {
+            return Ok(Some(valid));
+        }
+
+        // Only evict when no writer currently holds the per-key lock; re-verify under the lock
+        // so we never delete an in-flight or just-committed concurrent write.
+        let lock_path = CacheKeyLock::lock_path(&self.root, key, ext);
+        if is_fresh_lock_file(&lock_path) {
+            return Ok(None);
+        }
+        let Some(_lock) = CacheKeyLock::try_acquire(&self.root, key, ext) else {
+            return Ok(None);
+        };
+        if let Some(valid) = self.read_verified_entry_no_evict(key, ext)? {
+            return Ok(Some(valid));
+        }
+        let path = self.validated_artifact_path(key, ext)?;
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = self.evict(key, ext);
+        }
+        Ok(None)
+    }
+
+    /// Returns the path to a cached artifact if it exists as a regular non-symlink file and
+    /// passes size, binary magic header, and sidecar SHA-256 verification. Corrupt regular
+    /// entries are evicted and reported as a cache miss (`None`).
+    pub fn get_path(&self, key: &str, ext: &str) -> Option<PathBuf> {
+        self.verify_and_read_entry(key, ext)
+            .ok()
+            .flatten()
+            .map(|(path, _)| path)
+    }
+
+    /// Reads cached artifact bytes if present as a regular non-symlink file on disk and valid
+    /// against its companion integrity sidecar. Corrupt regular entries are evicted and reported
+    /// as a cache miss (`Ok(None)`).
+    pub fn get_bytes(&self, key: &str, ext: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .verify_and_read_entry(key, ext)?
+            .map(|(_, bytes)| bytes))
+    }
+
+    fn ensure_root_dir(&self) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -1037,11 +1549,23 @@ impl DiskArtifactCache {
                 self.root.display()
             )
         })?;
-        let pid = std::process::id();
+        Ok(())
+    }
 
+    fn write_atomic_file(
+        &self,
+        key: &str,
+        tmp_suffix: &str,
+        final_path: &Path,
+        bytes: &[u8],
+        executable: bool,
+    ) -> Result<()> {
+        let pid = std::process::id();
         let (tmp_path, mut file) = loop {
             let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = self.root.join(format!(".tmp.{key}.{pid}.{seq}.{ext}"));
+            let candidate = self
+                .root
+                .join(format!(".tmp.{key}.{pid}.{seq}.{tmp_suffix}"));
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1069,7 +1593,7 @@ impl DiskArtifactCache {
             #[cfg(not(unix))]
             let _ = executable;
             drop(file);
-            fs::rename(&tmp_path, &final_path).with_context(|| {
+            fs::rename(&tmp_path, final_path).with_context(|| {
                 format!(
                     "Failed to atomically move `{}` to `{}`",
                     tmp_path.display(),
@@ -1083,7 +1607,409 @@ impl DiskArtifactCache {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
+        Ok(())
+    }
+
+    /// Atomically writes `bytes` to `<root>/<key>.<ext>` together with its companion integrity
+    /// sidecar `<root>/<key>.<ext>.sha256` via same-directory temporary files and `rename(2)`,
+    /// ensuring concurrent readers never observe a partially written binary or missing sidecar.
+    pub fn put_atomic(
+        &self,
+        key: &str,
+        ext: &str,
+        bytes: &[u8],
+        executable: bool,
+    ) -> Result<PathBuf> {
+        let final_path = self.validated_artifact_path(key, ext)?;
+        let sidecar_path = self.validated_sidecar_path(key, ext)?;
+        self.ensure_root_dir()?;
+
+        let _lock = CacheKeyLock::acquire(&self.root, key, ext)?;
+        // First-writer-wins: if another writer already published a verified entry for this key,
+        // keep that matched (binary, sidecar) pair intact instead of interleaving a replacement.
+        if let Ok(Some((existing_path, _))) = self.read_verified_entry_no_evict(key, ext) {
+            return Ok(existing_path);
+        }
+
+        let sidecar = IntegritySidecar {
+            byte_len: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+        };
+        let sidecar_bytes =
+            serde_json::to_vec(&sidecar).context("Failed to serialize cache integrity sidecar")?;
+
+        // Publish sidecar first so the final binary rename is the atomic commit point.
+        self.write_atomic_file(
+            key,
+            &format!("{ext}.{INTEGRITY_SIDECAR_EXT}"),
+            &sidecar_path,
+            &sidecar_bytes,
+            false,
+        )?;
+        if let Err(err) = self.write_atomic_file(key, ext, &final_path, bytes, executable) {
+            let _ = remove_regular_file_if_present(&sidecar_path);
+            return Err(err);
+        }
         Ok(final_path)
+    }
+
+    /// Inspects the cache directory in strictly read-only mode, reporting valid entry count,
+    /// total bytes, and any corrupt or orphaned files.
+    pub fn inspect(&self) -> Result<DiskCacheReport> {
+        let mut report = DiskCacheReport {
+            cache_dir: self.root.clone(),
+            ..DiskCacheReport::default()
+        };
+        let read_dir = match fs::read_dir(&self.root) {
+            Ok(rd) => {
+                report.exists = true;
+                rd
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to read disk cache directory `{}`",
+                        self.root.display()
+                    )
+                });
+            }
+        };
+
+        let mut artifacts: HashMap<(String, String), (PathBuf, u64)> = HashMap::new();
+        let mut sidecars: HashMap<(String, String), (PathBuf, u64)> = HashMap::new();
+
+        for entry_res in read_dir {
+            let entry = entry_res?;
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let len = meta.len();
+            if name.starts_with(".tmp.") {
+                report.orphan_temp_files += 1;
+                report.total_bytes = report.total_bytes.saturating_add(len);
+            } else if name.starts_with(".lock.") {
+                let stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+                    .is_some_and(|age| age >= STALE_TEMP_FILE_MAX_AGE);
+                if stale {
+                    report.orphan_temp_files += 1;
+                    report.total_bytes = report.total_bytes.saturating_add(len);
+                }
+            } else if let Some(pair) = parse_sidecar_filename(&name) {
+                sidecars.insert(pair, (path, len));
+            } else if let Some((key, ext)) = parse_artifact_filename(&name)
+                && is_known_cache_artifact_ext(&ext)
+            {
+                artifacts.insert((key, ext), (path, len));
+            }
+        }
+
+        for ((key, ext), (art_path, art_len)) in &artifacts {
+            report.total_bytes = report.total_bytes.saturating_add(*art_len);
+            let sidecar_entry = sidecars.get(&(key.clone(), ext.clone()));
+            if let Some((_, sc_len)) = sidecar_entry {
+                report.total_bytes = report.total_bytes.saturating_add(*sc_len);
+                report.sidecar_bytes = report.sidecar_bytes.saturating_add(*sc_len);
+            }
+            let valid = *art_len > 0
+                && sidecar_entry
+                    .and_then(|(sc_path, _)| read_and_validate_sidecar(sc_path, *art_len))
+                    .and_then(|sc| {
+                        let bytes = read_regular_file_bounded(art_path, None).ok()?;
+                        let ok = bytes.len() as u64 == sc.byte_len
+                            && has_valid_binary_magic(ext, &bytes)
+                            && sha256_hex(&bytes).eq_ignore_ascii_case(&sc.sha256);
+                        ok.then_some(())
+                    })
+                    .is_some();
+            if valid {
+                report.entry_count += 1;
+            } else {
+                report.corrupt_entries += 1;
+            }
+        }
+
+        for (pair, (_, sc_len)) in &sidecars {
+            if !artifacts.contains_key(pair) {
+                report.orphan_sidecars += 1;
+                report.total_bytes = report.total_bytes.saturating_add(*sc_len);
+                report.sidecar_bytes = report.sidecar_bytes.saturating_add(*sc_len);
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Removes all regular cached artifacts, companion sidecars, and leftover `.tmp.*` files
+    /// from the cache directory. Leaves symlinks, subdirectories, and unrelated files untouched.
+    pub fn clear(&self) -> Result<DiskCacheCleanReport> {
+        let mut report = DiskCacheCleanReport::default();
+        let read_dir = match fs::read_dir(&self.root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to read disk cache directory `{}`",
+                        self.root.display()
+                    )
+                });
+            }
+        };
+
+        let mut artifacts: HashMap<(String, String), PathBuf> = HashMap::new();
+        let mut sidecars: HashMap<(String, String), PathBuf> = HashMap::new();
+        let mut temp_files: Vec<PathBuf> = Vec::new();
+
+        for entry_res in read_dir {
+            let entry = entry_res?;
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with(".tmp.")
+                || name.starts_with(".toolchain.")
+                || name.starts_with(".lock.")
+            {
+                temp_files.push(path);
+            } else if let Some(pair) = parse_sidecar_filename(&name) {
+                sidecars.insert(pair, path);
+            } else if let Some((key, ext)) = parse_artifact_filename(&name)
+                && is_known_cache_artifact_ext(&ext)
+            {
+                artifacts.insert((key, ext), path);
+            }
+        }
+
+        for (pair, art_path) in &artifacts {
+            let mut removed_any = false;
+            if let Some(freed) = remove_regular_file_if_present(art_path)? {
+                report.removed_files += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                removed_any = true;
+            }
+            if let Some(sc_path) = sidecars.remove(pair)
+                && let Some(freed) = remove_regular_file_if_present(&sc_path)?
+            {
+                report.removed_files += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                removed_any = true;
+            }
+            if removed_any {
+                report.removed_entries += 1;
+            }
+        }
+
+        for sc_path in sidecars.values() {
+            if let Some(freed) = remove_regular_file_if_present(sc_path)? {
+                report.removed_files += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(freed);
+            }
+        }
+
+        for tmp_path in &temp_files {
+            if let Some(freed) = remove_regular_file_if_present(tmp_path)? {
+                report.removed_files += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(freed);
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Prunes corrupt entries, orphan sidecars, stale `.tmp.*` files, and valid entries exceeding
+    /// `max_age` or `max_bytes` (evicting oldest entries first). Operates safely on regular cache
+    /// entries only.
+    pub fn prune(
+        &self,
+        max_age: Option<Duration>,
+        max_bytes: Option<u64>,
+    ) -> Result<DiskCacheCleanReport> {
+        let mut report = DiskCacheCleanReport::default();
+        let read_dir = match fs::read_dir(&self.root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to read disk cache directory `{}`",
+                        self.root.display()
+                    )
+                });
+            }
+        };
+
+        let now = SystemTime::now();
+        let mut artifacts: HashMap<(String, String), (PathBuf, u64, SystemTime)> = HashMap::new();
+        let mut sidecars: HashMap<(String, String), (PathBuf, u64)> = HashMap::new();
+        let mut temp_files: Vec<(PathBuf, SystemTime)> = Vec::new();
+
+        for entry_res in read_dir {
+            let entry = entry_res?;
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            if name.starts_with(".tmp.") || name.starts_with(".lock.") {
+                temp_files.push((path, mtime));
+            } else if let Some(pair) = parse_sidecar_filename(&name) {
+                sidecars.insert(pair, (path, meta.len()));
+            } else if let Some((key, ext)) = parse_artifact_filename(&name)
+                && is_known_cache_artifact_ext(&ext)
+            {
+                artifacts.insert((key, ext), (path, meta.len(), mtime));
+            }
+        }
+
+        // 1. Remove stale leftover temp files.
+        let tmp_cutoff =
+            max_age.map_or(STALE_TEMP_FILE_MAX_AGE, |d| d.min(STALE_TEMP_FILE_MAX_AGE));
+        for (tmp_path, mtime) in temp_files {
+            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+            if age >= tmp_cutoff
+                && let Some(freed) = remove_regular_file_if_present(&tmp_path)?
+            {
+                report.removed_files += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(freed);
+            }
+        }
+
+        // 2. Partition artifacts into corrupt (evict immediately) vs valid candidates.
+        struct ValidEntry {
+            art_path: PathBuf,
+            sc_path: PathBuf,
+            total_bytes: u64,
+            mtime: SystemTime,
+        }
+        let mut valid_entries: Vec<ValidEntry> = Vec::new();
+
+        for ((key, ext), (art_path, art_len, mtime)) in &artifacts {
+            let sidecar_entry = sidecars.get(&(key.clone(), ext.clone()));
+            let is_valid = *art_len > 0
+                && sidecar_entry
+                    .and_then(|(sc_path, _)| read_and_validate_sidecar(sc_path, *art_len))
+                    .and_then(|sc| {
+                        let bytes = read_regular_file_bounded(art_path, None).ok()?;
+                        let ok = bytes.len() as u64 == sc.byte_len
+                            && has_valid_binary_magic(ext, &bytes)
+                            && sha256_hex(&bytes).eq_ignore_ascii_case(&sc.sha256);
+                        ok.then_some(())
+                    })
+                    .is_some();
+
+            if is_valid && let Some((sc_path, sc_len)) = sidecar_entry {
+                valid_entries.push(ValidEntry {
+                    art_path: art_path.clone(),
+                    sc_path: sc_path.clone(),
+                    total_bytes: art_len.saturating_add(*sc_len),
+                    mtime: *mtime,
+                });
+            } else {
+                let mut removed_any = false;
+                if let Some(freed) = remove_regular_file_if_present(art_path)? {
+                    report.removed_files += 1;
+                    report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                    removed_any = true;
+                }
+                if let Some((sc_path, _)) = sidecar_entry
+                    && let Some(freed) = remove_regular_file_if_present(sc_path)?
+                {
+                    report.removed_files += 1;
+                    report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                    removed_any = true;
+                }
+                if removed_any {
+                    report.removed_entries += 1;
+                }
+            }
+        }
+
+        // 3. Remove orphan sidecars.
+        for (pair, (sc_path, _)) in &sidecars {
+            if !artifacts.contains_key(pair)
+                && let Some(freed) = remove_regular_file_if_present(sc_path)?
+            {
+                report.removed_files += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(freed);
+            }
+        }
+
+        // 4. Evict entries exceeding max_age.
+        let mut remaining: Vec<ValidEntry> = Vec::with_capacity(valid_entries.len());
+        for entry in valid_entries {
+            let expired = max_age.is_some_and(|limit| {
+                now.duration_since(entry.mtime).unwrap_or(Duration::ZERO) >= limit
+            });
+            if expired {
+                let mut removed_any = false;
+                if let Some(freed) = remove_regular_file_if_present(&entry.art_path)? {
+                    report.removed_files += 1;
+                    report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                    removed_any = true;
+                }
+                if let Some(freed) = remove_regular_file_if_present(&entry.sc_path)? {
+                    report.removed_files += 1;
+                    report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                    removed_any = true;
+                }
+                if removed_any {
+                    report.removed_entries += 1;
+                }
+            } else {
+                remaining.push(entry);
+            }
+        }
+
+        // 5. Evict oldest entries first until total bytes <= max_bytes.
+        if let Some(limit_bytes) = max_bytes {
+            remaining.sort_by_key(|e| e.mtime);
+            let mut total: u64 = remaining.iter().map(|e| e.total_bytes).sum();
+            for entry in remaining {
+                if total <= limit_bytes {
+                    break;
+                }
+                let mut removed_any = false;
+                if let Some(freed) = remove_regular_file_if_present(&entry.art_path)? {
+                    report.removed_files += 1;
+                    report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                    removed_any = true;
+                }
+                if let Some(freed) = remove_regular_file_if_present(&entry.sc_path)? {
+                    report.removed_files += 1;
+                    report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                    removed_any = true;
+                }
+                if removed_any {
+                    report.removed_entries += 1;
+                }
+                total = total.saturating_sub(entry.total_bytes);
+            }
+        }
+
+        Ok(report)
     }
 }
 
@@ -1244,5 +2170,111 @@ impl ArtifactMetadata {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_cache_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_disk_cache_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp cache dir");
+        dir
+    }
+
+    #[test]
+    fn test_has_valid_binary_magic_accepts_windows_coff_object() {
+        let mut coff_x64 = vec![0u8; 20];
+        coff_x64[0] = 0x64;
+        coff_x64[1] = 0x86;
+        assert!(has_valid_binary_magic("o", &coff_x64));
+        assert!(has_valid_binary_magic("obj", &coff_x64));
+        assert!(!has_valid_binary_magic("so", &coff_x64));
+
+        let mut coff_i386 = vec![0u8; 20];
+        coff_i386[0] = 0x4c;
+        coff_i386[1] = 0x01;
+        assert!(has_valid_binary_magic("o", &coff_i386));
+
+        let mut coff_arm64 = vec![0u8; 20];
+        coff_arm64[0] = 0x64;
+        coff_arm64[1] = 0xaa;
+        assert!(has_valid_binary_magic("o", &coff_arm64));
+
+        assert!(!has_valid_binary_magic("o", &[0x64, 0x86])); // truncated header
+        assert!(!has_valid_binary_magic("o", &[0xde; 24])); // random bytes
+    }
+
+    #[test]
+    fn test_evict_path_refuses_unknown_extension() {
+        let dir = temp_cache_dir("evict_ext");
+        let unrelated = dir.join("notes.txt");
+        fs::write(&unrelated, b"keep me").expect("write unrelated");
+        let err = DiskArtifactCache::evict_path(&unrelated)
+            .expect_err("evict_path must refuse unknown extension");
+        assert!(err.to_string().contains("Refusing to evict"));
+        assert!(unrelated.is_file(), "notes.txt must remain untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_oversized_integrity_sidecar_rejected_as_corrupt() {
+        let dir = temp_cache_dir("oversized_sc");
+        let cache = DiskArtifactCache::new(&dir);
+        let key = "a".repeat(64);
+        let mut payload = b"\x7fELF".to_vec();
+        payload.extend_from_slice(&[1u8; 64]);
+        let art_path = cache.put_atomic(&key, "so", &payload, false).expect("put");
+        let sc_path = cache.sidecar_path(&key, "so");
+        let bloated = " ".repeat((MAX_INTEGRITY_SIDECAR_BYTES as usize) + 64);
+        fs::write(&sc_path, bloated).expect("write oversized sidecar");
+
+        let got = cache.get_bytes(&key, "so").expect("get_bytes ok");
+        assert!(got.is_none(), "oversized sidecar must fail validation");
+        assert!(!art_path.exists(), "corrupt entry must be evicted");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_put_atomic_concurrent_distinct_payloads_stay_consistent() {
+        let dir = temp_cache_dir("concurrent_distinct");
+        let cache = DiskArtifactCache::new(&dir);
+        let key = "b".repeat(64);
+
+        let handles: Vec<_> = (0..6u8)
+            .map(|id| {
+                let c = cache.clone();
+                let k = key.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        let mut bytes = b"\x7fELF".to_vec();
+                        bytes.resize(256 + usize::from(id) * 16, id.wrapping_add(1));
+                        c.put_atomic(&k, "so", &bytes, false).expect("put_atomic");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join writer");
+        }
+
+        let got = cache
+            .get_bytes(&key, "so")
+            .expect("get_bytes ok")
+            .expect("final entry must pass integrity verification");
+        assert!(has_valid_binary_magic("so", &got));
+        let report = cache.inspect().expect("inspect");
+        assert_eq!(report.entry_count, 1);
+        assert_eq!(report.corrupt_entries, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
