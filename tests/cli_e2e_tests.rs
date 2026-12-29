@@ -6627,3 +6627,210 @@ module @diff_ext {
     let _ = fs::remove_file(&w_b);
     let _ = fs::remove_file(&onnx_path);
 }
+
+#[test]
+fn test_cli_export_gguf_type_fallbacks_pure_and_chain_parity() {
+    use castforge::ir::{DType, GgmlType, TensorBacking, import_gguf_bytes};
+
+    let mlir = r#"
+module @gguf_type_e2e {
+  func.func @forward(%x: tensor<2x256xf32>) -> tensor<2x256xf32> {
+    %w = stablehlo.constant dense<1.25> : tensor<2x256xf32>
+    %norm = stablehlo.constant dense<1.0> : tensor<256xf32>
+    %unaligned = stablehlo.constant dense<0.75> : tensor<2x100xf32>
+    %y = stablehlo.add %x, %w : tensor<2x256xf32>
+    return %y : tensor<2x256xf32>
+  }
+}
+"#;
+    let mlir_path = unique_tmp_path("gguf_type_input", "mlir");
+    fs::write(&mlir_path, mlir).expect("write input mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir path utf8");
+
+    // 1. All 9 supported types via --gguf-type (including mixed case) round-trip cleanly.
+    let quant_cases = [
+        ("q4_0", GgmlType::Q4_0),
+        ("Q8_0", GgmlType::Q8_0),
+        ("q4_k", GgmlType::Q4_K),
+        ("Q5_K", GgmlType::Q5_K),
+        ("q6_k", GgmlType::Q6_K),
+        ("q8_k", GgmlType::Q8_K),
+    ];
+    for (flag_val, expected_ggml) in quant_cases {
+        let out_gguf = unique_tmp_path(&format!("gguf_type_{flag_val}"), "gguf");
+        let out_s = out_gguf.to_str().expect("out gguf path utf8");
+        let res = run_cli(
+            &["export", mlir_s, "-o", out_s, "--gguf-type", flag_val],
+            None,
+        );
+        assert!(
+            res.status.success(),
+            "export --gguf-type {flag_val} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let bytes = fs::read(&out_gguf).expect("read exported gguf");
+        let _ = fs::remove_file(&out_gguf);
+        let imported = import_gguf_bytes(&bytes).expect("import exported gguf");
+
+        // 2D aligned weight `w` is quantized to expected_ggml.
+        let w = imported.tensor_store.get("w").expect("w tensor");
+        assert!(
+            matches!(
+                w.backing,
+                TensorBacking::QuantizedBlocks { ggml_type, .. } if ggml_type == expected_ggml
+            ),
+            "expected `w` to use {expected_ggml:?} for --gguf-type {flag_val}"
+        );
+        // 1D norm tensor stays F32 by default.
+        let norm = imported.tensor_store.get("norm").expect("norm tensor");
+        assert_eq!(norm.ty.dtype, DType::F32);
+        assert!(!matches!(
+            norm.backing,
+            TensorBacking::QuantizedBlocks { .. }
+        ));
+        // 2D unaligned tensor (inner dim 100) falls back to F16 by default.
+        let unaligned = imported
+            .tensor_store
+            .get("unaligned")
+            .expect("unaligned tensor");
+        assert_eq!(unaligned.ty.dtype, DType::F16);
+        assert!(!matches!(
+            unaligned.backing,
+            TensorBacking::QuantizedBlocks { .. }
+        ));
+    }
+
+    for (flag_val, expected_dtype) in [
+        ("f32", DType::F32),
+        ("F16", DType::F16),
+        ("bf16", DType::BF16),
+    ] {
+        let out_gguf = unique_tmp_path(&format!("gguf_type_float_{flag_val}"), "gguf");
+        let out_s = out_gguf.to_str().expect("out gguf path utf8");
+        let res = run_cli(
+            &["export", mlir_s, "-o", out_s, "--gguf-type", flag_val],
+            None,
+        );
+        assert!(
+            res.status.success(),
+            "export --gguf-type {flag_val} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let bytes = fs::read(&out_gguf).expect("read exported gguf");
+        let _ = fs::remove_file(&out_gguf);
+        let imported = import_gguf_bytes(&bytes).expect("import float gguf");
+        for (name, entry) in imported.tensor_store.iter() {
+            assert_eq!(
+                entry.ty.dtype, expected_dtype,
+                "expected `{name}` dtype {expected_dtype:?} for --gguf-type {flag_val}"
+            );
+        }
+    }
+
+    // 2. --gguf-pure forces uniform quantization across 1D and unaligned tensors too.
+    let out_pure = unique_tmp_path("gguf_type_pure", "gguf");
+    let out_pure_s = out_pure.to_str().expect("pure path utf8");
+    let res_pure = run_cli(
+        &[
+            "export",
+            mlir_s,
+            "-o",
+            out_pure_s,
+            "--gguf-type",
+            "q4_k",
+            "--gguf-pure",
+        ],
+        None,
+    );
+    assert!(
+        res_pure.status.success(),
+        "export --gguf-type q4_k --gguf-pure failed: {}",
+        String::from_utf8_lossy(&res_pure.stderr)
+    );
+    let pure_bytes = fs::read(&out_pure).expect("read pure gguf");
+    let _ = fs::remove_file(&out_pure);
+    let pure_imported = import_gguf_bytes(&pure_bytes).expect("import pure gguf");
+    for (name, entry) in pure_imported.tensor_store.iter() {
+        assert!(
+            matches!(
+                entry.backing,
+                TensorBacking::QuantizedBlocks {
+                    ggml_type: GgmlType::Q4_K,
+                    ..
+                }
+            ),
+            "expected `{name}` to be Q4_K with --gguf-pure"
+        );
+    }
+
+    // 3. Chain parity: `castforge chain -s "export-gguf(type=q4_k)"` matches `export --gguf-type`.
+    let out_cli_q4k = unique_tmp_path("gguf_parity_cli", "gguf");
+    let out_chain_q4k = unique_tmp_path("gguf_parity_chain", "gguf");
+    let res_cli = run_cli(
+        &[
+            "export",
+            mlir_s,
+            "-o",
+            out_cli_q4k.to_str().expect("cli path utf8"),
+            "--gguf-type",
+            "q4_k",
+        ],
+        None,
+    );
+    assert!(res_cli.status.success());
+    let res_chain = run_cli(
+        &[
+            "chain",
+            mlir_s,
+            "-s",
+            "export-gguf(type=q4_k)",
+            "-o",
+            out_chain_q4k.to_str().expect("chain path utf8"),
+        ],
+        None,
+    );
+    assert!(
+        res_chain.status.success(),
+        "chain export-gguf(type=q4_k) failed: {}",
+        String::from_utf8_lossy(&res_chain.stderr)
+    );
+    let cli_bytes = fs::read(&out_cli_q4k).expect("read cli gguf");
+    let chain_bytes = fs::read(&out_chain_q4k).expect("read chain gguf");
+    let _ = fs::remove_file(&out_cli_q4k);
+    let _ = fs::remove_file(&out_chain_q4k);
+    assert_eq!(cli_bytes, chain_bytes);
+
+    // 4. Reject invalid --gguf-type and non-gguf format with GGUF flags.
+    let out_bad_type = unique_tmp_path("gguf_bad_type", "gguf");
+    let res_bad_type = run_cli(
+        &[
+            "export",
+            mlir_s,
+            "-o",
+            out_bad_type.to_str().expect("bad path utf8"),
+            "--gguf-type",
+            "not_a_type",
+        ],
+        None,
+    );
+    assert!(!res_bad_type.status.success());
+    let stderr_bad = String::from_utf8_lossy(&res_bad_type.stderr);
+    assert!(stderr_bad.contains("q4_k") && stderr_bad.contains("q8_0"));
+
+    let out_non_gguf = unique_tmp_path("gguf_type_non_gguf", "onnx");
+    let res_non_gguf = run_cli(
+        &[
+            "export",
+            mlir_s,
+            "-o",
+            out_non_gguf.to_str().expect("onnx path utf8"),
+            "--gguf-type",
+            "q4_k",
+        ],
+        None,
+    );
+    assert!(!res_non_gguf.status.success());
+    assert!(!out_non_gguf.exists());
+
+    let _ = fs::remove_file(&mlir_path);
+}

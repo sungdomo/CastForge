@@ -191,7 +191,7 @@ module @export_and_gpu_demo {
 
     let mut gguf_roundtrip = TranslatorChain::new()
         .then(MlirParseTranslator)
-        .then(GgufExportTranslator)
+        .then(GgufExportTranslator::default())
         .then(GgufImportTranslator::default());
     let gguf_mod = gguf_roundtrip
         .execute(Payload::Text(mlir.to_string()))
@@ -208,7 +208,7 @@ module @export_and_gpu_demo {
     let mut q_gguf_chain = TranslatorChain::new()
         .then(MlirParseTranslator)
         .then(q_pass)
-        .then(GgufExportTranslator)
+        .then(GgufExportTranslator::default())
         .then(GgufImportTranslator::default());
     let q_gguf_mod = q_gguf_chain
         .execute(Payload::Text(mlir.to_string()))

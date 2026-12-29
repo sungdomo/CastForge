@@ -8,12 +8,12 @@ use crate::codegen::{
 };
 use crate::ir::viz::{IrDiffTranslator, SnapshotIrTranslator, VizFormat, VizTranslator};
 use crate::ir::{
-    BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, GgufExportTranslator, GgufImportTranslator,
-    HfConfigImportTranslator, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION,
-    MlirBytecodeParseTranslator, MlirBytecodeWriteTranslator, MlirParseTranslator,
-    MlirPrintTranslator, OnnxBinaryExportTranslator, OnnxBinaryImportTranslator,
-    OnnxExportTranslator, OnnxImportTranslator, Payload, PrintOptions, SafetensorsExportTranslator,
-    SafetensorsImportTranslator, Translator, TranslatorChain,
+    BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, GgmlType, GgufExportOptions,
+    GgufExportTranslator, GgufImportTranslator, HfConfigImportTranslator, MAX_BYTECODE_VERSION,
+    MIN_BYTECODE_VERSION, MlirBytecodeParseTranslator, MlirBytecodeWriteTranslator,
+    MlirParseTranslator, MlirPrintTranslator, OnnxBinaryExportTranslator,
+    OnnxBinaryImportTranslator, OnnxExportTranslator, OnnxImportTranslator, Payload, PrintOptions,
+    SafetensorsExportTranslator, SafetensorsImportTranslator, Translator, TranslatorChain,
 };
 use crate::passes::{OptionParser, PassRegistry, parse_pass_spec_item, split_pipeline_spec};
 use anyhow::{Context, Result};
@@ -302,8 +302,21 @@ pub fn build_translator_chain_with_input(
                 last_out = "bytes";
             }
             "export-gguf" => {
-                OptionParser::new(&name, &opts).finish()?;
-                chain.push(Box::new(GgufExportTranslator));
+                let mut p = OptionParser::new(&name, &opts);
+                let target_type = p.parse_opt(&["type"], GgmlType::parse_export_target)?;
+                let pure = p.bool_or(&["pure"], false)?;
+                let leave_output_tensor = p.bool_or(&["leave_output_tensor"], false)?;
+                let output_tensor_type =
+                    p.parse_opt(&["output_tensor_type"], GgmlType::parse_export_target)?;
+                p.finish()?;
+                chain.push(Box::new(GgufExportTranslator {
+                    options: GgufExportOptions {
+                        target_type,
+                        pure,
+                        leave_output_tensor,
+                        output_tensor_type,
+                    },
+                }));
                 last_out = "bytes";
             }
             "export-safetensors" => {

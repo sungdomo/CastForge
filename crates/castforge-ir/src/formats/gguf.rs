@@ -26,6 +26,29 @@ const MAX_GGUF_SPLIT_COUNT: u32 = 99_999;
 const QK_K: usize = 256;
 const GGUF_SPLIT_METADATA_KEYS: [&str; 3] = ["split.no", "split.count", "split.tensors.count"];
 
+/// Supported GGUF export target type names accepted by [`GgmlType::parse_export_target`].
+pub const SUPPORTED_GGUF_EXPORT_TYPES: [&str; 9] = [
+    "f32", "f16", "bf16", "q4_0", "q8_0", "q4_k", "q5_k", "q6_k", "q8_k",
+];
+
+/// Configuration options controlling GGUF v3 tensor quantization and fallback policies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GgufExportOptions {
+    /// Optional target GGML encoding for eligible float tensors (`F32`, `F16`, `BF16`, `Q4_0`,
+    /// `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, or `Q8_K`). When `None`, float tensors keep their native
+    /// precision.
+    pub target_type: Option<GgmlType>,
+    /// When `true`, encode all compatible float tensors uniformly with `target_type` without
+    /// applying default 1D or unaligned-row fallback rules.
+    pub pure: bool,
+    /// When `true`, leave the model output/head tensor (`output.weight`, `lm_head.weight`, etc.)
+    /// in float precision instead of quantizing it.
+    pub leave_output_tensor: bool,
+    /// Optional explicit GGML target override for the model output/head tensor.
+    pub output_tensor_type: Option<GgmlType>,
+}
+
 /// Maximum aggregate decoded elements allowed across all tensors in a single GGUF import.
 pub const MAX_GGUF_TOTAL_ELEMENTS: usize = crate::MAX_INLINE_DENSE_ELEMENTS;
 
@@ -148,6 +171,26 @@ impl GgmlType {
     /// Returns `true` if this encoding is a block-quantized GGML format.
     pub const fn is_block_quantized(self) -> bool {
         !matches!(self, Self::F32 | Self::F16 | Self::BF16)
+    }
+
+    /// Parses a case-insensitive GGUF export target type name
+    /// (`f32`, `f16`, `bf16`, `q4_0`, `q8_0`, `q4_k`, `q5_k`, `q6_k`, or `q8_k`).
+    pub fn parse_export_target(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "f32" => Ok(Self::F32),
+            "f16" => Ok(Self::F16),
+            "bf16" => Ok(Self::BF16),
+            "q4_0" => Ok(Self::Q4_0),
+            "q8_0" => Ok(Self::Q8_0),
+            "q4_k" => Ok(Self::Q4_K),
+            "q5_k" => Ok(Self::Q5_K),
+            "q6_k" => Ok(Self::Q6_K),
+            "q8_k" => Ok(Self::Q8_K),
+            other => bail!(
+                "Unsupported GGUF target type `{other}` \
+                 (expected one of: f32, f16, bf16, q4_0, q8_0, q4_k, q5_k, q6_k, q8_k)"
+            ),
+        }
     }
 
     /// Computes the exact byte length for `num_elems` elements in this GGML format.
@@ -1137,21 +1180,106 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
 /// Serializes all tensors in `module.tensor_store` (or inline constants) and preserved
 /// `module.gguf_metadata` KV entries into a valid binary GGUF v3 byte buffer.
 pub fn export_gguf_bytes(module: &Module) -> Result<Vec<u8>> {
-    export_gguf_bytes_impl(module, None)
+    export_gguf_bytes_impl(module, &GgufExportOptions::default())
 }
 
 /// Serializes a CastForge [`Module`] into a binary GGUF v3 byte buffer, passing through
 /// unmodified block-quantized tensors verbatim and encoding modified/float tensors to
 /// `f32_target` (e.g., `Q4_0`, `Q8_0`, `Q8_K`, `F16`, `BF16`, or `F32`).
 pub fn export_gguf_bytes_with_target(module: &Module, f32_target: GgmlType) -> Result<Vec<u8>> {
-    export_gguf_bytes_impl(module, Some(f32_target))
+    let options = GgufExportOptions {
+        target_type: Some(f32_target),
+        pure: true,
+        ..GgufExportOptions::default()
+    };
+    export_gguf_bytes_impl(module, &options)
+}
+
+/// Serializes a CastForge [`Module`] into a binary GGUF v3 byte buffer using explicit
+/// [`GgufExportOptions`], applying safe default fallback rules for 1D and unaligned tensors
+/// unless `options.pure` is enabled.
+pub fn export_gguf_bytes_with_options(
+    module: &Module,
+    options: &GgufExportOptions,
+) -> Result<Vec<u8>> {
+    export_gguf_bytes_impl(module, options)
 }
 
 fn is_split_metadata_key(key: &str) -> bool {
     GGUF_SPLIT_METADATA_KEYS.contains(&key)
 }
 
-fn export_gguf_bytes_impl(module: &Module, f32_target: Option<GgmlType>) -> Result<Vec<u8>> {
+fn validate_gguf_export_target(ty: GgmlType) -> Result<()> {
+    match ty {
+        GgmlType::F32
+        | GgmlType::F16
+        | GgmlType::BF16
+        | GgmlType::Q4_0
+        | GgmlType::Q8_0
+        | GgmlType::Q4_K
+        | GgmlType::Q5_K
+        | GgmlType::Q6_K
+        | GgmlType::Q8_K => Ok(()),
+        other => bail!(
+            "Unsupported GGUF target type `{other:?}` \
+             (expected one of: f32, f16, bf16, q4_0, q8_0, q4_k, q5_k, q6_k, q8_k)"
+        ),
+    }
+}
+
+fn is_output_tensor_name(name: &str) -> bool {
+    matches!(
+        name,
+        "output.weight" | "lm_head.weight" | "model.lm_head.weight"
+    ) || name.ends_with(".lm_head.weight")
+}
+
+fn resolve_tensor_gguf_target(
+    name: &str,
+    tensor: &TensorEntry,
+    static_dims: &[u64],
+    options: &GgufExportOptions,
+) -> Option<GgmlType> {
+    let requested = if is_output_tensor_name(name) {
+        if options.leave_output_tensor {
+            return None;
+        }
+        options.output_tensor_type.or(options.target_type)
+    } else {
+        options.target_type
+    }?;
+
+    if !requested.is_block_quantized() || options.pure {
+        return Some(requested);
+    }
+
+    // Safe default fallback rules when `pure` is false:
+    // 1. Keep 1D (and 0D scalar) tensors (e.g., norm weights, biases) in F32 or F16.
+    if static_dims.len() <= 1 {
+        let fallback = match tensor.ty.dtype {
+            DType::F16 => GgmlType::F16,
+            _ => GgmlType::F32,
+        };
+        return Some(fallback);
+    }
+
+    // 2. Keep tensors whose inner-most dimension is not divisible by block_elements in F16.
+    let inner_dim = static_dims.last().copied().unwrap_or(1) as usize;
+    if !inner_dim.is_multiple_of(requested.block_elements()) {
+        return Some(GgmlType::F16);
+    }
+
+    Some(requested)
+}
+
+fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Result<Vec<u8>> {
+    if let Some(target) = options.target_type {
+        validate_gguf_export_target(target)?;
+    }
+    if let Some(output_target) = options.output_tensor_type {
+        validate_gguf_export_target(output_target)?;
+    }
+
     let store = collect_module_tensors(module);
     let mut out = Vec::new();
     out.extend_from_slice(GGUF_MAGIC);
@@ -1222,6 +1350,10 @@ fn export_gguf_bytes_impl(module: &Module, f32_target: Option<GgmlType>) -> Resu
             .unwrap_or(1)
             .max(1);
 
+        let resolved_target = resolve_tensor_gguf_target(name, tensor, &static_dims, options);
+        let native_float = dtype_to_ggml_float(&tensor.ty.dtype);
+        let passthrough_float = resolved_target.is_none() || resolved_target == Some(native_float);
+
         let (ggml_ty, mut bytes) = match &tensor.backing {
             TensorBacking::QuantizedBlocks { ggml_type, storage } => {
                 let raw = match storage {
@@ -1274,17 +1406,17 @@ fn export_gguf_bytes_impl(module: &Module, f32_target: Option<GgmlType>) -> Resu
                 (GgmlType::F32, b)
             }
             TensorBacking::InMemory(raw)
-                if f32_target.is_none()
+                if passthrough_float
                     && matches!(tensor.ty.dtype, DType::F32 | DType::F16 | DType::BF16)
                     && raw.len() == expected_len * dtype_raw_elem_bytes(&tensor.ty.dtype) =>
             {
-                (dtype_to_ggml_float(&tensor.ty.dtype), raw.clone())
+                (native_float, raw.clone())
             }
             TensorBacking::ExternalFile {
                 path,
                 offset,
                 length,
-            } if f32_target.is_none()
+            } if passthrough_float
                 && matches!(tensor.ty.dtype, DType::F32 | DType::F16 | DType::BF16)
                 && *length as usize == expected_len * dtype_raw_elem_bytes(&tensor.ty.dtype) =>
             {
@@ -1296,7 +1428,7 @@ fn export_gguf_bytes_impl(module: &Module, f32_target: Option<GgmlType>) -> Resu
                         )
                     },
                 )?;
-                (dtype_to_ggml_float(&tensor.ty.dtype), raw)
+                (native_float, raw)
             }
             _ => {
                 let attr = Attribute::TensorRef {
@@ -1307,7 +1439,7 @@ fn export_gguf_bytes_impl(module: &Module, f32_target: Option<GgmlType>) -> Resu
                     .try_resolve_f32_attr(&attr, expected_len)?
                     .or_else(|| tensor.as_f32_slice().map(|s| s.to_vec()))
                     .ok_or_else(|| anyhow!("Failed to resolve float tensor `{name}` for GGUF"))?;
-                let target = f32_target.unwrap_or_else(|| dtype_to_ggml_float(&tensor.ty.dtype));
+                let target = resolved_target.unwrap_or(native_float);
                 let encoded = encode_ggml_blocks(&f32_vals, target).with_context(|| {
                     format!("Failed to encode GGUF tensor `{name}` as {target:?}")
                 })?;
@@ -1365,6 +1497,18 @@ pub fn export_gguf_file_with_target(
         .with_context(|| format!("Failed to write GGUF file {}", path.as_ref().display()))
 }
 
+/// Exports a CastForge [`Module`] to a binary GGUF v3 file on disk using explicit
+/// [`GgufExportOptions`].
+pub fn export_gguf_file_with_options(
+    module: &Module,
+    path: impl AsRef<Path>,
+    options: &GgufExportOptions,
+) -> Result<()> {
+    let bytes = export_gguf_bytes_with_options(module, options)?;
+    fs::write(path.as_ref(), bytes)
+        .with_context(|| format!("Failed to write GGUF file {}", path.as_ref().display()))
+}
+
 /// A-to-B Model Import Translator (`Bytes(GGUF) -> Ir(Module)`).
 #[derive(Default)]
 pub struct GgufImportTranslator {
@@ -1396,8 +1540,11 @@ impl crate::Translator for GgufImportTranslator {
 }
 
 /// A-to-B Model Export Translator (`Ir(Module) -> Bytes(GGUF v3)`).
-#[derive(Default)]
-pub struct GgufExportTranslator;
+#[derive(Debug, Clone, Default)]
+pub struct GgufExportTranslator {
+    /// GGUF export and quantization options.
+    pub options: GgufExportOptions,
+}
 
 impl crate::Translator for GgufExportTranslator {
     fn name(&self) -> &str {
@@ -1414,7 +1561,10 @@ impl crate::Translator for GgufExportTranslator {
 
     fn translate(&mut self, input: crate::Payload) -> Result<crate::Payload> {
         let module = input.into_ir()?;
-        Ok(crate::Payload::Bytes(export_gguf_bytes(&module)?))
+        Ok(crate::Payload::Bytes(export_gguf_bytes_with_options(
+            &module,
+            &self.options,
+        )?))
     }
 }
 
@@ -2584,5 +2734,205 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parse_export_target_accepts_case_insensitive_types_and_lists_valid_on_error() {
+        let cases = [
+            ("f32", GgmlType::F32),
+            ("F32", GgmlType::F32),
+            ("f16", GgmlType::F16),
+            ("BF16", GgmlType::BF16),
+            ("q4_0", GgmlType::Q4_0),
+            ("Q8_0", GgmlType::Q8_0),
+            ("q4_k", GgmlType::Q4_K),
+            ("Q5_K", GgmlType::Q5_K),
+            ("q6_k", GgmlType::Q6_K),
+            (" Q8_K ", GgmlType::Q8_K),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                GgmlType::parse_export_target(input).expect("valid target"),
+                expected
+            );
+        }
+
+        let err = GgmlType::parse_export_target("q2_k").expect_err("q2_k unsupported");
+        let msg = err.to_string();
+        for valid in SUPPORTED_GGUF_EXPORT_TYPES {
+            assert!(
+                msg.contains(valid),
+                "error message should list valid type `{valid}`, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_gguf_with_options_applies_safe_fallbacks_pure_and_output_tensor_policies() {
+        let mut module = Module::new(Some("quant_options_test".to_string()));
+        let aligned_vals: Vec<f32> = (0..(2 * QK_K)).map(|i| (i as f32 - 256.0) * 0.01).collect();
+        let norm_vals: Vec<f32> = (0..QK_K).map(|i| 1.0 + i as f32 * 0.001).collect();
+        let unaligned_vals: Vec<f32> = (0..200).map(|i| (i as f32 - 100.0) * 0.02).collect();
+
+        // 2D aligned weight tensor -> quantized by default.
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "blk.0.attn_q.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32),
+            aligned_vals.clone(),
+        ));
+        // 1D norm tensor -> preserved in F32 by default.
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "blk.0.attn_norm.weight",
+            TensorType::new(vec![Dim::Static(QK_K as i64)], DType::F32),
+            norm_vals,
+        ));
+        // 2D unaligned tensor (inner dim 100 % 256 != 0) -> falls back to F16 by default.
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "blk.0.unaligned.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(100)], DType::F32),
+            unaligned_vals,
+        ));
+        // Output/head tensor -> controlled by leave_output_tensor / output_tensor_type.
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "output.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32),
+            aligned_vals.clone(),
+        ));
+        // Pre-quantized Q8_0 tensor -> passed through verbatim.
+        let q8_raw = encode_ggml_blocks(&aligned_vals, GgmlType::Q8_0).expect("encode q8_0");
+        module.tensor_store.insert(TensorEntry {
+            name: "prequant.weight".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q8_0,
+                storage: GgmlBlockStorage::InMemory(q8_raw),
+            },
+        });
+
+        // 1. Default safe mode (pure = false) with Q4_K + leave_output_tensor = true.
+        let default_opts = GgufExportOptions {
+            target_type: Some(GgmlType::Q4_K),
+            pure: false,
+            leave_output_tensor: true,
+            output_tensor_type: None,
+        };
+        let bytes = export_gguf_bytes_with_options(&module, &default_opts)
+            .expect("export default quantized gguf");
+        let imported = import_gguf_bytes(&bytes).expect("import default quantized gguf");
+
+        let attn_q = imported.tensor_store.get("blk.0.attn_q.weight").expect("q");
+        assert!(matches!(
+            attn_q.backing,
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                ..
+            }
+        ));
+        let norm = imported
+            .tensor_store
+            .get("blk.0.attn_norm.weight")
+            .expect("norm");
+        assert_eq!(norm.ty.dtype, DType::F32);
+        assert!(!matches!(
+            norm.backing,
+            TensorBacking::QuantizedBlocks { .. }
+        ));
+
+        let unaligned = imported
+            .tensor_store
+            .get("blk.0.unaligned.weight")
+            .expect("unaligned");
+        assert_eq!(unaligned.ty.dtype, DType::F16);
+        assert!(!matches!(
+            unaligned.backing,
+            TensorBacking::QuantizedBlocks { .. }
+        ));
+
+        let output_w = imported.tensor_store.get("output.weight").expect("output");
+        assert_eq!(output_w.ty.dtype, DType::F32);
+        assert!(!matches!(
+            output_w.backing,
+            TensorBacking::QuantizedBlocks { .. }
+        ));
+
+        let prequant = imported
+            .tensor_store
+            .get("prequant.weight")
+            .expect("prequant");
+        assert!(matches!(
+            prequant.backing,
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q8_0,
+                ..
+            }
+        ));
+
+        // 2. output_tensor_type override (Q6_K) while body uses Q4_K.
+        let override_opts = GgufExportOptions {
+            target_type: Some(GgmlType::Q4_K),
+            pure: false,
+            leave_output_tensor: false,
+            output_tensor_type: Some(GgmlType::Q6_K),
+        };
+        let bytes = export_gguf_bytes_with_options(&module, &override_opts)
+            .expect("export with output_tensor_type");
+        let imported = import_gguf_bytes(&bytes).expect("import override gguf");
+        let output_w = imported.tensor_store.get("output.weight").expect("output");
+        assert!(matches!(
+            output_w.backing,
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q6_K,
+                ..
+            }
+        ));
+
+        // 3. Pure mode forces uniform Q4_K encoding on 1D and unaligned float tensors.
+        let pure_opts = GgufExportOptions {
+            target_type: Some(GgmlType::Q4_K),
+            pure: true,
+            leave_output_tensor: false,
+            output_tensor_type: None,
+        };
+        let bytes = export_gguf_bytes_with_options(&module, &pure_opts).expect("export pure gguf");
+        let imported = import_gguf_bytes(&bytes).expect("import pure gguf");
+        for name in [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_norm.weight",
+            "blk.0.unaligned.weight",
+            "output.weight",
+        ] {
+            let entry = imported.tensor_store.get(name).expect(name);
+            assert!(
+                matches!(
+                    entry.backing,
+                    TensorBacking::QuantizedBlocks {
+                        ggml_type: GgmlType::Q4_K,
+                        ..
+                    }
+                ),
+                "expected `{name}` to be Q4_K in pure mode"
+            );
+        }
+
+        // 4. Unsupported target type in GgufExportOptions fails cleanly.
+        let bad_opts = GgufExportOptions {
+            target_type: Some(GgmlType::Q2_K),
+            ..GgufExportOptions::default()
+        };
+        let err = export_gguf_bytes_with_options(&module, &bad_opts)
+            .expect_err("Q2_K should be rejected");
+        assert!(err.to_string().contains("q4_k"));
+
+        // 5. GgufExportTranslator forwards options identically.
+        let mut translator = GgufExportTranslator {
+            options: default_opts.clone(),
+        };
+        let translated =
+            crate::Translator::translate(&mut translator, crate::Payload::from_ir(module.clone()))
+                .expect("translator export")
+                .into_bytes()
+                .expect("bytes payload");
+        let direct = export_gguf_bytes_with_options(&module, &default_opts).expect("direct export");
+        assert_eq!(translated, direct);
     }
 }

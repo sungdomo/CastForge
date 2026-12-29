@@ -1077,6 +1077,22 @@ pub enum Commands {
         /// Target GGML quantization/encoding for float tensors when exporting to GGUF
         #[arg(long = "gguf-quant", value_enum)]
         gguf_quant: Option<GgufQuantArg>,
+
+        /// Target GGML type for GGUF export (f32, f16, bf16, q4_0, q8_0, q4_k, q5_k, q6_k, q8_k)
+        #[arg(long = "gguf-type")]
+        gguf_type: Option<String>,
+
+        /// Force uniform GGUF quantization without 1D or unaligned-row fallback rules
+        #[arg(long = "gguf-pure")]
+        gguf_pure: bool,
+
+        /// Keep the output/head tensor (`output.weight` / `lm_head.weight`) unquantized in GGUF
+        #[arg(long = "gguf-leave-output-tensor")]
+        gguf_leave_output_tensor: bool,
+
+        /// Explicit GGML type override for the output/head tensor when exporting to GGUF
+        #[arg(long = "gguf-output-tensor-type")]
+        gguf_output_tensor_type: Option<String>,
     },
 
     /// Execute a concatenated sequence of modular A-to-B translators (Frontend -> IR -> Backend)
