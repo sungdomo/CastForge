@@ -1534,6 +1534,20 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     text-transform: none;
     letter-spacing: 0;
   }}
+  .pane-resize-controls {{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }}
+  .pane-resize-btn {{
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+  }}
   .mini-btn[aria-pressed="true"] {{
     border-color: var(--accent);
     background: rgba(56, 189, 248, 0.18);
@@ -1989,6 +2003,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 8px;
     flex-shrink: 0;
   }}
@@ -2001,8 +2016,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .pane-header-actions {{
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 6px;
-    flex-shrink: 0;
+    min-width: 0;
   }}
   .diff-summary-bar {{
     padding: 6px 14px;
@@ -2643,6 +2659,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     .pane-splitter {{
       display: none;
     }}
+    .pane-resize-controls {{
+      display: none;
+    }}
     .code-pane {{
       flex: 1;
       min-height: 220px;
@@ -2803,6 +2822,29 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
         <div class="pane-header">
           <h2 id="mlirHeaderTitle" class="pane-header-title">MLIR IR Snapshot</h2>
           <div class="pane-header-actions">
+            <div class="pane-resize-controls" role="group" aria-label="MLIR pane width">
+              <button
+                id="narrowPaneBtn"
+                type="button"
+                class="mini-btn pane-resize-btn"
+                aria-label="Narrow MLIR pane"
+                title="Narrow MLIR pane"
+              >&minus;</button>
+              <button
+                id="widenPaneBtn"
+                type="button"
+                class="mini-btn pane-resize-btn"
+                aria-label="Widen MLIR pane"
+                title="Widen MLIR pane"
+              >+</button>
+              <button
+                id="resetPaneBtn"
+                type="button"
+                class="mini-btn pane-resize-btn"
+                aria-label="Reset MLIR pane width"
+                title="Reset MLIR pane width"
+              >&#8634;</button>
+            </div>
             <button
               id="wrapToggleBtn"
               type="button"
@@ -4562,6 +4604,37 @@ function getCodePaneBounds() {{
   return {{ min: MIN_CODE_PANE_WIDTH, max }};
 }}
 
+function syncPaneResizeButtons(clamped, bounds) {{
+  const ws = document.getElementById('workspace');
+  const narrowBtn = document.getElementById('narrowPaneBtn');
+  const widenBtn = document.getElementById('widenPaneBtn');
+  const resetBtn = document.getElementById('resetPaneBtn');
+  const disableNarrow = clamped <= bounds.min;
+  const disableWiden = clamped >= bounds.max;
+  const disableReset = !(ws && ws.style.getPropertyValue('--code-pane-width'));
+  if (narrowBtn) {{
+    withFocusHandoff(
+      narrowBtn,
+      () => {{ narrowBtn.disabled = disableNarrow; }},
+      [widenBtn, resetBtn, '#paneSplitter', '#wrapToggleBtn']
+    );
+  }}
+  if (widenBtn) {{
+    withFocusHandoff(
+      widenBtn,
+      () => {{ widenBtn.disabled = disableWiden; }},
+      [narrowBtn, resetBtn, '#paneSplitter', '#wrapToggleBtn']
+    );
+  }}
+  if (resetBtn) {{
+    withFocusHandoff(
+      resetBtn,
+      () => {{ resetBtn.disabled = disableReset; }},
+      [narrowBtn, widenBtn, '#paneSplitter', '#wrapToggleBtn']
+    );
+  }}
+}}
+
 function syncSplitterAria() {{
   const splitter = document.getElementById('paneSplitter');
   const codePane = document.getElementById('codePane');
@@ -4572,6 +4645,7 @@ function syncSplitterAria() {{
   splitter.setAttribute('aria-valuemin', String(bounds.min));
   splitter.setAttribute('aria-valuemax', String(bounds.max));
   splitter.setAttribute('aria-valuenow', String(clamped));
+  syncPaneResizeButtons(clamped, bounds);
 }}
 
 function applyCodePaneWidth(px) {{
@@ -4586,6 +4660,7 @@ function applyCodePaneWidth(px) {{
     splitter.setAttribute('aria-valuemax', String(bounds.max));
     splitter.setAttribute('aria-valuenow', String(clamped));
   }}
+  syncPaneResizeButtons(clamped, bounds);
 }}
 
 function resetCodePaneWidth() {{
@@ -4655,6 +4730,24 @@ function setupPaneSplitter() {{
       applyCodePaneWidth(bounds.max);
     }}
   }});
+  const narrowBtn = document.getElementById('narrowPaneBtn');
+  const widenBtn = document.getElementById('widenPaneBtn');
+  const resetBtn = document.getElementById('resetPaneBtn');
+  if (narrowBtn) {{
+    narrowBtn.addEventListener('click', () => {{
+      const cur = codePane.getBoundingClientRect().width;
+      applyCodePaneWidth(cur - SPLITTER_STEP);
+    }});
+  }}
+  if (widenBtn) {{
+    widenBtn.addEventListener('click', () => {{
+      const cur = codePane.getBoundingClientRect().width;
+      applyCodePaneWidth(cur + SPLITTER_STEP);
+    }});
+  }}
+  if (resetBtn) {{
+    resetBtn.addEventListener('click', () => resetCodePaneWidth());
+  }}
   window.addEventListener('resize', () => {{
     if (compactViewportQuery && compactViewportQuery.matches) return;
     const ws = document.getElementById('workspace');
@@ -4665,6 +4758,7 @@ function setupPaneSplitter() {{
       syncSplitterAria();
     }}
   }});
+  syncSplitterAria();
 }}
 
 document.getElementById('prevBtn').onclick = () => stepVisible(-1);
@@ -5681,8 +5775,20 @@ mod tests {
             "var(--code-pane-width, clamp(280px, 27vw, 420px))",
             "var(--code-pane-width, clamp(280px, 30vw, 440px))",
             "function setupPaneSplitter()",
+            "function syncPaneResizeButtons(clamped, bounds)",
             "function applyCodePaneWidth(px)",
             "function resetCodePaneWidth()",
+            r#"class="pane-resize-controls""#,
+            r#"id="narrowPaneBtn""#,
+            r#"id="widenPaneBtn""#,
+            r#"id="resetPaneBtn""#,
+            r#"aria-label="Narrow MLIR pane""#,
+            r#"aria-label="Widen MLIR pane""#,
+            r#"aria-label="Reset MLIR pane width""#,
+            ".pane-resize-btn {\n    min-width: 24px;\n    min-height: 24px;",
+            "applyCodePaneWidth(cur - SPLITTER_STEP);",
+            "applyCodePaneWidth(cur + SPLITTER_STEP);",
+            "resetBtn.addEventListener('click', () => resetCodePaneWidth());",
             r#"id="wrapToggleBtn""#,
             r#"id="copyMlirBtn""#,
             r#"id="copyMlirStatus""#,
@@ -5717,6 +5823,10 @@ mod tests {
         assert!(
             compact_block.contains(".pane-splitter {\n      display: none;\n    }"),
             "compact layout must hide desktop .pane-splitter"
+        );
+        assert!(
+            compact_block.contains(".pane-resize-controls {\n      display: none;\n    }"),
+            "compact layout must hide desktop .pane-resize-controls"
         );
 
         let splitter_rule = html
