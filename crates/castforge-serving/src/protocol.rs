@@ -8,6 +8,233 @@ use std::collections::HashSet;
 /// Canonical KServe v2 datatype tag for 32-bit IEEE floating-point tensors.
 pub const KSERVE_DATATYPE_FP32: &str = "FP32";
 
+/// Supported KServe Open Inference Protocol v2 tensor element datatypes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KServeDataType {
+    /// Boolean (`BOOL`), encoded as 1 byte (`0` or `1`).
+    Bool,
+    /// 8-bit signed integer (`INT8`).
+    Int8,
+    /// 16-bit signed integer (`INT16`).
+    Int16,
+    /// 32-bit signed integer (`INT32`).
+    Int32,
+    /// 64-bit signed integer (`INT64`).
+    Int64,
+    /// 8-bit unsigned integer (`UINT8`).
+    Uint8,
+    /// 16-bit unsigned integer (`UINT16`).
+    Uint16,
+    /// 32-bit unsigned integer (`UINT32`).
+    Uint32,
+    /// 64-bit unsigned integer (`UINT64`).
+    Uint64,
+    /// 16-bit IEEE 754 floating-point (`FP16`).
+    Fp16,
+    /// 16-bit Brain floating-point (`BF16`).
+    Bf16,
+    /// 32-bit IEEE 754 floating-point (`FP32`).
+    Fp32,
+    /// 64-bit IEEE 754 floating-point (`FP64`).
+    Fp64,
+}
+
+impl KServeDataType {
+    /// Returns the canonical KServe v2 datatype string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bool => "BOOL",
+            Self::Int8 => "INT8",
+            Self::Int16 => "INT16",
+            Self::Int32 => "INT32",
+            Self::Int64 => "INT64",
+            Self::Uint8 => "UINT8",
+            Self::Uint16 => "UINT16",
+            Self::Uint32 => "UINT32",
+            Self::Uint64 => "UINT64",
+            Self::Fp16 => "FP16",
+            Self::Bf16 => "BF16",
+            Self::Fp32 => KSERVE_DATATYPE_FP32,
+            Self::Fp64 => "FP64",
+        }
+    }
+
+    /// Parses a KServe v2 datatype string into a [`KServeDataType`].
+    pub fn parse(tag: &str) -> ServingResult<Self> {
+        match tag {
+            "BOOL" => Ok(Self::Bool),
+            "INT8" => Ok(Self::Int8),
+            "INT16" => Ok(Self::Int16),
+            "INT32" => Ok(Self::Int32),
+            "INT64" => Ok(Self::Int64),
+            "UINT8" => Ok(Self::Uint8),
+            "UINT16" => Ok(Self::Uint16),
+            "UINT32" => Ok(Self::Uint32),
+            "UINT64" => Ok(Self::Uint64),
+            "FP16" => Ok(Self::Fp16),
+            "BF16" => Ok(Self::Bf16),
+            "FP32" => Ok(Self::Fp32),
+            "FP64" => Ok(Self::Fp64),
+            other => Err(ServingError::invalid_arg(format!(
+                "unsupported KServe v2 datatype `{other}`"
+            ))),
+        }
+    }
+
+    /// Returns the element storage size in bytes for contiguous little-endian buffers.
+    pub fn byte_size(self) -> usize {
+        match self {
+            Self::Bool | Self::Int8 | Self::Uint8 => 1,
+            Self::Int16 | Self::Uint16 | Self::Fp16 | Self::Bf16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Fp32 => 4,
+            Self::Int64 | Self::Uint64 | Self::Fp64 => 8,
+        }
+    }
+
+    /// Flattens and validates a KServe v2 JSON `data` array into contiguous little-endian bytes,
+    /// enforcing integer ranges and rejecting non-finite floating-point values.
+    pub fn encode_json_data(
+        self,
+        value: &Value,
+        tensor_name: &str,
+        expected_elems: usize,
+    ) -> ServingResult<Vec<u8>> {
+        let mut out = Vec::with_capacity(expected_elems.saturating_mul(self.byte_size()));
+        let mut count = 0usize;
+        encode_json_data_inner(
+            self,
+            value,
+            tensor_name,
+            expected_elems,
+            0,
+            &mut count,
+            &mut out,
+        )?;
+        if count != expected_elems {
+            return Err(ServingError::invalid_arg(format!(
+                "element count mismatch for input `{tensor_name}`: expected {expected_elems}, \
+                 got {count}"
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Decodes contiguous little-endian output bytes into flat KServe v2 JSON values, rejecting
+    /// non-finite (`NaN` / `Inf`) floating-point outputs.
+    pub fn decode_bytes_to_json(
+        self,
+        bytes: &[u8],
+        tensor_name: &str,
+        expected_elems: usize,
+    ) -> ServingResult<Vec<Value>> {
+        let expected_bytes = expected_elems
+            .checked_mul(self.byte_size())
+            .ok_or_else(|| {
+                ServingError::protocol(format!(
+                    "output `{tensor_name}` byte length overflow for {expected_elems} element(s)"
+                ))
+            })?;
+        if bytes.len() != expected_bytes {
+            return Err(ServingError::protocol(format!(
+                "output `{tensor_name}` byte length mismatch: expected {expected_bytes} byte(s), \
+                 got {}",
+                bytes.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(expected_elems);
+        match self {
+            Self::Bool => {
+                for &b in bytes {
+                    out.push(Value::Bool(b != 0));
+                }
+            }
+            Self::Int8 => {
+                for &b in bytes {
+                    out.push(Value::from(b as i8));
+                }
+            }
+            Self::Int16 => {
+                for &c in bytes.as_chunks::<2>().0 {
+                    out.push(Value::from(i16::from_le_bytes(c)));
+                }
+            }
+            Self::Int32 => {
+                for &c in bytes.as_chunks::<4>().0 {
+                    out.push(Value::from(i32::from_le_bytes(c)));
+                }
+            }
+            Self::Int64 => {
+                for &c in bytes.as_chunks::<8>().0 {
+                    out.push(Value::from(i64::from_le_bytes(c)));
+                }
+            }
+            Self::Uint8 => {
+                for &b in bytes {
+                    out.push(Value::from(b));
+                }
+            }
+            Self::Uint16 => {
+                for &c in bytes.as_chunks::<2>().0 {
+                    out.push(Value::from(u16::from_le_bytes(c)));
+                }
+            }
+            Self::Uint32 => {
+                for &c in bytes.as_chunks::<4>().0 {
+                    out.push(Value::from(u32::from_le_bytes(c)));
+                }
+            }
+            Self::Uint64 => {
+                for &c in bytes.as_chunks::<8>().0 {
+                    out.push(Value::from(u64::from_le_bytes(c)));
+                }
+            }
+            Self::Fp16 => {
+                for &c in bytes.as_chunks::<2>().0 {
+                    let v = f16_bits_to_f32(u16::from_le_bytes(c));
+                    out.push(finite_f32_to_json(v)?);
+                }
+            }
+            Self::Bf16 => {
+                for &c in bytes.as_chunks::<2>().0 {
+                    let v = f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16);
+                    out.push(finite_f32_to_json(v)?);
+                }
+            }
+            Self::Fp32 => {
+                for &c in bytes.as_chunks::<4>().0 {
+                    let v = f32::from_le_bytes(c);
+                    out.push(finite_f32_to_json(v)?);
+                }
+            }
+            Self::Fp64 => {
+                for &c in bytes.as_chunks::<8>().0 {
+                    let v = f64::from_le_bytes(c);
+                    if !v.is_finite() {
+                        return Err(ServingError::protocol(
+                            "inference produced non-finite output value(s)",
+                        ));
+                    }
+                    let val = serde_json::to_value(v).map_err(|e| {
+                        ServingError::protocol(format!("failed to encode f64 output: {e}"))
+                    })?;
+                    out.push(val);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn finite_f32_to_json(v: f32) -> ServingResult<Value> {
+    if !v.is_finite() {
+        return Err(ServingError::protocol(
+            "inference produced non-finite output value(s)",
+        ));
+    }
+    serde_json::to_value(v)
+        .map_err(|e| ServingError::protocol(format!("failed to encode f32 output: {e}")))
+}
+
 /// Platform identifier advertised in KServe v2 model metadata responses.
 pub const CASTFORGE_PLATFORM: &str = "castforge";
 
@@ -116,12 +343,12 @@ pub struct RequestInput {
     pub name: String,
     /// Declared tensor shape.
     pub shape: Vec<i64>,
-    /// Declared KServe v2 datatype (must be `"FP32"`).
+    /// Declared KServe v2 datatype (e.g. `"FP32"`, `"FP64"`, `"INT32"`, `"BOOL"`).
     pub datatype: String,
     /// Optional KServe v2 per-input parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Map<String, Value>>,
-    /// Tensor elements encoded as a flat or nested JSON number array.
+    /// Tensor elements encoded as a flat or nested JSON array.
     pub data: Value,
 }
 
@@ -158,13 +385,13 @@ pub struct ResponseOutput {
     pub name: String,
     /// Output tensor shape.
     pub shape: Vec<i64>,
-    /// Output KServe v2 datatype (`"FP32"`).
+    /// Output KServe v2 datatype (e.g. `"FP32"`, `"FP64"`, `"INT32"`, `"BOOL"`).
     pub datatype: String,
     /// Optional output-level KServe v2 parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Map<String, Value>>,
-    /// Flat row-major `f32` output values.
-    pub data: Vec<f32>,
+    /// Flat row-major JSON output values matching `datatype`.
+    pub data: Vec<Value>,
 }
 
 /// KServe v2 inference response body (`POST /v2/models/<model_name>/infer`).
@@ -183,6 +410,88 @@ pub struct InferenceResponse {
     pub parameters: Option<Map<String, Value>>,
     /// Output tensors produced by the model.
     pub outputs: Vec<ResponseOutput>,
+}
+
+/// Validates a KServe v2 [`InferenceRequest`] against `metadata` and extracts ordered
+/// little-endian raw byte buffers matching `metadata.inputs`.
+pub fn validate_and_extract_inputs(
+    request: &InferenceRequest,
+    metadata: &ModelMetadataResponse,
+) -> ServingResult<Vec<Vec<u8>>> {
+    if let Some(requested_outputs) = &request.outputs {
+        for out in requested_outputs {
+            if !metadata.outputs.iter().any(|spec| spec.name == out.name) {
+                return Err(ServingError::invalid_arg(format!(
+                    "unknown output tensor `{}` for model `{}`",
+                    out.name, metadata.name
+                )));
+            }
+        }
+    }
+
+    let expected_count = metadata.inputs.len();
+    if request.inputs.len() != expected_count {
+        return Err(ServingError::invalid_arg(format!(
+            "expected {expected_count} input tensor(s) for model `{}`, got {}",
+            metadata.name,
+            request.inputs.len()
+        )));
+    }
+
+    let mut ordered: Vec<Option<Vec<u8>>> = vec![None; expected_count];
+    let mut seen_names = HashSet::with_capacity(expected_count);
+
+    for req_input in &request.inputs {
+        if !seen_names.insert(req_input.name.as_str()) {
+            return Err(ServingError::invalid_arg(format!(
+                "duplicate input tensor `{}` in request",
+                req_input.name
+            )));
+        }
+        let Some(pos) = metadata
+            .inputs
+            .iter()
+            .position(|spec| spec.name == req_input.name)
+        else {
+            return Err(ServingError::invalid_arg(format!(
+                "unknown input tensor `{}` for model `{}`",
+                req_input.name, metadata.name
+            )));
+        };
+
+        let spec = &metadata.inputs[pos];
+        if req_input.datatype != spec.datatype {
+            return Err(ServingError::invalid_arg(format!(
+                "unsupported datatype `{}` for input `{}`: expected `{}`",
+                req_input.datatype, req_input.name, spec.datatype
+            )));
+        }
+        let dtype = KServeDataType::parse(&spec.datatype)?;
+        if req_input.shape != spec.shape {
+            return Err(ServingError::invalid_arg(format!(
+                "shape mismatch for input `{}`: expected {:?}, got {:?}",
+                req_input.name, spec.shape, req_input.shape
+            )));
+        }
+
+        let expected_elems = spec.num_elements()?;
+        let bytes = dtype.encode_json_data(&req_input.data, &req_input.name, expected_elems)?;
+        ordered[pos] = Some(bytes);
+    }
+
+    let mut result = Vec::with_capacity(expected_count);
+    for (idx, maybe_buf) in ordered.into_iter().enumerate() {
+        match maybe_buf {
+            Some(buf) => result.push(buf),
+            None => {
+                return Err(ServingError::invalid_arg(format!(
+                    "missing required input tensor `{}` for model `{}`",
+                    metadata.inputs[idx].name, metadata.name
+                )));
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Validates a KServe v2 [`InferenceRequest`] against `metadata` and extracts ordered `f32`
@@ -275,6 +584,284 @@ pub fn validate_and_extract_f32_inputs(
 }
 
 const MAX_DATA_NESTING_DEPTH: usize = 64;
+
+fn encode_json_data_inner(
+    dtype: KServeDataType,
+    value: &Value,
+    tensor_name: &str,
+    max_elements: usize,
+    depth: usize,
+    count: &mut usize,
+    out: &mut Vec<u8>,
+) -> ServingResult<()> {
+    if depth > MAX_DATA_NESTING_DEPTH {
+        return Err(ServingError::invalid_arg(format!(
+            "input `{tensor_name}` data nesting depth exceeds limit ({MAX_DATA_NESTING_DEPTH})"
+        )));
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if let Value::Array(_) = item {
+                    encode_json_data_inner(
+                        dtype,
+                        item,
+                        tensor_name,
+                        max_elements,
+                        depth + 1,
+                        count,
+                        out,
+                    )?;
+                } else {
+                    if *count >= max_elements {
+                        return Err(ServingError::invalid_arg(format!(
+                            "too many elements for input `{tensor_name}`: expected {max_elements}"
+                        )));
+                    }
+                    encode_json_scalar(dtype, item, tensor_name, out)?;
+                    *count += 1;
+                }
+            }
+            Ok(())
+        }
+        _ => Err(ServingError::invalid_arg(format!(
+            "input `{tensor_name}` data must be a JSON array"
+        ))),
+    }
+}
+
+fn encode_json_scalar(
+    dtype: KServeDataType,
+    item: &Value,
+    tensor_name: &str,
+    out: &mut Vec<u8>,
+) -> ServingResult<()> {
+    match dtype {
+        KServeDataType::Bool => match item {
+            Value::Bool(b) => {
+                out.push(u8::from(*b));
+                Ok(())
+            }
+            _ => Err(ServingError::invalid_arg(format!(
+                "input `{tensor_name}` data must contain only JSON booleans for `BOOL`"
+            ))),
+        },
+        KServeDataType::Int8 => {
+            let v = require_signed_int(item, tensor_name, "INT8")?;
+            let narrowed = i8::try_from(v).map_err(|_| {
+                ServingError::invalid_arg(format!(
+                    "value `{v}` out of range for `INT8` input `{tensor_name}`"
+                ))
+            })?;
+            out.push(narrowed as u8);
+            Ok(())
+        }
+        KServeDataType::Int16 => {
+            let v = require_signed_int(item, tensor_name, "INT16")?;
+            let narrowed = i16::try_from(v).map_err(|_| {
+                ServingError::invalid_arg(format!(
+                    "value `{v}` out of range for `INT16` input `{tensor_name}`"
+                ))
+            })?;
+            out.extend_from_slice(&narrowed.to_le_bytes());
+            Ok(())
+        }
+        KServeDataType::Int32 => {
+            let v = require_signed_int(item, tensor_name, "INT32")?;
+            let narrowed = i32::try_from(v).map_err(|_| {
+                ServingError::invalid_arg(format!(
+                    "value `{v}` out of range for `INT32` input `{tensor_name}`"
+                ))
+            })?;
+            out.extend_from_slice(&narrowed.to_le_bytes());
+            Ok(())
+        }
+        KServeDataType::Int64 => {
+            let v = require_signed_int(item, tensor_name, "INT64")?;
+            out.extend_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        KServeDataType::Uint8 => {
+            let v = require_unsigned_int(item, tensor_name, "UINT8")?;
+            let narrowed = u8::try_from(v).map_err(|_| {
+                ServingError::invalid_arg(format!(
+                    "value `{v}` out of range for `UINT8` input `{tensor_name}`"
+                ))
+            })?;
+            out.push(narrowed);
+            Ok(())
+        }
+        KServeDataType::Uint16 => {
+            let v = require_unsigned_int(item, tensor_name, "UINT16")?;
+            let narrowed = u16::try_from(v).map_err(|_| {
+                ServingError::invalid_arg(format!(
+                    "value `{v}` out of range for `UINT16` input `{tensor_name}`"
+                ))
+            })?;
+            out.extend_from_slice(&narrowed.to_le_bytes());
+            Ok(())
+        }
+        KServeDataType::Uint32 => {
+            let v = require_unsigned_int(item, tensor_name, "UINT32")?;
+            let narrowed = u32::try_from(v).map_err(|_| {
+                ServingError::invalid_arg(format!(
+                    "value `{v}` out of range for `UINT32` input `{tensor_name}`"
+                ))
+            })?;
+            out.extend_from_slice(&narrowed.to_le_bytes());
+            Ok(())
+        }
+        KServeDataType::Uint64 => {
+            let v = require_unsigned_int(item, tensor_name, "UINT64")?;
+            out.extend_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        KServeDataType::Fp32 => {
+            let raw = require_finite_f64(item, tensor_name, "FP32")?;
+            let val = raw as f32;
+            if !val.is_finite() {
+                return Err(ServingError::invalid_arg(format!(
+                    "non-finite f32 value `{raw}` in input `{tensor_name}`"
+                )));
+            }
+            out.extend_from_slice(&val.to_le_bytes());
+            Ok(())
+        }
+        KServeDataType::Fp64 => {
+            let raw = require_finite_f64(item, tensor_name, "FP64")?;
+            out.extend_from_slice(&raw.to_le_bytes());
+            Ok(())
+        }
+        KServeDataType::Fp16 => {
+            let raw = require_finite_f64(item, tensor_name, "FP16")?;
+            let val = raw as f32;
+            if !val.is_finite() {
+                return Err(ServingError::invalid_arg(format!(
+                    "non-finite f16 value `{raw}` in input `{tensor_name}`"
+                )));
+            }
+            let bits = f32_to_f16_bits(val);
+            if (bits & 0x7c00) == 0x7c00 {
+                return Err(ServingError::invalid_arg(format!(
+                    "value `{raw}` overflows finite `FP16` range in input `{tensor_name}`"
+                )));
+            }
+            out.extend_from_slice(&bits.to_le_bytes());
+            Ok(())
+        }
+        KServeDataType::Bf16 => {
+            let raw = require_finite_f64(item, tensor_name, "BF16")?;
+            let val = raw as f32;
+            if !val.is_finite() {
+                return Err(ServingError::invalid_arg(format!(
+                    "non-finite bf16 value `{raw}` in input `{tensor_name}`"
+                )));
+            }
+            let bits = (val.to_bits() >> 16) as u16;
+            if (bits & 0x7f80) == 0x7f80 {
+                return Err(ServingError::invalid_arg(format!(
+                    "value `{raw}` overflows finite `BF16` range in input `{tensor_name}`"
+                )));
+            }
+            out.extend_from_slice(&bits.to_le_bytes());
+            Ok(())
+        }
+    }
+}
+
+fn require_signed_int(item: &Value, tensor_name: &str, dtype_name: &str) -> ServingResult<i64> {
+    let Value::Number(num) = item else {
+        return Err(ServingError::invalid_arg(format!(
+            "input `{tensor_name}` data must contain only integers for `{dtype_name}`"
+        )));
+    };
+    num.as_i64().ok_or_else(|| {
+        ServingError::invalid_arg(format!(
+            "value `{num}` is not a valid in-range integer for `{dtype_name}` input \
+             `{tensor_name}`"
+        ))
+    })
+}
+
+fn require_unsigned_int(item: &Value, tensor_name: &str, dtype_name: &str) -> ServingResult<u64> {
+    let Value::Number(num) = item else {
+        return Err(ServingError::invalid_arg(format!(
+            "input `{tensor_name}` data must contain only unsigned integers for `{dtype_name}`"
+        )));
+    };
+    num.as_u64().ok_or_else(|| {
+        ServingError::invalid_arg(format!(
+            "value `{num}` is not a valid in-range unsigned integer for `{dtype_name}` input \
+             `{tensor_name}`"
+        ))
+    })
+}
+
+fn require_finite_f64(item: &Value, tensor_name: &str, dtype_name: &str) -> ServingResult<f64> {
+    let Value::Number(num) = item else {
+        return Err(ServingError::invalid_arg(format!(
+            "input `{tensor_name}` data must contain only finite JSON numbers for `{dtype_name}`"
+        )));
+    };
+    let raw = num.as_f64().ok_or_else(|| {
+        ServingError::invalid_arg(format!("invalid numeric value in input `{tensor_name}`"))
+    })?;
+    if !raw.is_finite() {
+        return Err(ServingError::invalid_arg(format!(
+            "non-finite {dtype_name} value `{raw}` in input `{tensor_name}`"
+        )));
+    }
+    Ok(raw)
+}
+
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = u32::from((h >> 15) & 1) << 31;
+    let exp = u32::from((h >> 10) & 0x1f);
+    let mant = u32::from(h & 0x03ff);
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            let f_exp = ((e + 127) as u32) << 23;
+            let f_mant = (m & 0x03ff) << 13;
+            sign | f_exp | f_mant
+        }
+    } else if exp == 0x1f {
+        sign | (0xff << 23) | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        let nan_mant = if mant != 0 { 0x0200 } else { 0 };
+        return sign | 0x7c00 | nan_mant;
+    }
+    let new_exp = exp - 112;
+    if new_exp >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - new_exp);
+        return sign | (m as u16);
+    }
+    sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
+}
 
 fn flatten_f32_data(
     value: &Value,
@@ -501,5 +1088,111 @@ mod tests {
         let decoded: ServerMetadataResponse =
             serde_json::from_value(encoded).expect("deserialize server metadata");
         assert_eq!(decoded, meta);
+    }
+
+    #[test]
+    fn test_kserve_typed_encode_decode_range_and_non_finite_validation() {
+        // Integer round-trip and range checks
+        let i8_bytes = KServeDataType::Int8
+            .encode_json_data(&json!([-128, 0, 127]), "x", 3)
+            .expect("valid i8");
+        assert_eq!(
+            KServeDataType::Int8
+                .decode_bytes_to_json(&i8_bytes, "x", 3)
+                .expect("decode i8"),
+            vec![json!(-128), json!(0), json!(127)]
+        );
+        assert!(
+            KServeDataType::Int8
+                .encode_json_data(&json!([128]), "x", 1)
+                .is_err()
+        );
+        assert!(
+            KServeDataType::Int8
+                .encode_json_data(&json!([-129]), "x", 1)
+                .is_err()
+        );
+
+        let u8_bytes = KServeDataType::Uint8
+            .encode_json_data(&json!([0, 255]), "u", 2)
+            .expect("valid u8");
+        assert_eq!(
+            KServeDataType::Uint8
+                .decode_bytes_to_json(&u8_bytes, "u", 2)
+                .expect("decode u8"),
+            vec![json!(0), json!(255)]
+        );
+        assert!(
+            KServeDataType::Uint8
+                .encode_json_data(&json!([-1]), "u", 1)
+                .is_err()
+        );
+        assert!(
+            KServeDataType::Uint8
+                .encode_json_data(&json!([256]), "u", 1)
+                .is_err()
+        );
+        assert!(
+            KServeDataType::Int32
+                .encode_json_data(&json!([1.5]), "i", 1)
+                .is_err()
+        );
+
+        // Bool round-trip and rejection of non-bool
+        let bool_bytes = KServeDataType::Bool
+            .encode_json_data(&json!([true, false]), "b", 2)
+            .expect("valid bool");
+        assert_eq!(
+            KServeDataType::Bool
+                .decode_bytes_to_json(&bool_bytes, "b", 2)
+                .expect("decode bool"),
+            vec![json!(true), json!(false)]
+        );
+        assert!(
+            KServeDataType::Bool
+                .encode_json_data(&json!([1]), "b", 1)
+                .is_err()
+        );
+
+        // FP64, FP16, BF16 round-trip and non-finite output rejection
+        let f64_bytes = KServeDataType::Fp64
+            .encode_json_data(&json!([1.25, -3.5]), "d", 2)
+            .expect("valid f64");
+        assert_eq!(
+            KServeDataType::Fp64
+                .decode_bytes_to_json(&f64_bytes, "d", 2)
+                .expect("decode f64"),
+            vec![json!(1.25), json!(-3.5)]
+        );
+        let nan_f64 = f64::NAN.to_le_bytes();
+        assert!(
+            KServeDataType::Fp64
+                .decode_bytes_to_json(&nan_f64, "d", 1)
+                .is_err()
+        );
+        let inf_f32 = f32::INFINITY.to_le_bytes();
+        assert!(
+            KServeDataType::Fp32
+                .decode_bytes_to_json(&inf_f32, "f", 1)
+                .is_err()
+        );
+        let f16_bytes = KServeDataType::Fp16
+            .encode_json_data(&json!([1.5, -2.0]), "h", 2)
+            .expect("valid f16");
+        assert_eq!(
+            KServeDataType::Fp16
+                .decode_bytes_to_json(&f16_bytes, "h", 2)
+                .expect("decode f16"),
+            vec![json!(1.5), json!(-2.0)]
+        );
+        let bf16_bytes = KServeDataType::Bf16
+            .encode_json_data(&json!([1.5, -2.0]), "bf", 2)
+            .expect("valid bf16");
+        assert_eq!(
+            KServeDataType::Bf16
+                .decode_bytes_to_json(&bf16_bytes, "bf", 2)
+                .expect("decode bf16"),
+            vec![json!(1.5), json!(-2.0)]
+        );
     }
 }

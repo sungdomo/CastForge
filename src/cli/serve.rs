@@ -1,10 +1,10 @@
 //! Opt-in `castforge serve` HTTP server runner backed by [`CastForgeSession`] and
 //! `castforge-serving`.
 
-use crate::ffi::CastForgeSession;
+use crate::ffi::{CastForgeDType, CastForgeSession};
 use anyhow::{Context, Result};
 use castforge_serving::{
-    CASTFORGE_PLATFORM, HttpServer, HttpServerConfig, InferenceBackend, KSERVE_DATATYPE_FP32,
+    CASTFORGE_PLATFORM, HttpServer, HttpServerConfig, InferenceBackend, KServeDataType,
     ModelMetadataResponse, TensorMetadata,
 };
 use std::io::Write;
@@ -55,30 +55,56 @@ pub struct SessionInferenceBackend {
     metadata: ModelMetadataResponse,
 }
 
+fn castforge_dtype_to_kserve(dtype: CastForgeDType) -> Result<KServeDataType> {
+    match dtype {
+        CastForgeDType::I1 => Ok(KServeDataType::Bool),
+        CastForgeDType::I8 => Ok(KServeDataType::Int8),
+        CastForgeDType::I16 => Ok(KServeDataType::Int16),
+        CastForgeDType::I32 => Ok(KServeDataType::Int32),
+        CastForgeDType::I64 | CastForgeDType::Index => Ok(KServeDataType::Int64),
+        CastForgeDType::U8 => Ok(KServeDataType::Uint8),
+        CastForgeDType::U16 => Ok(KServeDataType::Uint16),
+        CastForgeDType::U32 => Ok(KServeDataType::Uint32),
+        CastForgeDType::U64 => Ok(KServeDataType::Uint64),
+        CastForgeDType::F16 => Ok(KServeDataType::Fp16),
+        CastForgeDType::BF16 => Ok(KServeDataType::Bf16),
+        CastForgeDType::F32 => Ok(KServeDataType::Fp32),
+        CastForgeDType::F64 => Ok(KServeDataType::Fp64),
+        other => anyhow::bail!(
+            "castforge serve does not support dtype `{}`",
+            other.as_str()
+        ),
+    }
+}
+
 impl SessionInferenceBackend {
     /// Builds a KServe v2 backend adapter from a precompiled [`CastForgeSession`].
     pub fn new(session: Arc<CastForgeSession>) -> Result<Self> {
-        session
-            .validate_f32_single_output()
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let inputs = session
-            .input_specs_summary()
-            .into_iter()
-            .map(|(name, shape, _)| TensorMetadata {
-                name,
-                datatype: KSERVE_DATATYPE_FP32.to_string(),
-                shape,
-            })
-            .collect();
-        let outputs = session
-            .output_specs_summary()
-            .into_iter()
-            .map(|(name, shape, _)| TensorMetadata {
-                name,
-                datatype: KSERVE_DATATYPE_FP32.to_string(),
-                shape,
-            })
-            .collect();
+        let input_specs = session.input_specs().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let output_specs = session.output_specs().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if output_specs.is_empty() {
+            anyhow::bail!("castforge serve requires at least 1 output tensor, got 0");
+        }
+        let mut inputs = Vec::with_capacity(input_specs.len());
+        for spec in input_specs {
+            let kserve_dtype = castforge_dtype_to_kserve(spec.dtype)
+                .with_context(|| format!("Unsupported dtype for input `{}`", spec.name))?;
+            inputs.push(TensorMetadata {
+                name: spec.name,
+                datatype: kserve_dtype.as_str().to_string(),
+                shape: spec.shape,
+            });
+        }
+        let mut outputs = Vec::with_capacity(output_specs.len());
+        for spec in output_specs {
+            let kserve_dtype = castforge_dtype_to_kserve(spec.dtype)
+                .with_context(|| format!("Unsupported dtype for output `{}`", spec.name))?;
+            outputs.push(TensorMetadata {
+                name: spec.name,
+                datatype: kserve_dtype.as_str().to_string(),
+                shape: spec.shape,
+            });
+        }
         let metadata = ModelMetadataResponse {
             name: session.function_name().to_string(),
             versions: vec!["1".to_string()],
@@ -97,6 +123,12 @@ impl InferenceBackend for SessionInferenceBackend {
 
     fn infer_f32(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>, String> {
         self.session.run_f32(inputs)
+    }
+
+    fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+        self.session
+            .run_typed(inputs)
+            .map(|tensors| tensors.into_iter().map(|t| t.bytes).collect())
     }
 }
 

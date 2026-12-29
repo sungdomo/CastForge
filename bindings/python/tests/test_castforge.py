@@ -1138,7 +1138,8 @@ module @py_gguf_quant {
             # `.so` with a companion sidecar to test `InferenceSession.from_lib` without `cc`.
             sidecar_path = Path(f"{so_file}.castforge.json")
             meta_obj = {
-                "abi_version": 1,
+                "abi_version": SUPPORTED_ABI_VERSION,
+                "session_abi_version": 2,
                 "host_triple": _current_test_host_triple(),
                 "function": sess1.function_name,
                 "symbol": sess1.function_name,

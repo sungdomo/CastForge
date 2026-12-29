@@ -3,11 +3,12 @@
 
 use crate::protocol::{
     CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse, InferenceRequest,
-    InferenceResponse, KSERVE_DATATYPE_FP32, LegacyHealthResponse, ModelMetadataResponse,
-    ResponseOutput, ServerMetadataResponse, validate_and_extract_f32_inputs,
+    InferenceResponse, KSERVE_DATATYPE_FP32, KServeDataType, LegacyHealthResponse,
+    ModelMetadataResponse, ResponseOutput, ServerMetadataResponse, validate_and_extract_inputs,
 };
 use crate::{ServingError, ServingResult};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,8 +47,60 @@ pub trait InferenceBackend: Send + Sync + 'static {
     /// Returns static KServe v2 metadata for the served model.
     fn metadata(&self) -> &ModelMetadataResponse;
 
-    /// Executes `f32` inference on inputs ordered to match `self.metadata().inputs`.
-    fn infer_f32(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>, String>;
+    /// Executes legacy single-output `f32` inference on inputs ordered to match
+    /// `self.metadata().inputs`.
+    ///
+    /// Single-output `FP32` backends may implement this method and inherit the default
+    /// [`Self::infer`] implementation. Multi-output or typed backends should override
+    /// [`Self::infer`] directly.
+    fn infer_f32(&self, _inputs: &[Vec<f32>]) -> Result<Vec<f32>, String> {
+        Err("backend does not implement legacy single-output f32 inference".to_string())
+    }
+
+    /// Executes typed multi-output inference on little-endian raw byte buffers ordered to match
+    /// `self.metadata().inputs`, returning little-endian raw byte buffers ordered to match
+    /// `self.metadata().outputs`.
+    fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+        let meta = self.metadata();
+        if meta.outputs.len() != 1 || meta.outputs[0].datatype != KSERVE_DATATYPE_FP32 {
+            return Err(
+                "default InferenceBackend::infer only supports single-output FP32 models"
+                    .to_string(),
+            );
+        }
+        if inputs.len() != meta.inputs.len() {
+            return Err(format!(
+                "default InferenceBackend::infer expected {} input(s), got {}",
+                meta.inputs.len(),
+                inputs.len()
+            ));
+        }
+        let mut f32_inputs = Vec::with_capacity(inputs.len());
+        for (buf, spec) in inputs.iter().zip(meta.inputs.iter()) {
+            if spec.datatype != KSERVE_DATATYPE_FP32 {
+                return Err(format!(
+                    "default InferenceBackend::infer only supports FP32 inputs, got `{}`",
+                    spec.datatype
+                ));
+            }
+            if !buf.len().is_multiple_of(4) {
+                return Err("FP32 input buffer length is not a multiple of 4 bytes".to_string());
+            }
+            let vals: Vec<f32> = buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            f32_inputs.push(vals);
+        }
+        let out_f32 = self.infer_f32(&f32_inputs)?;
+        let mut out_bytes = Vec::with_capacity(out_f32.len() * 4);
+        for v in out_f32 {
+            out_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        Ok(vec![out_bytes])
+    }
 }
 
 /// Configuration for [`HttpServer`].
@@ -550,14 +603,22 @@ fn handle_infer(
     };
 
     let metadata = backend.metadata();
-    let ordered_inputs = match validate_and_extract_f32_inputs(&request, metadata) {
+    let ordered_inputs = match validate_and_extract_inputs(&request, metadata) {
         Ok(inputs) => inputs,
         Err(e) => {
             return HttpResponse::error(400, "Bad Request", e.message());
         }
     };
 
-    let output_data = match backend.infer_f32(&ordered_inputs) {
+    if metadata.outputs.is_empty() {
+        return HttpResponse::error(
+            500,
+            "Internal Server Error",
+            "served model has no output tensor metadata",
+        );
+    }
+
+    let raw_outputs = match backend.infer(&ordered_inputs) {
         Ok(out) => out,
         Err(e) => {
             return HttpResponse::error(
@@ -568,29 +629,62 @@ fn handle_infer(
         }
     };
 
-    if output_data.iter().any(|v| !v.is_finite()) {
+    if raw_outputs.len() != metadata.outputs.len() {
         return HttpResponse::error(
             500,
             "Internal Server Error",
-            "inference produced non-finite output value(s)",
+            format!(
+                "backend returned {} output(s), expected {}",
+                raw_outputs.len(),
+                metadata.outputs.len()
+            ),
         );
     }
 
-    let Some(out_spec) = metadata.outputs.first() else {
-        return HttpResponse::error(
-            500,
-            "Internal Server Error",
-            "served model has no output tensor metadata",
-        );
-    };
+    let mut all_outputs = Vec::with_capacity(metadata.outputs.len());
+    for (raw_bytes, out_spec) in raw_outputs.iter().zip(metadata.outputs.iter()) {
+        let dtype = match KServeDataType::parse(&out_spec.datatype) {
+            Ok(d) => d,
+            Err(e) => {
+                return HttpResponse::error(500, "Internal Server Error", e.message());
+            }
+        };
+        let expected_elems = match out_spec.num_elements() {
+            Ok(n) => n,
+            Err(e) => {
+                return HttpResponse::error(500, "Internal Server Error", e.message());
+            }
+        };
+        let data = match dtype.decode_bytes_to_json(raw_bytes, &out_spec.name, expected_elems) {
+            Ok(vals) => vals,
+            Err(e) => {
+                return HttpResponse::error(500, "Internal Server Error", e.message());
+            }
+        };
+        all_outputs.push(ResponseOutput {
+            name: out_spec.name.clone(),
+            shape: out_spec.shape.clone(),
+            datatype: out_spec.datatype.clone(),
+            parameters: None,
+            data,
+        });
+    }
 
     let outputs = if let Some(requested) = &request.outputs {
+        let mut seen_outputs = HashSet::with_capacity(requested.len());
+        let mut selected = Vec::with_capacity(requested.len());
         for req_out in requested {
-            if !metadata
-                .outputs
-                .iter()
-                .any(|spec| spec.name == req_out.name)
-            {
+            if !seen_outputs.insert(req_out.name.as_str()) {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    format!(
+                        "duplicate output tensor `{}` in inference request",
+                        req_out.name
+                    ),
+                );
+            }
+            let Some(matched) = all_outputs.iter().find(|o| o.name == req_out.name) else {
                 return HttpResponse::error(
                     400,
                     "Bad Request",
@@ -599,27 +693,12 @@ fn handle_infer(
                         req_out.name, metadata.name
                     ),
                 );
-            }
+            };
+            selected.push(matched.clone());
         }
-        if requested.iter().any(|r| r.name == out_spec.name) {
-            vec![ResponseOutput {
-                name: out_spec.name.clone(),
-                shape: out_spec.shape.clone(),
-                datatype: KSERVE_DATATYPE_FP32.to_string(),
-                parameters: None,
-                data: output_data,
-            }]
-        } else {
-            Vec::new()
-        }
+        selected
     } else {
-        vec![ResponseOutput {
-            name: out_spec.name.clone(),
-            shape: out_spec.shape.clone(),
-            datatype: KSERVE_DATATYPE_FP32.to_string(),
-            parameters: None,
-            data: output_data,
-        }]
+        all_outputs
     };
 
     let response = InferenceResponse {
@@ -1474,6 +1553,183 @@ mod tests {
                 "expected JSON error field for 411 on {post_path}"
             );
         }
+
+        shutdown.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("join server thread")
+            .expect("clean server exit");
+    }
+
+    struct MultiTypedBackend {
+        metadata: ModelMetadataResponse,
+        emit_nan: AtomicBool,
+    }
+
+    impl MultiTypedBackend {
+        fn new() -> Self {
+            Self {
+                metadata: ModelMetadataResponse {
+                    name: "i32_and_f64".to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: "INT32".to_string(),
+                        shape: vec![2],
+                    }],
+                    outputs: vec![
+                        TensorMetadata {
+                            name: "doubled".to_string(),
+                            datatype: "INT32".to_string(),
+                            shape: vec![2],
+                        },
+                        TensorMetadata {
+                            name: "scaled".to_string(),
+                            datatype: "FP64".to_string(),
+                            shape: vec![2],
+                        },
+                    ],
+                },
+                emit_nan: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl InferenceBackend for MultiTypedBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.metadata
+        }
+
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            let xs: Vec<i32> = inputs[0]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
+                .collect();
+            let doubled: Vec<u8> = xs.iter().flat_map(|&v| (v * 2).to_le_bytes()).collect();
+            let scaled: Vec<u8> = if self.emit_nan.load(Ordering::Acquire) {
+                vec![f64::NAN, 1.0]
+                    .into_iter()
+                    .flat_map(f64::to_le_bytes)
+                    .collect()
+            } else {
+                xs.iter()
+                    .flat_map(|&v| (f64::from(v) * 0.5).to_le_bytes())
+                    .collect()
+            };
+            Ok(vec![doubled, scaled])
+        }
+    }
+
+    #[test]
+    fn test_http_server_multi_output_typed_and_non_finite_rejection() {
+        let backend = Arc::new(MultiTypedBackend::new());
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_thread = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(shutdown_thread));
+
+        // Metadata reports INT32 and FP64
+        let (st, meta) = send_raw_http(
+            addr,
+            b"GET /v2/models/i32_and_f64 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(meta["inputs"][0]["datatype"], "INT32");
+        assert_eq!(meta["outputs"][0]["datatype"], "INT32");
+        assert_eq!(meta["outputs"][1]["datatype"], "FP64");
+
+        // All outputs returned by default
+        let payload = serde_json::to_string(&json!({
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [3, -4]}]
+        }))
+        .expect("serialize");
+        let req = format!(
+            "POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (st, body) = send_raw_http(addr, req.as_bytes());
+        assert_eq!(st, 200);
+        assert_eq!(body["outputs"].as_array().map(Vec::len), Some(2));
+        assert_eq!(body["outputs"][0]["datatype"], "INT32");
+        assert_eq!(body["outputs"][0]["data"], json!([6, -8]));
+        assert_eq!(body["outputs"][1]["datatype"], "FP64");
+        assert_eq!(body["outputs"][1]["data"], json!([1.5, -2.0]));
+
+        // Filter to a single requested output
+        let filtered_payload = serde_json::to_string(&json!({
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [5, 6]}],
+            "outputs": [{"name": "scaled"}]
+        }))
+        .expect("serialize");
+        let req = format!(
+            "POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{filtered_payload}",
+            filtered_payload.len()
+        );
+        let (st, body) = send_raw_http(addr, req.as_bytes());
+        assert_eq!(st, 200);
+        assert_eq!(body["outputs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["outputs"][0]["name"], "scaled");
+        assert_eq!(body["outputs"][0]["data"], json!([2.5, 3.0]));
+
+        // Duplicate requested output -> 400 Bad Request
+        let dup_payload = serde_json::to_string(&json!({
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [5, 6]}],
+            "outputs": [{"name": "scaled"}, {"name": "scaled"}]
+        }))
+        .expect("serialize");
+        let req = format!(
+            "POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{dup_payload}",
+            dup_payload.len()
+        );
+        let (st, body) = send_raw_http(addr, req.as_bytes());
+        assert_eq!(st, 400);
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("duplicate output"))
+        );
+
+        // Out-of-range INT32 input -> 400
+        let bad_payload = serde_json::to_string(&json!({
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [3000000000i64, 1]}]
+        }))
+        .expect("serialize");
+        let req = format!(
+            "POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{bad_payload}",
+            bad_payload.len()
+        );
+        let (st, _) = send_raw_http(addr, req.as_bytes());
+        assert_eq!(st, 400);
+
+        // Non-finite output -> 500
+        backend.emit_nan.store(true, Ordering::Release);
+        let req = format!(
+            "POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (st, body) = send_raw_http(addr, req.as_bytes());
+        assert_eq!(st, 500);
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("non-finite"))
+        );
 
         shutdown.store(true, Ordering::Release);
         handle

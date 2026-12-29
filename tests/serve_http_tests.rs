@@ -391,3 +391,192 @@ fn test_castforge_serve_rejects_tampered_so_and_supports_explicit_metadata() {
         "expected integrity mismatch diagnostic, got: {stderr}"
     );
 }
+
+#[test]
+fn test_castforge_serve_multi_output_and_typed_models() {
+    let dir = fresh_temp_dir("multi_typed");
+    let _cleanup = DirCleanup(dir.clone());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // 1. Multi-output i32 model
+    let i32_mlir = dir.join("multi_i32.mlir");
+    let i32_so = dir.join("libmulti_i32.so");
+    fs::write(
+        &i32_mlir,
+        r#"
+module {
+  func.func @i32_add_sub(%a: tensor<4xi32>, %b: tensor<4xi32>) -> (tensor<4xi32>, tensor<4xi32>) {
+    %s = stablehlo.add %a, %b : tensor<4xi32>
+    %d = stablehlo.subtract %a, %b : tensor<4xi32>
+    func.return %s, %d : tensor<4xi32>, tensor<4xi32>
+  }
+}
+"#,
+    )
+    .expect("write multi_i32 mlir");
+    let cg = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&i32_so)
+        .arg(&i32_mlir)
+        .output()
+        .expect("codegen multi_i32");
+    assert!(
+        cg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cg.stderr)
+    );
+
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            i32_so.to_str().expect("utf8 path"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve multi_i32");
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup = String::new();
+    reader.read_line(&mut startup).expect("read startup line");
+    let addr = parse_bound_addr(&startup);
+    let guard = ChildGuard(Some(child));
+
+    let (st, meta) = send_http(
+        addr,
+        b"GET /v2/models/i32_add_sub HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(meta["inputs"][0]["datatype"], "INT32");
+    assert_eq!(meta["inputs"][1]["datatype"], "INT32");
+    assert_eq!(meta["outputs"].as_array().map(Vec::len), Some(2));
+    assert_eq!(meta["outputs"][0]["datatype"], "INT32");
+    assert_eq!(meta["outputs"][1]["datatype"], "INT32");
+
+    let in0 = meta["inputs"][0]["name"].as_str().expect("in0").to_string();
+    let in1 = meta["inputs"][1]["name"].as_str().expect("in1").to_string();
+    let out1 = meta["outputs"][1]["name"]
+        .as_str()
+        .expect("out1")
+        .to_string();
+
+    let payload = serde_json::to_string(&json!({
+        "id": "i32-all",
+        "inputs": [
+            {"name": in0, "shape": [4], "datatype": "INT32", "data": [10, 20, 30, 40]},
+            {"name": in1, "shape": [4], "datatype": "INT32", "data": [1, 2, 3, 4]}
+        ]
+    }))
+    .expect("serialize i32 infer");
+    let (st, resp) = post_infer(addr, "i32_add_sub", &payload);
+    assert_eq!(st, 200, "unexpected i32 infer response: {resp}");
+    assert_eq!(resp["outputs"].as_array().map(Vec::len), Some(2));
+    assert_eq!(resp["outputs"][0]["datatype"], "INT32");
+    assert_eq!(resp["outputs"][0]["data"], json!([11, 22, 33, 44]));
+    assert_eq!(resp["outputs"][1]["datatype"], "INT32");
+    assert_eq!(resp["outputs"][1]["data"], json!([9, 18, 27, 36]));
+
+    // Request only the second output
+    let filtered = serde_json::to_string(&json!({
+        "inputs": [
+            {"name": in0, "shape": [4], "datatype": "INT32", "data": [10, 20, 30, 40]},
+            {"name": in1, "shape": [4], "datatype": "INT32", "data": [1, 2, 3, 4]}
+        ],
+        "outputs": [{"name": out1}]
+    }))
+    .expect("serialize filtered");
+    let (st, resp) = post_infer(addr, "i32_add_sub", &filtered);
+    assert_eq!(st, 200);
+    assert_eq!(resp["outputs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(resp["outputs"][0]["name"], out1);
+    assert_eq!(resp["outputs"][0]["data"], json!([9, 18, 27, 36]));
+
+    drop(guard);
+
+    // 2. f64 model
+    let f64_mlir = dir.join("add_f64.mlir");
+    let f64_so = dir.join("libadd_f64.so");
+    fs::write(
+        &f64_mlir,
+        r#"
+module {
+  func.func @add_f64(%a: tensor<2xf64>, %b: tensor<2xf64>) -> tensor<2xf64> {
+    %c = stablehlo.add %a, %b : tensor<2xf64>
+    func.return %c : tensor<2xf64>
+  }
+}
+"#,
+    )
+    .expect("write f64 mlir");
+    let cg_f64 = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&f64_so)
+        .arg(&f64_mlir)
+        .output()
+        .expect("codegen f64");
+    assert!(
+        cg_f64.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cg_f64.stderr)
+    );
+
+    let mut child_f64 = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            f64_so.to_str().expect("utf8 path"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve f64");
+    let stdout_f64 = child_f64.stdout.take().expect("capture stdout");
+    let mut reader_f64 = BufReader::new(stdout_f64);
+    let mut startup_f64 = String::new();
+    reader_f64
+        .read_line(&mut startup_f64)
+        .expect("read startup line");
+    let addr_f64 = parse_bound_addr(&startup_f64);
+    let _guard_f64 = ChildGuard(Some(child_f64));
+
+    let (st, meta_f64) = send_http(
+        addr_f64,
+        b"GET /v2/models/add_f64 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(meta_f64["inputs"][0]["datatype"], "FP64");
+    assert_eq!(meta_f64["outputs"][0]["datatype"], "FP64");
+
+    let f64_in0 = meta_f64["inputs"][0]["name"]
+        .as_str()
+        .expect("f64 in0")
+        .to_string();
+    let f64_in1 = meta_f64["inputs"][1]["name"]
+        .as_str()
+        .expect("f64 in1")
+        .to_string();
+    let f64_payload = serde_json::to_string(&json!({
+        "inputs": [
+            {"name": f64_in0, "shape": [2], "datatype": "FP64", "data": [1.25, -2.5]},
+            {"name": f64_in1, "shape": [2], "datatype": "FP64", "data": [0.5, 3.5]}
+        ]
+    }))
+    .expect("serialize f64 infer");
+    let (st, resp_f64) = post_infer(addr_f64, "add_f64", &f64_payload);
+    assert_eq!(st, 200, "unexpected f64 infer response: {resp_f64}");
+    assert_eq!(resp_f64["outputs"][0]["datatype"], "FP64");
+    assert_eq!(resp_f64["outputs"][0]["data"], json!([1.75, 1.0]));
+}

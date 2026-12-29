@@ -157,11 +157,21 @@ impl CastForgeDType {
 
     /// Returns `true` if this dtype is supported for binary FFI conversion in
     /// [`CastForgeSession`].
-    pub(crate) fn is_supported_in_session(self) -> bool {
+    pub fn is_supported_in_session(self) -> bool {
         !matches!(
             self,
             Self::I4 | Self::U4 | Self::F8E4M3FN | Self::F8E5M2 | Self::QuantUniform
         )
+    }
+
+    /// Encodes a slice of `f32` values into contiguous little-endian bytes for this dtype.
+    pub fn encode_f32_slice(self, values: &[f32]) -> Result<Vec<u8>, String> {
+        f32_slice_to_bytes(values, self)
+    }
+
+    /// Decodes contiguous little-endian bytes for this dtype into `f32` values.
+    pub fn decode_to_f32_vec(self, bytes: &[u8]) -> Result<Vec<f32>, String> {
+        bytes_to_f32_vec(bytes, self)
     }
 
     /// Returns the required C99 scalar alignment in bytes for native compiled kernels.
@@ -212,6 +222,41 @@ impl ExecutionMode {
             Self::Compiled => "compiled",
             Self::Wgpu => "wgpu",
         }
+    }
+}
+
+/// Public descriptor for a session input or output tensor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTensorInfo {
+    /// Tensor name matching the compiled function signature.
+    pub name: String,
+    /// Static tensor dimensions (`-1` for dynamic dimensions in interpreter mode).
+    pub shape: Vec<i64>,
+    /// Element datatype tag.
+    pub dtype: CastForgeDType,
+    /// Total static element count.
+    pub num_elements: usize,
+    /// Total static byte length.
+    pub byte_len: usize,
+}
+
+/// Owned typed tensor buffer returned by [`CastForgeSession::run_typed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTensorData {
+    /// Tensor name matching the session metadata.
+    pub name: String,
+    /// Static tensor shape.
+    pub shape: Vec<i64>,
+    /// Element datatype tag.
+    pub dtype: CastForgeDType,
+    /// Contiguous little-endian element bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl SessionTensorData {
+    /// Decodes the raw little-endian bytes into `f32` values.
+    pub fn to_f32_vec(&self) -> Result<Vec<f32>, String> {
+        bytes_to_f32_vec(&self.bytes, self.dtype)
     }
 }
 
@@ -490,9 +535,9 @@ impl CastForgeSession {
             if e.kind() == std::io::ErrorKind::NotFound {
                 format!(
                     "Failed to read artifact metadata sidecar `{}`: {e}. \
-                     Note: `castforge codegen -t lib` omits or fails sidecar generation for \
-                     non-`f32`, dynamic-shape, multi-output, or >8-input functions (or when \
-                     `--no-sidecar` was passed).",
+                     Note: `castforge codegen -t lib` omits sidecar generation when \
+                     `--no-sidecar` is passed, or for dynamic-shape, zero-output, or \
+                     unsupported-dtype functions.",
                     sidecar.display()
                 )
             } else {
@@ -587,19 +632,51 @@ impl CastForgeSession {
             .collect()
     }
 
+    /// Returns typed tensor descriptors for each session input tensor.
+    pub fn input_specs(&self) -> Result<Vec<SessionTensorInfo>, String> {
+        self.inputs
+            .iter()
+            .map(|s| {
+                Ok(SessionTensorInfo {
+                    name: s.name.clone(),
+                    shape: s.shape.clone(),
+                    dtype: CastForgeDType::from_raw(s.dtype_code)?,
+                    num_elements: s.num_elements,
+                    byte_len: s.byte_len,
+                })
+            })
+            .collect()
+    }
+
+    /// Returns typed tensor descriptors for each session output tensor.
+    pub fn output_specs(&self) -> Result<Vec<SessionTensorInfo>, String> {
+        self.outputs
+            .iter()
+            .map(|s| {
+                Ok(SessionTensorInfo {
+                    name: s.name.clone(),
+                    shape: s.shape.clone(),
+                    dtype: CastForgeDType::from_raw(s.dtype_code)?,
+                    num_elements: s.num_elements,
+                    byte_len: s.byte_len,
+                })
+            })
+            .collect()
+    }
+
     /// Validates that all session inputs and outputs are `f32` and the session has exactly one
-    /// output tensor (required by `castforge serve`).
+    /// output tensor (required by [`Self::run_f32`]).
     pub fn validate_f32_single_output(&self) -> Result<(), String> {
         if self.outputs.len() != 1 {
             return Err(format!(
-                "castforge serve currently supports single-output models, got {} outputs",
+                "run_f32 requires a single-output session, got {} outputs",
                 self.outputs.len()
             ));
         }
         for spec in &self.inputs {
             if spec.dtype_code != CastForgeDType::F32 as i32 {
                 return Err(format!(
-                    "castforge serve currently supports only f32 inputs; input `{}` has dtype `{}`",
+                    "run_f32 supports only f32 inputs; input `{}` has dtype `{}`",
                     spec.name, spec.dtype
                 ));
             }
@@ -607,13 +684,113 @@ impl CastForgeSession {
         for spec in &self.outputs {
             if spec.dtype_code != CastForgeDType::F32 as i32 {
                 return Err(format!(
-                    "castforge serve currently supports only f32 outputs; output `{}` has \
-                     dtype `{}`",
+                    "run_f32 supports only f32 outputs; output `{}` has dtype `{}`",
                     spec.name, spec.dtype
                 ));
             }
         }
         Ok(())
+    }
+
+    /// Invokes the loaded compiled native library on pre-validated little-endian byte slices,
+    /// returning owned [`SessionTensorData`] buffers for every output tensor.
+    fn invoke_compiled(
+        &self,
+        validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+    ) -> Result<Vec<SessionTensorData>, String> {
+        let lib = self
+            .compiled_lib
+            .as_ref()
+            .ok_or_else(|| "Compiled native library is not loaded".to_string())?;
+        if self.outputs.is_empty() {
+            return Err("Compiled session has no output specification".to_string());
+        }
+        let prepared_inputs = prepare_compiled_inputs(validated_inputs)?;
+        let dummy_ins = vec![0u64; prepared_inputs.len()];
+        let input_ptrs: Vec<*const c_void> = prepared_inputs
+            .iter()
+            .enumerate()
+            .map(|(idx, input)| input.as_kernel_ptr(&dummy_ins[idx]))
+            .collect();
+
+        let mut out_dtypes = Vec::with_capacity(self.outputs.len());
+        let mut prepared_outputs = Vec::with_capacity(self.outputs.len());
+        for out_spec in &self.outputs {
+            let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
+            if !out_dtype.is_supported_in_session() {
+                return Err(format!(
+                    "Unsupported dtype `{}` for compiled session output `{}`",
+                    out_spec.dtype, out_spec.name
+                ));
+            }
+            out_dtypes.push(out_dtype);
+            prepared_outputs.push(prepare_compiled_output(out_spec.byte_len, out_dtype));
+        }
+        let mut dummy_outs = vec![0u64; prepared_outputs.len()];
+        let output_ptrs: Vec<*mut c_void> = prepared_outputs
+            .iter_mut()
+            .zip(dummy_outs.iter_mut())
+            .map(|(out, dummy)| out.as_kernel_ptr(dummy))
+            .collect();
+
+        // SAFETY: `input_ptrs` and `output_ptrs` point to aligned, non-overlapping buffers whose
+        // byte lengths match the compiled kernel signature validated against `self.inputs` and
+        // `self.outputs`.
+        unsafe {
+            lib.invoke(&input_ptrs, &output_ptrs);
+        }
+
+        Ok(prepared_outputs
+            .into_iter()
+            .zip(self.outputs.iter().zip(out_dtypes))
+            .map(|(out, (out_spec, out_dtype))| SessionTensorData {
+                name: out_spec.name.clone(),
+                shape: out_spec.shape.clone(),
+                dtype: out_dtype,
+                bytes: out.into_bytes(out_dtype),
+            })
+            .collect())
+    }
+
+    /// Executes a compiled session on little-endian raw byte buffers ordered to match
+    /// [`Self::input_specs`], returning all output tensors with their shapes, dtypes, and bytes.
+    pub fn run_typed<B: AsRef<[u8]>>(
+        &self,
+        inputs: &[B],
+    ) -> Result<Vec<SessionTensorData>, String> {
+        if inputs.len() != self.inputs.len() {
+            return Err(format!(
+                "Expected {} input tensor(s) for `@{}` but got {}",
+                self.inputs.len(),
+                self.function_name,
+                inputs.len()
+            ));
+        }
+        let mut validated_inputs = Vec::with_capacity(self.inputs.len());
+        for (idx, (buf, spec)) in inputs.iter().zip(self.inputs.iter()).enumerate() {
+            let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+            if !dtype.is_supported_in_session() {
+                return Err(format!(
+                    "Unsupported dtype `{}` for compiled session input #{idx} (`{}`)",
+                    spec.dtype, spec.name
+                ));
+            }
+            let bytes = buf.as_ref();
+            if bytes.len() != spec.byte_len {
+                return Err(format!(
+                    "Input tensor #{idx} (`{}`) byte length mismatch: expected {} byte(s) \
+                     for {} `{}` element(s), got {}",
+                    spec.name,
+                    spec.byte_len,
+                    spec.num_elements,
+                    spec.dtype,
+                    bytes.len()
+                ));
+            }
+            validated_inputs.push((bytes, spec.shape.as_slice(), dtype));
+        }
+
+        self.invoke_compiled(&validated_inputs)
     }
 
     /// Executes a compiled session directly on `f32` input slices, returning the `f32` output
@@ -688,6 +865,7 @@ pub fn build_artifact_metadata(
         .unwrap_or_else(current_host_triple);
     Ok(ArtifactMetadata {
         abi_version: super::CASTFORGE_ABI_VERSION,
+        session_abi_version: crate::codegen::ARTIFACT_SESSION_ABI_VERSION,
         host_triple,
         symbol: sanitize_ident(&function_name),
         lib_sha256: String::new(),
@@ -1516,49 +1694,11 @@ unsafe fn session_run_inner(
                 })
                 .collect()
         }
-        ExecutionMode::Compiled => {
-            let lib = sess
-                .compiled_lib
-                .as_ref()
-                .ok_or_else(|| "Compiled native library is not loaded".to_string())?;
-            if sess.outputs.is_empty() {
-                return Err("Compiled session has no output specification".to_string());
-            }
-            let prepared_inputs = prepare_compiled_inputs(&validated_inputs)?;
-            let dummy_ins = vec![0u64; prepared_inputs.len()];
-            let input_ptrs: Vec<*const c_void> = prepared_inputs
-                .iter()
-                .enumerate()
-                .map(|(idx, input)| input.as_kernel_ptr(&dummy_ins[idx]))
-                .collect();
-
-            let mut out_dtypes = Vec::with_capacity(sess.outputs.len());
-            let mut prepared_outputs = Vec::with_capacity(sess.outputs.len());
-            for out_spec in &sess.outputs {
-                let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
-                out_dtypes.push(out_dtype);
-                prepared_outputs.push(prepare_compiled_output(out_spec.byte_len, out_dtype));
-            }
-            let mut dummy_outs = vec![0u64; prepared_outputs.len()];
-            let output_ptrs: Vec<*mut c_void> = prepared_outputs
-                .iter_mut()
-                .zip(dummy_outs.iter_mut())
-                .map(|(out, dummy)| out.as_kernel_ptr(dummy))
-                .collect();
-
-            unsafe {
-                lib.invoke(&input_ptrs, &output_ptrs);
-            }
-
-            prepared_outputs
-                .into_iter()
-                .zip(sess.outputs.iter().zip(out_dtypes))
-                .map(|(out, (out_spec, out_dtype))| {
-                    let out_bytes = out.into_bytes(out_dtype);
-                    build_owned_tensor(out_bytes, &out_spec.shape, out_dtype)
-                })
-                .collect()
-        }
+        ExecutionMode::Compiled => sess
+            .invoke_compiled(&validated_inputs)?
+            .into_iter()
+            .map(|out| build_owned_tensor(out.bytes, &out.shape, out.dtype))
+            .collect(),
         ExecutionMode::Wgpu => {
             let executor = sess
                 .wgpu_executor
@@ -4571,6 +4711,32 @@ mod tests {
         let res = unsafe { &*sess }.run_f32(&[vec![1.0; 4], vec![2.0; 4]]);
         let msg = res.expect_err("run_f32 must reject multi-output compiled session");
         assert!(msg.contains("single-output"), "unexpected msg: {msg}");
+        assert!(
+            !msg.contains("castforge serve"),
+            "run_f32 error must not mention castforge serve: {msg}"
+        );
+        // run_typed executes multi-output compiled session safely
+        let a_bytes: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let b_bytes: Vec<u8> = [10.0_f32, 20.0, 30.0, 40.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let typed_outs = unsafe { &*sess }
+            .run_typed(&[a_bytes, b_bytes])
+            .expect("run_typed multi-output");
+        assert_eq!(typed_outs.len(), 2);
+        assert_eq!(typed_outs[0].dtype, CastForgeDType::F32);
+        assert_eq!(
+            typed_outs[0].to_f32_vec().expect("out0"),
+            vec![11.0, 22.0, 33.0, 44.0]
+        );
+        assert_eq!(
+            typed_outs[1].to_f32_vec().expect("out1"),
+            vec![-9.0, -18.0, -27.0, -36.0]
+        );
         unsafe { castforge_session_destroy(sess) };
 
         let i32_mlir = CString::new(
@@ -4598,6 +4764,31 @@ mod tests {
         let res_i32 = unsafe { &*sess_i32 }.run_f32(&[vec![1.0; 4], vec![2.0; 4]]);
         let msg_i32 = res_i32.expect_err("run_f32 must reject non-f32 compiled session");
         assert!(msg_i32.contains("only f32"), "unexpected msg: {msg_i32}");
+        assert!(
+            !msg_i32.contains("castforge serve"),
+            "run_f32 error must not mention castforge serve: {msg_i32}"
+        );
+        let i32_a: Vec<u8> = [1_i32, -2, 30, 400]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let i32_b: Vec<u8> = [10_i32, 20, -5, 600]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let i32_outs = unsafe { &*sess_i32 }
+            .run_typed(&[i32_a, i32_b])
+            .expect("run_typed i32");
+        assert_eq!(i32_outs.len(), 1);
+        assert_eq!(i32_outs[0].dtype, CastForgeDType::I32);
+        let got_i32: Vec<i32> = i32_outs[0]
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
+            .collect();
+        assert_eq!(got_i32, vec![11, 18, 25, 1000]);
         unsafe { castforge_session_destroy(sess_i32) };
     }
 
