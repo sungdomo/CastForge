@@ -468,14 +468,14 @@ fn attr_str(node: &OnnxNodeProto, name: &str) -> Option<String> {
         .map(|b| String::from_utf8_lossy(b).into_owned())
 }
 
-fn attr_tensor<'a>(node: &'a OnnxNodeProto, name: &str) -> Option<&'a OnnxTensorProto> {
+fn attr_tensor<'a, 'b>(node: &'a OnnxNodeProto<'b>, name: &str) -> Option<&'a OnnxTensorProto<'b>> {
     node.attribute
         .iter()
         .find(|a| a.name == name)
         .and_then(|a| a.t.as_ref())
 }
 
-fn attr_graph<'a>(node: &'a OnnxNodeProto, name: &str) -> Option<&'a OnnxGraphProto> {
+fn attr_graph<'a, 'b>(node: &'a OnnxNodeProto<'b>, name: &str) -> Option<&'a OnnxGraphProto<'b>> {
     node.attribute
         .iter()
         .find(|a| a.name == name)
@@ -649,7 +649,7 @@ fn lower_node(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     }
 }
 
-fn first_output(node: &OnnxNodeProto, idx: usize) -> Result<&str> {
+fn first_output<'a>(node: &'a OnnxNodeProto<'_>, idx: usize) -> Result<&'a str> {
     node.output
         .first()
         .map(String::as_str)
@@ -665,7 +665,7 @@ fn input_at<'a>(node: &'a OnnxNodeProto, pos: usize, label: &str) -> Result<&'a 
         .ok_or_else(|| anyhow!("ONNX {} missing input `{label}`", node.op_type))
 }
 
-fn optional_input(node: &OnnxNodeProto, pos: usize) -> Option<&str> {
+fn optional_input<'a>(node: &'a OnnxNodeProto<'_>, pos: usize) -> Option<&'a str> {
     node.input
         .get(pos)
         .map(String::as_str)

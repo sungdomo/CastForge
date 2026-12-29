@@ -2,8 +2,9 @@
 
 use super::onnx_proto::{
     OnnxAttributeProto, OnnxDim, OnnxGraphProto, OnnxModelProto, OnnxNodeProto, OnnxOpsetIdProto,
-    OnnxTensorProto, OnnxValueInfoProto, dtype_byte_width, encode_model_proto, ir_dtype_to_onnx,
-    pack_4bit_nibbles, validate_static_dims,
+    OnnxRawData, OnnxTensorProto, OnnxValueInfoProto, dtype_byte_width,
+    encode_model_proto_to_writer, encoded_model_proto_len, ir_dtype_to_onnx, pack_4bit_nibbles,
+    validate_static_dims,
 };
 use super::{fmt_shape, sanitize_name};
 use crate::{
@@ -1148,15 +1149,18 @@ pub fn export_onnx_bytes(module: &Module) -> Result<Vec<u8>> {
         );
     }
     let model = build_onnx_proto_model(module, None)?;
-    let bytes = encode_model_proto(&model);
-    if bytes.len() > MAX_ONNX_PROTOBUF_BYTES {
+    let total_len = encoded_model_proto_len(&model);
+    if total_len > MAX_ONNX_PROTOBUF_BYTES {
         bail!(
-            "Serialized ONNX protobuf ({} bytes) exceeds the 2 GiB protobuf message limit \
-             ({MAX_ONNX_PROTOBUF_BYTES} bytes); use `export_onnx_binary_file_with_options` \
-             with external data",
-            bytes.len()
+            "Serialized ONNX protobuf ({total_len} bytes) exceeds the 2 GiB protobuf message \
+             limit ({MAX_ONNX_PROTOBUF_BYTES} bytes); use `export_onnx_binary_file_with_options` \
+             with external data"
         );
     }
+    let mut bytes = Vec::with_capacity(total_len);
+    encode_model_proto_to_writer(&model, &mut bytes)
+        .context("Failed to encode binary ONNX protobuf")?;
+    debug_assert_eq!(bytes.len(), total_len);
     Ok(bytes)
 }
 
@@ -1200,13 +1204,12 @@ pub fn export_onnx_binary_file_with_options(
     };
 
     let model = build_onnx_proto_model(module, sidecar.as_mut())?;
-    let bytes = encode_model_proto(&model);
-    if bytes.len() > MAX_ONNX_PROTOBUF_BYTES {
+    let total_len = encoded_model_proto_len(&model);
+    if total_len > MAX_ONNX_PROTOBUF_BYTES {
         bail!(
-            "Serialized ONNX protobuf ({} bytes) exceeds the 2 GiB protobuf message limit \
-             ({MAX_ONNX_PROTOBUF_BYTES} bytes); lower `--external-data-threshold` or enable \
-             external-data export",
-            bytes.len()
+            "Serialized ONNX protobuf ({total_len} bytes) exceeds the 2 GiB protobuf message \
+             limit ({MAX_ONNX_PROTOBUF_BYTES} bytes); lower `--external-data-threshold` or enable \
+             external-data export"
         );
     }
 
@@ -1217,10 +1220,17 @@ pub fn export_onnx_binary_file_with_options(
         None => None,
     };
 
-    let (mut onnx_tmp, mut onnx_file) = create_sibling_temp_file(onnx_path)?;
-    onnx_file
-        .write_all(&bytes)
+    let (mut onnx_tmp, onnx_file) = create_sibling_temp_file(onnx_path)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, onnx_file);
+    encode_model_proto_to_writer(&model, &mut writer)
         .with_context(|| format!("Failed to write binary ONNX {}", onnx_path.display()))?;
+    writer
+        .flush()
+        .with_context(|| format!("Failed to flush binary ONNX {}", onnx_path.display()))?;
+    let onnx_file = writer
+        .into_inner()
+        .map_err(|e| e.into_error())
+        .with_context(|| format!("Failed to finalize binary ONNX {}", onnx_path.display()))?;
     onnx_file
         .sync_all()
         .with_context(|| format!("Failed to sync binary ONNX {}", onnx_path.display()))?;
@@ -1242,7 +1252,7 @@ pub fn export_onnx_binary_file_with_options(
     Ok(())
 }
 
-fn onnx_attr_i64(name: &str, val: i64) -> OnnxAttributeProto {
+fn onnx_attr_i64(name: &str, val: i64) -> OnnxAttributeProto<'static> {
     OnnxAttributeProto {
         name: name.to_string(),
         attr_type: 2, // INT
@@ -1251,7 +1261,7 @@ fn onnx_attr_i64(name: &str, val: i64) -> OnnxAttributeProto {
     }
 }
 
-fn onnx_attr_ints(name: &str, vals: Vec<i64>) -> OnnxAttributeProto {
+fn onnx_attr_ints(name: &str, vals: Vec<i64>) -> OnnxAttributeProto<'static> {
     OnnxAttributeProto {
         name: name.to_string(),
         attr_type: 7, // INTS
@@ -1282,7 +1292,7 @@ fn tensor_type_to_value_info(name: String, ty: &TensorType) -> Result<OnnxValueI
     })
 }
 
-fn make_i64_initializer(name: String, vals: &[i64]) -> OnnxTensorProto {
+fn make_i64_initializer(name: String, vals: &[i64]) -> OnnxTensorProto<'static> {
     let mut raw = Vec::with_capacity(vals.len() * 8);
     for &v in vals {
         raw.extend_from_slice(&v.to_le_bytes());
@@ -1291,8 +1301,17 @@ fn make_i64_initializer(name: String, vals: &[i64]) -> OnnxTensorProto {
         name,
         dims: vec![vals.len() as i64],
         data_type: 7, // INT64
-        raw_data: raw,
+        raw_data: OnnxRawData::Owned(raw),
         ..Default::default()
+    }
+}
+
+fn validate_f32_backing_dtype(dtype: &DType, name: &str) -> Result<()> {
+    match dtype {
+        DType::F32 | DType::F64 | DType::F16 | DType::BF16 => Ok(()),
+        other => {
+            bail!("Cannot encode F32 backing as dtype `{other}` for ONNX initializer `{name}`")
+        }
     }
 }
 
@@ -1545,13 +1564,13 @@ fn encode_dense_literal_bytes(
     }
 }
 
-fn encode_constant_initializer(
-    module: &Module,
+fn encode_constant_initializer<'a>(
+    module: &'a Module,
     name: String,
     ty: &TensorType,
     value_attr: Option<&Attribute>,
     sidecar: Option<&mut SidecarWriter>,
-) -> Result<OnnxTensorProto> {
+) -> Result<OnnxTensorProto<'a>> {
     let data_type = ir_dtype_to_onnx(&ty.dtype)?;
     let mut dims = Vec::with_capacity(ty.shape.len());
     for d in &ty.shape {
@@ -1756,9 +1775,9 @@ fn encode_constant_initializer(
                         );
                     }
                     if is_4bit {
-                        pack_4bit_nibbles(bytes)
+                        OnnxRawData::Owned(pack_4bit_nibbles(bytes))
                     } else {
-                        bytes.clone()
+                        OnnxRawData::BorrowedBytes(bytes.as_slice())
                     }
                 }
                 TensorBacking::F32Data(vals) => {
@@ -1769,11 +1788,19 @@ fn encode_constant_initializer(
                             vals.len()
                         );
                     }
-                    encode_f32_slice_as_dtype(vals, &ty.dtype, &name)?
+                    validate_f32_backing_dtype(&ty.dtype, &name)?;
+                    OnnxRawData::BorrowedF32 {
+                        vals: vals.as_slice(),
+                        dtype: ty.dtype.clone(),
+                    }
                 }
                 TensorBacking::SplatF32(v) => {
-                    let vals = vec![*v; num_elems];
-                    encode_f32_slice_as_dtype(&vals, &ty.dtype, &name)?
+                    validate_f32_backing_dtype(&ty.dtype, &name)?;
+                    OnnxRawData::SplatF32 {
+                        val: *v,
+                        num_elems,
+                        dtype: ty.dtype.clone(),
+                    }
                 }
                 TensorBacking::ExternalFile {
                     path,
@@ -1792,9 +1819,9 @@ fn encode_constant_initializer(
                         );
                     }
                     if is_4bit {
-                        pack_4bit_nibbles(&slice)
+                        OnnxRawData::Owned(pack_4bit_nibbles(&slice))
                     } else {
-                        slice
+                        OnnxRawData::Owned(slice)
                     }
                 }
                 TensorBacking::QuantizedI8 {
@@ -1809,7 +1836,7 @@ fn encode_constant_initializer(
                                 data.len()
                             );
                         }
-                        data.iter().map(|&q| q as u8).collect()
+                        OnnxRawData::Owned(data.iter().map(|&q| q as u8).collect())
                     }
                     DType::F32 => {
                         if data.len() != num_elems {
@@ -1823,7 +1850,7 @@ fn encode_constant_initializer(
                             .iter()
                             .map(|&q| (i64::from(q) - *zero_point) as f32 * *scale)
                             .collect();
-                        encode_f32_slice_as_dtype(&vals, &DType::F32, &name)?
+                        OnnxRawData::Owned(encode_f32_slice_as_dtype(&vals, &DType::F32, &name)?)
                     }
                     _ => bail!(
                         "Cannot export QuantizedI8 tensor `{key}` as dtype `{}`",
@@ -1841,7 +1868,7 @@ fn encode_constant_initializer(
                             vals.len()
                         );
                     }
-                    encode_f32_slice_as_dtype(&vals, &ty.dtype, &name)?
+                    OnnxRawData::Owned(encode_f32_slice_as_dtype(&vals, &ty.dtype, &name)?)
                 }
                 TensorBacking::Symbolic => {
                     bail!("Cannot export symbolic tensor `{key}` to binary ONNX")
@@ -1851,9 +1878,9 @@ fn encode_constant_initializer(
         Attribute::DenseElements { raw_literal, .. } => {
             let raw = encode_dense_literal_bytes(raw_literal, &ty.dtype, num_elems, &name)?;
             if is_4bit {
-                pack_4bit_nibbles(&raw)
+                OnnxRawData::Owned(pack_4bit_nibbles(&raw))
             } else {
-                raw
+                OnnxRawData::Owned(raw)
             }
         }
         other => {
@@ -1873,7 +1900,7 @@ fn encode_constant_initializer(
 fn lower_conv_attrs_for_onnx(
     op: &crate::Operation,
     out_name: &str,
-) -> Result<Vec<OnnxAttributeProto>> {
+) -> Result<Vec<OnnxAttributeProto<'static>>> {
     if let Some(lhs_dil) = op
         .attributes
         .get("lhs_dilation")
@@ -2287,10 +2314,10 @@ where
     Ok(())
 }
 
-fn build_onnx_proto_model(
-    module: &Module,
+fn build_onnx_proto_model<'a>(
+    module: &'a Module,
     mut sidecar: Option<&mut SidecarWriter>,
-) -> Result<OnnxModelProto> {
+) -> Result<OnnxModelProto<'a>> {
     use crate::ValueId;
 
     let funcs = module.functions();
@@ -3208,6 +3235,8 @@ mod tests {
             .expect("expected initializer");
         assert_eq!(init.data_type, 7, "expected INT64 initializer");
         init.raw_data
+            .as_bytes()
+            .expect("expected owned raw_data")
             .as_chunks::<8>()
             .0
             .iter()
@@ -3435,5 +3464,88 @@ module @gather_multi {
         let module = import_onnx_json(&ok_payload.to_string())
             .expect("tensor at MAX_TENSOR_RANK must be accepted");
         assert_eq!(module.name.as_deref(), Some("max_rank_ok"));
+    }
+
+    #[test]
+    fn test_export_onnx_bytes_and_file_streaming_match_for_borrowed_backings() {
+        let mlir = r#"
+module @borrowed_backings {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %w_f32 = stablehlo.constant dense_resource<w_f32> : tensor<4xf32>
+    %w_mem = stablehlo.constant dense_resource<w_mem> : tensor<4xf32>
+    %w_splat = stablehlo.constant dense_resource<w_splat> : tensor<4xf32>
+    %a = stablehlo.add %x, %w_f32 : tensor<4xf32>
+    %b = stablehlo.add %a, %w_mem : tensor<4xf32>
+    %c = stablehlo.add %b, %w_splat : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+        let mut module = parse_mlir(mlir).expect("parse borrowed_backings");
+        let ty = TensorType::new(vec![Dim::Static(4)], DType::F32);
+        let f32_vals = vec![1.25_f32, -2.5, 3.0, 4.75];
+        let mem_vals = vec![10.0_f32, 20.0, 30.0, 40.0];
+        let mem_bytes: Vec<u8> = mem_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        module
+            .tensor_store
+            .insert(TensorEntry::from_f32("w_f32", ty.clone(), f32_vals.clone()));
+        module.tensor_store.insert(TensorEntry {
+            name: "w_mem".to_string(),
+            ty: ty.clone(),
+            backing: TensorBacking::InMemory(mem_bytes),
+        });
+        module
+            .tensor_store
+            .insert(TensorEntry::from_splat_f32("w_splat", ty, 0.5));
+
+        let mem_export = export_onnx_bytes(&module).expect("export_onnx_bytes");
+
+        let dir =
+            std::env::temp_dir().join(format!("castforge_onnx_stream_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let file_path = dir.join("borrowed.onnx");
+        let opts = OnnxExportOptions {
+            external_data_mode: OnnxExternalDataMode::Never,
+            ..Default::default()
+        };
+        export_onnx_binary_file_with_options(&module, &file_path, &opts)
+            .expect("export_onnx_binary_file_with_options");
+        let file_export = fs::read(&file_path).expect("read exported onnx file");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            file_export, mem_export,
+            "streaming file export must be byte-identical to export_onnx_bytes"
+        );
+
+        let reimported = import_onnx_bytes(&mem_export).expect("round-trip import_onnx_bytes");
+        assert_eq!(
+            reimported
+                .tensor_store
+                .get("w_f32")
+                .expect("w_f32 present")
+                .to_f32_vec()
+                .expect("w_f32 to_f32_vec"),
+            f32_vals
+        );
+        assert_eq!(
+            reimported
+                .tensor_store
+                .get("w_mem")
+                .expect("w_mem present")
+                .to_f32_vec()
+                .expect("w_mem to_f32_vec"),
+            mem_vals
+        );
+        assert_eq!(
+            reimported
+                .tensor_store
+                .get("w_splat")
+                .expect("w_splat present")
+                .to_f32_vec()
+                .expect("w_splat to_f32_vec"),
+            vec![0.5, 0.5, 0.5, 0.5]
+        );
     }
 }
