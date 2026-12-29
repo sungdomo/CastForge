@@ -6877,18 +6877,25 @@ mod tests {
             let enc_empty = encode_ggml_blocks(&[], ty).expect("encode empty");
             assert_eq!(enc_empty.len(), ty.block_byte_size());
 
-            // End-to-end export_gguf_bytes_with_target -> import_gguf_bytes -> to_f32_vec.
+            // End-to-end export_gguf_bytes_with_target -> import_gguf_bytes -> to_f32_vec
+            // using a block-aligned tensor (shape [256]).
+            let aligned_vals = vals[..256].to_vec();
             let mut module = Module::new(Some(format!("kquant_export_{ty:?}")));
-            let ty_spec = TensorType::new(vec![Dim::Static(vals.len() as i64)], DType::F32);
+            let ty_spec = TensorType::new(vec![Dim::Static(aligned_vals.len() as i64)], DType::F32);
             module
                 .tensor_store
-                .insert(TensorEntry::from_f32("w", ty_spec, vals.clone()));
+                .insert(TensorEntry::from_f32("w", ty_spec, aligned_vals.clone()));
             let gguf_bytes =
                 export_gguf_bytes_with_target(&module, ty).expect("export k-quant gguf");
             let reimported = import_gguf_bytes(&gguf_bytes).expect("reimport k-quant gguf");
             let entry = reimported.tensor_store.get("w").expect("w present");
             let rt_vals = entry.to_f32_vec().expect("decode reimported k-quant");
-            assert_close(&rt_vals, &vals, max_tol, &format!("{ty:?} gguf export"));
+            assert_close(
+                &rt_vals,
+                &aligned_vals,
+                max_tol,
+                &format!("{ty:?} gguf export"),
+            );
         }
     }
 
