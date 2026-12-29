@@ -4028,16 +4028,55 @@ fn lower_pad(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()>
     let in0_ty = ctx.type_of(in0)?;
     let rank = in0_ty.shape.len();
 
-    let raw_pads = optional_input(node, 1)
-        .and_then(|p| ctx.const_ints.get(p).cloned())
-        .or_else(|| attr_ints(node, "pads").map(<[i64]>::to_vec))
-        .unwrap_or_else(|| vec![0; rank * 2]);
-    let low: Vec<i64> = (0..rank)
-        .map(|i| raw_pads.get(i).copied().unwrap_or(0))
-        .collect();
-    let high: Vec<i64> = (0..rank)
-        .map(|i| raw_pads.get(rank + i).copied().unwrap_or(0))
-        .collect();
+    let raw_pads = if let Some(pads_in) = optional_input(node, 1) {
+        ctx.const_ints.get(pads_in).cloned().ok_or_else(|| {
+            anyhow!(
+                "ONNX Pad node {idx} requires constant `pads` input `{pads_in}` \
+                 (dynamic pads are not supported)"
+            )
+        })?
+    } else if let Some(attr) = node.attribute.iter().find(|a| a.name == "pads") {
+        attr.ints.clone()
+    } else {
+        bail!("ONNX Pad node {idx} is missing required `pads` input or attribute");
+    };
+
+    let (low, high) = if let Some(axes_in) = optional_input(node, 3) {
+        let raw_axes = ctx.const_ints.get(axes_in).cloned().ok_or_else(|| {
+            anyhow!(
+                "ONNX Pad node {idx} requires constant `axes` input `{axes_in}` \
+                 (dynamic axes are not supported)"
+            )
+        })?;
+        let num_axes = raw_axes.len();
+        if raw_pads.len() != num_axes * 2 {
+            bail!(
+                "ONNX Pad node {idx} `pads` length {} does not match 2 * axes length {num_axes}",
+                raw_pads.len(),
+            );
+        }
+        let mut low = vec![0i64; rank];
+        let mut high = vec![0i64; rank];
+        let mut seen = vec![false; rank];
+        for (i, &raw_ax) in raw_axes.iter().enumerate() {
+            let ax = checked_axis(raw_ax, rank, "Pad", idx)?;
+            if seen[ax] {
+                bail!("ONNX Pad node {idx} has duplicate axis {ax} in `axes`");
+            }
+            seen[ax] = true;
+            low[ax] = raw_pads[i];
+            high[ax] = raw_pads[num_axes + i];
+        }
+        (low, high)
+    } else {
+        if raw_pads.len() != rank * 2 {
+            bail!(
+                "ONNX Pad node {idx} `pads` length {} does not match 2 * input rank {rank}",
+                raw_pads.len(),
+            );
+        }
+        (raw_pads[..rank].to_vec(), raw_pads[rank..].to_vec())
+    };
     let inter = vec![0i64; rank];
 
     if let Some(mode) = attr_str(node, "mode")
@@ -4048,7 +4087,8 @@ fn lower_pad(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()>
     let pv_ssa = if let Some(pv_name) = optional_input(node, 2) {
         ctx.ssa_of(pv_name)?
     } else {
-        ctx.emit_scalar_const(0.0, &in0_ty.dtype, &[])?
+        let fill_val = f64::from(attr_f32(node, "value").unwrap_or(0.0));
+        ctx.emit_scalar_const(fill_val, &in0_ty.dtype, &[])?
     };
     let scalar_ty = TensorType::new(Vec::new(), in0_ty.dtype.clone());
     let mut out_shape = Vec::with_capacity(rank);
@@ -4088,9 +4128,21 @@ fn lower_tile(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     let in0 = input_at(node, 0, "input")?;
     let in0_ssa = ctx.ssa_of(in0)?;
     let in0_ty = ctx.type_of(in0)?;
-    let reps = optional_input(node, 1)
-        .and_then(|r| ctx.const_ints.get(r).cloned())
-        .unwrap_or_else(|| vec![1; in0_ty.shape.len()]);
+    let reps_in = optional_input(node, 1)
+        .ok_or_else(|| anyhow!("ONNX Tile node {idx} is missing required `repeats` input"))?;
+    let reps = ctx.const_ints.get(reps_in).cloned().ok_or_else(|| {
+        anyhow!(
+            "ONNX Tile node {idx} requires constant `repeats` input `{reps_in}` \
+             (dynamic repeats are not supported)"
+        )
+    })?;
+    let rank = in0_ty.shape.len();
+    if reps.len() != rank {
+        bail!(
+            "ONNX Tile node {idx} `repeats` length {} does not match input rank {rank}",
+            reps.len(),
+        );
+    }
 
     let mut cur_ssa = in0_ssa;
     let mut cur_ty = in0_ty;

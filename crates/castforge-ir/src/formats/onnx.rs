@@ -2679,6 +2679,474 @@ where
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_pad_to_onnx<F>(
+    module: &Module,
+    op: &crate::Operation,
+    op_idx: usize,
+    data_in: String,
+    pad_value_in: Option<String>,
+    out_name: String,
+    out_ty: &TensorType,
+    used_names: &mut HashSet<String>,
+    fresh_name: &mut F,
+    initializers: &mut Vec<OnnxTensorProto>,
+    nodes: &mut Vec<OnnxNodeProto>,
+    value_infos: &mut Vec<OnnxValueInfoProto>,
+) -> Result<()>
+where
+    F: FnMut(&str, &mut HashSet<String>) -> String,
+{
+    let data_id = *op
+        .operands
+        .first()
+        .ok_or_else(|| anyhow!("stablehlo.pad `{out_name}` missing data operand"))?;
+    let in_ty = module.values[data_id]
+        .ty
+        .as_tensor()
+        .ok_or_else(|| anyhow!("stablehlo.pad `{out_name}` operand is not a tensor"))?;
+    let rank = in_ty.shape.len();
+
+    let low = op
+        .attributes
+        .get("edge_padding_low")
+        .and_then(|a| a.as_int_slice())
+        .ok_or_else(|| anyhow!("stablehlo.pad `{out_name}` missing `edge_padding_low`"))?;
+    let high = op
+        .attributes
+        .get("edge_padding_high")
+        .and_then(|a| a.as_int_slice())
+        .ok_or_else(|| anyhow!("stablehlo.pad `{out_name}` missing `edge_padding_high`"))?;
+    let interior: Vec<i64> = op
+        .attributes
+        .get("interior_padding")
+        .and_then(|a| a.as_int_slice())
+        .map(<[i64]>::to_vec)
+        .unwrap_or_else(|| vec![0; rank]);
+
+    if low.len() != rank || high.len() != rank || interior.len() != rank {
+        bail!(
+            "stablehlo.pad `{out_name}` padding attribute lengths (low={}, high={}, \
+             interior={}) do not match input rank {rank}",
+            low.len(),
+            high.len(),
+            interior.len(),
+        );
+    }
+
+    let mut active_dilations: Vec<(usize, i64, i64)> = Vec::new();
+    for (ax, &intr) in interior.iter().enumerate() {
+        if intr < 0 {
+            bail!("stablehlo.pad `{out_name}` has negative interior_padding {intr} on axis {ax}");
+        }
+        if intr > 0 {
+            let Dim::Static(n) = in_ty.shape[ax] else {
+                bail!(
+                    "stablehlo.pad `{out_name}` with positive interior_padding on dynamic \
+                     axis {ax} is not supported for binary ONNX export"
+                );
+            };
+            if n > 1 {
+                active_dilations.push((ax, n, intr));
+            }
+        }
+    }
+
+    let has_neg_edge = low.iter().any(|&v| v < 0) || high.iter().any(|&v| v < 0);
+    let has_pos_edge = low.iter().any(|&v| v > 0) || high.iter().any(|&v| v > 0);
+
+    // Fast path: no active interior dilation and no negative edge padding.
+    if active_dilations.is_empty() && !has_neg_edge {
+        let mut pads = Vec::with_capacity(rank * 2);
+        pads.extend_from_slice(low);
+        pads.extend_from_slice(high);
+        let pads_name = fresh_name(&format!("{out_name}_pads"), used_names);
+        initializers.push(make_i64_initializer(pads_name.clone(), &pads));
+        let mut pad_inputs = vec![data_in, pads_name];
+        if let Some(pv) = pad_value_in {
+            pad_inputs.push(pv);
+        }
+        nodes.push(OnnxNodeProto {
+            input: pad_inputs,
+            output: vec![out_name.clone()],
+            name: format!("node_{op_idx}"),
+            op_type: "Pad".to_string(),
+            domain: String::new(),
+            attribute: Vec::new(),
+        });
+        value_infos.push(tensor_type_to_value_info(out_name, out_ty)?);
+        return Ok(());
+    }
+
+    let mut cur_name = data_in;
+    let mut cur_shape = in_ty.shape.clone();
+
+    // Decompose each dilated axis (static extent > 1, interior > 0) into:
+    // Reshape([..., n, 1, ...]) -> Pad(high=intr on new axis) ->
+    // Reshape([..., n*(1+intr), ...]) -> Slice(0..n+(n-1)*intr on axis).
+    for (step_idx, &(ax, n, intr)) in active_dilations.iter().enumerate() {
+        let mut static_dims = Vec::with_capacity(rank);
+        for (d_idx, d) in cur_shape.iter().enumerate() {
+            let Dim::Static(sz) = d else {
+                bail!(
+                    "stablehlo.pad `{out_name}` with positive interior_padding requires \
+                     static shape for ONNX Reshape lowering (axis {d_idx} is dynamic)"
+                );
+            };
+            static_dims.push(*sz);
+        }
+
+        let step_stride = intr
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("stablehlo.pad `{out_name}` interior_padding overflow"))?;
+        let expanded = n.checked_mul(step_stride).ok_or_else(|| {
+            anyhow!("stablehlo.pad `{out_name}` dilated extent overflow on axis {ax}")
+        })?;
+        let dilated = expanded.checked_sub(intr).ok_or_else(|| {
+            anyhow!("stablehlo.pad `{out_name}` dilated extent underflow on axis {ax}")
+        })?;
+
+        // 1. Reshape to insert a trailing size-1 dimension immediately after `ax`.
+        let mut unsq_dims = Vec::with_capacity(rank + 1);
+        unsq_dims.extend_from_slice(&static_dims[..=ax]);
+        unsq_dims.push(1);
+        unsq_dims.extend_from_slice(&static_dims[ax + 1..]);
+        let unsq_shape_init = fresh_name(&format!("{out_name}_d{ax}_unsq_shape"), used_names);
+        initializers.push(make_i64_initializer(unsq_shape_init.clone(), &unsq_dims));
+        let unsq_name = fresh_name(&format!("{out_name}_d{ax}_unsq"), used_names);
+        let unsq_ty = TensorType::new(
+            unsq_dims.iter().map(|&d| Dim::Static(d)).collect(),
+            out_ty.dtype.clone(),
+        );
+        value_infos.push(tensor_type_to_value_info(unsq_name.clone(), &unsq_ty)?);
+        nodes.push(OnnxNodeProto {
+            input: vec![cur_name, unsq_shape_init],
+            output: vec![unsq_name.clone()],
+            name: format!("pad_{op_idx}_d{ax}_unsq"),
+            op_type: "Reshape".to_string(),
+            domain: String::new(),
+            attribute: vec![onnx_attr_i64("allowzero", 1)],
+        });
+
+        // 2. Pad the new axis `ax + 1` on the high side by `intr`.
+        let pad_rank = rank + 1;
+        let mut dil_pads = vec![0i64; pad_rank * 2];
+        dil_pads[pad_rank + ax + 1] = intr;
+        let dil_pads_init = fresh_name(&format!("{out_name}_d{ax}_pads"), used_names);
+        initializers.push(make_i64_initializer(dil_pads_init.clone(), &dil_pads));
+        let mut dil_pad_dims = unsq_dims;
+        dil_pad_dims[ax + 1] = step_stride;
+        let dil_pad_name = fresh_name(&format!("{out_name}_d{ax}_pad"), used_names);
+        let dil_pad_ty = TensorType::new(
+            dil_pad_dims.iter().map(|&d| Dim::Static(d)).collect(),
+            out_ty.dtype.clone(),
+        );
+        value_infos.push(tensor_type_to_value_info(
+            dil_pad_name.clone(),
+            &dil_pad_ty,
+        )?);
+        let mut dil_pad_inputs = vec![unsq_name, dil_pads_init];
+        if let Some(ref pv) = pad_value_in {
+            dil_pad_inputs.push(pv.clone());
+        }
+        nodes.push(OnnxNodeProto {
+            input: dil_pad_inputs,
+            output: vec![dil_pad_name.clone()],
+            name: format!("pad_{op_idx}_d{ax}_pad"),
+            op_type: "Pad".to_string(),
+            domain: String::new(),
+            attribute: Vec::new(),
+        });
+
+        // 3. Reshape to flatten axes `ax` and `ax + 1` back into axis `ax`.
+        let mut flat_dims = static_dims;
+        flat_dims[ax] = expanded;
+        let flat_shape_init = fresh_name(&format!("{out_name}_d{ax}_flat_shape"), used_names);
+        initializers.push(make_i64_initializer(flat_shape_init.clone(), &flat_dims));
+        let flat_name = fresh_name(&format!("{out_name}_d{ax}_flat"), used_names);
+        let flat_ty = TensorType::new(
+            flat_dims.iter().map(|&d| Dim::Static(d)).collect(),
+            out_ty.dtype.clone(),
+        );
+        value_infos.push(tensor_type_to_value_info(flat_name.clone(), &flat_ty)?);
+        nodes.push(OnnxNodeProto {
+            input: vec![dil_pad_name, flat_shape_init],
+            output: vec![flat_name.clone()],
+            name: format!("pad_{op_idx}_d{ax}_flat"),
+            op_type: "Reshape".to_string(),
+            domain: String::new(),
+            attribute: vec![onnx_attr_i64("allowzero", 1)],
+        });
+
+        // 4. Slice off the trailing `intr` elements on axis `ax`.
+        cur_shape[ax] = Dim::Static(dilated);
+        let is_final = step_idx + 1 == active_dilations.len() && !has_pos_edge && !has_neg_edge;
+        let slice_out = if is_final {
+            out_name.clone()
+        } else {
+            let tmp = fresh_name(&format!("{out_name}_d{ax}_slice"), used_names);
+            let tmp_ty = TensorType::new(cur_shape.clone(), out_ty.dtype.clone());
+            value_infos.push(tensor_type_to_value_info(tmp.clone(), &tmp_ty)?);
+            tmp
+        };
+        let s_name = fresh_name(&format!("{out_name}_d{ax}_starts"), used_names);
+        let e_name = fresh_name(&format!("{out_name}_d{ax}_ends"), used_names);
+        let a_name = fresh_name(&format!("{out_name}_d{ax}_axes"), used_names);
+        let st_name = fresh_name(&format!("{out_name}_d{ax}_steps"), used_names);
+        initializers.push(make_i64_initializer(s_name.clone(), &[0]));
+        initializers.push(make_i64_initializer(e_name.clone(), &[dilated]));
+        initializers.push(make_i64_initializer(a_name.clone(), &[ax as i64]));
+        initializers.push(make_i64_initializer(st_name.clone(), &[1]));
+        nodes.push(OnnxNodeProto {
+            input: vec![flat_name, s_name, e_name, a_name, st_name],
+            output: vec![slice_out.clone()],
+            name: format!("pad_{op_idx}_d{ax}_slice"),
+            op_type: "Slice".to_string(),
+            domain: String::new(),
+            attribute: Vec::new(),
+        });
+        cur_name = slice_out;
+    }
+
+    // Apply non-negative edge padding via ONNX Pad.
+    if has_pos_edge {
+        let mut edge_pads = Vec::with_capacity(rank * 2);
+        for &v in low {
+            edge_pads.push(v.max(0));
+        }
+        for &v in high {
+            edge_pads.push(v.max(0));
+        }
+        for ax in 0..rank {
+            if let Dim::Static(d) = cur_shape[ax] {
+                let next_d = d
+                    .checked_add(edge_pads[ax])
+                    .and_then(|v| v.checked_add(edge_pads[rank + ax]))
+                    .ok_or_else(|| {
+                        anyhow!("stablehlo.pad `{out_name}` edge padding overflow on axis {ax}")
+                    })?;
+                cur_shape[ax] = Dim::Static(next_d);
+            }
+        }
+        let pads_name = fresh_name(&format!("{out_name}_edge_pads"), used_names);
+        initializers.push(make_i64_initializer(pads_name.clone(), &edge_pads));
+        let pad_out = if has_neg_edge {
+            let tmp = fresh_name(&format!("{out_name}_edge_pad"), used_names);
+            let tmp_ty = TensorType::new(cur_shape.clone(), out_ty.dtype.clone());
+            value_infos.push(tensor_type_to_value_info(tmp.clone(), &tmp_ty)?);
+            tmp
+        } else {
+            out_name.clone()
+        };
+        let mut pad_inputs = vec![cur_name, pads_name];
+        if let Some(ref pv) = pad_value_in {
+            pad_inputs.push(pv.clone());
+        }
+        nodes.push(OnnxNodeProto {
+            input: pad_inputs,
+            output: vec![pad_out.clone()],
+            name: format!("pad_{op_idx}_edge_pad"),
+            op_type: "Pad".to_string(),
+            domain: String::new(),
+            attribute: Vec::new(),
+        });
+        cur_name = pad_out;
+    }
+
+    // Apply negative edge padding (cropping) via ONNX Slice.
+    if has_neg_edge {
+        let mut starts = Vec::new();
+        let mut ends = Vec::new();
+        let mut axes = Vec::new();
+        let mut steps = Vec::new();
+        for ax in 0..rank {
+            if low[ax] < 0 || high[ax] < 0 {
+                let Dim::Static(cur_d) = cur_shape[ax] else {
+                    bail!(
+                        "stablehlo.pad `{out_name}` with negative edge padding on dynamic \
+                         axis {ax} is not supported for binary ONNX export"
+                    );
+                };
+                let crop_lo = if low[ax] < 0 {
+                    low[ax].checked_neg().ok_or_else(|| {
+                        anyhow!(
+                            "stablehlo.pad `{out_name}` negative edge_padding_low overflow \
+                             on axis {ax}"
+                        )
+                    })?
+                } else {
+                    0
+                };
+                let crop_hi = if high[ax] < 0 {
+                    high[ax].checked_neg().ok_or_else(|| {
+                        anyhow!(
+                            "stablehlo.pad `{out_name}` negative edge_padding_high overflow \
+                             on axis {ax}"
+                        )
+                    })?
+                } else {
+                    0
+                };
+                let end = cur_d.checked_sub(crop_hi).ok_or_else(|| {
+                    anyhow!("stablehlo.pad `{out_name}` negative edge crop underflow on axis {ax}")
+                })?;
+                if end < crop_lo {
+                    bail!(
+                        "stablehlo.pad `{out_name}` invalid negative edge crop [{crop_lo}, {end}) \
+                         on axis {ax}"
+                    );
+                }
+                starts.push(crop_lo);
+                ends.push(end);
+                axes.push(ax as i64);
+                steps.push(1);
+            }
+        }
+        let s_name = fresh_name(&format!("{out_name}_crop_starts"), used_names);
+        let e_name = fresh_name(&format!("{out_name}_crop_ends"), used_names);
+        let a_name = fresh_name(&format!("{out_name}_crop_axes"), used_names);
+        let st_name = fresh_name(&format!("{out_name}_crop_steps"), used_names);
+        initializers.push(make_i64_initializer(s_name.clone(), &starts));
+        initializers.push(make_i64_initializer(e_name.clone(), &ends));
+        initializers.push(make_i64_initializer(a_name.clone(), &axes));
+        initializers.push(make_i64_initializer(st_name.clone(), &steps));
+        nodes.push(OnnxNodeProto {
+            input: vec![cur_name, s_name, e_name, a_name, st_name],
+            output: vec![out_name.clone()],
+            name: format!("pad_{op_idx}_edge_slice"),
+            op_type: "Slice".to_string(),
+            domain: String::new(),
+            attribute: Vec::new(),
+        });
+    }
+
+    value_infos.push(tensor_type_to_value_info(out_name, out_ty)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_reverse_to_onnx<F>(
+    module: &Module,
+    op: &crate::Operation,
+    op_idx: usize,
+    in_name: String,
+    out_name: String,
+    out_ty: &TensorType,
+    used_names: &mut HashSet<String>,
+    fresh_name: &mut F,
+    initializers: &mut Vec<OnnxTensorProto>,
+    nodes: &mut Vec<OnnxNodeProto>,
+    value_infos: &mut Vec<OnnxValueInfoProto>,
+) -> Result<()>
+where
+    F: FnMut(&str, &mut HashSet<String>) -> String,
+{
+    let data_id = *op
+        .operands
+        .first()
+        .ok_or_else(|| anyhow!("stablehlo.reverse `{out_name}` missing input operand"))?;
+    let in_ty = module.values[data_id]
+        .ty
+        .as_tensor()
+        .ok_or_else(|| anyhow!("stablehlo.reverse `{out_name}` operand is not a tensor"))?;
+    let rank = in_ty.shape.len();
+    let dims = op
+        .attributes
+        .get("dimensions")
+        .and_then(|a| a.as_int_slice())
+        .ok_or_else(|| anyhow!("stablehlo.reverse `{out_name}` missing `dimensions`"))?;
+
+    let mut seen = HashSet::with_capacity(dims.len());
+    let mut active_axes: Vec<(usize, usize)> = Vec::new();
+    for &d in dims {
+        if d < 0 || d as usize >= rank {
+            bail!("stablehlo.reverse `{out_name}` dimension {d} out of bounds for rank {rank}");
+        }
+        let ax = d as usize;
+        if !seen.insert(ax) {
+            bail!("stablehlo.reverse `{out_name}` has duplicate dimension {ax}");
+        }
+        let Dim::Static(n) = in_ty.shape[ax] else {
+            bail!(
+                "stablehlo.reverse `{out_name}` on dynamic axis {ax} is not supported for \
+                 binary ONNX export"
+            );
+        };
+        if n > 1 {
+            const MAX_ONNX_REVERSE_SPLIT_EXTENT: usize = 1024;
+            let n_usize = usize::try_from(n).map_err(|_| {
+                anyhow!("stablehlo.reverse `{out_name}` axis {ax} extent {n} overflows usize")
+            })?;
+            if n_usize > MAX_ONNX_REVERSE_SPLIT_EXTENT {
+                bail!(
+                    "stablehlo.reverse `{out_name}` axis {ax} extent {n_usize} exceeds \
+                     ONNX Split+Concat export limit of {MAX_ONNX_REVERSE_SPLIT_EXTENT}"
+                );
+            }
+            active_axes.push((ax, n_usize));
+        }
+    }
+
+    if active_axes.is_empty() {
+        nodes.push(OnnxNodeProto {
+            input: vec![in_name],
+            output: vec![out_name.clone()],
+            name: format!("reverse_{op_idx}_id"),
+            op_type: "Identity".to_string(),
+            domain: String::new(),
+            attribute: Vec::new(),
+        });
+        value_infos.push(tensor_type_to_value_info(out_name, out_ty)?);
+        return Ok(());
+    }
+
+    let mut cur_name = in_name;
+    for (step_idx, &(ax, n)) in active_axes.iter().enumerate() {
+        let split_sizes = vec![1i64; n];
+        let split_init = fresh_name(&format!("{out_name}_r{ax}_split_sizes"), used_names);
+        initializers.push(make_i64_initializer(split_init.clone(), &split_sizes));
+
+        let mut slice_shape = in_ty.shape.clone();
+        slice_shape[ax] = Dim::Static(1);
+        let slice_ty = TensorType::new(slice_shape, out_ty.dtype.clone());
+        let mut split_outs = Vec::with_capacity(n);
+        for k in 0..n {
+            let s_name = fresh_name(&format!("{out_name}_r{ax}_s{k}"), used_names);
+            value_infos.push(tensor_type_to_value_info(s_name.clone(), &slice_ty)?);
+            split_outs.push(s_name);
+        }
+        nodes.push(OnnxNodeProto {
+            input: vec![cur_name, split_init],
+            output: split_outs.clone(),
+            name: format!("reverse_{op_idx}_a{ax}_split"),
+            op_type: "Split".to_string(),
+            domain: String::new(),
+            attribute: vec![onnx_attr_i64("axis", ax as i64)],
+        });
+
+        split_outs.reverse();
+        let next_name = if step_idx + 1 == active_axes.len() {
+            out_name.clone()
+        } else {
+            let tmp = fresh_name(&format!("{out_name}_r{ax}"), used_names);
+            value_infos.push(tensor_type_to_value_info(tmp.clone(), out_ty)?);
+            tmp
+        };
+        nodes.push(OnnxNodeProto {
+            input: split_outs,
+            output: vec![next_name.clone()],
+            name: format!("reverse_{op_idx}_a{ax}_concat"),
+            op_type: "Concat".to_string(),
+            domain: String::new(),
+            attribute: vec![onnx_attr_i64("axis", ax as i64)],
+        });
+        cur_name = next_name;
+    }
+
+    value_infos.push(tensor_type_to_value_info(out_name, out_ty)?);
+    Ok(())
+}
+
 fn build_onnx_proto_model<'a>(
     module: &'a Module,
     mut sidecar: Option<&mut SidecarWriter>,
@@ -2981,31 +3449,45 @@ fn build_onnx_proto_model<'a>(
                     op_type = "Slice".to_string();
                 }
                 "pad" => {
-                    let low = op
-                        .attributes
-                        .get("edge_padding_low")
-                        .and_then(|a| a.as_int_slice())
-                        .ok_or_else(|| anyhow!("stablehlo.pad missing `edge_padding_low`"))?;
-                    let high = op
-                        .attributes
-                        .get("edge_padding_high")
-                        .and_then(|a| a.as_int_slice())
-                        .ok_or_else(|| anyhow!("stablehlo.pad missing `edge_padding_high`"))?;
-                    let mut pads = Vec::with_capacity(low.len() + high.len());
-                    pads.extend_from_slice(low);
-                    pads.extend_from_slice(high);
-                    let pads_name = fresh_name(&format!("{out_name}_pads"), &mut used_names);
-                    initializers.push(make_i64_initializer(pads_name.clone(), &pads));
-                    let data_in = op_inputs
-                        .first()
-                        .cloned()
-                        .ok_or_else(|| anyhow!("stablehlo.pad missing data operand"))?;
-                    let mut new_inputs = vec![data_in, pads_name];
-                    if let Some(pv) = op_inputs.get(1) {
-                        new_inputs.push(pv.clone());
-                    }
-                    op_inputs = new_inputs;
-                    op_type = "Pad".to_string();
+                    let mut in_iter = op_inputs.into_iter();
+                    let data_in = in_iter.next().ok_or_else(|| {
+                        anyhow!("stablehlo.pad `{out_name}` missing data operand")
+                    })?;
+                    let pad_value_in = in_iter.next();
+                    emit_pad_to_onnx(
+                        module,
+                        op,
+                        op_idx,
+                        data_in,
+                        pad_value_in,
+                        out_name,
+                        out_ty,
+                        &mut used_names,
+                        &mut fresh_name,
+                        &mut initializers,
+                        &mut nodes,
+                        &mut value_infos,
+                    )?;
+                    continue;
+                }
+                "reverse" => {
+                    let in_name = op_inputs.into_iter().next().ok_or_else(|| {
+                        anyhow!("stablehlo.reverse `{out_name}` missing input operand")
+                    })?;
+                    emit_reverse_to_onnx(
+                        module,
+                        op,
+                        op_idx,
+                        in_name,
+                        out_name,
+                        out_ty,
+                        &mut used_names,
+                        &mut fresh_name,
+                        &mut initializers,
+                        &mut nodes,
+                        &mut value_infos,
+                    )?;
+                    continue;
                 }
                 "gather" => {
                     let axis = validate_gather_axis_for_onnx(module, op, &out_name)?;
@@ -4015,6 +4497,219 @@ module @borrowed_backings {
                 .to_f32_vec()
                 .expect("w_splat to_f32_vec"),
             vec![0.5, 0.5, 0.5, 0.5]
+        );
+    }
+
+    #[test]
+    fn test_export_pad_fast_path_interior_decomposition_negative_edges_and_errors() {
+        // 1. Fast path: zero interior_padding and non-negative edges -> single ONNX Pad node.
+        let mlir_fast = concat!(
+            "module @pad_fast {\n",
+            "  func.func @main(%x: tensor<2x3xf32>) -> tensor<4x6xf32> {\n",
+            "    %pv = stablehlo.constant dense<1.5> : tensor<f32>\n",
+            "    %y = stablehlo.pad %x, %pv {edge_padding_low = [1, 1], ",
+            "edge_padding_high = [1, 2], interior_padding = [0, 0]} : ",
+            "(tensor<2x3xf32>, tensor<f32>) -> tensor<4x6xf32>\n",
+            "    func.return %y : tensor<4x6xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_fast = parse_mlir(mlir_fast).expect("parse pad_fast");
+        let bytes_fast = export_onnx_bytes(&mod_fast).expect("export pad_fast");
+        let proto_fast =
+            super::super::onnx_proto::decode_model_proto(&bytes_fast).expect("decode pad_fast");
+        let graph_fast = proto_fast.graph.expect("graph");
+        let op_types_fast: Vec<&str> = graph_fast.node.iter().map(|n| n.op_type.as_str()).collect();
+        assert_eq!(op_types_fast, vec!["Pad"]);
+        let reimp_fast = import_onnx_bytes(&bytes_fast).expect("reimport pad_fast");
+        assert!(reimp_fast.verify_strict().is_ok());
+
+        // 2. Non-zero interior_padding on 2 axes + positive edge padding:
+        //    input [1, 1, 2, 3], interior [0, 0, 1, 2], low [0, 0, 1, 0], high [0, 0, 0, 1]
+        //    -> dilated H = 2 + 1*1 = 3, W = 3 + 2*2 = 7 -> edge padded [1, 1, 4, 8].
+        let mlir_intr = concat!(
+            "module @pad_intr {\n",
+            "  func.func @main(%x: tensor<1x1x2x3xf32>) -> tensor<1x1x4x8xf32> {\n",
+            "    %pv = stablehlo.constant dense<0.0> : tensor<f32>\n",
+            "    %y = stablehlo.pad %x, %pv {edge_padding_low = [0, 0, 1, 0], ",
+            "edge_padding_high = [0, 0, 0, 1], interior_padding = [0, 0, 1, 2]} : ",
+            "(tensor<1x1x2x3xf32>, tensor<f32>) -> tensor<1x1x4x8xf32>\n",
+            "    func.return %y : tensor<1x1x4x8xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_intr = parse_mlir(mlir_intr).expect("parse pad_intr");
+        let bytes_intr = export_onnx_bytes(&mod_intr).expect("export pad_intr");
+        let proto_intr =
+            super::super::onnx_proto::decode_model_proto(&bytes_intr).expect("decode pad_intr");
+        let graph_intr = proto_intr.graph.expect("graph");
+        let op_types_intr: Vec<&str> = graph_intr.node.iter().map(|n| n.op_type.as_str()).collect();
+        // 2 dilated axes * (Reshape, Pad, Reshape, Slice) + 1 edge Pad = 9 nodes.
+        assert_eq!(
+            op_types_intr,
+            vec![
+                "Reshape", "Pad", "Reshape", "Slice", "Reshape", "Pad", "Reshape", "Slice", "Pad",
+            ]
+        );
+        // Every intermediate output must be in value_info and final output in graph.output.
+        let typed_names: HashSet<&str> = graph_intr
+            .value_info
+            .iter()
+            .chain(graph_intr.output.iter())
+            .map(|v| v.name.as_str())
+            .collect();
+        for node in &graph_intr.node {
+            for out in &node.output {
+                assert!(
+                    typed_names.contains(out.as_str()),
+                    "missing value_info/output for `{out}`"
+                );
+            }
+        }
+        let reimp_intr = import_onnx_bytes(&bytes_intr).expect("reimport pad_intr");
+        assert!(reimp_intr.verify_strict().is_ok());
+
+        // 3. Positive interior_padding on size-1 axis requires no dilation nodes.
+        let mlir_size1 = concat!(
+            "module @pad_size1 {\n",
+            "  func.func @main(%x: tensor<1x3xf32>) -> tensor<1x5xf32> {\n",
+            "    %pv = stablehlo.constant dense<0.0> : tensor<f32>\n",
+            "    %y = stablehlo.pad %x, %pv {edge_padding_low = [0, 1], ",
+            "edge_padding_high = [0, 1], interior_padding = [2, 0]} : ",
+            "(tensor<1x3xf32>, tensor<f32>) -> tensor<1x5xf32>\n",
+            "    func.return %y : tensor<1x5xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_size1 = parse_mlir(mlir_size1).expect("parse pad_size1");
+        let bytes_size1 = export_onnx_bytes(&mod_size1).expect("export pad_size1");
+        let proto_size1 =
+            super::super::onnx_proto::decode_model_proto(&bytes_size1).expect("decode pad_size1");
+        let graph_size1 = proto_size1.graph.expect("graph");
+        let op_types_size1: Vec<&str> = graph_size1
+            .node
+            .iter()
+            .map(|n| n.op_type.as_str())
+            .collect();
+        assert_eq!(op_types_size1, vec!["Pad"]);
+
+        // 4. Negative edge padding + interior padding emits trailing Slice.
+        let mlir_neg = concat!(
+            "module @pad_neg {\n",
+            "  func.func @main(%x: tensor<3xf32>) -> tensor<3xf32> {\n",
+            "    %pv = stablehlo.constant dense<0.0> : tensor<f32>\n",
+            "    %y = stablehlo.pad %x, %pv {edge_padding_low = [-1], ",
+            "edge_padding_high = [-1], interior_padding = [1]} : ",
+            "(tensor<3xf32>, tensor<f32>) -> tensor<3xf32>\n",
+            "    func.return %y : tensor<3xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_neg = parse_mlir(mlir_neg).expect("parse pad_neg");
+        let bytes_neg = export_onnx_bytes(&mod_neg).expect("export pad_neg");
+        let proto_neg =
+            super::super::onnx_proto::decode_model_proto(&bytes_neg).expect("decode pad_neg");
+        let graph_neg = proto_neg.graph.expect("graph");
+        let op_types_neg: Vec<&str> = graph_neg.node.iter().map(|n| n.op_type.as_str()).collect();
+        assert_eq!(
+            op_types_neg,
+            vec!["Reshape", "Pad", "Reshape", "Slice", "Slice"]
+        );
+        let reimp_neg = import_onnx_bytes(&bytes_neg).expect("reimport pad_neg");
+        assert!(reimp_neg.verify_strict().is_ok());
+
+        // 5. Reject dynamic dimension with positive interior_padding.
+        let mlir_dyn = concat!(
+            "module @pad_dyn {\n",
+            "  func.func @main(%x: tensor<?x3xf32>) -> tensor<?x3xf32> {\n",
+            "    %pv = stablehlo.constant dense<0.0> : tensor<f32>\n",
+            "    %y = stablehlo.pad %x, %pv {edge_padding_low = [0, 0], ",
+            "edge_padding_high = [0, 0], interior_padding = [1, 0]} : ",
+            "(tensor<?x3xf32>, tensor<f32>) -> tensor<?x3xf32>\n",
+            "    func.return %y : tensor<?x3xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_dyn = parse_mlir(mlir_dyn).expect("parse pad_dyn");
+        let err_dyn = export_onnx_bytes(&mod_dyn).expect_err("must reject dynamic interior pad");
+        assert!(
+            err_dyn.to_string().contains("dynamic"),
+            "unexpected error: {err_dyn}"
+        );
+
+        // 6. Reject negative interior_padding.
+        let mlir_neg_intr = concat!(
+            "module @pad_neg_intr {\n",
+            "  func.func @main(%x: tensor<3xf32>) -> tensor<3xf32> {\n",
+            "    %pv = stablehlo.constant dense<0.0> : tensor<f32>\n",
+            "    %y = stablehlo.pad %x, %pv {edge_padding_low = [0], ",
+            "edge_padding_high = [0], interior_padding = [-1]} : ",
+            "(tensor<3xf32>, tensor<f32>) -> tensor<3xf32>\n",
+            "    func.return %y : tensor<3xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_neg_intr = parse_mlir(mlir_neg_intr).expect("parse pad_neg_intr");
+        let err_neg_intr =
+            export_onnx_bytes(&mod_neg_intr).expect_err("must reject negative interior_padding");
+        assert!(
+            err_neg_intr.to_string().contains("negative"),
+            "unexpected error: {err_neg_intr}"
+        );
+    }
+
+    #[test]
+    fn test_export_interior_pad_zero_dim_allowzero_and_reverse_extent_cap() {
+        let pad_zero_mlir = concat!(
+            "module @pad_zero {\n",
+            "  func.func @main(%x: tensor<2x0xf32>) -> tensor<3x0xf32> {\n",
+            "    %pv = stablehlo.constant dense<0.0> : tensor<f32>\n",
+            "    %y = stablehlo.pad %x, %pv {edge_padding_low = [0, 0], ",
+            "edge_padding_high = [0, 0], interior_padding = [1, 0]} : ",
+            "(tensor<2x0xf32>, tensor<f32>) -> tensor<3x0xf32>\n",
+            "    func.return %y : tensor<3x0xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let pad_zero_mod = parse_mlir(pad_zero_mlir).expect("parse pad_zero");
+        let onnx_bytes = export_onnx_bytes(&pad_zero_mod).expect("export pad_zero");
+        let model =
+            super::super::onnx_proto::decode_model_proto(&onnx_bytes).expect("decode pad_zero");
+        let graph = model.graph.expect("graph");
+        let reshapes: Vec<_> = graph
+            .node
+            .iter()
+            .filter(|n| n.op_type == "Reshape")
+            .collect();
+        assert_eq!(reshapes.len(), 2, "expected unsq and flat Reshape nodes");
+        for node in reshapes {
+            let allowzero = node
+                .attribute
+                .iter()
+                .find(|a| a.name == "allowzero")
+                .and_then(|a| a.i);
+            assert_eq!(
+                allowzero,
+                Some(1),
+                "Reshape node `{}` must set allowzero=1",
+                node.name
+            );
+        }
+
+        let rev_huge_mlir = concat!(
+            "module @rev_huge {\n",
+            "  func.func @main(%x: tensor<1025xf32>) -> tensor<1025xf32> {\n",
+            "    %y = \"stablehlo.reverse\"(%x) {dimensions = array<i64: 0>} : ",
+            "(tensor<1025xf32>) -> tensor<1025xf32>\n",
+            "    func.return %y : tensor<1025xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let rev_huge_mod = parse_mlir(rev_huge_mlir).expect("parse rev_huge");
+        let err = export_onnx_bytes(&rev_huge_mod).expect_err("must cap reverse split extent");
+        assert!(
+            err.to_string().contains("1024") && err.to_string().contains("1025"),
+            "unexpected error: {err}"
         );
     }
 }

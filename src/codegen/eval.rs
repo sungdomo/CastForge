@@ -1337,17 +1337,29 @@ fn eval_stablehlo_op(
                 .as_tensor()
                 .map(tensor_shape_dims)
                 .unwrap_or_else(|| vec![x.len()]);
-            if in_dims.len() == 2 && start_indices.len() == 2 {
-                let (s0, s1) = (start_indices[0] as usize, start_indices[1] as usize);
-                let (l0, l1) = (limit_indices[0] as usize, limit_indices[1] as usize);
-                let st0 = (strides.first().copied().unwrap_or(1) as usize).max(1);
-                let st1 = (strides.get(1).copied().unwrap_or(1) as usize).max(1);
-                let in_cols = in_dims[1];
+            let out_dims = module.values[res_val]
+                .ty
+                .as_tensor()
+                .map(tensor_shape_dims)
+                .unwrap_or_else(|| vec![res_len]);
+            if !in_dims.is_empty()
+                && in_dims.len() == out_dims.len()
+                && start_indices.len() == in_dims.len()
+                && limit_indices.len() == in_dims.len()
+            {
+                let in_strides = compute_strides(&in_dims);
+                let out_strides = compute_strides(&out_dims);
                 let mut out_v = Vec::with_capacity(res_len);
-                for r in (s0..l0).step_by(st0) {
-                    for c in (s1..l1).step_by(st1) {
-                        out_v.push(*x.get(r * in_cols + c).unwrap_or(&0.0));
+                for out_idx in 0..res_len {
+                    let mut in_idx = 0usize;
+                    for d in 0..in_dims.len() {
+                        let coord = (out_idx / out_strides[d].max(1)) % out_dims[d].max(1);
+                        let start = start_indices[d].max(0) as usize;
+                        let step = strides.get(d).copied().unwrap_or(1).max(1) as usize;
+                        let src_c = start + coord * step;
+                        in_idx += src_c * in_strides[d];
                     }
+                    out_v.push(*x.get(in_idx).unwrap_or(&0.0));
                 }
                 out_v
             } else {
