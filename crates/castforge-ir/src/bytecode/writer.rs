@@ -1351,4 +1351,99 @@ mod tests {
             .expect_err("budget should reject 16-byte tensor");
         assert!(matches!(err, BytecodeError::MemoryBudgetExceeded { .. }));
     }
+
+    #[test]
+    fn test_roundtrip_oversized_bitpacked_i1_dense_elements() {
+        let num_elems = MAX_INLINE_DENSE_ELEMENTS + 8;
+        let ty = TensorType::static_shape(&[num_elems as i64], DType::I1);
+        let packed_len = num_elems.div_ceil(8);
+        let mut raw_hex = String::with_capacity(packed_len * 2 + 4);
+        raw_hex.push_str("\"0x");
+        for i in 0..packed_len {
+            let byte = if i == 0 {
+                "A5"
+            } else if i + 1 == packed_len {
+                "5A"
+            } else {
+                "00"
+            };
+            raw_hex.push_str(byte);
+        }
+        raw_hex.push('"');
+
+        let encoded_blob =
+            encode_dense_elements_blob(&ty, &raw_hex).expect("encode oversized i1 hex literal");
+        assert_eq!(encoded_blob.len(), packed_len);
+        assert_eq!(encoded_blob[0], 0xA5);
+        assert_eq!(encoded_blob[packed_len - 1], 0x5A);
+
+        let mut module = Module::new(Some("i1_over_cap".to_string()));
+        let fn_blk = module.create_block(None);
+        let mut c_attrs = IndexMap::new();
+        c_attrs.insert(
+            "value".to_string(),
+            Attribute::DenseElements {
+                ty: ty.clone(),
+                raw_literal: raw_hex.as_str().into(),
+            },
+        );
+        let c_op = module.add_operation(
+            fn_blk,
+            crate::OpName::new("arith", "constant"),
+            smallvec::SmallVec::new(),
+            vec![(Some("c".to_string()), Type::Tensor(ty.clone()))],
+            c_attrs,
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        let c_val = module.ops[c_op].results[0];
+        module.add_operation(
+            fn_blk,
+            crate::OpName::new("func", "return"),
+            smallvec::smallvec![c_val],
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        let fn_reg = module.create_region(vec![fn_blk]);
+        let mut fn_attrs = IndexMap::new();
+        fn_attrs.insert("sym_name".to_string(), Attribute::String("f".to_string()));
+        fn_attrs.insert(
+            "function_type".to_string(),
+            Attribute::Type(Type::Function {
+                inputs: Vec::new(),
+                results: vec![Type::Tensor(ty.clone())],
+            }),
+        );
+        let root_blk = module.body_block();
+        module.add_operation(
+            root_blk,
+            crate::OpName::new("func", "func"),
+            smallvec::SmallVec::new(),
+            Vec::new(),
+            fn_attrs,
+            vec![fn_reg],
+            false,
+            Location::Unknown,
+        );
+
+        let bc = write_mlir_bytecode(&module).expect("encode oversized i1 module");
+        let decoded = parse_mlir_bytecode(&bc).expect("decode oversized i1 module");
+        let fn_id = decoded.functions()[0];
+        let fn_region = decoded.ops[fn_id].regions[0];
+        let fn_block = decoded.regions[fn_region].blocks[0];
+        let const_op = decoded.blocks[fn_block].ops[0];
+        let Some(Attribute::DenseElements { raw_literal, .. }) =
+            decoded.ops[const_op].attributes.get("value")
+        else {
+            panic!("expected DenseElements attribute");
+        };
+        assert_eq!(raw_literal.as_ref(), raw_hex.as_str());
+        let reencoded =
+            encode_dense_elements_blob(&ty, raw_literal).expect("re-encode decoded hex literal");
+        assert_eq!(reencoded, encoded_blob);
+    }
 }

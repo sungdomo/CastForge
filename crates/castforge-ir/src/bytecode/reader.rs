@@ -2639,13 +2639,10 @@ fn decode_dense_elements_blob(
     if matches!(ty.dtype, DType::I1) {
         let packed_len = num_elems.div_ceil(8);
         if blob.len() == packed_len {
-            let vals: Vec<String> = (0..num_elems)
-                .map(|i| {
-                    let bit = (blob[i / 8] >> (i % 8)) & 1;
-                    if bit != 0 { "true" } else { "false" }.to_string()
-                })
-                .collect();
-            return Ok(format_nd_strings(&vals, &ty.shape));
+            if num_elems > MAX_INLINE_DENSE_ELEMENTS {
+                return Ok(format_hex_literal(blob));
+            }
+            return Ok(format_bitpacked_i1_literal(blob, num_elems, &ty.shape));
         }
     }
 
@@ -2665,15 +2662,7 @@ fn decode_dense_elements_blob(
 
     if num_elems > MAX_INLINE_DENSE_ELEMENTS {
         // Return MLIR hex literal for large dense constants to avoid gigantic textual expansion.
-        let mut hex = String::with_capacity(blob.len().saturating_mul(2) + 4);
-        hex.push_str("\"0x");
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        for &b in blob {
-            hex.push(HEX[(b >> 4) as usize] as char);
-            hex.push(HEX[(b & 0x0F) as usize] as char);
-        }
-        hex.push('"');
-        return Ok(hex);
+        return Ok(format_hex_literal(blob));
     }
 
     match ty.dtype {
@@ -2808,6 +2797,83 @@ fn format_nd_strings(items: &[String], shape: &[Dim]) -> String {
     format_nd_slice(items, &dims, |s, out| out.push_str(s))
 }
 
+fn format_hex_literal(blob: &[u8]) -> String {
+    let mut hex = String::with_capacity(blob.len().saturating_mul(2).saturating_add(4));
+    hex.push_str("\"0x");
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in blob {
+        hex.push(HEX[(b >> 4) as usize] as char);
+        hex.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    hex.push('"');
+    hex
+}
+
+fn format_bitpacked_i1_literal(blob: &[u8], num_elems: usize, shape: &[Dim]) -> String {
+    let bit_str = |idx: usize| -> &'static str {
+        let bit = (blob[idx / 8] >> (idx % 8)) & 1;
+        if bit != 0 { "true" } else { "false" }
+    };
+    if shape.is_empty() {
+        return if num_elems == 0 {
+            String::new()
+        } else {
+            bit_str(0).to_string()
+        };
+    }
+    let static_dims: Option<Vec<usize>> = shape
+        .iter()
+        .map(|d| match d {
+            Dim::Static(n) if *n >= 0 => usize::try_from(*n).ok(),
+            _ => None,
+        })
+        .collect();
+    let mut out = String::with_capacity(num_elems.saturating_mul(7).saturating_add(2));
+    let Some(dims) = static_dims else {
+        out.push('[');
+        for i in 0..num_elems {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(bit_str(i));
+        }
+        out.push(']');
+        return out;
+    };
+
+    fn write_nd(out: &mut String, blob: &[u8], base: usize, dims: &[usize]) {
+        if dims.len() == 1 {
+            out.push('[');
+            for i in 0..dims[0] {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let idx = base + i;
+                let bit = (blob[idx / 8] >> (idx % 8)) & 1;
+                out.push_str(if bit != 0 { "true" } else { "false" });
+            }
+            out.push(']');
+            return;
+        }
+        let stride: usize = dims[1..].iter().product();
+        if stride == 0 {
+            out.push_str("[]");
+            return;
+        }
+        out.push('[');
+        for i in 0..dims[0] {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write_nd(out, blob, base + i * stride, &dims[1..]);
+        }
+        out.push(']');
+    }
+
+    write_nd(&mut out, blob, 0, &dims);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2844,5 +2910,71 @@ mod tests {
         let formatted = format_nd_strings(&[s("1"), s("2")], &high_shape);
         assert_eq!(formatted.len(), 50_001 * 2 + 4);
         assert!(formatted.contains("1, 2"));
+    }
+
+    #[test]
+    fn test_decode_bitpacked_i1_over_cap_returns_hex_literal() {
+        let num_elems = MAX_INLINE_DENSE_ELEMENTS + 8;
+        let ty = TensorType::static_shape(&[num_elems as i64], DType::I1);
+        let mut blob = vec![0u8; num_elems.div_ceil(8)];
+        blob[0] = 0xA5;
+        if let Some(last) = blob.last_mut() {
+            *last = 0x5A;
+        }
+
+        let literal = decode_dense_elements_blob(&ty, &blob, 0, MIN_BYTECODE_VERSION)
+            .expect("oversized bit-packed i1 should decode as hex literal");
+        assert!(literal.starts_with("\"0xA5"));
+        assert!(literal.ends_with("5A\""));
+        assert_eq!(literal.len(), blob.len() * 2 + 4);
+    }
+
+    #[test]
+    fn test_decode_bitpacked_i1_over_cap_non_multiple_of_8_validates_len() {
+        let num_elems = MAX_INLINE_DENSE_ELEMENTS + 3;
+        let ty = TensorType::static_shape(&[num_elems as i64], DType::I1);
+        let packed_len = num_elems.div_ceil(8);
+        let blob = vec![0u8; packed_len];
+
+        let literal = decode_dense_elements_blob(&ty, &blob, 0, MIN_BYTECODE_VERSION)
+            .expect("oversized non-multiple-of-8 bit-packed i1 should decode as hex literal");
+        assert!(literal.starts_with("\"0x"));
+        assert_eq!(literal.len(), packed_len * 2 + 4);
+
+        let wrong_blob = vec![0u8; packed_len - 1];
+        let err = decode_dense_elements_blob(&ty, &wrong_blob, 0, MIN_BYTECODE_VERSION)
+            .expect_err("truncated bit-packed i1 blob must be rejected");
+        assert!(matches!(err, BytecodeError::InvalidIr { .. }));
+    }
+
+    #[test]
+    fn test_decode_bitpacked_i1_small_and_splat() {
+        // 1-byte splat for <= 8 elements keeps scalar splat semantics.
+        let ty_splat = TensorType::static_shape(&[4], DType::I1);
+        let splat_true = decode_dense_elements_blob(&ty_splat, &[1u8], 0, MIN_BYTECODE_VERSION)
+            .expect("i1 splat true");
+        assert_eq!(splat_true, "true");
+        let splat_false = decode_dense_elements_blob(&ty_splat, &[0u8], 0, MIN_BYTECODE_VERSION)
+            .expect("i1 splat false");
+        assert_eq!(splat_false, "false");
+
+        // 1D bit-packed i1 (10 elements, 2 bytes).
+        let ty_1d = TensorType::static_shape(&[10], DType::I1);
+        let blob_1d = [0b1010_0101u8, 0b0000_0010u8];
+        let lit_1d = decode_dense_elements_blob(&ty_1d, &blob_1d, 0, MIN_BYTECODE_VERSION)
+            .expect("1D bit-packed i1");
+        assert_eq!(
+            lit_1d,
+            "[true, false, true, false, false, true, false, true, false, true]"
+        );
+
+        // 2D bit-packed i1 (2x5 = 10 elements, 2 bytes).
+        let ty_2d = TensorType::static_shape(&[2, 5], DType::I1);
+        let lit_2d = decode_dense_elements_blob(&ty_2d, &blob_1d, 0, MIN_BYTECODE_VERSION)
+            .expect("2D bit-packed i1");
+        assert_eq!(
+            lit_2d,
+            "[[true, false, true, false, false], [true, false, true, false, true]]"
+        );
     }
 }
