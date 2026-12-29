@@ -5347,3 +5347,156 @@ fn test_cli_autotune_parallel_jit_arch_simd_and_search_space_flags() {
     let _ = fs::remove_file(&stamped_path);
     let _ = fs::remove_file(&db_path);
 }
+
+#[test]
+fn test_cli_export_gguf_quant_targets_and_format_mismatch() {
+    use castforge::ir::{DType, GgmlType, TensorBacking, import_gguf_bytes};
+
+    let mlir = r#"module @gguf_quant_cli {
+  func.func @main(%x: tensor<1x256xf32>) -> tensor<1x256xf32> {
+    %w = stablehlo.constant dense<1.25> : tensor<1x256xf32>
+    %s = stablehlo.constant dense<0.5> : tensor<f32>
+    %b = stablehlo.broadcast_in_dim %s, dims = [] : (tensor<f32>) -> tensor<1x256xf32>
+    %p = stablehlo.multiply %w, %b : tensor<1x256xf32>
+    %y = stablehlo.add %x, %p : tensor<1x256xf32>
+    return %y : tensor<1x256xf32>
+  }
+}
+"#;
+    let mlir_path = unique_tmp_path("gguf_quant_input", "mlir");
+    fs::write(&mlir_path, mlir).expect("write input mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir path utf8");
+
+    // 1. Quantized block targets (including K-quants: q4_k, q5_k, q6_k).
+    let quant_cases = [
+        ("q4_k", GgmlType::Q4_K),
+        ("q5_k", GgmlType::Q5_K),
+        ("q6_k", GgmlType::Q6_K),
+        ("q4_0", GgmlType::Q4_0),
+        ("q8_0", GgmlType::Q8_0),
+        ("q8_k", GgmlType::Q8_K),
+    ];
+    for (flag_val, expected_ggml) in quant_cases {
+        let out_gguf = unique_tmp_path(&format!("gguf_quant_{flag_val}"), "gguf");
+        let out_s = out_gguf.to_str().expect("out gguf path utf8");
+        let res = run_cli(
+            &["export", mlir_s, "-o", out_s, "--gguf-quant", flag_val],
+            None,
+        );
+        assert!(
+            res.status.success(),
+            "export --gguf-quant {flag_val} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let bytes = fs::read(&out_gguf).expect("read exported gguf");
+        let _ = fs::remove_file(&out_gguf);
+        assert!(bytes.starts_with(b"GGUF"));
+
+        let imported = import_gguf_bytes(&bytes).expect("import exported quantized gguf");
+        assert!(
+            !imported.tensor_store.is_empty(),
+            "exported GGUF should contain tensors for {flag_val}"
+        );
+        for (name, entry) in imported.tensor_store.iter() {
+            assert!(
+                matches!(
+                    entry.backing,
+                    TensorBacking::QuantizedBlocks { ggml_type, .. }
+                        if ggml_type == expected_ggml
+                ),
+                "expected tensor `{name}` to use {expected_ggml:?} for --gguf-quant {flag_val}"
+            );
+        }
+    }
+
+    // 2. Float targets (f32, f16, bf16).
+    let float_cases = [
+        ("f32", DType::F32),
+        ("f16", DType::F16),
+        ("bf16", DType::BF16),
+    ];
+    for (flag_val, expected_dtype) in float_cases {
+        let out_gguf = unique_tmp_path(&format!("gguf_quant_{flag_val}"), "gguf");
+        let out_s = out_gguf.to_str().expect("out gguf path utf8");
+        let res = run_cli(
+            &["export", mlir_s, "-o", out_s, "--gguf-quant", flag_val],
+            None,
+        );
+        assert!(
+            res.status.success(),
+            "export --gguf-quant {flag_val} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let bytes = fs::read(&out_gguf).expect("read exported gguf");
+        let _ = fs::remove_file(&out_gguf);
+        let imported = import_gguf_bytes(&bytes).expect("import exported float gguf");
+        assert!(!imported.tensor_store.is_empty());
+        for (name, entry) in imported.tensor_store.iter() {
+            assert_eq!(
+                entry.ty.dtype, expected_dtype,
+                "expected tensor `{name}` dtype {expected_dtype:?} for --gguf-quant {flag_val}"
+            );
+        }
+    }
+
+    // 3. Reject --gguf-quant when resolved export format is not gguf.
+    let out_onnx = unique_tmp_path("gguf_quant_mismatch", "onnx");
+    let out_st = unique_tmp_path("gguf_quant_mismatch", "safetensors");
+    let out_explicit_onnx = unique_tmp_path("gguf_quant_explicit_mismatch", "gguf");
+    let mismatch_cases: Vec<(Vec<&str>, &PathBuf)> = vec![
+        (
+            vec![
+                "export",
+                mlir_s,
+                "-o",
+                out_onnx.to_str().expect("onnx path utf8"),
+                "--gguf-quant",
+                "q4_k",
+            ],
+            &out_onnx,
+        ),
+        (
+            vec![
+                "export",
+                mlir_s,
+                "-o",
+                out_st.to_str().expect("safetensors path utf8"),
+                "--gguf-quant",
+                "q5_k",
+            ],
+            &out_st,
+        ),
+        (
+            vec![
+                "export",
+                mlir_s,
+                "--format",
+                "onnx",
+                "-o",
+                out_explicit_onnx.to_str().expect("explicit path utf8"),
+                "--gguf-quant",
+                "q6_k",
+            ],
+            &out_explicit_onnx,
+        ),
+    ];
+    for (args, out_path) in mismatch_cases {
+        let res = run_cli(&args, None);
+        assert!(
+            !res.status.success(),
+            "expected failure for non-gguf export with --gguf-quant: {args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("--gguf-quant") && stderr.contains("gguf"),
+            "expected clear --gguf-quant error message, got:\n{stderr}"
+        );
+        assert!(
+            !out_path.exists(),
+            "output file {} should not be created on format mismatch",
+            out_path.display()
+        );
+    }
+
+    let _ = fs::remove_file(&mlir_path);
+}

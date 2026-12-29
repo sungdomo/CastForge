@@ -16,7 +16,7 @@ pub use detect::{detect_export_format, detect_import_format};
 pub use gguf::{
     GgmlType, GgufExportTranslator, GgufImportTranslator, GgufMetadataValue, GgufValueType,
     decode_ggml_blocks, encode_ggml_blocks, export_gguf_bytes, export_gguf_bytes_with_target,
-    export_gguf_file, import_gguf_bytes, import_gguf_file,
+    export_gguf_file, export_gguf_file_with_target, import_gguf_bytes, import_gguf_file,
 };
 pub use hf_config::{
     HfConfigImportTranslator, HfModelConfig, import_hf_config_json,

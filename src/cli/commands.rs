@@ -32,7 +32,7 @@ use crate::ir::{
     BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim,
     MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OnnxExportOptions, OpId, Payload,
     PrintOptions, ResourceEmitPolicy, ResourcePrintReport, TensorType, collect_module_tensors,
-    detect_export_format, detect_import_format, export_gguf_file,
+    detect_export_format, detect_import_format, export_gguf_file, export_gguf_file_with_target,
     export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
     import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
     is_mlir_bytecode, load_npy_f32_file, load_safetensors_f32_file, parse_mlir_bytecode,
@@ -1437,6 +1437,7 @@ pub fn run() -> Result<()> {
             external_data,
             external_data_threshold,
             external_data_location,
+            gguf_quant,
         } => {
             let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
@@ -1449,12 +1450,22 @@ pub fn run() -> Result<()> {
                 Some(f) => f,
                 None => detect_export_format(&output)?.to_string(),
             };
-            match fmt.trim().to_ascii_lowercase().as_str() {
+            let normalized_fmt = fmt.trim().to_ascii_lowercase();
+            if gguf_quant.is_some() && normalized_fmt != "gguf" {
+                anyhow::bail!(
+                    "`--gguf-quant` is only supported when exporting to `gguf` format \
+                     (resolved format: `{normalized_fmt}`)"
+                );
+            }
+            match normalized_fmt.as_str() {
                 "mlirbc" => {
                     let bytes = write_mlir_bytecode(&module)?;
                     atomic_write_bytes(&output, &bytes)?;
                 }
-                "gguf" => export_gguf_file(&module, &output)?,
+                "gguf" => match gguf_quant {
+                    Some(target) => export_gguf_file_with_target(&module, &output, target.into())?,
+                    None => export_gguf_file(&module, &output)?,
+                },
                 "safetensors" | "st" => {
                     let store = collect_module_tensors(&module);
                     store.save_safetensors_file(&output)?;
