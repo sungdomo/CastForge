@@ -93,7 +93,8 @@ pub(crate) use op_helpers::{
     reverse_index_expr, rowwise_shape, slice_plan, transpose_nd_index_expr,
 };
 pub use profiler::{
-    OpProfileMeta, OpProfileRecord, OpProfiler, TraceSpan, finalize_op_profile_records,
+    OpProfileMeta, OpProfileRecord, OpProfiler, TIMING_SOURCE_GPU_TIMESTAMP,
+    TIMING_SOURCE_HOST_SYNC_FALLBACK, TraceSpan, finalize_op_profile_records,
     format_op_profile_table, serialize_chrome_trace_json, trace_spans_from_records,
     write_chrome_trace,
 };

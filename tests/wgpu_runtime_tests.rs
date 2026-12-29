@@ -1763,4 +1763,210 @@ module @wgpu_fast_hex_const {
             castforge_session_destroy(sess);
         }
     }
+
+    #[test]
+    fn test_wgpu_multi_output_profiled_and_benchmark_verification() {
+        use castforge::codegen::{
+            TIMING_SOURCE_GPU_TIMESTAMP, TIMING_SOURCE_HOST_SYNC_FALLBACK, format_op_profile_table,
+            serialize_chrome_trace_json, trace_spans_from_records,
+        };
+
+        let module = parse_mlir(MULTI_OUTPUT_MLIR).expect("parse multi-output MLIR");
+        let fn_id = module.functions()[0];
+        let inputs = generate_synthetic_inputs(&module, Some(fn_id)).expect("synthetic inputs");
+        let expected = evaluate_function(&module, fn_id, &inputs).expect("CPU eval");
+        assert_eq!(expected.len(), 2);
+
+        let exec = WgpuExecutor::compile(&module, &TargetConfig::default(), Some("forward"))
+            .expect("compile multi-output WgpuExecutor");
+
+        // 1. Profiled multi-output execution stamps timing_source and returns all outputs.
+        let (prof_outs, prof_recs) = exec
+            .execute_profiled_all(&inputs)
+            .expect("execute_profiled_all");
+        assert_eq!(prof_outs.len(), 2);
+        let prof_rep = compare_output_tensors_with_tol(&expected, &prof_outs, 1e-4, 1e-4)
+            .expect("compare profiled multi-outputs");
+        assert!(prof_rep.passed, "{}", prof_rep.format_failure());
+        assert!(!prof_recs.is_empty());
+        let expected_src = if exec.supports_timestamp_query() {
+            TIMING_SOURCE_GPU_TIMESTAMP
+        } else {
+            TIMING_SOURCE_HOST_SYNC_FALLBACK
+        };
+        for rec in &prof_recs {
+            assert_eq!(rec.timing_source.as_deref(), Some(expected_src));
+        }
+
+        // 2. Host fallback stamps host_sync_fallback in records, table notice, and Chrome trace.
+        let (fb_outs, fb_recs) = exec
+            .execute_profiled_host_fallback_all(&inputs)
+            .expect("execute_profiled_host_fallback_all");
+        assert_eq!(fb_outs.len(), 2);
+        let fb_rep = compare_output_tensors_with_tol(&expected, &fb_outs, 1e-4, 1e-4)
+            .expect("compare fallback multi-outputs");
+        assert!(fb_rep.passed, "{}", fb_rep.format_failure());
+        for rec in &fb_recs {
+            assert_eq!(
+                rec.timing_source.as_deref(),
+                Some(TIMING_SOURCE_HOST_SYNC_FALLBACK)
+            );
+        }
+        let fb_table = format_op_profile_table(&fb_recs, None);
+        assert!(fb_table.contains("Timing source: host_sync_fallback"));
+        assert!(fb_table.contains("GPU timestamp queries were unavailable"));
+        let fb_spans = trace_spans_from_records(&fb_recs, "wgsl");
+        let fb_trace: serde_json::Value = serde_json::from_str(
+            &serialize_chrome_trace_json(&fb_spans, "wgsl").expect("serialize fallback trace"),
+        )
+        .expect("parse fallback trace");
+        assert_eq!(
+            fb_trace["traceEvents"][0]["args"]["timing_source"],
+            TIMING_SOURCE_HOST_SYNC_FALLBACK
+        );
+
+        // 3. Profiled WGSL benchmark verifies all outputs while preserving `outputs` compat.
+        let bench = jit_execute_and_benchmark_with_options(
+            &module,
+            CodegenTarget::Wgsl,
+            &TargetConfig::default().with_profile_ops(true),
+            &JitBenchmarkOptions {
+                warmup: 1,
+                iterations: 2,
+                repetitions: 2,
+                inputs: Some(inputs),
+                ..JitBenchmarkOptions::default()
+            },
+        )
+        .expect("multi-output profiled WGSL bench");
+        assert!(bench.numerics_verified, "{}", bench.format_failure());
+        assert_eq!(bench.all_outputs.len(), 2);
+        assert_eq!(bench.outputs, bench.all_outputs[0]);
+        assert_eq!(bench.all_outputs[1].len(), 8);
+        let bench_recs = bench.op_profiles.as_deref().expect("bench op_profiles");
+        assert!(!bench_recs.is_empty());
+        for rec in bench_recs {
+            assert_eq!(rec.calls, 4);
+            assert_eq!(rec.timing_source.as_deref(), Some(expected_src));
+        }
+
+        // 4. Corrupting output tensor index 1 must fail multi-output verification.
+        let mut corrupted = bench.all_outputs.clone();
+        corrupted[1][0] += 1.0;
+        let bad_rep = compare_output_tensors_with_tol(&expected, &corrupted, 1e-4, 1e-4)
+            .expect("compare corrupted outputs");
+        assert!(!bad_rep.passed);
+        assert_eq!(
+            bad_rep.worst_mismatch.map(|m| m.output_index),
+            Some(1),
+            "mismatch must pinpoint output tensor 1"
+        );
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_cli_wgsl_multi_output_run_and_bench_and_timing_source() {
+        use castforge::codegen::{TIMING_SOURCE_GPU_TIMESTAMP, TIMING_SOURCE_HOST_SYNC_FALLBACK};
+        use std::process::Command;
+
+        let bin = env!("CARGO_BIN_EXE_castforge");
+        let pid = std::process::id();
+        let model_path = std::env::temp_dir().join(format!("castforge_wgsl_multi_out_{pid}.mlir"));
+        let run_trace = std::env::temp_dir().join(format!("castforge_wgsl_multi_run_{pid}.json"));
+        let bench_trace =
+            std::env::temp_dir().join(format!("castforge_wgsl_multi_bench_{pid}.json"));
+        std::fs::write(&model_path, MULTI_OUTPUT_MLIR).expect("write multi-output MLIR");
+        let model_s = model_path.to_str().expect("model path");
+
+        // 1. `castforge run -t wgsl --profile-ops --trace-out --json` returns all outputs.
+        let run_out = Command::new(bin)
+            .args([
+                "run",
+                model_s,
+                "-t",
+                "wgsl",
+                "--profile-ops",
+                "--trace-out",
+                run_trace.to_str().expect("run trace"),
+                "--json",
+            ])
+            .output()
+            .expect("run castforge run -t wgsl multi-output");
+        assert!(
+            run_out.status.success(),
+            "multi-output run failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let run_json: serde_json::Value =
+            serde_json::from_slice(&run_out.stdout).expect("parse run json");
+        assert_eq!(run_json["passed"], true);
+        let run_outputs = run_json["outputs"].as_array().expect("outputs array");
+        assert_eq!(run_outputs.len(), 2);
+        assert_eq!(run_outputs[0].as_array().expect("out0").len(), 4);
+        assert_eq!(run_outputs[1].as_array().expect("out1").len(), 8);
+        let run_ops = run_json["op_profiles"].as_array().expect("op_profiles");
+        let run_src = run_ops[0]["timing_source"]
+            .as_str()
+            .expect("timing_source in run op_profiles");
+        assert!(
+            run_src == TIMING_SOURCE_GPU_TIMESTAMP || run_src == TIMING_SOURCE_HOST_SYNC_FALLBACK,
+            "unexpected timing_source: {run_src}"
+        );
+        let run_events = assert_valid_chrome_trace(&run_trace, 1);
+        assert_eq!(run_events[0]["args"]["timing_source"], run_src);
+
+        // 2. `castforge run -t wgsl --profile-ops` (text) prints Timing source line.
+        let run_text = Command::new(bin)
+            .args(["run", model_s, "-t", "wgsl", "--profile-ops"])
+            .output()
+            .expect("run text multi-output");
+        assert!(run_text.status.success());
+        let run_stdout = String::from_utf8_lossy(&run_text.stdout);
+        assert!(run_stdout.contains("Numerical verification: PASSED"));
+        assert!(run_stdout.contains(&format!("Timing source: {run_src}")));
+
+        // 3. `castforge bench -t wgsl --profile-ops --trace-out --json` verifies all outputs.
+        let bench_out = Command::new(bin)
+            .args([
+                "bench",
+                model_s,
+                "-t",
+                "wgsl",
+                "--warmup",
+                "1",
+                "--iters",
+                "2",
+                "--profile-ops",
+                "--trace-out",
+                bench_trace.to_str().expect("bench trace"),
+                "--json",
+            ])
+            .output()
+            .expect("run castforge bench -t wgsl multi-output");
+        assert!(
+            bench_out.status.success(),
+            "multi-output bench failed: {}",
+            String::from_utf8_lossy(&bench_out.stderr)
+        );
+        let bench_json: serde_json::Value =
+            serde_json::from_slice(&bench_out.stdout).expect("parse bench json");
+        assert_eq!(bench_json["numerics_verified"], true);
+        let all_outs = bench_json["all_outputs"]
+            .as_array()
+            .expect("all_outputs array");
+        assert_eq!(all_outs.len(), 2);
+        assert_eq!(bench_json["outputs"], all_outs[0]);
+        assert_eq!(all_outs[1].as_array().expect("bench out1").len(), 8);
+        let bench_ops = bench_json["op_profiles"].as_array().expect("op_profiles");
+        let bench_src = bench_ops[0]["timing_source"]
+            .as_str()
+            .expect("timing_source in bench op_profiles");
+        assert_eq!(bench_src, run_src);
+        let bench_events = assert_valid_chrome_trace(&bench_trace, 1);
+        assert_eq!(bench_events[0]["args"]["timing_source"], bench_src);
+
+        let _ = std::fs::remove_file(&model_path);
+        let _ = std::fs::remove_file(&run_trace);
+        let _ = std::fs::remove_file(&bench_trace);
+    }
 }
