@@ -2020,6 +2020,49 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     gap: 6px;
     min-width: 0;
   }}
+  .mlir-action-bar {{
+    padding: 6px 14px;
+    min-height: 36px;
+    background: #0a101d;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-shrink: 0;
+  }}
+  .mlir-action-bar.is-idle .mlir-action-target {{
+    color: var(--muted);
+    opacity: 0.78;
+  }}
+  .mlir-action-target {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }}
+  .mlir-jump-btn {{
+    flex-shrink: 0;
+    background: rgba(12, 29, 46, 0.92);
+    border-color: rgba(56, 189, 248, 0.75);
+    color: #7dd3fc;
+    font-weight: 600;
+  }}
+  .mlir-jump-btn:hover:not(:disabled) {{
+    background: rgba(17, 41, 64, 0.96);
+    border-color: var(--accent);
+    color: #bae6fd;
+  }}
+  .mlir-jump-btn:disabled {{
+    opacity: 0.45;
+    cursor: default;
+    border-color: var(--border);
+    color: var(--muted);
+    background: rgba(15, 23, 42, 0.6);
+  }}
   .diff-summary-bar {{
     padding: 6px 14px;
     background: rgba(15, 23, 42, 0.92);
@@ -2053,11 +2096,16 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     flex: 1;
     min-height: 180px;
     max-width: 100%;
-    padding: 12px 14px;
+    padding: 10px 0;
     overflow: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 12px;
     line-height: 1.55;
+  }}
+  .mlir-code-track {{
+    display: block;
+    min-width: 100%;
+    width: max-content;
   }}
   pre.wrap-lines {{
     white-space: pre-wrap;
@@ -2065,62 +2113,114 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     word-break: break-word;
     overflow-x: hidden;
   }}
+  pre.wrap-lines .mlir-code-track {{
+    width: 100%;
+    min-width: 0;
+  }}
   pre.wrap-lines .code-line,
   pre.wrap-lines .diff-add,
   pre.wrap-lines .diff-del,
   pre.wrap-lines .diff-ctx,
-  pre.wrap-lines .diff-meta {{
+  pre.wrap-lines .diff-meta,
+  pre.wrap-lines .diff-hunk {{
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     word-break: break-word;
   }}
-  .code-line {{
-    display: block;
-    padding: 0 4px;
+  pre.wrap-lines .mlir-line-text {{
+    flex: 1 1 0;
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }}
+  pre.wrap-lines .mlir-line-gutter {{
+    align-items: flex-start;
+    padding-top: 3px;
+  }}
+  .code-line,
+  .diff-add,
+  .diff-del,
+  .diff-meta,
+  .diff-hunk,
+  .diff-ctx {{
+    display: flex;
+    align-items: stretch;
+    width: 100%;
+    min-height: 1.55em;
+  }}
+  .mlir-line-gutter {{
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    flex: 0 0 24px;
+    width: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: #0b1120;
     border-left: 2px solid transparent;
+    color: var(--accent);
+    user-select: none;
+    pointer-events: none;
+  }}
+  .mlir-line-gutter-icon {{
+    width: 12px;
+    height: 12px;
+    opacity: 0;
+    transition: opacity 0.12s;
+  }}
+  .mlir-line-text {{
+    flex: 1 0 auto;
+    white-space: pre;
+    padding: 0 14px 0 4px;
   }}
   .diff-add {{
     color: #4ade80;
-    display: block;
-    padding: 0 4px;
-    border-left: 2px solid rgba(74, 222, 128, 0.7);
     background: rgba(74, 222, 128, 0.08);
+  }}
+  .diff-add .mlir-line-gutter {{
+    border-left-color: rgba(74, 222, 128, 0.7);
+    background: linear-gradient(rgba(74, 222, 128, 0.08), rgba(74, 222, 128, 0.08)), #0b1120;
   }}
   .diff-del {{
     color: #f87171;
-    display: block;
-    padding: 0 4px;
-    border-left: 2px solid rgba(248, 113, 113, 0.7);
     background: rgba(248, 113, 113, 0.08);
   }}
-  .diff-meta {{ color: var(--accent); display: block; padding: 0 4px; }}
+  .diff-del .mlir-line-gutter {{
+    border-left-color: rgba(248, 113, 113, 0.7);
+    background: linear-gradient(rgba(248, 113, 113, 0.08), rgba(248, 113, 113, 0.08)), #0b1120;
+  }}
+  .diff-meta {{ color: var(--accent); }}
   .diff-hunk {{
     color: var(--accent);
-    display: block;
     margin-top: 6px;
-    padding: 2px 6px;
     background: rgba(56, 189, 248, 0.1);
-    border-left: 2px solid var(--accent);
     font-weight: 600;
+  }}
+  .diff-hunk .mlir-line-gutter {{
+    border-left-color: var(--accent);
+    background: linear-gradient(rgba(56, 189, 248, 0.1), rgba(56, 189, 248, 0.1)), #0b1120;
+  }}
+  .diff-hunk .mlir-line-text {{
+    padding: 2px 14px 2px 4px;
   }}
   .diff-ctx {{
     color: var(--text);
-    display: block;
-    padding: 0 4px;
-    border-left: 2px solid transparent;
   }}
   .diff-fold-btn {{
     display: block;
     width: 100%;
     text-align: left;
     margin: 4px 0;
-    padding: 3px 8px;
+    padding: 3px 14px 3px 28px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
     color: var(--muted);
     background: rgba(30, 41, 59, 0.75);
     border: 1px dashed var(--border-interactive);
-    border-radius: 4px;
+    border-left: none;
+    border-right: none;
   }}
   .diff-fold-btn:hover {{
     color: var(--text);
@@ -2129,45 +2229,44 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .diff-active-change {{
     box-shadow: inset 0 0 0 1px rgba(250, 204, 21, 0.55);
   }}
+  .diff-active-change .mlir-line-gutter {{
+    box-shadow: inset 0 1px 0 rgba(250, 204, 21, 0.55),
+      inset 0 -1px 0 rgba(250, 204, 21, 0.55);
+  }}
   .mlir-line-match {{
     background: rgba(56, 189, 248, 0.22);
-    border-left-color: var(--accent);
     box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
+  }}
+  .mlir-line-match .mlir-line-gutter {{
+    border-left-color: var(--accent);
+    background: linear-gradient(rgba(56, 189, 248, 0.22), rgba(56, 189, 248, 0.22)), #0b1120;
+    box-shadow: inset 0 1px 0 rgba(56, 189, 248, 0.45),
+      inset 0 -1px 0 rgba(56, 189, 248, 0.45);
   }}
   .mlir-linkable {{
     cursor: pointer;
-    position: relative;
     transition: background 0.12s;
   }}
   .mlir-linkable:hover {{
     background: rgba(56, 189, 248, 0.14);
   }}
+  .mlir-linkable:hover .mlir-line-gutter {{
+    background: linear-gradient(rgba(56, 189, 248, 0.14), rgba(56, 189, 248, 0.14)), #0b1120;
+  }}
+  .mlir-linkable.mlir-line-match:hover {{
+    background: rgba(56, 189, 248, 0.24);
+  }}
+  .mlir-linkable.mlir-line-match:hover .mlir-line-gutter {{
+    background: linear-gradient(rgba(56, 189, 248, 0.24), rgba(56, 189, 248, 0.24)), #0b1120;
+  }}
   .mlir-linkable:focus-visible {{
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }}
-  .mlir-linkable:hover,
-  .mlir-linkable:focus-visible,
-  .mlir-linkable.mlir-line-match {{
-    padding-right: 84px;
-  }}
-  .mlir-linkable:hover::after,
-  .mlir-linkable:focus-visible::after,
-  .mlir-linkable.mlir-line-match::after {{
-    content: 'Jump to node';
-    position: absolute;
-    right: 6px;
-    top: 1px;
-    padding: 0 6px;
-    border-radius: 4px;
-    background: rgba(8, 47, 73, 0.92);
-    border: 1px solid rgba(56, 189, 248, 0.55);
-    color: #7dd3fc;
-    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
-    font-size: 10px;
-    font-weight: 600;
-    line-height: 1.5;
-    pointer-events: none;
+  .mlir-linkable:hover .mlir-line-gutter-icon,
+  .mlir-linkable:focus-visible .mlir-line-gutter-icon,
+  .mlir-linkable.mlir-line-match .mlir-line-gutter-icon {{
+    opacity: 1;
   }}
   .arena-panel {{
     padding: 10px 12px;
@@ -2893,6 +2992,17 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
             </button>
           </div>
         </div>
+        <div id="mlirActionBar" class="mlir-action-bar is-idle">
+          <span id="mlirActionTarget" class="mlir-action-target"
+          >Hover or select a linked MLIR line to jump</span>
+          <button
+            id="mlirJumpBtn"
+            type="button"
+            class="mini-btn mlir-jump-btn"
+            aria-label="Jump to linked graph node"
+            disabled
+          >Jump to node</button>
+        </div>
         <div id="diffSummaryBar" class="diff-summary-bar" hidden>
           <span class="diff-counts">
             <span id="diffCountDel" class="diff-count-del">-0 removed</span>
@@ -2978,6 +3088,8 @@ let searchQuery = '';
 const activeCategories = new Set();
 let selectedNodeKey = null;
 let selectedNodeId = null;
+let hoveredMlirNodeId = null;
+let focusedMlirNodeId = null;
 let diffChangeEls = [];
 let currentChangeIdx = -1;
 let matchCountTimer = null;
@@ -3287,6 +3399,57 @@ function parseUnifiedDiff(diffText) {{
   return {{ headers, body, removed, added }};
 }}
 
+function buildMlirLineContent(span, text, isLinkable) {{
+  const gutter = document.createElement('span');
+  gutter.className = 'mlir-line-gutter';
+  gutter.setAttribute('aria-hidden', 'true');
+  if (isLinkable) {{
+    gutter.innerHTML = '<svg class="mlir-line-gutter-icon" viewBox="0 0 16 16" fill="none"'
+      + ' stroke="currentColor" stroke-width="1.8" stroke-linecap="round"'
+      + ' stroke-linejoin="round" aria-hidden="true">'
+      + '<path d="M4.5 11.5L11.5 4.5"></path>'
+      + '<path d="M6 4.5H11.5V10"></path></svg>';
+  }}
+  const content = document.createElement('span');
+  content.className = 'mlir-line-text';
+  content.textContent = text;
+  span.appendChild(gutter);
+  span.appendChild(content);
+}}
+
+function updateMlirActionBar() {{
+  const bar = document.getElementById('mlirActionBar');
+  const targetEl = document.getElementById('mlirActionTarget');
+  const jumpBtn = document.getElementById('mlirJumpBtn');
+  if (!bar || !targetEl || !jumpBtn) return;
+  const setIdle = () => {{
+    bar.classList.add('is-idle');
+    targetEl.textContent = 'Hover or select a linked MLIR line to jump';
+    targetEl.removeAttribute('title');
+    jumpBtn.dataset.nodeId = '';
+    jumpBtn.disabled = true;
+    jumpBtn.setAttribute('aria-label', 'Jump to linked graph node');
+  }};
+  const activeId = hoveredMlirNodeId || focusedMlirNodeId || selectedNodeId;
+  if (!activeId || FRAMES.length === 0) {{
+    setIdle();
+    return;
+  }}
+  const {{ nodes, edges }} = getCurrentGraphData();
+  const node = nodes.find(n => n.id === activeId);
+  if (!node) {{
+    setIdle();
+    return;
+  }}
+  const label = formatJumpPillLabel(node, edges);
+  bar.classList.remove('is-idle');
+  targetEl.textContent = label;
+  targetEl.title = label;
+  jumpBtn.dataset.nodeId = node.id;
+  jumpBtn.disabled = false;
+  jumpBtn.setAttribute('aria-label', 'Jump to node ' + label);
+}}
+
 function createDiffLineSpan(entry, nodes, edges) {{
   const span = document.createElement('span');
   if (entry.type === 'add') span.className = 'diff-add';
@@ -3295,12 +3458,12 @@ function createDiffLineSpan(entry, nodes, edges) {{
   else span.className = 'diff-ctx';
   if (entry.type === 'hunk') {{
     span.dataset.diffType = 'hunk';
-    span.textContent = entry.text;
+    buildMlirLineContent(span, entry.text, false);
     return span;
   }}
   const raw = entry.text.slice(2);
   annotateMlirLine(span, raw, entry.fn || '', entry.type, nodes, edges);
-  span.textContent = entry.text;
+  buildMlirLineContent(span, entry.text, Boolean(span.dataset.nodeId));
   return span;
 }}
 
@@ -3369,6 +3532,8 @@ function updateDiffNavButtons() {{
 
 function renderSnapshotLines(codeEl, text, nodes, edges) {{
   codeEl.innerHTML = '';
+  const track = document.createElement('span');
+  track.className = 'mlir-code-track';
   const lines = (text || '').split('\n');
   const frag = document.createDocumentFragment();
   let currentFn = '';
@@ -3379,10 +3544,11 @@ function renderSnapshotLines(codeEl, text, nodes, edges) {{
     span.className = 'code-line';
     span.dataset.lineIdx = String(idx);
     annotateMlirLine(span, line, currentFn, '', nodes, edges);
-    span.textContent = line;
+    buildMlirLineContent(span, line, Boolean(span.dataset.nodeId));
     frag.appendChild(span);
   }});
-  codeEl.appendChild(frag);
+  track.appendChild(frag);
+  codeEl.appendChild(track);
 }}
 
 function expandFoldButton(btn) {{
@@ -3506,6 +3672,8 @@ function renderMlirPane(f, autoScrollDiff) {{
   const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
   diffChangeEls = [];
   currentChangeIdx = -1;
+  hoveredMlirNodeId = null;
+  focusedMlirNodeId = null;
   if (copyBtn) copyBtn.disabled = false;
 
   if (isSingle) {{
@@ -3525,6 +3693,7 @@ function renderMlirPane(f, autoScrollDiff) {{
     setStatusText(document.getElementById('diffNavPos'), '');
     titleEl.textContent = 'MLIR IR Snapshot';
     renderSnapshotLines(codeEl, f.mlir_text || '', nodes, edges);
+    updateMlirActionBar();
     return;
   }}
 
@@ -3563,11 +3732,13 @@ function renderMlirPane(f, autoScrollDiff) {{
       }}
     }}
 
+    const track = document.createElement('span');
+    track.className = 'mlir-code-track';
     const frag = document.createDocumentFragment();
     parsed.headers.forEach(h => {{
       const sp = document.createElement('span');
       sp.className = 'diff-meta';
-      sp.textContent = h;
+      buildMlirLineContent(sp, h, false);
       frag.appendChild(sp);
     }});
 
@@ -3606,7 +3777,8 @@ function renderMlirPane(f, autoScrollDiff) {{
         frag.appendChild(foldBtn);
       }}
     }}
-    codeEl.appendChild(frag);
+    track.appendChild(frag);
+    codeEl.appendChild(track);
     if (diffChangeEls.length > 0) {{
       currentChangeIdx = 0;
       diffChangeEls[0].classList.add('diff-active-change');
@@ -3617,6 +3789,7 @@ function renderMlirPane(f, autoScrollDiff) {{
     }} else {{
       updateDiffNavButtons();
     }}
+    updateMlirActionBar();
   }} else {{
     diffBtn.setAttribute('aria-pressed', 'false');
     diffBtn.textContent = 'Show Diff';
@@ -3625,6 +3798,7 @@ function renderMlirPane(f, autoScrollDiff) {{
     setStatusText(document.getElementById('diffNavPos'), '');
     titleEl.textContent = 'MLIR IR Snapshot';
     renderSnapshotLines(codeEl, f.mlir_text || '', nodes, edges);
+    updateMlirActionBar();
   }}
 }}
 
@@ -3718,6 +3892,8 @@ function clearSelection() {{
   const prevId = selectedNodeId;
   selectedNodeId = null;
   selectedNodeKey = null;
+  hoveredMlirNodeId = null;
+  focusedMlirNodeId = null;
   clearNodeHighlights();
   const codeEl = document.getElementById('mlirCode');
   if (codeEl) {{
@@ -3726,22 +3902,29 @@ function clearSelection() {{
     }});
   }}
   const clearBtn = document.getElementById('clearSelectionBtn');
+  const jumpBtn = document.getElementById('mlirJumpBtn');
   const inspector = document.getElementById('inspector');
   const prevCard = findRenderedCardById(prevId);
   const active = document.activeElement;
   const focusTarget = (active && clearBtn && active === clearBtn)
     ? clearBtn
-    : (active && inspector && inspector.contains(active))
-      ? active
-      : null;
+    : (active && jumpBtn && active === jumpBtn)
+      ? jumpBtn
+      : (active && inspector && inspector.contains(active))
+        ? active
+        : null;
   if (focusTarget) {{
     withFocusHandoff(
       focusTarget,
-      () => resetInspector(),
+      () => {{
+        resetInspector();
+        updateMlirActionBar();
+      }},
       [prevCard, '#graphSearchInput', '#mlirCode', '#tabInspector']
     );
   }} else {{
     resetInspector();
+    updateMlirActionBar();
   }}
 }}
 
@@ -3920,6 +4103,8 @@ function selectNode(node, cardEl, shouldScroll) {{
   }});
   setClearBtnVisible(true);
   highlightMlirForNode(node, edges, shouldScroll !== false);
+  updateMlirActionBar();
+  const ssa = getPrimarySsa(node, edges);
   updateInspectorTabBadge(ssa ? '%' + ssa : (node.op_name || '1'));
 }}
 
@@ -4442,7 +4627,10 @@ function renderGraph(debounceCount = false) {{
 }}
 
 function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById) {{
-  if (!selectedNodeKey) return;
+  if (!selectedNodeKey) {{
+    updateMlirActionBar();
+    return;
+  }}
   const matched = findMatchingNode(selectedNodeKey, nodes, edges);
   if (matched) {{
     const card = cardById.get(matched.id) || null;
@@ -4451,6 +4639,7 @@ function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById) {{
     selectedNodeId = null;
     clearNodeHighlights();
     updateInspectorTabBadge('');
+    updateMlirActionBar();
     const label = selectedNodeKey.ssa_name
       ? '%' + selectedNodeKey.ssa_name
       : selectedNodeKey.label;
@@ -4581,6 +4770,9 @@ function renderMain() {{
     const copyBtn = document.getElementById('copyMlirBtn');
     if (copyBtn) copyBtn.disabled = true;
     document.getElementById('diffSummaryBar').hidden = true;
+    hoveredMlirNodeId = null;
+    focusedMlirNodeId = null;
+    updateMlirActionBar();
     setStatusText(document.getElementById('diffNavPos'), '');
     document.getElementById('stepIndicator').textContent = 'No frames';
     document.getElementById('mlirCode').textContent = '';
@@ -4892,15 +5084,60 @@ document.getElementById('diffToggleBtn').onclick = () => {{
   }}
 }};
 const mlirCodeEl = document.getElementById('mlirCode');
+const mlirPanelEl = document.getElementById('mlirPanel');
+const mlirJumpBtn = document.getElementById('mlirJumpBtn');
+const activateMlirNode = (targetId) => {{
+  if (!targetId) return;
+  if (window.matchMedia && window.matchMedia('(max-width: 1024px)').matches) {{
+    setActiveCompactPane('graph', false);
+  }}
+  jumpToNodeById(targetId);
+}};
+if (mlirJumpBtn) {{
+  mlirJumpBtn.onclick = () => activateMlirNode(mlirJumpBtn.dataset.nodeId || '');
+}}
+if (mlirPanelEl) {{
+  mlirPanelEl.addEventListener('mouseleave', () => {{
+    if (hoveredMlirNodeId !== null) {{
+      hoveredMlirNodeId = null;
+      updateMlirActionBar();
+    }}
+  }});
+}}
 if (mlirCodeEl) {{
   const activateMlirLine = (lineEl) => {{
     const targetId = lineEl && lineEl.dataset ? lineEl.dataset.nodeId : '';
-    if (!targetId) return;
-    if (window.matchMedia && window.matchMedia('(max-width: 1024px)').matches) {{
-      setActiveCompactPane('graph', false);
-    }}
-    jumpToNodeById(targetId);
+    activateMlirNode(targetId);
   }};
+  mlirCodeEl.addEventListener('mouseover', e => {{
+    if (!e.target || typeof e.target.closest !== 'function') return;
+    const lineEl = e.target.closest('[data-node-id]');
+    if (!lineEl || !mlirCodeEl.contains(lineEl)) return;
+    const nextId = lineEl.dataset.nodeId || null;
+    if (nextId !== hoveredMlirNodeId) {{
+      hoveredMlirNodeId = nextId;
+      updateMlirActionBar();
+    }}
+  }});
+  mlirCodeEl.addEventListener('focusin', e => {{
+    if (!e.target || typeof e.target.closest !== 'function') return;
+    const lineEl = e.target.closest('[data-node-id]');
+    const nextId = (lineEl && mlirCodeEl.contains(lineEl))
+      ? (lineEl.dataset.nodeId || null)
+      : null;
+    if (nextId !== focusedMlirNodeId) {{
+      focusedMlirNodeId = nextId;
+      updateMlirActionBar();
+    }}
+  }});
+  mlirCodeEl.addEventListener('focusout', e => {{
+    const rel = e.relatedTarget;
+    if (rel && (rel === mlirJumpBtn || mlirCodeEl.contains(rel))) return;
+    if (focusedMlirNodeId !== null) {{
+      focusedMlirNodeId = null;
+      updateMlirActionBar();
+    }}
+  }});
   mlirCodeEl.addEventListener('click', e => {{
     const sel = window.getSelection ? String(window.getSelection()) : '';
     if (sel.length > 0) return;
@@ -4921,9 +5158,19 @@ document.getElementById('clearSelectionBtn').onclick = () => clearSelection();
 window.addEventListener('keydown', e => {{
   const active = document.activeElement;
   const inTextInput = Boolean(active && active.closest('input, textarea, select'));
-  if (e.key === 'Escape' && !inTextInput && (selectedNodeId || selectedNodeKey)) {{
+  if (
+    e.key === 'Escape'
+    && !inTextInput
+    && (selectedNodeId || selectedNodeKey || hoveredMlirNodeId || focusedMlirNodeId)
+  ) {{
     e.preventDefault();
-    clearSelection();
+    if (selectedNodeId || selectedNodeKey) {{
+      clearSelection();
+    }} else {{
+      hoveredMlirNodeId = null;
+      focusedMlirNodeId = null;
+      updateMlirActionBar();
+    }}
     return;
   }}
   if (FRAMES.length <= 1) return;
@@ -5906,6 +6153,48 @@ mod tests {
         assert!(
             !grip_rule.contains("#475569"),
             ".pane-splitter-grip must not use low-contrast #475569 fill"
+        );
+    }
+
+    #[test]
+    fn timeline_html_emits_full_width_scroll_track_sticky_gutter_and_diff_hunk_wrap() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            ".mlir-code-track {",
+            "min-width: 100%;",
+            "width: max-content;",
+            "pre.wrap-lines .mlir-code-track {",
+            "pre.wrap-lines .diff-hunk {",
+            ".mlir-line-gutter {",
+            "position: sticky;",
+            "left: 0;",
+            "width: 24px;",
+            r#"id="mlirActionBar""#,
+            r#"id="mlirActionTarget""#,
+            r#"id="mlirJumpBtn""#,
+            "function buildMlirLineContent(span, text, isLinkable)",
+            "function updateMlirActionBar()",
+            "bar.classList.add('is-idle');",
+            "jumpBtn.disabled = true;",
+            "document.createElement('span')",
+            "track.className = 'mlir-code-track';",
+            "hoveredMlirNodeId || focusedMlirNodeId",
+            "rel === mlirJumpBtn || mlirCodeEl.contains(rel)",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing scroll-track/gutter/action-bar invariant `{needle}`"
+            );
+        }
+
+        assert!(
+            !html.contains("padding-right: 84px;"),
+            "overlapping padding-right: 84px rule must be removed from .mlir-linkable"
+        );
+        assert!(
+            !html.contains(".mlir-linkable:hover::after"),
+            "overlapping ::after jump badge must be removed from .mlir-linkable"
         );
     }
 
