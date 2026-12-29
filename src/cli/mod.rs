@@ -8,6 +8,8 @@ mod diagnostics;
 pub mod doctor;
 pub mod inspect;
 mod io;
+#[cfg(feature = "serving")]
+pub mod serve;
 
 pub use args::{
     BytecodeEmitArgs, Cli, Commands, MlirPrintArgs, ResourceEmitArgs, SplitInputArgs,

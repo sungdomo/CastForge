@@ -2265,6 +2265,25 @@ pub fn run() -> Result<()> {
             let registry = PassRegistry::with_builtin_passes();
             run_direct_pass(&registry, &args)?;
         }
+
+        #[cfg(feature = "serving")]
+        Commands::Serve {
+            model,
+            metadata,
+            host,
+            port,
+            workers,
+            max_body_bytes,
+        } => {
+            crate::cli::serve::run_serve(&crate::cli::serve::ServeOptions {
+                model: &model,
+                metadata: metadata.as_deref(),
+                host: &host,
+                port,
+                workers,
+                max_body_bytes,
+            })?;
+        }
     }
 
     Ok(())
