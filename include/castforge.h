@@ -320,6 +320,17 @@ int32_t castforge_session_run(
  */
 void castforge_free_tensors(CastForgeTensor *tensors, size_t num_tensors);
 
+/**
+ * Enumerates live host `wgpu` GPU and software compute adapters and writes a JSON object
+ * (`{"devices": [...]}`) with canonical URIs, backend names, device types, and compute limits
+ * into `*out_devices_json` (free with `castforge_free_string`). Requires `--features gpu-wgpu`.
+ * Non-null output pointers are initialized to NULL on entry and must not alias one another.
+ */
+int32_t castforge_list_devices(
+    char **out_devices_json,
+    char **out_error
+);
+
 #ifdef __cplusplus
 }
 #endif

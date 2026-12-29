@@ -1031,6 +1031,8 @@ pub struct JitBenchmarkOptions {
     pub rtol: f32,
     /// Optional persistent disk cache directory (falls back to `CASTFORGE_CACHE_DIR`).
     pub cache_dir: Option<PathBuf>,
+    /// Device selection and CPU-fallback policy when benchmarking the `wgsl` target.
+    pub wgpu_device: crate::codegen::WgpuDeviceOptions,
 }
 
 impl Default for JitBenchmarkOptions {
@@ -1046,6 +1048,7 @@ impl Default for JitBenchmarkOptions {
             atol: 1e-3,
             rtol: 0.0,
             cache_dir: None,
+            wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
         }
     }
 }
@@ -1186,6 +1189,12 @@ pub struct JitBenchmarkResult {
     /// runtime default when OpenMP is enabled, or `Some(1)` when single-threaded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intra_op_num_threads: Option<usize>,
+    /// Canonical URI of the resolved `wgpu` adapter when benchmarking the `wgsl` target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_uri: Option<String>,
+    /// Human-readable adapter name when benchmarking the `wgsl` target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_name: Option<String>,
 }
 
 impl JitBenchmarkResult {
@@ -2139,6 +2148,8 @@ fn execute_compiled_jit_benchmark_with_context(
         } else {
             Some(1)
         },
+        device_uri: None,
+        adapter_name: None,
     })
 }
 
@@ -2239,17 +2250,19 @@ fn benchmark_wgsl_jit_result_with_context(
         bail!("Invalid min_time: nanosecond conversion overflowed");
     }
 
-    let (rep_samples, outputs, op_profiles) = crate::codegen::wgpu_runtime::benchmark_wgsl_module(
-        module,
-        config,
-        Some(&fn_name),
-        &eval_inputs,
-        options.warmup,
-        options.iterations,
-        options.repetitions,
-        min_time_ns,
-        config.profile_ops,
-    )?;
+    let (rep_samples, outputs, op_profiles, device_info) =
+        crate::codegen::wgpu_runtime::benchmark_wgsl_module_with_device(
+            module,
+            config,
+            Some(&fn_name),
+            &eval_inputs,
+            options.warmup,
+            options.iterations,
+            options.repetitions,
+            min_time_ns,
+            config.profile_ops,
+            &options.wgpu_device,
+        )?;
 
     let mut result = build_benchmark_result_from_samples(
         fn_name,
@@ -2261,6 +2274,8 @@ fn benchmark_wgsl_jit_result_with_context(
     result.target = CodegenTarget::Wgsl;
     result.config = *config;
     result.op_profiles = op_profiles;
+    result.device_uri = Some(device_info.uri);
+    result.adapter_name = Some(device_info.name);
     if !options.skip_verify {
         let ref_outputs_owned;
         let ref_outputs_all: &[Vec<f32>] = match eval_ctx {
@@ -2349,6 +2364,8 @@ pub fn build_benchmark_result_from_samples(
         op_profiles: None,
         openmp_enabled: false,
         intra_op_num_threads: Some(1),
+        device_uri: None,
+        adapter_name: None,
     }
 }
 
@@ -2792,6 +2809,8 @@ pub struct JitAutotuneOptions<'a> {
     pub jobs: usize,
     /// Optional custom schedule search space (defaults to [`AutotuneSearchSpace::default`]).
     pub search_space: Option<&'a AutotuneSearchSpace>,
+    /// Device selection and CPU-fallback policy when auto-tuning the `wgsl` target.
+    pub wgpu_device: crate::codegen::WgpuDeviceOptions,
 }
 
 impl Default for JitAutotuneOptions<'_> {
@@ -2804,6 +2823,7 @@ impl Default for JitAutotuneOptions<'_> {
             cache_compile_failures: false,
             jobs: 1,
             search_space: None,
+            wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
         }
     }
 }
@@ -2840,6 +2860,7 @@ pub fn autotune_module_jit_with_options(
     let bench_opts = JitBenchmarkOptions {
         warmup: 3,
         iterations: 15,
+        wgpu_device: options.wgpu_device.clone(),
         ..JitBenchmarkOptions::default()
     };
     let eval_ctx = AutotuneEvalContext::new();
@@ -2861,6 +2882,18 @@ fn autotune_module_jit_with_context(
             ));
         }
     }
+    let default_dev = crate::codegen::WgpuDeviceOptions::default();
+    let merged_bench_opts;
+    let effective_bench_opts =
+        if bench_opts.wgpu_device == default_dev && options.wgpu_device != default_dev {
+            merged_bench_opts = JitBenchmarkOptions {
+                wgpu_device: options.wgpu_device.clone(),
+                ..bench_opts.clone()
+            };
+            &merged_bench_opts
+        } else {
+            bench_opts
+        };
     if options.target == CodegenTarget::Wgsl {
         let mut wgsl_opts = options.clone();
         wgsl_opts.jobs = 1;
@@ -2870,7 +2903,12 @@ fn autotune_module_jit_with_context(
             &wgsl_opts,
             |_cfg| Ok(()),
             |cfg, ()| {
-                benchmark_wgsl_jit_result_with_context(module, cfg, bench_opts, Some(eval_ctx))
+                benchmark_wgsl_jit_result_with_context(
+                    module,
+                    cfg,
+                    effective_bench_opts,
+                    Some(eval_ctx),
+                )
             },
         );
     }
@@ -2883,7 +2921,7 @@ fn autotune_module_jit_with_context(
                 module,
                 options.target,
                 cfg,
-                bench_opts,
+                effective_bench_opts,
                 Some(eval_ctx),
             )
         },
@@ -3333,6 +3371,8 @@ mod tests {
             op_profiles: None,
             openmp_enabled: false,
             intra_op_num_threads: Some(1),
+            device_uri: None,
+            adapter_name: None,
         }
     }
 
@@ -4424,6 +4464,7 @@ module @two_funcs {
             atol: 1e-3,
             rtol: 0.0,
             cache_dir: None,
+            wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
         };
         for target in [CodegenTarget::Rust, CodegenTarget::C] {
             let res = jit_execute_and_benchmark_with_options(&module, target, &cfg, &opts)

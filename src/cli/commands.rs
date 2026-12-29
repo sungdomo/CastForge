@@ -8,7 +8,7 @@ use crate::cli::chain::{
     parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
 use crate::cli::doctor::{DoctorOptions, run_doctor};
-use crate::cli::inspect::{run_inspect, run_list_targets};
+use crate::cli::inspect::{run_inspect, run_list_devices, run_list_targets};
 use crate::cli::{
     InputChunk, ObservedDiagnostic, diagnostic_from_parse_error, diagnostics_from_anyhow_error,
     diagnostics_from_shape_errors, diagnostics_from_verify_error, load_any_module,
@@ -515,6 +515,8 @@ pub fn run() -> Result<()> {
             func,
             artifact,
             target,
+            device,
+            no_cpu_fallback,
             inputs: raw_inputs,
             input_files,
             bisect,
@@ -579,11 +581,13 @@ pub fn run() -> Result<()> {
                     || split_input_file.is_some()
                     || enable_profile
                     || run_target.is_some()
+                    || device.is_some()
+                    || no_cpu_fallback
                 {
                     anyhow::bail!(
                         "--artifact cannot be combined with input MLIR, --func, --passes, \
-                         --bisect, --weights, --target, --split-input-file, --profile-ops, or \
-                         --trace-out"
+                         --bisect, --weights, --target, --device, --no-cpu-fallback, \
+                         --split-input-file, --profile-ops, or --trace-out"
                     );
                 }
                 let session =
@@ -604,13 +608,24 @@ pub fn run() -> Result<()> {
                 write_text_output(output.as_ref(), &text)?;
                 return Ok(());
             }
+            if run_target != Some(CodegenTarget::Wgsl) && (device.is_some() || no_cpu_fallback) {
+                anyhow::bail!(
+                    "--device and --no-cpu-fallback are only supported with `-t wgsl` in \
+                     `castforge run`"
+                );
+            }
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
             let raw_bytes = read_input_bytes(input.as_ref())?;
+            let wgpu_device = crate::codegen::WgpuDeviceOptions::from_arg_or_env(
+                device.as_deref(),
+                !no_cpu_fallback,
+            );
             let run_cfg = RunExecConfig {
                 passes: passes.as_deref(),
                 weights: weights.as_ref(),
                 func: func.as_deref(),
                 target: run_target,
+                wgpu_device,
                 raw_inputs: raw_inputs.as_deref(),
                 input_files: &input_files,
                 bisect,
@@ -1218,6 +1233,8 @@ pub fn run() -> Result<()> {
             output,
             cache_dir,
             artifact,
+            device,
+            no_cpu_fallback,
         } => {
             if json && csv {
                 anyhow::bail!("Conflicting flags: specify either --json or --csv, not both");
@@ -1261,11 +1278,13 @@ pub fn run() -> Result<()> {
                     || tuning_records.is_some()
                     || enable_profile
                     || cache_dir.is_some()
+                    || device.is_some()
+                    || no_cpu_fallback
                 {
                     anyhow::bail!(
                         "--artifact cannot be combined with input MLIR, --func, --passes, \
                          --weights, --arch, --autotune, --tuning-records, --profile-ops, \
-                         --trace-out, or --cache-dir"
+                         --trace-out, --cache-dir, --device, or --no-cpu-fallback"
                     );
                 }
                 if let Some(t) = target.as_deref() {
@@ -1324,6 +1343,12 @@ pub fn run() -> Result<()> {
                     return Err(crate::codegen::emit_only_gpu_target_error(other.as_str()));
                 }
             };
+            if tgt != CodegenTarget::Wgsl && (device.is_some() || no_cpu_fallback) {
+                anyhow::bail!(
+                    "--device and --no-cpu-fallback are only supported with `-t wgsl` in \
+                     `castforge bench`"
+                );
+            }
             let mut cfg = match &arch {
                 Some(a) => {
                     validate_arch_profile(a)?;
@@ -1353,6 +1378,10 @@ pub fn run() -> Result<()> {
                 cfg.parallel = valid > 1;
                 cfg.parallel_explicit = valid > 1;
             }
+            let wgpu_device = crate::codegen::WgpuDeviceOptions::from_arg_or_env(
+                device.as_deref(),
+                !no_cpu_fallback,
+            );
             let bench_opts = JitBenchmarkOptions {
                 func: Some(fn_id),
                 inputs: Some(resolved_inputs),
@@ -1364,6 +1393,7 @@ pub fn run() -> Result<()> {
                 atol: atol_val,
                 rtol: rtol_val,
                 cache_dir,
+                wgpu_device,
             };
             let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &bench_opts)?;
             let mut written_trace: Option<&PathBuf> = None;
@@ -1463,6 +1493,8 @@ pub fn run() -> Result<()> {
             top_k,
             bench_jit,
             target,
+            device,
+            no_cpu_fallback,
             tuning_db,
             cache_compile_failures,
             allow_analytical_fallback,
@@ -1506,6 +1538,12 @@ pub fn run() -> Result<()> {
             } else {
                 None
             };
+            if jit_target != Some(CodegenTarget::Wgsl) && (device.is_some() || no_cpu_fallback) {
+                anyhow::bail!(
+                    "--device and --no-cpu-fallback are only supported with `--bench-jit -t wgsl` \
+                     in `castforge autotune`"
+                );
+            }
             let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
@@ -1513,6 +1551,10 @@ pub fn run() -> Result<()> {
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
+            let wgpu_device = crate::codegen::WgpuDeviceOptions::from_arg_or_env(
+                device.as_deref(),
+                !no_cpu_fallback,
+            );
             let report = if let Some(jit_target) = jit_target {
                 autotune_module_jit_with_options(
                     &module,
@@ -1525,6 +1567,7 @@ pub fn run() -> Result<()> {
                         cache_compile_failures,
                         jobs: worker_jobs,
                         search_space: Some(&search_space),
+                        wgpu_device,
                     },
                 )?
             } else {
@@ -2178,6 +2221,14 @@ pub fn run() -> Result<()> {
                     report.summary.missing
                 );
             }
+        }
+
+        Commands::ListDevices {
+            filter,
+            json,
+            output,
+        } => {
+            run_list_devices(filter.as_deref(), json, output.as_ref())?;
         }
 
         Commands::Reduce {
@@ -2957,6 +3008,9 @@ fn format_bench_human(bench: &JitBenchmarkResult, warmup: usize) -> String {
         "=== CastForge Native JIT Benchmark ({:?} | @{}) ===",
         bench.target, bench.function_name
     );
+    if let (Some(uri), Some(name)) = (&bench.device_uri, &bench.adapter_name) {
+        let _ = writeln!(out, "Device: {uri} ({name})");
+    }
     let _ = writeln!(
         out,
         "Iterations: {} (Warmup: {}, Repetitions: {})",
@@ -4408,6 +4462,7 @@ struct RunExecConfig<'a> {
     weights: Option<&'a PathBuf>,
     func: Option<&'a str>,
     target: Option<CodegenTarget>,
+    wgpu_device: crate::codegen::WgpuDeviceOptions,
     raw_inputs: Option<&'a str>,
     input_files: &'a [PathBuf],
     bisect: bool,
@@ -4458,22 +4513,24 @@ fn execute_run_module(
             .attributes
             .get("sym_name")
             .and_then(|a| a.as_str());
-        let (wgsl_out, op_records) = if cfg.enable_profile {
-            let (out, records) = crate::codegen::execute_wgsl_module_profiled(
+        let (wgsl_res, op_records) = if cfg.enable_profile {
+            let (res, records) = crate::codegen::execute_wgsl_module_profiled_with_device(
                 module,
                 &TargetConfig::default(),
                 fn_name,
                 &inputs,
+                &cfg.wgpu_device,
             )?;
-            (out, Some(records))
+            (res, Some(records))
         } else {
-            let out = crate::codegen::execute_wgsl_module(
+            let res = crate::codegen::execute_wgsl_module_with_device(
                 module,
                 &TargetConfig::default(),
                 fn_name,
                 &inputs,
+                &cfg.wgpu_device,
             )?;
-            (out, None)
+            (res, None)
         };
         let mut trace_written = false;
         if let Some(trace_path) = cfg.trace_out {
@@ -4488,12 +4545,18 @@ fn execute_run_module(
                 );
             }
         }
-        let wgsl_outputs = vec![wgsl_out];
+        let wgsl_outputs = vec![wgsl_res.outputs];
+        let device = wgsl_res.device;
         let rep =
             compare_output_tensors_with_tol(&baseline, &wgsl_outputs, cfg.atol_val, cfg.rtol_val)?;
         let chunk_out = if cfg.json {
             let mut payload = serde_json::json!({
                 "target": "wgsl",
+                "device_uri": device.uri,
+                "adapter_name": device.name,
+                "device_backend": device.backend,
+                "device_type": device.device_type,
+                "is_cpu_adapter": device.is_cpu,
                 "passed": rep.passed,
                 "max_abs_diff": rep.max_abs_diff,
                 "max_rel_diff": rep.max_rel_diff,
@@ -4507,11 +4570,20 @@ fn execute_run_module(
             }
             RunChunkOutput::Json(payload)
         } else {
+            let cpu_note = if device.is_cpu {
+                " [software CPU fallback]"
+            } else {
+                ""
+            };
             let mut s = format!(
                 "Target: wgsl\n\
+                 Device: {} ({}, {}){cpu_note}\n\
                  Numerical verification: {} (max_abs_diff = {:.6e}, \
                  max_rel_diff = {:.6e}, atol = {:.2e}, rtol = {:.2e})\n\
                  Outputs: {wgsl_outputs:?}\n",
+                device.uri,
+                device.name,
+                device.backend,
                 if rep.passed { "PASSED" } else { "FAILED" },
                 rep.max_abs_diff,
                 rep.max_rel_diff,

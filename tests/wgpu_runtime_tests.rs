@@ -253,9 +253,35 @@ fn test_timestamp_query_chunk_planning_and_alignment() {
 #[cfg(not(feature = "gpu-wgpu"))]
 #[test]
 fn test_wgsl_execution_without_feature_returns_actionable_error() {
-    use castforge::codegen::{execute_wgsl_module, execute_wgsl_module_profiled};
-    use castforge::ffi::{CastForgeSession, castforge_free_string, castforge_session_create};
+    use castforge::codegen::{
+        WgpuDeviceOptions, execute_wgsl_module, execute_wgsl_module_profiled,
+        execute_wgsl_module_with_device, list_wgpu_devices,
+    };
+    use castforge::ffi::{
+        CastForgeSession, castforge_free_string, castforge_list_devices, castforge_session_create,
+    };
     use std::ffi::{CStr, CString};
+
+    let list_err = list_wgpu_devices().expect_err("list_wgpu_devices should require gpu-wgpu");
+    assert!(
+        list_err.to_string().contains("--features gpu-wgpu"),
+        "unexpected list_wgpu_devices error: {list_err}"
+    );
+
+    let mut devs_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let mut list_err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+    let list_rc = unsafe { castforge_list_devices(&raw mut devs_ptr, &raw mut list_err_ptr) };
+    assert_ne!(list_rc, 0);
+    assert!(devs_ptr.is_null());
+    assert!(!list_err_ptr.is_null());
+    let list_ffi_msg = unsafe { CStr::from_ptr(list_err_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { castforge_free_string(list_err_ptr) };
+    assert!(
+        list_ffi_msg.contains("--features gpu-wgpu"),
+        "unexpected castforge_list_devices error: {list_ffi_msg}"
+    );
 
     let module = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse MLIR");
     let err = execute_wgsl_module(
@@ -280,6 +306,22 @@ fn test_wgsl_execution_without_feature_returns_actionable_error() {
     assert!(
         prof_err.to_string().contains("--features gpu-wgpu"),
         "unexpected profiled error: {prof_err}"
+    );
+
+    let dev_err = execute_wgsl_module_with_device(
+        &module,
+        &TargetConfig::default(),
+        Some("forward"),
+        &[vec![1.0; 8], vec![2.0; 8]],
+        &WgpuDeviceOptions {
+            device: Some("vulkan://0".to_string()),
+            allow_cpu_fallback: false,
+        },
+    )
+    .expect_err("execute_wgsl_module_with_device should require gpu-wgpu");
+    assert!(
+        dev_err.to_string().contains("--features gpu-wgpu"),
+        "unexpected error: {dev_err}"
     );
 
     let mlir_c = CString::new(SINGLE_STAGE_ADD_MLIR).expect("CString");
@@ -1136,6 +1178,182 @@ module @wgpu_fast_hex_const {
         events
     }
 
+    #[test]
+    fn test_wgpu_list_devices_ffi_and_multi_session_selection() {
+        use castforge::codegen::{WgpuDeviceOptions, list_wgpu_devices};
+        use castforge::ffi::castforge_list_devices;
+
+        let devices = list_wgpu_devices().expect("list_wgpu_devices");
+        assert!(!devices.is_empty(), "expected at least one wgpu adapter");
+        for dev in &devices {
+            assert!(
+                dev.uri.contains("://"),
+                "expected canonical URI, got {}",
+                dev.uri
+            );
+            assert!(!dev.name.is_empty());
+            assert!(dev.limits.max_compute_workgroup_size_x > 0);
+        }
+
+        // Verify C FFI castforge_list_devices returns matching JSON.
+        let mut devs_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe { castforge_list_devices(&raw mut devs_ptr, &raw mut err_ptr) };
+        assert_eq!(rc, 0, "castforge_list_devices failed");
+        assert!(!devs_ptr.is_null());
+        let json_str = unsafe { CStr::from_ptr(devs_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { castforge_free_string(devs_ptr) };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_str).expect("parse castforge_list_devices JSON");
+        let ffi_devs = parsed["devices"].as_array().expect("devices array");
+        assert_eq!(ffi_devs.len(), devices.len());
+        assert_eq!(ffi_devs[0]["uri"], devices[0].uri);
+
+        // Selecting an unknown URI fails and lists available adapters.
+        let module = parse_mlir(SINGLE_STAGE_ADD_MLIR).expect("parse MLIR");
+        let bad_err = WgpuExecutor::compile_with_device(
+            &module,
+            &TargetConfig::default(),
+            Some("forward"),
+            &WgpuDeviceOptions {
+                device: Some("vulkan://999".to_string()),
+                allow_cpu_fallback: true,
+            },
+        )
+        .err()
+        .expect("unknown URI should fail");
+        let bad_msg = bad_err.to_string();
+        assert!(bad_msg.contains("vulkan://999"), "got: {bad_msg}");
+        assert!(bad_msg.contains(&devices[0].uri), "got: {bad_msg}");
+
+        // If the host only has CPU adapters, --no-cpu-fallback must reject auto mode.
+        if devices.iter().all(|d| d.is_cpu) {
+            let no_cpu_err = WgpuExecutor::compile_with_device(
+                &module,
+                &TargetConfig::default(),
+                Some("forward"),
+                &WgpuDeviceOptions {
+                    device: Some("auto".to_string()),
+                    allow_cpu_fallback: false,
+                },
+            )
+            .err()
+            .expect("no-cpu-fallback on CPU-only host should fail");
+            assert!(
+                no_cpu_err.to_string().contains(&devices[0].uri),
+                "got: {no_cpu_err}"
+            );
+        }
+
+        // Two executors created in the same process with explicit selectors both work.
+        let first_uri = devices[0].uri.clone();
+        let second_uri = devices
+            .get(1)
+            .map(|d| d.uri.clone())
+            .unwrap_or_else(|| first_uri.clone());
+        let exec1 = WgpuExecutor::compile_with_device(
+            &module,
+            &TargetConfig::default(),
+            Some("forward"),
+            &WgpuDeviceOptions {
+                device: Some(first_uri.clone()),
+                allow_cpu_fallback: true,
+            },
+        )
+        .expect("compile exec1");
+        let exec2 = WgpuExecutor::compile_with_device(
+            &module,
+            &TargetConfig::default(),
+            Some("forward"),
+            &WgpuDeviceOptions {
+                device: Some(second_uri.clone()),
+                allow_cpu_fallback: true,
+            },
+        )
+        .expect("compile exec2");
+        assert_eq!(exec1.device_uri(), first_uri);
+        assert_eq!(exec2.device_uri(), second_uri);
+
+        let a = vec![1.0_f32; 8];
+        let b = vec![2.0_f32; 8];
+        assert_eq!(
+            exec1.execute(&[a.clone(), b.clone()]).expect("e1"),
+            vec![3.0; 8]
+        );
+        assert_eq!(exec2.execute(&[a, b]).expect("e2"), vec![3.0; 8]);
+
+        // Two FFI sessions with explicit device URIs report their bound device in metadata.
+        let mlir_c = CString::new(SINGLE_STAGE_ADD_MLIR).expect("CString");
+        let cfg1 = CString::new(
+            serde_json::json!({
+                "execution_mode": "wgpu",
+                "device": first_uri,
+            })
+            .to_string(),
+        )
+        .expect("cfg1");
+        let cfg2 = CString::new(
+            serde_json::json!({
+                "execution_mode": "wgpu",
+                "device": second_uri,
+            })
+            .to_string(),
+        )
+        .expect("cfg2");
+        let mut s1: *mut CastForgeSession = std::ptr::null_mut();
+        let mut s2: *mut CastForgeSession = std::ptr::null_mut();
+        let mut e1: *mut std::ffi::c_char = std::ptr::null_mut();
+        let mut e2: *mut std::ffi::c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                castforge_session_create(
+                    mlir_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg1.as_ptr(),
+                    &raw mut s1,
+                    &raw mut e1,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                castforge_session_create(
+                    mlir_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg2.as_ptr(),
+                    &raw mut s2,
+                    &raw mut e2,
+                )
+            },
+            0
+        );
+
+        let mut meta_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { castforge_session_metadata(s1, &raw mut meta_ptr, &raw mut e1) },
+            0
+        );
+        let meta_str = unsafe { CStr::from_ptr(meta_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { castforge_free_string(meta_ptr) };
+        let meta_json: serde_json::Value = serde_json::from_str(&meta_str).expect("meta JSON");
+        assert_eq!(meta_json["device_uri"], devices[0].uri);
+        assert!(meta_json["adapter_name"].is_string());
+
+        unsafe {
+            castforge_session_destroy(s1);
+            castforge_session_destroy(s2);
+        }
+    }
+
     #[cfg(feature = "cli")]
     #[test]
     fn test_cli_wgsl_run_and_bench_profile_ops_and_chrome_trace() {
@@ -1306,5 +1524,72 @@ module @wgpu_fast_hex_const {
 
             let _ = std::fs::remove_file(&model_path);
         }
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_cli_list_devices_and_device_selection() {
+        use std::process::Command;
+
+        let bin = env!("CARGO_BIN_EXE_castforge");
+        let list_out = Command::new(bin)
+            .args(["list-devices", "--json"])
+            .output()
+            .expect("castforge list-devices --json");
+        assert!(
+            list_out.status.success(),
+            "list-devices failed: {}",
+            String::from_utf8_lossy(&list_out.stderr)
+        );
+        let list_json: serde_json::Value =
+            serde_json::from_slice(&list_out.stdout).expect("parse list-devices JSON");
+        let devs = list_json["devices"].as_array().expect("devices array");
+        assert!(!devs.is_empty());
+        let first_uri = devs[0]["uri"].as_str().expect("uri str");
+
+        let model_path = std::env::temp_dir().join(format!(
+            "castforge_wgsl_dev_cli_{}.mlir",
+            std::process::id()
+        ));
+        std::fs::write(&model_path, SINGLE_STAGE_ADD_MLIR).expect("write temp MLIR");
+
+        let run_out = Command::new(bin)
+            .args([
+                "run",
+                model_path.to_str().expect("path"),
+                "-t",
+                "wgsl",
+                "--device",
+                first_uri,
+                "--json",
+            ])
+            .output()
+            .expect("castforge run --device");
+        assert!(
+            run_out.status.success(),
+            "run --device failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let run_json: serde_json::Value =
+            serde_json::from_slice(&run_out.stdout).expect("parse run JSON");
+        assert_eq!(run_json["device_uri"], first_uri);
+        assert!(run_json["adapter_name"].is_string());
+
+        let bad_run = Command::new(bin)
+            .args([
+                "run",
+                model_path.to_str().expect("path"),
+                "-t",
+                "wgsl",
+                "--device",
+                "vulkan://999",
+            ])
+            .output()
+            .expect("castforge run --device vulkan://999");
+        assert!(!bad_run.status.success());
+        let stderr = String::from_utf8_lossy(&bad_run.stderr);
+        assert!(stderr.contains(first_uri), "stderr: {stderr}");
+
+        let _ = std::fs::remove_file(&model_path);
     }
 }
