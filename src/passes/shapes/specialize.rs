@@ -435,6 +435,63 @@ fn infer_op_result_shape(
                     inferred_shape = Some(kept);
                 }
             }
+            StableHloOp::ReduceWindow {
+                inputs,
+                window_dimensions,
+                window_strides,
+                base_dilations,
+                window_dilations,
+                padding,
+                ..
+            } => {
+                if let Some(&first_in) = inputs.first()
+                    && let Some(in_t) = module.values[first_in].ty.as_tensor()
+                    && window_dimensions.len() == in_t.shape.len()
+                {
+                    let rank = in_t.shape.len();
+                    let mut out_dims = Vec::with_capacity(rank);
+                    let mut valid = true;
+                    for d in 0..rank {
+                        match &in_t.shape[d] {
+                            Dim::Static(in_d) if *in_d >= 0 => {
+                                let wd = window_dimensions[d];
+                                let st = window_strides.get(d).copied().unwrap_or(1);
+                                let bd = base_dilations.get(d).copied().unwrap_or(1);
+                                let wdil = window_dilations.get(d).copied().unwrap_or(1);
+                                let p_lo = padding.get(2 * d).copied().unwrap_or(0);
+                                let p_hi = padding.get(2 * d + 1).copied().unwrap_or(0);
+                                if wd < 1 || st < 1 || bd < 1 || wdil < 1 || p_lo < 0 || p_hi < 0 {
+                                    valid = false;
+                                    break;
+                                }
+                                let dilated = if *in_d == 0 {
+                                    Some(0i64)
+                                } else {
+                                    (*in_d - 1).checked_mul(bd).and_then(|v| v.checked_add(1))
+                                };
+                                let eff_win =
+                                    (wd - 1).checked_mul(wdil).and_then(|v| v.checked_add(1));
+                                let padded = dilated
+                                    .and_then(|v| v.checked_add(p_lo))
+                                    .and_then(|v| v.checked_add(p_hi));
+                                if let (Some(p), Some(ew)) = (padded, eff_win)
+                                    && p >= ew
+                                    && let Some(od) = ((p - ew) / st).checked_add(1)
+                                {
+                                    out_dims.push(Dim::Static(od));
+                                } else {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                            other => out_dims.push(other.clone()),
+                        }
+                    }
+                    if valid {
+                        inferred_shape = Some(out_dims);
+                    }
+                }
+            }
             StableHloOp::Concatenate {
                 inputs, dimension, ..
             } => {

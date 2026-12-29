@@ -1052,7 +1052,30 @@ fn emit_wgsl_op_stmt(
                     writeln!(out, "    }}")?;
                 }
             }
+            StableHloOp::ReduceWindow { .. } => {
+                bail!("stablehlo.reduce_window is not yet supported in WGSL codegen");
+            }
             StableHloOp::Convolution { lhs, rhs, .. } => {
+                let fgc = op
+                    .attributes
+                    .get("feature_group_count")
+                    .and_then(|a| match a {
+                        Attribute::Int(v) => Some(*v),
+                        _ => None,
+                    })
+                    .unwrap_or(1);
+                let has_dilation = ["rhs_dilation", "lhs_dilation"].iter().any(|k| {
+                    op.attributes
+                        .get(*k)
+                        .and_then(|a| a.as_int_slice())
+                        .is_some_and(|s| s.iter().any(|&d| d > 1))
+                });
+                if fgc > 1 || has_dilation {
+                    bail!(
+                        "stablehlo.convolution with feature_group_count={fgc} or non-unit \
+                         dilation is not yet supported in WGSL codegen"
+                    );
+                }
                 let a = value_ident(module, lhs, names, counter);
                 let b = value_ident(module, rhs, names, counter);
                 let a_len = tensor_len(module, lhs).max(1);

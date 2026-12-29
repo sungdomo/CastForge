@@ -661,6 +661,9 @@ fn lower_single_op(
             lower_reduce(ctx, body);
             return Ok(());
         }
+        ("stablehlo", "reduce_window") if ctx.op.operands.len() == 2 => {
+            return lower_reduce_window(ctx, body);
+        }
         ("stablehlo", "gather") if ctx.op.operands.len() >= 2 => {
             lower_gather(ctx, body);
             return Ok(());
@@ -2757,6 +2760,149 @@ fn lower_reduce(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
         ctx.cfg.parallel,
         vec![init_assign, r_loop],
     ));
+}
+
+fn lower_reduce_window(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
+    let src = ctx.ident(ctx.op.operands[0]);
+    let init_buf = ctx.ident(ctx.op.operands[1]);
+    let in_dims = ctx.dims_of(ctx.op.operands[0]);
+    let out_dims = ctx.res_dims;
+    let rank = in_dims.len();
+    if rank == 0 || out_dims.len() != rank {
+        if ctx.strict {
+            bail!(
+                "stablehlo.reduce_window: invalid input/output ranks ({rank}, {})",
+                out_dims.len()
+            );
+        }
+        return Ok(());
+    }
+    let get_ints = |key: &str, default: i64, len: usize| -> Vec<i64> {
+        ctx.op
+            .attributes
+            .get(key)
+            .and_then(|a| a.as_int_slice())
+            .map(<[i64]>::to_vec)
+            .unwrap_or_else(|| vec![default; len])
+    };
+    let win_dims_i = get_ints("window_dimensions", 1, rank);
+    let strides_i = get_ints("window_strides", 1, rank);
+    let base_dils_i = get_ints("base_dilations", 1, rank);
+    let win_dils_i = get_ints("window_dilations", 1, rank);
+    let pads_i = get_ints("padding", 0, rank * 2);
+    if base_dils_i.iter().any(|&b| b != 1) {
+        if ctx.strict {
+            bail!(
+                "stablehlo.reduce_window with base_dilations != 1 is not supported in LoopIR \
+                 lowering"
+            );
+        }
+        return Ok(());
+    }
+    let win_dims: Vec<usize> = (0..rank)
+        .map(|d| win_dims_i.get(d).copied().unwrap_or(1).max(1) as usize)
+        .collect();
+    let strides: Vec<usize> = (0..rank)
+        .map(|d| strides_i.get(d).copied().unwrap_or(1).max(1) as usize)
+        .collect();
+    let win_dils: Vec<usize> = (0..rank)
+        .map(|d| win_dils_i.get(d).copied().unwrap_or(1).max(1) as usize)
+        .collect();
+    let pad_low: Vec<i64> = (0..rank)
+        .map(|d| pads_i.get(2 * d).copied().unwrap_or(0))
+        .collect();
+    let in_strides = compute_strides(&in_dims);
+    let out_strides = compute_strides(out_dims);
+    let win_strides_flat = compute_strides(&win_dims);
+    let win_total: usize = win_dims
+        .iter()
+        .try_fold(1usize, |acc, &w| acc.checked_mul(w))
+        .ok_or_else(|| anyhow::anyhow!("stablehlo.reduce_window: window size overflow"))?
+        .max(1);
+
+    let reducer = ctx
+        .op
+        .attributes
+        .get("reducer")
+        .and_then(|a| a.as_str())
+        .unwrap_or("stablehlo.add");
+    let bin_op = if reducer.contains("max") {
+        BinaryLoopOp::Max
+    } else if reducer.contains("min") {
+        BinaryLoopOp::Min
+    } else if reducer.contains("mul") {
+        BinaryLoopOp::Mul
+    } else {
+        BinaryLoopOp::Add
+    };
+
+    let mut cond_opt: Option<LoopCond> = None;
+    let mut in_idx_opt: Option<IndexExpr> = None;
+    for d in 0..rank {
+        let oc = linear_coord_expr(&out_strides, "o", d);
+        let wc = linear_coord_expr(&win_strides_flat, "wk", d);
+        let mut pos = oc * IndexExpr::u(strides[d]) + wc * IndexExpr::u(win_dils[d]);
+        if pad_low[d] != 0 {
+            pos = pos - IndexExpr::c(pad_low[d]);
+        }
+        let in_b = LoopCond::in_bounds(pos.clone(), 0, in_dims[d] as i64);
+        cond_opt = Some(match cond_opt {
+            None => in_b,
+            Some(prev) => LoopCond::and(prev, in_b),
+        });
+        let term = if in_strides[d] <= 1 {
+            pos
+        } else {
+            pos * IndexExpr::u(in_strides[d])
+        };
+        in_idx_opt = Some(match in_idx_opt {
+            None => term,
+            Some(acc) => acc + term,
+        });
+    }
+    let dst_cur = LoopExpr::load(ctx.dst, IndexExpr::var("o"));
+    let src_val = LoopExpr::load(src, in_idx_opt.unwrap_or_else(|| IndexExpr::u(0)));
+    let init_val = LoopExpr::load(init_buf, IndexExpr::u(0));
+    let then_stmt = LoopStmt::Assign {
+        dst: ctx.dst.to_string(),
+        index: IndexExpr::var("o"),
+        expr: LoopExpr::binary(bin_op, dst_cur.clone(), src_val),
+    };
+    let else_stmt = LoopStmt::Assign {
+        dst: ctx.dst.to_string(),
+        index: IndexExpr::var("o"),
+        expr: LoopExpr::binary(bin_op, dst_cur, init_val.clone()),
+    };
+    let step_stmt = match cond_opt {
+        Some(cond) => LoopStmt::If {
+            cond,
+            then_body: vec![then_stmt],
+            else_body: vec![else_stmt],
+        },
+        None => then_stmt,
+    };
+    let init_assign = LoopStmt::Assign {
+        dst: ctx.dst.to_string(),
+        index: IndexExpr::var("o"),
+        expr: init_val,
+    };
+    let w_loop = LoopStmt::For {
+        var: "wk".to_string(),
+        lower: 0,
+        upper: win_total,
+        step: 1,
+        parallel: false,
+        vectorized: false,
+        unroll: 1,
+        body: vec![step_stmt],
+    };
+    body.push(par_for(
+        "o",
+        ctx.len,
+        ctx.cfg.parallel,
+        vec![init_assign, w_loop],
+    ));
+    Ok(())
 }
 
 fn lower_gather(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {

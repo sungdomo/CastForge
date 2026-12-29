@@ -1994,6 +1994,372 @@ fn lower_conv_attrs_for_onnx(
     Ok(attrs)
 }
 
+fn is_nhwc_conv4d(module: &Module, op: &crate::Operation, out_ty: &TensorType) -> bool {
+    if op.operands.len() < 2 {
+        return false;
+    }
+    let (Some(lhs_ty), Some(rhs_ty)) = (
+        module.values[op.operands[0]].ty.as_tensor(),
+        module.values[op.operands[1]].ty.as_tensor(),
+    ) else {
+        return false;
+    };
+    if lhs_ty.shape.len() != 4 || rhs_ty.shape.len() != 4 || out_ty.shape.len() != 4 {
+        return false;
+    }
+    if lhs_ty.shape[0] != out_ty.shape[0] {
+        return false;
+    }
+    let g = match op.attributes.get("feature_group_count") {
+        Some(Attribute::Int(v)) if *v >= 1 => *v,
+        _ => 1,
+    };
+    let sdim = |sh: &[Dim], i: usize| match sh.get(i) {
+        Some(Dim::Static(v)) if *v >= 1 => Some(*v),
+        _ => None,
+    };
+    let (Some(r0), Some(r1), Some(r2), Some(r3)) = (
+        sdim(&rhs_ty.shape, 0),
+        sdim(&rhs_ty.shape, 1),
+        sdim(&rhs_ty.shape, 2),
+        sdim(&rhs_ty.shape, 3),
+    ) else {
+        return false;
+    };
+    let nchw_ch = match (sdim(&lhs_ty.shape, 1), sdim(&out_ty.shape, 1)) {
+        (Some(l1), Some(o1)) => o1 == r0 && r1.checked_mul(g) == Some(l1) && r0 % g == 0,
+        _ => false,
+    };
+    let nhwc_ch = match (sdim(&lhs_ty.shape, 3), sdim(&out_ty.shape, 3)) {
+        (Some(l3), Some(o3)) => o3 == r3 && r2.checked_mul(g) == Some(l3) && r3 % g == 0,
+        _ => false,
+    };
+    if !nhwc_ch {
+        return false;
+    }
+    if !nchw_ch {
+        return true;
+    }
+    // Both channel checks pass; disambiguate using spatial output dimensions when static.
+    let strides = op
+        .attributes
+        .get("window_strides")
+        .and_then(|a| a.as_int_slice());
+    let sh = strides.and_then(|a| a.first()).copied().unwrap_or(1).max(1);
+    let sw = strides.and_then(|a| a.get(1)).copied().unwrap_or(sh).max(1);
+    let dils = op
+        .attributes
+        .get("rhs_dilation")
+        .and_then(|a| a.as_int_slice());
+    let dh = dils.and_then(|a| a.first()).copied().unwrap_or(1).max(1);
+    let dw = dils.and_then(|a| a.get(1)).copied().unwrap_or(dh).max(1);
+    let pads = op.attributes.get("padding").and_then(|a| a.as_int_slice());
+    let (ph_lo, ph_hi, pw_lo, pw_hi) = match pads {
+        Some(p) if p.len() >= 4 => (p[0], p[1], p[2], p[3]),
+        Some(p) if p.len() >= 2 => (p[0], p[0], p[1], p[1]),
+        _ => (0, 0, 0, 0),
+    };
+    let conv_out = |in_d: i64, k_d: i64, p_lo: i64, p_hi: i64, dil: i64, st: i64| -> Option<i64> {
+        let eff_k = (k_d - 1).checked_mul(dil)?.checked_add(1)?;
+        let padded = in_d.checked_add(p_lo)?.checked_add(p_hi)?;
+        if padded < eff_k {
+            return None;
+        }
+        ((padded - eff_k) / st).checked_add(1)
+    };
+    let nchw_ok = match (
+        sdim(&lhs_ty.shape, 2),
+        sdim(&lhs_ty.shape, 3),
+        sdim(&out_ty.shape, 2),
+        sdim(&out_ty.shape, 3),
+    ) {
+        (Some(l2), Some(l3), Some(o2), Some(o3)) => {
+            conv_out(l2, r2, ph_lo, ph_hi, dh, sh) == Some(o2)
+                && conv_out(l3, r3, pw_lo, pw_hi, dw, sw) == Some(o3)
+        }
+        _ => false,
+    };
+    let nhwc_ok = match (
+        sdim(&lhs_ty.shape, 1),
+        sdim(&lhs_ty.shape, 2),
+        sdim(&out_ty.shape, 1),
+        sdim(&out_ty.shape, 2),
+    ) {
+        (Some(l1), Some(l2), Some(o1), Some(o2)) => {
+            conv_out(l1, r0, ph_lo, ph_hi, dh, sh) == Some(o1)
+                && conv_out(l2, r1, pw_lo, pw_hi, dw, sw) == Some(o2)
+        }
+        _ => false,
+    };
+    nhwc_ok && !nchw_ok
+}
+
+fn validate_reduce_window_init_for_onnx(
+    module: &Module,
+    op: &crate::Operation,
+    out_name: &str,
+    out_ty: &TensorType,
+    is_max: bool,
+) -> Result<()> {
+    let Some(&init_val) = op.operands.get(1) else {
+        bail!("stablehlo.reduce_window `{out_name}` missing init_value operand");
+    };
+    let crate::ValueDef::OpResult { op: def_op_id, .. } = module.values[init_val].def else {
+        bail!(
+            "stablehlo.reduce_window `{out_name}` init_value must be a constant identity \
+             for ONNX pooling export"
+        );
+    };
+    let def_op = &module.ops[def_op_id];
+    if !def_op.is_op("stablehlo", "constant") {
+        bail!(
+            "stablehlo.reduce_window `{out_name}` init_value must be a stablehlo.constant \
+             identity for ONNX pooling export"
+        );
+    }
+    let raw_lit = match def_op.attributes.get("value") {
+        Some(Attribute::DenseElements { raw_literal, .. }) => Some(raw_literal.trim()),
+        _ => None,
+    };
+    let is_identity = match raw_lit {
+        Some(lit) if is_max => {
+            if out_ty.dtype.is_float() {
+                lit == "-inf"
+                    || lit
+                        .parse::<f64>()
+                        .is_ok_and(|v| v == f64::NEG_INFINITY || v <= -3.4e38)
+            } else {
+                match out_ty.dtype {
+                    DType::I8 => lit.parse::<i128>().ok() == Some(i128::from(i8::MIN)),
+                    DType::I16 => lit.parse::<i128>().ok() == Some(i128::from(i16::MIN)),
+                    DType::I32 => lit.parse::<i128>().ok() == Some(i128::from(i32::MIN)),
+                    DType::I64 => lit.parse::<i128>().ok() == Some(i128::from(i64::MIN)),
+                    DType::I4 => lit.parse::<i128>().ok() == Some(-8),
+                    DType::U8 | DType::U16 | DType::U32 | DType::U64 | DType::U4 => {
+                        lit.parse::<i128>().ok() == Some(0)
+                    }
+                    DType::I1 => lit == "false" || lit == "0",
+                    _ => false,
+                }
+            }
+        }
+        Some(lit) => lit.parse::<f64>().is_ok_and(|v| v == 0.0),
+        None => false,
+    };
+    if !is_identity {
+        let expected = if is_max { "dtype minimum/-inf" } else { "0.0" };
+        bail!(
+            "stablehlo.reduce_window `{out_name}` has non-identity init_value for ONNX \
+             pooling export (expected {expected})"
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_reduce_window_to_onnx<'a>(
+    module: &Module,
+    op: &crate::Operation,
+    op_idx: usize,
+    in_name: String,
+    out_name: String,
+    out_ty: &TensorType,
+    used_names: &mut HashSet<String>,
+    fresh_name: &mut impl FnMut(&str, &mut HashSet<String>) -> String,
+    initializers: &mut Vec<OnnxTensorProto<'a>>,
+    nodes: &mut Vec<OnnxNodeProto<'a>>,
+    value_infos: &mut Vec<OnnxValueInfoProto>,
+) -> Result<()> {
+    let win_dims = op
+        .attributes
+        .get("window_dimensions")
+        .and_then(|a| a.as_int_slice())
+        .ok_or_else(|| {
+            anyhow!("stablehlo.reduce_window `{out_name}` missing window_dimensions attribute")
+        })?;
+    let rank = win_dims.len();
+    if rank != 3 && rank != 4 {
+        bail!(
+            "stablehlo.reduce_window `{out_name}` with rank {rank} is not supported for \
+             binary ONNX pooling export (only 3D/4D NCHW spatial pooling is supported)"
+        );
+    }
+    let strides: Vec<i64> = op
+        .attributes
+        .get("window_strides")
+        .and_then(|a| a.as_int_slice())
+        .map(<[i64]>::to_vec)
+        .unwrap_or_else(|| vec![1; rank]);
+    let base_dils: Vec<i64> = op
+        .attributes
+        .get("base_dilations")
+        .and_then(|a| a.as_int_slice())
+        .map(<[i64]>::to_vec)
+        .unwrap_or_else(|| vec![1; rank]);
+    let win_dils: Vec<i64> = op
+        .attributes
+        .get("window_dilations")
+        .and_then(|a| a.as_int_slice())
+        .map(<[i64]>::to_vec)
+        .unwrap_or_else(|| vec![1; rank]);
+    let pads: Vec<i64> = op
+        .attributes
+        .get("padding")
+        .and_then(|a| a.as_int_slice())
+        .map(<[i64]>::to_vec)
+        .unwrap_or_else(|| vec![0; rank * 2]);
+    if strides.len() != rank
+        || base_dils.len() != rank
+        || win_dils.len() != rank
+        || pads.len() != rank * 2
+    {
+        bail!(
+            "stablehlo.reduce_window `{out_name}` has mismatched window attribute lengths \
+             for rank {rank}"
+        );
+    }
+
+    if win_dims[0] != 1
+        || win_dims[1] != 1
+        || strides[0] != 1
+        || strides[1] != 1
+        || pads[0..4].iter().any(|&p| p != 0)
+        || base_dils.iter().any(|&b| b != 1)
+    {
+        bail!(
+            "stablehlo.reduce_window `{out_name}` requires unit batch/channel window and \
+             strides, zero batch/channel padding, and unit base_dilations for ONNX export"
+        );
+    }
+
+    let spatial_rank = rank - 2;
+    let kernel_shape = win_dims[2..].to_vec();
+    let spatial_strides = strides[2..].to_vec();
+    let spatial_dils = win_dils[2..].to_vec();
+    let mut onnx_pads = Vec::with_capacity(spatial_rank * 2);
+    for s in 0..spatial_rank {
+        onnx_pads.push(pads[2 * (2 + s)]);
+    }
+    for s in 0..spatial_rank {
+        onnx_pads.push(pads[2 * (2 + s) + 1]);
+    }
+    if let Some(&k) = kernel_shape.iter().find(|&&k| k <= 0) {
+        bail!("stablehlo.reduce_window `{out_name}` has non-positive window dimension {k}");
+    }
+    if let Some(&s) = spatial_strides.iter().find(|&&s| s <= 0) {
+        bail!("stablehlo.reduce_window `{out_name}` has non-positive window stride {s}");
+    }
+    if let Some(&d) = spatial_dils.iter().find(|&&d| d <= 0) {
+        bail!("stablehlo.reduce_window `{out_name}` has non-positive window dilation {d}");
+    }
+    if let Some(&p) = onnx_pads.iter().find(|&&p| p < 0) {
+        bail!(
+            "stablehlo.reduce_window `{out_name}` has negative padding {p}, which is not \
+             supported by ONNX pooling export"
+        );
+    }
+
+    let reducer = op
+        .attributes
+        .get("reducer")
+        .and_then(|a| a.as_str())
+        .unwrap_or("");
+    let is_max = reducer.contains("max");
+    let is_add = reducer.contains("add");
+    if !is_max && !is_add {
+        bail!(
+            "stablehlo.reduce_window `{out_name}` reducer `{reducer}` is not supported \
+             for binary ONNX export (only maximum and add are supported)"
+        );
+    }
+    validate_reduce_window_init_for_onnx(module, op, &out_name, out_ty, is_max)?;
+
+    let has_dilations = spatial_dils.iter().any(|&d| d != 1);
+    if !is_max && has_dilations {
+        bail!(
+            "stablehlo.reduce_window `{out_name}` add-reducer with non-unit window_dilations \
+             is not supported on ONNX opset-18 AveragePool"
+        );
+    }
+
+    let mut attrs = vec![
+        onnx_attr_ints("kernel_shape", kernel_shape.clone()),
+        onnx_attr_ints("strides", spatial_strides),
+        onnx_attr_ints("pads", onnx_pads),
+    ];
+    if has_dilations {
+        attrs.push(onnx_attr_ints("dilations", spatial_dils));
+    }
+
+    value_infos.push(tensor_type_to_value_info(out_name.clone(), out_ty)?);
+    if is_max {
+        nodes.push(OnnxNodeProto {
+            input: vec![in_name],
+            output: vec![out_name],
+            name: format!("node_{op_idx}"),
+            op_type: "MaxPool".to_string(),
+            attribute: attrs,
+            ..Default::default()
+        });
+    } else {
+        if !out_ty.dtype.is_float() {
+            bail!(
+                "stablehlo.reduce_window `{out_name}` add-reducer ONNX AveragePool export \
+                 requires floating-point dtype, got {}",
+                out_ty.dtype
+            );
+        }
+        attrs.push(onnx_attr_i64("count_include_pad", 1));
+        let area: i64 = kernel_shape
+            .iter()
+            .try_fold(1i64, |acc, &k| acc.checked_mul(k))
+            .ok_or_else(|| anyhow!("stablehlo.reduce_window `{out_name}` kernel area overflow"))?;
+        if area <= 1 {
+            nodes.push(OnnxNodeProto {
+                input: vec![in_name],
+                output: vec![out_name],
+                name: format!("node_{op_idx}"),
+                op_type: "AveragePool".to_string(),
+                attribute: attrs,
+                ..Default::default()
+            });
+        } else {
+            let avg_name = fresh_name(&format!("{out_name}_avg"), used_names);
+            value_infos.push(tensor_type_to_value_info(avg_name.clone(), out_ty)?);
+            nodes.push(OnnxNodeProto {
+                input: vec![in_name],
+                output: vec![avg_name.clone()],
+                name: format!("node_{op_idx}_avg"),
+                op_type: "AveragePool".to_string(),
+                attribute: attrs,
+                ..Default::default()
+            });
+            let dtype = out_ty.dtype.clone();
+            let scale_name = fresh_name(&format!("{out_name}_area"), used_names);
+            let raw = if dtype == DType::F64 {
+                (area as f64).to_le_bytes().to_vec()
+            } else {
+                encode_f32_slice_as_dtype(&[area as f32], &dtype, &scale_name)?
+            };
+            initializers.push(OnnxTensorProto {
+                name: scale_name.clone(),
+                dims: Vec::new(),
+                data_type: ir_dtype_to_onnx(&dtype)?,
+                raw_data: OnnxRawData::Owned(raw),
+                ..Default::default()
+            });
+            nodes.push(OnnxNodeProto {
+                input: vec![avg_name, scale_name],
+                output: vec![out_name],
+                name: format!("node_{op_idx}_scale"),
+                op_type: "Mul".to_string(),
+                ..Default::default()
+            });
+        }
+    }
+    Ok(())
+}
+
 fn validate_gather_axis_for_onnx(
     module: &Module,
     op: &crate::Operation,
@@ -2669,8 +3035,105 @@ fn build_onnx_proto_model<'a>(
                     }
                     attrs.push(onnx_attr_i64("keepdims", 0));
                 }
+                "reduce_window" => {
+                    let in_name = op_inputs.into_iter().next().ok_or_else(|| {
+                        anyhow!("stablehlo.reduce_window `{out_name}` missing input operand")
+                    })?;
+                    emit_reduce_window_to_onnx(
+                        module,
+                        op,
+                        op_idx,
+                        in_name,
+                        out_name,
+                        out_ty,
+                        &mut used_names,
+                        &mut fresh_name,
+                        &mut initializers,
+                        &mut nodes,
+                        &mut value_infos,
+                    )?;
+                    continue;
+                }
                 "convolution" => {
                     attrs = lower_conv_attrs_for_onnx(op, &out_name)?;
+                    if is_nhwc_conv4d(module, op, out_ty) && op_inputs.len() >= 2 {
+                        let lhs_ty = module.values[op.operands[0]]
+                            .ty
+                            .as_tensor()
+                            .ok_or_else(|| anyhow!("convolution missing lhs tensor type"))?;
+                        let rhs_ty = module.values[op.operands[1]]
+                            .ty
+                            .as_tensor()
+                            .ok_or_else(|| anyhow!("convolution missing rhs tensor type"))?;
+                        let out_t = out_ty;
+                        let x_nchw_ty = TensorType::new(
+                            vec![
+                                lhs_ty.shape[0].clone(),
+                                lhs_ty.shape[3].clone(),
+                                lhs_ty.shape[1].clone(),
+                                lhs_ty.shape[2].clone(),
+                            ],
+                            lhs_ty.dtype.clone(),
+                        );
+                        let w_oihw_ty = TensorType::new(
+                            vec![
+                                rhs_ty.shape[3].clone(),
+                                rhs_ty.shape[2].clone(),
+                                rhs_ty.shape[0].clone(),
+                                rhs_ty.shape[1].clone(),
+                            ],
+                            rhs_ty.dtype.clone(),
+                        );
+                        let y_nchw_ty = TensorType::new(
+                            vec![
+                                out_t.shape[0].clone(),
+                                out_t.shape[3].clone(),
+                                out_t.shape[1].clone(),
+                                out_t.shape[2].clone(),
+                            ],
+                            out_t.dtype.clone(),
+                        );
+                        let x_nchw = fresh_name(&format!("{out_name}_x_nchw"), &mut used_names);
+                        let w_oihw = fresh_name(&format!("{out_name}_w_oihw"), &mut used_names);
+                        let y_nchw = fresh_name(&format!("{out_name}_y_nchw"), &mut used_names);
+                        value_infos.push(tensor_type_to_value_info(x_nchw.clone(), &x_nchw_ty)?);
+                        value_infos.push(tensor_type_to_value_info(w_oihw.clone(), &w_oihw_ty)?);
+                        value_infos.push(tensor_type_to_value_info(y_nchw.clone(), &y_nchw_ty)?);
+                        nodes.push(OnnxNodeProto {
+                            input: vec![op_inputs[0].clone()],
+                            output: vec![x_nchw.clone()],
+                            name: format!("node_{op_idx}_x_nchw"),
+                            op_type: "Transpose".to_string(),
+                            attribute: vec![onnx_attr_ints("perm", vec![0, 3, 1, 2])],
+                            ..Default::default()
+                        });
+                        nodes.push(OnnxNodeProto {
+                            input: vec![op_inputs[1].clone()],
+                            output: vec![w_oihw.clone()],
+                            name: format!("node_{op_idx}_w_oihw"),
+                            op_type: "Transpose".to_string(),
+                            attribute: vec![onnx_attr_ints("perm", vec![3, 2, 0, 1])],
+                            ..Default::default()
+                        });
+                        nodes.push(OnnxNodeProto {
+                            input: vec![x_nchw, w_oihw],
+                            output: vec![y_nchw.clone()],
+                            name: format!("node_{op_idx}"),
+                            op_type: "Conv".to_string(),
+                            attribute: attrs,
+                            ..Default::default()
+                        });
+                        value_infos.push(tensor_type_to_value_info(out_name.clone(), out_ty)?);
+                        nodes.push(OnnxNodeProto {
+                            input: vec![y_nchw],
+                            output: vec![out_name],
+                            name: format!("node_{op_idx}_y_nhwc"),
+                            op_type: "Transpose".to_string(),
+                            attribute: vec![onnx_attr_ints("perm", vec![0, 2, 3, 1])],
+                            ..Default::default()
+                        });
+                        continue;
+                    }
                     op_type = "Conv".to_string();
                 }
                 "broadcast_in_dim" => {
@@ -2857,6 +3320,12 @@ fn build_onnx_model(module: &Module) -> OnnxJsonModel {
                     Some(r) if r.contains("mul") => "ReduceProd".to_string(),
                     _ => "ReduceSum".to_string(),
                 }
+            } else if op.is_op("stablehlo", "reduce_window") {
+                match op.attributes.get("reducer").and_then(|a| a.as_str()) {
+                    Some(r) if r.contains("max") => "MaxPool".to_string(),
+                    Some(r) if r.contains("add") => "AveragePool".to_string(),
+                    _ => op.name.full_name(),
+                }
             } else if op.name.dialect == "castforge" {
                 op.name.full_name()
             } else {
@@ -2954,6 +3423,7 @@ fn map_stablehlo_to_onnx_op(hlo_name: &str) -> String {
         "slice" | "dynamic_slice" => "Slice".to_string(),
         "select" => "Where".to_string(),
         "reduce" => "ReduceSum".to_string(),
+        "reduce_window" => "MaxPool".to_string(),
         "transpose" => "Transpose".to_string(),
         "reshape" => "Reshape".to_string(),
         "convolution" => "Conv".to_string(),

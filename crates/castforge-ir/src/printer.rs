@@ -510,6 +510,28 @@ impl<'a> MlirPrinter<'a> {
             )?;
             Self::print_extra_attrs(out, &op.attributes, &["reducer", "dimensions"])?;
             write!(out, " : ({in0}, {in1}) -> {res0}")?;
+        } else if op.is_op("stablehlo", "reduce_window")
+            && op.operands.len() == 2
+            && op.results.len() == 1
+            && op.regions.is_empty()
+            && op.attributes.contains_key("reducer")
+        {
+            let reducer = op
+                .attributes
+                .get("reducer")
+                .and_then(|a| a.as_str())
+                .unwrap_or("stablehlo.add");
+            let lhs = &operand_names[0];
+            let init = &operand_names[1];
+            let in0 = &operand_types[0];
+            let in1 = &operand_types[1];
+            let res0 = &result_types[0];
+            write!(
+                out,
+                "stablehlo.reduce_window({lhs} init: {init}) applies {reducer}"
+            )?;
+            Self::print_extra_attrs(out, &op.attributes, &["reducer"])?;
+            write!(out, " : ({in0}, {in1}) -> {res0}")?;
         } else if op.is_op("stablehlo", "broadcast_in_dim")
             && op.operands.len() == 1
             && op.results.len() == 1

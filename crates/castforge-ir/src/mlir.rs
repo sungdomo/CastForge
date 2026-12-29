@@ -889,6 +889,7 @@ impl Operation {
             ("builtin", "module")
                 | ("func", "func")
                 | ("stablehlo", "reduce")
+                | ("stablehlo", "reduce_window")
                 | ("stablehlo", "sort")
                 | ("stablehlo", "scatter")
                 | ("stablehlo", "map")
@@ -3507,6 +3508,217 @@ impl Module {
                         op_name,
                         format!("feature_group_count={g} must be >= 1"),
                     ));
+                }
+            }
+            "reduce_window" => {
+                let op_name = "stablehlo.reduce_window";
+                if op.operands.len() != 2 {
+                    return Err(shape_err(
+                        op_name,
+                        format!(
+                            "requires exactly 2 operands (input and init_value), got {}",
+                            op.operands.len()
+                        ),
+                    ));
+                }
+                if op.results.len() != 1 {
+                    return Err(shape_err(
+                        op_name,
+                        format!("requires exactly 1 result, got {}", op.results.len()),
+                    ));
+                }
+                let Some(win_dims) = op
+                    .attributes
+                    .get("window_dimensions")
+                    .and_then(|a| a.as_int_slice())
+                else {
+                    return Err(shape_err(
+                        op_name,
+                        "missing or non-integer-array required `window_dimensions` attribute"
+                            .into(),
+                    ));
+                };
+                if win_dims.is_empty() {
+                    return Err(shape_err(
+                        op_name,
+                        "window_dimensions must be non-empty".into(),
+                    ));
+                }
+                for (key, min_val) in [
+                    ("window_dimensions", 1),
+                    ("window_strides", 1),
+                    ("base_dilations", 1),
+                    ("window_dilations", 1),
+                ] {
+                    if let Some(raw_attr) = op.attributes.get(key) {
+                        let Some(arr) = raw_attr.as_int_slice() else {
+                            return Err(shape_err(
+                                op_name,
+                                format!("{key} attribute must be an integer array"),
+                            ));
+                        };
+                        if arr.len() != win_dims.len() {
+                            return Err(shape_err(
+                                op_name,
+                                format!(
+                                    "{key} len {} != window_dimensions len {}",
+                                    arr.len(),
+                                    win_dims.len()
+                                ),
+                            ));
+                        }
+                        if let Some(&v) = arr.iter().find(|&&v| v < min_val) {
+                            return Err(shape_err(
+                                op_name,
+                                format!("{key} value {v} must be >= {min_val}"),
+                            ));
+                        }
+                    }
+                }
+                if let Some(raw_pads) = op.attributes.get("padding") {
+                    let Some(pads) = raw_pads.as_int_slice() else {
+                        return Err(shape_err(
+                            op_name,
+                            "padding attribute must be an integer array".into(),
+                        ));
+                    };
+                    if pads.len() != win_dims.len() * 2 {
+                        return Err(shape_err(
+                            op_name,
+                            format!(
+                                "padding len {} != 2 * rank ({})",
+                                pads.len(),
+                                win_dims.len() * 2
+                            ),
+                        ));
+                    }
+                    if let Some(&v) = pads.iter().find(|&&v| v < 0) {
+                        return Err(shape_err(
+                            op_name,
+                            format!("padding value {v} must be >= 0"),
+                        ));
+                    }
+                }
+                if let Some(raw_red) = op.attributes.get("reducer") {
+                    let Some(reducer) = raw_red.as_str() else {
+                        return Err(shape_err(
+                            op_name,
+                            "reducer attribute must be a string".into(),
+                        ));
+                    };
+                    let ok = reducer.contains("add")
+                        || reducer.contains("max")
+                        || reducer.contains("min")
+                        || reducer.contains("mul");
+                    if !ok {
+                        return Err(shape_err(
+                            op_name,
+                            format!("unsupported reducer `{reducer}`"),
+                        ));
+                    }
+                } else if op.regions.is_empty() {
+                    return Err(shape_err(
+                        op_name,
+                        "requires either a `reducer` attribute or a reducer region".into(),
+                    ));
+                }
+                if let (Some(in_ty), Some(out_ty)) = (
+                    self.values[op.operands[0]].ty.as_tensor(),
+                    self.values[op.results[0]].ty.as_tensor(),
+                ) {
+                    let rank = in_ty.rank();
+                    if win_dims.len() != rank {
+                        return Err(shape_err(
+                            op_name,
+                            format!(
+                                "window_dimensions len {} != input rank {rank}",
+                                win_dims.len()
+                            ),
+                        ));
+                    }
+                    if out_ty.rank() != rank {
+                        return Err(shape_err(
+                            op_name,
+                            format!("output rank {} != input rank {rank}", out_ty.rank()),
+                        ));
+                    }
+                    let strides = op
+                        .attributes
+                        .get("window_strides")
+                        .and_then(|a| a.as_int_slice());
+                    let base_dils = op
+                        .attributes
+                        .get("base_dilations")
+                        .and_then(|a| a.as_int_slice());
+                    let win_dils = op
+                        .attributes
+                        .get("window_dilations")
+                        .and_then(|a| a.as_int_slice());
+                    let pads = op.attributes.get("padding").and_then(|a| a.as_int_slice());
+                    for d in 0..rank {
+                        if let (Dim::Static(in_d), Dim::Static(out_d)) =
+                            (&in_ty.shape[d], &out_ty.shape[d])
+                        {
+                            if *in_d < 0 {
+                                return Err(shape_err(
+                                    op_name,
+                                    format!("axis {d}: negative input dim {in_d}"),
+                                ));
+                            }
+                            let bd = base_dils.and_then(|a| a.get(d)).copied().unwrap_or(1);
+                            let wd = win_dils.and_then(|a| a.get(d)).copied().unwrap_or(1);
+                            let st = strides.and_then(|a| a.get(d)).copied().unwrap_or(1);
+                            let p_lo = pads.and_then(|a| a.get(2 * d)).copied().unwrap_or(0);
+                            let p_hi = pads.and_then(|a| a.get(2 * d + 1)).copied().unwrap_or(0);
+                            let dilated_in = if *in_d == 0 {
+                                0i64
+                            } else {
+                                (*in_d - 1)
+                                    .checked_mul(bd)
+                                    .and_then(|v| v.checked_add(1))
+                                    .ok_or_else(|| {
+                                        shape_err(
+                                            op_name,
+                                            format!("axis {d}: dilated input overflow"),
+                                        )
+                                    })?
+                            };
+                            let eff_win = (win_dims[d] - 1)
+                                .checked_mul(wd)
+                                .and_then(|v| v.checked_add(1))
+                                .ok_or_else(|| {
+                                    shape_err(
+                                        op_name,
+                                        format!("axis {d}: effective window overflow"),
+                                    )
+                                })?;
+                            let padded = dilated_in
+                                .checked_add(p_lo)
+                                .and_then(|v| v.checked_add(p_hi))
+                                .ok_or_else(|| {
+                                    shape_err(op_name, format!("axis {d}: padded extent overflow"))
+                                })?;
+                            if padded < eff_win {
+                                return Err(shape_err(
+                                    op_name,
+                                    format!(
+                                        "axis {d}: effective window {eff_win} exceeds \
+                                         padded input {padded}"
+                                    ),
+                                ));
+                            }
+                            let expected =
+                                ((padded - eff_win) / st).checked_add(1).ok_or_else(|| {
+                                    shape_err(op_name, format!("axis {d}: output dim overflow"))
+                                })?;
+                            if *out_d != expected {
+                                return Err(shape_err(
+                                    op_name,
+                                    format!("axis {d}: output dim {out_d} != expected {expected}"),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
