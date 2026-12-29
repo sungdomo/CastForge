@@ -2154,10 +2154,98 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     pointer-events: none;
   }}
   .arena-panel {{
-    padding: 10px 14px;
+    padding: 10px 12px;
     font-size: 12px;
     flex-shrink: 0;
     border-bottom: 1px solid var(--border);
+  }}
+  .arena-grid {{
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    font-variant-numeric: tabular-nums;
+  }}
+  .arena-metric {{
+    background: #0b1120;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 7px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-width: 0;
+  }}
+  .arena-metric.span-2 {{
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }}
+  .arena-metric-label {{
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.2px;
+    color: var(--muted);
+  }}
+  .arena-metric-values {{
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px;
+    margin-top: 3px;
+    flex-wrap: wrap;
+  }}
+  .arena-metric.span-2 .arena-metric-values {{
+    margin-top: 0;
+  }}
+  .arena-metric-val {{
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+  }}
+  .arena-delta {{
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.3;
+    white-space: nowrap;
+  }}
+  .arena-delta.down {{
+    background: rgba(6, 78, 59, 0.65);
+    color: #34d399;
+    border: 1px solid rgba(16, 185, 129, 0.45);
+  }}
+  .arena-delta.up {{
+    background: rgba(69, 26, 3, 0.65);
+    color: #fbbf24;
+    border: 1px solid rgba(245, 158, 11, 0.45);
+  }}
+  .arena-reuse-row {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 4px;
+    margin-top: 8px;
+    padding: 0 2px;
+    font-size: 10.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }}
+  .arena-reuse-item {{
+    white-space: nowrap;
+  }}
+  .arena-reuse-val {{
+    color: #cbd5e1;
+    font-weight: 600;
+  }}
+  .arena-reuse-sep {{
+    color: var(--border);
   }}
   .inspector {{
     padding: 10px 14px;
@@ -4280,6 +4368,100 @@ function renderGraph(debounceCount = false) {{
   }}
 }}
 
+function formatBytes(bytes) {{
+  const raw = Number(bytes);
+  const val = Number.isFinite(raw) ? Math.max(0, raw) : 0;
+  if (val < 1024) return `${{Math.round(val)}} B`;
+  const units = ['KiB', 'MiB', 'GiB'];
+  let scaled = val / 1024;
+  let idx = 0;
+  while (scaled >= 1024 && idx < units.length - 1) {{
+    scaled /= 1024;
+    idx++;
+  }}
+  const digits = scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2;
+  const formatted = Number(scaled.toFixed(digits)).toString();
+  return `${{formatted}} ${{units[idx]}}`;
+}}
+
+function formatByteDelta(cur, prev) {{
+  if (prev === null || prev === undefined) return null;
+  const curVal = Number.isFinite(Number(cur)) ? Math.max(0, Number(cur)) : 0;
+  const prevVal = Number.isFinite(Number(prev)) ? Math.max(0, Number(prev)) : 0;
+  const delta = curVal - prevVal;
+  if (!Number.isFinite(delta) || delta === 0) return null;
+  const sign = delta > 0 ? '+' : '-';
+  const absDelta = Math.abs(delta);
+  return {{
+    text: `${{sign}}${{formatBytes(absDelta)}}`,
+    cls: delta > 0 ? 'up' : 'down',
+    title: `${{sign}}${{Math.round(absDelta)}} B vs previous pass`
+  }};
+}}
+
+function renderArenaMetric(label, bytes, prevBytes, spanTwo) {{
+  const val = Number.isFinite(Number(bytes)) ? Math.max(0, Number(bytes)) : 0;
+  const exactTitle = `${{Math.round(val)}} B`;
+  const delta = formatByteDelta(val, prevBytes);
+  const deltaHtml = delta
+    ? `<span class="arena-delta ${{delta.cls}}" title="${{delta.title}}">${{delta.text}}</span>`
+    : '';
+  const cls = spanTwo ? 'arena-metric span-2' : 'arena-metric';
+  return `<div class="${{cls}}">`
+    + `<span class="arena-metric-label">${{label}}</span>`
+    + `<div class="arena-metric-values">`
+    + `<span class="arena-metric-val" title="${{exactTitle}}">${{formatBytes(val)}}</span>`
+    + `${{deltaHtml}}`
+    + `</div>`
+    + `</div>`;
+}}
+
+function renderArenaPanel(frame, prevFrame) {{
+  const panel = document.getElementById('arenaPanel');
+  if (!panel) return;
+  const mp = (frame && frame.memory_plan) || {{}};
+  const prevMp = prevFrame ? (prevFrame.memory_plan || {{}}) : null;
+  const weights = mp.total_constant_bytes ?? 0;
+  const workspace = mp.arena_workspace_bytes ?? 0;
+  const totalAct = mp.total_activation_bytes ?? 0;
+  const naive = mp.naive_activation_bytes ?? 0;
+  const saved = Math.max(0, naive - totalAct);
+  const slots = mp.reusable_slot_count ?? 0;
+  const inplace = mp.inplace_reuse_count ?? 0;
+  const prevWeights = prevMp ? (prevMp.total_constant_bytes ?? 0) : null;
+  const prevWorkspace = prevMp ? (prevMp.arena_workspace_bytes ?? 0) : null;
+  const prevTotalAct = prevMp ? (prevMp.total_activation_bytes ?? 0) : null;
+  const naiveVal = Number.isFinite(Number(naive)) ? Math.max(0, Number(naive)) : 0;
+  const savedVal = Number.isFinite(Number(saved)) ? Math.max(0, Number(saved)) : 0;
+  const slotsVal = Number.isFinite(Number(slots)) ? Math.max(0, Math.trunc(Number(slots))) : 0;
+  const inplaceVal = Number.isFinite(Number(inplace))
+    ? Math.max(0, Math.trunc(Number(inplace)))
+    : 0;
+  const sep = '<span class="arena-reuse-sep" aria-hidden="true">|</span>';
+
+  panel.innerHTML =
+    `<div class="arena-grid">`
+    + renderArenaMetric('Weights', weights, prevWeights, false)
+    + renderArenaMetric('Arena Workspace', workspace, prevWorkspace, false)
+    + renderArenaMetric('Total Activations', totalAct, prevTotalAct, true)
+    + `</div>`
+    + `<div class="arena-reuse-row">`
+    + `<span class="arena-reuse-item">Naive: `
+    + `<span class="arena-reuse-val" title="${{Math.round(naiveVal)}} B">`
+    + `${{formatBytes(naiveVal)}}</span></span>`
+    + sep
+    + `<span class="arena-reuse-item">Saved: `
+    + `<span class="arena-reuse-val" title="${{Math.round(savedVal)}} B">`
+    + `${{formatBytes(savedVal)}}</span></span>`
+    + sep
+    + `<span class="arena-reuse-item">Slots: `
+    + `<span class="arena-reuse-val">${{slotsVal}}</span></span>`
+    + sep
+    + `<span class="arena-reuse-item">In-place: `
+    + `<span class="arena-reuse-val">${{inplaceVal}}</span></span>`
+    + `</div>`;
+}}
+
 function renderMain() {{
   const ws = document.getElementById('workspace');
   const prevBtn = document.getElementById('prevBtn');
@@ -4359,14 +4541,8 @@ function renderMain() {{
 
   renderMlirPane(f, showDiff);
 
-  const mp = f.memory_plan || {{}};
-  const saved = (mp.naive_activation_bytes || 0) - (mp.total_activation_bytes || 0);
-  document.getElementById('arenaPanel').innerHTML = `
-    <div><b>Weights:</b> ${{mp.total_constant_bytes || 0}} B |
-    <b>Arena Workspace:</b> ${{mp.total_activation_bytes || 0}} B
-    (Naive: ${{mp.naive_activation_bytes || 0}} B, Saved: ${{saved}} B,
-    Slots: ${{mp.reusable_slot_count || 0}})</div>
-  `;
+  const prevFrame = !isSingle && currentIdx > 0 ? FRAMES[currentIdx - 1] : null;
+  renderArenaPanel(f, prevFrame);
 
   if (!selectedNodeKey) resetInspector();
   renderGraph();
@@ -5777,6 +5953,41 @@ mod tests {
         assert!(
             body.contains("node.op_name === 'func.return' && /^\\s*return\\b/.test(raw)"),
             "lineMatchesNode must match custom-printed return lines for func.return"
+        );
+    }
+
+    #[test]
+    fn timeline_html_renders_structured_arena_telemetry_card() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            ".arena-grid {",
+            ".arena-metric {",
+            ".arena-metric.span-2 {",
+            ".arena-delta {",
+            ".arena-reuse-row {",
+            "font-variant-numeric: tabular-nums;",
+            "function formatBytes(bytes)",
+            "function formatByteDelta(cur, prev)",
+            "function renderArenaPanel(frame, prevFrame)",
+            "const weights = mp.total_constant_bytes ?? 0;",
+            "const workspace = mp.arena_workspace_bytes ?? 0;",
+            "const totalAct = mp.total_activation_bytes ?? 0;",
+            "const saved = Math.max(0, naive - totalAct);",
+            "const inplace = mp.inplace_reuse_count ?? 0;",
+            "renderArenaMetric('Weights', weights, prevWeights, false)",
+            "renderArenaMetric('Arena Workspace', workspace, prevWorkspace, false)",
+            "renderArenaMetric('Total Activations', totalAct, prevTotalAct, true)",
+            "In-place:",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing arena telemetry invariant `{needle}`"
+            );
+        }
+        assert!(
+            !html.contains("<b>Arena Workspace:</b> ${mp.total_activation_bytes"),
+            "Arena Workspace must bind to arena_workspace_bytes rather than total_activation_bytes"
         );
     }
 }
