@@ -1659,6 +1659,132 @@ impl CompiledJitBinary {
     }
 }
 
+fn validate_jit_benchmark_options(options: &JitBenchmarkOptions) -> Result<()> {
+    if options.iterations == 0 {
+        bail!("Invalid iterations `0`: must be >= 1");
+    }
+    if options.repetitions == 0 {
+        bail!("Invalid repetitions `0`: must be >= 1");
+    }
+    if let Some(min_time) = options.min_time_secs {
+        if !min_time.is_finite() || min_time <= 0.0 || min_time > MAX_BENCH_MIN_TIME_SECS {
+            bail!(
+                "Invalid min_time `{min_time}`: must be finite, > 0, and <= \
+                 {MAX_BENCH_MIN_TIME_SECS}"
+            );
+        }
+        let total = min_time * (options.repetitions as f64);
+        if !total.is_finite() || total > MAX_BENCH_TOTAL_SECS {
+            bail!(
+                "Invalid min_time `{min_time}` with repetitions `{}`: \
+                 total duration exceeds {MAX_BENCH_TOTAL_SECS}s",
+                options.repetitions
+            );
+        }
+    }
+    if !options.atol.is_finite() || options.atol < 0.0 {
+        bail!("Invalid atol `{}`: must be finite and >= 0", options.atol);
+    }
+    if !options.rtol.is_finite() || options.rtol < 0.0 {
+        bail!("Invalid rtol `{}`: must be finite and >= 0", options.rtol);
+    }
+    Ok(())
+}
+
+struct RepetitionSampleSummary {
+    overall: LatencySummary,
+    total_iterations: usize,
+    repetition_results: Vec<JitRepetitionResult>,
+    repetition_aggregates: JitRepetitionAggregates,
+}
+
+fn aggregate_repetition_samples(rep_samples: &[Vec<f64>]) -> RepetitionSampleSummary {
+    let mut all_samples = Vec::new();
+    let mut repetition_results = Vec::with_capacity(rep_samples.len());
+    for (rep_idx, samples) in rep_samples.iter().enumerate() {
+        let stats = compute_latency_stats(samples);
+        repetition_results.push(JitRepetitionResult {
+            repetition: rep_idx,
+            iterations: samples.len(),
+            min_latency_ns: stats.min_ns,
+            max_latency_ns: stats.max_ns,
+            avg_latency_ns: stats.mean_ns,
+            p50_latency_ns: stats.p50_ns,
+            p90_latency_ns: stats.p90_ns,
+            p95_latency_ns: stats.p95_ns,
+            p99_latency_ns: stats.p99_ns,
+            stddev_ns: stats.stddev_ns,
+            throughput_ips: stats.throughput_ips,
+        });
+        all_samples.extend_from_slice(samples);
+    }
+    let overall = compute_latency_stats(&all_samples);
+    let repetition_aggregates = compute_repetition_aggregates(&repetition_results);
+    RepetitionSampleSummary {
+        overall,
+        total_iterations: all_samples.len(),
+        repetition_results,
+        repetition_aggregates,
+    }
+}
+
+struct JitVerificationConfig {
+    skip_verify: bool,
+    atol: f32,
+    rtol: f32,
+}
+
+struct JitVerificationOutcome {
+    verification_skipped: bool,
+    verification_skip_reason: Option<VerificationSkipReason>,
+    numerics_verified: bool,
+    max_abs_diff: f32,
+    max_rel_diff: f32,
+    worst_mismatch: Option<NumericMismatchDetail>,
+    failure_detail: Option<String>,
+}
+
+fn verify_jit_benchmark_outputs(
+    module: &Module,
+    fn_op_id: OpId,
+    eval_inputs: &[Vec<f32>],
+    outputs: &[Vec<f32>],
+    verify: JitVerificationConfig,
+    eval_ctx: Option<&AutotuneEvalContext>,
+) -> Result<JitVerificationOutcome> {
+    if verify.skip_verify {
+        return Ok(JitVerificationOutcome {
+            verification_skipped: true,
+            verification_skip_reason: Some(VerificationSkipReason::SkipVerifyFlag),
+            numerics_verified: false,
+            max_abs_diff: 0.0_f32,
+            max_rel_diff: 0.0_f32,
+            worst_mismatch: None,
+            failure_detail: None,
+        });
+    }
+
+    let ref_outputs_owned;
+    let ref_outputs_all: &[Vec<f32>] = match eval_ctx {
+        Some(ctx) => ctx.get_or_eval_reference(module, fn_op_id, eval_inputs)?,
+        None => {
+            ref_outputs_owned = evaluate_function(module, fn_op_id, eval_inputs)?;
+            &ref_outputs_owned
+        }
+    };
+    let report =
+        compare_output_tensors_with_tol(ref_outputs_all, outputs, verify.atol, verify.rtol)?;
+    Ok(JitVerificationOutcome {
+        verification_skipped: false,
+        verification_skip_reason: None,
+        numerics_verified: report.passed,
+        max_abs_diff: report.max_abs_diff,
+        max_rel_diff: report.max_rel_diff,
+        worst_mismatch: report.worst_mismatch,
+        failure_detail: (!report.passed).then(|| report.format_failure()),
+    })
+}
+
 /// Compiles the generated Rust or C99 code for `module` into a native benchmark binary without
 /// executing it, returning a [`CompiledJitBinary`] suitable for serial hardware timing.
 ///
@@ -1733,34 +1859,7 @@ fn compile_jit_benchmark_inner(
     eval_ctx: Option<&AutotuneEvalContext>,
     skip_cache_read: bool,
 ) -> Result<CompiledJitBinary> {
-    if options.iterations == 0 {
-        bail!("Invalid iterations `0`: must be >= 1");
-    }
-    if options.repetitions == 0 {
-        bail!("Invalid repetitions `0`: must be >= 1");
-    }
-    if let Some(min_time) = options.min_time_secs {
-        if !min_time.is_finite() || min_time <= 0.0 || min_time > MAX_BENCH_MIN_TIME_SECS {
-            bail!(
-                "Invalid min_time `{min_time}`: must be finite, > 0, and <= \
-                 {MAX_BENCH_MIN_TIME_SECS}"
-            );
-        }
-        let total = min_time * (options.repetitions as f64);
-        if !total.is_finite() || total > MAX_BENCH_TOTAL_SECS {
-            bail!(
-                "Invalid min_time `{min_time}` with repetitions `{}`: \
-                 total duration exceeds {MAX_BENCH_TOTAL_SECS}s",
-                options.repetitions
-            );
-        }
-    }
-    if !options.atol.is_finite() || options.atol < 0.0 {
-        bail!("Invalid atol `{}`: must be finite and >= 0", options.atol);
-    }
-    if !options.rtol.is_finite() || options.rtol < 0.0 {
-        bail!("Invalid rtol `{}`: must be finite and >= 0", options.rtol);
-    }
+    validate_jit_benchmark_options(options)?;
 
     match target {
         CodegenTarget::Rust | CodegenTarget::C => {}
@@ -2213,88 +2312,47 @@ fn execute_compiled_jit_benchmark_with_context(
         .profile_ops
         .then(|| parse_jit_op_profiles(module, &run_out.stdout));
 
-    let mut all_samples = Vec::new();
-    let mut repetition_results = Vec::with_capacity(compiled.reps);
-    for (rep_idx, samples) in rep_samples.iter().enumerate() {
-        let stats = compute_latency_stats(samples);
-        repetition_results.push(JitRepetitionResult {
-            repetition: rep_idx,
-            iterations: samples.len(),
-            min_latency_ns: stats.min_ns,
-            max_latency_ns: stats.max_ns,
-            avg_latency_ns: stats.mean_ns,
-            p50_latency_ns: stats.p50_ns,
-            p90_latency_ns: stats.p90_ns,
-            p95_latency_ns: stats.p95_ns,
-            p99_latency_ns: stats.p99_ns,
-            stddev_ns: stats.stddev_ns,
-            throughput_ips: stats.throughput_ips,
-        });
-        all_samples.extend_from_slice(samples);
-    }
-    let overall = compute_latency_stats(&all_samples);
-    let repetition_aggregates = compute_repetition_aggregates(&repetition_results);
-
-    let (numerics_verified, max_abs_diff, max_rel_diff, worst_mismatch, failure_detail) =
-        if compiled.skip_verify {
-            (false, 0.0_f32, 0.0_f32, None, None)
-        } else {
-            let ref_outputs_owned;
-            let ref_outputs_all: &[Vec<f32>] = match eval_ctx {
-                Some(ctx) => {
-                    ctx.get_or_eval_reference(module, compiled.fn_op_id, &compiled.eval_inputs)?
-                }
-                None => {
-                    ref_outputs_owned =
-                        evaluate_function(module, compiled.fn_op_id, &compiled.eval_inputs)?;
-                    &ref_outputs_owned
-                }
-            };
-            let report = compare_output_tensors_with_tol(
-                ref_outputs_all,
-                std::slice::from_ref(&outputs),
-                compiled.atol,
-                compiled.rtol,
-            )?;
-            let detail = (!report.passed).then(|| report.format_failure());
-            (
-                report.passed,
-                report.max_abs_diff,
-                report.max_rel_diff,
-                report.worst_mismatch,
-                detail,
-            )
-        };
+    let summary = aggregate_repetition_samples(&rep_samples);
+    let verification = verify_jit_benchmark_outputs(
+        module,
+        compiled.fn_op_id,
+        &compiled.eval_inputs,
+        std::slice::from_ref(&outputs),
+        JitVerificationConfig {
+            skip_verify: compiled.skip_verify,
+            atol: compiled.atol,
+            rtol: compiled.rtol,
+        },
+        eval_ctx,
+    )?;
 
     Ok(JitBenchmarkResult {
         target: compiled.target,
         config: compiled.config,
         function_name: compiled.fn_name,
-        avg_latency_ns: overall.mean_ns,
-        min_latency_ns: overall.min_ns,
-        max_latency_ns: overall.max_ns,
-        p50_latency_ns: overall.p50_ns,
-        p90_latency_ns: overall.p90_ns,
-        p95_latency_ns: overall.p95_ns,
-        p99_latency_ns: overall.p99_ns,
-        stddev_ns: overall.stddev_ns,
-        throughput_ips: overall.throughput_ips,
-        iterations: all_samples.len(),
-        repetition_results,
-        repetition_aggregates,
+        avg_latency_ns: summary.overall.mean_ns,
+        min_latency_ns: summary.overall.min_ns,
+        max_latency_ns: summary.overall.max_ns,
+        p50_latency_ns: summary.overall.p50_ns,
+        p90_latency_ns: summary.overall.p90_ns,
+        p95_latency_ns: summary.overall.p95_ns,
+        p99_latency_ns: summary.overall.p99_ns,
+        stddev_ns: summary.overall.stddev_ns,
+        throughput_ips: summary.overall.throughput_ips,
+        iterations: summary.total_iterations,
+        repetition_results: summary.repetition_results,
+        repetition_aggregates: summary.repetition_aggregates,
         outputs,
         all_outputs: Vec::new(),
-        verification_skipped: compiled.skip_verify,
-        verification_skip_reason: compiled
-            .skip_verify
-            .then_some(VerificationSkipReason::SkipVerifyFlag),
-        numerics_verified,
-        max_abs_diff,
-        max_rel_diff,
+        verification_skipped: verification.verification_skipped,
+        verification_skip_reason: verification.verification_skip_reason,
+        numerics_verified: verification.numerics_verified,
+        max_abs_diff: verification.max_abs_diff,
+        max_rel_diff: verification.max_rel_diff,
         atol: compiled.atol,
         rtol: compiled.rtol,
-        worst_mismatch,
-        failure_detail,
+        worst_mismatch: verification.worst_mismatch,
+        failure_detail: verification.failure_detail,
         op_profiles,
         openmp_enabled: compiled.openmp_enabled,
         intra_op_num_threads: if compiled.openmp_enabled {
@@ -2345,34 +2403,7 @@ fn benchmark_wgsl_jit_result_with_context(
     options: &JitBenchmarkOptions,
     eval_ctx: Option<&AutotuneEvalContext>,
 ) -> Result<JitBenchmarkResult> {
-    if options.iterations == 0 {
-        bail!("Invalid iterations `0`: must be >= 1");
-    }
-    if options.repetitions == 0 {
-        bail!("Invalid repetitions `0`: must be >= 1");
-    }
-    if let Some(min_time) = options.min_time_secs {
-        if !min_time.is_finite() || min_time <= 0.0 || min_time > MAX_BENCH_MIN_TIME_SECS {
-            bail!(
-                "Invalid min_time `{min_time}`: must be finite, > 0, and <= \
-                 {MAX_BENCH_MIN_TIME_SECS}"
-            );
-        }
-        let total = min_time * (options.repetitions as f64);
-        if !total.is_finite() || total > MAX_BENCH_TOTAL_SECS {
-            bail!(
-                "Invalid min_time `{min_time}` with repetitions `{}`: \
-                 total duration exceeds {MAX_BENCH_TOTAL_SECS}s",
-                options.repetitions
-            );
-        }
-    }
-    if !options.atol.is_finite() || options.atol < 0.0 {
-        bail!("Invalid atol `{}`: must be finite and >= 0", options.atol);
-    }
-    if !options.rtol.is_finite() || options.rtol < 0.0 {
-        bail!("Invalid rtol `{}`: must be finite and >= 0", options.rtol);
-    }
+    validate_jit_benchmark_options(options)?;
 
     let funcs = module.functions();
     let fn_op_id = match options.func {
@@ -2432,32 +2463,25 @@ fn benchmark_wgsl_jit_result_with_context(
     result.op_profiles = op_profiles;
     result.device_uri = Some(device_info.uri);
     result.adapter_name = Some(device_info.name);
-    if !options.skip_verify {
-        let ref_outputs_owned;
-        let ref_outputs_all: &[Vec<f32>] = match eval_ctx {
-            Some(ctx) => ctx.get_or_eval_reference(module, fn_op_id, &eval_inputs)?,
-            None => {
-                ref_outputs_owned = evaluate_function(module, fn_op_id, &eval_inputs)?;
-                &ref_outputs_owned
-            }
-        };
-        let report = compare_output_tensors_with_tol(
-            ref_outputs_all,
-            &result.all_outputs,
-            options.atol,
-            options.rtol,
-        )?;
-        result.verification_skipped = false;
-        result.verification_skip_reason = None;
-        result.numerics_verified = report.passed;
-        result.max_abs_diff = report.max_abs_diff;
-        result.max_rel_diff = report.max_rel_diff;
-        result.worst_mismatch = report.worst_mismatch;
-        result.failure_detail = (!report.passed).then(|| report.format_failure());
-    } else {
-        result.verification_skipped = true;
-        result.verification_skip_reason = Some(VerificationSkipReason::SkipVerifyFlag);
-    }
+    let verification = verify_jit_benchmark_outputs(
+        module,
+        fn_op_id,
+        &eval_inputs,
+        &result.all_outputs,
+        JitVerificationConfig {
+            skip_verify: options.skip_verify,
+            atol: options.atol,
+            rtol: options.rtol,
+        },
+        eval_ctx,
+    )?;
+    result.verification_skipped = verification.verification_skipped;
+    result.verification_skip_reason = verification.verification_skip_reason;
+    result.numerics_verified = verification.numerics_verified;
+    result.max_abs_diff = verification.max_abs_diff;
+    result.max_rel_diff = verification.max_rel_diff;
+    result.worst_mismatch = verification.worst_mismatch;
+    result.failure_detail = verification.failure_detail;
     Ok(result)
 }
 
@@ -2470,43 +2494,23 @@ pub fn build_benchmark_result_from_samples(
     atol: f32,
     rtol: f32,
 ) -> JitBenchmarkResult {
-    let mut all_samples = Vec::new();
-    let mut repetition_results = Vec::with_capacity(rep_samples.len());
-    for (rep_idx, samples) in rep_samples.iter().enumerate() {
-        let stats = compute_latency_stats(samples);
-        repetition_results.push(JitRepetitionResult {
-            repetition: rep_idx,
-            iterations: samples.len(),
-            min_latency_ns: stats.min_ns,
-            max_latency_ns: stats.max_ns,
-            avg_latency_ns: stats.mean_ns,
-            p50_latency_ns: stats.p50_ns,
-            p90_latency_ns: stats.p90_ns,
-            p95_latency_ns: stats.p95_ns,
-            p99_latency_ns: stats.p99_ns,
-            stddev_ns: stats.stddev_ns,
-            throughput_ips: stats.throughput_ips,
-        });
-        all_samples.extend_from_slice(samples);
-    }
-    let overall = compute_latency_stats(&all_samples);
-    let repetition_aggregates = compute_repetition_aggregates(&repetition_results);
+    let summary = aggregate_repetition_samples(rep_samples);
     JitBenchmarkResult {
         target: CodegenTarget::C,
         config: TargetConfig::default(),
         function_name,
-        avg_latency_ns: overall.mean_ns,
-        min_latency_ns: overall.min_ns,
-        max_latency_ns: overall.max_ns,
-        p50_latency_ns: overall.p50_ns,
-        p90_latency_ns: overall.p90_ns,
-        p95_latency_ns: overall.p95_ns,
-        p99_latency_ns: overall.p99_ns,
-        stddev_ns: overall.stddev_ns,
-        throughput_ips: overall.throughput_ips,
-        iterations: all_samples.len(),
-        repetition_results,
-        repetition_aggregates,
+        avg_latency_ns: summary.overall.mean_ns,
+        min_latency_ns: summary.overall.min_ns,
+        max_latency_ns: summary.overall.max_ns,
+        p50_latency_ns: summary.overall.p50_ns,
+        p90_latency_ns: summary.overall.p90_ns,
+        p95_latency_ns: summary.overall.p95_ns,
+        p99_latency_ns: summary.overall.p99_ns,
+        stddev_ns: summary.overall.stddev_ns,
+        throughput_ips: summary.overall.throughput_ips,
+        iterations: summary.total_iterations,
+        repetition_results: summary.repetition_results,
+        repetition_aggregates: summary.repetition_aggregates,
         outputs,
         all_outputs: Vec::new(),
         verification_skipped: true,
