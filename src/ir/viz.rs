@@ -4106,7 +4106,6 @@ function selectNode(node, cardEl, shouldScroll) {{
   setClearBtnVisible(true);
   highlightMlirForNode(node, edges, shouldScroll !== false);
   updateMlirActionBar();
-  const ssa = getPrimarySsa(node, edges);
   updateInspectorTabBadge(ssa ? '%' + ssa : (node.op_name || '1'));
 }}
 
