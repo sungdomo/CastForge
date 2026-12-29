@@ -91,11 +91,21 @@
     display: grid;
     grid-template-columns:
       clamp(180px, 18vw, 250px)
-      minmax(420px, 1fr)
-      clamp(280px, 27vw, 420px);
+      minmax(0, 1fr);
     min-height: 0;
   }
   .workspace.single-frame {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .workspace-main {
+    display: grid;
+    grid-template-columns:
+      minmax(420px, 1fr)
+      clamp(280px, 27vw, 420px);
+    min-height: 0;
+    min-width: 0;
+  }
+  .workspace.single-frame .workspace-main {
     grid-template-columns:
       minmax(420px, 1fr)
       clamp(280px, 30vw, 440px);
@@ -766,6 +776,13 @@
       min-height: 0;
       overflow: visible;
     }
+    .workspace-main {
+      display: flex;
+      flex-direction: column;
+      flex: 1 0 auto;
+      min-height: 0;
+      overflow: visible;
+    }
     .sidebar {
       flex-shrink: 0;
       border-right: none;
@@ -941,111 +958,113 @@
     </div>
     <div id="sidebarList"></div>
   </nav>
-  <div class="compact-tabs" id="compactTabs" role="tablist" aria-label="Debugger panes">
-    <button
-      id="tabGraph"
-      type="button"
-      class="compact-tab"
-      role="tab"
-      aria-selected="true"
-      aria-controls="canvasPane"
-      data-pane="graph"
-      tabindex="0"
-    >Graph</button>
-    <button
-      id="tabMlir"
-      type="button"
-      class="compact-tab"
-      role="tab"
-      aria-selected="false"
-      aria-controls="mlirPanel"
-      data-pane="mlir"
-      tabindex="-1"
-    >MLIR</button>
-    <button
-      id="tabInspector"
-      type="button"
-      class="compact-tab"
-      role="tab"
-      aria-selected="false"
-      aria-controls="inspectorPanel"
-      data-pane="inspector"
-      tabindex="-1"
-    >Inspector<span id="inspectorTabBadge" class="tab-badge" hidden></span></button>
-  </div>
-  <main class="canvas-pane" id="canvasPane" aria-label="Computation graph">
-    <h2 class="sr-only">Computation Graph</h2>
-    <div class="graph-toolbar" id="graphToolbar">
-      <div class="graph-search-row">
-        <input
-          id="graphSearchInput"
-          class="graph-search-input"
-          type="search"
-          placeholder="Filter ops, SSA values, or types..."
-          aria-label="Filter graph nodes"
-        />
-        <span
-          id="graphMatchCount"
-          class="graph-match-count"
-          role="status"
-          aria-live="polite"
-          aria-atomic="true"
-        >0 matching nodes</span>
-      </div>
-      <div id="legendHost"></div>
+  <main class="workspace-main" id="workspaceMain">
+    <div class="compact-tabs" id="compactTabs" role="tablist" aria-label="Debugger panes">
+      <button
+        id="tabGraph"
+        type="button"
+        class="compact-tab"
+        role="tab"
+        aria-selected="true"
+        aria-controls="canvasPane"
+        data-pane="graph"
+        tabindex="0"
+      >Graph</button>
+      <button
+        id="tabMlir"
+        type="button"
+        class="compact-tab"
+        role="tab"
+        aria-selected="false"
+        aria-controls="mlirPanel"
+        data-pane="mlir"
+        tabindex="-1"
+      >MLIR</button>
+      <button
+        id="tabInspector"
+        type="button"
+        class="compact-tab"
+        role="tab"
+        aria-selected="false"
+        aria-controls="inspectorPanel"
+        data-pane="inspector"
+        tabindex="-1"
+      >Inspector<span id="inspectorTabBadge" class="tab-badge" hidden></span></button>
     </div>
-    <div id="canvasContent"></div>
-  </main>
-  <aside class="code-pane" id="codePane" aria-label="IR and operation inspector">
-    <div class="mlir-section" id="mlirPanel">
-      <div class="pane-header">
-        <h2 id="mlirHeaderTitle" class="pane-header-title">MLIR IR Snapshot</h2>
-        <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
-          Show Diff
-        </button>
-      </div>
-      <div id="diffSummaryBar" class="diff-summary-bar" hidden>
-        <span class="diff-counts">
-          <span id="diffCountDel" class="diff-count-del">-0 removed</span>
-          /
-          <span id="diffCountAdd" class="diff-count-add">+0 added</span>
-        </span>
-        <span class="diff-nav">
+    <section class="canvas-pane" id="canvasPane" aria-label="Computation graph">
+      <h2 class="sr-only">Computation Graph</h2>
+      <div class="graph-toolbar" id="graphToolbar">
+        <div class="graph-search-row">
+          <input
+            id="graphSearchInput"
+            class="graph-search-input"
+            type="search"
+            placeholder="Filter ops, SSA values, or types..."
+            aria-label="Filter graph nodes"
+          />
           <span
-            id="diffNavPos"
-            class="diff-nav-pos"
+            id="graphMatchCount"
+            class="graph-match-count"
             role="status"
             aria-live="polite"
             aria-atomic="true"
-          ></span>
-          <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
-          <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
-        </span>
+          >0 matching nodes</span>
+        </div>
+        <div id="legendHost"></div>
       </div>
-      <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
-    </div>
-    <div class="inspector-section" id="inspectorPanel">
-      <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
-      <div id="arenaPanel" class="arena-panel"></div>
-      <div class="pane-header">
-        <h2 class="pane-header-title">Selected Operation Inspector</h2>
-        <button
-          id="clearSelectionBtn"
-          type="button"
-          class="mini-btn inspector-clear-btn"
-          title="Clear selection (Esc)"
-          aria-keyshortcuts="Escape"
-          hidden
-        >
-          <span>Clear</span>
-          <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
-        </button>
+      <div id="canvasContent"></div>
+    </section>
+    <section class="code-pane" id="codePane" aria-label="IR and operation inspector">
+      <div class="mlir-section" id="mlirPanel">
+        <div class="pane-header">
+          <h2 id="mlirHeaderTitle" class="pane-header-title">MLIR IR Snapshot</h2>
+          <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
+            Show Diff
+          </button>
+        </div>
+        <div id="diffSummaryBar" class="diff-summary-bar" hidden>
+          <span class="diff-counts">
+            <span id="diffCountDel" class="diff-count-del">-0 removed</span>
+            /
+            <span id="diffCountAdd" class="diff-count-add">+0 added</span>
+          </span>
+          <span class="diff-nav">
+            <span
+              id="diffNavPos"
+              class="diff-nav-pos"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            ></span>
+            <button id="prevChangeBtn" type="button" class="mini-btn">Prev Change</button>
+            <button id="nextChangeBtn" type="button" class="mini-btn">Next Change</button>
+          </span>
+        </div>
+        <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
       </div>
-      <div class="inspector" id="inspector" aria-live="polite">
-        Click any node in the graph to inspect its tensor types and attributes.
+      <div class="inspector-section" id="inspectorPanel">
+        <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
+        <div id="arenaPanel" class="arena-panel"></div>
+        <div class="pane-header">
+          <h2 class="pane-header-title">Selected Operation Inspector</h2>
+          <button
+            id="clearSelectionBtn"
+            type="button"
+            class="mini-btn inspector-clear-btn"
+            title="Clear selection (Esc)"
+            aria-keyshortcuts="Escape"
+            hidden
+          >
+            <span>Clear</span>
+            <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
+          </button>
+        </div>
+        <div class="inspector" id="inspector" aria-live="polite">
+          Click any node in the graph to inspect its tensor types and attributes.
+        </div>
       </div>
-    </div>
-  </aside>
+    </section>
+  </main>
 </div>
 <script>
 const TIMELINE_DATA = {"snapshots":[{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_expert_a = stablehlo.constant dense\u003c[\n      [1.0, 0.05, 2.0, -0.02],\n      [0.8, -0.01, 1.5, 0.03],\n      [1.2, 0.02, 2.5, -0.01]\n    ]\u003e : tensor\u003c3x4xf32\u003e\n    %w_expert_b = stablehlo.constant dense\u003c[\n      [1.4, -0.03, 1.8, 0.01],\n      [1.0, 0.02, 1.7, -0.02],\n      [0.9, 0.01, 2.1, 0.04]\n    ]\u003e : tensor\u003c3x4xf32\u003e\n    %w_merged = stablehlo.custom_call %w_expert_a, %w_expert_b {call_target_name = \"castforge.merge\"} : (tensor\u003c3x4xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_expert_a = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_expert_a"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[\n      [1.0, 0.05, 2.0, -0.02],\n      [0.8, -0.01, 1.5, 0.03],\n      [1.2, 0.02, 2.5, -0.01]\n    ]\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n3","label":"%w_expert_b = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_expert_b"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[\n      [1.4, -0.03, 1.8, 0.01],\n      [1.0, 0.02, 1.7, -0.02],\n      [0.9, 0.01, 2.1, 0.04]\n    ]\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n4","label":"%w_merged = stablehlo.custom_call (castforge.merge)","op_name":"stablehlo.custom_call","category":"compute","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":"castforge.merge","attributes":{"call_target_name":"\"castforge.merge\""},"function_name":"forward"},{"id":"n5","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n6","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n2","to":"n4","ssa_name":"w_expert_a","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"w_expert_b","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n1","to":"n5","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n4","to":"n5","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n5","to":"n6","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":96,"total_activation_bytes":104,"naive_activation_bytes":104,"reusable_slot_count":2,"arena_workspace_bytes":80,"inplace_reuse_count":0}},{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_merged = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n3","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n4","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n1","to":"n3","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n2","to":"n3","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":48,"total_activation_bytes":56,"naive_activation_bytes":56,"reusable_slot_count":1,"arena_workspace_bytes":32,"inplace_reuse_count":0}},{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_merged = stablehlo.constant dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e\n    %w_merged_deq = stablehlo.uniform_dequantize %w_merged : (tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e) -\u003e tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged_deq {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_merged = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"},"function_name":"forward"},{"id":"n3","label":"%w_merged_deq = stablehlo.uniform_dequantize","op_name":"stablehlo.uniform_dequantize","category":"quant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged_deq"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n4","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n5","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n2","to":"n3","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"},{"from":"n1","to":"n4","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"w_merged_deq","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n4","to":"n5","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":12,"total_activation_bytes":104,"naive_activation_bytes":104,"reusable_slot_count":2,"arena_workspace_bytes":80,"inplace_reuse_count":0}}],"frames":[{"step_index":0,"pass_name":"Initial IR","changed":false,"ops_removed":0,"ops_modified":0,"ops_created":0,"snapshot_index":0,"mlir_diff":null},{"step_index":1,"pass_name":"merge-weights","changed":true,"ops_removed":2,"ops_modified":1,"ops_created":0,"snapshot_index":1,"mlir_diff":"--- a/module.mlir\n+++ b/module.mlir\n  module @weight_surgery_demo {\n    func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n-     %w_expert_a = stablehlo.constant dense\u003c[\n-       [1.0, 0.05, 2.0, -0.02],\n-       [0.8, -0.01, 1.5, 0.03],\n-       [1.2, 0.02, 2.5, -0.01]\n-     ]\u003e : tensor\u003c3x4xf32\u003e\n-     %w_expert_b = stablehlo.constant dense\u003c[\n-       [1.4, -0.03, 1.8, 0.01],\n-       [1.0, 0.02, 1.7, -0.02],\n-       [0.9, 0.01, 2.1, 0.04]\n-     ]\u003e : tensor\u003c3x4xf32\u003e\n-     %w_merged = stablehlo.custom_call %w_expert_a, %w_expert_b {call_target_name = \"castforge.merge\"} : (tensor\u003c3x4xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c3x4xf32\u003e\n+     %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n      %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n      return %out : tensor\u003c2x4xf32\u003e\n    }\n  }\n// Summary: -11 removed / +1 added lines\n"},{"step_index":2,"pass_name":"quantize","changed":true,"ops_removed":0,"ops_modified":1,"ops_created":1,"snapshot_index":2,"mlir_diff":"--- a/module.mlir\n+++ b/module.mlir\n  module @weight_surgery_demo {\n    func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n-     %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n-     %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n+     %w_merged = stablehlo.constant dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e\n+     %w_merged_deq = stablehlo.uniform_dequantize %w_merged : (tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e) -\u003e tensor\u003c3x4xf32\u003e\n+     %out = stablehlo.dot_general %x, %w_merged_deq {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n      return %out : tensor\u003c2x4xf32\u003e\n    }\n  }\n// Summary: -2 removed / +3 added lines\n"}]};
@@ -1100,6 +1119,30 @@ function updateInspectorTabBadge(label) {
     badge.hidden = true;
     tab.classList.remove('has-selection');
   }
+}
+
+const compactViewportQuery = window.matchMedia
+  ? window.matchMedia('(max-width: 1024px)')
+  : null;
+
+function syncCompactTabpanelSemantics() {
+  const isCompact = Boolean(compactViewportQuery && compactViewportQuery.matches);
+  const panels = [
+    ['canvasPane', 'tabGraph'],
+    ['mlirPanel', 'tabMlir'],
+    ['inspectorPanel', 'tabInspector']
+  ];
+  panels.forEach(([panelId, tabId]) => {
+    const panel = document.getElementById(panelId);
+    if (!panel) return;
+    if (isCompact) {
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', tabId);
+    } else {
+      panel.removeAttribute('role');
+      panel.removeAttribute('aria-labelledby');
+    }
+  });
 }
 
 function setActiveCompactPane(pane, shouldFocus) {
@@ -2355,6 +2398,14 @@ window.addEventListener('keydown', e => {
   if (e.key === 'ArrowRight') stepVisible(1);
 });
 
+if (compactViewportQuery) {
+  if (typeof compactViewportQuery.addEventListener === 'function') {
+    compactViewportQuery.addEventListener('change', syncCompactTabpanelSemantics);
+  } else if (typeof compactViewportQuery.addListener === 'function') {
+    compactViewportQuery.addListener(syncCompactTabpanelSemantics);
+  }
+}
+syncCompactTabpanelSemantics();
 setCompactTimelineOpen(false);
 setActiveCompactPane('graph', false);
 selectStep(FRAMES.length - 1);
