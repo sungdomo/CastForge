@@ -1,6 +1,7 @@
 //! Pure-Rust KServe Open Inference Protocol v2 REST request, response, metadata, and error types.
 
 use crate::{ServingError, ServingResult};
+use castforge_ir::{f16_bits_to_f32, f32_to_f16_bits};
 use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
 use serde::ser::{Error as _, SerializeSeq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -2052,55 +2053,6 @@ fn require_finite_f64(item: &Value, tensor_name: &str, dtype_name: &str) -> Serv
     Ok(raw)
 }
 
-fn f16_bits_to_f32(h: u16) -> f32 {
-    let sign = u32::from((h >> 15) & 1) << 31;
-    let exp = u32::from((h >> 10) & 0x1f);
-    let mant = u32::from(h & 0x03ff);
-    let bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            let f_exp = ((e + 127) as u32) << 23;
-            let f_mant = (m & 0x03ff) << 13;
-            sign | f_exp | f_mant
-        }
-    } else if exp == 0x1f {
-        sign | (0xff << 23) | (mant << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(bits)
-}
-
-fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-    if exp == 0xff {
-        let nan_mant = if mant != 0 { 0x0200 } else { 0 };
-        return sign | 0x7c00 | nan_mant;
-    }
-    let new_exp = exp - 112;
-    if new_exp >= 0x1f {
-        return sign | 0x7c00;
-    }
-    if new_exp <= 0 {
-        if new_exp < -10 {
-            return sign;
-        }
-        let m = (mant | 0x0080_0000) >> (14 - new_exp);
-        return sign | (m as u16);
-    }
-    sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
-}
-
 fn flatten_f32_data(
     value: &Value,
     tensor_name: &str,
@@ -2998,5 +2950,95 @@ mod tests {
             serde_json::from_str(binary_payload).expect("binary_data input should deserialize");
         assert_eq!(parsed_bin.name, "x");
         assert!(parsed_bin.data.is_none());
+    }
+
+    #[test]
+    fn test_kserve_f16_rounding_subnormals_and_finite_overflow() {
+        let one_plus_half_ulp = 1.0_f64 + 2.0_f64.powi(-11);
+        let one_plus_three_half_ulps = 1.0_f64 + 3.0 * 2.0_f64.powi(-11);
+        let min_subnormal = 2.0_f64.powi(-24);
+        let half_min_subnormal = 0.5 * min_subnormal;
+        let one_half_min_subnormal = 1.5 * min_subnormal;
+        let max_subnormal = f64::from(f16_bits_to_f32(0x03ff));
+
+        let finite_samples = [
+            one_plus_half_ulp,
+            one_plus_three_half_ulps,
+            half_min_subnormal,
+            min_subnormal,
+            one_half_min_subnormal,
+            max_subnormal,
+            65504.0_f64,
+            65519.0_f64,
+        ];
+        let expected_bits: Vec<u16> = finite_samples
+            .iter()
+            .map(|&v| f32_to_f16_bits(v as f32))
+            .collect();
+        assert_eq!(expected_bits[0], 0x3c00); // 1.0 + 2^-11 -> ties to even (1.0)
+        assert_eq!(expected_bits[1], 0x3c02); // 1.0 + 3*2^-11 -> ties to even (1.0 + 2^-9)
+        assert_eq!(expected_bits[2], 0x0000); // 0.5 * 2^-24 -> ties to even (0.0)
+        assert_eq!(expected_bits[3], 0x0001); // 2^-24 -> smallest subnormal
+        assert_eq!(expected_bits[4], 0x0002); // 1.5 * 2^-24 -> ties to even (2 * 2^-24)
+        assert_eq!(expected_bits[5], 0x03ff); // max subnormal
+        assert_eq!(expected_bits[6], 0x7bff); // max finite f16
+        assert_eq!(expected_bits[7], 0x7bff); // 65519.0 rounds down to 65504.0
+
+        let expected_bytes: Vec<u8> = expected_bits
+            .iter()
+            .flat_map(|bits| bits.to_le_bytes())
+            .collect();
+
+        // Eager JSON encoding matches castforge_ir::f32_to_f16_bits.
+        let eager_bytes = KServeDataType::Fp16
+            .encode_json_data(&json!(finite_samples), "h", finite_samples.len())
+            .expect("finite f16 samples must encode");
+        assert_eq!(eager_bytes, expected_bytes);
+
+        // Streaming JSON encoding (datatype & shape before data) matches eager encoding.
+        let data_json = serde_json::to_string(&finite_samples).expect("serialize samples");
+        let stream_payload = format!(
+            r#"{{"name":"h","shape":[{}],"datatype":"FP16","data":{data_json}}}"#,
+            finite_samples.len()
+        );
+        let parsed: StreamingRequestInput<'_> =
+            serde_json::from_str(&stream_payload).expect("streaming f16 must deserialize");
+        assert!(matches!(
+            parsed.data,
+            Some(StreamingInputData::Encoded(ref b)) if b == &expected_bytes
+        ));
+
+        // Decoding bytes back to JSON matches castforge_ir::f16_bits_to_f32.
+        let decoded = KServeDataType::Fp16
+            .decode_bytes_to_json(&eager_bytes, "h", finite_samples.len())
+            .expect("decode f16");
+        let expected_json: Vec<Value> = expected_bits
+            .iter()
+            .map(|&bits| json!(f16_bits_to_f32(bits)))
+            .collect();
+        assert_eq!(decoded, expected_json);
+
+        // Values that round to +/-inf under round-to-nearest-even must be rejected.
+        for overflow_val in [65520.0_f64, -65520.0_f64, 65536.0_f64] {
+            let err = KServeDataType::Fp16
+                .encode_json_data(&json!([overflow_val]), "h_ovf", 1)
+                .expect_err("value rounding to inf must fail eager encoding");
+            assert!(
+                err.to_string().contains("overflows finite `FP16` range"),
+                "unexpected error for {overflow_val}: {err}"
+            );
+
+            let stream_ovf = format!(
+                r#"{{"name":"h_ovf","shape":[1],"datatype":"FP16","data":[{overflow_val}]}}"#
+            );
+            let stream_err = serde_json::from_str::<StreamingRequestInput<'_>>(&stream_ovf)
+                .expect_err("value rounding to inf must fail streaming encoding");
+            assert!(
+                stream_err
+                    .to_string()
+                    .contains("overflows finite `FP16` range"),
+                "unexpected streaming error for {overflow_val}: {stream_err}"
+            );
+        }
     }
 }
