@@ -502,7 +502,7 @@ esac
 if [ "$skip_deny" -eq 0 ]; then
   if command -v cargo-deny >/dev/null 2>&1; then
     echo "==> Running cargo deny check"
-    cargo deny check --all-features --locked
+    cargo deny --all-features --locked check
   elif [ "$strict" -eq 1 ]; then
     echo "ERROR: cargo-deny is not installed; cargo deny check is required." >&2
     echo "Install with: cargo install --locked cargo-deny" >&2

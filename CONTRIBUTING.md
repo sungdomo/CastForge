@@ -106,7 +106,7 @@ Every pull request is validated against strict repository checks:
     Python wheel in a clean virtual environment (enforced in the CI `capi-python` job after
     `./scripts/check.sh --capi-python --strict --skip-python-tests`; omit `--auditwheel` locally
     if `auditwheel`/`patchelf` are not installed).
-15. **Advisories & License Policy (`cargo-deny`)**: `cargo deny check --all-features --locked`
+15. **Advisories & License Policy (`cargo-deny`)**: `cargo deny --all-features --locked check`
     must pass against `deny.toml` (enforced in the CI `deny` job; runs in `--full` when
     `cargo-deny` is installed, warns if missing unless `--strict` is set).
 16. **Python Lint, Format & Typecheck (`ruff` & `mypy`)**: Install with

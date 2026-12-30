@@ -94,7 +94,7 @@ sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulk
   single embedded `<script>` block from the generated `examples/weight_surgery_trace.html` and run
   `node --check` when `node` is installed, warn if it is missing, and fail when `--strict` is set.
   CI passes `--strict` to the `rust-workspace` job using the runner's preinstalled `node` binary.
-- **`cargo-deny` (`deny` job)**: CI runs `cargo deny check --all-features --locked` against
+- **`cargo-deny` (`deny` job)**: CI runs `cargo deny --all-features --locked check` against
   `deny.toml`. `./scripts/check.sh --full` runs it automatically when `cargo-deny` is installed,
   warns if it is missing, and fails when `--strict` is set.
 - **`naga` (`wgsl-validate` job)**: CI installs `naga-cli` via
