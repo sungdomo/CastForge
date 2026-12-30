@@ -89,6 +89,390 @@ fn emit_rust_rowwise_softmax(
     Ok(())
 }
 
+struct RustSimdUkPlan {
+    cfg_pred: &'static str,
+    uk_4x: &'static str,
+    uk_1x: &'static str,
+    mr: usize,
+    nr: usize,
+    lanes: usize,
+    c_off: Option<usize>,
+    a_off: Option<usize>,
+    b_off: Option<usize>,
+    c_name: Option<String>,
+    a_name: Option<String>,
+    b_name: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_rust_simd_uk_plan(
+    module: &Module,
+    plan: &MemoryPlan,
+    config: &TargetConfig,
+    (lhs, rhs, res_val): (ValueId, ValueId, ValueId),
+    res_len: usize,
+    (m, k, n): (usize, usize, usize),
+    packed: bool,
+    n_cap: usize,
+    names: &mut HashMap<ValueId, String>,
+    counter: &mut usize,
+) -> Option<RustSimdUkPlan> {
+    let (cfg_pred, uk_4x, uk_1x, mr, nr, lanes) = match config.simd_isa {
+        SimdIsa::Avx2 if n_cap >= 8 => (
+            "all(target_arch = \"x86_64\", target_feature = \"avx2\", \
+             target_feature = \"fma\")",
+            "castforge_avx2_uk_4x16",
+            "castforge_avx2_uk_1x8",
+            4usize,
+            16usize,
+            8usize,
+        ),
+        SimdIsa::Neon if n_cap >= 4 => (
+            "target_arch = \"aarch64\"",
+            "castforge_neon_uk_4x8",
+            "castforge_neon_uk_1x4",
+            4usize,
+            8usize,
+            4usize,
+        ),
+        _ => return None,
+    };
+    let c_off = plan.arena_f32_offset(res_val);
+    let a_off = plan.arena_f32_offset(lhs);
+    let b_off = plan.arena_f32_offset(rhs);
+    let lhs_is_f32 = matches!(
+        module.values[lhs].ty.as_tensor().map(|t| &t.dtype),
+        Some(DType::F32)
+    );
+    let rhs_is_f32 = matches!(
+        module.values[rhs].ty.as_tensor().map(|t| &t.dtype),
+        Some(DType::F32)
+    );
+    let res_is_f32 = matches!(
+        module.values[res_val].ty.as_tensor().map(|t| &t.dtype),
+        Some(DType::F32)
+    );
+    let simd_bounds_ok = !packed
+        && lhs_is_f32
+        && rhs_is_f32
+        && res_is_f32
+        && m.checked_mul(k)
+            .is_some_and(|mk| tensor_len(module, lhs) >= mk)
+        && k.checked_mul(n)
+            .is_some_and(|kn| tensor_len(module, rhs) >= kn)
+        && m.checked_mul(n).is_some_and(|mn| res_len >= mn)
+        && (c_off.is_none() || (c_off != a_off && c_off != b_off));
+    if !simd_bounds_ok {
+        return None;
+    }
+    let c_name = c_off
+        .is_none()
+        .then(|| value_ident(module, res_val, names, counter));
+    let a_name = a_off
+        .is_none()
+        .then(|| value_ident(module, lhs, names, counter));
+    let b_name = b_off
+        .is_none()
+        .then(|| value_ident(module, rhs, names, counter));
+    Some(RustSimdUkPlan {
+        cfg_pred,
+        uk_4x,
+        uk_1x,
+        mr,
+        nr,
+        lanes,
+        c_off,
+        a_off,
+        b_off,
+        c_name,
+        a_name,
+        b_name,
+    })
+}
+
+fn emit_rust_uk_base_ptrs(out: &mut String, uk: &RustSimdUkPlan, indent: &str) -> Result<()> {
+    let arena_shared = uk.c_off.is_some() && (uk.a_off.is_some() || uk.b_off.is_some());
+    if arena_shared {
+        writeln!(out, "{indent}let ap = arena.as_mut_ptr();")?;
+    }
+    match uk.c_off {
+        Some(co) if arena_shared => {
+            if co == 0 {
+                writeln!(out, "{indent}let c_base = ap;")?;
+            } else {
+                writeln!(out, "{indent}let c_base = ap.add({co});")?;
+            }
+        }
+        Some(co) => {
+            if co == 0 {
+                writeln!(out, "{indent}let c_base = arena.as_mut_ptr();")?;
+            } else {
+                writeln!(out, "{indent}let c_base = arena.as_mut_ptr().add({co});")?;
+            }
+        }
+        None => {
+            let cn = uk.c_name.as_deref().unwrap_or("dst");
+            writeln!(out, "{indent}let c_base = {cn}.as_mut_ptr();")?;
+        }
+    }
+    match uk.a_off {
+        Some(ao) if arena_shared => {
+            if ao == 0 {
+                writeln!(out, "{indent}let a_base = ap.cast_const();")?;
+            } else {
+                writeln!(out, "{indent}let a_base = ap.add({ao}).cast_const();")?;
+            }
+        }
+        Some(ao) => {
+            if ao == 0 {
+                writeln!(out, "{indent}let a_base = arena.as_ptr();")?;
+            } else {
+                writeln!(out, "{indent}let a_base = arena.as_ptr().add({ao});")?;
+            }
+        }
+        None => {
+            let an = uk.a_name.as_deref().unwrap_or("lhs");
+            writeln!(out, "{indent}let a_base = {an}.as_ptr();")?;
+        }
+    }
+    match uk.b_off {
+        Some(bo) if arena_shared => {
+            if bo == 0 {
+                writeln!(out, "{indent}let b_base = ap.cast_const();")?;
+            } else {
+                writeln!(out, "{indent}let b_base = ap.add({bo}).cast_const();")?;
+            }
+        }
+        Some(bo) => {
+            if bo == 0 {
+                writeln!(out, "{indent}let b_base = arena.as_ptr();")?;
+            } else {
+                writeln!(out, "{indent}let b_base = arena.as_ptr().add({bo});")?;
+            }
+        }
+        None => {
+            let bn = uk.b_name.as_deref().unwrap_or("rhs");
+            writeln!(out, "{indent}let b_base = {bn}.as_ptr();")?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rust_simd_uk_tile(
+    out: &mut String,
+    uk: &RustSimdUkPlan,
+    (dst, a, b): (&str, &str, &str),
+    (k_stride, n_stride): (usize, usize),
+    (m_start, m_end): (&str, &str),
+    (n_start, n_end): (&str, &str),
+    (k_start, k_end, k_len): (&str, &str, &str),
+    init_zero_expr: &str,
+    (m_aligned, n_uk_aligned, n_vec_aligned, can_4x): (bool, bool, bool, bool),
+    indent: &str,
+) -> Result<()> {
+    let RustSimdUkPlan {
+        cfg_pred,
+        uk_4x,
+        uk_1x,
+        mr,
+        nr,
+        lanes,
+        ..
+    } = *uk;
+    writeln!(out, "{indent}#[cfg({cfg_pred})]")?;
+    writeln!(out, "{indent}{{")?;
+    writeln!(out, "{indent}    unsafe {{")?;
+    emit_rust_uk_base_ptrs(out, uk, &format!("{indent}        "))?;
+    if can_4x {
+        let m_main_expr = if m_aligned {
+            m_end.to_string()
+        } else {
+            writeln!(
+                out,
+                "{indent}        let m_main = {m_start} + (({m_end} - {m_start}) / {mr}) * {mr};"
+            )?;
+            "m_main".to_string()
+        };
+        let n_uk_expr = if n_uk_aligned {
+            n_end.to_string()
+        } else {
+            writeln!(
+                out,
+                "{indent}        let n_uk = {n_start} + (({n_end} - {n_start}) / {nr}) * {nr};"
+            )?;
+            "n_uk".to_string()
+        };
+        let n_vec_expr = if n_vec_aligned {
+            n_end.to_string()
+        } else if n_start == "0"
+            && let Ok(ne) = n_end.parse::<usize>()
+        {
+            ((ne / lanes) * lanes).to_string()
+        } else {
+            writeln!(
+                out,
+                "{indent}        let n_vec = {n_start} + (({n_end} - {n_start}) / {lanes}) * \
+                 {lanes};"
+            )?;
+            "n_vec".to_string()
+        };
+        writeln!(
+            out,
+            "{indent}        for m in ({m_start}..{m_main_expr}).step_by({mr}) {{"
+        )?;
+        writeln!(
+            out,
+            "{indent}            for n in ({n_start}..{n_uk_expr}).step_by({nr}) {{"
+        )?;
+        writeln!(
+            out,
+            "{indent}                {uk_4x}(c_base.add(m * {n_stride} + n), \
+             a_base.add(m * {k_stride} + {k_start}), b_base.add({k_start} * {n_stride} + n), \
+             {k_len}, {k_stride}, {n_stride}, {n_stride}, {init_zero_expr});"
+        )?;
+        writeln!(out, "{indent}            }}")?;
+        if !n_uk_aligned {
+            writeln!(
+                out,
+                "{indent}            for n in ({n_uk_expr}..{n_vec_expr}).step_by({lanes}) {{"
+            )?;
+            writeln!(out, "{indent}                for r in 0..{mr} {{")?;
+            writeln!(
+                out,
+                "{indent}                    {uk_1x}(c_base.add((m + r) * {n_stride} + n), \
+                 a_base.add((m + r) * {k_stride} + {k_start}), \
+                 b_base.add({k_start} * {n_stride} + n), {k_len}, {n_stride}, {init_zero_expr});"
+            )?;
+            writeln!(out, "{indent}                }}")?;
+            writeln!(out, "{indent}            }}")?;
+        }
+        if !n_vec_aligned {
+            writeln!(out, "{indent}            for r in 0..{mr} {{")?;
+            writeln!(
+                out,
+                "{indent}                for n in {n_vec_expr}..{n_end} {{"
+            )?;
+            writeln!(
+                out,
+                "{indent}                    let mut acc = if {init_zero_expr} {{ 0.0_f32 }} \
+                 else {{ *c_base.add((m + r) * {n_stride} + n) }};"
+            )?;
+            writeln!(
+                out,
+                "{indent}                    for k in {k_start}..{k_end} {{ \
+                 acc += *a_base.add((m + r) * {k_stride} + k) * *b_base.add(k * {n_stride} + n); \
+                 }}"
+            )?;
+            writeln!(
+                out,
+                "{indent}                    *c_base.add((m + r) * {n_stride} + n) = acc;"
+            )?;
+            writeln!(out, "{indent}                }}")?;
+            writeln!(out, "{indent}            }}")?;
+        }
+        writeln!(out, "{indent}        }}")?;
+        if !m_aligned {
+            writeln!(out, "{indent}        for m in {m_main_expr}..{m_end} {{")?;
+            writeln!(
+                out,
+                "{indent}            for n in ({n_start}..{n_vec_expr}).step_by({lanes}) {{"
+            )?;
+            writeln!(
+                out,
+                "{indent}                {uk_1x}(c_base.add(m * {n_stride} + n), \
+                 a_base.add(m * {k_stride} + {k_start}), b_base.add({k_start} * {n_stride} + n), \
+                 {k_len}, {n_stride}, {init_zero_expr});"
+            )?;
+            writeln!(out, "{indent}            }}")?;
+            if !n_vec_aligned {
+                writeln!(out, "{indent}            for n in {n_vec_expr}..{n_end} {{")?;
+                writeln!(
+                    out,
+                    "{indent}                let mut acc = if {init_zero_expr} {{ 0.0_f32 }} \
+                     else {{ *c_base.add(m * {n_stride} + n) }};"
+                )?;
+                writeln!(
+                    out,
+                    "{indent}                for k in {k_start}..{k_end} {{ \
+                     acc += *a_base.add(m * {k_stride} + k) * *b_base.add(k * {n_stride} + n); }}"
+                )?;
+                writeln!(
+                    out,
+                    "{indent}                *c_base.add(m * {n_stride} + n) = acc;"
+                )?;
+                writeln!(out, "{indent}            }}")?;
+            }
+            writeln!(out, "{indent}        }}")?;
+        }
+    } else {
+        let n_vec_expr = if n_vec_aligned {
+            n_end.to_string()
+        } else if n_start == "0"
+            && let Ok(ne) = n_end.parse::<usize>()
+        {
+            ((ne / lanes) * lanes).to_string()
+        } else {
+            writeln!(
+                out,
+                "{indent}        let n_vec = {n_start} + (({n_end} - {n_start}) / {lanes}) * \
+                 {lanes};"
+            )?;
+            "n_vec".to_string()
+        };
+        writeln!(out, "{indent}        for m in {m_start}..{m_end} {{")?;
+        writeln!(
+            out,
+            "{indent}            for n in ({n_start}..{n_vec_expr}).step_by({lanes}) {{"
+        )?;
+        writeln!(
+            out,
+            "{indent}                {uk_1x}(c_base.add(m * {n_stride} + n), \
+             a_base.add(m * {k_stride} + {k_start}), b_base.add({k_start} * {n_stride} + n), \
+             {k_len}, {n_stride}, {init_zero_expr});"
+        )?;
+        writeln!(out, "{indent}            }}")?;
+        if !n_vec_aligned {
+            writeln!(out, "{indent}            for n in {n_vec_expr}..{n_end} {{")?;
+            writeln!(
+                out,
+                "{indent}                let mut acc = if {init_zero_expr} {{ 0.0_f32 }} \
+                 else {{ *c_base.add(m * {n_stride} + n) }};"
+            )?;
+            writeln!(
+                out,
+                "{indent}                for k in {k_start}..{k_end} {{ \
+                 acc += *a_base.add(m * {k_stride} + k) * *b_base.add(k * {n_stride} + n); }}"
+            )?;
+            writeln!(
+                out,
+                "{indent}                *c_base.add(m * {n_stride} + n) = acc;"
+            )?;
+            writeln!(out, "{indent}            }}")?;
+        }
+        writeln!(out, "{indent}        }}")?;
+    }
+    writeln!(out, "{indent}    }}")?;
+    writeln!(out, "{indent}}}")?;
+    writeln!(out, "{indent}#[cfg(not({cfg_pred}))]")?;
+    writeln!(out, "{indent}{{")?;
+    writeln!(out, "{indent}    for m in {m_start}..{m_end} {{")?;
+    writeln!(out, "{indent}        for n in {n_start}..{n_end} {{")?;
+    writeln!(
+        out,
+        "{indent}            let mut acc = if {init_zero_expr} {{ 0.0_f32 }} else {{ {dst} }};"
+    )?;
+    writeln!(
+        out,
+        "{indent}            for k in {k_start}..{k_end} {{ acc += {a} * {b}; }}"
+    )?;
+    writeln!(out, "{indent}            {dst} = acc;")?;
+    writeln!(out, "{indent}        }}")?;
+    writeln!(out, "{indent}    }}")?;
+    writeln!(out, "{indent}}}")?;
+    Ok(())
+}
+
 struct RustSimdMknPlan {
     cfg_pred: &'static str,
     helper: &'static str,
@@ -337,6 +721,121 @@ pub fn emit_rust_module_with_config(module: &Module, base_cfg: &TargetConfig) ->
             writeln!(out, "        _mm256_storeu_ps(dst, r);")?;
             writeln!(out, "    }}")?;
             writeln!(out, "}}\n")?;
+            writeln!(
+                out,
+                "#[cfg(all(target_arch = \"x86_64\", target_feature = \"avx2\", \
+                 target_feature = \"fma\"))]"
+            )?;
+            writeln!(
+                out,
+                "#[inline(always)] unsafe fn castforge_avx2_uk_4x16(\
+                 c: *mut f32, a: *const f32, b: *const f32, k_len: usize, \
+                 lda: usize, ldb: usize, ldc: usize, init_zero: bool) {{"
+            )?;
+            writeln!(out, "    use std::arch::x86_64::*;")?;
+            writeln!(out, "    unsafe {{")?;
+            writeln!(
+                out,
+                "        let (mut c00, mut c01, mut c10, mut c11, \
+                 mut c20, mut c21, mut c30, mut c31) = if init_zero {{"
+            )?;
+            writeln!(
+                out,
+                "            (_mm256_setzero_ps(), _mm256_setzero_ps(), \
+                 _mm256_setzero_ps(), _mm256_setzero_ps(), \
+                 _mm256_setzero_ps(), _mm256_setzero_ps(), \
+                 _mm256_setzero_ps(), _mm256_setzero_ps())"
+            )?;
+            writeln!(out, "        }} else {{")?;
+            writeln!(
+                out,
+                "            (_mm256_loadu_ps(c), _mm256_loadu_ps(c.add(8)), \
+                 _mm256_loadu_ps(c.add(ldc)), _mm256_loadu_ps(c.add(ldc + 8)), \
+                 _mm256_loadu_ps(c.add(2 * ldc)), _mm256_loadu_ps(c.add(2 * ldc + 8)), \
+                 _mm256_loadu_ps(c.add(3 * ldc)), _mm256_loadu_ps(c.add(3 * ldc + 8)))"
+            )?;
+            writeln!(out, "        }};")?;
+            writeln!(
+                out,
+                "        let (a0, a1, a2, a3) = (a, a.add(lda), a.add(2 * lda), a.add(3 * lda));"
+            )?;
+            writeln!(out, "        for k in 0..k_len {{")?;
+            writeln!(out, "            let brow = b.add(k * ldb);")?;
+            writeln!(
+                out,
+                "            let b0 = _mm256_loadu_ps(brow); let b1 = _mm256_loadu_ps(brow.add(8));"
+            )?;
+            writeln!(
+                out,
+                "            let va = _mm256_set1_ps(*a0.add(k)); \
+                 c00 = _mm256_fmadd_ps(va, b0, c00); c01 = _mm256_fmadd_ps(va, b1, c01);"
+            )?;
+            writeln!(
+                out,
+                "            let va = _mm256_set1_ps(*a1.add(k)); \
+                 c10 = _mm256_fmadd_ps(va, b0, c10); c11 = _mm256_fmadd_ps(va, b1, c11);"
+            )?;
+            writeln!(
+                out,
+                "            let va = _mm256_set1_ps(*a2.add(k)); \
+                 c20 = _mm256_fmadd_ps(va, b0, c20); c21 = _mm256_fmadd_ps(va, b1, c21);"
+            )?;
+            writeln!(
+                out,
+                "            let va = _mm256_set1_ps(*a3.add(k)); \
+                 c30 = _mm256_fmadd_ps(va, b0, c30); c31 = _mm256_fmadd_ps(va, b1, c31);"
+            )?;
+            writeln!(out, "        }}")?;
+            writeln!(
+                out,
+                "        _mm256_storeu_ps(c, c00); _mm256_storeu_ps(c.add(8), c01);"
+            )?;
+            writeln!(
+                out,
+                "        _mm256_storeu_ps(c.add(ldc), c10); \
+                 _mm256_storeu_ps(c.add(ldc + 8), c11);"
+            )?;
+            writeln!(
+                out,
+                "        _mm256_storeu_ps(c.add(2 * ldc), c20); \
+                 _mm256_storeu_ps(c.add(2 * ldc + 8), c21);"
+            )?;
+            writeln!(
+                out,
+                "        _mm256_storeu_ps(c.add(3 * ldc), c30); \
+                 _mm256_storeu_ps(c.add(3 * ldc + 8), c31);"
+            )?;
+            writeln!(out, "    }}")?;
+            writeln!(out, "}}\n")?;
+            writeln!(
+                out,
+                "#[cfg(all(target_arch = \"x86_64\", target_feature = \"avx2\", \
+                 target_feature = \"fma\"))]"
+            )?;
+            writeln!(
+                out,
+                "#[inline(always)] unsafe fn castforge_avx2_uk_1x8(\
+                 c: *mut f32, a: *const f32, b: *const f32, \
+                 k_len: usize, ldb: usize, init_zero: bool) {{"
+            )?;
+            writeln!(out, "    use std::arch::x86_64::*;")?;
+            writeln!(out, "    unsafe {{")?;
+            writeln!(
+                out,
+                "        let mut c0 = if init_zero {{ _mm256_setzero_ps() }} \
+                 else {{ _mm256_loadu_ps(c) }};"
+            )?;
+            writeln!(out, "        for k in 0..k_len {{")?;
+            writeln!(out, "            let brow = b.add(k * ldb);")?;
+            writeln!(
+                out,
+                "            c0 = _mm256_fmadd_ps(_mm256_set1_ps(*a.add(k)), \
+                 _mm256_loadu_ps(brow), c0);"
+            )?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "        _mm256_storeu_ps(c, c0);")?;
+            writeln!(out, "    }}")?;
+            writeln!(out, "}}\n")?;
         }
         SimdIsa::Neon => {
             writeln!(out, "#[cfg(target_arch = \"aarch64\")]")?;
@@ -352,6 +851,106 @@ pub fn emit_rust_module_with_config(module: &Module, base_cfg: &TargetConfig) ->
                 "        let r = vfmaq_f32(vld1q_f32(dst), vdupq_n_f32(a), vld1q_f32(b));"
             )?;
             writeln!(out, "        vst1q_f32(dst, r);")?;
+            writeln!(out, "    }}")?;
+            writeln!(out, "}}\n")?;
+            writeln!(out, "#[cfg(target_arch = \"aarch64\")]")?;
+            writeln!(
+                out,
+                "#[inline(always)] unsafe fn castforge_neon_uk_4x8(\
+                 c: *mut f32, a: *const f32, b: *const f32, k_len: usize, \
+                 lda: usize, ldb: usize, ldc: usize, init_zero: bool) {{"
+            )?;
+            writeln!(out, "    use std::arch::aarch64::*;")?;
+            writeln!(out, "    unsafe {{")?;
+            writeln!(
+                out,
+                "        let (mut c00, mut c01, mut c10, mut c11, \
+                 mut c20, mut c21, mut c30, mut c31) = if init_zero {{"
+            )?;
+            writeln!(
+                out,
+                "            (vdupq_n_f32(0.0), vdupq_n_f32(0.0), \
+                 vdupq_n_f32(0.0), vdupq_n_f32(0.0), \
+                 vdupq_n_f32(0.0), vdupq_n_f32(0.0), \
+                 vdupq_n_f32(0.0), vdupq_n_f32(0.0))"
+            )?;
+            writeln!(out, "        }} else {{")?;
+            writeln!(
+                out,
+                "            (vld1q_f32(c), vld1q_f32(c.add(4)), \
+                 vld1q_f32(c.add(ldc)), vld1q_f32(c.add(ldc + 4)), \
+                 vld1q_f32(c.add(2 * ldc)), vld1q_f32(c.add(2 * ldc + 4)), \
+                 vld1q_f32(c.add(3 * ldc)), vld1q_f32(c.add(3 * ldc + 4)))"
+            )?;
+            writeln!(out, "        }};")?;
+            writeln!(
+                out,
+                "        let (a0, a1, a2, a3) = (a, a.add(lda), a.add(2 * lda), a.add(3 * lda));"
+            )?;
+            writeln!(out, "        for k in 0..k_len {{")?;
+            writeln!(out, "            let brow = b.add(k * ldb);")?;
+            writeln!(
+                out,
+                "            let b0 = vld1q_f32(brow); let b1 = vld1q_f32(brow.add(4));"
+            )?;
+            writeln!(
+                out,
+                "            let va = vdupq_n_f32(*a0.add(k)); \
+                 c00 = vfmaq_f32(c00, va, b0); c01 = vfmaq_f32(c01, va, b1);"
+            )?;
+            writeln!(
+                out,
+                "            let va = vdupq_n_f32(*a1.add(k)); \
+                 c10 = vfmaq_f32(c10, va, b0); c11 = vfmaq_f32(c11, va, b1);"
+            )?;
+            writeln!(
+                out,
+                "            let va = vdupq_n_f32(*a2.add(k)); \
+                 c20 = vfmaq_f32(c20, va, b0); c21 = vfmaq_f32(c21, va, b1);"
+            )?;
+            writeln!(
+                out,
+                "            let va = vdupq_n_f32(*a3.add(k)); \
+                 c30 = vfmaq_f32(c30, va, b0); c31 = vfmaq_f32(c31, va, b1);"
+            )?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "        vst1q_f32(c, c00); vst1q_f32(c.add(4), c01);")?;
+            writeln!(
+                out,
+                "        vst1q_f32(c.add(ldc), c10); vst1q_f32(c.add(ldc + 4), c11);"
+            )?;
+            writeln!(
+                out,
+                "        vst1q_f32(c.add(2 * ldc), c20); vst1q_f32(c.add(2 * ldc + 4), c21);"
+            )?;
+            writeln!(
+                out,
+                "        vst1q_f32(c.add(3 * ldc), c30); vst1q_f32(c.add(3 * ldc + 4), c31);"
+            )?;
+            writeln!(out, "    }}")?;
+            writeln!(out, "}}\n")?;
+            writeln!(out, "#[cfg(target_arch = \"aarch64\")]")?;
+            writeln!(
+                out,
+                "#[inline(always)] unsafe fn castforge_neon_uk_1x4(\
+                 c: *mut f32, a: *const f32, b: *const f32, \
+                 k_len: usize, ldb: usize, init_zero: bool) {{"
+            )?;
+            writeln!(out, "    use std::arch::aarch64::*;")?;
+            writeln!(out, "    unsafe {{")?;
+            writeln!(
+                out,
+                "        let mut c0 = if init_zero {{ vdupq_n_f32(0.0) }} \
+                 else {{ vld1q_f32(c) }};"
+            )?;
+            writeln!(out, "        for k in 0..k_len {{")?;
+            writeln!(out, "            let brow = b.add(k * ldb);")?;
+            writeln!(
+                out,
+                "            c0 = vfmaq_f32(c0, vdupq_n_f32(*a.add(k)), vld1q_f32(brow));"
+            )?;
+            writeln!(out, "        }}")?;
+            writeln!(out, "        vst1q_f32(c, c0);")?;
             writeln!(out, "    }}")?;
             writeln!(out, "}}\n")?;
         }
@@ -1454,75 +2053,13 @@ fn emit_rust_hlo_op(
                     writeln!(out, "            {dst} = acc;")?;
                     writeln!(out, "        }}")?;
                     writeln!(out, "    }}")?;
-                } else if config.is_register_tiled() {
-                    let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
-                    let (m_main, n_main) = ((m / mr) * mr, (n / nr) * nr);
-                    writeln!(out, "    // [loop:unroll_and_jam(mr={mr}, nr={nr})]")?;
-                    writeln!(out, "    for m0 in (0..{m_main}).step_by({mr}) {{")?;
-                    writeln!(out, "        for n0 in (0..{n_main}).step_by({nr}) {{")?;
-                    writeln!(out, "            let mut acc = [[0.0_f32; {nr}]; {mr}];")?;
-                    writeln!(out, "            for k in 0..{k} {{")?;
-                    for mi in 0..mr {
-                        let a_mi = r_idx(
-                            module,
-                            plan,
-                            lhs,
-                            &format!("(m0 + {mi}) * {k} + k"),
-                            names,
-                            counter,
-                        );
-                        for nj in 0..nr {
-                            let b_nj_idx = if packed {
-                                format!("(n0 + {nj}) * {k} + k")
-                            } else {
-                                format!("k * {n} + n0 + {nj}")
-                            };
-                            let b_nj = r_idx(module, plan, rhs, &b_nj_idx, names, counter);
-                            writeln!(out, "                acc[{mi}][{nj}] += {a_mi} * {b_nj};")?;
-                        }
-                    }
-                    writeln!(out, "            }}")?;
-                    for mi in 0..mr {
-                        for nj in 0..nr {
-                            let dst_ij = r_idx(
-                                module,
-                                plan,
-                                res_val,
-                                &format!("(m0 + {mi}) * {n} + n0 + {nj}"),
-                                names,
-                                counter,
-                            );
-                            writeln!(out, "            {dst_ij} = acc[{mi}][{nj}];")?;
-                        }
-                    }
-                    writeln!(out, "        }}")?;
-                    writeln!(out, "    }}")?;
-                    if n_main < n {
-                        writeln!(out, "    for m in 0..{m_main} {{")?;
-                        writeln!(out, "        for n in {n_main}..{n} {{")?;
-                        writeln!(out, "            let mut acc = 0.0_f32;")?;
-                        writeln!(out, "            for k in 0..{k} {{ acc += {a} * {b}; }}")?;
-                        writeln!(out, "            {dst} = acc;")?;
-                        writeln!(out, "        }}")?;
-                        writeln!(out, "    }}")?;
-                    }
-                    if m_main < m {
-                        writeln!(out, "    for m in {m_main}..{m} {{")?;
-                        writeln!(out, "        for n in 0..{n} {{")?;
-                        writeln!(out, "            let mut acc = 0.0_f32;")?;
-                        writeln!(out, "            for k in 0..{k} {{ acc += {a} * {b}; }}")?;
-                        writeln!(out, "            {dst} = acc;")?;
-                        writeln!(out, "        }}")?;
-                        writeln!(out, "    }}")?;
-                    }
                 } else if config.is_tiled() {
                     let (tm, tn, tk) = (config.tile_m, config.tile_n, config.tile_k);
-                    let simd_plan = resolve_rust_simd_mkn_plan(
+                    let uk_plan = resolve_rust_simd_uk_plan(
                         module,
                         plan,
                         config,
-                        rhs,
-                        res_val,
+                        (lhs, rhs, res_val),
                         res_len,
                         (m, k, n),
                         packed,
@@ -1530,65 +2067,306 @@ fn emit_rust_hlo_op(
                         names,
                         counter,
                     );
+                    if config.is_register_tiled() {
+                        let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
+                        writeln!(out, "    // [loop:unroll_and_jam(mr={mr}, nr={nr})]")?;
+                    }
                     if config.double_buffer {
                         writeln!(
                             out,
                             "    // [loop:double_buffer(stages=2, ping_pong, tile_k={tk})]"
                         )?;
                     }
+                    let m_tile_aligned = m.is_multiple_of(tm);
+                    let n_tile_aligned = n.is_multiple_of(tn);
                     writeln!(out, "    for m0 in (0..{m}).step_by({tm}) {{")?;
                     writeln!(out, "        let m_end = (m0 + {tm}).min({m});")?;
                     writeln!(out, "        for n0 in (0..{n}).step_by({tn}) {{")?;
                     writeln!(out, "            let n_end = (n0 + {tn}).min({n});")?;
-                    if let Some(simd) = &simd_plan {
-                        writeln!(out, "            #[cfg({})]", simd.cfg_pred)?;
-                        writeln!(
-                            out,
-                            "            let n_vec = n0 + ((n_end - n0) / {}) * {};",
-                            simd.lanes, simd.lanes
-                        )?;
-                    }
                     if config.double_buffer {
                         writeln!(out, "            let mut stage_a = [[0.0_f32; {tk}]; 2];")?;
                         writeln!(out, "            let mut stage = 0usize;")?;
                     }
-                    writeln!(out, "            for m in m0..m_end {{")?;
-                    writeln!(
-                        out,
-                        "                for n in n0..n_end {{ {dst} = 0.0_f32; }}"
-                    )?;
-                    writeln!(out, "            }}")?;
-                    writeln!(out, "            for k0 in (0..{k}).step_by({tk}) {{")?;
-                    if config.double_buffer {
-                        writeln!(out, "                let _ = &mut stage_a[stage];")?;
-                        writeln!(out, "                stage ^= 1;")?;
-                    }
-                    writeln!(out, "                let k_end = (k0 + {tk}).min({k});")?;
-                    writeln!(out, "                for m in m0..m_end {{")?;
-                    writeln!(out, "                    for k in k0..k_end {{")?;
-                    writeln!(out, "                        let a_s = {a};")?;
-                    if let Some(simd) = &simd_plan {
-                        emit_rust_simd_mkn_inner(
+                    if let Some(uk) = &uk_plan
+                        && k > 0
+                    {
+                        writeln!(out, "            for k0 in (0..{k}).step_by({tk}) {{")?;
+                        if config.double_buffer {
+                            writeln!(out, "                let _ = &mut stage_a[stage];")?;
+                            writeln!(out, "                stage ^= 1;")?;
+                        }
+                        let k_end_expr = if k.is_multiple_of(tk) {
+                            format!("k0 + {tk}")
+                        } else {
+                            writeln!(out, "                let k_end = (k0 + {tk}).min({k});")?;
+                            "k_end".to_string()
+                        };
+                        let k_len_expr = if k.is_multiple_of(tk) {
+                            tk.to_string()
+                        } else {
+                            "k_end - k0".to_string()
+                        };
+                        let m_aligned = m_tile_aligned && tm.is_multiple_of(uk.mr);
+                        let n_uk_aligned = n_tile_aligned && tn.is_multiple_of(uk.nr);
+                        let n_vec_aligned = n_tile_aligned && tn.is_multiple_of(uk.lanes);
+                        let can_4x = tm.min(m) >= uk.mr && tn.min(n) >= uk.nr;
+                        emit_rust_simd_uk_tile(
                             out,
-                            simd,
-                            n,
-                            (&dst, &b),
-                            "                        ",
-                            "nv",
-                            ("n0", "n_vec", "n_end"),
-                            true,
+                            uk,
+                            (&dst, &a, &b),
+                            (k, n),
+                            ("m0", "m_end"),
+                            ("n0", "n_end"),
+                            ("k0", &k_end_expr, &k_len_expr),
+                            "k0 == 0",
+                            (m_aligned, n_uk_aligned, n_vec_aligned, can_4x),
+                            "                ",
                         )?;
+                        writeln!(out, "            }}")?;
                     } else {
+                        writeln!(out, "            for m in m0..m_end {{")?;
                         writeln!(
                             out,
-                            "                        for n in n0..n_end {{ {dst} += a_s * {b}; }}"
+                            "                for n in n0..n_end {{ {dst} = 0.0_f32; }}"
                         )?;
+                        writeln!(out, "            }}")?;
+                        writeln!(out, "            for k0 in (0..{k}).step_by({tk}) {{")?;
+                        if config.double_buffer {
+                            writeln!(out, "                let _ = &mut stage_a[stage];")?;
+                            writeln!(out, "                stage ^= 1;")?;
+                        }
+                        writeln!(out, "                let k_end = (k0 + {tk}).min({k});")?;
+                        if config.is_register_tiled() {
+                            let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
+                            writeln!(
+                                out,
+                                "                let m_main = m0 + ((m_end - m0) / {mr}) * {mr};"
+                            )?;
+                            writeln!(
+                                out,
+                                "                let n_main = n0 + ((n_end - n0) / {nr}) * {nr};"
+                            )?;
+                            writeln!(
+                                out,
+                                "                for m in (m0..m_main).step_by({mr}) {{"
+                            )?;
+                            writeln!(
+                                out,
+                                "                    for n in (n0..n_main).step_by({nr}) {{"
+                            )?;
+                            writeln!(
+                                out,
+                                "                        let mut acc = [[0.0_f32; {nr}]; {mr}];"
+                            )?;
+                            for mi in 0..mr {
+                                for nj in 0..nr {
+                                    let dst_ij = r_idx(
+                                        module,
+                                        plan,
+                                        res_val,
+                                        &format!("(m + {mi}) * {n} + n + {nj}"),
+                                        names,
+                                        counter,
+                                    );
+                                    writeln!(
+                                        out,
+                                        "                        acc[{mi}][{nj}] = {dst_ij};"
+                                    )?;
+                                }
+                            }
+                            writeln!(out, "                        for k in k0..k_end {{")?;
+                            for mi in 0..mr {
+                                let a_mi = r_idx(
+                                    module,
+                                    plan,
+                                    lhs,
+                                    &format!("(m + {mi}) * {k} + k"),
+                                    names,
+                                    counter,
+                                );
+                                for nj in 0..nr {
+                                    let b_nj_idx = if packed {
+                                        format!("(n + {nj}) * {k} + k")
+                                    } else {
+                                        format!("k * {n} + n + {nj}")
+                                    };
+                                    let b_nj = r_idx(module, plan, rhs, &b_nj_idx, names, counter);
+                                    writeln!(
+                                        out,
+                                        "                            \
+                                         acc[{mi}][{nj}] += {a_mi} * {b_nj};"
+                                    )?;
+                                }
+                            }
+                            writeln!(out, "                        }}")?;
+                            for mi in 0..mr {
+                                for nj in 0..nr {
+                                    let dst_ij = r_idx(
+                                        module,
+                                        plan,
+                                        res_val,
+                                        &format!("(m + {mi}) * {n} + n + {nj}"),
+                                        names,
+                                        counter,
+                                    );
+                                    writeln!(
+                                        out,
+                                        "                        {dst_ij} = acc[{mi}][{nj}];"
+                                    )?;
+                                }
+                            }
+                            writeln!(out, "                    }}")?;
+                            writeln!(out, "                    for n in n_main..n_end {{")?;
+                            for mi in 0..mr {
+                                let a_mi = r_idx(
+                                    module,
+                                    plan,
+                                    lhs,
+                                    &format!("(m + {mi}) * {k} + k"),
+                                    names,
+                                    counter,
+                                );
+                                let dst_i = r_idx(
+                                    module,
+                                    plan,
+                                    res_val,
+                                    &format!("(m + {mi}) * {n} + n"),
+                                    names,
+                                    counter,
+                                );
+                                writeln!(
+                                    out,
+                                    "                        \
+                                     for k in k0..k_end {{ {dst_i} += {a_mi} * {b}; }}"
+                                )?;
+                            }
+                            writeln!(out, "                    }}")?;
+                            writeln!(out, "                }}")?;
+                            writeln!(out, "                for m in m_main..m_end {{")?;
+                            writeln!(out, "                    for k in k0..k_end {{")?;
+                            writeln!(out, "                        let a_s = {a};")?;
+                            writeln!(
+                                out,
+                                "                        \
+                                 for n in n0..n_end {{ {dst} += a_s * {b}; }}"
+                            )?;
+                            writeln!(out, "                    }}")?;
+                            writeln!(out, "                }}")?;
+                        } else {
+                            writeln!(out, "                for m in m0..m_end {{")?;
+                            writeln!(out, "                    for k in k0..k_end {{")?;
+                            writeln!(out, "                        let a_s = {a};")?;
+                            writeln!(
+                                out,
+                                "                        \
+                                 for n in n0..n_end {{ {dst} += a_s * {b}; }}"
+                            )?;
+                            writeln!(out, "                    }}")?;
+                            writeln!(out, "                }}")?;
+                        }
+                        writeln!(out, "            }}")?;
                     }
-                    writeln!(out, "                    }}")?;
-                    writeln!(out, "                }}")?;
-                    writeln!(out, "            }}")?;
                     writeln!(out, "        }}")?;
                     writeln!(out, "    }}")?;
+                } else if config.is_register_tiled() {
+                    let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
+                    writeln!(out, "    // [loop:unroll_and_jam(mr={mr}, nr={nr})]")?;
+                    if let Some(uk) = resolve_rust_simd_uk_plan(
+                        module,
+                        plan,
+                        config,
+                        (lhs, rhs, res_val),
+                        res_len,
+                        (m, k, n),
+                        packed,
+                        n,
+                        names,
+                        counter,
+                    ) && m >= uk.mr
+                        && n >= uk.nr
+                        && k > 0
+                    {
+                        let m_s = m.to_string();
+                        let n_s = n.to_string();
+                        let k_s = k.to_string();
+                        let m_aligned = m.is_multiple_of(uk.mr);
+                        let n_uk_aligned = n.is_multiple_of(uk.nr);
+                        let n_vec_aligned = n.is_multiple_of(uk.lanes);
+                        emit_rust_simd_uk_tile(
+                            out,
+                            &uk,
+                            (&dst, &a, &b),
+                            (k, n),
+                            ("0", &m_s),
+                            ("0", &n_s),
+                            ("0", &k_s, &k_s),
+                            "true",
+                            (m_aligned, n_uk_aligned, n_vec_aligned, true),
+                            "    ",
+                        )?;
+                    } else {
+                        let (m_main, n_main) = ((m / mr) * mr, (n / nr) * nr);
+                        writeln!(out, "    for m0 in (0..{m_main}).step_by({mr}) {{")?;
+                        writeln!(out, "        for n0 in (0..{n_main}).step_by({nr}) {{")?;
+                        writeln!(out, "            let mut acc = [[0.0_f32; {nr}]; {mr}];")?;
+                        writeln!(out, "            for k in 0..{k} {{")?;
+                        for mi in 0..mr {
+                            let a_mi = r_idx(
+                                module,
+                                plan,
+                                lhs,
+                                &format!("(m0 + {mi}) * {k} + k"),
+                                names,
+                                counter,
+                            );
+                            for nj in 0..nr {
+                                let b_nj_idx = if packed {
+                                    format!("(n0 + {nj}) * {k} + k")
+                                } else {
+                                    format!("k * {n} + n0 + {nj}")
+                                };
+                                let b_nj = r_idx(module, plan, rhs, &b_nj_idx, names, counter);
+                                writeln!(
+                                    out,
+                                    "                acc[{mi}][{nj}] += {a_mi} * {b_nj};"
+                                )?;
+                            }
+                        }
+                        writeln!(out, "            }}")?;
+                        for mi in 0..mr {
+                            for nj in 0..nr {
+                                let dst_ij = r_idx(
+                                    module,
+                                    plan,
+                                    res_val,
+                                    &format!("(m0 + {mi}) * {n} + n0 + {nj}"),
+                                    names,
+                                    counter,
+                                );
+                                writeln!(out, "            {dst_ij} = acc[{mi}][{nj}];")?;
+                            }
+                        }
+                        writeln!(out, "        }}")?;
+                        writeln!(out, "    }}")?;
+                        if n_main < n {
+                            writeln!(out, "    for m in 0..{m_main} {{")?;
+                            writeln!(out, "        for n in {n_main}..{n} {{")?;
+                            writeln!(out, "            let mut acc = 0.0_f32;")?;
+                            writeln!(out, "            for k in 0..{k} {{ acc += {a} * {b}; }}")?;
+                            writeln!(out, "            {dst} = acc;")?;
+                            writeln!(out, "        }}")?;
+                            writeln!(out, "    }}")?;
+                        }
+                        if m_main < m {
+                            writeln!(out, "    for m in {m_main}..{m} {{")?;
+                            writeln!(out, "        for n in 0..{n} {{")?;
+                            writeln!(out, "            let mut acc = 0.0_f32;")?;
+                            writeln!(out, "            for k in 0..{k} {{ acc += {a} * {b}; }}")?;
+                            writeln!(out, "            {dst} = acc;")?;
+                            writeln!(out, "        }}")?;
+                            writeln!(out, "    }}")?;
+                        }
+                    }
                 } else if config.loop_order == GemmLoopOrder::Mkn {
                     writeln!(
                         out,
@@ -1659,7 +2437,40 @@ fn emit_rust_hlo_op(
                     if config.vectorize {
                         writeln!(out, "    // [simd:vectorize(width={})]", config.simd_width)?;
                     }
-                    if let Some(simd) = resolve_rust_simd_mkn_plan(
+                    if let Some(uk) = resolve_rust_simd_uk_plan(
+                        module,
+                        plan,
+                        config,
+                        (lhs, rhs, res_val),
+                        res_len,
+                        (m, k, n),
+                        packed,
+                        n,
+                        names,
+                        counter,
+                    ) && m >= uk.mr
+                        && n >= uk.nr
+                        && k > 0
+                    {
+                        let m_s = m.to_string();
+                        let n_s = n.to_string();
+                        let k_s = k.to_string();
+                        let m_aligned = m.is_multiple_of(uk.mr);
+                        let n_uk_aligned = n.is_multiple_of(uk.nr);
+                        let n_vec_aligned = n.is_multiple_of(uk.lanes);
+                        emit_rust_simd_uk_tile(
+                            out,
+                            &uk,
+                            (&dst, &a, &b),
+                            (k, n),
+                            ("0", &m_s),
+                            ("0", &n_s),
+                            ("0", &k_s, &k_s),
+                            "true",
+                            (m_aligned, n_uk_aligned, n_vec_aligned, true),
+                            "    ",
+                        )?;
+                    } else if let Some(simd) = resolve_rust_simd_mkn_plan(
                         module,
                         plan,
                         config,

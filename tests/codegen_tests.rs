@@ -4027,3 +4027,194 @@ module @tiled_simd_packed {
         res_packed.max_abs_diff
     );
 }
+
+#[test]
+fn test_simd_register_blocked_microkernel_zero_c_traffic_and_composition() {
+    use castforge::codegen::{
+        CodegenTarget, SimdIsa, TargetConfig, generate_code_with_config, jit_execute_and_benchmark,
+    };
+
+    let gemm128_src = r#"
+module @simd_uk_128 {
+  func.func @forward(%a: tensor<128x128xf32>, %b: tensor<128x128xf32>) -> tensor<128x128xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<128x128xf32>, tensor<128x128xf32>) -> tensor<128x128xf32>
+    func.return %c : tensor<128x128xf32>
+  }
+}
+"#;
+    let mod128 = parse_mlir(gemm128_src).expect("parse simd_uk_128");
+
+    // 1. C99 & Rust AVX2 + Tile(32) emit 4x16 micro-kernel with zero C load/store in k loop
+    let avx2_tiled = TargetConfig::cpu_tiled(32).with_simd_isa(SimdIsa::Avx2);
+    let c_code =
+        generate_code_with_config(&mod128, CodegenTarget::C, &avx2_tiled).expect("c avx2 uk");
+    assert!(c_code.contains("castforge_avx2_uk_4x16("));
+    let c_uk_start = c_code
+        .find("castforge_avx2_uk_4x16(")
+        .expect("c uk_4x16 def");
+    let c_k_start = c_code[c_uk_start..]
+        .find("for (int k = 0; k < k_len; ++k)")
+        .expect("c uk k loop");
+    let c_k_body_start = c_uk_start + c_k_start;
+    let c_k_body_end = c_k_body_start
+        + c_code[c_k_body_start..]
+            .find("    }")
+            .expect("c uk k loop end");
+    let c_k_body = &c_code[c_k_body_start..c_k_body_end];
+    assert!(
+        !c_k_body.contains("_mm256_loadu_ps(c") && !c_k_body.contains("_mm256_storeu_ps(c"),
+        "C99 AVX2 micro-kernel k loop must not load or store C:\n{c_k_body}"
+    );
+    assert!(c_k_body.contains("_mm256_fmadd_ps("));
+
+    let r_code =
+        generate_code_with_config(&mod128, CodegenTarget::Rust, &avx2_tiled).expect("rust avx2 uk");
+    assert!(r_code.contains("castforge_avx2_uk_4x16("));
+    let r_uk_start = r_code
+        .find("fn castforge_avx2_uk_4x16(")
+        .expect("rust uk_4x16 def");
+    let r_k_start = r_code[r_uk_start..]
+        .find("for k in 0..k_len")
+        .expect("rust uk k loop");
+    let r_k_body_start = r_uk_start + r_k_start;
+    let r_k_body_end = r_k_body_start
+        + r_code[r_k_body_start..]
+            .find("        }")
+            .expect("rust uk k loop end");
+    let r_k_body = &r_code[r_k_body_start..r_k_body_end];
+    assert!(
+        !r_k_body.contains("_mm256_loadu_ps(c") && !r_k_body.contains("_mm256_storeu_ps(c"),
+        "Rust AVX2 micro-kernel k loop must not load or store C:\n{r_k_body}"
+    );
+    assert!(r_k_body.contains("_mm256_fmadd_ps("));
+
+    // 2. NEON + Tile(16) emits 4x8 micro-kernel in both C99 and Rust with zero C traffic in k
+    let neon_tiled = TargetConfig::cpu_tiled(16).with_simd_isa(SimdIsa::Neon);
+    let c_neon =
+        generate_code_with_config(&mod128, CodegenTarget::C, &neon_tiled).expect("c neon uk");
+    assert!(c_neon.contains("castforge_neon_uk_4x8("));
+    assert!(c_neon.contains("#if defined(__ARM_NEON)"));
+    assert!(c_neon.contains("#else"));
+    let r_neon =
+        generate_code_with_config(&mod128, CodegenTarget::Rust, &neon_tiled).expect("rust neon uk");
+    assert!(r_neon.contains("castforge_neon_uk_4x8("));
+    assert!(r_neon.contains("#[cfg(not(target_arch = \"aarch64\"))]"));
+
+    // 3. is_tiled() and is_register_tiled() compose for AVX2, NEON, and Scalar
+    let composed_avx2 = TargetConfig::cpu_tiled(32)
+        .with_register_tile(4, 16)
+        .with_simd_isa(SimdIsa::Avx2);
+    assert!(composed_avx2.is_tiled() && composed_avx2.is_register_tiled());
+    let c_comp =
+        generate_code_with_config(&mod128, CodegenTarget::C, &composed_avx2).expect("c comp");
+    assert!(c_comp.contains("[loop:unroll_and_jam(mr=4, nr=16)]"));
+    assert!(c_comp.contains("for (int k0 = 0; k0 < 128; k0 += 32)"));
+    assert!(c_comp.contains("castforge_avx2_uk_4x16("));
+    let r_comp =
+        generate_code_with_config(&mod128, CodegenTarget::Rust, &composed_avx2).expect("r comp");
+    assert!(r_comp.contains("[loop:unroll_and_jam(mr=4, nr=16)]"));
+    assert!(r_comp.contains("for k0 in (0..128).step_by(32)"));
+    assert!(r_comp.contains("castforge_avx2_uk_4x16("));
+
+    // Scalar + tiled + register-tiled composition (JIT verified on non-multiple shape)
+    let odd_src = r#"
+module @odd_composed {
+  func.func @forward(%a: tensor<7x11xf32>, %b: tensor<11x27xf32>) -> tensor<7x27xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<7x11xf32>, tensor<11x27xf32>) -> tensor<7x27xf32>
+    func.return %c : tensor<7x27xf32>
+  }
+}
+"#;
+    let odd_mod = parse_mlir(odd_src).expect("parse odd_composed");
+    let scalar_comp = TargetConfig::cpu_tiled(6).with_register_tile(2, 4);
+    for target in [CodegenTarget::C, CodegenTarget::Rust] {
+        let res = jit_execute_and_benchmark(&odd_mod, target, &scalar_comp, 1, 2)
+            .expect("jit scalar composed");
+        assert!(
+            res.numerics_verified && res.max_abs_diff < 1e-3,
+            "scalar composed {target:?} diff={}",
+            res.max_abs_diff
+        );
+    }
+
+    // 4. Edge shapes (tiny, odd, unaligned, multi-tail) untiled & tiled in C99 and Rust
+    let shapes = [
+        (1usize, 1usize, 1usize),
+        (3, 5, 7),
+        (5, 9, 17),
+        (7, 11, 27),
+        (19, 23, 35),
+    ];
+    for (m, k, n) in shapes {
+        let mlir = format!(
+            "module @edge_{m}x{k}x{n} {{\n\
+             func.func @forward(%a: tensor<{m}x{k}xf32>, %b: tensor<{k}x{n}xf32>) \
+             -> tensor<{m}x{n}xf32> {{\n\
+             %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] \
+             : (tensor<{m}x{k}xf32>, tensor<{k}x{n}xf32>) -> tensor<{m}x{n}xf32>\n\
+             func.return %c : tensor<{m}x{n}xf32>\n\
+             }}\n}}"
+        );
+        let edge_mod = parse_mlir(&mlir).expect("parse edge shape");
+        let untiled = TargetConfig::default().with_simd_isa(SimdIsa::Avx2);
+        let mut tiled = TargetConfig::cpu_tiled(16)
+            .with_register_tile(4, 16)
+            .with_simd_isa(SimdIsa::Avx2);
+        tiled.tile_m = 6;
+        tiled.tile_n = 20;
+        tiled.tile_k = 5;
+        for (label, cfg) in [("untiled", &untiled), ("tiled", &tiled)] {
+            for target in [CodegenTarget::C, CodegenTarget::Rust] {
+                let res = jit_execute_and_benchmark(&edge_mod, target, cfg, 1, 2)
+                    .expect("jit edge shape");
+                assert!(
+                    res.numerics_verified && res.max_abs_diff < 1e-3,
+                    "edge {m}x{k}x{n} {label} {target:?} diff={}",
+                    res.max_abs_diff
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_simd_microkernel_multi_gemm_untiled_scope_and_no_oob_ptr_inc() {
+    use castforge::codegen::{
+        CodegenTarget, SimdIsa, TargetConfig, generate_code_with_config, jit_execute_and_benchmark,
+    };
+
+    let mlir = r#"
+module @two_untiled_gemms {
+  func.func @forward(
+    %x: tensor<7x8xf32>,
+    %w1: tensor<8x20xf32>,
+    %w2: tensor<20x20xf32>
+  ) -> tensor<7x20xf32> {
+    %h = stablehlo.dot_general %x, %w1, contracting_dims = [1] x [0]
+      : (tensor<7x8xf32>, tensor<8x20xf32>) -> tensor<7x20xf32>
+    %y = stablehlo.dot_general %h, %w2, contracting_dims = [1] x [0]
+      : (tensor<7x20xf32>, tensor<20x20xf32>) -> tensor<7x20xf32>
+    func.return %y : tensor<7x20xf32>
+  }
+}
+"#;
+    let m = parse_mlir(mlir).expect("parse two_untiled_gemms");
+    let cfg = TargetConfig::default().with_simd_isa(SimdIsa::Avx2);
+
+    let c_code = generate_code_with_config(&m, CodegenTarget::C, &cfg).expect("emit C99");
+    assert!(!c_code.contains("b += ldb;"));
+    let r_code = generate_code_with_config(&m, CodegenTarget::Rust, &cfg).expect("emit Rust");
+    assert!(!r_code.contains("bp = bp.add(ldb);"));
+
+    for target in [CodegenTarget::C, CodegenTarget::Rust] {
+        let res = jit_execute_and_benchmark(&m, target, &cfg, 1, 2)
+            .expect("jit two untiled non-aligned gemms");
+        assert!(
+            res.numerics_verified && res.max_abs_diff < 1e-3,
+            "two_untiled_gemms {target:?} diff={}",
+            res.max_abs_diff
+        );
+    }
+}
