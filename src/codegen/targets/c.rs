@@ -1788,56 +1788,144 @@ fn emit_c_hlo_op(
         } => {
             let tbl = value_ident(module, operand, names, counter);
             let idx = value_ident(module, start_indices, names, counter);
-            let tbl_dims = module.values[operand]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len, 1]);
-            let num_rows = tbl_dims
-                .first()
-                .copied()
-                .filter(|&r| r >= 1)
-                .ok_or_else(|| anyhow!("stablehlo.gather: operand leading dim must be >= 1"))?;
+            let spec = crate::stablehlo::ResolvedGatherSpec::from_module_op(module, op)
+                .map_err(|e| anyhow!("{e}"))?;
             let tbl_len = checked_tensor_len(module, operand, "stablehlo.gather", "table extent")?;
             let idx_len =
                 checked_tensor_len(module, start_indices, "stablehlo.gather", "indices extent")?;
-            let row_width = tbl_dims[1..]
-                .iter()
-                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                .filter(|&w| w >= 1)
-                .ok_or_else(|| anyhow!("stablehlo.gather: invalid row width"))?;
-            let tbl_needed =
-                checked_mul_i32("stablehlo.gather", "table extent", num_rows, row_width)?;
-            if tbl_needed > tbl_len {
-                bail!(
-                    "stablehlo.gather: table loop extent {tbl_needed} exceeds table length \
-                     {tbl_len}"
-                );
-            }
-            if !res_len.is_multiple_of(row_width) {
-                bail!(
-                    "stablehlo.gather: result length {res_len} not divisible by row_width \
-                     {row_width}"
-                );
-            }
-            let num_idx = res_len / row_width;
-            if num_idx > idx_len {
-                bail!("stablehlo.gather: requires {num_idx} indices, start_indices has {idx_len}");
-            }
             ensure_positive_i32_extent("stablehlo.gather", "result extent", res_len)?;
-            writeln!(out, "    for (int k = 0; k < {num_idx}; ++k) {{")?;
-            writeln!(out, "        int row = (int)roundf({idx}[k]);")?;
-            writeln!(
-                out,
-                "        if (row < 0) row = 0;\n        if (row >= {num_rows}) row = {};",
-                num_rows - 1
-            )?;
-            writeln!(
-                out,
-                "        for (int c = 0; c < {row_width}; ++c) \
-                 {res_name}[k * {row_width} + c] = {tbl}[row * {row_width} + c];"
-            )?;
-            writeln!(out, "    }}")?;
+
+            if let Some((num_rows, row_width, num_idx)) = spec.is_contiguous_axis0_row_lookup() {
+                let tbl_needed =
+                    checked_mul_i32("stablehlo.gather", "table extent", num_rows, row_width)?;
+                if tbl_needed > tbl_len {
+                    bail!(
+                        "stablehlo.gather: table loop extent {tbl_needed} exceeds table length \
+                         {tbl_len}"
+                    );
+                }
+                if num_idx > idx_len {
+                    bail!(
+                        "stablehlo.gather: requires {num_idx} indices, start_indices has {idx_len}"
+                    );
+                }
+                writeln!(out, "    for (int k = 0; k < {num_idx}; ++k) {{")?;
+                writeln!(out, "        int row = (int)roundf({idx}[k]);")?;
+                writeln!(
+                    out,
+                    "        if (row < 0) row = 0;\n        if (row >= {num_rows}) row = {};",
+                    num_rows - 1
+                )?;
+                writeln!(
+                    out,
+                    "        for (int c = 0; c < {row_width}; ++c) \
+                     {res_name}[k * {row_width} + c] = {tbl}[row * {row_width} + c];"
+                )?;
+                writeln!(out, "    }}")?;
+            } else {
+                if tbl_len == 0 {
+                    bail!("stablehlo.gather: operand table cannot be empty for non-empty result");
+                }
+                if !spec.start_index_map.is_empty() && idx_len == 0 {
+                    bail!("stablehlo.gather: start_indices cannot be empty");
+                }
+                let need_si = !spec.start_index_map.is_empty();
+                let mut used_res_dims = vec![false; spec.result_shape.len()];
+                if need_si {
+                    for &rd in &spec.result_batch_dims {
+                        used_res_dims[rd] = true;
+                    }
+                }
+                for plan in &spec.operand_dim_plans {
+                    if let Some(rd) = plan.batch_result_dim {
+                        used_res_dims[rd] = true;
+                    }
+                    if let Some(rd) = plan.offset_result_dim {
+                        used_res_dims[rd] = true;
+                    }
+                }
+
+                writeln!(out, "    for (int i = 0; i < {res_len}; ++i) {{")?;
+                for (r, &used) in used_res_dims.iter().enumerate() {
+                    if !used {
+                        continue;
+                    }
+                    let stride = spec.result_strides[r];
+                    let dim = spec.result_shape[r];
+                    let expr = if stride == 1 && r == 0 {
+                        "i".to_string()
+                    } else if stride == 1 {
+                        format!("i % {dim}")
+                    } else if r == 0 {
+                        format!("i / {stride}")
+                    } else {
+                        format!("(i / {stride}) % {dim}")
+                    };
+                    writeln!(out, "        int c_{r} = {expr};")?;
+                }
+                if need_si {
+                    let mut si_terms = Vec::new();
+                    for (&rd, &sd) in spec.result_batch_dims.iter().zip(spec.si_batch_dims.iter()) {
+                        let s = spec.start_indices_strides[sd];
+                        if s == 1 {
+                            si_terms.push(format!("c_{rd}"));
+                        } else {
+                            si_terms.push(format!("c_{rd} * {s}"));
+                        }
+                    }
+                    let si_base = if si_terms.is_empty() {
+                        "0".to_string()
+                    } else {
+                        si_terms.join(" + ")
+                    };
+                    writeln!(out, "        int si_base = {si_base};")?;
+                }
+                let ivd_stride = if spec.index_vector_dim == spec.start_indices_shape.len() {
+                    0
+                } else {
+                    spec.start_indices_strides[spec.index_vector_dim]
+                };
+                writeln!(out, "        int op_idx = 0;")?;
+                for (d, plan) in spec.operand_dim_plans.iter().enumerate() {
+                    let mut parts = Vec::new();
+                    if let Some(rd) = plan.batch_result_dim {
+                        parts.push(format!("c_{rd}"));
+                    }
+                    if let Some((j, max_start)) = plan.start_index_pos {
+                        let off = j * ivd_stride;
+                        let si_expr = if off == 0 {
+                            "si_base".to_string()
+                        } else {
+                            format!("si_base + {off}")
+                        };
+                        writeln!(out, "        int s_{j} = (int)roundf({idx}[{si_expr}]);")?;
+                        writeln!(
+                            out,
+                            "        if (s_{j} < 0) s_{j} = 0;\n        \
+                             if (s_{j} > {max_start}) s_{j} = {max_start};"
+                        )?;
+                        parts.push(format!("s_{j}"));
+                    }
+                    if let Some(rd) = plan.offset_result_dim {
+                        parts.push(format!("c_{rd}"));
+                    }
+                    if !parts.is_empty() {
+                        let coord = if parts.len() == 1 {
+                            parts[0].clone()
+                        } else {
+                            format!("({})", parts.join(" + "))
+                        };
+                        let stride = spec.operand_strides[d];
+                        if stride == 1 {
+                            writeln!(out, "        op_idx += {coord};")?;
+                        } else {
+                            writeln!(out, "        op_idx += {coord} * {stride};")?;
+                        }
+                    }
+                }
+                writeln!(out, "        {res_name}[i] = {tbl}[op_idx];")?;
+                writeln!(out, "    }}")?;
+            }
         }
         StableHloOp::Scatter {
             operand,

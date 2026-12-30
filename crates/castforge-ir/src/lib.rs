@@ -75,8 +75,9 @@ pub use printer::{
     print_mlir_with_options, print_mlir_with_report,
 };
 pub use stablehlo::{
-    DotDimensionNumbers, FuncView, ShapeVerifyError, StableHloOp, format_shape_verify_errors,
-    verify_module_stablehlo_shapes, verify_stablehlo_shapes,
+    DotDimensionNumbers, FuncView, GatherOperandDimPlan, ResolvedGatherSpec, ShapeVerifyError,
+    StableHloOp, format_shape_verify_errors, validate_gather_op, verify_module_stablehlo_shapes,
+    verify_stablehlo_shapes,
 };
 pub use tensor_store::{
     ConstantWriteOptions, DEFAULT_MAX_TENSOR_STORE_BYTES, GgmlBlockStorage,

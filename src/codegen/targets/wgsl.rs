@@ -1126,18 +1126,134 @@ fn emit_wgsl_op_stmt(
             } => {
                 let tbl = value_ident(module, operand, names, counter);
                 let idx_v = value_ident(module, start_indices, names, counter);
-                let n_idx = tensor_len(module, start_indices).max(1);
-                let cols = (res_len / n_idx).max(1);
+                let spec = crate::stablehlo::ResolvedGatherSpec::from_module_op(module, op)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                if res_len == 0 {
+                    bail!("stablehlo.gather: zero-sized result is not supported in WGSL");
+                }
                 writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
-                writeln!(out, "    for (var r = 0u; r < {n_idx}u; r = r + 1u) {{")?;
-                writeln!(out, "        let row = u32({idx_v}[r]);")?;
-                writeln!(out, "        for (var c = 0u; c < {cols}u; c = c + 1u) {{")?;
-                writeln!(
-                    out,
-                    "            {res_name}[r * {cols}u + c] = {tbl}[row * {cols}u + c];"
-                )?;
-                writeln!(out, "        }}")?;
-                writeln!(out, "    }}")?;
+                if let Some((num_rows, cols, n_idx)) = spec.is_contiguous_axis0_row_lookup() {
+                    let max_row = num_rows.saturating_sub(1);
+                    writeln!(out, "    for (var r = 0u; r < {n_idx}u; r = r + 1u) {{")?;
+                    writeln!(
+                        out,
+                        "        let row = u32(clamp(i32(round({idx_v}[r])), 0, {max_row}));"
+                    )?;
+                    writeln!(out, "        for (var c = 0u; c < {cols}u; c = c + 1u) {{")?;
+                    writeln!(
+                        out,
+                        "            {res_name}[r * {cols}u + c] = {tbl}[row * {cols}u + c];"
+                    )?;
+                    writeln!(out, "        }}")?;
+                    writeln!(out, "    }}")?;
+                } else {
+                    let tbl_len = tensor_len(module, operand);
+                    let idx_len = tensor_len(module, start_indices);
+                    if tbl_len == 0 {
+                        bail!(
+                            "stablehlo.gather: operand table cannot be empty for non-empty result"
+                        );
+                    }
+                    if !spec.start_index_map.is_empty() && idx_len == 0 {
+                        bail!("stablehlo.gather: start_indices cannot be empty");
+                    }
+                    let need_si = !spec.start_index_map.is_empty();
+                    let mut used_res_dims = vec![false; spec.result_shape.len()];
+                    if need_si {
+                        for &rd in &spec.result_batch_dims {
+                            used_res_dims[rd] = true;
+                        }
+                    }
+                    for dim_plan in &spec.operand_dim_plans {
+                        if let Some(rd) = dim_plan.batch_result_dim {
+                            used_res_dims[rd] = true;
+                        }
+                        if let Some(rd) = dim_plan.offset_result_dim {
+                            used_res_dims[rd] = true;
+                        }
+                    }
+                    writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
+                    for (r, &used) in used_res_dims.iter().enumerate() {
+                        if !used {
+                            continue;
+                        }
+                        let stride = spec.result_strides[r];
+                        let dim = spec.result_shape[r];
+                        let expr = if stride == 1 && r == 0 {
+                            "i".to_string()
+                        } else if stride == 1 {
+                            format!("i % {dim}u")
+                        } else if r == 0 {
+                            format!("i / {stride}u")
+                        } else {
+                            format!("(i / {stride}u) % {dim}u")
+                        };
+                        writeln!(out, "        let c_{r} = {expr};")?;
+                    }
+                    if need_si {
+                        let mut si_terms = Vec::new();
+                        for (&rd, &sd) in
+                            spec.result_batch_dims.iter().zip(spec.si_batch_dims.iter())
+                        {
+                            let s = spec.start_indices_strides[sd];
+                            if s == 1 {
+                                si_terms.push(format!("c_{rd}"));
+                            } else {
+                                si_terms.push(format!("c_{rd} * {s}u"));
+                            }
+                        }
+                        let si_base = if si_terms.is_empty() {
+                            "0u".to_string()
+                        } else {
+                            si_terms.join(" + ")
+                        };
+                        writeln!(out, "        let si_base = {si_base};")?;
+                    }
+                    let ivd_stride = if spec.index_vector_dim == spec.start_indices_shape.len() {
+                        0
+                    } else {
+                        spec.start_indices_strides[spec.index_vector_dim]
+                    };
+                    writeln!(out, "        var op_idx = 0u;")?;
+                    for (d, dim_plan) in spec.operand_dim_plans.iter().enumerate() {
+                        let mut parts = Vec::new();
+                        if let Some(rd) = dim_plan.batch_result_dim {
+                            parts.push(format!("c_{rd}"));
+                        }
+                        if let Some((j, max_start)) = dim_plan.start_index_pos {
+                            let off = j * ivd_stride;
+                            let si_expr = if off == 0 {
+                                "si_base".to_string()
+                            } else {
+                                format!("si_base + {off}u")
+                            };
+                            writeln!(
+                                out,
+                                "        let s_{j} = \
+                                 u32(clamp(i32(round({idx_v}[{si_expr}])), 0, {max_start}));"
+                            )?;
+                            parts.push(format!("s_{j}"));
+                        }
+                        if let Some(rd) = dim_plan.offset_result_dim {
+                            parts.push(format!("c_{rd}"));
+                        }
+                        if !parts.is_empty() {
+                            let coord = if parts.len() == 1 {
+                                parts[0].clone()
+                            } else {
+                                format!("({})", parts.join(" + "))
+                            };
+                            let stride = spec.operand_strides[d];
+                            if stride == 1 {
+                                writeln!(out, "        op_idx = op_idx + {coord};")?;
+                            } else {
+                                writeln!(out, "        op_idx = op_idx + {coord} * {stride}u;")?;
+                            }
+                        }
+                    }
+                    writeln!(out, "        {res_name}[i] = {tbl}[op_idx];")?;
+                    writeln!(out, "    }}")?;
+                }
             }
             StableHloOp::Scatter {
                 operand,

@@ -195,6 +195,17 @@ impl Pass for AutodiffPass {
                         start_indices,
                         ..
                     } => {
+                        let gather_spec = crate::stablehlo::ResolvedGatherSpec::from_module_op(
+                            builder.module,
+                            &builder.module.ops[op_id],
+                        )
+                        .map_err(|e| anyhow::anyhow!("autodiff stablehlo.gather: {e}"))?;
+                        if gather_spec.is_contiguous_axis0_row_lookup().is_none() {
+                            anyhow::bail!(
+                                "autodiff does not support multi-dimensional stablehlo.gather; \
+                                 only contiguous 1D axis-0 gathers are currently supported"
+                            );
+                        }
                         let tbl_ty = builder.module.values[operand].ty.clone();
                         let zero_tbl = builder.emit_splat_const(&tbl_ty, 0.0);
                         let dtbl =

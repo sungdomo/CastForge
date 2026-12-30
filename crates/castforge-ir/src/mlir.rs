@@ -3464,38 +3464,8 @@ impl Module {
             }
             "gather" => {
                 let op_name = "stablehlo.gather";
-                if op.operands.len() != 2 {
-                    return Err(shape_err(op_name, "requires 2 operands".into()));
-                }
-                if let Some(tbl_ty) = self.values[op.operands[0]].ty.as_tensor()
-                    && let Some(slice_sizes) = op
-                        .attributes
-                        .get("slice_sizes")
-                        .and_then(|a| a.as_int_slice())
-                {
-                    if slice_sizes.len() != tbl_ty.rank() {
-                        return Err(shape_err(
-                            op_name,
-                            format!(
-                                "slice_sizes len {} != operand rank {}",
-                                slice_sizes.len(),
-                                tbl_ty.rank()
-                            ),
-                        ));
-                    }
-                    for (ax, &sz) in slice_sizes.iter().enumerate() {
-                        if sz < 0 {
-                            return Err(shape_err(op_name, format!("slice_sizes[{ax}]={sz} < 0")));
-                        }
-                        if let Dim::Static(d) = tbl_ty.shape[ax]
-                            && sz > d
-                        {
-                            return Err(shape_err(
-                                op_name,
-                                format!("slice_sizes[{ax}]={sz} exceeds operand dim {d}"),
-                            ));
-                        }
-                    }
+                if let Err(msg) = crate::stablehlo::validate_gather_op(self, op) {
+                    return Err(shape_err(op_name, msg));
                 }
             }
             "scatter" => {

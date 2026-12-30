@@ -1653,24 +1653,28 @@ fn eval_stablehlo_op(
         } => {
             let table = get_v(operand)?;
             let indices = get_v(start_indices)?;
-            let tbl_dims = module.values[operand]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![table.len(), 1]);
-            let num_rows = (*tbl_dims.first().unwrap_or(&1)).max(1);
-            let row_width = (table.len() / num_rows).max(1);
+            let spec = crate::stablehlo::ResolvedGatherSpec::from_module_op(module, op)
+                .map_err(|e| anyhow!("{e}"))?;
             let mut out_v = Vec::with_capacity(res_len);
-            for &raw_idx in indices.iter() {
-                let row = (raw_idx.round() as isize).clamp(0, (num_rows as isize) - 1) as usize;
-                let start = row * row_width;
-                for c in 0..row_width {
-                    if out_v.len() < res_len {
-                        out_v.push(*table.get(start + c).unwrap_or(&0.0));
+            if let Some((num_rows, row_width, num_idx)) = spec.is_contiguous_axis0_row_lookup() {
+                for i in 0..num_idx {
+                    let raw_idx = indices.get(i).copied().unwrap_or(0.0);
+                    let row = (raw_idx.round() as isize).clamp(0, (num_rows as isize) - 1) as usize;
+                    let start = row * row_width;
+                    for c in 0..row_width {
+                        if out_v.len() < res_len {
+                            out_v.push(*table.get(start + c).unwrap_or(&0.0));
+                        }
                     }
                 }
+            } else {
+                for out_flat in 0..res_len {
+                    let op_flat = spec.map_output_index(out_flat, |si_flat| {
+                        indices.get(si_flat).copied().unwrap_or(0.0).round() as isize
+                    });
+                    out_v.push(*table.get(op_flat).unwrap_or(&0.0));
+                }
             }
-            out_v.resize(res_len, 0.0);
             out_v
         }
         StableHloOp::Scatter {

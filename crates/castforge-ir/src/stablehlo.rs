@@ -148,6 +148,12 @@ pub enum StableHloOp {
     Gather {
         operand: ValueId,
         start_indices: ValueId,
+        offset_dims: Vec<i64>,
+        collapsed_slice_dims: Vec<i64>,
+        operand_batching_dims: Vec<i64>,
+        start_indices_batching_dims: Vec<i64>,
+        start_index_map: Vec<i64>,
+        index_vector_dim: Option<i64>,
         slice_sizes: Vec<i64>,
         result: ValueId,
     },
@@ -434,16 +440,27 @@ impl StableHloOp {
                 })
             }
             "gather" => {
-                let slice_sizes = op
-                    .attributes
-                    .get("slice_sizes")
-                    .and_then(|a| a.as_int_slice())
-                    .map(|s| s.to_vec())
-                    .unwrap_or_default();
+                let get_ints = |key: &str| {
+                    op.attributes
+                        .get(key)
+                        .and_then(|a| a.as_int_slice())
+                        .map(|s| s.to_vec())
+                        .unwrap_or_default()
+                };
+                let index_vector_dim = match op.attributes.get("index_vector_dim") {
+                    Some(Attribute::Int(v)) => Some(*v),
+                    _ => None,
+                };
                 Some(StableHloOp::Gather {
                     operand: *op.operands.first()?,
                     start_indices: *op.operands.get(1)?,
-                    slice_sizes,
+                    offset_dims: get_ints("offset_dims"),
+                    collapsed_slice_dims: get_ints("collapsed_slice_dims"),
+                    operand_batching_dims: get_ints("operand_batching_dims"),
+                    start_indices_batching_dims: get_ints("start_indices_batching_dims"),
+                    start_index_map: get_ints("start_index_map"),
+                    index_vector_dim,
+                    slice_sizes: get_ints("slice_sizes"),
                     result: first_res?,
                 })
             }
@@ -1313,6 +1330,11 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Box<S
                 }
             }
         }
+        StableHloOp::Gather { .. } => {
+            if let Err(msg) = validate_gather_op(module, op) {
+                return Err(make_err(format!("stablehlo.gather {msg}")));
+            }
+        }
         StableHloOp::DynamicSlice {
             operand,
             slice_sizes,
@@ -1424,6 +1446,702 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Box<S
     Ok(())
 }
 
+/// Per-operand-dimension coordinate contribution plan for a resolved `stablehlo.gather`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatherOperandDimPlan {
+    /// Result dimension supplying this operand dimension when it is in `operand_batching_dims`.
+    pub batch_result_dim: Option<usize>,
+    /// Position `j` in `start_index_map` supplying the clamped start index, paired with the
+    /// inclusive upper clamp bound `operand_shape[d].saturating_sub(slice_sizes[d])`.
+    pub start_index_pos: Option<(usize, usize)>,
+    /// Result dimension supplying the slice offset when this operand dimension is non-collapsed.
+    pub offset_result_dim: Option<usize>,
+}
+
+/// Resolved and validated StableHLO `gather` specification for static tensor shapes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGatherSpec {
+    pub operand_shape: Vec<usize>,
+    pub start_indices_shape: Vec<usize>,
+    pub result_shape: Vec<usize>,
+    pub offset_dims: Vec<usize>,
+    pub collapsed_slice_dims: Vec<usize>,
+    pub operand_batching_dims: Vec<usize>,
+    pub start_indices_batching_dims: Vec<usize>,
+    pub start_index_map: Vec<usize>,
+    pub index_vector_dim: usize,
+    pub slice_sizes: Vec<usize>,
+    /// Result dimensions not in `offset_dims` (ascending), 1-to-1 with `si_batch_dims`.
+    pub result_batch_dims: Vec<usize>,
+    /// `start_indices` dimensions not equal to `index_vector_dim` (ascending).
+    pub si_batch_dims: Vec<usize>,
+    /// Operand dimensions not in `collapsed_slice_dims` or `operand_batching_dims` (ascending),
+    /// 1-to-1 with `offset_dims`.
+    pub non_collapsed_operand_dims: Vec<usize>,
+    pub operand_strides: Vec<usize>,
+    pub start_indices_strides: Vec<usize>,
+    pub result_strides: Vec<usize>,
+    /// Per-operand-dimension coordinate contribution plan (length == `operand_shape.len()`).
+    pub operand_dim_plans: Vec<GatherOperandDimPlan>,
+}
+
+fn gather_row_major_strides(dims: &[usize]) -> Vec<usize> {
+    let mut strides = vec![1usize; dims.len()];
+    for i in (0..dims.len().saturating_sub(1)).rev() {
+        strides[i] = strides[i + 1].saturating_mul(dims[i + 1]);
+    }
+    strides
+}
+
+fn check_dim_list_unique(
+    name: &str,
+    dims: &[i64],
+    rank: usize,
+    require_sorted: bool,
+) -> Result<Vec<usize>, String> {
+    let mut out = Vec::with_capacity(dims.len());
+    for (i, &d) in dims.iter().enumerate() {
+        if d < 0 || (d as usize) >= rank {
+            return Err(format!("{name}[{i}]={d} out of range for rank {rank}"));
+        }
+        let du = d as usize;
+        if require_sorted && let Some(&prev) = out.last() {
+            if du <= prev {
+                return Err(format!(
+                    "{name} must be strictly ascending and unique, got {dims:?}"
+                ));
+            }
+        } else if out.contains(&du) {
+            return Err(format!("{name} contains duplicate dimension {d}"));
+        }
+        out.push(du);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_gather_dims_and_shapes(
+    op_shape: &[Dim],
+    si_shape: &[Dim],
+    res_shape: &[Dim],
+    has_explicit_dim_attrs: bool,
+    raw_offset_dims: &[i64],
+    raw_collapsed_slice_dims: &[i64],
+    raw_operand_batching_dims: &[i64],
+    raw_start_indices_batching_dims: &[i64],
+    raw_start_index_map: &[i64],
+    raw_index_vector_dim: Option<i64>,
+    raw_slice_sizes: Option<&[i64]>,
+) -> Result<(), String> {
+    let op_rank = op_shape.len();
+    let si_rank = si_shape.len();
+    let res_rank = res_shape.len();
+
+    if let Some(ss) = raw_slice_sizes {
+        if ss.len() != op_rank {
+            return Err(format!(
+                "slice_sizes len {} != operand rank {op_rank}",
+                ss.len()
+            ));
+        }
+        for (ax, &sz) in ss.iter().enumerate() {
+            if sz < 0 {
+                return Err(format!("slice_sizes[{ax}]={sz} < 0"));
+            }
+            if let Dim::Static(d) = op_shape[ax]
+                && sz > d
+            {
+                return Err(format!("slice_sizes[{ax}]={sz} exceeds operand dim {d}"));
+            }
+        }
+    }
+
+    let (offset_dims, collapsed_dims, op_batch_dims, si_batching_dims, start_index_map, ivd) =
+        if !has_explicit_dim_attrs {
+            if op_rank == 0 {
+                return Err("legacy axis-0 gather requires operand rank >= 1".to_string());
+            }
+            let default_offsets: Vec<usize> = (si_rank..si_rank + op_rank - 1).collect();
+            (
+                default_offsets,
+                vec![0usize],
+                vec![],
+                vec![],
+                vec![0usize],
+                si_rank,
+            )
+        } else {
+            let ivd_raw = raw_index_vector_dim.unwrap_or(si_rank as i64);
+            if ivd_raw < 0 || (ivd_raw as usize) > si_rank {
+                return Err(format!(
+                    "index_vector_dim={ivd_raw} out of range for start_indices rank {si_rank}"
+                ));
+            }
+            let ivd = ivd_raw as usize;
+            let offset_dims =
+                check_dim_list_unique("offset_dims", raw_offset_dims, res_rank, true)?;
+            let collapsed_dims = check_dim_list_unique(
+                "collapsed_slice_dims",
+                raw_collapsed_slice_dims,
+                op_rank,
+                true,
+            )?;
+            let op_batch_dims = check_dim_list_unique(
+                "operand_batching_dims",
+                raw_operand_batching_dims,
+                op_rank,
+                true,
+            )?;
+            let si_batching_dims = check_dim_list_unique(
+                "start_indices_batching_dims",
+                raw_start_indices_batching_dims,
+                si_rank,
+                false,
+            )?;
+            let start_index_map =
+                check_dim_list_unique("start_index_map", raw_start_index_map, op_rank, false)?;
+            (
+                offset_dims,
+                collapsed_dims,
+                op_batch_dims,
+                si_batching_dims,
+                start_index_map,
+                ivd,
+            )
+        };
+
+    if op_batch_dims.len() != si_batching_dims.len() {
+        return Err(format!(
+            "operand_batching_dims len {} != start_indices_batching_dims len {}",
+            op_batch_dims.len(),
+            si_batching_dims.len()
+        ));
+    }
+
+    for &ob in &op_batch_dims {
+        if collapsed_dims.contains(&ob) {
+            return Err(format!(
+                "operand_batching_dims and collapsed_slice_dims overlap at dim {ob}"
+            ));
+        }
+        if start_index_map.contains(&ob) {
+            return Err(format!(
+                "operand_batching_dims and start_index_map overlap at dim {ob}"
+            ));
+        }
+    }
+    for (&ob, &sb) in op_batch_dims.iter().zip(si_batching_dims.iter()) {
+        if sb == ivd {
+            return Err(format!(
+                "start_indices_batching_dims contains index_vector_dim {ivd}"
+            ));
+        }
+        if let (Dim::Static(od), Dim::Static(sd)) = (&op_shape[ob], &si_shape[sb])
+            && od != sd
+        {
+            return Err(format!(
+                "batching dim size mismatch: operand[{ob}]={od} != start_indices[{sb}]={sd}"
+            ));
+        }
+    }
+
+    let res_is_statically_empty = res_shape.iter().any(|d| matches!(d, Dim::Static(0)));
+    if !res_is_statically_empty {
+        for (ax, dim) in op_shape.iter().enumerate() {
+            if matches!(dim, Dim::Static(0)) {
+                return Err(format!("operand dim[{ax}] is 0 for non-empty result"));
+            }
+        }
+    }
+
+    if let Some(ss) = raw_slice_sizes {
+        for &cd in &collapsed_dims {
+            if (!res_is_statically_empty && ss[cd] != 1) || ss[cd] > 1 {
+                let req = if res_is_statically_empty {
+                    "<= 1"
+                } else {
+                    "== 1"
+                };
+                return Err(format!(
+                    "collapsed_slice_dims dim {cd} requires slice_sizes[{cd}] {req}, got {}",
+                    ss[cd]
+                ));
+            }
+        }
+        for &ob in &op_batch_dims {
+            if (!res_is_statically_empty && ss[ob] != 1) || ss[ob] > 1 {
+                let req = if res_is_statically_empty {
+                    "<= 1"
+                } else {
+                    "== 1"
+                };
+                return Err(format!(
+                    "operand_batching_dims dim {ob} requires slice_sizes[{ob}] {req}, got {}",
+                    ss[ob]
+                ));
+            }
+        }
+    }
+
+    let expected_iv_len = if ivd == si_rank {
+        Some(1i64)
+    } else {
+        match si_shape[ivd] {
+            Dim::Static(n) => Some(n),
+            Dim::Dynamic | Dim::Symbolic(_) => None,
+        }
+    };
+    if let Some(iv_len) = expected_iv_len
+        && start_index_map.len() as i64 != iv_len
+    {
+        return Err(format!(
+            "start_index_map len {} != index vector size {iv_len} \
+             (index_vector_dim={ivd})",
+            start_index_map.len()
+        ));
+    }
+
+    let non_collapsed_op_dims: Vec<usize> = (0..op_rank)
+        .filter(|d| !collapsed_dims.contains(d) && !op_batch_dims.contains(d))
+        .collect();
+    if offset_dims.len() != non_collapsed_op_dims.len() {
+        return Err(format!(
+            "offset_dims len {} != non-collapsed/non-batched operand dims len {}",
+            offset_dims.len(),
+            non_collapsed_op_dims.len()
+        ));
+    }
+
+    let si_batch_dims: Vec<usize> = (0..si_rank).filter(|&d| d != ivd).collect();
+    let expected_res_rank = offset_dims.len() + si_batch_dims.len();
+    if res_rank != expected_res_rank {
+        return Err(format!(
+            "result rank {res_rank} != expected {expected_res_rank} \
+             (offset_dims={} + start_indices batch dims={})",
+            offset_dims.len(),
+            si_batch_dims.len()
+        ));
+    }
+
+    let res_batch_dims: Vec<usize> = (0..res_rank).filter(|d| !offset_dims.contains(d)).collect();
+    for (&rd, &sd) in res_batch_dims.iter().zip(si_batch_dims.iter()) {
+        if let (Dim::Static(r_sz), Dim::Static(s_sz)) = (&res_shape[rd], &si_shape[sd])
+            && r_sz != s_sz
+        {
+            return Err(format!(
+                "result batch dim [{rd}]={r_sz} != start_indices[{sd}]={s_sz}"
+            ));
+        }
+    }
+
+    if let Some(ss) = raw_slice_sizes {
+        for (&rd, &od) in offset_dims.iter().zip(non_collapsed_op_dims.iter()) {
+            if let Dim::Static(r_sz) = res_shape[rd]
+                && r_sz != ss[od]
+            {
+                return Err(format!(
+                    "result offset dim [{rd}]={r_sz} != slice_sizes[{od}]={}",
+                    ss[od]
+                ));
+            }
+        }
+    } else {
+        for (&rd, &od) in offset_dims.iter().zip(non_collapsed_op_dims.iter()) {
+            if let (Dim::Static(r_sz), Dim::Static(o_sz)) = (&res_shape[rd], &op_shape[od])
+                && r_sz > o_sz
+            {
+                return Err(format!(
+                    "result offset dim [{rd}]={r_sz} exceeds operand[{od}]={o_sz}"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+struct RawGatherAttrs<'a> {
+    has_explicit_dim_attrs: bool,
+    offset_dims: &'a [i64],
+    collapsed_slice_dims: &'a [i64],
+    operand_batching_dims: &'a [i64],
+    start_indices_batching_dims: &'a [i64],
+    start_index_map: &'a [i64],
+    index_vector_dim: Option<i64>,
+    slice_sizes: Option<&'a [i64]>,
+}
+
+fn extract_gather_attrs(op: &Operation) -> Result<RawGatherAttrs<'_>, String> {
+    let get_int_list = |key: &str| -> Result<&[i64], String> {
+        match op.attributes.get(key) {
+            None => Ok(&[]),
+            Some(attr) => attr
+                .as_int_slice()
+                .ok_or_else(|| format!("attribute `{key}` must be an integer array")),
+        }
+    };
+    let slice_sizes = match op.attributes.get("slice_sizes") {
+        None => None,
+        Some(attr) => Some(
+            attr.as_int_slice()
+                .ok_or_else(|| "attribute `slice_sizes` must be an integer array".to_string())?,
+        ),
+    };
+    let index_vector_dim = match op.attributes.get("index_vector_dim") {
+        None => None,
+        Some(Attribute::Int(v)) => Some(*v),
+        Some(_) => {
+            return Err("attribute `index_vector_dim` must be an integer".to_string());
+        }
+    };
+    let has_explicit_dim_attrs = op.attributes.contains_key("offset_dims")
+        || op.attributes.contains_key("collapsed_slice_dims")
+        || op.attributes.contains_key("operand_batching_dims")
+        || op.attributes.contains_key("start_indices_batching_dims")
+        || op.attributes.contains_key("start_index_map")
+        || op.attributes.contains_key("index_vector_dim");
+
+    Ok(RawGatherAttrs {
+        has_explicit_dim_attrs,
+        offset_dims: get_int_list("offset_dims")?,
+        collapsed_slice_dims: get_int_list("collapsed_slice_dims")?,
+        operand_batching_dims: get_int_list("operand_batching_dims")?,
+        start_indices_batching_dims: get_int_list("start_indices_batching_dims")?,
+        start_index_map: get_int_list("start_index_map")?,
+        index_vector_dim,
+        slice_sizes,
+    })
+}
+
+/// Validates a `stablehlo.gather` operation's operands, dimension numbers, `slice_sizes`, and
+/// output shape compatibility (supporting both explicit attributes and legacy 2D axis-0 gathers).
+pub fn validate_gather_op(module: &Module, op: &Operation) -> Result<(), String> {
+    if op.operands.len() != 2 {
+        return Err("requires 2 operands".to_string());
+    }
+    let Some(&res_id) = op.results.first() else {
+        return Err("requires 1 result".to_string());
+    };
+    let Some(op_ty) = module.values[op.operands[0]].ty.as_tensor() else {
+        return Ok(());
+    };
+    let Some(si_ty) = module.values[op.operands[1]].ty.as_tensor() else {
+        return Ok(());
+    };
+    let Some(res_ty) = module.values[res_id].ty.as_tensor() else {
+        return Ok(());
+    };
+    if op_ty.dtype != res_ty.dtype {
+        return Err(format!(
+            "operand dtype {} != result dtype {}",
+            op_ty.dtype, res_ty.dtype
+        ));
+    }
+
+    let attrs = extract_gather_attrs(op)?;
+    validate_gather_dims_and_shapes(
+        &op_ty.shape,
+        &si_ty.shape,
+        &res_ty.shape,
+        attrs.has_explicit_dim_attrs,
+        attrs.offset_dims,
+        attrs.collapsed_slice_dims,
+        attrs.operand_batching_dims,
+        attrs.start_indices_batching_dims,
+        attrs.start_index_map,
+        attrs.index_vector_dim,
+        attrs.slice_sizes,
+    )
+}
+
+impl ResolvedGatherSpec {
+    /// Resolves and validates a `stablehlo.gather` operation from a [`Module`] and [`Operation`].
+    pub fn from_module_op(module: &Module, op: &Operation) -> Result<Self, String> {
+        if op.operands.len() != 2 {
+            return Err("stablehlo.gather requires 2 operands".to_string());
+        }
+        let Some(&res_id) = op.results.first() else {
+            return Err("stablehlo.gather requires 1 result".to_string());
+        };
+        let static_shape = |val: ValueId, role: &str| -> Result<Vec<usize>, String> {
+            let ty = module.values[val]
+                .ty
+                .as_tensor()
+                .ok_or_else(|| format!("stablehlo.gather {role} is not a tensor"))?;
+            let mut out = Vec::with_capacity(ty.shape.len());
+            for (ax, dim) in ty.shape.iter().enumerate() {
+                match *dim {
+                    Dim::Static(n) if n >= 0 => out.push(n as usize),
+                    _ => {
+                        return Err(format!(
+                            "stablehlo.gather {role} dim[{ax}] must be static and >= 0"
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        };
+        let op_shape = static_shape(op.operands[0], "operand")?;
+        let si_shape = static_shape(op.operands[1], "start_indices")?;
+        let res_shape = static_shape(res_id, "result")?;
+        let attrs = extract_gather_attrs(op).map_err(|e| format!("stablehlo.gather {e}"))?;
+
+        Self::from_shapes_and_attrs(
+            &op_shape,
+            &si_shape,
+            &res_shape,
+            attrs.has_explicit_dim_attrs,
+            attrs.offset_dims,
+            attrs.collapsed_slice_dims,
+            attrs.operand_batching_dims,
+            attrs.start_indices_batching_dims,
+            attrs.start_index_map,
+            attrs.index_vector_dim,
+            attrs.slice_sizes,
+        )
+    }
+
+    /// Resolves and validates a `stablehlo.gather` specification from static shapes and parsed
+    /// attributes (deriving legacy 2D axis-0 defaults when dimension attributes are omitted).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_shapes_and_attrs(
+        operand_shape: &[usize],
+        start_indices_shape: &[usize],
+        result_shape: &[usize],
+        has_explicit_dim_attrs: bool,
+        raw_offset_dims: &[i64],
+        raw_collapsed_slice_dims: &[i64],
+        raw_operand_batching_dims: &[i64],
+        raw_start_indices_batching_dims: &[i64],
+        raw_start_index_map: &[i64],
+        raw_index_vector_dim: Option<i64>,
+        raw_slice_sizes: Option<&[i64]>,
+    ) -> Result<Self, String> {
+        let to_dims = |s: &[usize]| s.iter().map(|&d| Dim::Static(d as i64)).collect::<Vec<_>>();
+        let op_dims = to_dims(operand_shape);
+        let si_dims = to_dims(start_indices_shape);
+        let res_dims = to_dims(result_shape);
+
+        validate_gather_dims_and_shapes(
+            &op_dims,
+            &si_dims,
+            &res_dims,
+            has_explicit_dim_attrs,
+            raw_offset_dims,
+            raw_collapsed_slice_dims,
+            raw_operand_batching_dims,
+            raw_start_indices_batching_dims,
+            raw_start_index_map,
+            raw_index_vector_dim,
+            raw_slice_sizes,
+        )?;
+
+        let op_len: usize = operand_shape.iter().product();
+        let res_len: usize = result_shape.iter().product();
+        if op_len == 0 && res_len > 0 {
+            return Err("operand cannot be empty for non-empty result".to_string());
+        }
+
+        let op_rank = operand_shape.len();
+        let si_rank = start_indices_shape.len();
+        let res_rank = result_shape.len();
+
+        let (
+            offset_dims,
+            collapsed_slice_dims,
+            operand_batching_dims,
+            start_indices_batching_dims,
+            start_index_map,
+            index_vector_dim,
+        ) = if !has_explicit_dim_attrs {
+            let default_offsets: Vec<usize> = (si_rank..si_rank + op_rank - 1).collect();
+            (
+                default_offsets,
+                vec![0usize],
+                vec![],
+                vec![],
+                vec![0usize],
+                si_rank,
+            )
+        } else {
+            (
+                raw_offset_dims.iter().map(|&d| d as usize).collect(),
+                raw_collapsed_slice_dims
+                    .iter()
+                    .map(|&d| d as usize)
+                    .collect(),
+                raw_operand_batching_dims
+                    .iter()
+                    .map(|&d| d as usize)
+                    .collect(),
+                raw_start_indices_batching_dims
+                    .iter()
+                    .map(|&d| d as usize)
+                    .collect(),
+                raw_start_index_map.iter().map(|&d| d as usize).collect(),
+                raw_index_vector_dim.unwrap_or(si_rank as i64) as usize,
+            )
+        };
+
+        let non_collapsed_operand_dims: Vec<usize> = (0..op_rank)
+            .filter(|d| !collapsed_slice_dims.contains(d) && !operand_batching_dims.contains(d))
+            .collect();
+        let si_batch_dims: Vec<usize> = (0..si_rank).filter(|&d| d != index_vector_dim).collect();
+        let result_batch_dims: Vec<usize> =
+            (0..res_rank).filter(|d| !offset_dims.contains(d)).collect();
+
+        let slice_sizes: Vec<usize> = if let Some(ss) = raw_slice_sizes {
+            ss.iter().map(|&v| v as usize).collect()
+        } else {
+            let mut ss = vec![1usize; op_rank];
+            for (&od, &rd) in non_collapsed_operand_dims.iter().zip(offset_dims.iter()) {
+                ss[od] = result_shape[rd];
+            }
+            ss
+        };
+
+        let operand_strides = gather_row_major_strides(operand_shape);
+        let start_indices_strides = gather_row_major_strides(start_indices_shape);
+        let result_strides = gather_row_major_strides(result_shape);
+
+        let mut operand_dim_plans = Vec::with_capacity(op_rank);
+        for d in 0..op_rank {
+            let batch_result_dim = operand_batching_dims
+                .iter()
+                .position(|&ob| ob == d)
+                .and_then(|b| {
+                    let sb = start_indices_batching_dims[b];
+                    si_batch_dims
+                        .iter()
+                        .position(|&s| s == sb)
+                        .map(|pos| result_batch_dims[pos])
+                });
+            let start_index_pos = start_index_map.iter().position(|&sm| sm == d).map(|j| {
+                let max_start = operand_shape[d].saturating_sub(slice_sizes[d].max(1));
+                (j, max_start)
+            });
+            let offset_result_dim = non_collapsed_operand_dims
+                .iter()
+                .position(|&nc| nc == d)
+                .map(|k| offset_dims[k]);
+            operand_dim_plans.push(GatherOperandDimPlan {
+                batch_result_dim,
+                start_index_pos,
+                offset_result_dim,
+            });
+        }
+
+        Ok(Self {
+            operand_shape: operand_shape.to_vec(),
+            start_indices_shape: start_indices_shape.to_vec(),
+            result_shape: result_shape.to_vec(),
+            offset_dims,
+            collapsed_slice_dims,
+            operand_batching_dims,
+            start_indices_batching_dims,
+            start_index_map,
+            index_vector_dim,
+            slice_sizes,
+            result_batch_dims,
+            si_batch_dims,
+            non_collapsed_operand_dims,
+            operand_strides,
+            start_indices_strides,
+            result_strides,
+            operand_dim_plans,
+        })
+    }
+
+    /// Returns `Some((num_rows, row_width, num_idx))` when this gather is equivalent to a
+    /// contiguous 1D axis-0 row lookup (allowing backends to use the row-copy fast path).
+    pub fn is_contiguous_axis0_row_lookup(&self) -> Option<(usize, usize, usize)> {
+        if self.operand_shape.is_empty()
+            || !self.operand_batching_dims.is_empty()
+            || !self.start_indices_batching_dims.is_empty()
+            || self.collapsed_slice_dims != [0]
+            || self.start_index_map != [0]
+        {
+            return None;
+        }
+        let si_rank = self.start_indices_shape.len();
+        let ivd_is_trailing_unit = self.index_vector_dim == si_rank
+            || (self.index_vector_dim + 1 == si_rank
+                && self.start_indices_shape[self.index_vector_dim] == 1);
+        if !ivd_is_trailing_unit {
+            return None;
+        }
+        if self.slice_sizes.first().copied() != Some(1) {
+            return None;
+        }
+        for d in 1..self.operand_shape.len() {
+            if self.slice_sizes[d] != self.operand_shape[d] {
+                return None;
+            }
+        }
+        let batch_count = self.si_batch_dims.len();
+        let expected_offsets: Vec<usize> = (batch_count..self.result_shape.len()).collect();
+        if self.offset_dims != expected_offsets {
+            return None;
+        }
+        let num_rows = self.operand_shape[0];
+        let row_width: usize = self.operand_shape[1..].iter().product();
+        let num_idx: usize = self.start_indices_shape.iter().product();
+        let res_len: usize = self.result_shape.iter().product();
+        if num_rows == 0 || row_width == 0 || res_len != num_idx.saturating_mul(row_width) {
+            return None;
+        }
+        Some((num_rows, row_width, num_idx))
+    }
+
+    /// Maps a flat result index `out_flat` to a flat `operand` index using StableHLO gather
+    /// semantics, reading `start_indices` entries via `read_start_index`.
+    pub fn map_output_index(
+        &self,
+        out_flat: usize,
+        read_start_index: impl Fn(usize) -> isize,
+    ) -> usize {
+        let mut out_coord = vec![0usize; self.result_shape.len()];
+        let mut rem = out_flat;
+        for r in 0..self.result_shape.len() {
+            let stride = self.result_strides[r];
+            if let Some(q) = rem.checked_div(stride) {
+                out_coord[r] = q;
+                rem %= stride;
+            } else {
+                out_coord[r] = 0;
+            }
+        }
+
+        let mut si_base_flat = 0usize;
+        for (&rd, &sd) in self.result_batch_dims.iter().zip(self.si_batch_dims.iter()) {
+            si_base_flat += out_coord[rd] * self.start_indices_strides[sd];
+        }
+        let ivd_stride = if self.index_vector_dim == self.start_indices_shape.len() {
+            0
+        } else {
+            self.start_indices_strides[self.index_vector_dim]
+        };
+
+        let mut op_flat = 0usize;
+        for (d, plan) in self.operand_dim_plans.iter().enumerate() {
+            let mut coord = 0usize;
+            if let Some(rd) = plan.batch_result_dim {
+                coord += out_coord[rd];
+            }
+            if let Some((j, max_start)) = plan.start_index_pos {
+                let si_flat = si_base_flat + j * ivd_stride;
+                let raw = read_start_index(si_flat);
+                coord += raw.clamp(0, max_start as isize) as usize;
+            }
+            if let Some(rd) = plan.offset_result_dim {
+                coord += out_coord[rd];
+            }
+            op_flat += coord * self.operand_strides[d];
+        }
+        op_flat
+    }
+}
+
 /// Helper to query function metadata from a `func.func` operation.
 pub struct FuncView<'a> {
     pub op_id: OpId,
@@ -1483,5 +2201,299 @@ mod tests {
         assert!(formatted.contains("loc(\"model.py\":99:4)"));
         assert!(formatted.contains("%r2"));
         assert!(formatted.contains("loc(\"model.py\":104:4)"));
+    }
+
+    #[test]
+    fn test_gather_op_parses_all_dimension_and_batching_attributes() {
+        let mlir = r#"
+module @gather_full {
+  func.func @main(%d: tensor<2x3x4xf32>, %i: tensor<2x5x1xi64>) -> tensor<2x5x4xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [2],
+      collapsed_slice_dims = [1],
+      operand_batching_dims = [0],
+      start_indices_batching_dims = [0],
+      start_index_map = [1],
+      index_vector_dim = 2,
+      slice_sizes = [1, 1, 4]
+      : (tensor<2x3x4xf32>, tensor<2x5x1xi64>) -> tensor<2x5x4xf32>
+    func.return %y : tensor<2x5x4xf32>
+  }
+}
+"#;
+        let module = parse_mlir(mlir).expect("parse full gather");
+        assert!(module.verify_strict().is_ok());
+        let gather_op = module
+            .ops
+            .values()
+            .find(|op| op.is_op("stablehlo", "gather"))
+            .expect("find gather op");
+        let parsed = StableHloOp::from_op(gather_op).expect("classify gather");
+        match parsed {
+            StableHloOp::Gather {
+                offset_dims,
+                collapsed_slice_dims,
+                operand_batching_dims,
+                start_indices_batching_dims,
+                start_index_map,
+                index_vector_dim,
+                slice_sizes,
+                ..
+            } => {
+                assert_eq!(offset_dims, vec![2]);
+                assert_eq!(collapsed_slice_dims, vec![1]);
+                assert_eq!(operand_batching_dims, vec![0]);
+                assert_eq!(start_indices_batching_dims, vec![0]);
+                assert_eq!(start_index_map, vec![1]);
+                assert_eq!(index_vector_dim, Some(2));
+                assert_eq!(slice_sizes, vec![1, 1, 4]);
+            }
+            other => panic!("expected StableHloOp::Gather, got {other:?}"),
+        }
+
+        let spec = ResolvedGatherSpec::from_module_op(&module, gather_op).expect("resolve spec");
+        assert!(spec.is_contiguous_axis0_row_lookup().is_none());
+    }
+
+    #[test]
+    fn test_gather_legacy_defaults_and_fast_path() {
+        let mlir = r#"
+module @gather_legacy {
+  func.func @main(%d: tensor<5x4xf32>, %i: tensor<2x3xi64>) -> tensor<2x3x4xf32> {
+    %y = "stablehlo.gather"(%d, %i) {slice_sizes = [1, 4]}
+      : (tensor<5x4xf32>, tensor<2x3xi64>) -> tensor<2x3x4xf32>
+    func.return %y : tensor<2x3x4xf32>
+  }
+}
+"#;
+        let module = parse_mlir(mlir).expect("parse legacy gather");
+        assert!(module.verify_strict().is_ok());
+        let gather_op = module
+            .ops
+            .values()
+            .find(|op| op.is_op("stablehlo", "gather"))
+            .expect("find gather op");
+        let spec = ResolvedGatherSpec::from_module_op(&module, gather_op).expect("resolve legacy");
+        assert_eq!(spec.offset_dims, vec![2]);
+        assert_eq!(spec.collapsed_slice_dims, vec![0]);
+        assert_eq!(spec.start_index_map, vec![0]);
+        assert_eq!(spec.index_vector_dim, 2);
+        assert_eq!(spec.is_contiguous_axis0_row_lookup(), Some((5, 4, 6)));
+    }
+
+    #[test]
+    fn test_gather_verifier_rejects_invalid_attribute_combinations() {
+        let bad_cases: &[(&str, &str)] = &[
+            (
+                "offset_dims out of range",
+                r#"
+module @bad1 {
+  func.func @main(%d: tensor<3x4xf32>, %i: tensor<2xi64>) -> tensor<2x4xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [5], collapsed_slice_dims = [0],
+      start_index_map = [0], index_vector_dim = 1, slice_sizes = [1, 4]
+      : (tensor<3x4xf32>, tensor<2xi64>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "duplicate collapsed_slice_dims",
+                r#"
+module @bad2 {
+  func.func @main(%d: tensor<3x4xf32>, %i: tensor<2x2xi64>) -> tensor<2xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [], collapsed_slice_dims = [0, 0],
+      start_index_map = [0, 1], index_vector_dim = 1, slice_sizes = [1, 1]
+      : (tensor<3x4xf32>, tensor<2x2xi64>) -> tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}"#,
+            ),
+            (
+                "overlapping operand_batching_dims and collapsed_slice_dims",
+                r#"
+module @bad3 {
+  func.func @main(%d: tensor<2x3x4xf32>, %i: tensor<2x5x1xi64>) -> tensor<2x5x4xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [2], collapsed_slice_dims = [0],
+      operand_batching_dims = [0], start_indices_batching_dims = [0],
+      start_index_map = [1], index_vector_dim = 2, slice_sizes = [1, 1, 4]
+      : (tensor<2x3x4xf32>, tensor<2x5x1xi64>) -> tensor<2x5x4xf32>
+    func.return %y : tensor<2x5x4xf32>
+  }
+}"#,
+            ),
+            (
+                "start_index_map len mismatch",
+                r#"
+module @bad4 {
+  func.func @main(%d: tensor<2x3x4xf32>, %i: tensor<5x2xi64>) -> tensor<5x4xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [1], collapsed_slice_dims = [0, 1],
+      start_index_map = [0], index_vector_dim = 1, slice_sizes = [1, 1, 4]
+      : (tensor<2x3x4xf32>, tensor<5x2xi64>) -> tensor<5x4xf32>
+    func.return %y : tensor<5x4xf32>
+  }
+}"#,
+            ),
+            (
+                "output shape mismatch",
+                r#"
+module @bad5 {
+  func.func @main(%d: tensor<3x4xf32>, %i: tensor<2xi64>) -> tensor<2x3xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [1], collapsed_slice_dims = [0],
+      start_index_map = [0], index_vector_dim = 1, slice_sizes = [1, 4]
+      : (tensor<3x4xf32>, tensor<2xi64>) -> tensor<2x3xf32>
+    func.return %y : tensor<2x3xf32>
+  }
+}"#,
+            ),
+            (
+                "batching dim size mismatch",
+                r#"
+module @bad6 {
+  func.func @main(%d: tensor<2x3x4xf32>, %i: tensor<3x5x1xi64>) -> tensor<3x5x4xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [2], collapsed_slice_dims = [1],
+      operand_batching_dims = [0], start_indices_batching_dims = [0],
+      start_index_map = [1], index_vector_dim = 2, slice_sizes = [1, 1, 4]
+      : (tensor<2x3x4xf32>, tensor<3x5x1xi64>) -> tensor<3x5x4xf32>
+    func.return %y : tensor<3x5x4xf32>
+  }
+}"#,
+            ),
+            (
+                "zero slice_size on collapsed dim for non-empty result",
+                r#"
+module @bad7 {
+  func.func @main(%d: tensor<3x4xf32>, %i: tensor<2xi64>) -> tensor<2x4xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [1], collapsed_slice_dims = [0],
+      start_index_map = [0], index_vector_dim = 1, slice_sizes = [0, 4]
+      : (tensor<3x4xf32>, tensor<2xi64>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "empty operand with explicit zero slice_size for non-empty result",
+                r#"
+module @bad8 {
+  func.func @main(%d: tensor<0x4xf32>, %i: tensor<2xi64>) -> tensor<2x4xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [1], collapsed_slice_dims = [0],
+      start_index_map = [0], index_vector_dim = 1, slice_sizes = [0, 4]
+      : (tensor<0x4xf32>, tensor<2xi64>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "empty operand with omitted slice_sizes for non-empty result",
+                r#"
+module @bad9 {
+  func.func @main(%d: tensor<0x4xf32>, %i: tensor<2xi64>) -> tensor<2x4xf32> {
+    %y = "stablehlo.gather"(%d, %i) {
+      offset_dims = [1], collapsed_slice_dims = [0],
+      start_index_map = [0], index_vector_dim = 1
+    } : (tensor<0x4xf32>, tensor<2xi64>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "operand and result dtype mismatch",
+                r#"
+module @bad10 {
+  func.func @main(%d: tensor<3x4xf32>, %i: tensor<2xi64>) -> tensor<2x4xi32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [1], collapsed_slice_dims = [0],
+      start_index_map = [0], index_vector_dim = 1, slice_sizes = [1, 4]
+      : (tensor<3x4xf32>, tensor<2xi64>) -> tensor<2x4xi32>
+    func.return %y : tensor<2x4xi32>
+  }
+}"#,
+            ),
+            (
+                "malformed offset_dims attribute type",
+                r#"
+module @bad11 {
+  func.func @main(%d: tensor<3x4xf32>, %i: tensor<2xi64>) -> tensor<2x4xf32> {
+    %y = "stablehlo.gather"(%d, %i) {
+      offset_dims = "bad", collapsed_slice_dims = [0],
+      start_index_map = [0], index_vector_dim = 1, slice_sizes = [1, 4]
+    } : (tensor<3x4xf32>, tensor<2xi64>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}"#,
+            ),
+            (
+                "malformed index_vector_dim attribute type",
+                r#"
+module @bad12 {
+  func.func @main(%d: tensor<3x4xf32>, %i: tensor<2xi64>) -> tensor<2x4xf32> {
+    %y = "stablehlo.gather"(%d, %i) {
+      offset_dims = [1], collapsed_slice_dims = [0],
+      start_index_map = [0], index_vector_dim = [1], slice_sizes = [1, 4]
+    } : (tensor<3x4xf32>, tensor<2xi64>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}"#,
+            ),
+        ];
+
+        for &(label, src) in bad_cases {
+            let module = parse_mlir(src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
+            let err = module
+                .verify_strict()
+                .expect_err(&format!("{label} must fail verify_strict"));
+            assert!(
+                err.to_string().contains("stablehlo.gather"),
+                "{label} unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_gather_valid_zero_sized_batched_and_zero_stride_map() {
+        let mlir = r#"
+module @gather_empty_batched {
+  func.func @main(%d: tensor<0x4xf32>, %i: tensor<0x1xi64>) -> tensor<0x4xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [1], collapsed_slice_dims = [],
+      operand_batching_dims = [0], start_indices_batching_dims = [0],
+      start_index_map = [1], index_vector_dim = 1, slice_sizes = [0, 4]
+      : (tensor<0x4xf32>, tensor<0x1xi64>) -> tensor<0x4xf32>
+    func.return %y : tensor<0x4xf32>
+  }
+}"#;
+        let module = parse_mlir(mlir).expect("parse empty batched gather");
+        assert!(module.verify_strict().is_ok());
+        let gather_op = module
+            .ops
+            .values()
+            .find(|op| op.is_op("stablehlo", "gather"))
+            .expect("find gather op");
+        let spec = ResolvedGatherSpec::from_module_op(&module, gather_op).expect("resolve spec");
+        assert_eq!(spec.result_shape, vec![0, 4]);
+        // Also ensure zero-stride leading dim in result_strides never divides by zero.
+        let mid_empty = ResolvedGatherSpec::from_shapes_and_attrs(
+            &[2, 3, 4],
+            &[2, 0, 1],
+            &[2, 0, 4],
+            true,
+            &[2],
+            &[1],
+            &[0],
+            &[0],
+            &[1],
+            Some(2),
+            Some(&[1, 1, 4]),
+        )
+        .expect("resolve mid-empty gather");
+        assert_eq!(mid_empty.result_strides[0], 0);
+        let _ = mid_empty.map_output_index(0, |_| 0);
     }
 }
