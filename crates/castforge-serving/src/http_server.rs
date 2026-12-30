@@ -7,6 +7,7 @@ use crate::protocol::{
     LegacyHealthResponse, ModelMetadataResponse, ResponseOutput, ServerMetadataResponse,
     parse_bool_parameter, validate_and_extract_inputs,
 };
+use crate::security::ApiKeyVerifier;
 use crate::{ServingError, ServingResult};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -18,6 +19,7 @@ use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use zeroize::Zeroize;
 
 /// Default maximum HTTP request body size (`16 MiB`).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -124,6 +126,8 @@ pub struct HttpServerConfig {
     pub read_timeout: Duration,
     /// Per-socket write timeout for HTTP responses.
     pub write_timeout: Duration,
+    /// Optional constant-time API key verifier protecting `/v2/models/*` routes.
+    pub api_key_verifier: Option<Arc<ApiKeyVerifier>>,
 }
 
 impl Default for HttpServerConfig {
@@ -140,6 +144,7 @@ impl Default for HttpServerConfig {
             max_queue_size: workers.saturating_mul(4).max(16),
             read_timeout: DEFAULT_READ_TIMEOUT,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            api_key_verifier: None,
         }
     }
 }
@@ -163,6 +168,13 @@ impl HttpServerConfig {
         }
         if self.max_queue_size == 0 {
             return Err(ServingError::invalid_arg("max_queue_size must be >= 1"));
+        }
+        if let Some(ref verifier) = self.api_key_verifier
+            && !verifier.enabled()
+        {
+            return Err(ServingError::invalid_arg(
+                "api_key_verifier must be enabled with at least one key when provided",
+            ));
         }
         Ok(())
     }
@@ -233,6 +245,7 @@ impl HttpServer {
             let max_header_bytes = self.config.max_header_bytes;
             let read_timeout = self.config.read_timeout;
             let write_timeout = self.config.write_timeout;
+            let api_key_verifier = self.config.api_key_verifier.clone();
 
             let handle = thread::Builder::new()
                 .name(format!("castforge-http-{idx}"))
@@ -251,6 +264,7 @@ impl HttpServer {
                             stream,
                             backend.as_ref(),
                             &ready_flag,
+                            api_key_verifier.as_deref(),
                             max_body_bytes,
                             max_header_bytes,
                             read_timeout,
@@ -310,11 +324,52 @@ impl HttpServer {
     }
 }
 
+enum AuthCredentials {
+    Missing,
+    Token(String),
+    Invalid(&'static str),
+}
+
+impl Drop for AuthCredentials {
+    fn drop(&mut self) {
+        if let Self::Token(tok) = self {
+            tok.zeroize();
+        }
+    }
+}
+
 struct ParsedRequest {
     method: String,
     path: String,
+    auth: AuthCredentials,
     body: Vec<u8>,
     inference_header_content_length: Option<usize>,
+}
+
+struct SecretHeader(Option<Result<String, &'static str>>);
+
+impl SecretHeader {
+    fn set(&mut self, next: Result<String, &'static str>) {
+        if let Some(Ok(mut prev)) = self.0.replace(next) {
+            prev.zeroize();
+        }
+    }
+
+    fn take(&mut self) -> Option<Result<String, &'static str>> {
+        self.0.take()
+    }
+
+    fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl Drop for SecretHeader {
+    fn drop(&mut self) {
+        if let Some(Ok(mut tok)) = self.0.take() {
+            tok.zeroize();
+        }
+    }
 }
 
 struct HttpResponse {
@@ -323,6 +378,7 @@ struct HttpResponse {
     content_type: &'static str,
     allow: Option<&'static str>,
     inference_header_content_length: Option<usize>,
+    www_authenticate: Option<&'static str>,
     body: Vec<u8>,
 }
 
@@ -336,6 +392,7 @@ impl HttpResponse {
             content_type: "application/json",
             allow: None,
             inference_header_content_length: None,
+            www_authenticate: None,
             body,
         }
     }
@@ -361,6 +418,7 @@ impl HttpResponse {
             content_type: "application/octet-stream",
             allow: None,
             inference_header_content_length: Some(header_len),
+            www_authenticate: None,
             body,
         }
     }
@@ -374,10 +432,17 @@ impl HttpResponse {
         resp.allow = Some(allow);
         resp
     }
+
+    fn unauthorized(message: impl Into<String>) -> Self {
+        let mut resp = Self::error(401, "Unauthorized", message);
+        resp.www_authenticate = Some("Bearer");
+        resp
+    }
 }
 
 enum ReadRequestError {
     BadRequest(String),
+    Unauthorized(String),
     HeadersTooLarge(String),
     LengthRequired(String),
     PayloadTooLarge(String),
@@ -385,10 +450,12 @@ enum ReadRequestError {
     Closed,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
     backend: &dyn InferenceBackend,
     ready: &AtomicBool,
+    api_key_verifier: Option<&ApiKeyVerifier>,
     max_body_bytes: usize,
     max_header_bytes: usize,
     read_timeout: Duration,
@@ -399,10 +466,16 @@ fn handle_connection(
     let _ = stream.set_write_timeout(Some(write_timeout));
 
     let deadline = Instant::now() + read_timeout;
-    let response = match read_http_request(&mut stream, max_header_bytes, max_body_bytes, deadline)
-    {
-        Ok(req) => dispatch_request(&req, backend, ready),
+    let response = match read_http_request(
+        &mut stream,
+        api_key_verifier,
+        max_header_bytes,
+        max_body_bytes,
+        deadline,
+    ) {
+        Ok(req) => dispatch_request(&req, backend, ready, api_key_verifier),
         Err(ReadRequestError::Closed) => return,
+        Err(ReadRequestError::Unauthorized(msg)) => HttpResponse::unauthorized(msg),
         Err(ReadRequestError::Timeout) => {
             HttpResponse::error(408, "Request Timeout", "request timed out while reading")
         }
@@ -498,10 +571,28 @@ fn validate_model_and_version(
     Ok(())
 }
 
+fn check_auth(
+    req: &ParsedRequest,
+    api_key_verifier: Option<&ApiKeyVerifier>,
+) -> Result<(), HttpResponse> {
+    let Some(verifier) = api_key_verifier.filter(|v| v.enabled()) else {
+        return Ok(());
+    };
+    match &req.auth {
+        AuthCredentials::Token(token) if verifier.verify_token(Some(token.as_str())) => Ok(()),
+        AuthCredentials::Missing => Err(HttpResponse::unauthorized(
+            "missing API key: supply Authorization: Bearer <token> or X-API-Key",
+        )),
+        AuthCredentials::Invalid(reason) => Err(HttpResponse::unauthorized(*reason)),
+        AuthCredentials::Token(_) => Err(HttpResponse::unauthorized("invalid API key")),
+    }
+}
+
 fn dispatch_request(
     req: &ParsedRequest,
     backend: &dyn InferenceBackend,
     ready: &AtomicBool,
+    api_key_verifier: Option<&ApiKeyVerifier>,
 ) -> HttpResponse {
     let path = req.path.as_str();
     let method = req.method.as_str();
@@ -568,60 +659,63 @@ fn dispatch_request(
         };
     }
 
-    if let Some(rest) = path.strip_prefix("/v2/models/")
-        && let Some(route) = parse_model_route(rest)
-    {
-        return match route {
-            ModelRoute::Infer { model, version } => {
-                if method != "POST" {
-                    return HttpResponse::method_not_allowed(
-                        "POST",
-                        "expected POST for /v2/models/<model_name>/infer",
-                    );
-                }
-                if let Err(resp) = validate_model_and_version(metadata, model, version) {
-                    return resp;
-                }
-                handle_infer(
-                    &req.body,
-                    req.inference_header_content_length,
-                    backend,
-                    version,
-                )
-            }
-            ModelRoute::Ready { model, version } => {
-                if method != "GET" {
-                    return HttpResponse::method_not_allowed(
-                        "GET",
-                        "expected GET for /v2/models/<model_name>/ready",
-                    );
-                }
-                if let Err(resp) = validate_model_and_version(metadata, model, version) {
-                    return resp;
-                }
-                if ready.load(Ordering::Acquire) {
-                    HttpResponse::json(200, "OK", &HealthReadyResponse { ready: true })
-                } else {
-                    HttpResponse::json(
-                        503,
-                        "Service Unavailable",
-                        &HealthReadyResponse { ready: false },
+    if let Some(rest) = path.strip_prefix("/v2/models/") {
+        if let Err(resp) = check_auth(req, api_key_verifier) {
+            return resp;
+        }
+        if let Some(route) = parse_model_route(rest) {
+            return match route {
+                ModelRoute::Infer { model, version } => {
+                    if method != "POST" {
+                        return HttpResponse::method_not_allowed(
+                            "POST",
+                            "expected POST for /v2/models/<model_name>/infer",
+                        );
+                    }
+                    if let Err(resp) = validate_model_and_version(metadata, model, version) {
+                        return resp;
+                    }
+                    handle_infer(
+                        &req.body,
+                        req.inference_header_content_length,
+                        backend,
+                        version,
                     )
                 }
-            }
-            ModelRoute::Metadata { model, version } => {
-                if method != "GET" {
-                    return HttpResponse::method_not_allowed(
-                        "GET",
-                        "expected GET for /v2/models/<model_name>",
-                    );
+                ModelRoute::Ready { model, version } => {
+                    if method != "GET" {
+                        return HttpResponse::method_not_allowed(
+                            "GET",
+                            "expected GET for /v2/models/<model_name>/ready",
+                        );
+                    }
+                    if let Err(resp) = validate_model_and_version(metadata, model, version) {
+                        return resp;
+                    }
+                    if ready.load(Ordering::Acquire) {
+                        HttpResponse::json(200, "OK", &HealthReadyResponse { ready: true })
+                    } else {
+                        HttpResponse::json(
+                            503,
+                            "Service Unavailable",
+                            &HealthReadyResponse { ready: false },
+                        )
+                    }
                 }
-                if let Err(resp) = validate_model_and_version(metadata, model, version) {
-                    return resp;
+                ModelRoute::Metadata { model, version } => {
+                    if method != "GET" {
+                        return HttpResponse::method_not_allowed(
+                            "GET",
+                            "expected GET for /v2/models/<model_name>",
+                        );
+                    }
+                    if let Err(resp) = validate_model_and_version(metadata, model, version) {
+                        return resp;
+                    }
+                    HttpResponse::json(200, "OK", metadata)
                 }
-                HttpResponse::json(200, "OK", metadata)
-            }
-        };
+            };
+        }
     }
 
     HttpResponse::error(404, "Not Found", format!("route `{path}` not found"))
@@ -839,6 +933,7 @@ fn handle_infer(
 
 fn read_http_request(
     stream: &mut TcpStream,
+    api_key_verifier: Option<&ApiKeyVerifier>,
     max_header_bytes: usize,
     max_body_bytes: usize,
     deadline: Instant,
@@ -931,6 +1026,8 @@ fn read_http_request(
     let mut inference_header_content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut expect_continue = false;
+    let mut auth_header = SecretHeader(None);
+    let mut api_key_header = SecretHeader(None);
 
     for line in lines {
         if line.is_empty() {
@@ -988,6 +1085,58 @@ fn read_http_request(
             }
         } else if name.eq_ignore_ascii_case("expect") && val.eq_ignore_ascii_case("100-continue") {
             expect_continue = true;
+        } else if name.eq_ignore_ascii_case("authorization") {
+            if auth_header.is_some() {
+                auth_header.set(Err("duplicate Authorization header"));
+            } else {
+                auth_header.set(parse_bearer_token(val));
+            }
+        } else if name.eq_ignore_ascii_case("x-api-key") {
+            if api_key_header.is_some() {
+                api_key_header.set(Err("duplicate X-API-Key header"));
+            } else if val.is_empty() {
+                api_key_header.set(Err("empty X-API-Key header"));
+            } else {
+                api_key_header.set(Ok(val.to_string()));
+            }
+        }
+    }
+
+    let auth = match (auth_header.take(), api_key_header.take()) {
+        (None, None) => AuthCredentials::Missing,
+        (Some(Ok(tok)), None) | (None, Some(Ok(tok))) => AuthCredentials::Token(tok),
+        (Some(Err(reason)), opt) | (opt, Some(Err(reason))) => {
+            if let Some(Ok(mut tok)) = opt {
+                tok.zeroize();
+            }
+            AuthCredentials::Invalid(reason)
+        }
+        (Some(Ok(mut t1)), Some(Ok(mut t2))) => {
+            t1.zeroize();
+            t2.zeroize();
+            AuthCredentials::Invalid("conflicting Authorization and X-API-Key headers")
+        }
+    };
+
+    if path.starts_with("/v2/models/")
+        && let Some(verifier) = api_key_verifier
+    {
+        match &auth {
+            AuthCredentials::Token(token) if verifier.verify_token(Some(token.as_str())) => {}
+            AuthCredentials::Missing => {
+                return Err(ReadRequestError::Unauthorized(
+                    "missing API key: supply Authorization: Bearer <token> or X-API-Key"
+                        .to_string(),
+                ));
+            }
+            AuthCredentials::Invalid(reason) => {
+                return Err(ReadRequestError::Unauthorized((*reason).to_string()));
+            }
+            AuthCredentials::Token(_) => {
+                return Err(ReadRequestError::Unauthorized(
+                    "invalid API key".to_string(),
+                ));
+            }
         }
     }
 
@@ -1054,9 +1203,27 @@ fn read_http_request(
     Ok(ParsedRequest {
         method,
         path,
+        auth,
         body,
         inference_header_content_length,
     })
+}
+
+fn parse_bearer_token(val: &str) -> Result<String, &'static str> {
+    let mut parts = val.split_whitespace();
+    let Some(scheme) = parts.next() else {
+        return Err("missing Authorization scheme");
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err("unsupported Authorization scheme");
+    }
+    let Some(token) = parts.next() else {
+        return Err("missing Bearer token");
+    };
+    if parts.next().is_some() || token.is_empty() {
+        return Err("malformed Bearer Authorization header");
+    }
+    Ok(token.to_string())
 }
 
 fn read_fixed_body(
@@ -1243,9 +1410,13 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Resul
         .inference_header_content_length
         .map(|len| format!("Inference-Header-Content-Length: {len}\r\n"))
         .unwrap_or_default();
+    let www_auth_header = resp
+        .www_authenticate
+        .map(|challenge| format!("WWW-Authenticate: {challenge}\r\n"))
+        .unwrap_or_default();
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{infer_header}Content-Length: {}\r\n\
-         {allow_header}Connection: close\r\n\r\n",
+         {allow_header}{www_auth_header}Connection: close\r\n\r\n",
         resp.status,
         resp.reason,
         resp.content_type,
@@ -1503,6 +1674,7 @@ mod tests {
             max_queue_size: 4,
             read_timeout: Duration::from_secs(2),
             write_timeout: Duration::from_secs(2),
+            api_key_verifier: None,
         };
         let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
         let addr = server.local_addr();
@@ -2277,6 +2449,155 @@ mod tests {
         );
         let (st, _) = send_raw_http(addr, req.as_bytes());
         assert_eq!(st, 400);
+
+        shutdown.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("join server thread")
+            .expect("clean server exit");
+    }
+
+    #[test]
+    fn test_http_server_api_key_authentication() {
+        // Fail-closed: disabled verifier must be rejected by HttpServerConfig::validate().
+        let disabled = Arc::new(ApiKeyVerifier::new(Vec::<String>::new()).expect("empty verifier"));
+        assert!(!disabled.enabled());
+        let bad_cfg = HttpServerConfig {
+            api_key_verifier: Some(disabled),
+            ..HttpServerConfig::default()
+        };
+        assert!(bad_cfg.validate().is_err());
+
+        let verifier =
+            Arc::new(ApiKeyVerifier::new(["sk-primary-key", "sk-rotated-key"]).expect("verifier"));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            api_key_verifier: Some(verifier),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // Unauthenticated Expect: 100-continue on /v2/models/* must return 401 without 100.
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(
+            b"POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Expect: 100-continue\r\nContent-Length: 100\r\n\r\n",
+        )
+        .expect("write");
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).expect("read");
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            !resp_str.contains("100 Continue"),
+            "must not send 100 Continue before verifying API key"
+        );
+        assert!(resp_str.starts_with("HTTP/1.1 401 "), "got: {resp_str}");
+
+        // Health probes and /v2 remain reachable without authentication
+        for probe in ["/health", "/v2", "/v2/health/live", "/v2/health/ready"] {
+            let req = format!("GET {probe} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let (st, _) = send_raw_http(addr, req.as_bytes());
+            assert_eq!(
+                st, 200,
+                "probe {probe} should remain reachable without auth"
+            );
+        }
+
+        let infer_payload = serde_json::to_string(&json!({
+            "inputs": [
+                {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {"name": "b", "shape": [4], "datatype": "FP32", "data": [5.0, 6.0, 7.0, 8.0]}
+            ]
+        }))
+        .expect("serialize infer payload");
+
+        // Missing token on protected model routes -> 401 with WWW-Authenticate: Bearer
+        for path in [
+            "/v2/models/add_vec",
+            "/v2/models/add_vec/ready",
+            "/v2/models/add_vec/versions/1",
+            "/v2/models/add_vec/versions/1/ready",
+            "/v2/models/nonexistent",
+        ] {
+            let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let (st, head, body) = send_raw_http_with_headers(addr, req.as_bytes());
+            assert_eq!(st, 401, "expected 401 for unauthenticated GET {path}");
+            assert_eq!(header_value(&head, "WWW-Authenticate"), Some("Bearer"));
+            assert!(body["error"].as_str().is_some());
+        }
+
+        let unauth_infer = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{infer_payload}",
+            infer_payload.len()
+        );
+        let (st, head, _) = send_raw_http_with_headers(addr, unauth_infer.as_bytes());
+        assert_eq!(st, 401);
+        assert_eq!(header_value(&head, "WWW-Authenticate"), Some("Bearer"));
+
+        // Invalid token -> 401 without echoing token in body
+        let bad_secret = "sk-wrong-secret-token";
+        let bad_req = format!(
+            "GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\
+             Authorization: Bearer {bad_secret}\r\n\r\n"
+        );
+        let (st, head, body) = send_raw_http_with_headers(addr, bad_req.as_bytes());
+        assert_eq!(st, 401);
+        assert_eq!(header_value(&head, "WWW-Authenticate"), Some("Bearer"));
+        assert!(
+            !body.to_string().contains(bad_secret),
+            "401 body must never echo raw token"
+        );
+
+        // Duplicate, conflicting, and malformed auth headers -> 401
+        let bad_header_cases = [
+            "Authorization: Bearer sk-primary-key\r\nAuthorization: Bearer sk-primary-key\r\n",
+            "X-API-Key: sk-primary-key\r\nX-API-Key: sk-primary-key\r\n",
+            "Authorization: Bearer sk-primary-key\r\nX-API-Key: sk-primary-key\r\n",
+            "Authorization: Basic dXNlcjpwYXNz\r\n",
+            "Authorization: Bearer\r\n",
+            "X-API-Key:   \r\n",
+        ];
+        for headers in bad_header_cases {
+            let req =
+                format!("GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n");
+            let (st, head, _) = send_raw_http_with_headers(addr, req.as_bytes());
+            assert_eq!(
+                st, 401,
+                "expected 401 for malformed/conflicting headers: {headers}"
+            );
+            assert_eq!(header_value(&head, "WWW-Authenticate"), Some("Bearer"));
+        }
+
+        // Valid Authorization: Bearer (including case-insensitive scheme and rotated key) -> 200
+        for hdr in [
+            "Authorization: Bearer sk-primary-key",
+            "Authorization: bearer sk-rotated-key",
+            "X-API-Key: sk-primary-key",
+            "x-api-key: sk-rotated-key",
+        ] {
+            let meta_req =
+                format!("GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n{hdr}\r\n\r\n");
+            let (st, body) = send_raw_http(addr, meta_req.as_bytes());
+            assert_eq!(st, 200, "expected 200 for metadata with `{hdr}`");
+            assert_eq!(body["name"], "add_vec");
+
+            let infer_req = format!(
+                "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n{hdr}\r\n\
+                 Content-Length: {}\r\n\r\n{infer_payload}",
+                infer_payload.len()
+            );
+            let (st, body) = send_raw_http(addr, infer_req.as_bytes());
+            assert_eq!(st, 200, "expected 200 for infer with `{hdr}`");
+            assert_eq!(body["outputs"][0]["data"], json!([6.0, 8.0, 10.0, 12.0]));
+        }
 
         shutdown.store(true, Ordering::Release);
         handle

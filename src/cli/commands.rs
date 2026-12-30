@@ -2485,6 +2485,8 @@ fn run_cli(cli: Cli) -> Result<()> {
             port,
             workers,
             max_body_bytes,
+            api_keys,
+            api_key_file,
         } => {
             #[cfg(feature = "serving")]
             {
@@ -2495,11 +2497,22 @@ fn run_cli(cli: Cli) -> Result<()> {
                     port,
                     workers,
                     max_body_bytes,
+                    api_keys: &api_keys,
+                    api_key_file: api_key_file.as_deref(),
                 })?;
             }
             #[cfg(not(feature = "serving"))]
             {
-                let _ = (model, metadata, host, port, workers, max_body_bytes);
+                let _ = (
+                    model,
+                    metadata,
+                    host,
+                    port,
+                    workers,
+                    max_body_bytes,
+                    api_keys,
+                    api_key_file,
+                );
                 anyhow::bail!(
                     "HTTP model serving (`castforge serve`) requires the `serving` Cargo feature; \
                      rebuild CastForge with `--features serving` \
