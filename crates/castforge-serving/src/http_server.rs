@@ -2,16 +2,16 @@
 //! thread pool, request body caps, header read timeouts, and graceful shutdown.
 
 use crate::protocol::{
-    CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse, InferenceRequest,
-    InferenceResponse, KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KServeDataType,
-    LegacyHealthResponse, ModelMetadataResponse, ResponseOutput, ServerMetadataResponse,
-    parse_bool_parameter, validate_and_extract_inputs,
+    CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse,
+    KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KServeDataType, LegacyHealthResponse,
+    ModelMetadataResponse, ServerMetadataResponse, StreamingInferenceRequest,
+    StreamingInferenceResponse, StreamingResponseOutput, StreamingTensorData,
+    validate_and_extract_streaming_inputs,
 };
 use crate::security::ApiKeyVerifier;
 use crate::{ServingError, ServingResult};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -558,12 +558,9 @@ impl HttpResponse {
         payload: &T,
         binary_body: &[u8],
     ) -> Self {
-        let Ok(mut body) = serde_json::to_vec(payload) else {
-            return Self::error(
-                500,
-                "Internal Server Error",
-                "failed to serialize JSON response header",
-            );
+        let mut body = match serde_json::to_vec(payload) {
+            Ok(b) => b,
+            Err(e) => return Self::error(500, "Internal Server Error", e.to_string()),
         };
         let header_len = body.len();
         body.extend_from_slice(binary_body);
@@ -1008,7 +1005,7 @@ fn handle_infer(
         None => (body, None),
     };
 
-    let request: InferenceRequest = match serde_json::from_slice(json_body) {
+    let mut request: StreamingInferenceRequest<'_> = match serde_json::from_slice(json_body) {
         Ok(req) => req,
         Err(e) => {
             return HttpResponse::error(400, "Bad Request", format!("invalid JSON payload: {e}"));
@@ -1016,66 +1013,14 @@ fn handle_infer(
     };
 
     let metadata = backend.metadata();
-    let ordered_inputs = match validate_and_extract_inputs(&request, metadata, binary_payload) {
-        Ok(inputs) => inputs,
-        Err(e) => {
-            return HttpResponse::error(400, "Bad Request", e.message());
-        }
-    };
-
-    let default_binary_output = match parse_bool_parameter(
-        request.parameters.as_ref(),
-        "binary_data_output",
-        "inference request",
-    ) {
-        Ok(flag) => flag.unwrap_or(false),
-        Err(e) => return HttpResponse::error(400, "Bad Request", e.message()),
-    };
-
-    let selected_specs: Vec<(usize, bool)> = if let Some(requested) = &request.outputs {
-        let mut seen_outputs = HashSet::with_capacity(requested.len());
-        let mut selected = Vec::with_capacity(requested.len());
-        for req_out in requested {
-            if !seen_outputs.insert(req_out.name.as_str()) {
-                return HttpResponse::error(
-                    400,
-                    "Bad Request",
-                    format!(
-                        "duplicate output tensor `{}` in inference request",
-                        req_out.name
-                    ),
-                );
+    let request_id = request.id.take();
+    let (ordered_inputs, selected_specs) =
+        match validate_and_extract_streaming_inputs(request, metadata, binary_payload) {
+            Ok(extracted) => extracted,
+            Err(e) => {
+                return HttpResponse::error(400, "Bad Request", e.message());
             }
-            let Some(pos) = metadata
-                .outputs
-                .iter()
-                .position(|spec| spec.name == req_out.name)
-            else {
-                return HttpResponse::error(
-                    400,
-                    "Bad Request",
-                    format!(
-                        "requested output `{}` not found on model `{}`",
-                        req_out.name, metadata.name
-                    ),
-                );
-            };
-            let per_out_binary = match parse_bool_parameter(
-                req_out.parameters.as_ref(),
-                "binary_data",
-                &format!("output `{}`", req_out.name),
-            ) {
-                Ok(flag) => flag.unwrap_or(default_binary_output),
-                Err(e) => return HttpResponse::error(400, "Bad Request", e.message()),
-            };
-            selected.push((pos, per_out_binary));
-        }
-        selected
-    } else {
-        (0..metadata.outputs.len())
-            .map(|idx| (idx, default_binary_output))
-            .collect()
-    };
+        };
 
     if metadata.outputs.is_empty() {
         return HttpResponse::error(
@@ -1111,10 +1056,11 @@ fn handle_infer(
     let mut outputs = Vec::with_capacity(selected_specs.len());
     let mut response_binary = Vec::new();
     let mut has_binary_output = false;
+    let mut total_json_elems = 0usize;
 
-    for (out_idx, want_binary) in selected_specs {
-        let out_spec = &metadata.outputs[out_idx];
-        let raw_bytes = &raw_outputs[out_idx];
+    for selected in selected_specs {
+        let out_spec = &metadata.outputs[selected.index];
+        let raw_bytes = &raw_outputs[selected.index];
         let dtype = match KServeDataType::parse(&out_spec.datatype) {
             Ok(d) => d,
             Err(e) => {
@@ -1127,7 +1073,7 @@ fn handle_infer(
                 return HttpResponse::error(500, "Internal Server Error", e.message());
             }
         };
-        if want_binary {
+        if selected.binary {
             let Some(expected_bytes) = expected_elems.checked_mul(dtype.byte_size()) else {
                 return HttpResponse::error(
                     500,
@@ -1152,45 +1098,62 @@ fn handle_infer(
             }
             let mut params = Map::new();
             params.insert("binary_data_size".to_string(), Value::from(raw_bytes.len()));
-            outputs.push(ResponseOutput {
-                name: out_spec.name.clone(),
-                shape: out_spec.shape.clone(),
-                datatype: out_spec.datatype.clone(),
+            outputs.push(StreamingResponseOutput {
+                name: &out_spec.name,
+                shape: &out_spec.shape,
+                datatype: &out_spec.datatype,
                 parameters: Some(params),
                 data: None,
             });
             response_binary.extend_from_slice(raw_bytes);
             has_binary_output = true;
         } else {
-            let data = match dtype.decode_bytes_to_json(raw_bytes, &out_spec.name, expected_elems) {
-                Ok(vals) => vals,
-                Err(e) => {
-                    return HttpResponse::error(500, "Internal Server Error", e.message());
-                }
-            };
-            outputs.push(ResponseOutput {
-                name: out_spec.name.clone(),
-                shape: out_spec.shape.clone(),
-                datatype: out_spec.datatype.clone(),
+            let data =
+                match StreamingTensorData::new(dtype, raw_bytes, &out_spec.name, expected_elems) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return HttpResponse::error(500, "Internal Server Error", e.message());
+                    }
+                };
+            total_json_elems = total_json_elems.saturating_add(expected_elems);
+            outputs.push(StreamingResponseOutput {
+                name: &out_spec.name,
+                shape: &out_spec.shape,
+                datatype: &out_spec.datatype,
                 parameters: None,
                 data: Some(data),
             });
         }
     }
 
-    let response = InferenceResponse {
-        model_name: metadata.name.clone(),
-        model_version: requested_version
-            .map(str::to_owned)
-            .or_else(|| metadata.versions.first().cloned()),
-        id: request.id,
+    let response = StreamingInferenceResponse {
+        model_name: &metadata.name,
+        model_version: requested_version.or_else(|| metadata.versions.first().map(String::as_str)),
+        id: request_id.as_deref(),
         parameters: None,
         outputs,
     };
     if has_binary_output {
         HttpResponse::binary_inference(200, "OK", &response, &response_binary)
     } else {
-        HttpResponse::json(200, "OK", &response)
+        let estimated_cap = total_json_elems
+            .saturating_mul(8)
+            .min(8 * 1024 * 1024)
+            .saturating_add(256);
+        let mut response_body = Vec::with_capacity(estimated_cap);
+        match serde_json::to_writer(&mut response_body, &response) {
+            Ok(()) => HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "application/json",
+                allow: None,
+                inference_header_content_length: None,
+                www_authenticate: None,
+                is_preflight: false,
+                body: response_body,
+            },
+            Err(e) => HttpResponse::error(500, "Internal Server Error", e.to_string()),
+        }
     }
 }
 
@@ -2948,6 +2911,97 @@ mod tests {
             start.elapsed() < Duration::from_secs(1),
             "idle blocking accept should wake promptly on shutdown, took {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_handle_infer_filters_outputs_before_decoding_and_skips_unselected() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingMultiBackend {
+            inner: MultiTypedBackend,
+            infer_calls: AtomicUsize,
+        }
+
+        impl InferenceBackend for CountingMultiBackend {
+            fn metadata(&self) -> &ModelMetadataResponse {
+                self.inner.metadata()
+            }
+
+            fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+                self.infer_calls.fetch_add(1, Ordering::AcqRel);
+                self.inner.infer(inputs)
+            }
+        }
+
+        let backend = CountingMultiBackend {
+            inner: MultiTypedBackend::new(),
+            infer_calls: AtomicUsize::new(0),
+        };
+        // Make output 1 ("scaled") emit NaN so any attempt to decode/serialize it fails with 500.
+        backend.inner.emit_nan.store(true, Ordering::Release);
+
+        // Unknown output rejected with 400 before running inference or decoding outputs.
+        let unknown_req = serde_json::to_vec(&json!({
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [3, -4]}],
+            "outputs": [{"name": "does_not_exist"}]
+        }))
+        .expect("serialize");
+        let resp = handle_infer(&unknown_req, None, &backend, None);
+        assert_eq!(resp.status, 400);
+        assert_eq!(backend.infer_calls.load(Ordering::Acquire), 0);
+        let body: Value = serde_json::from_slice(&resp.body).expect("json error");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("unknown output"))
+        );
+
+        // Duplicate output rejected with 400 before running inference or decoding outputs.
+        let dup_req = serde_json::to_vec(&json!({
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [3, -4]}],
+            "outputs": [{"name": "doubled"}, {"name": "doubled"}]
+        }))
+        .expect("serialize");
+        let resp = handle_infer(&dup_req, None, &backend, None);
+        assert_eq!(resp.status, 400);
+        assert_eq!(backend.infer_calls.load(Ordering::Acquire), 0);
+        let body: Value = serde_json::from_slice(&resp.body).expect("json error");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("duplicate output"))
+        );
+
+        // Requesting only "doubled" skips decoding/serializing the NaN "scaled" output -> 200 OK.
+        let filtered_req = serde_json::to_vec(&json!({
+            "id": "skip-unselected",
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [[3], [-4]]}],
+            "outputs": [{"name": "doubled"}]
+        }))
+        .expect("serialize");
+        let resp = handle_infer(&filtered_req, None, &backend, None);
+        assert_eq!(resp.status, 200);
+        assert_eq!(backend.infer_calls.load(Ordering::Acquire), 1);
+        let body: Value = serde_json::from_slice(&resp.body).expect("json ok");
+        assert_eq!(body["id"], "skip-unselected");
+        assert_eq!(body["outputs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["outputs"][0]["name"], "doubled");
+        assert_eq!(body["outputs"][0]["data"], json!([6, -8]));
+
+        // Requesting "scaled" (which has NaN) returns HTTP 500 with complete JSON error body.
+        let nan_req = serde_json::to_vec(&json!({
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [3, -4]}],
+            "outputs": [{"name": "scaled"}]
+        }))
+        .expect("serialize");
+        let resp = handle_infer(&nan_req, None, &backend, None);
+        assert_eq!(resp.status, 500);
+        let body: Value = serde_json::from_slice(&resp.body).expect("valid json error");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("non-finite"))
         );
     }
 
