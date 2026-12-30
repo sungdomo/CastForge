@@ -73,6 +73,7 @@ pub trait InferenceBackend: Send + Sync + 'static {
     /// Single-output `FP32` backends may implement this method and inherit the default
     /// [`Self::infer`] implementation. Multi-output or typed backends should override
     /// [`Self::infer`] directly.
+    #[deprecated(note = "implement InferenceBackend::infer directly instead")]
     fn infer_f32(&self, _inputs: &[Vec<f32>]) -> Result<Vec<f32>, String> {
         Err("backend does not implement legacy single-output f32 inference".to_string())
     }
@@ -114,6 +115,7 @@ pub trait InferenceBackend: Send + Sync + 'static {
                 .collect();
             f32_inputs.push(vals);
         }
+        #[allow(deprecated)]
         let out_f32 = self.infer_f32(&f32_inputs)?;
         let mut out_bytes = Vec::with_capacity(out_f32.len() * 4);
         for v in out_f32 {
@@ -1844,12 +1846,22 @@ mod tests {
             &self.metadata
         }
 
-        fn infer_f32(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>, String> {
-            Ok(inputs[0]
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            let xs = inputs[0]
+                .as_chunks::<4>()
+                .0
                 .iter()
-                .zip(inputs[1].iter())
-                .map(|(x, y)| x + y)
-                .collect())
+                .map(|&c| f32::from_le_bytes(c));
+            let ys = inputs[1]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c));
+            let out: Vec<u8> = xs
+                .zip(ys)
+                .flat_map(|(x, y)| (x + y).to_le_bytes())
+                .collect();
+            Ok(vec![out])
         }
     }
 
@@ -2689,17 +2701,27 @@ mod tests {
             &self.metadata
         }
 
-        fn infer_f32(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>, String> {
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
             self.entered.store(true, Ordering::Release);
             let deadline = Instant::now() + Duration::from_secs(5);
             while !self.release.load(Ordering::Acquire) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(5));
             }
-            Ok(inputs[0]
+            let xs = inputs[0]
+                .as_chunks::<4>()
+                .0
                 .iter()
-                .zip(inputs[1].iter())
-                .map(|(x, y)| x + y)
-                .collect())
+                .map(|&c| f32::from_le_bytes(c));
+            let ys = inputs[1]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c));
+            let out: Vec<u8> = xs
+                .zip(ys)
+                .flat_map(|(x, y)| (x + y).to_le_bytes())
+                .collect();
+            Ok(vec![out])
         }
     }
 
@@ -3622,5 +3644,49 @@ mod tests {
             shutdown.store(true, Ordering::Release);
             handle.join().expect("join").expect("clean exit");
         }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_legacy_infer_f32_fallback_via_default_infer() {
+        struct LegacyAddBackend {
+            metadata: ModelMetadataResponse,
+        }
+
+        impl InferenceBackend for LegacyAddBackend {
+            fn metadata(&self) -> &ModelMetadataResponse {
+                &self.metadata
+            }
+
+            fn infer_f32(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>, String> {
+                Ok(inputs[0]
+                    .iter()
+                    .zip(inputs[1].iter())
+                    .map(|(x, y)| x + y)
+                    .collect())
+            }
+        }
+
+        let backend = LegacyAddBackend {
+            metadata: AddBackend::new().metadata,
+        };
+        let a: Vec<u8> = [1.0f32, 2.5, -3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let b: Vec<u8> = [0.5f32, -1.5, 3.0, 2.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+
+        let outputs = backend.infer(&[a, b]).expect("default infer fallback");
+        assert_eq!(outputs.len(), 1);
+        let decoded: Vec<f32> = outputs[0]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert_eq!(decoded, vec![1.5, 1.0, 0.0, 6.0]);
     }
 }

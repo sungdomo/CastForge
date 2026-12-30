@@ -123,10 +123,6 @@ impl InferenceBackend for SessionInferenceBackend {
         &self.metadata
     }
 
-    fn infer_f32(&self, inputs: &[Vec<f32>]) -> Result<Vec<f32>, String> {
-        self.session.run_f32(inputs)
-    }
-
     fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
         self.session.run_typed_bytes(inputs)
     }
