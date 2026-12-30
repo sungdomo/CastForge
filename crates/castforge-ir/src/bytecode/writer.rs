@@ -14,8 +14,11 @@ use crate::{
     f32_to_f8e4m3fn_bits, f32_to_f8e5m2_bits, f32_to_f16_bits, parse_dense_f32_literal,
 };
 use anyhow::Result;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::{Equivalent, IndexMap, IndexSet};
+use smallvec::SmallVec;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::io::Write as _;
 
 /// Serializes a CastForge [`Module`] into binary MLIR bytecode (`.mlirbc`) using default options.
 pub fn write_mlir_bytecode(module: &Module) -> Result<Vec<u8>, BytecodeError> {
@@ -82,10 +85,36 @@ impl Translator for MlirBytecodeWriteTranslator {
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq)]
 struct EncodedEntry {
     bytes: Vec<u8>,
     has_custom_encoding: bool,
+}
+
+impl Hash for EncodedEntry {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes.as_slice().hash(state);
+        self.has_custom_encoding.hash(state);
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct EncodedEntryRef<'a> {
+    bytes: &'a [u8],
+    has_custom_encoding: bool,
+}
+
+impl Hash for EncodedEntryRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+        self.has_custom_encoding.hash(state);
+    }
+}
+
+impl Equivalent<EncodedEntry> for EncodedEntryRef<'_> {
+    fn equivalent(&self, key: &EncodedEntry) -> bool {
+        self.has_custom_encoding == key.has_custom_encoding && self.bytes == key.bytes.as_slice()
+    }
 }
 
 struct ScopedValueMap {
@@ -135,10 +164,11 @@ impl ScopedValueMap {
     }
 }
 
-struct ResourceRecord {
+struct ResourceRecord<'a> {
     key_str_id: u64,
     kind: ResourceKind,
-    payload: Vec<u8>,
+    payload_len: usize,
+    entry: Option<&'a TensorEntry>,
 }
 
 /// Stateful pure-Rust MLIR bytecode writer.
@@ -147,12 +177,14 @@ pub struct MlirBytecodeWriter<'a> {
     options: BytecodeWriteOptions,
     strings: IndexMap<String, u64>,
     dialects: IndexMap<String, u64>,
-    op_names: IndexMap<(u64, String), u64>,
+    op_names: IndexSet<(u64, u64)>,
     types: IndexSet<EncodedEntry>,
     attrs: IndexSet<EncodedEntry>,
     resource_handles: IndexMap<String, u64>,
-    resource_records: Vec<ResourceRecord>,
+    resource_records: Vec<ResourceRecord<'a>>,
+    resource_data_len: usize,
     resource_report: ResourcePrintReport,
+    scratch: Vec<u8>,
 }
 
 impl<'a> MlirBytecodeWriter<'a> {
@@ -163,12 +195,14 @@ impl<'a> MlirBytecodeWriter<'a> {
             options,
             strings: IndexMap::new(),
             dialects: IndexMap::new(),
-            op_names: IndexMap::new(),
+            op_names: IndexSet::new(),
             types: IndexSet::new(),
             attrs: IndexSet::new(),
             resource_handles: IndexMap::new(),
             resource_records: Vec::new(),
+            resource_data_len: 0,
             resource_report: ResourcePrintReport::default(),
+            scratch: Vec::with_capacity(64),
         }
     }
 
@@ -187,20 +221,22 @@ impl<'a> MlirBytecodeWriter<'a> {
 
         // Build all metadata sections.
         let dialect_bytes = self.encode_dialect_section();
-        let (res_off_bytes, res_bytes) = self.encode_resource_sections();
+        let res_off_bytes = self.encode_resource_offset_section();
         let (attr_type_off_bytes, attr_type_bytes) = self.encode_attr_type_sections();
         let string_bytes = self.encode_string_section();
 
-        // Assemble final bytecode file.
-        let mut out = Vec::with_capacity(
-            64 + string_bytes.len()
-                + dialect_bytes.len()
-                + res_off_bytes.len()
-                + res_bytes.len()
-                + attr_type_off_bytes.len()
-                + attr_type_bytes.len()
-                + ir_bytes.len(),
-        );
+        // Assemble final bytecode file with precomputed capacity so resource payloads
+        // stream directly into `out` in a single copy without reallocations.
+        let framing_overhead = 128usize.saturating_add(self.options.producer.len());
+        let total_cap = framing_overhead
+            .saturating_add(string_bytes.len())
+            .saturating_add(dialect_bytes.len())
+            .saturating_add(res_off_bytes.len())
+            .saturating_add(self.resource_data_len)
+            .saturating_add(attr_type_off_bytes.len())
+            .saturating_add(attr_type_bytes.len())
+            .saturating_add(ir_bytes.len());
+        let mut out = Vec::with_capacity(total_cap);
         out.extend_from_slice(&MLIR_BYTECODE_MAGIC);
         encode_varint(self.options.version, &mut out);
         out.extend_from_slice(self.options.producer.as_bytes());
@@ -210,7 +246,7 @@ impl<'a> MlirBytecodeWriter<'a> {
         emit_section(&mut out, SectionId::Dialect, &dialect_bytes, None);
         if !self.resource_records.is_empty() {
             emit_section(&mut out, SectionId::ResourceOffset, &res_off_bytes, None);
-            emit_section(&mut out, SectionId::Resource, &res_bytes, None);
+            self.write_resource_data_section(&mut out)?;
         }
         emit_section(&mut out, SectionId::AttrType, &attr_type_bytes, None);
         emit_section(
@@ -246,46 +282,45 @@ impl<'a> MlirBytecodeWriter<'a> {
 
     fn intern_op_name(&mut self, dialect: &str, name: &str) -> u64 {
         let did = self.intern_dialect(dialect);
-        let key = (did, name.to_string());
-        if let Some(&id) = self.op_names.get(&key) {
-            return id;
-        }
-        self.intern_string(name);
-        let id = self.op_names.len() as u64;
-        self.op_names.insert(key, id);
-        id
+        let name_str_id = self.intern_string(name);
+        let (id, _) = self.op_names.insert_full((did, name_str_id));
+        id as u64
     }
 
     fn prepare_resources(&mut self) {
-        let mut referenced: IndexMap<String, TensorType> = IndexMap::new();
+        let mut referenced: IndexSet<&'a str> = IndexSet::new();
         collect_tensor_refs_in_block(self.module, self.module.body_block(), &mut referenced);
         if referenced.is_empty() {
             return;
         }
-        for (key, _ty) in referenced {
-            let key_str_id = self.intern_string(&key);
+        self.resource_records.reserve(referenced.len());
+        self.resource_handles.reserve(referenced.len());
+        for key in referenced {
+            let key_str_id = self.intern_string(key);
             let handle_id = self.resource_records.len() as u64;
-            self.resource_handles.insert(key.clone(), handle_id);
+            self.resource_handles.insert(key.to_string(), handle_id);
 
-            let Some(entry) = self.module.tensor_store.get(&key) else {
+            let Some(entry) = self.module.tensor_store.get(key) else {
                 self.resource_records.push(ResourceRecord {
                     key_str_id,
                     kind: ResourceKind::Empty,
-                    payload: Vec::new(),
+                    payload_len: 0,
+                    entry: None,
                 });
                 continue;
             };
 
             if self.options.emit_resources == ResourceEmitPolicy::Never {
                 self.resource_report.omitted.push(OmittedResource {
-                    key,
+                    key: key.to_string(),
                     byte_len: entry.storage_bytes(),
                     reason: OmittedResourceReason::PolicyNever,
                 });
                 self.resource_records.push(ResourceRecord {
                     key_str_id,
                     kind: ResourceKind::Empty,
-                    payload: Vec::new(),
+                    payload_len: 0,
+                    entry: None,
                 });
                 continue;
             }
@@ -293,7 +328,7 @@ impl<'a> MlirBytecodeWriter<'a> {
             let maybe_blob = match &entry.backing {
                 TensorBacking::ExternalFile { .. } => {
                     self.resource_report.omitted.push(OmittedResource {
-                        key,
+                        key: key.to_string(),
                         byte_len: entry.storage_bytes(),
                         reason: OmittedResourceReason::ExternalFile,
                     });
@@ -301,7 +336,7 @@ impl<'a> MlirBytecodeWriter<'a> {
                 }
                 TensorBacking::Symbolic => {
                     self.resource_report.omitted.push(OmittedResource {
-                        key,
+                        key: key.to_string(),
                         byte_len: entry.storage_bytes(),
                         reason: OmittedResourceReason::Symbolic,
                     });
@@ -309,7 +344,7 @@ impl<'a> MlirBytecodeWriter<'a> {
                 }
                 TensorBacking::QuantizedBlocks { .. } => {
                     self.resource_report.omitted.push(OmittedResource {
-                        key,
+                        key: key.to_string(),
                         byte_len: entry.storage_bytes(),
                         reason: OmittedResourceReason::QuantizedBlocks,
                     });
@@ -319,39 +354,45 @@ impl<'a> MlirBytecodeWriter<'a> {
                 | TensorBacking::F32Data(_)
                 | TensorBacking::SplatF32(_)
                 | TensorBacking::QuantizedI8 { .. } => {
-                    if let Some(payload_len) = serialized_resource_byte_len(entry) {
+                    // Alignment varint `1` encodes as 1 byte (`0x03`).
+                    if let Some(raw_len) = serialized_resource_byte_len(entry)
+                        && let Some(payload_len) = raw_len.checked_add(1)
+                    {
                         let within_cap = match self.options.emit_resources {
                             ResourceEmitPolicy::Auto => self
                                 .resource_report
                                 .emitted_bytes
-                                .checked_add(payload_len)
+                                .checked_add(raw_len)
                                 .is_some_and(|t| t <= self.options.max_inline_resource_bytes),
                             ResourceEmitPolicy::Always => true,
                             ResourceEmitPolicy::Never => false,
                         };
                         if !within_cap {
                             self.resource_report.omitted.push(OmittedResource {
-                                key,
-                                byte_len: payload_len,
+                                key: key.to_string(),
+                                byte_len: raw_len,
                                 reason: OmittedResourceReason::ExceedsByteCap,
                             });
                             None
-                        } else if let Some(raw) = serialize_tensor_entry_bytes(entry) {
+                        } else if let Some(new_total) =
+                            self.resource_data_len.checked_add(payload_len)
+                        {
+                            self.resource_data_len = new_total;
                             self.resource_report.emitted_count += 1;
                             self.resource_report.emitted_bytes =
-                                self.resource_report.emitted_bytes.saturating_add(raw.len());
-                            Some(raw)
+                                self.resource_report.emitted_bytes.saturating_add(raw_len);
+                            Some((payload_len, entry))
                         } else {
                             self.resource_report.omitted.push(OmittedResource {
-                                key,
-                                byte_len: entry.storage_bytes(),
+                                key: key.to_string(),
+                                byte_len: raw_len,
                                 reason: OmittedResourceReason::ExceedsByteCap,
                             });
                             None
                         }
                     } else {
                         self.resource_report.omitted.push(OmittedResource {
-                            key,
+                            key: key.to_string(),
                             byte_len: entry.storage_bytes(),
                             reason: OmittedResourceReason::ExceedsByteCap,
                         });
@@ -360,103 +401,122 @@ impl<'a> MlirBytecodeWriter<'a> {
                 }
             };
 
-            if let Some(blob) = maybe_blob {
-                let mut payload = Vec::with_capacity(blob.len() + 2);
-                // Alignment = 1 (power of two, requires no position-dependent padding).
-                encode_varint(1, &mut payload);
-                payload.extend_from_slice(&blob);
+            if let Some((payload_len, entry)) = maybe_blob {
                 self.resource_records.push(ResourceRecord {
                     key_str_id,
                     kind: ResourceKind::Blob,
-                    payload,
+                    payload_len,
+                    entry: Some(entry),
                 });
             } else {
                 self.resource_records.push(ResourceRecord {
                     key_str_id,
                     kind: ResourceKind::Empty,
-                    payload: Vec::new(),
+                    payload_len: 0,
+                    entry: None,
                 });
             }
         }
     }
 
-    fn intern_type_entry(&mut self, bytes: Vec<u8>, has_custom_encoding: bool) -> u64 {
+    fn intern_type_from_scratch(&mut self, has_custom_encoding: bool) -> u64 {
+        let key = EncodedEntryRef {
+            bytes: self.scratch.as_slice(),
+            has_custom_encoding,
+        };
+        if let Some(idx) = self.types.get_index_of(&key) {
+            return idx as u64;
+        }
         let (idx, _) = self.types.insert_full(EncodedEntry {
-            bytes,
+            bytes: self.scratch.as_slice().to_vec(),
             has_custom_encoding,
         });
         idx as u64
     }
 
-    fn intern_attr_entry(&mut self, bytes: Vec<u8>, has_custom_encoding: bool) -> u64 {
+    fn intern_attr_from_scratch(&mut self, has_custom_encoding: bool) -> u64 {
+        let key = EncodedEntryRef {
+            bytes: self.scratch.as_slice(),
+            has_custom_encoding,
+        };
+        if let Some(idx) = self.attrs.get_index_of(&key) {
+            return idx as u64;
+        }
         let (idx, _) = self.attrs.insert_full(EncodedEntry {
-            bytes,
+            bytes: self.scratch.as_slice().to_vec(),
             has_custom_encoding,
         });
         idx as u64
+    }
+
+    fn intern_opaque_attr(&mut self, raw: &str) -> u64 {
+        self.scratch.clear();
+        self.scratch.extend_from_slice(raw.as_bytes());
+        self.scratch.push(0);
+        self.intern_attr_from_scratch(false)
     }
 
     fn intern_dtype(&mut self, dtype: &DType) -> u64 {
-        let mut buf = Vec::new();
+        self.scratch.clear();
         match dtype {
             DType::I1 => {
-                encode_varint(builtin_type::INTEGER, &mut buf);
-                encode_varint(1 << 2, &mut buf);
+                encode_varint(builtin_type::INTEGER, &mut self.scratch);
+                encode_varint(1 << 2, &mut self.scratch);
             }
             DType::I4 => {
-                encode_varint(builtin_type::INTEGER, &mut buf);
-                encode_varint(4 << 2, &mut buf);
+                encode_varint(builtin_type::INTEGER, &mut self.scratch);
+                encode_varint(4 << 2, &mut self.scratch);
             }
             DType::I8 => {
-                encode_varint(builtin_type::INTEGER, &mut buf);
-                encode_varint(8 << 2, &mut buf);
+                encode_varint(builtin_type::INTEGER, &mut self.scratch);
+                encode_varint(8 << 2, &mut self.scratch);
             }
             DType::I16 => {
-                encode_varint(builtin_type::INTEGER, &mut buf);
-                encode_varint(16 << 2, &mut buf);
+                encode_varint(builtin_type::INTEGER, &mut self.scratch);
+                encode_varint(16 << 2, &mut self.scratch);
             }
             DType::I32 => {
-                encode_varint(builtin_type::INTEGER, &mut buf);
-                encode_varint(32 << 2, &mut buf);
+                encode_varint(builtin_type::INTEGER, &mut self.scratch);
+                encode_varint(32 << 2, &mut self.scratch);
             }
             DType::I64 => {
-                encode_varint(builtin_type::INTEGER, &mut buf);
-                encode_varint(64 << 2, &mut buf);
+                encode_varint(builtin_type::INTEGER, &mut self.scratch);
+                encode_varint(64 << 2, &mut self.scratch);
             }
             DType::U4 => {
-                encode_varint(builtin_type::INTEGER, &mut buf);
-                encode_varint((4 << 2) | 2, &mut buf);
+                encode_varint(builtin_type::INTEGER, &mut self.scratch);
+                encode_varint((4 << 2) | 2, &mut self.scratch);
             }
             DType::U8 => {
-                encode_varint(builtin_type::INTEGER, &mut buf);
-                encode_varint((8 << 2) | 2, &mut buf);
+                encode_varint(builtin_type::INTEGER, &mut self.scratch);
+                encode_varint((8 << 2) | 2, &mut self.scratch);
             }
             DType::U16 => {
-                encode_varint(builtin_type::INTEGER, &mut buf);
-                encode_varint((16 << 2) | 2, &mut buf);
+                encode_varint(builtin_type::INTEGER, &mut self.scratch);
+                encode_varint((16 << 2) | 2, &mut self.scratch);
             }
             DType::U32 => {
-                encode_varint(builtin_type::INTEGER, &mut buf);
-                encode_varint((32 << 2) | 2, &mut buf);
+                encode_varint(builtin_type::INTEGER, &mut self.scratch);
+                encode_varint((32 << 2) | 2, &mut self.scratch);
             }
             DType::U64 => {
-                encode_varint(builtin_type::INTEGER, &mut buf);
-                encode_varint((64 << 2) | 2, &mut buf);
+                encode_varint(builtin_type::INTEGER, &mut self.scratch);
+                encode_varint((64 << 2) | 2, &mut self.scratch);
             }
-            DType::F8E5M2 => encode_varint(builtin_type::F8E5M2, &mut buf),
-            DType::F8E4M3FN => encode_varint(builtin_type::F8E4M3FN, &mut buf),
-            DType::F16 => encode_varint(builtin_type::F16, &mut buf),
-            DType::BF16 => encode_varint(builtin_type::BF16, &mut buf),
-            DType::F32 => encode_varint(builtin_type::F32, &mut buf),
-            DType::F64 => encode_varint(builtin_type::F64, &mut buf),
-            DType::Index => encode_varint(builtin_type::INDEX, &mut buf),
+            DType::F8E5M2 => encode_varint(builtin_type::F8E5M2, &mut self.scratch),
+            DType::F8E4M3FN => encode_varint(builtin_type::F8E4M3FN, &mut self.scratch),
+            DType::F16 => encode_varint(builtin_type::F16, &mut self.scratch),
+            DType::BF16 => encode_varint(builtin_type::BF16, &mut self.scratch),
+            DType::F32 => encode_varint(builtin_type::F32, &mut self.scratch),
+            DType::F64 => encode_varint(builtin_type::F64, &mut self.scratch),
+            DType::Index => encode_varint(builtin_type::INDEX, &mut self.scratch),
             DType::QuantUniform { .. } => {
-                let mut asm = dtype.to_string().into_bytes();
-                asm.push(0);
-                return self.intern_type_entry(asm, false);
+                let _ = write!(&mut self.scratch, "{dtype}");
+                self.scratch.push(0);
+                return self.intern_type_from_scratch(false);
             }
         }
-        self.intern_type_entry(buf, true)
+        self.intern_type_from_scratch(true)
     }
 
     fn intern_type(&mut self, ty: &Type) -> u64 {
@@ -464,34 +524,38 @@ impl<'a> MlirBytecodeWriter<'a> {
             Type::Scalar(dt) => self.intern_dtype(dt),
             Type::Tensor(t) => self.intern_tensor_type(t),
             Type::Tuple(elems) => {
-                let elem_ids: Vec<u64> = elems.iter().map(|e| self.intern_type(e)).collect();
-                let mut buf = Vec::new();
-                encode_varint(builtin_type::TUPLE, &mut buf);
-                encode_varint(elem_ids.len() as u64, &mut buf);
+                let elem_ids: SmallVec<[u64; 8]> =
+                    elems.iter().map(|e| self.intern_type(e)).collect();
+                self.scratch.clear();
+                encode_varint(builtin_type::TUPLE, &mut self.scratch);
+                encode_varint(elem_ids.len() as u64, &mut self.scratch);
                 for id in elem_ids {
-                    encode_varint(id, &mut buf);
+                    encode_varint(id, &mut self.scratch);
                 }
-                self.intern_type_entry(buf, true)
+                self.intern_type_from_scratch(true)
             }
             Type::Function { inputs, results } => {
-                let in_ids: Vec<u64> = inputs.iter().map(|t| self.intern_type(t)).collect();
-                let res_ids: Vec<u64> = results.iter().map(|t| self.intern_type(t)).collect();
-                let mut buf = Vec::new();
-                encode_varint(builtin_type::FUNCTION, &mut buf);
-                encode_varint(in_ids.len() as u64, &mut buf);
+                let in_ids: SmallVec<[u64; 8]> =
+                    inputs.iter().map(|t| self.intern_type(t)).collect();
+                let res_ids: SmallVec<[u64; 8]> =
+                    results.iter().map(|t| self.intern_type(t)).collect();
+                self.scratch.clear();
+                encode_varint(builtin_type::FUNCTION, &mut self.scratch);
+                encode_varint(in_ids.len() as u64, &mut self.scratch);
                 for id in in_ids {
-                    encode_varint(id, &mut buf);
+                    encode_varint(id, &mut self.scratch);
                 }
-                encode_varint(res_ids.len() as u64, &mut buf);
+                encode_varint(res_ids.len() as u64, &mut self.scratch);
                 for id in res_ids {
-                    encode_varint(id, &mut buf);
+                    encode_varint(id, &mut self.scratch);
                 }
-                self.intern_type_entry(buf, true)
+                self.intern_type_from_scratch(true)
             }
             Type::Opaque(raw) => {
-                let mut asm = raw.as_bytes().to_vec();
-                asm.push(0);
-                self.intern_type_entry(asm, false)
+                self.scratch.clear();
+                self.scratch.extend_from_slice(raw.as_bytes());
+                self.scratch.push(0);
+                self.intern_type_from_scratch(false)
             }
         }
     }
@@ -501,144 +565,159 @@ impl<'a> MlirBytecodeWriter<'a> {
         // round-trip losslessly.
         let has_symbolic = t.shape.iter().any(|d| matches!(d, Dim::Symbolic(_)));
         if has_symbolic || matches!(t.dtype, DType::QuantUniform { .. }) {
-            let mut asm = t.to_string().into_bytes();
-            asm.push(0);
-            return self.intern_type_entry(asm, false);
+            self.scratch.clear();
+            let _ = write!(&mut self.scratch, "{t}");
+            self.scratch.push(0);
+            return self.intern_type_from_scratch(false);
         }
         let elem_tid = self.intern_dtype(&t.dtype);
         let enc_aid = t
             .encoding
-            .as_ref()
-            .map(|enc| self.intern_attr(&Attribute::Opaque(enc.clone())));
-        let mut buf = Vec::new();
+            .as_deref()
+            .map(|enc| self.intern_opaque_attr(enc));
+        self.scratch.clear();
         if enc_aid.is_some() {
-            encode_varint(builtin_type::RANKED_TENSOR_WITH_ENCODING, &mut buf);
+            encode_varint(builtin_type::RANKED_TENSOR_WITH_ENCODING, &mut self.scratch);
         } else {
-            encode_varint(builtin_type::RANKED_TENSOR, &mut buf);
+            encode_varint(builtin_type::RANKED_TENSOR, &mut self.scratch);
         }
-        encode_varint(t.shape.len() as u64, &mut buf);
+        encode_varint(t.shape.len() as u64, &mut self.scratch);
         for d in &t.shape {
             match d {
-                Dim::Static(n) => encode_signed_varint(*n, &mut buf),
-                Dim::Dynamic | Dim::Symbolic(_) => encode_signed_varint(i64::MIN, &mut buf),
+                Dim::Static(n) => encode_signed_varint(*n, &mut self.scratch),
+                Dim::Dynamic | Dim::Symbolic(_) => {
+                    encode_signed_varint(i64::MIN, &mut self.scratch);
+                }
             }
         }
-        encode_varint(elem_tid, &mut buf);
+        encode_varint(elem_tid, &mut self.scratch);
         if let Some(aid) = enc_aid {
-            encode_varint(aid, &mut buf);
+            encode_varint(aid, &mut self.scratch);
         }
-        self.intern_type_entry(buf, true)
+        self.intern_type_from_scratch(true)
     }
 
     fn intern_location(&mut self, loc: &Location) -> u64 {
-        let mut buf = Vec::new();
         match loc {
             Location::Unknown => {
-                encode_varint(builtin_attr::UNKNOWN_LOC, &mut buf);
+                self.scratch.clear();
+                encode_varint(builtin_attr::UNKNOWN_LOC, &mut self.scratch);
             }
             Location::Named(name) => {
                 let name_id = self.intern_string(name);
                 let child_id = self.intern_location(&Location::Unknown);
-                encode_varint(builtin_attr::NAME_LOC, &mut buf);
-                encode_varint(name_id, &mut buf);
-                encode_varint(child_id, &mut buf);
+                self.scratch.clear();
+                encode_varint(builtin_attr::NAME_LOC, &mut self.scratch);
+                encode_varint(name_id, &mut self.scratch);
+                encode_varint(child_id, &mut self.scratch);
             }
             Location::FileLineCol { file, line, col } => {
                 let file_id = self.intern_string(file);
-                encode_varint(builtin_attr::FILE_LINE_COL_LOC, &mut buf);
-                encode_varint(file_id, &mut buf);
-                encode_varint(u64::from(*line), &mut buf);
-                encode_varint(u64::from(*col), &mut buf);
+                self.scratch.clear();
+                encode_varint(builtin_attr::FILE_LINE_COL_LOC, &mut self.scratch);
+                encode_varint(file_id, &mut self.scratch);
+                encode_varint(u64::from(*line), &mut self.scratch);
+                encode_varint(u64::from(*col), &mut self.scratch);
             }
         }
-        self.intern_attr_entry(buf, true)
+        self.intern_attr_from_scratch(true)
     }
 
     fn intern_attr(&mut self, attr: &Attribute) -> u64 {
-        let mut buf = Vec::new();
         match attr {
             Attribute::Bool(b) => {
                 let tid = self.intern_dtype(&DType::I1);
-                encode_varint(builtin_attr::INTEGER, &mut buf);
-                encode_varint(tid, &mut buf);
-                buf.push(u8::from(*b));
-                self.intern_attr_entry(buf, true)
+                self.scratch.clear();
+                encode_varint(builtin_attr::INTEGER, &mut self.scratch);
+                encode_varint(tid, &mut self.scratch);
+                self.scratch.push(u8::from(*b));
+                self.intern_attr_from_scratch(true)
             }
             Attribute::Int(v) => {
                 let tid = self.intern_dtype(&DType::I64);
-                encode_varint(builtin_attr::INTEGER, &mut buf);
-                encode_varint(tid, &mut buf);
-                encode_signed_varint(*v, &mut buf);
-                self.intern_attr_entry(buf, true)
+                self.scratch.clear();
+                encode_varint(builtin_attr::INTEGER, &mut self.scratch);
+                encode_varint(tid, &mut self.scratch);
+                encode_signed_varint(*v, &mut self.scratch);
+                self.intern_attr_from_scratch(true)
             }
             Attribute::Float(v) => {
                 let tid = self.intern_dtype(&DType::F64);
-                encode_varint(builtin_attr::FLOAT, &mut buf);
-                encode_varint(tid, &mut buf);
-                encode_signed_varint(v.to_bits() as i64, &mut buf);
-                self.intern_attr_entry(buf, true)
+                self.scratch.clear();
+                encode_varint(builtin_attr::FLOAT, &mut self.scratch);
+                encode_varint(tid, &mut self.scratch);
+                encode_signed_varint(v.to_bits() as i64, &mut self.scratch);
+                self.intern_attr_from_scratch(true)
             }
             Attribute::String(s) => {
                 let sid = self.intern_string(s);
-                encode_varint(builtin_attr::STRING, &mut buf);
-                encode_varint(sid, &mut buf);
-                self.intern_attr_entry(buf, true)
+                self.scratch.clear();
+                encode_varint(builtin_attr::STRING, &mut self.scratch);
+                encode_varint(sid, &mut self.scratch);
+                self.intern_attr_from_scratch(true)
             }
             Attribute::SymbolRef(s) => {
                 let sid = self.intern_string(s);
-                encode_varint(builtin_attr::FLAT_SYMBOL_REF, &mut buf);
-                encode_varint(sid, &mut buf);
-                self.intern_attr_entry(buf, true)
+                self.scratch.clear();
+                encode_varint(builtin_attr::FLAT_SYMBOL_REF, &mut self.scratch);
+                encode_varint(sid, &mut self.scratch);
+                self.intern_attr_from_scratch(true)
             }
             Attribute::Type(ty) => {
                 let tid = self.intern_type(ty);
-                encode_varint(builtin_attr::TYPE, &mut buf);
-                encode_varint(tid, &mut buf);
-                self.intern_attr_entry(buf, true)
+                self.scratch.clear();
+                encode_varint(builtin_attr::TYPE, &mut self.scratch);
+                encode_varint(tid, &mut self.scratch);
+                self.intern_attr_from_scratch(true)
             }
             Attribute::Array(items) => {
-                let ids: Vec<u64> = items.iter().map(|a| self.intern_attr(a)).collect();
-                encode_varint(builtin_attr::ARRAY, &mut buf);
-                encode_varint(ids.len() as u64, &mut buf);
+                let ids: SmallVec<[u64; 8]> = items.iter().map(|a| self.intern_attr(a)).collect();
+                self.scratch.clear();
+                encode_varint(builtin_attr::ARRAY, &mut self.scratch);
+                encode_varint(ids.len() as u64, &mut self.scratch);
                 for id in ids {
-                    encode_varint(id, &mut buf);
+                    encode_varint(id, &mut self.scratch);
                 }
-                self.intern_attr_entry(buf, true)
+                self.intern_attr_from_scratch(true)
             }
             Attribute::DenseIntArray(vals) => {
                 let tid = self.intern_dtype(&DType::I64);
-                encode_varint(builtin_attr::DENSE_ARRAY, &mut buf);
-                encode_varint(tid, &mut buf);
-                encode_varint(vals.len() as u64, &mut buf);
-                encode_varint((vals.len() * 8) as u64, &mut buf);
+                self.scratch.clear();
+                encode_varint(builtin_attr::DENSE_ARRAY, &mut self.scratch);
+                encode_varint(tid, &mut self.scratch);
+                encode_varint(vals.len() as u64, &mut self.scratch);
+                encode_varint((vals.len() * 8) as u64, &mut self.scratch);
                 for &v in vals {
-                    buf.extend_from_slice(&v.to_le_bytes());
+                    self.scratch.extend_from_slice(&v.to_le_bytes());
                 }
-                self.intern_attr_entry(buf, true)
+                self.intern_attr_from_scratch(true)
             }
             Attribute::DenseF64Array(vals) => {
                 let tid = self.intern_dtype(&DType::F64);
-                encode_varint(builtin_attr::DENSE_ARRAY, &mut buf);
-                encode_varint(tid, &mut buf);
-                encode_varint(vals.len() as u64, &mut buf);
-                encode_varint((vals.len() * 8) as u64, &mut buf);
+                self.scratch.clear();
+                encode_varint(builtin_attr::DENSE_ARRAY, &mut self.scratch);
+                encode_varint(tid, &mut self.scratch);
+                encode_varint(vals.len() as u64, &mut self.scratch);
+                encode_varint((vals.len() * 8) as u64, &mut self.scratch);
                 for &v in vals {
-                    buf.extend_from_slice(&v.to_le_bytes());
+                    self.scratch.extend_from_slice(&v.to_le_bytes());
                 }
-                self.intern_attr_entry(buf, true)
+                self.intern_attr_from_scratch(true)
             }
             Attribute::DenseElements { ty, raw_literal } => {
                 if let Some(blob) = encode_dense_elements_blob(ty, raw_literal) {
                     let tid = self.intern_tensor_type(ty);
-                    encode_varint(builtin_attr::DENSE_INT_OR_FP_ELEMENTS, &mut buf);
-                    encode_varint(tid, &mut buf);
-                    encode_varint(blob.len() as u64, &mut buf);
-                    buf.extend_from_slice(&blob);
-                    self.intern_attr_entry(buf, true)
+                    self.scratch.clear();
+                    encode_varint(builtin_attr::DENSE_INT_OR_FP_ELEMENTS, &mut self.scratch);
+                    encode_varint(tid, &mut self.scratch);
+                    encode_varint(blob.len() as u64, &mut self.scratch);
+                    self.scratch.extend_from_slice(&blob);
+                    self.intern_attr_from_scratch(true)
                 } else {
-                    let mut asm = attr.to_string().into_bytes();
-                    asm.push(0);
-                    self.intern_attr_entry(asm, false)
+                    self.scratch.clear();
+                    let _ = write!(&mut self.scratch, "{attr}");
+                    self.scratch.push(0);
+                    self.intern_attr_from_scratch(false)
                 }
             }
             Attribute::TensorRef { key, ty } => {
@@ -651,40 +730,38 @@ impl<'a> MlirBytecodeWriter<'a> {
                     self.resource_records.push(ResourceRecord {
                         key_str_id,
                         kind: ResourceKind::Empty,
-                        payload: Vec::new(),
+                        payload_len: 0,
+                        entry: None,
                     });
                     h
                 };
                 let tid = self.intern_tensor_type(ty);
-                encode_varint(builtin_attr::DENSE_RESOURCE_ELEMENTS, &mut buf);
-                encode_varint(tid, &mut buf);
-                encode_varint(handle, &mut buf);
-                self.intern_attr_entry(buf, true)
+                self.scratch.clear();
+                encode_varint(builtin_attr::DENSE_RESOURCE_ELEMENTS, &mut self.scratch);
+                encode_varint(tid, &mut self.scratch);
+                encode_varint(handle, &mut self.scratch);
+                self.intern_attr_from_scratch(true)
             }
             Attribute::Dictionary(map) => self.intern_attr_dict(map),
-            Attribute::Opaque(raw) => {
-                let mut asm = raw.as_bytes().to_vec();
-                asm.push(0);
-                self.intern_attr_entry(asm, false)
-            }
+            Attribute::Opaque(raw) => self.intern_opaque_attr(raw),
         }
     }
 
     fn intern_attr_dict(&mut self, map: &IndexMap<String, Attribute>) -> u64 {
-        let mut pairs = Vec::with_capacity(map.len());
+        let mut pairs: SmallVec<[(u64, u64); 8]> = SmallVec::with_capacity(map.len());
         for (k, v) in map {
             let kid = self.intern_string(k);
             let vid = self.intern_attr(v);
             pairs.push((kid, vid));
         }
-        let mut buf = Vec::new();
-        encode_varint(builtin_attr::DICTIONARY, &mut buf);
-        encode_varint(pairs.len() as u64, &mut buf);
+        self.scratch.clear();
+        encode_varint(builtin_attr::DICTIONARY, &mut self.scratch);
+        encode_varint(pairs.len() as u64, &mut self.scratch);
         for (kid, vid) in pairs {
-            encode_varint(kid, &mut buf);
-            encode_varint(vid, &mut buf);
+            encode_varint(kid, &mut self.scratch);
+            encode_varint(vid, &mut self.scratch);
         }
-        self.intern_attr_entry(buf, true)
+        self.intern_attr_from_scratch(true)
     }
 
     fn encode_ir_section(&mut self) -> Result<Vec<u8>, BytecodeError> {
@@ -914,27 +991,29 @@ impl<'a> MlirBytecodeWriter<'a> {
             }
         }
         // Emit op names in contiguous runs by dialect so IDs match `self.op_names`.
-        let entries: Vec<(u64, &str)> = self
-            .op_names
-            .keys()
-            .map(|(did, name)| (*did, name.as_str()))
-            .collect();
+        let op_count = self.op_names.len();
         let mut i = 0;
-        while i < entries.len() {
-            let did = entries[i].0;
+        while i < op_count {
+            let Some(&(did, _)) = self.op_names.get_index(i) else {
+                break;
+            };
             let mut j = i + 1;
-            while j < entries.len() && entries[j].0 == did {
+            while let Some(&(next_did, _)) = self.op_names.get_index(j) {
+                if next_did != did {
+                    break;
+                }
                 j += 1;
             }
             encode_varint(did, &mut out);
             encode_varint((j - i) as u64, &mut out);
-            for &(_, name) in &entries[i..j] {
-                let str_id = self.strings.get(name).copied().unwrap_or(0);
-                if self.options.version >= 6 {
-                    // `isRegistered = 0` so downstream readers use standard DictionaryAttr.
-                    encode_varint(str_id << 1, &mut out);
-                } else {
-                    encode_varint(str_id, &mut out);
+            for k in i..j {
+                if let Some(&(_, str_id)) = self.op_names.get_index(k) {
+                    if self.options.version >= 6 {
+                        // `isRegistered = 0` so downstream readers use standard DictionaryAttr.
+                        encode_varint(str_id << 1, &mut out);
+                    } else {
+                        encode_varint(str_id, &mut out);
+                    }
                 }
             }
             i = j;
@@ -942,12 +1021,11 @@ impl<'a> MlirBytecodeWriter<'a> {
         out
     }
 
-    fn encode_resource_sections(&self) -> (Vec<u8>, Vec<u8>) {
+    fn encode_resource_offset_section(&self) -> Vec<u8> {
         if self.resource_records.is_empty() {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
-        let mut off_sec = Vec::new();
-        let mut data_sec = Vec::new();
+        let mut off_sec = Vec::with_capacity(8 + self.resource_records.len().saturating_mul(6));
         // 0 external resource groups.
         encode_varint(0, &mut off_sec);
         // 1 dialect resource group for `builtin` (dialect 0).
@@ -955,11 +1033,36 @@ impl<'a> MlirBytecodeWriter<'a> {
         encode_varint(self.resource_records.len() as u64, &mut off_sec);
         for rec in &self.resource_records {
             encode_varint(rec.key_str_id, &mut off_sec);
-            encode_varint(rec.payload.len() as u64, &mut off_sec);
+            encode_varint(rec.payload_len as u64, &mut off_sec);
             off_sec.push(rec.kind as u8);
-            data_sec.extend_from_slice(&rec.payload);
         }
-        (off_sec, data_sec)
+        off_sec
+    }
+
+    fn write_resource_data_section(&self, out: &mut Vec<u8>) -> Result<(), BytecodeError> {
+        out.push(SectionId::Resource as u8);
+        encode_varint(self.resource_data_len as u64, out);
+        let section_start = out.len();
+        for rec in &self.resource_records {
+            let Some(entry) = rec.entry else {
+                continue;
+            };
+            let rec_start = out.len();
+            // Alignment = 1 (power of two, requires no position-dependent padding).
+            encode_varint(1, out);
+            write_tensor_entry_bytes(entry, out)?;
+            if out.len() - rec_start != rec.payload_len {
+                return Err(BytecodeError::EncodeError {
+                    message: "serialized resource payload length mismatch".to_string(),
+                });
+            }
+        }
+        if out.len() - section_start != self.resource_data_len {
+            return Err(BytecodeError::EncodeError {
+                message: "serialized resource section length mismatch".to_string(),
+            });
+        }
+        Ok(())
     }
 
     fn encode_attr_type_sections(&self) -> (Vec<u8>, Vec<u8>) {
@@ -1019,10 +1122,10 @@ fn count_region_values(module: &Module, region_id: RegionId) -> usize {
     total
 }
 
-fn collect_tensor_refs_in_block(
-    module: &Module,
+fn collect_tensor_refs_in_block<'a>(
+    module: &'a Module,
     block_id: BlockId,
-    out: &mut IndexMap<String, TensorType>,
+    out: &mut IndexSet<&'a str>,
 ) {
     let Some(block) = module.blocks.get(block_id) else {
         return;
@@ -1044,10 +1147,10 @@ fn collect_tensor_refs_in_block(
     }
 }
 
-fn collect_tensor_refs_in_attr(attr: &Attribute, out: &mut IndexMap<String, TensorType>) {
+fn collect_tensor_refs_in_attr<'a>(attr: &'a Attribute, out: &mut IndexSet<&'a str>) {
     match attr {
-        Attribute::TensorRef { key, ty } => {
-            out.entry(key.clone()).or_insert_with(|| ty.clone());
+        Attribute::TensorRef { key, .. } => {
+            out.insert(key.as_str());
         }
         Attribute::Array(items) => {
             for item in items {
@@ -1088,60 +1191,75 @@ fn serialized_resource_byte_len(entry: &TensorEntry) -> Option<usize> {
     }
 }
 
-fn serialize_tensor_entry_bytes(entry: &TensorEntry) -> Option<Vec<u8>> {
+fn write_tensor_entry_bytes(entry: &TensorEntry, out: &mut Vec<u8>) -> Result<(), BytecodeError> {
     match &entry.backing {
-        TensorBacking::InMemory(bytes) => Some(bytes.clone()),
+        TensorBacking::InMemory(bytes) => {
+            out.extend_from_slice(bytes);
+            Ok(())
+        }
         TensorBacking::F32Data(vals) => {
-            let mut out = Vec::new();
             match entry.ty.dtype {
                 DType::F16 => {
-                    out.reserve(vals.len().saturating_mul(2));
                     for &v in vals {
                         out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
                     }
                 }
                 DType::BF16 => {
-                    out.reserve(vals.len().saturating_mul(2));
                     for &v in vals {
                         out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
                     }
                 }
                 DType::F64 => {
-                    out.reserve(vals.len().saturating_mul(8));
                     for &v in vals {
                         out.extend_from_slice(&f64::from(v).to_le_bytes());
                     }
                 }
                 _ => {
-                    out.reserve(vals.len().saturating_mul(4));
                     for &v in vals {
                         out.extend_from_slice(&v.to_le_bytes());
                     }
                 }
             }
-            Some(out)
+            Ok(())
         }
         TensorBacking::SplatF32(val) => {
-            let count = usize::try_from(entry.ty.num_elements()?).ok()?;
+            let Some(num_elems) = entry.ty.num_elements() else {
+                return Err(BytecodeError::EncodeError {
+                    message: "cannot serialize dynamic-shape SplatF32 tensor resource".to_string(),
+                });
+            };
+            let Ok(count) = usize::try_from(num_elems) else {
+                return Err(BytecodeError::EncodeError {
+                    message: "SplatF32 tensor element count overflows usize".to_string(),
+                });
+            };
             if count > MAX_INLINE_DENSE_ELEMENTS {
-                return None;
+                return Err(BytecodeError::EncodeError {
+                    message: "SplatF32 tensor exceeds MAX_INLINE_DENSE_ELEMENTS".to_string(),
+                });
             }
-            let elem_bytes = entry.ty.dtype.storage_byte_width();
-            let total_bytes = count.checked_mul(elem_bytes)?;
-            let mut out = Vec::with_capacity(total_bytes);
             if count > 0 {
-                push_f64_as_dtype_bytes(&entry.ty.dtype, f64::from(*val), &mut out);
-                let elem_len = out.len();
-                for _ in 1..count {
-                    out.extend_from_within(0..elem_len);
+                let start = out.len();
+                push_f64_as_dtype_bytes(&entry.ty.dtype, f64::from(*val), out);
+                let elem_len = out.len() - start;
+                let mut written = 1usize;
+                while written < count {
+                    let copy_elems = written.min(count - written);
+                    out.extend_from_within(start..start + copy_elems * elem_len);
+                    written += copy_elems;
                 }
             }
-            Some(out)
+            Ok(())
         }
-        TensorBacking::QuantizedI8 { data, .. } => Some(data.iter().map(|&v| v as u8).collect()),
+        TensorBacking::QuantizedI8 { data, .. } => {
+            out.extend(data.iter().map(|&v| v as u8));
+            Ok(())
+        }
         TensorBacking::ExternalFile { .. }
         | TensorBacking::Symbolic
-        | TensorBacking::QuantizedBlocks { .. } => None,
+        | TensorBacking::QuantizedBlocks { .. } => Err(BytecodeError::EncodeError {
+            message: "attempted to stream non-inline tensor backing as bytecode blob".to_string(),
+        }),
     }
 }
 
@@ -1433,7 +1551,7 @@ mod tests {
         let c_op = module.add_operation(
             fn_blk,
             crate::OpName::new("stablehlo", "constant"),
-            smallvec::SmallVec::new(),
+            SmallVec::new(),
             vec![(Some("w".to_string()), Type::Tensor(ty.clone()))],
             c_attrs,
             Vec::new(),
@@ -1468,7 +1586,7 @@ mod tests {
         module.add_operation(
             root_blk,
             crate::OpName::new("func", "func"),
-            smallvec::SmallVec::new(),
+            SmallVec::new(),
             Vec::new(),
             fn_attrs,
             vec![fn_reg],
@@ -1568,7 +1686,7 @@ mod tests {
         let c_op = module.add_operation(
             fn_blk,
             crate::OpName::new("arith", "constant"),
-            smallvec::SmallVec::new(),
+            SmallVec::new(),
             vec![(Some("c".to_string()), Type::Tensor(ty.clone()))],
             c_attrs,
             Vec::new(),
@@ -1600,7 +1718,7 @@ mod tests {
         module.add_operation(
             root_blk,
             crate::OpName::new("func", "func"),
-            smallvec::SmallVec::new(),
+            SmallVec::new(),
             Vec::new(),
             fn_attrs,
             vec![fn_reg],
@@ -1706,7 +1824,7 @@ mod tests {
         let c_op = module.add_operation(
             fn_blk,
             crate::OpName::new("stablehlo", "constant"),
-            smallvec::SmallVec::new(),
+            SmallVec::new(),
             vec![(Some("w".to_string()), Type::Tensor(ty.clone()))],
             c_attrs,
             Vec::new(),
@@ -1741,7 +1859,7 @@ mod tests {
         module.add_operation(
             root_blk,
             crate::OpName::new("func", "func"),
-            smallvec::SmallVec::new(),
+            SmallVec::new(),
             Vec::new(),
             fn_attrs,
             vec![fn_reg],
@@ -1908,7 +2026,7 @@ mod tests {
         module.add_operation(
             root_blk,
             crate::OpName::new("func", "func"),
-            smallvec::SmallVec::new(),
+            SmallVec::new(),
             Vec::new(),
             fn_attrs,
             vec![fn_reg],
@@ -2173,5 +2291,309 @@ mod tests {
         let empty_f64 = TensorType::static_shape(&[0], DType::F64);
         assert!(encode_dense_elements_blob(&empty_f64, "[]").is_some());
         assert!(encode_dense_elements_blob(&empty_f64, "[1.0]").is_none());
+    }
+
+    #[test]
+    fn test_stream_all_tensor_backing_variants_roundtrip() {
+        let mut module = Module::new(Some("all_backings".to_string()));
+        let f32_ty = TensorType::static_shape(&[4], DType::F32);
+        let f16_ty = TensorType::static_shape(&[3], DType::F16);
+        let bf16_ty = TensorType::static_shape(&[3], DType::BF16);
+        let f64_ty = TensorType::static_shape(&[2], DType::F64);
+        let splat_ty = TensorType::static_shape(&[9], DType::F32);
+        let i8_ty = TensorType::static_shape(&[4], DType::I8);
+
+        let in_mem_vals = [1.5f32, -2.0, 3.25, 0.0];
+        let in_mem_bytes: Vec<u8> = in_mem_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        module
+            .tensor_store
+            .try_insert(TensorEntry {
+                name: "w_inmem".to_string(),
+                ty: f32_ty.clone(),
+                backing: TensorBacking::InMemory(in_mem_bytes),
+            })
+            .expect("insert w_inmem");
+        module
+            .tensor_store
+            .try_insert(TensorEntry::from_f32(
+                "w_f32",
+                f32_ty.clone(),
+                vec![0.25, -0.5, 1.0, 2.0],
+            ))
+            .expect("insert w_f32");
+        module
+            .tensor_store
+            .try_insert(TensorEntry::from_f32(
+                "w_f16",
+                f16_ty.clone(),
+                vec![1.0, -2.0, 0.5],
+            ))
+            .expect("insert w_f16");
+        module
+            .tensor_store
+            .try_insert(TensorEntry::from_f32(
+                "w_bf16",
+                bf16_ty.clone(),
+                vec![1.0, -2.0, 0.5],
+            ))
+            .expect("insert w_bf16");
+        module
+            .tensor_store
+            .try_insert(TensorEntry::from_f32(
+                "w_f64",
+                f64_ty.clone(),
+                vec![3.5, -4.25],
+            ))
+            .expect("insert w_f64");
+        module
+            .tensor_store
+            .try_insert(TensorEntry::from_splat_f32(
+                "w_splat",
+                splat_ty.clone(),
+                -0.75,
+            ))
+            .expect("insert w_splat");
+        module
+            .tensor_store
+            .try_insert(TensorEntry {
+                name: "w_q8".to_string(),
+                ty: i8_ty.clone(),
+                backing: TensorBacking::QuantizedI8 {
+                    data: vec![-128, -1, 0, 127],
+                    scale: 0.1,
+                    zero_point: 0,
+                },
+            })
+            .expect("insert w_q8");
+        module
+            .tensor_store
+            .try_insert(TensorEntry {
+                name: "w_ext".to_string(),
+                ty: f32_ty.clone(),
+                backing: TensorBacking::ExternalFile {
+                    path: std::path::PathBuf::from("/tmp/nonexistent.bin"),
+                    offset: 0,
+                    length: 16,
+                },
+            })
+            .expect("insert w_ext");
+        module
+            .tensor_store
+            .try_insert(TensorEntry {
+                name: "w_sym".to_string(),
+                ty: f32_ty.clone(),
+                backing: TensorBacking::Symbolic,
+            })
+            .expect("insert w_sym");
+        module
+            .tensor_store
+            .try_insert(TensorEntry {
+                name: "w_qblk".to_string(),
+                ty: f32_ty.clone(),
+                backing: TensorBacking::QuantizedBlocks {
+                    ggml_type: crate::GgmlType::Q4_0,
+                    storage: crate::GgmlBlockStorage::InMemory(vec![0u8; 18]),
+                },
+            })
+            .expect("insert w_qblk");
+
+        let fn_blk = module.create_block(None);
+        let refs: Vec<(&str, TensorType)> = vec![
+            ("w_inmem", f32_ty.clone()),
+            ("w_f32", f32_ty.clone()),
+            ("w_f16", f16_ty),
+            ("w_bf16", bf16_ty),
+            ("w_f64", f64_ty),
+            ("w_splat", splat_ty),
+            ("w_q8", i8_ty),
+            ("w_ext", f32_ty.clone()),
+            ("w_sym", f32_ty.clone()),
+            ("w_qblk", f32_ty.clone()),
+        ];
+        let mut last_val = None;
+        for (key, ty) in &refs {
+            let mut attrs = IndexMap::new();
+            attrs.insert(
+                "value".to_string(),
+                Attribute::TensorRef {
+                    key: (*key).to_string(),
+                    ty: ty.clone(),
+                },
+            );
+            let op = module.add_operation(
+                fn_blk,
+                crate::OpName::new("stablehlo", "constant"),
+                SmallVec::new(),
+                vec![(Some((*key).to_string()), Type::Tensor(ty.clone()))],
+                attrs,
+                Vec::new(),
+                false,
+                Location::Unknown,
+            );
+            last_val = Some(module.ops[op].results[0]);
+        }
+        let ret_val = last_val.expect("at least one constant");
+        module.add_operation(
+            fn_blk,
+            crate::OpName::new("func", "return"),
+            smallvec::smallvec![ret_val],
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            false,
+            Location::Unknown,
+        );
+        let fn_reg = module.create_region(vec![fn_blk]);
+        let mut fn_attrs = IndexMap::new();
+        fn_attrs.insert(
+            "sym_name".to_string(),
+            Attribute::String("main".to_string()),
+        );
+        fn_attrs.insert(
+            "function_type".to_string(),
+            Attribute::Type(Type::Function {
+                inputs: Vec::new(),
+                results: vec![Type::Tensor(f32_ty)],
+            }),
+        );
+        let root_blk = module.body_block();
+        module.add_operation(
+            root_blk,
+            crate::OpName::new("func", "func"),
+            SmallVec::new(),
+            Vec::new(),
+            fn_attrs,
+            vec![fn_reg],
+            false,
+            Location::Unknown,
+        );
+
+        let (bc, report) = write_mlir_bytecode_with_report(
+            &module,
+            BytecodeWriteOptions {
+                emit_resources: ResourceEmitPolicy::Always,
+                ..BytecodeWriteOptions::default()
+            },
+        )
+        .expect("encode all backings");
+
+        assert_eq!(report.emitted_count, 7);
+        // 16 (inmem) + 16 (f32) + 6 (f16) + 6 (bf16) + 16 (f64) + 36 (splat) + 4 (q8) = 100
+        assert_eq!(report.emitted_bytes, 100);
+        assert_eq!(report.omitted.len(), 3);
+        assert_eq!(
+            report.omitted[0].reason,
+            OmittedResourceReason::ExternalFile
+        );
+        assert_eq!(report.omitted[1].reason, OmittedResourceReason::Symbolic);
+        assert_eq!(
+            report.omitted[2].reason,
+            OmittedResourceReason::QuantizedBlocks
+        );
+
+        let decoded = parse_mlir_bytecode(&bc).expect("decode all backings");
+        assert_eq!(
+            decoded
+                .tensor_store
+                .get("w_inmem")
+                .expect("w_inmem")
+                .to_f32_vec()
+                .expect("w_inmem f32"),
+            in_mem_vals
+        );
+        assert_eq!(
+            decoded
+                .tensor_store
+                .get("w_f32")
+                .expect("w_f32")
+                .to_f32_vec()
+                .expect("w_f32 f32"),
+            vec![0.25, -0.5, 1.0, 2.0]
+        );
+        assert_eq!(
+            decoded
+                .tensor_store
+                .get("w_f16")
+                .expect("w_f16")
+                .to_f32_vec()
+                .expect("w_f16 f32"),
+            vec![1.0, -2.0, 0.5]
+        );
+        assert_eq!(
+            decoded
+                .tensor_store
+                .get("w_bf16")
+                .expect("w_bf16")
+                .to_f32_vec()
+                .expect("w_bf16 f32"),
+            vec![1.0, -2.0, 0.5]
+        );
+        assert_eq!(
+            decoded
+                .tensor_store
+                .get("w_f64")
+                .expect("w_f64")
+                .to_f32_vec()
+                .expect("w_f64 f32"),
+            vec![3.5, -4.25]
+        );
+        assert_eq!(
+            decoded
+                .tensor_store
+                .get("w_splat")
+                .expect("w_splat")
+                .to_f32_vec()
+                .expect("w_splat f32"),
+            vec![-0.75f32; 9]
+        );
+        match &decoded.tensor_store.get("w_q8").expect("w_q8").backing {
+            TensorBacking::InMemory(bytes) => assert_eq!(bytes, &[128u8, 255, 0, 127]),
+            other => panic!("unexpected w_q8 backing: {other:?}"),
+        }
+        assert!(decoded.tensor_store.get("w_ext").is_none());
+        assert!(decoded.tensor_store.get("w_sym").is_none());
+        assert!(decoded.tensor_store.get("w_qblk").is_none());
+    }
+
+    #[test]
+    fn test_encoded_entry_ref_hash_and_intern_dedup() {
+        use std::collections::hash_map::DefaultHasher;
+
+        let owned = EncodedEntry {
+            bytes: vec![1, 2, 3, 4],
+            has_custom_encoding: true,
+        };
+        let borrowed = EncodedEntryRef {
+            bytes: &[1, 2, 3, 4],
+            has_custom_encoding: true,
+        };
+        assert!(borrowed.equivalent(&owned));
+        let mut h1 = DefaultHasher::new();
+        owned.hash(&mut h1);
+        let mut h2 = DefaultHasher::new();
+        borrowed.hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+
+        let module = Module::new(Some("dedup".to_string()));
+        let mut writer = MlirBytecodeWriter::new(&module, BytecodeWriteOptions::default());
+        let op1 = writer.intern_op_name("stablehlo", "add");
+        let op2 = writer.intern_op_name("stablehlo", "add");
+        assert_eq!(op1, op2);
+
+        let ty = Type::Tensor(TensorType::static_shape(&[4, 8], DType::F32));
+        let t1 = writer.intern_type(&ty);
+        let t2 = writer.intern_type(&ty);
+        assert_eq!(t1, t2);
+
+        let loc = Location::Named("layer_0".to_string());
+        let l1 = writer.intern_location(&loc);
+        let l2 = writer.intern_location(&loc);
+        assert_eq!(l1, l2);
+
+        let mut dict = IndexMap::new();
+        dict.insert("k".to_string(), Attribute::Int(42));
+        let d1 = writer.intern_attr_dict(&dict);
+        let d2 = writer.intern_attr_dict(&dict);
+        assert_eq!(d1, d2);
     }
 }
