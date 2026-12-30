@@ -1149,7 +1149,11 @@ pub struct CacheArgs {
 #[derive(Subcommand, Debug)]
 pub enum CacheCommand {
     /// Show disk cache entry count, total bytes, and corrupt or orphan files
-    Status,
+    Status {
+        /// Verify full SHA-256 integrity digests for every cached artifact
+        #[arg(long = "verify")]
+        verify: bool,
+    },
     /// Remove all regular cached artifacts and integrity sidecars
     Clear,
     /// Prune corrupt/orphan files and evict entries exceeding age or byte limits
