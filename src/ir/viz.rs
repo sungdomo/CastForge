@@ -1523,6 +1523,10 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }}
+  .graph-viewport:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }}
   #stepIndicator {{
     font-size: 13px;
     color: var(--muted);
@@ -1771,7 +1775,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     align-items: center;
     gap: 8px;
     flex: 1 1 220px;
-    max-width: 420px;
+    min-width: 0;
+    max-width: min(420px, 100%);
     padding: 5px 10px;
     border-radius: 8px;
     border: 1px solid var(--border-interactive);
@@ -1800,11 +1805,15 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     align-items: center;
     flex-wrap: wrap;
     gap: 8px;
-    flex-shrink: 0;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
   }}
   .zoom-controls {{
     display: inline-flex;
     align-items: center;
+    flex-wrap: wrap;
+    max-width: 100%;
     border-radius: 6px;
     border: 1px solid var(--border-interactive);
     background: #0b1120;
@@ -1849,6 +1858,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .export-controls {{
     display: inline-flex;
     align-items: center;
+    flex-wrap: wrap;
+    max-width: 100%;
     gap: 6px;
   }}
   .export-btn {{
@@ -2802,6 +2813,17 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     overflow-wrap: anywhere;
   }}
   @media (max-width: 640px) {{
+    .graph-toolbar {{
+      padding: 8px 10px;
+    }}
+    .graph-stage {{
+      width: 100%;
+      min-width: 0;
+      padding: 12px 10px 24px;
+    }}
+    .fn-body {{
+      padding: 12px 10px 16px;
+    }}
     .rank-row .node-card {{
       flex: 1 1 100%;
       max-width: 100%;
@@ -2927,6 +2949,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     }}
     .graph-viewport {{
       min-height: 240px;
+      max-width: 100%;
+      overflow: auto;
+      touch-action: pan-x pan-y;
     }}
     .pane-splitter {{
       display: none;
@@ -3126,7 +3151,13 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
         </div>
         <div id="legendHost"></div>
       </div>
-      <div class="graph-viewport" id="graphViewport">
+      <div
+        class="graph-viewport"
+        id="graphViewport"
+        tabindex="0"
+        role="region"
+        aria-label="IR graph viewport"
+      >
         <div class="graph-stage" id="graphStage">
           <div id="canvasContent"></div>
         </div>
@@ -4899,6 +4930,8 @@ function fitGraphToViewport() {{
     applyViewportTransform();
     return;
   }}
+  vp.scrollLeft = 0;
+  vp.scrollTop = 0;
   const vpRect = vp.getBoundingClientRect();
   const cw = Math.max(1, stage.scrollWidth);
   const ch = Math.max(1, stage.scrollHeight);
@@ -4919,6 +4952,8 @@ function resetViewport() {{
   zoomScale = 1;
   panY = 0;
   if (vp && stage) {{
+    vp.scrollLeft = 0;
+    vp.scrollTop = 0;
     const vpW = vp.getBoundingClientRect().width;
     const stW = stage.scrollWidth;
     panX = stW < vpW ? Math.round((vpW - stW) / 2) : 0;
@@ -4977,6 +5012,13 @@ function setupViewportPanZoom() {{
 
   vp.addEventListener('pointerdown', e => {{
     if (e.button !== 0) return;
+    if (
+      e.pointerType === 'touch'
+      && compactViewportQuery
+      && compactViewportQuery.matches
+    ) {{
+      return;
+    }}
     if (e.target && typeof e.target.closest === 'function') {{
       if (e.target.closest('button, input, textarea, select, a')) return;
     }}
@@ -6155,6 +6197,7 @@ window.addEventListener('keydown', e => {{
     && (
       active.id === 'mlirCode'
       || active.id === 'paneSplitter'
+      || active.id === 'graphViewport'
       || active.closest('#mlirCode')
       || inTextInput
       || active.closest('[role="tablist"]')
@@ -7543,6 +7586,16 @@ mod tests {
             "const scale = 2;",
             "image/svg+xml;charset=utf-8",
             "image/png",
+            "flex: 0 1 auto;",
+            "max-width: min(420px, 100%);",
+            "touch-action: pan-x pan-y;",
+            r#"tabindex="0""#,
+            r#"role="region""#,
+            r#"aria-label="IR graph viewport""#,
+            "vp.scrollLeft = 0;",
+            "vp.scrollTop = 0;",
+            "e.pointerType === 'touch'",
+            "active.id === 'graphViewport'",
         ] {
             assert!(
                 html.contains(needle),
@@ -7566,6 +7619,50 @@ mod tests {
         assert!(
             !html.contains("#475569"),
             "timeline HTML must not contain low-contrast #475569 in edge overlay or export markers"
+        );
+
+        // Verify responsive reflow rules for 320px viewports (WCAG 2.2 SC 1.4.10).
+        let graph_actions_block = html
+            .split(".graph-actions {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect(".graph-actions CSS rule must exist");
+        assert!(
+            !graph_actions_block.contains("flex-shrink: 0"),
+            ".graph-actions must not set flex-shrink: 0 so export controls can wrap at 320px"
+        );
+        assert!(
+            graph_actions_block.contains("min-width: 0;")
+                && graph_actions_block.contains("max-width: 100%;"),
+            ".graph-actions must allow shrinking and constrain width to 100%"
+        );
+
+        let compact_640_block = html
+            .split("@media (max-width: 640px) {")
+            .nth(1)
+            .and_then(|rest| rest.split("@media (max-width: 1024px) {").next())
+            .expect("@media (max-width: 640px) block must exist");
+        assert!(
+            compact_640_block.contains(".graph-stage {")
+                && compact_640_block.contains("width: 100%;")
+                && compact_640_block.contains("min-width: 0;"),
+            "@media (max-width: 640px) must reflow .graph-stage to width: 100%; min-width: 0"
+        );
+
+        let compact_1024_block = html
+            .split("@media (max-width: 1024px) {")
+            .nth(1)
+            .expect("@media (max-width: 1024px) block must exist");
+        let compact_vp_block = compact_1024_block
+            .split(".graph-viewport {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("@media (max-width: 1024px) .graph-viewport rule must exist");
+        assert!(
+            compact_vp_block.contains("overflow: auto;")
+                && compact_vp_block.contains("max-width: 100%;")
+                && compact_vp_block.contains("touch-action: pan-x pan-y;"),
+            "@media (max-width: 1024px) .graph-viewport must enable bounded scrolling"
         );
 
         // Must stay 100% self-contained and offline with zero external script/CSS links.
